@@ -530,8 +530,17 @@ static void cxl_test_hold(FemuCxlMedia *s, FemuCxlWork *work)
     }
 }
 
-/* How long the worker waits for threads it lets in before device DMA work. */
-#define FEMU_CXL_YIELD_NS (1000 * SCALE_US)
+/*
+ * How long the worker waits for threads it lets in before device DMA work.
+ * A waiter that takes @lock ends the wait at once, so the bound costs time
+ * only when the host does not run the waiter. On a busy host a waiter can
+ * wait some ms for a CPU.
+ */
+#define FEMU_CXL_YIELD_NS (20 * SCALE_MS)
+
+/* The worker spins this long, then sleeps between looks to free a CPU. */
+#define FEMU_CXL_YIELD_SPIN_NS (100 * SCALE_US)
+#define FEMU_CXL_YIELD_POLL_US 10
 
 /*
  * The worker holds @lock while it has work. Waited requests need @lock to
@@ -544,17 +553,24 @@ static void cxl_test_hold(FemuCxlMedia *s, FemuCxlWork *work)
  */
 static void cxl_worker_yield(FemuCxlMedia *s)
 {
-    int64_t deadline;
+    int64_t start;
+    int64_t now;
 
     if (!s->done_unclaimed && !qatomic_read(&s->lock_wanted)) {
         return;
     }
     qemu_mutex_unlock(&s->lock);
-    deadline = qemu_clock_get_ns(QEMU_CLOCK_REALTIME) + FEMU_CXL_YIELD_NS;
+    start = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    now = start;
     while ((qatomic_read(&s->done_unclaimed) ||
             qatomic_read(&s->lock_wanted)) &&
-           qemu_clock_get_ns(QEMU_CLOCK_REALTIME) < deadline) {
-        cpu_relax();
+           now - start < FEMU_CXL_YIELD_NS) {
+        if (now - start < FEMU_CXL_YIELD_SPIN_NS) {
+            cpu_relax();
+        } else {
+            g_usleep(FEMU_CXL_YIELD_POLL_US);
+        }
+        now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
     }
     qemu_mutex_lock(&s->lock);
 }
