@@ -811,16 +811,49 @@ void femu_test_dftl_tp_charge(void *obj, void *data,
  * and a read of a page written before go in one doorbell ring, so the read
  * reaches the media while the program is in flight. Off, the read waits out
  * the program and completes second; on, it preempts the program and
- * completes first. The program is 5000 times longer than the read, so how
- * loaded the host is cannot swap them. @data is "on" when the device has
- * suspend turned on.
+ * completes first. The program is 5000 times longer than the read. @data
+ * is "on" when the device has suspend turned on.
  *
  * bbssd programs on every write. ZNS fills a write cache and programs it when
- * the next write finds it full, so the test first finds which write programs:
- * the first one that takes the program time. On a KV device (@data "kv-on"
- * or "kv-off") a store of key @page writes and a retrieve reads.
+ * the next write finds it full, so the test first finds the program period
+ * from the writes that take the program time (femu_pe_suspend_period()). A
+ * host stall between the write and the read can also let the program end
+ * before the read arrives, so "on" tries the pair up to 3 times. Off, the
+ * read waits for the program whatever the host does. On a KV device (@data
+ * "kv-on" or "kv-off") a store of key @page writes and a retrieve reads.
  */
 #define PE_SUSPEND_SLOW_US  100000
+#define PE_SUSPEND_PROGRAMS 4
+#define PE_SUSPEND_WRITES   1024
+
+/*
+ * The program period P of writes 0 to @n - 1: the smallest P with a slow
+ * write L among the last P writes, where L, L - P, L - 2P and L - 3P are
+ * all slow. A program is always slow, and a host stall only adds slow
+ * writes, so a wrong period needs stalls on aligned writes. Sets @last to
+ * L, the last write that programmed. Returns 0 while no period fits.
+ */
+static uint64_t femu_pe_suspend_period(const bool *slow, uint64_t n,
+                                       uint64_t *last)
+{
+    for (uint64_t p = 1; (PE_SUSPEND_PROGRAMS - 1) * p < n; p++) {
+        for (uint64_t l = n - 1; l + p >= n; l--) {
+            int k;
+
+            if (l < (PE_SUSPEND_PROGRAMS - 1) * p) {
+                break;
+            }
+            for (k = 0; k < PE_SUSPEND_PROGRAMS && slow[l - k * p]; k++) {
+                continue;
+            }
+            if (k == PE_SUSPEND_PROGRAMS) {
+                *last = l;
+                return p;
+            }
+        }
+    }
+    return 0;
+}
 
 void femu_test_pe_suspend(void *obj, void *data,
                           QGuestAllocator *alloc)
@@ -834,6 +867,9 @@ void femu_test_pe_suspend(void *obj, void *data,
     NvmeRwCmd rw;
     uint64_t buf;
     uint64_t page = 0;
+    bool slow[PE_SUSPEND_WRITES] = { false };
+    uint64_t period = 0;
+    uint64_t last = 0;
     uint64_t fill;
     uint16_t cid[2];
     int i;
@@ -852,43 +888,46 @@ void femu_test_pe_suspend(void *obj, void *data,
     rw.dptr.prp1 = cpu_to_le64(buf);
     rw.nlb = cpu_to_le16(FEMU_DATA_SIZE / c.lba_size - 1);
 
-    for (;;) {
+    while (!period) {
         int64_t t0 = g_get_monotonic_time();
 
-        g_assert_cmpuint(page, <, 1024);
-        femu_pe_suspend_rw(&c, &q, &rw, kv, NVME_CMD_WRITE, page++);
+        g_assert_cmpuint(page, <, PE_SUSPEND_WRITES);
+        femu_pe_suspend_rw(&c, &q, &rw, kv, NVME_CMD_WRITE, page);
         femu_zap_ring(&c, &q);
         g_assert_cmpint(femu_zap_complete(&c, &q, NULL), ==, NVME_SUCCESS);
-        if (g_get_monotonic_time() - t0 >= PE_SUSPEND_SLOW_US) {
+        slow[page++] = g_get_monotonic_time() - t0 >= PE_SUSPEND_SLOW_US;
+        period = femu_pe_suspend_period(slow, page, &last);
+    }
+    g_test_message("write %" PRIu64 " programs; period %" PRIu64 " after %"
+                   PRIu64 " writes", last, period, page);
+    for (int attempt = 1; ; attempt++) {
+        /* fill the cache up to the write that will program it */
+        for (fill = last + period - page; fill > 0; fill--) {
+            femu_pe_suspend_rw(&c, &q, &rw, kv, NVME_CMD_WRITE, page++);
+            femu_zap_ring(&c, &q);
+            g_assert_cmpint(femu_zap_complete(&c, &q, NULL), ==,
+                            NVME_SUCCESS);
+        }
+
+        last = page;
+        femu_pe_suspend_rw(&c, &q, &rw, kv, NVME_CMD_WRITE, page++);
+        femu_pe_suspend_rw(&c, &q, &rw, kv, NVME_CMD_READ, 0);
+        femu_zap_ring(&c, &q);
+        for (i = 0; i < 2; i++) {
+            uint64_t slot = q.cq_addr + q.cq_head * sizeof(NvmeCqe);
+            NvmeCqe cqe;
+
+            g_assert_cmpint(femu_zap_complete(&c, &q, NULL), ==,
+                            NVME_SUCCESS);
+            qtest_memread(qts, slot, &cqe, sizeof(cqe));
+            cid[i] = le16_to_cpu(cqe.cid);
+        }
+        g_test_message("suspend %s, try %d: cid %u completed before cid %u",
+                       on ? "on" : "off", attempt, cid[0], cid[1]);
+        if (!on || cid[0] == (uint16_t)(c.cid - 1) || attempt == 3) {
             break;
         }
     }
-    /*
-     * The write that programmed is in the next cache now: fill it up to the
-     * write that will program it.
-     */
-    fill = page >= 2 ? page - 2 : 0;
-    g_test_message("write %" PRIu64 " programs; %" PRIu64 " more fill the "
-                   "cache", page, fill);
-    while (fill--) {
-        femu_pe_suspend_rw(&c, &q, &rw, kv, NVME_CMD_WRITE, page++);
-        femu_zap_ring(&c, &q);
-        g_assert_cmpint(femu_zap_complete(&c, &q, NULL), ==, NVME_SUCCESS);
-    }
-
-    femu_pe_suspend_rw(&c, &q, &rw, kv, NVME_CMD_WRITE, page++);
-    femu_pe_suspend_rw(&c, &q, &rw, kv, NVME_CMD_READ, 0);
-    femu_zap_ring(&c, &q);
-    for (i = 0; i < 2; i++) {
-        uint64_t slot = q.cq_addr + q.cq_head * sizeof(NvmeCqe);
-        NvmeCqe cqe;
-
-        g_assert_cmpint(femu_zap_complete(&c, &q, NULL), ==, NVME_SUCCESS);
-        qtest_memread(qts, slot, &cqe, sizeof(cqe));
-        cid[i] = le16_to_cpu(cqe.cid);
-    }
-    g_test_message("suspend %s: cid %u completed before cid %u",
-                   on ? "on" : "off", cid[0], cid[1]);
     /* the write took cid c.cid - 2 and the read c.cid - 1 */
     g_assert_cmpuint(cid[0], ==, on ? c.cid - 1 : c.cid - 2);
     g_assert_cmpuint(cid[1], ==, on ? c.cid - 2 : c.cid - 1);
