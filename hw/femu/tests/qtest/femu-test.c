@@ -7043,7 +7043,7 @@ static void femu_register_nodes(void)
         .edge.extra_device_opts =
             "devsz_mb=16,femu_mode=5,secsz=512,secs_per_pg=8,"
             "pgs_per_blk=16,blks_per_pl=64,pls_per_lun=1,luns_per_ch=1,"
-            "nchs=1,pg_wr_lat=1000,pg_rd_lat=20000000,blk_er_lat=1000,"
+            "nchs=1,pg_wr_lat=1000,pg_rd_lat=100000000,blk_er_lat=1000,"
             FEMU_LSM_KNOBS "kv_lsm_pinned_levels=24"
     });
     qos_add_test("kv-pack-gc", "femu", femu_test_kv_pack_gc,

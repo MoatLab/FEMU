@@ -2365,21 +2365,34 @@ void femu_test_kv_pack_query(void *obj, void *data,
     guest_free(alloc, raw);
 }
 
-/* the time of one Retrieve of @i, in us */
+/*
+ * The least time of 5 Retrieves of @i, in us. Each run must charge
+ * @reads plane reads (C0h byte 160), so the least time cannot hide an
+ * extra read in one run. A busy host adds time; a page read adds 100 ms.
+ */
 static int64_t femu_kv_pack_read_us(FemuCtrlState *c, uint64_t i,
-                                    uint64_t buf)
+                                    uint64_t buf, uint64_t log,
+                                    uint64_t reads)
 {
-    int64_t start = g_get_monotonic_time();
+    int64_t least = INT64_MAX;
 
-    g_assert_cmphex(femu_lsm_check(c, i, buf, 100, 0), ==, NVME_SUCCESS);
-    return g_get_monotonic_time() - start;
+    for (int k = 0; k < 5; k++) {
+        uint64_t r0 = femu_c0h_field(c, log, 160);
+        int64_t start = g_get_monotonic_time();
+
+        g_assert_cmphex(femu_lsm_check(c, i, buf, 100, 0), ==, NVME_SUCCESS);
+        least = MIN(least, g_get_monotonic_time() - start);
+        g_assert_cmpuint(femu_c0h_field(c, log, 160) - r0, ==, reads);
+    }
+    return least;
 }
 
 /*
  * A packed value costs one page read once its page is programmed, and no
  * read while it waits in the open page. The LSM tree here holds every
  * record in DRAM (pinned levels), so a lookup reads no flash. Values 0 to
- * 30 fill the first page; value 40 stays open. 20 ms page reads.
+ * 30 fill the first page; value 40 stays open. 100 ms page reads, so a
+ * host delay stays far below the half-read ceiling of an open value.
  */
 void femu_test_kv_pack_read_time(void *obj, void *data,
                                  QGuestAllocator *alloc)
@@ -2388,6 +2401,7 @@ void femu_test_kv_pack_read_time(void *obj, void *data,
     FemuCtrlState c = { 0 };
     uint64_t raw = guest_alloc(alloc, 4 * 4096);
     uint64_t buf = (raw + 4095) & ~4095ULL;
+    uint64_t log = guest_alloc(alloc, 512);
     int64_t open;
     int64_t flash;
 
@@ -2396,15 +2410,16 @@ void femu_test_kv_pack_read_time(void *obj, void *data,
     for (int i = 0; i < 41; i++) {
         g_assert_cmphex(femu_lsm_store(&c, i, buf, 100, 0), ==, NVME_SUCCESS);
     }
-    open = femu_kv_pack_read_us(&c, 40, buf);
-    flash = femu_kv_pack_read_us(&c, 7, buf);
+    open = femu_kv_pack_read_us(&c, 40, buf, log, 0);
+    flash = femu_kv_pack_read_us(&c, 7, buf, log, 1);
     g_test_message("Retrieve: open page %" PRId64 " us, flash %" PRId64
                    " us", open, flash);
-    g_assert_cmpint(open, <, 10000);
-    g_assert_cmpint(flash, >=, 19000);
+    g_assert_cmpint(open, <, 50000);
+    g_assert_cmpint(flash, >=, 95000);
     /* one page, not one per value or per page of the value log */
-    g_assert_cmpint(flash, <, 39000);
+    g_assert_cmpint(flash, <, 195000);
     femu_disable(&c);
+    guest_free(alloc, log);
     guest_free(alloc, raw);
 }
 
