@@ -1895,9 +1895,18 @@ uint64_t bb_ftl_process_req(FemuCtrl *n, NvmeNamespace *ns, NvmeRequest *req)
         }
     }
     if (unlikely(ssd->plm)) {
-        /* x-plm-pace: the longest read, its wait on the LUN included */
-        if (req->cmd.opcode == NVME_CMD_READ && lat > ssd->plm_rd_max) {
-            ssd->plm_rd_max = lat;
+        /*
+         * x-plm-pace: the longest read, its wait on the LUN included. It
+         * counts from the later of the submission and the last paced step
+         * that booked media: the step books against its own now, so time
+         * before that step is host delay, not GC.
+         */
+        if (req->cmd.opcode == NVME_CMD_READ) {
+            uint64_t step = ssd->plm_pace_now;
+            uint64_t pre = step > req->stime ? step - req->stime : 0;
+            uint64_t wait = lat > pre ? lat - pre : 0;
+
+            ssd->plm_rd_max = MAX(ssd->plm_rd_max, wait);
         }
         /* the DTWIN amounts: femu_plm_step() checks their limits */
         femu_plm_count(n, req);

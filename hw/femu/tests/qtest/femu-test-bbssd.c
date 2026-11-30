@@ -24226,6 +24226,8 @@ static void femu_pace_wait_open(QTestState *qts, const char *id, int ms)
  *   read wait + tR <= H + tR (copy read) + tPROG + tBERS + tR (own read)
  *                   = 5 + 0.2 + 1 + 10 + 0.2 = 16.4 ms
  *
+ * The FTL counts each wait from the later of the submission and the last
+ * paced step that booked, so host delay before that step stays out.
  * Back-to-back reads run through the whole NDWIN. The longest read the
  * FTL saw must stay under the bound. A burst of one victim keeps a LUN
  * busy for 24 copies (28.8 ms) and its erase. It catches GC that books

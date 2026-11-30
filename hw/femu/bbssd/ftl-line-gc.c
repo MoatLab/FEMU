@@ -3937,6 +3937,7 @@ void ssd_plm_pace_step(struct ssd *ssd)
     }
     ssd_gc_pass_end(ssd, opened);
     if (booked) {
+        ssd->plm_pace_now = lim - ssd->plm_pace_ns;
         ssd_plm_gc_note(ssd, t0);
     }
 }

@@ -772,7 +772,8 @@ struct ssd {
      */
     bool plm_ready;
     uint64_t plm_gc_end;
-    uint64_t plm_rd_max;    /* qtest: longest host read in ns, x-plm-pace */
+    uint64_t plm_rd_max;    /* qtest: longest read wait, x-plm-pace */
+    uint64_t plm_pace_now;  /* now of the last paced step that booked */
     struct line_mgmt lm;
 
     /* lockless ring for communication with NVMe IO thread */
