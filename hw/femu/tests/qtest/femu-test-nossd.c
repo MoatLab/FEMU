@@ -1521,20 +1521,36 @@ static int64_t femu_crypto_min_us(FemuCtrlState *c, uint8_t op, uint64_t slba,
 
 #define FEMU_CRYPTO_TRIES 5
 
+/* bytes of one Write Zeroes in the reset check: 65.536 ms at 1 MB/s */
+#define FEMU_CRYPTO_WZ 65536
+
+/* one Write Zeroes of FEMU_CRYPTO_WZ bytes at @slba; it moves no data */
+static void femu_crypto_wz(FemuCtrlState *c, uint64_t slba)
+{
+    NvmeRwCmd rw;
+
+    memset(&rw, 0, sizeof(rw));
+    rw.opcode = NVME_CMD_WRITE_ZEROES;
+    rw.nsid = cpu_to_le32(1);
+    rw.slba = cpu_to_le64(slba);
+    rw.nlb = cpu_to_le16(FEMU_CRYPTO_WZ / c->lba_size - 1);
+    femu_submit(c, &c->io, (NvmeCmd *)&rw);
+}
+
 /*
  * Inline encryption engine on NoSSD, where nothing else adds time. At
  * crypto_mbps=1 an 8 KiB write, read or Write Zeroes holds the engine for
  * 8.192 ms. Two writes in one ring share the one engine and take 16.384 ms.
  * A rejected read moves no data and pays nothing, and a reset drops the
- * time of the commands it discards (eight writes, 65.5 ms). Off, each command
- * takes well under 4 ms. An untimed first write pays the start cost of the
- * first I/O.
+ * time of the commands it discards (eight 64 KiB Write Zeroes, 524 ms). Off,
+ * each command takes well under 4 ms. An untimed first write pays the start
+ * cost of the first I/O.
  *
  * Each figure is the shortest of FEMU_CRYPTO_TRIES rounds. Engine time is in
  * every round, so the minimum keeps it, and a lower bound on the minimum
  * holds for each round. A busy host slows some rounds, so an upper bound
- * needs only one quick round. The write after a reset is one round, as only
- * the first write meets the discarded engine time.
+ * needs only one quick round. The check after a reset repeats the reset in
+ * each round, as only the first command meets the discarded engine time.
  */
 void femu_test_crypto(void *obj, void *data, QGuestAllocator *alloc)
 {
@@ -1593,36 +1609,54 @@ void femu_test_crypto(void *obj, void *data, QGuestAllocator *alloc)
 
     /*
      * A reset drops the engine time of the commands it discards. Eight
-     * writes book 65.5 ms; once the first completes, the rest hold the
-     * engine, and the reset comes before they end.
+     * 64 KiB Write Zeroes book 524 ms; once the first completes, the rest
+     * hold the engine for 459 ms, and the reset comes before they end.
+     * The time runs from that first completion, so a slow reset cannot
+     * use up the kept time. A round counts only when the test sees that
+     * completion within two Write Zeroes of the burst; then at least six
+     * stay booked (393 ms). Each round must take one Write Zeroes
+     * (65.5 ms); kept time makes it at least 459 ms.
      */
-    for (int i = 0; i < 8; i++) {
-        femu_crypto_submit(&c, NVME_CMD_WRITE, 32 * i, buf, 0);
-    }
-    g_assert_cmpint(FEMU_SC(femu_complete(&c, &c.io, NULL, NULL)), ==,
-                    NVME_SUCCESS);
-    femu_disable(&c);
-    femu_enable(&c, &femu->dev, alloc);
-    femu_create_io_queues(&c);
-    if (on) {
-        t0 = g_get_monotonic_time();
-        femu_crypto_submit(&c, NVME_CMD_WRITE, 0, buf, 0);
+    us = INT64_MAX;
+    for (int k = 0; k < (on ? FEMU_CRYPTO_TRIES : 1); k++) {
+        int64_t t_burst = g_get_monotonic_time();
+        bool counts;
+
+        for (int i = 0; i < 8; i++) {
+            femu_crypto_wz(&c, i * (FEMU_CRYPTO_WZ / c.lba_size));
+        }
         g_assert_cmpint(FEMU_SC(femu_complete(&c, &c.io, NULL, NULL)), ==,
                         NVME_SUCCESS);
-        us = g_get_monotonic_time() - t0;
-    } else {
+        t0 = g_get_monotonic_time();
+        counts = t0 - t_burst < 2 * FEMU_CRYPTO_WZ;
+        femu_disable(&c);
+        femu_queue_free(&c, &c.io);
+        femu_enable(&c, &femu->dev, alloc);
+        femu_create_io_queues(&c);
+        if (on) {
+            femu_crypto_wz(&c, 0);
+            g_assert_cmpint(FEMU_SC(femu_complete(&c, &c.io, NULL, NULL)),
+                            ==, NVME_SUCCESS);
+            if (counts) {
+                us = MIN(us, g_get_monotonic_time() - t0);
+            }
+        }
+    }
+    if (!on) {
         us = femu_crypto_min_us(&c, NVME_CMD_WRITE, 0, buf, 1, true,
                                 FEMU_CRYPTO_TRIES);
     }
     g_test_message("crypto %s: write after reset %" PRId64 " us",
                    on ? "on" : "off", us);
     if (on) {
-        g_assert_cmpint(us, >=, 8192);
-        g_assert_cmpint(us, <, 3 * 8192);
+        g_assert_cmpint(us, !=, INT64_MAX);
+        g_assert_cmpint(us, >=, FEMU_CRYPTO_WZ);
+        g_assert_cmpint(us, <, 3 * FEMU_CRYPTO_WZ);
     } else {
         g_assert_cmpint(us, <, 4000);
     }
 
+    femu_queue_free(&c, &c.io);
     femu_disable(&c);
     guest_free(alloc, buf);
 }
