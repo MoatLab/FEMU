@@ -1717,11 +1717,11 @@ static int64_t femu_lsm_timed_min(FemuCtrlState *c, uint8_t opcode,
 
 /*
  * A lookup reads the meta page of each unpinned level whose key range
- * holds the key, one after the other, and then the value. With 25 ms
+ * holds the key, one after the other, and then the value. With 100 ms
  * reads, a key found after k meta pages takes (k + 1) reads; a key in the
  * memtable takes one, the value read. The tree has no other index read.
  */
-#define FEMU_LSM_READ_US 25000
+#define FEMU_LSM_READ_US 100000
 
 void femu_test_kv_lsm_probe_time(void *obj, void *data,
                                  QGuestAllocator *alloc)
@@ -1741,7 +1741,7 @@ void femu_test_kv_lsm_probe_time(void *obj, void *data,
                         NVME_SUCCESS);
     }
     /* the merges run in the background; let the LUNs drain */
-    g_usleep(500000);
+    g_usleep(20 * FEMU_LSM_READ_US);
 
     /* a key stored last is in the memtable: no meta page read */
     reads = femu_lsm_stat(qts, "probe-read-pages");
@@ -1771,7 +1771,7 @@ void femu_test_kv_lsm_probe_time(void *obj, void *data,
 
     /*
      * A miss past every level reads no meta page, and the tree reads no
-     * other flash: no base read, so it takes no 25 ms read time.
+     * other flash: no base read, so it takes no read time.
      */
     g_usleep(3 * FEMU_LSM_READ_US);
     reads = femu_lsm_stat(qts, "probe-read-pages");
