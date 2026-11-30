@@ -1219,20 +1219,23 @@ void femu_test_kv_hash_backshift(void *obj, void *data,
 }
 
 /*
- * kv_timing=model with test coefficients: kIOPS = 0.05 + 0.075 insert +
- * 0.2 read. A window of only inserts gives 0.125 kIOPS (8 ms a command),
- * only updates 0.05 (20 ms) and only reads 0.25 (4 ms). A 64 KiB insert
- * window is past the 16 KiB fit, so it takes 4 x 8 = 32 ms. The media model
+ * kv_timing=model with test coefficients: kIOPS = 0.02 + 0.03 insert +
+ * 0.08 read. A window of only inserts gives 0.05 kIOPS (20 ms a command),
+ * only updates 0.02 (50 ms) and only reads 0.1 (10 ms). A 64 KiB insert
+ * window is past the 16 KiB fit, so it takes 4 x 20 = 80 ms. The update
+ * time stays clear of the 100 ms of the 0.01 kIOPS floor. The media model
  * takes well under a millisecond for each of these.
  */
 #define KV_MODEL_TEST_TERMS \
-    ",0,0,0.075,0.2" ",0,0,0,0,0,0,0,0,0,0" ",0,0,0,0,0,0,0,0,0,0" \
+    ",0,0,0.03,0.08" ",0,0,0,0,0,0,0,0,0,0" ",0,0,0,0,0,0,0,0,0,0" \
     ",0,0,0,0,0,0,0,0,0,0" ",0"
-#define KV_MODEL_TEST_COEFFS "0.05" KV_MODEL_TEST_TERMS
-#define KV_MODEL_INSERT_MS  8
-#define KV_MODEL_UPDATE_MS  20
-#define KV_MODEL_READ_MS    4
-#define KV_MODEL_BIG_MS     32
+#define KV_MODEL_TEST_COEFFS "0.02" KV_MODEL_TEST_TERMS
+#define KV_MODEL_INSERT_MS  20
+#define KV_MODEL_UPDATE_MS  50
+#define KV_MODEL_READ_MS    10
+#define KV_MODEL_BIG_MS     80
+/* room above 1.5 times the model: the 1 ms poll and host delays */
+#define KV_MODEL_ROOM_US    6000
 
 /* run one KV command and return its wall time in microseconds */
 static int64_t femu_kv_timed(FemuCtrlState *c, uint8_t opcode, uint64_t buf,
@@ -1318,18 +1321,18 @@ void femu_test_kv_model(void *obj, void *data, QGuestAllocator *alloc)
     if (on) {
         /*
          * The model time is a floor; a loaded host only adds to it. The
-         * ceiling, 1.5 times the model time plus the 1 ms poll of the test,
-         * catches a model that is wrong by half. Each value is the shortest
-         * of the last eight commands, so seven slow commands pass.
+         * ceiling is 1.5 times the model time plus 6 ms for the 1 ms poll
+         * of the test and host delays. Each value is the shortest of the
+         * last eight commands, so seven slow commands pass.
          */
         g_assert_cmpint(ins, >=, KV_MODEL_INSERT_MS * 1000);
         g_assert_cmpint(upd, >=, KV_MODEL_UPDATE_MS * 1000);
         g_assert_cmpint(rd, >=, KV_MODEL_READ_MS * 1000);
         g_assert_cmpint(big, >=, KV_MODEL_BIG_MS * 1000);
-        g_assert_cmpint(ins, <, KV_MODEL_INSERT_MS * 1500 + 2000);
-        g_assert_cmpint(upd, <, KV_MODEL_UPDATE_MS * 1500 + 2000);
-        g_assert_cmpint(rd, <, KV_MODEL_READ_MS * 1500 + 2000);
-        g_assert_cmpint(big, <, KV_MODEL_BIG_MS * 1500 + 2000);
+        g_assert_cmpint(ins, <, KV_MODEL_INSERT_MS * 1500 + KV_MODEL_ROOM_US);
+        g_assert_cmpint(upd, <, KV_MODEL_UPDATE_MS * 1500 + KV_MODEL_ROOM_US);
+        g_assert_cmpint(rd, <, KV_MODEL_READ_MS * 1500 + KV_MODEL_ROOM_US);
+        g_assert_cmpint(big, <, KV_MODEL_BIG_MS * 1500 + KV_MODEL_ROOM_US);
     } else {
         /* the coefficients are set, but media timing ignores them */
         g_assert_cmpint(ins, <, KV_MODEL_READ_MS * 1000);

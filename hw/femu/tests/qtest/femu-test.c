@@ -249,7 +249,7 @@ static const FemuIdentity femu_id_kvssd = {
 };
 /* the same on a -device line, where a comma in a value is written twice */
 #define KV_MODEL_TEST_OPT \
-    "0.05,,0,,0,,0.075,,0.2" ",,0,,0,,0,,0,,0,,0,,0,,0,,0,,0" \
+    "0.02,,0,,0,,0.03,,0.08" ",,0,,0,,0,,0,,0,,0,,0,,0,,0,,0" \
     ",,0,,0,,0,,0,,0,,0,,0,,0,,0,,0" ",,0,,0,,0,,0,,0,,0,,0,,0,,0,,0" ",,0"
 
 /*
