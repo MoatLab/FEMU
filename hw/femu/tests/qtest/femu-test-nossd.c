@@ -11804,6 +11804,9 @@ void femu_test_dma_target_sgl(void *obj, void *data,
 
     /* half a page at the end of the own CMB, then past its end */
     end = t.own_cmb.addr + FEMU_DPT_CMB_SIZE;
+    /* the peer CMB is RAM too, so the end must not run into it */
+    g_assert_true(end + FEMU_DPT_PAGE <= t.peer_cmb.addr ||
+                  end >= t.peer_cmb.addr + FEMU_DPT_CMB_SIZE);
     femu_dpt_mem_put(&t, end - FEMU_DPT_PAGE, FEMU_DPT_PAGE,
                      FEMU_DPT_GUARD_SEED, 0);
     blk = femu_dpt_blk(end - FEMU_DPT_PAGE / 2, FEMU_DPT_PAGE);
@@ -12210,9 +12213,9 @@ void femu_test_dma_target_peer_cmb(void *obj, void *data,
 
 /*
  * The peer leaves and a new device takes its slot, with a CMB of its own.
- * The CMB of the old device must be gone: its address gets a transfer
- * error, and the new device realizes at the same PCI address. The new CMB
- * then takes peer data again.
+ * Between the two, the old CMB address gets a transfer error. A CMB with
+ * an offset or in another PCI region is refused. Then a new device
+ * realizes at the same PCI address, and its CMB takes peer data again.
  */
 void femu_test_dma_target_peer_replug(void *obj, void *data,
                                       QGuestAllocator *unused)
@@ -12229,11 +12232,25 @@ void femu_test_dma_target_peer_replug(void *obj, void *data,
                                  0, NULL), ==, NVME_SUCCESS);
     femu_dpt_mem_is(&t, peer, FEMU_DPT_PAGE, FEMU_DPT_NS_SEED, 0);
 
-    qtest_qmp_device_del_send(t.qts, "dpt-b");
-    qtest_outl(t.qts, 0xae00 + 8, 1 << 6);  /* ACPI PCI hotplug: eject slot 6 */
-    qtest_qmp_eventwait(t.qts, "DEVICE_DELETED");
+    qpci_unplug_acpi_device_test(t.qts, "dpt-b", 6);
     g_assert_cmphex(femu_dpt_cmd(&t.a, NVME_CMD_READ, 0, FEMU_DPT_PAGE, peer,
                                  0, NULL), ==, NVME_DATA_TRAS_ERROR);
+
+    /* an offset of one unit, then region 4: both refused at realize */
+    rsp = qtest_qmp(t.qts,
+        "{'execute':'device_add','arguments':{'driver':'femu','id':'dpt-bad',"
+        "'addr':'6','devsz_mb':16,'femu_mode':2,'cmbsz':4194304,"
+        "'cmbloc':4098}}");
+    g_assert_nonnull(strstr(qdict_get_str(qdict_get_qdict(rsp, "error"),
+                                          "desc"), "offset"));
+    qobject_unref(rsp);
+    rsp = qtest_qmp(t.qts,
+        "{'execute':'device_add','arguments':{'driver':'femu','id':'dpt-bad',"
+        "'addr':'6','devsz_mb':16,'femu_mode':2,'cmbsz':4194304,"
+        "'cmbloc':4}}");
+    g_assert_nonnull(strstr(qdict_get_str(qdict_get_qdict(rsp, "error"),
+                                          "desc"), "must be 2"));
+    qobject_unref(rsp);
 
     rsp = qtest_qmp(t.qts,
         "{'execute':'device_add','arguments':{'driver':'femu','id':'dpt-b2',"

@@ -71,7 +71,9 @@ IOCQ = 0x204000
 IOSQ = 0x205000
 DBS = 0x206000
 EIS = 0x207000
-# where libqos maps the CMB of femu-cmb: 0xe0000000 plus 4 MiB alignment
+# where libqos maps the CMB of femu-cmb: 0xe0000000 plus 4 MiB alignment.
+# The fuzzer does not check this address, so a seed that misses the CMB
+# still runs; the cmb-* qtests cover the CMB data path.
 CMB_ADDR = 0xe0400000
 
 QENTRIES = 8

@@ -460,9 +460,9 @@ uint16_t nvme_map_prp(QEMUSGList *qsg, QEMUIOVector *iov, uint64_t prp1,
  * SEGMENT / LAST_SEGMENT descriptors (which point at a further array of
  * descriptors in guest memory). Bit-bucket and keyed SGLs are rejected, and
  * so is any subtype but address: the offset one exists only for fabrics.
- * CMB-resident SGLs are not special-cased (rare); the descriptors are read
- * from guest memory via nvme_addr_read. Builds the same qsg the backend_rw
- * path consumes, so no other code path changes.
+ * Descriptors in a CMB need no special case: nvme_addr_read() reads guest
+ * memory and the CMB of this or another device alike. Builds the same qsg
+ * the backend_rw path consumes, so no other code path changes.
  *
  * @exact: @len is the whole transfer of the command, so a data block after
  * it makes the SGL longer than the data. The controller does not report
