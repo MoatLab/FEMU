@@ -1521,6 +1521,9 @@ static int64_t femu_crypto_min_us(FemuCtrlState *c, uint8_t op, uint64_t slba,
 
 #define FEMU_CRYPTO_TRIES 5
 
+/* engine time of one 8 KiB command at crypto_mbps=1 */
+#define FEMU_CRYPTO_OP_US 8192
+
 /* bytes of one Write Zeroes in the reset check: 65.536 ms at 1 MB/s */
 #define FEMU_CRYPTO_WZ 65536
 
@@ -1542,9 +1545,11 @@ static void femu_crypto_wz(FemuCtrlState *c, uint64_t slba)
  * crypto_mbps=1 an 8 KiB write, read or Write Zeroes holds the engine for
  * 8.192 ms. Two writes in one ring share the one engine and take 16.384 ms.
  * A rejected read moves no data and pays nothing, and a reset drops the
- * time of the commands it discards (eight 64 KiB Write Zeroes, 524 ms). Off,
- * each command takes well under 4 ms. An untimed first write pays the start
- * cost of the first I/O.
+ * time of the commands it discards (eight 64 KiB Write Zeroes, 524 ms). Each
+ * figure with no engine time (every figure off, and the rejected read) stays
+ * under one engine time, FEMU_CRYPTO_OP_US: engine time at crypto_mbps=1 on
+ * any of them adds at least that much.
+ * An untimed first write pays the start cost of the first I/O.
  *
  * Each figure is the shortest of FEMU_CRYPTO_TRIES rounds. Engine time is in
  * every round, so the minimum keeps it, and a lower bound on the minimum
@@ -1575,9 +1580,9 @@ void femu_test_crypto(void *obj, void *data, QGuestAllocator *alloc)
         g_test_message("crypto %s: opcode 0x%x %" PRId64 " us",
                        on ? "on" : "off", ops[i], us);
         if (on) {
-            g_assert_cmpint(us, >=, 8192);
+            g_assert_cmpint(us, >=, FEMU_CRYPTO_OP_US);
         } else {
-            g_assert_cmpint(us, <, 4000);
+            g_assert_cmpint(us, <, FEMU_CRYPTO_OP_US);
         }
     }
 
@@ -1587,25 +1592,27 @@ void femu_test_crypto(void *obj, void *data, QGuestAllocator *alloc)
     g_test_message("crypto %s: two writes %" PRId64 " us", on ? "on" : "off",
                    us);
     if (on) {
-        g_assert_cmpint(us, >=, 2 * 8192);
+        g_assert_cmpint(us, >=, 2 * FEMU_CRYPTO_OP_US);
     } else {
-        g_assert_cmpint(us, <, 4000);
+        g_assert_cmpint(us, <, FEMU_CRYPTO_OP_US);
     }
 
     /*
-     * A read past the end fails and books no engine time. Reads first fill
-     * every request slot of the queue with a block count, so each rejected
-     * read reuses one.
+     * A read past the end fails and books no engine time. 8 KiB reads first
+     * fill every request slot of the queue with their block count, so each
+     * rejected read reuses one, and engine time on it would add a full
+     * FEMU_CRYPTO_OP_US.
      */
     for (int i = 0; i < FEMU_QSIZE; i++) {
-        g_assert_cmpint(FEMU_SC(femu_rw(&c, NVME_CMD_READ, 0, buf)), ==,
+        femu_crypto_submit(&c, NVME_CMD_READ, 0, buf, 0);
+        g_assert_cmpint(FEMU_SC(femu_complete(&c, &c.io, NULL, NULL)), ==,
                         NVME_SUCCESS);
     }
     us = femu_crypto_min_us(&c, NVME_CMD_READ, 1ull << 40, buf, 1, false,
                             FEMU_CRYPTO_TRIES);
     g_test_message("crypto %s: rejected read %" PRId64 " us",
                    on ? "on" : "off", us);
-    g_assert_cmpint(us, <, 4000);
+    g_assert_cmpint(us, <, FEMU_CRYPTO_OP_US);
 
     /*
      * A reset drops the engine time of the commands it discards. Eight
@@ -1653,7 +1660,7 @@ void femu_test_crypto(void *obj, void *data, QGuestAllocator *alloc)
         g_assert_cmpint(us, >=, FEMU_CRYPTO_WZ);
         g_assert_cmpint(us, <, 3 * FEMU_CRYPTO_WZ);
     } else {
-        g_assert_cmpint(us, <, 4000);
+        g_assert_cmpint(us, <, FEMU_CRYPTO_OP_US);
     }
 
     femu_queue_free(&c, &c.io);
