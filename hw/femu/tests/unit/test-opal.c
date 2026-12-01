@@ -770,6 +770,20 @@ static void eos(FemuOpal *o, uint32_t tsn)
     g_assert_cmpuint(rt[0].val, ==, 0xFA);
 }
 
+/*
+ * End a session as Linux sed-opal does: its cmd_finalize() adds the empty
+ * method status list after the EOS token.
+ */
+static void eos_linux(FemuOpal *o, uint32_t tsn)
+{
+    Tb t = { .n = 0 };
+
+    tb_c(&t, 0xFA);
+    tb_end(&t);
+    g_assert_cmpint(xfer(o, &t, tsn), ==, 1);
+    g_assert_cmpuint(rt[0].val, ==, 0xFA);
+}
+
 /* Get columns @c0..@c1 of @obj; returns the reply token count */
 static int get(FemuOpal *o, uint32_t tsn, uint64_t obj, int c0, int c1)
 {
@@ -872,6 +886,36 @@ static void test_s2_ownership(void)
     g_assert_cmpuint(start(o, U_ADMINSP, U_SID, "MSID-1", &tsn), ==, 0x01);
     g_assert_cmpuint(start(o, U_ADMINSP, U_SID, "owner", &tsn), ==, 0);
     eos(o, tsn);
+    g_free(o);
+}
+
+static bool session_gone(FemuOpal *o, uint32_t tsn);
+
+/*
+ * The steps of the Linux IOC_OPAL_TAKE_OWNERSHIP ioctl, each session closed
+ * with the Linux EOS packet. A packet with a bad tail still gets no reply.
+ */
+static void test_s2_linux_eos(void)
+{
+    FemuOpal *o = g_new(FemuOpal, 1);
+    Tb t = { .n = 0 };
+    uint32_t tsn;
+
+    s2_init(o);
+    g_assert_cmpuint(start(o, U_ADMINSP, 0, NULL, &tsn), ==, 0);
+    g_assert_cmpuint(reply_status(get(o, tsn, U_CPIN_MSID, 3, 3)), ==, 0);
+    eos_linux(o, tsn);
+    g_assert_cmpuint(start(o, U_ADMINSP, U_SID, "MSID-1", &tsn), ==, 0);
+    g_assert_cmpuint(set(o, tsn, U_CPIN_SID, 3, "owner", 0, false), ==, 0);
+    eos_linux(o, tsn);
+    g_assert_cmpuint(start(o, U_ADMINSP, U_SID, "owner", &tsn), ==, 0);
+
+    /* EOS with a status list that is not empty aborts the session */
+    tb_c(&t, 0xFA);
+    tb_end(&t);
+    t.b[t.n - 4] = 1;
+    g_assert_cmpint(xfer(o, &t, tsn), ==, -1);
+    g_assert(session_gone(o, tsn));
     g_free(o);
 }
 
@@ -3704,6 +3748,7 @@ int main(int argc, char **argv)
     g_test_add_func("/femu/opal/bad-frames", test_bad_frames);
     g_test_add_func("/femu/opal/stack-reset", test_stack_reset);
     g_test_add_func("/femu/opal/s2-ownership", test_s2_ownership);
+    g_test_add_func("/femu/opal/s2-linux-eos", test_s2_linux_eos);
     g_test_add_func("/femu/opal/s2-sessions", test_s2_sessions);
     g_test_add_func("/femu/opal/s2-activate-revert",
                     test_s2_activate_revert);

@@ -11,7 +11,7 @@ get a new key read back as zeros.
 ## What it models
 
 ```
- guest (sedutil, nvme-cli)
+ guest (sedutil, nvme-cli, Linux sed-opal ioctls, cryptsetup)
    | Security Send / Receive (SECP 01h, 02h)
    v
  TPer: ComID 1000h, sessions, transactions
@@ -159,3 +159,17 @@ Level 0 discovery:
 ```
 nvme security-recv /dev/nvme0 -p 1 -s 1 -t 2048
 ```
+
+The Linux kernel drives the same TPer through its `IOC_OPAL_*` ioctls
+(`CONFIG_BLK_SED_OPAL`). cryptsetup 2.7 and later uses them for a LUKS2
+volume whose encryption is on the drive:
+
+```
+cryptsetup luksFormat --type luks2 --hw-opal-only /dev/nvme0n1
+cryptsetup open /dev/nvme0n1 sed
+cryptsetup close sed          # locks the range again
+cryptsetup erase /dev/nvme0n1 # asks for the OPAL admin password
+```
+
+The Locking SP has 8 users, so cryptsetup can use ranges 1 to 7. A PIN
+or key holds at most 32 bytes, as in the Core spec.

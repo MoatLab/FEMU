@@ -1662,7 +1662,29 @@ static void reply_status(FemuOpalReply *r, uint32_t mark)
  * no reply (Core 3.2.2.3.3.3 and 3.2.2.3.3.4). The reply mirrors the
  * transaction tokens.
  */
-/* the token layout [ST u] [CALL ... EOD SL s 0 0 EL] [ET u] [EOS] */
+/*
+ * Linux sed-opal ends a session with EOS and then the empty status list
+ * EL EOD SL 0 0 0 EL, as its cmd_finalize() closes every packet that way.
+ * Drives accept this, and the kernel IOC_OPAL_* calls depend on it.
+ * Returns the number of tail tokens at @t: 7 for that tail, else 0.
+ */
+static int eos_tail(const FemuOpalTok *t, int n)
+{
+    int k;
+
+    if (n != 7 || !tok_is(&t[0], TOK_EL) || !tok_is(&t[1], TOK_EOD) ||
+        !tok_is(&t[2], TOK_SL) || !tok_is(&t[6], TOK_EL)) {
+        return 0;
+    }
+    for (k = 3; k < 6; k++) {
+        if (t[k].type != FEMU_OPAL_TOK_UINT || t[k].val) {
+            return 0;
+        }
+    }
+    return 7;
+}
+
+/* the token layout [ST u] [CALL ... EOD SL s 0 0 EL] [ET u] [EOS [tail]] */
 static bool femu_opal_packet_shape(const FemuOpalTok *t, int n)
 {
     int i = 0;
@@ -1691,6 +1713,7 @@ static bool femu_opal_packet_shape(const FemuOpalTok *t, int n)
     }
     if (i < n && tok_is(&t[i], TOK_EOS)) {
         i++;
+        i += eos_tail(t + i, n - i);
     }
     return i == n;
 }
@@ -1770,6 +1793,7 @@ static void femu_opal_session_packet(FemuOpal *o, const FemuOpalTok *t, int n)
         femu_opal_enc_ctrl(&r.e, TOK_EOS);
         rc = METHOD_END;
         i++;
+        i += eos_tail(t + i, n - i);
     }
     if (i != n || r.e.overflow) {
         goto abort;

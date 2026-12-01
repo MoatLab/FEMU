@@ -571,6 +571,7 @@ The shared namespace model behind `femu-subsys,ns_mgmt=on` is described in
 
 #### Spec conformance and host compatibility
 
+- `x-opal` accepts the packet that ends a Linux sed-opal session: EOS, then an empty method status list. FEMU used to close the session without a reply, so `IOC_OPAL_TAKE_OWNERSHIP` failed with EINVAL, and so did `cryptsetup luksFormat --hw-opal-only` ([#219](https://github.com/MoatLab/FEMU/issues/219)).
 - Compare with a PRP data pointer returns the status that Read and Write return. A PRP list that the controller cannot read gives Data Transfer Error. An offset in PRP2 or in a list pointer gives PRP Offset Invalid. Each case gave Invalid Field.
 - Read, Write and Compare refuse an SGL that holds a data block after the last byte of the transfer, with Data SGL Length Invalid. The controller does not report support for such a list, and it used to ignore the extra block.
 - With a `femu-subsys`, SMART byte 6 (Endurance Group Critical Warning Summary) repeats bits 0, 2 and 3 of the endurance group's warning. It read 0.
