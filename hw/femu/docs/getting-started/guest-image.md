@@ -14,7 +14,8 @@ From `build-femu/` (after [the build](build.md)):
 
 The script:
 
-1. downloads a pinned serial of the Ubuntu 24.04 cloud image;
+1. downloads a pinned serial of the Ubuntu 24.04 cloud image (or 26.04 with
+   `--release 26.04`);
 2. checks it against a pinned SHA-256 and against Ubuntu's SHA256 sums;
 3. boots it once without a display, creates user `femu` with passwordless
    `sudo`, and installs `nvme-cli`, `fio` and your kernel;
@@ -70,6 +71,9 @@ Options:
 ./make-guest-image.sh --compress                     # smaller file, same content
 ./make-guest-image.sh --cache /data/cache            # share downloads
 ./make-guest-image.sh --base-serial latest           # newest cloud image
+./make-guest-image.sh --release 26.04                # Ubuntu 26.04, Linux 7.0
+./make-guest-image.sh --shareable                    # an image for others, no login
+./make-guest-image.sh --personalize IMG -n my.qcow2  # your key in a shared image
 ```
 
 `./make-guest-image.sh --help` lists every option. The script refuses to
@@ -79,6 +83,46 @@ read `provision.log` in the output directory.
 Without `--password`, user `femu` has no password, so you can log in only over
 SSH. The serial console in the run script's terminal shows the boot and a login
 prompt you cannot use. Pass `--password` if you want console login too.
+
+## Share an image
+
+An image from the default build holds your SSH key, its own SSH host keys
+and a machine ID. Do not give it to others. Build a shareable image
+instead:
+
+```sh
+./make-guest-image.sh --release 26.04 --shareable -n femu-guest.qcow2
+```
+
+After the check boot, the guest removes everything that names one machine
+or one user, and the script compresses the image:
+
+- SSH host keys, `/etc/machine-id` and the systemd credential secret;
+- the cloud-init state, the logs, the journal and the apt lists;
+- user `femu` has no key and no password; `--shareable` refuses
+  `--ssh-key` and `--password`.
+
+cloud-init stays on, so the next boot of the image starts a new instance.
+A user of the shared image adds their own key in one boot:
+
+```sh
+sha256sum -c femu-guest.qcow2.sha256
+./make-guest-image.sh --personalize femu-guest.qcow2 -n u20s.qcow2
+```
+
+```
+ maintainer                              user
+ --shareable                             --personalize femu-guest.qcow2
+   cloud image (pinned digest)             new disk from the shared image
+   provision boot: user femu, tools        boot 1: cloud-init adds the key,
+   check boot: kernel, tools, then seal       new host keys and machine ID;
+     no keys, no IDs, no logs                 cloud-init off
+   compressed qcow2 + .sha256 + manifest   boot 2: the usual check boot
+```
+
+`--personalize` writes a new image and leaves the shared one unchanged.
+It keeps the kernel and the packages of the shared image, so it refuses
+`--kernel`, `--cxl` and `--packages`.
 
 ## Use an image in another place
 

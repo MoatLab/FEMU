@@ -1,9 +1,14 @@
 #!/bin/bash
-# Build a ready-to-use FEMU guest image from the Ubuntu 24.04 cloud image.
+# Build a ready-to-use FEMU guest image from an Ubuntu cloud image (24.04 by
+# default, or 26.04).
 #
 # The image boots with a serial console, has user "femu" with an SSH key and
 # passwordless sudo, and carries nvme-cli and fio. The run-*.sh launchers look
 # for $IMGDIR/u20s.qcow2, so that is the default output name.
+#
+# --shareable builds an image for others: it holds no key, no password, no
+# SSH host keys and no machine ID. --personalize adds the user's key to such
+# an image in one boot, and the same check boot follows.
 #
 # The base image is a pinned serial with a pinned SHA-256. --kernel installs
 # an Ubuntu ABI kernel or a mainline build. A second boot, with the disk on
@@ -15,13 +20,21 @@
 
 set -euo pipefail
 
-readonly SERIES_URL="https://cloud-images.ubuntu.com/releases/noble"
-readonly CLOUD_IMG="ubuntu-24.04-server-cloudimg-amd64.img"
-# Move these three together: the serial folder lists the digest, and its
-# .manifest names the kernel.
-readonly PIN_SERIAL="20261017"
-readonly PIN_SHA256="04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94"
-readonly PIN_KERNEL="6.8.0-147-generic"
+readonly RELEASES="24.04 26.04"
+# release_pins RELEASE: prints "SERIES SERIAL SHA256 KERNEL". Move the last
+# three together: the serial folder lists the digest, and its .manifest
+# names the kernel.
+release_pins() {
+    case $1 in
+    26.04) echo "resolute 20261108" \
+        "7b90593f5532b49b7e3fe3d2743f0d1f0d822e5b07cebcd8e00c0df8069ecab9" \
+        "7.0.0-43-generic" ;;
+    24.04) echo "noble 20261017" \
+        "04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94" \
+        "6.8.0-147-generic" ;;
+    *) return 1 ;;
+    esac
+}
 readonly MAINLINE_URL="https://kernel.ubuntu.com/mainline"
 readonly KEYRING="/usr/share/keyrings/ubuntu-cloudimage-keyring.gpg"
 readonly READY_MARK="FEMU-GUEST-IMAGE-READY"
@@ -47,11 +60,21 @@ kernel="distro"
 kernel_kind="distro"
 kernel_rel=""
 kernel_debs=()
-base_serial="$PIN_SERIAL"
+release="24.04"
+SERIES_URL=""
+CLOUD_IMG=""
+PIN_SERIAL=""
+PIN_SHA256=""
+PIN_KERNEL=""
+base_serial=""
+base_serial_set=0
 base_sha256=""
 base_sha_set=0
 cache=""
 compress=0
+shareable=0
+personalize=""
+size_set=0
 self_test=0
 check_fields=""
 
@@ -59,7 +82,7 @@ usage() {
     cat <<EOF
 Usage: $(basename "$0") [options]
 
-Build an Ubuntu 24.04 guest image for FEMU.
+Build an Ubuntu guest image for FEMU.
 
 Options:
   -o, --outdir DIR      output directory (default: \$IMGDIR or \$HOME/images)
@@ -69,11 +92,16 @@ Options:
   -k, --ssh-key FILE    public key to authorize for user femu (default:
                         generate DIR/femu-guest-key and use its .pub)
   -p, --password PW     also set a password for femu (for console login)
+      --release R       Ubuntu release: 24.04 (default) or 26.04
+      --shareable       build an image to give to others: no key, no
+                        password, no host keys, no machine ID; compressed
+      --personalize IMG add the SSH key to a shareable image IMG and check
+                        it; writes a new image, IMG is not changed
       --kernel VERSION  guest kernel: distro (default, the cloud image
                         kernel), an Ubuntu ABI such as 6.8.0-31, or a
                         mainline version such as 6.12.40 or 6.13-rc3
       --base-serial S   cloud image serial, YYYYMMDD[.N], or latest
-                        (default: $PIN_SERIAL, pinned)
+                        (default: the pinned serial of the release)
       --base-sha256 HEX SHA-256 the cloud image must have
       --cache DIR       download cache (default: DIR/cache)
       --compress        write a compressed qcow2
@@ -122,11 +150,17 @@ parse_args() {
         case "$1" in
         -o|--outdir) outdir=${2:?missing value for $1}; shift ;;
         -n|--name) name=${2:?missing value for $1}; shift ;;
-        -s|--size) size=${2:?missing value for $1}; shift ;;
+        -s|--size) size=${2:?missing value for $1}; size_set=1; shift ;;
         -k|--ssh-key) ssh_pubkey=${2:?missing value for $1}; shift ;;
         -p|--password) password=${2:?missing value for $1}; shift ;;
         --kernel) [[ $# -ge 2 ]] || die "missing value for $1"; kernel=$2; shift ;;
-        --base-serial) base_serial=${2:?missing value for $1}; shift ;;
+        --base-serial)
+            base_serial=${2:?missing value for $1} base_serial_set=1
+            shift
+            ;;
+        --release) release=${2:?missing value for $1}; shift ;;
+        --shareable) shareable=1 compress=1 ;;
+        --personalize) personalize=${2:?missing value for $1}; shift ;;
         --base-sha256)
             [[ $# -ge 2 ]] || die "missing value for $1"
             base_sha256=$2 base_sha_set=1
@@ -157,6 +191,27 @@ parse_args() {
         die "--name takes a plain file name, not '$name'"
     [[ "$timeout_s" =~ ^[0-9]+$ ]] || die "--timeout takes a number of seconds"
     classify_kernel "$kernel"
+    local pins
+    pins=$(release_pins "$release") ||
+        die "--release takes one of: $RELEASES, not '$release'"
+    local -a pf
+    read -r -a pf <<< "$pins"
+    SERIES_URL="https://cloud-images.ubuntu.com/releases/${pf[0]}"
+    CLOUD_IMG="ubuntu-$release-server-cloudimg-amd64.img"
+    PIN_SERIAL=${pf[1]} PIN_SHA256=${pf[2]} PIN_KERNEL=${pf[3]}
+    (( base_serial_set )) || base_serial=$PIN_SERIAL
+    if (( shareable )); then
+        [[ -z "$ssh_pubkey" && -z "$password" ]] ||
+            die "--shareable images hold no key and no password;" \
+                "add a key later with --personalize"
+        [[ -z "$personalize" ]] ||
+            die "--shareable and --personalize exclude each other"
+    fi
+    if [[ -n "$personalize" ]]; then
+        [[ "$kernel" == distro && $with_cxl == 0 && ${#extra_pkgs[@]} == 0 ]] ||
+            die "--personalize keeps the kernel and packages of the image;" \
+                "drop --kernel, --cxl and --packages"
+    fi
     [[ "$base_serial" == latest || "$base_serial" =~ ^20[0-9]{6}(\.[0-9]{1,2})?$ ]] ||
         die "--base-serial takes YYYYMMDD, YYYYMMDD.N or latest, not '$base_serial'"
     (( ! base_sha_set )) || [[ "$base_sha256" =~ ^[0-9a-f]{64}$ ]] ||
@@ -317,6 +372,31 @@ run_self_test() {
     expect fail parse_args --name .hidden
     expect fail parse_args --timeout 5m
     expect fail parse_args --packages "fio,a;b"
+    for v in 26.04 24.04; do
+        expect ok parse_args --release "$v"
+    done
+    for v in 22.04 26.10 noble ""; do
+        expect fail parse_args --release "$v"
+    done
+    same "26.04 pins" \
+        "$(parse_args --release 26.04
+           echo "$CLOUD_IMG $PIN_SERIAL $PIN_KERNEL")" \
+        "ubuntu-26.04-server-cloudimg-amd64.img 20261108 7.0.0-43-generic"
+    same "default pins" \
+        "$(parse_args; echo "${SERIES_URL##*/} $base_serial $PIN_KERNEL")" \
+        "noble 20261017 6.8.0-147-generic"
+    same "own serial" \
+        "$(parse_args --base-serial latest --release 26.04
+           echo "$base_serial")" \
+        "latest"
+    expect ok parse_args --shareable --kernel 6.12.40
+    expect fail parse_args --shareable --password pw
+    expect fail parse_args --shareable --ssh-key k.pub
+    expect fail parse_args --shareable --personalize x.qcow2
+    expect ok parse_args --personalize x.qcow2
+    expect fail parse_args --personalize x.qcow2 --kernel 6.12.40
+    expect fail parse_args --personalize x.qcow2 --cxl
+    expect fail parse_args --personalize x.qcow2 --packages git
 
     expect ok mainline_rel_ok 6.12.40 6.12.40-061240-generic
     expect ok mainline_rel_ok 6.12 6.12.0-061200-generic
@@ -632,7 +712,8 @@ kernel_iso() {
 
 # The guest side of provisioning. Runs as root from cloud-init, with its
 # output on the serial log. Every step must pass, or no READY mark.
-# Arguments: KIND (distro, abi, mainline), REL, then the package names.
+# Arguments: KIND (distro, abi, mainline), REL, SHARE (1 seals the image
+# after the check boot), then the package names.
 guest_setup_script() {
     echo '#!/bin/sh'
     echo 'set -eu'
@@ -640,11 +721,16 @@ guest_setup_script() {
     cat <<'EOS'
 kind=$1
 rel=$2
-shift 2
+share=$3
+shift 3
 say() { echo "femu-guest-setup: $*"; }
 export DEBIAN_FRONTEND=noninteractive
 mkdir -p /var/lib/femu-guest
 say "packages"
+if [ "$share" != 1 ] && [ ! -s /home/femu/.ssh/authorized_keys ]; then
+    say "user femu has no SSH key"
+    exit 1
+fi
 for p in "$@"; do
     s=$(dpkg-query -W -f '${Status}' "$p" 2>/dev/null || true)
     [ "$s" = "install ok installed" ] ||
@@ -708,6 +794,28 @@ dpkg-query -W > /var/lib/femu-guest/packages.txt
 rm -f /var/lib/cloud/instance/user-data.txt /var/lib/cloud/instance/user-data.txt.i
 rm -f /var/lib/cloud/instances/*/user-data.txt /var/lib/cloud/instances/*/user-data.txt.i
 touch /etc/cloud/cloud-init.disabled
+if [ "$share" = 1 ]; then
+    touch /var/lib/femu-guest/seal-after-check
+    # host keys come from cloud-init; this covers a boot it skips
+    cat > /etc/systemd/system/femu-host-keys.service <<'EOU'
+[Unit]
+Description=Make SSH host keys when none exist
+ConditionPathExistsGlob=!/etc/ssh/ssh_host_*_key
+DefaultDependencies=no
+After=local-fs.target cloud-init.service
+Before=sockets.target ssh.socket ssh.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/ssh-keygen -A
+
+[Install]
+WantedBy=sockets.target
+EOU
+    systemctl enable femu-host-keys.service
+else
+    rm -f /var/lib/femu-guest/seal-after-check
+fi
 cat /proc/sys/kernel/random/boot_id > /var/lib/femu-guest/provision-boot-id
 systemctl enable femu-guest-check.service
 touch /var/lib/femu-guest/check-pending
@@ -750,6 +858,41 @@ rm -f /etc/systemd/system/femu-guest-check.service /usr/local/sbin/femu-guest-ch
 [ ! -e /etc/systemd/system/multi-user.target.wants/femu-guest-check.service ] ||
     st=cleanup-failed
 [ -n "$nonce" ] || st=no-nonce
+# cloud-init copies the user key to root behind a refusal command, after
+# the setup step; only the femu user keeps a key
+rm -rf /root/.ssh
+[ ! -e /root/.ssh ] || st=root-ssh-left
+# systemd breaks an ordering cycle at a random unit, so a cycle fails the
+# check even when this boot skipped a harmless unit
+journalctl -b -o cat 2>/dev/null | grep -qi 'ordering cycle' &&
+    st=ordering-cycle
+# A shareable image leaves this boot with nothing that names one machine
+# or one user. cloud-init runs again on the next boot, as a new instance.
+if [ -e $s/seal-after-check ] && [ "$st" = ok ]; then
+    rm -f $s/seal-after-check $s/want-kernel
+    cloud-init clean --logs > /dev/null 2>&1 || st=seal-failed
+    rm -f /etc/cloud/cloud-init.disabled
+    printf 'datasource_list: [ NoCloud, None ]\n' \
+        > /etc/cloud/cloud.cfg.d/90-femu.cfg
+    rm -f /etc/ssh/ssh_host_* /var/lib/systemd/random-seed
+    rm -f /var/lib/systemd/credential.secret
+    rm -rf /home/femu/.ssh /root/.ssh
+    rm -f /root/.bash_history /home/femu/.bash_history
+    printf 'uninitialized\n' > /etc/machine-id
+    rm -f /var/lib/dbus/machine-id
+    [ -L /var/lib/dbus/machine-id ] ||
+        ln -s /etc/machine-id /var/lib/dbus/machine-id
+    apt-get clean
+    journalctl --rotate > /dev/null 2>&1 || true
+    journalctl --vacuum-time=1s > /dev/null 2>&1 || true
+    rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/* /var/log/journal/*
+    find /var/log -type f \( -name '*.gz' -o -name '*.[0-9]' \) -delete
+    find /var/log -type f -exec truncate -s 0 {} +
+    [ ! -e /etc/cloud/cloud-init.disabled ] || st=seal-failed
+    [ -z "$(ls /etc/ssh/ssh_host_* 2>/dev/null)" ] || st=seal-failed
+    [ "$(cat /etc/machine-id)" = uninitialized ] || st=seal-failed
+    fstrim -a > /dev/null 2>&1 || st=trim-failed
+fi
 sync
 printf '\n%s v=1 nonce=%s kernel=%s want=%s nvme-cli=%s fio=%s root=%s status=%s end\n' \
     "$mark" "${nonce:-none}" "$k" "$w" "${n:-none}" "${f:-none}" "$r" "$st" > /dev/ttyS0
@@ -790,15 +933,22 @@ write_seed() {
     local work=$1
     local seed=$2
     local -a pkgs=(nvme-cli fio)
+    local update=true
+    [[ -z "$personalize" ]] || update=false
     if (( with_cxl )); then
         pkgs+=(ndctl daxctl cxl)
     fi
     pkgs+=("${extra_pkgs[@]}")
 
-    local pub
-    pub=$(head -n1 "$ssh_pubkey")
-    [[ "$pub" == ssh-* || "$pub" == ecdsa-* ]] ||
-        die "$ssh_pubkey is not an SSH public key"
+    local keys="    ssh_authorized_keys: []"
+    if (( ! shareable )); then
+        local pub
+        pub=$(head -n1 "$ssh_pubkey")
+        [[ "$pub" == ssh-* || "$pub" == ecdsa-* ]] ||
+            die "$ssh_pubkey is not an SSH public key"
+        keys="    ssh_authorized_keys:
+      - $pub"
+    fi
 
     local pw_lines="    lock_passwd: true"
     if [[ -n "$password" ]]; then
@@ -817,17 +967,18 @@ users:
     groups: [sudo]
     sudo: "ALL=(ALL) NOPASSWD:ALL"
 $pw_lines
-    ssh_authorized_keys:
-      - $pub
+$keys
 ssh_pwauth: false
-package_update: true
+package_update: $update
 package_upgrade: false
-packages:
 EOF
-        local p
-        for p in "${pkgs[@]}"; do
-            echo "  - $p"
-        done
+        if [[ -z "$personalize" ]]; then
+            echo "packages:"
+            local p
+            for p in "${pkgs[@]}"; do
+                echo "  - $p"
+            done
+        fi
         cat <<EOF
 write_files:
   - path: /etc/default/grub.d/90-femu-serial.cfg
@@ -853,7 +1004,8 @@ EOF
     content: |
 EOF
         guest_check_unit | sed 's/^/      /'
-        local run="if /usr/local/sbin/femu-guest-setup $kernel_kind \"$kernel_rel\""
+        local run="if /usr/local/sbin/femu-guest-setup $kernel_kind"
+        run+=" \"$kernel_rel\" $shareable"
         run+=" ${pkgs[*]} > /dev/ttyS0 2>&1; then echo $READY_MARK > /dev/ttyS0;"
         run+=" else echo $FAIL_MARK > /dev/ttyS0; fi"
         cat <<EOF
@@ -865,7 +1017,12 @@ power_state:
 EOF
     } > "$work/user-data"
 
-    printf 'instance-id: femu-guest-1\nlocal-hostname: femu-guest\n' > "$work/meta-data"
+    # a shareable image forgot its instance; any ID starts a new one
+    local iid=femu-guest-1
+    [[ -z "$personalize" ]] ||
+        iid="femu-guest-$(od -An -N6 -tx1 /dev/urandom | tr -d '\n ')"
+    printf 'instance-id: %s\nlocal-hostname: femu-guest\n' "$iid" \
+        > "$work/meta-data"
 
     # Match every wired NIC by name so the image keeps its network when the
     # MAC address or PCI slot changes.
@@ -951,14 +1108,16 @@ check_boot() {
     local nonce
     nonce="femu-check-$(od -An -N8 -tx1 /dev/urandom | tr -d '\n ')"
     local want=$kernel_rel
-    if [[ "$kernel_kind" == distro && "$base_serial" == "$PIN_SERIAL" ]]; then
+    if [[ -n "$personalize" ]]; then
+        want=""
+    elif [[ "$kernel_kind" == distro && "$base_serial" == "$PIN_SERIAL" ]]; then
         want=$PIN_KERNEL
     fi
     info "check boot (log: $log)"
     rm -f "$log"
     run_guest check "$log" pc -smbios "type=11,value=$nonce" \
         -device virtio-scsi-pci,id=scsi0 -device scsi-hd,drive=hd0 \
-        -drive "file=$disk,if=none,format=qcow2,id=hd0"
+        -drive "file=$disk,if=none,format=qcow2,id=hd0,discard=unmap"
     check_fields=$(check_line_ok "$log" "$nonce" "$want") ||
         die "the check boot failed; see $log"
     info "the image runs ${check_fields%% *}"
@@ -980,9 +1139,16 @@ write_manifest() {
     read -r -a f <<< "$check_fields"
     echo "IMAGE=$name"
     echo "IMAGE_SHA256=$sum"
-    echo "BASE_URL=$(base_url)/$CLOUD_IMG"
-    echo "BASE_SERIAL=$base_serial"
-    echo "BASE_SHA256=$base_sha256"
+    if [[ -n "$personalize" ]]; then
+        echo "PERSONALIZED_FROM=$personalize"
+        echo "BASE_SHA256=$base_sha256"
+    else
+        echo "RELEASE=$release"
+        echo "BASE_URL=$(base_url)/$CLOUD_IMG"
+        echo "BASE_SERIAL=$base_serial"
+        echo "BASE_SHA256=$base_sha256"
+    fi
+    echo "SHAREABLE=$shareable"
     echo "KERNEL_REQUEST=$kernel"
     echo "KERNEL_RELEASE=${f[0]}"
     local e i=0
@@ -1026,11 +1192,20 @@ main() {
     local clog="$outdir/check.log"
     local kiso=""
 
-    download_base "$cache/$base_serial"
+    if [[ -n "$personalize" ]]; then
+        [[ -r "$personalize" ]] || die "cannot read $personalize"
+        check_standalone "$personalize"
+        [[ "$(realpath "$personalize")" != "$out" ]] ||
+            die "--personalize writes a new image; pick another --name"
+        base_img=$personalize
+        base_sha256=$(sha256sum "$personalize" | cut -d' ' -f1)
+    else
+        download_base "$cache/$release-$base_serial"
+    fi
     if [[ "$kernel_kind" == mainline ]]; then
         fetch_mainline "$cache/kernel-$kernel"
     fi
-    ensure_key
+    (( shareable )) || ensure_key
     write_seed "$work" "$seed"
     if [[ "$kernel_kind" == mainline ]]; then
         kiso="$work/kernel.iso"
@@ -1039,7 +1214,9 @@ main() {
 
     info "creating $size disk"
     "$qemu_img" convert -q -O qcow2 "$base_img" "$disk"
-    "$qemu_img" resize -q "$disk" "$size"
+    if [[ -z "$personalize" ]] || (( size_set )); then
+        "$qemu_img" resize -q "$disk" "$size"
+    fi
 
     local start=$SECONDS
     provision "$disk" "$seed" "$log" "$kiso"
@@ -1064,6 +1241,16 @@ main() {
     mv -f "$work/$name.manifest" "$out.manifest"
     rm -rf "$work"
 
+    if (( shareable )); then
+        cat <<EOF
+
+Shareable image ready: $out (kernel ${check_fields%% *})
+Digest and manifest: $out.sha256, $out.manifest
+It holds no login. A user adds their key with:
+  ./make-guest-image.sh --personalize $name
+EOF
+        return 0
+    fi
     local key_hint=""
     if [[ "$ssh_pubkey" == "$outdir/femu-guest-key.pub" ]]; then
         key_hint="-i $outdir/femu-guest-key "
