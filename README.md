@@ -188,7 +188,9 @@ From `build-femu/`:
 ```
 
 The full walk-through, with fio and the write amplification factor, is in
-[quick-start.md](hw/femu/docs/getting-started/quick-start.md). Other ways to
+[quick-start.md](hw/femu/docs/getting-started/quick-start.md). Automated
+agents can follow [AGENTS.md](AGENTS.md): the same steps with no questions,
+a background boot and a clean stop. Other ways to
 get a guest image are in
 [guest-image.md](hw/femu/docs/getting-started/guest-image.md).
 

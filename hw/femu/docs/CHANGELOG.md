@@ -637,6 +637,7 @@ The shared namespace model behind `femu-subsys,ns_mgmt=on` is described in
 
 ### Documentation and tooling
 
+- `AGENTS.md` gives AI agents the steps to build FEMU, boot a guest in the background, run commands in it and stop it.
 - `make-guest-image.sh --release 26.04` builds an Ubuntu 26.04 guest with Linux 7.0. `--shareable` builds an image to give to others, with no key, password, SSH host keys or machine ID. `--personalize` adds a user's key to such an image in one boot.
 - Four graded teaching labs under `docs/labs/`: GC and WAF, hot and cold data, DFTL, and FDP. Each lab has device lines, a guest script in `scripts/labs/`, a prediction step, questions and an answer key. `lab-waf-model.py` holds the paper models the labs use.
 - The hook tables of modes, mapping schemes and GC policies have a written, versioned contract in `femu-ext-ops.h` and `bbssd/ftl-ops.h` ([extension interface](development/extension-interface.md)). Realize stops on a table that breaks it. The uncalled `rw_check_req` hook is gone. No device behaviour changes.
