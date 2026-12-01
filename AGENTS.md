@@ -36,12 +36,21 @@ Success: `./qemu-system-x86_64 -device help | grep -c '"femu'` prints 3.
 
 ## 2. Guest image
 
+The fastest way downloads the prebuilt image and adds an SSH key:
+
 ```sh
-./make-guest-image.sh
+./femu-get-image.sh --user-name "NAME" --email "EMAIL" --org "ORGANIZATION"
 ```
 
-Success: exit status 0 and the file `~/images/u20s.qcow2`. The script makes
-the SSH key `~/images/femu-guest-key` for user `femu`. If it fails, read
+FEMU asks who downloads the image, to learn about its user community.
+Ask your user for the name, email and organization. Do not invent them.
+If the user declines, pass `--anonymous` in their place. Without either,
+the script stops with exit status 2.
+
+To build the image locally instead, run `./make-guest-image.sh`.
+
+Success: exit status 0 and the file `~/images/u20s.qcow2`. The SSH key of
+user `femu` is `~/images/femu-guest-key`. If a build fails, read
 `~/images/provision.log`.
 
 ## 3. Boot in the background

@@ -4,7 +4,8 @@
 
 FSD="../femu-scripts"
 
-CPL=(pkgdep.sh femu-compile.sh make-guest-image.sh run-guest-ssh.sh
+CPL=(pkgdep.sh femu-compile.sh make-guest-image.sh femu-get-image.sh
+     run-guest-ssh.sh
      run-whitebox.sh run-blackbox.sh run-blackbox-fdp.sh run-nossd.sh
      run-zns.sh run-csd.sh run-kvssd.sh pin.sh ftk)
 

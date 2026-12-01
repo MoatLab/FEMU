@@ -231,11 +231,37 @@ SSH_PORT=8081 ./run-guest-ssh.sh       # terminal 2
 
 ### Prebuilt image
 
-The FEMU team shares a prebuilt Ubuntu 20.04 image on request through the
-[FEMU VM image form](https://forms.gle/nEZaEe2fkj5B1bxt9). Extract it to
-`~/images/` and rename it to `u20s.qcow2`. It holds Ubuntu 20.04; issue #57
-reports Linux 5.4, which runs OCSSD but not ZNS. Log in with `ssh -p 8080 <user>@localhost`, using the account
-described with the image.
+The FEMU team publishes a prebuilt Ubuntu 26.04 image (Linux 7.0) with
+`nvme-cli` and `fio`. One command downloads it, checks its SHA-256 and adds
+your own SSH key. From `build-femu/`:
+
+```sh
+./femu-get-image.sh
+```
+
+```
+ femu-get-image.sh
+   4 short questions (Enter at "Name" stays anonymous)
+     --> the answers go to the FEMU user form
+   download femu-guest-26.04.qcow2 + .sha256 --> sha256sum -c
+   make-guest-image.sh --personalize --> ~/images/u20s.qcow2 with your key
+```
+
+FEMU asks who downloads the image, to learn about its user community. The
+script sends your name, email, organization and advisor to the
+[FEMU user form](https://forms.gle/nEZaEe2fkj5B1bxt9). The FEMU team does
+not sell or share them. `--dry-run` prints the exact data before anything
+leaves your host. Without a terminal, pass the answers as options:
+
+```sh
+./femu-get-image.sh --user-name "Ann Lee" --email ann@example.edu \
+    --org "Example University"
+./femu-get-image.sh --anonymous
+```
+
+Then boot it with any `run-*.sh` script and log in with
+`./run-guest-ssh.sh`. The image cannot run OCSSD, because Linux 7.0 has no
+LightNVM.
 
 ### Install from an ISO
 
