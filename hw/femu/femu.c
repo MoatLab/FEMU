@@ -1630,38 +1630,6 @@ static void nvme_mmio_write(void *opaque, hwaddr addr, uint64_t data, unsigned s
     }
 }
 
-static void nvme_cmb_write(void *opaque, hwaddr addr, uint64_t data, unsigned size)
-{
-    FemuCtrl *n = (FemuCtrl *)opaque;
-
-    memcpy(&n->cmbuf[addr], &data, size);
-}
-
-static uint64_t nvme_cmb_read(void *opaque, hwaddr addr, unsigned size)
-{
-    uint64_t val = 0;
-    FemuCtrl *n = (FemuCtrl *)opaque;
-
-    memcpy(&val, &n->cmbuf[addr], size);
-
-    return val;
-}
-
-/*
- * The CMB takes byte accesses as they come. With a 2-byte minimum, QEMU
- * widened a 1-byte access at the last CMB byte to 2 bytes at the same
- * address, and the copy above went one byte past the buffer.
- */
-static const MemoryRegionOps nvme_cmb_ops = {
-    .read = nvme_cmb_read,
-    .write = nvme_cmb_write,
-    .endianness = DEVICE_LITTLE_ENDIAN,
-    .impl = {
-        .min_access_size = 1,
-        .max_access_size = 8,
-    },
-};
-
 static const MemoryRegionOps nvme_mmio_ops = {
     .read = nvme_mmio_read,
     .write = nvme_mmio_write,
@@ -1766,6 +1734,13 @@ static bool nvme_check_constraints(FemuCtrl *n, Error **errp)
             error_setg(errp, "cmbsz describes a %" PRIu64 " byte buffer; the "
                        "size field (bits 31:12) times the unit (bits 11:8) "
                        "must come to a non-zero power of two", cmb_size);
+            return false;
+        }
+        /* the CMB address checks in dma.c take the buffer at its start */
+        if (NVME_CMBLOC_OFST(n->cmbloc)) {
+            error_setg(errp, "cmbloc sets an offset of %u units; the buffer "
+                       "must start at the base of its register",
+                       (unsigned)NVME_CMBLOC_OFST(n->cmbloc));
             return false;
         }
         /*
@@ -3502,17 +3477,27 @@ static void nvme_init_ctrl(FemuCtrl *n)
     /* n->temperature comes from the device property; do not overwrite it */
 }
 
-static void nvme_init_cmb(FemuCtrl *n)
+/*
+ * The CMB is a RAM region, so a peer device's thread can copy data into it
+ * without the BQL, as it does for guest memory (peer-to-peer DMA). The
+ * region owns the buffer, and it is not migrated because FEMU never is.
+ */
+static bool nvme_init_cmb(FemuCtrl *n, Error **errp)
 {
     n->bar.cmbloc = n->cmbloc;
     n->bar.cmbsz  = n->cmbsz;
 
-    n->cmbuf = g_malloc0(NVME_CMBSZ_GETSIZE(n->bar.cmbsz));
-    memory_region_init_io(&n->ctrl_mem, OBJECT(n), &nvme_cmb_ops, n, "nvme-cmb",
-                          NVME_CMBSZ_GETSIZE(n->bar.cmbsz));
+    if (!memory_region_init_ram_flags_nomigrate(&n->ctrl_mem, OBJECT(n),
+                                                "nvme-cmb",
+                                                NVME_CMBSZ_GETSIZE(n->cmbsz),
+                                                0, errp)) {
+        return false;
+    }
+    n->cmbuf = memory_region_get_ram_ptr(&n->ctrl_mem);
     pci_register_bar(&n->parent_obj, NVME_CMBLOC_BIR(n->bar.cmbloc),
                      PCI_BASE_ADDRESS_SPACE_MEMORY |
                      PCI_BASE_ADDRESS_MEM_TYPE_64, &n->ctrl_mem);
+    return true;
 }
 
 /*
@@ -3538,7 +3523,7 @@ static void femu_dsn_update(FemuCtrl *n)
     }
 }
 
-static void nvme_init_pci(FemuCtrl *n)
+static bool nvme_init_pci(FemuCtrl *n, Error **errp)
 {
     uint8_t *pci_conf = n->parent_obj.config;
 
@@ -3580,14 +3565,13 @@ static void nvme_init_pci(FemuCtrl *n)
                           n->reg_size);
     pci_register_bar(&n->parent_obj, 0, PCI_BASE_ADDRESS_SPACE_MEMORY |
                      PCI_BASE_ADDRESS_MEM_TYPE_64, &n->iomem);
-    if (msix_init_exclusive_bar(&n->parent_obj, n->nr_io_queues + 1, 4, NULL)) {
-        return;
+    /* without MSI-X (a machine with no MSI), the device runs on INTx */
+    if (!msix_init_exclusive_bar(&n->parent_obj, n->nr_io_queues + 1, 4,
+                                 NULL)) {
+        msi_init(&n->parent_obj, 0x50, 32, true, false, NULL);
     }
-    msi_init(&n->parent_obj, 0x50, 32, true, false, NULL);
 
-    if (n->cmbsz) {
-        nvme_init_cmb(n);
-    }
+    return !n->cmbsz || nvme_init_cmb(n, errp);
 }
 
 /*
@@ -4306,7 +4290,7 @@ static void femu_realize_undo(FemuCtrl *n)
     n->features.int_vector_config = NULL;
     g_free(n->features.ic_vec);
     n->features.ic_vec = NULL;
-    g_free(n->cmbuf);
+    /* the CMB region owns the buffer and goes with the device */
     n->cmbuf = NULL;
     if (!n->shared_storage) {
         femu_free_namespace_bitmaps(n);
@@ -5727,7 +5711,10 @@ static void femu_realize_steps(PCIDevice *pci_dev, Error **errp)
         qemu_spin_init(&n->features.ic_vec[v].lock);
     }
 
-    nvme_init_pci(n);
+    if (!nvme_init_pci(n, errp)) {
+        femu_realize_undo(n);
+        return;
+    }
 
     /* FDP: register controller with subsystem if linked */
     if (nvme_init_subsys(n, errp)) {
@@ -6220,7 +6207,6 @@ static void femu_exit(PCIDevice *pci_dev)
     if (!n->shared_storage) {
         g_free(n->namespaces);
     }
-    g_free(n->cmbuf);   /* the controller memory buffer, if configured */
     g_free(n->features.int_vector_config);
     g_free(n->features.ic_vec);
     {

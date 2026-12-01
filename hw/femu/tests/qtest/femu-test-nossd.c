@@ -11055,9 +11055,14 @@ void femu_test_tier_refused(void *obj, void *data,
  * the registers of a second device, a ROM, or an address with no region.
  * These tests fix the status of each case and check which bytes move.
  *
+ * The CMB is RAM, so the CMB of a peer is an accepted target: a transfer
+ * into it is peer-to-peer DMA and moves the data. The registers of a peer
+ * and an address with no region stay refused.
+ *
  *  device A (addr 5): sgl=on, CMB   serves the commands
  *  device B (addr 6): CMB           a peer, never enabled
  *  device C (addr 7): no CMB        copies a short PRP transfer by itself
+ *  device D (addr 8): bbssd         FEMU_DPT_MACHINE_BB only, media path
  *
  * Each test starts this machine itself, so the shared device line of the
  * other tests stays as it is.
@@ -11069,6 +11074,12 @@ void femu_test_tier_refused(void *obj, void *data,
     "-device femu,id=dpt-b,addr=6,devsz_mb=16,femu_mode=2," \
     "cmbsz=0x400000,cmbloc=2,serial=dpt-b " \
     "-device femu,id=dpt-c,addr=7,devsz_mb=16,femu_mode=2,serial=dpt-c"
+
+/* the geometry of the bbssd in the fuzz-mode test */
+#define FEMU_DPT_MACHINE_BB FEMU_DPT_MACHINE \
+    " -device femu,id=dpt-d,addr=8,femu_mode=1,devsz_mb=1,secsz=512," \
+    "secs_per_pg=8,pgs_per_blk=4,blks_per_pl=80,pls_per_lun=1," \
+    "luns_per_ch=1,nchs=1,serial=dpt-d"
 
 #define FEMU_DPT_PAGE       4096u
 #define FEMU_DPT_GUARD      512u
@@ -11105,7 +11116,10 @@ typedef struct FemuDpt {
     uint64_t scratch;
 } FemuDpt;
 
-/* a target that every command must refuse */
+/*
+ * A target that every command must refuse. The CMB of a peer is RAM and
+ * is not one: the tests check the data that moves into it.
+ */
 typedef struct FemuDptTarget {
     const char *name;
     uint64_t addr;
@@ -11222,13 +11236,13 @@ static void femu_dpt_ns_is(FemuDpt *t, FemuCtrlState *c, uint32_t off,
     }
 }
 
-static void femu_dpt_start(FemuDpt *t)
+static void femu_dpt_boot(FemuDpt *t, const char *machine)
 {
     QGuestAllocator *alloc;
     int i;
 
     memset(t, 0, sizeof(*t));
-    t->qs = qtest_pc_boot(FEMU_DPT_MACHINE);
+    t->qs = qtest_pc_boot("%s", machine);
     t->qts = t->qs->qts;
     alloc = &t->qs->alloc;
     t->dev_a = qpci_device_find(t->qs->pcibus, QPCI_DEVFN(5, 0));
@@ -11261,6 +11275,11 @@ static void femu_dpt_start(FemuDpt *t)
     femu_dpt_ns_put(t, &t->a, FEMU_DPT_NS_SEED);
 }
 
+static void femu_dpt_start(FemuDpt *t)
+{
+    femu_dpt_boot(t, FEMU_DPT_MACHINE);
+}
+
 static void femu_dpt_stop(FemuDpt *t)
 {
     guest_free(&t->qs->alloc, t->scratch);
@@ -11274,14 +11293,28 @@ static void femu_dpt_stop(FemuDpt *t)
     qtest_pc_shutdown(t->qs);
 }
 
-/* the three targets that are neither RAM nor the CMB of device A */
-static void femu_dpt_targets(FemuDpt *t, FemuDptTarget tg[3])
+/* the targets that are not memory: no RAM, no CMB */
+#define FEMU_DPT_NR_TARGETS 2
+
+static void femu_dpt_targets(FemuDpt *t,
+                             FemuDptTarget tg[FEMU_DPT_NR_TARGETS])
 {
-    tg[0] = (FemuDptTarget) { "CMB of the peer",
-                              t->peer_cmb.addr + FEMU_DPT_PAGE, true };
-    tg[1] = (FemuDptTarget) { "registers of the peer", t->peer_regs.addr,
+    tg[0] = (FemuDptTarget) { "registers of the peer", t->peer_regs.addr,
                               false };
-    tg[2] = (FemuDptTarget) { "no region", FEMU_DPT_HOLE, false };
+    tg[1] = (FemuDptTarget) { "no region", FEMU_DPT_HOLE, false };
+}
+
+/* a page in the CMB of the peer, and a second one for a list */
+#define FEMU_DPT_PEER(t)      ((t)->peer_cmb.addr + FEMU_DPT_PAGE)
+#define FEMU_DPT_PEER_LIST(t) ((t)->peer_cmb.addr + 3 * FEMU_DPT_PAGE)
+
+/* the guard bytes on each side of [addr, addr + len) kept their pattern */
+static void femu_dpt_around_is(FemuDpt *t, uint64_t addr, uint32_t len)
+{
+    femu_dpt_mem_is(t, addr - FEMU_DPT_GUARD, FEMU_DPT_GUARD,
+                    FEMU_DPT_GUARD_SEED, 0);
+    femu_dpt_mem_is(t, addr + len, FEMU_DPT_GUARD, FEMU_DPT_GUARD_SEED,
+                    FEMU_DPT_GUARD + len);
 }
 
 static void femu_dpt_target_prep(FemuDpt *t, const FemuDptTarget *tg)
@@ -11415,6 +11448,23 @@ static void femu_dpt_page_ok(FemuDpt *t, FemuCtrlState *c, uint64_t addr,
     femu_dpt_ns_put(t, c, FEMU_DPT_NS_SEED);
 }
 
+/*
+ * femu_dpt_page_ok() on the page FEMU_DPT_PEER(): peer-to-peer DMA moves
+ * the data, and no byte next to the page or register of the peer changes.
+ * @sgl, if set, names that page.
+ */
+static void femu_dpt_peer_ok(FemuDpt *t, FemuCtrlState *c,
+                             const NvmeSglDescriptor *sgl)
+{
+    uint64_t peer = FEMU_DPT_PEER(t);
+
+    g_test_message("target: CMB of the peer");
+    femu_dpt_guard_put(t, peer, FEMU_DPT_PAGE);
+    femu_dpt_page_ok(t, c, peer, sgl);
+    femu_dpt_around_is(t, peer, FEMU_DPT_PAGE);
+    femu_dpt_regs_is(t);
+}
+
 /* page 0 of the namespace: new data in its first @len bytes, old after */
 static void femu_dpt_ns_half(FemuDpt *t, FemuCtrlState *c, uint32_t len)
 {
@@ -11436,7 +11486,9 @@ void femu_test_dma_target_compare_status(void *obj, void *data,
                                          QGuestAllocator *unused)
 {
     static const uint8_t ops[] = { NVME_CMD_READ, NVME_CMD_COMPARE };
-    FemuDptTarget tg[3];
+    FemuDptTarget tg[FEMU_DPT_NR_TARGETS];
+    uint64_t peer_list;
+    uint64_t ents[2];
     FemuDpt t;
     FemuCtrlState *c;
     int op;
@@ -11450,7 +11502,7 @@ void femu_test_dma_target_compare_status(void *obj, void *data,
     for (op = 0; op < ARRAY_SIZE(ops); op++) {
         g_test_message("opcode 0x%x", ops[op]);
         /* three pages: PRP2 is a list pointer, and the list is not RAM */
-        for (i = 0; i < 3; i++) {
+        for (i = 0; i < ARRAY_SIZE(tg); i++) {
             femu_dpt_target_prep(&t, &tg[i]);
             g_assert_cmphex(femu_dpt_cmd(c, ops[op], 0, 3 * FEMU_DPT_PAGE,
                                          t.ent[0], tg[i].addr, NULL), ==,
@@ -11470,6 +11522,24 @@ void femu_test_dma_target_compare_status(void *obj, void *data,
                                      NULL), ==, NVME_INVALID_FIELD);
     }
 
+    /* three pages: the list lies in the CMB of the peer and is read */
+    peer_list = FEMU_DPT_PEER_LIST(&t);
+    femu_dpt_guard_put(&t, peer_list, sizeof(ents));
+    ents[0] = cpu_to_le64(t.ent[1]);
+    ents[1] = cpu_to_le64(t.ent[2]);
+    qtest_memwrite(t.qts, peer_list, ents, sizeof(ents));
+    for (op = 0; op < ARRAY_SIZE(ops); op++) {
+        g_assert_cmphex(femu_dpt_cmd(c, ops[op], 0, 3 * FEMU_DPT_PAGE,
+                                     t.ent[0], peer_list, NULL), ==,
+                        NVME_SUCCESS);
+    }
+    for (i = 0; i < ARRAY_SIZE(t.ent); i++) {
+        femu_dpt_mem_is(&t, t.ent[i], FEMU_DPT_PAGE, FEMU_DPT_NS_SEED,
+                        i * FEMU_DPT_PAGE);
+    }
+    femu_dpt_around_is(&t, peer_list, sizeof(ents));
+    femu_dpt_regs_is(&t);
+
     /* control: a Compare with a good pointer reads the data */
     femu_dpt_mem_put(&t, t.ent[0], FEMU_DPT_PAGE, FEMU_DPT_NS_SEED, 0);
     g_assert_cmphex(femu_dpt_cmd(c, NVME_CMD_COMPARE, 0, FEMU_DPT_PAGE,
@@ -11483,15 +11553,15 @@ void femu_test_dma_target_compare_status(void *obj, void *data,
 }
 
 /*
- * PRP1 alone, one page. RAM works both ways and a ROM is a source only.
- * The CMB of the same device is refused with Invalid Field, as the media
- * path takes no iovec. Each target that is not memory gets Data Transfer
- * Error, and no byte of it or of the namespace changes.
+ * PRP1 alone, one page. RAM and the CMB of the peer work both ways, and a
+ * ROM is a source only. The CMB of the same device is refused with Invalid
+ * Field, as the media path takes no iovec. Each target that is not memory
+ * gets Data Transfer Error, and no byte of it or of the namespace changes.
  */
 void femu_test_dma_target_prp1(void *obj, void *data,
                                QGuestAllocator *unused)
 {
-    FemuDptTarget tg[3];
+    FemuDptTarget tg[FEMU_DPT_NR_TARGETS];
     FemuDptTarget own;
     FemuDpt t;
     int i;
@@ -11509,7 +11579,9 @@ void femu_test_dma_target_prp1(void *obj, void *data,
                      NVME_INVALID_FIELD);
     femu_dpt_target_intact(&t, &own);
 
-    for (i = 0; i < 3; i++) {
+    femu_dpt_peer_ok(&t, &t.a, NULL);
+
+    for (i = 0; i < ARRAY_SIZE(tg); i++) {
         femu_dpt_target_prep(&t, &tg[i]);
         femu_dpt_refused(&t, &t.a, FEMU_DPT_PAGE, tg[i].addr, 0, NULL,
                          NVME_DATA_TRAS_ERROR);
@@ -11522,10 +11594,10 @@ void femu_test_dma_target_prp1(void *obj, void *data,
 
 /*
  * PRP2 and PRP lists. An entry after the first may name the CMB of the
- * same device, and so may the list page itself. A refused list page
- * moves nothing. A refused entry after the first fails the command, and
- * the entries before it have moved: a Read filled them and a Write
- * stored them.
+ * same device, and so may the list page itself. The list page and any
+ * entry may name the CMB of the peer. A refused list page moves nothing.
+ * A refused entry after the first fails the command, and the entries
+ * before it have moved: a Read filled them and a Write stored them.
  */
 void femu_test_dma_target_prp_list(void *obj, void *data,
                                    QGuestAllocator *unused)
@@ -11535,7 +11607,9 @@ void femu_test_dma_target_prp_list(void *obj, void *data,
     uint64_t own_list = 0;
     uint64_t low = FEMU_DPT_RAM_TOP - FEMU_DPT_PAGE;
     uint64_t ents[2];
-    FemuDptTarget tg[3];
+    uint64_t peer;
+    uint64_t peer_list;
+    FemuDptTarget tg[FEMU_DPT_NR_TARGETS];
     FemuDpt t;
     FemuCtrlState *c;
     int i;
@@ -11543,6 +11617,8 @@ void femu_test_dma_target_prp_list(void *obj, void *data,
     femu_dpt_start(&t);
     c = &t.a;
     femu_dpt_targets(&t, tg);
+    peer = FEMU_DPT_PEER(&t);
+    peer_list = FEMU_DPT_PEER_LIST(&t);
     own = t.own_cmb.addr + FEMU_DPT_PAGE;
     own_list = t.own_cmb.addr + 2 * FEMU_DPT_PAGE;
 
@@ -11589,8 +11665,52 @@ void femu_test_dma_target_prp_list(void *obj, void *data,
     femu_dpt_mem_is(&t, own, FEMU_DPT_PAGE, FEMU_DPT_NS_SEED,
                     2 * FEMU_DPT_PAGE);
 
+    /* three pages: the list page lies in the CMB of the peer */
+    femu_dpt_guard_put(&t, peer_list, sizeof(ents));
+    ents[0] = cpu_to_le64(t.ent[1]);
+    ents[1] = cpu_to_le64(t.ent[2]);
+    qtest_memwrite(t.qts, peer_list, ents, sizeof(ents));
+    for (i = 0; i < ARRAY_SIZE(t.ent); i++) {
+        femu_dpt_mem_put(&t, t.ent[i], FEMU_DPT_PAGE, FEMU_DPT_GUARD_SEED, 0);
+    }
+    g_assert_cmphex(femu_dpt_cmd(c, NVME_CMD_READ, 0, len3, t.ent[0],
+                                 peer_list, NULL), ==, NVME_SUCCESS);
+    for (i = 0; i < ARRAY_SIZE(t.ent); i++) {
+        femu_dpt_mem_is(&t, t.ent[i], FEMU_DPT_PAGE, FEMU_DPT_NS_SEED,
+                        i * FEMU_DPT_PAGE);
+    }
+    g_assert_cmphex(femu_dpt_cmd(c, NVME_CMD_COMPARE, 0, len3, t.ent[0],
+                                 peer_list, NULL), ==, NVME_SUCCESS);
+    femu_dpt_around_is(&t, peer_list, sizeof(ents));
+
+    /* three pages: the list is in RAM and its last entry in the peer CMB */
+    femu_dpt_guard_put(&t, peer, FEMU_DPT_PAGE);
+    ents[1] = cpu_to_le64(peer);
+    qtest_memwrite(t.qts, t.list, ents, sizeof(ents));
+    g_assert_cmphex(femu_dpt_cmd(c, NVME_CMD_READ, 0, len3, t.ent[0],
+                                 t.list, NULL), ==, NVME_SUCCESS);
+    femu_dpt_mem_is(&t, t.ent[0], FEMU_DPT_PAGE, FEMU_DPT_NS_SEED, 0);
+    femu_dpt_mem_is(&t, t.ent[1], FEMU_DPT_PAGE, FEMU_DPT_NS_SEED,
+                    FEMU_DPT_PAGE);
+    femu_dpt_mem_is(&t, peer, FEMU_DPT_PAGE, FEMU_DPT_NS_SEED,
+                    2 * FEMU_DPT_PAGE);
+    g_assert_cmphex(femu_dpt_cmd(c, NVME_CMD_COMPARE, 0, len3, t.ent[0],
+                                 t.list, NULL), ==, NVME_SUCCESS);
+    femu_dpt_mem_put(&t, t.ent[0], FEMU_DPT_PAGE, FEMU_DPT_NEW_SEED, 0);
+    femu_dpt_mem_put(&t, t.ent[1], FEMU_DPT_PAGE, FEMU_DPT_NEW_SEED,
+                     FEMU_DPT_PAGE);
+    femu_dpt_mem_put(&t, peer, FEMU_DPT_PAGE, FEMU_DPT_NEW_SEED,
+                     2 * FEMU_DPT_PAGE);
+    g_assert_cmphex(femu_dpt_cmd(c, NVME_CMD_WRITE, 0, len3, t.ent[0],
+                                 t.list, NULL), ==, NVME_SUCCESS);
+    femu_dpt_ns_is(&t, c, 0, len3, FEMU_DPT_NEW_SEED);
+    femu_dpt_ns_is(&t, c, len3, FEMU_DPT_PAGE, FEMU_DPT_NS_SEED);
+    femu_dpt_around_is(&t, peer, FEMU_DPT_PAGE);
+    femu_dpt_regs_is(&t);
+    femu_dpt_ns_put(&t, c, FEMU_DPT_NS_SEED);
+
     /* the list page is not memory: nothing moves */
-    for (i = 0; i < 3; i++) {
+    for (i = 0; i < ARRAY_SIZE(tg); i++) {
         femu_dpt_target_prep(&t, &tg[i]);
         femu_dpt_refused(&t, c, len3, t.ent[0], tg[i].addr, NULL,
                          NVME_DATA_TRAS_ERROR);
@@ -11598,7 +11718,7 @@ void femu_test_dma_target_prp_list(void *obj, void *data,
     }
 
     /* the last entry is not memory: the first two pages have moved */
-    for (i = 0; i < 3; i++) {
+    for (i = 0; i < ARRAY_SIZE(tg); i++) {
         femu_dpt_target_prep(&t, &tg[i]);
         ents[1] = cpu_to_le64(tg[i].addr);
         qtest_memwrite(t.qts, t.list, ents, sizeof(ents));
@@ -11645,16 +11765,16 @@ void femu_test_dma_target_prp_list(void *obj, void *data,
 }
 
 /*
- * One SGL data block. RAM and the CMB of the same device both work, and
- * a ROM is a source only. A block that is not memory, or that runs past
- * the end of a region, moves nothing: each part of a block is checked
- * before any part is copied.
+ * One SGL data block. RAM, the CMB of the same device and the CMB of the
+ * peer all work, and a ROM is a source only. A block that is not memory,
+ * or that runs past the end of a region, moves nothing: each part of a
+ * block is checked before any part is copied.
  */
 void femu_test_dma_target_sgl(void *obj, void *data,
                               QGuestAllocator *unused)
 {
     NvmeSglDescriptor blk;
-    FemuDptTarget tg[3];
+    FemuDptTarget tg[FEMU_DPT_NR_TARGETS];
     FemuDpt t;
     FemuCtrlState *c;
     uint64_t end;
@@ -11668,8 +11788,10 @@ void femu_test_dma_target_sgl(void *obj, void *data,
     femu_dpt_page_ok(&t, c, t.ent[0], &blk);
     blk = femu_dpt_blk(t.own_cmb.addr + FEMU_DPT_PAGE, FEMU_DPT_PAGE);
     femu_dpt_page_ok(&t, c, t.own_cmb.addr + FEMU_DPT_PAGE, &blk);
+    blk = femu_dpt_blk(FEMU_DPT_PEER(&t), FEMU_DPT_PAGE);
+    femu_dpt_peer_ok(&t, c, &blk);
 
-    for (i = 0; i < 3; i++) {
+    for (i = 0; i < ARRAY_SIZE(tg); i++) {
         femu_dpt_target_prep(&t, &tg[i]);
         blk = femu_dpt_blk(tg[i].addr, FEMU_DPT_PAGE);
         femu_dpt_refused(&t, c, FEMU_DPT_PAGE, 0, 0, &blk,
@@ -11702,10 +11824,11 @@ void femu_test_dma_target_sgl(void *obj, void *data,
 }
 
 /*
- * SGL segments. A list may lie in the CMB of the same device. A list that
- * is not memory fails the command before any data moves, also when a
- * Segment chains to it. A data block that is not memory, after a block
- * in RAM, fails the command, and the block before it has moved.
+ * SGL segments. A list may lie in the CMB of the same device or of the
+ * peer, and so may a data block. A list that is not memory fails the
+ * command before any data moves, also when a Segment chains to it. A data
+ * block that is not memory, after a block in RAM, fails the command, and
+ * the block before it has moved.
  */
 void femu_test_dma_target_sgl_chain(void *obj, void *data,
                                     QGuestAllocator *unused)
@@ -11713,16 +11836,20 @@ void femu_test_dma_target_sgl_chain(void *obj, void *data,
     const uint32_t half = FEMU_DPT_PAGE / 2;
     NvmeSglDescriptor d[2];
     NvmeSglDescriptor seg;
-    FemuDptTarget tg[3];
+    FemuDptTarget tg[FEMU_DPT_NR_TARGETS];
     FemuDpt t;
     FemuCtrlState *c;
     uint64_t own;
     uint64_t own_list;
+    uint64_t peer;
+    uint64_t peer_list;
     int i;
 
     femu_dpt_start(&t);
     c = &t.a;
     femu_dpt_targets(&t, tg);
+    peer = FEMU_DPT_PEER(&t);
+    peer_list = FEMU_DPT_PEER_LIST(&t);
     own = t.own_cmb.addr + FEMU_DPT_PAGE;
     own_list = t.own_cmb.addr + 2 * FEMU_DPT_PAGE;
 
@@ -11754,7 +11881,57 @@ void femu_test_dma_target_sgl_chain(void *obj, void *data,
     femu_dpt_mem_is(&t, t.ent[0], half, FEMU_DPT_NS_SEED, 0);
     femu_dpt_mem_is(&t, t.ent[1], half, FEMU_DPT_NS_SEED, half);
 
-    for (i = 0; i < 3; i++) {
+    /* a last segment in RAM: half a page in RAM, half in the peer CMB */
+    femu_dpt_guard_put(&t, peer, half);
+    d[0] = femu_dpt_blk(t.ent[0], half);
+    d[1] = femu_dpt_blk(peer, half);
+    seg = femu_dpt_seg(&t, t.list, d, 2, NVME_SGL_DESCR_TYPE_LAST_SEGMENT);
+    g_assert_cmphex(femu_dpt_cmd(c, NVME_CMD_READ, 0, FEMU_DPT_PAGE, 0, 0,
+                                 &seg), ==, NVME_SUCCESS);
+    femu_dpt_mem_is(&t, t.ent[0], half, FEMU_DPT_NS_SEED, 0);
+    femu_dpt_mem_is(&t, peer, half, FEMU_DPT_NS_SEED, half);
+    g_assert_cmphex(femu_dpt_cmd(c, NVME_CMD_COMPARE, 0, FEMU_DPT_PAGE, 0, 0,
+                                 &seg), ==, NVME_SUCCESS);
+    femu_dpt_mem_put(&t, t.ent[0], half, FEMU_DPT_NEW_SEED, 0);
+    femu_dpt_mem_put(&t, peer, half, FEMU_DPT_NEW_SEED, half);
+    g_assert_cmphex(femu_dpt_cmd(c, NVME_CMD_WRITE, 0, FEMU_DPT_PAGE, 0, 0,
+                                 &seg), ==, NVME_SUCCESS);
+    femu_dpt_ns_is(&t, c, 0, FEMU_DPT_PAGE, FEMU_DPT_NEW_SEED);
+    femu_dpt_ns_put(&t, c, FEMU_DPT_NS_SEED);
+    femu_dpt_around_is(&t, peer, half);
+
+    /* a Segment in RAM chains to a last segment in the peer CMB */
+    femu_dpt_guard_put(&t, peer_list, sizeof(d[0]));
+    d[0] = femu_dpt_blk(t.ent[1], half);
+    seg = femu_dpt_seg(&t, peer_list, d, 1,
+                       NVME_SGL_DESCR_TYPE_LAST_SEGMENT);
+    d[0] = femu_dpt_blk(t.ent[0], half);
+    d[1] = seg;
+    seg = femu_dpt_seg(&t, t.list, d, 2, NVME_SGL_DESCR_TYPE_SEGMENT);
+    femu_dpt_mem_put(&t, t.ent[0], half, FEMU_DPT_GUARD_SEED, 0);
+    femu_dpt_mem_put(&t, t.ent[1], half, FEMU_DPT_GUARD_SEED, 0);
+    g_assert_cmphex(femu_dpt_cmd(c, NVME_CMD_READ, 0, FEMU_DPT_PAGE, 0, 0,
+                                 &seg), ==, NVME_SUCCESS);
+    femu_dpt_mem_is(&t, t.ent[0], half, FEMU_DPT_NS_SEED, 0);
+    femu_dpt_mem_is(&t, t.ent[1], half, FEMU_DPT_NS_SEED, half);
+    femu_dpt_around_is(&t, peer_list, sizeof(d[0]));
+
+    /* the only list lies in the peer CMB */
+    femu_dpt_guard_put(&t, peer_list, sizeof(d));
+    d[0] = femu_dpt_blk(t.ent[0], half);
+    d[1] = femu_dpt_blk(t.ent[1], half);
+    seg = femu_dpt_seg(&t, peer_list, d, 2,
+                       NVME_SGL_DESCR_TYPE_LAST_SEGMENT);
+    femu_dpt_mem_put(&t, t.ent[0], half, FEMU_DPT_GUARD_SEED, 0);
+    femu_dpt_mem_put(&t, t.ent[1], half, FEMU_DPT_GUARD_SEED, 0);
+    g_assert_cmphex(femu_dpt_cmd(c, NVME_CMD_READ, 0, FEMU_DPT_PAGE, 0, 0,
+                                 &seg), ==, NVME_SUCCESS);
+    femu_dpt_mem_is(&t, t.ent[0], half, FEMU_DPT_NS_SEED, 0);
+    femu_dpt_mem_is(&t, t.ent[1], half, FEMU_DPT_NS_SEED, half);
+    femu_dpt_around_is(&t, peer_list, sizeof(d));
+    femu_dpt_regs_is(&t);
+
+    for (i = 0; i < ARRAY_SIZE(tg); i++) {
         /* the only list is not memory */
         femu_dpt_target_prep(&t, &tg[i]);
         seg = femu_dpt_blk(tg[i].addr, sizeof(d[0]));
@@ -11798,8 +11975,8 @@ void femu_test_dma_target_sgl_chain(void *obj, void *data,
 /*
  * Device C has no CMB, so a Read or Write of one or two pages takes the
  * short PRP path, which copies each page itself. The CMBs of A and B are
- * both foreign memory here. A refused first page moves nothing, and a
- * refused second page leaves the first one moved.
+ * both peer memory here and take the data. A refused first page moves
+ * nothing, and a refused second page leaves the first one moved.
  */
 void femu_test_dma_target_single_prp(void *obj, void *data,
                                      QGuestAllocator *unused)
@@ -11807,15 +11984,17 @@ void femu_test_dma_target_single_prp(void *obj, void *data,
     static const uint8_t ops[] = { NVME_CMD_READ, NVME_CMD_WRITE };
     FemuCtrlState cs = { 0 };
     FemuCtrlState *c = &cs;
-    FemuDptTarget tg[4];
+    FemuDptTarget tg[FEMU_DPT_NR_TARGETS];
+    FemuDptTarget peer[2];
     FemuDpt t;
     int op;
     int i;
 
     femu_dpt_start(&t);
     femu_dpt_targets(&t, tg);
-    tg[3] = (FemuDptTarget) { "CMB of device A",
-                              t.own_cmb.addr + FEMU_DPT_PAGE, true };
+    peer[0] = (FemuDptTarget) { "CMB of device B", FEMU_DPT_PEER(&t), true };
+    peer[1] = (FemuDptTarget) { "CMB of device A",
+                                t.own_cmb.addr + FEMU_DPT_PAGE, true };
     femu_enable(c, t.dev_c, &t.qs->alloc);
     femu_create_io_queues(c);
     femu_dpt_ns_put(&t, c, FEMU_DPT_NS_SEED);
@@ -11833,7 +12012,37 @@ void femu_test_dma_target_single_prp(void *obj, void *data,
     femu_dpt_ns_is(&t, c, 0, FEMU_DPT_PAGE, FEMU_DPT_NEW_SEED);
     femu_dpt_ns_put(&t, c, FEMU_DPT_NS_SEED);
 
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < ARRAY_SIZE(peer); i++) {
+        g_test_message("target: %s", peer[i].name);
+        femu_dpt_guard_put(&t, peer[i].addr, FEMU_DPT_PAGE);
+        /* one page each way */
+        g_assert_cmphex(femu_dpt_cmd(c, NVME_CMD_READ, 0, FEMU_DPT_PAGE,
+                                     peer[i].addr, 0, NULL), ==,
+                        NVME_SUCCESS);
+        femu_dpt_mem_is(&t, peer[i].addr, FEMU_DPT_PAGE, FEMU_DPT_NS_SEED,
+                        0);
+        femu_dpt_mem_put(&t, peer[i].addr, FEMU_DPT_PAGE, FEMU_DPT_NEW_SEED,
+                         0);
+        g_assert_cmphex(femu_dpt_cmd(c, NVME_CMD_WRITE, 0, FEMU_DPT_PAGE,
+                                     peer[i].addr, 0, NULL), ==,
+                        NVME_SUCCESS);
+        femu_dpt_ns_is(&t, c, 0, FEMU_DPT_PAGE, FEMU_DPT_NEW_SEED);
+        femu_dpt_ns_put(&t, c, FEMU_DPT_NS_SEED);
+
+        /* two pages: RAM, then the peer page */
+        femu_dpt_mem_put(&t, t.ent[0], FEMU_DPT_PAGE, FEMU_DPT_GUARD_SEED, 0);
+        g_assert_cmphex(femu_dpt_cmd(c, NVME_CMD_READ, 0, 2 * FEMU_DPT_PAGE,
+                                     t.ent[0], peer[i].addr, NULL), ==,
+                        NVME_SUCCESS);
+        femu_dpt_mem_is(&t, t.ent[0], FEMU_DPT_PAGE, FEMU_DPT_NS_SEED, 0);
+        femu_dpt_mem_is(&t, peer[i].addr, FEMU_DPT_PAGE, FEMU_DPT_NS_SEED,
+                        FEMU_DPT_PAGE);
+        femu_dpt_around_is(&t, peer[i].addr, FEMU_DPT_PAGE);
+        femu_dpt_regs_is(&t);
+        femu_dpt_ns_is(&t, c, 0, FEMU_DPT_NS_BYTES, FEMU_DPT_NS_SEED);
+    }
+
+    for (i = 0; i < ARRAY_SIZE(tg); i++) {
         femu_dpt_target_prep(&t, &tg[i]);
         for (op = 0; op < ARRAY_SIZE(ops); op++) {
             g_assert_cmphex(femu_dpt_cmd(c, ops[op], 0, FEMU_DPT_PAGE,
@@ -11877,7 +12086,7 @@ void femu_test_dma_target_pause(void *obj, void *data,
                                 QGuestAllocator *unused)
 {
     FemuPauseDeadline d = { 0 };
-    FemuDptTarget tg[3];
+    FemuDptTarget tg[FEMU_DPT_NR_TARGETS];
     GThread *watchdog;
     FemuDpt t;
     FemuCtrlState *c;
@@ -11885,10 +12094,10 @@ void femu_test_dma_target_pause(void *obj, void *data,
     int round;
     int j;
 
+    /* only refused targets: a copy into the peer CMB would succeed */
     femu_dpt_start(&t);
     c = &t.a;
     femu_dpt_targets(&t, tg);
-    femu_dpt_guard_put(&t, tg[0].addr, FEMU_DPT_PAGE);
 
     g_mutex_init(&d.lock);
     g_cond_init(&d.cond);
@@ -11899,7 +12108,8 @@ void femu_test_dma_target_pause(void *obj, void *data,
             rw.opcode = j & 1 ? NVME_CMD_READ : NVME_CMD_WRITE;
             rw.nsid = cpu_to_le32(1);
             rw.nlb = cpu_to_le16(FEMU_DPT_PAGE / c->lba_size - 1);
-            rw.dptr.prp1 = cpu_to_le64(tg[(round + j) % 3].addr);
+            rw.dptr.prp1 = cpu_to_le64(tg[(round + j) %
+                                          ARRAY_SIZE(tg)].addr);
             femu_submit(c, &c->io, (NvmeCmd *)&rw);
         }
         g_assert_cmphex(femu_format(c, 1, 0, 0), ==, NVME_SUCCESS);
@@ -11916,12 +12126,88 @@ void femu_test_dma_target_pause(void *obj, void *data,
     g_cond_clear(&d.cond);
     g_mutex_clear(&d.lock);
 
-    femu_dpt_target_intact(&t, &tg[0]);
+    for (j = 0; j < ARRAY_SIZE(tg); j++) {
+        femu_dpt_target_intact(&t, &tg[j]);
+    }
     /* control: the controller still moves data */
     femu_dpt_ns_put(&t, c, FEMU_DPT_NS_SEED);
     femu_dpt_ns_is(&t, c, 0, FEMU_DPT_NS_BYTES, FEMU_DPT_NS_SEED);
     femu_dpt_stop(&t);
 }
+
+/*
+ * Peer-to-peer DMA. The CMB of device B is RAM, so device A reads into it
+ * and writes from it with a PRP, and reads into it with an SGL data block.
+ * Device D, a bbssd, reads into it through its media path. No byte next
+ * to the page in the CMB changes, and no register of the peer.
+ */
+void femu_test_dma_target_peer_cmb(void *obj, void *data,
+                                   QGuestAllocator *unused)
+{
+    FemuCtrlState ds = { 0 };
+    NvmeSglDescriptor blk;
+    QPCIDevice *dev_d;
+    FemuCtrlState *c;
+    uint64_t peer;
+    uint64_t src;
+    FemuDpt t;
+
+    femu_dpt_boot(&t, FEMU_DPT_MACHINE_BB);
+    c = &t.a;
+    peer = FEMU_DPT_PEER(&t);
+    src = t.peer_cmb.addr + 3 * FEMU_DPT_PAGE;
+
+    /* a PRP Read of LBA 0 into the peer CMB */
+    femu_dpt_guard_put(&t, peer, FEMU_DPT_PAGE);
+    g_assert_cmphex(femu_dpt_cmd(c, NVME_CMD_READ, 0, FEMU_DPT_PAGE, peer, 0,
+                                 NULL), ==, NVME_SUCCESS);
+    femu_dpt_mem_is(&t, peer, FEMU_DPT_PAGE, FEMU_DPT_NS_SEED, 0);
+    femu_dpt_around_is(&t, peer, FEMU_DPT_PAGE);
+
+    /* a PRP Write of the second page from the peer CMB, read into RAM */
+    femu_dpt_guard_put(&t, src, FEMU_DPT_PAGE);
+    femu_dpt_mem_put(&t, src, FEMU_DPT_PAGE, FEMU_DPT_NEW_SEED,
+                     FEMU_DPT_PAGE);
+    g_assert_cmphex(femu_dpt_cmd(c, NVME_CMD_WRITE, FEMU_DPT_PAGE,
+                                 FEMU_DPT_PAGE, src, 0, NULL), ==,
+                    NVME_SUCCESS);
+    femu_dpt_ns_is(&t, c, FEMU_DPT_PAGE, FEMU_DPT_PAGE, FEMU_DPT_NEW_SEED);
+    femu_dpt_ns_is(&t, c, 0, FEMU_DPT_PAGE, FEMU_DPT_NS_SEED);
+    femu_dpt_ns_is(&t, c, 2 * FEMU_DPT_PAGE, 2 * FEMU_DPT_PAGE,
+                   FEMU_DPT_NS_SEED);
+    femu_dpt_mem_is(&t, src, FEMU_DPT_PAGE, FEMU_DPT_NEW_SEED,
+                    FEMU_DPT_PAGE);
+    femu_dpt_around_is(&t, src, FEMU_DPT_PAGE);
+    femu_dpt_ns_put(&t, c, FEMU_DPT_NS_SEED);
+
+    /* one SGL data block: a Read of LBA 0 into the peer CMB */
+    femu_dpt_guard_put(&t, peer, FEMU_DPT_PAGE);
+    blk = femu_dpt_blk(peer, FEMU_DPT_PAGE);
+    g_assert_cmphex(femu_dpt_cmd(c, NVME_CMD_READ, 0, FEMU_DPT_PAGE, 0, 0,
+                                 &blk), ==, NVME_SUCCESS);
+    femu_dpt_mem_is(&t, peer, FEMU_DPT_PAGE, FEMU_DPT_NS_SEED, 0);
+    femu_dpt_around_is(&t, peer, FEMU_DPT_PAGE);
+    femu_dpt_regs_is(&t);
+
+    /* the bbssd copies from its media into the peer CMB */
+    dev_d = qpci_device_find(t.qs->pcibus, QPCI_DEVFN(8, 0));
+    g_assert_nonnull(dev_d);
+    femu_enable(&ds, dev_d, &t.qs->alloc);
+    femu_create_io_queues(&ds);
+    femu_dpt_ns_put(&t, &ds, FEMU_DPT_NS_SEED);
+    femu_dpt_guard_put(&t, peer, FEMU_DPT_PAGE);
+    g_assert_cmphex(femu_dpt_cmd(&ds, NVME_CMD_READ, 0, FEMU_DPT_PAGE, peer,
+                                 0, NULL), ==, NVME_SUCCESS);
+    femu_dpt_mem_is(&t, peer, FEMU_DPT_PAGE, FEMU_DPT_NS_SEED, 0);
+    femu_dpt_around_is(&t, peer, FEMU_DPT_PAGE);
+    femu_dpt_regs_is(&t);
+
+    femu_queue_free(&ds, &ds.io);
+    femu_disable(&ds);
+    g_free(dev_d);
+    femu_dpt_stop(&t);
+}
+
 #define FEMU_G1_QUEUES      64
 
 /*

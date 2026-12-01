@@ -99,6 +99,7 @@ own description allows. A message keeps its format directives (`%s`,
 ## `cmbloc`
 
 - cmbloc selects base address register %u; the controller registers use 0 and 1 and the MSI-X table 4 and 5, so it must be 2
+- cmbloc sets an offset of %u units; the buffer must start at the base of its register
 
 ## `cmbsz`
 

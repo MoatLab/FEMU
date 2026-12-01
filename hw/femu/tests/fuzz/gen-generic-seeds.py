@@ -54,7 +54,7 @@ BYTE, WORD, LONG, QUAD = 0, 1, 2, 3
 
 # matched regions in address order (libqos maps them in that order)
 REG = 0          # nvme: registers and doorbells
-CMB = 1          # nvme-cmb, femu-cmb target only
+MSIX = 1         # the MSI-X table; the CMB is RAM, so the fuzzer skips it
 
 # the x-fuzz-control key (FEMU_FUZZ_CONTROL_KEY in hw/femu/nvme.h)
 CONTROL_KEY = 0x3cc3a55a
@@ -266,8 +266,7 @@ def seeds(target):
              prp2=DATA2, cdw10=0x7ff << 16 | 0x02),
         dict(opcode=ADM["identify"], prp1=DATA + 1, cdw10=1),
         dict(opcode=ADM["identify"], prp1=0, cdw10=1)])))
-    # the MSI-X table follows the CMB when there is one
-    tbl = CMB + 1 if target == "cmb" else CMB
+    tbl = MSIX
     out.append(("msix-pci", [
         pci_read(0x00), pci_read(0x04), pci_read(0x10), pci_read(0x34),
         pci_write(0x04, 0x0406), pci_read(0x40, BYTE),
@@ -285,13 +284,8 @@ def seeds(target):
             dict(opcode=ADM["format"], nsid=1, cdw10=1 << 9),
             log(0x02, nsid=1)])))
     if target == "cmb":
-        out.append(("cmb", [
-            mmio_read(0x38), mmio_read(0x3c),
-            mmio_write(0, 0x1122334455667788, QUAD, CMB),
-            mmio_read(0, QUAD, CMB), mmio_write(0x3ffff8, 1, LONG, CMB),
-            # the last CMB byte, by a byte access (cmb-last-byte qtest)
-            mmio_write(0x3fffff, 0xff, BYTE, CMB),
-            mmio_read(0x3fffff, BYTE, CMB)]
+        # the CMB is RAM: commands reach it through their data pointers
+        out.append(("cmb", [mmio_read(0x38), mmio_read(0x3c)]
             + admin_seed([dict(opcode=ADM["identify"], prp1=CMB_ADDR,
                                cdw10=1),
                           dict(opcode=ADM["get_log"], prp1=CMB_ADDR,

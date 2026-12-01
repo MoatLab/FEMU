@@ -80,17 +80,17 @@ go to `nvme_write_bar()`, the admin doorbell pair to `nvme_process_db_admin()`,
 and everything else to `nvme_process_db_io()`. All of them run on the vCPU
 thread that made the access, holding the BQL.
 
-The CMB is an I/O memory region (`nvme_cmb_ops`) backed by a host buffer of
-the size `cmbsz` describes. PRP and SGL data pointers, and the entries of
-PRP-list queues, that fall inside it are served from that buffer
-(`nvme_addr_is_cmb()` in `hw/femu/dma.c`). A physically contiguous queue is
-mapped directly and has no CMB case.
+The CMB is a RAM region of the size `cmbsz` describes, not migrated. A guest
+CPU access goes to the buffer with no exit to QEMU. PRP and SGL data
+pointers, and the entries of PRP-list queues, that fall inside it are served
+from that buffer (`nvme_addr_is_cmb()` in `hw/femu/dma.c`). A physically
+contiguous queue is mapped directly, also when it is in the CMB.
 
 ### Data pointer targets
 
 A data pointer can name memory that is not guest RAM. FEMU copies command
-data only to and from RAM that the host can reach directly, and the CMB of
-the same controller. The table below is for a Read, Write or Compare with
+data only to and from RAM that the host can reach directly. The CMB of each
+FEMU controller is RAM, so it is a target too. The table below is for a Read, Write or Compare with
 no metadata and with `power_loss` off. `femu_dma_rw()` in `hw/femu/dma.c` makes this choice
 for each entry of the transfer.
 
@@ -101,8 +101,9 @@ for each entry of the transfer.
    |
    +-- else: translate each part of the entry
          every part is RAM that takes this direction --> copy
-         a part is a register, a hole or a CMB of
-         another device, or a ROM as the destination --> refuse the entry
+         (RAM includes the CMB of another FEMU device)
+         a part is a register or a hole, or a ROM
+         as the destination ----------------------> refuse the entry
 ```
 
 | Target | Read fills it | Write or Compare reads it |
@@ -111,8 +112,28 @@ for each entry of the transfer.
 | CMB of this controller, PRP1 | Invalid Field | Invalid Field |
 | CMB of this controller, PRP2, PRP list, SGL | yes | yes |
 | ROM | Data Transfer Error | yes |
-| CMB or registers of another device | Data Transfer Error | Data Transfer Error |
+| CMB of another FEMU device | yes | yes |
+| registers of another device | Data Transfer Error | Data Transfer Error |
 | an address with no region | Data Transfer Error | Data Transfer Error |
+
+### Peer-to-peer DMA
+
+A FEMU device can move data to and from the CMB of a second FEMU device. In a
+Linux guest the nvme driver offers a CMB as p2pmem when three conditions hold:
+
+- `cmbsz` sets RDS (bit 3) and WDS (bit 4);
+- the buffer is at least 2 MiB (`memremap_compat_align()` on x86-64);
+- the two devices share a PCIe switch, because QEMU host bridges are not on
+  the Linux P2P DMA list.
+
+```text
+ q35 --> pcie-root-port --> x3130 upstream port
+                              |-- downstream port --> femu A (cmbsz=0x400018)
+                              `-- downstream port --> femu B
+ B reads with O_DIRECT into a buffer from A's p2pmem
+```
+
+A CMB with SQS set also lets Linux place submission queues in it.
 
 A pointer to the CMB in PRP1 takes a separate path, which the media commands
 do not accept. A PRP list or an SGL segment list that FEMU cannot read also

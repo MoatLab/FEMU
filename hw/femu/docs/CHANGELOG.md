@@ -118,6 +118,7 @@ listed one by one.
 - TCG Opal locking (`x-opal=on`): the Locking SP has 8 ranges, keys, users, ACEs, MBR control, the MBR table and the DataStore. Read, Write, Write Zeroes, Write Uncorrectable, Compare, Verify, DSM and Copy check the locks and fail with Access Denied. GenKey and a range change erase the LBAs that change owner or key. The MBR shadow serves Reads until MBR Done. Format is refused on a write-locked LBA, and Sanitize while the Locking SP is active. See [TCG Opal](features/tcg-opal.md).
 - Format NVM accepts a cryptographic erase (SES 010b) when `x-opal=on` or `crypto_mbps` is set; FNA bit 2 reports it. The data goes as with a user data erase. With `x-opal`, every range also gets a new key, and so does a Sanitize Crypto Erase.
 - TCG MEK Multiparty Authorization (`x-opal-mpa=on`, experimental, off by default): 4 AccessConditions with the five MPA methods over HPKE, an ephemeral KEM certificate signed by an identity certificate, and Active and Pending lists on each K_AES_256 row. A range unlocks only while every AC in its list is enabled. See [TCG Opal](features/tcg-opal.md).
+- The controller memory buffer is now RAM, so another FEMU device can read into it or write from it (peer-to-peer DMA). Linux offers it as p2pmem when `cmbsz` sets RDS and WDS and is at least 2 MiB. A queue or doorbell buffer in the CMB is now mapped, not copied once.
 
 #### ZNS
 
@@ -402,6 +403,7 @@ was not doing anything.
 - On `femu-cxl-ssd` with the FTL on, NAND with less than 7% of the media as spare beyond the forced collection reserve and two working lines. The old rule counted the reserve as spare. At the old 96 GiB preset (1644 blocks per plane), collection had 1.6% to work in. A request could then wait minutes for queued line copies. The refusal names the new least value (1732 at 96 GiB, 867 at 48 GiB).
 - A `dpc` property with bit 3 set is refused, except on OCSSD. NVM 1.1 does not allow protection information in the first bytes of metadata.
 - With `gc_thres_base=spare`, a bbssd or CSD namespace that leaves fewer than 2 spare lines beyond the forced level and the open pointers. Such a device copied nearly full lines in each collection. `auto` keeps the raw levels for such a namespace and warns once, so it refuses no device that realized before. `gc_thres_base=raw` keeps the old check, and warns with `op_pcent`. See [garbage collection](modes/blackbox.md#garbage-collection).
+- A `cmbloc` with a non-zero offset field: FEMU places the buffer at the start of its PCI region.
 
 #### Accepted with a warning (still no effect)
 
