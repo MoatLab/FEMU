@@ -12208,6 +12208,54 @@ void femu_test_dma_target_peer_cmb(void *obj, void *data,
     femu_dpt_stop(&t);
 }
 
+/*
+ * The peer leaves and a new device takes its slot, with a CMB of its own.
+ * The CMB of the old device must be gone: its address gets a transfer
+ * error, and the new device realizes at the same PCI address. The new CMB
+ * then takes peer data again.
+ */
+void femu_test_dma_target_peer_replug(void *obj, void *data,
+                                      QGuestAllocator *unused)
+{
+    QPCIDevice *dev;
+    uint64_t peer;
+    QDict *rsp;
+    FemuDpt t;
+
+    femu_dpt_start(&t);
+    peer = FEMU_DPT_PEER(&t);
+    femu_dpt_guard_put(&t, peer, FEMU_DPT_PAGE);
+    g_assert_cmphex(femu_dpt_cmd(&t.a, NVME_CMD_READ, 0, FEMU_DPT_PAGE, peer,
+                                 0, NULL), ==, NVME_SUCCESS);
+    femu_dpt_mem_is(&t, peer, FEMU_DPT_PAGE, FEMU_DPT_NS_SEED, 0);
+
+    qtest_qmp_device_del_send(t.qts, "dpt-b");
+    qtest_outl(t.qts, 0xae00 + 8, 1 << 6);  /* ACPI PCI hotplug: eject slot 6 */
+    qtest_qmp_eventwait(t.qts, "DEVICE_DELETED");
+    g_assert_cmphex(femu_dpt_cmd(&t.a, NVME_CMD_READ, 0, FEMU_DPT_PAGE, peer,
+                                 0, NULL), ==, NVME_DATA_TRAS_ERROR);
+
+    rsp = qtest_qmp(t.qts,
+        "{'execute':'device_add','arguments':{'driver':'femu','id':'dpt-b2',"
+        "'addr':'6','devsz_mb':16,'femu_mode':2,'cmbsz':4194304,"
+        "'cmbloc':2,'serial':'dpt-b2'}}");
+    g_assert_true(qdict_haskey(rsp, "return"));
+    qobject_unref(rsp);
+    dev = qpci_device_find(t.qs->pcibus, QPCI_DEVFN(6, 0));
+    g_assert_nonnull(dev);
+    g_free(t.dev_b);
+    t.dev_b = dev;
+    qpci_device_enable(dev);
+    t.peer_cmb = qpci_iomap(dev, 2, NULL);
+    peer = FEMU_DPT_PEER(&t);
+    femu_dpt_guard_put(&t, peer, FEMU_DPT_PAGE);
+    g_assert_cmphex(femu_dpt_cmd(&t.a, NVME_CMD_READ, 0, FEMU_DPT_PAGE, peer,
+                                 0, NULL), ==, NVME_SUCCESS);
+    femu_dpt_mem_is(&t, peer, FEMU_DPT_PAGE, FEMU_DPT_NS_SEED, 0);
+    femu_dpt_around_is(&t, peer, FEMU_DPT_PAGE);
+    femu_dpt_stop(&t);
+}
+
 #define FEMU_G1_QUEUES      64
 
 /*
