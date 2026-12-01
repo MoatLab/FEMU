@@ -1081,7 +1081,15 @@ static int64_t femu_msi_wait_ms(QTestState *qts, uint64_t msi_addr, int64_t t0)
     return (g_get_monotonic_time() - t0) / 1000;
 }
 
-#define FEMU_INTC_TRIES 5
+#define FEMU_INTC_TRIES 10
+/*
+ * The aggregation time is the longest the field allows, 25 ms (TIME 250). A
+ * held completion interrupts no sooner than 24 ms after the submit, so a
+ * faster interrupt shows that nothing held it. Tighter limits failed on a
+ * crowded host, where even the best of 5 rounds took 23 ms.
+ */
+#define FEMU_INTC_TIME      250
+#define FEMU_INTC_UNHELD_MS 24
 
 /*
  * The shortest of FEMU_INTC_TRIES rounds, in ms from the submit to the MSI.
@@ -1089,7 +1097,7 @@ static int64_t femu_msi_wait_ms(QTestState *qts, uint64_t msi_addr, int64_t t0)
  * them. A held interrupt is in every round, so the minimum keeps it; a
  * busy host slows only some rounds. With @held, no MSI may come in the
  * aggregation time after the post. The test can check that only when it
- * read the MSI address within 19 ms of the submit.
+ * read the MSI address within FEMU_INTC_UNHELD_MS of the submit.
  *
  * Each round starts with an admin command (Get Features 08h). The admin
  * queue shares the vector, and its completion signals the vector at once,
@@ -1132,7 +1140,7 @@ static int64_t femu_intc_min_ms(FemuCtrlState *c, uint64_t msi_addr,
         if (held) {
             uint32_t early = qtest_readl(qts, msi_addr);
 
-            if (g_get_monotonic_time() - t0 < 19000) {
+            if (g_get_monotonic_time() - t0 < FEMU_INTC_UNHELD_MS * 1000) {
                 g_assert_cmphex(early, ==, 0);
             }
         }
@@ -1149,7 +1157,7 @@ static int64_t femu_intc_min_ms(FemuCtrlState *c, uint64_t msi_addr,
 /*
  * Interrupt Coalescing (Feature 08h) on an MSI vector. With the defaults a
  * completion interrupts at once. With a threshold of 4 entries (THR 3) and
- * 20 ms (TIME 200), one completion waits about 20 ms for its interrupt, and
+ * 25 ms (TIME 250), one completion waits about 25 ms for its interrupt, and
  * four completions interrupt at once. A completion with an error, a vector
  * with Coalescing Disable (Feature 09h), and the admin queue are never held.
  * Each time is the shortest of FEMU_INTC_TRIES rounds (femu_intc_min_ms()).
@@ -1183,30 +1191,31 @@ void femu_test_intc(void *obj, void *data, QGuestAllocator *alloc)
     /* defaults: no coalescing */
     ms = femu_intc_min_ms(&c, msi_addr, buf, 1, false, false);
     g_test_message("default: interrupt after %" PRId64 " ms", ms);
-    g_assert_cmpint(ms, <, 10);
+    g_assert_cmpint(ms, <, FEMU_INTC_UNHELD_MS);
 
-    g_assert_cmpint(femu_set_feature(&c, 0x08, false, 0, 3 | (200 << 8),
-                                     NULL), ==, NVME_SUCCESS);
+    g_assert_cmpint(femu_set_feature(&c, 0x08, false, 0,
+                                     3 | (FEMU_INTC_TIME << 8), NULL), ==,
+                    NVME_SUCCESS);
     /* the admin queue shares vector 0; let its interrupt land first */
     g_usleep(50 * 1000);
 
     /* one completion waits for the aggregation time */
     ms = femu_intc_min_ms(&c, msi_addr, buf, 1, false, true);
-    g_test_message("THR 3, TIME 20 ms, 1 entry: interrupt after %" PRId64
+    g_test_message("THR 3, TIME 25 ms, 1 entry: interrupt after %" PRId64
                    " ms", ms);
-    g_assert_cmpint(ms, >=, 19);
+    g_assert_cmpint(ms, >=, FEMU_INTC_UNHELD_MS);
     g_assert_cmpint(ms, <, 120);
 
     /* four completions reach the threshold */
     ms = femu_intc_min_ms(&c, msi_addr, buf, 4, false, false);
-    g_test_message("THR 3, TIME 20 ms, 4 entries: interrupt after %" PRId64
+    g_test_message("THR 3, TIME 25 ms, 4 entries: interrupt after %" PRId64
                    " ms", ms);
-    g_assert_cmpint(ms, <, 15);
+    g_assert_cmpint(ms, <, FEMU_INTC_UNHELD_MS);
 
     /* a completion with an error is not held */
     ms = femu_intc_min_ms(&c, msi_addr, buf, 1, true, false);
     g_test_message("error entry: interrupt after %" PRId64 " ms", ms);
-    g_assert_cmpint(ms, <, 15);
+    g_assert_cmpint(ms, <, FEMU_INTC_UNHELD_MS);
 
     /* Coalescing Disable on the vector */
     g_assert_cmpint(femu_set_feature(&c, 0x09, false, 0, 1 << 16, NULL), ==,
@@ -1214,7 +1223,7 @@ void femu_test_intc(void *obj, void *data, QGuestAllocator *alloc)
     g_usleep(50 * 1000);
     ms = femu_intc_min_ms(&c, msi_addr, buf, 1, false, false);
     g_test_message("CD set: interrupt after %" PRId64 " ms", ms);
-    g_assert_cmpint(ms, <, 15);
+    g_assert_cmpint(ms, <, FEMU_INTC_UNHELD_MS);
 
     /* a controller disable with an entry held sends no interrupt */
     g_assert_cmpint(femu_set_feature(&c, 0x09, false, 0, 0, NULL), ==,

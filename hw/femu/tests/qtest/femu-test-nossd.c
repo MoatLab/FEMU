@@ -2192,7 +2192,11 @@ void femu_test_io_interrupts(void *obj, void *data,
  * @data "held": one entry is signalled after the aggregation time (25.5 ms).
  * @data "clear": clearing Feature 08h while an entry is held signals it at
  * once. The pending bit stays set, so each case runs on its own device.
+ * A case without a hold must signal before the 25.5 ms it would be held;
+ * a crowded host can take 20 ms to run the device thread.
  */
+#define FEMU_INTC_MSIX_UNHELD_MS 24
+
 void femu_test_intc_msix(void *obj, void *data, QGuestAllocator *alloc)
 {
     QFemu *femu = obj;
@@ -2214,7 +2218,7 @@ void femu_test_intc_msix(void *obj, void *data, QGuestAllocator *alloc)
     FEMU_WAIT_FOR(femu_intx_asserted(&c));
     ms = (g_get_monotonic_time() - t0) / 1000;
     g_test_message("pin: asserted after %" PRId64 " ms", ms);
-    g_assert_cmpint(ms, <, 15);
+    g_assert_cmpint(ms, <, FEMU_INTC_MSIX_UNHELD_MS);
     g_assert_cmpint(femu_complete(&c, &c.io, NULL, NULL), ==, NVME_SUCCESS);
     femu_queue_free(&c, &c.io);
     femu_disable(&c);
@@ -2248,7 +2252,7 @@ void femu_test_intc_msix(void *obj, void *data, QGuestAllocator *alloc)
         ms = (g_get_monotonic_time() - t0) / 1000;
         g_test_message("Feature 08h cleared: pending after %" PRId64 " ms",
                        ms);
-        g_assert_cmpint(ms, <, 15);
+        g_assert_cmpint(ms, <, FEMU_INTC_MSIX_UNHELD_MS);
     }
     g_assert_cmpint(femu_complete(&c, &c.io, NULL, NULL), ==, NVME_SUCCESS);
 
