@@ -892,7 +892,7 @@ footprint much larger than the cache, and next victims that are mapped and
 not protected, FIFO evictions take about 2 / `cylon-revoke-batch` flushes
 each.
 
-The default is 64 from a d760 sweep (Redis-style random reads, version 2,
+The default is 64 from a sweep on a test host (Redis-style random reads, version 2,
 the CXL lock without the BQL, two boots each). At 16, 32 and 64 pages, 8
 vCPUs reached 98.5k, 104.2k and 111.7k operations per second, and 16 vCPUs
 98.7k, 101.6k and 104.1k. Flushes per eviction were 0.126, 0.063 and

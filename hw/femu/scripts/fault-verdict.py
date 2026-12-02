@@ -610,7 +610,7 @@ def self_test():
              "g1 file M there, raw M there")
         want(_case(d, "g1ac", "g1", raw1, host=cut_ok, control="a"), FAIL,
              "g1 control, file M lost, raw M there")
-        # the facts of run d760-426c11-k-fsched: 320 lie pages in 68
+        # the facts of one fault schedule run: 320 lie pages in 68
         # ranges, 64 listed, none over M; the file has size 0
         run_up = ("FG boot_id=b1\nFG g1_acked=64 lba=263672-263679 "
                   "sha256=ab\n")

@@ -4316,7 +4316,7 @@ static void femu_cxl_pingpong(unsigned ways)
 }
 
 /*
- * The defect that ended a VM on d760: a guest page-table page and the data
+ * The defect that ended a test VM: a guest page-table page and the data
  * page that the instruction writes share a 1-way set. The walk's refault
  * found the set held by the instruction's own page, and the conflict
  * fallback marked the page-table page for emulation; the marker became an

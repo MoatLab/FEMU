@@ -482,7 +482,7 @@ FG_DONE ok
 """
 
 
-# The tail summaries of the d760 run of 2026-11-26 (plm=on, then plm=off),
+# The tail summaries of the test host run of 2026-11-26 (plm=on, then plm=off),
 # one line per repeat, as plm-guest.py printed them. The held background
 # work stalled the few NDWIN reads for 2.2 to 2.7 s.
 REAL_PLM = [
@@ -795,7 +795,7 @@ def self_test():
         want((cause([row(dict(BURST)),
                      row(dict(BURST, nd_max_read_us_med=9000000))])[0], ""),
              "no", "cause: every repeat must fit")
-        # the d760 run: the DTWIN rules hold, the NDWIN stall is reported
+        # the test host run: the DTWIN rules hold, the NDWIN stall is reported
         rp = [put("rp%d" % i, ln + "\nFG_DONE ok\n")
               for i, ln in enumerate(REAL_PLM)]
         rc = [put("rc%d" % i, ln + "\nFG_DONE ok\n")
@@ -804,20 +804,20 @@ def self_test():
         a.repeats = 5
         with contextlib.redirect_stdout(io.StringIO()):
             got = v_tail(a)
-        want(got, INVALID, "tail d760 run, NDWIN rules enforced: no "
+        want(got, INVALID, "tail test host run, NDWIN rules enforced: no "
              "time share fact (rule 11)")
         a.nd_rules = "report"
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             got = v_tail(a)
-        want(got, PASS, "tail d760 run, NDWIN rules reported")
+        want(got, PASS, "tail test host run, NDWIN rules reported")
         log = buf.getvalue()
         want((all(("NDWIN reads 649" in got[1],
                    "longest NDWIN read 2658669.8 us" in got[1],
                    "NDWIN plm-4: 3 reads, read p50 2227786.8 us, max "
                    "2239151.9 us; longest Set 14h hold (held background "
                    "work) 2631 ms" in log)), ""), True,
-             "tail d760 run reports the NDWIN stall")
+             "tail test host run reports the NDWIN stall")
     print("plm-verdict self-test: %s (%d ok, %d failed)" %
           ("PASS" if not bad else "FAIL", ok, len(bad)))
     return 0 if not bad else 1

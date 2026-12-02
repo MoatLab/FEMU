@@ -17,12 +17,12 @@ which this lab needs.
 
 An earlier FEMU study ran a cache workload of two tenants on a raw
 namespace. It ran each device with and without FDP placement. The
-results, on the d760 host in November 2026:
+results, on a test host in November 2026:
 
 ```
  device                                       no FDP   FDP     source
  fill at the background threshold (75%)       7.756    7.764   runs of 2026-11-19
- fill at 50% of the NAND, default thresholds  1.748    1.230   d760 runs 398d, 398c
+ fill at 50% of the NAND, default thresholds  1.748    1.230   runs of 2026-11
 ```
 
 At the threshold, placement changed nothing. The background pass took

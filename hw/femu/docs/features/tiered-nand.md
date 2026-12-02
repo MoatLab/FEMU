@@ -330,7 +330,7 @@ figure. The ECC wear tiers would make the same error, so realize refuses
 
 ## Example: the write cliff
 
-One run on a CloudLab d760 host wrote 3 GiB once, in sequence, at 128 KiB
+One run on a test host wrote 3 GiB once, in sequence, at 128 KiB
 and queue depth 32. The device was a 4 GiB TLC BlackBox SSD with 64 dies
 and a 1 GiB pool:
 

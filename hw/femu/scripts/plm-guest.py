@@ -1023,7 +1023,7 @@ def self_test():
         want("no error", "error", "hexdump gap")
     except ValueError:
         want(1, 1, "hexdump gap")
-    # nvme-cli 3.x: "*" for lines that repeat the line before. The d760
+    # nvme-cli 3.x: "*" for lines that repeat the line before. A test host
     # run failed on this shape: 8 lines, "*", then offset 0100.
     z = " ".join(["00"] * 16)
 
