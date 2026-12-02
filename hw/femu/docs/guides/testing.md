@@ -123,16 +123,20 @@ QTEST_QEMU_BINARY=./qemu-system-x86_64 ./tests/qtest/qos-test -m quick \
 
 QEMU's generic fuzzer (`tests/qtest/fuzz/generic_fuzz.c`) drives a
 device with libFuzzer and follows code coverage. It reads each input as
-register writes, PCI config writes and DMA patterns. FEMU has five
-targets for it in `tests/qtest/fuzz/generic_fuzz_configs.h`:
+register writes, PCI config writes and DMA patterns. FEMU keeps five
+configs for it in `hw/femu/tests/fuzz/femu-generic-fuzz.sh`, so FEMU does
+not change the QEMU fuzz sources. The script sets `QEMU_FUZZ_ARGS` and
+`QEMU_FUZZ_OBJECTS`, then runs the fuzzer's `generic-fuzz` target:
 
 | Target | Device |
 | --- | --- |
-| `generic-fuzz-femu-nossd` | NoSSD, 16 MiB |
-| `generic-fuzz-femu-bbssd` | bbssd, 1 MiB, one channel and LUN |
-| `generic-fuzz-femu-zns` | ZNS, 32 MiB, one channel and LUN |
-| `generic-fuzz-femu-cmb` | NoSSD with a 4 MiB controller memory buffer |
-| `generic-fuzz-femu-control` | NoSSD with a planted bug, which a run must find |
+| `nossd` | NoSSD, 16 MiB |
+| `bbssd` | bbssd, 1 MiB, one channel and LUN |
+| `zns` | ZNS, 32 MiB, one channel and LUN |
+| `cmb` | NoSSD with a 4 MiB controller memory buffer |
+| `control` | NoSSD with a planted bug, which a run must find |
+
+`femu-generic-fuzz.sh --list` prints each target with its arguments.
 
 Each target sets the qtest-only property `x-fuzz`. FEMU completes I/O
 on poller threads, which libFuzzer cannot replay. So with `x-fuzz`, the
@@ -167,14 +171,14 @@ command as a pattern just before that command's doorbell write:
 python3 ../hw/femu/tests/fuzz/gen-generic-seeds.py --target nossd --out corpus
 export ASAN_OPTIONS=detect_leaks=0:abort_on_error=1
 export UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1
-./qemu-fuzz-x86_64 --fuzz-target=generic-fuzz-femu-nossd \
+../hw/femu/tests/fuzz/femu-generic-fuzz.sh nossd ./qemu-fuzz-x86_64 \
     -max_total_time=1800 -timeout=25 -rss_limit_mb=4096 corpus
 ```
 
 A crash writes a `crash-<sha1>` file. To check it and make a qtest
 reproducer:
 
-1. Run `./qemu-fuzz-x86_64 --fuzz-target=TARGET crash-<sha1>` alone.
+1. Run `femu-generic-fuzz.sh TARGET ./qemu-fuzz-x86_64 crash-<sha1>` alone.
 2. Set `QTEST_LOG=1 FUZZ_SERIALIZE_QTEST=1` and run it again into a file.
 3. Repair the file with `hw/femu/tests/fuzz/fix-qtest-trace.py IN OUT`.
 4. Reorder the output with `scripts/oss-fuzz/reorder_fuzzer_qtest_trace.py`.
@@ -210,7 +214,7 @@ most kept inputs had lost the enable writes or the CDW15 place. The control chec
 check that the fuzzer finds the enable sequence.
 
 ```sh
-./qemu-fuzz-x86_64 --fuzz-target=generic-fuzz-femu-control \
+../hw/femu/tests/fuzz/femu-generic-fuzz.sh control ./qemu-fuzz-x86_64 \
     -use_value_profile=1 -dict=DIR/control.dict -max_total_time=1200 \
     -timeout=25 corpus
 ```

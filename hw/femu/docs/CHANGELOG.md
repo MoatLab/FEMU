@@ -12,6 +12,7 @@ listed one by one.
 
 ### QEMU base
 
+- The FEMU configs of QEMU's generic fuzzer moved from `tests/qtest/fuzz/generic_fuzz_configs.h` to `hw/femu/tests/fuzz/femu-generic-fuzz.sh`, so FEMU changes 27 QEMU files. Run `femu-generic-fuzz.sh TARGET ./qemu-fuzz-x86_64` in place of `--fuzz-target=generic-fuzz-femu-TARGET`.
 - The guest boot test also boots an FDP device. A write placed on handle 1 must reach only that handle. On ZNS it writes zone 1 to its capacity and checks that the zone is Full.
 - FEMU now builds on QEMU 11.1.3. FEMU changes 28 QEMU files; [QEMU base](development/qemu-base.md) lists each one. QEMU 11.1 maps CXL decoders directly into the window, which skips the femu-cxl-ssd model, so FEMU turns that mapping off. An old checkout needs `python/qemu/qmp/` removed and a new build directory.
 - FEMU now builds on QEMU 10.1.0 instead of 9.0.1, with device registration moved to the current QEMU APIs (eafddfdd0).
