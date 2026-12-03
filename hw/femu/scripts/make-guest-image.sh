@@ -874,6 +874,9 @@ if [ -e $s/seal-after-check ] && [ "$st" = ok ]; then
     rm -f /etc/cloud/cloud-init.disabled
     printf 'datasource_list: [ NoCloud, None ]\n' \
         > /etc/cloud/cloud.cfg.d/90-femu.cfg
+    # systemd-random-seed writes a new seed during shutdown, so stop it
+    # first; the check below reads the powered-off image again.
+    systemctl stop systemd-random-seed.service > /dev/null 2>&1 || true
     rm -f /etc/ssh/ssh_host_* /var/lib/systemd/random-seed
     rm -f /var/lib/systemd/credential.secret
     rm -rf /home/femu/.ssh /root/.ssh
@@ -891,6 +894,7 @@ if [ -e $s/seal-after-check ] && [ "$st" = ok ]; then
     [ ! -e /etc/cloud/cloud-init.disabled ] || st=seal-failed
     [ -z "$(ls /etc/ssh/ssh_host_* 2>/dev/null)" ] || st=seal-failed
     [ "$(cat /etc/machine-id)" = uninitialized ] || st=seal-failed
+    [ ! -e /var/lib/systemd/random-seed ] || st=seed-back
     fstrim -a > /dev/null 2>&1 || st=trim-failed
 fi
 sync

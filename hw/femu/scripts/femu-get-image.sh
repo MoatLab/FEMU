@@ -201,6 +201,23 @@ run_self_test() {
         bad=$(( bad + 1 ))
         echo "FAIL want $want: $*" >&2
     }
+    # check_manifest FILE MANIFEST: the digest of FILE in the manifest
+    local mt mp
+    mt=$(mktemp -d)
+    mp=$mt/img.qcow2
+    echo hello > "$mp"
+    # msum NAME: the digest line of img.qcow2 with NAME as the file name
+    msum() {
+        ( cd "$mt" && sha256sum img.qcow2 | sed -E "s/  ?img\.qcow2$/  $1/" )
+    }
+    expect ok check_manifest "$mp" <(msum img.qcow2)
+    expect ok check_manifest "$mp" <(msum "*img.qcow2")
+    expect fail check_manifest "$mp" <(msum other.qcow2)
+    zero=$(printf '%064d  img.qcow2' 0)
+    expect fail check_manifest "$mp" <(echo "$zero")
+    echo bad > "$mt/other"
+    expect fail check_manifest "$mp" <(sha256sum "$mt/other")
+    rm -rf "$mt"
     local u=(--user-name "Ann Lee" --email ann@example.edu)
     expect ok parse_args "${u[@]}" --org "University of California, San Diego"
     expect ok parse_args "${u[@]}" --org Example --advisor "Bo Chen"
@@ -239,6 +256,20 @@ run_self_test() {
     exit 1
 }
 
+# check_manifest FILE MANIFEST: FILE's digest equals the manifest's entry
+# for the name FILE is downloaded as. sha256sum -c alone would accept a
+# manifest for another file that is already in the same directory.
+check_manifest() {
+    local file=$1 man=$2 name want got
+    name=$(basename "$file")
+    [[ $name == *.part ]] && name=${name%.part}
+    want=$(awk -v f="$name" '{ n = $2; sub(/^\*/, "", n) }
+        n == f { print tolower($1); exit }' "$man")
+    [[ ${#want} -eq 64 && $want != *[!0-9a-f]* ]] || return 1
+    got=$(sha256sum "$file" | cut -d' ' -f1)
+    [[ $got == "$want" ]]
+}
+
 main() {
     parse_args "$@"
     (( ! self_test )) || run_self_test
@@ -258,9 +289,9 @@ main() {
     curl -fL --retry 3 --proto '=https' -o "$shared.part" "$url/$file"
     curl -fsSL --retry 3 --proto '=https' -o "$shared.sha256" \
         "$url/$file.sha256"
+    check_manifest "$shared.part" "$shared.sha256" ||
+        die "SHA-256 mismatch for $file"
     mv -f "$shared.part" "$shared"
-    (cd "$outdir" && sha256sum -c --quiet "$file.sha256") ||
-        die "SHA-256 mismatch for $shared"
     echo "==> SHA-256 verified"
     (( personalize )) || { echo "Shared image: $shared"; exit 0; }
     local mgi="$SCRIPT_DIR/make-guest-image.sh"
