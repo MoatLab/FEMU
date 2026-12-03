@@ -92,7 +92,7 @@ Devices:
 | `oncs` | `uint16` | `413` | Optional NVM Command Support bit mask: 0x1 Compare, 0x2 Write Uncorrectable, 0x4 Dataset Management, 0x8 Write Zeroes, 0x10 Save/Select, 0x80 Verify, 0x100 Copy; the default 0x19d sets all but Write Uncorrectable; Timestamp is always added |
 | `sgl` | `bool` | `off` | Advertise and accept address scatter gather lists for data transfer; OCSSD ignores it |
 | `cmbsz` | `uint32` | `0` | Controller Memory Buffer size register; 0 means no buffer, otherwise the size field times the unit must be a non-zero power of two |
-| `cmbloc` | `uint32` | `0` | Controller Memory Buffer location register; its BAR field must be 2 when cmbsz is set |
+| `cmbloc` | `uint32` | `0` | Controller Memory Buffer location register; with cmbsz set, its BAR field must be 2 and its offset field 0 |
 | `fw_slots` | `uint8` | `0` | number of firmware slots, 1 to 7; 0 (default) means 1, or 3 with ocp; slot 1 is read only; with 2 or more, Firmware Image Download and Firmware Commit work and activation needs no reset; not with a femu-subsys or a CXL device |
 | `sanitize_ms` | `uint32` | `0` | bbssd, NoSSD: a Sanitize runs in the background for this many ms; while it runs, I/O and most admin commands fail with Sanitize In Progress, and its end sends Sanitize Operation Completed; up to 3600000; not with a femu-subsys or power_loss; 0 (default) finishes before the command completes |
 | `sanitize_ops` | `bool` | `off` | with Sanitize: also Crypto Erase and Overwrite (SANICAP CES, OWS); not with power_loss; off (default) offers Block Erase only |

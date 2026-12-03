@@ -317,8 +317,8 @@ static const FemuPropDesc femu_ctrl_descs[] = {
       "Controller Memory Buffer size register; 0 means no buffer, otherwise "
       "the size field times the unit must be a non-zero power of two" },
     { "cmbloc",
-      "Controller Memory Buffer location register; its BAR field must be 2 "
-      "when cmbsz is set" },
+      "Controller Memory Buffer location register; with cmbsz set, its BAR "
+      "field must be 2 and its offset field 0" },
 
     /* namespace format and metadata */
     { "nlbaf",

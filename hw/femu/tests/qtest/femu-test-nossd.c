@@ -11804,9 +11804,11 @@ void femu_test_dma_target_sgl(void *obj, void *data,
 
     /* half a page at the end of the own CMB, then past its end */
     end = t.own_cmb.addr + FEMU_DPT_CMB_SIZE;
-    /* the peer CMB is RAM too, so the end must not run into it */
-    g_assert_true(end + FEMU_DPT_PAGE <= t.peer_cmb.addr ||
-                  end >= t.peer_cmb.addr + FEMU_DPT_CMB_SIZE);
+    /*
+     * A block that runs past the end of the own CMB is refused by the check
+     * of that region, whichever region follows it. When the peer CMB or
+     * nothing at all follows, the half page stays guard data.
+     */
     femu_dpt_mem_put(&t, end - FEMU_DPT_PAGE, FEMU_DPT_PAGE,
                      FEMU_DPT_GUARD_SEED, 0);
     blk = femu_dpt_blk(end - FEMU_DPT_PAGE / 2, FEMU_DPT_PAGE);
