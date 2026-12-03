@@ -56,4 +56,7 @@ shift 2
 [[ -n ${ARGS[$t]:-} ]] || { echo "unknown target: $t" >&2; usage; }
 export QEMU_FUZZ_ARGS="${ARGS[$t]}"
 export QEMU_FUZZ_OBJECTS=femu
+# A predefined QEMU config sets this too; without it a read of an address
+# the fuzzer filled twice would fetch the newer pattern.
+export QEMU_AVOID_DOUBLE_FETCH=1
 exec "$fuzzer" --fuzz-target=generic-fuzz "$@"
