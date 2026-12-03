@@ -1002,6 +1002,10 @@ void femu_test_dma_target_peer_cmb(void *obj, void *data,
                                    QGuestAllocator *unused);
 void femu_test_dma_target_peer_replug(void *obj, void *data,
                                       QGuestAllocator *unused);
+void femu_test_dma_target_peer_edge(void *obj, void *data,
+                                    QGuestAllocator *unused);
+void femu_test_dma_target_peer_reset(void *obj, void *data,
+                                     QGuestAllocator *unused);
 void femu_test_g1_mdts_cap(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_g1_many_queues(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_g1_deep_queue(void *obj, void *data, QGuestAllocator *alloc);

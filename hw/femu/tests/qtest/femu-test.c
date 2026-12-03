@@ -8964,6 +8964,10 @@ static void femu_register_nodes(void)
                  femu_test_dma_target_peer_cmb, NULL);
     qos_add_test("dma-target-peer-replug", "femu",
                  femu_test_dma_target_peer_replug, NULL);
+    qos_add_test("dma-target-peer-edge", "femu",
+                 femu_test_dma_target_peer_edge, NULL);
+    qos_add_test("dma-target-peer-reset", "femu",
+                 femu_test_dma_target_peer_reset, NULL);
 }
 
 libqos_init(femu_register_nodes);

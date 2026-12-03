@@ -12273,6 +12273,90 @@ void femu_test_dma_target_peer_replug(void *obj, void *data,
     femu_dpt_stop(&t);
 }
 
+/*
+ * The CMB of a peer stays RAM at its limits. A transfer that would end
+ * past it, or start in its last bytes, is refused and changes nothing in
+ * it. The peer's own registers stay as the test wrote them.
+ */
+void femu_test_dma_target_peer_edge(void *obj, void *data,
+                                    QGuestAllocator *unused)
+{
+    uint64_t peer, end;
+    FemuDpt t;
+
+    femu_dpt_start(&t);
+    peer = FEMU_DPT_PEER(&t);
+    end = t.peer_cmb.addr + FEMU_DPT_CMB_SIZE;
+
+    /* the last page, then a transfer that ends past the barrier */
+    femu_dpt_guard_put(&t, end - FEMU_DPT_PAGE, FEMU_DPT_PAGE);
+    g_assert_cmphex(femu_dpt_cmd(&t.a, NVME_CMD_READ, 0, FEMU_DPT_PAGE,
+                                 end - FEMU_DPT_PAGE, 0, NULL), ==,
+                    NVME_SUCCESS);
+    femu_dpt_mem_is(&t, end - FEMU_DPT_PAGE, FEMU_DPT_PAGE,
+                    FEMU_DPT_NS_SEED, 0);
+    femu_dpt_guard_put(&t, end - FEMU_DPT_PAGE, FEMU_DPT_PAGE);
+    g_assert_cmphex(femu_dpt_cmd(&t.a, NVME_CMD_READ, 0, 2 * FEMU_DPT_PAGE,
+                                 end - FEMU_DPT_PAGE, 0, NULL), ==,
+                    NVME_DATA_TRAS_ERROR);
+    femu_dpt_guard_is(&t, end - FEMU_DPT_PAGE, FEMU_DPT_PAGE);
+
+    /* one page past the end of the CMB: the hole, so it is refused */
+    femu_dpt_mem_put(&t, FEMU_DPT_HOLE, FEMU_DPT_PAGE, FEMU_DPT_GUARD_SEED, 0);
+    g_assert_cmphex(femu_dpt_cmd(&t.a, NVME_CMD_READ, 0, FEMU_DPT_PAGE,
+                                 FEMU_DPT_HOLE, 0, NULL), ==,
+                    NVME_DATA_TRAS_ERROR);
+    femu_dpt_mem_is(&t, FEMU_DPT_HOLE, FEMU_DPT_PAGE, FEMU_DPT_GUARD_SEED, 0);
+    femu_dpt_regs_is(&t);
+
+    /* a Write from the last page of the peer CMB moves the peer's bytes */
+    femu_dpt_mem_put(&t, end - FEMU_DPT_PAGE, FEMU_DPT_PAGE,
+                     FEMU_DPT_NEW_SEED, 0);
+    g_assert_cmphex(femu_dpt_cmd(&t.a, NVME_CMD_WRITE, 0, FEMU_DPT_PAGE,
+                                 end - FEMU_DPT_PAGE, 0, NULL), ==,
+                    NVME_SUCCESS);
+    femu_dpt_ns_is(&t, &t.a, 0, FEMU_DPT_PAGE, FEMU_DPT_NEW_SEED);
+    femu_dpt_ns_put(&t, &t.a, FEMU_DPT_NS_SEED);
+    femu_dpt_stop(&t);
+}
+
+/*
+ * A controller reset that leaves the peer disabled keeps its CMB bytes
+ * and its registers. A second reset of the enabled device A ends its
+ * queues; the peer keeps serving DMA from device B.
+ */
+void femu_test_dma_target_peer_reset(void *obj, void *data,
+                                     QGuestAllocator *unused)
+{
+    uint64_t peer;
+    FemuDpt t;
+
+    femu_dpt_start(&t);
+    peer = FEMU_DPT_PEER(&t);
+    femu_dpt_guard_put(&t, peer, FEMU_DPT_PAGE);
+    g_assert_cmphex(femu_dpt_cmd(&t.a, NVME_CMD_READ, 0, FEMU_DPT_PAGE, peer,
+                                 0, NULL), ==, NVME_SUCCESS);
+    femu_dpt_mem_is(&t, peer, FEMU_DPT_PAGE, FEMU_DPT_NS_SEED, 0);
+
+    /* reset the machine: the peer stays disabled with its bytes */
+    qtest_qmp_assert_success(t.qts, "{'execute':'system_reset'}");
+    femu_dpt_mem_is(&t, peer, FEMU_DPT_PAGE, FEMU_DPT_NS_SEED, 0);
+    femu_dpt_regs_is(&t);
+
+    /* device B still serves DMA into its CMB after the reset */
+    femu_disable(&t.a);
+    femu_enable(&t.a, t.dev_a, &t.qs->alloc);
+    femu_create_io_queues(&t.a);
+    femu_dpt_guard_put(&t, peer, FEMU_DPT_PAGE);
+    g_assert_cmphex(femu_dpt_cmd(&t.a, NVME_CMD_READ, 0, FEMU_DPT_PAGE, peer,
+                                 0, NULL), ==, NVME_SUCCESS);
+    femu_dpt_mem_is(&t, peer, FEMU_DPT_PAGE, FEMU_DPT_NS_SEED, 0);
+    femu_dpt_around_is(&t, peer, FEMU_DPT_PAGE);
+    femu_dpt_regs_is(&t);
+    femu_dpt_ns_put(&t, &t.a, FEMU_DPT_NS_SEED);
+    femu_dpt_stop(&t);
+}
+
 #define FEMU_G1_QUEUES      64
 
 /*
