@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Objects, logs and coverage data of the standalone unit and tool builds
+# under hw/femu. They live here, so the QEMU .gitignore stays small.
+*.o
+*.a
+*.d
+*.log
+*.gcda
+*.gcno

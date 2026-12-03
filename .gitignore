@@ -27,11 +27,3 @@ build-femu/
 /build-asan/
 # Local session notes; documentation .md files are tracked.
 /cc-session.md
-# objects of the standalone and tool builds in the source tree
-*.o
-*.a
-*.d
-!/scripts/qemu-guest-agent/fsfreeze-hook.d
-*.log
-*.gcda
-*.gcno

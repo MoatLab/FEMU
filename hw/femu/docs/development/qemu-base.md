@@ -34,7 +34,7 @@ the code in `hw/femu`. The fuzzer configs are an example: they moved from
 | `tests/qtest/libqos/qgraph.h` | Longer qgraph path elements for the FEMU test names |
 | `tests/qtest/qmp-cmd-test.c` | `query-femu` fails without a FEMU device |
 | `scripts/checkpatch.pl` | Allow the test file layout of `hw/femu/tests/` |
-| `.gitignore` | FEMU build products |
+| `.gitignore` | FEMU build folders; object and log patterns are in `hw/femu/.gitignore` |
 
 ### Core hooks (upstream candidates)
 
