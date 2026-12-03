@@ -895,6 +895,20 @@ if [ -e $s/seal-after-check ] && [ "$st" = ok ]; then
     [ -z "$(ls /etc/ssh/ssh_host_* 2>/dev/null)" ] || st=seal-failed
     [ "$(cat /etc/machine-id)" = uninitialized ] || st=seal-failed
     [ ! -e /var/lib/systemd/random-seed ] || st=seed-back
+    #
+    # A discard smaller than one 64 KiB qcow2 cluster is dropped, so a
+    # deleted block can share a cluster with a live file and reach the
+    # distributed image. Overwrite all free space with zeros first.
+    sync
+    dd if=/dev/zero of=$s/zero bs=1M 2>/dev/null
+    while :; do
+        dd if=/dev/zero of=$s/zero bs=1M conv=notrunc 2>/dev/null || break
+    done
+    rm -f $s/zero
+    sync
+    # a block the filesystem gives back past the file end also must read
+    # as zeros, so drop every cached page of the disk before the trim
+    echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
     fstrim -a > /dev/null 2>&1 || st=trim-failed
 fi
 sync
@@ -1195,10 +1209,19 @@ main() {
     local log="$outdir/provision.log"
     local clog="$outdir/check.log"
     local kiso=""
+    local shareable_src=""
 
     if [[ -n "$personalize" ]]; then
         [[ -r "$personalize" ]] || die "cannot read $personalize"
         check_standalone "$personalize"
+        # A shareable image holds one key slot, no host keys and no machine
+        # ID. Another source would keep its own key and state, and the user
+        # who shares the result would still let the source's owner in.
+        shareable_src=$(sed -n 's/^SHAREABLE=//p' "$personalize.manifest" \
+            2>/dev/null)
+        [[ "$shareable_src" == 1 ]] ||
+            die "$personalize has no SHAREABLE=1 manifest next to it;" \
+                "only a shareable image takes a key"
         [[ "$(realpath "$personalize")" != "$out" ]] ||
             die "--personalize writes a new image; pick another --name"
         base_img=$personalize

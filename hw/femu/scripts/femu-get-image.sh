@@ -123,7 +123,7 @@ check_details() {
 trim() {
     local s=$1
     s=${s#"${s%%[![:space:]]*}"}
-    echo "${s%"${s##*[![:space:]]}"}"
+    printf '%s\n' "${s%"${s##*[![:space:]]}"}"
 }
 
 # ask: the notice and the questions of the form, on the terminal.
@@ -283,6 +283,11 @@ main() {
     fi
     command -v curl > /dev/null || die "curl is missing"
     mkdir -p "$outdir"
+    # a build from an earlier run keeps the default name; refuse before any
+    # form post or download
+    if (( personalize )) && [[ -e "$outdir/$name" ]]; then
+        die "$outdir/$name exists; pass -n another-name or remove it"
+    fi
     send_form
     local shared="$outdir/$file"
     echo "==> downloading $url/$file"
