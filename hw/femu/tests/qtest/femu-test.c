@@ -1584,6 +1584,24 @@ static void femu_register_nodes(void)
                  &(QOSGraphTestOptions) {
         .edge.extra_device_opts = "femu_mode=3,secsz=512"
     });
+    qos_add_test("zns-finish-lat", "femu", femu_test_zns_timing,
+                 &(QOSGraphTestOptions) {
+        .arg = (void *)"finish",
+        .edge.extra_device_opts =
+            "devsz_mb=32,femu_mode=3,secsz=512,zns_num_ch=1,zns_num_lun=1,"
+            "zns_num_plane=2,zns_num_blk=32,zns_flash_type=1,"
+            "zns_pg_wr_lat=200000000,zns_pg_rd_lat=100000000,"
+            "zns_blk_er_lat=300000000"
+    });
+    qos_add_test("zns-reset-lat", "femu", femu_test_zns_timing,
+                 &(QOSGraphTestOptions) {
+        .arg = (void *)"reset",
+        .edge.extra_device_opts =
+            "devsz_mb=32,femu_mode=3,secsz=512,zns_num_ch=1,zns_num_lun=1,"
+            "zns_num_plane=2,zns_num_blk=32,zns_flash_type=1,"
+            "zns_pg_wr_lat=200000000,zns_pg_rd_lat=100000000,"
+            "zns_blk_er_lat=300000000"
+    });
     qos_add_test("zns-fzr", "femu", femu_test_zns_fzr,
                  &(QOSGraphTestOptions) {
         .edge.extra_device_opts =

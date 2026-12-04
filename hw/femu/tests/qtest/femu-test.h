@@ -1628,6 +1628,7 @@ void femu_test_zns_fzr_only(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_zns_fzr_off(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_zns_fzr_refused(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_zns_rzr(void *obj, void *data, QGuestAllocator *alloc);
+void femu_test_zns_timing(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_zns_rzr_reset(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_zns_rzr_origins(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_zns_rzr_off(void *obj, void *data, QGuestAllocator *alloc);

@@ -12325,7 +12325,6 @@ void femu_test_dma_target_peer_edge(void *obj, void *data,
 void femu_test_dma_target_peer_reset(void *obj, void *data,
                                      QGuestAllocator *unused)
 {
-    QPCIDevice *dev;
     uint64_t peer;
     FemuDpt t;
 
