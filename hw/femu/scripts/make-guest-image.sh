@@ -77,6 +77,7 @@ personalize=""
 size_set=0
 self_test=0
 check_fields=""
+check_ci_units=""
 
 usage() {
     cat <<EOF
@@ -211,6 +212,18 @@ parse_args() {
         [[ "$kernel" == distro && $with_cxl == 0 && ${#extra_pkgs[@]} == 0 ]] ||
             die "--personalize keeps the kernel and packages of the image;" \
                 "drop --kernel, --cxl and --packages"
+        # These options build a new image from a cloud image; a
+        # personalize run only adds a key to an existing one.
+        [[ $compress == 0 ]] ||
+            die "--personalize keeps the image as it is; drop --compress"
+        (( ! base_sha_set )) ||
+            die "--personalize computes its own BASE_SHA256; drop --base-sha256"
+    fi
+    # A source serial names a cloud image. A run that does not download
+    # one either sets its own or leaves it alone.
+    if [[ -n "$personalize" ]]; then
+        (( ! base_serial_set )) ||
+            die "--personalize does not download; drop --base-serial"
     fi
     [[ "$base_serial" == latest || "$base_serial" =~ ^20[0-9]{6}(\.[0-9]{1,2})?$ ]] ||
         die "--base-serial takes YYYYMMDD, YYYYMMDD.N or latest, not '$base_serial'"
@@ -280,11 +293,13 @@ check_line_ok() {
     (( ${#lines[@]} == 1 )) ||
         { echo "want one $CHECK_MARK line, found ${#lines[@]}" >&2; return 1; }
     local re="^$CHECK_MARK v=1 nonce=([^ ]+) kernel=([^ ]+) want=([^ ]+)"
-    re+=" nvme-cli=([^ ]+) fio=([^ ]+) root=([a-z]+) status=([a-z-]+) end$"
+    re+=" nvme-cli=([^ ]+) fio=([^ ]+) root=([a-z]+) status=([a-z-]+)"
+    re+="( ci-units=([a-z0-9.,-]+))? end$"
     [[ "${lines[0]}" =~ $re ]] || { echo "bad check line: ${lines[0]}" >&2; return 1; }
     local nc=${BASH_REMATCH[1]} k=${BASH_REMATCH[2]} gw=${BASH_REMATCH[3]}
     local n=${BASH_REMATCH[4]} f=${BASH_REMATCH[5]}
     local r=${BASH_REMATCH[6]} st=${BASH_REMATCH[7]}
+    check_ci_units=${BASH_REMATCH[9]:-none}
     [[ "$nc" == "$nonce" ]] ||
         { echo "the check line is from another boot ($nc)" >&2; return 1; }
     [[ "$st" == ok ]] || { echo "the guest check reports $st" >&2; return 1; }
@@ -397,6 +412,11 @@ run_self_test() {
     expect fail parse_args --personalize x.qcow2 --kernel 6.12.40
     expect fail parse_args --personalize x.qcow2 --cxl
     expect fail parse_args --personalize x.qcow2 --packages git
+    # options that only a download or a rebuild uses
+    expect fail parse_args --personalize x.qcow2 --compress
+    expect fail parse_args --personalize x.qcow2 --base-serial latest
+    expect fail parse_args --personalize x.qcow2 --base-sha256 "$PIN_SHA256"
+    expect ok parse_args --personalize x.qcow2 -s 64G
 
     expect ok mainline_rel_ok 6.12.40 6.12.40-061240-generic
     expect ok mainline_rel_ok 6.12 6.12.0-061200-generic
@@ -444,6 +464,9 @@ run_self_test() {
         printf '[   9.1] reboot: Power down\r\n'
     }
     line N1 "$k" "$k" 2.8-1 3.36-1 rw ok > "$t/log-good"
+    line N1 "$k" "$k" 2.8-1 3.36-1 rw ok > "$t/log-good-ci"
+    local ci="cloud-init-main.service,cloud-init-network.service"
+    sed -i "s/ status=ok end/ status=ok ci-units=$ci end/" "$t/log-good-ci"
     line N1 6.8.0-147-generic 6.8.0-147-generic 2.8-1 3.36-1 rw ok > "$t/log-distro"
     line N1 6.8.0-31-generic "$k" 2.8-1 3.36-1 rw ok > "$t/log-kernel"
     line N1 "$k" "$k" none 3.36-1 rw ok > "$t/log-nvme"
@@ -460,6 +483,11 @@ run_self_test() {
     echo "Booting" > "$t/log-none"
     expect ok check_line_ok "$t/log-good" N1 "$k"
     expect ok check_line_ok "$t/log-distro" N1 ""
+    expect ok check_line_ok "$t/log-good-ci" N1 "$k"
+    same "ci units field" \
+        "$(check_line_ok "$t/log-good-ci" N1 "$k" > /dev/null
+           echo "$check_ci_units")" \
+        "cloud-init-main.service,cloud-init-network.service"
     same "check line fields" \
         "$(check_line_ok "$t/log-good" N1 "$k" 2>/dev/null)" "$k 2.8-1 3.36-1"
     for v in kernel nvme fio ro status nonce two cut nopower none; do
@@ -796,18 +824,28 @@ rm -f /var/lib/cloud/instances/*/user-data.txt /var/lib/cloud/instances/*/user-d
 touch /etc/cloud/cloud-init.disabled
 if [ "$share" = 1 ]; then
     touch /var/lib/femu-guest/seal-after-check
-    # host keys come from cloud-init; this covers a boot it skips
+    # cloud-init makes host keys on a first boot; this covers a boot it
+    # skips. Both paths can run in one boot, and cloud-init renamed its
+    # units in 26.04, so the guard is a lock and a second check, not an
+    # After= line that names a unit.
+    cat > /usr/local/sbin/femu-host-keys <<'EOU'
+#!/bin/bash
+exec 9>/run/femu-host-keys.lock
+flock 9
+compgen -G '/etc/ssh/ssh_host_*_key' > /dev/null && exit 0
+exec /usr/bin/ssh-keygen -A
+EOU
+    chmod +x /usr/local/sbin/femu-host-keys
     cat > /etc/systemd/system/femu-host-keys.service <<'EOU'
 [Unit]
 Description=Make SSH host keys when none exist
-ConditionPathExistsGlob=!/etc/ssh/ssh_host_*_key
 DefaultDependencies=no
-After=local-fs.target cloud-init.service
+After=local-fs.target
 Before=sockets.target ssh.socket ssh.service
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/ssh-keygen -A
+ExecStart=/usr/local/sbin/femu-host-keys
 
 [Install]
 WantedBy=sockets.target
@@ -851,6 +889,11 @@ fi
 r=rw
 case ",$(findmnt -no OPTIONS /)," in *,ro,*) r=ro ;; esac
 { touch $s/rw-probe && rm -f $s/rw-probe; } || r=ro
+# The cloud-init unit names changed in 26.04. Report which set is in the
+# image, so a build names the ordering it really has.
+ci_units=$(systemctl list-unit-files --no-legend \
+    'cloud-init*.service' 2>/dev/null | cut -d' ' -f1 | paste -sd, -)
+[ -n "$ci_units" ] || ci_units=none
 rm -f $s/check-pending $s/provision-boot-id
 systemctl disable femu-guest-check.service || st=disable-failed
 rm -f /etc/systemd/system/femu-guest-check.service /usr/local/sbin/femu-guest-check
@@ -895,6 +938,16 @@ if [ -e $s/seal-after-check ] && [ "$st" = ok ]; then
     [ -z "$(ls /etc/ssh/ssh_host_* 2>/dev/null)" ] || st=seal-failed
     [ "$(cat /etc/machine-id)" = uninitialized ] || st=seal-failed
     [ ! -e /var/lib/systemd/random-seed ] || st=seed-back
+    # Each removal is checked: one that fails leaves a secret or a
+    # machine name in a shareable image.
+    [ ! -e /var/lib/systemd/credential.secret ] || st=credential-left
+    [ ! -e /home/femu/.ssh ] || st=home-ssh-left
+    [ ! -e /root/.ssh ] || st=root-ssh-left
+    [ ! -e /root/.bash_history ] || st=history-left
+    [ ! -e /home/femu/.bash_history ] || st=history-left
+    [ -L /var/lib/dbus/machine-id ] || st=dbus-id-wrong
+    [ "$(readlink /var/lib/dbus/machine-id)" = /etc/machine-id ] ||
+        st=dbus-id-wrong
     #
     # A discard smaller than one 64 KiB qcow2 cluster is dropped, so a
     # deleted block can share a cluster with a live file and reach the
@@ -912,8 +965,10 @@ if [ -e $s/seal-after-check ] && [ "$st" = ok ]; then
     fstrim -a > /dev/null 2>&1 || st=trim-failed
 fi
 sync
-printf '\n%s v=1 nonce=%s kernel=%s want=%s nvme-cli=%s fio=%s root=%s status=%s end\n' \
-    "$mark" "${nonce:-none}" "$k" "$w" "${n:-none}" "${f:-none}" "$r" "$st" > /dev/ttyS0
+rec='\n%s v=1 nonce=%s kernel=%s want=%s nvme-cli=%s fio=%s'
+rec="$rec root=%s status=%s ci-units=%s end\n"
+printf "$rec" "$mark" "${nonce:-none}" "$k" "$w" "${n:-none}" "${f:-none}" \
+    "$r" "$st" "$ci_units" > /dev/ttyS0
 systemctl --no-block poweroff
 EOS
 }
@@ -1139,6 +1194,7 @@ check_boot() {
     check_fields=$(check_line_ok "$log" "$nonce" "$want") ||
         die "the check boot failed; see $log"
     info "the image runs ${check_fields%% *}"
+    info "cloud-init units in the image: $check_ci_units"
 }
 
 # A standalone image: no backing file, and qemu-img check passes.
@@ -1239,10 +1295,17 @@ main() {
         kernel_iso "$kiso" "$cache/kernel-$kernel"
     fi
 
-    info "creating $size disk"
+    info "creating disk"
     "$qemu_img" convert -q -O qcow2 "$base_img" "$disk"
     if [[ -z "$personalize" ]] || (( size_set )); then
+        info "resizing to $size"
         "$qemu_img" resize -q "$disk" "$size"
+    else
+        # --personalize keeps the source size unless -s names another
+        size=$("$qemu_img" info --output=json "$disk" |
+               sed -n 's/.*"virtual-size": *\([0-9]*\).*/\1/p')
+        [[ "$size" =~ ^[0-9]+$ ]] ||
+            die "cannot read the virtual size of $disk"
     fi
 
     local start=$SECONDS
