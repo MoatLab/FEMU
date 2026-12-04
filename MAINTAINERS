@@ -4730,6 +4730,7 @@ F: tests/qtest/qmp-cmd-test.c
 F: tests/qtest/libqos/qgraph.h
 F: tests/qtest/fuzz/generic_fuzz_configs.h
 F: scripts/checkpatch.pl
+F: hw/femu/docs/development/good-first-tasks.md
 F: CONTRIBUTING.md
 F: CODE_OF_CONDUCT.md
 F: SECURITY.md

@@ -165,6 +165,8 @@ two differ.
   explains how the parts work together.
 - [Contributing](../../../CONTRIBUTING.md): style, tests, sign-off and pull
   requests.
+- [Where to start](development/good-first-tasks.md): small tasks that need
+  no design decision, each with the check that proves it.
 - [AI policy](ai-policy.md): using AI coding tools, disclosure with
   `Assisted-by:`, and what is not allowed.
 - `hw/femu/scripts/gen-property-docs.py` regenerates the property reference,
