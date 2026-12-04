@@ -427,6 +427,26 @@ run_self_test() {
     expect fail mainline_rel_ok 6.13-rc3 6.13.0-061300rc2-generic
     expect fail mainline_rel_ok 6.12.40 6.12.40-061240-lowlatency
 
+    # The size parser must read the top-level key: qemu-img prints the
+    # virtual size of a child node first, and a first-match read takes it.
+    cat > "$t/info.json" <<'EOJ'
+{
+    "children": [
+        {
+            "name": "file",
+            "info": {
+                "children": [],
+                "virtual-size": 197120
+            }
+        }
+    ],
+    "virtual-size": 67108864
+}
+EOJ
+    printf '#!/bin/sh\ncat %s\n' "$t/info.json" > "$t/qimg"
+    chmod +x "$t/qimg"
+    same "top-level virtual size" \
+        "$(qemu_img=$t/qimg; image_virtual_size /x)" "67108864"
     local bv=6.12.40-061240.202507240748
     local i=linux-image-unsigned-6.12.40-061240-generic_${bv}_amd64.deb
     local m=linux-modules-6.12.40-061240-generic_${bv}_amd64.deb
@@ -1197,6 +1217,15 @@ check_boot() {
     info "cloud-init units in the image: $check_ci_units"
 }
 
+# image_virtual_size IMG: the top-level virtual size in bytes. The JSON
+# also holds the virtual size of a child node, which comes first, so read
+# the key and not the first match.
+image_virtual_size() {
+    "$qemu_img" info --output=json "$1" |
+        python3 -c 'import json, sys
+print(json.load(sys.stdin)["virtual-size"])'
+}
+
 # A standalone image: no backing file, and qemu-img check passes.
 check_standalone() {
     local img=$1
@@ -1236,8 +1265,8 @@ write_manifest() {
     echo "PACKAGES_FILE=/var/lib/femu-guest/packages.txt"
     echo "EXTRA_PACKAGES=${extra_pkgs[*]}"
     echo "CXL=$with_cxl"
-    echo "SIZE=$size"
-    echo "COMPRESSED=$compress"
+    echo "SIZE=$img_size"
+    echo "COMPRESSED=$compressed_image"
     echo "QEMU=$("$qemu" --version | head -n1)"
     echo "QEMU_IMG=$("$qemu_img" --version | head -n1)"
     echo "SCRIPT_SHA256=$(sha256sum "${BASH_SOURCE[0]}" | cut -d' ' -f1)"
@@ -1300,12 +1329,6 @@ main() {
     if [[ -z "$personalize" ]] || (( size_set )); then
         info "resizing to $size"
         "$qemu_img" resize -q "$disk" "$size"
-    else
-        # --personalize keeps the source size unless -s names another
-        size=$("$qemu_img" info --output=json "$disk" |
-               sed -n 's/.*"virtual-size": *\([0-9]*\).*/\1/p')
-        [[ "$size" =~ ^[0-9]+$ ]] ||
-            die "cannot read the virtual size of $disk"
     fi
 
     local start=$SECONDS
@@ -1313,12 +1336,19 @@ main() {
     info "provisioned in $(( SECONDS - start ))s"
     check_boot "$disk" "$clog"
 
+    local compressed_image=0
     if (( compress )); then
         info "compressing"
         "$qemu_img" convert -q -c -O qcow2 "$disk" "$disk.c"
         mv -f "$disk.c" "$disk"
+        compressed_image=1
     fi
     check_standalone "$disk"
+    # The manifest states the size of this image, not the -s request: a
+    # personalize run keeps the source size unless -s names another.
+    local img_size
+    img_size=$(image_virtual_size "$disk") && [[ "$img_size" =~ ^[0-9]+$ ]] ||
+        die "cannot read the virtual size of $disk"
     local sum
     sum=$(sha256sum "$disk" | cut -d' ' -f1)
     echo "$sum  $name" > "$work/$name.sha256"
