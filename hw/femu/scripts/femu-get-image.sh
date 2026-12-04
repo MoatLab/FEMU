@@ -189,6 +189,12 @@ send_form() {
 
 run_self_test() {
     local bad=0 n=0
+    same() {
+        n=$(( n + 1 ))
+        [[ "$2" == "$3" ]] && return 0
+        bad=$(( bad + 1 ))
+        echo "FAIL $1: got '$2', want '$3'" >&2
+    }
     expect() {
         local want=$1 got=0
         shift
@@ -218,6 +224,14 @@ run_self_test() {
     echo bad > "$mt/other"
     expect fail check_manifest "$mp" <(sha256sum "$mt/other")
     rm -rf "$mt"
+    # The download flow must reach the release before it posts details.
+    # Read the order from this file: a reorder fails here.
+    order="$(awk 'index($0, "main() {") == 1 { f = 1 }
+        f && index($0, "curl ") == 5 && !r { r = NR }
+        f && index($0, "send_form") == 5 { p = NR }
+        END { print (r && p && p > r) ? "release-first" : "form-first" }' \
+        "${BASH_SOURCE[0]}")"
+    same "form post after the release check" "$order" "release-first"
     local u=(--user-name "Ann Lee" --email ann@example.edu)
     expect ok parse_args "${u[@]}" --org "University of California, San Diego"
     expect ok parse_args "${u[@]}" --org Example --advisor "Bo Chen"
@@ -288,12 +302,15 @@ main() {
     if (( personalize )) && [[ -e "$outdir/$name" ]]; then
         die "$outdir/$name exists; pass -n another-name or remove it"
     fi
-    send_form
+    # Ask the form only after the release answers: a user who gets a 404
+    # must not leave details behind for an image they never downloaded.
     local shared="$outdir/$file"
+    curl -fsSL --retry 3 --proto '=https' -o "$shared.sha256" \
+        "$url/$file.sha256" ||
+        die "cannot reach $url/$file.sha256; check --url or the release"
+    send_form
     echo "==> downloading $url/$file"
     curl -fL --retry 3 --proto '=https' -o "$shared.part" "$url/$file"
-    curl -fsSL --retry 3 --proto '=https' -o "$shared.sha256" \
-        "$url/$file.sha256"
     check_manifest "$shared.part" "$shared.sha256" ||
         die "SHA-256 mismatch for $file"
     mv -f "$shared.part" "$shared"
