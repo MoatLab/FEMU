@@ -910,11 +910,40 @@ static void test_s2_linux_eos(void)
     eos_linux(o, tsn);
     g_assert_cmpuint(start(o, U_ADMINSP, U_SID, "owner", &tsn), ==, 0);
 
-    /* EOS with a status list that is not empty aborts the session */
-    tb_c(&t, 0xFA);
-    tb_end(&t);
-    t.b[t.n - 4] = 1;
-    g_assert_cmpint(xfer(o, &t, tsn), ==, -1);
+    /*
+     * EOS with any other tail aborts the session with no reply: a status
+     * word that is not zero, a tail of the wrong length, the first two
+     * tokens swapped, and a trailing End of Data in place of End of List.
+     * Each check covers one field of eos_tail().
+     */
+    for (int k = 0; k < 4; k++) {
+        tb_c(&t, 0xFA);
+        tb_end(&t);
+        switch (k) {
+        case 0:
+            t.b[t.n - 4] = 1;           /* a status word that is not zero */
+            break;
+        case 1:
+            t.n -= 2;                   /* a tail of five tokens */
+            break;
+        case 2: {
+            uint8_t x = t.b[t.n - 7];   /* EL and EOD swapped */
+
+            t.b[t.n - 7] = t.b[t.n - 6];
+            t.b[t.n - 6] = x;
+            break;
+        }
+        default:
+            t.b[t.n - 1] = 0xF9;        /* EOD in place of the last EL */
+            break;
+        }
+        g_assert_cmpint(xfer(o, &t, tsn), ==, -1);
+        g_assert(session_gone(o, tsn));
+        /* a session that this packet opened serves the next round */
+        g_assert_cmpuint(start(o, U_ADMINSP, U_SID, "owner", &tsn), ==, 0);
+    }
+    /* the well-formed tail still closes a session */
+    eos_linux(o, tsn);
     g_assert(session_gone(o, tsn));
     g_free(o);
 }
