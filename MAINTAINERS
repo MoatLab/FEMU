@@ -4713,3 +4713,23 @@ Machine development tool
 M: Maksim Davydov <davydov-max@yandex-team.ru>
 S: Supported
 F: scripts/compare-machine-types.py
+
+FEMU (NVMe SSD emulator)
+------------------------
+M: Huaicheng Li <lhcwhu@gmail.com>
+W: https://github.com/MoatLab/FEMU
+T: git https://github.com/MoatLab/FEMU.git
+S: Maintained
+F: hw/femu/
+F: hw/Kconfig
+F: hw/meson.build
+F: qapi/femu.json
+F: tests/qtest/femu-test*.c
+F: tests/qtest/meson.build
+F: tests/qtest/qmp-cmd-test.c
+F: tests/qtest/libqos/qgraph.h
+F: tests/qtest/fuzz/generic_fuzz_configs.h
+F: scripts/checkpatch.pl
+F: CONTRIBUTING.md
+F: CODE_OF_CONDUCT.md
+F: SECURITY.md
