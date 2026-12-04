@@ -205,7 +205,7 @@ from the near seed must find the crash. libFuzzer sees both `memcmp()`
 operands and can copy the key over the compared bytes. The run also
 gets the key from `control.dict` as a dictionary word. The file
 `enable.prefix` holds the enable writes. Put before the found input, it
-must not crash femu-nossd, which has the same device without the plant.
+must not crash the `nossd` target, which has the same device without the plant.
 
 The setup keeps short the path from an input to the plant. An older
 control used a 360-byte seed. A static count of its corpus found that

@@ -25,5 +25,7 @@ GTAGS
 build/
 build-femu/
 /build-asan/
+# CI job logs land in the tree root and under build-debug.
+*.log
 # Local session notes; documentation .md files are tracked.
 /cc-session.md

@@ -27,7 +27,7 @@ Usage:
     gen-generic-seeds.py --target {nossd,bbssd,zns,cmb} --out DIR
     gen-generic-seeds.py --control DIR    trigger/ and near/ seeds,
                                           control.dict with the key, and
-                                          enable.prefix for femu-nossd
+                                          enable.prefix for the nossd target
     gen-generic-seeds.py --self-test
 """
 
@@ -306,7 +306,7 @@ def control_seed(cdw15):
 def control_prefix():
     """
     The enable writes that x-fuzz-control does at each reset. Put before a
-    control input, they give femu-nossd the same setup without the plant.
+    control input, they give the nossd target the same setup without the plant.
     """
     aqa = (QENTRIES - 1) << 16 | (QENTRIES - 1)
     return encode([mmio_write(0x24, aqa), mmio_write(0x28, ASQ),
