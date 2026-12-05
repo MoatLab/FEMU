@@ -12362,6 +12362,244 @@ void femu_test_dma_target_peer_reset(void *obj, void *data,
     femu_dpt_stop(&t);
 }
 
+/* A's CMB also takes queues: SQS, CQS, RDS and WDS set */
+#define FEMU_DPT_MACHINE_Q \
+    "-machine pc -m 128M -nodefaults " \
+    "-device femu,id=dpt-a,addr=5,devsz_mb=16,femu_mode=2,sgl=on," \
+    "cmbsz=0x40001b,cmbloc=2,serial=dpt-a " \
+    "-device femu,id=dpt-b,addr=6,devsz_mb=16,femu_mode=2," \
+    "cmbsz=0x400000,cmbloc=2,serial=dpt-b " \
+    "-device femu,id=dpt-c,addr=7,devsz_mb=16,femu_mode=2,serial=dpt-c"
+
+/* a Write and a Read per round: 20 commands wrap a ring of FEMU_QSIZE */
+#define FEMU_DPT_QROUNDS    10
+
+/* I/O queue pair @qid of A: the SQ at @base, the CQ one page above it */
+static void femu_dpt_cmb_queue(FemuDpt *t, FemuQueue *q, uint16_t qid,
+                               uint64_t base)
+{
+    NvmeCmd cmd;
+
+    q->qid = qid;
+    q->sq_addr = base;
+    q->cq_addr = base + FEMU_DPT_PAGE;
+    q->sq_tail = 0;
+    q->cq_head = 0;
+    q->phase = 1;
+    qtest_memset(t->qts, q->sq_addr, 0, FEMU_QSIZE * sizeof(NvmeCmd));
+    qtest_memset(t->qts, q->cq_addr, 0, FEMU_QSIZE * sizeof(NvmeCqe));
+
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.opcode = NVME_ADM_CMD_CREATE_CQ;
+    cmd.dptr.prp1 = cpu_to_le64(q->cq_addr);
+    cmd.cdw10 = cpu_to_le32(((FEMU_QSIZE - 1) << 16) | qid);
+    cmd.cdw11 = cpu_to_le32(NVME_CQ_PC);
+    g_assert_cmphex(femu_admin(&t->a, &cmd), ==, NVME_SUCCESS);
+
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.opcode = NVME_ADM_CMD_CREATE_SQ;
+    cmd.dptr.prp1 = cpu_to_le64(q->sq_addr);
+    cmd.cdw10 = cpu_to_le32(((FEMU_QSIZE - 1) << 16) | qid);
+    cmd.cdw11 = cpu_to_le32((qid << 16) | NVME_SQ_PC);
+    g_assert_cmphex(femu_admin(&t->a, &cmd), ==, NVME_SUCCESS);
+}
+
+/*
+ * The EventIdx buffer at @eis, and the doorbell writes that it let the host
+ * skip. NULL @eis in femu_dpt_qio(): every doorbell goes to its register.
+ */
+typedef struct FemuDptEi {
+    uint64_t eis;
+    /* FEMU polls the shadow doorbells: write no register at all */
+    bool shadow_only;
+    unsigned sq_quiet;
+    unsigned sq_rung;
+    unsigned cq_quiet;
+    unsigned cq_rung;
+} FemuDptEi;
+
+/*
+ * The shadow doorbell at @off holds @new. Write the register too only when
+ * the EventIdx asks for it, as Linux's nvme_dbbuf_need_event() does.
+ */
+static void femu_dpt_ring(FemuDpt *t, FemuDptEi *e, uint64_t off,
+                          uint16_t old, uint16_t new, bool sq)
+{
+    uint16_t ei = qtest_readl(t->qts, e->eis + off - 0x1000);
+
+    if (e->shadow_only) {
+        sq ? e->sq_quiet++ : e->cq_quiet++;
+    } else if ((uint16_t)(new - ei - 1) < (uint16_t)(new - old)) {
+        qpci_io_writel(t->a.pdev, t->a.bar, off, new);
+        sq ? e->sq_rung++ : e->cq_rung++;
+    } else {
+        sq ? e->sq_quiet++ : e->cq_quiet++;
+    }
+}
+
+/* one command on @q of A; with @e, by the shadow doorbells */
+static uint16_t femu_dpt_qio(FemuDpt *t, FemuQueue *q, NvmeCmd *cmd,
+                             FemuDptEi *e)
+{
+    FemuCtrlState *c = &t->a;
+    uint16_t want = c->cid;
+    uint16_t old;
+    uint16_t got;
+    uint16_t status;
+
+    old = q->sq_tail;
+    femu_submit(c, q, cmd);
+    if (e) {
+        femu_dpt_ring(t, e, femu_sq_doorbell(c, q->qid), old, q->sq_tail,
+                      true);
+    }
+    old = q->cq_head;
+    status = femu_complete(c, q, &got, NULL);
+    g_assert_cmpuint(got, ==, want);
+    if (e) {
+        femu_dpt_ring(t, e, femu_cq_doorbell(c, q->qid), old, q->cq_head,
+                      false);
+    }
+    return FEMU_SC(status);
+}
+
+/*
+ * FEMU polls the queues, so its SQ EventIdx is one behind the tail and the
+ * host never has to write the register; each sweep publishes it. With no
+ * MSI or MSI-X, as here, the CQ EventIdx is the head that the controller
+ * read when it posted the last entry. The host took that entry after, so
+ * the value is one behind its head, and the pin gets a write per entry.
+ */
+static void femu_dpt_ei_is(FemuDpt *t, FemuDptEi *e, FemuQueue *q)
+{
+    uint64_t sq_ei = e->eis + femu_sq_doorbell(&t->a, q->qid) - 0x1000;
+    uint64_t cq_ei = e->eis + femu_cq_doorbell(&t->a, q->qid) - 0x1000;
+    uint32_t want_sq = (q->sq_tail + FEMU_QSIZE - 1) % FEMU_QSIZE;
+    uint32_t want_cq = (q->cq_head + FEMU_QSIZE - 1) % FEMU_QSIZE;
+    int waited = 0;
+
+    while (qtest_readl(t->qts, sq_ei) != want_sq ||
+           qtest_readl(t->qts, cq_ei) != want_cq) {
+        g_assert_cmpint(waited, <, FEMU_POLL_LIMIT_MS);
+        g_usleep(1000);
+        waited++;
+    }
+}
+
+/*
+ * FEMU_DPT_QROUNDS of a Write of a new pattern and a Read of it, on @q.
+ * With @e, the EventIdx in the buffer follows each round.
+ */
+static void femu_dpt_queue_rounds(FemuDpt *t, FemuQueue *q, uint8_t seed,
+                                  FemuDptEi *e)
+{
+    NvmeRwCmd rw;
+    uint32_t off;
+    int i;
+
+    memset(&rw, 0, sizeof(rw));
+    rw.nsid = cpu_to_le32(1);
+    rw.nlb = cpu_to_le16(FEMU_DPT_PAGE / t->a.lba_size - 1);
+    rw.dptr.prp1 = cpu_to_le64(t->scratch);
+    for (i = 0; i < FEMU_DPT_QROUNDS; i++) {
+        off = (i % 4) * FEMU_DPT_PAGE;
+        rw.slba = cpu_to_le64(off / t->a.lba_size);
+        femu_dpt_mem_put(t, t->scratch, FEMU_DPT_PAGE, seed + i, off);
+        rw.opcode = NVME_CMD_WRITE;
+        g_assert_cmphex(femu_dpt_qio(t, q, (NvmeCmd *)&rw, e), ==,
+                        NVME_SUCCESS);
+        qtest_memset(t->qts, t->scratch, 0, FEMU_DPT_PAGE);
+        rw.opcode = NVME_CMD_READ;
+        g_assert_cmphex(femu_dpt_qio(t, q, (NvmeCmd *)&rw, e), ==,
+                        NVME_SUCCESS);
+        femu_dpt_mem_is(t, t->scratch, FEMU_DPT_PAGE, seed + i, off);
+        if (e && !e->shadow_only) {
+            femu_dpt_ei_is(t, e, q);
+        }
+    }
+}
+
+/* the cursors of @q in the shadow doorbell buffer at @dbs */
+static void femu_dpt_shadow_is(FemuDpt *t, uint64_t dbs, FemuQueue *q)
+{
+    uint32_t tail;
+    uint32_t head;
+
+    qtest_memread(t->qts, dbs + femu_sq_doorbell(&t->a, q->qid) - 0x1000,
+                  &tail, sizeof(tail));
+    qtest_memread(t->qts, dbs + femu_cq_doorbell(&t->a, q->qid) - 0x1000,
+                  &head, sizeof(head));
+    g_assert_cmpuint(le32_to_cpu(tail), ==, q->sq_tail);
+    g_assert_cmpuint(le32_to_cpu(head), ==, q->cq_head);
+}
+
+/*
+ * The controller maps a queue or a doorbell buffer once, at creation. In a
+ * CMB of RAM, the map is direct: a copy made at map time would take the
+ * first commands and then stall, or never show a completion. The rings
+ * here wrap, in A's own CMB and in the peer's. Then the shadow doorbells
+ * and EventIdx of A's CMB carry the doorbells, under the EventIdx rule.
+ */
+void femu_test_dma_target_cmb_queues(void *obj, void *data,
+                                     QGuestAllocator *unused)
+{
+    FemuQueue own_q;
+    FemuQueue peer_q;
+    FemuDptEi ei = { 0 };
+    uint64_t dbs;
+    uint64_t eis;
+    NvmeCmd cmd;
+    FemuDpt t;
+
+    femu_dpt_boot(&t, FEMU_DPT_MACHINE_Q);
+    g_assert_cmphex(qpci_io_readl(t.dev_a, t.a.bar, 0x3c) & 0x1b, ==, 0x1b);
+
+    femu_dpt_cmb_queue(&t, &own_q, 2, t.own_cmb.addr + 4 * FEMU_DPT_PAGE);
+    femu_dpt_queue_rounds(&t, &own_q, 0x10, NULL);
+    femu_dpt_cmb_queue(&t, &peer_q, 3, t.peer_cmb.addr + 4 * FEMU_DPT_PAGE);
+    femu_dpt_queue_rounds(&t, &peer_q, 0x40, NULL);
+    femu_dpt_regs_is(&t);
+
+    /* the controller publishes the cursors into the buffers it maps */
+    dbs = t.own_cmb.addr + 8 * FEMU_DPT_PAGE;
+    eis = t.own_cmb.addr + 9 * FEMU_DPT_PAGE;
+    qtest_memset(t.qts, dbs, 0, FEMU_DPT_PAGE);
+    qtest_memset(t.qts, eis, 0, FEMU_DPT_PAGE);
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.opcode = NVME_ADM_CMD_DBBUF_CONFIG;
+    cmd.dptr.prp1 = cpu_to_le64(dbs);
+    cmd.dptr.prp2 = cpu_to_le64(eis);
+    g_assert_cmphex(femu_admin(&t.a, &cmd), ==, NVME_SUCCESS);
+    femu_dpt_shadow_is(&t, dbs, &t.a.io);
+    femu_dpt_shadow_is(&t, dbs, &own_q);
+    femu_dpt_shadow_is(&t, dbs, &peer_q);
+
+    /*
+     * From here on, each doorbell goes to the buffer in the CMB, and to its
+     * register only when the EventIdx in the CMB asks for it. The EventIdx
+     * values must show up in the CMB after each round.
+     */
+    t.a.dbs_addr = dbs;
+    ei.eis = eis;
+    femu_dpt_queue_rounds(&t, &t.a.io, 0x70, &ei);
+    femu_dpt_queue_rounds(&t, &own_q, 0xa0, &ei);
+    femu_dpt_queue_rounds(&t, &peer_q, 0xd0, &ei);
+    g_test_message("SQ doorbells: %u quiet, %u rung; CQ: %u quiet, %u rung",
+                   ei.sq_quiet, ei.sq_rung, ei.cq_quiet, ei.cq_rung);
+
+    /*
+     * FEMU only: its pollers read the shadow doorbells on each sweep, so
+     * commands complete with no register write. This shows that the
+     * controller reads the shadow buffer in the CMB.
+     */
+    ei.shadow_only = true;
+    femu_dpt_queue_rounds(&t, &t.a.io, 0x13, &ei);
+    femu_dpt_queue_rounds(&t, &own_q, 0x43, &ei);
+    femu_dpt_queue_rounds(&t, &peer_q, 0x73, &ei);
+    t.a.dbs_addr = 0;
+    femu_dpt_stop(&t);
+}
+
 #define FEMU_G1_QUEUES      64
 
 /*
