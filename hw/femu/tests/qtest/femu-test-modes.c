@@ -2037,6 +2037,7 @@ void femu_test_fuzz_mode(void *obj, void *data, QGuestAllocator *alloc)
         qtest_qmp_assert_success(qts, "{'execute':'system_reset'}");
         qtest_qmp_eventwait(qts, "RESET");
         qpci_device_enable(pdev);
+        qpci_iounmap(pdev, c.bar);
         c.bar = qpci_iomap(pdev, 0, NULL);
         g_assert_cmphex(qpci_io_readl(pdev, c.bar, 0x14), ==, 0);
         g_assert_cmphex(qpci_io_readl(pdev, c.bar, 0x1c), ==, 0);
@@ -2050,6 +2051,7 @@ void femu_test_fuzz_mode(void *obj, void *data, QGuestAllocator *alloc)
         /* the next input starts the controller again from nothing */
         femu_queue_free(&c, &c.admin);
         femu_queue_free(&c, &c.io);
+        qpci_iounmap(pdev, c.bar);
         femu_enable(&c, pdev, &qs->alloc);
         g_assert_cmpint(femu_identify(&c, 0, NVME_ID_CNS_CTRL, 0, buf), ==,
                         NVME_SUCCESS);

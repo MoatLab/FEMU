@@ -5468,6 +5468,7 @@ void femu_test_shutdown_sysreset(void *obj, void *data,
     qtest_qmp_assert_success(qts, "{'execute':'system_reset'}");
     qtest_qmp_eventwait(qts, "RESET");
     qpci_device_enable(pdev);
+    qpci_iounmap(pdev, c.bar);
     c.bar = qpci_iomap(pdev, 0, NULL);
     g_assert_cmpint(FEMU_CSTS_SHST(qpci_io_readl(pdev, c.bar, 0x1c)), ==, 0);
     g_free(pdev);
@@ -6949,6 +6950,7 @@ void femu_test_opal_shadow(void *obj, void *data,
     qtest_qmp_assert_success(qts, "{'execute':'system_reset'}");
     qtest_qmp_eventwait(qts, "RESET");
     qpci_device_enable(pdev);
+    qpci_iounmap(pdev, c.bar);
     c.bar = qpci_iomap(pdev, 0, NULL);
     qtest_memset(qts, buf, 0, 2048);
     g_assert_cmphex(femu_sec(&c, false, 1, 1, buf, 2048), ==, 0);
@@ -10902,6 +10904,7 @@ void femu_test_ready_sysreset(void *obj, void *data,
     g_assert_cmpint(qtest_readb(qts, buf), ==, 0xa5);
     g_assert_cmpint(qtest_readw(qts, c.admin.cq_addr + 14) & 1, ==, 0);
     qpci_device_enable(pdev);
+    qpci_iounmap(pdev, c.bar);
     c.bar = qpci_iomap(pdev, 0, NULL);
     g_assert_false(femu_rdy(&c));
     g_free(pdev);
@@ -16335,6 +16338,7 @@ void femu_test_power_limit_sysreset(void *obj, void *data,
     femu_pl_check_id(&c, buf, 1, 525);
     qtest_qmp_assert_success(qts, "{'execute':'system_reset'}");
     qtest_qmp_eventwait(qts, "RESET");
+    qpci_iounmap(pdev, c.bar);
     memset(&c, 0, sizeof(c));
     femu_enable(&c, pdev, &qs->alloc);
     g_assert_cmphex(femu_pl_read(&c, 0), ==, FEMU_PL_W(10));
