@@ -50,4 +50,5 @@ femu_qos_test_files = files('tests/qtest/femu-test.c',
                             'tests/qtest/femu-test-csd.c',
                             'tests/qtest/femu-test-cxl.c',
                             'tests/qtest/femu-test-modes.c',
-                            'femu-hpke.c')
+                            'tests/qtest/femu-test-kpio.c',
+                            'femu-hpke.c', 'femu-kmip.c')

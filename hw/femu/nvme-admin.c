@@ -1140,6 +1140,18 @@ static bool nvme_ns_media_ro(NvmeNamespace *ns)
             ssd_media_read_only(ns->ssd));
 }
 
+/*
+ * The Key Per I/O status of a namespace: KPIOSNS (bit 1) with kpio, and
+ * KPIOENS (bit 0) from the published view (Base Figure 335, NVM Figure 114).
+ */
+static uint8_t nvme_kpio_ns_status(FemuCtrl *n)
+{
+    if (!n->kpio_view) {
+        return 0;
+    }
+    return 0x2 | (n->kpio_view->enabled ? 0x1 : 0);
+}
+
 static uint16_t nvme_identify_ns(FemuCtrl *n, NvmeCmd *cmd,
                                   bool present)
 {
@@ -1173,12 +1185,13 @@ static uint16_t nvme_identify_ns(FemuCtrl *n, NvmeCmd *cmd,
     if (ns->csi != NVME_CSI_NVM && ns->csi != NVME_CSI_ZONED) {
         return NVME_INVALID_CMD_SET | NVME_DNR;
     }
-    if (nvme_ns_media_ro(ns) || n->ocp) {
+    if (nvme_ns_media_ro(ns) || n->ocp || n->kpio_view) {
         NvmeIdNs id = ns->id_ns;
 
         if (nvme_ns_media_ro(ns)) {
             id.nsattr |= NVME_NSATTR_CWP;
         }
+        id.kpios = nvme_kpio_ns_status(n);
         id.nuse = cpu_to_le64(nvme_ns_nuse(n, ns));
         return dma_read_prp(n, (uint8_t *)&id, sizeof(id), prp1, prp2);
     }
@@ -1281,8 +1294,11 @@ static uint16_t nvme_identify_ns_csi(FemuCtrl *n, NvmeCmd *cmd,
  */
 bool nvme_can_sanitize(FemuCtrl *n)
 {
-    /* A sanitize would erase the medium behind its CXL cache. */
-    if (n->cxl_dev) {
+    /*
+     * A sanitize would erase the medium behind its CXL cache. Key Per I/O
+     * takes choice a) of KPIO SSC 5.9: no Sanitize at all.
+     */
+    if (n->cxl_dev || n->kpio) {
         return false;
     }
     for (int i = 0; i < n->namespace_limit; i++) {
@@ -1359,6 +1375,8 @@ static uint16_t nvme_identify_ctrl_csi(FemuCtrl *n, NvmeCmd *cmd)
             /* VER, bytes 23:20 (NVM 1.1 Figure 120, mandatory) */
             stl_le_p(&nvm[20], NVME_NVM_SPEC_VER);
         }
+        /* KPIOCAP, byte 16: KPIOS 1, KPIOSC 0 */
+        nvm[16] = n->kpio ? 0x1 : 0;
         return dma_read_prp(n, nvm, sizeof(nvm), prp1, prp2);
     } else if (c->csi == NVME_CSI_ZONED) {
         if (n->zasl_bs) {
@@ -1649,6 +1667,11 @@ static uint16_t nvme_identify_ns_cs_indep(FemuCtrl *n, NvmeCmd *cmd,
         stw_le_p(&id[10], le16_to_cpu(ns->id_ns.nvmsetid));
         stw_le_p(&id[12], le16_to_cpu(ns->id_ns.endgid));
         id[14] = 0x1;                       /* NSTAT.NRDY */
+        /* KPIOS, byte 15; MAXKT, bytes 17:16, valid with KPIOENS only */
+        id[15] = nvme_kpio_ns_status(n);
+        if (id[15] & 0x1) {
+            stw_le_p(&id[16], MAX(n->kpio_view->ntags, 1) - 1);
+        }
         /* one Reachability Group holds every namespace (Base 8.1.21) */
         if (CSD_SLM(n)) {
             stl_le_p(&id[20], 1);           /* RGRPID */
@@ -5382,6 +5405,7 @@ static uint16_t nvme_format_resize(NvmeNamespace *ns, uint64_t blks,
     bool loss = ns->ctrl->bb_params.rain_loss;
     unsigned long *util, *uncorrectable, *lost;
     unsigned long *sdc = NULL;
+    uint64_t *kid = NULL;
 
     /* fallible, so Format and Create refuse rather than abort on no memory */
     util = prep ? prep[0] : bitmap_try_new(blks);
@@ -5394,14 +5418,21 @@ static uint16_t nvme_format_resize(NvmeNamespace *ns, uint64_t blks,
     if (ns->ctrl->sdc) {
         sdc = bitmap_try_new(blks);
     }
+    /* a format leaves every LBA deallocated: key id 0 */
+    if (ns->kpio_kid) {
+        kid = g_try_new0(uint64_t, blks);
+    }
     if (!util || !uncorrectable || (loss && blks && !lost) ||
-        (ns->ctrl->sdc && blks && !sdc)) {
+        (ns->ctrl->sdc && blks && !sdc) || (ns->kpio_kid && blks && !kid)) {
         g_free(util);
         g_free(uncorrectable);
         g_free(lost);
         g_free(sdc);
+        g_free(kid);
         return NVME_INTERNAL_DEV_ERROR | NVME_DNR;
     }
+    g_free(ns->kpio_kid);
+    ns->kpio_kid = kid;
 
     g_free(ns->util);
     g_free(ns->uncorrectable);
@@ -5788,6 +5819,10 @@ static uint16_t nvme_format(FemuCtrl *n, NvmeCmd *cmd)
 
     /* x-opal: no write-locked LBA is formatted (SIIS 6.7.3) */
     if (n->opal_tper && !femu_opal_format_ok(n)) {
+        return NVME_INVALID_FORMAT | NVME_DNR;
+    }
+    /* kpio: no cryptographic erase of a managed namespace (KPIO SSC 5.8) */
+    if (n->kpio_view && n->kpio_view->enabled && sec_erase == 2) {
         return NVME_INVALID_FORMAT | NVME_DNR;
     }
 
@@ -6499,7 +6534,8 @@ static uint16_t nvme_security(FemuCtrl *n, NvmeCmd *cmd, bool send)
                 return status;
             }
         }
-        r = femu_opal_quiet_send(n, secp, spsp, buf, len, &timeout);
+        r = femu_opal_quiet_send(n, secp, spsp, le32_to_cpu(cmd->nsid), buf,
+                                 len, &timeout);
         if (timeout) {
             return NVME_INTERNAL_DEV_ERROR | NVME_DNR;
         }
@@ -6666,7 +6702,8 @@ static uint16_t nvme_admin_cmd(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe)
         return NVME_INVALID_OPCODE | NVME_DNR;
     case NVME_ADM_CMD_SECURITY_SEND:
     case NVME_ADM_CMD_SECURITY_RECV:
-        if (!n->opal) {
+        /* x-opal or kpio */
+        if (!n->opal_tper) {
             return NVME_INVALID_OPCODE | NVME_DNR;
         }
         return nvme_security(n, cmd,

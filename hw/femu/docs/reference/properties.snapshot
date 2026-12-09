@@ -541,6 +541,16 @@
     "kind": "static",
     "type": "int32"
    },
+   "kpio": {
+    "default": false,
+    "kind": "static",
+    "type": "bool"
+   },
+   "kpio_tags": {
+    "default": 16,
+    "kind": "static",
+    "type": "uint16"
+   },
    "kv_index": {
     "default": null,
     "kind": "static",

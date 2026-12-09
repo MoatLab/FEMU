@@ -1959,6 +1959,9 @@ void femu_test_metadata(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_fuzz_mode(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_io_fuzz(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_opal_refused(void *obj, void *data, QGuestAllocator *alloc);
+void femu_test_kpio_flow(void *obj, void *data, QGuestAllocator *alloc);
+void femu_test_kpio_rules(void *obj, void *data, QGuestAllocator *alloc);
+void femu_test_kpio_refused(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_ns_mgmt_commands(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_namespace_mixed_identity(void *obj, void *data,
                                         QGuestAllocator *alloc);

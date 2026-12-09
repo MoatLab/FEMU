@@ -54,6 +54,21 @@ static void opal_erase(void *opaque, uint64_t slba, uint64_t nlb)
     }
 }
 
+/*
+ * Key Per I/O data removal (KPIO SSC 4.3.5.2.5): the whole namespace reads
+ * as deallocated, key id 0. The engine calls it inside a quiet send.
+ */
+static void kpio_remove(void *opaque, int row)
+{
+    FemuCtrl *n = opaque;
+    NvmeNamespace *ns = opal_ns(n);
+
+    if (ns && !row) {
+        nvme_zero_range(n, ns, 0, le64_to_cpu(ns->id_ns.nsze),
+                        FEMU_ZERO_CLEAR_LSI);
+    }
+}
+
 /* the namespace geometry, then a new view for the pollers; quiet only */
 void femu_opal_publish(FemuCtrl *n)
 {
@@ -64,6 +79,9 @@ void femu_opal_publish(FemuCtrl *n)
         n->opal_tper->cfg.nlbas = le64_to_cpu(ns->id_ns.nsze);
     }
     femu_opal_view(n->opal_tper, n->opal_view);
+    if (n->kpio_view) {
+        femu_kpio_view(n->opal_tper, 0, n->kpio_view);
+    }
 }
 
 /*
@@ -93,6 +111,10 @@ void femu_opal_start(FemuCtrl *n, FemuOpalCfg *cfg)
     cfg->erase = opal_erase;
     cfg->rand = opal_rand;
     cfg->opaque = n;
+    if (cfg->kpio) {
+        cfg->kpio_remove = kpio_remove;
+        n->kpio_view = g_new0(FemuKpioView, 1);
+    }
     n->opal_tper = g_new(FemuOpal, 1);
     n->opal_view = g_new0(FemuOpalView, 1);
     femu_opal_init(n->opal_tper, cfg);
@@ -124,6 +146,7 @@ void femu_opal_stop(FemuCtrl *n)
     }
     g_clear_pointer(&n->opal_tper, femu_opal_free);
     g_clear_pointer(&n->opal_view, g_free);
+    g_clear_pointer(&n->kpio_view, g_free);
 }
 
 /*
@@ -153,13 +176,14 @@ void femu_opal_loud(FemuCtrl *n, bool resume)
 }
 
 /*
- * Security Send (SECP 01h and 02h). Every Send can change locks, keys or
- * MBR bytes, and a STACK_RESET can roll back a transaction, so the engine
- * runs only while no I/O is in flight.
+ * Security Send (SECP 01h, 02h and 03h). Every Send can change locks, keys
+ * or MBR bytes, and a STACK_RESET can roll back a transaction, so the
+ * engine runs only while no I/O is in flight. @nsid is the namespace the
+ * command names, for the Key Per I/O Clear MEK requests.
  */
 FemuOpalIf femu_opal_quiet_send(FemuCtrl *n, uint8_t secp, uint16_t spsp,
-                                const uint8_t *buf, uint32_t len,
-                                bool *timeout)
+                                uint32_t nsid, const uint8_t *buf,
+                                uint32_t len, bool *timeout)
 {
     FemuOpalIf r;
     bool resume;
@@ -169,7 +193,7 @@ FemuOpalIf femu_opal_quiet_send(FemuCtrl *n, uint8_t secp, uint16_t spsp,
         return FEMU_OPAL_IF_GOOD;
     }
     femu_opal_publish(n);
-    r = femu_opal_send(n->opal_tper, secp, spsp, buf, len);
+    r = femu_opal_send_ns(n->opal_tper, secp, spsp, nsid, buf, len);
     femu_opal_publish(n);
     femu_opal_loud(n, resume);
     return r;
@@ -252,6 +276,201 @@ bool femu_opal_io(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
     }
     host = g_malloc(size);
     *status = dma_write_cmd(n, cmd, host, size);
+    if (!*status && memcmp(host, buf, size)) {
+        *status = NVME_CMP_FAILURE | NVME_DNR;
+    }
+    return true;
+}
+
+/*
+ * Key Per I/O data. Each block keeps the key id it was written with. A
+ * read with that key returns the bytes; a read with another valid key
+ * returns a stream that the stored bytes and both key ids seed, so it is
+ * stable and unlike the plain data. Key id 0 reads as zeros.
+ */
+static uint64_t kpio_mix(uint64_t *s)
+{
+    uint64_t z = (*s += 0x9e3779b97f4a7c15ull);
+
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+    return z ^ (z >> 31);
+}
+
+static void kpio_transform(uint8_t *buf, const uint64_t *kids, uint32_t nlb,
+                           uint32_t lbsz, uint64_t slba, uint64_t kid)
+{
+    for (uint32_t i = 0; i < nlb; i++) {
+        uint8_t *b = buf + (uint64_t)i * lbsz;
+        uint64_t s;
+
+        if (!kids[i]) {
+            memset(b, 0, lbsz);
+            continue;
+        }
+        if (kids[i] == kid) {
+            continue;
+        }
+        s = (slba + i) ^ kids[i] ^ rol64(kid, 17);
+        for (uint32_t j = 0; j + 8 <= lbsz; j += 8) {
+            s ^= ldq_le_p(b + j);
+            s = kpio_mix(&s);
+        }
+        for (uint32_t j = 0; j + 8 <= lbsz; j += 8) {
+            stq_le_p(b + j, kpio_mix(&s));
+        }
+    }
+}
+
+/* the backend bytes of [slba, slba + nlb); the caller holds the range */
+static uint8_t *kpio_media(FemuCtrl *n, NvmeNamespace *ns, uint64_t slba,
+                           uint64_t *off, uint64_t *len, uint32_t nlb)
+{
+    *off = ns->backend_offset + (slba << NVME_ID_NS_LBADS(ns));
+    *len = (uint64_t)nlb << NVME_ID_NS_LBADS(ns);
+    return (uint8_t *)n->mbe->logical_space + *off;
+}
+
+/* Read and Compare: bytes and key ids as one snapshot, then transformed */
+static uint16_t kpio_read(FemuCtrl *n, NvmeNamespace *ns, uint64_t slba,
+                          uint32_t nlb, uint64_t kid, uint8_t *buf)
+{
+    g_autofree uint64_t *kids = g_new(uint64_t, nlb);
+    uint64_t off;
+    uint64_t len;
+    uint64_t bad;
+    uint16_t status = NVME_SUCCESS;
+    uint8_t *media = kpio_media(n, ns, slba, &off, &len, nlb);
+
+    backend_lock_range(n->mbe, off, len);
+    if (femu_lba_bad(ns, slba, slba + nlb, &bad)) {
+        status = NVME_UNRECOVERED_READ | NVME_DNR;
+    } else {
+        status = nvme_check_dulbe(n, ns, slba, slba + nlb);
+    }
+    if (!status) {
+        memcpy(buf, media, len);
+        memcpy(kids, ns->kpio_kid + slba, sizeof(uint64_t) * nlb);
+    }
+    backend_unlock_range(n->mbe, off, len);
+    if (!status) {
+        kpio_transform(buf, kids, nlb, NVME_ID_NS_LBADS_BYTES(ns), slba, kid);
+    }
+    return status;
+}
+
+/* Write: the host bytes first, then bytes and key ids in one range lock */
+static uint16_t kpio_write(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
+                           uint64_t slba, uint32_t nlb, uint64_t kid)
+{
+    uint64_t off;
+    uint64_t len;
+    uint8_t *media = kpio_media(n, ns, slba, &off, &len, nlb);
+    g_autofree uint8_t *buf = g_malloc(len);
+    uint16_t status;
+
+    /* a PRP, SGL or CMB write moves data from here, also when it fails */
+    nvme_note_ns_write(ns);
+    status = dma_write_cmd_exact(n, cmd, buf, len);
+    if (status) {
+        return status;
+    }
+    backend_lock_range(n->mbe, off, len);
+    memcpy(media, buf, len);
+    nvme_mark_written(ns, slba, nlb);
+    for (uint32_t i = 0; i < nlb; i++) {
+        ns->kpio_kid[slba + i] = kid;
+    }
+    backend_unlock_range(n->mbe, off, len);
+    return NVME_SUCCESS;
+}
+
+/*
+ * The key tag of Read, Write, Write Zeroes, Compare and Verify (Base
+ * 8.1.14). Returns true when the command ends here with *status. A
+ * namespace without managed keys takes CETYPE 0 only. With managed keys,
+ * each command names a valid tag: Read, Write and Compare then run here,
+ * and Verify and Write Zeroes go on to their handlers.
+ */
+bool femu_kpio_io(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
+                  NvmeRequest *req, uint16_t *status)
+{
+    const FemuKpioView *v = n->kpio_view;
+    NvmeRwCmd *rw = (NvmeRwCmd *)cmd;
+    uint8_t cetype = (le32_to_cpu(cmd->cdw12) >> 16) & 0xf;
+    uint16_t tag = le32_to_cpu(cmd->cdw13) & 0xffff;
+    uint64_t slba = le64_to_cpu(rw->slba);
+    uint32_t nlb = le16_to_cpu(rw->nlb) + 1;
+    uint64_t nsze = le64_to_cpu(ns->id_ns.nsze);
+    uint64_t size = (uint64_t)nlb << NVME_ID_NS_LBADS(ns);
+    g_autofree uint8_t *buf = NULL;
+    g_autofree uint8_t *host = NULL;
+    uint64_t kid;
+
+    switch (cmd->opcode) {
+    case NVME_CMD_READ:
+    case NVME_CMD_WRITE:
+        break;
+    case NVME_CMD_COMPARE:
+    case NVME_CMD_VERIFY:
+    case NVME_CMD_WRITE_ZEROES:
+        /* an opcode that ONCS turns off stays Invalid Opcode */
+        if (!nvme_ns_io_effects(n, ns, cmd->opcode)) {
+            return false;
+        }
+        break;
+    default:
+        return false;
+    }
+    if (!v->enabled) {
+        if (!cetype) {
+            return false;
+        }
+        *status = NVME_INVALID_FIELD | NVME_DNR;
+        return true;
+    }
+    /* CETYPE 1h (KPIOTAG) only; Fh is a vendor extension FEMU lacks */
+    if (cetype != 1) {
+        *status = NVME_INVALID_FIELD | NVME_DNR;
+        return true;
+    }
+    kid = tag < v->ntags ? v->kid[tag] : 0;
+    if (!kid) {
+        *status = NVME_INVALID_KEY_TAG | NVME_DNR;
+        return true;
+    }
+    if (cmd->opcode == NVME_CMD_VERIFY ||
+        cmd->opcode == NVME_CMD_WRITE_ZEROES) {
+        req->kpio_kid = kid;
+        return false;
+    }
+    if (slba > nsze || nlb > nsze - slba) {
+        *status = NVME_LBA_RANGE | NVME_DNR;
+        return true;
+    }
+    if (nvme_check_mdts(n, size) || size > UINT32_MAX) {
+        *status = NVME_INVALID_FIELD | NVME_DNR;
+        return true;
+    }
+    req->slba = slba;
+    req->nlb = nlb;
+    req->is_write = cmd->opcode == NVME_CMD_WRITE;
+    if (cmd->opcode == NVME_CMD_WRITE) {
+        *status = kpio_write(n, ns, cmd, slba, nlb, kid);
+        return true;
+    }
+    buf = g_malloc(size);
+    *status = kpio_read(n, ns, slba, nlb, kid, buf);
+    if (*status) {
+        return true;
+    }
+    if (cmd->opcode == NVME_CMD_READ) {
+        *status = dma_read_cmd_exact(n, cmd, buf, size);
+        return true;
+    }
+    /* Compare moves data to the controller only (NVM 3.3.1) */
+    host = g_malloc(size);
+    *status = dma_write_cmd_exact(n, cmd, host, size);
     if (!*status && memcmp(host, buf, size)) {
         *status = NVME_CMP_FAILURE | NVME_DNR;
     }

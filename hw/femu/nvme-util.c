@@ -77,16 +77,25 @@ void nvme_deallocate_range(FemuCtrl *n, NvmeNamespace *ns, uint64_t slba,
     nvme_zero_range(n, ns, slba, nlb, 0);
 }
 
+void nvme_zero_range(FemuCtrl *n, NvmeNamespace *ns, uint64_t slba,
+                     uint32_t nlb, unsigned flags)
+{
+    nvme_zero_range_kid(n, ns, slba, nlb, flags, 0);
+}
+
 /*
  * Zero [slba, slba+nlb) and set the block state in the same range lock
  * acquisition, so a command on an overlapping range sees the old bytes
  * and state or the new ones, never a mix. FEMU_ZERO_WRITTEN leaves the
- * blocks allocated (Write Zeroes without Deallocate); otherwise they are
- * deallocated. FEMU_ZERO_CLEAR_LSI also drops Write Uncorrectable marks.
+ * blocks allocated (Write Zeroes without Deallocate) with key id @kid;
+ * otherwise they are deallocated, key id 0. FEMU_ZERO_CLEAR_LSI also
+ * drops Write Uncorrectable marks.
  */
-void nvme_zero_range(FemuCtrl *n, NvmeNamespace *ns, uint64_t slba,
-                     uint32_t nlb, unsigned flags)
+void nvme_zero_range_kid(FemuCtrl *n, NvmeNamespace *ns, uint64_t slba,
+                         uint32_t nlb, unsigned flags, uint64_t kid)
 {
+    uint64_t i;
+
     uint64_t off = 0;
     uint64_t len = 0;
     bool store = n->mbe && n->mbe->logical_space;
@@ -113,6 +122,9 @@ void nvme_zero_range(FemuCtrl *n, NvmeNamespace *ns, uint64_t slba,
         if (flags & FEMU_ZERO_CLEAR_LSI) {
             femu_lsi_clear(ns, slba, nlb);
         }
+    }
+    for (i = 0; ns->kpio_kid && i < nlb; i++) {
+        ns->kpio_kid[slba + i] = flags & FEMU_ZERO_WRITTEN ? kid : 0;
     }
     if (store) {
         backend_unlock_range(n->mbe, off, len);

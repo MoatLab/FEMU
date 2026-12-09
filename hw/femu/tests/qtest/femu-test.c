@@ -3359,6 +3359,16 @@ static void femu_register_nodes(void)
     qos_add_test("opal-mpa", "femu", femu_test_opal_mpa, NULL);
     qos_add_test("opal-off", "femu", femu_test_opal_off, NULL);
     qos_add_test("opal-refused", "femu", femu_test_opal_refused, NULL);
+    qos_add_test("kpio-flow", "femu", femu_test_kpio_flow,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts = "kpio=on,kpio_tags=8,serial=kpio",
+    });
+    qos_add_test("kpio-rules", "femu", femu_test_kpio_rules,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts = "kpio=on,kpio_tags=8,serial=kpio-r,"
+                                  "oncs=415,crypto_mbps=4000",
+    });
+    qos_add_test("kpio-refused", "femu", femu_test_kpio_refused, NULL);
     qos_add_test("telemetry-ctrl", "femu", femu_test_telemetry_ctrl,
                  &(QOSGraphTestOptions) {
         .edge.extra_device_opts = "id=telc,femu_mode=1,devsz_mb=64",

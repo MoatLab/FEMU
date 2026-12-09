@@ -1131,6 +1131,7 @@ enum NvmeStatusCodes {
     NVME_ATOMIC_WRITE_UNIT_EXCEEDED = 0x0014,
     NVME_OPERATION_DENIED       = 0x0015,
     NVME_CMD_PROHIBITED         = 0x0023,   /* by Lockdown */
+    NVME_INVALID_KEY_TAG        = 0x0025,   /* Key Per I/O */
     NVME_FDP_DISABLED           = 0x0029,
     NVME_INVALID_PHID_LIST      = 0x002a,
     NVME_IOCS_COMBINATION_REJECTED = 0x012b,
@@ -1564,7 +1565,9 @@ typedef struct QEMU_PACKED NvmeIdCtrl {
     uint32_t    anagrpmax;
     uint32_t    nanagrpid;
     uint32_t    pels;           /* Persistent Event log size, 64 KiB units */
-    uint8_t     rsvd356[4];
+    uint8_t     rsvd356[2];
+    uint8_t     kpioc;          /* Key Per I/O: KPIOS bit 0, KPIOSC bit 1 */
+    uint8_t     rsvd359;
     uint16_t    mptfawr;        /* Max Processing Time for FW Activation w/o Reset */
     uint8_t     rsvd362[23];
     uint8_t     mups;           /* Maximum Unlimited Power Scale */
@@ -1819,7 +1822,8 @@ typedef struct NvmeIdNs {
     uint16_t    mssrl;          /* Copy: blocks in one source range */
     uint32_t    mcl;            /* Copy: blocks in one command */
     uint8_t     msrc;           /* Copy: source ranges, 0's based */
-    uint8_t     rsvd81[11];
+    uint8_t     kpios;          /* KPIOENS bit 0, KPIOSNS bit 1 */
+    uint8_t     rsvd82[10];     /* KPIODAAG (87:84) is 0: one LBA */
     uint32_t    anagrpid;       /* bytes 95:92 */
     uint8_t     rsvd96[3];
     uint8_t     nsattr;         /* bit 0: Currently Write Protected */
@@ -2157,6 +2161,8 @@ typedef struct NvmeRequest {
     bool                    link_early;
     /* x-opal: served from the MBR shadow or as zeros, not the media */
     bool                    opal_synth;
+    /* kpio: the key id of a tagged Write Zeroes, from its admission */
+    uint64_t                kpio_kid;
     /* io_stages: when the poller handed it to the FTL ring, and got it back */
     int64_t                 t_handoff;
     int64_t                 t_return;
@@ -2460,6 +2466,11 @@ typedef struct NvmeNamespace {
     uint32_t        san_cdw10;
     unsigned long   *util;
     unsigned long   *uncorrectable;
+    /*
+     * kpio: the key id of each LBA's data, 0 when deallocated. It changes
+     * with the bytes, under the same backend range lock.
+     */
+    uint64_t        *kpio_kid;
     /* rain_loss: the tracked blocks a media loss marked, a subset */
     unsigned long   *lost;
     uint64_t        lost_errs;      /* reads that failed on a lost block */
@@ -3255,6 +3266,10 @@ typedef struct FemuCtrl {
     bool            opal_mpa;           /* MEK Multiparty Authorization */
     struct FemuOpal *opal_tper;
     struct FemuOpalView *opal_view;     /* the pollers' copy */
+    /* TCG Key Per I/O on the same engine (kpio) */
+    bool            kpio;
+    uint16_t        kpio_tags;
+    struct FemuKpioView *kpio_view;     /* the pollers' copy */
     /* Reservations: the host, its notices (log 80h) and their masks */
     bool            reservations;
     uint8_t         pif;            /* PI guard: 0 16-bit, 2 64-bit */
@@ -4140,6 +4155,8 @@ void nvme_mark_written(NvmeNamespace *ns, uint64_t slba, uint32_t nlb);
 #define FEMU_ZERO_CLEAR_LSI (1u << 1)
 void nvme_zero_range(FemuCtrl *n, NvmeNamespace *ns, uint64_t slba,
                      uint32_t nlb, unsigned flags);
+void nvme_zero_range_kid(FemuCtrl *n, NvmeNamespace *ns, uint64_t slba,
+                         uint32_t nlb, unsigned flags, uint64_t kid);
 void nvme_mark_uncorrectable(NvmeNamespace *ns, uint64_t slba, uint32_t nlb);
 void nvme_deallocate_range(FemuCtrl *n, NvmeNamespace *ns, uint64_t slba,
                            uint32_t nlb);
@@ -4592,6 +4609,8 @@ uint16_t femu_map_dptr(FemuCtrl *n, NvmeCmd *cmd, QEMUSGList *qsg,
 uint16_t dma_write_cmd(FemuCtrl *n, NvmeCmd *cmd, uint8_t *ptr, uint32_t len);
 uint16_t dma_write_cmd_exact(FemuCtrl *n, NvmeCmd *cmd, uint8_t *ptr,
                              uint32_t len);
+uint16_t dma_read_cmd_exact(FemuCtrl *n, NvmeCmd *cmd, uint8_t *ptr,
+                            uint32_t len);
 uint16_t dma_read_cmd(FemuCtrl *n, NvmeCmd *cmd, uint8_t *ptr, uint32_t len);
 uint16_t dma_read_cmd_buf(FemuCtrl *n, NvmeCmd *cmd, uint8_t *ptr,
                           uint32_t len, uint64_t buf_len);

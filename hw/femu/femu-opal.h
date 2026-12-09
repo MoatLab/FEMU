@@ -398,6 +398,15 @@ typedef struct FemuOpalView {
 } FemuOpalView;
 
 void femu_opal_view(const FemuOpal *o, FemuOpalView *v);
+
+/* the committed Key Per I/O state of one namespace, for the I/O path */
+typedef struct FemuKpioView {
+    bool enabled;               /* KPIOENS: the SP is active, Managed True */
+    uint16_t ntags;             /* NumberOfKeyTags */
+    uint64_t kid[FEMU_OPAL_KPIO_TAGS];  /* 0: no MEK in the slot */
+} FemuKpioView;
+
+void femu_kpio_view(const FemuOpal *o, int row, FemuKpioView *v);
 FemuOpalAccess femu_opal_access(const FemuOpalView *v, FemuOpalOp op,
                                uint64_t slba, uint64_t nlb);
 /* committed MBR bytes; false (and nothing read) outside the table */

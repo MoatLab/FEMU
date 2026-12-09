@@ -1266,3 +1266,20 @@ static bool kpio_method(FemuOpal *o, uint64_t obj, uint64_t m,
     r->status = FEMU_OPAL_ST_NOT_AUTHORIZED;
     return true;
 }
+
+/* ---- Key Per I/O view for the I/O path ---- */
+
+void femu_kpio_view(const FemuOpal *o, int row, FemuKpioView *v)
+{
+    const FemuOpalSp *sp = committed(o);
+    const FemuKpioKta *t = &sp->kpio.kta[row];
+
+    memset(v, 0, sizeof(*v));
+    if (!o->cfg.kpio || sp->kpio.life != FEMU_OPAL_LIFE_MANUFACTURED ||
+        !t->managed) {
+        return;
+    }
+    v->enabled = true;
+    v->ntags = t->ntags;
+    memcpy(v->kid, o->kid[row], sizeof(uint64_t) * t->ntags);
+}

@@ -1,0 +1,588 @@
+/*
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ *
+ * TCG Key Per I/O (kpio=on) on a NoSSD namespace: the host flow of the
+ * TCG application note through Security Send and Receive, then I/O with
+ * key tags.
+ *
+ *   Admin SP (SID)  --> Activate the KPIO SP
+ *   KPIO SP (Admin1) --> KeyTagAllocation row 0: Managed, tags, allowed KEK
+ *   Protocol 03h     --> KMIP Import: KEK1 plaintext, MEK pairs wrapped
+ *   I/O              --> CETYPE 1h (CDW12 19:16), KEYTAG (CDW13 15:0)
+ */
+
+#include "qemu/osdep.h"
+#include "femu-test.h"
+#include "hw/femu/femu-kmip.h"
+#include "hw/femu/tests/unit/kpio-an-vectors.h"
+
+#define KQ_ADMINSP      0x0000020500000001ull
+#define KQ_KPIOSP       0x0000020500000003ull
+#define KQ_SID          0x0000000900000006ull
+#define KQ_ADMIN1       0x0000000900010001ull
+#define KQ_ACTIVATE     0x0000000600000203ull
+#define KQ_SET          0x0000000600000017ull
+#define KQ_KTA(r)       (0x0000120100000001ull + (r))
+#define KQ_KEK(r)       (0x0000120200010001ull + (r))
+#define KQ_KTA_MANAGED  4
+#define KQ_KTA_COUNT    5
+#define KQ_KTA_KEKS     6
+#define KQ_COMID_KMIP   0x0801
+#define KQ_KEK1_UID     "c51a6ce0-e11c-4320-80c2-f1f270d2368e"
+/* Invalid Key Tag (Base 2.3 Figure 102); the QEMU header lacks it */
+#define NVME_INVALID_KEY_TAG 0x0025
+
+/*
+ * The MSID PIN is "FEMU-MSID-" and the serial of the device line. Each
+ * test has its own serial, so qos starts a new QEMU for it.
+ */
+static const char *kq_msid = "FEMU-MSID-kpio";
+
+/* one MEK half of an Import: the AN shape, wrapped by KEK1 */
+typedef struct KqHalf {
+    char uid[40];
+    uint32_t ns;
+    uint32_t tag;
+    uint32_t link;              /* 10Ah Previous, 10Bh Next */
+    const char *linked;
+    uint8_t wrapped[40];
+} KqHalf;
+
+/* Set column @col of @obj to the UID list @u */
+static uint8_t kq_set_uids(FemuCtrlState *c, QTestState *qts, uint64_t buf,
+                           uint32_t tsn, uint64_t obj, int col,
+                           const uint64_t *u, int nu)
+{
+    FemuTb t = { .n = 0 };
+    int i;
+
+    femu_tb_call(&t, obj, KQ_SET);
+    t.b[t.n++] = 0xF2;
+    t.b[t.n++] = 1;
+    t.b[t.n++] = 0xF0;
+    t.b[t.n++] = 0xF2;
+    femu_tb_u(&t, col);
+    t.b[t.n++] = 0xF0;
+    for (i = 0; i < nu; i++) {
+        femu_tb_uid(&t, u[i]);
+    }
+    t.b[t.n++] = 0xF1;
+    t.b[t.n++] = 0xF3;
+    t.b[t.n++] = 0xF1;
+    t.b[t.n++] = 0xF3;
+    return femu_opal_run(c, qts, buf, &t, tsn);
+}
+
+/* Set one uint column of KeyTagAllocation row 0 */
+static uint8_t kq_kta(FemuCtrlState *c, QTestState *qts, uint64_t buf,
+                      uint32_t tsn, int col, uint64_t v)
+{
+    const int cols[] = { col, -1 };
+
+    return femu_opal_lset(c, qts, buf, tsn, KQ_KTA(0), cols, &v);
+}
+
+/* an open Admin1 session to the KPIO SP */
+static uint32_t kq_admin1(FemuCtrlState *c, QTestState *qts, uint64_t buf)
+{
+    uint32_t tsn = 0;
+
+    g_assert_cmpuint(femu_opal_open(c, qts, buf, KQ_KPIOSP, KQ_ADMIN1,
+                                    kq_msid, &tsn), ==, 0);
+    return tsn;
+}
+
+/*
+ * Activate the KPIO SP, then give namespace 1 Managed True, @tags key
+ * tags and KEK1 as its only allowed KEK.
+ */
+static void kq_own(FemuCtrlState *c, QTestState *qts, uint64_t buf,
+                   int tags)
+{
+    const uint64_t kek1 = KQ_KEK(0);
+    FemuTb t = { .n = 0 };
+    uint32_t tsn = 0;
+
+    g_assert_cmpuint(femu_opal_open(c, qts, buf, KQ_ADMINSP, KQ_SID,
+                                    kq_msid, &tsn), ==, 0);
+    femu_tb_call(&t, KQ_KPIOSP, KQ_ACTIVATE);
+    g_assert_cmpuint(femu_opal_run(c, qts, buf, &t, tsn), ==, 0);
+    femu_opal_eos(c, qts, buf, tsn);
+
+    /* the count and the KEK list take a Set only on a managed row */
+    tsn = kq_admin1(c, qts, buf);
+    g_assert_cmpuint(kq_kta(c, qts, buf, tsn, KQ_KTA_MANAGED, 1), ==, 0);
+    g_assert_cmpuint(kq_kta(c, qts, buf, tsn, KQ_KTA_COUNT, tags), ==, 0);
+    g_assert_cmpuint(kq_set_uids(c, qts, buf, tsn, KQ_KTA(0), KQ_KTA_KEKS,
+                                 &kek1, 1), ==, 0);
+    femu_opal_eos(c, qts, buf, tsn);
+}
+
+/*
+ * One Protocol 03h exchange: Send @n bytes of KMIP on ComID 0801h, then
+ * Receive the response. Gives the Result Reason of each Batch Item in
+ * @rs (0: success) and returns the item count.
+ */
+static int kq_xchg(FemuCtrlState *c, QTestState *qts, uint64_t buf,
+                   const uint8_t *msg, uint32_t n, uint32_t *rs)
+{
+    static FemuKmipMsg m;
+    uint8_t p[2048] = { 0 };
+    uint32_t len;
+    int k;
+    int b;
+
+    g_assert_cmpuint(n + 20, <=, sizeof(p));
+    p[4] = KQ_COMID_KMIP >> 8;
+    p[5] = KQ_COMID_KMIP & 0xff;
+    stl_be_p(p + 16, n);
+    memcpy(p + 20, msg, n);
+    qtest_memwrite(qts, buf, p, n + 20);
+    g_assert_cmphex(femu_sec(c, true, 3, KQ_COMID_KMIP, buf, n + 20), ==,
+                    NVME_SUCCESS);
+    qtest_memset(qts, buf, 0, sizeof(p));
+    g_assert_cmphex(femu_sec(c, false, 3, KQ_COMID_KMIP, buf, sizeof(p)), ==,
+                    NVME_SUCCESS);
+    qtest_memread(qts, buf, p, sizeof(p));
+    len = femu_be32(p + 16);
+    g_assert_cmpuint(len, >, 0);
+    g_assert_cmpuint(len + 20, <=, sizeof(p));
+    g_assert_cmpint(femu_kmip_parse(&m, p + 20, len), ==, FEMU_KMIP_OK);
+    for (k = 0; (b = femu_kmip_child(&m, 0, FEMU_KMIP_T_BATCH_ITEM, k)) >= 0;
+         k++) {
+        uint32_t st;
+
+        g_assert_true(femu_kmip_u32(&m, femu_kmip_child(&m, b,
+                                    FEMU_KMIP_T_RESULT_STATUS, 0),
+                                    FEMU_KMIP_ENUM, &st));
+        rs[k] = 0;
+        if (st) {
+            g_assert_true(femu_kmip_u32(&m, femu_kmip_child(&m, b,
+                                        FEMU_KMIP_T_RESULT_REASON, 0),
+                                        FEMU_KMIP_ENUM, &rs[k]));
+        }
+    }
+    return k;
+}
+
+static void kq_attr(FemuKmipEnc *e, const char *name)
+{
+    femu_kmip_open(e, FEMU_KMIP_T_ATTRIBUTE);
+    femu_kmip_put_text(e, FEMU_KMIP_T_VENDOR_ID, "TCG-SWG", 7);
+    femu_kmip_put_text(e, FEMU_KMIP_T_ATTR_NAME, name, strlen(name));
+}
+
+/* one Import Batch Item for MEK half @h */
+static void kq_half(FemuKmipEnc *e, int id, const KqHalf *h)
+{
+    uint8_t idb = id;
+
+    femu_kmip_open(e, FEMU_KMIP_T_BATCH_ITEM);
+    femu_kmip_put_enum(e, FEMU_KMIP_T_OPERATION, 0x2A);
+    femu_kmip_put_bytes(e, FEMU_KMIP_T_BATCH_ITEM_ID, &idb, 1);
+    femu_kmip_open(e, FEMU_KMIP_T_REQ_PAYLOAD);
+    femu_kmip_put_text(e, FEMU_KMIP_T_UNIQUE_ID, h->uid, strlen(h->uid));
+    femu_kmip_put_enum(e, FEMU_KMIP_T_OBJECT_TYPE, 2);
+    femu_kmip_open(e, FEMU_KMIP_T_ATTRIBUTES);
+    femu_kmip_open(e, FEMU_KMIP_T_CRYPTO_PARAMS);
+    femu_kmip_put_enum(e, FEMU_KMIP_T_KEY_ROLE, 0x03);
+    femu_kmip_put_enum(e, FEMU_KMIP_T_CRYPTO_ALG, 3);
+    femu_kmip_put_int(e, FEMU_KMIP_T_CRYPTO_LEN, 256);
+    femu_kmip_close(e);
+    kq_attr(e, "NamespaceID");
+    femu_kmip_put_int(e, FEMU_KMIP_T_ATTR_VALUE, h->ns);
+    femu_kmip_close(e);
+    kq_attr(e, "KeyTag");
+    femu_kmip_put_int(e, FEMU_KMIP_T_ATTR_VALUE, h->tag);
+    femu_kmip_close(e);
+    femu_kmip_open(e, FEMU_KMIP_T_LINK);
+    femu_kmip_put_enum(e, FEMU_KMIP_T_LINK_TYPE, h->link);
+    femu_kmip_put_text(e, FEMU_KMIP_T_LINKED_ID, h->linked,
+                       strlen(h->linked));
+    femu_kmip_close(e);
+    femu_kmip_close(e);
+    femu_kmip_open(e, FEMU_KMIP_T_SYMMETRIC_KEY);
+    femu_kmip_open(e, FEMU_KMIP_T_KEY_BLOCK);
+    femu_kmip_put_enum(e, FEMU_KMIP_T_KEY_FORMAT, 1);
+    femu_kmip_put_bytes(e, FEMU_KMIP_T_KEY_VALUE, h->wrapped, 40);
+    femu_kmip_open(e, FEMU_KMIP_T_KEY_WRAP_DATA);
+    femu_kmip_put_enum(e, FEMU_KMIP_T_WRAP_METHOD, 1);
+    femu_kmip_open(e, FEMU_KMIP_T_ENC_KEY_INFO);
+    femu_kmip_put_text(e, FEMU_KMIP_T_UNIQUE_ID, KQ_KEK1_UID,
+                       strlen(KQ_KEK1_UID));
+    femu_kmip_open(e, FEMU_KMIP_T_CRYPTO_PARAMS);
+    femu_kmip_put_enum(e, FEMU_KMIP_T_CRYPTO_ALG, 3);
+    femu_kmip_put_enum(e, FEMU_KMIP_T_BLOCK_MODE, 0x0D);
+    femu_kmip_close(e);
+    femu_kmip_close(e);
+    femu_kmip_close(e);
+    femu_kmip_close(e);
+    femu_kmip_close(e);
+    femu_kmip_close(e);
+    femu_kmip_close(e);
+}
+
+/*
+ * Import the MEK @seed into tag @tag of namespace @ns: two halves, each
+ * 32 bytes from @seed, wrapped by KEK1 (bytes 00h to 1Fh). Returns the
+ * Result Reason of the pair, 0 on success.
+ */
+static uint32_t kq_mek(FemuCtrlState *c, QTestState *qts, uint64_t buf,
+                       uint32_t ns, uint32_t tag, uint8_t seed)
+{
+    uint8_t kek[32];
+    uint8_t key[32];
+    uint8_t msg[2048];
+    uint32_t rs[2] = { 0, 0 };
+    KqHalf h[2];
+    FemuKmipEnc e;
+    int i;
+    int j;
+
+    for (i = 0; i < 32; i++) {
+        kek[i] = i;
+    }
+    for (i = 0; i < 2; i++) {
+        h[i] = (KqHalf) { .ns = ns, .tag = tag };
+        snprintf(h[i].uid, sizeof(h[i].uid), "mek-%02x-%u-%u-%d", seed, ns,
+                 tag, i);
+        for (j = 0; j < 32; j++) {
+            key[j] = seed * 0x3B + i * 0x71 + j;
+        }
+        g_assert_true(femu_aes_kw_wrap(kek, 32, key, 32, h[i].wrapped));
+    }
+    h[0].link = 0x10B;
+    h[0].linked = h[1].uid;
+    h[1].link = 0x10A;
+    h[1].linked = h[0].uid;
+
+    femu_kmip_enc_init(&e, msg, sizeof(msg) - 20);
+    femu_kmip_open(&e, FEMU_KMIP_T_REQ_MESSAGE);
+    femu_kmip_open(&e, FEMU_KMIP_T_REQ_HEADER);
+    femu_kmip_open(&e, FEMU_KMIP_T_PROTO_VERSION);
+    femu_kmip_put_int(&e, FEMU_KMIP_T_PROTO_MAJOR, 2);
+    femu_kmip_put_int(&e, FEMU_KMIP_T_PROTO_MINOR, 1);
+    femu_kmip_close(&e);
+    femu_kmip_put_int(&e, FEMU_KMIP_T_BATCH_COUNT, 2);
+    femu_kmip_close(&e);
+    kq_half(&e, 1, &h[0]);
+    kq_half(&e, 2, &h[1]);
+    femu_kmip_close(&e);
+    g_assert_false(e.overflow);
+    g_assert_cmpint(kq_xchg(c, qts, buf, msg, e.len, rs), ==, 2);
+    g_assert_cmphex(rs[0], ==, rs[1]);
+    return rs[0];
+}
+
+/* KEK1 as plaintext into row 1 (AN 3.4.2.2) */
+static void kq_kek1(FemuCtrlState *c, QTestState *qts, uint64_t buf)
+{
+    uint32_t rs[1];
+
+    g_assert_cmpint(kq_xchg(c, qts, buf, an_kek_plain_req,
+                            sizeof(an_kek_plain_req), rs), ==, 1);
+    g_assert_cmphex(rs[0], ==, 0);
+}
+
+/*
+ * One 4 KiB I/O on namespace 1 with CETYPE @cetype and KEYTAG @tag.
+ * Returns the full status (SC, SCT and DNR).
+ */
+static uint16_t kq_io(FemuCtrlState *c, uint8_t opc, uint64_t slba,
+                      uint64_t data, uint8_t cetype, uint16_t tag)
+{
+    NvmeCmd cmd = { 0 };
+
+    cmd.opcode = opc;
+    cmd.nsid = cpu_to_le32(1);
+    cmd.dptr.prp1 = cpu_to_le64(data);
+    cmd.cdw10 = cpu_to_le32((uint32_t)slba);
+    cmd.cdw11 = cpu_to_le32((uint32_t)(slba >> 32));
+    cmd.cdw12 = cpu_to_le32((FEMU_DATA_SIZE / 512 - 1) |
+                            (uint32_t)(cetype & 0xf) << 16);
+    if (cetype) {
+        cmd.cdw13 = cpu_to_le32(tag);
+    }
+    femu_io(c, &cmd);
+    return femu_io_status & 0xc7ff;
+}
+
+/* Write Zeroes of 4 KiB at @slba with @tag, Deallocate when @deac */
+static uint16_t kq_wz(FemuCtrlState *c, uint64_t slba, uint16_t tag,
+                      bool deac)
+{
+    NvmeCmd cmd = { 0 };
+
+    cmd.opcode = NVME_CMD_WRITE_ZEROES;
+    cmd.nsid = cpu_to_le32(1);
+    cmd.cdw10 = cpu_to_le32((uint32_t)slba);
+    cmd.cdw12 = cpu_to_le32((FEMU_DATA_SIZE / 512 - 1) | 1u << 16 |
+                            (deac ? 1u << 25 : 0));
+    cmd.cdw13 = cpu_to_le32(tag);
+    femu_io(c, &cmd);
+    return femu_io_status & 0xc7ff;
+}
+
+/*
+ * Clear Single MEK (@code 3) or Clear All MEKs (@code 4) on namespace
+ * @nsid (KPIO SSC 3.2.4, 3.2.5). Returns the payload status.
+ */
+static uint32_t kq_clear(FemuCtrlState *c, QTestState *qts, uint64_t buf,
+                         uint32_t code, uint32_t nsid, uint16_t tag)
+{
+    NvmeCmd cmd = { 0 };
+    uint8_t m[32] = { 0 };
+
+    stl_be_p(m, (uint32_t)KQ_COMID_KMIP << 16);
+    stl_be_p(m + 4, code);
+    m[8] = tag >> 8;
+    m[9] = tag;
+    qtest_memwrite(qts, buf, m, 16);
+    cmd.opcode = 0x81;
+    cmd.nsid = cpu_to_le32(nsid);
+    cmd.dptr.prp1 = cpu_to_le64(buf);
+    cmd.cdw10 = cpu_to_le32(2u << 24 | (uint32_t)KQ_COMID_KMIP << 8);
+    cmd.cdw11 = cpu_to_le32(16);
+    g_assert_cmphex(femu_admin(c, &cmd), ==, NVME_SUCCESS);
+    qtest_memset(qts, buf, 0, sizeof(m));
+    g_assert_cmphex(femu_sec(c, false, 2, KQ_COMID_KMIP, buf, sizeof(m)), ==,
+                    NVME_SUCCESS);
+    qtest_memread(qts, buf, m, sizeof(m));
+    g_assert_cmpuint(femu_be32(m + 4), ==, code);
+    g_assert_cmpuint((m[10] << 8) | m[11], ==, 4);
+    return femu_be32(m + 12);
+}
+
+/* write 4 KiB of @v at @slba with @tag */
+static void kq_fill(FemuCtrlState *c, QTestState *qts, uint64_t io,
+                    uint64_t slba, uint16_t tag, uint8_t v)
+{
+    qtest_memset(qts, io, v, FEMU_DATA_SIZE);
+    g_assert_cmphex(kq_io(c, NVME_CMD_WRITE, slba, io, 1, tag), ==, 0);
+}
+
+/* read 4 KiB at @slba with @tag into @got */
+static void kq_get(FemuCtrlState *c, QTestState *qts, uint64_t io,
+                   uint64_t slba, uint16_t tag, uint8_t *got)
+{
+    qtest_memset(qts, io, 0x5A, FEMU_DATA_SIZE);
+    g_assert_cmphex(kq_io(c, NVME_CMD_READ, slba, io, 1, tag), ==, 0);
+    qtest_memread(qts, io, got, FEMU_DATA_SIZE);
+}
+
+static bool kq_all(const uint8_t *p, uint8_t v)
+{
+    for (int i = 0; i < FEMU_DATA_SIZE; i++) {
+        if (p[i] != v) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/*
+ * The host flow (matrix H1, H2, H5, H6): own, KEK1, an MEK in tag 1,
+ * write, read with the right tag and another, Clear, then the same MEK
+ * again gives the old bytes back.
+ */
+void femu_test_kpio_flow(void *obj, void *data, QGuestAllocator *alloc)
+{
+    QFemu *femu = obj;
+    QTestState *qts = femu->dev.bus->qts;
+    FemuCtrlState c = { 0 };
+    uint64_t buf = guest_alloc(alloc, 8192);
+    uint64_t io = guest_alloc(alloc, FEMU_DATA_SIZE);
+    uint8_t a[FEMU_DATA_SIZE];
+    uint8_t b[FEMU_DATA_SIZE];
+
+    kq_msid = "FEMU-MSID-kpio";
+    femu_enable(&c, &femu->dev, alloc);
+    femu_create_io_queues(&c);
+    kq_own(&c, qts, buf, 4);
+    kq_kek1(&c, qts, buf);
+    g_assert_cmphex(kq_mek(&c, qts, buf, 1, 1, 0x11), ==, 0);
+    g_assert_cmphex(kq_mek(&c, qts, buf, 1, 2, 0x22), ==, 0);
+
+    kq_fill(&c, qts, io, 64, 1, 0xA5);
+    kq_get(&c, qts, io, 64, 1, a);
+    g_assert_true(kq_all(a, 0xA5));
+    /* another key: other bytes, the same on each read */
+    kq_get(&c, qts, io, 64, 2, a);
+    g_assert_false(kq_all(a, 0xA5));
+    kq_get(&c, qts, io, 64, 2, b);
+    g_assert_cmpmem(a, sizeof(a), b, sizeof(b));
+
+    /* Clear Single MEK: the tag is empty, the data stays */
+    g_assert_cmpuint(kq_clear(&c, qts, buf, 3, 1, 1), ==, 0);
+    g_assert_cmphex(kq_io(&c, NVME_CMD_READ, 64, io, 1, 1), ==,
+                    NVME_INVALID_KEY_TAG | NVME_DNR);
+    /* the same MEK in another tag reads the old bytes */
+    g_assert_cmphex(kq_mek(&c, qts, buf, 1, 3, 0x11), ==, 0);
+    kq_get(&c, qts, io, 64, 3, a);
+    g_assert_true(kq_all(a, 0xA5));
+    /* Clear All MEKs empties every tag */
+    g_assert_cmpuint(kq_clear(&c, qts, buf, 4, 1, 0), ==, 0);
+    g_assert_cmphex(kq_io(&c, NVME_CMD_READ, 64, io, 1, 3), ==,
+                    NVME_INVALID_KEY_TAG | NVME_DNR);
+    g_assert_cmphex(kq_io(&c, NVME_CMD_READ, 64, io, 1, 2), ==,
+                    NVME_INVALID_KEY_TAG | NVME_DNR);
+}
+
+/* the Identify Key Per I/O fields (matrix F1 to F3) */
+static void kq_id(FemuCtrlState *c, QTestState *qts, uint64_t buf,
+                  uint8_t ns81, uint8_t ns15, uint16_t maxkt)
+{
+    g_assert_cmphex(femu_identify(c, 0, 1, 0, buf), ==, 0);
+    g_assert_cmphex(qtest_readb(qts, buf + 358), ==, 0x1);
+    g_assert_cmphex(femu_identify(c, 0, 6, 0, buf), ==, 0);
+    g_assert_cmphex(qtest_readb(qts, buf + 16), ==, 0x1);
+    g_assert_cmphex(femu_identify(c, 1, 0, 0, buf), ==, 0);
+    g_assert_cmphex(qtest_readb(qts, buf + 81), ==, ns81);
+    g_assert_cmphex(qtest_readl(qts, buf + 84), ==, 0);
+    g_assert_cmphex(femu_identify(c, 1, 8, 0, buf), ==, 0);
+    g_assert_cmphex(qtest_readb(qts, buf + 15), ==, ns15);
+    g_assert_cmphex(qtest_readw(qts, buf + 16), ==, maxkt);
+}
+
+/*
+ * The command rules (matrix G, H): tag checks, the opcodes KPIO takes
+ * away, Compare, Verify, Write Zeroes and Format.
+ */
+void femu_test_kpio_rules(void *obj, void *data, QGuestAllocator *alloc)
+{
+    QFemu *femu = obj;
+    QTestState *qts = femu->dev.bus->qts;
+    FemuCtrlState c = { 0 };
+    uint64_t buf = guest_alloc(alloc, 8192);
+    uint64_t io = guest_alloc(alloc, FEMU_DATA_SIZE);
+    uint8_t a[FEMU_DATA_SIZE];
+    NvmeCmd cmd = { 0 };
+
+    kq_msid = "FEMU-MSID-kpio-r";
+    femu_enable(&c, &femu->dev, alloc);
+    femu_create_io_queues(&c);
+
+    /* not managed yet: CETYPE 0 only */
+    kq_id(&c, qts, buf, 0x2, 0x2, 0);
+    qtest_memset(qts, io, 0x3C, FEMU_DATA_SIZE);
+    g_assert_cmphex(kq_io(&c, NVME_CMD_WRITE, 8, io, 0, 0), ==, 0);
+    g_assert_cmphex(kq_io(&c, NVME_CMD_WRITE, 8, io, 1, 0), ==,
+                    NVME_INVALID_FIELD | NVME_DNR);
+
+    /* oncs=415 asks for Copy and Write Uncorrectable; kpio drops both */
+    g_assert_cmphex(femu_identify(&c, 0, 1, 0, buf), ==, 0);
+    g_assert_cmphex(qtest_readw(qts, buf + 520) & 0x102, ==, 0);
+    g_assert_cmphex(qtest_readw(qts, buf + 520) & 0x89, ==, 0x89);
+    g_assert_cmphex(qtest_readl(qts, buf + 328), ==, 0);
+    cmd.opcode = NVME_CMD_WRITE_UNCOR;
+    cmd.nsid = cpu_to_le32(1);
+    femu_io(&c, &cmd);
+    g_assert_cmphex(femu_io_status & 0x7ff, ==, NVME_INVALID_OPCODE);
+    g_assert_cmphex(femu_sanitize(&c, 2), ==, NVME_INVALID_OPCODE);
+    /* crypto_mbps sets CRYES: an unmanaged namespace takes SES 2h */
+    g_assert_cmphex(femu_format_dw10(&c, 2u << 9), ==, 0);
+
+    kq_own(&c, qts, buf, 4);
+    kq_kek1(&c, qts, buf);
+    g_assert_cmphex(kq_mek(&c, qts, buf, 1, 1, 0x11), ==, 0);
+    g_assert_cmphex(kq_mek(&c, qts, buf, 1, 2, 0x22), ==, 0);
+    kq_id(&c, qts, buf, 0x3, 0x3, 3);
+
+    /* CETYPE: 1h only; KEYTAG: below the count, with an MEK */
+    g_assert_cmphex(kq_io(&c, NVME_CMD_WRITE, 8, io, 0, 0), ==,
+                    NVME_INVALID_FIELD | NVME_DNR);
+    g_assert_cmphex(kq_io(&c, NVME_CMD_WRITE, 8, io, 2, 1), ==,
+                    NVME_INVALID_FIELD | NVME_DNR);
+    g_assert_cmphex(kq_io(&c, NVME_CMD_READ, 8, io, 0xf, 1), ==,
+                    NVME_INVALID_FIELD | NVME_DNR);
+    g_assert_cmphex(kq_io(&c, NVME_CMD_WRITE, 8, io, 1, 0), ==,
+                    NVME_INVALID_KEY_TAG | NVME_DNR);
+    g_assert_cmphex(kq_io(&c, NVME_CMD_WRITE, 8, io, 1, 4), ==,
+                    NVME_INVALID_KEY_TAG | NVME_DNR);
+    g_assert_cmphex(kq_io(&c, NVME_CMD_VERIFY, 8, io, 1, 3), ==,
+                    NVME_INVALID_KEY_TAG | NVME_DNR);
+    g_assert_cmphex(kq_io(&c, NVME_CMD_VERIFY, 8, io, 1, 1), ==, 0);
+    /* data of the time before Managed has key id 0: it reads as zeros */
+    kq_get(&c, qts, io, 8, 1, a);
+    g_assert_true(kq_all(a, 0));
+
+    /* Compare: no data to the host; the other key does not match */
+    kq_fill(&c, qts, io, 64, 1, 0xA5);
+    g_assert_cmphex(kq_io(&c, NVME_CMD_COMPARE, 64, io, 1, 1), ==, 0);
+    qtest_memread(qts, io, a, sizeof(a));
+    g_assert_true(kq_all(a, 0xA5));
+    g_assert_cmphex(kq_io(&c, NVME_CMD_COMPARE, 64, io, 1, 2), ==,
+                    NVME_CMP_FAILURE | NVME_DNR);
+    qtest_memread(qts, io, a, sizeof(a));
+    g_assert_true(kq_all(a, 0xA5));
+
+    /* Write Zeroes keeps the key id; Deallocate clears it */
+    g_assert_cmphex(kq_wz(&c, 64, 1, false), ==, 0);
+    kq_get(&c, qts, io, 64, 1, a);
+    g_assert_true(kq_all(a, 0));
+    kq_get(&c, qts, io, 64, 2, a);
+    g_assert_false(kq_all(a, 0));
+    g_assert_cmphex(kq_wz(&c, 64, 1, true), ==, 0);
+    kq_get(&c, qts, io, 64, 2, a);
+    g_assert_true(kq_all(a, 0));
+    g_assert_cmphex(kq_wz(&c, 64, 4, false), ==,
+                    NVME_INVALID_KEY_TAG | NVME_DNR);
+
+    /* Format: no cryptographic erase; a user data erase keeps the slots */
+    kq_fill(&c, qts, io, 64, 2, 0x77);
+    g_assert_cmphex(femu_format_dw10(&c, 2u << 9), ==, NVME_INVALID_FORMAT);
+    kq_get(&c, qts, io, 64, 2, a);
+    g_assert_true(kq_all(a, 0x77));
+    g_assert_cmphex(femu_format_dw10(&c, 1u << 9), ==, 0);
+    /* key id 0 after the Format: zeros with each key */
+    kq_get(&c, qts, io, 64, 2, a);
+    g_assert_true(kq_all(a, 0));
+    kq_get(&c, qts, io, 64, 1, a);
+    g_assert_true(kq_all(a, 0));
+    kq_fill(&c, qts, io, 64, 2, 0x78);
+    kq_get(&c, qts, io, 64, 2, a);
+    g_assert_true(kq_all(a, 0x78));
+    kq_get(&c, qts, io, 64, 1, a);
+    g_assert_false(kq_all(a, 0x78));
+}
+
+/* kpio refuses the configurations it does not support yet */
+void femu_test_kpio_refused(void *obj, void *data, QGuestAllocator *alloc)
+{
+    QFemu *femu = obj;
+    QTestState *qts = femu->dev.bus->qts;
+    const struct {
+        const char *opts;
+        const char *msg;
+    } cases[] = {
+        { "'kpio':true", NULL },
+        { "'kpio':true,'x-opal':true", "x-opal" },
+        { "'kpio':true,'kpio_tags':0", "kpio_tags" },
+        { "'kpio':true,'kpio_tags':1025", "kpio_tags" },
+        { "'kpio':true,'femu_mode':1", "a mode other than NoSSD" },
+        { "'kpio':true,'fused_cw':true", "fused_cw" },
+        { "'kpio':true,'streams':true,'streams.max':4", "streams" },
+    };
+
+    for (int i = 0; i < ARRAY_SIZE(cases); i++) {
+        g_autofree char *cmd = NULL;
+        QDict *rsp;
+
+        cmd = g_strdup_printf("{'execute':'device_add','arguments':{"
+                              "'driver':'femu','id':'kpr%d','addr':'%d',"
+                              "'devsz_mb':2,%s}}", i, 5 + i, cases[i].opts);
+        rsp = qtest_qmp(qts, "%p", qobject_from_json(cmd, NULL));
+        if (!cases[i].msg) {
+            g_assert_false(qdict_haskey(rsp, "error"));
+        } else {
+            const char *desc;
+
+            g_assert_true(qdict_haskey(rsp, "error"));
+            desc = qdict_get_str(qdict_get_qdict(rsp, "error"), "desc");
+            g_test_message("%s: %s", cases[i].opts, desc);
+            g_assert_nonnull(strstr(desc, cases[i].msg));
+        }
+        qobject_unref(rsp);
+    }
+    qos_invalidate_command_line();
+}

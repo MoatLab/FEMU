@@ -1,0 +1,94 @@
+# TCG Key Per I/O (kpio)
+
+`kpio=on` makes FEMU answer as a TCG Key Per I/O drive (KPIO SSC 1.00).
+The host injects media encryption keys (MEKs) and names one of them in
+each I/O command. The feature is off by default. It is not yet
+conformant, so do not use it to certify host software.
+
+FEMU encrypts no data. Each logical block keeps the key id of the MEK
+that wrote it. A read with another MEK returns other bytes.
+
+## What it models
+
+```
+ host (KMIP client, nvme-cli)
+   | Security Send / Receive
+   |   SECP 01h: Admin SP, KPIO SP (tables, sessions)
+   |   SECP 02h: Clear Single MEK, Clear All MEKs
+   |   SECP 03h: KMIP 2.1 Import, Query (ComID 0801h)
+   v
+ TPer
+   |-- Admin SP:  MSID, SID, PSID, Activate, Revert
+   `-- KPIO SP:   KeyTagAllocation (Managed, count, allowed KEKs),
+                  KEK table, MEK slots per key tag
+                        |
+                        | key view (copy, published while I/O is stopped)
+                        v
+ I/O path: Read, Write, Write Zeroes, Compare, Verify
+           CDW12 bits 19:16 CETYPE (1h: key tag), CDW13 bits 15:0 KEYTAG
+```
+
+- One namespace, on NoSSD, without metadata or PI.
+- MSID and PSID are `FEMU-MSID-` and `FEMU-PSID-` plus the serial.
+- `kpio_tags` sets the key tags of the namespace (16 by default).
+- MEKs come in as AES-256-XTS pairs, wrapped by a KEK with AES key wrap.
+
+## Host flow
+
+1. Open a SID session to the Admin SP and Activate the KPIO SP.
+2. Open an Admin1 session to the KPIO SP.
+3. Set Managed True in KeyTagAllocation row 1.
+4. Set the key tag count and the allowed KEKs of that row.
+5. Import a KEK, then MEK pairs wrapped by that KEK (SECP 03h).
+6. Send I/O with CETYPE 1h and the key tag of an MEK.
+
+## Command rules
+
+| Namespace | CETYPE | KEYTAG | Result |
+| --- | --- | --- | --- |
+| not managed | 0h | any | normal command |
+| not managed | other | any | Invalid Field, DNR |
+| managed | 1h | below the count, with an MEK | command runs with that MEK |
+| managed | 1h | no MEK, or not below the count | Invalid Key Tag (25h), DNR |
+| managed | 0h, 2h to Fh | any | Invalid Field, DNR |
+
+```
+ Read LBA x with key k
+   key id of x == 0 --> zeros (deallocated)
+   key id of x == k --> stored bytes
+   else             --> a stable stream, unlike the stored bytes
+```
+
+Write Zeroes keeps the key id of its key tag. With Deallocate, the
+blocks get key id 0. Compare moves no data to the host. A Compare with
+another key reports a Compare Failure.
+
+## What kpio changes
+
+| Item | Change |
+| --- | --- |
+| Identify Controller byte 358 | KPIOS set |
+| Identify CNS 06h byte 16 | KPIOCAP: KPIOS set |
+| Identify Namespace byte 81 | KPIOSNS set; KPIOENS while Managed |
+| Identify CNS 08h bytes 15 to 17 | KPIOS byte; MAXKT while Managed |
+| ONCS | Copy and Write Uncorrectable off |
+| Sanitize | not supported (SANICAP 0) |
+| Format NVM | SES 2h refused while Managed; SES 0h and 1h keep the MEKs |
+
+## Refused configurations
+
+FEMU refuses `kpio=on` with each of these:
+
+- `x-opal`, a femu-subsys or CXL.
+- A mode other than NoSSD, or more than one namespace.
+- Metadata, PI, `ns_mgmt`, `power_loss`, `sanitize_ns`, `ns_wp` or
+  `persist_file`.
+- `fused_cw`, `sanitize_ops` or `streams`.
+- A namespace above 32 GiB.
+
+## Example
+
+<!-- femu-example: kpio -->
+```
+-device femu,femu_mode=2,devsz_mb=1024,kpio=on,kpio_tags=16,serial=kp1
+```

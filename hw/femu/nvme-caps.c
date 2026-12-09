@@ -193,7 +193,7 @@ uint32_t nvme_admin_effects(FemuCtrl *n, uint8_t opc)
         return n->lockdown ? NVME_CMD_EFF_CSUPP : 0;
     case NVME_ADM_CMD_SECURITY_SEND:
     case NVME_ADM_CMD_SECURITY_RECV:
-        return n->opal ? NVME_CMD_EFF_CSUPP : 0;
+        return n->opal || n->kpio ? NVME_CMD_EFF_CSUPP : 0;
     case NVME_ADM_CMD_ACTIVATE_FW:
         /* an activation changes FR in Identify Controller */
         return n->fw_slots > 1 ? NVME_CMD_EFF_CSUPP | NVME_CMD_EFF_CCC : 0;
@@ -559,6 +559,8 @@ void nvme_caps_id_ctrl(FemuCtrl *n, NvmeIdCtrl *id)
     }
     id->lpa = lpa;
     /* block erase; with sanitize_ops crypto erase and overwrite too */
+    /* Key Per I/O on each namespace alone: KPIOS 1, KPIOSC 0 */
+    id->kpioc = n->kpio ? 0x1 : 0;
     id->sanicap = cpu_to_le32(nvme_admin_effects(n, NVME_ADM_CMD_SANITIZE) ?
                               1 << 1 | (n->sanitize_ops ? 1 << 0 | 1 << 2 :
                                         0) : 0);

@@ -99,7 +99,7 @@ DEVICES = [
                     "plm_ndwin_ms", "plm_ndwin_min_ms", "plm_ndwin_lines",
                     "plm_ndwin_gc_us",
                     "shared_ftl",
-                    "x-opal", "x-opal-mpa",
+                    "x-opal", "x-opal-mpa", "kpio", "kpio_tags",
                 ],
             },
             {

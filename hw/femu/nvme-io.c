@@ -625,6 +625,7 @@ static inline void nvme_req_start(FemuCtrl *n, NvmeRequest *req,
     }
     req->link_early = false;
     req->opal_synth = false;
+    req->kpio_kid = 0;
     req->t_handoff = 0;
     req->t_return = 0;
     req->cqe.cid = cmd->cid;
@@ -3158,7 +3159,9 @@ static uint16_t nvme_write_zeros(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
         req->write_data = g_malloc0((size_t)nlb << ns->lbaf.lbads);
         req->slba = slba;
     } else {
-        nvme_zero_range(n, ns, slba, nlb, FEMU_ZERO_WRITTEN);
+        /* kpio: the key id the admission took (femu_kpio_io) */
+        nvme_zero_range_kid(n, ns, slba, nlb, FEMU_ZERO_WRITTEN,
+                            req->kpio_kid);
     }
     /* HBMW counts every Write Zeroes, the Deallocate bit or not (4.1.4.6) */
     nvme_fdp_host_write(n, ns, req->fdp_dtype, req->fdp_dspec, nlb, !deac);
@@ -3834,10 +3837,18 @@ static uint16_t nvme_io_cmd(FemuCtrl *n, NvmeCmd *cmd, NvmeRequest *req)
         }
     }
     /* x-opal: the locking ranges and the MBR shadow (SIIS 6.7) */
-    if (unlikely(n->opal_tper)) {
+    if (unlikely(n->opal)) {
         uint16_t status;
 
         if (femu_opal_io(n, ns, cmd, req, &status)) {
+            return status;
+        }
+    }
+    /* kpio: the key tag of each I/O (Base 8.1.14) */
+    if (unlikely(n->kpio_view)) {
+        uint16_t status;
+
+        if (femu_kpio_io(n, ns, cmd, req, &status)) {
             return status;
         }
     }

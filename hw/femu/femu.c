@@ -2160,6 +2160,7 @@ static void nvme_ns_release(FemuCtrl *n, NvmeNamespace *ns)
     g_free(ns->uncorrectable);
     g_free(ns->lost);
     g_clear_pointer(&ns->sdc, g_free);
+    g_clear_pointer(&ns->kpio_kid, g_free);
     g_free(ns->mdata);
     ns->util = ns->uncorrectable = ns->lost = NULL;
     ns->mdata = NULL;
@@ -2207,7 +2208,8 @@ void nvme_ns_mem_maps(NvmeNamespace *ns, uint64_t blks)
     uint64_t one = BITS_TO_LONGS(blks) * sizeof(unsigned long);
     uint64_t now = one * (!!ns->util + !!ns->uncorrectable + !!ns->lost +
                           !!ns->sdc) +
-                   (ns->mdata ? ns->mdata_len : 0);
+                   (ns->mdata ? ns->mdata_len : 0) +
+                   (ns->kpio_kid ? blks * sizeof(uint64_t) : 0);
 
     femu_mem_resize(&ns->mem, FEMU_MEM_OTHER, ns->mem_maps, now);
     ns->mem_maps = now;
@@ -2242,7 +2244,8 @@ static int nvme_init_namespace(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
     if (!femu_mem_take(&n->budget,
                        BITS_TO_LONGS(num_blks) * sizeof(unsigned long) *
                        (2 + !!n->bb_params.rain_loss + !!n->sdc) +
-                       num_blks * le16_to_cpu(id_ns->lbaf[lba_index].ms),
+                       num_blks * le16_to_cpu(id_ns->lbaf[lba_index].ms) +
+                       (n->kpio ? num_blks * sizeof(uint64_t) : 0),
                        "namespace bitmaps and metadata")) {
         femu_mem_budget_error(&n->budget, errp);
         return -1;
@@ -2252,8 +2255,12 @@ static int nvme_init_namespace(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
     if (n->bb_params.rain_loss) {
         ns->lost = g_try_new0(unsigned long, BITS_TO_LONGS(num_blks));
     }
+    if (n->kpio) {
+        ns->kpio_kid = g_try_new0(uint64_t, num_blks);
+    }
     if ((num_blks && (!ns->util || !ns->uncorrectable ||
-                      (n->bb_params.rain_loss && !ns->lost))) ||
+                      (n->bb_params.rain_loss && !ns->lost) ||
+                      (n->kpio && !ns->kpio_kid))) ||
         !femu_sdc_ns_alloc(ns, num_blks)) {
         error_setg(errp, "cannot allocate namespace bitmaps");
         return -1;
@@ -5200,6 +5207,17 @@ static bool femu_fw_resolve(FemuCtrl *n, Error **errp)
         error_setg(errp, "x-opal-mpa needs x-opal");
         return false;
     }
+    /* one TCG SP family per device, and one TPer per controller */
+    if (n->kpio && (n->opal || n->subsys || n->cxl_dev)) {
+        error_setg(errp, "kpio does not work with x-opal, a femu-subsys or "
+                   "a CXL device yet");
+        return false;
+    }
+    if (n->kpio && (!n->kpio_tags || n->kpio_tags > FEMU_OPAL_KPIO_TAGS)) {
+        error_setg(errp, "kpio_tags must be between 1 and %d",
+                   FEMU_OPAL_KPIO_TAGS);
+        return false;
+    }
     if (n->fw_slots > 1 && (n->subsys || n->cxl_dev)) {
         error_setg(errp, "fw_slots above 1%s does not work with a femu-subsys "
                    "or a CXL device yet", n->ocp ? " (ocp needs 3)" : "");
@@ -5288,6 +5306,8 @@ static bool femu_opal_config_check(FemuCtrl *n, Error **errp)
         why = "more than one namespace";
     } else if (n->namespace_modes) {
         why = "namespace_modes";
+    } else if (n->kpio && (CSD(n) || ns->femu_mode != FEMU_NOSSD_MODE)) {
+        why = "a mode other than NoSSD";
     } else if (CSD(n) || (ns->femu_mode != FEMU_NOSSD_MODE &&
                           ns->femu_mode != FEMU_BBSSD_MODE)) {
         why = "a mode other than NoSSD or bbssd";
@@ -5306,9 +5326,20 @@ static bool femu_opal_config_check(FemuCtrl *n, Error **errp)
         why = "ns_wp";
     } else if (n->persist_file) {
         why = "persist_file";
+    } else if (n->kpio && n->fused_cw) {
+        why = "fused_cw";
+    } else if (n->kpio && n->sanitize_ops) {
+        why = "sanitize_ops";
+    } else if (n->kpio && n->streams) {
+        why = "streams";
+    } else if (n->kpio && (ns->size >> BDRV_SECTOR_BITS) >
+               (512ull << 20) / sizeof(uint64_t)) {
+        /* one key id per block, at the smallest (512 B) format too */
+        why = "a namespace above 32 GiB";
     }
     if (why) {
-        error_setg(errp, "x-opal does not work with %s yet", why);
+        error_setg(errp, "%s does not work with %s yet",
+                   n->kpio ? "kpio" : "x-opal", why);
         return false;
     }
     return true;
@@ -5757,14 +5788,25 @@ static void femu_realize_steps(PCIDevice *pci_dev, Error **errp)
      * a managed bbssd namespace reads OACS to pick its addressing, and the
      * shared storage object copies these fields.
      */
+    /*
+     * kpio: Copy and Write Uncorrectable write data with no key id, so
+     * they are off (dispatch, effects and Identify all read n->oncs).
+     */
+    if (n->kpio) {
+        n->oncs &= ~(NVME_ONCS_WRITE_UNCORR | NVME_ONCS_COPY);
+    }
     nvme_caps_id_ctrl(n, &n->id_ctrl);
-    if (n->opal) {
+    if (n->opal || n->kpio) {
         NvmeNamespace *ns = nvme_ns_allocated(n, 1);
         FemuOpalCfg cfg = {
             .lba_size = ns ? NVME_ID_NS_LBADS_BYTES(ns) : 512,
             .admins = 4,
             .users = 8,
             .mpa = n->opal_mpa,
+            .kpio = n->kpio,
+            .kpio_tags = n->kpio_tags,
+            .kpio_rows = 1,
+            .kpio_total = n->kpio_tags,
         };
 
         if (!femu_opal_config_check(n, errp)) {
@@ -6298,6 +6340,8 @@ static const Property femu_props[] = {
     DEFINE_PROP_BOOL("lockdown", FemuCtrl, lockdown, false),
     DEFINE_PROP_BOOL("x-opal", FemuCtrl, opal, false),
     DEFINE_PROP_BOOL("x-opal-mpa", FemuCtrl, opal_mpa, false),
+    DEFINE_PROP_BOOL("kpio", FemuCtrl, kpio, false),
+    DEFINE_PROP_UINT16("kpio_tags", FemuCtrl, kpio_tags, 16),
     DEFINE_PROP_BOOL("reservations", FemuCtrl, reservations, false),
     DEFINE_PROP_BOOL("power_states", FemuCtrl, power_states, false),
     DEFINE_PROP_BOOL("ana", FemuCtrl, ana, false),

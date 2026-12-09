@@ -17,8 +17,10 @@ bool femu_opal_test_power_cycle(FemuCtrl *n);
 bool femu_opal_quiet(FemuCtrl *n, bool *resume);
 void femu_opal_loud(FemuCtrl *n, bool resume);
 FemuOpalIf femu_opal_quiet_send(FemuCtrl *n, uint8_t secp, uint16_t spsp,
-                                const uint8_t *buf, uint32_t len,
-                                bool *timeout);
+                                uint32_t nsid, const uint8_t *buf,
+                                uint32_t len, bool *timeout);
+bool femu_kpio_io(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
+                  NvmeRequest *req, uint16_t *status);
 bool femu_opal_io(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
                   NvmeRequest *req, uint16_t *status);
 uint64_t femu_opal_synth_lat(NvmeRequest *req);

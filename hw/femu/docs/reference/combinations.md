@@ -487,6 +487,14 @@ own description allows. A message keeps its format directives (`%s`,
 
 - FEMU bbssd: iu_pages is 0 to 64, and above 1 not with buffer_size, streams, mp_program, end-of-life read-only or FDP
 
+## `kpio`
+
+- kpio does not work with x-opal, a femu-subsys or a CXL device yet
+
+## `kpio_tags`
+
+- kpio_tags must be between 1 and %d
+
 ## `kv_index`
 
 - FEMU kvssd: kv_index=lsm needs a page of at least %d bytes; the page is %d
@@ -1304,6 +1312,7 @@ own description allows. A message keeps its format directives (`%s`,
 - femu-subsys: memory limit: the FDP reclaim units and handles need %
 - fw_slots above 1%s does not work with a femu-subsys or a CXL device yet
 - io_causes is not supported with a femu-subsys (FDP), a CXL link or shared_ftl
+- kpio does not work with x-opal, a femu-subsys or a CXL device yet
 - lockdown does not work with a femu-subsys yet
 - ns_mgmt=on does not support subsys; use a standalone controller
 - ocp is not supported with a femu-subsys
