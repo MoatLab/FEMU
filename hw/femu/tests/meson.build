@@ -20,6 +20,7 @@ femu_unit_tests = {
   'test-femu-opal': files('unit/test-opal.c', '../femu-opal.c',
                           '../femu-hpke.c'),
   'test-femu-hpke': files('unit/test-hpke.c', '../femu-hpke.c'),
+  'test-femu-kmip': files('unit/test-kmip.c', '../femu-kmip.c'),
   'test-femu-tier-math': files('unit/test-tier-math.c'),
   'test-femu-rber-math': files('unit/test-rber-math.c'),
   'test-femu-gc-fw': files('unit/test-gc-fw.c', '../nand/nand-media.c'),
