@@ -143,10 +143,16 @@ typedef struct FemuOpalSp {
     uint8_t cert1[FEMU_OPAL_MPA_CERT_MAX];
 } FemuOpalSp;
 
+/* the SP a session is open to */
+typedef enum FemuOpalSpId {
+    FEMU_OPAL_SP_ADMIN = 0,
+    FEMU_OPAL_SP_LOCKING,
+} FemuOpalSpId;
+
 /* the one session (MaxSessions 1) */
 typedef struct FemuOpalSession {
     bool open;
-    bool locking;               /* the Locking SP, else the Admin SP */
+    FemuOpalSpId spid;
     bool write;
     uint32_t hsn;
     uint32_t tsn;

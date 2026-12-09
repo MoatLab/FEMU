@@ -662,12 +662,12 @@ static void femu_opal_properties(FemuOpal *o, const FemuOpalTok *t, int n,
 #define UID_ACE_CPIN_PSID_NOPIN 0x00000008000100E1ull
 
 /* the authority @uid names in the Admin SP or the Locking SP, or -1 */
-static int femu_opal_auth_index(bool locking, uint64_t uid)
+static int femu_opal_auth_index(FemuOpalSpId sp, uint64_t uid)
 {
     if (uid == UID_AU_ANYBODY) {
         return FEMU_OPAL_AU_ANYBODY;
     }
-    if (!locking) {
+    if (sp == FEMU_OPAL_SP_ADMIN) {
         switch (uid) {
         case UID_AU_SID:
             return FEMU_OPAL_AU_SID;
@@ -676,6 +676,9 @@ static int femu_opal_auth_index(bool locking, uint64_t uid)
         case UID_AU_ASP_ADMIN1:
             return FEMU_OPAL_AU_ASP_ADMIN1;
         }
+        return -1;
+    }
+    if (sp != FEMU_OPAL_SP_LOCKING) {
         return -1;
     }
     if (uid >= UID_AU_LSP_ADMIN(0) && uid <= UID_AU_LSP_ADMIN(3)) {
@@ -687,10 +690,11 @@ static int femu_opal_auth_index(bool locking, uint64_t uid)
     return -1;
 }
 
-static bool femu_opal_auth_class(bool locking, uint64_t uid)
+static bool femu_opal_auth_class(FemuOpalSpId sp, uint64_t uid)
 {
-    return uid == UID_AU_ADMINS || (!locking && uid == UID_AU_MAKERS) ||
-           (locking && uid == UID_AU_USERS);
+    return uid == UID_AU_ADMINS ||
+           (sp == FEMU_OPAL_SP_ADMIN && uid == UID_AU_MAKERS) ||
+           (sp == FEMU_OPAL_SP_LOCKING && uid == UID_AU_USERS);
 }
 
 /*
@@ -773,7 +777,7 @@ static void femu_opal_start_session(FemuOpal *o, const FemuOpalTok *t, int n)
     const FemuOpalTok *challenge = NULL;
     uint64_t sp;
     uint64_t auid = UID_AU_ANYBODY;
-    bool locking;
+    FemuOpalSpId spid;
     uint8_t st;
     int a;
     int i;
@@ -809,14 +813,15 @@ static void femu_opal_start_session(FemuOpal *o, const FemuOpalTok *t, int n)
         femu_opal_sync(o, t[0].val, 0, FEMU_OPAL_ST_INVALID_PARAMETER);
         return;
     }
-    locking = sp == UID_SP_LOCKING;
+    spid = sp == UID_SP_LOCKING ? FEMU_OPAL_SP_LOCKING : FEMU_OPAL_SP_ADMIN;
     /* no session to a Manufactured-Inactive SP (Opal 5.2.2.1) */
-    if (locking && o->sp.lsp_life != FEMU_OPAL_LIFE_MANUFACTURED) {
+    if (spid == FEMU_OPAL_SP_LOCKING &&
+        o->sp.lsp_life != FEMU_OPAL_LIFE_MANUFACTURED) {
         femu_opal_sync(o, t[0].val, 0, FEMU_OPAL_ST_FAIL);
         return;
     }
-    a = femu_opal_auth_index(locking, auid);
-    if (a < 0 || femu_opal_auth_class(locking, auid)) {
+    a = femu_opal_auth_index(spid, auid);
+    if (a < 0 || femu_opal_auth_class(spid, auid)) {
         femu_opal_sync(o, t[0].val, 0, FEMU_OPAL_ST_INVALID_PARAMETER);
         return;
     }
@@ -827,7 +832,7 @@ static void femu_opal_start_session(FemuOpal *o, const FemuOpalTok *t, int n)
     }
     memset(&o->s, 0, sizeof(o->s));
     o->s.open = true;
-    o->s.locking = locking;
+    o->s.spid = spid;
     o->s.write = t[2].val;
     o->s.hsn = t[0].val;
     o->s.tsn = o->next_tsn++;
@@ -1073,9 +1078,9 @@ static void femu_opal_get(FemuOpal *o, uint64_t uid, const FemuOpalTok *t,
     bool have_end = false;
     int i;
 
-    if (o->s.locking || !asp_object(uid) || n < 2 ||
+    if (o->s.spid != FEMU_OPAL_SP_ADMIN || !asp_object(uid) || n < 2 ||
         !tok_is(&t[0], TOK_SL) || !tok_is(&t[n - 1], TOK_EL)) {
-        r->status = o->s.locking || asp_object(uid) ?
+        r->status = o->s.spid != FEMU_OPAL_SP_ADMIN || asp_object(uid) ?
                     FEMU_OPAL_ST_INVALID_PARAMETER :
                     FEMU_OPAL_ST_NOT_AUTHORIZED;
         return;
@@ -1141,12 +1146,12 @@ static void femu_opal_set_into(FemuOpal *o, FemuOpalSp *next, uint64_t uid,
                                const FemuOpalTok *t, int n, FemuOpalReply *r)
 {
     int a = asp_cpin(uid);
-    int au = femu_opal_auth_index(false, uid);
+    int au = femu_opal_auth_index(FEMU_OPAL_SP_ADMIN, uid);
     uint32_t seen = 0;
     bool denied = false;
     int i;
 
-    if (o->s.locking || !asp_object(uid)) {
+    if (o->s.spid != FEMU_OPAL_SP_ADMIN || !asp_object(uid)) {
         r->status = FEMU_OPAL_ST_NOT_AUTHORIZED;
         return;
     }
@@ -1245,8 +1250,8 @@ static void femu_opal_authenticate(FemuOpal *o, const FemuOpalTok *t, int n,
         r->status = FEMU_OPAL_ST_INVALID_PARAMETER;
         return;
     }
-    a = femu_opal_auth_index(o->s.locking, auid);
-    if (a < 0 || femu_opal_auth_class(o->s.locking, auid)) {
+    a = femu_opal_auth_index(o->s.spid, auid);
+    if (a < 0 || femu_opal_auth_class(o->s.spid, auid)) {
         r->status = FEMU_OPAL_ST_INVALID_PARAMETER;
         return;
     }
@@ -1306,7 +1311,7 @@ static void femu_opal_next(FemuOpal *o, uint64_t table, const FemuOpalTok *t,
     int i;
     int k = 0;
 
-    if (o->s.locking) {
+    if (o->s.spid == FEMU_OPAL_SP_LOCKING) {
         rows = lrows;
         nrows = lsp_rows(o, table, lrows);
         if (!nrows) {
@@ -1386,7 +1391,7 @@ static void femu_opal_getacl(FemuOpal *o, const FemuOpalTok *t, int n,
     int k = 0;
     int i;
 
-    if (o->s.locking || n != 2 || !tok_uid(&t[0], &obj) ||
+    if (o->s.spid != FEMU_OPAL_SP_ADMIN || n != 2 || !tok_uid(&t[0], &obj) ||
         !tok_uid(&t[1], &m)) {
         r->status = FEMU_OPAL_ST_INVALID_PARAMETER;
         return;
@@ -1444,7 +1449,7 @@ static void femu_opal_getacl(FemuOpal *o, const FemuOpalTok *t, int n,
 static void femu_opal_activate(FemuOpal *o, uint64_t uid, int n,
                                FemuOpalReply *r)
 {
-    if (o->s.locking || uid != UID_SP_LOCKING) {
+    if (o->s.spid != FEMU_OPAL_SP_ADMIN || uid != UID_SP_LOCKING) {
         r->status = FEMU_OPAL_ST_NOT_AUTHORIZED;
         return;
     }
@@ -1480,7 +1485,8 @@ static bool femu_opal_revert(FemuOpal *o, uint64_t uid, int n,
 {
     bool sid = sess_has(o, FEMU_OPAL_AU_SID);
 
-    if (o->s.locking || (uid != UID_SP_ADMIN && uid != UID_SP_LOCKING)) {
+    if (o->s.spid != FEMU_OPAL_SP_ADMIN ||
+        (uid != UID_SP_ADMIN && uid != UID_SP_LOCKING)) {
         r->status = FEMU_OPAL_ST_NOT_AUTHORIZED;
         return false;
     }
@@ -1563,7 +1569,7 @@ static int femu_opal_method(FemuOpal *o, const FemuOpalTok *t, int n,
     }
     t += 4;
     n = end - 4;
-    if (o->s.locking) {
+    if (o->s.spid == FEMU_OPAL_SP_LOCKING) {
         switch (m) {
         case UID_M_GET:
             lsp_get(o, obj, t, n, r);
