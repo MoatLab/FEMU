@@ -39,6 +39,7 @@
 #define FEMU_OPAL_ST_NOT_AUTHORIZED     0x01
 #define FEMU_OPAL_ST_SP_BUSY            0x03
 #define FEMU_OPAL_ST_NO_SESSIONS        0x07
+#define FEMU_OPAL_ST_INSUFFICIENT_SPACE 0x09
 #define FEMU_OPAL_ST_INVALID_PARAMETER  0x0C
 #define FEMU_OPAL_ST_LOCKED_OUT         0x12
 #define FEMU_OPAL_ST_FAIL               0x3F
@@ -196,6 +197,24 @@ typedef enum FemuOpalSpId {
     FEMU_OPAL_SP_KPIO,
 } FemuOpalSpId;
 
+/*
+ * A KeyTagAllocation change that touches the MEK slots. A Set yields its
+ * entries in column order; a transaction applies them at commit.
+ */
+typedef enum FemuKpioEffKind {
+    FEMU_KPIO_MANAGED_ON,
+    FEMU_KPIO_MANAGED_OFF,
+    FEMU_KPIO_SHRINK,
+} FemuKpioEffKind;
+
+typedef struct FemuKpioEff {
+    uint8_t kind;
+    uint8_t row;
+    uint16_t count;             /* SHRINK: the new NumberOfKeyTags */
+} FemuKpioEff;
+
+#define FEMU_OPAL_KPIO_LOG      64
+
 /* the one session (MaxSessions 1) */
 typedef struct FemuOpalSession {
     bool open;
@@ -207,6 +226,8 @@ typedef struct FemuOpalSession {
     bool txn;                   /* a transaction is open */
     uint32_t txn_auth;
     FemuOpalSp txn_sp;
+    uint8_t nklog;              /* KPIO effect log of the transaction */
+    FemuKpioEff klog[FEMU_OPAL_KPIO_LOG];
 } FemuOpalSession;
 
 /*

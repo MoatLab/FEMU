@@ -55,13 +55,15 @@ static void kpio_factory(FemuOpal *o)
     k->ifl_lor = KPIO_LOR_POWER;
     k->drm = KPIO_DRM_BLOCK_ERASE;
     for (r = 0; r < o->cfg.kpio_rows; r++) {
-        k->kta[r].ntags = o->cfg.kpio_tags;
+        k->kta[r].ntags = MIN(o->cfg.kpio_tags,
+                              kpio_total(o) / o->cfg.kpio_rows);
         k->kek[r].lor = KPIO_LOR_POWER;
         k->kek[r].nallowed = 1;
         k->kek[r].allowed[0] = kpio_kek_uid(r);
     }
     for (int i = FEMU_OPAL_AU_LSP_ADMIN1; i < FEMU_OPAL_AU_COUNT; i++) {
         memset(&o->sp.au[i], 0, sizeof(o->sp.au[i]));
+        memset(&o->sp.au_cn[i], 0, sizeof(o->sp.au_cn[i]));
         o->tries[i] = 0;
     }
     o->sp.au[FEMU_OPAL_AU_LSP_ADMIN1].enabled = true;
@@ -143,4 +145,791 @@ static uint32_t kpio_level0_rest(const FemuOpal *o, uint8_t *d, uint8_t *p,
     put32(d, (p - d) - 4);
     memcpy(buf, d, MIN(cap, (uint32_t)(p - d)));
     return p - d;
+}
+
+/* ---- Key Per I/O SP tables (KPIO 4.3) ---- */
+
+#define UID_T_KTA           0x0000120100000000ull
+#define UID_KTA1            0x0000120100000001ull
+#define UID_T_KEK           0x0000120200000000ull
+#define UID_KEK_NULL        0x0000120200000001ull
+#define UID_KEK_PKI         0x0000120200000002ull
+#define UID_KEK1            0x0000120200010001ull
+#define UID_KPIOPOL         0x0000120300000001ull
+#define UID_KPIO_CPIN_ADMIN1 0x0000000B00010001ull
+
+/* KPIO SP ACEs (KPIO Table 51) */
+#define UID_ACE_ANYBODY_GET_CN  0x0000000800000003ull
+#define UID_ACE_ADMINS_SET_CN   0x0000000800000004ull
+#define UID_ACE_AUTH_GET_ALL    0x0000000800039000ull
+#define UID_ACE_CPIN_GET_NOPIN  0x000000080003A000ull
+#define UID_ACE_POL_SET         0x0000000800060001ull
+#define UID_ACE_POL_GET         0x0000000800060002ull
+#define UID_ACE_KTA_SET         0x0000000800061001ull
+#define UID_ACE_KTA_GET         0x0000000800061002ull
+#define UID_ACE_KEK_SET         0x0000000800062001ull
+#define UID_ACE_KEK_GET         0x0000000800062002ull
+
+/* the objects of the KPIO SP that FEMU keeps */
+typedef enum {
+    KO_NONE,
+    KO_POL,
+    KO_KTA,
+    KO_KEK,
+    KO_KEK_NULL,
+    KO_CPIN,
+    KO_AUTH,
+    KO_SPINFO,
+} KpioObj;
+
+#define BITS(lo, hi)    ((2u << (hi)) - (1u << (lo)))
+
+static int kpio_kta_row(const FemuOpal *o, uint64_t uid)
+{
+    return uid >= UID_KTA1 && uid - UID_KTA1 < o->cfg.kpio_rows ?
+           (int)(uid - UID_KTA1) : -1;
+}
+
+static int kpio_kek_row(const FemuOpal *o, uint64_t uid)
+{
+    return uid >= UID_KEK1 && uid - UID_KEK1 < o->cfg.kpio_rows ?
+           (int)(uid - UID_KEK1) : -1;
+}
+
+static KpioObj kpio_obj(const FemuOpal *o, uint64_t uid)
+{
+    if (uid == UID_KPIOPOL) {
+        return KO_POL;
+    }
+    if (kpio_kta_row(o, uid) >= 0) {
+        return KO_KTA;
+    }
+    if (kpio_kek_row(o, uid) >= 0) {
+        return KO_KEK;
+    }
+    switch (uid) {
+    case UID_KEK_NULL:
+        return KO_KEK_NULL;
+    case UID_KPIO_CPIN_ADMIN1:
+        return KO_CPIN;
+    case UID_AU_ANYBODY:
+    case UID_AU_ADMINS:
+    case UID_AU_LSP_ADMIN(0):
+        return KO_AUTH;
+    case UID_SPINFO:
+        return KO_SPINFO;
+    }
+    return KO_NONE;
+}
+
+static int kpio_maxcol(KpioObj k)
+{
+    static const int8_t max[] = {
+        [KO_NONE] = -1, [KO_POL] = 8, [KO_KTA] = 6, [KO_KEK] = 8,
+        [KO_KEK_NULL] = 8, [KO_CPIN] = 7, [KO_AUTH] = 18, [KO_SPINFO] = 6,
+    };
+    return max[k];
+}
+
+/*
+ * The ACL of method @m on @uid (KPIO Table 50) into @ace, and the columns
+ * the session may use in *@cols. Every ACE but the Anybody ones resolves
+ * to Admins, which only KPIO SP Admin1 is. Returns the ACE count.
+ */
+static int kpio_acl(FemuOpal *o, uint64_t uid, uint64_t m, uint64_t *ace,
+                    uint32_t *cols)
+{
+    bool admins = sess_has(o, FEMU_OPAL_AU_LSP_ADMIN1);
+    uint32_t c = 0;
+    int k = 0;
+
+    switch (m == UID_M_GET || m == UID_M_SET ? kpio_obj(o, uid) : KO_NONE) {
+    case KO_POL:
+        ace[k++] = m == UID_M_GET ? UID_ACE_POL_GET : UID_ACE_POL_SET;
+        c = m == UID_M_GET ? BITS(0, 8) : BITS(1, 8);
+        break;
+    case KO_KTA:
+        ace[k++] = m == UID_M_GET ? UID_ACE_KTA_GET : UID_ACE_KTA_SET;
+        c = m == UID_M_GET ? BITS(0, 6) : BITS(4, 6);
+        break;
+    case KO_KEK:
+        ace[k++] = m == UID_M_GET ? UID_ACE_KEK_GET : UID_ACE_KEK_SET;
+        c = m == UID_M_GET ? 1u | BITS(3, 6) : BITS(3, 6);
+        break;
+    case KO_KEK_NULL:
+        if (m == UID_M_GET) {
+            ace[k++] = UID_ACE_KEK_GET;
+            c = 1u | BITS(3, 6);
+        }
+        break;
+    case KO_CPIN:
+        ace[k++] = m == UID_M_GET ? UID_ACE_CPIN_GET_NOPIN :
+                                    UID_ACE_ADMINS_SET_PIN;
+        c = m == UID_M_GET ? 1u | BITS(4, 7) : 1u << 3;
+        break;
+    case KO_AUTH:
+        if (m == UID_M_GET) {
+            ace[k++] = UID_ACE_AUTH_GET_ALL;
+            ace[k++] = UID_ACE_ANYBODY_GET_CN;
+            *cols = admins ? BITS(0, 18) : 1u | 1u << 2;
+            return k;
+        }
+        if (uid == UID_AU_LSP_ADMIN(0)) {
+            ace[k++] = UID_ACE_ADMINS_SET_CN;
+            c = 1u << 2;
+        }
+        break;
+    case KO_SPINFO:
+        if (m == UID_M_GET) {
+            ace[k++] = UID_ACE_ANYBODY;
+            *cols = BITS(0, 6);
+            return k;
+        }
+        break;
+    case KO_NONE:
+        if (m == UID_M_NEXT && (uid == UID_T_KTA || uid == UID_T_KEK ||
+                                uid == UID_T_AUTHORITY || uid == UID_T_CPIN)) {
+            ace[k++] = UID_ACE_ANYBODY;
+            *cols = 1;
+            return k;
+        }
+        if ((m == UID_M_AUTHENTICATE || m == UID_M_RANDOM) &&
+            uid == UID_THISSP) {
+            ace[k++] = UID_ACE_ANYBODY;
+            *cols = 1;
+            return k;
+        }
+        break;
+    }
+    *cols = admins ? c : 0;
+    return k;
+}
+
+static void enc_kek_list(FemuOpalEnc *e, const uint64_t *l, int n)
+{
+    int i;
+
+    femu_opal_enc_ctrl(e, TOK_SL);
+    for (i = 0; i < n; i++) {
+        femu_opal_enc_uid(e, l[i]);
+    }
+    femu_opal_enc_ctrl(e, TOK_EL);
+}
+
+static void kpio_enc_name(FemuOpalEnc *e, const char *pfx, int i)
+{
+    char nm[32];
+
+    if (i < 0) {
+        femu_opal_enc_bytes(e, pfx, strlen(pfx));
+        return;
+    }
+    snprintf(nm, sizeof(nm), "%s%d", pfx, i + 1);
+    femu_opal_enc_bytes(e, nm, strlen(nm));
+}
+
+/* one column of a KPIO SP object; false when it has no value */
+static bool kpio_col(FemuOpal *o, uint64_t uid, uint32_t col, FemuOpalEnc *e)
+{
+    const FemuKpioTs *k = &o->sp.kpio;
+    KpioObj ob = kpio_obj(o, uid);
+    int r;
+
+    if (col == 0) {
+        femu_opal_enc_uid(e, uid);
+        return true;
+    }
+    switch (ob) {
+    case KO_POL: {
+        const bool b[] = {
+            [1] = k->clear_single, [2] = k->clear_all, [3] = k->replay,
+            [4] = k->pki, [5] = k->plaintext, [6] = k->ifl_en, [7] = k->ifl,
+        };
+
+        if (col == 8) {
+            enc_resets(e, k->ifl_lor);
+        } else {
+            femu_opal_enc_uint(e, b[col]);
+        }
+        return true;
+    }
+    case KO_KTA:
+        r = kpio_kta_row(o, uid);
+        switch (col) {
+        case 1:
+            kpio_enc_name(e, "KeyTagAllocation", r);
+            return true;
+        case 2:
+            femu_opal_enc_bytes(e, "", 0);
+            return true;
+        case 3: {
+            uint8_t ns[4] = { 0, 0, 0, r + 1 };
+
+            femu_opal_enc_bytes(e, ns, 4);
+            return true;
+        }
+        case 4:
+            femu_opal_enc_uint(e, k->kta[r].managed);
+            return true;
+        case 5:
+            femu_opal_enc_uint(e, k->kta[r].ntags);
+            return true;
+        case 6:
+            enc_kek_list(e, k->kta[r].allowed, k->kta[r].nallowed);
+            return true;
+        }
+        return false;
+    case KO_KEK:
+        r = kpio_kek_row(o, uid);
+        switch (col) {
+        case 3:
+            femu_opal_enc_uint(e, k->kek[r].ale);
+            return true;
+        case 4:
+            femu_opal_enc_uint(e, k->kek[r].al);
+            return true;
+        case 5:
+            enc_resets(e, k->kek[r].lor);
+            return true;
+        case 6:
+            enc_kek_list(e, k->kek[r].allowed, k->kek[r].nallowed);
+            return true;
+        }
+        return false;
+    case KO_CPIN:
+        switch (col) {
+        case 4:
+            femu_opal_enc_uid(e, 0);            /* CharSet: NULL */
+            return true;
+        case 5:
+            femu_opal_enc_uint(e, o->sp.au[FEMU_OPAL_AU_LSP_ADMIN1].try_limit);
+            return true;
+        case 6:
+            femu_opal_enc_uint(e, o->tries[FEMU_OPAL_AU_LSP_ADMIN1]);
+            return true;
+        case 7:
+            femu_opal_enc_uint(e, 0);           /* Persistence: False */
+            return true;
+        }
+        return false;
+    case KO_AUTH: {
+        int a = uid == UID_AU_ADMINS ? -1 :
+                femu_opal_auth_index(FEMU_OPAL_SP_KPIO, uid);
+        bool admin1 = a == FEMU_OPAL_AU_LSP_ADMIN1;
+
+        switch (col) {
+        case 1:
+            kpio_enc_name(e, a < 0 ? "Admins" : admin1 ? "Admin1" : "Anybody",
+                     -1);
+            return true;
+        case 2:
+            if (admin1) {
+                femu_opal_enc_bytes(e, o->sp.au_cn[a].v, o->sp.au_cn[a].len);
+            } else {
+                femu_opal_enc_bytes(e, "", 0);
+            }
+            return true;
+        case 3:                                 /* IsClass */
+            femu_opal_enc_uint(e, a < 0);
+            return true;
+        case 4:                                 /* Class */
+            femu_opal_enc_uid(e, admin1 ? UID_AU_ADMINS : 0);
+            return true;
+        case 5:                                 /* Enabled */
+            femu_opal_enc_uint(e, a < 0 || o->sp.au[a].enabled);
+            return true;
+        case 9:                                 /* Operation: Password */
+            femu_opal_enc_uint(e, admin1);
+            return true;
+        case 10:                                /* Credential */
+            femu_opal_enc_uid(e, admin1 ? UID_KPIO_CPIN_ADMIN1 : 0);
+            return true;
+        }
+        return false;
+    }
+    case KO_SPINFO:
+        switch (col) {
+        case 1:
+            femu_opal_enc_uid(e, UID_SP_KPIO);
+            return true;
+        case 2:
+            kpio_enc_name(e, "KeyPerI/O", -1);
+            return true;
+        case 3:                                 /* Size */
+        case 4:                                 /* SizeInUse */
+        case 5:                                 /* SPSessionTimeout */
+            femu_opal_enc_uint(e, 0);
+            return true;
+        case 6:                                 /* Enabled */
+            femu_opal_enc_uint(e, 1);
+            return true;
+        }
+        return false;
+    default:
+        return false;
+    }
+}
+
+/* Get[Cellblock] on a KPIO SP object (Core 5.3.3.6) */
+static void kpio_get(FemuOpal *o, uint64_t uid, const FemuOpalTok *t, int n,
+                     FemuOpalReply *r)
+{
+    KpioObj ob = kpio_obj(o, uid);
+    uint64_t ace[2];
+    uint32_t cols = 0;
+    uint64_t start = 0;
+    uint64_t end = kpio_maxcol(ob);
+    uint32_t c;
+    int i;
+
+    if (!kpio_acl(o, uid, UID_M_GET, ace, &cols) || !cols) {
+        r->status = FEMU_OPAL_ST_NOT_AUTHORIZED;
+        return;
+    }
+    if (n < 2 || !tok_is(&t[0], TOK_SL) || !tok_is(&t[n - 1], TOK_EL)) {
+        r->status = FEMU_OPAL_ST_INVALID_PARAMETER;
+        return;
+    }
+    for (i = 1; i < n - 1; i += 4) {
+        uint64_t name = ~0ull;
+        const FemuOpalTok *v = named(t, n - 1, i, &name);
+
+        if (!v || v->type != FEMU_OPAL_TOK_UINT || (name != 3 && name != 4)) {
+            r->status = FEMU_OPAL_ST_INVALID_PARAMETER;
+            return;
+        }
+        *(name == 3 ? &start : &end) = v->val;
+    }
+    if (start > end || end > kpio_maxcol(ob)) {
+        r->status = FEMU_OPAL_ST_INVALID_PARAMETER;
+        return;
+    }
+    /* no readable column in the range, such as the KEK Key (4.3.5.3.9) */
+    if (!(cols & BITS(start, end))) {
+        r->status = FEMU_OPAL_ST_NOT_AUTHORIZED;
+        return;
+    }
+    femu_opal_enc_ctrl(&r->e, TOK_SL);
+    femu_opal_enc_ctrl(&r->e, TOK_SL);
+    for (c = start; c <= end; c++) {
+        uint32_t mark = r->e.len;
+
+        if (!(cols & (1u << c))) {
+            continue;
+        }
+        femu_opal_enc_ctrl(&r->e, TOK_SN);
+        femu_opal_enc_uint(&r->e, c);
+        if (!kpio_col(o, uid, c, &r->e)) {
+            r->e.len = mark;
+            continue;
+        }
+        femu_opal_enc_ctrl(&r->e, TOK_EN);
+    }
+    femu_opal_enc_ctrl(&r->e, TOK_EL);
+    femu_opal_enc_ctrl(&r->e, TOK_EL);
+}
+
+/*
+ * A kek_obj_uidref_list (KPIO 4.3.5.2.8, 4.3.5.3.7). A KTA list takes
+ * KEK rows only; a KEK list also takes the NULL KEK, since plaintext KEK
+ * provisioning is supported. The PKI KEK is never valid here.
+ */
+static bool val_kek_list(const FemuOpal *o, const FemuOpalTok *v, int vn,
+                         bool null_ok, uint64_t *out, uint8_t *nout)
+{
+    int i;
+
+    if (vn < 2 || !tok_is(&v[0], TOK_SL) || !tok_is(&v[vn - 1], TOK_EL) ||
+        vn - 2 > FEMU_OPAL_KPIO_KEKS) {
+        return false;
+    }
+    for (i = 1; i < vn - 1; i++) {
+        uint64_t u;
+
+        if (!tok_uid(&v[i], &u) ||
+            !(kpio_kek_row(o, u) >= 0 || (null_ok && u == UID_KEK_NULL))) {
+            return false;
+        }
+        out[i - 1] = u;
+    }
+    *nout = vn - 2;
+    return true;
+}
+
+/* one column of a Set into @next; returns false for a bad value */
+static bool kpio_apply(FemuOpal *o, FemuOpalSp *next, uint64_t uid,
+                       uint32_t col, const FemuOpalTok *v, int vn)
+{
+    FemuKpioTs *k = &next->kpio;
+    bool b;
+    int r;
+
+    switch (kpio_obj(o, uid)) {
+    case KO_POL:
+        if (col == 8) {
+            return val_resets(v, vn, &k->ifl_lor);
+        }
+        if (!val_bool(v, vn, &b)) {
+            return false;
+        }
+        switch (col) {
+        case 1:
+            k->clear_single = b;
+            return true;
+        case 2:
+            k->clear_all = b;
+            return true;
+        case 3:                     /* no Replay Protection in Level 0 */
+        case 4:                     /* no PKI-based KEK transport */
+            return !b;
+        case 5:
+            k->plaintext = b;
+            return true;
+        case 6:
+            k->ifl_en = b;
+            return true;
+        case 7:
+            k->ifl = b;
+            return true;
+        }
+        return false;
+    case KO_KTA:
+        r = kpio_kta_row(o, uid);
+        switch (col) {
+        case 4:
+            return val_bool(v, vn, &k->kta[r].managed);
+        case 5:
+            if (vn != 1 || v->type != FEMU_OPAL_TOK_UINT ||
+                v->val > o->cfg.kpio_tags) {
+                return false;
+            }
+            k->kta[r].ntags = v->val;
+            return true;
+        case 6:
+            return val_kek_list(o, v, vn, false, k->kta[r].allowed,
+                                &k->kta[r].nallowed);
+        }
+        return false;
+    case KO_KEK:
+        r = kpio_kek_row(o, uid);
+        switch (col) {
+        case 3:
+            return val_bool(v, vn, &k->kek[r].ale);
+        case 4:
+            return val_bool(v, vn, &k->kek[r].al);
+        case 5:
+            return val_resets(v, vn, &k->kek[r].lor);
+        case 6:
+            return val_kek_list(o, v, vn, true, k->kek[r].allowed,
+                                &k->kek[r].nallowed);
+        }
+        return false;
+    case KO_CPIN:
+        return col == 3 &&
+               val_name(v, vn, &next->au[FEMU_OPAL_AU_LSP_ADMIN1].pin);
+    case KO_AUTH:
+        return col == 2 &&
+               val_name(v, vn, &next->au_cn[FEMU_OPAL_AU_LSP_ADMIN1]);
+    default:
+        return false;
+    }
+}
+
+/* ---- effect log (Managed and NumberOfKeyTags) ---- */
+
+/* the populated tags of row @r end below this count */
+static uint16_t kpio_hi(const FemuOpal *o, int r)
+{
+    int t;
+
+    for (t = FEMU_OPAL_KPIO_TAGS - 1; t >= 0; t--) {
+        if (o->kid[r][t]) {
+            return t + 1;
+        }
+    }
+    return 0;
+}
+
+/* check @e against the projection @hi and update it; a status or 0 */
+static uint8_t kpio_eff_check(const FemuKpioEff *e, uint16_t *hi)
+{
+    if (e->kind == FEMU_KPIO_SHRINK) {
+        return hi[e->row] > e->count ? FEMU_OPAL_ST_NOT_AUTHORIZED : 0;
+    }
+    hi[e->row] = 0;
+    return 0;
+}
+
+/*
+ * Check @n new entries after the logged ones on a projection of the real
+ * MEK slots (valid bits only). Returns a status, or 0.
+ */
+static uint8_t kpio_log_check(FemuOpal *o, const FemuKpioEff *e, int n)
+{
+    uint16_t hi[FEMU_OPAL_KPIO_ROWS];
+    uint8_t st;
+    int i;
+
+    for (i = 0; i < o->cfg.kpio_rows; i++) {
+        hi[i] = kpio_hi(o, i);
+    }
+    for (i = 0; i < o->s.nklog + n; i++) {
+        st = kpio_eff_check(i < o->s.nklog ? &o->s.klog[i] :
+                            &e[i - o->s.nklog], hi);
+        if (st) {
+            return st;
+        }
+    }
+    return 0;
+}
+
+/* apply one entry to the MEK slots; a Managed change removes the data */
+static void kpio_eff_apply(FemuOpal *o, const FemuKpioEff *e)
+{
+    if (e->kind == FEMU_KPIO_SHRINK) {
+        memset(&o->kid[e->row][e->count], 0,
+               (FEMU_OPAL_KPIO_TAGS - e->count) * sizeof(o->kid[0][0]));
+        return;
+    }
+    memset(o->kid[e->row], 0, sizeof(o->kid[e->row]));
+    if (o->cfg.kpio_remove) {
+        o->cfg.kpio_remove(o->cfg.opaque, e->row);
+    }
+}
+
+/*
+ * ET commit: check the whole log again on the real slots, which Protocol
+ * 03h may have changed, then apply it in order. False: nothing applied,
+ * the transaction must abort.
+ */
+static bool kpio_commit(FemuOpal *o)
+{
+    int i;
+
+    if (kpio_log_check(o, NULL, 0)) {
+        o->s.nklog = 0;
+        return false;
+    }
+    for (i = 0; i < o->s.nklog; i++) {
+        kpio_eff_apply(o, &o->s.klog[i]);
+    }
+    o->s.nklog = 0;
+    return true;
+}
+
+/*
+ * The entries of a Set on KTA row @r, in column order: Managed, then
+ * NumberOfKeyTags. Returns the count.
+ */
+static int kpio_set_effects(const FemuOpal *o, const FemuOpalSp *next, int r,
+                            uint32_t seen, FemuKpioEff *e)
+{
+    const FemuKpioKta *a = &o->sp.kpio.kta[r];
+    const FemuKpioKta *b = &next->kpio.kta[r];
+    int n = 0;
+
+    if ((seen & (1u << 4)) && a->managed != b->managed) {
+        e[n++] = (FemuKpioEff) {
+            b->managed ? FEMU_KPIO_MANAGED_ON : FEMU_KPIO_MANAGED_OFF, r, 0,
+        };
+    }
+    if ((seen & (1u << 5)) && b->ntags < a->ntags) {
+        e[n++] = (FemuKpioEff) { FEMU_KPIO_SHRINK, r, b->ntags };
+    }
+    return n;
+}
+
+/* the KTA rules across columns and rows (KPIO 4.3.5.2.6, 4.3.5.2.7) */
+static bool kpio_kta_ok(const FemuOpal *o, const FemuOpalSp *next, int r,
+                        uint32_t seen)
+{
+    uint32_t sum = 0;
+    int i;
+
+    if (!next->kpio.kta[r].managed && (seen & BITS(5, 6))) {
+        return false;
+    }
+    for (i = 0; i < o->cfg.kpio_rows; i++) {
+        sum += next->kpio.kta[i].ntags;
+    }
+    return sum <= kpio_total(o);
+}
+
+/* Set[Where = 0, Values = 1] on a KPIO SP object (Core 5.3.3.7) */
+static void kpio_set_into(FemuOpal *o, FemuOpalSp *next, uint64_t uid,
+                          const FemuOpalTok *t, int n, FemuOpalReply *r)
+{
+    KpioObj ob = kpio_obj(o, uid);
+    FemuKpioEff e[2];
+    uint64_t ace[2];
+    uint32_t cols = 0;
+    uint32_t seen = 0;
+    bool denied = false;
+    int ne = 0;
+    int i;
+
+    if (!kpio_acl(o, uid, UID_M_SET, ace, &cols) || !cols || !o->s.write) {
+        r->status = FEMU_OPAL_ST_NOT_AUTHORIZED;
+        return;
+    }
+    if (n && (n < 5 || !tok_is(&t[0], TOK_SN) ||
+              t[1].type != FEMU_OPAL_TOK_UINT || t[1].val != 1 ||
+              !tok_is(&t[2], TOK_SL) ||
+              !tok_is(&t[n - 2], TOK_EL) || !tok_is(&t[n - 1], TOK_EN))) {
+        r->status = FEMU_OPAL_ST_INVALID_PARAMETER;
+        return;
+    }
+    for (i = 3; i < n - 2;) {
+        const FemuOpalTok *col = &t[i + 1];
+        int ve;
+
+        if (i + 3 >= n - 1 || !tok_is(&t[i], TOK_SN) ||
+            col->type != FEMU_OPAL_TOK_UINT ||
+            col->val > kpio_maxcol(ob) || (seen & (1u << col->val))) {
+            r->status = FEMU_OPAL_ST_INVALID_PARAMETER;
+            return;
+        }
+        ve = value_end(t, n - 2, i + 2);
+        if (ve < 0 || ve >= n - 2 || !tok_is(&t[ve], TOK_EN)) {
+            r->status = FEMU_OPAL_ST_INVALID_PARAMETER;
+            return;
+        }
+        seen |= 1u << col->val;
+        if (!(cols & (1u << col->val))) {
+            denied = true;
+        } else if (!kpio_apply(o, next, uid, col->val, &t[i + 2],
+                               ve - (i + 2))) {
+            r->status = FEMU_OPAL_ST_INVALID_PARAMETER;
+            return;
+        }
+        i = ve + 1;
+    }
+    if (denied) {
+        r->status = FEMU_OPAL_ST_NOT_AUTHORIZED;
+        return;
+    }
+    if (ob == KO_KTA) {
+        int row = kpio_kta_row(o, uid);
+
+        if (!kpio_kta_ok(o, next, row, seen)) {
+            r->status = FEMU_OPAL_ST_INVALID_PARAMETER;
+            return;
+        }
+        ne = kpio_set_effects(o, next, row, seen, e);
+        if (o->s.txn && o->s.nklog + ne > FEMU_OPAL_KPIO_LOG) {
+            r->status = FEMU_OPAL_ST_INSUFFICIENT_SPACE;
+            return;
+        }
+        r->status = kpio_log_check(o, e, ne);
+        if (r->status) {
+            return;
+        }
+    }
+    o->sp = *next;
+    for (i = 0; i < ne; i++) {
+        if (o->s.txn) {
+            o->s.klog[o->s.nklog++] = e[i];
+        } else {
+            kpio_eff_apply(o, &e[i]);
+        }
+    }
+    femu_opal_enc_ctrl(&r->e, TOK_SL);
+    femu_opal_enc_ctrl(&r->e, TOK_EL);
+}
+
+static void kpio_set(FemuOpal *o, uint64_t uid, const FemuOpalTok *t, int n,
+                     FemuOpalReply *r)
+{
+    g_autofree FemuOpalSp *next = g_memdup2(&o->sp, sizeof(o->sp));
+
+    kpio_set_into(o, next, uid, t, n, r);
+    mpa_wipe(next, sizeof(*next));
+}
+
+/* the rows Next walks in the KPIO SP, in table order; returns the count */
+static int kpio_rows(const FemuOpal *o, uint64_t table, uint64_t *rows)
+{
+    int k = 0;
+    int i;
+
+    switch (table) {
+    case UID_T_KTA:
+        for (i = 0; i < o->cfg.kpio_rows; i++) {
+            rows[k++] = UID_KTA1 + i;
+        }
+        break;
+    case UID_T_KEK:
+        rows[k++] = UID_KEK_NULL;
+        for (i = 0; i < o->cfg.kpio_rows; i++) {
+            rows[k++] = UID_KEK1 + i;
+        }
+        break;
+    case UID_T_AUTHORITY:
+        rows[k++] = UID_AU_ANYBODY;
+        rows[k++] = UID_AU_ADMINS;
+        rows[k++] = UID_AU_LSP_ADMIN(0);
+        break;
+    case UID_T_CPIN:
+        rows[k++] = UID_KPIO_CPIN_ADMIN1;
+        break;
+    }
+    return k;
+}
+
+static void kpio_getacl(FemuOpal *o, const FemuOpalTok *t, int n,
+                        FemuOpalReply *r)
+{
+    uint64_t obj;
+    uint64_t m;
+    uint64_t ace[2];
+    uint32_t cols;
+    int na;
+    int i;
+
+    if (n != 2 || !tok_uid(&t[0], &obj) || !tok_uid(&t[1], &m)) {
+        r->status = FEMU_OPAL_ST_INVALID_PARAMETER;
+        return;
+    }
+    na = kpio_acl(o, obj, m, ace, &cols);
+    if (!na) {
+        r->status = FEMU_OPAL_ST_NOT_AUTHORIZED;
+        return;
+    }
+    femu_opal_enc_ctrl(&r->e, TOK_SL);
+    femu_opal_enc_ctrl(&r->e, TOK_SL);
+    for (i = 0; i < na; i++) {
+        femu_opal_enc_uid(&r->e, ace[i]);
+    }
+    femu_opal_enc_ctrl(&r->e, TOK_EL);
+    femu_opal_enc_ctrl(&r->e, TOK_EL);
+}
+
+/*
+ * A method in a KPIO SP session. Authenticate, Random and Next use the
+ * shared code. Returns false for a method that the shared code runs.
+ */
+static bool kpio_method(FemuOpal *o, uint64_t obj, uint64_t m,
+                        const FemuOpalTok *t, int n, FemuOpalReply *r)
+{
+    switch (m) {
+    case UID_M_GET:
+        kpio_get(o, obj, t, n, r);
+        return true;
+    case UID_M_SET:
+        kpio_set(o, obj, t, n, r);
+        return true;
+    case UID_M_GETACL:
+        if (obj != UID_T_ACCESSCONTROL) {
+            r->status = FEMU_OPAL_ST_NOT_AUTHORIZED;
+        } else {
+            kpio_getacl(o, t, n, r);
+        }
+        return true;
+    case UID_M_NEXT:
+    case UID_M_AUTHENTICATE:
+    case UID_M_RANDOM:
+        return false;
+    }
+    r->status = FEMU_OPAL_ST_NOT_AUTHORIZED;
+    return true;
 }

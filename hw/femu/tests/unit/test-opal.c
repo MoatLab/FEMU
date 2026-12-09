@@ -4031,6 +4031,343 @@ static void test_kpio_tper_revert(void)
     g_free(o);
 }
 
+#define U_KTA(r)    (0x0000120100000001ull + (r))
+#define U_KEK(r)    (0x0000120200010001ull + (r))
+#define U_KEKNULL   0x0000120200000001ull
+#define U_KEKPKI    0x0000120200000002ull
+#define U_KPOL      0x0000120300000001ull
+#define U_KCPIN     0x0000000B00010001ull
+#define U_T_KTA     0x0000120100000000ull
+#define U_T_KEK     0x0000120200000000ull
+
+/* the value of column @c in a Get reply of @n tokens, or NULL */
+static const FemuOpalTok *gcol(int n, uint64_t c)
+{
+    for (int i = 0; i + 2 < n; i++) {
+        if (rt[i].type == FEMU_OPAL_TOK_CTRL && rt[i].val == 0xF2 &&
+            rt[i + 1].type == FEMU_OPAL_TOK_UINT && rt[i + 1].val == c) {
+            return &rt[i + 2];
+        }
+    }
+    return NULL;
+}
+
+/* Set column @col of @obj to a list of UIDs */
+static uint64_t uids_set(FemuOpal *o, uint32_t tsn, uint64_t obj, int col,
+                         const uint64_t *u, int nu)
+{
+    Tb t = { .n = 0 };
+
+    tb_call(&t, obj, M_SET);
+    tb_c(&t, 0xF2);
+    tb_u(&t, 1);
+    tb_c(&t, 0xF0);
+    tb_c(&t, 0xF2);
+    tb_u(&t, col);
+    tb_c(&t, 0xF0);
+    for (int i = 0; i < nu; i++) {
+        tb_uid(&t, u[i]);
+    }
+    tb_c(&t, 0xF1);
+    tb_c(&t, 0xF3);
+    tb_c(&t, 0xF1);
+    tb_c(&t, 0xF3);
+    tb_end(&t);
+    return reply_status(xfer(o, &t, tsn));
+}
+
+/* an active KPIO SP and an open Admin1 session to it */
+static void kpio_up(FemuOpal *o, uint8_t rows, uint16_t tags, uint32_t *tsn)
+{
+    kpio_init(o, rows, tags);
+    g_assert_cmpuint(start(o, U_ADMINSP, U_SID, "MSID-1", tsn), ==, 0);
+    g_assert_cmpuint(call0(o, *tsn, U_KPIOSP, M_ACTIVATE), ==, 0);
+    eos(o, *tsn);
+    g_assert_cmpuint(start(o, U_KPIOSP, U_LSP_ADM1, "MSID-1", tsn), ==, 0);
+}
+
+static int knext_rows(FemuOpal *o, uint32_t tsn, uint64_t table, uint64_t *u)
+{
+    Tb t = { .n = 0 };
+    int n;
+    int k = 0;
+
+    tb_call(&t, table, M_NEXT);
+    tb_end(&t);
+    n = xfer(o, &t, tsn);
+    if (reply_status(n)) {
+        return -1;
+    }
+    for (int i = 2; i < n && rt[i].type == FEMU_OPAL_TOK_BYTES; i++) {
+        u[k++] = uid_of(&rt[i]);
+    }
+    return k;
+}
+
+/* the KPIO SP tables: preconfiguration and access (KPIO 4.3) */
+static void test_kpio_sp_get(void)
+{
+    FemuOpal *o = g_new(FemuOpal, 1);
+    const FemuOpalTok *v;
+    uint64_t u[8];
+    uint32_t tsn;
+    int n;
+
+    kpio_up(o, 2, 16, &tsn);
+    n = get(o, tsn, U_KPOL, 0, 8);
+    g_assert_cmpuint(reply_status(n), ==, 0);
+    g_assert_cmpuint(gcol(n, 1)->val, ==, 1);
+    g_assert_cmpuint(gcol(n, 2)->val, ==, 1);
+    for (int c = 3; c <= 7; c++) {
+        g_assert_cmpuint(gcol(n, c)->val, ==, 0);
+    }
+    v = gcol(n, 8);
+    g_assert_cmpuint(v[0].val, ==, 0xF0);
+    g_assert_cmpuint(v[1].val, ==, 0);      /* Power Cycle */
+    g_assert_cmpuint(v[2].val, ==, 0xF1);
+
+    n = get(o, tsn, U_KTA(1), 0, 6);
+    g_assert_cmpuint(reply_status(n), ==, 0);
+    g_assert_cmpuint(uid_of(gcol(n, 0)), ==, U_KTA(1));
+    g_assert_cmpmem(gcol(n, 1)->p, gcol(n, 1)->len, "KeyTagAllocation2", 17);
+    g_assert_cmpmem(gcol(n, 3)->p, 4, "\0\0\0\2", 4);
+    g_assert_cmpuint(gcol(n, 4)->val, ==, 0);   /* Scope 0: unmanaged */
+    g_assert_cmpuint(gcol(n, 5)->val, ==, 16);
+    g_assert_cmpuint(gcol(n, 6)[1].val, ==, 0xF1);  /* empty list */
+
+    /* KEK rows: no Name, KMIPKeyUID or Key for Get (Table 51) */
+    n = get(o, tsn, U_KEK(0), 0, 8);
+    g_assert_cmpuint(reply_status(n), ==, 0);
+    g_assert_null(gcol(n, 1));
+    g_assert_null(gcol(n, 7));
+    g_assert_null(gcol(n, 8));
+    g_assert_cmpuint(gcol(n, 3)->val, ==, 0);
+    g_assert_cmpuint(uid_of(&gcol(n, 6)[1]), ==, U_KEK(0));
+    g_assert_cmpuint(reply_status(get(o, tsn, U_KEK(0), 8, 8)), ==, 0x01);
+    g_assert_cmpuint(reply_status(get(o, tsn, U_KEK(2), 0, 0)), ==, 0x01);
+    g_assert_cmpuint(reply_status(get(o, tsn, U_KEKPKI, 0, 0)), ==, 0x01);
+
+    /* C_PIN_Admin1: never the PIN */
+    g_assert_cmpuint(reply_status(get(o, tsn, U_KCPIN, 3, 3)), ==, 0x01);
+    n = get(o, tsn, U_KCPIN, 0, 7);
+    g_assert_cmpuint(reply_status(n), ==, 0);
+    g_assert_null(gcol(n, 3));
+    g_assert_nonnull(gcol(n, 6));
+
+    n = get(o, tsn, 0x0000000200000001ull, 2, 2);
+    g_assert_cmpmem(gcol(n, 2)->p, gcol(n, 2)->len, "KeyPerI/O", 9);
+    /* no Locking SP objects here */
+    g_assert_cmpuint(reply_status(get(o, tsn, U_LOCK(0), 0, 0)), ==, 0x01);
+
+    g_assert_cmpint(knext_rows(o, tsn, U_T_KEK, u), ==, 3);
+    g_assert_cmpuint(u[0], ==, U_KEKNULL);
+    g_assert_cmpuint(u[2], ==, U_KEK(1));
+    g_assert_cmpint(knext_rows(o, tsn, U_T_KTA, u), ==, 2);
+    g_assert_cmpint(knext_rows(o, tsn, U_T_CPIN, u), ==, 1);
+    g_assert_cmpuint(u[0], ==, U_KCPIN);
+    n = getacl(o, tsn, U_KEK(1), M_SET);
+    g_assert_cmpuint(reply_status(n), ==, 0);
+    g_assert_cmpuint(uid_of(&rt[2]), ==, 0x0000000800062001ull);
+    eos(o, tsn);
+
+    /* Anybody: the Authority UID and CommonName, nothing else */
+    g_assert_cmpuint(start(o, U_KPIOSP, 0, NULL, &tsn), ==, 0);
+    g_assert_cmpuint(reply_status(get(o, tsn, U_KPOL, 0, 8)), ==, 0x01);
+    g_assert_cmpuint(reply_status(get(o, tsn, U_KTA(0), 0, 6)), ==, 0x01);
+    n = get(o, tsn, U_LSP_ADM1, 0, 18);
+    g_assert_cmpuint(reply_status(n), ==, 0);
+    g_assert_nonnull(gcol(n, 2));
+    g_assert_null(gcol(n, 5));
+    g_assert_cmpint(knext_rows(o, tsn, U_T_KTA, u), ==, 2);
+    eos(o, tsn);
+    g_free(o);
+}
+
+/* Set rules of the KPIO SP tables (KPIO 4.3.5) */
+static void test_kpio_sp_set(void)
+{
+    FemuOpal *o = g_new(FemuOpal, 1);
+    static const int pw[] = { 0, -1 };
+    static const int pw_prog[] = { 0, 3, -1 };
+    static const int pw_hw[] = { 0, 1, -1 };
+    uint64_t l[5] = { U_KEK(0), U_KEK(1), U_KEK(0), U_KEK(1), U_KEK(0) };
+    uint32_t tsn;
+    int n;
+
+    kpio_up(o, 2, 16, &tsn);
+    /* KPIOPolicies */
+    g_assert_cmpuint(set(o, tsn, U_KPOL, 1, NULL, 0, false), ==, 0);
+    g_assert_cmpuint(set(o, tsn, U_KPOL, 3, NULL, 1, false), ==, 0x0C);
+    g_assert_cmpuint(set(o, tsn, U_KPOL, 3, NULL, 0, false), ==, 0);
+    g_assert_cmpuint(set(o, tsn, U_KPOL, 4, NULL, 1, false), ==, 0x0C);
+    g_assert_cmpuint(set(o, tsn, U_KPOL, 5, NULL, 1, false), ==, 0);
+    g_assert_cmpuint(set(o, tsn, U_KPOL, 7, NULL, 2, false), ==, 0x0C);
+    g_assert_cmpuint(set(o, tsn, U_KPOL, 0, NULL, 0, false), ==, 0x01);
+    g_assert_cmpuint(resets_set(o, tsn, U_KPOL, 8, pw_prog), ==, 0);
+    g_assert_cmpuint(resets_set(o, tsn, U_KPOL, 8, pw_hw), ==, 0x0C);
+    n = get(o, tsn, U_KPOL, 1, 8);
+    g_assert_cmpuint(gcol(n, 1)->val, ==, 0);
+    g_assert_cmpuint(gcol(n, 5)->val, ==, 1);
+    g_assert_cmpuint(gcol(n, 8)[2].val, ==, 3);
+
+    /* KeyTagAllocation: NumberOfKeyTags and the list need Managed */
+    g_assert_cmpuint(set(o, tsn, U_KTA(0), 5, NULL, 4, false), ==, 0x0C);
+    g_assert_cmpuint(uids_set(o, tsn, U_KTA(0), 6, l, 1), ==, 0x0C);
+    g_assert_cmpuint(set(o, tsn, U_KTA(0), 3, NULL, 9, false), ==, 0x01);
+    g_assert_cmpuint(set(o, tsn, U_KTA(0), 4, NULL, 1, false), ==, 0);
+    g_assert_cmpint(kp_nremoved, ==, 1);
+    g_assert_cmpuint(set(o, tsn, U_KTA(0), 5, NULL, 17, false), ==, 0x0C);
+    g_assert_cmpuint(set(o, tsn, U_KTA(0), 5, NULL, 0, false), ==, 0);
+    g_assert_cmpuint(set(o, tsn, U_KTA(0), 5, NULL, 16, false), ==, 0);
+    g_assert_cmpuint(uids_set(o, tsn, U_KTA(0), 6, l, 2), ==, 0);
+    g_assert_cmpuint(uids_set(o, tsn, U_KTA(0), 6, l, 5), ==, 0x0C);
+    l[0] = U_KEKNULL;
+    g_assert_cmpuint(uids_set(o, tsn, U_KTA(0), 6, l, 1), ==, 0x0C);
+    l[0] = U_KEKPKI;
+    g_assert_cmpuint(uids_set(o, tsn, U_KTA(0), 6, l, 1), ==, 0x0C);
+    l[0] = U_KEK(2);
+    g_assert_cmpuint(uids_set(o, tsn, U_KTA(0), 6, l, 1), ==, 0x0C);
+    n = get(o, tsn, U_KTA(0), 6, 6);
+    g_assert_cmpuint(uid_of(&gcol(n, 6)[2]), ==, U_KEK(1));
+
+    /* KeyEncryptionKey policy columns */
+    l[0] = U_KEKNULL;
+    l[1] = U_KEK(0);
+    g_assert_cmpuint(uids_set(o, tsn, U_KEK(0), 6, l, 2), ==, 0);
+    l[0] = U_KEKPKI;
+    g_assert_cmpuint(uids_set(o, tsn, U_KEK(0), 6, l, 1), ==, 0x0C);
+    g_assert_cmpuint(set(o, tsn, U_KEK(0), 3, NULL, 1, false), ==, 0);
+    g_assert_cmpuint(resets_set(o, tsn, U_KEK(0), 5, pw), ==, 0);
+    g_assert_cmpuint(set(o, tsn, U_KEK(0), 7, "id", 0, false), ==, 0x01);
+    g_assert_cmpuint(set(o, tsn, U_KEK(0), 8, "k", 0, false), ==, 0x01);
+    g_assert_cmpuint(set(o, tsn, U_KEKNULL, 3, NULL, 1, false), ==, 0x01);
+
+    /* C_PIN_Admin1 and the Admin1 CommonName */
+    g_assert_cmpuint(set(o, tsn, U_KCPIN, 3, "kp-2", 0, false), ==, 0);
+    g_assert_cmpuint(set(o, tsn, U_LSP_ADM1, 2, "ops", 0, false), ==, 0);
+    g_assert_cmpuint(set(o, tsn, U_LSP_ADM1, 5, NULL, 0, false), ==, 0x01);
+    eos(o, tsn);
+    g_assert_cmpuint(start(o, U_KPIOSP, U_LSP_ADM1, "MSID-1", &tsn), ==, 1);
+    g_assert_cmpuint(start(o, U_KPIOSP, 0, NULL, &tsn), ==, 0);
+    n = get(o, tsn, U_LSP_ADM1, 2, 2);
+    g_assert_cmpmem(gcol(n, 2)->p, gcol(n, 2)->len, "ops", 3);
+    g_assert_cmpuint(set(o, tsn, U_KPOL, 1, NULL, 1, false), ==, 0x01);
+    eos(o, tsn);
+    g_assert_cmpuint(start(o, U_KPIOSP, U_LSP_ADM1, "kp-2", &tsn), ==, 0);
+    eos(o, tsn);
+    g_free(o);
+
+    /* the total of all rows (Level 0 bytes 36 to 39) */
+    o = g_new(FemuOpal, 1);
+    kpio_init(o, 2, 16);
+    {
+        FemuOpalCfg c = o->cfg;
+
+        c.kpio_total = 20;
+        femu_opal_init(o, &c);
+    }
+    g_assert_cmpuint(start(o, U_ADMINSP, U_SID, "MSID-1", &tsn), ==, 0);
+    g_assert_cmpuint(call0(o, tsn, U_KPIOSP, M_ACTIVATE), ==, 0);
+    eos(o, tsn);
+    g_assert_cmpuint(start(o, U_KPIOSP, U_LSP_ADM1, "MSID-1", &tsn), ==, 0);
+    n = get(o, tsn, U_KTA(0), 5, 5);
+    g_assert_cmpuint(gcol(n, 5)->val, ==, 10);
+    g_assert_cmpuint(set(o, tsn, U_KTA(0), 4, NULL, 1, false), ==, 0);
+    g_assert_cmpuint(set(o, tsn, U_KTA(0), 5, NULL, 11, false), ==, 0x0C);
+    g_assert_cmpuint(set(o, tsn, U_KTA(1), 4, NULL, 1, false), ==, 0);
+    g_assert_cmpuint(set(o, tsn, U_KTA(1), 5, NULL, 4, false), ==, 0);
+    g_assert_cmpuint(set(o, tsn, U_KTA(0), 5, NULL, 16, false), ==, 0);
+    g_assert_cmpuint(set(o, tsn, U_KTA(0), 5, NULL, 17, false), ==, 0x0C);
+    eos(o, tsn);
+    g_free(o);
+}
+
+/* ET with @abort; returns the status the TPer gave its ET */
+static uint64_t et_st(FemuOpal *o, uint32_t tsn, int abort)
+{
+    Tb t = { .n = 0 };
+
+    tb_c(&t, 0xFC);
+    tb_u(&t, abort);
+    g_assert_cmpint(xfer(o, &t, tsn), ==, 2);
+    return rt[1].val;
+}
+
+static uint64_t kta_set(FemuOpal *o, uint32_t tsn, int r, int col,
+                        uint64_t v, bool txn)
+{
+    const int cols[] = { col, -1 };
+
+    return lset(o, tsn, U_KTA(r), cols, &v, txn);
+}
+
+/* Managed and NumberOfKeyTags in and out of transactions */
+static void test_kpio_effects(void)
+{
+    FemuOpal *o = g_new(FemuOpal, 1);
+    uint32_t tsn;
+    int i;
+
+    kpio_up(o, 2, 8, &tsn);
+    g_assert_cmpuint(kta_set(o, tsn, 0, 4, 1, false), ==, 0);
+    g_assert_cmpint(kp_nremoved, ==, 1);
+    /* a removed tag may not hold a MEK */
+    o->kid[0][5] = 1;
+    g_assert_cmpuint(kta_set(o, tsn, 0, 5, 4, false), ==, 0x01);
+    g_assert_cmpuint(kta_set(o, tsn, 0, 5, 6, false), ==, 0);
+    g_assert_cmpuint(o->kid[0][5], ==, 1);
+
+    /* Managed 1 to 0 to 1, then a shrink: all checks pass at commit */
+    g_assert_cmpuint(kta_set(o, tsn, 0, 4, 0, true), ==, 0);
+    g_assert_cmpuint(kta_set(o, tsn, 0, 4, 1, false), ==, 0);
+    g_assert_cmpuint(kta_set(o, tsn, 0, 5, 2, false), ==, 0);
+    g_assert_cmpint(kp_nremoved, ==, 1);        /* nothing before ET */
+    g_assert_cmpuint(o->kid[0][5], ==, 1);
+    g_assert_cmpuint(et_st(o, tsn, 0), ==, 0);
+    g_assert_cmpint(kp_nremoved, ==, 3);
+    g_assert_cmpuint(o->kid[0][5], ==, 0);
+    g_assert_cmpuint(gcol(get(o, tsn, U_KTA(0), 5, 5), 5)->val, ==, 2);
+
+    /* abort: no effect, a slot written in the transaction stays */
+    g_assert_cmpuint(kta_set(o, tsn, 0, 4, 0, true), ==, 0);
+    o->kid[0][1] = 7;
+    g_assert_cmpuint(et_st(o, tsn, 1), ==, 1);
+    g_assert_cmpint(kp_nremoved, ==, 3);
+    g_assert_cmpuint(o->kid[0][1], ==, 7);
+    g_assert_cmpuint(gcol(get(o, tsn, U_KTA(0), 4, 4), 4)->val, ==, 1);
+
+    /* a slot filled after the Set fails the commit; key state stays */
+    o->kid[0][1] = 0;
+    g_assert_cmpuint(kta_set(o, tsn, 0, 5, 1, true), ==, 0);
+    o->kid[0][1] = 9;
+    g_assert_cmpuint(et_st(o, tsn, 0), ==, 1);
+    g_assert_cmpuint(o->kid[0][1], ==, 9);
+    g_assert_cmpuint(gcol(get(o, tsn, U_KTA(0), 5, 5), 5)->val, ==, 2);
+
+    /* 64 log entries, then INSUFFICIENT_SPACE with no change */
+    g_assert_cmpuint(kta_set(o, tsn, 1, 4, 1, true), ==, 0);
+    for (i = 1; i < 64; i++) {
+        g_assert_cmpuint(kta_set(o, tsn, 1, 4, !(i & 1), false), ==, 0);
+    }
+    g_assert_cmpuint(kta_set(o, tsn, 1, 4, 1, false), ==, 0x09);
+    g_assert_cmpuint(gcol(get(o, tsn, U_KTA(1), 4, 4), 4)->val, ==, 0);
+    g_assert_cmpuint(et_st(o, tsn, 1), ==, 1);
+
+    /* EOS in a transaction drops the log */
+    g_assert_cmpuint(kta_set(o, tsn, 0, 4, 0, true), ==, 0);
+    eos(o, tsn);
+    g_assert_cmpint(kp_nremoved, ==, 3);
+    g_assert_cmpuint(o->kid[0][1], ==, 9);
+
+    /* outside a transaction, Managed 1 to 0 removes data and slots */
+    g_assert_cmpuint(start(o, U_KPIOSP, U_LSP_ADM1, "MSID-1", &tsn), ==, 0);
+    g_assert_cmpuint(kta_set(o, tsn, 0, 4, 0, false), ==, 0);
+    g_assert_cmpint(kp_nremoved, ==, 4);
+    g_assert_cmpuint(o->kid[0][1], ==, 0);
+    eos(o, tsn);
+    g_free(o);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -4100,5 +4437,8 @@ int main(int argc, char **argv)
     g_test_add_func("/femu/opal/kpio-activate-revert",
                     test_kpio_activate_revert);
     g_test_add_func("/femu/opal/kpio-tper-revert", test_kpio_tper_revert);
+    g_test_add_func("/femu/opal/kpio-sp-get", test_kpio_sp_get);
+    g_test_add_func("/femu/opal/kpio-sp-set", test_kpio_sp_set);
+    g_test_add_func("/femu/opal/kpio-effects", test_kpio_effects);
     return g_test_run();
 }

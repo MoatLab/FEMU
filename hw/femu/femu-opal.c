@@ -1361,9 +1361,10 @@ static void femu_opal_next(FemuOpal *o, uint64_t table, const FemuOpalTok *t,
     int i;
     int k = 0;
 
-    if (o->s.spid == FEMU_OPAL_SP_LOCKING) {
+    if (o->s.spid != FEMU_OPAL_SP_ADMIN) {
         rows = lrows;
-        nrows = lsp_rows(o, table, lrows);
+        nrows = o->s.spid == FEMU_OPAL_SP_KPIO ? kpio_rows(o, table, lrows) :
+                lsp_rows(o, table, lrows);
         if (!nrows) {
             r->status = FEMU_OPAL_ST_NOT_AUTHORIZED;
             return;
@@ -1654,6 +1655,9 @@ static int femu_opal_method(FemuOpal *o, const FemuOpalTok *t, int n,
     }
     t += 4;
     n = end - 4;
+    if (o->s.spid == FEMU_OPAL_SP_KPIO && kpio_method(o, obj, m, t, n, r)) {
+        return METHOD_DONE;
+    }
     if (o->s.spid == FEMU_OPAL_SP_LOCKING) {
         switch (m) {
         case UID_M_GET:
@@ -1831,6 +1835,7 @@ static void femu_opal_session_packet(FemuOpal *o, const FemuOpalTok *t, int n)
         o->s.txn = true;
         o->s.txn_sp = o->sp;
         o->s.txn_auth = o->s.auth;
+        o->s.nklog = 0;
         femu_opal_enc_ctrl(&r.e, TOK_ST);
         femu_opal_enc_uint(&r.e, 0);
         i = 2;
@@ -1865,10 +1870,12 @@ static void femu_opal_session_packet(FemuOpal *o, const FemuOpalTok *t, int n)
         if (!o->s.txn || i + 1 >= n || t[i + 1].type != FEMU_OPAL_TOK_UINT) {
             goto abort;
         }
-        if (t[i + 1].val) {
+        /* the KPIO effect log is checked again; a failure aborts */
+        if (t[i + 1].val || (o->cfg.kpio && !kpio_commit(o))) {
             /* abort: tables and authentication back, Tries kept */
             o->sp = o->s.txn_sp;
             o->s.auth = o->s.txn_auth;
+            o->s.nklog = 0;
             st = 1;
         } else {
             femu_opal_effects(o, &o->s.txn_sp);
