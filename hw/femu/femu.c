@@ -4344,7 +4344,6 @@ static const struct {
     const char *name;
     const char *instead;
 } femu_ignored_props[] = {
-    { "serial", NULL },
     { "ms", "meta sets the metadata size" },
     { "ms_max", NULL },
     { "dlfeat", NULL },

@@ -114,8 +114,9 @@ static const FemuPropDesc femu_ctrl_descs[] = {
       "full NAND capacity and expose capacity/(1 + op_pcent/100); 0 keeps "
       "devsz_mb sizing, not with cxl_ssd" },
     { "serial",
-      "No effect, kept for compatibility; Identify Controller reports a "
-      "serial number FEMU generates. Setting it warns at realize" },
+      "the subsystem NQN, the OCP hardware component log, and with x-opal "
+      "or kpio the MSID and PSID; Identify Controller reports a serial "
+      "number FEMU generates" },
     { "pel_file",
       "Host file that keeps the Persistent Event Log and power cycle count "
       "across runs, created if missing; a corrupt or incompatible file "

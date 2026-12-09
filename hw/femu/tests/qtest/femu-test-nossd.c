@@ -10060,7 +10060,6 @@ static const struct {
     const char *other;
     const char *dflt;
 } femu_ignored_props[] = {
-    { "serial", "femu0", "" },
     { "ms", "8", "16" },
     { "ms_max", "32", "64" },
     { "dlfeat", "0", "1" },

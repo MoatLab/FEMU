@@ -50,7 +50,7 @@ Devices:
 | `events_max_faults` | `uint32` | `4096` | slots of the fault record ring of events_file command lines, 1 to 65536 entries of 216 bytes; allocated only with a command line; 4096 (default) |
 | `die_slow` | `bool` | `off` | bbssd, CSD: on makes the array time of each LUN settable at run time with the die-slow property or a slow= action of events_file, for a die that turns slow; one namespace only, not with ns_mgmt, namespace_modes, subsys or cxl_ssd; query-femu lists slow LUNs; off (default) adds nothing to the media path |
 | `die_stats` | `bool` | `off` | bbssd: count, per LUN, the array bookings, the ones that waited for a busy LUN, the wait and the array time, for query-femu kind dies; not with plane_reads, pe_suspend, read priority, cache reads or bus timing yet; off (default) adds nothing to the media path |
-| `serial` | `str` | unset | No effect, kept for compatibility; Identify Controller reports a serial number FEMU generates. Setting it warns at realize |
+| `serial` | `str` | unset | the subsystem NQN, the OCP hardware component log, and with x-opal or kpio the MSID and PSID; Identify Controller reports a serial number FEMU generates |
 
 ### Queues, pollers and interrupts
 
