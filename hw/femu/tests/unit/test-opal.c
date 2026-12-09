@@ -11,6 +11,8 @@
 #include <glib/gstdio.h>
 #include "hw/femu/femu-opal.h"
 #include "hw/femu/femu-hpke.h"
+#include "hw/femu/femu-kmip.h"
+#include "kpio-an-vectors.h"
 
 static const FemuOpalCfg cfg = { .lba_size = 4096, .admins = 4, .users = 8 };
 
@@ -4773,6 +4775,743 @@ static void test_kpio_resets(void)
     g_free(o);
 }
 
+/* ---- Protocol 03h: a KMIP request builder and the AN messages ---- */
+
+/* one Import item of a built request */
+typedef struct KmB {
+    const char *uid;
+    uint32_t role;              /* 0Bh KEK, 03h DEK */
+    uint32_t len;               /* Cryptographic Length; 0: 256 */
+    uint64_t row;               /* KEK: the KeyEncryptionKey row UID */
+    uint32_t ns;                /* DEK */
+    uint32_t tag;
+    uint32_t link;              /* DEK: 10Ah or 10Bh; 0: no Link */
+    const char *linked;
+    const uint8_t *key;         /* 32 plaintext or 40 wrapped bytes */
+    const char *wrap;           /* NULL: plaintext */
+    uint32_t op;                /* 0: Import */
+    bool replace;               /* Replace Existing True */
+    uint32_t kb_len;            /* Algorithm and Length in the Key Block */
+    uint32_t enc;               /* Encoding Option; 0: absent */
+    bool noqf;                  /* a Query with no Query Function */
+} KmB;
+
+/* the Request Header of a built request */
+typedef struct KmH {
+    uint32_t maj;               /* 0: 2.1 */
+    uint32_t min;
+    int count;                  /* -1: the item count */
+    uint32_t beco;              /* 0: absent */
+    bool order;                 /* Batch Order Option True */
+    bool noid;                  /* no Unique Batch Item ID */
+    bool dupid;                 /* every item has ID 1 */
+    uint32_t idlen;             /* 0: 1 byte */
+    uint32_t maxrsp;            /* Maximum Response Size; 0: absent */
+} KmH;
+
+static void kb_attr(FemuKmipEnc *e, const char *name)
+{
+    femu_kmip_open(e, FEMU_KMIP_T_ATTRIBUTE);
+    femu_kmip_put_text(e, FEMU_KMIP_T_VENDOR_ID, "TCG-SWG", 7);
+    femu_kmip_put_text(e, FEMU_KMIP_T_ATTR_NAME, name, strlen(name));
+}
+
+static void kb_item(FemuKmipEnc *e, const KmH *h, int id, const KmB *k)
+{
+    uint8_t idb[128] = { h->dupid ? 1 : id };
+    uint8_t row[8];
+
+    femu_kmip_open(e, FEMU_KMIP_T_BATCH_ITEM);
+    femu_kmip_put_enum(e, FEMU_KMIP_T_OPERATION, k->op ? k->op : 0x2A);
+    if (!h->noid) {
+        femu_kmip_put_bytes(e, FEMU_KMIP_T_BATCH_ITEM_ID, idb,
+                            h->idlen ? h->idlen : 1);
+    }
+    femu_kmip_open(e, FEMU_KMIP_T_REQ_PAYLOAD);
+    if (k->op) {
+        if (k->op == 0x18 && !k->noqf) {
+            femu_kmip_put_enum(e, FEMU_KMIP_T_QUERY_FUNCTION, 1);
+            femu_kmip_put_enum(e, FEMU_KMIP_T_QUERY_FUNCTION, 2);
+        }
+        femu_kmip_close(e);
+        femu_kmip_close(e);
+        return;
+    }
+    femu_kmip_put_text(e, FEMU_KMIP_T_UNIQUE_ID, k->uid, strlen(k->uid));
+    femu_kmip_put_enum(e, FEMU_KMIP_T_OBJECT_TYPE, 2);
+    if (k->replace) {
+        femu_kmip_put_u64(e, 0x420124, FEMU_KMIP_BOOL, 1);
+    }
+    femu_kmip_open(e, FEMU_KMIP_T_ATTRIBUTES);
+    femu_kmip_open(e, FEMU_KMIP_T_CRYPTO_PARAMS);
+    femu_kmip_put_enum(e, FEMU_KMIP_T_KEY_ROLE, k->role);
+    femu_kmip_put_enum(e, FEMU_KMIP_T_CRYPTO_ALG, 3);
+    femu_kmip_put_int(e, FEMU_KMIP_T_CRYPTO_LEN, k->len ? k->len : 256);
+    femu_kmip_close(e);
+    if (k->role == 0x0B) {
+        for (int i = 0; i < 8; i++) {
+            row[i] = k->row >> (56 - 8 * i);
+        }
+        kb_attr(e, "UID");
+        femu_kmip_put_bytes(e, FEMU_KMIP_T_ATTR_VALUE, row, 8);
+        femu_kmip_close(e);
+    } else {
+        kb_attr(e, "NamespaceID");
+        femu_kmip_put_int(e, FEMU_KMIP_T_ATTR_VALUE, k->ns);
+        femu_kmip_close(e);
+        kb_attr(e, "KeyTag");
+        femu_kmip_put_int(e, FEMU_KMIP_T_ATTR_VALUE, k->tag);
+        femu_kmip_close(e);
+        if (k->link) {
+            femu_kmip_open(e, FEMU_KMIP_T_LINK);
+            femu_kmip_put_enum(e, FEMU_KMIP_T_LINK_TYPE, k->link);
+            femu_kmip_put_text(e, FEMU_KMIP_T_LINKED_ID, k->linked,
+                               strlen(k->linked));
+            femu_kmip_close(e);
+        }
+    }
+    femu_kmip_close(e);
+    femu_kmip_open(e, FEMU_KMIP_T_SYMMETRIC_KEY);
+    femu_kmip_open(e, FEMU_KMIP_T_KEY_BLOCK);
+    femu_kmip_put_enum(e, FEMU_KMIP_T_KEY_FORMAT, 1);
+    if (!k->wrap) {
+        femu_kmip_open(e, FEMU_KMIP_T_KEY_VALUE);
+        femu_kmip_put_bytes(e, FEMU_KMIP_T_KEY_MATERIAL, k->key, 32);
+        femu_kmip_close(e);
+    } else {
+        femu_kmip_put_bytes(e, FEMU_KMIP_T_KEY_VALUE, k->key, 40);
+        if (k->kb_len) {
+            femu_kmip_put_enum(e, FEMU_KMIP_T_CRYPTO_ALG, 3);
+            femu_kmip_put_int(e, FEMU_KMIP_T_CRYPTO_LEN, k->kb_len);
+        }
+        femu_kmip_open(e, FEMU_KMIP_T_KEY_WRAP_DATA);
+        femu_kmip_put_enum(e, FEMU_KMIP_T_WRAP_METHOD, 1);
+        femu_kmip_open(e, FEMU_KMIP_T_ENC_KEY_INFO);
+        femu_kmip_put_text(e, FEMU_KMIP_T_UNIQUE_ID, k->wrap, strlen(k->wrap));
+        femu_kmip_open(e, FEMU_KMIP_T_CRYPTO_PARAMS);
+        femu_kmip_put_enum(e, FEMU_KMIP_T_CRYPTO_ALG, 3);
+        femu_kmip_put_enum(e, FEMU_KMIP_T_BLOCK_MODE, 0x0D);
+        femu_kmip_close(e);
+        femu_kmip_close(e);
+        if (k->enc) {
+            femu_kmip_put_enum(e, 0x4200A3, k->enc);
+        }
+        femu_kmip_close(e);
+    }
+    femu_kmip_close(e);
+    femu_kmip_close(e);
+    femu_kmip_close(e);
+    femu_kmip_close(e);
+}
+
+static uint32_t kb_msg(uint8_t *out, const KmH *h, const KmB *k, int n)
+{
+    FemuKmipEnc e;
+
+    femu_kmip_enc_init(&e, out, FEMU_OPAL_BUF - 20);
+    femu_kmip_open(&e, FEMU_KMIP_T_REQ_MESSAGE);
+    femu_kmip_open(&e, FEMU_KMIP_T_REQ_HEADER);
+    femu_kmip_open(&e, FEMU_KMIP_T_PROTO_VERSION);
+    femu_kmip_put_int(&e, FEMU_KMIP_T_PROTO_MAJOR, h->maj ? h->maj : 2);
+    femu_kmip_put_int(&e, FEMU_KMIP_T_PROTO_MINOR, h->maj ? h->min : 1);
+    femu_kmip_close(&e);
+    if (h->maxrsp) {
+        femu_kmip_put_int(&e, 0x420050, h->maxrsp);
+    }
+    if (h->beco) {
+        femu_kmip_put_enum(&e, 0x42000E, h->beco);
+    }
+    if (h->order) {
+        femu_kmip_put_u64(&e, FEMU_KMIP_T_BATCH_ORDER, FEMU_KMIP_BOOL, 1);
+    }
+    femu_kmip_put_int(&e, FEMU_KMIP_T_BATCH_COUNT,
+                      h->count < 0 ? n : h->count);
+    femu_kmip_close(&e);
+    for (int i = 0; i < n; i++) {
+        kb_item(&e, h, i + 1, &k[i]);
+    }
+    femu_kmip_close(&e);
+    g_assert_false(e.overflow);
+    return e.len;
+}
+
+static FemuOpalIf km_tx(FemuOpal *o, const uint8_t *msg, uint32_t n)
+{
+    static uint8_t b[FEMU_OPAL_BUF];
+
+    memset(b, 0, 20);
+    b[4] = 0x08;
+    b[5] = 0x01;
+    set32(b + 16, n);
+    memcpy(b + 20, msg, n);
+    return femu_opal_send(o, 3, FEMU_OPAL_COMID_KMIP, b, 20 + n);
+}
+
+/* the response of the last request: its TTLV in @r, its length back */
+static uint32_t km_rx(FemuOpal *o, uint8_t *r)
+{
+    static uint8_t b[FEMU_OPAL_BUF];
+    uint32_t n;
+
+    memset(b, 0, sizeof(b));
+    g_assert_cmpint(femu_opal_recv(o, 3, FEMU_OPAL_COMID_KMIP, b, sizeof(b)),
+                    ==, FEMU_OPAL_IF_GOOD);
+    femu_opal_consume(o);
+    g_assert_cmpuint(be16(b + 4), ==, FEMU_OPAL_COMID_KMIP);
+    n = be32(b + 16);
+    memcpy(r, b + 20, n);
+    return n;
+}
+
+/*
+ * Send @n bytes of KMIP, read the response, and give the Result Reason of
+ * each Batch Item (0: success) in @rs. Returns the item count.
+ */
+static int km_xchg(FemuOpal *o, const uint8_t *msg, uint32_t n, uint32_t *rs)
+{
+    static FemuKmipMsg m;
+    static uint8_t r[FEMU_OPAL_BUF];
+    uint32_t v;
+    int hdr;
+    int k;
+    int b;
+
+    g_assert_cmpint(km_tx(o, msg, n), ==, FEMU_OPAL_IF_GOOD);
+    n = km_rx(o, r);
+    g_assert_cmpint(femu_kmip_parse(&m, r, n), ==, FEMU_KMIP_OK);
+    g_assert_cmphex(m.it[0].tag, ==, FEMU_KMIP_T_RSP_MESSAGE);
+    for (k = 0; (b = femu_kmip_child(&m, 0, FEMU_KMIP_T_BATCH_ITEM, k)) >= 0;
+         k++) {
+        uint32_t st;
+
+        g_assert_true(femu_kmip_u32(&m, femu_kmip_child(&m, b,
+                                    FEMU_KMIP_T_RESULT_STATUS, 0),
+                                    FEMU_KMIP_ENUM, &st));
+        rs[k] = 0;
+        if (st) {
+            g_assert_true(femu_kmip_u32(&m, femu_kmip_child(&m, b,
+                                        FEMU_KMIP_T_RESULT_REASON, 0),
+                                        FEMU_KMIP_ENUM, &rs[k]));
+            g_assert_cmpint(femu_kmip_child(&m, b, FEMU_KMIP_T_RSP_PAYLOAD,
+                                            0), <, 0);
+        }
+    }
+    hdr = femu_kmip_child(&m, 0, FEMU_KMIP_T_RSP_HEADER, 0);
+    g_assert_true(femu_kmip_u32(&m, femu_kmip_child(&m, hdr,
+                                FEMU_KMIP_T_BATCH_COUNT, 0),
+                                FEMU_KMIP_INT, &v));
+    g_assert_cmpuint(v, ==, k);
+    return k;
+}
+
+#define AN_KEK1_UID "c51a6ce0-e11c-4320-80c2-f1f270d2368e"
+#define AN_MEK1_UID "dbf8d112-cd66-424a-a3e9-d5e1ae131fc7"
+#define AN_MEK2_UID "7f3afd46-4bb0-4724-a1de-d5304f3b1301"
+
+static void an_kek1(uint8_t *k)
+{
+    for (int i = 0; i < 32; i++) {
+        k[i] = i;
+    }
+}
+
+/* the two wrapped halves of the AN MEK (AN 3.4.6.2) */
+static void an_mek(uint8_t w[2][40], uint8_t first0, uint8_t first1)
+{
+    uint8_t kek[32];
+    uint8_t h[32];
+
+    an_kek1(kek);
+    for (int b = 0; b < 2; b++) {
+        static const uint8_t pre[16] = {
+            0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
+            0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
+        };
+
+        memcpy(h, pre, 16);
+        for (int i = 0; i < 16; i++) {
+            h[16 + i] = i;
+        }
+        h[0] = b ? first1 : first0;
+        g_assert_true(femu_aes_kw_wrap(kek, 32, h, 32, w[b]));
+    }
+}
+
+static void an_mek_items(KmB *k, uint8_t w[2][40])
+{
+    k[0] = (KmB) { .uid = AN_MEK1_UID, .role = 3, .ns = 1, .tag = 1,
+                   .link = 0x10B, .linked = AN_MEK2_UID, .key = w[0],
+                   .wrap = AN_KEK1_UID };
+    k[1] = (KmB) { .uid = AN_MEK2_UID, .role = 3, .ns = 1, .tag = 1,
+                   .link = 0x10A, .linked = AN_MEK1_UID, .key = w[1],
+                   .wrap = AN_KEK1_UID };
+}
+
+/* a KPIO SP with KEK1 = the AN plaintext key, namespace 1 managed */
+static void km_setup(FemuOpal *o, uint8_t rows, uint16_t tags)
+{
+    const uint64_t kek1[] = { 0x0000120200010001ull };
+    uint32_t rs[4];
+    uint32_t tsn;
+
+    kpio_up(o, rows, tags, &tsn);
+    g_assert_cmpuint(kta_set(o, tsn, 0, 4, 1, false), ==, 0);
+    g_assert_cmpuint(uids_set(o, tsn, U_KTA(0), 6, kek1, 1), ==, 0);
+    eos(o, tsn);
+    g_assert_cmpint(km_xchg(o, an_kek_plain_req, sizeof(an_kek_plain_req),
+                            rs), ==, 1);
+    g_assert_cmpuint(rs[0], ==, 0);
+}
+
+/* the AN flow end to end; each response matches the AN bytes */
+static void test_kpio_kmip_an(void)
+{
+    FemuOpal *o = g_new(FemuOpal, 1);
+    static uint8_t m[FEMU_OPAL_BUF];
+    static uint8_t r[FEMU_OPAL_BUF];
+    const uint64_t kek12[] = { 0x0000120200010001ull, 0x0000120200010002ull };
+    uint8_t info[16] = { 0 };
+    uint8_t w[2][40];
+    uint8_t key[32];
+    KmB k[2];
+    KmH h = { .count = -1 };
+    uint32_t rs[4];
+    uint64_t kid;
+    uint32_t tsn;
+    uint32_t n;
+
+    /* the builder gives the AN bytes */
+    an_kek1(key);
+    k[0] = (KmB) { .uid = AN_KEK1_UID, .role = 0x0B,
+                   .row = 0x0000120200010001ull, .key = key };
+    n = kb_msg(m, &h, k, 1);
+    g_assert_cmpmem(m, n, an_kek_plain_req, sizeof(an_kek_plain_req));
+    an_mek(w, 0xa0, 0x00);
+    an_mek_items(k, w);
+    h.order = true;
+    n = kb_msg(m, &h, k, 2);
+    g_assert_cmpmem(m, n, an_mek_req, sizeof(an_mek_req));
+
+    /* no Protocol 03h in the Opal profile, or before Activate */
+    s2_init(o);
+    g_assert_cmpint(km_tx(o, m, n), ==, FEMU_OPAL_IF_INVALID);
+    kpio_init(o, 1, 4);
+    g_assert_cmpint(km_tx(o, m, n), ==, FEMU_OPAL_IF_INVALID);
+    g_assert_cmpint(femu_opal_recv(o, 3, FEMU_OPAL_COMID_KMIP, r, 64), ==,
+                    FEMU_OPAL_IF_INVALID);
+    g_assert_cmpint(femu_opal_recv(o, 0, 0, info, sizeof(info)), ==,
+                    FEMU_OPAL_IF_GOOD);
+    g_assert_cmpuint(info[7], ==, 4);
+    g_assert_cmpuint(info[11], ==, 3);
+
+    /* AN 3.4.2: plaintext KEK1 */
+    kpio_up(o, 1, 4, &tsn);
+    g_assert_cmpuint(kta_set(o, tsn, 0, 4, 1, false), ==, 0);
+    g_assert_cmpuint(uids_set(o, tsn, U_KTA(0), 6, kek12, 1), ==, 0);
+    eos(o, tsn);
+    g_assert_cmpint(femu_opal_send(o, 3, FEMU_OPAL_COMID, m, 64), ==,
+                    FEMU_OPAL_IF_INVALID);
+    g_assert_cmpint(km_tx(o, an_kek_plain_req, sizeof(an_kek_plain_req)), ==,
+                    FEMU_OPAL_IF_GOOD);
+    n = km_rx(o, r);
+    g_assert_cmpmem(r, n, an_kek_plain_rsp, sizeof(an_kek_plain_rsp));
+    g_assert_cmpuint(o->kek[0].len, ==, 32);
+    g_assert_cmpmem(o->kek[0].key, 32, key, 32);
+    g_assert_cmpmem(o->kek[0].uid, o->kek[0].uid_len, AN_KEK1_UID, 36);
+
+    /* AN 3.4.6: the MEK; the same MEK again gives the same key id */
+    g_assert_cmpint(km_tx(o, an_mek_req, sizeof(an_mek_req)), ==,
+                    FEMU_OPAL_IF_GOOD);
+    n = km_rx(o, r);
+    g_assert_cmpmem(r, n, an_mek_rsp, sizeof(an_mek_rsp));
+    kid = o->kid[0][1];
+    g_assert_cmpuint(kid, !=, 0);
+    g_assert_cmpint(clr(o, FEMU_OPAL_COMID_KMIP, 3, 1, 1), ==,
+                    FEMU_OPAL_IF_GOOD);
+    g_assert_cmpuint(o->kid[0][1], ==, 0);
+    g_assert_cmpint(km_tx(o, an_mek_req, sizeof(an_mek_req)), ==,
+                    FEMU_OPAL_IF_GOOD);
+    g_assert_cmpuint(km_rx(o, r), >, 0);
+    g_assert_cmpuint(o->kid[0][1], ==, kid);
+    /* another MEK gives another key id; Key1 and Key2 are not symmetric */
+    an_mek(w, 0x00, 0xa0);
+    an_mek_items(k, w);
+    n = kb_msg(m, &h, k, 2);
+    g_assert_cmpint(km_tx(o, m, n), ==, FEMU_OPAL_IF_GOOD);
+    g_assert_cmpuint(km_rx(o, r), >, 0);
+    g_assert_cmpuint(o->kid[0][1], !=, kid);
+    g_assert_cmpuint(o->kid[0][1], !=, 0);
+
+    /* AN 3.4.3: KEK1 wrapped by KEK1 takes a new KMIP identifier */
+    g_assert_cmpint(km_tx(o, an_kek1_new_req, sizeof(an_kek1_new_req)), ==,
+                    FEMU_OPAL_IF_GOOD);
+    n = km_rx(o, r);
+    g_assert_cmpmem(r, n, an_kek1_new_rsp, sizeof(an_kek1_new_rsp));
+    g_assert_cmphex(o->kek[0].key[0], ==, 0xAB);
+    g_assert_cmpmem(o->kek[0].uid, o->kek[0].uid_len,
+                    "aff7a01b-7a5d-4d0f-a3d3-e6a9fd8020b6", 36);
+
+    /* AN 3.4.4: KEK2 wrapped by KEK1, once KEK2 allows KEK1 */
+    kpio_up(o, 2, 4, &tsn);
+    eos(o, tsn);
+    g_assert_cmpint(km_tx(o, an_kek_plain_req, sizeof(an_kek_plain_req)), ==,
+                    FEMU_OPAL_IF_GOOD);
+    g_assert_cmpuint(km_rx(o, r), >, 0);
+    g_assert_cmpint(km_xchg(o, an_kek2_req, sizeof(an_kek2_req), rs), ==, 1);
+    g_assert_cmphex(rs[0], ==, 0x0C);
+    g_assert_cmpuint(o->kek[1].len, ==, 0);
+    g_assert_cmpuint(start(o, U_KPIOSP, U_LSP_ADM1, "MSID-1", &tsn), ==, 0);
+    g_assert_cmpuint(uids_set(o, tsn, U_KEK(1), 6, kek12, 2), ==, 0);
+    eos(o, tsn);
+    g_assert_cmpint(km_tx(o, an_kek2_req, sizeof(an_kek2_req)), ==,
+                    FEMU_OPAL_IF_GOOD);
+    n = km_rx(o, r);
+    g_assert_cmpmem(r, n, an_kek2_rsp, sizeof(an_kek2_rsp));
+    g_assert_cmphex(o->kek[1].key[0], ==, 0xDE);
+    g_free(o);
+}
+
+/* the Result Reasons of Protocol 03h (design section 20) */
+static void test_kpio_kmip_rules(void)
+{
+    FemuOpal *o = g_new(FemuOpal, 1);
+    static uint8_t m[FEMU_OPAL_BUF];
+    static uint8_t r[FEMU_OPAL_BUF];
+    const uint64_t kek1[] = { 0x0000120200010001ull };
+    const uint64_t K1 = 0x0000120200010001ull;
+    uint8_t key[32];
+    uint8_t bad[40];
+    uint8_t w[2][40];
+    uint8_t hdr[64];
+    uint32_t rs[8];
+    uint32_t tsn;
+    uint32_t n;
+    KmB k[5];
+    KmH h = { .count = -1 };
+    int i;
+
+    km_setup(o, 2, 4);
+    an_kek1(key);
+    an_mek(w, 0xa0, 0x00);
+
+    /* message checks: every listed item gets the reason */
+    g_assert_cmpint(km_xchg(o, (const uint8_t *)"\x42\x00\x78\x01\0\0\0\0",
+                            8, rs), ==, 1);
+    g_assert_cmphex(rs[0], ==, 0x04);
+    memcpy(m, "\x42\x00\x78\x02\0\0\0\x04\0\0\0\x01\0\0\0\0", 16);
+    g_assert_cmpint(km_xchg(o, m, 16, rs), ==, 1);
+    g_assert_cmphex(rs[0], ==, 0x04);
+    for (i = 0; i < 5; i++) {
+        k[i] = (KmB) { .uid = "x", .op = 0x1E };
+    }
+    h.count = 3;
+    g_assert_cmpint(km_xchg(o, m, kb_msg(m, &h, k, 2), rs), ==, 2);
+    g_assert_cmphex(rs[1], ==, 0x04);
+    h.count = -1;
+    g_assert_cmpint(km_xchg(o, m, kb_msg(m, &h, k, 0), rs), ==, 1);
+    g_assert_cmphex(rs[0], ==, 0x04);
+    /* item faults fail their item only: no ID, a repeated or long ID */
+    h.beco = 1;
+    h.noid = true;
+    g_assert_cmpint(km_xchg(o, m, kb_msg(m, &h, k, 2), rs), ==, 2);
+    g_assert_cmphex(rs[0] & rs[1], ==, 0x04);
+    h.noid = false;
+    h.dupid = true;
+    g_assert_cmpint(km_xchg(o, m, kb_msg(m, &h, k, 2), rs), ==, 2);
+    g_assert_cmphex(rs[0], ==, 0);
+    g_assert_cmphex(rs[1], ==, 0x04);
+    h.dupid = false;
+    h.idlen = 65;
+    g_assert_cmpint(km_xchg(o, m, kb_msg(m, &h, k, 2), rs), ==, 2);
+    g_assert_cmphex(rs[1], ==, 0x04);
+    h.idlen = 64;
+    g_assert_cmpint(km_xchg(o, m, kb_msg(m, &h, k, 2), rs), ==, 2);
+    g_assert_cmphex(rs[1], ==, 0);
+    h.idlen = 0;
+    /* a continuation option needs two items or more */
+    g_assert_cmpint(km_xchg(o, m, kb_msg(m, &h, k, 1), rs), ==, 1);
+    g_assert_cmphex(rs[0], ==, 0x04);
+    h.beco = 0;
+    h.maj = 1;
+    h.min = 4;
+    g_assert_cmpint(km_xchg(o, m, kb_msg(m, &h, k, 2), rs), ==, 2);
+    g_assert_cmphex(rs[1], ==, 0x3F);
+    h.maj = 2;
+    h.min = 2;
+    g_assert_cmpint(km_xchg(o, m, kb_msg(m, &h, k, 1), rs), ==, 1);
+    g_assert_cmphex(rs[0], ==, 0x3F);
+    h.min = 0;
+    g_assert_cmpint(km_xchg(o, m, kb_msg(m, &h, k, 1), rs), ==, 1);
+    g_assert_cmphex(rs[0], ==, 0);
+    h.maj = 0;
+    h.beco = 3;
+    g_assert_cmpint(km_xchg(o, m, kb_msg(m, &h, k, 2), rs), ==, 2);
+    g_assert_cmphex(rs[1], ==, 0x08);
+    h.beco = 0;
+    /* errors list at most H items: 4 bad items, H = 2 */
+    h.maj = 1;
+    g_assert_cmpint(km_xchg(o, m, kb_msg(m, &h, k, 4), rs), ==, 2);
+    h.maj = 0;
+    /* Maximum Response Size */
+    h.maxrsp = 100;
+    g_assert_cmpint(km_xchg(o, m, kb_msg(m, &h, k, 1), rs), ==, 1);
+    g_assert_cmphex(rs[0], ==, 0x02);
+    h.maxrsp = 400;
+    g_assert_cmpint(km_xchg(o, m, kb_msg(m, &h, k, 1), rs), ==, 1);
+    g_assert_cmphex(rs[0], ==, 0);
+    h.maxrsp = 0;
+    /* the host limit (2), then the TPer limit (4) */
+    g_assert_cmpint(km_xchg(o, m, kb_msg(m, &h, k, 2), rs), ==, 2);
+    g_assert_cmphex(rs[0] | rs[1], ==, 0);
+    g_assert_cmpint(km_xchg(o, m, kb_msg(m, &h, k, 3), rs), ==, 2);
+    g_assert_cmphex(rs[1], ==, 0x3A);
+    o->host.p3_batch = 8;
+    g_assert_cmpint(km_xchg(o, m, kb_msg(m, &h, k, 4), rs), ==, 4);
+    g_assert_cmphex(rs[3], ==, 0);
+    g_assert_cmpint(km_xchg(o, m, kb_msg(m, &h, k, 5), rs), ==, 4);
+    g_assert_cmphex(rs[3], ==, 0x3A);
+    o->host.p3_batch = 2;
+
+    /* Query, Discover Versions, an operation FEMU lacks */
+    k[0].op = 0x18;
+    k[1].op = 0x0A;
+    g_assert_cmpint(km_xchg(o, m, kb_msg(m, &h, k, 2), rs), ==, 2);
+    g_assert_cmphex(rs[0], ==, 0);
+    g_assert_cmphex(rs[1], ==, 0x05);
+    k[0].op = 0x1E;
+    k[1].op = 0x1E;
+
+    /* the 03h slot: one request at a time, a short Receive, resets */
+    g_assert_cmpint(km_tx(o, m, kb_msg(m, &h, k, 1)), ==, FEMU_OPAL_IF_GOOD);
+    g_assert_cmpint(km_tx(o, m, kb_msg(m, &h, k, 1)), ==,
+                    FEMU_OPAL_IF_SEQUENCE);
+    memset(hdr, 0, sizeof(hdr));
+    g_assert_cmpint(femu_opal_recv(o, 3, FEMU_OPAL_COMID_KMIP, hdr, 40), ==,
+                    FEMU_OPAL_IF_GOOD);
+    femu_opal_consume(o);
+    g_assert_cmpuint(be32(hdr + 16), ==, 0);
+    g_assert_cmpuint(be32(hdr + 8), >, 40);
+    g_assert_cmpuint(km_rx(o, r), >, 0);
+    g_assert_cmpuint(km_rx(o, r), ==, 0);
+    g_assert_cmpint(km_tx(o, m, kb_msg(m, &h, k, 1)), ==, FEMU_OPAL_IF_GOOD);
+    g_assert_cmpint(clr_req(o, FEMU_OPAL_COMID_KMIP, 0x08010000u, 2, 0, 0,
+                            8), ==, FEMU_OPAL_IF_GOOD);
+    g_assert_cmpuint(km_rx(o, r), ==, 0);
+    g_assert_cmpint(km_tx(o, m, kb_msg(m, &h, k, 1)), ==, FEMU_OPAL_IF_GOOD);
+    femu_opal_power_cycle(o);
+    g_assert_cmpuint(km_rx(o, r), ==, 0);
+    /* a header that claims more than the transfer */
+    memset(hdr, 0, sizeof(hdr));
+    hdr[4] = 0x08;
+    hdr[5] = 0x01;
+    set32(hdr + 16, 45);
+    g_assert_cmpint(femu_opal_send(o, 3, FEMU_OPAL_COMID_KMIP, hdr, 64), ==,
+                    FEMU_OPAL_IF_INVALID);
+    hdr[5] = 0x02;
+    set32(hdr + 16, 0);
+    g_assert_cmpint(femu_opal_send(o, 3, FEMU_OPAL_COMID_KMIP, hdr, 64), ==,
+                    FEMU_OPAL_IF_INVALID);
+    hdr[5] = 0x01;
+    hdr[7] = 0x01;
+    g_assert_cmpint(femu_opal_send(o, 3, FEMU_OPAL_COMID_KMIP, hdr, 64), ==,
+                    FEMU_OPAL_IF_INVALID);
+
+    /* KEK import */
+    memcpy(bad, w[0], 40);
+    k[0] = (KmB) { .uid = "kek2", .role = 0x0B, .row = K1 + 1, .key = key };
+    k[1] = k[0];
+    k[1].row = K1 + 2;
+    g_assert_cmpint(km_xchg(o, m, kb_msg(m, &h, &k[1], 1), rs), ==, 1);
+    g_assert_cmphex(rs[0], ==, 0x2D);
+    k[1] = k[0];
+    k[1].len = 128;
+    g_assert_cmpint(km_xchg(o, m, kb_msg(m, &h, &k[1], 1), rs), ==, 1);
+    g_assert_cmphex(rs[0], ==, 0x2D);
+    k[1] = k[0];
+    k[1].uid = AN_KEK1_UID;
+    k[1].replace = true;
+    g_assert_cmpint(km_xchg(o, m, kb_msg(m, &h, &k[1], 1), rs), ==, 1);
+    g_assert_cmphex(rs[0], ==, 0x18);
+    /* the same object in its own row needs Replace Existing */
+    k[1].row = K1;
+    k[1].replace = false;
+    g_assert_cmpint(km_xchg(o, m, kb_msg(m, &h, &k[1], 1), rs), ==, 1);
+    g_assert_cmphex(rs[0], ==, 0x18);
+    /* a plaintext KEK over a loaded key needs the policy or NULL */
+    k[1].replace = true;
+    g_assert_cmpint(km_xchg(o, m, kb_msg(m, &h, &k[1], 1), rs), ==, 1);
+    g_assert_cmphex(rs[0], ==, 0x0C);
+    g_assert_cmpuint(start(o, U_KPIOSP, U_LSP_ADM1, "MSID-1", &tsn), ==, 0);
+    g_assert_cmpuint(set(o, tsn, U_KPOL, 5, NULL, 1, false), ==, 0);
+    eos(o, tsn);
+    g_assert_cmpint(km_xchg(o, m, kb_msg(m, &h, &k[1], 1), rs), ==, 1);
+    g_assert_cmphex(rs[0], ==, 0);
+    /* wrapped KEK2: unknown wrap UID, not allowed, bad bytes */
+    k[1] = k[0];
+    k[1].wrap = "nobody";
+    k[1].key = w[0];
+    g_assert_cmpint(km_xchg(o, m, kb_msg(m, &h, &k[1], 1), rs), ==, 1);
+    g_assert_cmphex(rs[0], ==, 0x2C);
+    k[1].wrap = AN_KEK1_UID;
+    g_assert_cmpint(km_xchg(o, m, kb_msg(m, &h, &k[1], 1), rs), ==, 1);
+    g_assert_cmphex(rs[0], ==, 0x0C);
+    k[1].kb_len = 128;
+    g_assert_cmpint(km_xchg(o, m, kb_msg(m, &h, &k[1], 1), rs), ==, 1);
+    g_assert_cmphex(rs[0], ==, 0x2D);
+    k[1].kb_len = 0;
+    k[1].enc = 2;
+    g_assert_cmpint(km_xchg(o, m, kb_msg(m, &h, &k[1], 1), rs), ==, 1);
+    g_assert_cmphex(rs[0], ==, 0x12);
+    k[1].enc = 1;
+    g_assert_cmpuint(start(o, U_KPIOSP, U_LSP_ADM1, "MSID-1", &tsn), ==, 0);
+    g_assert_cmpuint(uids_set(o, tsn, U_KEK(1), 6, kek1, 1), ==, 0);
+    eos(o, tsn);
+    bad[5] ^= 1;
+    k[1].key = bad;
+    g_assert_cmpint(km_xchg(o, m, kb_msg(m, &h, &k[1], 1), rs), ==, 1);
+    g_assert_cmphex(rs[0], ==, 0x0A);
+    g_assert_cmpuint(o->kek[1].len, ==, 0);
+    k[1].key = w[0];
+    /* locks: the wrapping KEK, the target KEK, the interface */
+    g_assert_cmpuint(start(o, U_KPIOSP, U_LSP_ADM1, "MSID-1", &tsn), ==, 0);
+    g_assert_cmpuint(set(o, tsn, U_KEK(0), 3, NULL, 1, false), ==, 0);
+    g_assert_cmpuint(set(o, tsn, U_KEK(0), 4, NULL, 1, false), ==, 0);
+    eos(o, tsn);
+    g_assert_cmpint(km_xchg(o, m, kb_msg(m, &h, &k[1], 1), rs), ==, 1);
+    g_assert_cmphex(rs[0], ==, 0x0C);
+    g_assert_cmpuint(start(o, U_KPIOSP, U_LSP_ADM1, "MSID-1", &tsn), ==, 0);
+    g_assert_cmpuint(set(o, tsn, U_KEK(0), 4, NULL, 0, false), ==, 0);
+    g_assert_cmpuint(set(o, tsn, U_KEK(1), 3, NULL, 1, false), ==, 0);
+    g_assert_cmpuint(set(o, tsn, U_KEK(1), 4, NULL, 1, false), ==, 0);
+    eos(o, tsn);
+    g_assert_cmpint(km_xchg(o, m, kb_msg(m, &h, &k[1], 1), rs), ==, 1);
+    g_assert_cmphex(rs[0], ==, 0x0C);
+    g_assert_cmpuint(start(o, U_KPIOSP, U_LSP_ADM1, "MSID-1", &tsn), ==, 0);
+    g_assert_cmpuint(set(o, tsn, U_KEK(1), 4, NULL, 0, false), ==, 0);
+    g_assert_cmpuint(set(o, tsn, U_KPOL, 6, NULL, 1, false), ==, 0);
+    g_assert_cmpuint(set(o, tsn, U_KPOL, 7, NULL, 1, false), ==, 0);
+    eos(o, tsn);
+    g_assert_cmpint(km_xchg(o, m, kb_msg(m, &h, &k[1], 1), rs), ==, 1);
+    g_assert_cmphex(rs[0], ==, 0x0C);
+    g_assert_cmpuint(o->kek[1].len, ==, 0);
+    g_assert_cmpuint(start(o, U_KPIOSP, U_LSP_ADM1, "MSID-1", &tsn), ==, 0);
+    g_assert_cmpuint(set(o, tsn, U_KPOL, 7, NULL, 0, false), ==, 0);
+    eos(o, tsn);
+    g_assert_cmpint(km_xchg(o, m, kb_msg(m, &h, &k[1], 1), rs), ==, 1);
+    g_assert_cmphex(rs[0], ==, 0);
+    g_assert_cmpuint(o->kek[1].len, ==, 32);
+    /* a KEK with a namespace attribute: the other role's field */
+    k[1] = k[0];
+    k[1].role = 3;
+    k[1].ns = 1;
+    g_assert_cmpint(km_xchg(o, m, kb_msg(m, &h, &k[1], 1), rs), ==, 1);
+    g_assert_cmphex(rs[0], ==, 0x04);
+
+    /* MEK pairs */
+    an_mek_items(k, w);
+    k[1].linked = "nobody";
+    g_assert_cmpint(km_xchg(o, m, kb_msg(m, &h, k, 2), rs), ==, 1);
+    g_assert_cmphex(rs[0], ==, 0x2D);
+    h.beco = 1;
+    g_assert_cmpint(km_xchg(o, m, kb_msg(m, &h, k, 2), rs), ==, 2);
+    g_assert_cmphex(rs[1], ==, 0x2D);
+    h.beco = 0;
+    an_mek_items(k, w);
+    k[1].tag = 2;
+    g_assert_cmpint(km_xchg(o, m, kb_msg(m, &h, k, 2), rs), ==, 1);
+    g_assert_cmphex(rs[0], ==, 0x2D);
+    h.beco = 1;
+    g_assert_cmpint(km_xchg(o, m, kb_msg(m, &h, k, 2), rs), ==, 2);
+    g_assert_cmphex(rs[0] & rs[1], ==, 0x2D);
+    an_mek_items(k, w);
+    k[0].link = 0;
+    g_assert_cmpint(km_xchg(o, m, kb_msg(m, &h, k, 2), rs), ==, 2);
+    g_assert_cmphex(rs[0], ==, 0x04);
+    g_assert_cmphex(rs[1], ==, 0x2D);
+    for (i = 0; i < 4; i++) {
+        static const uint32_t ns[] = { 3, 2, 1, 1 };
+        static const uint32_t tag[] = { 0, 0, 4, 0x80000000u };
+        static const uint32_t want[] = { 0x2D, 0x0C, 0x2D, 0x2D };
+
+        an_mek_items(k, w);
+        k[0].ns = k[1].ns = ns[i];
+        k[0].tag = k[1].tag = tag[i];
+        g_assert_cmpint(km_xchg(o, m, kb_msg(m, &h, k, 2), rs), ==, 2);
+        g_assert_cmphex(rs[0], ==, want[i]);
+        g_assert_cmphex(rs[1], ==, want[i]);
+    }
+    h.beco = 0;
+    /* a bad second half keeps the old slot */
+    an_mek_items(k, w);
+    g_assert_cmpint(km_xchg(o, m, kb_msg(m, &h, k, 2), rs), ==, 2);
+    g_assert_cmpuint(o->kid[0][1], !=, 0);
+    n = o->kid[0][1];
+    k[1].key = bad;
+    g_assert_cmpint(km_xchg(o, m, kb_msg(m, &h, k, 2), rs), ==, 2);
+    g_assert_cmphex(rs[0] & rs[1], ==, 0x0A);
+    g_assert_cmpuint((uint32_t)o->kid[0][1], ==, n);
+    /* a locked injection interface refuses the pair (Operation Denied) */
+    k[1].key = w[1];
+    g_assert_cmpuint(start(o, U_KPIOSP, U_LSP_ADM1, "MSID-1", &tsn), ==, 0);
+    g_assert_cmpuint(set(o, tsn, U_KPOL, 7, NULL, 1, false), ==, 0);
+    eos(o, tsn);
+    g_assert_cmpint(km_xchg(o, m, kb_msg(m, &h, k, 2), rs), ==, 2);
+    g_assert_cmphex(rs[0], ==, 0x0C);
+    g_assert_cmphex(rs[1], ==, 0x0C);
+    g_assert_cmpuint((uint32_t)o->kid[0][1], ==, n);
+    g_assert_cmpuint(start(o, U_KPIOSP, U_LSP_ADM1, "MSID-1", &tsn), ==, 0);
+    g_assert_cmpuint(set(o, tsn, U_KPOL, 7, NULL, 0, false), ==, 0);
+    eos(o, tsn);
+    g_assert_cmpint(km_xchg(o, m, kb_msg(m, &h, k, 2), rs), ==, 2);
+    g_assert_cmphex(rs[0] | rs[1], ==, 0);
+
+    /* a Query needs a Query Function; an MEK half is never plaintext */
+    h.beco = 1;
+    k[0] = (KmB) { .uid = "x", .op = 0x18, .noqf = true };
+    k[1] = (KmB) { .uid = "x", .op = 0x18 };
+    g_assert_cmpint(km_xchg(o, m, kb_msg(m, &h, k, 2), rs), ==, 2);
+    g_assert_cmphex(rs[0], ==, 0x04);
+    g_assert_cmphex(rs[1], ==, 0);
+    an_mek_items(k, w);
+    k[0].wrap = NULL;
+    k[0].key = key;
+    g_assert_cmpint(km_xchg(o, m, kb_msg(m, &h, k, 2), rs), ==, 2);
+    g_assert_cmphex(rs[0], ==, 0x04);
+    g_assert_cmphex(rs[1], ==, 0x2D);
+
+    /* items run in order: a failed item between the halves of a pair */
+    o->host.p3_batch = 3;
+    an_mek(w, 0x11, 0x22);
+    an_mek_items(k, w);
+    k[2] = k[1];
+    k[1] = (KmB) { .uid = "kek9", .role = 0x0B, .row = K1 + 1, .key = w[0],
+                   .wrap = "nobody" };
+    n = o->kid[0][1];
+    g_assert_cmpint(km_xchg(o, m, kb_msg(m, &h, k, 3), rs), ==, 3);
+    g_assert_cmphex(rs[0], ==, 0);
+    g_assert_cmphex(rs[1], ==, 0x2C);
+    g_assert_cmphex(rs[2], ==, 0);
+    g_assert_cmpuint((uint32_t)o->kid[0][1], !=, n);
+    n = o->kid[0][1];
+    an_mek(w, 0x33, 0x44);
+    h.beco = 0;
+    g_assert_cmpint(km_xchg(o, m, kb_msg(m, &h, k, 3), rs), ==, 2);
+    g_assert_cmphex(rs[0], ==, 0x2D);
+    g_assert_cmphex(rs[1], ==, 0x2C);
+    g_assert_cmpuint((uint32_t)o->kid[0][1], ==, n);
+    o->host.p3_batch = 2;
+
+    /* Stop (the default) and Continue after a failed first unit */
+    k[0] = (KmB) { .uid = "kek2", .role = 0x0B, .row = K1 + 3, .key = key };
+    k[1] = (KmB) { .uid = "x", .op = 0x1E };
+    g_assert_cmpint(km_xchg(o, m, kb_msg(m, &h, k, 2), rs), ==, 1);
+    g_assert_cmphex(rs[0], ==, 0x2D);
+    h.beco = 1;
+    g_assert_cmpint(km_xchg(o, m, kb_msg(m, &h, k, 2), rs), ==, 2);
+    g_assert_cmphex(rs[1], ==, 0);
+    g_free(o);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -4851,5 +5590,7 @@ int main(int argc, char **argv)
     g_test_add_func("/femu/opal/kpio-meta", test_kpio_meta);
     g_test_add_func("/femu/opal/kpio-clear", test_kpio_clear);
     g_test_add_func("/femu/opal/kpio-resets", test_kpio_resets);
+    g_test_add_func("/femu/opal/kpio-kmip-an", test_kpio_kmip_an);
+    g_test_add_func("/femu/opal/kpio-kmip-rules", test_kpio_kmip_rules);
     return g_test_run();
 }

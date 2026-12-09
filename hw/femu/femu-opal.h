@@ -29,6 +29,7 @@
 #define FEMU_OPAL_SECP_INFO     0x00
 #define FEMU_OPAL_SECP_TCG      0x01
 #define FEMU_OPAL_SECP_COMID    0x02
+#define FEMU_OPAL_SECP_KMIP     0x03    /* Key Per I/O (KPIO 3.3.4) */
 
 /* Session Manager methods */
 #define FEMU_OPAL_UID_SMUID     0x00000000000000FFull
@@ -303,7 +304,17 @@ typedef struct FemuOpalHostProps {
     uint32_t max_packets;
     uint32_t max_subpackets;
     uint32_t max_methods;
+    uint32_t p3_payload;        /* Protocol3MaxPayloadSize (KPIO 4.1.1.1) */
+    uint32_t p3_batch;          /* Protocol3MaxKmipBatchItems */
 } FemuOpalHostProps;
+
+/* the key of a KeyEncryptionKey row and its KMIP Unique Identifier */
+typedef struct FemuKpioKek {
+    uint8_t len;                /* 0: the Key column is empty */
+    uint8_t key[32];
+    uint8_t uid_len;
+    uint8_t uid[FEMU_OPAL_KPIO_UID_MAX];
+} FemuKpioKek;
 
 typedef struct FemuOpal {
     FemuOpalCfg cfg;
@@ -343,12 +354,10 @@ typedef struct FemuOpal {
      * Key Per I/O key state, outside the rollback image: a transaction
      * abort never brings back a replaced KEK or a cleared MEK.
      */
-    struct {
-        uint8_t len;            /* 0: the Key column is empty */
-        uint8_t key[32];
-        uint8_t uid_len;        /* KMIPKeyUID */
-        uint8_t uid[FEMU_OPAL_KPIO_UID_MAX];
-    } kek[FEMU_OPAL_KPIO_ROWS];
+    FemuKpioKek kek[FEMU_OPAL_KPIO_ROWS];
+    /* the Protocol 03h response slot: a ComPacket of klen bytes */
+    uint32_t klen;
+    uint8_t kresp[FEMU_OPAL_BUF];
     /* MEK slot (row, tag): the key id, 0 when no MEK is injected */
     uint64_t kid[FEMU_OPAL_KPIO_ROWS][FEMU_OPAL_KPIO_TAGS];
     FemuOpalTok toks[FEMU_OPAL_MAX_TOKS];

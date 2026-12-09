@@ -18,7 +18,7 @@ femu_unit_tests = {
   'test-femu-pqueue': files('unit/test-pqueue.c', '../lib/pqueue.c'),
   'test-femu-ftl-index': files('unit/test-ftl-index.c'),
   'test-femu-opal': files('unit/test-opal.c', '../femu-opal.c',
-                          '../femu-hpke.c'),
+                          '../femu-hpke.c', '../femu-kmip.c'),
   'test-femu-hpke': files('unit/test-hpke.c', '../femu-hpke.c'),
   'test-femu-kmip': files('unit/test-kmip.c', '../femu-kmip.c'),
   'test-femu-tier-math': files('unit/test-tier-math.c'),

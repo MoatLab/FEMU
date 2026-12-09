@@ -10,6 +10,7 @@
 
 #include "qemu/osdep.h"
 #include "femu-opal.h"
+#include "femu-kmip.h"
 
 enum {
     TOK_SL = 0xF0, TOK_EL = 0xF1, TOK_SN = 0xF2, TOK_EN = 0xF3,
@@ -51,7 +52,7 @@ static uint8_t sp2_life(const FemuOpal *o, const FemuOpalSp *sp);
 #define MGMT_CLEAR_ALL    4             /* KPIO Table 18 */
 
 /* what femu_opal_consume() takes away after a Receive */
-enum { CONSUME_NONE, CONSUME_RESP, CONSUME_MGMT };
+enum { CONSUME_NONE, CONSUME_RESP, CONSUME_MGMT, CONSUME_KMIP };
 
 /* host property minimums (Opal Table 17) */
 static const FemuOpalHostProps host_min = {
@@ -61,6 +62,8 @@ static const FemuOpalHostProps host_min = {
     .max_packets = 1,
     .max_subpackets = 1,
     .max_methods = 1,
+    .p3_payload = 2048,
+    .p3_batch = 2,
 };
 
 static void put16(uint8_t *p, uint16_t v)
@@ -916,6 +919,7 @@ typedef struct FemuOpalReply {
 
 #include "femu-opal-locking.c.inc"
 #include "femu-opal-kpio.c.inc"
+#include "femu-opal-kmip.c.inc"
 
 /*
  * One column of an Admin SP object for Get. Returns false when the object
@@ -1971,6 +1975,7 @@ static FemuOpalIf femu_opal_tper_reset(FemuOpal *o)
     lsp_reset(o, FEMU_OPAL_RESET_PROG);
     mpa_reset(o, FEMU_OPAL_RESET_PROG);
     kpio_reset(o, FEMU_OPAL_RESET_PROG);
+    o->klen = 0;
     return FEMU_OPAL_IF_GOOD;
 }
 
@@ -2003,6 +2008,7 @@ void femu_opal_power_cycle(FemuOpal *o)
     lsp_reset(o, FEMU_OPAL_RESET_POWER);
     mpa_reset(o, FEMU_OPAL_RESET_POWER);
     kpio_reset(o, FEMU_OPAL_RESET_POWER);
+    o->klen = 0;
 }
 
 /*
@@ -2179,6 +2185,12 @@ FemuOpalIf femu_opal_send_check(FemuOpal *o, uint8_t secp, uint16_t spsp,
             return FEMU_OPAL_IF_INVALID;
         }
         return FEMU_OPAL_IF_GOOD;
+    case FEMU_OPAL_SECP_KMIP:
+        if (!km_open(o, spsp) || len > FEMU_OPAL_BUF) {
+            return FEMU_OPAL_IF_INVALID;
+        }
+        /* the synchronous protocol: read the response first */
+        return o->klen ? FEMU_OPAL_IF_SEQUENCE : FEMU_OPAL_IF_GOOD;
     default:
         return FEMU_OPAL_IF_INVALID;
     }
@@ -2207,6 +2219,9 @@ FemuOpalIf femu_opal_send_ns(FemuOpal *o, uint8_t secp, uint16_t spsp,
         }
         return FEMU_OPAL_IF_GOOD;
     }
+    if (secp == FEMU_OPAL_SECP_KMIP) {
+        return km_send(o, buf, len);
+    }
     if (spsp == FEMU_OPAL_COMID_TPER_RESET) {
         return femu_opal_tper_reset(o);
     }
@@ -2234,9 +2249,14 @@ FemuOpalIf femu_opal_send_ns(FemuOpal *o, uint8_t secp, uint16_t spsp,
         }
         return r;
     case MGMT_STACK_RESET:
-        if (spsp != FEMU_OPAL_COMID ||
-            ext != (uint32_t)FEMU_OPAL_COMID << 16) {
+        if (ext != (uint32_t)spsp << 16) {
             return FEMU_OPAL_IF_INVALID;
+        }
+        if (spsp == FEMU_OPAL_COMID_KMIP) {
+            /* the ComID of Protocol 03h: only its response goes */
+            o->klen = 0;
+            o->mgmt_req = code;
+            return FEMU_OPAL_IF_GOOD;
         }
         /* it aborts the session and its transaction (Core 3.3.4.7.5) */
         femu_opal_close(o);
@@ -2272,7 +2292,7 @@ static void femu_opal_mgmt_resp(FemuOpal *o, uint16_t comid, uint8_t *buf,
             o->consume = CONSUME_MGMT;
         }
     } else if (o->mgmt_req == MGMT_STACK_RESET) {
-        put32(r, (uint32_t)FEMU_OPAL_COMID << 16);
+        put32(r, (uint32_t)comid << 16);
         put32(r + 4, MGMT_STACK_RESET);
         put16(r + 10, 4);
         n = 16;                         /* result 0: success */
@@ -2301,9 +2321,14 @@ FemuOpalIf femu_opal_recv(FemuOpal *o, uint8_t secp, uint16_t spsp,
     case FEMU_OPAL_SECP_INFO:
         if (spsp == 0) {
             /* supported protocol list: 00h 01h 02h */
-            uint8_t l[11] = { [7] = 3, [8] = 0x00, [9] = 0x01, [10] = 0x02 };
+            uint8_t l[12] = { [7] = 3, [8] = 0x00, [9] = 0x01, [10] = 0x02 };
 
-            memcpy(buf, l, MIN(al, sizeof(l)));
+            /* the Key Per I/O profile adds 03h */
+            if (o->cfg.kpio) {
+                l[7] = 4;
+                l[11] = FEMU_OPAL_SECP_KMIP;
+            }
+            memcpy(buf, l, MIN(al, 8u + l[7]));
             return FEMU_OPAL_IF_GOOD;
         }
         /* no certificate: a zero length (SPSP 0001h) */
@@ -2336,6 +2361,12 @@ FemuOpalIf femu_opal_recv(FemuOpal *o, uint8_t secp, uint16_t spsp,
         }
         femu_opal_mgmt_resp(o, spsp, buf, al);
         return FEMU_OPAL_IF_GOOD;
+    case FEMU_OPAL_SECP_KMIP:
+        if (!km_open(o, spsp)) {
+            return FEMU_OPAL_IF_INVALID;
+        }
+        km_recv(o, buf, al);
+        return FEMU_OPAL_IF_GOOD;
     default:
         return FEMU_OPAL_IF_INVALID;
     }
@@ -2345,6 +2376,8 @@ void femu_opal_consume(FemuOpal *o)
 {
     if (o->consume == CONSUME_MGMT) {
         o->mgmt_req = 0;
+    } else if (o->consume == CONSUME_KMIP) {
+        o->klen = 0;
     } else if (o->consume == CONSUME_RESP) {
         o->ready = false;
         o->resp_len = 0;
