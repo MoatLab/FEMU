@@ -18,6 +18,8 @@
 #define FEMU_OPAL_COMID_L0      0x0001
 #define FEMU_OPAL_COMID_TPER_RESET 0x0004
 #define FEMU_OPAL_COMID_BLOCK_SID 0x0005
+/* the ComID bound to Security Protocol 03h (KPIO 3.3.3) */
+#define FEMU_OPAL_COMID_KMIP    0x0801
 /* VERIFY_COMID_VALID state of the static ComID with no session */
 #define FEMU_OPAL_COMID_ISSUED  2
 /* MaxComPacketSize and MaxResponseComPacketSize (Opal Table 17) */
@@ -53,6 +55,15 @@
 #define FEMU_OPAL_DS_SIZE       (10u << 20)
 #define FEMU_OPAL_CHUNK         (64u << 10)
 #define FEMU_OPAL_ACE_COUNT     69
+/*
+ * Key Per I/O SSC 1.00: KeyTagAllocation rows (one per namespace), one
+ * KEK row per namespace, and key tags per row. Unit fixtures use up to
+ * FEMU_OPAL_KPIO_ROWS rows; the device uses one.
+ */
+#define FEMU_OPAL_KPIO_ROWS     4
+#define FEMU_OPAL_KPIO_TAGS     1024
+#define FEMU_OPAL_KPIO_KEKS     4       /* AllowedKeyEncryptionKeys entries */
+#define FEMU_OPAL_KPIO_UID_MAX  64      /* KMIP Unique Identifier bytes */
 /* MEK Multiparty Authorization (TCG MEK-MPA 1.00): 10 + 6 per AC */
 #define FEMU_OPAL_MPA_ACS       4       /* Number of AccessConditions */
 #define FEMU_OPAL_MPA_PER_KEY   2       /* AccessConditions per key */
@@ -120,6 +131,40 @@ typedef struct FemuOpalAc {
     uint8_t secret[32];
 } FemuOpalAc;
 
+/* KeyTagAllocation row (KPIO 4.3.5.2) */
+typedef struct FemuKpioKta {
+    bool managed;
+    uint16_t ntags;             /* NumberOfKeyTags */
+    uint8_t nallowed;
+    uint64_t allowed[FEMU_OPAL_KPIO_KEKS];  /* AllowedKeyEncryptionKeys */
+} FemuKpioKta;
+
+/* the policy columns of a KeyEncryptionKey row (KPIO 4.3.5.3) */
+typedef struct FemuKpioKekPol {
+    bool ale;                   /* AccessLockEnabled */
+    bool al;                    /* AccessLocked */
+    uint8_t lor;                /* LockOnReset, one bit per reset type */
+    uint8_t nallowed;
+    uint64_t allowed[FEMU_OPAL_KPIO_KEKS];
+} FemuKpioKekPol;
+
+/* the Key Per I/O SP tables; keys and MEK slots live in FemuOpal */
+typedef struct FemuKpioTs {
+    uint8_t life;               /* KPIO SP life cycle state */
+    /* KPIOPolicies (KPIO 4.3.5.1) */
+    bool clear_single;
+    bool clear_all;
+    bool replay;
+    bool plaintext;
+    bool pki;
+    bool ifl_en;                /* KeyInjectionInterfaceLockEnabled */
+    bool ifl;                   /* KeyInjectionInterfaceLocked */
+    uint8_t ifl_lor;
+    FemuKpioKta kta[FEMU_OPAL_KPIO_ROWS];
+    FemuKpioKekPol kek[FEMU_OPAL_KPIO_ROWS];
+    uint8_t drm;                /* ActiveDataRemovalMechanism */
+} FemuKpioTs;
+
 /*
  * The personalization a transaction can roll back. Tries stays outside it:
  * a TPer update to Tries survives an abort (Core 5.3.4.1.1.2).
@@ -141,12 +186,14 @@ typedef struct FemuOpalSp {
     uint8_t kem_pk[32];
     uint16_t cert1_len;
     uint8_t cert1[FEMU_OPAL_MPA_CERT_MAX];
+    FemuKpioTs kpio;
 } FemuOpalSp;
 
 /* the SP a session is open to */
 typedef enum FemuOpalSpId {
     FEMU_OPAL_SP_ADMIN = 0,
     FEMU_OPAL_SP_LOCKING,
+    FEMU_OPAL_SP_KPIO,
 } FemuOpalSpId;
 
 /* the one session (MaxSessions 1) */
@@ -214,6 +261,11 @@ typedef struct FemuOpalCfg {
     bool mpa;                   /* MEK Multiparty Authorization */
     FemuOpalRandFn *rand;       /* NULL: glib random, for the unit test */
     char serial[24];            /* the controller serial, for certificates */
+    /* Key Per I/O profile: Admin SP + KPIO SP, no Locking SP */
+    bool kpio;
+    uint16_t kpio_tags;         /* key tags per row, 1 to FEMU_OPAL_KPIO_TAGS */
+    uint8_t kpio_rows;          /* namespaces, 1 to FEMU_OPAL_KPIO_ROWS */
+    uint32_t kpio_total;        /* key tags of all rows; 0: rows x tags */
 } FemuOpalCfg;
 
 /* communication properties a host may set (Core 5.2.2.4) */
@@ -258,6 +310,18 @@ typedef struct FemuOpal {
     uint32_t cert_serial;
     uint16_t cert2_len;
     uint8_t cert2[FEMU_OPAL_MPA_CERT_MAX];
+    /*
+     * Key Per I/O key state, outside the rollback image: a transaction
+     * abort never brings back a replaced KEK or a cleared MEK.
+     */
+    struct {
+        uint8_t len;            /* 0: the Key column is empty */
+        uint8_t key[32];
+        uint8_t uid_len;        /* KMIPKeyUID */
+        uint8_t uid[FEMU_OPAL_KPIO_UID_MAX];
+    } kek[FEMU_OPAL_KPIO_ROWS];
+    /* MEK slot (row, tag): the key id, 0 when no MEK is injected */
+    uint64_t kid[FEMU_OPAL_KPIO_ROWS][FEMU_OPAL_KPIO_TAGS];
     FemuOpalTok toks[FEMU_OPAL_MAX_TOKS];
 } FemuOpal;
 

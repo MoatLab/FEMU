@@ -30,6 +30,12 @@ struct FemuOpalReply;
 static bool mpa_method(FemuOpal *o, uint64_t obj, uint64_t m,
                        const FemuOpalTok *t, int n, struct FemuOpalReply *r);
 static void mpa_wipe(void *p, size_t n);
+/* Key Per I/O SP helpers in femu-opal-kpio.c.inc */
+static void kpio_factory(FemuOpal *o);
+static uint32_t kpio_level0_rest(const FemuOpal *o, uint8_t *d, uint8_t *p,
+                                 uint8_t *buf, uint32_t cap);
+static uint64_t sp2_uid(const FemuOpal *o);
+static uint8_t sp2_life(const FemuOpal *o, const FemuOpalSp *sp);
 
 /* frame header sizes (Core 3.2.3, Tables 17, 18 and 20) */
 #define COMPKT_HDR      20
@@ -130,7 +136,11 @@ static void femu_opal_factory(FemuOpal *o)
     o->sp.au[FEMU_OPAL_AU_SID].pin = o->cfg.msid;
     o->sp.au[FEMU_OPAL_AU_PSID].enabled = true;
     o->sp.au[FEMU_OPAL_AU_PSID].pin = o->cfg.psid;
-    femu_opal_factory_lsp(o, !active);
+    if (o->cfg.kpio) {
+        kpio_factory(o);
+    } else {
+        femu_opal_factory_lsp(o, !active);
+    }
 }
 
 void femu_opal_init(FemuOpal *o, const FemuOpalCfg *cfg)
@@ -372,6 +382,10 @@ uint32_t femu_opal_level0(const FemuOpal *o, uint8_t *buf, uint32_t cap)
     p[3] = 0x0c;
     p[4] = 0x11;
     p += 16;
+
+    if (o->cfg.kpio) {
+        return kpio_level0_rest(o, d, p, buf, cap);
+    }
 
     /* Locking 0002h */
     put16(p, 0x0002);
@@ -628,6 +642,8 @@ static void femu_opal_properties(FemuOpal *o, const FemuOpalTok *t, int n,
 #define UID_THISSP          0x0000000000000001ull
 #define UID_SP_ADMIN        0x0000020500000001ull
 #define UID_SP_LOCKING      0x0000020500000002ull
+#define UID_SP_KPIO         0x0000020500000003ull
+#define UID_DRM             0x0000110100000001ull
 #define UID_TPERINFO        0x0000020100030001ull
 #define UID_SPINFO          0x0000000200000001ull
 #define UID_T_SPINFO        0x0000000200000000ull
@@ -677,6 +693,9 @@ static int femu_opal_auth_index(FemuOpalSpId sp, uint64_t uid)
             return FEMU_OPAL_AU_ASP_ADMIN1;
         }
         return -1;
+    }
+    if (sp == FEMU_OPAL_SP_KPIO) {
+        return uid == UID_AU_LSP_ADMIN(0) ? FEMU_OPAL_AU_LSP_ADMIN1 : -1;
     }
     if (sp != FEMU_OPAL_SP_LOCKING) {
         return -1;
@@ -809,14 +828,15 @@ static void femu_opal_start_session(FemuOpal *o, const FemuOpalTok *t, int n)
         femu_opal_sync(o, t[0].val, 0, FEMU_OPAL_ST_NO_SESSIONS);
         return;
     }
-    if (sp != UID_SP_ADMIN && sp != UID_SP_LOCKING) {
+    if (sp != UID_SP_ADMIN && sp != sp2_uid(o)) {
         femu_opal_sync(o, t[0].val, 0, FEMU_OPAL_ST_INVALID_PARAMETER);
         return;
     }
-    spid = sp == UID_SP_LOCKING ? FEMU_OPAL_SP_LOCKING : FEMU_OPAL_SP_ADMIN;
+    spid = sp == UID_SP_ADMIN ? FEMU_OPAL_SP_ADMIN :
+           o->cfg.kpio ? FEMU_OPAL_SP_KPIO : FEMU_OPAL_SP_LOCKING;
     /* no session to a Manufactured-Inactive SP (Opal 5.2.2.1) */
-    if (spid == FEMU_OPAL_SP_LOCKING &&
-        o->sp.lsp_life != FEMU_OPAL_LIFE_MANUFACTURED) {
+    if (spid != FEMU_OPAL_SP_ADMIN &&
+        sp2_life(o, &o->sp) != FEMU_OPAL_LIFE_MANUFACTURED) {
         femu_opal_sync(o, t[0].val, 0, FEMU_OPAL_ST_FAIL);
         return;
     }
@@ -873,6 +893,7 @@ typedef struct FemuOpalReply {
 } FemuOpalReply;
 
 #include "femu-opal-locking.c.inc"
+#include "femu-opal-kpio.c.inc"
 
 /*
  * One column of an Admin SP object for Get. Returns false when the object
@@ -955,17 +976,29 @@ static bool asp_col(FemuOpal *o, uint64_t uid, uint32_t col, FemuOpalEnc *e)
         }
         return false;
     }
-    if (uid == UID_SP_ADMIN || uid == UID_SP_LOCKING) {
+    if (uid == UID_SP_ADMIN || uid == sp2_uid(o)) {
         switch (col) {
         case 0:
             femu_opal_enc_uid(e, uid);
             return true;
         case 6:                                 /* LifeCycleState */
             femu_opal_enc_uint(e, uid == UID_SP_ADMIN ?
-                               FEMU_OPAL_LIFE_MANUFACTURED : o->sp.lsp_life);
+                               FEMU_OPAL_LIFE_MANUFACTURED :
+                               sp2_life(o, &o->sp));
             return true;
         case 7:                                 /* Frozen */
             femu_opal_enc_uint(e, 0);
+            return true;
+        }
+        return false;
+    }
+    if (uid == UID_DRM) {
+        switch (col) {
+        case 0:
+            femu_opal_enc_uid(e, uid);
+            return true;
+        case 1:                                 /* ActiveDataRemovalMechanism */
+            femu_opal_enc_uint(e, o->sp.kpio.drm);
             return true;
         }
         return false;
@@ -1037,7 +1070,7 @@ static uint32_t asp_get_cols(FemuOpal *o, uint64_t uid)
 }
 
 /* the last column of an Admin SP object (Core and Opal table schemas), or -1 */
-static int asp_maxcol(uint64_t uid)
+static int asp_maxcol(const FemuOpal *o, uint64_t uid)
 {
     if (asp_cpin(uid) >= 0 || uid == UID_CPIN_MSID) {
         return 7;
@@ -1046,8 +1079,11 @@ static int asp_maxcol(uint64_t uid)
         uid == UID_AU_MAKERS) {
         return 18;
     }
-    if (uid == UID_SP_ADMIN || uid == UID_SP_LOCKING) {
+    if (uid == UID_SP_ADMIN || uid == sp2_uid(o)) {
         return 7;
+    }
+    if (o->cfg.kpio && uid == UID_DRM) {
+        return 1;
     }
     if (uid == UID_SPINFO) {
         return 6;
@@ -1058,9 +1094,9 @@ static int asp_maxcol(uint64_t uid)
     return -1;
 }
 
-static bool asp_object(uint64_t uid)
+static bool asp_object(const FemuOpal *o, uint64_t uid)
 {
-    return asp_maxcol(uid) >= 0;
+    return asp_maxcol(o, uid) >= 0;
 }
 
 /*
@@ -1078,9 +1114,9 @@ static void femu_opal_get(FemuOpal *o, uint64_t uid, const FemuOpalTok *t,
     bool have_end = false;
     int i;
 
-    if (o->s.spid != FEMU_OPAL_SP_ADMIN || !asp_object(uid) || n < 2 ||
+    if (o->s.spid != FEMU_OPAL_SP_ADMIN || !asp_object(o, uid) || n < 2 ||
         !tok_is(&t[0], TOK_SL) || !tok_is(&t[n - 1], TOK_EL)) {
-        r->status = o->s.spid != FEMU_OPAL_SP_ADMIN || asp_object(uid) ?
+        r->status = o->s.spid != FEMU_OPAL_SP_ADMIN || asp_object(o, uid) ?
                     FEMU_OPAL_ST_INVALID_PARAMETER :
                     FEMU_OPAL_ST_NOT_AUTHORIZED;
         return;
@@ -1101,10 +1137,10 @@ static void femu_opal_get(FemuOpal *o, uint64_t uid, const FemuOpalTok *t,
         }
     }
     if (!have_end) {
-        end = asp_maxcol(uid);
+        end = asp_maxcol(o, uid);
     }
     /* a Cellblock outside the table fails (Core 5.3.3.6.3) */
-    if (start > end || end > asp_maxcol(uid)) {
+    if (start > end || end > asp_maxcol(o, uid)) {
         r->status = FEMU_OPAL_ST_INVALID_PARAMETER;
         return;
     }
@@ -1151,7 +1187,7 @@ static void femu_opal_set_into(FemuOpal *o, FemuOpalSp *next, uint64_t uid,
     bool denied = false;
     int i;
 
-    if (o->s.spid != FEMU_OPAL_SP_ADMIN || !asp_object(uid)) {
+    if (o->s.spid != FEMU_OPAL_SP_ADMIN || !asp_object(o, uid)) {
         r->status = FEMU_OPAL_ST_NOT_AUTHORIZED;
         return;
     }
@@ -1172,7 +1208,7 @@ static void femu_opal_set_into(FemuOpal *o, FemuOpalSp *next, uint64_t uid,
 
         if (i + 3 >= n - 1 || !tok_is(&t[i], TOK_SN) ||
             !tok_is(&t[i + 3], TOK_EN) || col->type != FEMU_OPAL_TOK_UINT ||
-            col->val > asp_maxcol(uid) || (seen & (1u << col->val))) {
+            col->val > asp_maxcol(o, uid) || (seen & (1u << col->val))) {
             r->status = FEMU_OPAL_ST_INVALID_PARAMETER;
             return;
         }
@@ -1191,6 +1227,16 @@ static void femu_opal_set_into(FemuOpal *o, FemuOpalSp *next, uint64_t uid,
                 return;
             }
             next->au[au].enabled = v->val;
+            continue;
+        } else if (uid == UID_DRM && col->val == 1) {
+            /* ACE_DataRemovalMechanism_Set_ActiveDataRemovalMechanism */
+            denied |= !asp_admins(o) && !sess_has(o, FEMU_OPAL_AU_SID);
+            if (v->type != FEMU_OPAL_TOK_UINT ||
+                v->val != KPIO_DRM_BLOCK_ERASE) {
+                r->status = FEMU_OPAL_ST_INVALID_PARAMETER;
+                return;
+            }
+            next->kpio.drm = v->val;
             continue;
         } else if (uid == UID_TPERINFO && col->val == 8) {
             /* ACE_TPerInfo_Set_ProgrammaticResetEnable */
@@ -1301,7 +1347,7 @@ static void femu_opal_next(FemuOpal *o, uint64_t table, const FemuOpalTok *t,
     static const uint64_t cpin[] = {
         UID_CPIN_SID, UID_CPIN_ASP_ADMIN1, UID_CPIN_MSID, UID_CPIN_PSID,
     };
-    static const uint64_t sp[] = { UID_SP_ADMIN, UID_SP_LOCKING };
+    const uint64_t sp[] = { UID_SP_ADMIN, sp2_uid(o) };
     static const uint64_t spinfo[] = { UID_SPINFO };
     uint64_t lrows[FEMU_OPAL_ACE_MAX];
     const uint64_t *rows;
@@ -1396,7 +1442,7 @@ static void femu_opal_getacl(FemuOpal *o, const FemuOpalTok *t, int n,
         r->status = FEMU_OPAL_ST_INVALID_PARAMETER;
         return;
     }
-    if (m == UID_M_GET && asp_object(obj)) {
+    if (m == UID_M_GET && asp_object(o, obj)) {
         if (obj == UID_CPIN_SID || obj == UID_CPIN_ASP_ADMIN1) {
             ace[k++] = UID_ACE_SID_NOPIN;
         } else if (obj == UID_CPIN_MSID) {

@@ -3761,6 +3761,153 @@ static void test_s3_bad_tail(void)
     femu_opal_free(o);
 }
 
+/* Key Per I/O profile (KPIO SSC 1.00) */
+#define U_KPIOSP    0x0000020500000003ull
+#define U_DRM       0x0000110100000001ull
+
+static void kpio_init(FemuOpal *o, uint8_t rows, uint16_t tags)
+{
+    FemuOpalCfg c = cfg;
+
+    c.msid.len = 6;
+    memcpy(c.msid.v, "MSID-1", 6);
+    c.psid.len = 6;
+    memcpy(c.psid.v, "PSID-1", 6);
+    c.kpio = true;
+    c.kpio_rows = rows;
+    c.kpio_tags = tags;
+    femu_opal_init(o, &c);
+}
+
+/* the descriptor with @code in Level 0 response @b, or NULL */
+static const uint8_t *l0_find(const uint8_t *b, uint16_t code)
+{
+    uint32_t end = be32(b) + 4;
+    uint32_t off = 48;
+
+    while (off + 4 <= end) {
+        if (be16(b + off) == code) {
+            return b + off;
+        }
+        off += 4 + b[off + 3];
+    }
+    return NULL;
+}
+
+/* KPIO 3.1.1: 0001h, 0005h, 0305h, 0402h, 0404h; no Locking descriptors */
+static void test_kpio_level0(void)
+{
+    FemuOpal *o = g_new(FemuOpal, 1);
+    uint8_t b[FEMU_OPAL_BUF] = { 0 };
+    static const uint16_t want[] = { 0x0001, 0x0005, 0x0305, 0x0402, 0x0404 };
+    const uint8_t *k;
+    uint32_t off = 48;
+
+    kpio_init(o, 1, 16);
+    g_assert_cmpint(femu_opal_recv(o, 1, 1, b, sizeof(b)), ==,
+                    FEMU_OPAL_IF_GOOD);
+    for (int i = 0; i < ARRAY_SIZE(want); i++) {
+        g_assert_cmpuint(be16(b + off), ==, want[i]);
+        off += 4 + b[off + 3];
+    }
+    g_assert_cmpuint(be32(b), ==, off - 4);
+    g_assert_null(l0_find(b, 0x0002));
+    g_assert_null(l0_find(b, 0x0203));
+
+    k = l0_find(b, 0x0305);
+    g_assert_cmpuint(k[2], ==, 0x10);
+    g_assert_cmpuint(k[3], ==, 0x2c);
+    g_assert_cmpuint(be16(k + 4), ==, FEMU_OPAL_COMID);
+    g_assert_cmpuint(be16(k + 6), ==, 1);
+    g_assert_cmpuint(be16(k + 8), ==, FEMU_OPAL_COMID_KMIP);
+    g_assert_cmpuint(be16(k + 10), ==, 1);
+    g_assert_cmpuint(be16(k + 14), ==, 1);
+    g_assert_cmpuint(k[16], ==, 0);             /* not Enabled: inactive */
+    g_assert_cmpuint(be16(k + 17), ==, FEMU_OPAL_KPIO_UID_MAX);
+    g_assert_cmpuint(k[19], ==, 0x01);
+    g_assert_cmpuint(k[20], ==, 0);
+    g_assert_cmpuint(k[21], ==, 0x01);          /* AES-KW only */
+    g_assert_cmpuint(k[22], ==, 0);
+    g_assert_cmpuint(k[23], ==, 0x01);          /* AES-256 wrapping key */
+    g_assert_cmpuint(k[25], ==, 0);             /* no RSA */
+    g_assert_cmpuint(k[27], ==, 0x01);          /* plaintext KEK only */
+    g_assert_cmpuint(be32(k + 32), ==, 1);
+    g_assert_cmpuint(be32(k + 36), ==, 16);
+    g_assert_cmpuint(be16(k + 40), ==, 16);
+    for (int i = 43; i < 48; i++) {
+        g_assert_cmpuint(k[i], ==, 0);
+    }
+    k = l0_find(b, 0x0404);
+    g_assert_cmpuint(k[6], ==, 0x02);           /* Block Erase */
+    g_free(o);
+
+    /* three rows: KEKs and the total follow the rows */
+    o = g_new(FemuOpal, 1);
+    kpio_init(o, 3, 8);
+    femu_opal_recv(o, 1, 1, b, sizeof(b));
+    k = l0_find(b, 0x0305);
+    g_assert_cmpuint(be32(k + 32), ==, 3);
+    g_assert_cmpuint(be32(k + 36), ==, 24);
+    g_assert_cmpuint(be16(k + 40), ==, 8);
+    g_free(o);
+}
+
+/* sessions: the KPIO SP replaces the Locking SP; inactive refuses one */
+static void test_kpio_sessions(void)
+{
+    FemuOpal *o = g_new(FemuOpal, 1);
+    uint32_t tsn;
+    int n;
+
+    kpio_init(o, 1, 16);
+    g_assert_cmpuint(start(o, U_LOCKINGSP, 0, NULL, &tsn), ==, 0x0C);
+    g_assert_cmpuint(start(o, U_KPIOSP, 0, NULL, &tsn), ==, 0x3F);
+    g_assert_cmpuint(start(o, U_ADMINSP, U_SID, "MSID-1", &tsn), ==, 0);
+    n = get(o, tsn, U_KPIOSP, 6, 6);
+    g_assert_cmpuint(reply_status(n), ==, 0);
+    g_assert_cmpuint(rt[4].val, ==, 8);         /* Manufactured-Inactive */
+    n = get(o, tsn, U_LOCKINGSP, 6, 6);
+    g_assert_cmpuint(reply_status(n), !=, 0);   /* no Locking SP row */
+    eos(o, tsn);
+    g_free(o);
+}
+
+/* the DataRemovalMechanism row (KPIO 4.2.7.1, 4.2.6.1.2) */
+static void test_kpio_drm(void)
+{
+    FemuOpal *o = g_new(FemuOpal, 1);
+    uint32_t tsn;
+    int n;
+
+    kpio_init(o, 1, 16);
+    g_assert_cmpuint(start(o, U_ADMINSP, U_SID, "MSID-1", &tsn), ==, 0);
+    n = get(o, tsn, U_DRM, 1, 1);
+    g_assert_cmpuint(reply_status(n), ==, 0);
+    g_assert_cmpuint(rt[4].val, ==, 1);         /* Block Erase */
+    g_assert_cmpuint(set(o, tsn, U_DRM, 1, NULL, 1, false), ==, 0);
+    for (uint64_t v = 0; v < 8; v++) {
+        if (v != 1) {
+            g_assert_cmpuint(set(o, tsn, U_DRM, 1, NULL, v, false), ==,
+                             0x0C);
+        }
+    }
+    g_assert_cmpuint(set(o, tsn, U_DRM, 0, NULL, 0, false), ==, 0x01);
+    eos(o, tsn);
+
+    /* Anybody may not set it */
+    g_assert_cmpuint(start(o, U_ADMINSP, 0, NULL, &tsn), ==, 0);
+    g_assert_cmpuint(set(o, tsn, U_DRM, 1, NULL, 1, false), ==, 0x01);
+    eos(o, tsn);
+
+    /* the Opal profile has no such row */
+    femu_opal_init(o, &cfg);
+    g_assert_cmpuint(start(o, U_ADMINSP, 0, NULL, &tsn), ==, 0);
+    n = get(o, tsn, U_DRM, 1, 1);
+    g_assert_cmpuint(reply_status(n), !=, 0);
+    eos(o, tsn);
+    g_free(o);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -3824,5 +3971,8 @@ int main(int argc, char **argv)
     g_test_add_func("/femu/opal/mpa-rekey", test_mpa_rekey);
     g_test_add_func("/femu/opal/mpa-openssl", test_mpa_openssl);
     g_test_add_func("/femu/opal/mpa-rand-fail", test_mpa_rand_fail);
+    g_test_add_func("/femu/opal/kpio-level0", test_kpio_level0);
+    g_test_add_func("/femu/opal/kpio-sessions", test_kpio_sessions);
+    g_test_add_func("/femu/opal/kpio-drm", test_kpio_drm);
     return g_test_run();
 }
