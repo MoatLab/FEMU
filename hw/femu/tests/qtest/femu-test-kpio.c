@@ -307,6 +307,23 @@ static uint16_t kq_io(FemuCtrlState *c, uint8_t opc, uint64_t slba,
     return femu_io_status & 0xc7ff;
 }
 
+/*
+ * @nlb blocks of @opc at @slba with CETYPE 1h and @tag. @cmd may hold a
+ * data pointer already. Returns the full status (SC, SCT and DNR).
+ */
+static uint16_t kq_cmd(FemuCtrlState *c, NvmeCmd *cmd, uint8_t opc,
+                       uint64_t slba, uint32_t nlb, uint16_t tag)
+{
+    cmd->opcode = opc;
+    cmd->nsid = cpu_to_le32(1);
+    cmd->cdw10 = cpu_to_le32((uint32_t)slba);
+    cmd->cdw11 = cpu_to_le32((uint32_t)(slba >> 32));
+    cmd->cdw12 = cpu_to_le32((nlb - 1) | 1u << 16);
+    cmd->cdw13 = cpu_to_le32(tag);
+    femu_io(c, cmd);
+    return femu_io_status & 0xc7ff;
+}
+
 /* Write Zeroes of 4 KiB at @slba with @tag, Deallocate when @deac */
 static uint16_t kq_wz(FemuCtrlState *c, uint64_t slba, uint16_t tag,
                       bool deac)
@@ -428,6 +445,51 @@ void femu_test_kpio_flow(void *obj, void *data, QGuestAllocator *alloc)
                     NVME_INVALID_KEY_TAG | NVME_DNR);
 }
 
+/*
+ * Set Managed of KeyTagAllocation row 0 to @v inside a transaction, then
+ * end it with @et (0: commit, 1: abort). @io runs between the two.
+ */
+static void kq_managed_txn(FemuCtrlState *c, QTestState *qts, uint64_t buf,
+                           uint64_t v, uint8_t et,
+                           void (*io)(FemuCtrlState *, QTestState *,
+                                      uint64_t),
+                           uint64_t io_buf)
+{
+    FemuTb t = { .n = 0 };
+    uint8_t r[2048];
+    uint32_t tsn = kq_admin1(c, qts, buf);
+
+    t.b[t.n++] = 0xFB;
+    t.b[t.n++] = 0;
+    femu_tb_call(&t, KQ_KTA(0), KQ_SET);
+    t.b[t.n++] = 0xF2;
+    t.b[t.n++] = 1;
+    t.b[t.n++] = 0xF0;
+    t.b[t.n++] = 0xF2;
+    femu_tb_u(&t, KQ_KTA_MANAGED);
+    femu_tb_u(&t, v);
+    t.b[t.n++] = 0xF3;
+    t.b[t.n++] = 0xF1;
+    t.b[t.n++] = 0xF3;
+    g_assert_cmpuint(femu_opal_run(c, qts, buf, &t, tsn), ==, 0);
+    io(c, qts, io_buf);
+    t.n = 0;
+    t.b[t.n++] = 0xFC;
+    t.b[t.n++] = et;
+    g_assert_cmpuint(femu_opal_xfer(c, qts, buf, &t, tsn, r), ==, 2);
+    g_assert_cmphex(r[56], ==, 0xFC);
+    g_assert_cmphex(r[57], ==, et);
+    femu_opal_eos(c, qts, buf, tsn);
+}
+
+/* the committed view still says managed: tags only */
+static void kq_still_managed(FemuCtrlState *c, QTestState *qts, uint64_t io)
+{
+    g_assert_cmphex(kq_io(c, NVME_CMD_WRITE, 256, io, 0, 0), ==,
+                    NVME_INVALID_FIELD | NVME_DNR);
+    g_assert_cmphex(kq_io(c, NVME_CMD_WRITE, 256, io, 1, 1), ==, 0);
+}
+
 /* the Identify Key Per I/O fields (matrix F1 to F3) */
 static void kq_id(FemuCtrlState *c, QTestState *qts, uint64_t buf,
                   uint8_t ns81, uint8_t ns15, uint16_t maxkt)
@@ -527,6 +589,11 @@ void femu_test_kpio_rules(void *obj, void *data, QGuestAllocator *alloc)
     g_assert_true(kq_all(a, 0));
     g_assert_cmphex(kq_wz(&c, 64, 4, false), ==,
                     NVME_INVALID_KEY_TAG | NVME_DNR);
+    /* DSM sets key id 0: zeros with another key too (DULBE is off) */
+    kq_fill(&c, qts, io, 64, 1, 0xA5);
+    g_assert_cmphex(femu_dealloc_pages(&c, 64 / 8, 1, buf), ==, 0);
+    kq_get(&c, qts, io, 64, 2, a);
+    g_assert_true(kq_all(a, 0));
 
     /* Format: no cryptographic erase; a user data erase keeps the slots */
     kq_fill(&c, qts, io, 64, 2, 0x77);
@@ -585,4 +652,138 @@ void femu_test_kpio_refused(void *obj, void *data, QGuestAllocator *alloc)
         qobject_unref(rsp);
     }
     qos_invalidate_command_line();
+}
+
+/* an SGL of two data blocks of @len bytes each, at @data1 and @data2 */
+static void kq_sgl2(FemuCtrlState *c, NvmeCmd *cmd, uint64_t list,
+                    uint64_t data1, uint64_t data2, uint32_t len)
+{
+    NvmeSglDescriptor d[2] = { { 0 } };
+    NvmeSglDescriptor seg = { 0 };
+
+    d[0].addr = cpu_to_le64(data1);
+    d[0].len = cpu_to_le32(len);
+    d[1].addr = cpu_to_le64(data2);
+    d[1].len = cpu_to_le32(len);
+    qtest_memwrite(c->pdev->bus->qts, list, d, sizeof(d));
+    seg.addr = cpu_to_le64(list);
+    seg.len = cpu_to_le32(sizeof(d));
+    seg.type = NVME_SGL_DESCR_TYPE_LAST_SEGMENT << 4;
+    cmd->flags = 1 << 6;
+    memcpy(&cmd->dptr.sgl, &seg, sizeof(seg));
+}
+
+/*
+ * The status of a 4 KiB Write through an SGL of two 4 KiB data blocks.
+ * The second block is past the transfer: Read and Write take the SGL
+ * length exactly, so it fails.
+ */
+static uint16_t kq_long_sgl(FemuCtrlState *c, uint64_t list, uint64_t io,
+                            uint8_t cetype)
+{
+    NvmeCmd cmd = { 0 };
+
+    kq_sgl2(c, &cmd, list, io, io + FEMU_DATA_SIZE, FEMU_DATA_SIZE);
+    if (!cetype) {
+        cmd.opcode = NVME_CMD_WRITE;
+        cmd.nsid = cpu_to_le32(1);
+        cmd.cdw10 = cpu_to_le32(320);
+        cmd.cdw12 = cpu_to_le32(FEMU_DATA_SIZE / 512 - 1);
+        femu_io(c, &cmd);
+        return femu_io_status & 0xc7ff;
+    }
+    return kq_cmd(c, &cmd, NVME_CMD_WRITE, 320, FEMU_DATA_SIZE / 512, 1);
+}
+
+/*
+ * The key state across the Managed changes, the DMA rules and the
+ * commands that clear key ids (matrix G, H and I): removal on each
+ * Managed change, a staged Managed in a transaction, DSM, Write Zeroes
+ * with another key, Verify and Write Zeroes above MDTS, DULBE, and SGLs.
+ */
+void femu_test_kpio_state(void *obj, void *data, QGuestAllocator *alloc)
+{
+    QFemu *femu = obj;
+    QTestState *qts = femu->dev.bus->qts;
+    FemuCtrlState c = { 0 };
+    uint64_t buf = guest_alloc(alloc, 8192);
+    uint64_t io = guest_alloc(alloc, 2 * FEMU_DATA_SIZE);
+    uint64_t list = guest_alloc(alloc, 64);
+    uint8_t a[FEMU_DATA_SIZE];
+    NvmeCmd cmd = { 0 };
+    uint16_t long0;
+    uint32_t big = 65536;
+
+    kq_msid = "FEMU-MSID-kpio-s";
+    femu_enable(&c, &femu->dev, alloc);
+    femu_create_io_queues(&c);
+    g_assert_cmphex(FEMU_SC(femu_set_feature(&c, NVME_ERROR_RECOVERY, false,
+                                             1, 1 << 16, NULL)), ==, 0);
+
+    /* not managed: plain data, and the plain answer to a long SGL */
+    qtest_memset(qts, io, 0x3C, FEMU_DATA_SIZE);
+    g_assert_cmphex(kq_io(&c, NVME_CMD_WRITE, 8, io, 0, 0), ==, 0);
+    long0 = kq_long_sgl(&c, list, io, 0);
+    g_assert_cmphex(long0, ==, NVME_DATA_SGL_LEN_INVALID | NVME_DNR);
+
+    /* Managed True removes the data: the block is deallocated (DULBE) */
+    kq_own(&c, qts, buf, 4);
+    kq_kek1(&c, qts, buf);
+    g_assert_cmphex(kq_mek(&c, qts, buf, 1, 1, 0x11), ==, 0);
+    g_assert_cmphex(kq_mek(&c, qts, buf, 1, 2, 0x22), ==, 0);
+    g_assert_cmphex(kq_io(&c, NVME_CMD_READ, 8, io, 1, 1), ==,
+                    NVME_DULB | NVME_DNR);
+    g_assert_cmphex(kq_io(&c, NVME_CMD_VERIFY, 8, io, 1, 1), ==,
+                    NVME_DULB | NVME_DNR);
+
+    /* a managed long SGL fails as the plain one does */
+    g_assert_cmphex(kq_long_sgl(&c, list, io, 1), ==, long0);
+
+    /* a Write whose second SGL block fails keeps the old bytes and key */
+    kq_fill(&c, qts, io, 192, 1, 0x55);
+    qtest_memset(qts, io, 0x66, FEMU_DATA_SIZE);
+    memset(&cmd, 0, sizeof(cmd));
+    kq_sgl2(&c, &cmd, list, io, 0xfffffff000ull, 2048);
+    g_assert_cmphex(kq_cmd(&c, &cmd, NVME_CMD_WRITE, 192,
+                           FEMU_DATA_SIZE / 512, 2), !=, 0);
+    kq_get(&c, qts, io, 192, 1, a);
+    g_assert_true(kq_all(a, 0x55));
+
+    /* DSM deallocates: key id 0, no data */
+    kq_fill(&c, qts, io, 64, 1, 0xA5);
+    g_assert_cmphex(femu_dealloc_pages(&c, 64 / 8, 1, buf), ==, 0);
+    g_assert_cmphex(kq_io(&c, NVME_CMD_READ, 64, io, 1, 2), ==,
+                    NVME_DULB | NVME_DNR);
+
+    /* Write Zeroes takes the key id of its own tag */
+    kq_fill(&c, qts, io, 128, 1, 0xA5);
+    g_assert_cmphex(kq_wz(&c, 128, 2, false), ==, 0);
+    kq_get(&c, qts, io, 128, 2, a);
+    g_assert_true(kq_all(a, 0));
+    kq_get(&c, qts, io, 128, 1, a);
+    g_assert_false(kq_all(a, 0));
+
+    /* Write Zeroes and Verify above MDTS (4 MiB) keep their own limits */
+    memset(&cmd, 0, sizeof(cmd));
+    g_assert_cmphex(kq_cmd(&c, &cmd, NVME_CMD_WRITE_ZEROES, 4096, big, 1),
+                    ==, 0);
+    memset(&cmd, 0, sizeof(cmd));
+    g_assert_cmphex(kq_cmd(&c, &cmd, NVME_CMD_VERIFY, 4096, big, 1), ==, 0);
+    memset(&cmd, 0, sizeof(cmd));
+    g_assert_cmphex(kq_cmd(&c, &cmd, NVME_CMD_VERIFY, 4096, big, 3), ==,
+                    NVME_INVALID_KEY_TAG | NVME_DNR);
+
+    /* a staged Managed False changes nothing until the commit */
+    kq_managed_txn(&c, qts, buf, 0, 1, kq_still_managed, io);
+    kq_still_managed(&c, qts, io);
+    kq_fill(&c, qts, io, 64, 2, 0x77);
+    kq_managed_txn(&c, qts, buf, 0, 0, kq_still_managed, io);
+
+    /* Managed False removes the data again: plain reads see DULBE */
+    g_assert_cmphex(kq_io(&c, NVME_CMD_READ, 64, io, 1, 2), ==,
+                    NVME_INVALID_FIELD | NVME_DNR);
+    g_assert_cmphex(kq_io(&c, NVME_CMD_READ, 64, io, 0, 0), ==,
+                    NVME_DULB | NVME_DNR);
+    g_assert_cmphex(kq_io(&c, NVME_CMD_READ, 256, io, 0, 0), ==,
+                    NVME_DULB | NVME_DNR);
 }
