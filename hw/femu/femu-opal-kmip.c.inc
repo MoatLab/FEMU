@@ -48,8 +48,7 @@
 #define KM_ENC_NONE             1
 #define KM_ENC_TTLV             2
 
-/* Protocol3MaxKmipBatchItems of the TPer (KPIO 4.1.1.1.2) */
-#define KM_TPER_BATCH           4
+#define KM_TPER_BATCH           P3_TPER_BATCH
 #define KM_HDR                  20              /* ComPacket header */
 #define KM_UID_MAX              FEMU_OPAL_KPIO_UID_MAX
 /* a longer Unique Batch Item ID fails its item (a FEMU bound) */

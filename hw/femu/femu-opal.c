@@ -54,7 +54,10 @@ static uint8_t sp2_life(const FemuOpal *o, const FemuOpalSp *sp);
 /* what femu_opal_consume() takes away after a Receive */
 enum { CONSUME_NONE, CONSUME_RESP, CONSUME_MGMT, CONSUME_KMIP };
 
-/* host property minimums (Opal Table 17) */
+/* the TPer Protocol3MaxKmipBatchItems (KPIO 4.1.1.1.2) */
+#define P3_TPER_BATCH       4
+
+/* host property minimums (Opal Table 17, KPIO Table 4) */
 static const FemuOpalHostProps host_min = {
     .max_compacket = 2048,
     .max_packet = 2028,
@@ -507,7 +510,7 @@ static bool tok_name(const FemuOpalTok *t, const char *name)
 
 /* the HostProperties name @t names, or NULL */
 static uint32_t *host_field(FemuOpalHostProps *h, const FemuOpalTok *t,
-                            uint32_t *min)
+                            bool p3, uint32_t *min)
 {
     static const struct {
         const char *name;
@@ -519,10 +522,15 @@ static uint32_t *host_field(FemuOpalHostProps *h, const FemuOpalTok *t,
         { "MaxPackets", offsetof(FemuOpalHostProps, max_packets) },
         { "MaxSubpackets", offsetof(FemuOpalHostProps, max_subpackets) },
         { "MaxMethods", offsetof(FemuOpalHostProps, max_methods) },
+        { "Protocol3MaxPayloadSize",
+          offsetof(FemuOpalHostProps, p3_payload) },
+        { "Protocol3MaxKmipBatchItems",
+          offsetof(FemuOpalHostProps, p3_batch) },
     };
     int i;
 
-    for (i = 0; i < ARRAY_SIZE(names); i++) {
+    /* the last two are Key Per I/O names; other SSCs ignore them */
+    for (i = 0; i < ARRAY_SIZE(names) - (p3 ? 0 : 2); i++) {
         if (tok_name(t, names[i].name)) {
             *min = *(const uint32_t *)((const uint8_t *)&host_min +
                                        names[i].off);
@@ -539,7 +547,7 @@ static uint32_t *host_field(FemuOpalHostProps *h, const FemuOpalTok *t,
  * Returns false for a malformed list.
  */
 static bool host_props(const FemuOpalTok *t, int n, FemuOpalHostProps *h,
-                       bool *given)
+                       bool p3, bool *given)
 {
     int i;
 
@@ -560,7 +568,7 @@ static bool host_props(const FemuOpalTok *t, int n, FemuOpalHostProps *h,
             !tok_is(&t[i + 3], TOK_EN)) {
             return false;
         }
-        f = host_field(h, &t[i + 1], &min);
+        f = host_field(h, &t[i + 1], p3, &min);
         if (f) {
             *f = MAX(min, MIN(t[i + 2].val, UINT32_MAX));
         }
@@ -613,7 +621,7 @@ static void femu_opal_properties(FemuOpal *o, const FemuOpalTok *t, int n,
         sm_reply_end(&e, o, host_status);
         return;
     }
-    if (!host_props(t, n, &h, &given)) {
+    if (!host_props(t, n, &h, o->cfg.kpio, &given)) {
         sm_reply_end(&e, o, FEMU_OPAL_ST_INVALID_PARAMETER);
         return;
     }
@@ -631,6 +639,10 @@ static void femu_opal_properties(FemuOpal *o, const FemuOpalTok *t, int n,
     enc_named_uint(&e, "MaxTransactionLimit", 1);
     /* 0: no session timeout */
     enc_named_uint(&e, "DefSessionTimeout", 0);
+    if (o->cfg.kpio) {
+        enc_named_uint(&e, "Protocol3MaxPayloadSize", FEMU_OPAL_BUF);
+        enc_named_uint(&e, "Protocol3MaxKmipBatchItems", P3_TPER_BATCH);
+    }
     femu_opal_enc_ctrl(&e, TOK_EL);
     if (given) {
         femu_opal_enc_ctrl(&e, TOK_SN);
@@ -642,6 +654,11 @@ static void femu_opal_properties(FemuOpal *o, const FemuOpalTok *t, int n,
         enc_named_uint(&e, "MaxPackets", o->host.max_packets);
         enc_named_uint(&e, "MaxSubpackets", o->host.max_subpackets);
         enc_named_uint(&e, "MaxMethods", o->host.max_methods);
+        if (o->cfg.kpio) {
+            enc_named_uint(&e, "Protocol3MaxPayloadSize", o->host.p3_payload);
+            enc_named_uint(&e, "Protocol3MaxKmipBatchItems",
+                           o->host.p3_batch);
+        }
         femu_opal_enc_ctrl(&e, TOK_EL);
         femu_opal_enc_ctrl(&e, TOK_EN);
     }

@@ -5512,6 +5512,115 @@ static void test_kpio_kmip_rules(void)
     g_free(o);
 }
 
+/* send Properties with host values @names = @vals; decode the reply */
+static int props_xchg(FemuOpal *o, const char *const *names,
+                      const uint32_t *vals, int cnt, FemuOpalTok *t)
+{
+    static uint8_t p[512];
+    static uint8_t s[FEMU_OPAL_BUF];
+    static uint8_t r[FEMU_OPAL_BUF];
+    FemuOpalEnc e = { .buf = p, .cap = sizeof(p) };
+    int i;
+
+    memcpy(p, props_call, 19);
+    e.len = 19;
+    femu_opal_enc_ctrl(&e, 0xF0);
+    if (cnt) {
+        femu_opal_enc_ctrl(&e, 0xF2);
+        femu_opal_enc_uint(&e, 0);
+        femu_opal_enc_ctrl(&e, 0xF0);
+        for (i = 0; i < cnt; i++) {
+            femu_opal_enc_ctrl(&e, 0xF2);
+            femu_opal_enc_bytes(&e, names[i], strlen(names[i]));
+            femu_opal_enc_uint(&e, vals[i]);
+            femu_opal_enc_ctrl(&e, 0xF3);
+        }
+        femu_opal_enc_ctrl(&e, 0xF1);
+        femu_opal_enc_ctrl(&e, 0xF3);
+    }
+    femu_opal_enc_ctrl(&e, 0xF1);
+    memcpy(p + e.len, props_call + 21, 6);
+    e.len += 6;
+    g_assert_cmpint(femu_opal_send(o, 1, FEMU_OPAL_COMID, s,
+                                   frame(s, p, e.len, FEMU_OPAL_COMID)), ==,
+                    FEMU_OPAL_IF_GOOD);
+    memset(r, 0, sizeof(r));
+    g_assert_cmpint(femu_opal_recv(o, 1, FEMU_OPAL_COMID, r, sizeof(r)), ==,
+                    FEMU_OPAL_IF_GOOD);
+    femu_opal_consume(o);
+    assert_status_ok(r);
+    return femu_opal_decode(r + 56, be32(r + 52), t, FEMU_OPAL_MAX_TOKS);
+}
+
+/* the value of @name in the TPer list (@host false) or host list; -1 */
+static int64_t prop_val(const FemuOpalTok *t, int n, bool host,
+                        const char *name)
+{
+    bool in_host = false;
+    int i;
+
+    for (i = 0; i + 2 < n; i++) {
+        if (t[i].type == FEMU_OPAL_TOK_CTRL && t[i].val == 0xF2 &&
+            t[i + 1].type == FEMU_OPAL_TOK_UINT && t[i + 1].val == 0) {
+            in_host = true;
+        }
+        if (in_host == host && t[i].type == FEMU_OPAL_TOK_BYTES &&
+            t[i].len == strlen(name) && !memcmp(t[i].p, name, t[i].len)) {
+            return t[i + 1].val;
+        }
+    }
+    return -1;
+}
+
+/* the Protocol 03h properties (KPIO 4.1.1.1) */
+static void test_kpio_p3_props(void)
+{
+    static const char *const names[] = {
+        "Protocol3MaxPayloadSize", "Protocol3MaxKmipBatchItems",
+    };
+    FemuOpal *o = g_new(FemuOpal, 1);
+    FemuOpalTok *t = g_new(FemuOpalTok, FEMU_OPAL_MAX_TOKS);
+    uint32_t v[2] = { 4096, 3 };
+    uint8_t m[8] = { 0 };
+    int n;
+
+    /* an Opal device neither reports nor takes them */
+    femu_opal_init(o, &cfg);
+    n = props_xchg(o, names, v, 2, t);
+    g_assert_cmpint(prop_val(t, n, false, names[0]), ==, -1);
+    g_assert_cmpint(prop_val(t, n, true, names[1]), ==, -1);
+    g_assert_cmpuint(o->host.p3_payload, ==, 2048);
+    g_assert_cmpuint(o->host.p3_batch, ==, 2);
+    v[0] = 1000;
+    v[1] = 1;
+
+    kpio_init(o, 1, 4);
+    n = props_xchg(o, NULL, NULL, 0, t);
+    g_assert_cmpint(prop_val(t, n, false, names[0]), ==, FEMU_OPAL_BUF);
+    g_assert_cmpint(prop_val(t, n, false, names[1]), ==, 4);
+    g_assert_cmpint(prop_val(t, n, true, names[0]), ==, -1);
+    /* a value below the minimum is raised to it */
+    n = props_xchg(o, names, v, 2, t);
+    g_assert_cmpint(prop_val(t, n, true, names[0]), ==, 2048);
+    g_assert_cmpint(prop_val(t, n, true, names[1]), ==, 2);
+    v[0] = 4096;
+    v[1] = 3;
+    n = props_xchg(o, names, v, 2, t);
+    g_assert_cmpint(prop_val(t, n, true, names[0]), ==, 4096);
+    g_assert_cmpint(prop_val(t, n, true, names[1]), ==, 3);
+    g_assert_cmpuint(o->host.p3_payload, ==, 4096);
+    g_assert_cmpuint(o->host.p3_batch, ==, 3);
+    /* a Stack Reset on the Opal ComID restores the assumptions */
+    set32(m, FEMU_OPAL_COMID << 16);
+    set32(m + 4, 2);
+    g_assert_cmpint(femu_opal_send(o, 2, FEMU_OPAL_COMID, m, 8), ==,
+                    FEMU_OPAL_IF_GOOD);
+    g_assert_cmpuint(o->host.p3_payload, ==, 2048);
+    g_assert_cmpuint(o->host.p3_batch, ==, 2);
+    g_free(t);
+    g_free(o);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -5592,5 +5701,6 @@ int main(int argc, char **argv)
     g_test_add_func("/femu/opal/kpio-resets", test_kpio_resets);
     g_test_add_func("/femu/opal/kpio-kmip-an", test_kpio_kmip_an);
     g_test_add_func("/femu/opal/kpio-kmip-rules", test_kpio_kmip_rules);
+    g_test_add_func("/femu/opal/kpio-p3-props", test_kpio_p3_props);
     return g_test_run();
 }
