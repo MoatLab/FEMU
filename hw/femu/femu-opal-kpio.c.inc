@@ -54,6 +54,9 @@ static void kpio_factory(FemuOpal *o)
     k->clear_all = true;
     k->ifl_lor = KPIO_LOR_POWER;
     k->drm = KPIO_DRM_BLOCK_ERASE;
+    for (r = 0; r < ARRAY_SIZE(k->ace_expr); r++) {
+        k->ace_expr[r] = EXPR_ADMINS;
+    }
     for (r = 0; r < o->cfg.kpio_rows; r++) {
         k->kta[r].ntags = MIN(o->cfg.kpio_tags,
                               kpio_total(o) / o->cfg.kpio_rows);
@@ -180,7 +183,116 @@ typedef enum {
     KO_CPIN,
     KO_AUTH,
     KO_SPINFO,
+    KO_TABLE,
+    KO_TMPL,
+    KO_METHOD,
+    KO_ACE,
 } KpioObj;
+
+/* the Table table of the KPIO SP (KPIO Table 45): no optional rows */
+static const struct {
+    uint32_t t;
+    const char *name;
+} kpio_tables[] = {
+    { 0x0001, "Table" }, { 0x0002, "SPInfo" }, { 0x0003, "SPTemplates" },
+    { 0x0006, "MethodID" }, { 0x0007, "AccessControl" }, { 0x0008, "ACE" },
+    { 0x0009, "Authority" }, { 0x000B, "C_PIN" },
+    { 0x1201, "KeyTagAllocation" }, { 0x1202, "KeyEncryptionKey" },
+    { 0x1203, "KPIOPolicies" },
+};
+
+/* the MethodID rows (KPIO Table 49) */
+static const struct {
+    uint64_t uid;
+    const char *name;
+} kpio_methods[] = {
+    { UID_M_NEXT, "Next" }, { UID_M_GETACL, "GetACL" },
+    { UID_M_GET, "Get" }, { UID_M_SET, "Set" },
+    { UID_M_AUTHENTICATE, "Authenticate" }, { UID_M_RANDOM, "Random" },
+};
+
+/*
+ * The ACE rows (KPIO Table 51): BooleanExpr and Columns. A set index
+ * (0 to 3) names the slot in ace_expr[] of a row a host may Set.
+ */
+static const struct {
+    uint64_t uid;
+    const char *name;
+    uint32_t expr;
+    uint32_t cols;              /* COLS_ALL: All */
+    int8_t set;
+} kpio_aces[] = {
+    { 0x0000000800000001ull, "ACE_Anybody", EXPR_ANYBODY, COLS_ALL, -1 },
+    { 0x0000000800000002ull, "ACE_Admin", EXPR_ADMINS, COLS_ALL, -1 },
+    { 0x0000000800000003ull, "ACE_Anybody_Get_CommonName", EXPR_ANYBODY,
+      1u | 1u << 2, -1 },
+    { 0x0000000800000004ull, "ACE_Admins_Set_CommonName", EXPR_ADMINS,
+      1u << 2, -1 },
+    { 0x0000000800038000ull, "ACE_ACE_Get_All", EXPR_ADMINS, COLS_ALL, 0 },
+    { 0x0000000800038001ull, "ACE_ACE_Set_BooleanExpression", EXPR_ADMINS,
+      1u << 3, -1 },
+    { 0x0000000800039000ull, "ACE_Authority_Get_All", EXPR_ADMINS,
+      COLS_ALL, 1 },
+    { 0x0000000800039001ull, "ACE_Authority_Set_Enabled", EXPR_ADMINS,
+      1u << 5, -1 },
+    { 0x000000080003A000ull, "ACE_C_PIN_Admins_Get_All_NOPIN", EXPR_ADMINS,
+      1u | COLS(4, 7), -1 },
+    { 0x000000080003A001ull, "ACE_C_PIN_Admins_Set_PIN", EXPR_ADMINS,
+      1u << 3, -1 },
+    { 0x0000000800060001ull, "ACE_KPIOPolicies_Admin_Set", EXPR_ADMINS,
+      COLS(1, 8), -1 },
+    { 0x0000000800060002ull, "ACE_KPIOPolicies_Admin_Get", EXPR_ADMINS,
+      COLS_ALL, -1 },
+    { 0x0000000800061001ull, "ACE_KeyTagAllocation_Admin_Set", EXPR_ADMINS,
+      COLS(4, 6), -1 },
+    { 0x0000000800061002ull, "ACE_KeyTagAllocation_Admin_Get", EXPR_ADMINS,
+      COLS_ALL, -1 },
+    { 0x0000000800062001ull, "ACE_KeyEncryptionKey_Admin_Set", EXPR_ADMINS,
+      COLS(3, 6), -1 },
+    { 0x0000000800062002ull, "ACE_KeyEncryptionKey_Admin_Get", EXPR_ADMINS,
+      1u | COLS(3, 6), -1 },
+    { 0x000000080003FC00ull, "ACE_DataStore_Get_All", EXPR_ADMINS,
+      COLS_ALL, 2 },
+    { 0x000000080003FC01ull, "ACE_DataStore_Set_All", EXPR_ADMINS,
+      COLS_ALL, 3 },
+};
+
+static int kpio_find(uint64_t uid, int kind)
+{
+    int i;
+
+    switch (kind) {
+    case KO_TABLE:
+        for (i = 0; i < ARRAY_SIZE(kpio_tables); i++) {
+            if (uid == UID_TABLE(kpio_tables[i].t)) {
+                return i;
+            }
+        }
+        break;
+    case KO_METHOD:
+        for (i = 0; i < ARRAY_SIZE(kpio_methods); i++) {
+            if (uid == kpio_methods[i].uid) {
+                return i;
+            }
+        }
+        break;
+    case KO_ACE:
+        for (i = 0; i < ARRAY_SIZE(kpio_aces); i++) {
+            if (uid == kpio_aces[i].uid) {
+                return i;
+            }
+        }
+        break;
+    }
+    return -1;
+}
+
+/* the BooleanExpr of ACE row @i, with a host Set applied */
+static uint32_t kpio_ace_expr(const FemuOpal *o, int i)
+{
+    return kpio_aces[i].set < 0 ? kpio_aces[i].expr :
+           o->sp.kpio.ace_expr[kpio_aces[i].set];
+}
 
 #define BITS(lo, hi)    ((2u << (hi)) - (1u << (lo)))
 
@@ -218,6 +330,17 @@ static KpioObj kpio_obj(const FemuOpal *o, uint64_t uid)
         return KO_AUTH;
     case UID_SPINFO:
         return KO_SPINFO;
+    case UID_T_SPTEMPLATES + 1:
+        return KO_TMPL;
+    }
+    if (kpio_find(uid, KO_TABLE) >= 0) {
+        return KO_TABLE;
+    }
+    if (kpio_find(uid, KO_METHOD) >= 0) {
+        return KO_METHOD;
+    }
+    if (kpio_find(uid, KO_ACE) >= 0) {
+        return KO_ACE;
     }
     return KO_NONE;
 }
@@ -227,6 +350,7 @@ static int kpio_maxcol(KpioObj k)
     static const int8_t max[] = {
         [KO_NONE] = -1, [KO_POL] = 8, [KO_KTA] = 6, [KO_KEK] = 8,
         [KO_KEK_NULL] = 8, [KO_CPIN] = 7, [KO_AUTH] = 18, [KO_SPINFO] = 6,
+        [KO_TABLE] = 14, [KO_TMPL] = 3, [KO_METHOD] = 3, [KO_ACE] = 4,
     };
     return max[k];
 }
@@ -271,7 +395,8 @@ static int kpio_acl(FemuOpal *o, uint64_t uid, uint64_t m, uint64_t *ace,
         if (m == UID_M_GET) {
             ace[k++] = UID_ACE_AUTH_GET_ALL;
             ace[k++] = UID_ACE_ANYBODY_GET_CN;
-            *cols = admins ? BITS(0, 18) : 1u | 1u << 2;
+            *cols = lsp_expr_ok(o, o->sp.kpio.ace_expr[1]) ? BITS(0, 18) :
+                    1u | 1u << 2;
             return k;
         }
         if (uid == UID_AU_LSP_ADMIN(0)) {
@@ -280,15 +405,32 @@ static int kpio_acl(FemuOpal *o, uint64_t uid, uint64_t m, uint64_t *ace,
         }
         break;
     case KO_SPINFO:
+    case KO_TABLE:
+    case KO_TMPL:
+    case KO_METHOD:
         if (m == UID_M_GET) {
             ace[k++] = UID_ACE_ANYBODY;
-            *cols = BITS(0, 6);
+            *cols = BITS(0, 14);
             return k;
+        }
+        break;
+    case KO_ACE:
+        if (m == UID_M_GET) {
+            ace[k++] = kpio_aces[4].uid;
+            *cols = lsp_expr_ok(o, o->sp.kpio.ace_expr[0]) ? BITS(0, 4) : 0;
+            return k;
+        }
+        if (kpio_aces[kpio_find(uid, KO_ACE)].set >= 0) {
+            ace[k++] = kpio_aces[5].uid;
+            c = 1u << 3;
         }
         break;
     case KO_NONE:
         if (m == UID_M_NEXT && (uid == UID_T_KTA || uid == UID_T_KEK ||
-                                uid == UID_T_AUTHORITY || uid == UID_T_CPIN)) {
+                                uid == UID_T_AUTHORITY || uid == UID_T_CPIN ||
+                                uid == UID_T_TABLE || uid == UID_T_ACE ||
+                                uid == UID_T_SPTEMPLATES ||
+                                uid == UID_T_METHODID)) {
             ace[k++] = UID_ACE_ANYBODY;
             *cols = 1;
             return k;
@@ -452,6 +594,64 @@ static bool kpio_col(FemuOpal *o, uint64_t uid, uint32_t col, FemuOpalEnc *e)
         case 11:                                /* ResponseSign */
         case 12:                                /* ResponseExch */
             femu_opal_enc_uid(e, 0);
+            return true;
+        }
+        return false;
+    }
+    case KO_TABLE:
+        r = kpio_find(uid, KO_TABLE);
+        switch (col) {
+        case 1:
+            kpio_enc_name(e, kpio_tables[r].name, -1);
+            return true;
+        case 4:                                 /* Kind: Object */
+            femu_opal_enc_uint(e, 1);
+            return true;
+        case 13:                                /* write granularity */
+        case 14:                                /* access granularity */
+            femu_opal_enc_uint(e, 0);
+            return true;
+        }
+        return false;
+    case KO_TMPL:
+        switch (col) {
+        case 1:
+            femu_opal_enc_uid(e, 0x0000020400000001ull);
+            return true;
+        case 2:
+            kpio_enc_name(e, "Base", -1);
+            return true;
+        case 3:                                 /* Version */
+            femu_opal_enc_uint(e, 2);
+            return true;
+        }
+        return false;
+    case KO_METHOD:
+        if (col != 1) {
+            return false;
+        }
+        kpio_enc_name(e, kpio_methods[kpio_find(uid, KO_METHOD)].name, -1);
+        return true;
+    case KO_ACE: {
+        int a = kpio_find(uid, KO_ACE);
+        uint32_t cm = kpio_aces[a].cols;
+        int c;
+
+        switch (col) {
+        case 1:
+            kpio_enc_name(e, kpio_aces[a].name, -1);
+            return true;
+        case 3:
+            enc_expr(e, kpio_ace_expr(o, a));
+            return true;
+        case 4:                                 /* Columns: empty is All */
+            femu_opal_enc_ctrl(e, TOK_SL);
+            for (c = 0; cm != COLS_ALL && c < 32; c++) {
+                if (cm & (1u << c)) {
+                    femu_opal_enc_uint(e, c);
+                }
+            }
+            femu_opal_enc_ctrl(e, TOK_EL);
             return true;
         }
         return false;
@@ -640,6 +840,18 @@ static bool kpio_apply(FemuOpal *o, FemuOpalSp *next, uint64_t uid,
     case KO_AUTH:
         return col == 2 &&
                val_name(v, vn, &next->au_cn[FEMU_OPAL_AU_LSP_ADMIN1]);
+    case KO_ACE: {
+        int a = kpio_find(uid, KO_ACE);
+        uint32_t m;
+
+        /* only the authorities of this SP (KPIO 4.3.1.7) */
+        if (col != 3 || kpio_aces[a].set < 0 || !val_expr(v, vn, &m) ||
+            (m & ~(EXPR_ANYBODY | EXPR_ADMINS | EXPR_ADMIN(0)))) {
+            return false;
+        }
+        k->ace_expr[kpio_aces[a].set] = m;
+        return true;
+    }
     default:
         return false;
     }
@@ -881,6 +1093,24 @@ static int kpio_rows(const FemuOpal *o, uint64_t table, uint64_t *rows)
         break;
     case UID_T_CPIN:
         rows[k++] = UID_KPIO_CPIN_ADMIN1;
+        break;
+    case UID_T_TABLE:
+        for (i = 0; i < ARRAY_SIZE(kpio_tables); i++) {
+            rows[k++] = UID_TABLE(kpio_tables[i].t);
+        }
+        break;
+    case UID_T_SPTEMPLATES:
+        rows[k++] = UID_T_SPTEMPLATES + 1;
+        break;
+    case UID_T_METHODID:
+        for (i = 0; i < ARRAY_SIZE(kpio_methods); i++) {
+            rows[k++] = kpio_methods[i].uid;
+        }
+        break;
+    case UID_T_ACE:
+        for (i = 0; i < ARRAY_SIZE(kpio_aces); i++) {
+            rows[k++] = kpio_aces[i].uid;
+        }
         break;
     }
     return k;

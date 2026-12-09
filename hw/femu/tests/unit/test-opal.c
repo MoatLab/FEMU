@@ -4517,6 +4517,71 @@ static void test_kpio_log_edges(void)
     g_free(o);
 }
 
+/* the KPIO SP metadata tables and its ACE table (KPIO 4.3.1) */
+static void test_kpio_meta(void)
+{
+    FemuOpal *o = g_new(FemuOpal, 1);
+    const uint64_t any[] = { U_ANYBODY };
+    const uint64_t users[] = { U_USERS };
+    const uint64_t ace_get_all = 0x0000000800038000ull;
+    const uint64_t ace_auth_get = 0x0000000800039000ull;
+    const uint64_t ace_kek_get = 0x0000000800062002ull;
+    uint64_t u[32];
+    uint32_t tsn;
+    const FemuOpalTok *v;
+    int n;
+
+    kpio_up(o, 1, 4, &tsn);
+    eos(o, tsn);
+    g_assert_cmpuint(start(o, U_KPIOSP, 0, NULL, &tsn), ==, 0);
+    g_assert_cmpint(knext_rows(o, tsn, U_T_TABLE, u), ==, 11);
+    g_assert_cmpuint(u[10], ==, 0x0000000100001203ull);
+    n = get(o, tsn, u[10], 1, 1);
+    g_assert_cmpmem(gcol(n, 1)->p, gcol(n, 1)->len, "KPIOPolicies", 12);
+    g_assert_cmpint(knext_rows(o, tsn, 0x0000000600000000ull, u), ==, 6);
+    n = get(o, tsn, M_GET, 1, 1);
+    g_assert_cmpmem(gcol(n, 1)->p, gcol(n, 1)->len, "Get", 3);
+    g_assert_cmpint(knext_rows(o, tsn, 0x0000000300000000ull, u), ==, 1);
+    n = get(o, tsn, u[0], 2, 2);
+    g_assert_cmpmem(gcol(n, 2)->p, gcol(n, 2)->len, "Base", 4);
+    g_assert_cmpint(knext_rows(o, tsn, U_T_ACE, u), ==, 18);
+    /* ACE rows: Admins only, by ACE_ACE_Get_All */
+    g_assert_cmpuint(reply_status(get(o, tsn, ace_kek_get, 0, 4)), ==, 1);
+    g_assert_cmpuint(reply_status(get(o, tsn, U_LSP_ADM1, 5, 5)), ==, 1);
+    eos(o, tsn);
+
+    g_assert_cmpuint(start(o, U_KPIOSP, U_LSP_ADM1, "MSID-1", &tsn), ==, 0);
+    n = get(o, tsn, ace_kek_get, 0, 4);
+    g_assert_cmpuint(reply_status(n), ==, 0);
+    v = gcol(n, 3);
+    g_assert_cmpuint(uid_of(&v[3]), ==, U_ADMINS);
+    v = gcol(n, 4);
+    g_assert_cmpuint(v[1].val, ==, 0);
+    g_assert_cmpuint(v[2].val, ==, 3);
+    g_assert_cmpuint(v[5].val, ==, 6);
+    g_assert_cmpuint(v[6].val, ==, 0xF1);
+    /* only four ACEs take a new BooleanExpr, from this SP only */
+    g_assert_cmpuint(expr_set(o, tsn, ace_kek_get, any, 1, 1), ==, 0x01);
+    g_assert_cmpuint(expr_set(o, tsn, ace_auth_get, users, 1, 1), ==, 0x0C);
+    g_assert_cmpuint(expr_set(o, tsn, ace_auth_get, any, 1, 1), ==, 0);
+    g_assert_cmpuint(expr_set(o, tsn, ace_get_all, any, 1, 1), ==, 0);
+    n = getacl(o, tsn, ace_auth_get, M_SET);
+    g_assert_cmpuint(uid_of(&rt[2]), ==, 0x0000000800038001ull);
+    eos(o, tsn);
+
+    /* Anybody now reads Authority and ACE rows */
+    g_assert_cmpuint(start(o, U_KPIOSP, 0, NULL, &tsn), ==, 0);
+    n = get(o, tsn, U_LSP_ADM1, 5, 5);
+    g_assert_cmpuint(reply_status(n), ==, 0);
+    g_assert_cmpuint(gcol(n, 5)->val, ==, 1);
+    n = get(o, tsn, ace_auth_get, 3, 3);
+    g_assert_cmpuint(reply_status(n), ==, 0);
+    g_assert_cmpuint(uid_of(&gcol(n, 3)[3]), ==, U_ANYBODY);
+    g_assert_cmpuint(set(o, tsn, U_KPOL, 1, NULL, 0, false), ==, 0x01);
+    eos(o, tsn);
+    g_free(o);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -4592,5 +4657,6 @@ int main(int argc, char **argv)
     g_test_add_func("/femu/opal/kpio-cfg", test_kpio_cfg);
     g_test_add_func("/femu/opal/kpio-admin-rows", test_kpio_admin_rows);
     g_test_add_func("/femu/opal/kpio-log-edges", test_kpio_log_edges);
+    g_test_add_func("/femu/opal/kpio-meta", test_kpio_meta);
     return g_test_run();
 }

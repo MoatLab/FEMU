@@ -164,6 +164,8 @@ typedef struct FemuKpioTs {
     FemuKpioKta kta[FEMU_OPAL_KPIO_ROWS];
     FemuKpioKekPol kek[FEMU_OPAL_KPIO_ROWS];
     uint8_t drm;                /* ActiveDataRemovalMechanism */
+    /* BooleanExpr of the four ACEs a host may Set (KPIO Table 50) */
+    uint32_t ace_expr[4];
 } FemuKpioTs;
 
 /*
