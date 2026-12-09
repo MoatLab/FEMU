@@ -43,6 +43,73 @@ static uint64_t kpio_kek_uid(int r)
  * The Key Per I/O SP as it leaves the factory (KPIO Tables 53, 56, 58,
  * 60) and an empty key cache. KPIO Scope is 0, so no row is managed.
  */
+/* the payload status of a Clear response (KPIO Tables 16 and 19) */
+#define KPIO_CLR_OK             0
+#define KPIO_CLR_CMDLOCKED      2
+#define KPIO_CLR_INVALID_TAG    3
+#define KPIO_CLR_NOT_MANAGED    4
+#define KPIO_NSID_ALL           0xFFFFFFFFu
+
+/*
+ * Clear Single MEK (@code 3) and Clear All MEKs (@code 4), KPIO 3.2.4 and
+ * 3.2.5. An IF error gives no response. Else *st gets the payload status.
+ * The checks follow the order of the SSC text. A Clear All with NSID
+ * FFFFFFFFh and no managed namespace succeeds.
+ */
+static FemuOpalIf kpio_clear(FemuOpal *o, uint32_t code, uint32_t nsid,
+                             const uint8_t *buf, uint32_t len, uint32_t *st)
+{
+    const FemuKpioTs *k = &committed(o)->kpio;
+    bool all = code == MGMT_CLEAR_ALL;
+    uint16_t tag;
+    int r;
+
+    if (k->life != FEMU_OPAL_LIFE_MANUFACTURED) {
+        return FEMU_OPAL_IF_DENIED;
+    }
+    if (nsid == 0 || (!all && (nsid == KPIO_NSID_ALL || len < 10)) ||
+        (nsid != KPIO_NSID_ALL && nsid > o->cfg.kpio_rows)) {
+        return FEMU_OPAL_IF_INVALID;
+    }
+    if (nsid == KPIO_NSID_ALL) {
+        if (!k->clear_all) {
+            *st = KPIO_CLR_CMDLOCKED;
+            return FEMU_OPAL_IF_GOOD;
+        }
+        for (r = 0; r < o->cfg.kpio_rows; r++) {
+            if (k->kta[r].managed && k->kta[r].ntags) {
+                memset(o->kid[r], 0, sizeof(o->kid[r]));
+            }
+        }
+        *st = KPIO_CLR_OK;
+        return FEMU_OPAL_IF_GOOD;
+    }
+    r = nsid - 1;
+    if (!k->kta[r].managed) {
+        *st = KPIO_CLR_NOT_MANAGED;
+        return FEMU_OPAL_IF_GOOD;
+    }
+    if (all) {
+        if (!k->clear_all) {
+            *st = KPIO_CLR_CMDLOCKED;
+            return FEMU_OPAL_IF_GOOD;
+        }
+        memset(o->kid[r], 0, sizeof(o->kid[r]));
+        *st = KPIO_CLR_OK;
+        return FEMU_OPAL_IF_GOOD;
+    }
+    tag = get16(buf + 8);
+    if (tag >= k->kta[r].ntags || !o->kid[r][tag]) {
+        *st = KPIO_CLR_INVALID_TAG;
+    } else if (!k->clear_single) {
+        *st = KPIO_CLR_CMDLOCKED;
+    } else {
+        o->kid[r][tag] = 0;
+        *st = KPIO_CLR_OK;
+    }
+    return FEMU_OPAL_IF_GOOD;
+}
+
 static void kpio_factory(FemuOpal *o)
 {
     FemuKpioTs *k = &o->sp.kpio;

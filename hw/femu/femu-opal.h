@@ -240,6 +240,7 @@ typedef enum FemuOpalIf {
     FEMU_OPAL_IF_GOOD = 0,
     FEMU_OPAL_IF_INVALID,       /* Invalid Field in Command */
     FEMU_OPAL_IF_SEQUENCE,      /* Command Sequence Error */
+    FEMU_OPAL_IF_DENIED,        /* Operation Denied */
 } FemuOpalIf;
 
 /* a decoded token (Core 3.2.2.3) */
@@ -314,6 +315,8 @@ typedef struct FemuOpal {
     /* the last HANDLE_COMID_REQUEST, answered by GET_COMID_RESPONSE */
     uint32_t mgmt_req;
     uint32_t mgmt_ext;          /* the Extended ComID VERIFY asked about */
+    uint16_t mgmt_comid;        /* the ComID that carried the request */
+    uint32_t mgmt_status;       /* the payload status of a Clear */
     /* what the last Receive returned, taken by femu_opal_consume() */
     uint8_t consume;
     FemuOpalSp sp;
@@ -405,6 +408,14 @@ FemuOpalIf femu_opal_send_check(FemuOpal *o, uint8_t secp, uint16_t spsp,
  */
 FemuOpalIf femu_opal_send(FemuOpal *o, uint8_t secp, uint16_t spsp,
                           const uint8_t *buf, uint32_t len);
+
+/*
+ * femu_opal_send() for a command that names namespace @nsid. The Key Per
+ * I/O Clear requests need it (KPIO 3.2.4 and 3.2.5).
+ */
+FemuOpalIf femu_opal_send_ns(FemuOpal *o, uint8_t secp, uint16_t spsp,
+                             uint32_t nsid, const uint8_t *buf,
+                             uint32_t len);
 
 /*
  * Security Receive: fill @buf (@al bytes, zeroed by the caller). The

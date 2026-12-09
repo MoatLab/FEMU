@@ -47,6 +47,8 @@ static uint8_t sp2_life(const FemuOpal *o, const FemuOpalSp *sp);
 /* HANDLE_COMID_REQUEST codes (Core 3.3.4.7) */
 #define MGMT_VERIFY_COMID 1
 #define MGMT_STACK_RESET  2
+#define MGMT_CLEAR_SINGLE 3             /* KPIO Table 15 */
+#define MGMT_CLEAR_ALL    4             /* KPIO Table 18 */
 
 /* what femu_opal_consume() takes away after a Receive */
 enum { CONSUME_NONE, CONSUME_RESP, CONSUME_MGMT };
@@ -2165,7 +2167,8 @@ FemuOpalIf femu_opal_send_check(FemuOpal *o, uint8_t secp, uint16_t spsp,
         if (spsp == FEMU_OPAL_COMID_BLOCK_SID) {
             return len ? FEMU_OPAL_IF_GOOD : FEMU_OPAL_IF_INVALID;
         }
-        if (spsp != FEMU_OPAL_COMID) {
+        if (spsp != FEMU_OPAL_COMID &&
+            !(o->cfg.kpio && spsp == FEMU_OPAL_COMID_KMIP)) {
             return FEMU_OPAL_IF_INVALID;
         }
         if (len < 8) {
@@ -2181,6 +2184,12 @@ FemuOpalIf femu_opal_send_check(FemuOpal *o, uint8_t secp, uint16_t spsp,
 
 FemuOpalIf femu_opal_send(FemuOpal *o, uint8_t secp, uint16_t spsp,
                           const uint8_t *buf, uint32_t len)
+{
+    return femu_opal_send_ns(o, secp, spsp, 0, buf, len);
+}
+
+FemuOpalIf femu_opal_send_ns(FemuOpal *o, uint8_t secp, uint16_t spsp,
+                             uint32_t nsid, const uint8_t *buf, uint32_t len)
 {
     FemuOpalIf r = femu_opal_send_check(o, secp, spsp, len);
     uint32_t code;
@@ -2205,14 +2214,26 @@ FemuOpalIf femu_opal_send(FemuOpal *o, uint8_t secp, uint16_t spsp,
     ext = get32(buf);
     code = get32(buf + 4);
     o->mgmt_req = 0;
+    o->mgmt_comid = spsp;
     switch (code) {
     case MGMT_VERIFY_COMID:
         /* any ComID: the response says if it is valid */
         o->mgmt_req = code;
         o->mgmt_ext = ext;
         return FEMU_OPAL_IF_GOOD;
+    case MGMT_CLEAR_SINGLE:
+    case MGMT_CLEAR_ALL:
+        if (!o->cfg.kpio || ext != (uint32_t)spsp << 16) {
+            return FEMU_OPAL_IF_INVALID;
+        }
+        r = kpio_clear(o, code, nsid, buf, len, &o->mgmt_status);
+        if (r == FEMU_OPAL_IF_GOOD) {
+            o->mgmt_req = code;
+        }
+        return r;
     case MGMT_STACK_RESET:
-        if (ext != (uint32_t)FEMU_OPAL_COMID << 16) {
+        if (spsp != FEMU_OPAL_COMID ||
+            ext != (uint32_t)FEMU_OPAL_COMID << 16) {
             return FEMU_OPAL_IF_INVALID;
         }
         /* it aborts the session and its transaction (Core 3.3.4.7.5) */
@@ -2230,12 +2251,25 @@ FemuOpalIf femu_opal_send(FemuOpal *o, uint8_t secp, uint16_t spsp,
  * answer stays for every later Receive; a STACK_RESET answer goes once
  * the host has read all of it. Before any request: all zero.
  */
-static void femu_opal_mgmt_resp(FemuOpal *o, uint8_t *buf, uint32_t al)
+static void femu_opal_mgmt_resp(FemuOpal *o, uint16_t comid, uint8_t *buf,
+                                uint32_t al)
 {
     uint8_t r[46] = { 0 };
     uint32_t n = 12;
 
-    if (o->mgmt_req == MGMT_STACK_RESET) {
+    if (comid != o->mgmt_comid) {
+        /* a request on the other ComID: "No Response Available" */
+    } else if (o->mgmt_req == MGMT_CLEAR_SINGLE ||
+               o->mgmt_req == MGMT_CLEAR_ALL) {
+        put32(r, (uint32_t)comid << 16);
+        put32(r + 4, o->mgmt_req);
+        put16(r + 10, 4);
+        put32(r + 12, o->mgmt_status);
+        n = 16;
+        if (al >= n) {
+            o->consume = CONSUME_MGMT;
+        }
+    } else if (o->mgmt_req == MGMT_STACK_RESET) {
         put32(r, (uint32_t)FEMU_OPAL_COMID << 16);
         put32(r + 4, MGMT_STACK_RESET);
         put16(r + 10, 4);
@@ -2294,10 +2328,11 @@ FemuOpalIf femu_opal_recv(FemuOpal *o, uint8_t secp, uint16_t spsp,
         memcpy(buf, h, MIN(al, sizeof(h)));
         return FEMU_OPAL_IF_GOOD;
     case FEMU_OPAL_SECP_COMID:
-        if (spsp != FEMU_OPAL_COMID) {
+        if (spsp != FEMU_OPAL_COMID &&
+            !(o->cfg.kpio && spsp == FEMU_OPAL_COMID_KMIP)) {
             return FEMU_OPAL_IF_INVALID;
         }
-        femu_opal_mgmt_resp(o, buf, al);
+        femu_opal_mgmt_resp(o, spsp, buf, al);
         return FEMU_OPAL_IF_GOOD;
     default:
         return FEMU_OPAL_IF_INVALID;

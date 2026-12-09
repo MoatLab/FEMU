@@ -4582,6 +4582,146 @@ static void test_kpio_meta(void)
     g_free(o);
 }
 
+static FemuOpalIf clr_req(FemuOpal *o, uint16_t comid, uint32_t ext,
+                          uint32_t code, uint32_t nsid, uint16_t tag,
+                          uint32_t len)
+{
+    uint8_t m[16] = { 0 };
+
+    set32(m, ext);
+    set32(m + 4, code);
+    m[8] = tag >> 8;
+    m[9] = tag;
+    return femu_opal_send_ns(o, 2, comid, nsid, m, len);
+}
+
+static FemuOpalIf clr(FemuOpal *o, uint16_t comid, uint32_t code,
+                      uint32_t nsid, uint16_t tag)
+{
+    return clr_req(o, comid, (uint32_t)comid << 16, code, nsid, tag, 16);
+}
+
+/* the payload status of a Clear response, or -1: "No Response Available" */
+static int clr_st(FemuOpal *o, uint16_t comid, uint32_t code)
+{
+    uint8_t r[32];
+
+    memset(r, 0, sizeof(r));
+    g_assert_cmpint(femu_opal_recv(o, 2, comid, r, sizeof(r)), ==,
+                    FEMU_OPAL_IF_GOOD);
+    femu_opal_consume(o);
+    if (be16(r + 10) == 0) {
+        g_assert_cmpuint(be32(r + 4), ==, 0);
+        return -1;
+    }
+    g_assert_cmpuint(be32(r), ==, (uint32_t)comid << 16);
+    g_assert_cmpuint(be32(r + 4), ==, code);
+    g_assert_cmpuint(be16(r + 10), ==, 4);
+    return be32(r + 12);
+}
+
+/* Clear Single MEK and Clear All MEKs (KPIO 3.2.4, 3.2.5) */
+static void test_kpio_clear(void)
+{
+    FemuOpal *o = g_new(FemuOpal, 1);
+    const uint16_t K = FEMU_OPAL_COMID_KMIP;
+    const uint16_t C = FEMU_OPAL_COMID;
+    const uint32_t ALL = 0xFFFFFFFFu;
+    uint32_t tsn;
+
+    /* the Opal profile has no Clear and no ComID 0801h */
+    s2_init(o);
+    g_assert_cmpint(clr(o, C, 3, 1, 0), ==, FEMU_OPAL_IF_INVALID);
+    g_assert_cmpint(clr(o, C, 4, 1, 0), ==, FEMU_OPAL_IF_INVALID);
+    g_assert_cmpint(clr(o, K, 4, 1, 0), ==, FEMU_OPAL_IF_INVALID);
+
+    /* an inactive KPIO SP: Operation Denied, then no response */
+    kpio_init(o, 3, 8);
+    g_assert_cmpint(clr(o, K, 3, 1, 0), ==, FEMU_OPAL_IF_DENIED);
+    g_assert_cmpint(clr(o, K, 4, ALL, 0), ==, FEMU_OPAL_IF_DENIED);
+    g_assert_cmpint(clr_st(o, K, 3), ==, -1);
+
+    kpio_up(o, 3, 8, &tsn);
+    g_assert_cmpuint(kta_set(o, tsn, 0, 4, 1, false), ==, 0);
+    g_assert_cmpuint(kta_set(o, tsn, 1, 4, 1, false), ==, 0);
+    eos(o, tsn);
+    o->kid[0][0] = 1;
+    o->kid[0][7] = 2;
+    o->kid[1][3] = 3;
+    o->kid[2][0] = 4;
+
+    /* Other Invalid Command Parameter: an IF error, no response */
+    g_assert_cmpint(clr(o, K, 3, 0, 0), ==, FEMU_OPAL_IF_INVALID);
+    g_assert_cmpint(clr(o, K, 3, ALL, 0), ==, FEMU_OPAL_IF_INVALID);
+    g_assert_cmpint(clr(o, K, 3, 4, 0), ==, FEMU_OPAL_IF_INVALID);
+    g_assert_cmpint(clr(o, K, 4, 0, 0), ==, FEMU_OPAL_IF_INVALID);
+    g_assert_cmpint(clr(o, K, 4, 4, 0), ==, FEMU_OPAL_IF_INVALID);
+    g_assert_cmpint(clr_req(o, K, K << 16, 3, 1, 7, 9), ==,
+                    FEMU_OPAL_IF_INVALID);
+    g_assert_cmpint(clr_req(o, K, C << 16, 3, 1, 7, 16), ==,
+                    FEMU_OPAL_IF_INVALID);
+    g_assert_cmpint(clr_st(o, K, 3), ==, -1);
+    g_assert_cmpuint(o->kid[0][7], ==, 2);
+
+    /* Clear Single: not managed, tag out of range, empty slot, success */
+    g_assert_cmpint(clr(o, K, 3, 3, 0), ==, FEMU_OPAL_IF_GOOD);
+    g_assert_cmpint(clr_st(o, K, 3), ==, 4);
+    g_assert_cmpint(clr(o, K, 3, 1, 8), ==, FEMU_OPAL_IF_GOOD);
+    g_assert_cmpint(clr_st(o, K, 3), ==, 3);
+    g_assert_cmpint(clr(o, K, 3, 1, 1), ==, FEMU_OPAL_IF_GOOD);
+    g_assert_cmpint(clr_st(o, K, 3), ==, 3);
+    g_assert_cmpint(clr_req(o, K, K << 16, 3, 1, 7, 10), ==,
+                    FEMU_OPAL_IF_GOOD);
+    g_assert_cmpuint(o->kid[0][7], ==, 0);
+    g_assert_cmpuint(o->kid[0][0], ==, 1);
+    g_assert_cmpuint(o->kid[2][0], ==, 4);
+    /* the answer waits on its own ComID, and goes once read */
+    g_assert_cmpint(clr_st(o, C, 3), ==, -1);
+    g_assert_cmpint(clr_st(o, K, 3), ==, 0);
+    g_assert_cmpint(clr_st(o, K, 3), ==, -1);
+    /* the Opal ComID carries a Clear too */
+    g_assert_cmpint(clr(o, C, 3, 1, 7), ==, FEMU_OPAL_IF_GOOD);
+    g_assert_cmpint(clr_st(o, K, 3), ==, -1);
+    g_assert_cmpint(clr(o, C, 3, 1, 7), ==, FEMU_OPAL_IF_GOOD);
+    g_assert_cmpint(clr_st(o, C, 3), ==, 3);
+
+    /* Clear All: not managed, one namespace, every managed namespace */
+    g_assert_cmpint(clr(o, K, 4, 3, 0), ==, FEMU_OPAL_IF_GOOD);
+    g_assert_cmpint(clr_st(o, K, 4), ==, 4);
+    g_assert_cmpint(clr(o, K, 4, 2, 0), ==, FEMU_OPAL_IF_GOOD);
+    g_assert_cmpint(clr_st(o, K, 4), ==, 0);
+    g_assert_cmpuint(o->kid[1][3], ==, 0);
+    g_assert_cmpuint(o->kid[0][0], ==, 1);
+    o->kid[1][3] = 3;
+    g_assert_cmpint(clr(o, K, 4, ALL, 0), ==, FEMU_OPAL_IF_GOOD);
+    g_assert_cmpint(clr_st(o, K, 4), ==, 0);
+    g_assert_cmpuint(o->kid[0][0], ==, 0);
+    g_assert_cmpuint(o->kid[1][3], ==, 0);
+    g_assert_cmpuint(o->kid[2][0], ==, 4);
+    o->kid[2][0] = 0;
+
+    /* CmdLocked: the committed policy decides, not a pending Set */
+    o->kid[0][2] = 5;
+    g_assert_cmpuint(start(o, U_KPIOSP, U_LSP_ADM1, "MSID-1", &tsn), ==, 0);
+    g_assert_cmpuint(set(o, tsn, U_KPOL, 1, NULL, 0, true), ==, 0);
+    g_assert_cmpuint(set(o, tsn, U_KPOL, 2, NULL, 0, false), ==, 0);
+    g_assert_cmpint(clr(o, K, 4, 2, 0), ==, FEMU_OPAL_IF_GOOD);
+    g_assert_cmpint(clr_st(o, K, 4), ==, 0);
+    g_assert_cmpuint(o->kid[0][2], ==, 5);
+    g_assert_cmpuint(et_st(o, tsn, 0), ==, 0);
+    g_assert_cmpint(clr(o, K, 3, 1, 2), ==, FEMU_OPAL_IF_GOOD);
+    g_assert_cmpint(clr_st(o, K, 3), ==, 2);
+    g_assert_cmpint(clr(o, K, 3, 1, 3), ==, FEMU_OPAL_IF_GOOD);
+    g_assert_cmpint(clr_st(o, K, 3), ==, 3);
+    g_assert_cmpint(clr(o, K, 4, 1, 0), ==, FEMU_OPAL_IF_GOOD);
+    g_assert_cmpint(clr_st(o, K, 4), ==, 2);
+    g_assert_cmpint(clr(o, K, 4, ALL, 0), ==, FEMU_OPAL_IF_GOOD);
+    g_assert_cmpint(clr_st(o, K, 4), ==, 2);
+    g_assert_cmpuint(o->kid[0][2], ==, 5);
+    eos(o, tsn);
+    g_free(o);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -4658,5 +4798,6 @@ int main(int argc, char **argv)
     g_test_add_func("/femu/opal/kpio-admin-rows", test_kpio_admin_rows);
     g_test_add_func("/femu/opal/kpio-log-edges", test_kpio_log_edges);
     g_test_add_func("/femu/opal/kpio-meta", test_kpio_meta);
+    g_test_add_func("/femu/opal/kpio-clear", test_kpio_clear);
     return g_test_run();
 }

@@ -6457,6 +6457,8 @@ static uint16_t nvme_security_status(FemuOpalIf r)
         return NVME_SUCCESS;
     case FEMU_OPAL_IF_SEQUENCE:
         return NVME_CMD_SEQ_ERROR | NVME_DNR;
+    case FEMU_OPAL_IF_DENIED:
+        return NVME_OPERATION_DENIED | NVME_DNR;
     default:
         return NVME_INVALID_FIELD | NVME_DNR;
     }
