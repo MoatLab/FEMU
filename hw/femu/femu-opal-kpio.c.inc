@@ -438,11 +438,20 @@ static bool kpio_col(FemuOpal *o, uint64_t uid, uint32_t col, FemuOpalEnc *e)
         case 5:                                 /* Enabled */
             femu_opal_enc_uint(e, a < 0 || o->sp.au[a].enabled);
             return true;
+        case 6:                                 /* Secure: None */
+        case 7:                                 /* HashAndSign: None */
+        case 8:                                 /* PresentCertificate */
+            femu_opal_enc_uint(e, 0);
+            return true;
         case 9:                                 /* Operation: Password */
             femu_opal_enc_uint(e, admin1);
             return true;
         case 10:                                /* Credential */
             femu_opal_enc_uid(e, admin1 ? UID_KPIO_CPIN_ADMIN1 : 0);
+            return true;
+        case 11:                                /* ResponseSign */
+        case 12:                                /* ResponseExch */
+            femu_opal_enc_uid(e, 0);
             return true;
         }
         return false;
@@ -580,8 +589,9 @@ static bool kpio_apply(FemuOpal *o, FemuOpalSp *next, uint64_t uid,
             k->clear_all = b;
             return true;
         case 3:                     /* no Replay Protection in Level 0 */
-        case 4:                     /* no PKI-based KEK transport */
             return !b;
+        case 4:                     /* no PKI transport: any Set fails */
+            return false;
         case 5:
             k->plaintext = b;
             return true;

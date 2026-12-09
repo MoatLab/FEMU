@@ -144,8 +144,24 @@ static void femu_opal_factory(FemuOpal *o)
     }
 }
 
+/*
+ * The limits of a configuration. Key Per I/O: 1 to FEMU_OPAL_KPIO_ROWS
+ * rows, at most FEMU_OPAL_KPIO_TAGS tags per row, and a total no larger
+ * than the slots of all rows. The device checks them at realize.
+ */
+bool femu_opal_cfg_ok(const FemuOpalCfg *cfg)
+{
+    if (!cfg->kpio) {
+        return true;
+    }
+    return cfg->kpio_rows >= 1 && cfg->kpio_rows <= FEMU_OPAL_KPIO_ROWS &&
+           cfg->kpio_tags <= FEMU_OPAL_KPIO_TAGS &&
+           cfg->kpio_total <= (uint32_t)cfg->kpio_rows * cfg->kpio_tags;
+}
+
 void femu_opal_init(FemuOpal *o, const FemuOpalCfg *cfg)
 {
+    g_assert(femu_opal_cfg_ok(cfg));
     memset(o, 0, sizeof(*o));
     o->cfg = *cfg;
     o->next_tsn = 0x1000;
@@ -981,9 +997,15 @@ static bool asp_col(FemuOpal *o, uint64_t uid, uint32_t col, FemuOpalEnc *e)
         return false;
     }
     if (uid == UID_SP_ADMIN || uid == sp2_uid(o)) {
+        const char *nm = uid == UID_SP_ADMIN ? "Admin" :
+                         o->cfg.kpio ? "KeyPerI/O" : "Locking";
+
         switch (col) {
         case 0:
             femu_opal_enc_uid(e, uid);
+            return true;
+        case 1:                                 /* Name */
+            femu_opal_enc_bytes(e, nm, strlen(nm));
             return true;
         case 6:                                 /* LifeCycleState */
             femu_opal_enc_uint(e, uid == UID_SP_ADMIN ?
@@ -1037,9 +1059,13 @@ static bool asp_col(FemuOpal *o, uint64_t uid, uint32_t col, FemuOpalEnc *e)
         case 5:                                 /* ProtocolVersion */
             femu_opal_enc_uint(e, 1);
             return true;
-        case 7:                                 /* SSC */
+        case 7:                                 /* SSC (KPIO Table 36) */
             femu_opal_enc_ctrl(e, TOK_SL);
-            femu_opal_enc_bytes(e, "Opal", 4);
+            if (o->cfg.kpio) {
+                femu_opal_enc_bytes(e, "Key Per I/O", 11);
+            } else {
+                femu_opal_enc_bytes(e, "Opal", 4);
+            }
             femu_opal_enc_ctrl(e, TOK_EL);
             return true;
         case 8:
@@ -1465,12 +1491,12 @@ static void femu_opal_getacl(FemuOpal *o, const FemuOpalTok *t, int n,
         ace[k++] = UID_ACE_SET_ENABLED;
     } else if (m == UID_M_SET && obj == UID_TPERINFO) {
         ace[k++] = UID_ACE_TPERINFO_PRE;
-    } else if (m == UID_M_ACTIVATE && obj == UID_SP_LOCKING) {
+    } else if (!o->cfg.kpio && m == UID_M_ACTIVATE && obj == UID_SP_LOCKING) {
         ace[k++] = UID_ACE_SP_SID;
     } else if (m == UID_M_REVERT && obj == UID_SP_ADMIN) {
         ace[k++] = UID_ACE_SP_SID;
         ace[k++] = UID_ACE_SP_PSID;
-    } else if (m == UID_M_REVERT && obj == UID_SP_LOCKING) {
+    } else if (!o->cfg.kpio && m == UID_M_REVERT && obj == UID_SP_LOCKING) {
         ace[k++] = UID_ACE_SP_SID;
     } else if (o->cfg.kpio && m == UID_M_ACTIVATE && obj == UID_SP_KPIO) {
         ace[k++] = UID_ACE_SP_SID;

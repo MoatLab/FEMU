@@ -4018,6 +4018,9 @@ static void test_kpio_tper_revert(void)
         o->sp.kpio.kta[2].managed = true;
         o->kid[2][1] = 9;
         o->kek[1].len = 32;
+        memset(o->kek[1].key, 0xAA, sizeof(o->kek[1].key));
+        o->kek[1].uid_len = 3;
+        memset(o->kek[1].uid, 'u', 3);
         g_assert_cmpuint(start(o, U_ADMINSP, psid ? U_PSID : U_SID,
                                psid ? "PSID-1" : "MSID-1", &tsn), ==, 0);
         g_assert_cmpuint(call0(o, tsn, U_ADMINSP, M_REVERT), ==, 0);
@@ -4026,6 +4029,13 @@ static void test_kpio_tper_revert(void)
         g_assert_cmpint(kp_removed[1], ==, 2);
         g_assert_cmpuint(o->kid[2][1], ==, 0);
         g_assert_cmpuint(o->kek[1].len, ==, 0);
+        g_assert_cmpuint(o->kek[1].uid_len, ==, 0);
+        for (int b = 0; b < sizeof(o->kek[1].key); b++) {
+            g_assert_cmpuint(o->kek[1].key[b], ==, 0);
+        }
+        for (int b = 0; b < sizeof(o->kek[1].uid); b++) {
+            g_assert_cmpuint(o->kek[1].uid[b], ==, 0);
+        }
         g_assert_cmpuint(l0_kpio_enabled(o), ==, 0);
     }
     g_free(o);
@@ -4200,6 +4210,7 @@ static void test_kpio_sp_set(void)
     g_assert_cmpuint(set(o, tsn, U_KPOL, 3, NULL, 1, false), ==, 0x0C);
     g_assert_cmpuint(set(o, tsn, U_KPOL, 3, NULL, 0, false), ==, 0);
     g_assert_cmpuint(set(o, tsn, U_KPOL, 4, NULL, 1, false), ==, 0x0C);
+    g_assert_cmpuint(set(o, tsn, U_KPOL, 4, NULL, 0, false), ==, 0x0C);
     g_assert_cmpuint(set(o, tsn, U_KPOL, 5, NULL, 1, false), ==, 0);
     g_assert_cmpuint(set(o, tsn, U_KPOL, 7, NULL, 2, false), ==, 0x0C);
     g_assert_cmpuint(set(o, tsn, U_KPOL, 0, NULL, 0, false), ==, 0x01);
@@ -4368,6 +4379,144 @@ static void test_kpio_effects(void)
     g_free(o);
 }
 
+/* the configuration limits (rows, tags, total) */
+static void test_kpio_cfg(void)
+{
+    FemuOpalCfg c = cfg;
+
+    g_assert_true(femu_opal_cfg_ok(&c));
+    c.kpio = true;
+    c.kpio_rows = 0;
+    c.kpio_tags = 16;
+    g_assert_false(femu_opal_cfg_ok(&c));
+    c.kpio_rows = FEMU_OPAL_KPIO_ROWS + 1;
+    g_assert_false(femu_opal_cfg_ok(&c));
+    c.kpio_rows = FEMU_OPAL_KPIO_ROWS;
+    c.kpio_tags = FEMU_OPAL_KPIO_TAGS;
+    g_assert_true(femu_opal_cfg_ok(&c));
+    c.kpio_tags = FEMU_OPAL_KPIO_TAGS + 1;
+    g_assert_false(femu_opal_cfg_ok(&c));
+    c.kpio_rows = 2;
+    c.kpio_tags = 16;
+    c.kpio_total = 32;
+    g_assert_true(femu_opal_cfg_ok(&c));
+    c.kpio_total = 33;
+    g_assert_false(femu_opal_cfg_ok(&c));
+    c.kpio_tags = 0;
+    c.kpio_total = 0;
+    g_assert_true(femu_opal_cfg_ok(&c));
+}
+
+/* Admin SP rows of the kpio profile: SP Name, TPerInfo SSC, GetACL */
+static void test_kpio_admin_rows(void)
+{
+    FemuOpal *o = g_new(FemuOpal, 1);
+    uint32_t tsn;
+    int n;
+
+    for (int kp = 0; kp < 2; kp++) {
+        if (kp) {
+            kpio_init(o, 1, 4);
+        } else {
+            s2_init(o);
+        }
+        g_assert_cmpuint(start(o, U_ADMINSP, U_SID, "MSID-1", &tsn), ==, 0);
+        n = get(o, tsn, kp ? U_KPIOSP : U_LOCKINGSP, 1, 1);
+        g_assert_cmpuint(reply_status(n), ==, 0);
+        g_assert_cmpmem(gcol(n, 1)->p, gcol(n, 1)->len,
+                        kp ? "KeyPerI/O" : "Locking", kp ? 9 : 7);
+        n = get(o, tsn, U_TPERINFO, 7, 7);
+        g_assert_cmpmem(gcol(n, 7)[1].p, gcol(n, 7)[1].len,
+                        kp ? "Key Per I/O" : "Opal", kp ? 11 : 4);
+        n = getacl(o, tsn, U_LOCKINGSP, M_ACTIVATE);
+        g_assert_cmpuint(reply_status(n), ==, kp ? 0x01 : 0);
+        n = getacl(o, tsn, U_LOCKINGSP, M_REVERT);
+        g_assert_cmpuint(reply_status(n), ==, kp ? 0x01 : 0);
+        n = getacl(o, tsn, U_KPIOSP, M_REVERT);
+        g_assert_cmpuint(reply_status(n), ==, kp ? 0 : 0x01);
+        eos(o, tsn);
+    }
+    /* KPIO Authority: the fixed columns of Table 52 */
+    kpio_up(o, 1, 4, &tsn);
+    n = get(o, tsn, U_LSP_ADM1, 6, 12);
+    for (int c = 6; c <= 12; c++) {
+        g_assert_nonnull(gcol(n, c));
+    }
+    eos(o, tsn);
+    g_free(o);
+}
+
+static void stack_reset(FemuOpal *o)
+{
+    uint8_t m[8] = { 0 };
+
+    set32(m, FEMU_OPAL_COMID << 16);
+    set32(m + 4, 2);
+    g_assert_cmpint(femu_opal_send(o, 2, FEMU_OPAL_COMID, m, 8), ==,
+                    FEMU_OPAL_IF_GOOD);
+}
+
+/* the effect log: whole-log check, Set atomicity, column order, resets */
+static void test_kpio_log_edges(void)
+{
+    FemuOpal *o = g_new(FemuOpal, 1);
+    static const int c54[] = { 5, 4, -1 };
+    uint64_t v11[] = { 1, 1 };
+    uint32_t tsn;
+    int i;
+
+    /* a failed commit applies no entry, not even an earlier one */
+    kpio_up(o, 3, 8, &tsn);
+    g_assert_cmpuint(kta_set(o, tsn, 0, 4, 1, false), ==, 0);
+    g_assert_cmpuint(kta_set(o, tsn, 1, 4, 1, false), ==, 0);
+    kp_nremoved = 0;
+    o->kid[1][0] = 5;
+    g_assert_cmpuint(kta_set(o, tsn, 1, 4, 0, true), ==, 0);
+    g_assert_cmpuint(kta_set(o, tsn, 0, 5, 1, false), ==, 0);
+    o->kid[0][1] = 9;
+    g_assert_cmpuint(et_st(o, tsn, 0), ==, 1);
+    g_assert_cmpint(kp_nremoved, ==, 0);
+    g_assert_cmpuint(o->kid[1][0], ==, 5);
+    g_assert_cmpuint(o->kid[0][1], ==, 9);
+    g_assert_cmpuint(gcol(get(o, tsn, U_KTA(1), 4, 4), 4)->val, ==, 1);
+    g_assert_cmpuint(gcol(get(o, tsn, U_KTA(0), 5, 5), 5)->val, ==, 8);
+
+    /* one Set with two entries needs two free log entries */
+    g_assert_cmpuint(kta_set(o, tsn, 1, 4, 0, true), ==, 0);
+    for (i = 1; i < 63; i++) {
+        g_assert_cmpuint(kta_set(o, tsn, 1, 4, i & 1, false), ==, 0);
+    }
+    g_assert_cmpuint(lset(o, tsn, U_KTA(2), c54, v11, false), ==, 0x09);
+    g_assert_cmpuint(gcol(get(o, tsn, U_KTA(2), 4, 4), 4)->val, ==, 0);
+    g_assert_cmpuint(gcol(get(o, tsn, U_KTA(2), 5, 5), 5)->val, ==, 8);
+    g_assert_cmpuint(kta_set(o, tsn, 2, 4, 1, false), ==, 0);
+    g_assert_cmpuint(et_st(o, tsn, 1), ==, 1);
+
+    /* entries follow column order, not wire order */
+    o->kid[2][3] = 4;
+    g_assert_cmpuint(lset(o, tsn, U_KTA(2), c54, v11, false), ==, 0);
+    g_assert_cmpuint(o->kid[2][3], ==, 0);
+    g_assert_cmpint(kp_nremoved, ==, 1);
+    g_assert_cmpint(kp_removed[0], ==, 2);
+
+    /* Stack Reset drops the log; a slot cleared in the transaction stays */
+    o->kid[2][0] = 6;
+    g_assert_cmpuint(kta_set(o, tsn, 2, 4, 0, true), ==, 0);
+    o->kid[2][0] = 0;
+    stack_reset(o);
+    g_assert_false(o->s.open);
+    g_assert_cmpint(kp_nremoved, ==, 1);
+    g_assert_cmpuint(o->kid[2][0], ==, 0);
+    g_assert_cmpuint(start(o, U_KPIOSP, U_LSP_ADM1, "MSID-1", &tsn), ==, 0);
+    g_assert_cmpuint(gcol(get(o, tsn, U_KTA(2), 4, 4), 4)->val, ==, 1);
+    /* the next transaction starts with an empty log */
+    g_assert_cmpuint(kta_set(o, tsn, 2, 5, 2, true), ==, 0);
+    g_assert_cmpuint(et_st(o, tsn, 0), ==, 0);
+    g_assert_cmpint(kp_nremoved, ==, 1);
+    eos(o, tsn);
+    g_free(o);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -4440,5 +4589,8 @@ int main(int argc, char **argv)
     g_test_add_func("/femu/opal/kpio-sp-get", test_kpio_sp_get);
     g_test_add_func("/femu/opal/kpio-sp-set", test_kpio_sp_set);
     g_test_add_func("/femu/opal/kpio-effects", test_kpio_effects);
+    g_test_add_func("/femu/opal/kpio-cfg", test_kpio_cfg);
+    g_test_add_func("/femu/opal/kpio-admin-rows", test_kpio_admin_rows);
+    g_test_add_func("/femu/opal/kpio-log-edges", test_kpio_log_edges);
     return g_test_run();
 }

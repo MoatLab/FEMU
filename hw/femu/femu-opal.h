@@ -349,6 +349,7 @@ typedef struct FemuOpal {
     FemuOpalTok toks[FEMU_OPAL_MAX_TOKS];
 } FemuOpal;
 
+bool femu_opal_cfg_ok(const FemuOpalCfg *cfg);
 void femu_opal_init(FemuOpal *o, const FemuOpalCfg *cfg);
 void femu_opal_cleanup(FemuOpal *o);
 /* femu_opal_cleanup(), then free the g_new() allocation */
