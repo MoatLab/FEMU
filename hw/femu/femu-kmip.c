@@ -368,6 +368,10 @@ bool femu_aes_kw_unwrap(const uint8_t *kek, uint32_t kek_len,
 
     if (!kw_key_ok(kek_len) || n < 24 || n % 8 ||
         AES_set_decrypt_key(kek, kek_len * 8, &key)) {
+        if (n > 8) {
+            femu_kmip_wipe(out, n - 8);
+        }
+        femu_kmip_wipe(&key, sizeof(key));
         return false;
     }
     blocks = n / 8 - 1;

@@ -109,6 +109,17 @@ static void test_kw_sizes(void)
     g_assert_false(femu_aes_kw_unwrap(kek, 32, in, 16, out));
     g_assert_false(femu_aes_kw_unwrap(kek, 32, in, 28, out));
     g_assert_false(femu_aes_kw_unwrap(kek, 0, in, 24, out));
+
+    /* a refused size still clears the @n - 8 output bytes */
+    for (size_t t = 0; t < 3; t++) {
+        static const uint32_t kl[3] = { 0, 32, 32 };
+        static const uint32_t n[3] = { 24, 16, 28 };
+        uint8_t zero[32] = { 0 };
+
+        memset(out, 0xEE, sizeof(out));
+        g_assert_false(femu_aes_kw_unwrap(kek, kl[t], in, n[t], out));
+        g_assert_cmpmem(out, n[t] - 8, zero, n[t] - 8);
+    }
 }
 
 typedef struct AnVec {

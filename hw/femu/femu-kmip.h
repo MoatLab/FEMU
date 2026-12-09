@@ -181,8 +181,9 @@ bool femu_aes_kw_wrap(const uint8_t *kek, uint32_t kek_len,
  * @in: the wrapped key, a multiple of 8 bytes, 24 or more
  * @out: @n - 8 bytes
  *
- * Returns false on a bad size or a wrong integrity value; @out is then
- * all zeros. No temporary keeps key bytes after the return.
+ * Returns false on a bad size or a wrong integrity value. @out is then
+ * all zeros for its first @n - 8 bytes, when @n is above 8. No temporary
+ * keeps key bytes after the return.
  */
 bool femu_aes_kw_unwrap(const uint8_t *kek, uint32_t kek_len,
                         const uint8_t *in, uint32_t n, uint8_t *out);
