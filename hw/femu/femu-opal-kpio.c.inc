@@ -110,6 +110,32 @@ static FemuOpalIf kpio_clear(FemuOpal *o, uint32_t code, uint32_t nsid,
     return FEMU_OPAL_IF_GOOD;
 }
 
+/*
+ * A TCG reset of @type on an owned KPIO SP. A lock that is enabled and
+ * lists @type in its LockOnReset becomes True (KPIO 4.3.5.1.9, 4.3.5.3.6).
+ * Only a Power Cycle clears the MEK slots (KPIO 5.6.1).
+ */
+static void kpio_reset(FemuOpal *o, int type)
+{
+    FemuKpioTs *k = &o->sp.kpio;
+    int r;
+
+    if (!o->cfg.kpio || k->life != FEMU_OPAL_LIFE_MANUFACTURED) {
+        return;
+    }
+    if (k->ifl_en && (k->ifl_lor & (1u << type))) {
+        k->ifl = true;
+    }
+    for (r = 0; r < o->cfg.kpio_rows; r++) {
+        if (k->kek[r].ale && (k->kek[r].lor & (1u << type))) {
+            k->kek[r].al = true;
+        }
+    }
+    if (type == FEMU_OPAL_RESET_POWER) {
+        memset(o->kid, 0, sizeof(o->kid));
+    }
+}
+
 static void kpio_factory(FemuOpal *o)
 {
     FemuKpioTs *k = &o->sp.kpio;

@@ -1970,6 +1970,7 @@ static FemuOpalIf femu_opal_tper_reset(FemuOpal *o)
     o->mgmt_req = 0;
     lsp_reset(o, FEMU_OPAL_RESET_PROG);
     mpa_reset(o, FEMU_OPAL_RESET_PROG);
+    kpio_reset(o, FEMU_OPAL_RESET_PROG);
     return FEMU_OPAL_IF_GOOD;
 }
 
@@ -2001,6 +2002,7 @@ void femu_opal_power_cycle(FemuOpal *o)
     o->sid_block_hw = false;
     lsp_reset(o, FEMU_OPAL_RESET_POWER);
     mpa_reset(o, FEMU_OPAL_RESET_POWER);
+    kpio_reset(o, FEMU_OPAL_RESET_POWER);
 }
 
 /*

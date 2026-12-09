@@ -4722,6 +4722,57 @@ static void test_kpio_clear(void)
     g_free(o);
 }
 
+/* the KPIO SP after TCG resets (KPIO 3.2.3, 4.3.5.1.9, 4.3.5.3.6, 5.6.1) */
+static void test_kpio_resets(void)
+{
+    FemuOpal *o = g_new(FemuOpal, 1);
+    static const int lor03[] = { 0, 3, -1 };
+    uint8_t z[8] = { 0 };
+    uint32_t tsn;
+
+    kpio_up(o, 2, 4, &tsn);
+    /* KEK1: lock on both resets; KEK2: power only, lock not enabled */
+    g_assert_cmpuint(set(o, tsn, U_KEK(0), 3, NULL, 1, false), ==, 0);
+    g_assert_cmpuint(resets_set(o, tsn, U_KEK(0), 5, lor03), ==, 0);
+    g_assert_cmpuint(resets_set(o, tsn, U_KEK(1), 5, lor03), ==, 0);
+    g_assert_cmpuint(set(o, tsn, U_KPOL, 6, NULL, 1, false), ==, 0);
+    g_assert_cmpuint(resets_set(o, tsn, U_KPOL, 8, lor03), ==, 0);
+    g_assert_cmpuint(kta_set(o, tsn, 0, 4, 1, false), ==, 0);
+    eos(o, tsn);
+    g_assert_cmpuint(start(o, U_ADMINSP, U_SID, "MSID-1", &tsn), ==, 0);
+    g_assert_cmpuint(set(o, tsn, U_TPERINFO, 8, NULL, 1, false), ==, 0);
+    eos(o, tsn);
+    o->kid[0][1] = 7;
+
+    /* TPER_RESET: the enabled locks close, MEK slots stay */
+    g_assert_cmpint(femu_opal_send(o, 2, 4, z, 8), ==, FEMU_OPAL_IF_GOOD);
+    g_assert_true(o->sp.kpio.kek[0].al);
+    g_assert_false(o->sp.kpio.kek[1].al);
+    g_assert_true(o->sp.kpio.ifl);
+    g_assert_cmpuint(o->kid[0][1], ==, 7);
+
+    /* the host opens the locks, then a Power Cycle */
+    g_assert_cmpuint(start(o, U_KPIOSP, U_LSP_ADM1, "MSID-1", &tsn), ==, 0);
+    g_assert_cmpuint(set(o, tsn, U_KEK(0), 4, NULL, 0, false), ==, 0);
+    g_assert_cmpuint(set(o, tsn, U_KPOL, 7, NULL, 0, false), ==, 0);
+    g_assert_cmpuint(set(o, tsn, U_KPOL, 6, NULL, 0, false), ==, 0);
+    eos(o, tsn);
+    o->kek[0].len = 32;
+    femu_opal_power_cycle(o);
+    g_assert_true(o->sp.kpio.kek[0].al);
+    g_assert_false(o->sp.kpio.kek[1].al);
+    g_assert_false(o->sp.kpio.ifl);
+    g_assert_cmpuint(o->kid[0][1], ==, 0);
+    g_assert_cmpuint(o->kek[0].len, ==, 32);
+    g_assert_cmpuint(o->sp.kpio.life, ==, 0x09);
+
+    /* a Hardware Reset keeps the MEK slots */
+    o->kid[0][1] = 7;
+    femu_opal_hw_reset(o);
+    g_assert_cmpuint(o->kid[0][1], ==, 7);
+    g_free(o);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -4799,5 +4850,6 @@ int main(int argc, char **argv)
     g_test_add_func("/femu/opal/kpio-log-edges", test_kpio_log_edges);
     g_test_add_func("/femu/opal/kpio-meta", test_kpio_meta);
     g_test_add_func("/femu/opal/kpio-clear", test_kpio_clear);
+    g_test_add_func("/femu/opal/kpio-resets", test_kpio_resets);
     return g_test_run();
 }
