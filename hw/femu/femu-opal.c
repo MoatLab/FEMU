@@ -32,6 +32,7 @@ static bool mpa_method(FemuOpal *o, uint64_t obj, uint64_t m,
 static void mpa_wipe(void *p, size_t n);
 /* Key Per I/O SP helpers in femu-opal-kpio.c.inc */
 static void kpio_factory(FemuOpal *o);
+static void kpio_remove_managed(FemuOpal *o);
 static uint32_t kpio_level0_rest(const FemuOpal *o, uint8_t *d, uint8_t *p,
                                  uint8_t *buf, uint32_t cap);
 static uint64_t sp2_uid(const FemuOpal *o);
@@ -676,6 +677,9 @@ static void femu_opal_properties(FemuOpal *o, const FemuOpalTok *t, int n,
 #define UID_ACE_ADMINS_SET_PIN 0x000000080003A001ull
 #define UID_ACE_SP_PSID     0x00000008000100E0ull
 #define UID_ACE_CPIN_PSID_NOPIN 0x00000008000100E1ull
+/* Key Per I/O Admin SP ACEs (KPIO Table 36) */
+#define UID_ACE_ADMIN       0x0000000800000002ull
+#define UID_ACE_DRM_SET     0x0000000800050001ull
 
 /* the authority @uid names in the Admin SP or the Locking SP, or -1 */
 static int femu_opal_auth_index(FemuOpalSpId sp, uint64_t uid)
@@ -1467,6 +1471,13 @@ static void femu_opal_getacl(FemuOpal *o, const FemuOpalTok *t, int n,
         ace[k++] = UID_ACE_SP_PSID;
     } else if (m == UID_M_REVERT && obj == UID_SP_LOCKING) {
         ace[k++] = UID_ACE_SP_SID;
+    } else if (o->cfg.kpio && m == UID_M_ACTIVATE && obj == UID_SP_KPIO) {
+        ace[k++] = UID_ACE_SP_SID;
+    } else if (o->cfg.kpio && m == UID_M_REVERT && obj == UID_SP_KPIO) {
+        ace[k++] = UID_ACE_SP_SID;
+        ace[k++] = UID_ACE_ADMIN;
+    } else if (o->cfg.kpio && m == UID_M_SET && obj == UID_DRM) {
+        ace[k++] = UID_ACE_DRM_SET;
     } else if ((m == UID_M_AUTHENTICATE || m == UID_M_RANDOM) &&
                obj == UID_THISSP) {
         ace[k++] = UID_ACE_ANYBODY;
@@ -1495,7 +1506,7 @@ static void femu_opal_getacl(FemuOpal *o, const FemuOpalTok *t, int n,
 static void femu_opal_activate(FemuOpal *o, uint64_t uid, int n,
                                FemuOpalReply *r)
 {
-    if (o->s.spid != FEMU_OPAL_SP_ADMIN || uid != UID_SP_LOCKING) {
+    if (o->s.spid != FEMU_OPAL_SP_ADMIN || uid != sp2_uid(o)) {
         r->status = FEMU_OPAL_ST_NOT_AUTHORIZED;
         return;
     }
@@ -1504,7 +1515,19 @@ static void femu_opal_activate(FemuOpal *o, uint64_t uid, int n,
         return;
     }
     if (n || o->s.txn) {
-        r->status = n ? FEMU_OPAL_ST_INVALID_PARAMETER : FEMU_OPAL_ST_FAIL;
+        r->status = n || o->cfg.kpio ? FEMU_OPAL_ST_INVALID_PARAMETER :
+                    FEMU_OPAL_ST_FAIL;
+        return;
+    }
+    /* KPIO 5.1.1.2: the SID PIN becomes the KPIO SP Admin1 PIN */
+    if (o->cfg.kpio) {
+        if (o->sp.kpio.life == FEMU_OPAL_LIFE_INACTIVE) {
+            o->sp.kpio.life = FEMU_OPAL_LIFE_MANUFACTURED;
+            o->sp.au[FEMU_OPAL_AU_LSP_ADMIN1].pin =
+                o->sp.au[FEMU_OPAL_AU_SID].pin;
+        }
+        femu_opal_enc_ctrl(&r->e, TOK_SL);
+        femu_opal_enc_ctrl(&r->e, TOK_EL);
         return;
     }
     /* each Activate replaces the ephemeral KEM key (MPA 4.1.2.1) */
@@ -1532,9 +1555,13 @@ static bool femu_opal_revert(FemuOpal *o, uint64_t uid, int n,
     bool sid = sess_has(o, FEMU_OPAL_AU_SID);
 
     if (o->s.spid != FEMU_OPAL_SP_ADMIN ||
-        (uid != UID_SP_ADMIN && uid != UID_SP_LOCKING)) {
+        (uid != UID_SP_ADMIN && uid != sp2_uid(o))) {
         r->status = FEMU_OPAL_ST_NOT_AUTHORIZED;
         return false;
+    }
+    /* KPIO SP: ACE_SP_SID or ACE_Admin (KPIO Table 37) */
+    if (uid == UID_SP_KPIO) {
+        sid |= asp_admins(o);
     }
     if (!o->s.write ||
         !(sid || (uid == UID_SP_ADMIN && sess_has(o, FEMU_OPAL_AU_PSID)))) {
@@ -1542,7 +1569,8 @@ static bool femu_opal_revert(FemuOpal *o, uint64_t uid, int n,
         return false;
     }
     if (n || o->s.txn) {
-        r->status = n ? FEMU_OPAL_ST_INVALID_PARAMETER : FEMU_OPAL_ST_FAIL;
+        r->status = n || o->cfg.kpio ? FEMU_OPAL_ST_INVALID_PARAMETER :
+                    FEMU_OPAL_ST_FAIL;
         return false;
     }
     femu_opal_enc_ctrl(&r->e, TOK_SL);
@@ -1550,6 +1578,17 @@ static bool femu_opal_revert(FemuOpal *o, uint64_t uid, int n,
     if (uid == UID_SP_LOCKING) {
         femu_opal_factory_lsp(o, o->sp.lsp_life != FEMU_OPAL_LIFE_MANUFACTURED);
         return false;
+    }
+    if (uid == UID_SP_KPIO) {
+        /* an inactive KPIO SP is already in its factory state */
+        if (o->sp.kpio.life == FEMU_OPAL_LIFE_MANUFACTURED) {
+            kpio_remove_managed(o);
+            kpio_factory(o);
+        }
+        return false;
+    }
+    if (o->cfg.kpio) {
+        kpio_remove_managed(o);
     }
     femu_opal_factory(o);
     /* Revert of the Admin SP is a Block SID clear event */

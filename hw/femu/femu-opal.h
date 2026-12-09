@@ -245,6 +245,8 @@ typedef struct FemuOpalEnc {
 
 /* erase @nlb LBAs at @slba: their old data must not come back */
 typedef void FemuOpalEraseFn(void *opaque, uint64_t slba, uint64_t nlb);
+/* remove the data of the namespace of KPIO row @row (deallocate it) */
+typedef void FemuKpioRemoveFn(void *opaque, int row);
 /* fill @buf with @len random bytes; false on a failure */
 typedef bool FemuOpalRandFn(void *opaque, uint8_t *buf, size_t len);
 
@@ -266,6 +268,7 @@ typedef struct FemuOpalCfg {
     uint16_t kpio_tags;         /* key tags per row, 1 to FEMU_OPAL_KPIO_TAGS */
     uint8_t kpio_rows;          /* namespaces, 1 to FEMU_OPAL_KPIO_ROWS */
     uint32_t kpio_total;        /* key tags of all rows; 0: rows x tags */
+    FemuKpioRemoveFn *kpio_remove;
 } FemuOpalCfg;
 
 /* communication properties a host may set (Core 5.2.2.4) */

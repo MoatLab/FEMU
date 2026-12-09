@@ -70,6 +70,21 @@ static void kpio_factory(FemuOpal *o)
 }
 
 /*
+ * Remove the data of every managed namespace (KPIO 5.1.2.2): the device
+ * deallocates the range. The MEK slots go with kpio_factory().
+ */
+static void kpio_remove_managed(FemuOpal *o)
+{
+    int r;
+
+    for (r = 0; r < o->cfg.kpio_rows; r++) {
+        if (o->sp.kpio.kta[r].managed && o->cfg.kpio_remove) {
+            o->cfg.kpio_remove(o->cfg.opaque, r);
+        }
+    }
+}
+
+/*
  * Level 0 of the kpio profile after the TPer descriptor (KPIO 3.1.1):
  * SIIS 0005h, Key Per I/O 0305h, Block SID 0402h and Supported Data
  * Removal Mechanism 0404h. There is no Locking SP, so no 0002h or 0203h.

@@ -3765,9 +3765,22 @@ static void test_s3_bad_tail(void)
 #define U_KPIOSP    0x0000020500000003ull
 #define U_DRM       0x0000110100000001ull
 
+/* the rows the engine asked the device to remove, in order */
+static int kp_removed[8];
+static int kp_nremoved;
+
+static void kpio_remove_cb(void *opaque, int row)
+{
+    g_assert_cmpint(kp_nremoved, <, ARRAY_SIZE(kp_removed));
+    kp_removed[kp_nremoved++] = row;
+}
+
 static void kpio_init(FemuOpal *o, uint8_t rows, uint16_t tags)
 {
     FemuOpalCfg c = cfg;
+
+    kp_nremoved = 0;
+    c.kpio_remove = kpio_remove_cb;
 
     c.msid.len = 6;
     memcpy(c.msid.v, "MSID-1", 6);
@@ -3908,6 +3921,116 @@ static void test_kpio_drm(void)
     g_free(o);
 }
 
+static uint8_t l0_kpio_enabled(FemuOpal *o)
+{
+    uint8_t b[FEMU_OPAL_BUF] = { 0 };
+
+    femu_opal_recv(o, 1, 1, b, sizeof(b));
+    return l0_find(b, 0x0305)[16] & 1;
+}
+
+static uint64_t kpio_life(FemuOpal *o, uint32_t tsn)
+{
+    int n = get(o, tsn, U_KPIOSP, 6, 6);
+
+    g_assert_cmpuint(reply_status(n), ==, 0);
+    return rt[4].val;
+}
+
+/* Activate copies the SID PIN; Revert removes managed data (KPIO 5.1) */
+static void test_kpio_activate_revert(void)
+{
+    FemuOpal *o = g_new(FemuOpal, 1);
+    uint32_t tsn;
+    uint32_t t2;
+    Tb t = { .n = 0 };
+
+    kpio_init(o, 2, 16);
+    g_assert_cmpuint(start(o, U_ADMINSP, U_SID, "MSID-1", &tsn), ==, 0);
+    g_assert_cmpuint(set(o, tsn, U_CPIN_SID, 3, "sid-2", 0, false), ==, 0);
+    /* Revert of an inactive KPIO SP: success, no removal */
+    g_assert_cmpuint(call0(o, tsn, U_KPIOSP, M_REVERT), ==, 0);
+    g_assert_cmpint(kp_nremoved, ==, 0);
+    /* Activate inside a transaction: INVALID_PARAMETER */
+    tb_c(&t, 0xFB);
+    tb_u(&t, 0);
+    tb_call(&t, U_KPIOSP, M_ACTIVATE);
+    tb_end(&t);
+    g_assert_cmpuint(reply_status(xfer(o, &t, tsn)), ==, 0x0C);
+    et(o, tsn, 1);
+    g_assert_cmpuint(kpio_life(o, tsn), ==, 8);
+    g_assert_cmpuint(l0_kpio_enabled(o), ==, 0);
+    g_assert_cmpuint(call0(o, tsn, U_KPIOSP, M_ACTIVATE), ==, 0);
+    g_assert_cmpuint(kpio_life(o, tsn), ==, 9);
+    g_assert_cmpuint(l0_kpio_enabled(o), ==, 1);
+    eos(o, tsn);
+
+    /* Admin1 of the KPIO SP has the SID PIN */
+    g_assert_cmpuint(start(o, U_KPIOSP, U_LSP_ADM1, "MSID-1", &t2), ==, 0x01);
+    g_assert_cmpuint(start(o, U_KPIOSP, U_LSP_ADM1, "sid-2", &t2), ==, 0);
+    eos(o, t2);
+
+    /* Revert of the KPIO SP: managed row 1 only, slots cleared */
+    o->sp.kpio.kta[1].managed = true;
+    o->kid[1][3] = 77;
+    o->kid[0][2] = 55;
+    g_assert_cmpuint(start(o, U_ADMINSP, U_SID, "sid-2", &tsn), ==, 0);
+    g_assert_cmpuint(call0(o, tsn, U_KPIOSP, M_REVERT), ==, 0);
+    g_assert_cmpint(kp_nremoved, ==, 1);
+    g_assert_cmpint(kp_removed[0], ==, 1);
+    g_assert_cmpuint(o->kid[1][3], ==, 0);
+    g_assert_cmpuint(o->kid[0][2], ==, 0);
+    g_assert_false(o->sp.kpio.kta[1].managed);
+    g_assert_cmpuint(kpio_life(o, tsn), ==, 8);
+    g_assert_cmpuint(l0_kpio_enabled(o), ==, 0);
+    /* the SID PIN stays: only the KPIO SP went back */
+    eos(o, tsn);
+    g_assert_cmpuint(start(o, U_KPIOSP, U_LSP_ADM1, "sid-2", &t2), ==, 0x3F);
+    g_assert_cmpuint(start(o, U_ADMINSP, U_SID, "sid-2", &tsn), ==, 0);
+
+    /* Admin SP Admin1 may Revert the KPIO SP but not Activate it */
+    g_assert_cmpuint(call0(o, tsn, U_KPIOSP, M_ACTIVATE), ==, 0);
+    g_assert_cmpuint(set(o, tsn, U_ASP_ADM1, 5, NULL, 1, false), ==, 0);
+    g_assert_cmpuint(set(o, tsn, U_CPIN_ADM1, 3, "adm", 0, false), ==, 0);
+    eos(o, tsn);
+    g_assert_cmpuint(start(o, U_ADMINSP, U_ASP_ADM1, "adm", &tsn), ==, 0);
+    o->sp.kpio.kta[0].managed = true;
+    g_assert_cmpuint(call0(o, tsn, U_KPIOSP, M_REVERT), ==, 0);
+    g_assert_cmpint(kp_nremoved, ==, 2);
+    g_assert_cmpint(kp_removed[1], ==, 0);
+    g_assert_cmpuint(call0(o, tsn, U_KPIOSP, M_ACTIVATE), ==, 0x01);
+    eos(o, tsn);
+    g_free(o);
+}
+
+/* Admin SP Revert and PSID Revert remove managed data first */
+static void test_kpio_tper_revert(void)
+{
+    FemuOpal *o = g_new(FemuOpal, 1);
+    uint32_t tsn;
+
+    for (int psid = 0; psid < 2; psid++) {
+        kpio_init(o, 3, 4);
+        g_assert_cmpuint(start(o, U_ADMINSP, U_SID, "MSID-1", &tsn), ==, 0);
+        g_assert_cmpuint(call0(o, tsn, U_KPIOSP, M_ACTIVATE), ==, 0);
+        eos(o, tsn);
+        o->sp.kpio.kta[0].managed = true;
+        o->sp.kpio.kta[2].managed = true;
+        o->kid[2][1] = 9;
+        o->kek[1].len = 32;
+        g_assert_cmpuint(start(o, U_ADMINSP, psid ? U_PSID : U_SID,
+                               psid ? "PSID-1" : "MSID-1", &tsn), ==, 0);
+        g_assert_cmpuint(call0(o, tsn, U_ADMINSP, M_REVERT), ==, 0);
+        g_assert_cmpint(kp_nremoved, ==, 2);
+        g_assert_cmpint(kp_removed[0], ==, 0);
+        g_assert_cmpint(kp_removed[1], ==, 2);
+        g_assert_cmpuint(o->kid[2][1], ==, 0);
+        g_assert_cmpuint(o->kek[1].len, ==, 0);
+        g_assert_cmpuint(l0_kpio_enabled(o), ==, 0);
+    }
+    g_free(o);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -3974,5 +4097,8 @@ int main(int argc, char **argv)
     g_test_add_func("/femu/opal/kpio-level0", test_kpio_level0);
     g_test_add_func("/femu/opal/kpio-sessions", test_kpio_sessions);
     g_test_add_func("/femu/opal/kpio-drm", test_kpio_drm);
+    g_test_add_func("/femu/opal/kpio-activate-revert",
+                    test_kpio_activate_revert);
+    g_test_add_func("/femu/opal/kpio-tper-revert", test_kpio_tper_revert);
     return g_test_run();
 }
