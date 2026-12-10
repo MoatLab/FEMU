@@ -627,6 +627,21 @@ static uint16_t kq_nsl0(FemuCtrlState *c, uint32_t nsid, uint64_t buf,
     return femu_admin(c, &cmd) & 0xc7ff;
 }
 
+/* Security Send or Receive at ComID 0002h with a raw PRP 1 and length */
+static uint16_t kq_nsl0_raw(FemuCtrlState *c, bool send, uint32_t nsid,
+                            uint64_t prp1, uint64_t prp2, uint32_t len)
+{
+    NvmeCmd cmd = { 0 };
+
+    cmd.opcode = send ? 0x81 : 0x82;
+    cmd.nsid = cpu_to_le32(nsid);
+    cmd.dptr.prp1 = cpu_to_le64(prp1);
+    cmd.dptr.prp2 = cpu_to_le64(prp2);
+    cmd.cdw10 = cpu_to_le32(1u << 24 | 0x0002u << 8);
+    cmd.cdw11 = cpu_to_le32(len);
+    return femu_admin(c, &cmd) & 0xc7ff;
+}
+
 /* descriptor 040Ah of namespace 1: Managed and NumberOfKeyTags */
 static void kq_nsl0_is(FemuCtrlState *c, QTestState *qts, uint64_t buf,
                        uint8_t managed, uint16_t ntags)
@@ -676,6 +691,8 @@ void femu_test_kpio_reset(void *obj, void *data, QGuestAllocator *alloc)
     FemuCtrlState c = { 0 };
     uint64_t buf = guest_alloc(alloc, 8192);
     uint64_t io = guest_alloc(alloc, FEMU_DATA_SIZE);
+    uint64_t big = guest_alloc(alloc, 17 * 4096);
+    uint64_t list = guest_alloc(alloc, 4096);
     uint8_t a[FEMU_DATA_SIZE];
     QDict *rsp;
 
@@ -688,6 +705,25 @@ void femu_test_kpio_reset(void *obj, void *data, QGuestAllocator *alloc)
                     NVME_INVALID_FIELD | NVME_DNR);
     g_assert_cmphex(kq_nsl0(&c, 2, buf, 80), ==,
                     NVME_INVALID_FIELD | NVME_DNR);
+    /* transport edges: length 0, above the 64 KiB cap, a bad PRP */
+    g_assert_cmphex(kq_nsl0_raw(&c, false, 1, buf, 0, 0), ==, 0);
+    g_assert_cmphex(kq_nsl0_raw(&c, false, 2, buf, 0, 0), ==,
+                    NVME_INVALID_FIELD | NVME_DNR);
+    g_assert_cmphex(kq_nsl0_raw(&c, true, 1, buf, 0, 0), ==, 0);
+    /* a valid PRP list of 17 pages: only the 64 KiB cap refuses it */
+    g_assert_cmphex(big & 4095, ==, 0);
+    for (int i = 1; i <= 16; i++) {
+        qtest_writeq(qts, list + 8 * (i - 1), big + 4096ull * i);
+    }
+    g_assert_cmphex(kq_nsl0_raw(&c, true, 1, big, list, 65536), ==, 0);
+    g_assert_cmphex(kq_nsl0_raw(&c, true, 1, big, list, 65537), ==,
+                    NVME_INVALID_FIELD | NVME_DNR);
+    g_assert_cmphex(kq_nsl0_raw(&c, false, 1, big, list, 65537), ==,
+                    NVME_INVALID_FIELD | NVME_DNR);
+    g_assert_cmphex(kq_nsl0_raw(&c, false, 1, 0xffffffff00000000ull, 0, 512),
+                    ==, NVME_DATA_TRAS_ERROR | NVME_DNR);
+    g_assert_cmphex(kq_nsl0_raw(&c, true, 1, 0xffffffff00000000ull, 0, 512),
+                    ==, NVME_DATA_TRAS_ERROR | NVME_DNR);
     qtest_memset(qts, buf, 0xa5, 80);
     g_assert_cmphex(kq_nsl0(&c, 0xffffffff, buf, 80), ==, 0);
     qtest_memread(qts, buf, a, 80);
