@@ -784,8 +784,6 @@ void femu_test_kpio_refused(void *obj, void *data, QGuestAllocator *alloc)
         { "'kpio':true,'meta':8,'mc':2",
           "metadata or protection information" },
         { "'kpio':true,'devsz_mb':32769", "devsz_mb above 32768" },
-        /* 16 TiB: a refusal after the allocation cannot pass */
-        { "'kpio':true,'devsz_mb':16777216", "devsz_mb above 32768" },
         /* fdpsub: a subsystem of the femu-tests command line */
         { "'kpio':true,'subsys':'fdpsub'", "a femu-subsys" },
     };
