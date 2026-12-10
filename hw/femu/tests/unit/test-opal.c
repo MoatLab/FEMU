@@ -3878,6 +3878,13 @@ static void test_kpio_ns_level0(void)
     g_assert_cmpint(femu_opal_recv_ns(o, 1, 2, 0xffffffffu, b, 128), ==,
                     FEMU_OPAL_IF_GOOD);
     g_assert_cmpuint(b[48], ==, 0xa5);
+    /* a zero-length Receive checks the NSID and copies nothing */
+    memset(b, 0xa5, sizeof(b));
+    g_assert_cmpint(femu_opal_recv_ns(o, 1, 2, 1, b, 0), ==,
+                    FEMU_OPAL_IF_GOOD);
+    g_assert_cmpint(femu_opal_recv_ns(o, 1, 2, 3, b, 0), ==,
+                    FEMU_OPAL_IF_INVALID);
+    g_assert_cmpuint(b[0], ==, 0xa5);
 
     /* a send to 0002h is taken and dropped */
     memset(s, 0x5a, sizeof(s));
@@ -4437,6 +4444,7 @@ static uint64_t kta_set(FemuOpal *o, uint32_t tsn, int r, int col,
 static void test_kpio_effects(void)
 {
     FemuOpal *o = g_new(FemuOpal, 1);
+    uint8_t b[128];
     uint32_t tsn;
     int i;
 
@@ -4455,7 +4463,15 @@ static void test_kpio_effects(void)
     g_assert_cmpuint(kta_set(o, tsn, 0, 5, 2, false), ==, 0);
     g_assert_cmpint(kp_nremoved, ==, 1);        /* nothing before ET */
     g_assert_cmpuint(o->kid[0][5], ==, 1);
+    /* Namespace Level 0 shows the committed tables until ET */
+    g_assert_cmpint(femu_opal_recv_ns(o, 1, 2, 1, b, sizeof(b)), ==,
+                    FEMU_OPAL_IF_GOOD);
+    g_assert_cmpuint(b[52], ==, 0x01);
+    g_assert_cmpuint(be16(b + 53), ==, 6);
     g_assert_cmpuint(et_st(o, tsn, 0), ==, 0);
+    g_assert_cmpint(femu_opal_recv_ns(o, 1, 2, 1, b, sizeof(b)), ==,
+                    FEMU_OPAL_IF_GOOD);
+    g_assert_cmpuint(be16(b + 53), ==, 2);
     g_assert_cmpint(kp_nremoved, ==, 3);
     g_assert_cmpuint(o->kid[0][5], ==, 0);
     g_assert_cmpuint(gcol(get(o, tsn, U_KTA(0), 5, 5), 5)->val, ==, 2);

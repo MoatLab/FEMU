@@ -646,6 +646,24 @@ static void kq_nsl0_is(FemuCtrlState *c, QTestState *qts, uint64_t buf,
     g_assert_cmphex(d[79], ==, 0);
 }
 
+/* bytes 4 and 5 of Level 0 descriptor 0402h (Block SID) */
+static uint16_t kq_bsid(FemuCtrlState *c, QTestState *qts, uint64_t buf)
+{
+    uint8_t d[512];
+    uint32_t end;
+
+    qtest_memset(qts, buf, 0, sizeof(d));
+    g_assert_cmphex(femu_sec(c, false, 1, 1, buf, sizeof(d)), ==, 0);
+    qtest_memread(qts, buf, d, sizeof(d));
+    end = MIN(femu_be32(d) + 4, sizeof(d));
+    for (uint32_t i = 48; i + 6 <= end; i += 4 + d[i + 3]) {
+        if ((d[i] << 8 | d[i + 1]) == 0x0402) {
+            return d[i + 4] << 8 | d[i + 5];
+        }
+    }
+    g_assert_not_reached();
+}
+
 /*
  * Namespace Level 0 over NVMe, then the reset rules (D 1.7): a controller
  * reset and a system reset keep the MEKs. A TCG power cycle clears them
@@ -685,21 +703,31 @@ void femu_test_kpio_reset(void *obj, void *data, QGuestAllocator *alloc)
     g_assert_cmphex(kq_mek(&c, qts, buf, 1, 1, 0x11), ==, 0);
     kq_fill(&c, qts, io, 64, 1, 0x5C);
 
-    /* controller reset: CC.EN to 0, then to 1 */
+    /* Block SID with the Hardware Reset flag (Clear Events bit 0) */
+    qtest_memset(qts, buf, 0, 512);
+    qtest_memwrite(qts, buf, (uint8_t[]){ 0x01 }, 1);
+    g_assert_cmphex(femu_sec(&c, true, 2, 0x0005, buf, 512), ==, 0);
+    g_assert_cmphex(kq_bsid(&c, qts, buf) & 0x0201, ==, 0x0201);
+
+    /* controller reset: CC.EN to 0, then to 1; Block SID stays */
     femu_disable(&c);
+    femu_queue_free(&c, &c.io);
     femu_enable(&c, &femu->dev, alloc);
     femu_create_io_queues(&c);
     kq_get(&c, qts, io, 64, 1, a);
     g_assert_true(kq_all(a, 0x5C));
+    g_assert_cmphex(kq_bsid(&c, qts, buf) & 0x0201, ==, 0x0201);
 
-    /* system reset: the hardware reset of the TPer */
+    /* system reset: the hardware reset of the TPer clears Block SID */
     femu_disable(&c);
+    femu_queue_free(&c, &c.io);
     qtest_qmp_assert_success(qts, "{'execute':'system_reset'}");
     qtest_qmp_eventwait(qts, "RESET");
     femu_enable(&c, &femu->dev, alloc);
     femu_create_io_queues(&c);
     kq_get(&c, qts, io, 64, 1, a);
     g_assert_true(kq_all(a, 0x5C));
+    g_assert_cmphex(kq_bsid(&c, qts, buf) & 0x0201, ==, 0);
 
     /* TCG power cycle: no MEK, the data and Managed stay */
     rsp = qtest_qmp(qts, "{'execute':'qom-set','arguments':{"
@@ -743,6 +771,11 @@ void femu_test_kpio_refused(void *obj, void *data, QGuestAllocator *alloc)
         { "'kpio':true,'durable_at_done':true",
           "durable_at_done needs power_loss" },
         { "'kpio':true,'sanitize_ns':true", "sanitize_ns needs sanitize_ops" },
+        { "'kpio':true,'sanitize_ops':true,'sanitize_ns':true",
+          "kpio does not work with sanitize_ns" },
+        { "'kpio':true,'namespace_modes':'nossd'",
+          "kpio does not work with namespace_modes" },
+        { "'kpio':true,'x-opal-mpa':true", "x-opal-mpa needs x-opal" },
         { "'kpio':true,'ns_wp':true", "ns_wp" },
         { "'kpio':true,'persist_file':'/nonexistent/kpio.img'",
           "kpio does not work with persist_file" },
@@ -751,6 +784,8 @@ void femu_test_kpio_refused(void *obj, void *data, QGuestAllocator *alloc)
         { "'kpio':true,'meta':8,'mc':2",
           "metadata or protection information" },
         { "'kpio':true,'devsz_mb':32769", "devsz_mb above 32768" },
+        /* 16 TiB: a refusal after the allocation cannot pass */
+        { "'kpio':true,'devsz_mb':16777216", "devsz_mb above 32768" },
         /* fdpsub: a subsystem of the femu-tests command line */
         { "'kpio':true,'subsys':'fdpsub'", "a femu-subsys" },
     };
