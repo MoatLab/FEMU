@@ -75,6 +75,30 @@ another key reports a Compare Failure.
 | Sanitize | not supported (SANICAP 0) |
 | Format NVM | SES 2h refused while Managed; SES 0h and 1h keep the MEKs |
 
+## Resets
+
+| Event | MEK slots | TCG sessions |
+| --- | --- | --- |
+| NVMe controller reset | kept | kept |
+| QMP `system_reset` (TCG hardware reset) | kept | closed |
+| TCG programmatic reset | kept | closed |
+| `x-opal-power-cycle` (test property) | cleared | closed |
+| QEMU restart | lost, with the NoSSD data | lost |
+
+## Linux hosts
+
+Linux sends its own reads with CETYPE 0h. While a namespace is
+managed, FEMU refuses them with Invalid Field. A partition rescan by
+udev then logs lines such as:
+
+```
+nvme0n1: I/O Cmd(0x2) @ LBA 0, 8 blocks, I/O Error (sct 0x0 / sc 0x2) DNR
+Buffer I/O error on dev nvme0n1, logical block 0, async page read
+```
+
+These lines are expected. To avoid them, set Managed False before the
+host closes a block device that it opened for write.
+
 ## Refused configurations
 
 FEMU refuses `kpio=on` with each of these:
