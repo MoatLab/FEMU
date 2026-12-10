@@ -3809,6 +3809,125 @@ static const uint8_t *l0_find(const uint8_t *b, uint16_t code)
     return NULL;
 }
 
+/*
+ * KPIO 3.1.2: Namespace Level 0 on ComID 0002h. NSID FFFFFFFFh gets the
+ * header alone; NSID 0 and a namespace that is not allocated are invalid.
+ * Descriptor 040Ah follows the Managed and NumberOfKeyTags columns.
+ */
+static void test_kpio_ns_level0(void)
+{
+    FemuOpal *o = g_new(FemuOpal, 1);
+    uint8_t b[FEMU_OPAL_BUF];
+    uint8_t s[8];
+
+    kpio_init(o, 2, 16);
+    memset(b, 0, 128);
+    g_assert_cmpint(femu_opal_recv_ns(o, 1, 2, 0xffffffffu, b, 128), ==,
+                    FEMU_OPAL_IF_GOOD);
+    g_assert_cmpuint(be32(b), ==, 0x2c);
+    g_assert_cmpuint(be32(b + 4), ==, 1);
+    for (int i = 8; i < 128; i++) {
+        g_assert_cmpuint(b[i], ==, 0);
+    }
+    for (uint32_t nsid = 0; nsid <= 3; nsid += 3) {
+        g_assert_cmpint(femu_opal_recv_ns(o, 1, 2, nsid, b, 128), ==,
+                        FEMU_OPAL_IF_INVALID);
+    }
+
+    for (uint32_t nsid = 1; nsid <= 2; nsid++) {
+        memset(b, 0, 128);
+        g_assert_cmpint(femu_opal_recv_ns(o, 1, 2, nsid, b, 128), ==,
+                        FEMU_OPAL_IF_GOOD);
+        g_assert_cmpuint(be32(b), ==, 0x4c);
+        g_assert_cmpuint(be32(b + 4), ==, 1);
+        g_assert_cmpuint(be16(b + 48), ==, 0x040a);
+        g_assert_cmpuint(b[50], ==, 0x10);
+        g_assert_cmpuint(b[51], ==, 0x1c);
+        g_assert_cmpuint(b[52], ==, 0);
+        g_assert_cmpuint(be16(b + 53), ==, o->sp.kpio.kta[nsid - 1].ntags);
+        for (int i = 55; i < 128; i++) {
+            g_assert_cmpuint(b[i], ==, 0);
+        }
+    }
+
+    o->sp.kpio.kta[1].managed = true;
+    o->sp.kpio.kta[1].ntags = 7;
+    memset(b, 0, 128);
+    g_assert_cmpint(femu_opal_recv_ns(o, 1, 2, 2, b, 128), ==,
+                    FEMU_OPAL_IF_GOOD);
+    g_assert_cmpuint(b[52], ==, 0x01);
+    g_assert_cmpuint(be16(b + 53), ==, 7);
+    memset(b, 0, 128);
+    g_assert_cmpint(femu_opal_recv_ns(o, 1, 2, 1, b, 128), ==,
+                    FEMU_OPAL_IF_GOOD);
+    g_assert_cmpuint(b[52], ==, 0);
+
+    /* a short Receive gets the first bytes and the full Length */
+    memset(b, 0xa5, sizeof(b));
+    g_assert_cmpint(femu_opal_recv_ns(o, 1, 2, 2, b, 52), ==,
+                    FEMU_OPAL_IF_GOOD);
+    g_assert_cmpuint(be32(b), ==, 0x4c);
+    g_assert_cmpuint(be16(b + 48), ==, 0x040a);
+    g_assert_cmpuint(b[52], ==, 0xa5);
+    memset(b, 0xa5, sizeof(b));
+    g_assert_cmpint(femu_opal_recv_ns(o, 1, 2, 2, b, 4), ==,
+                    FEMU_OPAL_IF_GOOD);
+    g_assert_cmpuint(be32(b), ==, 0x4c);
+    g_assert_cmpuint(b[4], ==, 0xa5);
+    memset(b, 0xa5, sizeof(b));
+    g_assert_cmpint(femu_opal_recv_ns(o, 1, 2, 0xffffffffu, b, 128), ==,
+                    FEMU_OPAL_IF_GOOD);
+    g_assert_cmpuint(b[48], ==, 0xa5);
+
+    /* a send to 0002h is taken and dropped */
+    memset(s, 0x5a, sizeof(s));
+    g_assert_cmpint(femu_opal_send_check(o, 1, 2, sizeof(s)), ==,
+                    FEMU_OPAL_IF_GOOD);
+    g_free(o);
+
+    /* the Opal profile has no Namespace Level 0 */
+    o = g_new(FemuOpal, 1);
+    femu_opal_init(o, &cfg);
+    g_assert_cmpint(femu_opal_recv_ns(o, 1, 2, 1, b, 128), ==,
+                    FEMU_OPAL_IF_INVALID);
+    g_assert_cmpint(femu_opal_recv_ns(o, 1, 2, 0xffffffffu, b, 128), ==,
+                    FEMU_OPAL_IF_INVALID);
+    g_assert_cmpint(femu_opal_send_check(o, 1, 2, sizeof(s)), ==,
+                    FEMU_OPAL_IF_INVALID);
+    g_free(o);
+}
+
+/* Block SID (ComID 0005h) under the kpio profile, as in test_s2_block_sid */
+static void test_kpio_block_sid(void)
+{
+    FemuOpal *o = g_new(FemuOpal, 1);
+    uint8_t b[FEMU_OPAL_BUF] = { 0 };
+    uint8_t hw[2] = { 1, 0 };
+    const uint8_t *k;
+    uint32_t tsn;
+
+    kpio_init(o, 1, 16);
+    femu_opal_level0(o, b, sizeof(b));
+    k = l0_find(b, 0x0402);
+    g_assert_nonnull(k);
+    g_assert_cmpuint(k[4], ==, 0);
+    g_assert_cmpint(femu_opal_send(o, 2, 5, hw, 2), ==, FEMU_OPAL_IF_GOOD);
+    memset(b, 0, sizeof(b));
+    femu_opal_level0(o, b, sizeof(b));
+    k = l0_find(b, 0x0402);
+    g_assert_cmpuint(k[4], ==, 0x02);
+    g_assert_cmpuint(k[5], ==, 0x01);
+    g_assert_cmpuint(start(o, U_ADMINSP, U_SID, "MSID-1", &tsn), ==, 0x01);
+
+    femu_opal_power_cycle(o);
+    memset(b, 0, sizeof(b));
+    femu_opal_level0(o, b, sizeof(b));
+    g_assert_cmpuint(l0_find(b, 0x0402)[4], ==, 0);
+    g_assert_cmpuint(start(o, U_ADMINSP, U_SID, "MSID-1", &tsn), ==, 0);
+    eos(o, tsn);
+    g_free(o);
+}
+
 /* KPIO 3.1.1: 0001h, 0005h, 0305h, 0402h, 0404h; no Locking descriptors */
 static void test_kpio_level0(void)
 {
@@ -5685,6 +5804,8 @@ int main(int argc, char **argv)
     g_test_add_func("/femu/opal/mpa-openssl", test_mpa_openssl);
     g_test_add_func("/femu/opal/mpa-rand-fail", test_mpa_rand_fail);
     g_test_add_func("/femu/opal/kpio-level0", test_kpio_level0);
+    g_test_add_func("/femu/opal/kpio-ns-level0", test_kpio_ns_level0);
+    g_test_add_func("/femu/opal/kpio-block-sid", test_kpio_block_sid);
     g_test_add_func("/femu/opal/kpio-sessions", test_kpio_sessions);
     g_test_add_func("/femu/opal/kpio-drm", test_kpio_drm);
     g_test_add_func("/femu/opal/kpio-activate-revert",

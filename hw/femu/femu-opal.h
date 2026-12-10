@@ -16,6 +16,7 @@
 /* the one static ComID (Opal 3.3.3, Table 14) */
 #define FEMU_OPAL_COMID         0x1000
 #define FEMU_OPAL_COMID_L0      0x0001
+#define FEMU_OPAL_COMID_NSL0    0x0002  /* Namespace Level 0 (kpio) */
 #define FEMU_OPAL_COMID_TPER_RESET 0x0004
 #define FEMU_OPAL_COMID_BLOCK_SID 0x0005
 /* the ComID bound to Security Protocol 03h (KPIO 3.3.3) */
@@ -442,6 +443,9 @@ FemuOpalIf femu_opal_send_ns(FemuOpal *o, uint8_t secp, uint16_t spsp,
  */
 FemuOpalIf femu_opal_recv(FemuOpal *o, uint8_t secp, uint16_t spsp,
                           uint8_t *buf, uint32_t al);
+/* femu_opal_recv() with the NSID of the command (Namespace Level 0) */
+FemuOpalIf femu_opal_recv_ns(FemuOpal *o, uint8_t secp, uint16_t spsp,
+                             uint32_t nsid, uint8_t *buf, uint32_t al);
 void femu_opal_consume(FemuOpal *o);
 
 /* a TCG Power Cycle: the state a device has when it comes up */

@@ -3369,6 +3369,10 @@ static void femu_register_nodes(void)
                                   "oncs=415,crypto_mbps=4000",
     });
     qos_add_test("kpio-refused", "femu", femu_test_kpio_refused, NULL);
+    qos_add_test("kpio-reset", "femu", femu_test_kpio_reset,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts = "kpio=on,kpio_tags=8,serial=kpio-x,id=kpx",
+    });
     qos_add_test("kpio-state", "femu", femu_test_kpio_state,
                  &(QOSGraphTestOptions) {
         .edge.extra_device_opts = "kpio=on,kpio_tags=8,serial=kpio-s,sgl=on",

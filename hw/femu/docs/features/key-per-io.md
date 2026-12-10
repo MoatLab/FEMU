@@ -13,7 +13,8 @@ that wrote it. A read with another MEK returns other bytes.
 ```
  host (KMIP client, nvme-cli)
    | Security Send / Receive
-   |   SECP 01h: Admin SP, KPIO SP (tables, sessions)
+   |   SECP 01h: Admin SP, KPIO SP (tables, sessions),
+   |             Namespace Level 0 (ComID 0002h, with the NSID)
    |   SECP 02h: Clear Single MEK, Clear All MEKs
    |   SECP 03h: KMIP 2.1 Import, Query (ComID 0801h)
    v
@@ -32,6 +33,10 @@ that wrote it. A read with another MEK returns other bytes.
 - MSID and PSID are `FEMU-MSID-` and `FEMU-PSID-` plus the serial.
 - `kpio_tags` sets the key tags of the namespace (16 by default).
 - MEKs come in as AES-256-XTS pairs, wrapped by a KEK with AES key wrap.
+- Namespace Level 0 (Security Receive, Protocol 01h, ComID 0002h) needs
+  no session. NSID 1 gets the header and descriptor 040Ah, with the
+  Managed bit and the key tag count. NSID FFFFFFFFh gets the header
+  alone. Other NSIDs give Invalid Field in Command.
 
 ## Host flow
 
@@ -108,7 +113,7 @@ FEMU refuses `kpio=on` with each of these:
 - Metadata, PI, `ns_mgmt`, `power_loss`, `sanitize_ns`, `ns_wp` or
   `persist_file`.
 - `fused_cw`, `sanitize_ops` or `streams`.
-- A namespace above 32 GiB.
+- `devsz_mb` above 32768 (8 bytes of key id per 512 B block).
 
 ## Example
 

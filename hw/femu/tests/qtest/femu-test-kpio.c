@@ -613,6 +613,113 @@ void femu_test_kpio_rules(void *obj, void *data, QGuestAllocator *alloc)
     g_assert_false(kq_all(a, 0x78));
 }
 
+/* Security Receive of Namespace Level 0 (ComID 0002h) for @nsid */
+static uint16_t kq_nsl0(FemuCtrlState *c, uint32_t nsid, uint64_t buf,
+                        uint32_t len)
+{
+    NvmeCmd cmd = { 0 };
+
+    cmd.opcode = 0x82;
+    cmd.nsid = cpu_to_le32(nsid);
+    cmd.dptr.prp1 = cpu_to_le64(buf);
+    cmd.cdw10 = cpu_to_le32(1u << 24 | 0x0002u << 8);
+    cmd.cdw11 = cpu_to_le32(len);
+    return femu_admin(c, &cmd) & 0xc7ff;
+}
+
+/* descriptor 040Ah of namespace 1: Managed and NumberOfKeyTags */
+static void kq_nsl0_is(FemuCtrlState *c, QTestState *qts, uint64_t buf,
+                       uint8_t managed, uint16_t ntags)
+{
+    uint8_t d[80];
+
+    qtest_memset(qts, buf, 0xa5, sizeof(d));
+    g_assert_cmphex(kq_nsl0(c, 1, buf, sizeof(d)), ==, 0);
+    qtest_memread(qts, buf, d, sizeof(d));
+    g_assert_cmphex(femu_be32(d), ==, 0x4c);
+    g_assert_cmphex(femu_be32(d + 4), ==, 1);
+    g_assert_cmphex(d[48] << 8 | d[49], ==, 0x040a);
+    g_assert_cmphex(d[50], ==, 0x10);
+    g_assert_cmphex(d[51], ==, 0x1c);
+    g_assert_cmphex(d[52], ==, managed);
+    g_assert_cmphex(d[53] << 8 | d[54], ==, ntags);
+    g_assert_cmphex(d[79], ==, 0);
+}
+
+/*
+ * Namespace Level 0 over NVMe, then the reset rules (D 1.7): a controller
+ * reset and a system reset keep the MEKs. A TCG power cycle clears them
+ * and keeps Managed and the KEK, so the same MEK reads the old bytes.
+ */
+void femu_test_kpio_reset(void *obj, void *data, QGuestAllocator *alloc)
+{
+    QFemu *femu = obj;
+    QTestState *qts = femu->dev.bus->qts;
+    FemuCtrlState c = { 0 };
+    uint64_t buf = guest_alloc(alloc, 8192);
+    uint64_t io = guest_alloc(alloc, FEMU_DATA_SIZE);
+    uint8_t a[FEMU_DATA_SIZE];
+    QDict *rsp;
+
+    kq_msid = "FEMU-MSID-kpio-x";
+    femu_enable(&c, &femu->dev, alloc);
+    femu_create_io_queues(&c);
+
+    /* NSID 0 and 2 are not allocated; FFFFFFFFh gets the header alone */
+    g_assert_cmphex(kq_nsl0(&c, 0, buf, 80), ==,
+                    NVME_INVALID_FIELD | NVME_DNR);
+    g_assert_cmphex(kq_nsl0(&c, 2, buf, 80), ==,
+                    NVME_INVALID_FIELD | NVME_DNR);
+    qtest_memset(qts, buf, 0xa5, 80);
+    g_assert_cmphex(kq_nsl0(&c, 0xffffffff, buf, 80), ==, 0);
+    qtest_memread(qts, buf, a, 80);
+    g_assert_cmphex(femu_be32(a), ==, 0x2c);
+    g_assert_cmphex(a[48], ==, 0);
+    kq_nsl0_is(&c, qts, buf, 0, 8);
+    /* a Send to ComID 0002h is taken and dropped */
+    g_assert_cmphex(femu_sec(&c, true, 1, 2, buf, 64) & 0xc7ff, ==, 0);
+
+    kq_own(&c, qts, buf, 4);
+    kq_nsl0_is(&c, qts, buf, 1, 4);
+    kq_kek1(&c, qts, buf);
+    g_assert_cmphex(kq_mek(&c, qts, buf, 1, 1, 0x11), ==, 0);
+    kq_fill(&c, qts, io, 64, 1, 0x5C);
+
+    /* controller reset: CC.EN to 0, then to 1 */
+    femu_disable(&c);
+    femu_enable(&c, &femu->dev, alloc);
+    femu_create_io_queues(&c);
+    kq_get(&c, qts, io, 64, 1, a);
+    g_assert_true(kq_all(a, 0x5C));
+
+    /* system reset: the hardware reset of the TPer */
+    femu_disable(&c);
+    qtest_qmp_assert_success(qts, "{'execute':'system_reset'}");
+    qtest_qmp_eventwait(qts, "RESET");
+    femu_enable(&c, &femu->dev, alloc);
+    femu_create_io_queues(&c);
+    kq_get(&c, qts, io, 64, 1, a);
+    g_assert_true(kq_all(a, 0x5C));
+
+    /* TCG power cycle: no MEK, the data and Managed stay */
+    rsp = qtest_qmp(qts, "{'execute':'qom-set','arguments':{"
+                    "'path':'/machine/peripheral/kpx',"
+                    "'property':'x-opal-power-cycle','value':true}}");
+    g_assert_true(qdict_haskey(rsp, "return"));
+    qobject_unref(rsp);
+    qtest_memset(qts, io, 0x77, FEMU_DATA_SIZE);
+    g_assert_cmphex(kq_io(&c, NVME_CMD_READ, 64, io, 1, 1), ==,
+                    NVME_INVALID_KEY_TAG | NVME_DNR);
+    qtest_memread(qts, io, a, sizeof(a));
+    g_assert_true(kq_all(a, 0x77));
+    kq_nsl0_is(&c, qts, buf, 1, 4);
+    g_assert_cmphex(kq_io(&c, NVME_CMD_WRITE, 256, io, 0, 0), ==,
+                    NVME_INVALID_FIELD | NVME_DNR);
+    g_assert_cmphex(kq_mek(&c, qts, buf, 1, 1, 0x11), ==, 0);
+    kq_get(&c, qts, io, 64, 1, a);
+    g_assert_true(kq_all(a, 0x5C));
+}
+
 /* kpio refuses the configurations it does not support yet */
 void femu_test_kpio_refused(void *obj, void *data, QGuestAllocator *alloc)
 {
@@ -629,15 +736,38 @@ void femu_test_kpio_refused(void *obj, void *data, QGuestAllocator *alloc)
         { "'kpio':true,'femu_mode':1", "a mode other than NoSSD" },
         { "'kpio':true,'fused_cw':true", "fused_cw" },
         { "'kpio':true,'streams':true,'streams.max':4", "streams" },
+        { "'kpio':true,'namespaces':2", "more than one namespace" },
+        { "'kpio':true,'ns_mgmt':true", "ns_mgmt" },
+        /* the NoSSD rule and their own checks refuse these first */
+        { "'kpio':true,'power_loss':true", "power_loss requires bbssd" },
+        { "'kpio':true,'durable_at_done':true",
+          "durable_at_done needs power_loss" },
+        { "'kpio':true,'sanitize_ns':true", "sanitize_ns needs sanitize_ops" },
+        { "'kpio':true,'ns_wp':true", "ns_wp" },
+        { "'kpio':true,'persist_file':'/nonexistent/kpio.img'",
+          "kpio does not work with persist_file" },
+        { "'kpio':true,'sanitize_ops':true", "sanitize_ops" },
+        { "'kpio':true,'pi':true", "metadata or protection information" },
+        { "'kpio':true,'meta':8,'mc':2",
+          "metadata or protection information" },
+        { "'kpio':true,'devsz_mb':32769", "devsz_mb above 32768" },
+        /* fdpsub: a subsystem of the femu-tests command line */
+        { "'kpio':true,'subsys':'fdpsub'", "a femu-subsys" },
     };
 
     for (int i = 0; i < ARRAY_SIZE(cases); i++) {
         g_autofree char *cmd = NULL;
+        const char *size;
         QDict *rsp;
 
+        /* 2 MiB unless the case sets its own size */
+        size = "'devsz_mb':2,";
+        if (strstr(cases[i].opts, "devsz_mb")) {
+            size = "";
+        }
         cmd = g_strdup_printf("{'execute':'device_add','arguments':{"
-                              "'driver':'femu','id':'kpr%d','addr':'%d',"
-                              "'devsz_mb':2,%s}}", i, 5 + i, cases[i].opts);
+                              "'driver':'femu','id':'kpr%d','addr':'%x',"
+                              "%s%s}}", i, 5 + i, size, cases[i].opts);
         rsp = qtest_qmp(qts, "%p", qobject_from_json(cmd, NULL));
         if (!cases[i].msg) {
             g_assert_false(qdict_haskey(rsp, "error"));

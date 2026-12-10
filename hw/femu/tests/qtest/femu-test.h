@@ -1962,6 +1962,7 @@ void femu_test_opal_refused(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_kpio_flow(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_kpio_rules(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_kpio_refused(void *obj, void *data, QGuestAllocator *alloc);
+void femu_test_kpio_reset(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_kpio_state(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_ns_mgmt_commands(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_namespace_mixed_identity(void *obj, void *data,

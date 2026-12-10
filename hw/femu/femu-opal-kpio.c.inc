@@ -243,6 +243,36 @@ static uint32_t kpio_level0_rest(const FemuOpal *o, uint8_t *d, uint8_t *p,
     return p - d;
 }
 
+/*
+ * Namespace Level 0 (KPIO 3.1.2.3): the header and descriptor 040Ah of
+ * one namespace, with no session. NSID FFFFFFFFh gets the header alone;
+ * any other NSID that is not allocated is an invalid parameter.
+ */
+static FemuOpalIf kpio_ns_level0(const FemuOpal *o, uint32_t nsid,
+                                 uint8_t *buf, uint32_t cap)
+{
+    uint8_t d[48 + 32] = { 0 };
+    uint32_t n = 48;
+
+    if (nsid != KPIO_NSID_ALL && (nsid == 0 || nsid > o->cfg.kpio_rows)) {
+        return FEMU_OPAL_IF_INVALID;
+    }
+    put32(d + 4, 1);                    /* revision */
+    if (nsid != KPIO_NSID_ALL) {
+        const FemuKpioKta *t = &committed(o)->kpio.kta[nsid - 1];
+
+        put16(d + 48, 0x040a);
+        d[50] = 0x10;
+        d[51] = 0x1c;
+        d[52] = t->managed ? 0x01 : 0;
+        put16(d + 53, t->ntags);
+        n += 32;
+    }
+    put32(d, n - 4);
+    memcpy(buf, d, MIN(cap, n));
+    return FEMU_OPAL_IF_GOOD;
+}
+
 /* ---- Key Per I/O SP tables (KPIO 4.3) ---- */
 
 #define UID_T_KTA           0x0000120100000000ull

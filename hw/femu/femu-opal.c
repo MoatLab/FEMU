@@ -36,6 +36,8 @@ static void kpio_factory(FemuOpal *o);
 static void kpio_remove_managed(FemuOpal *o);
 static uint32_t kpio_level0_rest(const FemuOpal *o, uint8_t *d, uint8_t *p,
                                  uint8_t *buf, uint32_t cap);
+static FemuOpalIf kpio_ns_level0(const FemuOpal *o, uint32_t nsid,
+                                 uint8_t *buf, uint32_t cap);
 static uint64_t sp2_uid(const FemuOpal *o);
 static uint8_t sp2_life(const FemuOpal *o, const FemuOpalSp *sp);
 
@@ -2176,7 +2178,9 @@ FemuOpalIf femu_opal_send_check(FemuOpal *o, uint8_t secp, uint16_t spsp,
 {
     switch (secp) {
     case FEMU_OPAL_SECP_TCG:
-        if (spsp == FEMU_OPAL_COMID_L0) {
+        /* a send to a Level 0 ComID is taken and dropped */
+        if (spsp == FEMU_OPAL_COMID_L0 ||
+            (o->cfg.kpio && spsp == FEMU_OPAL_COMID_NSL0)) {
             return FEMU_OPAL_IF_GOOD;
         }
         if (spsp != FEMU_OPAL_COMID || len > FEMU_OPAL_BUF) {
@@ -2331,6 +2335,12 @@ static void femu_opal_mgmt_resp(FemuOpal *o, uint16_t comid, uint8_t *buf,
 FemuOpalIf femu_opal_recv(FemuOpal *o, uint8_t secp, uint16_t spsp,
                           uint8_t *buf, uint32_t al)
 {
+    return femu_opal_recv_ns(o, secp, spsp, 0, buf, al);
+}
+
+FemuOpalIf femu_opal_recv_ns(FemuOpal *o, uint8_t secp, uint16_t spsp,
+                             uint32_t nsid, uint8_t *buf, uint32_t al)
+{
     uint8_t h[COMPKT_HDR] = { 0 };
 
     o->consume = CONSUME_NONE;
@@ -2354,6 +2364,9 @@ FemuOpalIf femu_opal_recv(FemuOpal *o, uint8_t secp, uint16_t spsp,
         if (spsp == FEMU_OPAL_COMID_L0) {
             femu_opal_level0(o, buf, al);
             return FEMU_OPAL_IF_GOOD;
+        }
+        if (o->cfg.kpio && spsp == FEMU_OPAL_COMID_NSL0) {
+            return kpio_ns_level0(o, nsid, buf, al);
         }
         if (spsp != FEMU_OPAL_COMID) {
             return FEMU_OPAL_IF_INVALID;

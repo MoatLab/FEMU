@@ -5218,6 +5218,11 @@ static bool femu_fw_resolve(FemuCtrl *n, Error **errp)
                    FEMU_OPAL_KPIO_TAGS);
         return false;
     }
+    /* refuse before the backend and the key id array take memory */
+    if (n->kpio && n->memsz > 32768) {
+        error_setg(errp, "kpio does not work with devsz_mb above 32768 yet");
+        return false;
+    }
     if (n->fw_slots > 1 && (n->subsys || n->cxl_dev)) {
         error_setg(errp, "fw_slots above 1%s does not work with a femu-subsys "
                    "or a CXL device yet", n->ocp ? " (ocp needs 3)" : "");

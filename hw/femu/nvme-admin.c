@@ -6541,7 +6541,8 @@ static uint16_t nvme_security(FemuCtrl *n, NvmeCmd *cmd, bool send)
         }
         return nvme_security_status(r);
     }
-    r = femu_opal_recv(n->opal_tper, secp, spsp, buf, len);
+    r = femu_opal_recv_ns(n->opal_tper, secp, spsp, le32_to_cpu(cmd->nsid),
+                          buf, len);
     if (r) {
         return nvme_security_status(r);
     }
