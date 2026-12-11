@@ -66,6 +66,11 @@ enum {
     SP_S_STALL,         /* no ACK for 3 s, then close */
     SP_S_SLOW,          /* Discovery and VERSION each 2/3 of the deadline */
     SP_S_ACKDNR,        /* a Message Send gets ACK status DNR with SC 0 */
+    SP_S_ACKCMD,        /* a Message Receive: the ACK has command 2 */
+    SP_S_ACKTRANS,      /* a Message Receive: the ACK has transport 1 */
+    SP_S_ACKLEN,        /* a Message Receive: the ACK has length 3 */
+    SP_S_DATACMD,       /* a Message Receive: the data frame has command 2 */
+    SP_S_DATABIG,       /* a Message Receive: a data frame of 4609 bytes */
 };
 
 typedef struct SpFake {
@@ -272,6 +277,35 @@ static bool sp_serve_sto(SpFake *f, int fd, uint32_t cmd, uint8_t *req,
         }
         d[8] = 1 << 1 | 1 << 2 | 1 << 5 | 1 << 6;
         return sp_ack(fd, 0) && sp_sto_data(fd, d, sizeof(d));
+    }
+    if (op == 2) {
+        uint8_t d[12] = { 12, 0, 0x00, 0x10 };
+
+        g_mutex_lock(&f->m);
+        d[4] = !!f->pend_len;
+        d[8] = f->pend_len;
+        g_mutex_unlock(&f->m);
+        return sp_ack(fd, 0) && sp_sto_data(fd, d, sizeof(d));
+    }
+    if (smode >= SP_S_ACKCMD && smode <= SP_S_ACKLEN) {
+        uint32_t h[3] = { htonl(smode == SP_S_ACKCMD ? 2 : 4),
+                          htonl(smode == SP_S_ACKTRANS ? 1 : 4),
+                          htonl(smode == SP_S_ACKLEN ? 3 : 2) };
+        uint8_t b[3] = { 0 };
+
+        return sp_write(fd, h, sizeof(h), false) &&
+               sp_write(fd, b, ntohl(h[2]), false);
+    }
+    if (smode == SP_S_DATACMD) {
+        uint32_t h[3] = { htonl(2), htonl(4), htonl(4) };
+
+        return sp_ack(fd, 0) && sp_write(fd, h, sizeof(h), false) &&
+               sp_write(fd, f->pend, 4, false);
+    }
+    if (smode == SP_S_DATABIG) {
+        uint32_t h[3] = { htonl(3), htonl(4), htonl(0x1201) };
+
+        return sp_ack(fd, 0) && sp_write(fd, h, sizeof(h), false);
     }
     g_mutex_lock(&f->m);
     n = f->pend_len;
@@ -1336,8 +1370,9 @@ static void sp_nvme_start(SpNvme *t, SpFake **f)
 {
     t->qts = qtest_initf(
         "-machine pc -m 256M "
-        "-device femu,addr=04.0,femu_mode=1,devsz_mb=16,spdm_port=%u,"
-        "spdm_trans=nvme,x-spdm-timeout-ms=%d "
+        "-device femu,id=sp0,addr=04.0,femu_mode=1,devsz_mb=16,spdm_port=%u,"
+        "spdm_trans=nvme,x-spdm-timeout-ms=%d,buffer_size=16,vwc=1,"
+        "power_loss=on "
         "-device femu,addr=05.0,femu_mode=2,devsz_mb=16,x-opal=on,"
         "spdm_port=%u,spdm_trans=nvme "
         "-device femu,addr=06.0,femu_mode=2,devsz_mb=16,kpio=on,"
@@ -1718,5 +1753,122 @@ void femu_test_spdm_nvme_coexist(void *obj, void *data,
     sp_nvme_stop(&t);
     for (int i = 0; i < 3; i++) {
         sp_fake_free(f[i]);
+    }
+}
+
+#define SP_OP_PEND          2
+#define SP_OP_SEC           6
+
+/*
+ * spdm-nvme-ops: Pending Info goes to the responder and is cut to AL.
+ * A Discovery with AL 0 succeeds and moves no data, also with PRP1 0. A
+ * Message Send with TL 0 reaches the responder. A Secured Message Send
+ * marks its ConnectionID for the reset, and its reply must fit in AL. A
+ * power cut sends GET_VERSION after E8h traffic.
+ */
+void femu_test_spdm_nvme_ops(void *obj, void *data, QGuestAllocator *alloc)
+{
+    SpFake *f[3] = { sp_fake_new(), sp_fake_new(), sp_fake_new() };
+    SpNvme t;
+    uint8_t d[16];
+
+    sp_nvme_start(&t, f);
+
+    /* a reply waits: Pending Info says so; AL 8 cuts the 12 bytes */
+    g_assert_cmphex(sp_sec(&t.c[0], true, 0xe8, SP_SPSP(SP_OP_MSG, 0), 0,
+                           t.buf, 4), ==, 0);
+    qtest_memset(t.qts, t.buf, 0xa5, sizeof(d));
+    g_assert_cmphex(sp_sec(&t.c[0], false, 0xe8, SP_SPSP(SP_OP_PEND, 0), 0,
+                           t.buf, 8), ==, 0);
+    qtest_memread(t.qts, t.buf, d, sizeof(d));
+    g_assert_cmphex(d[0], ==, 12);
+    g_assert_cmphex(d[4], ==, 1);
+    g_assert_cmphex(d[8], ==, 0xa5);
+    g_assert_cmphex(sp_sec(&t.c[0], false, 0xe8, SP_SPSP(SP_OP_PEND, 0), 0,
+                           t.buf, 12), ==, 0);
+    qtest_memread(t.qts, t.buf, d, 12);
+    g_assert_cmphex(d[8], ==, 4);
+    g_assert_cmphex(sp_sec(&t.c[0], false, 0xe8, SP_SPSP(SP_OP_MSG, 0), 0,
+                           t.buf, 16), ==, 0);
+
+    /* AL 0: success, no mapping and no data */
+    g_assert_cmphex(sp_sec(&t.c[0], false, 0xe8, SP_SPSP(SP_OP_DISC, 0), 0,
+                           0, 0), ==, 0);
+    g_assert_cmpint(sp_get(f[0], &f[0]->discoveries), ==, 2);
+
+    /* TL 0 goes out */
+    g_assert_cmphex(sp_sec(&t.c[0], true, 0xe8, SP_SPSP(SP_OP_MSG, 0), 0, 0,
+                           0), ==, 0);
+    g_assert_cmpint(sp_get(f[0], &f[0]->requests), ==, 2);
+    g_assert_cmphex(sp_sec(&t.c[0], false, 0xe8, SP_SPSP(SP_OP_MSG, 0), 0,
+                           t.buf, 16), ==, 0);
+
+    /* a power cut after E8h traffic ends the sessions */
+    qtest_qmp_assert_success(t.qts, "{'execute':'qom-set','arguments':{"
+                             "'path':'/machine/peripheral/sp0',"
+                             "'property':'simulate-power-loss',"
+                             "'value':true}}");
+    g_assert_cmpint(sp_get(f[0], &f[0]->versions), ==, 2);
+
+    /* Secured Message: the CC.EN reset sends GET_VERSION */
+    g_assert_cmphex(sp_sec(&t.c[1], true, 0xe8, SP_SPSP(SP_OP_SEC, 0), 0,
+                           t.buf, 4), ==, 0);
+    g_assert_cmphex(sp_sec(&t.c[1], false, 0xe8, SP_SPSP(SP_OP_SEC, 0), 0,
+                           t.buf, 16), ==, 0);
+    femu_disable(&t.c[1]);
+    memset(&t.c[1], 0, sizeof(t.c[1]));
+    femu_enable(&t.c[1], t.pdev[1], &t.al);
+    g_assert_cmpint(sp_get(f[1], &f[1]->versions), ==, 2);
+
+    /* a Secured Message reply longer than AL fails the endpoint */
+    g_assert_cmphex(sp_sec(&t.c[2], true, 0xe8, SP_SPSP(SP_OP_SEC, 0), 0,
+                           t.buf, 4), ==, 0);
+    g_assert_cmphex(sp_sec(&t.c[2], false, 0xe8, SP_SPSP(SP_OP_SEC, 0), 0,
+                           t.buf, 2), ==, SP_INTERNAL);
+    sp_wait_for(f[2], &f[2]->eofs, 1);
+
+    for (int i = 0; i < 4; i++) {
+        g_free(t.pdev[i]);
+    }
+    qpci_free_pc(t.bus);
+    alloc_destroy(&t.al);
+    qtest_quit(t.qts);
+    for (int i = 0; i < 3; i++) {
+        sp_fake_free(f[i]);
+    }
+}
+
+/*
+ * spdm-nvme-framing: on a Message Receive, an ACK with the wrong command,
+ * transport or length, a data frame with the wrong command, and a data
+ * frame past 4608 bytes each give Internal Error, close the socket, and
+ * fail the endpoint. Another controller still works.
+ */
+void femu_test_spdm_nvme_framing(void *obj, void *data,
+                                 QGuestAllocator *alloc)
+{
+    static const int modes[] = {
+        SP_S_ACKCMD, SP_S_ACKTRANS, SP_S_ACKLEN, SP_S_DATACMD, SP_S_DATABIG,
+    };
+
+    for (int i = 0; i < ARRAY_SIZE(modes); i++) {
+        SpFake *f[3] = { sp_fake_new(), sp_fake_new(), sp_fake_new() };
+        SpNvme t;
+
+        sp_nvme_start(&t, f);
+        g_assert_cmphex(sp_sec(&t.c[0], true, 0xe8, SP_SPSP(SP_OP_MSG, 0), 0,
+                               t.buf, 4), ==, 0);
+        sp_set(f[0], &f[0]->smode, modes[i]);
+        g_assert_cmphex(sp_sec(&t.c[0], false, 0xe8, SP_SPSP(SP_OP_MSG, 0), 0,
+                               t.buf, 64), ==, SP_INTERNAL);
+        sp_wait_for(f[0], &f[0]->eofs, 1);
+        g_assert_cmphex(sp_sec(&t.c[0], true, 0xe8, SP_SPSP(SP_OP_MSG, 0), 0,
+                               t.buf, 4), ==, SP_INTERNAL);
+        g_assert_cmpint(sp_get(f[0], &f[0]->requests), ==, 1);
+        g_assert_cmpint(sp_nvme_msg(&t, 1, 0, 0x81), ==, 0);
+        sp_nvme_stop(&t);
+        for (int k = 0; k < 3; k++) {
+            sp_fake_free(f[k]);
+        }
     }
 }
