@@ -1626,3 +1626,49 @@ void femu_test_spdm_nvme_reset_fail(void *obj, void *data,
         }
     }
 }
+
+/*
+ * spdm-nvme-coexist: on a controller with x-opal and spdm_trans=nvme, a
+ * TCG reply that waits for its Security Receive stays through an E8h
+ * exchange; E8h never goes to the TPer. Level 0 Discovery still works.
+ */
+void femu_test_spdm_nvme_coexist(void *obj, void *data,
+                                 QGuestAllocator *alloc)
+{
+    SpFake *f[3] = { sp_fake_new(), sp_fake_new(), sp_fake_new() };
+    SpNvme t;
+    FemuTb tb = { .n = 0 };
+    uint8_t pkt[2048] = { 0 };
+    uint8_t r[2048];
+    uint32_t pad;
+
+    sp_nvme_start(&t, f);
+    /* Properties on the Session Manager: a reply then waits */
+    femu_tb_call(&tb, 0xFF, 0xFF01);
+    femu_tb_end(&tb);
+    pad = -tb.n & 3;
+    pkt[4] = 0x10;
+    stl_be_p(pkt + 16, 24 + 12 + tb.n + pad);
+    stl_be_p(pkt + 40, 12 + tb.n + pad);
+    stl_be_p(pkt + 52, tb.n);
+    memcpy(pkt + 56, tb.b, tb.n);
+    qtest_memwrite(t.qts, t.buf, pkt, sizeof(pkt));
+    g_assert_cmphex(sp_sec(&t.c[1], true, 1, 0x1000, 0, t.buf, 2048), ==, 0);
+
+    g_assert_cmpint(sp_nvme_msg(&t, 1, 0, 0x81), ==, 0);
+
+    qtest_memset(t.qts, t.buf, 0, 2048);
+    g_assert_cmphex(sp_sec(&t.c[1], false, 1, 0x1000, 0, t.buf, 2048), ==,
+                    0);
+    qtest_memread(t.qts, t.buf, r, sizeof(r));
+    g_assert_cmpuint(femu_be32(r + 16), >, 0);
+    g_assert_cmpuint(femu_be32(r + 52), >, 0);
+    /* Level 0 Discovery */
+    g_assert_cmphex(sp_sec(&t.c[1], false, 1, 1, 0, t.buf, 512), ==, 0);
+    qtest_memread(t.qts, t.buf, r, 64);
+    g_assert_cmpuint(femu_be32(r), >, 0);
+    sp_nvme_stop(&t);
+    for (int i = 0; i < 3; i++) {
+        sp_fake_free(f[i]);
+    }
+}

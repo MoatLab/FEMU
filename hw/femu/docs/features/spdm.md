@@ -1,10 +1,17 @@
-# SPDM over DOE (spdm_port)
+# SPDM over DOE and Security Send/Receive (spdm_port)
 
-`spdm_port=N` gives the controller a PCIe Data Object Exchange (DOE)
-capability. Each SPDM message in a DOE data object goes to an SPDM
-responder in another process. The DMTF `spdm_responder_emu` is one
-such responder. FEMU reaches it at TCP port N on the loopback
-address. The feature is off by default.
+`spdm_port=N` connects the controller to an SPDM responder in another
+process. FEMU reaches it at TCP port N on the loopback address. The
+feature is off by default. `spdm_trans` picks one transport:
+
+```
+ spdm_trans   host path                         responder
+ -----------  --------------------------------  ---------------------
+ doe          PCIe DOE capability, CMA objects  spdm_responder_emu,
+              (default)                         SPDM-Utils
+ nvme         Security Send/Receive, protocol   SPDM-Utils
+              E8h (DSP0286 storage binding)
+```
 
 FEMU keeps no SPDM state. The responder holds the certificates, the
 measurements, the negotiated algorithms and the session keys. FEMU
@@ -35,17 +42,47 @@ register. It goes after the other extended capabilities:
  ocp=on:   100h AER --> 148h Device Serial Number --> 154h DOE
 ```
 
+## Security Send and Receive (spdm_trans=nvme)
+
+```
+ host: Security Send/Receive, SECP E8h
+   v
+ FEMU controller
+   |-- SECP 00h: protocol list (answered in FEMU)
+   |-- SECP 01h to 03h: TCG Opal / Key Per I/O TPer, as before
+   |-- SECP E8h: IF_SEND or IF_RECV, 7-byte storage header
+   v
+ loopback TCP (spdm-socket, transport NVME): ACK, then data
+   v
+ SPDM responder (SPDM-Utils): keys, certificates, sessions
+```
+
+- Identify OACS bit 0 and the Commands Supported and Effects entries
+  of 81h and 82h are set, also with no TPer.
+- Protocol 00h lists E8h after the TPer protocols: `00 E8`,
+  `00 01 02 E8` with x-opal, `00 01 02 03 E8` with kpio.
+- SPSP goes to the responder with all 16 bits. FEMU does not check
+  NSSF or NSID.
+- Realize runs a storage Discovery, then one GET_VERSION on each
+  ConnectionID up to the advertised maximum.
+- The responder ACK status is the command status.
+- A Discovery or Pending Info reply longer than AL is cut to AL.
+- A Message reply must fit in AL (DSP0286 5.5.2). A longer one fails
+  the endpoint.
+- E8h never goes to the TPer, so a waiting TCG reply stays.
+- No DOE capability and no mailboxes; a conventional PCI bus works.
+
 ## Resets
 
 ```
- event                         DOE mailbox   responder sessions
- ----------------------------  ------------  ------------------
- CC.EN 1 to 0                  kept          kept
- FLR (ocp=on), machine reset   cleared       ended
+ event                         DOE mailbox   DOE sessions   E8h sessions
+ ----------------------------  ------------  -------------  ------------
+ CC.EN 1 to 0                  kept          kept           ended
+ FLR (ocp=on), machine reset   cleared       ended          ended
  power cut (simulate-power-loss
-   or an events_file power-loss) cleared       ended
- DOE Abort                     cleared       kept
- x-opal-power-cycle            kept          kept
+   or an events_file power-loss) cleared     ended          ended
+ DOE Abort                     cleared       kept           -
+ x-opal-power-cycle            kept          kept           kept
 ```
 
 FEMU ends the sessions with an SPDM 1.0 GET_VERSION. A libspdm
@@ -55,6 +92,7 @@ VERSION reply.
 - Realize connects and sends one GET_VERSION. Without a valid VERSION
   reply, realize fails.
 - A reset sends GET_VERSION only after SPDM traffic since the last one.
+  With E8h, it goes only to the ConnectionIDs with traffic.
 
 ## Failures
 
@@ -78,8 +116,13 @@ and the socket stays open:
 - a request with no SPDM message header (2 DWORDs);
 - a request with reserved bits set in its Length DWORD.
 
-The exchange runs inside the config write of DOE GO. A slow
-responder stops the vCPU and the main loop until the deadline.
+With E8h, a failed endpoint gives Internal Error to each later E8h
+command. A Security Send longer than 4601 bytes gets Invalid Field
+and stays in FEMU.
+
+The DOE exchange runs inside the config write of DOE GO, and the E8h
+exchange inside the admin command. A slow responder stops the vCPU
+and the main loop until the deadline.
 
 ## Use
 
@@ -92,13 +135,32 @@ qemu-system-x86_64 -M q35 ... \
     -device femu,femu_mode=1,devsz_mb=1024,spdm_port=2323
 ```
 
+For E8h, start SPDM-Utils as a QEMU server with the storage transport:
+
+<!-- femu-untested: needs a running SPDM-Utils server; the spdm-nvme qtests use a fake responder -->
+```
+spdm_utils --qemu-server --qemu-port 2323 \
+    --spdm-transport-protocol storage response &
+qemu-system-x86_64 ... \
+    -device femu,femu_mode=1,devsz_mb=1024,spdm_port=2323,spdm_trans=nvme
+```
+
+SPDM-Utils revision 23fccf542 has known gaps. FEMU stays safe with
+each, but the exchange fails:
+
+- it refuses SPSP bits 15:8 that are not zero;
+- a Message Receive with an AL smaller than the reply gets a success
+  ACK and no data, so FEMU fails the endpoint at the deadline;
+- it puts the 3-byte libspdm storage header (E8h, SPSP) before a
+  Message reply. FEMU accepts that form in its own VERSION check and
+  passes the bytes to the guest as they come.
+
 ## Rules
 
-- `spdm_trans` takes only `doe`. SPDM in Security Send and Receive
-  (protocol E8h) is not done yet.
-- The controller must sit on a PCI Express bus (for example q35).
+- `spdm_trans` takes `doe` or `nvme`.
+- With `doe`, the controller must sit on a PCI Express bus (for
+  example q35), and `mem_limit` counts the two mailboxes, 2 MiB.
 - Refused with `x-fuzz`.
-- `mem_limit` counts the two DOE mailboxes, 2 MiB.
 - Each controller has its own socket, also in a femu-subsys.
 - An SPDM session does not unlock a TCG Opal range and does not set a
   Key Per I/O key tag. See [TCG Opal](tcg-opal.md) and
