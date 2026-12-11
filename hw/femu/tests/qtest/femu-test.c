@@ -3377,6 +3377,14 @@ static void femu_register_nodes(void)
                  &(QOSGraphTestOptions) {
         .edge.extra_device_opts = "kpio=on,kpio_tags=8,serial=kpio-s,sgl=on",
     });
+    /* about 40 GiB of memory: only on a host that sets FEMU_TEST_BIG */
+    if (g_getenv("FEMU_TEST_BIG")) {
+        qos_add_test("kpio-big", "femu", femu_test_kpio_big,
+                     &(QOSGraphTestOptions) {
+            .edge.extra_device_opts = "kpio=on,kpio_tags=8,serial=kpio-b,"
+                                      "devsz_mb=40960",
+        });
+    }
     qos_add_test("telemetry-ctrl", "femu", femu_test_telemetry_ctrl,
                  &(QOSGraphTestOptions) {
         .edge.extra_device_opts = "id=telc,femu_mode=1,devsz_mb=64",

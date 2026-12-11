@@ -483,9 +483,9 @@ static const FemuPropDesc femu_ctrl_descs[] = {
       "by KMIP 2.1 Import over Security Protocol 03h, Clear MEK, and Read, "
       "Write, Write Zeroes, Compare and Verify with a key tag (CETYPE 1h); "
       "turns off Copy, Write Uncorrectable and Sanitize; refused with "
-      "x-opal, a femu-subsys, CXL, metadata, PI, streams, fused_cw, "
-      "sanitize_ops or a namespace above 32 GiB ([Key Per I/O]"
-      "(../features/key-per-io.md)); off (default)" },
+      "x-opal, a femu-subsys, CXL, metadata, PI, streams, fused_cw or "
+      "sanitize_ops; mem_limit counts 8 bytes of key id per block "
+      "([Key Per I/O](../features/key-per-io.md)); off (default)" },
     { "kpio_tags",
       "kpio: the key tags of the namespace, 1 to 1024; 16 (default)" },
     { "hmb_mb",

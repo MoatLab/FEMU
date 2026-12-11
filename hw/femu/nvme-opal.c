@@ -62,10 +62,19 @@ static void kpio_remove(void *opaque, int row)
 {
     FemuCtrl *n = opaque;
     NvmeNamespace *ns = opal_ns(n);
+    uint64_t nsze;
+    uint64_t done = 0;
 
-    if (ns && !row) {
-        nvme_zero_range(n, ns, 0, le64_to_cpu(ns->id_ns.nsze),
-                        FEMU_ZERO_CLEAR_LSI);
+    if (!ns || row) {
+        return;
+    }
+    /* nvme_zero_range() takes a 32-bit count; 2 TiB of 512 B blocks pass it */
+    nsze = le64_to_cpu(ns->id_ns.nsze);
+    while (done < nsze) {
+        uint32_t step = MIN(nsze - done, UINT32_MAX);
+
+        nvme_zero_range(n, ns, done, step, FEMU_ZERO_CLEAR_LSI);
+        done += step;
     }
 }
 

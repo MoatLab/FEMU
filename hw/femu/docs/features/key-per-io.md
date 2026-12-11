@@ -113,7 +113,11 @@ FEMU refuses `kpio=on` with each of these:
 - Metadata, PI, `ns_mgmt`, `power_loss`, `sanitize_ns`, `ns_wp` or
   `persist_file`.
 - `fused_cw`, `sanitize_ops` or `streams`.
-- `devsz_mb` above 32768 (8 bytes of key id per 512 B block).
+
+FEMU keeps 8 bytes of key id for each block. `mem_limit` counts these
+bytes, so a device of 64 GiB with 512 B blocks needs 1 GiB more. Set
+`mem_limit` for a large device: Linux can grant the memory at start and
+stop QEMU later, when Managed keys zero the whole namespace.
 
 ## Example
 

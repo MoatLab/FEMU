@@ -176,7 +176,6 @@ own description allows. A message keeps its format directives (`%s`,
 
 - FEMU bbssd: with a read-only end of life, failed_die leaves no spare, so the media would start read-only; lower devsz_mb or raise blks_per_pl
 - devsz_mb must be unset or %
-- kpio does not work with devsz_mb above 32768 yet
 
 ## `did`
 
@@ -490,7 +489,6 @@ own description allows. A message keeps its format directives (`%s`,
 
 ## `kpio`
 
-- kpio does not work with devsz_mb above 32768 yet
 - kpio does not work with x-opal, a femu-subsys or a CXL device yet
 
 ## `kpio_tags`

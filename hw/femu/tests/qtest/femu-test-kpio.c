@@ -819,7 +819,14 @@ void femu_test_kpio_refused(void *obj, void *data, QGuestAllocator *alloc)
         { "'kpio':true,'pi':true", "metadata or protection information" },
         { "'kpio':true,'meta':8,'mc':2",
           "metadata or protection information" },
-        { "'kpio':true,'devsz_mb':32769", "devsz_mb above 32768" },
+        /* mem_limit counts 8 bytes of key id for each of 4096 blocks */
+        { "'kpio':true,'mem_limit':2098152",
+          ": 33792 more bytes for namespace bitmaps and metadata" },
+        { "'mem_limit':2098152",
+          ": 1024 more bytes for namespace bitmaps and metadata" },
+        /* no 32 GiB cap: the backend take refuses before any allocation */
+        { "'kpio':true,'devsz_mb':32769,'mem_limit':1",
+          ": 34360786944 more bytes for memory backend" },
         /* fdpsub: a subsystem of the femu-tests command line */
         { "'kpio':true,'subsys':'fdpsub'", "a femu-subsys" },
     };
@@ -985,4 +992,63 @@ void femu_test_kpio_state(void *obj, void *data, QGuestAllocator *alloc)
                     NVME_DULB | NVME_DNR);
     g_assert_cmphex(kq_io(&c, NVME_CMD_READ, 256, io, 0, 0), ==,
                     NVME_DULB | NVME_DNR);
+}
+
+/* the resident size of the QEMU process */
+static uint64_t kq_rss_kb(QTestState *qts)
+{
+    g_autofree char *path = g_strdup_printf("/proc/%d/status", qtest_pid(qts));
+    g_autofree char *text = NULL;
+    const char *line;
+
+    g_assert_true(g_file_get_contents(path, &text, NULL, NULL));
+    line = strstr(text, "VmRSS:");
+    g_assert_nonnull(line);
+    return g_ascii_strtoull(line + strlen("VmRSS:"), NULL, 10);
+}
+
+/*
+ * A 40 GiB namespace, past the old 32 GiB limit: I/O at the first block,
+ * at the 32 GiB point and at the last 4 KiB. Managed keys zero the whole
+ * namespace, so QEMU touches about 40 GiB. It runs only with
+ * FEMU_TEST_BIG=1, on a host with that much free memory.
+ */
+void femu_test_kpio_big(void *obj, void *data, QGuestAllocator *alloc)
+{
+    QFemu *femu = obj;
+    QTestState *qts = femu->dev.bus->qts;
+    FemuCtrlState c = { 0 };
+    uint64_t buf = guest_alloc(alloc, 8192);
+    uint64_t io = guest_alloc(alloc, FEMU_DATA_SIZE);
+    uint64_t nsze;
+    uint64_t lba[3];
+    uint8_t a[FEMU_DATA_SIZE];
+
+    kq_msid = "FEMU-MSID-kpio";
+    femu_enable(&c, &femu->dev, alloc);
+    femu_create_io_queues(&c);
+    g_assert_cmphex(femu_identify(&c, 1, 0, 0, buf), ==, 0);
+    nsze = qtest_readq(qts, buf);
+    g_assert_cmpuint(nsze, ==, 40960ull << 11);
+    lba[0] = 0;
+    lba[1] = 1ull << 26;
+    lba[2] = nsze - FEMU_DATA_SIZE / 512;
+
+    kq_own(&c, qts, buf, 4);
+    kq_kek1(&c, qts, buf);
+    g_assert_cmphex(kq_mek(&c, qts, buf, 1, 1, 0x11), ==, 0);
+    g_assert_cmphex(kq_mek(&c, qts, buf, 1, 2, 0x22), ==, 0);
+    for (int i = 0; i < 3; i++) {
+        kq_fill(&c, qts, io, lba[i], 1, 0x40 + i);
+    }
+    for (int i = 0; i < 3; i++) {
+        kq_get(&c, qts, io, lba[i], 1, a);
+        g_assert_true(kq_all(a, 0x40 + i));
+        kq_get(&c, qts, io, lba[i], 2, a);
+        g_assert_false(kq_all(a, 0x40 + i));
+    }
+    /* one block past the end */
+    g_assert_cmphex(kq_io(&c, NVME_CMD_READ, nsze, io, 1, 1), ==,
+                    NVME_LBA_RANGE | NVME_DNR);
+    g_test_message("kpio-big rss %" PRIu64 " KiB", kq_rss_kb(qts));
 }

@@ -2236,7 +2236,8 @@ static int nvme_init_namespace(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
     if (!NS_KVSSD(ns) &&
         (num_blks > LONG_MAX ||
          num_blks > SIZE_MAX /
-             MAX(1, le16_to_cpu(id_ns->lbaf[lba_index].ms)))) {
+             MAX(1, le16_to_cpu(id_ns->lbaf[lba_index].ms)) ||
+         (n->kpio && num_blks > SIZE_MAX / sizeof(uint64_t)))) {
         error_setg(errp, "namespace allocation size is not representable");
         return -1;
     }
@@ -5218,11 +5219,6 @@ static bool femu_fw_resolve(FemuCtrl *n, Error **errp)
                    FEMU_OPAL_KPIO_TAGS);
         return false;
     }
-    /* refuse before the backend and the key id array take memory */
-    if (n->kpio && n->memsz > 32768) {
-        error_setg(errp, "kpio does not work with devsz_mb above 32768 yet");
-        return false;
-    }
     if (n->fw_slots > 1 && (n->subsys || n->cxl_dev)) {
         error_setg(errp, "fw_slots above 1%s does not work with a femu-subsys "
                    "or a CXL device yet", n->ocp ? " (ocp needs 3)" : "");
@@ -5337,10 +5333,6 @@ static bool femu_opal_config_check(FemuCtrl *n, Error **errp)
         why = "sanitize_ops";
     } else if (n->kpio && n->streams) {
         why = "streams";
-    } else if (n->kpio && (ns->size >> BDRV_SECTOR_BITS) >
-               (512ull << 20) / sizeof(uint64_t)) {
-        /* one key id per block, at the smallest (512 B) format too */
-        why = "a namespace above 32 GiB";
     }
     if (why) {
         error_setg(errp, "%s does not work with %s yet",
