@@ -33,21 +33,22 @@ static NvmeNamespace *opal_ns(FemuCtrl *n)
  * written state and the lost, uncorrectable and LSI marks go. A NAND page
  * the extent covers in part keeps its mapping for the neighbour LBAs.
  */
+static void opal_dealloc_step(void *opaque, uint64_t slba, uint32_t nlb)
+{
+    FemuCtrl *n = opaque;
+
+    nvme_deallocate_range(n, opal_ns(n), slba, nlb);
+}
+
 static void opal_erase(void *opaque, uint64_t slba, uint64_t nlb)
 {
     FemuCtrl *n = opaque;
     NvmeNamespace *ns = opal_ns(n);
-    uint64_t done = 0;
 
     if (!ns) {
         return;
     }
-    while (done < nlb) {
-        uint32_t step = MIN(nlb - done, UINT32_MAX);
-
-        nvme_deallocate_range(n, ns, slba + done, step);
-        done += step;
-    }
+    femu_opal_steps(slba, nlb, opal_dealloc_step, n);
     femu_lsi_clear(ns, slba, nlb);
     if (NS_BBSSD(ns)) {
         bbssd_deallocate_lbas(ns, slba, nlb);
@@ -58,23 +59,20 @@ static void opal_erase(void *opaque, uint64_t slba, uint64_t nlb)
  * Key Per I/O data removal (KPIO SSC 4.3.5.2.5): the whole namespace reads
  * as deallocated, key id 0. The engine calls it inside a quiet send.
  */
+static void kpio_zero_step(void *opaque, uint64_t slba, uint32_t nlb)
+{
+    FemuCtrl *n = opaque;
+
+    nvme_zero_range(n, opal_ns(n), slba, nlb, FEMU_ZERO_CLEAR_LSI);
+}
+
 static void kpio_remove(void *opaque, int row)
 {
     FemuCtrl *n = opaque;
     NvmeNamespace *ns = opal_ns(n);
-    uint64_t nsze;
-    uint64_t done = 0;
 
-    if (!ns || row) {
-        return;
-    }
-    /* nvme_zero_range() takes a 32-bit count; 2 TiB of 512 B blocks pass it */
-    nsze = le64_to_cpu(ns->id_ns.nsze);
-    while (done < nsze) {
-        uint32_t step = MIN(nsze - done, UINT32_MAX);
-
-        nvme_zero_range(n, ns, done, step, FEMU_ZERO_CLEAR_LSI);
-        done += step;
+    if (ns && !row) {
+        femu_opal_steps(0, le64_to_cpu(ns->id_ns.nsze), kpio_zero_step, n);
     }
 }
 

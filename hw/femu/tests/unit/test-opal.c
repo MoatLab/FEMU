@@ -4441,6 +4441,50 @@ static uint64_t kta_set(FemuOpal *o, uint32_t tsn, int r, int col,
 }
 
 /* Managed and NumberOfKeyTags in and out of transactions */
+typedef struct StepLog {
+    int n;
+    uint64_t slba[4];
+    uint32_t nlb[4];
+} StepLog;
+
+static void step_log(void *opaque, uint64_t slba, uint32_t nlb)
+{
+    StepLog *l = opaque;
+
+    g_assert_cmpint(l->n, <, 4);
+    l->slba[l->n] = slba;
+    l->nlb[l->n++] = nlb;
+}
+
+/* a range of 2^32 blocks or more goes out in parts with no gap or overlap */
+static void test_opal_steps(void)
+{
+    const uint64_t m = UINT32_MAX;
+    StepLog l = { 0 };
+
+    femu_opal_steps(7, 0, step_log, &l);
+    g_assert_cmpint(l.n, ==, 0);
+
+    femu_opal_steps(0, m, step_log, &l);
+    g_assert_cmpint(l.n, ==, 1);
+    g_assert_cmpuint(l.slba[0], ==, 0);
+    g_assert_cmpuint(l.nlb[0], ==, m);
+
+    l = (StepLog) { 0 };
+    femu_opal_steps(0, m + 1, step_log, &l);
+    g_assert_cmpint(l.n, ==, 2);
+    g_assert_cmpuint(l.nlb[0], ==, m);
+    g_assert_cmpuint(l.slba[1], ==, m);
+    g_assert_cmpuint(l.nlb[1], ==, 1);
+
+    l = (StepLog) { 0 };
+    femu_opal_steps(5, m + 2, step_log, &l);
+    g_assert_cmpint(l.n, ==, 2);
+    g_assert_cmpuint(l.slba[0], ==, 5);
+    g_assert_cmpuint(l.slba[1], ==, 5 + m);
+    g_assert_cmpuint(l.nlb[1], ==, 2);
+}
+
 static void test_kpio_effects(void)
 {
     FemuOpal *o = g_new(FemuOpal, 1);
@@ -5839,5 +5883,6 @@ int main(int argc, char **argv)
     g_test_add_func("/femu/opal/kpio-kmip-an", test_kpio_kmip_an);
     g_test_add_func("/femu/opal/kpio-kmip-rules", test_kpio_kmip_rules);
     g_test_add_func("/femu/opal/kpio-p3-props", test_kpio_p3_props);
+    g_test_add_func("/femu/opal/steps", test_opal_steps);
     return g_test_run();
 }

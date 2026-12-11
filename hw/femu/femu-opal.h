@@ -468,4 +468,24 @@ void femu_opal_enc_bytes(FemuOpalEnc *e, const void *p, uint32_t len);
 void femu_opal_enc_uid(FemuOpalEnc *e, uint64_t uid);
 void femu_opal_enc_ctrl(FemuOpalEnc *e, uint8_t tok);
 
+/*
+ * Call @fn on [@slba, @slba + @nlb) in parts with a 32-bit block count:
+ * the namespace range helpers take a uint32_t, and 2 TiB of 512 B blocks
+ * do not fit one.
+ */
+static inline void femu_opal_steps(uint64_t slba, uint64_t nlb,
+                                   void (*fn)(void *opaque, uint64_t slba,
+                                              uint32_t nlb),
+                                   void *opaque)
+{
+    uint64_t done = 0;
+
+    while (done < nlb) {
+        uint32_t step = MIN(nlb - done, UINT32_MAX);
+
+        fn(opaque, slba + done, step);
+        done += step;
+    }
+}
+
 #endif

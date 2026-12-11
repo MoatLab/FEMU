@@ -1024,7 +1024,7 @@ void femu_test_kpio_big(void *obj, void *data, QGuestAllocator *alloc)
     uint64_t lba[3];
     uint8_t a[FEMU_DATA_SIZE];
 
-    kq_msid = "FEMU-MSID-kpio";
+    kq_msid = "FEMU-MSID-kpio-b";
     femu_enable(&c, &femu->dev, alloc);
     femu_create_io_queues(&c);
     g_assert_cmphex(femu_identify(&c, 1, 0, 0, buf), ==, 0);
@@ -1050,5 +1050,13 @@ void femu_test_kpio_big(void *obj, void *data, QGuestAllocator *alloc)
     /* one block past the end */
     g_assert_cmphex(kq_io(&c, NVME_CMD_READ, nsze, io, 1, 1), ==,
                     NVME_LBA_RANGE | NVME_DNR);
+    /* Format, user data erase: key id 0 everywhere, so each key reads 0 */
+    g_assert_cmphex(femu_format_dw10(&c, 1u << 9), ==, 0);
+    for (int i = 0; i < 3; i++) {
+        kq_get(&c, qts, io, lba[i], 1, a);
+        g_assert_true(kq_all(a, 0));
+        kq_get(&c, qts, io, lba[i], 2, a);
+        g_assert_true(kq_all(a, 0));
+    }
     g_test_message("kpio-big rss %" PRIu64 " KiB", kq_rss_kb(qts));
 }

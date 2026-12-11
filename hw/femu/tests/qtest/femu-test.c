@@ -3378,7 +3378,7 @@ static void femu_register_nodes(void)
         .edge.extra_device_opts = "kpio=on,kpio_tags=8,serial=kpio-s,sgl=on",
     });
     /* about 40 GiB of memory: only on a host that sets FEMU_TEST_BIG */
-    if (g_getenv("FEMU_TEST_BIG")) {
+    if (!g_strcmp0(g_getenv("FEMU_TEST_BIG"), "1")) {
         qos_add_test("kpio-big", "femu", femu_test_kpio_big,
                      &(QOSGraphTestOptions) {
             .edge.extra_device_opts = "kpio=on,kpio_tags=8,serial=kpio-b,"
