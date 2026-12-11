@@ -5321,7 +5321,7 @@ static bool femu_opal_config_check(FemuCtrl *n, Error **errp)
         why = "ns_mgmt";
     } else if (n->power_loss || n->durable_at_done) {
         why = "power_loss";
-    } else if (n->sanitize_ns) {
+    } else if (!n->kpio && n->sanitize_ns) {
         why = "sanitize_ns";
     } else if (n->ns_wp) {
         why = "ns_wp";
@@ -5329,8 +5329,6 @@ static bool femu_opal_config_check(FemuCtrl *n, Error **errp)
         why = "persist_file";
     } else if (n->kpio && n->fused_cw) {
         why = "fused_cw";
-    } else if (n->kpio && n->sanitize_ops) {
-        why = "sanitize_ops";
     } else if (n->kpio && n->streams) {
         why = "streams";
     }

@@ -24,6 +24,7 @@
 #include "qemu/timer.h"
 #include "qapi/error.h"
 #include "nvme.h"
+#include "nvme-opal.h"
 #include "bbssd/ftl.h"
 
 /**
@@ -158,6 +159,13 @@ uint16_t femu_sanns_cmd(FemuCtrl *n, NvmeCmd *cmd)
 
     if (!n->sanitize_ns) {
         return NVME_INVALID_OPCODE | NVME_DNR;
+    }
+    /*
+     * KPIO 5.9 names Sanitize only. FEMU also refuses Sanitize Namespace
+     * while the KPIO SP is owned, before any busy check, as Sanitize does.
+     */
+    if (femu_opal_owned(n)) {
+        return NVME_ACCESS_DENIED | NVME_DNR;
     }
     if (!nsid || nsid == NVME_NSID_BROADCAST) {
         return NVME_INVALID_NSID | NVME_DNR;

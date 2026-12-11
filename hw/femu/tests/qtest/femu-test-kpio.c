@@ -536,12 +536,14 @@ void femu_test_kpio_rules(void *obj, void *data, QGuestAllocator *alloc)
     g_assert_cmphex(femu_identify(&c, 0, 1, 0, buf), ==, 0);
     g_assert_cmphex(qtest_readw(qts, buf + 520) & 0x102, ==, 0);
     g_assert_cmphex(qtest_readw(qts, buf + 520) & 0x89, ==, 0x89);
-    g_assert_cmphex(qtest_readl(qts, buf + 328), ==, 0);
+    /* SANICAP: Block Erase only, without sanitize_ops */
+    g_assert_cmphex(qtest_readl(qts, buf + 328), ==, 0x2);
     cmd.opcode = NVME_CMD_WRITE_UNCOR;
     cmd.nsid = cpu_to_le32(1);
     femu_io(&c, &cmd);
     g_assert_cmphex(femu_io_status & 0x7ff, ==, NVME_INVALID_OPCODE);
-    g_assert_cmphex(femu_sanitize(&c, 2), ==, NVME_INVALID_OPCODE);
+    /* the KPIO SP is Inactive, so a Block Erase runs (KPIO 5.9) */
+    g_assert_cmphex(femu_sanitize(&c, 2), ==, 0);
     /* crypto_mbps sets CRYES: an unmanaged namespace takes SES 2h */
     g_assert_cmphex(femu_format_dw10(&c, 2u << 9), ==, 0);
 
@@ -808,15 +810,14 @@ void femu_test_kpio_refused(void *obj, void *data, QGuestAllocator *alloc)
         { "'kpio':true,'durable_at_done':true",
           "durable_at_done needs power_loss" },
         { "'kpio':true,'sanitize_ns':true", "sanitize_ns needs sanitize_ops" },
-        { "'kpio':true,'sanitize_ops':true,'sanitize_ns':true",
-          "kpio does not work with sanitize_ns" },
+        /* Sanitize works; it fails only while the KPIO SP is owned */
+        { "'kpio':true,'sanitize_ops':true,'sanitize_ns':true", NULL },
         { "'kpio':true,'namespace_modes':'nossd'",
           "kpio does not work with namespace_modes" },
         { "'kpio':true,'x-opal-mpa':true", "x-opal-mpa needs x-opal" },
         { "'kpio':true,'ns_wp':true", "ns_wp" },
         { "'x-opal':true,'persist_file':'/nonexistent/x-opal.img'",
           "x-opal does not work with persist_file" },
-        { "'kpio':true,'sanitize_ops':true", "sanitize_ops" },
         { "'kpio':true,'pi':true", "metadata or protection information" },
         { "'kpio':true,'meta':8,'mc':2",
           "metadata or protection information" },
@@ -1198,5 +1199,84 @@ void femu_test_kpio_persist(void *obj, void *data, QGuestAllocator *alloc)
     g_unlink(f);
     g_unlink(plain);
     g_rmdir(dir);
+    qos_invalidate_command_line();
+}
+
+/* Sanitize (84h) or Sanitize Namespace (8Ch) with @dw10; the full status */
+static uint16_t kq_sanitize(FemuCtrlState *c, uint8_t opc, uint32_t dw10)
+{
+    NvmeCmd cmd = { 0 };
+
+    cmd.opcode = opc;
+    cmd.nsid = cpu_to_le32(opc == FEMU_ADM_SANITIZE_NS ? 1 : 0);
+    cmd.cdw10 = cpu_to_le32(dw10);
+    return femu_admin(c, &cmd);
+}
+
+/*
+ * KPIO SSC 5.9 choice b: Sanitize is supported, and fails with Access
+ * Denied while the KPIO SP is owned (SIIS 10.1.4, Table 25).
+ *   SP Inactive: a block erase runs and the data reads as zeros
+ *   SP owned:    block erase, crypto erase and Sanitize Namespace each
+ *                fail with 86h and DNR, and the keyed data stays
+ */
+void femu_test_kpio_sanitize(void *obj, void *data, QGuestAllocator *alloc)
+{
+    QFemu *femu = obj;
+    QTestState *qts = femu->dev.bus->qts;
+    FemuCtrlState c = { 0 };
+    uint64_t buf = guest_alloc(alloc, 8192);
+    uint64_t io = guest_alloc(alloc, FEMU_DATA_SIZE);
+    uint8_t a[FEMU_DATA_SIZE];
+    NvmeIdCtrl id;
+    uint32_t tsn;
+
+    kq_msid = "FEMU-MSID-kpio-z";
+    femu_enable(&c, &femu->dev, alloc);
+    femu_create_io_queues(&c);
+    g_assert_cmphex(femu_identify(&c, 0, 1, 0, buf), ==, 0);
+    qtest_memread(qts, buf, &id, sizeof(id));
+    g_assert_cmphex(le32_to_cpu(id.sanicap), !=, 0);
+
+    /* Inactive: the sanitize runs */
+    qtest_memset(qts, io, 0x37, FEMU_DATA_SIZE);
+    g_assert_cmphex(kq_io(&c, NVME_CMD_WRITE, 64, io, 0, 0), ==, 0);
+    g_assert_cmphex(kq_sanitize(&c, FEMU_ADM_SANITIZE, 0x2), ==, 0);
+    g_assert_cmphex(femu_sstat(&c, buf, NULL) & 7, ==, 1);
+    qtest_memset(qts, io, 0x5A, FEMU_DATA_SIZE);
+    g_assert_cmphex(kq_io(&c, NVME_CMD_READ, 64, io, 0, 0), ==, 0);
+    qtest_memread(qts, io, a, sizeof(a));
+    g_assert_true(kq_all(a, 0));
+
+    /* owned: every sanitize fails and changes nothing */
+    kq_own(&c, qts, buf, 4);
+    kq_kek1(&c, qts, buf);
+    g_assert_cmphex(kq_mek(&c, qts, buf, 1, 1, 0x11), ==, 0);
+    kq_fill(&c, qts, io, 64, 1, 0x41);
+    g_assert_cmphex(kq_sanitize(&c, FEMU_ADM_SANITIZE, 0x2), ==,
+                    NVME_ACCESS_DENIED | NVME_DNR);
+    g_assert_cmphex(kq_sanitize(&c, FEMU_ADM_SANITIZE, 0x4), ==,
+                    NVME_ACCESS_DENIED | NVME_DNR);
+    g_assert_cmphex(kq_sanitize(&c, FEMU_ADM_SANITIZE_NS, 0x4), ==,
+                    NVME_ACCESS_DENIED | NVME_DNR);
+    /* Exit Failure Mode too: choice b has no SANACT exception */
+    g_assert_cmphex(kq_sanitize(&c, FEMU_ADM_SANITIZE, 0x1), ==,
+                    NVME_ACCESS_DENIED | NVME_DNR);
+    g_assert_cmphex(kq_sanitize(&c, FEMU_ADM_SANITIZE_NS, 0x1), ==,
+                    NVME_ACCESS_DENIED | NVME_DNR);
+    kq_get(&c, qts, io, 64, 1, a);
+    g_assert_true(kq_all(a, 0x41));
+    /* the SP owns the device, not the namespace: Managed False refuses too */
+    tsn = kq_admin1(&c, qts, buf);
+    g_assert_cmpuint(kq_kta(&c, qts, buf, tsn, KQ_KTA_MANAGED, 0), ==, 0);
+    femu_opal_eos(&c, qts, buf, tsn);
+    g_assert_cmphex(kq_sanitize(&c, FEMU_ADM_SANITIZE, 0x2), ==,
+                    NVME_ACCESS_DENIED | NVME_DNR);
+    g_assert_cmphex(kq_sanitize(&c, FEMU_ADM_SANITIZE_NS, 0x4), ==,
+                    NVME_ACCESS_DENIED | NVME_DNR);
+    /* SANICAP still reports Sanitize */
+    g_assert_cmphex(femu_identify(&c, 0, 1, 0, buf), ==, 0);
+    qtest_memread(qts, buf, &id, sizeof(id));
+    g_assert_cmphex(le32_to_cpu(id.sanicap), !=, 0);
     qos_invalidate_command_line();
 }

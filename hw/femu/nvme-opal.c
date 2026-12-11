@@ -516,8 +516,14 @@ bool femu_opal_format_ok(FemuCtrl *n)
            femu_opal_access(&v, FEMU_OPAL_OP_WRITE, 0, nsze) != FEMU_OPAL_DENY;
 }
 
-/* Sanitize is refused while the Locking SP is active (SIIS 6.7.4) */
+/*
+ * Sanitize is refused while the Locking SP is active (SIIS 6.7.4), and
+ * while the KPIO SP is owned (KPIO 5.9 choice b, SIIS 10.1.4). An
+ * Inactive KPIO SP has no key id on any block: a Managed change and a
+ * Revert remove the data and the ids, so a sanitize has none to clear.
+ */
 bool femu_opal_owned(FemuCtrl *n)
 {
-    return n->opal_view && n->opal_view->enabled;
+    return (n->opal_view && n->opal_view->enabled) ||
+           (n->kpio && femu_opal_kpio_owned(n->opal_tper));
 }

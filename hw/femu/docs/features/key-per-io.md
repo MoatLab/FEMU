@@ -77,7 +77,7 @@ another key reports a Compare Failure.
 | Identify Namespace byte 81 | KPIOSNS set; KPIOENS while Managed |
 | Identify CNS 08h bytes 15 to 17 | KPIOS byte; MAXKT while Managed |
 | ONCS | Copy and Write Uncorrectable off |
-| Sanitize | not supported (SANICAP 0) |
+| Sanitize | Access Denied (86h, DNR) while the KPIO SP is owned |
 | Format NVM | SES 2h refused while Managed; SES 0h and 1h keep the MEKs |
 
 ## Resets
@@ -110,13 +110,30 @@ FEMU refuses `kpio=on` with each of these:
 
 - `x-opal`, a femu-subsys or CXL.
 - A mode other than NoSSD, or more than one namespace.
-- Metadata, PI, `ns_mgmt`, `power_loss`, `sanitize_ns` or `ns_wp`.
-- `fused_cw`, `sanitize_ops` or `streams`.
+- Metadata, PI, `ns_mgmt`, `power_loss` or `ns_wp`.
+- `fused_cw` or `streams`.
 
 FEMU keeps 8 bytes of key id for each block. `mem_limit` counts these
 bytes, so a device of 64 GiB with 512 B blocks needs 1 GiB more. Set
 `mem_limit` for a large device: Linux can grant the memory at start and
 stop QEMU later, when Managed keys zero the whole namespace.
+
+## Sanitize
+
+FEMU takes choice b of KPIO 5.9: it supports Sanitize and fails it
+while the KPIO SP is owned.
+
+```
+ Sanitize (84h) or Sanitize Namespace (8Ch)
+   KPIO SP Manufactured --> Access Denied (SCT 2h, SC 86h), DNR
+                            every SANACT, Managed True or False
+   KPIO SP Inactive     --> runs as on NoSSD
+```
+
+KPIO 5.9 names the Sanitize command only. FEMU also refuses Sanitize
+Namespace while the SP is owned. An Inactive SP has no key id on any
+block, because a Managed change and a Revert remove the data and the
+ids. `sanitize_ops` and `sanitize_ns` work with `kpio=on`.
 
 ## persist_file
 

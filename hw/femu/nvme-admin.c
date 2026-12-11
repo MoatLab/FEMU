@@ -1296,9 +1296,10 @@ bool nvme_can_sanitize(FemuCtrl *n)
 {
     /*
      * A sanitize would erase the medium behind its CXL cache. Key Per I/O
-     * takes choice a) of KPIO SSC 5.9: no Sanitize at all.
+     * takes choice b) of KPIO SSC 5.9: Sanitize fails while the SP is
+     * owned (femu_opal_owned()).
      */
-    if (n->cxl_dev || n->kpio) {
+    if (n->cxl_dev) {
         return false;
     }
     for (int i = 0; i < n->namespace_limit; i++) {
@@ -4823,7 +4824,7 @@ static uint16_t nvme_sanitize(FemuCtrl *n, NvmeCmd *cmd)
     if (!nvme_can_sanitize(n)) {
         return NVME_INVALID_OPCODE | NVME_DNR;
     }
-    /* x-opal: refused while the Locking SP is active (SIIS 6.7.4) */
+    /* refused while the Locking SP or the KPIO SP is owned */
     if (femu_opal_owned(n)) {
         return NVME_ACCESS_DENIED | NVME_DNR;
     }

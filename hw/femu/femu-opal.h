@@ -468,6 +468,8 @@ void femu_opal_enc_bytes(FemuOpalEnc *e, const void *p, uint32_t len);
 void femu_opal_enc_uid(FemuOpalEnc *e, uint64_t uid);
 void femu_opal_enc_ctrl(FemuOpalEnc *e, uint8_t tok);
 
+/* true while the committed KPIO SP is Manufactured (owned) */
+bool femu_opal_kpio_owned(const FemuOpal *o);
 /*
  * The committed SP tables and the KEKs of a Key Per I/O TPer, appended to
  * @out for persist_file. MEK slots, sessions and Tries are not saved.

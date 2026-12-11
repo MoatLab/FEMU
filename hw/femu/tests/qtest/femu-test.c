@@ -3374,6 +3374,11 @@ static void femu_register_nodes(void)
         .edge.extra_device_opts = "kpio=on,kpio_tags=8,serial=kpio-x,id=kpx",
     });
     qos_add_test("kpio-persist", "femu", femu_test_kpio_persist, NULL);
+    qos_add_test("kpio-sanitize", "femu", femu_test_kpio_sanitize,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts = "kpio=on,kpio_tags=8,serial=kpio-z,"
+                                  "sanitize_ops=on,sanitize_ns=on",
+    });
     qos_add_test("kpio-state", "femu", femu_test_kpio_state,
                  &(QOSGraphTestOptions) {
         .edge.extra_device_opts = "kpio=on,kpio_tags=8,serial=kpio-s,sgl=on",

@@ -482,9 +482,9 @@ static const FemuPropDesc femu_ctrl_descs[] = {
       "TCG Key Per I/O SSC 1.00 on one NoSSD namespace: the KPIO SP, MEKs "
       "by KMIP 2.1 Import over Security Protocol 03h, Clear MEK, and Read, "
       "Write, Write Zeroes, Compare and Verify with a key tag (CETYPE 1h); "
-      "turns off Copy, Write Uncorrectable and Sanitize; refused with "
-      "x-opal, a femu-subsys, CXL, metadata, PI, streams, fused_cw or "
-      "sanitize_ops; mem_limit counts 8 bytes of key id per block; "
+      "turns off Copy and Write Uncorrectable; Sanitize fails while the "
+      "KPIO SP is owned; refused with x-opal, a femu-subsys, CXL, metadata, "
+      "PI, streams or fused_cw; mem_limit counts 8 bytes of key id per block; "
       "persist_file keeps the SP tables, KEKs and key ids "
       "([Key Per I/O](../features/key-per-io.md)); off (default)" },
     { "kpio_tags",

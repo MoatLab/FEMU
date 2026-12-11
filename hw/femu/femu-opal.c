@@ -368,6 +368,13 @@ static const FemuOpalSp *committed(const FemuOpal *o)
     return o->s.open && o->s.txn ? &o->s.txn_sp : &o->sp;
 }
 
+/* the committed KPIO SP is owned: Sanitize fails (KPIO 5.9) */
+bool femu_opal_kpio_owned(const FemuOpal *o)
+{
+    return o->cfg.kpio &&
+           committed(o)->kpio.life == FEMU_OPAL_LIFE_MANUFACTURED;
+}
+
 /* the Locking feature bits of Level 0 (Opal 3.1.1.3) */
 static uint8_t level0_locking(const FemuOpal *o)
 {
