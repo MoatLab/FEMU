@@ -1496,3 +1496,133 @@ void femu_test_spdm_nvme_exchange(void *obj, void *data,
         sp_fake_free(f[i]);
     }
 }
+
+/* CC.EN 1 to 0, then enable again with fresh queues */
+static void sp_nvme_cycle(SpNvme *t, int i)
+{
+    femu_disable(&t->c[i]);
+    memset(&t->c[i], 0, sizeof(t->c[i]));
+    femu_enable(&t->c[i], t->pdev[i], &t->al);
+}
+
+/* a Message to ConnectionID @cid and its reply; the session byte */
+static int sp_nvme_msg(SpNvme *t, int i, int cid, uint8_t code)
+{
+    uint8_t m[4] = { 0x12, code, 0, 0 };
+
+    qtest_memwrite(t->qts, t->buf, m, sizeof(m));
+    g_assert_cmphex(sp_sec(&t->c[i], true, 0xe8, SP_SPSP(SP_OP_MSG, cid), 0,
+                           t->buf, 4), ==, 0);
+    g_assert_cmphex(sp_sec(&t->c[i], false, 0xe8, SP_SPSP(SP_OP_MSG, cid), 0,
+                           t->buf, 64), ==, 0);
+    qtest_memread(t->qts, t->buf, m, sizeof(m));
+    return m[2];
+}
+
+/*
+ * spdm-nvme-reset: with four ConnectionIDs, a CC.EN 1 to 0 after traffic
+ * on ConnectionID 3 sends one GET_VERSION there and none on 0 to 2; the
+ * session ends. A second CC.EN reset with no traffic sends nothing. A
+ * machine reset after traffic on ConnectionID 0 sends one GET_VERSION
+ * there. The guest never sees a VERSION reply.
+ */
+void femu_test_spdm_nvme_reset(void *obj, void *data, QGuestAllocator *alloc)
+{
+    SpFake *f[3] = { sp_fake_new(), sp_fake_new(), sp_fake_new() };
+    SpNvme t;
+
+    sp_set(f[0], &f[0]->max_cid, 3);
+    sp_nvme_start(&t, f);
+    for (int c = 0; c < 4; c++) {
+        g_assert_cmpint(sp_get(f[0], &f[0]->cid_versions[c]), ==, 1);
+    }
+    /* KEY_EXCHANGE (E4h) opens the session of the fake */
+    g_assert_cmpint(sp_nvme_msg(&t, 0, 3, 0xe4), ==, 1);
+    sp_nvme_cycle(&t, 0);
+    g_assert_cmpint(sp_get(f[0], &f[0]->cid_versions[3]), ==, 2);
+    for (int c = 0; c < 3; c++) {
+        g_assert_cmpint(sp_get(f[0], &f[0]->cid_versions[c]), ==, 1);
+    }
+    g_assert_cmpint(sp_get(f[0], &f[0]->session), ==, 0);
+    /* the next Message sees no session, and no VERSION waits for it */
+    g_assert_cmpint(sp_nvme_msg(&t, 0, 3, 0x81), ==, 0);
+    g_assert_cmpint(sp_get(f[0], &f[0]->versions), ==, 5);
+
+    /* traffic since the reset: one more; then an idle reset sends none */
+    sp_nvme_cycle(&t, 0);
+    g_assert_cmpint(sp_get(f[0], &f[0]->versions), ==, 6);
+    sp_nvme_cycle(&t, 0);
+    g_assert_cmpint(sp_get(f[0], &f[0]->versions), ==, 6);
+
+    /* a machine reset after traffic on ConnectionID 0 */
+    g_assert_cmpint(sp_nvme_msg(&t, 0, 0, 0xe4), ==, 1);
+    qtest_qmp_assert_success(t.qts, "{'execute':'system_reset'}");
+    qtest_qmp_eventwait(t.qts, "RESET");
+    g_assert_cmpint(sp_get(f[0], &f[0]->cid_versions[0]), ==, 2);
+    g_assert_cmpint(sp_get(f[0], &f[0]->versions), ==, 7);
+    g_assert_cmpint(sp_get(f[0], &f[0]->session), ==, 0);
+    for (int i = 0; i < 4; i++) {
+        g_free(t.pdev[i]);
+    }
+    qpci_free_pc(t.bus);
+    alloc_destroy(&t.al);
+    qtest_quit(t.qts);
+    for (int i = 0; i < 3; i++) {
+        sp_fake_free(f[i]);
+    }
+}
+
+/*
+ * spdm-nvme-reset-failure: a VERSION reply with no entries at a CC.EN
+ * reset fails the endpoint, and the NVMe reset still ends. A peer that
+ * stalls at a reset holds it no longer than the deadline. A peer that
+ * stalls on a Security Send gets Internal Error at the deadline. In each
+ * case later E8h commands fail at once, nothing reconnects, and the
+ * controllers with their own responders still work.
+ */
+void femu_test_spdm_nvme_reset_fail(void *obj, void *data,
+                                    QGuestAllocator *alloc)
+{
+    static const int modes[] = { SP_S_BADVER, SP_S_STALL, -1 };
+
+    for (int i = 0; i < ARRAY_SIZE(modes); i++) {
+        SpFake *f[3] = { sp_fake_new(), sp_fake_new(), sp_fake_new() };
+        SpNvme t;
+        int64_t t0;
+        uint16_t st;
+
+        sp_nvme_start(&t, f);
+        if (modes[i] >= 0) {
+            g_assert_cmpint(sp_nvme_msg(&t, 0, 0, 0xe4), ==, 1);
+            sp_set(f[0], &f[0]->smode, modes[i]);
+            t0 = g_get_monotonic_time();
+            sp_nvme_cycle(&t, 0);
+        } else {
+            sp_set(f[0], &f[0]->smode, SP_S_STALL);
+            t0 = g_get_monotonic_time();
+            st = sp_sec(&t.c[0], true, 0xe8, SP_SPSP(SP_OP_MSG, 0), 0, t.buf,
+                        4);
+            g_assert_cmphex(st, ==, SP_INTERNAL);
+        }
+        g_test_message("case %d: %" PRId64 " ms", i,
+                       (g_get_monotonic_time() - t0) / 1000);
+        g_assert_cmpint(g_get_monotonic_time() - t0, <,
+                        (SP_TIMEOUT_MS + 500) * 1000);
+        sp_wait_for(f[0], &f[0]->eofs, 1);
+        t0 = g_get_monotonic_time();
+        g_assert_cmphex(sp_sec(&t.c[0], true, 0xe8, SP_SPSP(SP_OP_MSG, 0), 0,
+                               t.buf, 4), ==, SP_INTERNAL);
+        g_assert_cmphex(sp_sec(&t.c[0], false, 0xe8, SP_SPSP(SP_OP_MSG, 0),
+                               0, t.buf, 64), ==, SP_INTERNAL);
+        g_assert_cmpint(g_get_monotonic_time() - t0, <,
+                        SP_TIMEOUT_MS / 2 * 1000);
+        g_assert_cmpint(sp_get(f[0], &f[0]->accepts), ==, 1);
+        /* the NVMe side and the other endpoints still work */
+        g_assert_cmphex(femu_identify(&t.c[0], 0, 1, 0, t.buf), ==, 0);
+        g_assert_cmpint(sp_nvme_msg(&t, 1, 0, 0x81), ==, 0);
+        sp_nvme_stop(&t);
+        for (int k = 0; k < 3; k++) {
+            sp_fake_free(f[k]);
+        }
+    }
+}

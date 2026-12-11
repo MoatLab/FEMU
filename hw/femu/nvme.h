@@ -4421,6 +4421,7 @@ bool femu_spdm_check(FemuCtrl *n, Error **errp);
 bool femu_spdm_init(FemuCtrl *n, uint16_t offset, Error **errp);
 void femu_spdm_exit(FemuCtrl *n);
 void femu_spdm_reset(FemuCtrl *n);
+void femu_spdm_ctrl_reset(FemuCtrl *n);
 bool femu_spdm_nvme(const FemuCtrl *n);
 uint16_t femu_spdm_nvme_send(FemuCtrl *n, uint16_t spsp, const uint8_t *data,
                              uint32_t len);

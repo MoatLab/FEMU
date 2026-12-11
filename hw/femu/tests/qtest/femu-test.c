@@ -3412,6 +3412,9 @@ static void femu_register_nodes(void)
     qos_add_test("spdm-doe-lifecycle", "femu", femu_test_spdm_lifecycle, NULL);
     qos_add_test("spdm-nvme-probe", "femu", femu_test_spdm_nvme_probe, NULL);
     qos_add_test("spdm-nvme-caps", "femu", femu_test_spdm_nvme_caps, NULL);
+    qos_add_test("spdm-nvme-reset", "femu", femu_test_spdm_nvme_reset, NULL);
+    qos_add_test("spdm-nvme-reset-failure", "femu",
+                 femu_test_spdm_nvme_reset_fail, NULL);
     qos_add_test("spdm-nvme-exchange", "femu", femu_test_spdm_nvme_exchange,
                  NULL);
     qos_add_test("spdm-nvme-lifecycle", "femu", femu_test_spdm_nvme_lifecycle,

@@ -695,6 +695,23 @@ void femu_spdm_reset(FemuCtrl *n)
     }
 }
 
+/**
+ * femu_spdm_ctrl_reset - an NVMe Controller Level Reset (CC.EN 1 to 0)
+ * @n: the controller
+ *
+ * With spdm_trans=nvme, the reset ends the SPDM sessions of each
+ * ConnectionID with traffic. DOE is a PCI function feature, so its
+ * sessions live on.
+ */
+void femu_spdm_ctrl_reset(FemuCtrl *n)
+{
+    FemuSpdm *s = n->spdm;
+
+    if (s && !s->doe && s->dirty && !s->failed) {
+        femu_spdm_get_version(s, false);
+    }
+}
+
 bool femu_spdm_nvme(const FemuCtrl *n)
 {
     return n->spdm_port &&

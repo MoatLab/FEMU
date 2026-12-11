@@ -1375,6 +1375,8 @@ static void nvme_write_bar(FemuCtrl *n, hwaddr offset, uint64_t data, unsigned s
             n->clr_ms = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
             femu_fw_reset(n);
             femu_pel_reset(n);
+            /* the E8h SPDM sessions end; the DOE ones live on */
+            femu_spdm_ctrl_reset(n);
             n->bar.cc = data;
         } else if (!NVME_CC_EN(data)) {
             /* the other fields are the host's to set while disabled */
