@@ -1277,3 +1277,222 @@ void femu_test_spdm_nvme_lifecycle(void *obj, void *data,
     qtest_quit(qts);
     sp_fake_free(f);
 }
+
+/* Security Send (81h) or Receive (82h); the status with DNR */
+static uint16_t sp_sec(FemuCtrlState *c, bool send, uint8_t secp,
+                       uint16_t spsp, uint8_t nssf, uint64_t buf,
+                       uint32_t len)
+{
+    NvmeCmd cmd = { 0 };
+
+    cmd.opcode = send ? 0x81 : 0x82;
+    cmd.dptr.prp1 = cpu_to_le64(buf);
+    cmd.cdw10 = cpu_to_le32((uint32_t)secp << 24 | spsp << 8 | nssf);
+    cmd.cdw11 = cpu_to_le32(len);
+    return femu_admin(c, &cmd) & 0xc7ff;
+}
+
+/* storage SPSP: operation in bits 7:2, ConnectionID in bits 1:0 */
+#define SP_SPSP(op, cid)    ((op) << 2 | (cid))
+#define SP_OP_DISC          1
+#define SP_OP_MSG           5
+#define SP_INVALID_FIELD    0x4002
+#define SP_INTERNAL         0x4006
+#define SP_INVALID_OPCODE   0x4001
+
+typedef struct SpNvme {
+    QTestState *qts;
+    QGuestAllocator al;
+    QPCIBus *bus;
+    QPCIDevice *pdev[4];
+    FemuCtrlState c[4];
+    uint64_t buf;
+} SpNvme;
+
+/*
+ * A pc machine with four controllers at slots 4 to 7: spdm_trans=nvme
+ * alone, with x-opal, with kpio, and one with no SPDM.
+ */
+static void sp_nvme_start(SpNvme *t, SpFake **f)
+{
+    t->qts = qtest_initf(
+        "-machine pc -m 256M "
+        "-device femu,addr=04.0,femu_mode=1,devsz_mb=16,spdm_port=%u,"
+        "spdm_trans=nvme,x-spdm-timeout-ms=%d "
+        "-device femu,addr=05.0,femu_mode=2,devsz_mb=16,x-opal=on,"
+        "spdm_port=%u,spdm_trans=nvme "
+        "-device femu,addr=06.0,femu_mode=2,devsz_mb=16,kpio=on,"
+        "serial=sp-kpio,spdm_port=%u,spdm_trans=nvme "
+        "-device femu,addr=07.0,femu_mode=1,devsz_mb=16",
+        f[0]->port, SP_TIMEOUT_MS, f[1]->port, f[2]->port);
+    pc_alloc_init(&t->al, t->qts, ALLOC_NO_FLAGS);
+    t->bus = qpci_new_pc(t->qts, &t->al);
+    for (int i = 0; i < 4; i++) {
+        t->pdev[i] = qpci_device_find(t->bus, QPCI_DEVFN(4 + i, 0));
+        g_assert_nonnull(t->pdev[i]);
+        femu_enable(&t->c[i], t->pdev[i], &t->al);
+    }
+    t->buf = guest_alloc(&t->al, 8192);
+    t->buf = QEMU_ALIGN_UP(t->buf, 4096);
+}
+
+static void sp_nvme_stop(SpNvme *t)
+{
+    for (int i = 0; i < 4; i++) {
+        femu_disable(&t->c[i]);
+        g_free(t->pdev[i]);
+    }
+    qpci_free_pc(t->bus);
+    alloc_destroy(&t->al);
+    qtest_quit(t->qts);
+}
+
+/*
+ * spdm-nvme-caps: Identify OACS bit 0 and the Commands Supported and
+ * Effects entries of 81h and 82h are set with spdm_trans=nvme, also with
+ * no TPer, and clear on a controller with no SPDM, which refuses the
+ * commands as Invalid Opcode. Protocol 00h lists 00h E8h, 00h 01h 02h
+ * E8h with x-opal, and 00h 01h 02h 03h E8h with kpio. With no TPer, the
+ * certificate query returns zeros and a Send of 00h is Invalid Field.
+ */
+void femu_test_spdm_nvme_caps(void *obj, void *data, QGuestAllocator *alloc)
+{
+    static const uint8_t want[3][6] = {
+        { 2, 0x00, 0xe8 },
+        { 4, 0x00, 0x01, 0x02, 0xe8 },
+        { 5, 0x00, 0x01, 0x02, 0x03, 0xe8 },
+    };
+    SpFake *f[3] = { sp_fake_new(), sp_fake_new(), sp_fake_new() };
+    SpNvme t;
+    uint8_t d[4096];
+
+    sp_nvme_start(&t, f);
+    for (int i = 0; i < 4; i++) {
+        bool on = i < 3;
+        uint32_t cse;
+
+        g_assert_cmphex(femu_identify(&t.c[i], 0, 1, 0, t.buf), ==, 0);
+        qtest_memread(t.qts, t.buf + 256, d, 2);
+        g_assert_cmphex(d[0] & 1, ==, on);
+        g_assert_cmphex(femu_get_log(&t.c[i], 0x05, t.buf, 4096, 0), ==, 0);
+        qtest_memread(t.qts, t.buf, d, 4096);
+        for (int op = 0x81; op <= 0x82; op++) {
+            cse = ldl_le_p(&d[4 * op]);
+            g_assert_cmphex(cse & 1, ==, on);
+        }
+        if (!on) {
+            g_assert_cmphex(sp_sec(&t.c[i], false, 0, 0, 0, t.buf, 64), ==,
+                            SP_INVALID_OPCODE);
+            continue;
+        }
+        qtest_memset(t.qts, t.buf, 0xa5, 64);
+        g_assert_cmphex(sp_sec(&t.c[i], false, 0, 0, 0, t.buf, 64), ==, 0);
+        qtest_memread(t.qts, t.buf, d, 64);
+        g_assert_cmphex(d[6] << 8 | d[7], ==, want[i][0]);
+        g_assert_cmpmem(&d[8], want[i][0], &want[i][1], want[i][0]);
+        for (int k = 8 + want[i][0]; k < 64; k++) {
+            g_assert_cmphex(d[k], ==, 0);
+        }
+    }
+    /* no TPer: certificate query is empty; a Send of 00h is refused */
+    qtest_memset(t.qts, t.buf, 0xa5, 16);
+    g_assert_cmphex(sp_sec(&t.c[0], false, 0, 1, 0, t.buf, 16), ==, 0);
+    qtest_memread(t.qts, t.buf, d, 16);
+    for (int k = 0; k < 16; k++) {
+        g_assert_cmphex(d[k], ==, 0);
+    }
+    g_assert_cmphex(sp_sec(&t.c[0], true, 0, 0, 0, t.buf, 16), ==,
+                    SP_INVALID_FIELD);
+    /* E8h on a controller with no SPDM: Invalid Opcode; none reach a peer */
+    g_assert_cmphex(sp_sec(&t.c[3], true, 0xe8, SP_SPSP(SP_OP_MSG, 0), 0,
+                           t.buf, 4), ==, SP_INVALID_OPCODE);
+    for (int i = 0; i < 3; i++) {
+        g_assert_cmpint(sp_get(f[i], &f[i]->requests), ==, 0);
+    }
+    sp_nvme_stop(&t);
+    for (int i = 0; i < 3; i++) {
+        sp_fake_free(f[i]);
+    }
+}
+
+/*
+ * spdm-nvme-exchange: a Security Send of E8h reaches the responder with
+ * all 16 SPSP bits, and NSSF is not checked. The Receive gets the reply
+ * and zeros after it. A Discovery Receive with AL 8 gets the first 8
+ * bytes. An error ACK comes back as its status and keeps the endpoint.
+ * A Send past the socket frame is Invalid Field and reaches no peer. A
+ * Message reply longer than AL fails the endpoint for good.
+ */
+void femu_test_spdm_nvme_exchange(void *obj, void *data,
+                                  QGuestAllocator *alloc)
+{
+    static const uint8_t caps[4] = { 0x12, 0xe1, 0x00, 0x00 };
+    SpFake *f[3] = { sp_fake_new(), sp_fake_new(), sp_fake_new() };
+    SpNvme t;
+    FemuCtrlState *c;
+    uint8_t d[64];
+
+    sp_nvme_start(&t, f);
+    c = &t.c[0];
+
+    qtest_memwrite(t.qts, t.buf, caps, sizeof(caps));
+    g_assert_cmphex(sp_sec(c, true, 0xe8, SP_SPSP(SP_OP_MSG, 0), 0, t.buf,
+                           4), ==, 0);
+    g_assert_cmpint(sp_get(f[0], &f[0]->requests), ==, 1);
+    g_assert_cmphex(sp_get(f[0], &f[0]->last_spsp), ==, 0x14);
+    qtest_memset(t.qts, t.buf, 0xa5, sizeof(d));
+    g_assert_cmphex(sp_sec(c, false, 0xe8, SP_SPSP(SP_OP_MSG, 0), 0, t.buf,
+                           sizeof(d)), ==, 0);
+    qtest_memread(t.qts, t.buf, d, sizeof(d));
+    g_assert_cmphex(d[0], ==, 0x12);
+    g_assert_cmphex(d[1], ==, 0x61);
+    g_assert_cmphex(d[3], ==, 1);
+    for (int k = 4; k < sizeof(d); k++) {
+        g_assert_cmphex(d[k], ==, 0);
+    }
+
+    /* reserved SPSP1 bits go out; NSSF is not checked */
+    g_assert_cmphex(sp_sec(c, true, 0xe8, 0x0200 | SP_SPSP(SP_OP_MSG, 0),
+                           0x7f, t.buf, 4), ==, 0);
+    g_assert_cmphex(sp_get(f[0], &f[0]->last_spsp), ==, 0x0214);
+    g_assert_cmphex(sp_sec(c, false, 0xe8, SP_SPSP(SP_OP_MSG, 0), 0, t.buf,
+                           sizeof(d)), ==, 0);
+
+    /* Discovery with AL 8: the first 8 bytes */
+    qtest_memset(t.qts, t.buf, 0xa5, 16);
+    g_assert_cmphex(sp_sec(c, false, 0xe8, SP_SPSP(SP_OP_DISC, 0), 0, t.buf,
+                           8), ==, 0);
+    qtest_memread(t.qts, t.buf, d, 16);
+    g_assert_cmphex(d[0], ==, 32);
+    g_assert_cmphex(d[3], ==, 0x10);
+    g_assert_cmphex(d[8], ==, 0xa5);
+
+    /* no reply waits: the error ACK comes back, the endpoint stays */
+    g_assert_cmphex(sp_sec(c, false, 0xe8, SP_SPSP(SP_OP_MSG, 0), 0, t.buf,
+                           sizeof(d)), ==, SP_INVALID_FIELD);
+
+    /* past the socket frame: refused in FEMU */
+    g_assert_cmphex(sp_sec(c, true, 0xe8, SP_SPSP(SP_OP_MSG, 0), 0, t.buf,
+                           0x1200 - 6), ==, SP_INVALID_FIELD);
+    g_assert_cmpint(sp_get(f[0], &f[0]->requests), ==, 2);
+
+    /* a 4-byte Message reply into AL 2: the endpoint fails */
+    g_assert_cmphex(sp_sec(c, true, 0xe8, SP_SPSP(SP_OP_MSG, 0), 0, t.buf,
+                           4), ==, 0);
+    g_assert_cmphex(sp_sec(c, false, 0xe8, SP_SPSP(SP_OP_MSG, 0), 0, t.buf,
+                           2), ==, SP_INTERNAL);
+    sp_wait_for(f[0], &f[0]->eofs, 1);
+    g_assert_cmphex(sp_sec(c, true, 0xe8, SP_SPSP(SP_OP_MSG, 0), 0, t.buf,
+                           4), ==, SP_INTERNAL);
+    g_assert_cmpint(sp_get(f[0], &f[0]->requests), ==, 3);
+    g_assert_cmpint(sp_get(f[0], &f[0]->accepts), ==, 1);
+
+    /* the other controllers still work */
+    g_assert_cmphex(sp_sec(&t.c[1], true, 0xe8, SP_SPSP(SP_OP_MSG, 0), 0,
+                           t.buf, 4), ==, 0);
+    g_assert_cmpint(sp_get(f[1], &f[1]->requests), ==, 1);
+    sp_nvme_stop(&t);
+    for (int i = 0; i < 3; i++) {
+        sp_fake_free(f[i]);
+    }
+}

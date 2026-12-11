@@ -693,6 +693,33 @@ static uint16_t dma_copy_fill(FemuCtrl *n, QEMUSGList *qsg, QEMUIOVector *iov,
     return status;
 }
 
+/**
+ * dma_fill_mapped - copy @len bytes into a mapping, then zeros to @xfer
+ * @n: the controller
+ * @qsg: @iov: a mapping of nvme_map_prp() for @xfer bytes
+ * @ptr: the data
+ * @len: the data length; bytes past @xfer are not copied
+ * @xfer: the mapped length
+ *
+ * The caller maps first and fills later, so a bad PRP list fails before
+ * the data is made. The mapping is released.
+ */
+uint16_t dma_fill_mapped(FemuCtrl *n, QEMUSGList *qsg, QEMUIOVector *iov,
+                         const uint8_t *ptr, uint32_t len, uint32_t xfer)
+{
+    return dma_copy_fill(n, qsg, iov, ptr, MIN(len, xfer), xfer);
+}
+
+/* release a mapping of nvme_map_prp() that moved no data */
+void dma_unmap(QEMUSGList *qsg, QEMUIOVector *iov)
+{
+    if (qsg->nsg == 0) {
+        qemu_iovec_destroy(iov);
+    } else {
+        qemu_sglist_destroy(qsg);
+    }
+}
+
 uint16_t dma_write_prp(FemuCtrl *n, uint8_t *ptr, uint32_t len, uint64_t prp1,
                        uint64_t prp2)
 {

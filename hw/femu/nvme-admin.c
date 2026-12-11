@@ -6506,6 +6506,95 @@ static uint16_t nvme_security_status(FemuOpalIf r)
     }
 }
 
+/* SPDM over the storage binding, DSP0286 */
+#define FEMU_SPDM_SECP      0xe8
+
+/*
+ * Protocol E8h, DSP0286 7.1.2: the command goes to the SPDM responder
+ * and never to the TPer, so no TCG response is lost or paused. NSSF and
+ * NSID are reserved and not checked; SPSP goes out with all 16 bits. A
+ * Receive maps the host buffer first, so a bad PRP list fails before
+ * the responder gives up its reply; the rest of the buffer gets zeros.
+ */
+static uint16_t nvme_security_spdm(FemuCtrl *n, NvmeCmd *cmd, bool send)
+{
+    uint32_t dw10 = le32_to_cpu(cmd->cdw10);
+    uint16_t spsp = (dw10 >> 8) & 0xffff;
+    uint32_t len = le32_to_cpu(cmd->cdw11);
+    uint64_t prp1 = le64_to_cpu(cmd->dptr.prp1);
+    uint64_t prp2 = le64_to_cpu(cmd->dptr.prp2);
+    const uint8_t *data;
+    uint32_t dlen;
+    QEMUSGList qsg;
+    QEMUIOVector iov;
+    uint16_t status;
+
+    if (!femu_spdm_nvme(n)) {
+        return NVME_INVALID_FIELD | NVME_DNR;
+    }
+    if (send) {
+        g_autofree uint8_t *buf = g_malloc0(MAX(len, 1));
+
+        if (len) {
+            status = dma_write_prp(n, buf, len, prp1, prp2);
+            if (status) {
+                return status;
+            }
+        }
+        return femu_spdm_nvme_send(n, spsp, buf, len);
+    }
+    if (len) {
+        status = nvme_map_prp(&qsg, &iov, prp1, prp2, len, n);
+        if (status) {
+            return status;
+        }
+    }
+    status = femu_spdm_nvme_recv(n, spsp, len, &data, &dlen);
+    if (!len) {
+        return status;
+    }
+    if (status) {
+        dma_unmap(&qsg, &iov);
+        return status;
+    }
+    return dma_fill_mapped(n, &qsg, &iov, data, dlen, len);
+}
+
+/*
+ * Protocol 00h with spdm_trans=nvme (SPC-5 7.7.1): the list adds E8h to
+ * the TPer protocols, in order. With no TPer, the certificate query
+ * (SPSP 0001h) returns a zero length. A Send is refused.
+ */
+static uint16_t nvme_security_info(FemuCtrl *n, NvmeCmd *cmd, bool send)
+{
+    uint32_t dw10 = le32_to_cpu(cmd->cdw10);
+    uint16_t spsp = (dw10 >> 8) & 0xffff;
+    uint32_t len = le32_to_cpu(cmd->cdw11);
+    uint64_t prp1 = le64_to_cpu(cmd->dptr.prp1);
+    uint64_t prp2 = le64_to_cpu(cmd->dptr.prp2);
+    uint8_t l[16] = { 0 };
+    int k = 8;
+
+    if (send || spsp > 1) {
+        return NVME_INVALID_FIELD | NVME_DNR;
+    }
+    if (spsp == 0) {
+        l[k++] = 0x00;
+        if (n->opal_tper) {
+            l[k++] = 0x01;
+            l[k++] = 0x02;
+        }
+        if (n->kpio) {
+            l[k++] = 0x03;
+        }
+        l[k++] = FEMU_SPDM_SECP;
+        l[7] = k - 8;
+    } else {
+        k = 0;
+    }
+    return dma_read_prp_fill(n, l, k, len, prp1, prp2);
+}
+
 /*
  * Security Send (81h) and Security Receive (82h), Base 2.3 5.2.23 and
  * 5.2.25. Every byte the host names moves: a Receive pads with zeros, and
@@ -6527,6 +6616,17 @@ static uint16_t nvme_security(FemuCtrl *n, NvmeCmd *cmd, bool send)
     uint16_t status;
 
     if (len > FEMU_OPAL_XFER_MAX) {
+        return NVME_INVALID_FIELD | NVME_DNR;
+    }
+    if (secp == FEMU_SPDM_SECP) {
+        return nvme_security_spdm(n, cmd, send);
+    }
+    /* with a TPer, the certificate query and the rest stay with it */
+    if (secp == FEMU_OPAL_SECP_INFO && femu_spdm_nvme(n) &&
+        (spsp == 0 || !n->opal_tper)) {
+        return nvme_security_info(n, cmd, send);
+    }
+    if (!n->opal_tper) {
         return NVME_INVALID_FIELD | NVME_DNR;
     }
     buf = g_malloc0(MAX(len, FEMU_OPAL_BUF));
@@ -6710,8 +6810,8 @@ static uint16_t nvme_admin_cmd(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe)
         return NVME_INVALID_OPCODE | NVME_DNR;
     case NVME_ADM_CMD_SECURITY_SEND:
     case NVME_ADM_CMD_SECURITY_RECV:
-        /* x-opal or kpio */
-        if (!n->opal_tper) {
+        /* x-opal, kpio, or spdm_trans=nvme */
+        if (!n->opal_tper && !femu_spdm_nvme(n)) {
             return NVME_INVALID_OPCODE | NVME_DNR;
         }
         return nvme_security(n, cmd,

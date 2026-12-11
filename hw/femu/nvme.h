@@ -4421,6 +4421,11 @@ bool femu_spdm_check(FemuCtrl *n, Error **errp);
 bool femu_spdm_init(FemuCtrl *n, uint16_t offset, Error **errp);
 void femu_spdm_exit(FemuCtrl *n);
 void femu_spdm_reset(FemuCtrl *n);
+bool femu_spdm_nvme(const FemuCtrl *n);
+uint16_t femu_spdm_nvme_send(FemuCtrl *n, uint16_t spsp, const uint8_t *data,
+                             uint32_t len);
+uint16_t femu_spdm_nvme_recv(FemuCtrl *n, uint16_t spsp, uint32_t al,
+                             const uint8_t **data, uint32_t *len);
 bool femu_spdm_read_config(FemuCtrl *n, uint32_t addr, int len,
                            uint32_t *val);
 void femu_spdm_write_config(FemuCtrl *n, uint32_t addr, uint32_t val,
@@ -4634,6 +4639,9 @@ uint16_t dma_read_cmd_buf(FemuCtrl *n, NvmeCmd *cmd, uint8_t *ptr,
                           uint32_t len, uint64_t buf_len);
 uint16_t dma_read_prp_fill(FemuCtrl *n, const uint8_t *ptr, uint32_t len,
                            uint32_t xfer, uint64_t prp1, uint64_t prp2);
+uint16_t dma_fill_mapped(FemuCtrl *n, QEMUSGList *qsg, QEMUIOVector *iov,
+                         const uint8_t *ptr, uint32_t len, uint32_t xfer);
+void dma_unmap(QEMUSGList *qsg, QEMUIOVector *iov);
 uint16_t dma_read_cmd_fill(FemuCtrl *n, NvmeCmd *cmd, const uint8_t *ptr,
                            uint32_t len, uint32_t xfer);
 

@@ -50,6 +50,7 @@ typedef struct FemuSpdm FemuSpdm;
 /* storage operations of DSP0286, in SPSP0 bits 7:2 */
 #define FEMU_SPDM_OP_DISCOVERY  0x01
 #define FEMU_SPDM_OP_MESSAGE    0x05
+#define FEMU_SPDM_OP_SECURED    0x06
 
 /* the packed storage header of spdm-socket: SECP, SPSP, then TL or AL */
 #define FEMU_SPDM_STO_HDR       7
@@ -692,6 +693,89 @@ void femu_spdm_reset(FemuCtrl *n)
     if (s->dirty && !s->failed) {
         femu_spdm_get_version(s, false);
     }
+}
+
+bool femu_spdm_nvme(const FemuCtrl *n)
+{
+    return n->spdm_port &&
+           n->spdm_trans == SPDM_SOCKET_TRANSPORT_TYPE_NVME;
+}
+
+/* Message and Secured Message carry SPDM; they may change its state */
+static bool femu_spdm_op_msg(uint16_t spsp)
+{
+    uint8_t op = (spsp & 0xff) >> 2;
+
+    return op == FEMU_SPDM_OP_MESSAGE || op == FEMU_SPDM_OP_SECURED;
+}
+
+/**
+ * femu_spdm_nvme_send - Security Send of protocol E8h
+ * @n: the controller, with spdm_trans=nvme
+ * @spsp: the Security Protocol Specific field, all 16 bits
+ * @data: the host data, @len bytes
+ * @len: the transfer length
+ *
+ * Returns the NVMe status of the responder ACK. A transfer longer than
+ * the socket frame gets Invalid Field and stays in FEMU. A failed
+ * endpoint, a bad frame or the deadline gets Internal Error.
+ */
+uint16_t femu_spdm_nvme_send(FemuCtrl *n, uint16_t spsp, const uint8_t *data,
+                             uint32_t len)
+{
+    FemuSpdm *s = n->spdm;
+    uint16_t st;
+
+    if (len > FEMU_SPDM_MSG_MAX - FEMU_SPDM_STO_HDR) {
+        return NVME_INVALID_FIELD | NVME_DNR;
+    }
+    if (!s || s->failed) {
+        return NVME_INTERNAL_DEV_ERROR | NVME_DNR;
+    }
+    /* the responder may change state even if its ACK never arrives */
+    if (femu_spdm_op_msg(spsp)) {
+        s->dirty |= 1u << (spsp & 3);
+    }
+    if (!femu_spdm_sto(s, SPDM_SOCKET_STORAGE_CMD_IF_SEND, spsp, len, data,
+                       &st, femu_spdm_deadline(s))) {
+        femu_spdm_fail(s);
+        return NVME_INTERNAL_DEV_ERROR | NVME_DNR;
+    }
+    return st;
+}
+
+/**
+ * femu_spdm_nvme_recv - Security Receive of protocol E8h
+ * @n: the controller, with spdm_trans=nvme
+ * @spsp: the Security Protocol Specific field, all 16 bits
+ * @al: the allocation length
+ * @data: the reply, valid until the next exchange
+ * @len: the reply length
+ *
+ * Returns the NVMe status of the ACK. A Discovery or Pending Info reply
+ * longer than @al is cut to @al by the caller (DSP0286 5.2). A Message
+ * or Secured Message reply must fit in @al (DSP0286 5.5.2); a longer one
+ * fails the endpoint.
+ */
+uint16_t femu_spdm_nvme_recv(FemuCtrl *n, uint16_t spsp, uint32_t al,
+                             const uint8_t **data, uint32_t *len)
+{
+    FemuSpdm *s = n->spdm;
+    uint16_t st;
+
+    *data = NULL;
+    *len = 0;
+    if (!s || s->failed) {
+        return NVME_INTERNAL_DEV_ERROR | NVME_DNR;
+    }
+    if (!femu_spdm_sto_recv(s, spsp, al, &st, len, femu_spdm_deadline(s)) ||
+        (!st && femu_spdm_op_msg(spsp) && *len > al)) {
+        femu_spdm_fail(s);
+        *len = 0;
+        return NVME_INTERNAL_DEV_ERROR | NVME_DNR;
+    }
+    *data = s->buf;
+    return st;
 }
 
 bool femu_spdm_read_config(FemuCtrl *n, uint32_t addr, int len,
