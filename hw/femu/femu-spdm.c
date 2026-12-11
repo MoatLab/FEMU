@@ -32,6 +32,7 @@
 
 #include "qemu/osdep.h"
 #include <poll.h>
+#include <netinet/tcp.h>
 #include "qemu/sockets.h"
 #include "qemu/bswap.h"
 #include "qapi/error.h"
@@ -46,15 +47,31 @@
 
 typedef struct FemuSpdm FemuSpdm;
 
+/* storage operations of DSP0286, in SPSP0 bits 7:2 */
+#define FEMU_SPDM_OP_DISCOVERY  0x01
+#define FEMU_SPDM_OP_MESSAGE    0x05
+
+/* the packed storage header of spdm-socket: SECP, SPSP, then TL or AL */
+#define FEMU_SPDM_STO_HDR       7
+#define FEMU_SPDM_DISCOVERY_LEN 32
+
 struct FemuSpdm {
+    /* NULL with spdm_trans=nvme */
     DOECap *doe;
     int fd;
-    /* the guest sent SPDM traffic since the last GET_VERSION */
-    bool dirty;
+    /* the highest ConnectionID; 0 for DOE */
+    uint8_t max_cid;
+    /*
+     * One bit for each ConnectionID with guest SPDM traffic since its
+     * last GET_VERSION. DOE uses bit 0.
+     */
+    uint8_t dirty;
     /* a timeout or a bad frame: every later request fails */
     bool failed;
     uint32_t timeout_ms;
     uint32_t tx[FEMU_SPDM_MSG_MAX / sizeof(uint32_t)];
+    /* one whole outgoing frame: socket header, storage header, body */
+    uint8_t out[12 + FEMU_SPDM_STO_HDR + FEMU_SPDM_MSG_MAX];
     uint8_t buf[FEMU_SPDM_MSG_MAX];
 };
 
@@ -132,6 +149,15 @@ static bool femu_spdm_recv_all(int fd, void *buf, size_t len,
             return false;
         }
         r = recv(fd, p, len, 0);
+#ifdef TCP_QUICKACK
+        /*
+         * A peer with Nagle on holds its next small frame until FEMU
+         * acknowledges the last one; a delayed ACK would cost about
+         * 40 ms for each exchange. Linux clears the flag, so set it
+         * again after each read.
+         */
+        setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &(int){ 1 }, sizeof(int));
+#endif
 
         if (r > 0) {
             p += r;
@@ -159,49 +185,137 @@ static void femu_spdm_fail(FemuSpdm *s)
     s->failed = true;
 }
 
+static int64_t femu_spdm_deadline(FemuSpdm *s)
+{
+    return g_get_monotonic_time() + (int64_t)s->timeout_ms * 1000;
+}
+
+/*
+ * One frame: command, transport and length (big-endian), then @a and @b.
+ * The frame goes out in one send, so a responder that reads the body in
+ * one read gets all of it, and no small write waits for a delayed ACK.
+ */
+static bool femu_spdm_put(FemuSpdm *s, uint32_t cmd, uint32_t trans,
+                          const void *a, uint32_t alen, const void *b,
+                          uint32_t blen, int64_t deadline)
+{
+    g_assert(12 + alen + blen <= sizeof(s->out));
+    stl_be_p(&s->out[0], cmd);
+    stl_be_p(&s->out[4], trans);
+    stl_be_p(&s->out[8], alen + blen);
+    memcpy(&s->out[12], a, alen);
+    if (blen) {
+        memcpy(&s->out[12 + alen], b, blen);
+    }
+    return femu_spdm_send_all(s->fd, s->out, 12 + alen + blen, deadline);
+}
+
+/*
+ * One frame into s->buf. Another command or transport, or a body longer
+ * than s->buf, is a bad frame; FEMU never reads past it.
+ */
+static bool femu_spdm_get(FemuSpdm *s, uint32_t cmd, uint32_t trans,
+                          uint32_t *len, int64_t deadline)
+{
+    uint32_t hdr[3];
+
+    if (!femu_spdm_recv_all(s->fd, hdr, sizeof(hdr), deadline)) {
+        return false;
+    }
+    *len = be32_to_cpu(hdr[2]);
+    return be32_to_cpu(hdr[0]) == cmd && be32_to_cpu(hdr[1]) == trans &&
+           *len <= sizeof(s->buf) &&
+           femu_spdm_recv_all(s->fd, s->buf, *len, deadline);
+}
+
 /**
- * femu_spdm_xfer - one NORMAL exchange with the responder
+ * femu_spdm_xfer - one NORMAL exchange over DOE
  * @s: the endpoint
  * @req: the request, @req_len bytes
  * @rsp_len: the reply length in s->buf on success
  *
- * One deadline covers the request and the whole reply. A reply with
- * another command or transport, or longer than s->buf, is a bad frame.
- * Any failure closes the socket and marks the endpoint failed.
+ * One deadline covers the request and the whole reply. Any failure
+ * closes the socket and marks the endpoint failed.
  */
 static bool femu_spdm_xfer(FemuSpdm *s, const void *req, uint32_t req_len,
                            uint32_t *rsp_len)
 {
-    int64_t deadline = g_get_monotonic_time() +
-                       (int64_t)s->timeout_ms * 1000;
-    uint32_t hdr[3] = {
-        cpu_to_be32(SPDM_SOCKET_COMMAND_NORMAL),
-        cpu_to_be32(SPDM_SOCKET_TRANSPORT_TYPE_PCI_DOE),
-        cpu_to_be32(req_len),
-    };
-    uint32_t len;
+    int64_t deadline = femu_spdm_deadline(s);
 
     if (s->failed || s->fd < 0) {
         return false;
     }
-    if (!femu_spdm_send_all(s->fd, hdr, sizeof(hdr), deadline) ||
-        !femu_spdm_send_all(s->fd, req, req_len, deadline) ||
-        !femu_spdm_recv_all(s->fd, hdr, sizeof(hdr), deadline)) {
-        goto fail;
+    if (!femu_spdm_put(s, SPDM_SOCKET_COMMAND_NORMAL,
+                       SPDM_SOCKET_TRANSPORT_TYPE_PCI_DOE, req, req_len,
+                       NULL, 0, deadline) ||
+        !femu_spdm_get(s, SPDM_SOCKET_COMMAND_NORMAL,
+                       SPDM_SOCKET_TRANSPORT_TYPE_PCI_DOE, rsp_len,
+                       deadline)) {
+        femu_spdm_fail(s);
+        return false;
     }
-    len = be32_to_cpu(hdr[2]);
-    if (be32_to_cpu(hdr[0]) != SPDM_SOCKET_COMMAND_NORMAL ||
-        be32_to_cpu(hdr[1]) != SPDM_SOCKET_TRANSPORT_TYPE_PCI_DOE ||
-        len > sizeof(s->buf) ||
-        !femu_spdm_recv_all(s->fd, s->buf, len, deadline)) {
-        goto fail;
-    }
-    *rsp_len = len;
     return true;
+}
 
-fail:
-    femu_spdm_fail(s);
-    return false;
+/**
+ * femu_spdm_sto - one storage command (IF_SEND or IF_RECV) and its ACK
+ * @s: the endpoint
+ * @cmd: SPDM_SOCKET_STORAGE_CMD_IF_SEND or SPDM_SOCKET_STORAGE_CMD_IF_RECV
+ * @spsp: the Security Protocol Specific field, all 16 bits
+ * @len: TL for IF_SEND, AL for IF_RECV
+ * @data: the IF_SEND payload, @len bytes; NULL for IF_RECV
+ * @status: the NVMe status of the ACK
+ * @deadline: the end of the whole exchange
+ *
+ * The ACK is a 2-byte big-endian NVMe status with no phase bit. False on
+ * a bad frame, a bad ACK, EOF or the deadline; the caller fails the
+ * endpoint.
+ */
+static bool femu_spdm_sto(FemuSpdm *s, uint32_t cmd, uint16_t spsp,
+                          uint32_t len, const void *data, uint16_t *status,
+                          int64_t deadline)
+{
+    uint8_t h[FEMU_SPDM_STO_HDR];
+    uint32_t alen;
+
+    h[0] = 0xe8;
+    stw_le_p(&h[1], spsp);
+    stl_le_p(&h[3], len);
+    if (!femu_spdm_put(s, cmd, SPDM_SOCKET_TRANSPORT_TYPE_NVME, h, sizeof(h),
+                       data, data ? len : 0, deadline) ||
+        !femu_spdm_get(s, SOCKET_SPDM_STORAGE_ACK_STATUS,
+                       SPDM_SOCKET_TRANSPORT_TYPE_NVME, &alen, deadline) ||
+        alen != 2) {
+        return false;
+    }
+    *status = lduw_be_p(s->buf);
+    /* bit 15 is the phase bit of a CQE: no responder may set it */
+    return !(*status & 0x8000);
+}
+
+/**
+ * femu_spdm_sto_recv - IF_RECV, its ACK and, on success, its data frame
+ * @s: the endpoint
+ * @spsp: the Security Protocol Specific field
+ * @al: the allocation length
+ * @status: the NVMe status of the ACK
+ * @len: the data length in s->buf when @status is 0
+ * @deadline: the end of the whole exchange
+ *
+ * A data frame comes only after a success ACK, with command IF_RECV.
+ */
+static bool femu_spdm_sto_recv(FemuSpdm *s, uint16_t spsp, uint32_t al,
+                               uint16_t *status, uint32_t *len,
+                               int64_t deadline)
+{
+    *len = 0;
+    if (!femu_spdm_sto(s, SPDM_SOCKET_STORAGE_CMD_IF_RECV, spsp, al, NULL,
+                       status, deadline)) {
+        return false;
+    }
+    return *status || femu_spdm_get(s, SPDM_SOCKET_STORAGE_CMD_IF_RECV,
+                                    SPDM_SOCKET_TRANSPORT_TYPE_NVME, len,
+                                    deadline);
 }
 
 /*
@@ -224,12 +338,19 @@ static bool femu_spdm_doe_ok(const uint8_t *obj, uint32_t len)
            le32_to_cpu(h->length) == len / sizeof(uint32_t);
 }
 
+/* an SPDM VERSION response: version 10h, code 04h, and its entries */
+static bool femu_spdm_version_ok(const uint8_t *m, uint32_t len)
+{
+    return len >= 6 && m[0] == 0x10 && m[1] == 0x04 && m[5] &&
+           6 + 2u * m[5] <= len;
+}
+
 /*
  * SPDM 1.0 GET_VERSION in a CMA object. A libspdm responder resets its
  * context on it, so every session ends; the VERSION reply stays inside
  * FEMU. True when the reply is a VERSION response with its entries.
  */
-static bool femu_spdm_get_version(FemuSpdm *s)
+static bool femu_spdm_doe_version(FemuSpdm *s)
 {
     static const uint32_t req[3] = {
         DATA_OBJ_BUILD_HEADER1(PCI_VENDOR_ID_PCI_SIG, PCI_SIG_DOE_CMA),
@@ -246,17 +367,93 @@ static bool femu_spdm_get_version(FemuSpdm *s)
     if (!femu_spdm_xfer(s, req_le, sizeof(req_le), &len)) {
         return false;
     }
-    /* VERSION: version, code 04h, 2 params, reserved, count, entries */
     if (!femu_spdm_doe_ok(s->buf, len) ||
         ((DOEHeader *)s->buf)->data_obj_type != PCI_SIG_DOE_CMA ||
-        len < sizeof(DOEHeader) + 6 ||
-        m[0] != 0x10 || m[1] != 0x04 || m[5] == 0 ||
-        sizeof(DOEHeader) + 6 + 2u * m[5] > len) {
+        !femu_spdm_version_ok(m, len - sizeof(DOEHeader))) {
         femu_spdm_fail(s);
         return false;
     }
-    s->dirty = false;
+    s->dirty = 0;
     return true;
+}
+
+/*
+ * GET_VERSION on storage ConnectionID @cid: IF_SEND of the request, then
+ * IF_RECV of the VERSION reply, which stays inside FEMU. Some responders
+ * put the 3-byte libspdm storage header (E8h, SPSP) before the message;
+ * FEMU accepts the reply with or without it.
+ */
+static bool femu_spdm_sto_version(FemuSpdm *s, uint8_t cid,
+                                  int64_t deadline)
+{
+    static const uint8_t req[4] = { 0x10, 0x84, 0x00, 0x00 };
+    uint16_t spsp = FEMU_SPDM_OP_MESSAGE << 2 | cid;
+    uint16_t st;
+    uint32_t len;
+    const uint8_t *m = s->buf;
+
+    if (!femu_spdm_sto(s, SPDM_SOCKET_STORAGE_CMD_IF_SEND, spsp,
+                       sizeof(req), req, &st, deadline) || st ||
+        !femu_spdm_sto_recv(s, spsp, FEMU_SPDM_MSG_MAX, &st, &len,
+                            deadline) || st) {
+        return false;
+    }
+    if (len >= 3 && m[0] == 0xe8 && lduw_le_p(&m[1]) == spsp) {
+        m += 3;
+        len -= 3;
+    }
+    if (!femu_spdm_version_ok(m, len)) {
+        return false;
+    }
+    s->dirty &= ~(1u << cid);
+    return true;
+}
+
+/*
+ * Storage Discovery on ConnectionID 0 (DSP0286 5.3): a 32-byte response
+ * with binding major version 1. ConnParams bits 1:0 give the highest
+ * ConnectionID.
+ */
+static bool femu_spdm_discover(FemuSpdm *s, int64_t deadline)
+{
+    uint16_t st;
+    uint32_t len;
+
+    if (!femu_spdm_sto_recv(s, FEMU_SPDM_OP_DISCOVERY << 2,
+                            FEMU_SPDM_DISCOVERY_LEN, &st, &len, deadline) ||
+        st || len < FEMU_SPDM_DISCOVERY_LEN ||
+        lduw_le_p(&s->buf[2]) >> 12 != 1) {
+        return false;
+    }
+    s->max_cid = s->buf[4] & 3;
+    return true;
+}
+
+/*
+ * End the sessions of every dirty ConnectionID (all of them with @all)
+ * under one deadline. A failure leaves the endpoint failed.
+ */
+static bool femu_spdm_sto_reset(FemuSpdm *s, bool all)
+{
+    int64_t deadline = femu_spdm_deadline(s);
+
+    for (uint8_t cid = 0; cid <= s->max_cid; cid++) {
+        if ((all || s->dirty & (1u << cid)) &&
+            !femu_spdm_sto_version(s, cid, deadline)) {
+            femu_spdm_fail(s);
+            return false;
+        }
+    }
+    return true;
+}
+
+/* GET_VERSION of the transport in use */
+static bool femu_spdm_get_version(FemuSpdm *s, bool all)
+{
+    if (s->failed || s->fd < 0) {
+        return false;
+    }
+    return s->doe ? femu_spdm_doe_version(s) : femu_spdm_sto_reset(s, all);
 }
 
 /* the DOE handler of CMA and Secured CMA: see the file comment */
@@ -282,7 +479,7 @@ static bool femu_spdm_doe_rsp(DOECap *doe)
         s->tx[i] = cpu_to_le32(req[i]);
     }
     /* the responder may change state even if its reply never arrives */
-    s->dirty = true;
+    s->dirty = 1;
     if (!femu_spdm_xfer(s, s->tx, ndw * sizeof(uint32_t), &len) ||
         !femu_spdm_doe_ok(s->buf, len)) {
         femu_spdm_fail(s);
@@ -318,11 +515,13 @@ bool femu_spdm_check(FemuCtrl *n, Error **errp)
     if (!n->spdm_port) {
         return true;
     }
-    if (n->spdm_trans != SPDM_SOCKET_TRANSPORT_TYPE_PCI_DOE) {
-        error_setg(errp, "spdm_trans supports only doe");
+    if (n->spdm_trans != SPDM_SOCKET_TRANSPORT_TYPE_PCI_DOE &&
+        n->spdm_trans != SPDM_SOCKET_TRANSPORT_TYPE_NVME) {
+        error_setg(errp, "spdm_trans supports only doe and nvme");
         return false;
     }
-    if (!pci_bus_is_express(pci_get_bus(&n->parent_obj))) {
+    if (n->spdm_trans == SPDM_SOCKET_TRANSPORT_TYPE_PCI_DOE &&
+        !pci_bus_is_express(pci_get_bus(&n->parent_obj))) {
         error_setg(errp, "spdm_port needs a PCI Express bus");
         return false;
     }
@@ -357,6 +556,7 @@ static int femu_spdm_connect(uint16_t port, uint32_t timeout_ms,
     if (!qemu_set_blocking(fd, false, errp)) {
         goto fail;
     }
+    socket_set_nodelay(fd);
     if (connect(fd, (struct sockaddr *)&a, sizeof(a)) < 0) {
         /* an interrupted connect goes on in the background */
         if ((errno != EINPROGRESS && errno != EINTR) ||
@@ -375,19 +575,43 @@ fail:
 }
 
 /**
- * femu_spdm_init - connect to the responder and add the DOE capability
+ * femu_spdm_init - connect to the responder and add the transport
  * @n: the controller, with spdm_port set
  * @offset: the config space offset of the DOE capability
  * @errp: set on a failure
  *
  * The first GET_VERSION proves the peer speaks SPDM and starts it from
- * a known state. The two DOE mailboxes count against mem_limit.
+ * a known state. With DOE, the two mailboxes count against mem_limit.
+ * With nvme, a storage Discovery gives the ConnectionIDs, and each gets
+ * a GET_VERSION; one deadline covers them all.
  */
 bool femu_spdm_init(FemuCtrl *n, uint16_t offset, Error **errp)
 {
+    bool doe = n->spdm_trans == SPDM_SOCKET_TRANSPORT_TYPE_PCI_DOE;
     FemuSpdm *s;
 
     if (!n->spdm_port) {
+        return true;
+    }
+    if (!doe) {
+        s = g_new0(FemuSpdm, 1);
+        s->timeout_ms = n->spdm_timeout_ms;
+        s->fd = femu_spdm_connect(n->spdm_port, s->timeout_ms, errp);
+        if (s->fd < 0) {
+            g_free(s);
+            return false;
+        }
+        if (!femu_spdm_discover(s, femu_spdm_deadline(s)) ||
+            !femu_spdm_sto_reset(s, true)) {
+            error_setg(errp, "spdm_port: the peer at port %u gave no valid "
+                       "storage Discovery or VERSION reply", n->spdm_port);
+            if (s->fd >= 0) {
+                close(s->fd);
+            }
+            g_free(s);
+            return false;
+        }
+        n->spdm = s;
         return true;
     }
     if (!femu_mem_take(&n->budget, FEMU_SPDM_MBOX_SIZE, "SPDM mailboxes")) {
@@ -401,7 +625,7 @@ bool femu_spdm_init(FemuCtrl *n, uint16_t offset, Error **errp)
         g_free(s);
         return false;
     }
-    if (!femu_spdm_get_version(s)) {
+    if (!femu_spdm_doe_version(s)) {
         error_setg(errp, "spdm_port: the peer at port %u gave no SPDM "
                    "VERSION reply", n->spdm_port);
         g_free(s);
@@ -432,19 +656,21 @@ void femu_spdm_exit(FemuCtrl *n)
     if (s->fd >= 0) {
         close(s->fd);
     }
-    pcie_doe_fini(s->doe);
+    if (s->doe) {
+        pcie_doe_fini(s->doe);
+        femu_mem_release(&n->mem, FEMU_MEM_OTHER, FEMU_SPDM_MBOX_SIZE);
+    }
     g_free(s);
     n->spdm = NULL;
-    femu_mem_release(&n->mem, FEMU_MEM_OTHER, FEMU_SPDM_MBOX_SIZE);
 }
 
 /**
- * femu_spdm_reset - a PCI function reset of the DOE state
+ * femu_spdm_reset - a PCI function reset of the SPDM state
  * @n: the controller
  *
- * The mailboxes, Ready, Error, Busy and the interrupt bits clear. After
- * guest traffic, a GET_VERSION ends the sessions in the responder; when
- * it fails, the endpoint stays failed.
+ * With DOE, the mailboxes, Ready, Error, Busy and the interrupt bits
+ * clear. After guest traffic, a GET_VERSION ends the sessions in the
+ * responder; when it fails, the endpoint stays failed.
  */
 void femu_spdm_reset(FemuCtrl *n)
 {
@@ -455,27 +681,30 @@ void femu_spdm_reset(FemuCtrl *n)
         return;
     }
     doe = s->doe;
-    pcie_doe_write_config(doe, doe->offset + PCI_EXP_DOE_CTRL,
-                          FIELD_DP32(0, PCI_DOE_CAP_CONTROL, DOE_ABORT, 1),
-                          4);
-    doe->ctrl.intr = false;
-    doe->status.intr = false;
-    doe->status.busy = false;
+    if (doe) {
+        pcie_doe_write_config(doe, doe->offset + PCI_EXP_DOE_CTRL,
+                              FIELD_DP32(0, PCI_DOE_CAP_CONTROL, DOE_ABORT,
+                                         1), 4);
+        doe->ctrl.intr = false;
+        doe->status.intr = false;
+        doe->status.busy = false;
+    }
     if (s->dirty && !s->failed) {
-        femu_spdm_get_version(s);
+        femu_spdm_get_version(s, false);
     }
 }
 
 bool femu_spdm_read_config(FemuCtrl *n, uint32_t addr, int len,
                            uint32_t *val)
 {
-    return n->spdm && pcie_doe_read_config(n->spdm->doe, addr, len, val);
+    return n->spdm && n->spdm->doe &&
+           pcie_doe_read_config(n->spdm->doe, addr, len, val);
 }
 
 void femu_spdm_write_config(FemuCtrl *n, uint32_t addr, uint32_t val,
                             int len)
 {
-    if (n->spdm) {
+    if (n->spdm && n->spdm->doe) {
         pcie_doe_write_config(n->spdm->doe, addr, val, len);
     }
 }

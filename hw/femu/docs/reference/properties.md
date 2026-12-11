@@ -120,7 +120,7 @@ Devices:
 | `kpio` | `bool` | `off` | TCG Key Per I/O SSC 1.00 on 1 to 4 NoSSD namespaces, one KPIO row each: the KPIO SP, MEKs by KMIP 2.1 Import over Security Protocol 03h, Clear MEK, and Read, Write, Write Zeroes, Compare and Verify with a key tag (CETYPE 1h); turns off Copy and Write Uncorrectable; Sanitize fails while the KPIO SP is owned; in a femu-subsys with ns_mgmt=on, one TPer serves every controller; refused with x-opal, cxl_ssd, FDP, metadata, PI, streams or fused_cw; mem_limit counts 8 bytes of key id per block; persist_file keeps the SP tables, KEKs and key ids ([Key Per I/O](../features/key-per-io.md)); off (default) |
 | `kpio_tags` | `uint16` | `16` | kpio: the key tags of each namespace, 1 to 1024; 16 (default) |
 | `spdm_port` | `uint16` | `0` | SPDM over PCIe DOE: a DOE capability whose CMA and Secured CMA objects go to an SPDM responder at this loopback TCP port, for example spdm_responder_emu; a PCI function reset sends GET_VERSION to end its sessions; needs a PCI Express bus, not with x-fuzz; mem_limit counts 2 MiB of mailboxes ([SPDM](../features/spdm.md)); 0 (default) is off |
-| `spdm_trans` | `SpdmTransportType` | `doe` | spdm_port: the SPDM transport; only doe (default) |
+| `spdm_trans` | `SpdmTransportType` | `doe` | spdm_port: the SPDM transport; doe (default) is PCIe DOE; nvme is NVMe Security Send and Receive, protocol E8h (DSP0286), for example with SPDM-Utils, and needs no DOE capability, no PCI Express bus and no mailboxes |
 | `x-spdm-timeout-ms` | `uint32` | `1000` | spdm_port: the deadline of one exchange with the responder, 1 to 60000 ms; a late or bad reply closes the socket for good; 1000 (default) |
 
 ### LBA formats, metadata and protection

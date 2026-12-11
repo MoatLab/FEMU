@@ -500,7 +500,10 @@ static const FemuPropDesc femu_ctrl_descs[] = {
       "mem_limit counts 2 MiB of mailboxes ([SPDM](../features/spdm.md)); "
       "0 (default) is off" },
     { "spdm_trans",
-      "spdm_port: the SPDM transport; only doe (default)" },
+      "spdm_port: the SPDM transport; doe (default) is PCIe DOE; nvme is "
+      "NVMe Security Send and Receive, protocol E8h (DSP0286), for "
+      "example with SPDM-Utils, and needs no DOE capability, no PCI "
+      "Express bus and no mailboxes" },
     { "x-spdm-timeout-ms",
       "spdm_port: the deadline of one exchange with the responder, 1 to "
       "60000 ms; a late or bad reply closes the socket for good; 1000 "

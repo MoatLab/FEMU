@@ -15,6 +15,7 @@
 #include "qemu/osdep.h"
 #include <poll.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <glib-unix.h>
 #include "femu-test.h"
@@ -55,6 +56,16 @@ enum {
     SP_F_BADVER,        /* VERSION with no entries */
 };
 
+/* storage (spdm_trans=nvme) replies */
+enum {
+    SP_S_OK,
+    SP_S_HDR,           /* replies start with the libspdm E8h header */
+    SP_S_BADDISC,       /* Discovery with binding major version 2 */
+    SP_S_DISCERR,       /* Discovery gets an error ACK */
+    SP_S_BADVER,        /* VERSION with no entries */
+    SP_S_STALL,         /* no ACK for 3 s, then close */
+};
+
 typedef struct SpFake {
     int lfd;
     uint16_t port;
@@ -68,6 +79,13 @@ typedef struct SpFake {
     int accepts;
     int eofs;
     int stop;
+    int smode;          /* storage reply mode */
+    int max_cid;        /* storage Discovery ConnParams */
+    int discoveries;
+    int cid_versions[4];
+    int last_spsp;
+    uint8_t pend[16];   /* the reply the next IF_RECV gets */
+    int pend_len;
 } SpFake;
 
 static int sp_get(SpFake *f, int *v)
@@ -153,6 +171,116 @@ static void sp_drain(SpFake *f, int fd)
     }
 }
 
+static bool sp_ack(int fd, uint16_t st)
+{
+    uint32_t h[3] = { htonl(4), htonl(4), htonl(2) };
+    uint16_t b = htons(st);
+
+    return sp_write(fd, h, sizeof(h), false) &&
+           sp_write(fd, &b, sizeof(b), false);
+}
+
+static bool sp_sto_data(int fd, const void *d, uint32_t len)
+{
+    uint32_t h[3] = { htonl(3), htonl(4), htonl(len) };
+
+    return sp_write(fd, h, sizeof(h), false) && sp_write(fd, d, len, false);
+}
+
+/*
+ * The storage side of the fake: IF_SEND (2) and IF_RECV (3) with the
+ * 7-byte header (E8h, SPSP, TL or AL), decoded here by hand. Each gets
+ * an ACK; an IF_RECV with a success ACK also gets a data frame.
+ */
+static bool sp_serve_sto(SpFake *f, int fd, uint32_t cmd, uint8_t *req,
+                         uint32_t len)
+{
+    uint16_t spsp;
+    uint8_t op;
+    uint8_t cid;
+    uint8_t out[3 + sizeof(f->pend)];
+    int smode;
+    int n;
+
+    g_assert_cmpuint(len, >=, 7);
+    g_assert_cmphex(req[0], ==, 0xe8);
+    spsp = req[1] | req[2] << 8;
+    op = (spsp & 0xff) >> 2;
+    cid = spsp & 3;
+    g_mutex_lock(&f->m);
+    f->last_spsp = spsp;
+    smode = f->smode;
+    g_mutex_unlock(&f->m);
+    if (smode == SP_S_STALL) {
+        for (int i = 0; i < 30 && !sp_get(f, &f->stop); i++) {
+            struct pollfd pf = { .fd = fd, .events = POLLIN };
+
+            if (poll(&pf, 1, 100) > 0) {
+                break;
+            }
+        }
+        return false;
+    }
+    if (cmd == 2) {
+        uint8_t *m = req + 7;
+
+        g_assert_cmpuint(req[3] | req[4] << 8 | req[5] << 16 | req[6] << 24,
+                         ==, len - 7);
+        g_mutex_lock(&f->m);
+        if (op == 5 && len >= 9 && m[1] == 0x84) {
+            f->versions++;
+            f->cid_versions[cid]++;
+            f->session = 0;
+            memcpy(f->pend, (uint8_t[]){ 0x10, 0x04, 0, 0, 0, 1, 0, 0x12 },
+                   8);
+            f->pend[5] = smode == SP_S_BADVER ? 0 : 1;
+            f->pend_len = 8;
+        } else {
+            f->requests++;
+            if (len >= 9 && m[1] == 0xe4) {
+                f->session = 1;
+            }
+            f->pend[0] = 0x12;
+            f->pend[1] = len >= 9 ? m[1] & 0x7f : 0;
+            f->pend[2] = f->session;
+            f->pend[3] = f->requests;
+            f->pend_len = 4;
+        }
+        g_mutex_unlock(&f->m);
+        return sp_ack(fd, 0);
+    }
+    if (op == 1) {
+        uint8_t d[32] = { 32, 0, 0x00, 0x10 };
+
+        g_mutex_lock(&f->m);
+        f->discoveries++;
+        d[4] = f->max_cid;
+        g_mutex_unlock(&f->m);
+        if (smode == SP_S_DISCERR) {
+            return sp_ack(fd, 0x4002);
+        }
+        if (smode == SP_S_BADDISC) {
+            d[3] = 0x20;
+        }
+        d[6] = 1 << 1 | 1 << 2 | 1 << 5 | 1 << 6;
+        return sp_ack(fd, 0) && sp_sto_data(fd, d, sizeof(d));
+    }
+    g_mutex_lock(&f->m);
+    n = f->pend_len;
+    f->pend_len = 0;
+    out[0] = 0xe8;
+    out[1] = spsp;
+    out[2] = spsp >> 8;
+    memcpy(out + 3, f->pend, n);
+    g_mutex_unlock(&f->m);
+    if (!n) {
+        return sp_ack(fd, 0x4002);
+    }
+    return sp_ack(fd, 0) &&
+           (smode == SP_S_HDR ? sp_sto_data(fd, out, n + 3) :
+                                sp_sto_data(fd, out + 3, n));
+}
+
 static bool sp_serve_one(SpFake *f, int fd)
 {
     uint32_t hdr[3];
@@ -167,6 +295,11 @@ static bool sp_serve_one(SpFake *f, int fd)
         return false;
     }
     len = ntohl(hdr[2]);
+    if (ntohl(hdr[1]) == 4) {                   /* NVME */
+        g_assert_cmpuint(len, <=, sizeof(req));
+        return sp_read(f, fd, req, len) &&
+               sp_serve_sto(f, fd, ntohl(hdr[0]), (uint8_t *)req, len);
+    }
     g_assert_cmpuint(ntohl(hdr[0]), ==, 1);     /* NORMAL */
     g_assert_cmpuint(ntohl(hdr[1]), ==, 2);     /* PCI_DOE */
     g_assert_cmpuint(len, <=, sizeof(req));
@@ -302,6 +435,9 @@ static gpointer sp_thread(gpointer opaque)
         }
         /* the served socket blocks; sp_read() polls it */
         g_assert_true(g_unix_set_fd_nonblocking(fd, false, NULL));
+        /* small frames go out at once, with no delayed-ACK wait */
+        g_assert_cmpint(setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &(int){ 1 },
+                                   sizeof(int)), ==, 0);
         g_mutex_lock(&f->m);
         f->accepts++;
         g_mutex_unlock(&f->m);
@@ -948,7 +1084,7 @@ static void sp_add(QTestState *qts, const char *opts, const char *msg)
 }
 
 /*
- * spdm-doe-lifecycle: refused settings: spdm_trans other than doe, a
+ * spdm-doe-lifecycle: refused settings: spdm_trans mctp, a
  * conventional PCI bus, x-spdm-timeout-ms 0, x-fuzz, no responder, and
  * mem_limit too small for the mailboxes. None of them connects to the
  * responder. A controller that fails after its DOE came up (a second
@@ -975,7 +1111,7 @@ void femu_test_spdm_lifecycle(void *obj, void *data,
         const char *opts;
         const char *msg;
     } refused[] = {
-        { "'spdm_trans':'nvme'", "spdm_trans supports only doe" },
+        { "'spdm_trans':'mctp'", "spdm_trans supports only doe and nvme" },
         { "'x-spdm-timeout-ms':0", "x-spdm-timeout-ms must be 1 to 60000" },
         { "'x-fuzz':true", "spdm_port does not work with x-fuzz" },
         { "'mem_limit':17825792", "for SPDM mailboxes" },
@@ -1045,5 +1181,99 @@ void femu_test_spdm_lifecycle(void *obj, void *data,
     }
     qtest_quit(pc);
     g_assert_cmpint(sp_get(f, &f->accepts), ==, 3);
+    sp_fake_free(f);
+}
+
+/*
+ * spdm-nvme-probe: with spdm_trans=nvme, realize runs one storage
+ * Discovery, then one GET_VERSION on each ConnectionID up to the
+ * advertised maximum (0 and 3), and adds no DOE capability. A reply with
+ * the libspdm E8h header works. A bad Discovery, an error ACK, a VERSION
+ * with no entries and a stalled peer each refuse realize and close the
+ * socket; the stalled peer fails at the deadline.
+ */
+void femu_test_spdm_nvme_probe(void *obj, void *data, QGuestAllocator *alloc)
+{
+    static const struct {
+        int smode;
+        int max_cid;
+    } ok[] = {
+        { SP_S_OK, 0 }, { SP_S_OK, 3 }, { SP_S_HDR, 2 },
+    };
+    static const int bad[] = {
+        SP_S_BADDISC, SP_S_DISCERR, SP_S_BADVER, SP_S_STALL,
+    };
+
+    for (int i = 0; i < ARRAY_SIZE(ok); i++) {
+        SpFake *f = sp_fake_new();
+        QTestState *qts;
+
+        sp_set(f, &f->smode, ok[i].smode);
+        sp_set(f, &f->max_cid, ok[i].max_cid);
+        qts = sp_start(f, ",spdm_trans=nvme");
+        g_assert_cmpint(sp_get(f, &f->discoveries), ==, 1);
+        g_assert_cmpint(sp_get(f, &f->versions), ==, ok[i].max_cid + 1);
+        for (int c = 0; c < 4; c++) {
+            g_assert_cmpint(sp_get(f, &f->cid_versions[c]), ==,
+                            c <= ok[i].max_cid);
+        }
+        g_assert_cmpuint(sp_find_doe(qts, sp_cfg(4)), ==, 0);
+        qtest_quit(qts);
+        sp_fake_free(f);
+    }
+
+    for (int i = 0; i < ARRAY_SIZE(bad); i++) {
+        SpFake *f = sp_fake_new();
+        QTestState *qts = qtest_initf(
+            "-machine q35 -m 128M "
+            "-device pcie-root-port,id=rp1,chassis=1,addr=06.0");
+        g_autofree char *o = g_strdup_printf(
+            "'id':'spn','bus':'rp1','femu_mode':1,'devsz_mb':16,"
+            "'spdm_port':%u,'spdm_trans':'nvme','x-spdm-timeout-ms':%d",
+            f->port, SP_TIMEOUT_MS);
+        int64_t t0 = g_get_monotonic_time();
+
+        sp_set(f, &f->smode, bad[i]);
+        sp_add(qts, o, "no valid storage Discovery or VERSION reply");
+        g_assert_cmpint(g_get_monotonic_time() - t0, <,
+                        (SP_TIMEOUT_MS + 500) * 1000);
+        sp_wait_for(f, &f->eofs, 1);
+        qtest_quit(qts);
+        sp_fake_free(f);
+    }
+}
+
+/*
+ * spdm-nvme-lifecycle: spdm_trans=nvme works on a conventional PCI bus
+ * (the pc machine) and charges no DOE mailboxes, so a mem_limit too small
+ * for them still realizes. Two unplug cycles below a root port each
+ * close the socket while QEMU runs.
+ */
+void femu_test_spdm_nvme_lifecycle(void *obj, void *data,
+                                   QGuestAllocator *alloc)
+{
+    SpFake *f = sp_fake_new();
+    QTestState *qts = qtest_initf(
+        "-machine pc -m 128M -device femu,femu_mode=2,devsz_mb=16,"
+        "spdm_port=%u,spdm_trans=nvme,mem_limit=17825792", f->port);
+    g_autofree char *o = NULL;
+
+    g_assert_cmpint(sp_get(f, &f->versions), ==, 1);
+    qtest_quit(qts);
+    sp_wait_for(f, &f->eofs, 1);
+
+    qts = qtest_initf("-machine q35 -m 128M "
+                      "-device pcie-root-port,id=rp2,chassis=2,addr=07.0");
+    o = g_strdup_printf("'id':'spy','bus':'rp2','femu_mode':1,"
+                        "'devsz_mb':16,'spdm_port':%u,'spdm_trans':'nvme'",
+                        f->port);
+    for (int i = 0; i < 2; i++) {
+        sp_add(qts, o, NULL);
+        sp_wait_for(f, &f->accepts, 2 + i);
+        sp_unplug(qts, "spy");
+        sp_wait_for(f, &f->eofs, 2 + i);
+    }
+    g_assert_cmpint(sp_get(f, &f->versions), ==, 3);
+    qtest_quit(qts);
     sp_fake_free(f);
 }

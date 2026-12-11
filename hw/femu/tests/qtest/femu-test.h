@@ -1980,6 +1980,9 @@ void femu_test_spdm_reset(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_spdm_reset_fail(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_spdm_isolation(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_spdm_lifecycle(void *obj, void *data, QGuestAllocator *alloc);
+void femu_test_spdm_nvme_probe(void *obj, void *data, QGuestAllocator *alloc);
+void femu_test_spdm_nvme_lifecycle(void *obj, void *data,
+                                   QGuestAllocator *alloc);
 void femu_test_kpio_shared(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_kpio_big(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_ns_mgmt_commands(void *obj, void *data, QGuestAllocator *alloc);

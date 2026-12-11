@@ -1302,10 +1302,11 @@ own description allows. A message keeps its format directives (`%s`,
 - spdm_port needs a PCI Express bus
 - spdm_port: no SPDM responder at port %u
 - spdm_port: the peer at port %u gave no SPDM VERSION reply
+- spdm_port: the peer at port %u gave no valid storage Discovery or VERSION reply
 
 ## `spdm_trans`
 
-- spdm_trans supports only doe
+- spdm_trans supports only doe and nvme
 
 ## `stage_ns`
 
