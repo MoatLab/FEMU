@@ -5357,7 +5357,8 @@ static bool femu_opal_config_check(FemuCtrl *n, Error **errp)
     } else if (ns->femu_mode == FEMU_BBSSD_MODE && map &&
                strcmp(map, "page")) {
         why = "a bbssd mapping other than page";
-    } else if (NVME_ID_NS_MS(ns) || n->pi) {
+    } else if ((!n->kpio && NVME_ID_NS_MS(ns)) || n->pi) {
+        /* kpio checks the metadata of every namespace above */
         why = "metadata or protection information";
     } else if (n->ns_mgmt) {
         why = "ns_mgmt";
