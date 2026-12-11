@@ -975,7 +975,7 @@ static void nvme_ns_changed(FemuCtrl *n, uint32_t nsid, bool notify)
 {
     uint32_t i;
 
-    if (!nvme_ns_mgmt_supported(n)) {
+    if (!nvme_ns_mgmt_cmds(n)) {
         return;
     }
     if (n->changed_nsids[0] != NVME_NSID_BROADCAST) {
@@ -1046,7 +1046,7 @@ static uint16_t nvme_changed_ns_log(FemuCtrl *n, NvmeCmd *cmd, uint32_t len,
     uint32_t list[1024] = { 0 };
     uint16_t status;
 
-    if (!nvme_ns_mgmt_supported(n)) {
+    if (!nvme_ns_mgmt_cmds(n)) {
         return NVME_INVALID_LOG_ID | NVME_DNR;
     }
     if (off >= sizeof(list)) {
@@ -1164,7 +1164,7 @@ static uint16_t nvme_identify_ns(FemuCtrl *n, NvmeCmd *cmd,
     uint64_t prp2 = le64_to_cpu(cmd->dptr.prp2);
 
     if (!present && nsid == NVME_NSID_BROADCAST &&
-        nvme_ns_mgmt_supported(n)) {
+        nvme_ns_mgmt_cmds(n)) {
         NvmeIdNs id;
 
         nvme_ns_common_identify(n, &id);
@@ -1252,7 +1252,7 @@ static uint16_t nvme_identify_ns_csi(FemuCtrl *n, NvmeCmd *cmd,
     uint64_t prp2 = le64_to_cpu(cmd->dptr.prp2);
 
     if (!present && nsid == NVME_NSID_BROADCAST &&
-        nvme_ns_mgmt_supported(n)) {
+        nvme_ns_mgmt_cmds(n)) {
         if (c->csi != NVME_CSI_NVM) {
             return NVME_INVALID_FIELD | NVME_DNR;
         }
@@ -1409,7 +1409,7 @@ static bool nvme_identify_fmt_ok(FemuCtrl *n, NvmeCmd *cmd, NvmeIdNs *caps)
 {
     uint16_t fidx = le32_to_cpu(cmd->cdw11) & 0xffff;
 
-    if (!nvme_ns_mgmt_supported(n)) {
+    if (!nvme_ns_mgmt_cmds(n)) {
         return false;
     }
     nvme_ns_common_identify(n, caps);

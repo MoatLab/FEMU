@@ -682,7 +682,7 @@ static void pel_establish(FemuCtrl *n)
     stw_le_p(h + 372, pel->gnum);
     for (i = 0; i < ARRAY_SIZE(pel_supported); i++) {
         if (pel_supported[i] == NVME_PEL_CHANGE_NS &&
-            !nvme_ns_mgmt_supported(n)) {
+            !nvme_ns_mgmt_cmds(n)) {
             continue;
         }
         /* Firmware Commit only where the command exists (fw_slots > 1) */

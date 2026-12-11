@@ -168,6 +168,11 @@ per subsystem is a FEMU choice: the TCG documents do not fix it.
   the same `kpio_tags`.
 - A kpio controller sees every namespace from the start. It has no
   Namespace Management or Namespace Attachment (OACS bit 3 is 0).
+  Identify Controller NN is the number of shared namespaces. The
+  controller sends no Namespace Attribute Notices and has no Changed
+  Namespace List log.
+- A first controller that fails to realize releases the shared
+  namespaces it took.
 - A Security Send, Format or Sanitize through one controller stops
   the I/O of all of them first.
 - A session that starts through one controller also answers through

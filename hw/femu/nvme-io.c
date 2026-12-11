@@ -3751,7 +3751,7 @@ static uint16_t nvme_io_cmd(FemuCtrl *n, NvmeCmd *cmd, NvmeRequest *req)
     }
     req->ns = ns = nvme_ns(n, nsid);
     if (!ns) {
-        if (nvme_ns_mgmt_supported(n) && nsid && nsid <= n->namespace_limit) {
+        if (nvme_ns_mgmt_cmds(n) && nsid && nsid <= n->namespace_limit) {
             return NVME_INVALID_FIELD | NVME_DNR;
         }
         femu_err("%s, NVME_INVALID_NSID %" PRIu32 "\n", __func__, nsid);

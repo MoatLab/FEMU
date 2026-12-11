@@ -302,7 +302,7 @@ uint32_t femu_ftl_hold_put(FemuCtrl *n, uint32_t hold)
  * (us, host monotonic clock), so a change after it sees every request
  * the frontend took already done by the FTL. The pollers keep posting
  * completions, so the drain never waits on the guest. A mode-2
- * x-ftl-hold of @n ends once no poller takes an SQE. With shared
+ * x-ftl-hold ends once no poller takes an SQE. With shared
  * namespaces every controller of the subsystem takes part, since each
  * can reach the same data. On a timeout each change of this call is
  * undone, the hold comes back, and the caller changes nothing.
@@ -317,8 +317,8 @@ bool nvme_freeze_drain(FemuCtrl *n, int64_t deadline, bool *resume,
 {
     NvmeSubsystem *subsys = n->subsys;
     bool shared = nvme_ns_shared(n);
-    bool held = qatomic_read(&n->test_ftl_hold) == 2;
     FemuCtrl *c[NVME_MAX_CONTROLLERS] = { NULL };
+    bool held[NVME_MAX_CONTROLLERS] = { false };
     uint32_t seq[NVME_MAX_CONTROLLERS] = { 0 };
     bool paused[NVME_MAX_CONTROLLERS] = { false };
     int nc = shared ? NVME_MAX_CONTROLLERS : 1;
@@ -356,8 +356,11 @@ bool nvme_freeze_drain(FemuCtrl *n, int64_t deadline, bool *resume,
             }
         }
     }
-    if (held) {
-        femu_ftl_hold_put(n, 0);
+    for (i = 0; i < nc; i++) {
+        held[i] = c[i] && qatomic_read(&c[i]->test_ftl_hold) == 2;
+        if (held[i]) {
+            femu_ftl_hold_put(c[i], 0);
+        }
     }
 
     /* 2: the FTL has done every request the frontend took */
@@ -404,10 +407,10 @@ undo:
             nvme_resume_controller(c[i], true);
         }
     }
-    if (held) {
-        femu_ftl_hold_put(n, 2);
-    }
     for (i = 0; i < nc; i++) {
+        if (held[i]) {
+            femu_ftl_hold_put(c[i], 2);
+        }
         if (seq[i]) {
             qatomic_store_release(&c[i]->adm_freeze, 0);
         }

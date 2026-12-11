@@ -37,6 +37,7 @@ static uint32_t nvme_spec_ver(FemuCtrl *n)
 /* ========== NVMe Subsystem (femu-subsys) QOM Device ========== */
 
 static void nvme_subsys_release_storage(NvmeSubsystem *subsys);
+static void nvme_subsys_drop_storage(NvmeSubsystem *subsys);
 
 int femu_subsys_register_ctrl(FemuCtrl *n)
 {
@@ -215,6 +216,10 @@ void femu_subsys_unregister_ctrl(NvmeSubsystem *subsys, FemuCtrl *n)
     }
     if (subsys->ns_release_pending) {
         nvme_subsys_release_storage(subsys);
+    } else if (n->created_storage) {
+        /* PCI refused the first controller: its namespaces go with it */
+        n->created_storage = false;
+        nvme_subsys_drop_storage(subsys);
     }
 }
 
@@ -422,28 +427,38 @@ static void nvme_subsys_free_fdp(NvmeSubsystem *subsys)
     femu_mem_check_empty(&subsys->mem, "a subsystem");
 }
 
-static void nvme_subsys_release_storage(NvmeSubsystem *subsys)
+/*
+ * Free the shared namespaces, their backend and the kpio engine they keep.
+ * The subsystem itself stays usable: the next controller takes new ones.
+ */
+static void nvme_subsys_drop_storage(NvmeSubsystem *subsys)
 {
     FemuCtrl *storage = subsys->storage;
 
+    if (!storage) {
+        return;
+    }
+    /* the engine of shared kpio namespaces, before its namespaces */
+    femu_opal_stop(storage);
+    for (uint32_t i = 0; i < storage->namespace_limit; i++) {
+        nvme_ns_release(storage, &storage->namespaces[i]);
+    }
+    g_free(storage->namespaces);
+    storage->namespaces = NULL;
+    free_dram_backend(storage->mbe);
+    storage->mbe = NULL;
+    subsys->storage = NULL;
+    object_unref(OBJECT(storage));
+}
+
+static void nvme_subsys_release_storage(NvmeSubsystem *subsys)
+{
     for (uint32_t i = 0; i < NVME_MAX_CONTROLLERS; i++) {
         if (nvme_subsys_ctrl(subsys, i)) {
             return;
         }
     }
-    if (storage) {
-        /* the engine of shared kpio namespaces, before its namespaces */
-        femu_opal_stop(storage);
-        for (uint32_t i = 0; i < storage->namespace_limit; i++) {
-            nvme_ns_release(storage, &storage->namespaces[i]);
-        }
-        g_free(storage->namespaces);
-        storage->namespaces = NULL;
-        free_dram_backend(storage->mbe);
-        storage->mbe = NULL;
-        subsys->storage = NULL;
-        object_unref(OBJECT(storage));
-    }
+    nvme_subsys_drop_storage(subsys);
     if (subsys->ns_lock_init) {
         qemu_mutex_destroy(&subsys->ns_lock);
         subsys->ns_lock_init = false;
@@ -3319,10 +3334,13 @@ static int nvme_init_namespaces(FemuCtrl *n, Error **errp)
     for (i = 0; i < n->num_namespaces; i++) {
         n->namespace_pool_size += n->namespaces[i].extent_size;
     }
-    if (nvme_ns_mgmt_supported(n)) {
+    /* kpio: fixed namespaces, so no room for more and no notices */
+    if (nvme_ns_mgmt_cmds(n)) {
         n->namespace_limit = NVME_MAX_NUM_NAMESPACES;
         n->id_ctrl.nn = cpu_to_le32(n->namespace_limit);
         n->id_ctrl.oaes |= cpu_to_le32(NVME_AEC_NS_ATTR);
+    }
+    if (nvme_ns_mgmt_supported(n)) {
         for (i = 0; i < n->num_namespaces; i++) {
             stq_le_p(n->namespaces[i].id_ns.nvmcap,
                      n->namespaces[i].extent_size);
@@ -5344,8 +5362,10 @@ static bool femu_opal_config_check(FemuCtrl *n, Error **errp)
     NvmeNamespace *ns = nvme_ns_allocated(n, 1);
     const char *why = NULL;
 
-    if (n->kpio) {
+    if (n->kpio && !n->shared_storage) {
         why = femu_kpio_ns_why(n);
+    } else if (n->kpio) {
+        /* the first controller checked the shared namespaces */
     } else if (n->num_namespaces != 1 || !ns) {
         why = "more than one namespace";
     } else if (n->namespace_modes) {
@@ -5524,7 +5544,7 @@ static void femu_realize_steps(PCIDevice *pci_dev, Error **errp)
         }
         /* one TPer serves shared namespaces: every controller agrees */
         if (storage && (n->kpio != storage->kpio ||
-                        n->kpio_tags != storage->kpio_tags)) {
+                        (n->kpio && n->kpio_tags != storage->kpio_tags))) {
             error_setg(errp, "kpio and kpio_tags must match the other "
                        "controllers of the shared namespaces");
             return;
@@ -5826,10 +5846,14 @@ static void femu_realize_steps(PCIDevice *pci_dev, Error **errp)
         }
     }
     if (n->shared_storage) {
-        n->namespace_limit = NVME_MAX_NUM_NAMESPACES;
+        /* kpio: the fixed namespaces of the storage, and no notices */
+        n->namespace_limit = n->kpio ? n->subsys->storage->namespace_limit :
+                             NVME_MAX_NUM_NAMESPACES;
         n->namespace_pool_size = n->subsys->storage->namespace_pool_size;
         n->id_ctrl.nn = cpu_to_le32(n->namespace_limit);
-        n->id_ctrl.oaes |= cpu_to_le32(NVME_AEC_NS_ATTR);
+        if (!n->kpio) {
+            n->id_ctrl.oaes |= cpu_to_le32(NVME_AEC_NS_ATTR);
+        }
         nvme_set_ctrl_capacity(n);
     } else if (nvme_init_namespaces(n, errp)) {
         femu_realize_undo(n);
@@ -6007,6 +6031,8 @@ static void femu_realize_steps(PCIDevice *pci_dev, Error **errp)
                 set_bit(i, n->attached_ns);
             }
             n->shared_storage = true;
+            /* until the PCI realize ends (femu_qdev_realize()) */
+            n->created_storage = true;
             if (n->opal_tper) {
                 femu_opal_adopt(n->subsys->storage, n);
             }
@@ -6074,6 +6100,7 @@ static void femu_qdev_realize(DeviceState *dev, Error **errp)
         return;
     }
     femu_fdp_snap_commit(FEMU(dev));
+    FEMU(dev)->created_storage = false;
 }
 
 /*

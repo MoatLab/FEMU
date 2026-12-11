@@ -116,7 +116,7 @@ uint16_t femu_fused_check_cmd(FemuCtrl *n, NvmeCmd *cmd, NvmeNamespace **nsp)
         /* an inactive NSID, as nvme_io_cmd() answers it */
         uint32_t nsid = le32_to_cpu(cmd->nsid);
 
-        if (nvme_ns_mgmt_supported(n) && nsid && nsid <= n->namespace_limit) {
+        if (nvme_ns_mgmt_cmds(n) && nsid && nsid <= n->namespace_limit) {
             return NVME_INVALID_FIELD | NVME_DNR;
         }
         return NVME_INVALID_NSID | NVME_DNR;

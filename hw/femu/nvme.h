@@ -3068,6 +3068,7 @@ typedef struct FemuCtrl {
     bool        ns_mgmt;
     bool        shared_storage;
     bool        opal_borrowed;  /* opal_tper and views belong to the storage */
+    bool        created_storage; /* took the shared namespaces; realize runs */
     FemuMemAcct mem;            /* host memory the controller owns */
     uint64_t    mem_limit;      /* startup limit in bytes; 0 is off */
     FemuMemBudget budget;       /* takes of the running realize */
