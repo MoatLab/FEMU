@@ -1972,6 +1972,14 @@ void femu_test_kpio_subsys(void *obj, void *data, QGuestAllocator *alloc);
 #define FEMU_CXL_WINDOW 0x110000000ULL
 void femu_cxl_decode(QTestState *qts);
 void femu_test_kpio_cxl(void *obj, void *data, QGuestAllocator *alloc);
+void femu_test_spdm_chain(void *obj, void *data, QGuestAllocator *alloc);
+void femu_test_spdm_mailbox(void *obj, void *data, QGuestAllocator *alloc);
+void femu_test_spdm_framing(void *obj, void *data, QGuestAllocator *alloc);
+void femu_test_spdm_deadline(void *obj, void *data, QGuestAllocator *alloc);
+void femu_test_spdm_reset(void *obj, void *data, QGuestAllocator *alloc);
+void femu_test_spdm_reset_fail(void *obj, void *data, QGuestAllocator *alloc);
+void femu_test_spdm_isolation(void *obj, void *data, QGuestAllocator *alloc);
+void femu_test_spdm_lifecycle(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_kpio_shared(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_kpio_big(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_ns_mgmt_commands(void *obj, void *data, QGuestAllocator *alloc);

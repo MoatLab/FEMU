@@ -1,0 +1,925 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/*
+ * SPDM over DOE (spdm_port): a fake responder thread in this process
+ * speaks the spdm-socket wire format at an ephemeral loopback port.
+ * The tests drive the DOE mailbox through q35's ECAM window.
+ *
+ *   test --ECAM--> QEMU (femu, DOE) --TCP--> fake responder thread
+ *
+ * The fake keeps a session marker: request code E4h sets it, and
+ * GET_VERSION (84h) clears it, as a libspdm context reset does. Each
+ * reply carries the marker, so a test sees which resets reached the
+ * responder. The fake checks no cryptography.
+ */
+
+#include "qemu/osdep.h"
+#include <poll.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include "femu-test.h"
+
+#define SP_ECAM         0xb0000000ULL
+#define SP_BAR0         0xc0000000ULL
+#define SP_DOE_ID       0x2e
+#define SP_CTRL         0x08
+#define SP_STATUS       0x0c
+#define SP_WR           0x10
+#define SP_RD           0x14
+#define SP_GO           (1u << 31)
+#define SP_ABORT        1u
+#define SP_ST_ERROR     (1u << 2)
+#define SP_ST_READY     (1u << 31)
+#define SP_CMA          0x00010001u
+#define SP_SECURED      0x00020001u
+#define SP_TIMEOUT_MS   300
+#define FEMU_SPDM_GEO \
+    "secsz=512,secs_per_pg=8,pgs_per_blk=16,blks_per_pl=80," \
+    "pls_per_lun=1,luns_per_ch=4,nchs=4"
+
+enum {
+    SP_F_OK,
+    SP_F_STALL,         /* no reply until FEMU closes */
+    SP_F_DRIP,          /* a 64-byte reply, one byte each 100 ms */
+    SP_F_BADCMD,        /* reply command DEADh */
+    SP_F_BADTRANS,      /* reply transport MCTP */
+    SP_F_BIG,           /* reply length past the FEMU buffer */
+    SP_F_UNALIGNED,     /* a 10-byte object */
+    SP_F_BADLEN,        /* DOE Length field one DWORD long */
+    SP_F_EOF,           /* half a header, then close */
+    SP_F_ERROR,         /* an SPDM ERROR message, a valid object */
+    SP_F_FRAG,          /* the reply one byte per send */
+    SP_F_BADVER,        /* VERSION with no entries */
+};
+
+typedef struct SpFake {
+    int lfd;
+    uint16_t port;
+    GThread *th;
+    GMutex m;
+    int mode;           /* replies to requests other than GET_VERSION */
+    int vmode;          /* replies to GET_VERSION */
+    int session;
+    int requests;
+    int versions;
+    int accepts;
+    int eofs;
+    int stop;
+} SpFake;
+
+static int sp_get(SpFake *f, int *v)
+{
+    int r;
+
+    g_mutex_lock(&f->m);
+    r = *v;
+    g_mutex_unlock(&f->m);
+    return r;
+}
+
+static void sp_set(SpFake *f, int *v, int x)
+{
+    g_mutex_lock(&f->m);
+    *v = x;
+    g_mutex_unlock(&f->m);
+}
+
+/* read @len bytes; false at EOF, an error, or a stop */
+static bool sp_read(SpFake *f, int fd, void *buf, size_t len)
+{
+    uint8_t *p = buf;
+
+    while (len) {
+        struct pollfd pf = { .fd = fd, .events = POLLIN };
+        ssize_t r;
+
+        if (sp_get(f, &f->stop)) {
+            return false;
+        }
+        if (poll(&pf, 1, 100) <= 0) {
+            continue;
+        }
+        r = recv(fd, p, len, 0);
+        if (r <= 0) {
+            return false;
+        }
+        p += r;
+        len -= r;
+    }
+    return true;
+}
+
+static bool sp_write(int fd, const void *buf, size_t len, bool frag)
+{
+    const uint8_t *p = buf;
+
+    while (len) {
+        ssize_t r = send(fd, p, frag ? 1 : len, MSG_NOSIGNAL);
+
+        if (r <= 0) {
+            return false;
+        }
+        p += r;
+        len -= r;
+    }
+    return true;
+}
+
+/* one reply frame: command, transport, length, then @obj */
+static bool sp_reply(int fd, uint32_t cmd, uint32_t trans, const void *obj,
+                     uint32_t len, bool frag)
+{
+    uint32_t hdr[3] = { htonl(cmd), htonl(trans), htonl(len) };
+
+    return sp_write(fd, hdr, sizeof(hdr), frag) &&
+           sp_write(fd, obj, len, frag);
+}
+
+/* wait for FEMU to close the connection */
+static void sp_drain(SpFake *f, int fd)
+{
+    uint8_t b;
+
+    while (sp_read(f, fd, &b, 1)) {
+    }
+}
+
+static bool sp_serve_one(SpFake *f, int fd)
+{
+    uint32_t hdr[3];
+    uint32_t req[0x2000 / 4];
+    uint32_t len;
+    uint32_t obj[4];
+    uint8_t *m = (uint8_t *)&obj[2];
+    uint8_t code;
+    int mode;
+
+    if (!sp_read(f, fd, hdr, sizeof(hdr))) {
+        return false;
+    }
+    len = ntohl(hdr[2]);
+    g_assert_cmpuint(ntohl(hdr[0]), ==, 1);     /* NORMAL */
+    g_assert_cmpuint(ntohl(hdr[1]), ==, 2);     /* PCI_DOE */
+    g_assert_cmpuint(len, <=, sizeof(req));
+    g_assert_cmpuint(len, >=, 12);
+    if (!sp_read(f, fd, req, len)) {
+        return false;
+    }
+    code = ((uint8_t *)req)[9];
+    g_mutex_lock(&f->m);
+    if (code == 0x84) {
+        f->versions++;
+        f->session = 0;
+        mode = f->vmode;
+    } else {
+        f->requests++;
+        if (code == 0xe4) {
+            f->session = 1;
+        }
+        mode = f->mode;
+    }
+    obj[0] = cpu_to_le32(req[0]);
+    obj[1] = cpu_to_le32(code == 0x84 ? 4 : 3);
+    obj[2] = 0;
+    obj[3] = 0;
+    if (code == 0x84) {
+        m[0] = 0x10;
+        m[1] = 0x04;
+        m[5] = mode == SP_F_BADVER ? 0 : 1;
+        m[6] = 0x00;
+        m[7] = 0x12;
+    } else {
+        m[0] = 0x12;
+        m[1] = code & 0x7f;
+        m[2] = f->session;
+        m[3] = f->requests;
+    }
+    g_mutex_unlock(&f->m);
+    if (mode == SP_F_ERROR) {
+        obj[1] = cpu_to_le32(3);
+        m[0] = 0x12;
+        m[1] = 0x7f;
+        m[2] = 0x01;
+        m[3] = 0x00;
+    }
+    switch (mode) {
+    case SP_F_STALL:
+        sp_drain(f, fd);
+        return false;
+    case SP_F_DRIP: {
+        /* a 64-byte reply, one byte each 100 ms: 7.6 s in all */
+        uint8_t d[12 + 64] = { 0 };
+        uint32_t dh[3] = { htonl(1), htonl(2), htonl(64) };
+
+        memcpy(d, dh, sizeof(dh));
+        for (int i = 0; i < sizeof(d); i++) {
+            if (send(fd, &d[i], 1, MSG_NOSIGNAL) != 1) {
+                break;
+            }
+            g_usleep(100 * 1000);
+        }
+        sp_drain(f, fd);
+        return false;
+    }
+    case SP_F_BADCMD:
+        return sp_reply(fd, 0xdead, 2, obj, le32_to_cpu(obj[1]) * 4, false);
+    case SP_F_BADTRANS:
+        return sp_reply(fd, 1, 1, obj, le32_to_cpu(obj[1]) * 4, false);
+    case SP_F_BIG: {
+        uint32_t big[3] = { htonl(1), htonl(2), htonl(0x2000) };
+
+        sp_write(fd, big, sizeof(big), false);
+        sp_drain(f, fd);
+        return false;
+    }
+    case SP_F_UNALIGNED:
+        return sp_reply(fd, 1, 2, obj, 10, false);
+    case SP_F_BADLEN:
+        obj[1] = cpu_to_le32(le32_to_cpu(obj[1]) + 1);
+        return sp_reply(fd, 1, 2, obj, (le32_to_cpu(obj[1]) - 1) * 4,
+                        false);
+    case SP_F_EOF:
+        sp_write(fd, hdr, 6, false);
+        return false;
+    default:
+        return sp_reply(fd, 1, 2, obj, le32_to_cpu(obj[1]) * 4,
+                        mode == SP_F_FRAG);
+    }
+}
+
+static gpointer sp_thread(gpointer opaque)
+{
+    SpFake *f = opaque;
+
+    while (!sp_get(f, &f->stop)) {
+        struct pollfd pf = { .fd = f->lfd, .events = POLLIN };
+        int fd;
+
+        if (poll(&pf, 1, 100) <= 0) {
+            continue;
+        }
+        fd = accept(f->lfd, NULL, NULL);
+        if (fd < 0) {
+            continue;
+        }
+        g_mutex_lock(&f->m);
+        f->accepts++;
+        g_mutex_unlock(&f->m);
+        while (sp_serve_one(f, fd)) {
+        }
+        /* a failed serve leaves the rest unread: wait for the close */
+        sp_drain(f, fd);
+        close(fd);
+        g_mutex_lock(&f->m);
+        f->eofs++;
+        g_mutex_unlock(&f->m);
+    }
+    return NULL;
+}
+
+static SpFake *sp_fake_new(void)
+{
+    SpFake *f = g_new0(SpFake, 1);
+    struct sockaddr_in a = { .sin_family = AF_INET,
+                             .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    socklen_t al = sizeof(a);
+
+    g_mutex_init(&f->m);
+    f->lfd = socket(AF_INET, SOCK_STREAM, 0);
+    g_assert_cmpint(f->lfd, >=, 0);
+    g_assert_cmpint(bind(f->lfd, (struct sockaddr *)&a, sizeof(a)), ==, 0);
+    g_assert_cmpint(listen(f->lfd, 4), ==, 0);
+    g_assert_cmpint(getsockname(f->lfd, (struct sockaddr *)&a, &al), ==, 0);
+    f->port = ntohs(a.sin_port);
+    f->th = g_thread_new("spdm-fake", sp_thread, f);
+    return f;
+}
+
+static void sp_fake_free(SpFake *f)
+{
+    sp_set(f, &f->stop, true);
+    g_thread_join(f->th);
+    close(f->lfd);
+    g_mutex_clear(&f->m);
+    g_free(f);
+}
+
+/* wait up to 5 s for the counter @v of @f to reach @want */
+static void sp_wait_for(SpFake *f, int *v, int want)
+{
+    for (int i = 0; i < 500 && sp_get(f, v) < want; i++) {
+        g_usleep(10 * 1000);
+    }
+    g_assert_cmpint(sp_get(f, v), ==, want);
+}
+
+static void sp_ecam_on(QTestState *qts)
+{
+    qtest_outl(qts, 0xcf8, 0x80000000 | 0x60);
+    qtest_outl(qts, 0xcfc, SP_ECAM | 1);
+}
+
+static uint64_t sp_cfg(int slot)
+{
+    return SP_ECAM + ((uint64_t)slot << 15);
+}
+
+/* the offset of the DOE capability of the function at @cfg, or 0 */
+static uint32_t sp_find_doe(QTestState *qts, uint64_t cfg)
+{
+    uint32_t off = 0x100;
+
+    for (int i = 0; off && i < 16; i++) {
+        uint32_t h = qtest_readl(qts, cfg + off);
+
+        if ((h & 0xffff) == SP_DOE_ID) {
+            return off;
+        }
+        off = h >> 20;
+    }
+    return 0;
+}
+
+/*
+ * One DOE exchange: write @ndw DWORDs, GO, then read the reply into @rsp.
+ * Returns the reply DWORDs, -1 with no Data Object Ready, or -2 with
+ * DOE Error.
+ */
+static int sp_doe(QTestState *qts, uint64_t doe, const uint32_t *req,
+                  int ndw, uint32_t *rsp, int max)
+{
+    uint32_t st;
+    int n = 0;
+    int len = 2;
+
+    for (int i = 0; i < ndw; i++) {
+        qtest_writel(qts, doe + SP_WR, req[i]);
+    }
+    qtest_writel(qts, doe + SP_CTRL, SP_GO);
+    st = qtest_readl(qts, doe + SP_STATUS);
+    if (st & SP_ST_ERROR) {
+        return -2;
+    }
+    if (!(st & SP_ST_READY)) {
+        return -1;
+    }
+    while (n < len && n < max) {
+        rsp[n] = qtest_readl(qts, doe + SP_RD);
+        qtest_writel(qts, doe + SP_RD, 0);
+        if (++n == 2) {
+            len = rsp[1] & 0x3ffff;
+        }
+    }
+    return n;
+}
+
+/* an SPDM 1.2 request with @code in a @type object; reply word 2 */
+static int sp_req(QTestState *qts, uint64_t doe, uint32_t type,
+                  uint8_t code, uint32_t *word)
+{
+    uint32_t req[3] = { type, 3, 0x12 | (uint32_t)code << 8 };
+    uint32_t rsp[8];
+    int n = sp_doe(qts, doe, req, 3, rsp, 8);
+
+    if (n == 3) {
+        g_assert_cmphex(rsp[0], ==, type);
+        *word = rsp[2];
+    }
+    return n;
+}
+
+/* the session marker the responder reports, by a request with code E0h */
+static int sp_marker(QTestState *qts, uint64_t doe)
+{
+    uint32_t w = 0;
+
+    g_assert_cmpint(sp_req(qts, doe, SP_CMA, 0xe0, &w), ==, 3);
+    return (w >> 16) & 0xff;
+}
+
+static void sp_abort(QTestState *qts, uint64_t doe)
+{
+    qtest_writel(qts, doe + SP_CTRL, SP_ABORT);
+    g_assert_cmphex(qtest_readl(qts, doe + SP_STATUS) &
+                    (SP_ST_ERROR | SP_ST_READY), ==, 0);
+}
+
+static QTestState *sp_start(SpFake *f, const char *extra)
+{
+    QTestState *qts = qtest_initf("-machine q35 -m 128M -device femu,"
+                                  "id=sp0,addr=04.0,femu_mode=1,devsz_mb=16,"
+                                  "spdm_port=%u,x-spdm-timeout-ms=%d%s",
+                                  f->port, SP_TIMEOUT_MS, extra);
+
+    sp_ecam_on(qts);
+    return qts;
+}
+
+/*
+ * spdm-doe-chain: DOE at 100h without ocp, and after AER (100h) and DSN
+ * (148h) at 154h with ocp. The DOE capability has no interrupt, and a
+ * controller without spdm_port at 05.0 has no DOE. Realize sends one
+ * GET_VERSION.
+ */
+void femu_test_spdm_chain(void *obj, void *data, QGuestAllocator *alloc)
+{
+    for (int ocp = 0; ocp < 2; ocp++) {
+        SpFake *f = sp_fake_new();
+        QTestState *qts = qtest_initf("-machine q35 -m 128M -device femu,"
+                                      "addr=04.0,femu_mode=1,devsz_mb=16,"
+                                      "spdm_port=%u%s -device femu,"
+                                      "addr=05.0,femu_mode=1,devsz_mb=16%s",
+                                      f->port, ocp ? ",ocp=on" : "",
+                                      ocp ? ",ocp=on" : "");
+        uint64_t cfg = sp_cfg(4);
+        uint32_t h;
+
+        sp_ecam_on(qts);
+        g_assert_cmpint(sp_get(f, &f->versions), ==, 1);
+        h = qtest_readl(qts, cfg + 0x100);
+        if (ocp) {
+            g_assert_cmphex(h & 0xffff, ==, 0x0001);              /* AER */
+            g_assert_cmphex(h >> 20, ==, 0x148);
+            h = qtest_readl(qts, cfg + 0x148);
+            g_assert_cmphex(h & 0xffff, ==, 0x0003);              /* DSN */
+            g_assert_cmphex(h >> 20, ==, 0x154);
+            g_assert_cmphex(qtest_readl(qts, cfg + 0x14c) |
+                            qtest_readl(qts, cfg + 0x150), !=, 0);
+            h = qtest_readl(qts, cfg + 0x154);
+        }
+        g_assert_cmphex(h & 0xffff, ==, SP_DOE_ID);
+        g_assert_cmphex((h >> 16) & 0xf, ==, 1);
+        g_assert_cmphex(h >> 20, ==, 0);
+        g_assert_cmpuint(sp_find_doe(qts, cfg), ==, ocp ? 0x154 : 0x100);
+        /* DOE Capabilities: no interrupt support */
+        g_assert_cmphex(qtest_readl(qts, cfg + sp_find_doe(qts, cfg) + 4),
+                        ==, 0);
+        g_assert_cmpuint(sp_find_doe(qts, sp_cfg(5)), ==, 0);
+        qtest_quit(qts);
+        sp_fake_free(f);
+    }
+}
+
+/*
+ * spdm-doe-mailbox: Discovery lists Discovery, CMA and Secured CMA, then
+ * ends at index 0. A CMA and a Secured CMA exchange reach the responder.
+ * A partial read, an Abort, then a new exchange gets a whole new reply.
+ * A request whose Length does not match its DWORDs never reaches the
+ * responder. A request past the socket buffer gets DOE Error and never
+ * reaches the responder; after an Abort the endpoint still works.
+ */
+void femu_test_spdm_mailbox(void *obj, void *data, QGuestAllocator *alloc)
+{
+    SpFake *f = sp_fake_new();
+    QTestState *qts = sp_start(f, "");
+    uint64_t doe = sp_cfg(4) + sp_find_doe(qts, sp_cfg(4));
+    static const uint8_t want[] = { 0, 1, 2 };
+    uint32_t rsp[8];
+    uint32_t w = 0;
+    uint32_t idx = 0;
+
+    for (int i = 0; i < 3; i++) {
+        uint32_t req[3] = { 0x00000001, 3, idx };
+
+        g_assert_cmpint(sp_doe(qts, doe, req, 3, rsp, 8), ==, 3);
+        g_assert_cmphex(rsp[2] & 0xffff, ==, 0x0001);
+        g_assert_cmphex((rsp[2] >> 16) & 0xff, ==, want[i]);
+        idx = rsp[2] >> 24;
+        g_assert_cmpuint(idx, ==, (i + 1) % 3);
+    }
+    g_assert_cmpint(sp_get(f, &f->requests), ==, 0);
+
+    g_assert_cmpint(sp_req(qts, doe, SP_CMA, 0x81, &w), ==, 3);
+    g_assert_cmphex(w & 0xffff, ==, 0x0112);
+    g_assert_cmpint(sp_req(qts, doe, SP_SECURED, 0x82, &w), ==, 3);
+    g_assert_cmphex(w & 0xffff, ==, 0x0212);
+    g_assert_cmpint(sp_get(f, &f->requests), ==, 2);
+
+    /* a partial read, an Abort, then a new whole reply */
+    {
+        uint32_t req[3] = { SP_CMA, 3, 0x8312 };
+
+        for (int i = 0; i < 3; i++) {
+            qtest_writel(qts, doe + SP_WR, req[i]);
+        }
+        qtest_writel(qts, doe + SP_CTRL, SP_GO);
+        g_assert_cmphex(qtest_readl(qts, doe + SP_RD), ==, SP_CMA);
+        qtest_writel(qts, doe + SP_RD, 0);
+        sp_abort(qts, doe);
+        g_assert_cmpint(sp_req(qts, doe, SP_CMA, 0x84 ^ 0x01, &w), ==, 3);
+        g_assert_cmphex(w & 0xffff, ==, 0x0512);
+        g_assert_cmpuint(w >> 24, ==, 4);
+    }
+
+    /* Length 4 with 3 DWORDs written: the core drops it */
+    {
+        uint32_t req[3] = { SP_CMA, 4, 0x8612 };
+
+        g_assert_cmpint(sp_doe(qts, doe, req, 3, rsp, 8), ==, -1);
+        g_assert_cmpint(sp_get(f, &f->requests), ==, 4);
+        sp_abort(qts, doe);
+    }
+
+    /* 1201h DWORDs: past the 1200h-byte socket buffer */
+    {
+        int ndw = 0x1204 / 4;
+        g_autofree uint32_t *req = g_new0(uint32_t, ndw);
+
+        req[0] = SP_CMA;
+        req[1] = ndw;
+        req[2] = 0x8712;
+        g_assert_cmpint(sp_doe(qts, doe, req, ndw, rsp, 8), ==, -2);
+        g_assert_cmpint(sp_get(f, &f->requests), ==, 4);
+        sp_abort(qts, doe);
+        g_assert_cmpint(sp_req(qts, doe, SP_CMA, 0x88, &w), ==, 3);
+        g_assert_cmpint(sp_get(f, &f->requests), ==, 5);
+    }
+    qtest_quit(qts);
+    sp_fake_free(f);
+}
+
+/*
+ * spdm-doe-framing: a reply sent one byte per send works, and an SPDM
+ * ERROR message is a valid reply. Each bad frame gets DOE Error and
+ * closes the socket; after an Abort the next request also gets DOE
+ * Error, and the responder sees no new request.
+ */
+void femu_test_spdm_framing(void *obj, void *data, QGuestAllocator *alloc)
+{
+    static const int bad[] = {
+        SP_F_BADCMD, SP_F_BADTRANS, SP_F_BIG, SP_F_UNALIGNED, SP_F_BADLEN,
+        SP_F_EOF,
+    };
+    SpFake *f = sp_fake_new();
+    QTestState *qts = sp_start(f, "");
+    uint64_t doe = sp_cfg(4) + sp_find_doe(qts, sp_cfg(4));
+    uint32_t w = 0;
+
+    sp_set(f, &f->mode, SP_F_FRAG);
+    g_assert_cmpint(sp_req(qts, doe, SP_CMA, 0x81, &w), ==, 3);
+    g_assert_cmphex(w & 0xffff, ==, 0x0112);
+    sp_set(f, &f->mode, SP_F_ERROR);
+    g_assert_cmpint(sp_req(qts, doe, SP_CMA, 0x81, &w), ==, 3);
+    g_assert_cmphex(w, ==, 0x00017f12);
+    qtest_quit(qts);
+    sp_fake_free(f);
+
+    for (int i = 0; i < ARRAY_SIZE(bad); i++) {
+        f = sp_fake_new();
+        qts = sp_start(f, "");
+        doe = sp_cfg(4) + sp_find_doe(qts, sp_cfg(4));
+        sp_set(f, &f->mode, bad[i]);
+        g_assert_cmpint(sp_req(qts, doe, SP_CMA, 0x81, &w), ==, -2);
+        sp_wait_for(f, &f->eofs, 1);
+        g_assert_cmpint(sp_get(f, &f->requests), ==, 1);
+        sp_abort(qts, doe);
+        sp_set(f, &f->mode, SP_F_OK);
+        g_assert_cmpint(sp_req(qts, doe, SP_CMA, 0x81, &w), ==, -2);
+        g_assert_cmpint(sp_get(f, &f->requests), ==, 1);
+        g_assert_cmpint(sp_get(f, &f->accepts), ==, 1);
+        qtest_quit(qts);
+        sp_fake_free(f);
+    }
+}
+
+/*
+ * spdm-doe-deadline: a responder that never replies, and one that sends
+ * a byte each 100 ms, each end at x-spdm-timeout-ms (300 ms) with DOE
+ * Error and a closed socket. QMP answers after that.
+ */
+void femu_test_spdm_deadline(void *obj, void *data, QGuestAllocator *alloc)
+{
+    static const int modes[] = { SP_F_STALL, SP_F_DRIP };
+
+    for (int i = 0; i < ARRAY_SIZE(modes); i++) {
+        SpFake *f = sp_fake_new();
+        QTestState *qts = sp_start(f, "");
+        uint64_t doe = sp_cfg(4) + sp_find_doe(qts, sp_cfg(4));
+        uint32_t w = 0;
+        int64_t t0;
+        int64_t ms;
+        QDict *r;
+
+        sp_set(f, &f->mode, modes[i]);
+        t0 = g_get_monotonic_time();
+        g_assert_cmpint(sp_req(qts, doe, SP_CMA, 0x81, &w), ==, -2);
+        ms = (g_get_monotonic_time() - t0) / 1000;
+        g_test_message("mode %d: DOE Error after %" PRId64 " ms",
+                       modes[i], ms);
+        g_assert_cmpint(ms, >=, SP_TIMEOUT_MS - 50);
+        g_assert_cmpint(ms, <, SP_TIMEOUT_MS + 500);
+        sp_wait_for(f, &f->eofs, 1);
+        r = qtest_qmp(qts, "{'execute':'query-status'}");
+        g_assert(qdict_haskey(r, "return"));
+        qobject_unref(r);
+        qtest_quit(qts);
+        sp_fake_free(f);
+    }
+}
+
+/* map BAR0 of the function at slot 4 and set CC.EN to @en */
+static void sp_cc_en(QTestState *qts, bool en)
+{
+    uint64_t cfg = sp_cfg(4);
+
+    if (en) {
+        qtest_writel(qts, cfg + 0x10, (uint32_t)SP_BAR0);
+        qtest_writel(qts, cfg + 0x14, 0);
+        qtest_writew(qts, cfg + 4, qtest_readw(qts, cfg + 4) | 0x6);
+        qtest_writel(qts, SP_BAR0 + 0x24, 0x000f000f);
+        qtest_writeq(qts, SP_BAR0 + 0x28, 0x100000);
+        qtest_writeq(qts, SP_BAR0 + 0x30, 0x200000);
+        qtest_writel(qts, SP_BAR0 + 0x14, 0x00460001);
+    } else {
+        qtest_writel(qts, SP_BAR0 + 0x14, 0x00460000);
+    }
+    for (int i = 0; i < 5000; i++) {
+        if ((qtest_readl(qts, SP_BAR0 + 0x1c) & 1) == en) {
+            return;
+        }
+        g_usleep(1000);
+    }
+    g_assert_not_reached();
+}
+
+static void sp_system_reset(QTestState *qts)
+{
+    qtest_qmp_assert_success(qts, "{'execute':'system_reset'}");
+    qtest_qmp_eventwait(qts, "RESET");
+    sp_ecam_on(qts);
+}
+
+/*
+ * spdm-doe-reset: CC.EN 1 to 0 keeps the session and an unread reply.
+ * A machine reset (ocp off and on), an FLR (ocp on) and a power cut
+ * (power_loss, ocp off) clear the mailbox and send one GET_VERSION,
+ * which ends the session; the guest
+ * never sees its VERSION reply. A reset with no SPDM traffic since the
+ * last one sends nothing.
+ */
+void femu_test_spdm_reset(void *obj, void *data, QGuestAllocator *alloc)
+{
+    for (int ocp = 0; ocp < 2; ocp++) {
+        SpFake *f = sp_fake_new();
+        QTestState *qts = sp_start(f, ocp ? ",ocp=on" :
+                                   ",buffer_size=16,vwc=1,power_loss=on");
+        uint64_t cfg = sp_cfg(4);
+        uint64_t doe = cfg + sp_find_doe(qts, cfg);
+        uint32_t w = 0;
+
+        g_assert_cmpint(sp_req(qts, doe, SP_CMA, 0xe4, &w), ==, 3);
+        g_assert_cmpint(sp_marker(qts, doe), ==, 1);
+
+        /* an unread reply over CC.EN 1 to 0 */
+        {
+            uint32_t req[3] = { SP_CMA, 3, 0x8112 };
+
+            for (int i = 0; i < 3; i++) {
+                qtest_writel(qts, doe + SP_WR, req[i]);
+            }
+            qtest_writel(qts, doe + SP_CTRL, SP_GO);
+        }
+        sp_cc_en(qts, true);
+        sp_cc_en(qts, false);
+        g_assert_cmphex(qtest_readl(qts, doe + SP_STATUS) & SP_ST_READY,
+                        ==, SP_ST_READY);
+        sp_abort(qts, doe);
+        g_assert_cmpint(sp_marker(qts, doe), ==, 1);
+        g_assert_cmpint(sp_get(f, &f->versions), ==, 1);
+
+        /* a machine reset, with a reply left unread */
+        {
+            uint32_t req[3] = { SP_CMA, 3, 0x8112 };
+
+            for (int i = 0; i < 3; i++) {
+                qtest_writel(qts, doe + SP_WR, req[i]);
+            }
+            qtest_writel(qts, doe + SP_CTRL, SP_GO);
+        }
+        sp_system_reset(qts);
+        g_assert_cmpint(sp_get(f, &f->versions), ==, 2);
+        g_assert_cmphex(qtest_readl(qts, doe + SP_STATUS), ==, 0);
+        g_assert_cmphex(qtest_readl(qts, doe + SP_RD), ==, 0);
+        g_assert_cmpint(sp_marker(qts, doe), ==, 0);
+
+        /* traffic since: one GET_VERSION; none: no GET_VERSION */
+        sp_system_reset(qts);
+        g_assert_cmpint(sp_get(f, &f->versions), ==, 3);
+        sp_system_reset(qts);
+        g_assert_cmpint(sp_get(f, &f->versions), ==, 3);
+
+        if (ocp) {
+            g_assert_cmpint(sp_req(qts, doe, SP_CMA, 0xe4, &w), ==, 3);
+            /* Device Control: Initiate Function Level Reset */
+            qtest_writew(qts, cfg + 0x80 + 8,
+                         qtest_readw(qts, cfg + 0x80 + 8) | 0x8000);
+            g_assert_cmpint(sp_get(f, &f->versions), ==, 4);
+            g_assert_cmpint(sp_marker(qts, doe), ==, 0);
+        } else {
+            g_assert_cmpint(sp_req(qts, doe, SP_CMA, 0xe4, &w), ==, 3);
+            qtest_qmp_assert_success(qts, "{'execute':'qom-set','arguments':{"
+                                     "'path':'/machine/peripheral/sp0',"
+                                     "'property':'simulate-power-loss',"
+                                     "'value':true}}");
+            g_assert_cmpint(sp_get(f, &f->versions), ==, 4);
+            g_assert_cmpint(sp_marker(qts, doe), ==, 0);
+        }
+        g_assert_cmpint(sp_get(f, &f->accepts), ==, 1);
+        qtest_quit(qts);
+        sp_fake_free(f);
+    }
+}
+
+/*
+ * spdm-doe-reset-failure: when the GET_VERSION of a reset gets an SPDM
+ * ERROR, a VERSION with no entries, or no reply, the endpoint fails: the
+ * next request gets DOE Error, an Abort does not revive it, and the
+ * responder sees no new request. The control: a VERSION reply passes.
+ */
+void femu_test_spdm_reset_fail(void *obj, void *data,
+                               QGuestAllocator *alloc)
+{
+    static const int vmodes[] = { SP_F_OK, SP_F_ERROR, SP_F_BADVER,
+                                  SP_F_STALL };
+
+    for (int i = 0; i < ARRAY_SIZE(vmodes); i++) {
+        SpFake *f = sp_fake_new();
+        QTestState *qts = sp_start(f, "");
+        uint64_t doe = sp_cfg(4) + sp_find_doe(qts, sp_cfg(4));
+        uint32_t w = 0;
+        int ok = vmodes[i] == SP_F_OK;
+
+        g_assert_cmpint(sp_req(qts, doe, SP_CMA, 0xe4, &w), ==, 3);
+        sp_set(f, &f->vmode, vmodes[i]);
+        sp_system_reset(qts);
+        g_assert_cmpint(sp_get(f, &f->versions), ==, 2);
+        g_assert_cmpint(sp_req(qts, doe, SP_CMA, 0x81, &w), ==,
+                        ok ? 3 : -2);
+        if (!ok) {
+            sp_wait_for(f, &f->eofs, 1);
+            sp_abort(qts, doe);
+            g_assert_cmpint(sp_req(qts, doe, SP_CMA, 0x81, &w), ==, -2);
+        }
+        g_assert_cmpint(sp_get(f, &f->requests), ==, ok ? 2 : 1);
+        qtest_quit(qts);
+        sp_fake_free(f);
+    }
+}
+
+/*
+ * spdm-doe-isolation: two controllers, each with its own responder. An
+ * FLR of the first ends only its session. x-opal-power-cycle of an
+ * x-opal controller keeps its SPDM session.
+ */
+void femu_test_spdm_isolation(void *obj, void *data,
+                              QGuestAllocator *alloc)
+{
+    SpFake *a = sp_fake_new();
+    SpFake *b = sp_fake_new();
+    QTestState *qts = qtest_initf("-machine q35 -m 128M "
+                                  "-device femu,id=spa,addr=04.0,femu_mode=1,"
+                                  "devsz_mb=16,ocp=on,spdm_port=%u "
+                                  "-device femu,id=spb,addr=05.0,femu_mode=2,"
+                                  "devsz_mb=16,x-opal=on,serial=spdm-b,"
+                                  "spdm_port=%u",
+                                  a->port, b->port);
+    uint64_t da;
+    uint64_t db;
+    uint32_t w = 0;
+
+    sp_ecam_on(qts);
+    da = sp_cfg(4) + sp_find_doe(qts, sp_cfg(4));
+    db = sp_cfg(5) + sp_find_doe(qts, sp_cfg(5));
+    g_assert_cmpuint(da, !=, sp_cfg(4));
+    g_assert_cmpuint(db, !=, sp_cfg(5));
+    g_assert_cmpint(sp_req(qts, da, SP_CMA, 0xe4, &w), ==, 3);
+    g_assert_cmpint(sp_req(qts, db, SP_CMA, 0xe4, &w), ==, 3);
+    qtest_writew(qts, sp_cfg(4) + 0x80 + 8,
+                 qtest_readw(qts, sp_cfg(4) + 0x80 + 8) | 0x8000);
+    g_assert_cmpint(sp_get(a, &a->versions), ==, 2);
+    g_assert_cmpint(sp_get(b, &b->versions), ==, 1);
+    g_assert_cmpint(sp_marker(qts, da), ==, 0);
+    g_assert_cmpint(sp_marker(qts, db), ==, 1);
+
+    qtest_qmp_assert_success(qts, "{'execute':'qom-set','arguments':{"
+                             "'path':'/machine/peripheral/spb',"
+                             "'property':'x-opal-power-cycle',"
+                             "'value':true}}");
+    g_assert_cmpint(sp_get(b, &b->versions), ==, 1);
+    g_assert_cmpint(sp_marker(qts, db), ==, 1);
+    qtest_quit(qts);
+    sp_fake_free(a);
+    sp_fake_free(b);
+}
+
+/* device_add of a femu controller; @msg NULL: it must realize */
+static void sp_add(QTestState *qts, const char *opts, const char *msg)
+{
+    g_autofree char *cmd = g_strdup_printf(
+        "{'execute':'device_add','arguments':{'driver':'femu',%s}}", opts);
+    QDict *rsp = qtest_qmp(qts, "%p", qobject_from_json(cmd, NULL));
+
+    if (msg) {
+        const char *desc;
+
+        g_assert_true(qdict_haskey(rsp, "error"));
+        desc = qdict_get_str(qdict_get_qdict(rsp, "error"), "desc");
+        g_test_message("%s: %s", opts, desc);
+        g_assert_nonnull(strstr(desc, msg));
+    } else {
+        g_assert_true(qdict_haskey(rsp, "return"));
+    }
+    qobject_unref(rsp);
+}
+
+/*
+ * spdm-doe-lifecycle: refused settings: spdm_trans other than doe, a
+ * conventional PCI bus, x-spdm-timeout-ms 0, x-fuzz, no responder, and
+ * mem_limit too small for the mailboxes. Only "no responder" and the
+ * mem_limit case may connect, and none may send. A controller that
+ * fails after its DOE came up (a second controller in an rrl subsystem)
+ * closes its socket. The control: the same controller in an empty
+ * subsystem realizes.
+ */
+void femu_test_spdm_lifecycle(void *obj, void *data,
+                              QGuestAllocator *alloc)
+{
+    SpFake *f = sp_fake_new();
+    QTestState *qts = qtest_initf(
+        "-machine q35 -m 256M "
+        "-device pcie-root-port,id=rp1,chassis=1,addr=06.0 "
+        "-device pcie-root-port,id=rp2,chassis=2,addr=07.0 "
+        "-device femu-subsys,id=rrlsub,nqn=rrlsub "
+        "-device femu-subsys,id=rrlsub-c,nqn=rrlsub-c "
+        "-device femu,addr=04.0,femu_mode=1,rrl=on,subsys=rrlsub,"
+        "devsz_mb=64," FEMU_SPDM_GEO);
+    g_autofree char *base = g_strdup_printf("'id':'spx','bus':'rp1',"
+                                            "'femu_mode':2,'devsz_mb':16,"
+                                            "'spdm_port':%u", f->port);
+    struct {
+        const char *opts;
+        const char *msg;
+    } refused[] = {
+        { "'spdm_trans':'nvme'", "spdm_trans supports only doe" },
+        { "'x-spdm-timeout-ms':0", "x-spdm-timeout-ms must be 1 to 60000" },
+        { "'x-fuzz':true", "spdm_port does not work with x-fuzz" },
+        { "'mem_limit':17825792", "for SPDM mailboxes" },
+    };
+    QTestState *pc;
+    g_autofree char *nobody = NULL;
+
+    for (int i = 0; i < ARRAY_SIZE(refused); i++) {
+        g_autofree char *o = g_strdup_printf("%s,%s", base, refused[i].opts);
+
+        sp_add(qts, o, refused[i].msg);
+    }
+    g_assert_cmpint(sp_get(f, &f->versions), ==, 0);
+    g_assert_cmpint(sp_get(f, &f->requests), ==, 0);
+
+    /* a bound port with no listener: connect is refused */
+    {
+        struct sockaddr_in a = { .sin_family = AF_INET,
+                                 .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+        socklen_t al = sizeof(a);
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        uint16_t port;
+
+        g_assert_cmpint(bind(fd, (struct sockaddr *)&a, sizeof(a)), ==, 0);
+        g_assert_cmpint(getsockname(fd, (struct sockaddr *)&a, &al), ==, 0);
+        port = ntohs(a.sin_port);
+        nobody = g_strdup_printf("'id':'spx','bus':'rp1','femu_mode':2,"
+                                 "'devsz_mb':16,'spdm_port':%u", port);
+        sp_add(qts, nobody, "no SPDM responder at port");
+        close(fd);
+    }
+
+    /* the DOE came up, then the rrl subsystem refused it: socket closed */
+    {
+        g_autofree char *o = g_strdup_printf("%s,'subsys':'rrlsub'", base);
+        g_autofree char *ok = g_strdup_printf("'id':'spy','bus':'rp2',"
+                                              "'femu_mode':2,'devsz_mb':16,"
+                                              "'subsys':'rrlsub-c',"
+                                              "'spdm_port':%u", f->port);
+
+        sp_add(qts, o, "a subsystem with rrl takes a single controller");
+        sp_wait_for(f, &f->eofs, 1);
+        g_assert_cmpint(sp_get(f, &f->versions), ==, 1);
+        sp_add(qts, ok, NULL);
+        sp_wait_for(f, &f->accepts, 2);
+        g_assert_cmpint(sp_get(f, &f->versions), ==, 2);
+        g_assert_cmpint(sp_get(f, &f->eofs), ==, 1);
+    }
+    qtest_quit(qts);
+
+    /* a conventional PCI bus has no extended configuration space */
+    pc = qtest_init("-machine pc -m 128M");
+    {
+        g_autofree char *o = g_strdup_printf("'id':'spx','femu_mode':2,"
+                                             "'devsz_mb':16,'spdm_port':%u",
+                                             f->port);
+
+        sp_add(pc, o, "spdm_port needs a PCI Express bus");
+    }
+    qtest_quit(pc);
+    g_assert_cmpint(sp_get(f, &f->accepts), ==, 2);
+    sp_fake_free(f);
+}

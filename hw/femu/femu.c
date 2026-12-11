@@ -3586,6 +3586,12 @@ static bool nvme_init_pci(FemuCtrl *n, Error **errp)
         pcie_dev_ser_num_init(&n->parent_obj, 0x100 + PCI_ERR_SIZEOF,
                               femu_dsn(n));
     }
+    /* SPDM over DOE: the DOE capability goes after AER and DSN */
+    if (!femu_spdm_init(n, n->ocp ? 0x100 + PCI_ERR_SIZEOF +
+                                    PCI_EXT_CAP_DSN_SIZEOF :
+                                    PCI_CONFIG_SPACE_SIZE, errp)) {
+        return false;
+    }
     /*
      * PCI power management (pci_pm=on): D0 and D3hot. The PCI core turns
      * the BARs off outside D0; No_Soft_Reset keeps the controller state
@@ -4313,6 +4319,7 @@ static void femu_realize_undo(FemuCtrl *n)
     g_clear_pointer(&n->plp_timer, timer_free);
     g_clear_pointer(&n->wrr_tried, g_free);
     femu_opal_stop(n);
+    femu_spdm_exit(n);
     if (!n->shared_storage) {
         femu_exit_extensions(n);
     }
@@ -5502,6 +5509,7 @@ static void femu_realize_steps(PCIDevice *pci_dev, Error **errp)
     }
     if (!femu_apply_nand_profile(n, errp) || !femu_ocp_resolve(n, errp) ||
         !femu_fw_resolve(n, errp) || !femu_plane_reads_check(n, errp) ||
+        !femu_spdm_check(n, errp) ||
         !nvme_resv_check_props(n, errp) || !nvme_ana_check_props(n, errp)) {
         return;
     }
@@ -6314,6 +6322,7 @@ static void femu_exit(PCIDevice *pci_dev)
     if (!n->shared_storage) {
         femu_exit_extensions(n);
     }
+    femu_spdm_exit(n);
     femu_mem_check_empty(&n->mem, "a controller");
 
     nvme_clear_ctrl(n, true, FEMU_FS_WHY_UNPLUG);
@@ -6446,6 +6455,10 @@ static const Property femu_props[] = {
     DEFINE_PROP_BOOL("x-opal-mpa", FemuCtrl, opal_mpa, false),
     DEFINE_PROP_BOOL("kpio", FemuCtrl, kpio, false),
     DEFINE_PROP_UINT16("kpio_tags", FemuCtrl, kpio_tags, 16),
+    DEFINE_PROP_UINT16("spdm_port", FemuCtrl, spdm_port, 0),
+    DEFINE_PROP_SPDM_TRANS("spdm_trans", FemuCtrl, spdm_trans,
+                           SPDM_SOCKET_TRANSPORT_TYPE_PCI_DOE),
+    DEFINE_PROP_UINT32("x-spdm-timeout-ms", FemuCtrl, spdm_timeout_ms, 1000),
     DEFINE_PROP_BOOL("reservations", FemuCtrl, reservations, false),
     DEFINE_PROP_BOOL("power_states", FemuCtrl, power_states, false),
     DEFINE_PROP_BOOL("ana", FemuCtrl, ana, false),
@@ -7803,6 +7816,8 @@ void femu_power_cut(FemuCtrl *n, bool at_cmd)
 
     clean = n->shut == FEMU_SHUT_DONE;
     nvme_clear_ctrl(n, false, FEMU_FS_WHY_POWER_CUT);
+    /* the responder of a device that lost power keeps no session */
+    femu_spdm_reset(n);
     /*
      * After a completed shutdown the cut is expected: no recovery, and no
      * unsafe shutdown. Otherwise the next start rebuilds state.
@@ -8279,11 +8294,22 @@ static void femu_fuzz_control_enable(FemuCtrl *n)
     nvme_write_bar(n, 0x14, 0x00460001, 4);
 }
 
+static uint32_t femu_pci_read_config(PCIDevice *dev, uint32_t addr, int len)
+{
+    uint32_t val;
+
+    if (femu_spdm_read_config(FEMU(dev), addr, len, &val)) {
+        return val;
+    }
+    return pci_default_read_config(dev, addr, len);
+}
+
 static void femu_pci_write_config(PCIDevice *dev, uint32_t addr,
                                   uint32_t val, int len)
 {
     FemuCtrl *n = FEMU(dev);
 
+    femu_spdm_write_config(n, addr, val, len);
     pci_default_write_config(dev, addr, val, len);
     nvme_irqfd_config_written(FEMU(dev), addr, len);
     /* AER keeps its first-error pointer and header log with the status */
@@ -8312,6 +8338,8 @@ static void femu_pci_reset(DeviceState *dev)
 {
     FemuCtrl *n = FEMU(dev);
 
+    /* a PCI function reset ends the SPDM sessions, whatever ocp is */
+    femu_spdm_reset(n);
     /* the host's memory is its own again after any reset */
     femu_hmb_off(n);
     /* a device reset ends a shutdown, whatever EN and ocp are */
@@ -8354,6 +8382,7 @@ static void femu_class_init(ObjectClass *oc, const void *data)
     pc->exit = femu_exit;
     device_class_set_parent_realize(dc, femu_qdev_realize,
                                     &femu_parent_realize);
+    pc->config_read = femu_pci_read_config;
     pc->config_write = femu_pci_write_config;
     pc->class_id = PCI_CLASS_STORAGE_EXPRESS;
     pc->vendor_id = PCI_VENDOR_ID_INTEL;

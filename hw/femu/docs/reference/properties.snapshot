@@ -1341,6 +1341,16 @@
     "kind": "static",
     "type": "uint32"
    },
+   "spdm_port": {
+    "default": 0,
+    "kind": "static",
+    "type": "uint16"
+   },
+   "spdm_trans": {
+    "default": "doe",
+    "kind": "static",
+    "type": "SpdmTransportType"
+   },
    "stage_ns": {
     "default": false,
     "kind": "static",
@@ -1535,6 +1545,11 @@
     "default": false,
     "kind": "static",
     "type": "bool"
+   },
+   "x-spdm-timeout-ms": {
+    "default": 1000,
+    "kind": "static",
+    "type": "uint32"
    },
    "zns_blk_er_lat": {
     "default": 0,

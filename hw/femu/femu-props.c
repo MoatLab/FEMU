@@ -492,6 +492,19 @@ static const FemuPropDesc femu_ctrl_descs[] = {
       "([Key Per I/O](../features/key-per-io.md)); off (default)" },
     { "kpio_tags",
       "kpio: the key tags of each namespace, 1 to 1024; 16 (default)" },
+    { "spdm_port",
+      "SPDM over PCIe DOE: a DOE capability whose CMA and Secured CMA "
+      "objects go to an SPDM responder at this loopback TCP port, for "
+      "example spdm_responder_emu; a PCI function reset sends GET_VERSION "
+      "to end its sessions; needs a PCI Express bus, not with x-fuzz; "
+      "mem_limit counts 2 MiB of mailboxes ([SPDM](../features/spdm.md)); "
+      "0 (default) is off" },
+    { "spdm_trans",
+      "spdm_port: the SPDM transport; only doe (default)" },
+    { "x-spdm-timeout-ms",
+      "spdm_port: the deadline of one exchange with the responder, 1 to "
+      "60000 ms; a late or bad reply closes the socket for good; 1000 "
+      "(default)" },
     { "hmb_mb",
       "bbssd with mapping=dftl: ask the host for a Host Memory Buffer of "
       "this many MiB (Identify HMPRE and HMMIN). While the host has it "

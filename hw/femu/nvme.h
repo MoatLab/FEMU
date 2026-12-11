@@ -12,6 +12,8 @@
 #include "hw/pci/msi.h"
 #include "hw/virtio/vhost.h"
 #include "qapi/error.h"
+#include "hw/core/qdev-properties.h"
+#include "system/spdm-socket.h"
 #include "femu-freeze.h"
 #include "femu-mem.h"
 #include "system/kvm.h"
@@ -3272,6 +3274,11 @@ typedef struct FemuCtrl {
     bool            kpio;
     uint16_t        kpio_tags;
     struct FemuKpioView *kpio_view;     /* the pollers' copy */
+    /* SPDM over DOE to a responder at a loopback port (femu-spdm.c) */
+    uint16_t        spdm_port;
+    SpdmTransportType spdm_trans;
+    uint32_t        spdm_timeout_ms;
+    struct FemuSpdm *spdm;
     /* Reservations: the host, its notices (log 80h) and their masks */
     bool            reservations;
     uint8_t         pif;            /* PI guard: 0 16-bit, 2 64-bit */
@@ -4410,6 +4417,14 @@ NvmeRequest *femu_fused_drop(FemuCtrl *n, NvmeRequest *c);
 int femu_fused_retire(FemuCtrl *n, NvmeNamespace *ns, uint16_t status);
 void femu_fused_account(FemuCtrl *n, int index_poller, NvmeRequest *w);
 void femu_fused_log(FemuCtrl *n, NvmeRequest *req);
+bool femu_spdm_check(FemuCtrl *n, Error **errp);
+bool femu_spdm_init(FemuCtrl *n, uint16_t offset, Error **errp);
+void femu_spdm_exit(FemuCtrl *n);
+void femu_spdm_reset(FemuCtrl *n);
+bool femu_spdm_read_config(FemuCtrl *n, uint32_t addr, int len,
+                           uint32_t *val);
+void femu_spdm_write_config(FemuCtrl *n, uint32_t addr, uint32_t val,
+                            int len);
 void femu_cancel_init(FemuCtrl *n);
 void femu_cancel_exit(FemuCtrl *n);
 uint16_t femu_cancel_cmd(FemuCtrl *n, NvmeCmd *cmd, NvmeRequest *req);

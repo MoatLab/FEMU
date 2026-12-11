@@ -100,6 +100,7 @@ DEVICES = [
                     "plm_ndwin_gc_us",
                     "shared_ftl",
                     "x-opal", "x-opal-mpa", "kpio", "kpio_tags",
+                    "spdm_port", "spdm_trans", "x-spdm-timeout-ms",
                 ],
             },
             {

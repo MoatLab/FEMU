@@ -3401,6 +3401,15 @@ static void femu_register_nodes(void)
         .before = femu_kpio_shared_before,
     });
     qos_add_test("kpio-cxl", "femu", femu_test_kpio_cxl, NULL);
+    qos_add_test("spdm-doe-chain", "femu", femu_test_spdm_chain, NULL);
+    qos_add_test("spdm-doe-mailbox", "femu", femu_test_spdm_mailbox, NULL);
+    qos_add_test("spdm-doe-framing", "femu", femu_test_spdm_framing, NULL);
+    qos_add_test("spdm-doe-deadline", "femu", femu_test_spdm_deadline, NULL);
+    qos_add_test("spdm-doe-reset", "femu", femu_test_spdm_reset, NULL);
+    qos_add_test("spdm-doe-reset-failure", "femu", femu_test_spdm_reset_fail,
+                 NULL);
+    qos_add_test("spdm-doe-isolation", "femu", femu_test_spdm_isolation, NULL);
+    qos_add_test("spdm-doe-lifecycle", "femu", femu_test_spdm_lifecycle, NULL);
     qos_add_test("kpio-multi", "femu", femu_test_kpio_multi,
                  &(QOSGraphTestOptions) {
         .edge.extra_device_opts = "kpio=on,kpio_tags=4,serial=kpio-m,"

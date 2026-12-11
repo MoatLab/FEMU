@@ -695,6 +695,7 @@ own description allows. A message keeps its format directives (`%s`,
 - a time in ms
 - a window is <ms>+<window>~<seed>, window > 0
 - x-plm-hold-cap takes 1 or more ms with plm=on
+- x-spdm-timeout-ms must be 1 to 60000
 
 ## `multipoller_enabled`
 
@@ -1294,6 +1295,17 @@ own description allows. A message keeps its format directives (`%s`,
 
 - femu: spare_lines (%u) must be below blks_per_pl (%d)
 - femu: spare_lines needs blk_pe_limit
+
+## `spdm_port`
+
+- spdm_port does not work with x-fuzz
+- spdm_port needs a PCI Express bus
+- spdm_port: no SPDM responder at port %u
+- spdm_port: the peer at port %u gave no SPDM VERSION reply
+
+## `spdm_trans`
+
+- spdm_trans supports only doe
 
 ## `stage_ns`
 
