@@ -5209,9 +5209,23 @@ static bool femu_fw_resolve(FemuCtrl *n, Error **errp)
         return false;
     }
     /* one TCG SP family per device, and one TPer per controller */
-    if (n->kpio && (n->opal || n->subsys || n->cxl_dev)) {
-        error_setg(errp, "kpio does not work with x-opal, a femu-subsys or "
-                   "a CXL device yet");
+    if (n->kpio && (n->opal || n->cxl_dev)) {
+        error_setg(errp, "kpio does not work with x-opal or a CXL device "
+                   "yet");
+        return false;
+    }
+    /*
+     * In a femu-subsys with ns_mgmt=off each controller has namespaces
+     * of its own, so its own TPer covers them. Shared namespaces would
+     * need one TPer for every controller of the subsystem.
+     */
+    if (n->kpio && n->subsys && n->subsys->ns_mgmt) {
+        error_setg(errp, "kpio does not work with shared namespaces "
+                   "(a femu-subsys with ns_mgmt=on) yet");
+        return false;
+    }
+    if (n->kpio && n->subsys && n->subsys->params.fdp.enabled) {
+        error_setg(errp, "kpio does not work with FDP");
         return false;
     }
     if (n->kpio && (!n->kpio_tags || n->kpio_tags > FEMU_OPAL_KPIO_TAGS)) {

@@ -489,7 +489,9 @@ own description allows. A message keeps its format directives (`%s`,
 
 ## `kpio`
 
-- kpio does not work with x-opal, a femu-subsys or a CXL device yet
+- kpio does not work with FDP
+- kpio does not work with shared namespaces (a femu-subsys with ns_mgmt=on) yet
+- kpio does not work with x-opal or a CXL device yet
 - persist_file '%s' %s Key Per I/O state, and this device %s kpio
 
 ## `kpio_tags`
@@ -751,6 +753,7 @@ own description allows. A message keeps its format directives (`%s`,
 - gc_erase_order must match the controller that owns the shared namespaces
 - gc_frontier must match the controller that owns the shared namespaces
 - hmb_mb needs bbssd or CSD namespaces; namespace %d is not
+- kpio does not work with shared namespaces (a femu-subsys with ns_mgmt=on) yet
 - kv_index=lsm and the kv_lsm_* knobs need a key-value namespace; shared namespaces are NoSSD or bbssd
 - kv_max_keys needs a key-value namespace; shared namespaces are NoSSD or bbssd
 - kv_pack=off needs a key-value namespace; shared namespaces are NoSSD or bbssd
@@ -812,6 +815,7 @@ own description allows. A message keeps its format directives (`%s`,
 - die_slow requires bbssd or CSD with one namespace, and no ns_mgmt, namespace_modes, subsystem or cxl_ssd
 - femu: onfi_mode is not supported with ns_mgmt or shared namespaces
 - femu: the pd_* properties are not supported with ns_mgmt or shared namespaces
+- kpio does not work with shared namespaces (a femu-subsys with ns_mgmt=on) yet
 - ns_mgmt=on does not support subsys; use a standalone controller
 - ocp is not supported with ns_mgmt
 - stage_ns is not supported with ns_mgmt
@@ -1318,7 +1322,7 @@ own description allows. A message keeps its format directives (`%s`,
 - femu-subsys: memory limit: the FDP reclaim units and handles need %
 - fw_slots above 1%s does not work with a femu-subsys or a CXL device yet
 - io_causes is not supported with a femu-subsys (FDP), a CXL link or shared_ftl
-- kpio does not work with x-opal, a femu-subsys or a CXL device yet
+- kpio does not work with shared namespaces (a femu-subsys with ns_mgmt=on) yet
 - lockdown does not work with a femu-subsys yet
 - ns_mgmt=on does not support subsys; use a standalone controller
 - ocp is not supported with a femu-subsys

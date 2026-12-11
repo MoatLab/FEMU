@@ -108,7 +108,8 @@ host closes a block device that it opened for write.
 
 FEMU refuses `kpio=on` with each of these:
 
-- `x-opal`, a femu-subsys or CXL.
+- `x-opal`, CXL or FDP.
+- A femu-subsys with `ns_mgmt=on` (shared namespaces).
 - More than 4 namespaces, or a namespace that is not NoSSD.
 - Metadata, PI, `ns_mgmt`, `power_loss` or `ns_wp`.
 - `fused_cw` or `streams`.
@@ -138,6 +139,22 @@ r + 1. FEMU allows 1 to 4 namespaces, each NoSSD. With
   broadcast Format checks every namespace before it changes one.
 - The namespaces may share KEK1. Each row lists its own allowed KEKs.
 - `persist_file` does not work with `namespace_modes`.
+
+## In a femu-subsys
+
+A femu-subsys with `ns_mgmt=off` gives each controller namespaces of
+its own. Each kpio controller then keeps its own TPer, with its own
+MSID, SP tables, KEKs and MEKs.
+
+```
+ femu-subsys (ns_mgmt=off)
+   controller A: TPer A --> NS 1 of A
+   controller B: TPer B --> NS 1 of B
+ ownership or a MEK on A does not change B
+```
+
+Shared namespaces (`ns_mgmt=on`) need one TPer for all controllers.
+FEMU refuses that configuration for now.
 
 ## Sanitize
 

@@ -344,6 +344,15 @@ static void *femu_plm_before(GString *cmd_line, void *arg)
     return arg;
 }
 
+/* kpsub: private namespaces; kpsub-sh: shared ones, which kpio refuses */
+static void *femu_kpio_subsys_before(GString *cmd_line, void *arg)
+{
+    g_string_prepend(cmd_line,
+        " -device femu-subsys,id=kpsub,nqn=kpsub"
+        " -device femu-subsys,id=kpsub-sh,nqn=kpsub-sh,ns_mgmt=on ");
+    return arg;
+}
+
 static void *femu_ocp_before(GString *cmd_line, void *arg)
 {
     g_string_prepend(cmd_line, " -device femu-subsys,id=ocpsub,nqn=ocpsub ");
@@ -3374,6 +3383,12 @@ static void femu_register_nodes(void)
         .edge.extra_device_opts = "kpio=on,kpio_tags=8,serial=kpio-x,id=kpx",
     });
     qos_add_test("kpio-persist", "femu", femu_test_kpio_persist, NULL);
+    qos_add_test("kpio-subsys", "femu", femu_test_kpio_subsys,
+                 &(QOSGraphTestOptions) {
+        .before = femu_kpio_subsys_before,
+        .edge.extra_device_opts = "kpio=on,kpio_tags=4,serial=kpio-s,"
+                                  "subsys=kpsub",
+    });
     qos_add_test("kpio-multi", "femu", femu_test_kpio_multi,
                  &(QOSGraphTestOptions) {
         .edge.extra_device_opts = "kpio=on,kpio_tags=4,serial=kpio-m,"

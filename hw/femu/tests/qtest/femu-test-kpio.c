@@ -844,7 +844,7 @@ void femu_test_kpio_refused(void *obj, void *data, QGuestAllocator *alloc)
         { "'kpio':true,'devsz_mb':32769,'mem_limit':1",
           ": 34360786944 more bytes for memory backend" },
         /* fdpsub: a subsystem of the femu-tests command line */
-        { "'kpio':true,'subsys':'fdpsub'", "a femu-subsys" },
+        { "'kpio':true,'subsys':'fdpsub'", "kpio does not work with FDP" },
     };
 
     for (int i = 0; i < ARRAY_SIZE(cases); i++) {
@@ -1428,5 +1428,62 @@ void femu_test_kpio_multi(void *obj, void *data, QGuestAllocator *alloc)
     g_assert_cmphex(kq_format(&c, 1, 2), ==,
                     NVME_INVALID_FORMAT | NVME_DNR);
     g_assert_true(kq_is_ns(&c, qts, io, 1, 64, 1, 0x41));
+    qos_invalidate_command_line();
+}
+
+/*
+ * Key Per I/O in a femu-subsys with ns_mgmt=off: each controller has
+ * namespaces of its own, so each keeps a TPer of its own.
+ *   A (the main controller) and B (hot-plugged) join kpsub
+ *   ownership, a KEK and a MEK on A leave the SP of B Inactive
+ *   B takes ownership with its own MSID; tag 1 on each reads its own data
+ *   shared namespaces (kpsub-sh, ns_mgmt=on) are refused
+ */
+void femu_test_kpio_subsys(void *obj, void *data, QGuestAllocator *alloc)
+{
+    QFemu *femu = obj;
+    QTestState *qts = femu->dev.bus->qts;
+    QPCIBus *bus = femu->dev.bus;
+    FemuCtrlState a = { 0 };
+    FemuCtrlState b;
+    QPCIDevice *pdev;
+    uint64_t buf = guest_alloc(alloc, 8192);
+    uint64_t io = guest_alloc(alloc, FEMU_DATA_SIZE);
+    uint16_t mk;
+
+    kq_msid = "FEMU-MSID-kpio-s";
+    femu_enable(&a, &femu->dev, alloc);
+    femu_create_io_queues(&a);
+    kq_own(&a, qts, buf, 4);
+    kq_kek1(&a, qts, buf);
+    g_assert_cmphex(kq_mek(&a, qts, buf, 1, 1, 0x11), ==, 0);
+    kq_fill_ns(&a, qts, io, 1, 64, 1, 0x41);
+    g_assert_cmphex(kq_kpios(&a, qts, buf, 1, &mk), ==, 0x3);
+
+    pdev = kq_ckpt_dev(qts, bus, &b, alloc, "kpio-sb",
+                       ",'kpio':true,'kpio_tags':4,'serial':'kpio-t',"
+                       "'subsys':'kpsub'");
+    /* B has a TPer of its own: Inactive, so its namespace is not Managed */
+    g_assert_cmphex(kq_kpios(&b, qts, buf, 1, &mk), ==, 0x2);
+    g_assert_cmphex(kq_io_ns(&b, 1, NVME_CMD_READ, 64, io, 1, 1), ==,
+                    NVME_INVALID_FIELD | NVME_DNR);
+    kq_msid = "FEMU-MSID-kpio-t";
+    kq_own(&b, qts, buf, 4);
+    kq_kek1(&b, qts, buf);
+    g_assert_cmphex(kq_mek(&b, qts, buf, 1, 1, 0x22), ==, 0);
+    kq_fill_ns(&b, qts, io, 1, 64, 1, 0x42);
+    g_assert_true(kq_is_ns(&b, qts, io, 1, 64, 1, 0x42));
+    g_assert_true(kq_is_ns(&a, qts, io, 1, 64, 1, 0x41));
+    /* a Clear on B leaves the MEK of A */
+    g_assert_cmpuint(kq_clear(&b, qts, buf, 3, 1, 1), ==, 0);
+    g_assert_cmphex(kq_io_ns(&b, 1, NVME_CMD_READ, 64, io, 1, 1), ==,
+                    NVME_INVALID_KEY_TAG | NVME_DNR);
+    g_assert_true(kq_is_ns(&a, qts, io, 1, 64, 1, 0x41));
+    kq_ckpt_del(qts, &b, pdev, "kpio-sb");
+    g_assert_true(kq_is_ns(&a, qts, io, 1, 64, 1, 0x41));
+
+    kq_ckpt_refused(qts, ",'kpio':true,'subsys':'kpsub-sh'",
+                    "shared namespaces");
+    kq_msid = "FEMU-MSID-kpio";
     qos_invalidate_command_line();
 }
