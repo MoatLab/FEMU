@@ -1968,6 +1968,9 @@ void femu_test_kpio_persist(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_kpio_sanitize(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_kpio_multi(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_kpio_subsys(void *obj, void *data, QGuestAllocator *alloc);
+/* the 256 MiB CXL fixed window, decoded by femu_cxl_decode() */
+#define FEMU_CXL_WINDOW 0x110000000ULL
+void femu_cxl_decode(QTestState *qts);
 void femu_test_kpio_cxl(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_kpio_shared(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_kpio_big(void *obj, void *data, QGuestAllocator *alloc);

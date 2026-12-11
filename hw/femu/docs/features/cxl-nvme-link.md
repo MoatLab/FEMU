@@ -67,7 +67,7 @@ Realize fails with a message naming the rule when one is broken:
 | No `ns_mgmt` and no `subsys` | `cxl_ssd requires no namespace management or subsystem` |
 | No `streams`, `power_loss`, `buffer_size` or `op_pcent` | `cxl_ssd requires no streams, power_loss, buffer_size or op_pcent` |
 | No `meta`, `pi` or `dps` | `cxl_ssd requires no metadata or protection information` |
-| No `kpio` (use a separate kpio controller, see key-per-io.md) | `kpio does not work with cxl_ssd: CXL.mem loads and stores skip the key checks` |
+| No `kpio` (use a separate kpio controller, see [Key Per I/O](key-per-io.md#key-per-io-and-cxl)) | `kpio does not work with cxl_ssd: CXL.mem loads and stores skip the key checks` |
 | `devsz_mb` unset, 1024 or the medium's size in MiB | `devsz_mb must be unset or N, the size of the femu-cxl-ssd` |
 
 The medium's geometry and NAND timings apply. The controller's own

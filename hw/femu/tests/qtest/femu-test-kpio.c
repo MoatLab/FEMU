@@ -804,7 +804,7 @@ void femu_test_kpio_refused(void *obj, void *data, QGuestAllocator *alloc)
         const char *msg;
     } cases[] = {
         { "'kpio':true", NULL },
-        { "'kpio':true,'x-opal':true", "x-opal" },
+        { "'kpio':true,'x-opal':true", "kpio does not work with x-opal" },
         { "'kpio':true,'kpio_tags':0", "kpio_tags" },
         { "'kpio':true,'kpio_tags':1025", "kpio_tags" },
         { "'kpio':true,'femu_mode':1", "a mode other than NoSSD" },
@@ -870,6 +870,10 @@ void femu_test_kpio_refused(void *obj, void *data, QGuestAllocator *alloc)
             desc = qdict_get_str(qdict_get_qdict(rsp, "error"), "desc");
             g_test_message("%s: %s", cases[i].opts, desc);
             g_assert_nonnull(strstr(desc, cases[i].msg));
+            /* x-opal has a refusal of its own, which names no CXL */
+            if (strstr(cases[i].opts, "x-opal")) {
+                g_assert_null(strstr(desc, "CXL"));
+            }
         }
         qobject_unref(rsp);
     }
@@ -1532,19 +1536,30 @@ static bool kq_plain_is(FemuCtrlState *c, QTestState *qts, uint64_t io,
     return kq_all(a, v);
 }
 
-/*
- * Key Per I/O on shared namespaces (kpsh, ns_mgmt=on): one TPer, kept by
- * the storage object of the subsystem, serves every controller.
- *   A (the first, 2 namespaces) and B share keys, rows and data
- *   a power cycle through A stops B too, and clears the MEKs of both
- *   with A gone, a Managed change through B removes the data of NS 2
- *   with no controller left, a reset keeps the TPer; C then uses it
- *   no Namespace Management or Attachment; kpio settings must match
- */
+/* read 4 KiB at @slba of NS 1 with @tag, into a buffer filled with @fill */
+static void kq_read_over(FemuCtrlState *c, QTestState *qts, uint64_t io,
+                         uint64_t slba, uint16_t tag, uint8_t fill,
+                         uint8_t *out)
+{
+    qtest_memset(qts, io, fill, FEMU_DATA_SIZE);
+    g_assert_cmphex(kq_io_ns(c, 1, NVME_CMD_READ, slba, io, 1, tag), ==, 0);
+    qtest_memread(qts, io, out, FEMU_DATA_SIZE);
+}
+
+/* true when 4 KiB of the CXL window at the byte of @lba are all @v */
+static bool kq_cxl_is(QTestState *qts, uint64_t lba, uint32_t lba_size,
+                      uint8_t v)
+{
+    uint8_t a[FEMU_DATA_SIZE];
+
+    qtest_memread(qts, FEMU_CXL_WINDOW + lba * lba_size, a, sizeof(a));
+    return kq_all(a, v);
+}
+
 /*
  * A kpio controller beside a femu-cxl-ssd and its linked controller: no
- * link, so each has its own backend. Key changes, a power cycle and
- * Format support stay on the kpio side.
+ * link, so each has its own backend. Key changes, a power cycle and a
+ * Format stay on the kpio side; CXL.mem stores stay on the CXL side.
  *
  *   femu (kp, kpio, NoSSD)       femu (lnk) --cxl_ssd--> femu-cxl-ssd
  *   own backend                  the backend of the CXL medium
@@ -1570,6 +1585,8 @@ void femu_test_kpio_cxl(void *obj, void *data, QGuestAllocator *alloc)
     QDict *rsp;
     uint64_t buf;
     uint64_t io;
+    uint8_t r1[FEMU_DATA_SIZE];
+    uint8_t r2[FEMU_DATA_SIZE];
 
     pc_alloc_init(&al, qts, ALLOC_NO_FLAGS);
     bus = qpci_new_pc(qts, &al);
@@ -1581,12 +1598,14 @@ void femu_test_kpio_cxl(void *obj, void *data, QGuestAllocator *alloc)
     femu_create_io_queues(&l);
     femu_enable(&k, pk, &al);
     femu_create_io_queues(&k);
+    femu_cxl_decode(qts);
     buf = guest_alloc(&al, 8192);
     io = guest_alloc(&al, FEMU_DATA_SIZE);
 
     /* the CXL medium, through its linked controller */
     qtest_memset(qts, io, 0xA7, FEMU_DATA_SIZE);
     g_assert_cmphex(FEMU_SC(femu_rw(&l, NVME_CMD_WRITE, 64, io)), ==, 0);
+    g_assert_true(kq_cxl_is(qts, 64, l.lba_size, 0xA7));
 
     kq_msid = "FEMU-MSID-kpio-x";
     kq_own(&k, qts, buf, 4);
@@ -1596,7 +1615,10 @@ void femu_test_kpio_cxl(void *obj, void *data, QGuestAllocator *alloc)
     g_assert_true(kq_is_ns(&k, qts, io, 1, 64, 1, 0x41));
     /* another MEK reads other data; an empty tag fails */
     g_assert_cmphex(kq_mek(&k, qts, buf, 1, 2, 0x22), ==, 0);
-    g_assert_false(kq_is_ns(&k, qts, io, 1, 64, 2, 0x41));
+    kq_read_over(&k, qts, io, 64, 2, 0x00, r1);
+    kq_read_over(&k, qts, io, 64, 2, 0xFF, r2);
+    g_assert_cmpmem(r1, sizeof(r1), r2, sizeof(r2));
+    g_assert_false(kq_all(r1, 0x41));
     g_assert_cmphex(kq_io_ns(&k, 1, NVME_CMD_READ, 64, io, 1, 3), ==,
                     NVME_INVALID_KEY_TAG | NVME_DNR);
     g_assert_true(kq_plain_is(&l, qts, io, 1, 64, 0xA7));
@@ -1618,12 +1640,18 @@ void femu_test_kpio_cxl(void *obj, void *data, QGuestAllocator *alloc)
                     NVME_INVALID_KEY_TAG | NVME_DNR);
     g_assert_true(kq_plain_is(&l, qts, io, 1, 64, 0xA7));
 
-    /* CXL-side writes leave the kpio data as it is */
-    qtest_memset(qts, io, 0xB3, FEMU_DATA_SIZE);
-    g_assert_cmphex(FEMU_SC(femu_rw(&l, NVME_CMD_WRITE, 64, io)), ==, 0);
+    /* a CXL.mem store leaves the kpio data as it is */
+    qtest_memset(qts, FEMU_CXL_WINDOW + 64 * l.lba_size, 0xB3,
+                 FEMU_DATA_SIZE);
     g_assert_cmphex(kq_mek(&k, qts, buf, 1, 1, 0x11), ==, 0);
     g_assert_true(kq_is_ns(&k, qts, io, 1, 64, 1, 0x41));
     g_assert_true(kq_plain_is(&l, qts, io, 1, 64, 0xB3));
+
+    /* a Format of the kpio namespace leaves the CXL medium as it is */
+    g_assert_cmphex(kq_format(&k, 1, 1), ==, 0);
+    g_assert_true(kq_is_ns(&k, qts, io, 1, 64, 1, 0x00));
+    g_assert_true(kq_plain_is(&l, qts, io, 1, 64, 0xB3));
+    g_assert_true(kq_cxl_is(qts, 64, l.lba_size, 0xB3));
 
     kq_msid = "FEMU-MSID-kpio";
     femu_disable(&k);
@@ -1635,6 +1663,15 @@ void femu_test_kpio_cxl(void *obj, void *data, QGuestAllocator *alloc)
     qtest_quit(qts);
 }
 
+/*
+ * Key Per I/O on shared namespaces (kpsh, ns_mgmt=on): one TPer, kept by
+ * the storage object of the subsystem, serves every controller.
+ *   A (the first, 2 namespaces) and B share keys, rows and data
+ *   a power cycle through A stops B too, and clears the MEKs of both
+ *   with A gone, a Managed change through B removes the data of NS 2
+ *   with no controller left, a reset keeps the TPer; C then uses it
+ *   no Namespace Management or Attachment; kpio settings must match
+ */
 void femu_test_kpio_shared(void *obj, void *data, QGuestAllocator *alloc)
 {
     QFemu *femu = obj;

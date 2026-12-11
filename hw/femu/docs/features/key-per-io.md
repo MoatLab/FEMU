@@ -34,9 +34,9 @@ that wrote it. A read with another MEK returns other bytes.
 - `kpio_tags` sets the key tags of the namespace (16 by default).
 - MEKs come in as AES-256-XTS pairs, wrapped by a KEK with AES key wrap.
 - Namespace Level 0 (Security Receive, Protocol 01h, ComID 0002h) needs
-  no session. NSID 1 gets the header and descriptor 040Ah, with the
-  Managed bit and the key tag count. NSID FFFFFFFFh gets the header
-  alone. Other NSIDs give Invalid Field in Command.
+  no session. Each allocated NSID gets the header and descriptor 040Ah,
+  with the Managed bit and the key tag count. NSID FFFFFFFFh gets the
+  header alone. Other NSIDs give Invalid Field in Command.
 
 ## Host flow
 
@@ -112,12 +112,19 @@ FEMU refuses `kpio=on` with each of these:
 - More than 4 namespaces, or a namespace that is not NoSSD.
 - Metadata, PI, `power_loss` or `ns_wp`.
 - `ns_mgmt` on the controller itself (a femu-subsys with `ns_mgmt=on`
-  works, see above).
+  works, see [In a femu-subsys](#in-a-femu-subsys)).
+- `fused_cw` or `streams`.
+
+FEMU keeps 8 bytes of key id for each block. `mem_limit` counts these
+bytes, so a device of 64 GiB with 512 B blocks needs 1 GiB more. Set
+`mem_limit` for a large device: Linux can grant the memory at start and
+stop QEMU later, when Managed keys zero the whole namespace.
 
 ### Key Per I/O and CXL
 
 A controller with `cxl_ssd` shares the backend of a femu-cxl-ssd. FEMU
-keeps the plaintext and a key ID for each block in that backend.
+keeps the plaintext in that backend and a key ID per block on the
+namespace.
 CXL.mem loads and stores reach the same bytes with no key tag, so they
 skip the key checks. FEMU refuses `kpio` with `cxl_ssd` for this reason.
 
@@ -132,12 +139,6 @@ The two backends are separate. A key change, a TCG power cycle, Format
 or Sanitize on the kpio controller does not touch the CXL medium. CXL
 writes and a CXL Sanitize do not touch the kpio data. FEMU does not
 model one package with shared NAND for both.
-- `fused_cw` or `streams`.
-
-FEMU keeps 8 bytes of key id for each block. `mem_limit` counts these
-bytes, so a device of 64 GiB with 512 B blocks needs 1 GiB more. Set
-`mem_limit` for a large device: Linux can grant the memory at start and
-stop QEMU later, when Managed keys zero the whole namespace.
 
 ## More than one namespace
 

@@ -138,7 +138,6 @@ static void femu_cxl_config(QTestState *qts, unsigned bus,
     qtest_outl(qts, 0xcfc, value);
 }
 
-#define FEMU_CXL_WINDOW 0x110000000ULL
 #define FEMU_CXL_REGS   0x90001000ULL
 
 /*
@@ -176,7 +175,7 @@ static void femu_cxl_decode_ways(QTestState *qts, unsigned bus, uint32_t bar,
                     ==, 0x400);
 }
 
-static void femu_cxl_decode(QTestState *qts)
+void femu_cxl_decode(QTestState *qts)
 {
     femu_cxl_decode_at(qts, 52, FEMU_CXL_REGS - 0x1000, FEMU_CXL_WINDOW);
 }
@@ -5607,9 +5606,13 @@ void femu_test_cxl_nvme_link(void *obj, void *data,
                            "rain_read_only is not supported with cxl_ssd");
     /* CXL.mem has no key tag: kpio never shares the medium */
     femu_link_expect_error(qts, "'femu_mode':1,'cxl_ssd':'ssd','kpio':true",
-                           "kpio does not work with cxl_ssd");
+                           "kpio does not work with cxl_ssd: CXL.mem loads "
+                           "and stores skip the key checks");
     femu_link_expect_error(qts, "'femu_mode':2,'cxl_ssd':'ssd','kpio':true",
-                           "kpio does not work with cxl_ssd");
+                           "kpio does not work with cxl_ssd: CXL.mem loads "
+                           "and stores skip the key checks");
+    femu_link_expect_error(qts, "'femu_mode':1,'cxl_ssd':'ssd','x-opal':true",
+                           "x-opal does not work with a femu-subsys or a CXL");
     femu_link_expect_error(qts, "'femu_mode':1,'cxl_ssd':'rp0'", NULL);
     femu_link_expect_error(qts, "'femu_mode':1,'cxl_ssd':'later'", NULL);
     rsp = qtest_qmp(qts, "{'execute':'device_add','arguments':{"
