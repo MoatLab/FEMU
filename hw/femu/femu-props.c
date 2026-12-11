@@ -486,7 +486,7 @@ static const FemuPropDesc femu_ctrl_descs[] = {
       "turns off Copy and Write Uncorrectable; Sanitize fails while the "
       "KPIO SP is owned; in a femu-subsys with ns_mgmt=on, one TPer serves "
       "every controller; refused with "
-      "x-opal, CXL, FDP, metadata, "
+      "x-opal, cxl_ssd, FDP, metadata, "
       "PI, streams or fused_cw; mem_limit counts 8 bytes of key id per block; "
       "persist_file keeps the SP tables, KEKs and key ids "
       "([Key Per I/O](../features/key-per-io.md)); off (default)" },

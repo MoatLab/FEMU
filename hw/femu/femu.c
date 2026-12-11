@@ -5238,10 +5238,19 @@ static bool femu_fw_resolve(FemuCtrl *n, Error **errp)
         error_setg(errp, "x-opal-mpa needs x-opal");
         return false;
     }
-    /* one TCG SP family per device, and one TPer per controller */
-    if (n->kpio && (n->opal || n->cxl_dev)) {
-        error_setg(errp, "kpio does not work with x-opal or a CXL device "
-                   "yet");
+    /* one TCG SP family per device */
+    if (n->kpio && n->opal) {
+        error_setg(errp, "kpio does not work with x-opal");
+        return false;
+    }
+    /*
+     * kpio keeps plaintext and a key ID per block, and CXL.mem reaches the
+     * same bytes with no key tag. A kpio controller beside an unlinked
+     * femu-cxl-ssd has a backend of its own and works.
+     */
+    if (n->kpio && n->cxl_dev) {
+        error_setg(errp, "kpio does not work with cxl_ssd: CXL.mem loads "
+                   "and stores skip the key checks");
         return false;
     }
     if (n->kpio && n->subsys && n->subsys->params.fdp.enabled) {

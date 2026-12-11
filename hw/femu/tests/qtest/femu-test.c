@@ -3400,6 +3400,7 @@ static void femu_register_nodes(void)
                  &(QOSGraphTestOptions) {
         .before = femu_kpio_shared_before,
     });
+    qos_add_test("kpio-cxl", "femu", femu_test_kpio_cxl, NULL);
     qos_add_test("kpio-multi", "femu", femu_test_kpio_multi,
                  &(QOSGraphTestOptions) {
         .edge.extra_device_opts = "kpio=on,kpio_tags=4,serial=kpio-m,"

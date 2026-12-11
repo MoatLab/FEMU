@@ -1541,6 +1541,100 @@ static bool kq_plain_is(FemuCtrlState *c, QTestState *qts, uint64_t io,
  *   with no controller left, a reset keeps the TPer; C then uses it
  *   no Namespace Management or Attachment; kpio settings must match
  */
+/*
+ * A kpio controller beside a femu-cxl-ssd and its linked controller: no
+ * link, so each has its own backend. Key changes, a power cycle and
+ * Format support stay on the kpio side.
+ *
+ *   femu (kp, kpio, NoSSD)       femu (lnk) --cxl_ssd--> femu-cxl-ssd
+ *   own backend                  the backend of the CXL medium
+ */
+void femu_test_kpio_cxl(void *obj, void *data, QGuestAllocator *alloc)
+{
+    QTestState *qts = qtest_init(
+        "-machine q35,cxl=on -m 128M "
+        "-device pxb-cxl,id=cxl.0,bus=pcie.0,bus_nr=52 "
+        "-M cxl-fmw.0.targets.0=cxl.0,cxl-fmw.0.size=256M "
+        "-device cxl-rp,id=rp0,bus=cxl.0,chassis=0,slot=0 "
+        "-object memory-backend-ram,id=mem,size=256M "
+        "-device femu-cxl-ssd,id=ssd,bus=rp0,volatile-memdev=mem "
+        "-device femu,id=lnk,bus=pcie.0,addr=0x10,femu_mode=1,cxl_ssd=ssd "
+        "-device femu,id=kp,bus=pcie.0,addr=0x11,femu_mode=2,devsz_mb=16,"
+        "kpio=on,kpio_tags=4,serial=kpio-x");
+    QGuestAllocator al;
+    QPCIBus *bus;
+    QPCIDevice *pl;
+    QPCIDevice *pk;
+    FemuCtrlState l = { 0 };
+    FemuCtrlState k = { 0 };
+    QDict *rsp;
+    uint64_t buf;
+    uint64_t io;
+
+    pc_alloc_init(&al, qts, ALLOC_NO_FLAGS);
+    bus = qpci_new_pc(qts, &al);
+    pl = qpci_device_find(bus, QPCI_DEVFN(0x10, 0));
+    pk = qpci_device_find(bus, QPCI_DEVFN(0x11, 0));
+    g_assert_nonnull(pl);
+    g_assert_nonnull(pk);
+    femu_enable(&l, pl, &al);
+    femu_create_io_queues(&l);
+    femu_enable(&k, pk, &al);
+    femu_create_io_queues(&k);
+    buf = guest_alloc(&al, 8192);
+    io = guest_alloc(&al, FEMU_DATA_SIZE);
+
+    /* the CXL medium, through its linked controller */
+    qtest_memset(qts, io, 0xA7, FEMU_DATA_SIZE);
+    g_assert_cmphex(FEMU_SC(femu_rw(&l, NVME_CMD_WRITE, 64, io)), ==, 0);
+
+    kq_msid = "FEMU-MSID-kpio-x";
+    kq_own(&k, qts, buf, 4);
+    kq_kek1(&k, qts, buf);
+    g_assert_cmphex(kq_mek(&k, qts, buf, 1, 1, 0x11), ==, 0);
+    kq_fill_ns(&k, qts, io, 1, 64, 1, 0x41);
+    g_assert_true(kq_is_ns(&k, qts, io, 1, 64, 1, 0x41));
+    /* another MEK reads other data; an empty tag fails */
+    g_assert_cmphex(kq_mek(&k, qts, buf, 1, 2, 0x22), ==, 0);
+    g_assert_false(kq_is_ns(&k, qts, io, 1, 64, 2, 0x41));
+    g_assert_cmphex(kq_io_ns(&k, 1, NVME_CMD_READ, 64, io, 1, 3), ==,
+                    NVME_INVALID_KEY_TAG | NVME_DNR);
+    g_assert_true(kq_plain_is(&l, qts, io, 1, 64, 0xA7));
+
+    /* Format: the kpio controller has it, the linked one does not */
+    g_assert_cmphex(femu_identify(&k, 0, 1, 0, buf), ==, 0);
+    g_assert_cmphex(qtest_readw(qts, buf + 256) & NVME_OACS_FORMAT, ==,
+                    NVME_OACS_FORMAT);
+    g_assert_cmphex(femu_identify(&l, 0, 1, 0, buf), ==, 0);
+    g_assert_cmphex(qtest_readw(qts, buf + 256) & NVME_OACS_FORMAT, ==, 0);
+
+    /* a power cycle of the kpio TPer leaves the CXL medium as it is */
+    rsp = qtest_qmp(qts, "{'execute':'qom-set','arguments':{"
+                    "'path':'/machine/peripheral/kp',"
+                    "'property':'x-opal-power-cycle','value':true}}");
+    g_assert_true(qdict_haskey(rsp, "return"));
+    qobject_unref(rsp);
+    g_assert_cmphex(kq_io_ns(&k, 1, NVME_CMD_READ, 64, io, 1, 1), ==,
+                    NVME_INVALID_KEY_TAG | NVME_DNR);
+    g_assert_true(kq_plain_is(&l, qts, io, 1, 64, 0xA7));
+
+    /* CXL-side writes leave the kpio data as it is */
+    qtest_memset(qts, io, 0xB3, FEMU_DATA_SIZE);
+    g_assert_cmphex(FEMU_SC(femu_rw(&l, NVME_CMD_WRITE, 64, io)), ==, 0);
+    g_assert_cmphex(kq_mek(&k, qts, buf, 1, 1, 0x11), ==, 0);
+    g_assert_true(kq_is_ns(&k, qts, io, 1, 64, 1, 0x41));
+    g_assert_true(kq_plain_is(&l, qts, io, 1, 64, 0xB3));
+
+    kq_msid = "FEMU-MSID-kpio";
+    femu_disable(&k);
+    femu_disable(&l);
+    g_free(pk);
+    g_free(pl);
+    qpci_free_pc(bus);
+    alloc_destroy(&al);
+    qtest_quit(qts);
+}
+
 void femu_test_kpio_shared(void *obj, void *data, QGuestAllocator *alloc)
 {
     QFemu *femu = obj;

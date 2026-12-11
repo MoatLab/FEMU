@@ -1968,6 +1968,7 @@ void femu_test_kpio_persist(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_kpio_sanitize(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_kpio_multi(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_kpio_subsys(void *obj, void *data, QGuestAllocator *alloc);
+void femu_test_kpio_cxl(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_kpio_shared(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_kpio_big(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_ns_mgmt_commands(void *obj, void *data, QGuestAllocator *alloc);

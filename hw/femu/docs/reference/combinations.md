@@ -170,6 +170,7 @@ own description allows. A message keeps its format directives (`%s`,
 - femu: onfi_mode is not supported with cxl_ssd
 - femu: the pd_* properties are not supported with cxl_ssd
 - hmb_mb is not supported with cxl_ssd
+- kpio does not work with cxl_ssd: CXL.mem loads and stores skip the key checks
 - mem_limit is not available with cxl_ssd
 
 ## `devsz_mb`
@@ -491,7 +492,8 @@ own description allows. A message keeps its format directives (`%s`,
 
 - kpio and kpio_tags must match the other controllers of the shared namespaces
 - kpio does not work with FDP
-- kpio does not work with x-opal or a CXL device yet
+- kpio does not work with cxl_ssd: CXL.mem loads and stores skip the key checks
+- kpio does not work with x-opal
 - persist_file '%s' %s Key Per I/O state, and this device %s kpio
 
 ## `kpio_tags`

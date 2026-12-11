@@ -29,7 +29,7 @@ that wrote it. A read with another MEK returns other bytes.
            CDW12 bits 19:16 CETYPE (1h: key tag), CDW13 bits 15:0 KEYTAG
 ```
 
-- One namespace, on NoSSD, without metadata or PI.
+- 1 to 4 namespaces, on NoSSD, without metadata or PI.
 - MSID and PSID are `FEMU-MSID-` and `FEMU-PSID-` plus the serial.
 - `kpio_tags` sets the key tags of the namespace (16 by default).
 - MEKs come in as AES-256-XTS pairs, wrapped by a KEK with AES key wrap.
@@ -108,9 +108,30 @@ host closes a block device that it opened for write.
 
 FEMU refuses `kpio=on` with each of these:
 
-- `x-opal`, CXL or FDP.
+- `x-opal`, `cxl_ssd` or FDP.
 - More than 4 namespaces, or a namespace that is not NoSSD.
-- Metadata, PI, `ns_mgmt`, `power_loss` or `ns_wp`.
+- Metadata, PI, `power_loss` or `ns_wp`.
+- `ns_mgmt` on the controller itself (a femu-subsys with `ns_mgmt=on`
+  works, see above).
+
+### Key Per I/O and CXL
+
+A controller with `cxl_ssd` shares the backend of a femu-cxl-ssd. FEMU
+keeps the plaintext and a key ID for each block in that backend.
+CXL.mem loads and stores reach the same bytes with no key tag, so they
+skip the key checks. FEMU refuses `kpio` with `cxl_ssd` for this reason.
+
+A kpio controller next to a femu-cxl-ssd works when it has no link:
+
+```
+ femu (kpio=on, femu_mode=2)      femu (cxl_ssd=ssd) --> femu-cxl-ssd (id=ssd)
+ own backend                      the backend of the CXL medium
+```
+
+The two backends are separate. A key change, a TCG power cycle, Format
+or Sanitize on the kpio controller does not touch the CXL medium. CXL
+writes and a CXL Sanitize do not touch the kpio data. FEMU does not
+model one package with shared NAND for both.
 - `fused_cw` or `streams`.
 
 FEMU keeps 8 bytes of key id for each block. `mem_limit` counts these
