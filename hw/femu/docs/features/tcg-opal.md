@@ -143,7 +143,8 @@ Lock rules:
 x-opal works with one NoSSD or page-mapped BlackBox namespace without
 metadata. These properties refuse it: a femu-subsys, CXL, CSD, `ns_mgmt`,
 `power_loss`, `sanitize_ns`, `ns_wp` and `persist_file` settings. The
-state lives in memory, so it ends with QEMU. `x-opal-mpa` needs
+state lives in memory, so it ends with QEMU. `femu-save-data` also
+refuses an x-opal device. `x-opal-mpa` needs
 `x-opal`.
 
 ## Example

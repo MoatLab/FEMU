@@ -490,6 +490,7 @@ own description allows. A message keeps its format directives (`%s`,
 ## `kpio`
 
 - kpio does not work with x-opal, a femu-subsys or a CXL device yet
+- persist_file '%s' %s Key Per I/O state, and this device %s kpio
 
 ## `kpio_tags`
 
@@ -960,10 +961,13 @@ own description allows. A message keeps its format directives (`%s`,
 - femu-save-data: background=true cannot write this device's own persist_file '%s'
 - femu: rain_loss is not supported with persist_file
 - io_trace: '%s' is a persist_file, pel_file or io_trace of a device
+- persist_file '%s' %s Key Per I/O state, and this device %s kpio
 - persist_file '%s' cannot be read in full
 - persist_file '%s' does not match this device: the mode, the backend size (%
 - persist_file '%s' has a short FTL section
+- persist_file '%s' has a short Key Per I/O section
 - persist_file '%s' has a short LBA status section
+- persist_file '%s' has bytes after its Key Per I/O section
 - persist_file '%s' has bytes past its FTL state
 - persist_file '%s' has no FTL state, and an aging model needs the media history
 - persist_file '%s' is in use by a background femu-save-data
@@ -971,6 +975,8 @@ own description allows. A message keeps its format directives (`%s`,
 - persist_file '%s', namespace %u: %s
 - persist_file '%s', namespace %u: the FTL section is longer than this FTL's
 - persist_file '%s': %s
+- persist_file '%s': namespace %u has %
+- persist_file '%s': the Key Per I/O section is too long
 - persist_file '%s': the LBA status section is too long
 - persist_file and pel_file name one file
 - persist_file is not supported with %s

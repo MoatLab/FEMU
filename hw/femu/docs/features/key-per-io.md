@@ -110,14 +110,42 @@ FEMU refuses `kpio=on` with each of these:
 
 - `x-opal`, a femu-subsys or CXL.
 - A mode other than NoSSD, or more than one namespace.
-- Metadata, PI, `ns_mgmt`, `power_loss`, `sanitize_ns`, `ns_wp` or
-  `persist_file`.
+- Metadata, PI, `ns_mgmt`, `power_loss`, `sanitize_ns` or `ns_wp`.
 - `fused_cw`, `sanitize_ops` or `streams`.
 
 FEMU keeps 8 bytes of key id for each block. `mem_limit` counts these
 bytes, so a device of 64 GiB with 512 B blocks needs 1 GiB more. Set
 `mem_limit` for a large device: Linux can grant the memory at start and
 stop QEMU later, when Managed keys zero the whole namespace.
+
+## persist_file
+
+With `persist_file`, a save keeps the state that a Power Cycle keeps
+(KPIO 2.2.3.1). A load at device start is a Power Cycle (KPIO 2.2.4).
+
+```
+ saved, then loaded                 not saved
+ ---------------------------------  ---------------------------------
+ committed Admin SP and KPIO SP     MEK slots (each key tag is empty)
+ tables: life cycle, PINs,          sessions and open transactions
+ TryLimit, policies, Managed,       Tries (C_PIN Persistence False)
+ key tag counts, KEK lists, ACEs    Block SID, unread responses
+ KEK bytes and KMIP identifiers
+ the key id of each block
+```
+
+After the load, each lock with Power Cycle in its LockOnReset is
+locked. The host injects the same MEK pair again to read its data. A
+save during an open transaction keeps the committed tables only.
+
+A file loads only on a `kpio=on` device with the same `serial`,
+`kpio_tags` and namespace. A file without Key Per I/O state does not
+load on a `kpio=on` device, and the reverse is also true.
+
+The file is an emulator checkpoint, not encrypted media. It holds the
+plaintext data, the PINs and the KEKs. The key id of an MEK pair is a
+64-bit FNV-1a hash of the two halves: a model id, not a secret. Keep the
+file private, as a drive with no locks.
 
 ## Example
 

@@ -42,12 +42,15 @@
 #include "qemu/thread.h"
 #include "qapi/qapi-events-femu.h"
 #include "nvme.h"
+#include "nvme-opal.h"
 
 #define PERSIST_MAGIC     "FEMUDATA"
 #define PERSIST_VERSION   2
 #define PERSIST_V_FTL     3       /* adds the FTL sections */
 #define PERSIST_F_FTL     0x1     /* header byte 28: FTL sections follow */
 #define PERSIST_F_LSI     0x2     /* the LBA status section follows */
+#define PERSIST_F_TCG     0x4     /* the Key Per I/O section follows */
+#define PERSIST_TCG_MAX   (64 * 1024)
 #define PERSIST_HDR_SIZE  64
 #define PERSIST_NS_SIZE   32
 #define PERSIST_DRAIN_MS  10000
@@ -368,6 +371,33 @@ static void persist_seg_len(GArray *segs, uint64_t len)
 }
 
 /*
+ * The Key Per I/O section: the TPer state (femu_opal_save()), then the
+ * key id of each block of each namespace. Both are copies, so a writer
+ * without the BQL reads no live state.
+ *
+ *   u64 len | TPer state | per namespace: u64 blocks | u64 kid[blocks]
+ */
+static void persist_tcg_segs(FemuCtrl *n, GArray *segs)
+{
+    GByteArray *tcg = g_byte_array_new();
+
+    femu_opal_save(n->opal_tper, tcg);
+    persist_seg_len(segs, tcg->len);
+    persist_seg(segs, tcg->data, tcg->len, NULL, tcg);
+    for (uint32_t i = 0; i < n->num_namespaces; i++) {
+        NvmeNamespace *ns = &n->namespaces[i];
+        uint64_t nb = ns->kpio_kid ? le64_to_cpu(ns->id_ns.nsze) : 0;
+        uint64_t *kid = g_new(uint64_t, nb);
+
+        for (uint64_t b = 0; b < nb; b++) {
+            kid[b] = cpu_to_le64(ns->kpio_kid[b]);
+        }
+        persist_seg_len(segs, nb);
+        persist_seg(segs, kid, nb * sizeof(uint64_t), kid, NULL);
+    }
+}
+
+/*
  * The file as a list of pieces; the workers are paused. With @copy, the
  * backend and the bitmaps go to the buffers in @pre (backend, then util
  * and uncorrectable of each namespace), so the list holds no live state.
@@ -376,7 +406,8 @@ static GArray *persist_segs(FemuCtrl *n, void **pre)
 {
     uint8_t *meta = persist_meta(n, PERSIST_V_FTL,
                                  PERSIST_F_LSI |
-                                 (n->persist_ftl ? PERSIST_F_FTL : 0));
+                                 (n->persist_ftl ? PERSIST_F_FTL : 0) |
+                                 (n->kpio ? PERSIST_F_TCG : 0));
     GByteArray *lsi = femu_lsi_save(n);
     GArray *segs = g_array_new(false, false, sizeof(PersistSeg));
     int k = 0;
@@ -406,6 +437,9 @@ static GArray *persist_segs(FemuCtrl *n, void **pre)
     }
     persist_seg_len(segs, lsi->len);
     persist_seg(segs, lsi->data, lsi->len, NULL, lsi);
+    if (n->kpio) {
+        persist_tcg_segs(n, segs);
+    }
     for (uint32_t i = 0; n->persist_ftl && i < n->num_namespaces; i++) {
         NvmeNamespace *ns = &n->namespaces[i];
         int schema = n->test_persist_schema == 1 ? 1 : 2;
@@ -656,6 +690,8 @@ static bool persist_check(FemuCtrl *n, Error **errp)
         why = "metadata (ms)";
     } else if (n->sanitize_ms) {
         why = "sanitize_ms (a sanitize in progress is not kept)";
+    } else if (n->opal && !n->kpio) {
+        why = "x-opal (its byte tables and keys are not kept)";
     }
     if (why) {
         error_setg(errp, "persist_file is not supported with %s", why);
@@ -1124,6 +1160,80 @@ short_file:
     return false;
 }
 
+/*
+ * The Key Per I/O section at @off. The TPer state loads with its checks
+ * (femu_opal_load()), then each namespace needs exactly one key id per
+ * block. The Power Cycle in femu_opal_load() leaves the key ids alone.
+ */
+static bool persist_load_tcg(FemuCtrl *n, int fd, off_t *off, Error **errp)
+{
+    g_autofree uint8_t *sec = NULL;
+    const char *why;
+    struct stat st;
+    uint8_t lb[8];
+    uint64_t len;
+
+    if (fstat(fd, &st) < 0) {
+        error_setg_errno(errp, errno, "persist_file: cannot stat '%s'",
+                         n->persist_path);
+        return false;
+    }
+    if (!persist_read(fd, lb, 8, *off)) {
+        goto short_file;
+    }
+    len = ldq_le_p(lb);
+    *off += 8;
+    if (len > PERSIST_TCG_MAX) {
+        error_setg(errp, "persist_file '%s': the Key Per I/O section is too "
+                   "long", n->persist_path);
+        return false;
+    }
+    if (*off > st.st_size || len > (uint64_t)(st.st_size - *off)) {
+        goto short_file;
+    }
+    sec = g_malloc(len);
+    if (!persist_read(fd, sec, len, *off)) {
+        goto short_file;
+    }
+    why = femu_opal_load(n->opal_tper, sec, len);
+    if (why) {
+        error_setg(errp, "persist_file '%s': %s", n->persist_path, why);
+        return false;
+    }
+    *off += len;
+    for (uint32_t i = 0; i < n->num_namespaces; i++) {
+        NvmeNamespace *ns = &n->namespaces[i];
+        uint64_t nb = ns->kpio_kid ? le64_to_cpu(ns->id_ns.nsze) : 0;
+
+        if (!persist_read(fd, lb, 8, *off)) {
+            goto short_file;
+        }
+        *off += 8;
+        if (ldq_le_p(lb) != nb) {
+            error_setg(errp, "persist_file '%s': namespace %u has %" PRIu64
+                       " key ids, not one per block", n->persist_path, i + 1,
+                       ldq_le_p(lb));
+            return false;
+        }
+        if (*off > st.st_size ||
+            nb > (uint64_t)(st.st_size - *off) / sizeof(uint64_t) ||
+            !persist_read(fd, ns->kpio_kid, nb * sizeof(uint64_t), *off)) {
+            goto short_file;
+        }
+        for (uint64_t b = 0; b < nb; b++) {
+            ns->kpio_kid[b] = le64_to_cpu(ns->kpio_kid[b]);
+        }
+        *off += nb * sizeof(uint64_t);
+    }
+    femu_opal_publish(n);
+    return true;
+
+short_file:
+    error_setg(errp, "persist_file '%s' has a short Key Per I/O section",
+               n->persist_path);
+    return false;
+}
+
 static bool persist_load(FemuCtrl *n, int fd, Error **errp)
 {
     size_t len = persist_meta_len(n);
@@ -1136,10 +1246,10 @@ static bool persist_load(FemuCtrl *n, int fd, Error **errp)
         version = ldl_le_p(got + 8);
         flags = ldl_le_p(got + 28);
     }
-    /* version 2 has no flags; version 3 has the FTL and LSI flags or none */
+    /* version 2 has no flags; version 3 has the FTL, LSI and TCG flags */
     if ((version != PERSIST_VERSION || flags) &&
         (version != PERSIST_V_FTL ||
-         (flags & ~(PERSIST_F_FTL | PERSIST_F_LSI)))) {
+         (flags & ~(PERSIST_F_FTL | PERSIST_F_LSI | PERSIST_F_TCG)))) {
         version = 0;
     }
     want = persist_meta(n, version, flags);
@@ -1148,6 +1258,14 @@ static bool persist_load(FemuCtrl *n, int fd, Error **errp)
                    "mode, the backend size (%" PRId64 " bytes), or a "
                    "namespace's slice or LBA format differs", n->persist_path,
                    n->mbe->size);
+        return false;
+    }
+    /* a TCG section comes with kpio only, in both directions */
+    if (!!(flags & PERSIST_F_TCG) != n->kpio) {
+        error_setg(errp, "persist_file '%s' %s Key Per I/O state, and this "
+                   "device %s kpio", n->persist_path,
+                   (flags & PERSIST_F_TCG) ? "has" : "has no",
+                   n->kpio ? "has" : "has no");
         return false;
     }
     if (!persist_read(fd, n->mbe->logical_space, n->mbe->size, off)) {
@@ -1168,6 +1286,19 @@ static bool persist_load(FemuCtrl *n, int fd, Error **errp)
     }
     if ((flags & PERSIST_F_LSI) && !persist_load_lsi(n, fd, &off, errp)) {
         return false;
+    }
+    if ((flags & PERSIST_F_TCG) && !persist_load_tcg(n, fd, &off, errp)) {
+        return false;
+    }
+    /* kpio is NoSSD only, so no FTL section follows; the file ends here */
+    if ((flags & PERSIST_F_TCG) && !(flags & PERSIST_F_FTL)) {
+        struct stat st;
+
+        if (fstat(fd, &st) < 0 || off != st.st_size) {
+            error_setg(errp, "persist_file '%s' has bytes after its Key Per "
+                       "I/O section", n->persist_path);
+            return false;
+        }
     }
     /*
      * A file without FTL state leaves the FTL fresh; with persist_ftl off,

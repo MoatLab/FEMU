@@ -12,6 +12,7 @@
  */
 
 #include "qemu/osdep.h"
+#include <glib/gstdio.h>
 #include "femu-test.h"
 #include "hw/femu/femu-kmip.h"
 #include "hw/femu/tests/unit/kpio-an-vectors.h"
@@ -813,8 +814,8 @@ void femu_test_kpio_refused(void *obj, void *data, QGuestAllocator *alloc)
           "kpio does not work with namespace_modes" },
         { "'kpio':true,'x-opal-mpa':true", "x-opal-mpa needs x-opal" },
         { "'kpio':true,'ns_wp':true", "ns_wp" },
-        { "'kpio':true,'persist_file':'/nonexistent/kpio.img'",
-          "kpio does not work with persist_file" },
+        { "'x-opal':true,'persist_file':'/nonexistent/x-opal.img'",
+          "x-opal does not work with persist_file" },
         { "'kpio':true,'sanitize_ops':true", "sanitize_ops" },
         { "'kpio':true,'pi':true", "metadata or protection information" },
         { "'kpio':true,'meta':8,'mc':2",
@@ -1059,4 +1060,143 @@ void femu_test_kpio_big(void *obj, void *data, QGuestAllocator *alloc)
         g_assert_true(kq_all(a, 0));
     }
     g_test_message("kpio-big rss %" PRIu64 " KiB", kq_rss_kb(qts));
+}
+
+#define KQ_KPOL         0x0000120300000001ull
+#define KQ_KPOL_IFL_EN  6
+#define KQ_KPOL_IFL     7
+
+/* hot-add kpio device @id at slot 5 with @extra, and enable it */
+static QPCIDevice *kq_ckpt_dev(QTestState *qts, QPCIBus *bus,
+                               FemuCtrlState *c, QGuestAllocator *alloc,
+                               const char *id, const char *extra)
+{
+    QPCIDevice *pdev;
+
+    femu_ckpt_add(qts, id, 5, extra);
+    pdev = qpci_device_find(bus, QPCI_DEVFN(5, 0));
+    memset(c, 0, sizeof(*c));
+    femu_enable(c, pdev, alloc);
+    femu_create_io_queues(c);
+    return pdev;
+}
+
+static void kq_ckpt_del(QTestState *qts, FemuCtrlState *c, QPCIDevice *pdev,
+                        const char *id)
+{
+    femu_disable(c);
+    femu_queue_free(c, &c->io);
+    qpci_unplug_acpi_device_test(qts, id, 5);
+    g_free(pdev);
+}
+
+/* device_add at slot 6 with @extra fails with @msg in its error */
+static void kq_ckpt_refused(QTestState *qts, const char *extra,
+                            const char *msg)
+{
+    g_autofree char *err = femu_ckpt_try_add(qts, "kpio-bad", 6, extra);
+
+    g_assert_nonnull(err);
+    g_test_message("%s: %s", extra, err);
+    g_assert_nonnull(strstr(err, msg));
+}
+
+/* Set KPIOPolicies column @col to @v as KPIO Admin1 */
+static void kq_pol(FemuCtrlState *c, QTestState *qts, uint64_t buf, int col,
+                   uint64_t v)
+{
+    const int cols[] = { col, -1 };
+    uint32_t tsn = kq_admin1(c, qts, buf);
+
+    g_assert_cmpuint(femu_opal_lset(c, qts, buf, tsn, KQ_KPOL, cols, &v),
+                     ==, 0);
+    femu_opal_eos(c, qts, buf, tsn);
+}
+
+/*
+ * persist_file keeps the KPIO SP tables, the KEK and the key id of each
+ * block; a load is a Power Cycle (KPIO 2.2.3.1, 2.2.4):
+ *   save: owned, KEK1, an MEK in tag 1, LBA 64 written, interface lock
+ *         enabled with LockOnReset {Power Cycle} but not locked
+ *   load: tag 1 empty, the interface locked; Admin1 unlocks it; the same
+ *         MEK in tag 1 reads the old bytes, another MEK does not
+ * Then a file goes only to a device of the same kind and config.
+ */
+void femu_test_kpio_persist(void *obj, void *data, QGuestAllocator *alloc)
+{
+    QFemu *femu = obj;
+    QTestState *qts = femu->dev.bus->qts;
+    QPCIBus *bus = femu->dev.bus;
+    g_autofree char *dir = g_dir_make_tmp("femu-kpio-XXXXXX", NULL);
+    g_autofree char *f = g_build_filename(dir, "kpio.img", NULL);
+    g_autofree char *plain = g_build_filename(dir, "plain.img", NULL);
+    g_autofree char *dev = g_strdup_printf(
+        ",'kpio':true,'kpio_tags':8,'serial':'kpio-p','persist_file':'%s'",
+        f);
+    g_autofree char *mis = NULL;
+    g_autofree char *xerr = NULL;
+    uint64_t buf = guest_alloc(alloc, 8192);
+    uint64_t io = guest_alloc(alloc, FEMU_DATA_SIZE);
+    uint8_t a[FEMU_DATA_SIZE];
+    FemuCtrlState c = { 0 };
+    QPCIDevice *pdev;
+
+    kq_msid = "FEMU-MSID-kpio-p";
+    pdev = kq_ckpt_dev(qts, bus, &c, alloc, "kpio-a", dev);
+    kq_own(&c, qts, buf, 4);
+    kq_kek1(&c, qts, buf);
+    g_assert_cmphex(kq_mek(&c, qts, buf, 1, 1, 0x11), ==, 0);
+    kq_fill(&c, qts, io, 64, 1, 0x41);
+    kq_pol(&c, qts, buf, KQ_KPOL_IFL_EN, 1);
+    g_assert_null(femu_save_data(qts, "kpio-a", f));
+    /* a save is no reset: the live device keeps its slot and lock */
+    kq_get(&c, qts, io, 64, 1, a);
+    g_assert_true(kq_all(a, 0x41));
+    g_assert_cmphex(kq_mek(&c, qts, buf, 1, 2, 0x22), ==, 0);
+    kq_ckpt_del(qts, &c, pdev, "kpio-a");
+
+    pdev = kq_ckpt_dev(qts, bus, &c, alloc, "kpio-b", dev);
+    g_assert_cmphex(kq_io(&c, NVME_CMD_READ, 64, io, 1, 1), ==,
+                    NVME_INVALID_KEY_TAG | NVME_DNR);
+    /* the Power Cycle locked the key injection interface */
+    g_assert_cmphex(kq_mek(&c, qts, buf, 1, 1, 0x11), !=, 0);
+    kq_pol(&c, qts, buf, KQ_KPOL_IFL, 0);
+    g_assert_cmphex(kq_mek(&c, qts, buf, 1, 1, 0x11), ==, 0);
+    kq_get(&c, qts, io, 64, 1, a);
+    g_assert_true(kq_all(a, 0x41));
+    g_assert_cmphex(kq_mek(&c, qts, buf, 1, 2, 0x22), ==, 0);
+    kq_get(&c, qts, io, 64, 2, a);
+    g_assert_false(kq_all(a, 0x41));
+    /* Managed is kept: a write without a key tag is refused */
+    kq_still_managed(&c, qts, io);
+    kq_ckpt_del(qts, &c, pdev, "kpio-b");
+
+    /* a file goes only to a device of the same kind and config */
+    mis = g_strdup_printf(",'persist_file':'%s'", f);
+    kq_ckpt_refused(qts, mis, "has Key Per I/O state");
+    g_free(mis);
+    mis = g_strdup_printf(",'kpio':true,'kpio_tags':4,'serial':'kpio-p',"
+                          "'persist_file':'%s'", f);
+    kq_ckpt_refused(qts, mis, "other key tags");
+    g_free(mis);
+    mis = g_strdup_printf(",'kpio':true,'kpio_tags':8,'serial':'kpio-q',"
+                          "'persist_file':'%s'", f);
+    kq_ckpt_refused(qts, mis, "another serial");
+    g_free(mis);
+    femu_ckpt_add(qts, "plain", 5, "");
+    g_assert_null(femu_save_data(qts, "plain", plain));
+    qpci_unplug_acpi_device_test(qts, "plain", 5);
+    mis = g_strdup_printf(",'kpio':true,'kpio_tags':8,'serial':'kpio-p',"
+                          "'persist_file':'%s'", plain);
+    kq_ckpt_refused(qts, mis, "has no Key Per I/O state");
+    /* x-opal state is not kept, so no x-opal checkpoint either */
+    femu_ckpt_add(qts, "xopal", 5, ",'x-opal':true");
+    xerr = femu_save_data(qts, "xopal", plain);
+    g_assert_nonnull(strstr(xerr ?: "", "x-opal"));
+    qpci_unplug_acpi_device_test(qts, "xopal", 5);
+
+    g_unlink(f);
+    g_unlink(plain);
+    g_rmdir(dir);
+    qos_invalidate_command_line();
 }

@@ -484,7 +484,8 @@ static const FemuPropDesc femu_ctrl_descs[] = {
       "Write, Write Zeroes, Compare and Verify with a key tag (CETYPE 1h); "
       "turns off Copy, Write Uncorrectable and Sanitize; refused with "
       "x-opal, a femu-subsys, CXL, metadata, PI, streams, fused_cw or "
-      "sanitize_ops; mem_limit counts 8 bytes of key id per block "
+      "sanitize_ops; mem_limit counts 8 bytes of key id per block; "
+      "persist_file keeps the SP tables, KEKs and key ids "
       "([Key Per I/O](../features/key-per-io.md)); off (default)" },
     { "kpio_tags",
       "kpio: the key tags of the namespace, 1 to 1024; 16 (default)" },
