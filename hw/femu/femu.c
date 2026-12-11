@@ -432,6 +432,8 @@ static void nvme_subsys_release_storage(NvmeSubsystem *subsys)
         }
     }
     if (storage) {
+        /* the engine of shared kpio namespaces, before its namespaces */
+        femu_opal_stop(storage);
         for (uint32_t i = 0; i < storage->namespace_limit; i++) {
             nvme_ns_release(storage, &storage->namespaces[i]);
         }
@@ -2565,6 +2567,16 @@ static void nvme_set_ctrl_capacity(FemuCtrl *n)
             }
         }
     }
+}
+
+/*
+ * Namespace Management and Attachment as commands. kpio keeps its KPIO
+ * rows fixed, so a kpio controller of shared namespaces has neither; it
+ * sees every namespace from the start.
+ */
+bool nvme_ns_mgmt_cmds(FemuCtrl *n)
+{
+    return !n->kpio && nvme_ns_mgmt_supported(n);
 }
 
 bool nvme_ns_mgmt_supported(FemuCtrl *n)
@@ -5214,16 +5226,6 @@ static bool femu_fw_resolve(FemuCtrl *n, Error **errp)
                    "yet");
         return false;
     }
-    /*
-     * In a femu-subsys with ns_mgmt=off each controller has namespaces
-     * of its own, so its own TPer covers them. Shared namespaces would
-     * need one TPer for every controller of the subsystem.
-     */
-    if (n->kpio && n->subsys && n->subsys->ns_mgmt) {
-        error_setg(errp, "kpio does not work with shared namespaces "
-                   "(a femu-subsys with ns_mgmt=on) yet");
-        return false;
-    }
     if (n->kpio && n->subsys && n->subsys->params.fdp.enabled) {
         error_setg(errp, "kpio does not work with FDP");
         return false;
@@ -5360,7 +5362,8 @@ static bool femu_opal_config_check(FemuCtrl *n, Error **errp)
     } else if ((!n->kpio && NVME_ID_NS_MS(ns)) || n->pi) {
         /* kpio checks the metadata of every namespace above */
         why = "metadata or protection information";
-    } else if (n->ns_mgmt) {
+    } else if (n->ns_mgmt && !(n->kpio && nvme_ns_shared(n))) {
+        /* kpio shares fixed namespaces; it takes no Namespace Management */
         why = "ns_mgmt";
     } else if (n->power_loss || n->durable_at_done) {
         why = "power_loss";
@@ -5513,6 +5516,17 @@ static void femu_realize_steps(PCIDevice *pci_dev, Error **errp)
             error_setg(errp, "kv_timing=model and kv_model_coeffs need a "
                        "key-value namespace; shared namespaces are NoSSD or "
                        "bbssd");
+            return;
+        }
+        /* kpio takes Copy and Write Uncorrectable away before the match */
+        if (n->kpio) {
+            n->oncs &= ~(NVME_ONCS_WRITE_UNCORR | NVME_ONCS_COPY);
+        }
+        /* one TPer serves shared namespaces: every controller agrees */
+        if (storage && (n->kpio != storage->kpio ||
+                        n->kpio_tags != storage->kpio_tags)) {
+            error_setg(errp, "kpio and kpio_tags must match the other "
+                       "controllers of the shared namespaces");
             return;
         }
         if (storage && (n->femu_mode != storage->femu_mode ||
@@ -5854,7 +5868,11 @@ static void femu_realize_steps(PCIDevice *pci_dev, Error **errp)
         femu_opal_pin(&cfg.msid, "MSID", n->serial);
         femu_opal_pin(&cfg.psid, "PSID", n->serial);
         g_strlcpy(cfg.serial, n->serial ? n->serial : "", sizeof(cfg.serial));
-        femu_opal_start(n, &cfg);
+        if (n->shared_storage) {
+            femu_opal_borrow(n);
+        } else {
+            femu_opal_start(n, &cfg);
+        }
     }
     /* reservations and ANA work on the namespaces that now exist */
     nvme_resv_realize(n);
@@ -5989,6 +6007,18 @@ static void femu_realize_steps(PCIDevice *pci_dev, Error **errp)
                 set_bit(i, n->attached_ns);
             }
             n->shared_storage = true;
+            if (n->opal_tper) {
+                femu_opal_adopt(n->subsys->storage, n);
+            }
+        } else if (n->kpio) {
+            /* kpio has no Namespace Attachment: every namespace is seen */
+            FemuCtrl *storage = n->subsys->storage;
+
+            for (uint32_t i = 0; i < storage->namespace_limit; i++) {
+                if (storage->namespaces[i].allocated) {
+                    set_bit(i, n->attached_ns);
+                }
+            }
         }
         memcpy(n->id_ctrl.sn, n->subsys->storage->id_ctrl.sn,
                sizeof(n->id_ctrl.sn));

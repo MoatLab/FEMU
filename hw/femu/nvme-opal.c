@@ -89,12 +89,32 @@ static void kpio_remove(void *opaque, int row)
 }
 
 /*
+ * A publish runs only while no poller can read the views: every
+ * controller of a subsystem with shared namespaces, else @n alone. The
+ * freeze handshake is the proof; this is a check of it.
+ */
+static void femu_opal_assert_stopped(FemuCtrl *n)
+{
+    if (!nvme_ns_shared(n)) {
+        assert(!n->dataplane_started);
+        return;
+    }
+    for (uint32_t i = 0; i < NVME_MAX_CONTROLLERS; i++) {
+        FemuCtrl *c = nvme_subsys_ctrl(n->subsys, i);
+
+        assert(!c || !c->dataplane_started);
+    }
+}
+
+/*
  * The geometry of namespace 1, then new views for the pollers. Quiet only:
  * the pollers are stopped, so they never see a row half written.
  */
 void femu_opal_publish(FemuCtrl *n)
 {
     NvmeNamespace *ns = opal_ns(n);
+
+    femu_opal_assert_stopped(n);
 
     if (ns) {
         n->opal_tper->cfg.lba_size = NVME_ID_NS_LBADS_BYTES(ns);
@@ -183,8 +203,43 @@ bool femu_opal_test_power_cycle(FemuCtrl *n)
     return true;
 }
 
+/*
+ * Shared namespaces: the storage object of the subsystem takes the engine
+ * that the first controller started, with the callbacks and the reset
+ * handler. The engine then lives as long as the shared namespaces, and
+ * the controller borrows it.
+ */
+void femu_opal_adopt(FemuCtrl *storage, FemuCtrl *n)
+{
+    qemu_unregister_reset(opal_machine_reset, n);
+    storage->opal_tper = n->opal_tper;
+    storage->opal_view = n->opal_view;
+    storage->kpio_view = n->kpio_view;
+    storage->opal_tper->cfg.opaque = storage;
+    qemu_register_reset(opal_machine_reset, storage);
+    n->opal_borrowed = true;
+}
+
+/* a later controller of shared namespaces uses the engine of the storage */
+void femu_opal_borrow(FemuCtrl *n)
+{
+    FemuCtrl *storage = n->subsys->storage;
+
+    n->opal_tper = storage->opal_tper;
+    n->opal_view = storage->opal_view;
+    n->kpio_view = storage->kpio_view;
+    n->opal_borrowed = true;
+}
+
 void femu_opal_stop(FemuCtrl *n)
 {
+    if (n->opal_borrowed) {
+        n->opal_tper = NULL;
+        n->opal_view = NULL;
+        n->kpio_view = NULL;
+        n->opal_borrowed = false;
+        return;
+    }
     if (n->opal_tper) {
         qemu_unregister_reset(opal_machine_reset, n);
     }

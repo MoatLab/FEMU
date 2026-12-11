@@ -26,6 +26,8 @@ bool femu_opal_io(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
 uint64_t femu_opal_synth_lat(NvmeRequest *req);
 bool femu_opal_format_ok(FemuCtrl *n);
 bool femu_opal_owned(FemuCtrl *n);
+void femu_opal_adopt(FemuCtrl *storage, FemuCtrl *n);
+void femu_opal_borrow(FemuCtrl *n);
 const struct FemuKpioView *femu_kpio_ns_view(FemuCtrl *n, NvmeNamespace *ns);
 bool femu_kpio_format_ok(FemuCtrl *n, uint32_t nsid);
 

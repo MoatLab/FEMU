@@ -179,10 +179,10 @@ uint32_t nvme_admin_effects(FemuCtrl *n, uint8_t opc)
         return nvme_can_sanitize(n) ?
                NVME_CMD_EFF_CSUPP | NVME_CMD_EFF_LBCC : 0;
     case NVME_ADM_CMD_NS_MGMT:
-        return nvme_ns_mgmt_supported(n) ?
+        return nvme_ns_mgmt_cmds(n) ?
                NVME_CMD_EFF_CSUPP | NVME_CMD_EFF_LBCC | NVME_CMD_EFF_NIC : 0;
     case NVME_ADM_CMD_NS_ATTACHMENT:
-        return nvme_ns_mgmt_supported(n) ?
+        return nvme_ns_mgmt_cmds(n) ?
                NVME_CMD_EFF_CSUPP | NVME_CMD_EFF_NIC : 0;
     case NVME_ADM_CMD_DIRECTIVE_SEND:
     case NVME_ADM_CMD_DIRECTIVE_RECV:
@@ -398,7 +398,7 @@ uint32_t nvme_log_support(FemuCtrl *n, uint8_t csi, uint8_t lid)
         /* its LID specific parameter: Establish Context and Read Header */
         return NVME_LIDS_LSUPP | 1 << 16;
     case NVME_LOG_CHANGED_NS_LIST:
-        return nvme_ns_mgmt_supported(n) ? NVME_LIDS_LSUPP : 0;
+        return nvme_ns_mgmt_cmds(n) ? NVME_LIDS_LSUPP : 0;
     case NVME_LOG_ANA:
         return n->ana ? NVME_LIDS_LSUPP : 0;
     case NVME_LOG_RESV_NOTIFY:

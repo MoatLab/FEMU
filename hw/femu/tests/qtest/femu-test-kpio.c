@@ -1437,7 +1437,6 @@ void femu_test_kpio_multi(void *obj, void *data, QGuestAllocator *alloc)
  *   A (the main controller) and B (hot-plugged) join kpsub
  *   ownership, a KEK and a MEK on A leave the SP of B Inactive
  *   B takes ownership with its own MSID; tag 1 on each reads its own data
- *   shared namespaces (kpsub-sh, ns_mgmt=on) are refused
  */
 void femu_test_kpio_subsys(void *obj, void *data, QGuestAllocator *alloc)
 {
@@ -1482,8 +1481,157 @@ void femu_test_kpio_subsys(void *obj, void *data, QGuestAllocator *alloc)
     kq_ckpt_del(qts, &b, pdev, "kpio-sb");
     g_assert_true(kq_is_ns(&a, qts, io, 1, 64, 1, 0x41));
 
-    kq_ckpt_refused(qts, ",'kpio':true,'subsys':'kpsub-sh'",
-                    "shared namespaces");
+    kq_msid = "FEMU-MSID-kpio";
+    qos_invalidate_command_line();
+}
+
+/* hot-plug a kpio controller at @slot and enable it */
+static QPCIDevice *kq_sh_dev(QTestState *qts, QPCIBus *bus, FemuCtrlState *c,
+                             QGuestAllocator *alloc, const char *id, int slot,
+                             const char *extra)
+{
+    QPCIDevice *pdev;
+
+    femu_ckpt_add(qts, id, slot, extra);
+    pdev = qpci_device_find(bus, QPCI_DEVFN(slot, 0));
+    memset(c, 0, sizeof(*c));
+    femu_enable(c, pdev, alloc);
+    femu_create_io_queues(c);
+    return pdev;
+}
+
+static void kq_sh_del(QTestState *qts, FemuCtrlState *c, QPCIDevice *pdev,
+                      const char *id, int slot)
+{
+    femu_disable(c);
+    femu_queue_free(c, &c->io);
+    qpci_unplug_acpi_device_test(qts, id, slot);
+    g_free(pdev);
+}
+
+/* an admin command with only an opcode and NSID; the full status */
+static uint16_t kq_op(FemuCtrlState *c, uint8_t opc, uint32_t nsid)
+{
+    NvmeCmd cmd = { 0 };
+
+    cmd.opcode = opc;
+    cmd.nsid = cpu_to_le32(nsid);
+    return femu_admin(c, &cmd);
+}
+
+/* true when 4 KiB at @slba of @nsid, read with no key tag, is all @v */
+static bool kq_plain_is(FemuCtrlState *c, QTestState *qts, uint64_t io,
+                        uint32_t nsid, uint64_t slba, uint8_t v)
+{
+    uint8_t a[FEMU_DATA_SIZE];
+
+    qtest_memset(qts, io, 0x5A, FEMU_DATA_SIZE);
+    g_assert_cmphex(kq_io_ns(c, nsid, NVME_CMD_READ, slba, io, 0, 0), ==,
+                    0);
+    qtest_memread(qts, io, a, sizeof(a));
+    return kq_all(a, v);
+}
+
+/*
+ * Key Per I/O on shared namespaces (kpsh, ns_mgmt=on): one TPer, kept by
+ * the storage object of the subsystem, serves every controller.
+ *   A (the first, 2 namespaces) and B share keys, rows and data
+ *   a power cycle through A stops B too, and clears the MEKs of both
+ *   with A gone, a Managed change through B removes the data of NS 2
+ *   with no controller left, a reset keeps the TPer; C then uses it
+ *   no Namespace Management or Attachment; kpio settings must match
+ */
+void femu_test_kpio_shared(void *obj, void *data, QGuestAllocator *alloc)
+{
+    QFemu *femu = obj;
+    QTestState *qts = femu->dev.bus->qts;
+    QPCIBus *bus = femu->dev.bus;
+    FemuCtrlState a;
+    FemuCtrlState b;
+    FemuCtrlState c;
+    QPCIDevice *pa;
+    QPCIDevice *pb;
+    QPCIDevice *pc;
+    QDict *rsp;
+    uint64_t buf = guest_alloc(alloc, 8192);
+    uint64_t io = guest_alloc(alloc, FEMU_DATA_SIZE);
+    uint16_t mk;
+
+    kq_msid = "FEMU-MSID-kpio-h";
+    pa = kq_sh_dev(qts, bus, &a, alloc, "kpio-ha", 5,
+                   ",'kpio':true,'kpio_tags':4,'serial':'kpio-h',"
+                   "'namespaces':2,'subsys':'kpsh'");
+    kq_own(&a, qts, buf, 4);
+    kq_kek1(&a, qts, buf);
+    g_assert_cmphex(kq_mek(&a, qts, buf, 1, 1, 0x11), ==, 0);
+    kq_fill_ns(&a, qts, io, 1, 64, 1, 0x41);
+
+    /* B sees both namespaces with no attach, and the keys of A */
+    pb = kq_sh_dev(qts, bus, &b, alloc, "kpio-hb", 6,
+                   ",'kpio':true,'kpio_tags':4,'subsys':'kpsh'");
+    g_assert_true(kq_is_ns(&b, qts, io, 1, 64, 1, 0x41));
+    g_assert_cmphex(kq_kpios(&b, qts, buf, 1, &mk), ==, 0x3);
+    g_assert_cmphex(kq_kpios(&b, qts, buf, 2, &mk), ==, 0x2);
+
+    /* row 1 through B: A sees NS 2 Managed and reads its data */
+    kq_row(&b, qts, buf, 1, true, 2);
+    g_assert_cmphex(kq_mek(&b, qts, buf, 2, 1, 0x22), ==, 0);
+    kq_fill_ns(&b, qts, io, 2, 64, 1, 0x42);
+    g_assert_cmphex(kq_kpios(&a, qts, buf, 2, &mk), ==, 0x3);
+    g_assert_cmphex(mk, ==, 1);
+    g_assert_true(kq_is_ns(&a, qts, io, 2, 64, 1, 0x42));
+
+    /* Clear MEK through B; A injects the same MEK again */
+    g_assert_cmpuint(kq_clear(&b, qts, buf, 3, 1, 1), ==, 0);
+    g_assert_cmphex(kq_io_ns(&a, 1, NVME_CMD_READ, 64, io, 1, 1), ==,
+                    NVME_INVALID_KEY_TAG | NVME_DNR);
+    g_assert_cmphex(kq_mek(&a, qts, buf, 1, 1, 0x11), ==, 0);
+    g_assert_true(kq_is_ns(&b, qts, io, 1, 64, 1, 0x41));
+
+    /* a power cycle through A, with B running: no MEK on either */
+    rsp = qtest_qmp(qts, "{'execute':'qom-set','arguments':{"
+                    "'path':'/machine/peripheral/kpio-ha',"
+                    "'property':'x-opal-power-cycle','value':true}}");
+    g_assert_true(qdict_haskey(rsp, "return"));
+    qobject_unref(rsp);
+    g_assert_cmphex(kq_io_ns(&b, 1, NVME_CMD_READ, 64, io, 1, 1), ==,
+                    NVME_INVALID_KEY_TAG | NVME_DNR);
+    g_assert_cmphex(kq_io_ns(&a, 2, NVME_CMD_READ, 64, io, 1, 1), ==,
+                    NVME_INVALID_KEY_TAG | NVME_DNR);
+    g_assert_cmphex(kq_mek(&a, qts, buf, 1, 1, 0x11), ==, 0);
+    g_assert_true(kq_is_ns(&b, qts, io, 1, 64, 1, 0x41));
+
+    /* A, the first controller, goes; B removes the data of NS 2 */
+    kq_sh_del(qts, &a, pa, "kpio-ha", 5);
+    kq_row(&b, qts, buf, 1, false, 0);
+    g_assert_cmphex(kq_kpios(&b, qts, buf, 2, &mk), ==, 0x2);
+    g_assert_true(kq_plain_is(&b, qts, io, 2, 64, 0));
+    g_assert_true(kq_is_ns(&b, qts, io, 1, 64, 1, 0x41));
+
+    /* no controller left: a hardware reset keeps the TPer and MEKs */
+    kq_sh_del(qts, &b, pb, "kpio-hb", 6);
+    qtest_qmp_assert_success(qts, "{'execute':'system_reset'}");
+    qtest_qmp_eventwait(qts, "RESET");
+    pc = kq_sh_dev(qts, bus, &c, alloc, "kpio-hc", 5,
+                   ",'kpio':true,'kpio_tags':4,'subsys':'kpsh'");
+    g_assert_cmphex(kq_kpios(&c, qts, buf, 1, &mk), ==, 0x3);
+    g_assert_true(kq_is_ns(&c, qts, io, 1, 64, 1, 0x41));
+
+    /* no Namespace Management or Attachment: OACS bit 3 clear */
+    g_assert_cmphex(femu_identify(&c, 0, 1, 0, buf), ==, 0);
+    g_assert_cmphex(qtest_readw(qts, buf + 256) & 0x8, ==, 0);
+    g_assert_cmphex(kq_op(&c, 0x0d, 0), ==, NVME_INVALID_OPCODE | NVME_DNR);
+    g_assert_cmphex(kq_op(&c, 0x15, 1), ==, NVME_INVALID_OPCODE | NVME_DNR);
+
+    /* every controller of the namespaces agrees on kpio, both ways */
+    kq_ckpt_refused(qts, ",'subsys':'kpsh'", "kpio and kpio_tags must match");
+    kq_ckpt_refused(qts, ",'kpio':true,'kpio_tags':8,'subsys':'kpsh'",
+                    "kpio and kpio_tags must match");
+    femu_ckpt_add(qts, "kpio-hp", 7, ",'subsys':'kpsh2'");
+    kq_ckpt_refused(qts, ",'kpio':true,'subsys':'kpsh2'",
+                    "kpio and kpio_tags must match");
+    qpci_unplug_acpi_device_test(qts, "kpio-hp", 7);
+    kq_sh_del(qts, &c, pc, "kpio-hc", 5);
     kq_msid = "FEMU-MSID-kpio";
     qos_invalidate_command_line();
 }

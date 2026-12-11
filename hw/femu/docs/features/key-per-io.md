@@ -109,7 +109,6 @@ host closes a block device that it opened for write.
 FEMU refuses `kpio=on` with each of these:
 
 - `x-opal`, CXL or FDP.
-- A femu-subsys with `ns_mgmt=on` (shared namespaces).
 - More than 4 namespaces, or a namespace that is not NoSSD.
 - Metadata, PI, `ns_mgmt`, `power_loss` or `ns_wp`.
 - `fused_cw` or `streams`.
@@ -153,8 +152,28 @@ MSID, SP tables, KEKs and MEKs.
  ownership or a MEK on A does not change B
 ```
 
-Shared namespaces (`ns_mgmt=on`) need one TPer for all controllers.
-FEMU refuses that configuration for now.
+A femu-subsys with `ns_mgmt=on` shares its namespaces among the
+controllers. Then one TPer serves all of them. FEMU keeps it with the
+shared namespaces, so it stays when the first controller goes. One TPer
+per subsystem is a FEMU choice: the TCG documents do not fix it.
+
+```
+ femu-subsys (ns_mgmt=on)
+   controller A --+
+   controller B --+--> one TPer --> NS 1 (row 0), NS 2 (row 1)
+   controller C --+    (kept with the shared namespaces)
+```
+
+- Every controller of the shared namespaces must have `kpio=on` and
+  the same `kpio_tags`.
+- A kpio controller sees every namespace from the start. It has no
+  Namespace Management or Namespace Attachment (OACS bit 3 is 0).
+- A Security Send, Format or Sanitize through one controller stops
+  the I/O of all of them first.
+- A session that starts through one controller also answers through
+  the others.
+- `persist_file`, `sanitize_ns` and `namespace_modes` do not work with
+  shared namespaces.
 
 ## Sanitize
 

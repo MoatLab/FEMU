@@ -299,77 +299,140 @@ uint32_t femu_ftl_hold_put(FemuCtrl *n, uint32_t hold)
 
 /*
  * Admission freeze, then drain, then pause, under the caller's deadline
- * (us, host monotonic clock), so a
- * change after it sees every request the frontend took already done by
- * the FTL. The pollers keep posting completions, so the drain never waits
- * on the guest. A mode-2 x-ftl-hold ends once no poller takes an SQE. On
- * a timeout each step undoes its own part, the hold comes back, and the
- * caller changes nothing.
- * Only for a controller whose namespaces are its own.
+ * (us, host monotonic clock), so a change after it sees every request
+ * the frontend took already done by the FTL. The pollers keep posting
+ * completions, so the drain never waits on the guest. A mode-2
+ * x-ftl-hold of @n ends once no poller takes an SQE. With shared
+ * namespaces every controller of the subsystem takes part, since each
+ * can reach the same data. On a timeout each change of this call is
+ * undone, the hold comes back, and the caller changes nothing.
  *
- *   freeze --> each poller acks --> to_ftl rings empty --> pause
+ *   freeze each --> each poller acks --> to_ftl rings empty --> pause each
+ *
+ * A subsystem that is paused already is not drained, so the call fails
+ * then: every caller is outermost.
  */
 bool nvme_freeze_drain(FemuCtrl *n, int64_t deadline, bool *resume,
                        Error **errp)
 {
+    NvmeSubsystem *subsys = n->subsys;
+    bool shared = nvme_ns_shared(n);
     bool held = qatomic_read(&n->test_ftl_hold) == 2;
-    uint32_t seq;
+    FemuCtrl *c[NVME_MAX_CONTROLLERS] = { NULL };
+    uint32_t seq[NVME_MAX_CONTROLLERS] = { 0 };
+    bool paused[NVME_MAX_CONTROLLERS] = { false };
+    int nc = shared ? NVME_MAX_CONTROLLERS : 1;
+    int i;
 
-    assert(!nvme_ns_shared(n));
     *resume = false;
-    if (!n->dataplane_started || !n->poller_on || !n->adm_freeze_ack) {
-        if (held) {
-            femu_ftl_hold_put(n, 0);
+    if (shared && subsys->ns_paused) {
+        error_setg(errp, "the subsystem is paused already");
+        return false;
+    }
+    c[0] = n;
+    for (i = 0; shared && i < nc; i++) {
+        c[i] = nvme_subsys_ctrl(subsys, i);
+    }
+
+    /* 1: no poller takes a new SQE; a controller not running has none */
+    for (i = 0; i < nc; i++) {
+        if (!c[i] || !c[i]->dataplane_started || !c[i]->poller_on ||
+            !c[i]->adm_freeze_ack) {
+            continue;
         }
-        *resume = nvme_pause_controller(n);
-        return true;
+        seq[i] = ++c[i]->adm_freeze_seq;
+        if (!seq[i]) {
+            seq[i] = ++c[i]->adm_freeze_seq;
+        }
+        qatomic_store_release(&c[i]->adm_freeze, seq[i]);
     }
-    seq = ++n->adm_freeze_seq;
-    if (!seq) {
-        seq = ++n->adm_freeze_seq;
-    }
-    qatomic_store_release(&n->adm_freeze, seq);
-    for (int p = 1; p <= (int)n->nr_pollers; p++) {
-        while (qatomic_load_acquire(&n->adm_freeze_ack[p]) != seq) {
-            if (g_get_monotonic_time() > deadline) {
-                goto thaw;
+    for (i = 0; i < nc; i++) {
+        for (int p = 1; seq[i] && p <= (int)c[i]->nr_pollers; p++) {
+            while (qatomic_load_acquire(&c[i]->adm_freeze_ack[p]) != seq[i]) {
+                if (g_get_monotonic_time() > deadline) {
+                    goto undo;
+                }
+                usleep(100);
             }
-            usleep(100);
         }
     }
     if (held) {
         femu_ftl_hold_put(n, 0);
     }
-    for (int p = 1; p <= (int)n->nr_pollers; p++) {
-        while (n->to_ftl && n->to_ftl[p] && femu_ring_count(n->to_ftl[p])) {
-            if (g_get_monotonic_time() > deadline) {
-                goto thaw;
+
+    /* 2: the FTL has done every request the frontend took */
+    for (i = 0; i < nc; i++) {
+        for (int p = 1; seq[i] && p <= (int)c[i]->nr_pollers; p++) {
+            while (c[i]->to_ftl && c[i]->to_ftl[p] &&
+                   femu_ring_count(c[i]->to_ftl[p])) {
+                if (g_get_monotonic_time() > deadline) {
+                    goto undo;
+                }
+                usleep(100);
             }
-            usleep(100);
         }
     }
-    n->dataplane_started = false;
-    smp_mb();   /* publish the flag before reading anyone's sweep state */
-    if (!nvme_pause_wait(n, deadline)) {
-        nvme_resume_controller(n, true);
-        goto thaw;
+
+    /* 3: stop every poller, then wait for the sweeps in flight */
+    for (i = 0; i < nc; i++) {
+        if (c[i] && c[i]->dataplane_started) {
+            c[i]->dataplane_started = false;
+            paused[i] = true;
+        }
     }
-    *resume = true;
+    smp_mb();   /* publish the flags before reading anyone's sweep state */
+    for (i = 0; i < nc; i++) {
+        if (paused[i] && !nvme_pause_wait(c[i], deadline)) {
+            goto undo;
+        }
+    }
+    if (shared) {
+        /* nvme_resume_pollers() resumes these and ends the pause */
+        for (i = 0; i < nc; i++) {
+            subsys->ns_resume[i] = paused[i];
+        }
+        subsys->ns_paused = true;
+        *resume = true;
+    } else {
+        *resume = paused[0];
+    }
     return true;
 
-thaw:
+undo:
+    for (i = 0; i < nc; i++) {
+        if (paused[i]) {
+            nvme_resume_controller(c[i], true);
+        }
+    }
     if (held) {
         femu_ftl_hold_put(n, 2);
     }
-    nvme_thaw(n);
+    for (i = 0; i < nc; i++) {
+        if (seq[i]) {
+            qatomic_store_release(&c[i]->adm_freeze, 0);
+        }
+    }
     error_setg(errp, "the FTL queues did not drain in 10 s");
     return false;
 }
 
-/* end an admission freeze: the pollers take SQEs again */
+/*
+ * End an admission freeze: the pollers take SQEs again. With shared
+ * namespaces the freeze covered every controller of the subsystem.
+ */
 void nvme_thaw(FemuCtrl *n)
 {
-    qatomic_store_release(&n->adm_freeze, 0);
+    if (!nvme_ns_shared(n)) {
+        qatomic_store_release(&n->adm_freeze, 0);
+        return;
+    }
+    for (uint32_t i = 0; i < NVME_MAX_CONTROLLERS; i++) {
+        FemuCtrl *c = nvme_subsys_ctrl(n->subsys, i);
+
+        if (c) {
+            qatomic_store_release(&c->adm_freeze, 0);
+        }
+    }
 }
 
 void nvme_resume_pollers(FemuCtrl *n, bool was_started)

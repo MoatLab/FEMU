@@ -344,12 +344,19 @@ static void *femu_plm_before(GString *cmd_line, void *arg)
     return arg;
 }
 
-/* kpsub: private namespaces; kpsub-sh: shared ones, which kpio refuses */
+/* kpsub: private namespaces */
 static void *femu_kpio_subsys_before(GString *cmd_line, void *arg)
 {
+    g_string_prepend(cmd_line, " -device femu-subsys,id=kpsub,nqn=kpsub ");
+    return arg;
+}
+
+/* kpsh and kpsh2: shared namespaces, for kpio and for a plain controller */
+static void *femu_kpio_shared_before(GString *cmd_line, void *arg)
+{
     g_string_prepend(cmd_line,
-        " -device femu-subsys,id=kpsub,nqn=kpsub"
-        " -device femu-subsys,id=kpsub-sh,nqn=kpsub-sh,ns_mgmt=on ");
+        " -device femu-subsys,id=kpsh,nqn=kpsh,ns_mgmt=on"
+        " -device femu-subsys,id=kpsh2,nqn=kpsh2,ns_mgmt=on ");
     return arg;
 }
 
@@ -3388,6 +3395,10 @@ static void femu_register_nodes(void)
         .before = femu_kpio_subsys_before,
         .edge.extra_device_opts = "kpio=on,kpio_tags=4,serial=kpio-s,"
                                   "subsys=kpsub",
+    });
+    qos_add_test("kpio-shared", "femu", femu_test_kpio_shared,
+                 &(QOSGraphTestOptions) {
+        .before = femu_kpio_shared_before,
     });
     qos_add_test("kpio-multi", "femu", femu_test_kpio_multi,
                  &(QOSGraphTestOptions) {

@@ -3067,6 +3067,7 @@ typedef struct FemuCtrl {
     uint32_t    num_namespaces;
     bool        ns_mgmt;
     bool        shared_storage;
+    bool        opal_borrowed;  /* opal_tper and views belong to the storage */
     FemuMemAcct mem;            /* host memory the controller owns */
     uint64_t    mem_limit;      /* startup limit in bytes; 0 is off */
     FemuMemBudget budget;       /* takes of the running realize */
@@ -3901,6 +3902,7 @@ typedef struct NvmeDifTuple {
 #define CQ_POLLING_PERIOD_NS	(5000)
 /* Caller must stop processing and retire references before removal. */
 bool nvme_ns_mgmt_supported(FemuCtrl *n);
+bool nvme_ns_mgmt_cmds(FemuCtrl *n);
 bool nvme_can_sanitize(FemuCtrl *n);
 bool nvme_fid_supported(FemuCtrl *n, uint8_t fid);
 uint64_t nvme_ns_nuse(FemuCtrl *n, NvmeNamespace *ns);

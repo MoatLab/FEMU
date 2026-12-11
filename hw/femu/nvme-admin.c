@@ -5869,9 +5869,10 @@ static uint16_t nvme_format(FemuCtrl *n, NvmeCmd *cmd)
      * Command Sequence Error while I/O is processed for the namespace.
      */
     if (nvme_eol_busy(n)) {
-        nvme_resume_pollers(n, resume);
         if (n->opal_tper) {
-            nvme_thaw(n);
+            femu_opal_loud(n, resume);
+        } else {
+            nvme_resume_pollers(n, resume);
         }
         nvme_format_prep_free(n, prep);
         return NVME_CMD_SEQ_ERROR | NVME_DNR;
@@ -6050,7 +6051,7 @@ static uint16_t nvme_ns_mgmt(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe)
     bool resume;
     int ret;
 
-    if (!nvme_ns_mgmt_supported(n)) {
+    if (!nvme_ns_mgmt_cmds(n)) {
         return NVME_INVALID_OPCODE | NVME_DNR;
     }
     if (sel == 1) {
@@ -6221,7 +6222,7 @@ static uint16_t nvme_ns_attachment(FemuCtrl *n, NvmeCmd *cmd)
     uint32_t nsid = le32_to_cpu(cmd->nsid);
     bool resume;
 
-    if (!nvme_ns_mgmt_supported(n)) {
+    if (!nvme_ns_mgmt_cmds(n)) {
         return NVME_INVALID_OPCODE | NVME_DNR;
     }
     if (sel > 1) {
