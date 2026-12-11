@@ -42,31 +42,41 @@ register. It goes after the other extended capabilities:
  ----------------------------  ------------  ------------------
  CC.EN 1 to 0                  kept          kept
  FLR (ocp=on), machine reset   cleared       ended
- simulate-power-loss           cleared       ended
+ power cut (simulate-power-loss
+   or an events_file power-loss) cleared       ended
  DOE Abort                     cleared       kept
  x-opal-power-cycle            kept          kept
 ```
 
 FEMU ends the sessions with an SPDM 1.0 GET_VERSION. A libspdm
-responder resets its context on that request. FEMU sends it only
-after SPDM traffic since the last reset. The guest never sees the
+responder resets its context on that request. The guest never sees the
 VERSION reply.
+
+- Realize connects and sends one GET_VERSION. Without a valid VERSION
+  reply, realize fails.
+- A reset sends GET_VERSION only after SPDM traffic since the last one.
 
 ## Failures
 
-One deadline covers a whole exchange (`x-spdm-timeout-ms`, 1000 ms by
-default). These events close the socket:
+One deadline covers a whole exchange (`x-spdm-timeout-ms`, 1 to 60000
+ms, 1000 ms by default). The connect at realize has a deadline of the
+same length. These events close the socket:
 
 - no reply by the deadline;
 - a reply with another command or transport;
 - a reply longer than 4608 bytes, or cut short;
-- a reply that is not a whole CMA or Secured CMA data object;
+- a reply that is not a whole CMA or Secured CMA data object with at
+  least the 4-byte SPDM message header;
 - a GET_VERSION at a reset that gets no valid VERSION reply.
 
 After that, each request gets DOE Error. An Abort clears the error,
 but the next request fails again. FEMU never reconnects and never
-sends a request again. A request longer than 4608 bytes gets DOE
-Error, and the socket stays open.
+sends a request again. Some requests get DOE Error and stay in FEMU,
+and the socket stays open:
+
+- a request longer than 4608 bytes;
+- a request with no SPDM message header (2 DWORDs);
+- a request with reserved bits set in its Length DWORD.
 
 The exchange runs inside the config write of DOE GO. A slow
 responder stops the vCPU and the main loop until the deadline.

@@ -16,6 +16,7 @@
 #include <poll.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <glib-unix.h>
 #include "femu-test.h"
 
 #define SP_ECAM         0xb0000000ULL
@@ -38,7 +39,7 @@
 
 enum {
     SP_F_OK,
-    SP_F_STALL,         /* no reply until FEMU closes */
+    SP_F_STALL,         /* no reply for 3 s, then close */
     SP_F_DRIP,          /* a 64-byte reply, one byte each 100 ms */
     SP_F_BADCMD,        /* reply command DEADh */
     SP_F_BADTRANS,      /* reply transport MCTP */
@@ -46,6 +47,9 @@ enum {
     SP_F_UNALIGNED,     /* a 10-byte object */
     SP_F_BADLEN,        /* DOE Length field one DWORD long */
     SP_F_EOF,           /* half a header, then close */
+    SP_F_EOF2,          /* a header and half the object, then close */
+    SP_F_SHORT,         /* a DOE header with no SPDM message */
+    SP_F_BADTYPE,       /* DOE object type 3 */
     SP_F_ERROR,         /* an SPDM ERROR message, a valid object */
     SP_F_FRAG,          /* the reply one byte per send */
     SP_F_BADVER,        /* VERSION with no entries */
@@ -99,6 +103,9 @@ static bool sp_read(SpFake *f, int fd, void *buf, size_t len)
             continue;
         }
         r = recv(fd, p, len, 0);
+        if (r < 0 && errno == EINTR) {
+            continue;
+        }
         if (r <= 0) {
             return false;
         }
@@ -115,6 +122,9 @@ static bool sp_write(int fd, const void *buf, size_t len, bool frag)
     while (len) {
         ssize_t r = send(fd, p, frag ? 1 : len, MSG_NOSIGNAL);
 
+        if (r < 0 && errno == EINTR) {
+            continue;
+        }
         if (r <= 0) {
             return false;
         }
@@ -177,7 +187,7 @@ static bool sp_serve_one(SpFake *f, int fd)
         }
         mode = f->mode;
     }
-    obj[0] = cpu_to_le32(req[0]);
+    obj[0] = req[0];
     obj[1] = cpu_to_le32(code == 0x84 ? 4 : 3);
     obj[2] = 0;
     obj[3] = 0;
@@ -203,7 +213,14 @@ static bool sp_serve_one(SpFake *f, int fd)
     }
     switch (mode) {
     case SP_F_STALL:
-        sp_drain(f, fd);
+        /* bounded: a FEMU with no deadline fails the time check */
+        for (int i = 0; i < 30 && !sp_get(f, &f->stop); i++) {
+            struct pollfd pf = { .fd = fd, .events = POLLIN };
+
+            if (poll(&pf, 1, 100) > 0) {
+                break;
+            }
+        }
         return false;
     case SP_F_DRIP: {
         /* a 64-byte reply, one byte each 100 ms: 7.6 s in all */
@@ -211,7 +228,7 @@ static bool sp_serve_one(SpFake *f, int fd)
         uint32_t dh[3] = { htonl(1), htonl(2), htonl(64) };
 
         memcpy(d, dh, sizeof(dh));
-        for (int i = 0; i < sizeof(d); i++) {
+        for (int i = 0; i < sizeof(d) && !sp_get(f, &f->stop); i++) {
             if (send(fd, &d[i], 1, MSG_NOSIGNAL) != 1) {
                 break;
             }
@@ -225,21 +242,43 @@ static bool sp_serve_one(SpFake *f, int fd)
     case SP_F_BADTRANS:
         return sp_reply(fd, 1, 1, obj, le32_to_cpu(obj[1]) * 4, false);
     case SP_F_BIG: {
-        uint32_t big[3] = { htonl(1), htonl(2), htonl(0x2000) };
+        /* a whole CMA object of 2000h bytes, past the 1200h-byte buffer */
+        g_autofree uint32_t *big = g_new0(uint32_t, 0x2000 / 4);
 
-        sp_write(fd, big, sizeof(big), false);
-        sp_drain(f, fd);
+        big[0] = obj[0];
+        big[1] = cpu_to_le32(0x2000 / 4);
+        big[2] = obj[2];
+        sp_reply(fd, 1, 2, big, 0x2000, false);
         return false;
     }
     case SP_F_UNALIGNED:
-        return sp_reply(fd, 1, 2, obj, 10, false);
+        /* 14 bytes: Length 3 matches 14 / 4, only the size check fails */
+        return sp_reply(fd, 1, 2, obj, 14, false);
+    case SP_F_SHORT:
+        obj[1] = cpu_to_le32(2);
+        return sp_reply(fd, 1, 2, obj, 8, false);
+    case SP_F_BADTYPE:
+        obj[0] = cpu_to_le32(0x00030001);
+        return sp_reply(fd, 1, 2, obj, le32_to_cpu(obj[1]) * 4, false);
     case SP_F_BADLEN:
         obj[1] = cpu_to_le32(le32_to_cpu(obj[1]) + 1);
         return sp_reply(fd, 1, 2, obj, (le32_to_cpu(obj[1]) - 1) * 4,
                         false);
-    case SP_F_EOF:
-        sp_write(fd, hdr, 6, false);
+    case SP_F_EOF: {
+        uint32_t h[3] = { htonl(1), htonl(2), htonl(12) };
+
+        sp_write(fd, h, 6, false);
+        shutdown(fd, SHUT_WR);
         return false;
+    }
+    case SP_F_EOF2: {
+        uint32_t h[3] = { htonl(1), htonl(2), htonl(12) };
+
+        sp_write(fd, h, sizeof(h), false);
+        sp_write(fd, obj, 6, false);
+        shutdown(fd, SHUT_WR);
+        return false;
+    }
     default:
         return sp_reply(fd, 1, 2, obj, le32_to_cpu(obj[1]) * 4,
                         mode == SP_F_FRAG);
@@ -261,6 +300,8 @@ static gpointer sp_thread(gpointer opaque)
         if (fd < 0) {
             continue;
         }
+        /* the served socket blocks; sp_read() polls it */
+        g_assert_true(g_unix_set_fd_nonblocking(fd, false, NULL));
         g_mutex_lock(&f->m);
         f->accepts++;
         g_mutex_unlock(&f->m);
@@ -288,6 +329,8 @@ static SpFake *sp_fake_new(void)
     g_assert_cmpint(f->lfd, >=, 0);
     g_assert_cmpint(bind(f->lfd, (struct sockaddr *)&a, sizeof(a)), ==, 0);
     g_assert_cmpint(listen(f->lfd, 4), ==, 0);
+    /* accept() must not block the stop check */
+    g_assert_true(g_unix_set_fd_nonblocking(f->lfd, true, NULL));
     g_assert_cmpint(getsockname(f->lfd, (struct sockaddr *)&a, &al), ==, 0);
     f->port = ntohs(a.sin_port);
     f->th = g_thread_new("spdm-fake", sp_thread, f);
@@ -357,6 +400,7 @@ static int sp_doe(QTestState *qts, uint64_t doe, const uint32_t *req,
     qtest_writel(qts, doe + SP_CTRL, SP_GO);
     st = qtest_readl(qts, doe + SP_STATUS);
     if (st & SP_ST_ERROR) {
+        g_assert_cmphex(st & SP_ST_READY, ==, 0);
         return -2;
     }
     if (!(st & SP_ST_READY)) {
@@ -403,15 +447,20 @@ static void sp_abort(QTestState *qts, uint64_t doe)
                     (SP_ST_ERROR | SP_ST_READY), ==, 0);
 }
 
-static QTestState *sp_start(SpFake *f, const char *extra)
+static QTestState *sp_start_t(SpFake *f, int timeout_ms, const char *extra)
 {
     QTestState *qts = qtest_initf("-machine q35 -m 128M -device femu,"
                                   "id=sp0,addr=04.0,femu_mode=1,devsz_mb=16,"
                                   "spdm_port=%u,x-spdm-timeout-ms=%d%s",
-                                  f->port, SP_TIMEOUT_MS, extra);
+                                  f->port, timeout_ms, extra);
 
     sp_ecam_on(qts);
     return qts;
+}
+
+static QTestState *sp_start(SpFake *f, const char *extra)
+{
+    return sp_start_t(f, SP_TIMEOUT_MS, extra);
 }
 
 /*
@@ -464,8 +513,10 @@ void femu_test_spdm_chain(void *obj, void *data, QGuestAllocator *alloc)
  * ends at index 0. A CMA and a Secured CMA exchange reach the responder.
  * A partial read, an Abort, then a new exchange gets a whole new reply.
  * A request whose Length does not match its DWORDs never reaches the
- * responder. A request past the socket buffer gets DOE Error and never
- * reaches the responder; after an Abort the endpoint still works.
+ * responder. A request past the socket buffer, one with no SPDM message
+ * header, and one with reserved Length bits get DOE Error and never reach
+ * the responder; after an Abort the endpoint still works. A request of
+ * exactly 1200h bytes reaches it. A read past a reply gets DOE Error.
  */
 void femu_test_spdm_mailbox(void *obj, void *data, QGuestAllocator *alloc)
 {
@@ -519,7 +570,7 @@ void femu_test_spdm_mailbox(void *obj, void *data, QGuestAllocator *alloc)
         sp_abort(qts, doe);
     }
 
-    /* 1201h DWORDs: past the 1200h-byte socket buffer */
+    /* 481h DWORDs (1204h bytes): past the 1200h-byte socket buffer */
     {
         int ndw = 0x1204 / 4;
         g_autofree uint32_t *req = g_new0(uint32_t, ndw);
@@ -532,22 +583,53 @@ void femu_test_spdm_mailbox(void *obj, void *data, QGuestAllocator *alloc)
         sp_abort(qts, doe);
         g_assert_cmpint(sp_req(qts, doe, SP_CMA, 0x88, &w), ==, 3);
         g_assert_cmpint(sp_get(f, &f->requests), ==, 5);
+
+        /* exactly 1200h bytes reach the responder */
+        ndw = 0x1200 / 4;
+        req[1] = ndw;
+        g_assert_cmpint(sp_doe(qts, doe, req, ndw, rsp, 8), ==, 3);
+        g_assert_cmpint(sp_get(f, &f->requests), ==, 6);
     }
+
+    /*
+     * No SPDM message header (2 DWORDs), and reserved Length bits set:
+     * DOE Error, nothing sent, and the endpoint still works.
+     */
+    {
+        uint32_t empty[2] = { SP_CMA, 2 };
+        uint32_t rsvd[3] = { SP_CMA, 0x00040003, 0x8912 };
+
+        g_assert_cmpint(sp_doe(qts, doe, empty, 2, rsp, 8), ==, -2);
+        sp_abort(qts, doe);
+        g_assert_cmpint(sp_doe(qts, doe, rsvd, 3, rsp, 8), ==, -2);
+        sp_abort(qts, doe);
+        g_assert_cmpint(sp_get(f, &f->requests), ==, 6);
+        g_assert_cmpint(sp_req(qts, doe, SP_CMA, 0x8a, &w), ==, 3);
+        g_assert_cmpint(sp_get(f, &f->requests), ==, 7);
+    }
+
+    /* a read past the reply: DOE Error, then an Abort clears it */
+    qtest_writel(qts, doe + SP_RD, 0);
+    g_assert_cmphex(qtest_readl(qts, doe + SP_STATUS) & SP_ST_ERROR, ==,
+                    SP_ST_ERROR);
+    sp_abort(qts, doe);
+    g_assert_cmpint(sp_req(qts, doe, SP_CMA, 0x8b, &w), ==, 3);
     qtest_quit(qts);
     sp_fake_free(f);
 }
 
 /*
  * spdm-doe-framing: a reply sent one byte per send works, and an SPDM
- * ERROR message is a valid reply. Each bad frame gets DOE Error and
- * closes the socket; after an Abort the next request also gets DOE
- * Error, and the responder sees no new request.
+ * ERROR message is a valid reply. Each bad frame gets DOE Error at once,
+ * well before the 5 s deadline, and closes the socket; after an Abort
+ * the next request also gets DOE Error, and the responder sees no new
+ * request.
  */
 void femu_test_spdm_framing(void *obj, void *data, QGuestAllocator *alloc)
 {
     static const int bad[] = {
         SP_F_BADCMD, SP_F_BADTRANS, SP_F_BIG, SP_F_UNALIGNED, SP_F_BADLEN,
-        SP_F_EOF,
+        SP_F_EOF, SP_F_EOF2, SP_F_SHORT, SP_F_BADTYPE,
     };
     SpFake *f = sp_fake_new();
     QTestState *qts = sp_start(f, "");
@@ -564,11 +646,17 @@ void femu_test_spdm_framing(void *obj, void *data, QGuestAllocator *alloc)
     sp_fake_free(f);
 
     for (int i = 0; i < ARRAY_SIZE(bad); i++) {
+        int64_t t0;
+
         f = sp_fake_new();
-        qts = sp_start(f, "");
+        qts = sp_start_t(f, 5000, "");
         doe = sp_cfg(4) + sp_find_doe(qts, sp_cfg(4));
         sp_set(f, &f->mode, bad[i]);
+        t0 = g_get_monotonic_time();
         g_assert_cmpint(sp_req(qts, doe, SP_CMA, 0x81, &w), ==, -2);
+        g_test_message("mode %d: DOE Error after %" PRId64 " ms", bad[i],
+                       (g_get_monotonic_time() - t0) / 1000);
+        g_assert_cmpint(g_get_monotonic_time() - t0, <, 2500 * 1000);
         sp_wait_for(f, &f->eofs, 1);
         g_assert_cmpint(sp_get(f, &f->requests), ==, 1);
         sp_abort(qts, doe);
@@ -584,7 +672,8 @@ void femu_test_spdm_framing(void *obj, void *data, QGuestAllocator *alloc)
 /*
  * spdm-doe-deadline: a responder that never replies, and one that sends
  * a byte each 100 ms, each end at x-spdm-timeout-ms (300 ms) with DOE
- * Error and a closed socket. QMP answers after that.
+ * Error and a closed socket. After an Abort the next request fails at
+ * once. QMP answers after that.
  */
 void femu_test_spdm_deadline(void *obj, void *data, QGuestAllocator *alloc)
 {
@@ -608,6 +697,12 @@ void femu_test_spdm_deadline(void *obj, void *data, QGuestAllocator *alloc)
         g_assert_cmpint(ms, >=, SP_TIMEOUT_MS - 50);
         g_assert_cmpint(ms, <, SP_TIMEOUT_MS + 500);
         sp_wait_for(f, &f->eofs, 1);
+        /* the endpoint failed: the next request fails at once */
+        sp_abort(qts, doe);
+        t0 = g_get_monotonic_time();
+        g_assert_cmpint(sp_req(qts, doe, SP_CMA, 0x81, &w), ==, -2);
+        g_assert_cmpint(g_get_monotonic_time() - t0, <,
+                        SP_TIMEOUT_MS / 2 * 1000);
         r = qtest_qmp(qts, "{'execute':'query-status'}");
         g_assert(qdict_haskey(r, "return"));
         qobject_unref(r);
@@ -751,7 +846,7 @@ void femu_test_spdm_reset_fail(void *obj, void *data,
         g_assert_cmpint(sp_req(qts, doe, SP_CMA, 0xe4, &w), ==, 3);
         sp_set(f, &f->vmode, vmodes[i]);
         sp_system_reset(qts);
-        g_assert_cmpint(sp_get(f, &f->versions), ==, 2);
+        sp_wait_for(f, &f->versions, 2);
         g_assert_cmpint(sp_req(qts, doe, SP_CMA, 0x81, &w), ==,
                         ok ? 3 : -2);
         if (!ok) {
@@ -811,6 +906,27 @@ void femu_test_spdm_isolation(void *obj, void *data,
     sp_fake_free(b);
 }
 
+/*
+ * Unplug @id while QEMU runs. With no guest to answer the request, a
+ * system reset completes it, as in device-plug-test.
+ */
+static void sp_unplug(QTestState *qts, const char *id)
+{
+    qtest_qmp_device_del_send(qts, id);
+    qtest_system_reset_nowait(qts);
+    for (;;) {
+        QDict *r = qtest_qmp_eventwait_ref(qts, "DEVICE_DELETED");
+        QDict *d = qdict_get_qdict(r, "data");
+        bool hit = d && qdict_haskey(d, "device") &&
+                   !strcmp(qdict_get_str(d, "device"), id);
+
+        qobject_unref(r);
+        if (hit) {
+            return;
+        }
+    }
+}
+
 /* device_add of a femu controller; @msg NULL: it must realize */
 static void sp_add(QTestState *qts, const char *opts, const char *msg)
 {
@@ -834,11 +950,11 @@ static void sp_add(QTestState *qts, const char *opts, const char *msg)
 /*
  * spdm-doe-lifecycle: refused settings: spdm_trans other than doe, a
  * conventional PCI bus, x-spdm-timeout-ms 0, x-fuzz, no responder, and
- * mem_limit too small for the mailboxes. Only "no responder" and the
- * mem_limit case may connect, and none may send. A controller that
- * fails after its DOE came up (a second controller in an rrl subsystem)
- * closes its socket. The control: the same controller in an empty
- * subsystem realizes.
+ * mem_limit too small for the mailboxes. None of them connects to the
+ * responder. A controller that fails after its DOE came up (a second
+ * controller in an rrl subsystem) closes its socket. The control: the
+ * same controller in an empty subsystem realizes. Two unplug cycles of
+ * it each close the socket while QEMU runs.
  */
 void femu_test_spdm_lifecycle(void *obj, void *data,
                               QGuestAllocator *alloc)
@@ -867,6 +983,7 @@ void femu_test_spdm_lifecycle(void *obj, void *data,
     QTestState *pc;
     g_autofree char *nobody = NULL;
 
+    sp_ecam_on(qts);
     for (int i = 0; i < ARRAY_SIZE(refused); i++) {
         g_autofree char *o = g_strdup_printf("%s,%s", base, refused[i].opts);
 
@@ -907,6 +1024,13 @@ void femu_test_spdm_lifecycle(void *obj, void *data,
         sp_wait_for(f, &f->accepts, 2);
         g_assert_cmpint(sp_get(f, &f->versions), ==, 2);
         g_assert_cmpint(sp_get(f, &f->eofs), ==, 1);
+        sp_unplug(qts, "spy");
+        sp_wait_for(f, &f->eofs, 2);
+        sp_add(qts, ok, NULL);
+        sp_wait_for(f, &f->accepts, 3);
+        sp_unplug(qts, "spy");
+        sp_wait_for(f, &f->eofs, 3);
+        g_assert_cmpint(sp_get(f, &f->versions), ==, 3);
     }
     qtest_quit(qts);
 
@@ -920,6 +1044,6 @@ void femu_test_spdm_lifecycle(void *obj, void *data,
         sp_add(pc, o, "spdm_port needs a PCI Express bus");
     }
     qtest_quit(pc);
-    g_assert_cmpint(sp_get(f, &f->accepts), ==, 2);
+    g_assert_cmpint(sp_get(f, &f->accepts), ==, 3);
     sp_fake_free(f);
 }

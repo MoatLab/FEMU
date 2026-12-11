@@ -17,12 +17,14 @@
  * transport and command of the reply, and close the socket after a frame
  * it cannot read to the end.
  *
- * The responder keeps the SPDM state. A PCI function reset (FLR, a machine
- * reset) sends it an SPDM 1.0 GET_VERSION, which resets the context of a
- * libspdm responder and so ends every session. An NVMe controller reset
- * (CC.EN to 0) is not a PCI function reset and keeps the DOE state. A
- * responder that times out or sends a bad frame leaves the endpoint failed:
- * each later request gets DOE Error, and nothing reconnects or replays.
+ * The responder keeps the SPDM state. Realize sends it an SPDM 1.0
+ * GET_VERSION, and fails without a valid VERSION reply. After guest
+ * traffic, a PCI function reset (FLR, a machine reset) or a power cut
+ * sends one more; a libspdm responder resets its context on it, so every
+ * session ends. An NVMe controller reset (CC.EN to 0) is not a PCI
+ * function reset and keeps the DOE state. A responder that times out or
+ * sends a bad frame leaves the endpoint failed: each later request gets
+ * DOE Error, and nothing reconnects or replays.
  *
  * The exchange runs in the config write of DOE GO and blocks the vCPU and
  * the main loop until the reply or the deadline (x-spdm-timeout-ms).
@@ -31,6 +33,7 @@
 #include "qemu/osdep.h"
 #include <poll.h>
 #include "qemu/sockets.h"
+#include "qemu/bswap.h"
 #include "qapi/error.h"
 #include "hw/pci/pci_ids.h"
 #include "hw/pci/pcie_doe.h"
@@ -51,6 +54,7 @@ struct FemuSpdm {
     /* a timeout or a bad frame: every later request fails */
     bool failed;
     uint32_t timeout_ms;
+    uint32_t tx[FEMU_SPDM_MSG_MAX / sizeof(uint32_t)];
     uint8_t buf[FEMU_SPDM_MSG_MAX];
 };
 
@@ -74,8 +78,11 @@ static bool femu_spdm_wait(int fd, short events, int64_t deadline_us)
         }
         r = poll(&p, 1, MIN(left, INT_MAX));
         if (r > 0) {
-            return (p.revents & events) || !(p.revents & (POLLERR | POLLHUP |
-                                                          POLLNVAL));
+            /*
+             * Only the asked event counts. A closed peer with data left
+             * reports POLLIN too, and recv() then sees the end.
+             */
+            return p.revents & events;
         }
         if (r < 0 && errno != EINTR) {
             return false;
@@ -89,7 +96,13 @@ static bool femu_spdm_send_all(int fd, const void *buf, size_t len,
     const uint8_t *p = buf;
 
     while (len) {
-        ssize_t r = send(fd, p, len, MSG_NOSIGNAL);
+        ssize_t r;
+
+        /* the deadline holds also when each call makes progress */
+        if (g_get_monotonic_time() >= deadline_us) {
+            return false;
+        }
+        r = send(fd, p, len, MSG_NOSIGNAL);
 
         if (r > 0) {
             p += r;
@@ -113,7 +126,12 @@ static bool femu_spdm_recv_all(int fd, void *buf, size_t len,
     uint8_t *p = buf;
 
     while (len) {
-        ssize_t r = recv(fd, p, len, 0);
+        ssize_t r;
+
+        if (g_get_monotonic_time() >= deadline_us) {
+            return false;
+        }
+        r = recv(fd, p, len, 0);
 
         if (r > 0) {
             p += r;
@@ -195,7 +213,8 @@ static bool femu_spdm_doe_ok(const uint8_t *obj, uint32_t len)
 {
     const DOEHeader *h = (const DOEHeader *)obj;
 
-    if (len < sizeof(*h) || len % sizeof(uint32_t)) {
+    /* the DOE header and at least the 4-byte SPDM message header */
+    if (len < sizeof(*h) + 4 || len % sizeof(uint32_t)) {
         return false;
     }
     return le16_to_cpu(h->vendor_id) == PCI_VENDOR_ID_PCI_SIG &&
@@ -245,21 +264,33 @@ static bool femu_spdm_doe_rsp(DOECap *doe)
 {
     FemuCtrl *n = FEMU(doe->pdev);
     FemuSpdm *s = n->spdm;
-    void *req = pcie_doe_get_write_mbox_ptr(doe);
-    uint32_t req_len = pcie_doe_get_obj_len(req) * sizeof(uint32_t);
+    uint32_t *req = pcie_doe_get_write_mbox_ptr(doe);
+    uint32_t ndw = pcie_doe_get_obj_len(req);
     uint32_t len;
 
-    if (req_len > FEMU_SPDM_MSG_MAX || s->failed) {
+    /*
+     * A request too long for the responder, with no SPDM message header,
+     * or with reserved Length bits set never reaches the responder; the
+     * socket stays open.
+     */
+    if (s->failed || ndw * sizeof(uint32_t) > FEMU_SPDM_MSG_MAX ||
+        ndw < 3 || req[1] != ndw) {
         goto error;
+    }
+    /* the mailbox holds host-order DWORDs; the wire is little-endian */
+    for (uint32_t i = 0; i < ndw; i++) {
+        s->tx[i] = cpu_to_le32(req[i]);
     }
     /* the responder may change state even if its reply never arrives */
     s->dirty = true;
-    if (!femu_spdm_xfer(s, req, req_len, &len) ||
+    if (!femu_spdm_xfer(s, s->tx, ndw * sizeof(uint32_t), &len) ||
         !femu_spdm_doe_ok(s->buf, len)) {
         femu_spdm_fail(s);
         goto error;
     }
-    memcpy(doe->read_mbox, s->buf, len);
+    for (uint32_t i = 0; i < len / sizeof(uint32_t); i++) {
+        doe->read_mbox[i] = ldl_le_p(s->buf + i * sizeof(uint32_t));
+    }
     doe->read_mbox_idx = 0;
     doe->read_mbox_len = len / sizeof(uint32_t);
     return true;
@@ -267,6 +298,7 @@ static bool femu_spdm_doe_rsp(DOECap *doe)
 error:
     /* the core drops the object; Error stays until an Abort */
     doe->status.error = true;
+    doe->status.ready = false;
     return false;
 }
 
@@ -326,7 +358,8 @@ static int femu_spdm_connect(uint16_t port, uint32_t timeout_ms,
         goto fail;
     }
     if (connect(fd, (struct sockaddr *)&a, sizeof(a)) < 0) {
-        if (errno != EINPROGRESS ||
+        /* an interrupted connect goes on in the background */
+        if ((errno != EINPROGRESS && errno != EINTR) ||
             !femu_spdm_wait(fd, POLLOUT, deadline) ||
             getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &el) < 0 || err) {
             error_setg(errp, "spdm_port: no SPDM responder at port %u",
