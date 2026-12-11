@@ -5605,6 +5605,10 @@ void femu_test_cxl_nvme_link(void *obj, void *data,
     femu_link_expect_error(qts, "'femu_mode':1,'cxl_ssd':'ssd',"
                            "'rain_parity':1,'rain_read_only':true,'mdts':4",
                            "rain_read_only is not supported with cxl_ssd");
+    /* Key Per I/O has no path to the CXL medium yet */
+    femu_link_expect_error(qts, "'femu_mode':1,'cxl_ssd':'ssd','kpio':true",
+                           "kpio does not work with x-opal, a femu-subsys "
+                           "or a CXL device yet");
     femu_link_expect_error(qts, "'femu_mode':1,'cxl_ssd':'rp0'", NULL);
     femu_link_expect_error(qts, "'femu_mode':1,'cxl_ssd':'later'", NULL);
     rsp = qtest_qmp(qts, "{'execute':'device_add','arguments':{"
