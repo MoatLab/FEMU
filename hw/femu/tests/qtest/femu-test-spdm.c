@@ -59,11 +59,13 @@ enum {
 /* storage (spdm_trans=nvme) replies */
 enum {
     SP_S_OK,
-    SP_S_HDR,           /* replies start with the libspdm E8h header */
+    SP_S_HDR,           /* replies start with an E8h, SPSP header */
     SP_S_BADDISC,       /* Discovery with binding major version 2 */
     SP_S_DISCERR,       /* Discovery gets an error ACK */
     SP_S_BADVER,        /* VERSION with no entries */
     SP_S_STALL,         /* no ACK for 3 s, then close */
+    SP_S_SLOW,          /* Discovery and VERSION each 2/3 of the deadline */
+    SP_S_ACKDNR,        /* a Message Send gets ACK status DNR with SC 0 */
 };
 
 typedef struct SpFake {
@@ -221,6 +223,9 @@ static bool sp_serve_sto(SpFake *f, int fd, uint32_t cmd, uint8_t *req,
         }
         return false;
     }
+    if (smode == SP_S_SLOW && (op == 1 || cmd == 3)) {
+        g_usleep(SP_TIMEOUT_MS * 2 / 3 * 1000);
+    }
     if (cmd == 2) {
         uint8_t *m = req + 7;
 
@@ -235,6 +240,9 @@ static bool sp_serve_sto(SpFake *f, int fd, uint32_t cmd, uint8_t *req,
                    8);
             f->pend[5] = smode == SP_S_BADVER ? 0 : 1;
             f->pend_len = 8;
+        } else if (smode == SP_S_ACKDNR) {
+            g_mutex_unlock(&f->m);
+            return sp_ack(fd, 0x4000);
         } else {
             f->requests++;
             if (len >= 9 && m[1] == 0xe4) {
@@ -262,7 +270,7 @@ static bool sp_serve_sto(SpFake *f, int fd, uint32_t cmd, uint8_t *req,
         if (smode == SP_S_BADDISC) {
             d[3] = 0x20;
         }
-        d[6] = 1 << 1 | 1 << 2 | 1 << 5 | 1 << 6;
+        d[8] = 1 << 1 | 1 << 2 | 1 << 5 | 1 << 6;
         return sp_ack(fd, 0) && sp_sto_data(fd, d, sizeof(d));
     }
     g_mutex_lock(&f->m);
@@ -1188,9 +1196,10 @@ void femu_test_spdm_lifecycle(void *obj, void *data,
  * spdm-nvme-probe: with spdm_trans=nvme, realize runs one storage
  * Discovery, then one GET_VERSION on each ConnectionID up to the
  * advertised maximum (0 and 3), and adds no DOE capability. A reply with
- * the libspdm E8h header works. A bad Discovery, an error ACK, a VERSION
+ * an E8h, SPSP header works. A bad Discovery, an error ACK, a VERSION
  * with no entries and a stalled peer each refuse realize and close the
- * socket; the stalled peer fails at the deadline.
+ * socket; the stalled peer fails at the deadline. So does a peer whose
+ * Discovery and VERSION each fit the deadline but together do not.
  */
 void femu_test_spdm_nvme_probe(void *obj, void *data, QGuestAllocator *alloc)
 {
@@ -1201,7 +1210,7 @@ void femu_test_spdm_nvme_probe(void *obj, void *data, QGuestAllocator *alloc)
         { SP_S_OK, 0 }, { SP_S_OK, 3 }, { SP_S_HDR, 2 },
     };
     static const int bad[] = {
-        SP_S_BADDISC, SP_S_DISCERR, SP_S_BADVER, SP_S_STALL,
+        SP_S_BADDISC, SP_S_DISCERR, SP_S_BADVER, SP_S_STALL, SP_S_SLOW,
     };
 
     for (int i = 0; i < ARRAY_SIZE(ok); i++) {
@@ -1278,18 +1287,28 @@ void femu_test_spdm_nvme_lifecycle(void *obj, void *data,
     sp_fake_free(f);
 }
 
-/* Security Send (81h) or Receive (82h); the status with DNR */
-static uint16_t sp_sec(FemuCtrlState *c, bool send, uint8_t secp,
-                       uint16_t spsp, uint8_t nssf, uint64_t buf,
-                       uint32_t len)
+/* Security Send (81h) or Receive (82h) with an explicit PRP2 */
+static uint16_t sp_sec2(FemuCtrlState *c, bool send, uint8_t secp,
+                        uint16_t spsp, uint8_t nssf, uint64_t buf,
+                        uint64_t prp2, uint32_t len)
 {
     NvmeCmd cmd = { 0 };
 
     cmd.opcode = send ? 0x81 : 0x82;
     cmd.dptr.prp1 = cpu_to_le64(buf);
+    cmd.dptr.prp2 = cpu_to_le64(prp2);
     cmd.cdw10 = cpu_to_le32((uint32_t)secp << 24 | spsp << 8 | nssf);
     cmd.cdw11 = cpu_to_le32(len);
     return femu_admin(c, &cmd) & 0xc7ff;
+}
+
+/* the same; @buf is page aligned and two pages long */
+static uint16_t sp_sec(FemuCtrlState *c, bool send, uint8_t secp,
+                       uint16_t spsp, uint8_t nssf, uint64_t buf,
+                       uint32_t len)
+{
+    return sp_sec2(c, send, secp, spsp, nssf, buf,
+                   len > 4096 ? buf + 4096 : 0, len);
 }
 
 /* storage SPSP: operation in bits 7:2, ConnectionID in bits 1:0 */
@@ -1332,7 +1351,7 @@ static void sp_nvme_start(SpNvme *t, SpFake **f)
         g_assert_nonnull(t->pdev[i]);
         femu_enable(&t->c[i], t->pdev[i], &t->al);
     }
-    t->buf = guest_alloc(&t->al, 8192);
+    t->buf = guest_alloc(&t->al, 3 * 4096);
     t->buf = QEMU_ALIGN_UP(t->buf, 4096);
 }
 
@@ -1420,8 +1439,11 @@ void femu_test_spdm_nvme_caps(void *obj, void *data, QGuestAllocator *alloc)
  * all 16 SPSP bits, and NSSF is not checked. The Receive gets the reply
  * and zeros after it. A Discovery Receive with AL 8 gets the first 8
  * bytes. An error ACK comes back as its status and keeps the endpoint.
- * A Send past the socket frame is Invalid Field and reaches no peer. A
- * Message reply longer than AL fails the endpoint for good.
+ * A Send past the socket frame is Invalid Field and reaches no peer;
+ * the largest Send that fits goes out. A Receive with a bad PRP list
+ * fails and the reply still waits. A Message reply longer than AL
+ * fails the endpoint for good, and so does an ACK status with DNR set
+ * and a zero SC.
  */
 void femu_test_spdm_nvme_exchange(void *obj, void *data,
                                   QGuestAllocator *alloc)
@@ -1471,10 +1493,24 @@ void femu_test_spdm_nvme_exchange(void *obj, void *data,
     g_assert_cmphex(sp_sec(c, false, 0xe8, SP_SPSP(SP_OP_MSG, 0), 0, t.buf,
                            sizeof(d)), ==, SP_INVALID_FIELD);
 
-    /* past the socket frame: refused in FEMU */
+    /* past the socket frame: refused in FEMU; the largest one goes out */
     g_assert_cmphex(sp_sec(c, true, 0xe8, SP_SPSP(SP_OP_MSG, 0), 0, t.buf,
                            0x1200 - 6), ==, SP_INVALID_FIELD);
     g_assert_cmpint(sp_get(f[0], &f[0]->requests), ==, 2);
+    /* no data transfer first: PRP1 off a dword is never mapped */
+    g_assert_cmphex(sp_sec(c, true, 0xe8, SP_SPSP(SP_OP_MSG, 0), 0,
+                           t.buf + 2, 0x1200 - 6), ==, SP_INVALID_FIELD);
+    g_assert_cmphex(sp_sec(c, true, 0xe8, SP_SPSP(SP_OP_MSG, 0), 0, t.buf,
+                           0x1200 - 7), ==, 0);
+    g_assert_cmpint(sp_get(f[0], &f[0]->requests), ==, 3);
+
+    /* a Receive with a bad PRP list fails and leaves the reply waiting */
+    g_assert_cmphex(sp_sec2(c, false, 0xe8, SP_SPSP(SP_OP_MSG, 0), 0, t.buf,
+                            0, 8192), !=, 0);
+    g_assert_cmphex(sp_sec(c, false, 0xe8, SP_SPSP(SP_OP_MSG, 0), 0, t.buf,
+                           sizeof(d)), ==, 0);
+    qtest_memread(t.qts, t.buf, d, 4);
+    g_assert_cmphex(d[3], ==, 3);
 
     /* a 4-byte Message reply into AL 2: the endpoint fails */
     g_assert_cmphex(sp_sec(c, true, 0xe8, SP_SPSP(SP_OP_MSG, 0), 0, t.buf,
@@ -1484,8 +1520,14 @@ void femu_test_spdm_nvme_exchange(void *obj, void *data,
     sp_wait_for(f[0], &f[0]->eofs, 1);
     g_assert_cmphex(sp_sec(c, true, 0xe8, SP_SPSP(SP_OP_MSG, 0), 0, t.buf,
                            4), ==, SP_INTERNAL);
-    g_assert_cmpint(sp_get(f[0], &f[0]->requests), ==, 3);
+    g_assert_cmpint(sp_get(f[0], &f[0]->requests), ==, 4);
     g_assert_cmpint(sp_get(f[0], &f[0]->accepts), ==, 1);
+
+    /* an ACK with DNR and a zero SC is no valid status: the endpoint fails */
+    sp_set(f[2], &f[2]->smode, SP_S_ACKDNR);
+    g_assert_cmphex(sp_sec(&t.c[2], true, 0xe8, SP_SPSP(SP_OP_MSG, 0), 0,
+                           t.buf, 4), ==, SP_INTERNAL);
+    sp_wait_for(f[2], &f[2]->eofs, 1);
 
     /* the other controllers still work */
     g_assert_cmphex(sp_sec(&t.c[1], true, 0xe8, SP_SPSP(SP_OP_MSG, 0), 0,
@@ -1524,7 +1566,8 @@ static int sp_nvme_msg(SpNvme *t, int i, int cid, uint8_t code)
  * on ConnectionID 3 sends one GET_VERSION there and none on 0 to 2; the
  * session ends. A second CC.EN reset with no traffic sends nothing. A
  * machine reset after traffic on ConnectionID 0 sends one GET_VERSION
- * there. The guest never sees a VERSION reply.
+ * there. Traffic on a ConnectionID above the advertised maximum sends
+ * none. The guest never sees a VERSION reply.
  */
 void femu_test_spdm_nvme_reset(void *obj, void *data, QGuestAllocator *alloc)
 {
@@ -1553,6 +1596,11 @@ void femu_test_spdm_nvme_reset(void *obj, void *data, QGuestAllocator *alloc)
     g_assert_cmpint(sp_get(f[0], &f[0]->versions), ==, 6);
     sp_nvme_cycle(&t, 0);
     g_assert_cmpint(sp_get(f[0], &f[0]->versions), ==, 6);
+
+    /* ConnectionID 3 on a responder with one: no GET_VERSION at reset */
+    g_assert_cmpint(sp_nvme_msg(&t, 1, 3, 0x81), ==, 0);
+    sp_nvme_cycle(&t, 1);
+    g_assert_cmpint(sp_get(f[1], &f[1]->versions), ==, 1);
 
     /* a machine reset after traffic on ConnectionID 0 */
     g_assert_cmpint(sp_nvme_msg(&t, 0, 0, 0xe4), ==, 1);

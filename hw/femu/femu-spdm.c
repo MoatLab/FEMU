@@ -150,17 +150,17 @@ static bool femu_spdm_recv_all(int fd, void *buf, size_t len,
             return false;
         }
         r = recv(fd, p, len, 0);
-#ifdef TCP_QUICKACK
-        /*
-         * A peer with Nagle on holds its next small frame until FEMU
-         * acknowledges the last one; a delayed ACK would cost about
-         * 40 ms for each exchange. Linux clears the flag, so set it
-         * again after each read.
-         */
-        setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &(int){ 1 }, sizeof(int));
-#endif
-
         if (r > 0) {
+#ifdef TCP_QUICKACK
+            /*
+             * A peer with Nagle on holds its next small frame until FEMU
+             * acknowledges the last one; a delayed ACK would cost about
+             * 40 ms for each exchange. Linux clears the flag, so set it
+             * again after each read.
+             */
+            setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &(int){ 1 },
+                       sizeof(int));
+#endif
             p += r;
             len -= r;
         } else if (r < 0 && errno == EINTR) {
@@ -290,8 +290,11 @@ static bool femu_spdm_sto(FemuSpdm *s, uint32_t cmd, uint16_t spsp,
         return false;
     }
     *status = lduw_be_p(s->buf);
-    /* bit 15 is the phase bit of a CQE: no responder may set it */
-    return !(*status & 0x8000);
+    /*
+     * The NVMe Status Field without the phase bit, so bit 15 stays
+     * clear. CRD, M and DNR need a nonzero SCT or SC.
+     */
+    return !(*status & 0x8000) && (!*status || (*status & 0x7ff));
 }
 
 /**
@@ -432,12 +435,10 @@ static bool femu_spdm_discover(FemuSpdm *s, int64_t deadline)
 
 /*
  * End the sessions of every dirty ConnectionID (all of them with @all)
- * under one deadline. A failure leaves the endpoint failed.
+ * by @deadline. A failure leaves the endpoint failed.
  */
-static bool femu_spdm_sto_reset(FemuSpdm *s, bool all)
+static bool femu_spdm_sto_reset(FemuSpdm *s, bool all, int64_t deadline)
 {
-    int64_t deadline = femu_spdm_deadline(s);
-
     for (uint8_t cid = 0; cid <= s->max_cid; cid++) {
         if ((all || s->dirty & (1u << cid)) &&
             !femu_spdm_sto_version(s, cid, deadline)) {
@@ -454,7 +455,8 @@ static bool femu_spdm_get_version(FemuSpdm *s, bool all)
     if (s->failed || s->fd < 0) {
         return false;
     }
-    return s->doe ? femu_spdm_doe_version(s) : femu_spdm_sto_reset(s, all);
+    return s->doe ? femu_spdm_doe_version(s) :
+                    femu_spdm_sto_reset(s, all, femu_spdm_deadline(s));
 }
 
 /* the DOE handler of CMA and Secured CMA: see the file comment */
@@ -595,6 +597,8 @@ bool femu_spdm_init(FemuCtrl *n, uint16_t offset, Error **errp)
         return true;
     }
     if (!doe) {
+        int64_t deadline;
+
         s = g_new0(FemuSpdm, 1);
         s->timeout_ms = n->spdm_timeout_ms;
         s->fd = femu_spdm_connect(n->spdm_port, s->timeout_ms, errp);
@@ -602,8 +606,10 @@ bool femu_spdm_init(FemuCtrl *n, uint16_t offset, Error **errp)
             g_free(s);
             return false;
         }
-        if (!femu_spdm_discover(s, femu_spdm_deadline(s)) ||
-            !femu_spdm_sto_reset(s, true)) {
+        /* one deadline covers the Discovery and every VERSION probe */
+        deadline = femu_spdm_deadline(s);
+        if (!femu_spdm_discover(s, deadline) ||
+            !femu_spdm_sto_reset(s, true, deadline)) {
             error_setg(errp, "spdm_port: the peer at port %u gave no valid "
                        "storage Discovery or VERSION reply", n->spdm_port);
             if (s->fd >= 0) {

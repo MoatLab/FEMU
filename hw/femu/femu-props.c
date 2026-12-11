@@ -493,12 +493,11 @@ static const FemuPropDesc femu_ctrl_descs[] = {
     { "kpio_tags",
       "kpio: the key tags of each namespace, 1 to 1024; 16 (default)" },
     { "spdm_port",
-      "SPDM over PCIe DOE: a DOE capability whose CMA and Secured CMA "
-      "objects go to an SPDM responder at this loopback TCP port, for "
-      "example spdm_responder_emu; a PCI function reset sends GET_VERSION "
-      "to end its sessions; needs a PCI Express bus, not with x-fuzz; "
-      "mem_limit counts 2 MiB of mailboxes ([SPDM](../features/spdm.md)); "
-      "0 (default) is off" },
+      "SPDM: messages go to an SPDM responder at this loopback TCP port, "
+      "over the transport of spdm_trans; a reset sends GET_VERSION to end "
+      "the responder sessions; not with x-fuzz; with spdm_trans=doe it "
+      "needs a PCI Express bus and mem_limit counts 2 MiB of mailboxes "
+      "([SPDM](../features/spdm.md)); 0 (default) is off" },
     { "spdm_trans",
       "spdm_port: the SPDM transport; doe (default) is PCIe DOE; nvme is "
       "NVMe Security Send and Receive, protocol E8h (DSP0286), for "

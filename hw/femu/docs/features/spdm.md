@@ -64,11 +64,15 @@ register. It goes after the other extended capabilities:
 - SPSP goes to the responder with all 16 bits. FEMU does not check
   NSSF or NSID.
 - Realize runs a storage Discovery, then one GET_VERSION on each
-  ConnectionID up to the advertised maximum.
+  ConnectionID up to the advertised maximum. One deadline covers them
+  all.
 - The responder ACK status is the command status.
 - A Discovery or Pending Info reply longer than AL is cut to AL.
-- A Message reply must fit in AL (DSP0286 5.5.2). A longer one fails
-  the endpoint.
+- A Message or Secured Message reply must fit in AL (DSP0286 5.5.2).
+  A longer one fails the endpoint.
+- An ACK status must be a valid NVMe status: bit 15 clear, and DNR,
+  More or CRD only with a nonzero SCT or SC. Another one fails the
+  endpoint.
 - E8h never goes to the TPer, so a waiting TCG reply stays.
 - No DOE capability and no mailboxes; a conventional PCI bus works.
 
@@ -117,8 +121,11 @@ and the socket stays open:
 - a request with reserved bits set in its Length DWORD.
 
 With E8h, a failed endpoint gives Internal Error to each later E8h
-command. A Security Send longer than 4601 bytes gets Invalid Field
-and stays in FEMU.
+command. Some commands get Invalid Field with no data transfer, also
+after a failure:
+
+- a Security Send longer than 4601 bytes;
+- a Security Receive with AL over 64 KiB.
 
 The DOE exchange runs inside the config write of DOE GO, and the E8h
 exchange inside the admin command. A slow responder stops the vCPU
@@ -151,9 +158,13 @@ each, but the exchange fails:
 - it refuses SPSP bits 15:8 that are not zero;
 - a Message Receive with an AL smaller than the reply gets a success
   ACK and no data, so FEMU fails the endpoint at the deadline;
-- it puts the 3-byte libspdm storage header (E8h, SPSP) before a
-  Message reply. FEMU accepts that form in its own VERSION check and
-  passes the bytes to the guest as they come.
+- with no reply waiting, it refuses a Discovery or Pending Info AL
+  smaller than its own transport buffer;
+- it refuses a Message Send while a reply waits. A reset that comes
+  before the guest reads a reply thus fails the endpoint.
+
+FEMU accepts a VERSION reply with or without a leading E8h, SPSP
+header in its own checks. It passes each guest reply as it comes.
 
 ## Rules
 

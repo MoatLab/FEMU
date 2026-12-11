@@ -6533,7 +6533,13 @@ static uint16_t nvme_security_spdm(FemuCtrl *n, NvmeCmd *cmd, bool send)
         return NVME_INVALID_FIELD | NVME_DNR;
     }
     if (send) {
-        g_autofree uint8_t *buf = g_malloc0(MAX(len, 1));
+        g_autofree uint8_t *buf = NULL;
+
+        /* refused with no data transfer (DSP0286 Table 16) */
+        if (len > SPDM_SOCKET_MAX_MESSAGE_BUFFER_SIZE - 7) {
+            return NVME_INVALID_FIELD | NVME_DNR;
+        }
+        buf = g_malloc0(MAX(len, 1));
 
         if (len) {
             status = dma_write_prp(n, buf, len, prp1, prp2);
