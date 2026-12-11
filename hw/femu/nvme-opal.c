@@ -55,28 +55,43 @@ static void opal_erase(void *opaque, uint64_t slba, uint64_t nlb)
     }
 }
 
+/* the namespace of KPIO row @row: NSID row + 1 (KPIO 4.3.5.2) */
+static NvmeNamespace *kpio_ns(FemuCtrl *n, int row)
+{
+    return row >= 0 ? nvme_ns_allocated(n, row + 1) : NULL;
+}
+
+typedef struct KpioZero {
+    FemuCtrl *n;
+    NvmeNamespace *ns;
+} KpioZero;
+
 /*
  * Key Per I/O data removal (KPIO SSC 4.3.5.2.5): the whole namespace reads
  * as deallocated, key id 0. The engine calls it inside a quiet send.
  */
 static void kpio_zero_step(void *opaque, uint64_t slba, uint32_t nlb)
 {
-    FemuCtrl *n = opaque;
+    KpioZero *z = opaque;
 
-    nvme_zero_range(n, opal_ns(n), slba, nlb, FEMU_ZERO_CLEAR_LSI);
+    nvme_zero_range(z->n, z->ns, slba, nlb, FEMU_ZERO_CLEAR_LSI);
 }
 
 static void kpio_remove(void *opaque, int row)
 {
     FemuCtrl *n = opaque;
-    NvmeNamespace *ns = opal_ns(n);
+    KpioZero z = { .n = n, .ns = kpio_ns(n, row) };
 
-    if (ns && !row) {
-        femu_opal_steps(0, le64_to_cpu(ns->id_ns.nsze), kpio_zero_step, n);
+    if (z.ns) {
+        femu_opal_steps(0, le64_to_cpu(z.ns->id_ns.nsze), kpio_zero_step,
+                        &z);
     }
 }
 
-/* the namespace geometry, then a new view for the pollers; quiet only */
+/*
+ * The geometry of namespace 1, then new views for the pollers. Quiet only:
+ * the pollers are stopped, so they never see a row half written.
+ */
 void femu_opal_publish(FemuCtrl *n)
 {
     NvmeNamespace *ns = opal_ns(n);
@@ -86,9 +101,31 @@ void femu_opal_publish(FemuCtrl *n)
         n->opal_tper->cfg.nlbas = le64_to_cpu(ns->id_ns.nsze);
     }
     femu_opal_view(n->opal_tper, n->opal_view);
-    if (n->kpio_view) {
-        femu_kpio_view(n->opal_tper, 0, n->kpio_view);
+    for (int r = 0; n->kpio_view && r < n->opal_tper->cfg.kpio_rows; r++) {
+        femu_kpio_view(n->opal_tper, r, &n->kpio_view[r]);
     }
+}
+
+/* the published KPIO view of @ns, or NULL without kpio */
+const FemuKpioView *femu_kpio_ns_view(FemuCtrl *n, NvmeNamespace *ns)
+{
+    if (!n->kpio_view || !ns || ns->id < 1 ||
+        ns->id > n->opal_tper->cfg.kpio_rows) {
+        return NULL;
+    }
+    return &n->kpio_view[ns->id - 1];
+}
+
+/* KPIO SSC 5.8: no Format with SES 2h on a Managed target namespace */
+bool femu_kpio_format_ok(FemuCtrl *n, uint32_t nsid)
+{
+    for (int r = 0; n->kpio_view && r < n->opal_tper->cfg.kpio_rows; r++) {
+        if ((nsid == NVME_NSID_BROADCAST || nsid == r + 1) &&
+            n->kpio_view[r].enabled) {
+            return false;
+        }
+    }
+    return true;
 }
 
 /*
@@ -120,7 +157,7 @@ void femu_opal_start(FemuCtrl *n, FemuOpalCfg *cfg)
     cfg->opaque = n;
     if (cfg->kpio) {
         cfg->kpio_remove = kpio_remove;
-        n->kpio_view = g_new0(FemuKpioView, 1);
+        n->kpio_view = g_new0(FemuKpioView, cfg->kpio_rows);
     }
     n->opal_tper = g_new(FemuOpal, 1);
     n->opal_view = g_new0(FemuOpalView, 1);
@@ -402,7 +439,7 @@ static uint16_t kpio_write(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
 bool femu_kpio_io(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
                   NvmeRequest *req, uint16_t *status)
 {
-    const FemuKpioView *v = n->kpio_view;
+    const FemuKpioView *v = femu_kpio_ns_view(n, ns);
     NvmeRwCmd *rw = (NvmeRwCmd *)cmd;
     uint8_t cetype = (le32_to_cpu(cmd->cdw12) >> 16) & 0xf;
     uint16_t tag = le32_to_cpu(cmd->cdw13) & 0xffff;

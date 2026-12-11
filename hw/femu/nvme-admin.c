@@ -1144,12 +1144,14 @@ static bool nvme_ns_media_ro(NvmeNamespace *ns)
  * The Key Per I/O status of a namespace: KPIOSNS (bit 1) with kpio, and
  * KPIOENS (bit 0) from the published view (Base Figure 335, NVM Figure 114).
  */
-static uint8_t nvme_kpio_ns_status(FemuCtrl *n)
+static uint8_t nvme_kpio_ns_status(FemuCtrl *n, NvmeNamespace *ns)
 {
-    if (!n->kpio_view) {
+    const FemuKpioView *v = femu_kpio_ns_view(n, ns);
+
+    if (!v) {
         return 0;
     }
-    return 0x2 | (n->kpio_view->enabled ? 0x1 : 0);
+    return 0x2 | (v->enabled ? 0x1 : 0);
 }
 
 static uint16_t nvme_identify_ns(FemuCtrl *n, NvmeCmd *cmd,
@@ -1191,7 +1193,7 @@ static uint16_t nvme_identify_ns(FemuCtrl *n, NvmeCmd *cmd,
         if (nvme_ns_media_ro(ns)) {
             id.nsattr |= NVME_NSATTR_CWP;
         }
-        id.kpios = nvme_kpio_ns_status(n);
+        id.kpios = nvme_kpio_ns_status(n, ns);
         id.nuse = cpu_to_le64(nvme_ns_nuse(n, ns));
         return dma_read_prp(n, (uint8_t *)&id, sizeof(id), prp1, prp2);
     }
@@ -1669,9 +1671,9 @@ static uint16_t nvme_identify_ns_cs_indep(FemuCtrl *n, NvmeCmd *cmd,
         stw_le_p(&id[12], le16_to_cpu(ns->id_ns.endgid));
         id[14] = 0x1;                       /* NSTAT.NRDY */
         /* KPIOS, byte 15; MAXKT, bytes 17:16, valid with KPIOENS only */
-        id[15] = nvme_kpio_ns_status(n);
+        id[15] = nvme_kpio_ns_status(n, ns);
         if (id[15] & 0x1) {
-            stw_le_p(&id[16], MAX(n->kpio_view->ntags, 1) - 1);
+            stw_le_p(&id[16], MAX(femu_kpio_ns_view(n, ns)->ntags, 1) - 1);
         }
         /* one Reachability Group holds every namespace (Base 8.1.21) */
         if (CSD_SLM(n)) {
@@ -5822,8 +5824,11 @@ static uint16_t nvme_format(FemuCtrl *n, NvmeCmd *cmd)
     if (n->opal_tper && !femu_opal_format_ok(n)) {
         return NVME_INVALID_FORMAT | NVME_DNR;
     }
-    /* kpio: no cryptographic erase of a managed namespace (KPIO SSC 5.8) */
-    if (n->kpio_view && n->kpio_view->enabled && sec_erase == 2) {
+    /*
+     * kpio: no cryptographic erase of a managed namespace (KPIO SSC 5.8);
+     * a broadcast checks every namespace before any changes.
+     */
+    if (sec_erase == 2 && !femu_kpio_format_ok(n, nsid)) {
         return NVME_INVALID_FORMAT | NVME_DNR;
     }
 

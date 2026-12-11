@@ -109,7 +109,7 @@ host closes a block device that it opened for write.
 FEMU refuses `kpio=on` with each of these:
 
 - `x-opal`, a femu-subsys or CXL.
-- A mode other than NoSSD, or more than one namespace.
+- More than 4 namespaces, or a namespace that is not NoSSD.
 - Metadata, PI, `ns_mgmt`, `power_loss` or `ns_wp`.
 - `fused_cw` or `streams`.
 
@@ -117,6 +117,27 @@ FEMU keeps 8 bytes of key id for each block. `mem_limit` counts these
 bytes, so a device of 64 GiB with 512 B blocks needs 1 GiB more. Set
 `mem_limit` for a large device: Linux can grant the memory at start and
 stop QEMU later, when Managed keys zero the whole namespace.
+
+## More than one namespace
+
+Each namespace has its own KPIO row (KPIO 4.3.5.2): row r serves NSID
+r + 1. FEMU allows 1 to 4 namespaces, each NoSSD. With
+`namespace_modes`, every entry must be `nossd`.
+
+```
+ NSID 1 --> KeyTagAllocation row 0: Managed, NumberOfKeyTags, KEK list
+ NSID 2 --> KeyTagAllocation row 1: its own values
+ ...
+ total key tags = namespaces x kpio_tags; each row up to kpio_tags
+```
+
+- Identify, CNS 08h and Namespace Level 0 report each namespace from
+  its own row.
+- A Managed change removes the data of its own namespace only.
+- Format with SES 2h fails if any target namespace is Managed. A
+  broadcast Format checks every namespace before it changes one.
+- The namespaces may share KEK1. Each row lists its own allowed KEKs.
+- `persist_file` does not work with `namespace_modes`.
 
 ## Sanitize
 

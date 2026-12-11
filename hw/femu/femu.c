@@ -5297,18 +5297,46 @@ static void femu_opal_pin(FemuOpalPin *pin, const char *tag,
     memcpy(pin->v, s, pin->len);
 }
 
+/*
+ * Key Per I/O: one KPIO row per namespace (KPIO 4.3.5.2), so 1 to
+ * FEMU_OPAL_KPIO_ROWS namespaces, each NoSSD, with no metadata.
+ */
+static const char *femu_kpio_ns_why(FemuCtrl *n)
+{
+    if (n->num_namespaces < 1 || n->num_namespaces > FEMU_OPAL_KPIO_ROWS) {
+        return "more than 4 namespaces";
+    }
+    for (uint32_t i = 1; i <= n->num_namespaces; i++) {
+        NvmeNamespace *ns = nvme_ns_allocated(n, i);
+
+        if (!ns) {
+            return "a namespace that is not allocated";
+        }
+        if (CSD(n) || ns->femu_mode != FEMU_NOSSD_MODE) {
+            return "a mode other than NoSSD";
+        }
+        if (NVME_ID_NS_MS(ns)) {
+            return "metadata or protection information";
+        }
+    }
+    return NULL;
+}
+
 static bool femu_opal_config_check(FemuCtrl *n, Error **errp)
 {
     const char *map = n->bb_params.mapping_scheme;
     NvmeNamespace *ns = nvme_ns_allocated(n, 1);
     const char *why = NULL;
 
-    if (n->num_namespaces != 1 || !ns) {
+    if (n->kpio) {
+        why = femu_kpio_ns_why(n);
+    } else if (n->num_namespaces != 1 || !ns) {
         why = "more than one namespace";
     } else if (n->namespace_modes) {
         why = "namespace_modes";
-    } else if (n->kpio && (CSD(n) || ns->femu_mode != FEMU_NOSSD_MODE)) {
-        why = "a mode other than NoSSD";
+    }
+    if (why) {
+        /* the namespace checks above give the reason */
     } else if (CSD(n) || (ns->femu_mode != FEMU_NOSSD_MODE &&
                           ns->femu_mode != FEMU_BBSSD_MODE)) {
         why = "a mode other than NoSSD or bbssd";
@@ -5800,8 +5828,8 @@ static void femu_realize_steps(PCIDevice *pci_dev, Error **errp)
             .mpa = n->opal_mpa,
             .kpio = n->kpio,
             .kpio_tags = n->kpio_tags,
-            .kpio_rows = 1,
-            .kpio_total = n->kpio_tags,
+            .kpio_rows = n->kpio ? n->num_namespaces : 1,
+            .kpio_total = (n->kpio ? n->num_namespaces : 1) * n->kpio_tags,
         };
 
         if (!femu_opal_config_check(n, errp)) {

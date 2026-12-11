@@ -289,13 +289,14 @@ static void kq_kek1(FemuCtrlState *c, QTestState *qts, uint64_t buf)
  * One 4 KiB I/O on namespace 1 with CETYPE @cetype and KEYTAG @tag.
  * Returns the full status (SC, SCT and DNR).
  */
-static uint16_t kq_io(FemuCtrlState *c, uint8_t opc, uint64_t slba,
-                      uint64_t data, uint8_t cetype, uint16_t tag)
+static uint16_t kq_io_ns(FemuCtrlState *c, uint32_t nsid, uint8_t opc,
+                         uint64_t slba, uint64_t data, uint8_t cetype,
+                         uint16_t tag)
 {
     NvmeCmd cmd = { 0 };
 
     cmd.opcode = opc;
-    cmd.nsid = cpu_to_le32(1);
+    cmd.nsid = cpu_to_le32(nsid);
     cmd.dptr.prp1 = cpu_to_le64(data);
     cmd.cdw10 = cpu_to_le32((uint32_t)slba);
     cmd.cdw11 = cpu_to_le32((uint32_t)(slba >> 32));
@@ -306,6 +307,12 @@ static uint16_t kq_io(FemuCtrlState *c, uint8_t opc, uint64_t slba,
     }
     femu_io(c, &cmd);
     return femu_io_status & 0xc7ff;
+}
+
+static uint16_t kq_io(FemuCtrlState *c, uint8_t opc, uint64_t slba,
+                      uint64_t data, uint8_t cetype, uint16_t tag)
+{
+    return kq_io_ns(c, 1, opc, slba, data, cetype, tag);
 }
 
 /*
@@ -803,7 +810,14 @@ void femu_test_kpio_refused(void *obj, void *data, QGuestAllocator *alloc)
         { "'kpio':true,'femu_mode':1", "a mode other than NoSSD" },
         { "'kpio':true,'fused_cw':true", "fused_cw" },
         { "'kpio':true,'streams':true,'streams.max':4", "streams" },
-        { "'kpio':true,'namespaces':2", "more than one namespace" },
+        /* one KPIO row per namespace: up to 4, each NoSSD */
+        { "'kpio':true,'namespaces':5", "more than 4 namespaces" },
+        { "'kpio':true,'namespaces':2,'namespace_modes':'nossd,nossd'",
+          NULL },
+        { "'kpio':true,'namespaces':2,'namespace_modes':'nossd,bbssd'",
+          "a mode other than NoSSD" },
+        { "'kpio':true,'namespaces':2,'namespace_modes':'bbssd,nossd'",
+          "a mode other than NoSSD" },
         { "'kpio':true,'ns_mgmt':true", "ns_mgmt" },
         /* the NoSSD rule and their own checks refuse these first */
         { "'kpio':true,'power_loss':true", "power_loss requires bbssd" },
@@ -812,8 +826,8 @@ void femu_test_kpio_refused(void *obj, void *data, QGuestAllocator *alloc)
         { "'kpio':true,'sanitize_ns':true", "sanitize_ns needs sanitize_ops" },
         /* Sanitize works; it fails only while the KPIO SP is owned */
         { "'kpio':true,'sanitize_ops':true,'sanitize_ns':true", NULL },
-        { "'kpio':true,'namespace_modes':'nossd'",
-          "kpio does not work with namespace_modes" },
+        { "'x-opal':true,'namespace_modes':'nossd'",
+          "x-opal does not work with namespace_modes" },
         { "'kpio':true,'x-opal-mpa':true", "x-opal-mpa needs x-opal" },
         { "'kpio':true,'ns_wp':true", "ns_wp" },
         { "'x-opal':true,'persist_file':'/nonexistent/x-opal.img'",
@@ -1278,5 +1292,141 @@ void femu_test_kpio_sanitize(void *obj, void *data, QGuestAllocator *alloc)
     g_assert_cmphex(femu_identify(&c, 0, 1, 0, buf), ==, 0);
     qtest_memread(qts, buf, &id, sizeof(id));
     g_assert_cmphex(le32_to_cpu(id.sanicap), !=, 0);
+    qos_invalidate_command_line();
+}
+
+/* 4 KiB of @v at @slba of namespace @nsid with @tag */
+static void kq_fill_ns(FemuCtrlState *c, QTestState *qts, uint64_t io,
+                       uint32_t nsid, uint64_t slba, uint16_t tag, uint8_t v)
+{
+    qtest_memset(qts, io, v, FEMU_DATA_SIZE);
+    g_assert_cmphex(kq_io_ns(c, nsid, NVME_CMD_WRITE, slba, io, 1, tag), ==,
+                    0);
+}
+
+/* true when 4 KiB at @slba of @nsid, read with @tag, is all @v */
+static bool kq_is_ns(FemuCtrlState *c, QTestState *qts, uint64_t io,
+                     uint32_t nsid, uint64_t slba, uint16_t tag, uint8_t v)
+{
+    uint8_t a[FEMU_DATA_SIZE];
+
+    qtest_memset(qts, io, 0x5A, FEMU_DATA_SIZE);
+    g_assert_cmphex(kq_io_ns(c, nsid, NVME_CMD_READ, slba, io, 1, tag), ==,
+                    0);
+    qtest_memread(qts, io, a, sizeof(a));
+    return kq_all(a, v);
+}
+
+/* KPIOS of Identify Namespace (byte 81) and of CNS 08h (byte 15) */
+static uint8_t kq_kpios(FemuCtrlState *c, QTestState *qts, uint64_t buf,
+                        uint32_t nsid, uint16_t *maxkt)
+{
+    uint8_t a;
+
+    g_assert_cmphex(femu_identify(c, nsid, 0, 0, buf), ==, 0);
+    a = qtest_readb(qts, buf + 81);
+    g_assert_cmphex(femu_identify(c, nsid, 8, 0, buf), ==, 0);
+    g_assert_cmphex(qtest_readb(qts, buf + 15), ==, a);
+    *maxkt = qtest_readw(qts, buf + 16);
+    return a;
+}
+
+/* Managed @m, then @tags key tags and KEK1, on KPIO row @row */
+static void kq_row(FemuCtrlState *c, QTestState *qts, uint64_t buf, int row,
+                   bool m, int tags)
+{
+    const uint64_t kek1 = KQ_KEK(0);
+    const int cm[] = { KQ_KTA_MANAGED, -1 };
+    const int cc[] = { KQ_KTA_COUNT, -1 };
+    uint64_t v = m;
+    uint64_t t = tags;
+    uint32_t tsn = kq_admin1(c, qts, buf);
+
+    g_assert_cmpuint(femu_opal_lset(c, qts, buf, tsn, KQ_KTA(row), cm, &v),
+                     ==, 0);
+    if (m) {
+        g_assert_cmpuint(femu_opal_lset(c, qts, buf, tsn, KQ_KTA(row), cc,
+                                        &t), ==, 0);
+        g_assert_cmpuint(kq_set_uids(c, qts, buf, tsn, KQ_KTA(row),
+                                     KQ_KTA_KEKS, &kek1, 1), ==, 0);
+    }
+    femu_opal_eos(c, qts, buf, tsn);
+}
+
+/* Format NVM of @nsid with SES @ses, LBA format 0; the full status */
+static uint16_t kq_format(FemuCtrlState *c, uint32_t nsid, uint32_t ses)
+{
+    NvmeCmd cmd = { 0 };
+
+    cmd.opcode = NVME_ADM_CMD_FORMAT_NVM;
+    cmd.nsid = cpu_to_le32(nsid);
+    cmd.cdw10 = cpu_to_le32(ses << 9);
+    return femu_admin(c, &cmd);
+}
+
+/*
+ * Two namespaces, one KPIO row each (KPIO 4.3.5.2), kpio_tags=4:
+ *   row 0 Managed with 4 tags, row 1 Managed with 2 (a total of 8)
+ *   each namespace keeps its own MEKs, data, Managed and MAXKT
+ *   a Managed change and a Clear touch their own namespace only
+ *   Format SES 2h: refused on a Managed target, broadcast included
+ */
+void femu_test_kpio_multi(void *obj, void *data, QGuestAllocator *alloc)
+{
+    QFemu *femu = obj;
+    QTestState *qts = femu->dev.bus->qts;
+    FemuCtrlState c = { 0 };
+    uint64_t buf = guest_alloc(alloc, 8192);
+    uint64_t io = guest_alloc(alloc, FEMU_DATA_SIZE);
+    uint16_t mk;
+
+    kq_msid = "FEMU-MSID-kpio-m";
+    femu_enable(&c, &femu->dev, alloc);
+    femu_create_io_queues(&c);
+    g_assert_cmphex(kq_kpios(&c, qts, buf, 2, &mk), ==, 0x2);
+
+    /* row 0 only: NS 1 is Managed, NS 2 is not */
+    kq_own(&c, qts, buf, 4);
+    kq_kek1(&c, qts, buf);
+    g_assert_cmphex(kq_kpios(&c, qts, buf, 1, &mk), ==, 0x3);
+    g_assert_cmphex(mk, ==, 3);
+    g_assert_cmphex(kq_kpios(&c, qts, buf, 2, &mk), ==, 0x2);
+    g_assert_cmphex(kq_mek(&c, qts, buf, 1, 1, 0x11), ==, 0);
+    kq_fill_ns(&c, qts, io, 1, 64, 1, 0x41);
+    qtest_memset(qts, io, 0x22, FEMU_DATA_SIZE);
+    g_assert_cmphex(kq_io_ns(&c, 2, NVME_CMD_WRITE, 64, io, 0, 0), ==, 0);
+
+    /* row 1 Managed: NS 2 loses its data, NS 1 keeps its own */
+    kq_row(&c, qts, buf, 1, true, 2);
+    g_assert_cmphex(kq_kpios(&c, qts, buf, 2, &mk), ==, 0x3);
+    g_assert_cmphex(mk, ==, 1);
+    g_assert_true(kq_is_ns(&c, qts, io, 1, 64, 1, 0x41));
+    g_assert_cmphex(kq_mek(&c, qts, buf, 2, 1, 0x22), ==, 0);
+    g_assert_true(kq_is_ns(&c, qts, io, 2, 64, 1, 0));
+    kq_fill_ns(&c, qts, io, 2, 64, 1, 0x42);
+    g_assert_true(kq_is_ns(&c, qts, io, 1, 64, 1, 0x41));
+    g_assert_true(kq_is_ns(&c, qts, io, 2, 64, 1, 0x42));
+    /* each row has its own count (MAXKT above): tag 3 exists in NS 1 */
+    g_assert_cmphex(kq_mek(&c, qts, buf, 1, 3, 0x33), ==, 0);
+
+    /* Clear MEK of NS 1 tag 1: NS 2 tag 1 still reads */
+    g_assert_cmpuint(kq_clear(&c, qts, buf, 3, 1, 1), ==, 0);
+    g_assert_cmphex(kq_io_ns(&c, 1, NVME_CMD_READ, 64, io, 1, 1), ==,
+                    NVME_INVALID_KEY_TAG | NVME_DNR);
+    g_assert_true(kq_is_ns(&c, qts, io, 2, 64, 1, 0x42));
+    g_assert_cmphex(kq_mek(&c, qts, buf, 1, 1, 0x11), ==, 0);
+    g_assert_true(kq_is_ns(&c, qts, io, 1, 64, 1, 0x41));
+
+    /* Format SES 2h: any Managed target refuses it, before any change */
+    g_assert_cmphex(kq_format(&c, NVME_NSID_BROADCAST, 2), ==,
+                    NVME_INVALID_FORMAT | NVME_DNR);
+    kq_row(&c, qts, buf, 1, false, 0);
+    g_assert_true(kq_is_ns(&c, qts, io, 1, 64, 1, 0x41));
+    g_assert_cmphex(kq_format(&c, NVME_NSID_BROADCAST, 2), ==,
+                    NVME_INVALID_FORMAT | NVME_DNR);
+    g_assert_cmphex(kq_format(&c, 2, 2), ==, 0);
+    g_assert_cmphex(kq_format(&c, 1, 2), ==,
+                    NVME_INVALID_FORMAT | NVME_DNR);
+    g_assert_true(kq_is_ns(&c, qts, io, 1, 64, 1, 0x41));
     qos_invalidate_command_line();
 }

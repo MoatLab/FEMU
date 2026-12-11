@@ -479,7 +479,8 @@ static const FemuPropDesc femu_ctrl_descs[] = {
       "only, not constant time ([TCG Opal](../features/tcg-opal.md)); needs"
       " x-opal; off (default)" },
     { "kpio",
-      "TCG Key Per I/O SSC 1.00 on one NoSSD namespace: the KPIO SP, MEKs "
+      "TCG Key Per I/O SSC 1.00 on 1 to 4 NoSSD namespaces, one KPIO row "
+      "each: the KPIO SP, MEKs "
       "by KMIP 2.1 Import over Security Protocol 03h, Clear MEK, and Read, "
       "Write, Write Zeroes, Compare and Verify with a key tag (CETYPE 1h); "
       "turns off Copy and Write Uncorrectable; Sanitize fails while the "
@@ -488,7 +489,7 @@ static const FemuPropDesc femu_ctrl_descs[] = {
       "persist_file keeps the SP tables, KEKs and key ids "
       "([Key Per I/O](../features/key-per-io.md)); off (default)" },
     { "kpio_tags",
-      "kpio: the key tags of the namespace, 1 to 1024; 16 (default)" },
+      "kpio: the key tags of each namespace, 1 to 1024; 16 (default)" },
     { "hmb_mb",
       "bbssd with mapping=dftl: ask the host for a Host Memory Buffer of "
       "this many MiB (Identify HMPRE and HMMIN). While the host has it "
