@@ -469,6 +469,17 @@ void femu_opal_enc_uid(FemuOpalEnc *e, uint64_t uid);
 void femu_opal_enc_ctrl(FemuOpalEnc *e, uint8_t tok);
 
 /*
+ * The committed SP tables and the KEKs of a Key Per I/O TPer, appended to
+ * @out for persist_file. MEK slots, sessions and Tries are not saved.
+ */
+void femu_opal_save(const FemuOpal *o, GByteArray *out);
+/*
+ * Restore a femu_opal_save() blob into a fresh TPer of the same config,
+ * then run a Power Cycle. Returns NULL, or the reason, with @o unchanged.
+ */
+const char *femu_opal_load(FemuOpal *o, const uint8_t *p, size_t len);
+
+/*
  * Call @fn on [@slba, @slba + @nlb) in parts with a 32-bit block count:
  * the namespace range helpers take a uint32_t, and 2 TiB of 512 B blocks
  * do not fit one.

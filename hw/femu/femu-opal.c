@@ -9,6 +9,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/bswap.h"
 #include "femu-opal.h"
 #include "femu-kmip.h"
 
@@ -2414,3 +2415,5 @@ void femu_opal_consume(FemuOpal *o)
     }
     o->consume = CONSUME_NONE;
 }
+
+#include "femu-opal-save.c.inc"

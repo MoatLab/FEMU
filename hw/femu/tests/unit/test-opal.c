@@ -9,6 +9,7 @@
 
 #include "qemu/osdep.h"
 #include <glib/gstdio.h>
+#include "qemu/bswap.h"
 #include "hw/femu/femu-opal.h"
 #include "hw/femu/femu-hpke.h"
 #include "hw/femu/femu-kmip.h"
@@ -4441,6 +4442,331 @@ static uint64_t kta_set(FemuOpal *o, uint32_t tsn, int r, int col,
 }
 
 /* Managed and NumberOfKeyTags in and out of transactions */
+/* femu_opal_load() of @b into a fresh 2-row, 16-tag KPIO TPer */
+static const char *kp_load(GByteArray *b, uint16_t tags)
+{
+    g_autofree FemuOpal *o = g_new(FemuOpal, 1);
+    const char *why;
+
+    kpio_init(o, 2, tags);
+    why = femu_opal_load(o, b->data, b->len);
+    femu_opal_cleanup(o);
+    return why;
+}
+
+/* a saved, owned TPer with a KEK, a managed row and a lock to reset */
+static FemuOpal *kp_saved(GByteArray *b, bool ale)
+{
+    FemuOpal *o = g_new(FemuOpal, 1);
+    uint32_t tsn;
+
+    kpio_up(o, 2, 16, &tsn);
+    o->kek[0].len = 32;
+    memset(o->kek[0].key, 0x5A, 32);
+    o->kek[0].uid_len = 5;
+    memcpy(o->kek[0].uid, "kek-1", 5);
+    o->sp.kpio.kta[0].managed = true;
+    o->sp.kpio.kta[0].ntags = 8;
+    o->sp.kpio.kek[0].ale = ale;
+    o->tries[FEMU_OPAL_AU_LSP_ADMIN1] = 2;
+    femu_opal_save(o, b);
+    return o;
+}
+
+/* persist_file: committed tables and KEKs come back, then a Power Cycle */
+static void test_kpio_save(void)
+{
+    g_autoptr(GByteArray) b1 = g_byte_array_new();
+    g_autoptr(GByteArray) b2 = g_byte_array_new();
+    g_autoptr(GByteArray) b3 = g_byte_array_new();
+    g_autofree FemuOpal *o2 = g_new(FemuOpal, 1);
+    g_autofree FemuOpal *o3 = g_new(FemuOpal, 1);
+    FemuOpal *o = kp_saved(b1, false);
+
+    kpio_init(o2, 2, 16);
+    g_assert_null(femu_opal_load(o2, b1->data, b1->len));
+    femu_opal_save(o2, b2);
+    g_assert_cmpmem(b1->data, b1->len, b2->data, b2->len);
+    g_assert_cmpmem(&o2->kek[0], sizeof(o2->kek[0]),
+                    &o->kek[0], sizeof(o->kek[0]));
+    g_assert_cmpmem(&o2->sp.au[FEMU_OPAL_AU_LSP_ADMIN1].pin,
+                    sizeof(FemuOpalPin),
+                    &o->sp.au[FEMU_OPAL_AU_LSP_ADMIN1].pin,
+                    sizeof(FemuOpalPin));
+    g_assert_true(o2->sp.kpio.kta[0].managed);
+    g_assert_cmpuint(o2->sp.kpio.life, ==, FEMU_OPAL_LIFE_MANUFACTURED);
+    /* Tries has Persistence False; the source keeps its count and session */
+    g_assert_cmpuint(o2->tries[FEMU_OPAL_AU_LSP_ADMIN1], ==, 0);
+    g_assert_cmpuint(o->tries[FEMU_OPAL_AU_LSP_ADMIN1], ==, 2);
+    g_assert_true(o->s.open);
+    femu_opal_cleanup(o2);
+    femu_opal_cleanup(o);
+    g_free(o);
+
+    /* LockOnReset holds Power Cycle: the KEK is locked after a load */
+    o = kp_saved(b3, true);
+    g_assert_false(o->sp.kpio.kek[0].al);
+    kpio_init(o3, 2, 16);
+    g_assert_null(femu_opal_load(o3, b3->data, b3->len));
+    g_assert_true(o3->sp.kpio.kek[0].al);
+    femu_opal_cleanup(o3);
+    femu_opal_cleanup(o);
+    g_free(o);
+}
+
+/* an open transaction saves the committed tables, not the tentative ones */
+static void test_kpio_save_txn(void)
+{
+    g_autoptr(GByteArray) b = g_byte_array_new();
+    g_autofree FemuOpal *o2 = g_new(FemuOpal, 1);
+    FemuOpal *o = g_new(FemuOpal, 1);
+    FemuOpalPin old;
+    uint32_t tsn;
+
+    kpio_up(o, 2, 16, &tsn);
+    old = o->sp.au[FEMU_OPAL_AU_LSP_ADMIN1].pin;
+    o->s.txn = true;
+    o->s.txn_sp = o->sp;
+    o->sp.au[FEMU_OPAL_AU_LSP_ADMIN1].pin.len = 3;
+    memcpy(o->sp.au[FEMU_OPAL_AU_LSP_ADMIN1].pin.v, "NEW", 3);
+    femu_opal_save(o, b);
+    kpio_init(o2, 2, 16);
+    g_assert_null(femu_opal_load(o2, b->data, b->len));
+    g_assert_cmpmem(&o2->sp.au[FEMU_OPAL_AU_LSP_ADMIN1].pin,
+                    sizeof(old), &old, sizeof(old));
+    femu_opal_cleanup(o2);
+    femu_opal_cleanup(o);
+    g_free(o);
+}
+
+/* one bad source field: the save loads nowhere, with @why */
+static void kp_bad_src(void (*edit)(FemuOpal *o), const char *why)
+{
+    g_autoptr(GByteArray) b = g_byte_array_new();
+    FemuOpal *o = g_new(FemuOpal, 1);
+    uint32_t tsn;
+    const char *got;
+
+    kpio_up(o, 2, 16, &tsn);
+    edit(o);
+    femu_opal_save(o, b);
+    got = kp_load(b, 16);
+    g_assert_nonnull(got);
+    g_assert_nonnull(strstr(got, why));
+    femu_opal_cleanup(o);
+    g_free(o);
+}
+
+static void ed_life(FemuOpal *o)
+{
+    o->sp.kpio.life = 0x07;
+}
+
+static void ed_drm(FemuOpal *o)
+{
+    o->sp.kpio.drm = 2;
+}
+
+static void ed_ntags(FemuOpal *o)
+{
+    o->sp.kpio.kta[1].ntags = 17;
+}
+
+static void ed_allowed(FemuOpal *o)
+{
+    o->sp.kpio.kek[0].allowed[0] = U_KEK(2);
+}
+
+static void ed_kek_len(FemuOpal *o)
+{
+    o->kek[1].len = 16;
+}
+
+static void ed_kek_uid(FemuOpal *o)
+{
+    o->kek[1].uid_len = 3;
+}
+
+static void ed_lor(FemuOpal *o)
+{
+    o->sp.kpio.kek[1].lor = 0x2;
+}
+
+static void ed_expr(FemuOpal *o)
+{
+    o->sp.kpio.ace_expr[2] = 1u << (FEMU_OPAL_AU_LSP_USER1);
+}
+
+static void ed_expr0(FemuOpal *o)
+{
+    o->sp.kpio.ace_expr[3] = 0;
+}
+
+static void ed_replay(FemuOpal *o)
+{
+    o->sp.kpio.replay = true;
+}
+
+static void ed_pki(FemuOpal *o)
+{
+    o->sp.kpio.pki = true;
+}
+
+static void ed_kta_null(FemuOpal *o)
+{
+    o->sp.kpio.kta[0].nallowed = 1;
+    o->sp.kpio.kta[0].allowed[0] = U_KEKNULL;
+}
+
+static void ed_kek_pki(FemuOpal *o)
+{
+    o->sp.kpio.kek[0].allowed[0] = U_KEKPKI;
+}
+
+static void ed_kek_dup(FemuOpal *o)
+{
+    for (int r = 0; r < 2; r++) {
+        o->kek[r].len = 32;
+        o->kek[r].uid_len = 3;
+        memcpy(o->kek[r].uid, "dup", 3);
+    }
+}
+
+static void ed_kek_null(FemuOpal *o)
+{
+    o->sp.kpio.kek[1].nallowed = 2;
+    o->sp.kpio.kek[1].allowed[1] = U_KEKNULL;
+}
+
+/* a valid source: the load takes it */
+static void kp_good_src(void (*edit)(FemuOpal *o))
+{
+    g_autoptr(GByteArray) b = g_byte_array_new();
+    FemuOpal *o = g_new(FemuOpal, 1);
+    uint32_t tsn;
+
+    kpio_up(o, 2, 16, &tsn);
+    edit(o);
+    femu_opal_save(o, b);
+    g_assert_null(kp_load(b, 16));
+    femu_opal_cleanup(o);
+    g_free(o);
+}
+
+/* rows within kpio_tags each, but over kpio_total together */
+static void test_kpio_save_total(void)
+{
+    g_autoptr(GByteArray) b = g_byte_array_new();
+    g_autofree FemuOpal *o2 = g_new(FemuOpal, 1);
+    FemuOpal *o = g_new(FemuOpal, 1);
+    uint32_t tsn;
+
+    kpio_up(o, 2, 16, &tsn);
+    o->cfg.kpio_total = 20;
+    o->sp.kpio.kta[0].ntags = 10;
+    o->sp.kpio.kta[1].ntags = 10;
+    femu_opal_save(o, b);
+    kpio_init(o2, 2, 16);
+    o2->cfg.kpio_total = 20;
+    g_assert_null(femu_opal_load(o2, b->data, b->len));
+    femu_opal_cleanup(o2);
+    g_byte_array_set_size(b, 0);
+    o->sp.kpio.kta[1].ntags = 11;
+    femu_opal_save(o, b);
+    kpio_init(o2, 2, 16);
+    o2->cfg.kpio_total = 20;
+    g_assert_nonnull(strstr(femu_opal_load(o2, b->data, b->len) ?: "",
+                            "more key tags than the TPer"));
+    femu_opal_cleanup(o2);
+    femu_opal_cleanup(o);
+    g_free(o);
+}
+
+/* femu_opal_load() refuses a blob that does not fit, and changes nothing */
+static void test_kpio_save_bad(void)
+{
+    g_autoptr(GByteArray) b = g_byte_array_new();
+    g_autofree FemuOpal *x = g_new(FemuOpal, 1);
+    FemuOpal *o = kp_saved(b, false);
+    FemuKpioKek kek;
+    const char *why;
+    guint len = b->len;
+    uint8_t hdr[2];
+
+    kp_bad_src(ed_life, "life cycle state");
+    kp_bad_src(ed_drm, "data removal mechanism");
+    kp_bad_src(ed_ntags, "more key tags than kpio_tags");
+    kp_bad_src(ed_allowed, "unknown KEK");
+    kp_bad_src(ed_kek_len, "not 0 or 32 bytes");
+    kp_bad_src(ed_kek_uid, "has no key");
+    kp_bad_src(ed_lor, "unknown reset");
+    kp_bad_src(ed_expr, "another authority");
+    kp_bad_src(ed_expr0, "is empty");
+    kp_bad_src(ed_replay, "Replay or PKI");
+    kp_bad_src(ed_pki, "Replay or PKI");
+    kp_bad_src(ed_kta_null, "unknown KEK");
+    kp_bad_src(ed_kek_pki, "unknown KEK");
+    kp_bad_src(ed_kek_dup, "one Unique Identifier");
+    kp_good_src(ed_kek_null);
+
+    /* the blob itself: length, magic, version and the config record */
+    g_assert_nonnull(strstr(femu_opal_load(o, b->data, len - 1) ?: "",
+                            "truncated"));
+    g_byte_array_append(b, (const uint8_t *)"x", 1);
+    g_assert_nonnull(strstr(kp_load(b, 16) ?: "", "after its end"));
+    g_byte_array_set_size(b, len);
+    g_assert_nonnull(strstr(kp_load(b, 8) ?: "", "other key tags"));
+    b->data[0] ^= 1;
+    g_assert_nonnull(strstr(kp_load(b, 16) ?: "", "magic"));
+    b->data[0] ^= 1;
+    b->data[8] ^= 1;
+    g_assert_nonnull(strstr(kp_load(b, 16) ?: "", "version"));
+    b->data[8] ^= 1;
+    /* after the 59-byte header: the first Enabled flag, then its PIN length */
+    hdr[0] = b->data[59];
+    hdr[1] = b->data[60];
+    b->data[59] = 2;
+    g_assert_nonnull(strstr(kp_load(b, 16) ?: "", "not 0 or 1"));
+    b->data[59] = hdr[0];
+    b->data[60] = FEMU_OPAL_PIN_MAX + 1;
+    g_assert_nonnull(strstr(kp_load(b, 16) ?: "", "PIN or name is too long"));
+    b->data[60] = hdr[1];
+    g_assert_null(kp_load(b, 16));
+
+    /* a KEK list of 5 entries: the byte before KEK1's UID is its count */
+    {
+        uint8_t uid[8];
+        guint i;
+
+        stq_le_p(uid, U_KEK(0));
+        for (i = 1; i + 8 <= len && memcmp(b->data + i, uid, 8); i++) {
+        }
+        g_assert_cmpuint(i + 8, <=, len);
+        b->data[i - 1] = FEMU_OPAL_KPIO_KEKS + 1;
+        why = kp_load(b, 16);
+        g_test_message("kek list at %u: %s", i, why ?: "(null)");
+        g_assert_nonnull(strstr(why ?: "", "list is too long"));
+        b->data[i - 1] = 1;
+        g_assert_null(kp_load(b, 16));
+    }
+
+    /* a refused load leaves the target as it was */
+    b->data[60] = FEMU_OPAL_PIN_MAX + 1;
+    kek = o->kek[0];
+    why = femu_opal_load(o, b->data, b->len);
+    g_assert_nonnull(why);
+    g_assert_cmpmem(&o->kek[0], sizeof(kek), &kek, sizeof(kek));
+    g_assert_true(o->s.open);
+
+    /* only a KPIO TPer takes the state */
+    femu_opal_init(x, &cfg);
+    g_assert_nonnull(strstr(femu_opal_load(x, b->data, b->len) ?: "",
+                            "only a Key Per I/O"));
+    femu_opal_cleanup(x);
+    femu_opal_cleanup(o);
+    g_free(o);
+}
+
 typedef struct StepLog {
     int n;
     uint64_t slba[4];
@@ -5884,5 +6210,9 @@ int main(int argc, char **argv)
     g_test_add_func("/femu/opal/kpio-kmip-rules", test_kpio_kmip_rules);
     g_test_add_func("/femu/opal/kpio-p3-props", test_kpio_p3_props);
     g_test_add_func("/femu/opal/steps", test_opal_steps);
+    g_test_add_func("/femu/opal/kpio-save", test_kpio_save);
+    g_test_add_func("/femu/opal/kpio-save-txn", test_kpio_save_txn);
+    g_test_add_func("/femu/opal/kpio-save-bad", test_kpio_save_bad);
+    g_test_add_func("/femu/opal/kpio-save-total", test_kpio_save_total);
     return g_test_run();
 }
