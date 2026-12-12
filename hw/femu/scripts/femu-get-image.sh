@@ -59,7 +59,7 @@ Options:
       --no-personalize  keep the shared image as it is
       --url URL         download base (default: \$FEMU_IMAGE_URL, else
                         $DEFAULT_URL)
-      --self-test       check the argument rules, then exit
+      --self-test       test arguments and downloads offline, then exit
   -h, --help            show this help
 
 An automated agent must not invent these values. Ask the user for them,
@@ -223,15 +223,58 @@ run_self_test() {
     expect fail check_manifest "$mp" <(echo "$zero")
     echo bad > "$mt/other"
     expect fail check_manifest "$mp" <(sha256sum "$mt/other")
+    # Run the complete download offline with a tiny release and two stubs.
+    local disk=femu-guest-26.04.qcow2
+    cp "${BASH_SOURCE[0]}" "$mt/get.sh"
+    cat > "$mt/make-guest-image.sh" <<'MOCK'
+#!/bin/bash
+set -eu
+[[ $1 == --personalize && $3 == -o && $5 == -n ]]
+[[ $2 == "$4/femu-guest-26.04.qcow2" && $6 == mine.qcow2 ]]
+cmp "$RELEASE/${2##*/}.manifest" "$2.manifest"
+(cd "$4" && sha256sum -c "$2.sha256")
+cp "$2" "$4/$6"
+MOCK
+    chmod +x "$mt/make-guest-image.sh"
+    download() (
+        local dest=$1
+        shift
+        : > "$mt/calls"
+        curl() {
+            echo "${!#}" >> "$RELEASE/calls"
+            while [[ $1 != -o ]]; do shift; done
+            [[ $2 != /dev/null ]] || return 0
+            cp "$RELEASE/${2##*/}" "$2"
+        }
+        export -f curl
+        RELEASE="$mt" bash "$mt/get.sh" --anonymous \
+            --url https://example.invalid --release 26.04 -o "$mt/$dest" "$@"
+    )
+    cp "$mp" "$mt/$disk"
+    (cd "$mt" && sha256sum "$disk") > "$mt/$disk.sha256"
+    expect fail download missing
+    same "no post without manifest" "$(wc -l < "$mt/calls")" 2
+    local sum
+    sum=$(cut -d' ' -f1 "$mt/$disk.sha256")
+    printf 'IMAGE=%s\nIMAGE_SHA256=%s\nSHAREABLE=1\n' "$disk" "$sum" \
+        > "$mt/good"
+    cp "$mt/good" "$mt/$disk.manifest"
+    expect ok download personal -n mine.qcow2
+    same "post after both release files" "$(sed -n '3p' "$mt/calls")" "$FORM"
+    expect ok cmp "$mp" "$mt/personal/mine.qcow2"
+    expect ok download shared --no-personalize
+    expect ok cmp "$mp" "$mt/shared/$disk"
+    expect fail download shared
+    expect fail download collision -n "$disk.manifest"
+    same "no requests on conflict" "$(wc -l < "$mt/calls")" 0
+    local edit
+    for edit in 's/IMAGE=/IMAGE=other/' 's/SHAREABLE=1/SHAREABLE=0/' \
+                's/IMAGE_SHA256=.*/IMAGE_SHA256=0/' '/SHAREABLE/p'; do
+        sed "$edit" "$mt/good" > "$mt/$disk.manifest"
+        expect fail download invalid --no-personalize
+        expect fail test -e "$mt/invalid/$disk"
+    done
     rm -rf "$mt"
-    # The download flow must reach the release before it posts details.
-    # Read the order from this file: a reorder fails here.
-    order="$(awk 'index($0, "main() {") == 1 { f = 1 }
-        f && index($0, "curl ") == 5 && !r { r = NR }
-        f && index($0, "send_form") == 5 { p = NR }
-        END { print (r && p && p > r) ? "release-first" : "form-first" }' \
-        "${BASH_SOURCE[0]}")"
-    same "form post after the release check" "$order" "release-first"
     local u=(--user-name "Ann Lee" --email ann@example.edu)
     expect ok parse_args "${u[@]}" --org "University of California, San Diego"
     expect ok parse_args "${u[@]}" --org Example --advisor "Bo Chen"
@@ -278,10 +321,18 @@ check_manifest() {
     name=$(basename "$file")
     [[ $name == *.part ]] && name=${name%.part}
     want=$(awk -v f="$name" '{ n = $2; sub(/^\*/, "", n) }
-        n == f { print tolower($1); exit }' "$man")
+        n == f { print tolower($1) }' "$man")
     [[ ${#want} -eq 64 && $want != *[!0-9a-f]* ]] || return 1
     got=$(sha256sum "$file" | cut -d' ' -f1)
-    [[ $got == "$want" ]]
+    [[ $got == "$want" ]] || return 1
+    if [[ $# == 3 ]]; then
+        awk -v name="$name" -v sum="$got" '
+            /^IMAGE=/ { images++; if ($0 != "IMAGE=" name) bad = 1 }
+            /^IMAGE_SHA256=/ { sums++; if ($0 != "IMAGE_SHA256=" sum) bad = 1 }
+            /^SHAREABLE=/ { flags++; if ($0 != "SHAREABLE=1") bad = 1 }
+            END { exit (bad || images != 1 || sums != 1 || flags != 1) }
+        ' "$3"
+    fi
 }
 
 main() {
@@ -290,6 +341,8 @@ main() {
     resolve_details
     local file="femu-guest-$release.qcow2"
     if (( dry_run )); then
+        echo "GET $url/$file.sha256"
+        echo "GET $url/$file.manifest"
         echo "POST $FORM"
         form_fields
         echo "GET $url/$file"
@@ -297,27 +350,45 @@ main() {
     fi
     command -v curl > /dev/null || die "curl is missing"
     mkdir -p "$outdir"
-    # a build from an earlier run keeps the default name; refuse before any
-    # form post or download
-    if (( personalize )) && [[ -e "$outdir/$name" ]]; then
-        die "$outdir/$name exists; pass -n another-name or remove it"
+    local shared="$outdir/$file" mgi="$SCRIPT_DIR/make-guest-image.sh"
+    if (( personalize )); then
+        [[ -x "$mgi" ]] || die "make-guest-image.sh missing or not executable"
     fi
-    # Ask the form only after the release answers: a user who gets a 404
-    # must not leave details behind for an image they never downloaded.
-    local shared="$outdir/$file"
-    curl -fsSL --retry 3 --proto '=https' -o "$shared.sha256" \
-        "$url/$file.sha256" ||
-        die "cannot reach $url/$file.sha256; check --url or the release"
+    local suffix stage
+    for suffix in "" .sha256 .manifest; do
+        if [[ -e "$shared$suffix" || -L "$shared$suffix" ]]; then
+            die "$shared$suffix exists; use a different output directory"
+        fi
+        if (( personalize )); then
+            if [[ "$name" == "$file$suffix" || -e "$outdir/$name$suffix" ||
+                  -L "$outdir/$name$suffix" ]]; then
+                die "$outdir/$name conflicts with an output"
+            fi
+        fi
+    done
+    stage=$(mktemp -d "$outdir/.femu-download.XXXXXX")
+    # On failure discard only this invocation's temporary downloads.
+    trap 'rm -f -- "$stage/$file"{,.sha256,.manifest}; rmdir -- "$stage"' EXIT
+    # Check that both release files exist before sending the form.
+    curl -fsSL --retry 3 --proto '=https' -o "$stage/$file.sha256" \
+        "$url/$file.sha256" || die "cannot reach $url/$file.sha256"
+    curl -fsSL --retry 3 --proto '=https' -o "$stage/$file.manifest" \
+        "$url/$file.manifest" || die "cannot reach $url/$file.manifest"
     send_form
     echo "==> downloading $url/$file"
-    curl -fL --retry 3 --proto '=https' -o "$shared.part" "$url/$file"
-    check_manifest "$shared.part" "$shared.sha256" ||
-        die "SHA-256 mismatch for $file"
-    mv -f "$shared.part" "$shared"
-    echo "==> SHA-256 verified"
+    curl -fL --retry 3 --proto '=https' -o "$stage/$file" "$url/$file"
+    check_manifest "$stage/$file" "$stage/$file.sha256" \
+        "$stage/$file.manifest" ||
+        die "image, SHA-256 or shareable manifest mismatch for $file"
+    # Publish the disk last. Do not overwrite another download.
+    for suffix in .sha256 .manifest ""; do
+        mv -nT -- "$stage/$file$suffix" "$shared$suffix"
+        [[ ! -e "$stage/$file$suffix" ]] || die "$shared$suffix already exists"
+    done
+    rmdir -- "$stage"
+    trap - EXIT
+    echo "==> SHA-256 and shareable manifest verified"
     (( personalize )) || { echo "Shared image: $shared"; exit 0; }
-    local mgi="$SCRIPT_DIR/make-guest-image.sh"
-    [[ -x "$mgi" ]] || die "make-guest-image.sh not found next to this script"
     "$mgi" --personalize "$shared" -o "$outdir" -n "$name"
 }
 

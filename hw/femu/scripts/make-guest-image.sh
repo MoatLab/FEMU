@@ -1302,6 +1302,8 @@ main() {
         # A shareable image holds one key slot, no host keys and no machine
         # ID. Another source would keep its own key and state, and the user
         # who shares the result would still let the source's owner in.
+        [[ -r "$personalize.manifest" ]] ||
+            die "cannot read $personalize.manifest"
         shareable_src=$(sed -n 's/^SHAREABLE=//p' "$personalize.manifest" \
             2>/dev/null)
         [[ "$shareable_src" == 1 ]] ||
@@ -1362,12 +1364,14 @@ main() {
     rm -rf "$work"
 
     if (( shareable )); then
+        local dest=u20s.qcow2
+        [[ "$name" != "$dest" ]] || dest=personal.qcow2
         cat <<EOF
 
 Shareable image ready: $out (kernel ${check_fields%% *})
 Digest and manifest: $out.sha256, $out.manifest
 It holds no login. A user adds their key with:
-  ./make-guest-image.sh --personalize $name
+  ./make-guest-image.sh --personalize $(printf '%q' "$out") -n $dest
 EOF
         return 0
     fi

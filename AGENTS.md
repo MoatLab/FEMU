@@ -17,7 +17,11 @@ People can use the same steps. The full manual is in
   The launchers start QEMU with `sudo`.
 - Free memory: the SSD size plus 4 GiB for the guest. The default BBSSD
   launcher needs about 17 GiB.
-- Network access for the guest image download.
+- Network access and `curl` for the guest image download.
+- Personalization uses `ssh-keygen`, `qemu-img`, `qemu-system-x86_64` and
+  a seed image builder. On Ubuntu, install `openssh-client` and
+  `cloud-image-utils` for `ssh-keygen` and `cloud-localds`. The FEMU
+  build provides both QEMU binaries.
 
 ## 1. Build
 

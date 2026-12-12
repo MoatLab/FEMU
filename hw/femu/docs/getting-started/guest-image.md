@@ -243,9 +243,15 @@ your own SSH key. From `build-femu/`:
  femu-get-image.sh
    4 short questions (Enter at "Name" stays anonymous)
      --> the answers go to the FEMU user form
-   download femu-guest-26.04.qcow2 + .sha256 --> sha256sum -c
+   download femu-guest-26.04.qcow2 + .sha256 + .manifest
+     --> verify the image name, SHA-256 and SHAREABLE=1
    make-guest-image.sh --personalize --> ~/images/u20s.qcow2 with your key
 ```
+
+Keep both release files beside the shared image. Use a fresh output
+directory with `-o DIR` if a download already exists. To personalize a
+verified shared image again, run `make-guest-image.sh --personalize`
+with the path to that image and `-n` followed by a new file name.
 
 FEMU asks who downloads the image, to learn about its user community. The
 script sends your name, email, organization and advisor to the
