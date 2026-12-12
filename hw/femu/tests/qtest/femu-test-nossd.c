@@ -11066,13 +11066,15 @@ void femu_test_tier_refused(void *obj, void *data,
  * Each test starts this machine itself, so the shared device line of the
  * other tests stays as it is.
  */
-#define FEMU_DPT_MACHINE \
+#define FEMU_DPT_MACHINE_OPTS(opts) \
     "-machine pc -m 128M -nodefaults " \
     "-device femu,id=dpt-a,addr=5,devsz_mb=16,femu_mode=2,sgl=on," \
-    "cmbsz=0x400000,cmbloc=2,serial=dpt-a " \
+    "cmbsz=0x400000,cmbloc=2,serial=dpt-a" opts " " \
     "-device femu,id=dpt-b,addr=6,devsz_mb=16,femu_mode=2," \
     "cmbsz=0x400000,cmbloc=2,serial=dpt-b " \
     "-device femu,id=dpt-c,addr=7,devsz_mb=16,femu_mode=2,serial=dpt-c"
+
+#define FEMU_DPT_MACHINE FEMU_DPT_MACHINE_OPTS("")
 
 /* the geometry of the bbssd in the fuzz-mode test */
 #define FEMU_DPT_MACHINE_BB FEMU_DPT_MACHINE \
@@ -12136,6 +12138,91 @@ void femu_test_dma_target_pause(void *obj, void *data,
     /* control: the controller still moves data */
     femu_dpt_ns_put(&t, c, FEMU_DPT_NS_SEED);
     femu_dpt_ns_is(&t, c, 0, FEMU_DPT_NS_BYTES, FEMU_DPT_NS_SEED);
+    femu_dpt_stop(&t);
+}
+
+/*
+ * Format of namespace 2 pauses all pollers on A. Ring a batch for
+ * namespace 1 just before Format so its data has one expected value
+ * whether a transfer runs before or after the pause. Each page in B's
+ * CMB has its own guards. Even pages receive data, odd pages supply it.
+ */
+void femu_test_dma_peer_pause(void *obj, void *data, QGuestAllocator *unused)
+{
+    enum { NR = FEMU_QSIZE - 2 };
+    FemuPauseDeadline d = { 0 };
+    FemuDpt t;
+    FemuCtrlState *c = &t.a;
+    FemuQueue *q = &c->io;
+    GThread *watchdog;
+    uint64_t peer[NR];
+
+    femu_dpt_boot(&t, FEMU_DPT_MACHINE_OPTS(",namespaces=2"));
+    for (int i = 0; i < NR; i++) {
+        peer[i] = FEMU_DPT_PEER(&t) + 2 * i * FEMU_DPT_PAGE;
+    }
+    g_mutex_init(&d.lock);
+    g_cond_init(&d.cond);
+    watchdog = g_thread_new("peer-pause", femu_pause_deadline, &d);
+    for (int round = 0; round < 4; round++) {
+        uint8_t seed = FEMU_DPT_NEW_SEED + round;
+        bool seen[NR] = { false };
+        uint16_t first;
+
+        for (int i = 0; i < NR; i++) {
+            uint32_t off = i * FEMU_DPT_PAGE;
+
+            femu_dpt_guard_put(&t, peer[i], FEMU_DPT_PAGE);
+            if (i & 1) {
+                femu_dpt_mem_put(&t, peer[i], FEMU_DPT_PAGE, seed, off);
+            } else {
+                femu_dpt_mem_put(&t, t.scratch, FEMU_DPT_PAGE, seed, off);
+                g_assert_cmphex(femu_dpt_cmd(c, NVME_CMD_WRITE, off,
+                                             FEMU_DPT_PAGE, t.scratch, 0,
+                                             NULL), ==, NVME_SUCCESS);
+            }
+        }
+        first = c->cid;
+        for (int i = 0; i < NR; i++) {
+            NvmeRwCmd rw = { 0 };
+
+            rw.opcode = i & 1 ? NVME_CMD_WRITE : NVME_CMD_READ;
+            rw.cid = cpu_to_le16(c->cid++);
+            rw.nsid = cpu_to_le32(1);
+            rw.slba = cpu_to_le64(i * FEMU_DPT_PAGE / c->lba_size);
+            rw.nlb = cpu_to_le16(FEMU_DPT_PAGE / c->lba_size - 1);
+            rw.dptr.prp1 = cpu_to_le64(peer[i]);
+            qtest_memwrite(t.qts, q->sq_addr + q->sq_tail * sizeof(rw),
+                           &rw, sizeof(rw));
+            q->sq_tail = (q->sq_tail + 1) % FEMU_QSIZE;
+        }
+        qpci_io_writel(c->pdev, c->bar, femu_sq_doorbell(c, q->qid),
+                       q->sq_tail);
+        g_assert_cmphex(femu_format(c, 2, 0, 0), ==, NVME_SUCCESS);
+        for (int i = 0; i < NR; i++) {
+            uint16_t cid;
+
+            g_assert_cmphex(femu_complete(c, q, &cid, NULL), ==, NVME_SUCCESS);
+            g_assert_cmpuint(cid, >=, first);
+            g_assert_cmpuint(cid - first, <, NR);
+            g_assert_false(seen[cid - first]);
+            seen[cid - first] = true;
+        }
+        for (int i = 0; i < NR; i++) {
+            femu_dpt_mem_is(&t, peer[i], FEMU_DPT_PAGE, seed,
+                            i * FEMU_DPT_PAGE);
+            femu_dpt_around_is(&t, peer[i], FEMU_DPT_PAGE);
+        }
+        femu_dpt_regs_is(&t);
+        femu_dpt_ns_is(&t, c, 0, NR * FEMU_DPT_PAGE, seed);
+    }
+    g_mutex_lock(&d.lock);
+    d.done = true;
+    g_cond_signal(&d.cond);
+    g_mutex_unlock(&d.lock);
+    g_thread_join(watchdog);
+    g_cond_clear(&d.cond);
+    g_mutex_clear(&d.lock);
     femu_dpt_stop(&t);
 }
 

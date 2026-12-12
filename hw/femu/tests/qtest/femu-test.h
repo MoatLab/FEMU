@@ -997,6 +997,7 @@ void femu_test_dma_target_sgl_chain(void *obj, void *data,
                                     QGuestAllocator *unused);
 void femu_test_dma_target_single_prp(void *obj, void *data,
                                      QGuestAllocator *unused);
+void femu_test_dma_peer_pause(void *obj, void *data, QGuestAllocator *unused);
 void femu_test_dma_target_pause(void *obj, void *data, QGuestAllocator *unused);
 void femu_test_dma_target_peer_cmb(void *obj, void *data,
                                    QGuestAllocator *unused);
