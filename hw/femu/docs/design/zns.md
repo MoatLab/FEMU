@@ -83,12 +83,15 @@ zone width       = zns_chnls_per_zone, or zns_num_ch when it is 0
 zone LUNs        = zns_luns_per_zone, or zns_num_lun when it is 0
 zone size        = zone width * zone LUNs * zns_num_plane * pages per block * 16 KiB
 zone count       = namespace bytes / zone size          (rounded down)
-zone capacity    = zns_zone_cap, or the zone size when it is 0
+ZSZE in blocks   = zone size / logical block size
+capacity bytes   = zns_zone_cap, or the zone size when it is 0
+ZCAP in blocks   = capacity bytes / logical block size (rounded down)
 ```
 
-The namespace exposes `zone count * zone size` blocks (NSZE). Bytes past the
-last whole zone are not exposed. Each zone's capacity is the same; a zone
-accepts writes only below `ZSLBA + ZCAP` and reads up to `ZSLBA + ZSZE`.
+The namespace exposes `zone count * ZSZE` logical blocks (NSZE).
+Bytes past the last whole zone are not exposed. SLC zones can have
+a lower ZCAP while retaining the same ZSZE. A zone accepts writes
+only below `ZSLBA + ZCAP` and reads below `ZSLBA + ZSZE`.
 The [mode guide](../modes/zns.md#zone-size-and-zone-count) has a table of
 zone sizes for common settings.
 

@@ -479,7 +479,7 @@ Reference: [ZNS](properties.md#zns). Design: [ZNS](../design/zns.md).
 | `zns_chnls_per_zone` | channels | divides `zns_num_ch`; 0 = all | zone width |
 | `zns_luns_per_zone` | LUNs | divides `zns_num_lun`; 0 = all | LUNs of a zone on each of its channels |
 | `zns_zone_order` | name | `ch` (default) or `lun` | axis a zone fills first |
-| `zns_zone_cap` | bytes | one block to the zone size; 0 = zone size | writable part of each zone |
+| `zns_zone_cap` | bytes | one block to the zone size; 0 = zone size | writable part of each zone, rounded down to whole logical blocks |
 | `zns_flash_type` | type | 1 SLC, 2 MLC, 3 TLC, 4 QLC, 5 PLC | cell type; MLC and PLC need the three times below |
 | `zns_pg_rd_lat`, `zns_pg_wr_lat`, `zns_blk_er_lat` | ns | >= 0; 0 = built-in | override the cell type's times |
 | `zns_cmd_addr_lat`, `zns_pg_xfer_lat`, `zns_status_lat` | ns | >= 0 | channel bus phases |

@@ -384,7 +384,7 @@ Devices:
 | `zns_slc_zones` | `uint32` | `0` | ZNS: the first N sequential zones of each zoned namespace run their blocks in SLC mode: one bit per storage element, the SLC read, program and erase times and the SLC P/E rating. Their Zone Capacity is what the blocks hold in SLC mode (num_page / zns_flash_type pages a block), at most zns_zone_cap. An SLC time is never above the native time that zns_pg_rd_lat, zns_pg_wr_lat or zns_blk_er_lat sets. Needs a zoned namespace, not with zns_flash_type 1; 0 (default) is off |
 | `zns_zd_ext_size` | `uint32` | `0` | ZNS: zone descriptor extension size in bytes, a multiple of 64 up to 16320; 0 means none |
 | `zns_num_conv_zones` | `uint32` | `0` | ZNS: number of leading conventional zones, which take random writes; capped at the zone count |
-| `zns_zone_cap` | `size` | `0` | ZNS: zone capacity in bytes, at least one logical block and at most the zone size; 0 means the zone size |
+| `zns_zone_cap` | `size` | `0` | ZNS: zone capacity in bytes, at least one logical block and at most the zone size. FEMU rounds down to whole logical blocks. 0 means the zone size |
 | `zns_chnls_per_zone` | `uint32` | `0` | ZNS: channels one zone spans (zone width), dividing zns_num_ch; 0 means all channels |
 | `zns_luns_per_zone` | `uint32` | `0` | ZNS: LUNs one zone spans on each of its channels, dividing zns_num_lun; 0 means all LUNs |
 | `zns_zone_order` | `str` | unset | ZNS: ch (default) fills a zone channel first, then LUN; lun fills it LUN first, so consecutive programs share a channel |

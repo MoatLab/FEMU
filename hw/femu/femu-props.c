@@ -1406,7 +1406,8 @@ static const FemuPropDesc femu_ctrl_descs[] = {
       "capped at the zone count" },
     { "zns_zone_cap",
       "ZNS: zone capacity in bytes, at least one logical block and at most "
-      "the zone size; 0 means the zone size" },
+      "the zone size. FEMU rounds down to whole logical blocks. "
+      "0 means the zone size" },
     { "zns_chnls_per_zone",
       "ZNS: channels one zone spans (zone width), dividing zns_num_ch; 0 "
       "means all channels" },

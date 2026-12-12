@@ -115,8 +115,12 @@ Linux uses a ZNS namespace only when its zone size is a power of two. Keep
 `zns_num_plane` and `zns_num_blk` powers of two, or
 check the result with the formula above.
 
-`zns_zone_cap` sets a zone capacity below the zone size, in bytes. The host
-can write only the first `zns_zone_cap` bytes of each zone.
+`zns_zone_cap` limits how much of each zone the host can write. Zero
+uses the whole zone. A nonzero value must be at least one logical block
+and at most the zone size, in bytes. FEMU rounds down to whole logical
+blocks. For example, with 4096-byte blocks, both 3145728 and 3145729
+bytes give 768 writable blocks. The next zone starts at the same LBA
+in either case.
 
 ### Logical block size
 
