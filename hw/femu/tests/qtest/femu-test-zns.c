@@ -1991,20 +1991,9 @@ void femu_test_zns_rzr(void *obj, void *data, QGuestAllocator *alloc)
  * With notices open, a Reset raises none.
  */
 /*
- * Finish waits for every program the zone started, and Reset waits for the
- * programs and the erase on each die it touches.
- *
- * Profile: program 200 ms, read 100 ms, erase 300 ms, one channel, one LUN,
- * two planes, so every die is idle at the start and the times are exact.
- *
- * - "finish": two writes go to one plane in one shot; the second waits for
- *   the first. A Finish submitted with them returns only after the second
- *   program ends. The deadline is read from the zone's own report: the
- *   Finish wait is at least one program time when one program runs, and at
- *   least two when two run on one plane. A Finish that returns at once
- *   fails the bound.
- * - "reset": a write programs a page at once, and a Reset follows on the
- *   same die. Its latency must cover the program and the erase.
+ * Two small writes fit in the cache. Finish must wait for the program
+ * that flushes it (200 ms). Reset after a cached write must wait for
+ * the erase (300 ms). Allow 50 ms of slack in each lower bound.
  */
 void femu_test_zns_timing(void *obj, void *data,
                           QGuestAllocator *alloc)
@@ -2015,8 +2004,7 @@ void femu_test_zns_timing(void *obj, void *data,
     FemuCtrlState c = { 0 };
     uint8_t report[192];
     uint64_t buf, page;
-    uint16_t got;
-    NvmeCmd cmd;
+    NvmeCmd cmd = { 0 };
     NvmeRwCmd rw;
     int64_t start, wait_ms;
 
@@ -2025,20 +2013,17 @@ void femu_test_zns_timing(void *obj, void *data,
     buf = guest_alloc(alloc, FEMU_DATA_SIZE);
     page = guest_alloc(alloc, 4096);
     qtest_memset(qts, buf, 0x5a, FEMU_DATA_SIZE);
-    /*
-     * qos-test reuses the machine of the Finish test, which leaves zone 0
-     * finished. A Reset returns the zone to Empty whatever its state, so
-     * the Open below always starts from a closed zone.
-     */
+    /* The previous test may have left zone 0 Full on this machine. */
     g_assert_cmpint(femu_zone_action(&c, 0, NVME_ZONE_ACTION_RESET), ==,
                     NVME_SUCCESS);
     if (finish) {
+        bool seen[3] = { false };
+        uint16_t first;
+        int i;
+
         g_assert_cmpint(femu_zone_action(&c, 0, NVME_ZONE_ACTION_OPEN), ==,
                         NVME_SUCCESS);
-    }
-
-    if (finish) {
-        /* two programs on one plane, then a Finish, all in one shot */
+        first = c.cid;
         memset(&rw, 0, sizeof(rw));
         rw.opcode = NVME_CMD_WRITE;
         rw.nsid = cpu_to_le32(1);
@@ -2048,44 +2033,47 @@ void femu_test_zns_timing(void *obj, void *data,
         /* a zoned write moves the write pointer: the next page follows it */
         rw.slba = cpu_to_le64(FEMU_DATA_SIZE / c.lba_size);
         femu_submit(&c, &c.io, (NvmeCmd *)&rw);
-        memset(&cmd, 0, sizeof(cmd));
         cmd.opcode = NVME_CMD_ZONE_MGMT_SEND;
         cmd.nsid = cpu_to_le32(1);
         cmd.cdw13 = cpu_to_le32(NVME_ZONE_ACTION_FINISH);
         start = g_get_monotonic_time();
         femu_submit(&c, &c.io, &cmd);
-        /* the first two completions are the writes */
-        g_assert_cmpint(FEMU_SC(femu_complete(&c, &c.io, &got, NULL)), ==,
-                        NVME_SUCCESS);
-        g_assert_cmpint(FEMU_SC(femu_complete(&c, &c.io, &got, NULL)), ==,
-                        NVME_SUCCESS);
-        g_assert_cmpint(FEMU_SC(femu_complete(&c, &c.io, &got, NULL)), ==,
-                        NVME_SUCCESS);
-        wait_ms = (g_get_monotonic_time() - start) / 1000;
+        /* A slow Write must not hide a premature Finish completion. */
+        wait_ms = -1;
+        for (i = 0; i < 3; i++) {
+            uint16_t got, slot, status;
+
+            status = femu_complete(&c, &c.io, &got, NULL);
+            slot = got - first;
+            g_assert(slot < G_N_ELEMENTS(seen));
+            g_assert_false(seen[slot]);
+            seen[slot] = true;
+            g_assert_cmphex(FEMU_SC(status), ==, NVME_SUCCESS);
+            if (slot == 2) {
+                wait_ms = (g_get_monotonic_time() - start) / 1000;
+            }
+        }
         g_test_message("finish waited %" PRId64 " ms", wait_ms);
-        /*
-         * Two programs of 200 ms run one after the other on the plane, so
-         * a Finish that returns at once sits far below the first program.
-         */
         g_assert_cmpint(wait_ms, >=, 150);
         femu_zone_report(&c, page, report);
         g_assert_cmpint(femu_zr_state(report, 0), ==,
                         NVME_ZONE_STATE_FULL);
+        g_assert_cmphex(ldq_le_p(report + 64 + 24), ==, UINT64_MAX);
     } else {
-        /* a program, then a Reset on the same die */
-        qtest_memset(qts, buf, 0x5a, FEMU_DATA_SIZE);
         g_assert_cmpint(FEMU_SC(femu_rw(&c, NVME_CMD_WRITE, 0, buf)), ==,
                         NVME_SUCCESS);
+        cmd.opcode = NVME_CMD_ZONE_MGMT_SEND;
+        cmd.nsid = cpu_to_le32(1);
+        cmd.cdw13 = cpu_to_le32(NVME_ZONE_ACTION_RESET);
         start = g_get_monotonic_time();
-        g_assert_cmpint(femu_zone_action(&c, 0, NVME_ZONE_ACTION_RESET), ==,
-                        NVME_SUCCESS);
+        g_assert_cmpint(femu_io(&c, &cmd), ==, NVME_SUCCESS);
         wait_ms = (g_get_monotonic_time() - start) / 1000;
         g_test_message("reset waited %" PRId64 " ms", wait_ms);
-        /* erase 300 ms, and the program already ended */
         g_assert_cmpint(wait_ms, >=, 250);
         femu_zone_report(&c, page, report);
         g_assert_cmpint(femu_zr_state(report, 0), ==,
                         NVME_ZONE_STATE_EMPTY);
+        g_assert_cmphex(ldq_le_p(report + 64 + 24), ==, 0);
     }
 
     guest_free(alloc, page);
