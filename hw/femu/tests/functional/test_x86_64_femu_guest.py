@@ -43,15 +43,20 @@ MODES = {
                 checks=['dev', 'serial', 'queues', 'fdp', 'data'],
                 size=4 * MIB, gc=True, handles=4),
     'zns': dict(dev='femu_mode=3,devsz_mb=64', serial='vZNSSD0',
-                checks=['dev', 'serial', 'queues', 'zone'], full=1),
+                checks=['dev', 'serial', 'queues', 'append', 'zone'],
+                full=1, append=(10, 5, 131072)),
     'kv': dict(dev='femu_mode=5,devsz_mb=64', serial='vKVSSD0',
                checks=['kvdev', 'serial', 'irq', 'kv']),
 }
 
-for lba, index in ((512, 0), (4096, 3)):
+# Clamp the default ZASL to MDTS, then exercise ZASL zero (inherit).
+for lba, index, opts, limits in (
+        (512, 0, 'mdts=4', (4, 4, 65536)),
+        (4096, 3, 'mdts=3,zns_zasl_bs=0', (3, 0, 32768))):
     MODES[f'zns-cap-{lba}'] = dict(
         MODES['zns'], full=2, lba=lba, size=64 * MIB,
-        dev=f'femu_mode=3,devsz_mb=64,zns_zone_cap=3M,lba_index={index}')
+        append=limits, dev=(f'femu_mode=3,devsz_mb=64,zns_zone_cap=3M,'
+                            f'lba_index={index},{opts}'))
 
 BAD = (b'Kernel panic', b'Call Trace', b'BUG:', b'Oops')
 DEADLINE = 240
@@ -236,6 +241,10 @@ class FemuGuest(QemuSystemTest):
             self.assertEqual(host.get(2), 0, 'handle 2 bytes')
             self.assertEqual(host.get(3), 0, 'handle 3 bytes')
             self.assertGreaterEqual(host.get(0, 0), m['size'], 'handle 0')
+        if 'append' in m:
+            mdts, zasl, size = m['append']
+            self.assertEqual(got['append'],
+                             f'mdts={mdts} zasl={zasl} bytes={size}')
         if 'full' in m:
             # the guest filled zone 1; a zone left Full by FEMU itself
             # or a fill that never reached Full changes this count

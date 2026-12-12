@@ -298,6 +298,14 @@ Linux reports the write pointer at the end of the 4 MiB zone in
 512-byte sectors. NVMe Report Zones returns all ones. The QMP command
 `query-femu` omits the write pointer.
 
+Each ZNS boot checks MDTS and ZASL in Identify Controller and compares
+the Linux queue's `zone_append_max_bytes` with the expected limit.
+The default is 128 KiB. With 512-byte logical blocks the test sets
+`mdts=4`, which caps ZASL at 4 and the queue at 64 KiB. With 4096-byte
+logical blocks it sets `mdts=3,zns_zasl_bs=0`. Identify reports ZASL
+zero and the queue inherits 32 KiB from MDTS. These checks cover limit
+reporting. The append qtests exercise command sizes and placement.
+
 The interrupt checks read the vector mode from
 `/sys/class/nvme/nvme0/device/msi_irqs/`. Linux 6.1 names MSI-X vectors
 `PCI-MSI` in `/proc/interrupts`, and later kernels name them `PCI-MSIX`.

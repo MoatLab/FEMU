@@ -14,8 +14,8 @@
  *   nossd:        dev serial queues data buffered
  *   bbssd:        dev serial queues data
  *   fdp:          dev serial queues fdp data
- *   zns:          dev serial queues zone
- *   zns-cap-*:    dev serial queues zone and two sets of zone reports
+ *   zns:          dev serial queues append zone
+ *   zns-cap-*:    dev serial queues append zone and two sets of zone reports
  *   kv:           kvdev serial irq kv
  *
  * Built static on the host (gcc -static), so the initramfs needs no
@@ -704,6 +704,52 @@ static int zone_finish_reports(int fd)
     return 0;
 }
 
+static int admin(int fd, uint8_t opc, uint32_t nsid, uint32_t cdw10,
+                 uint32_t cdw11, void *data, uint32_t len, uint32_t *result)
+{
+    struct nvme_admin_cmd c = { 0 };
+    int r;
+
+    c.opcode = opc;
+    c.nsid = nsid;
+    c.cdw10 = cdw10;
+    c.cdw11 = cdw11;
+    c.addr = (uintptr_t)data;
+    c.data_len = len;
+    r = ioctl(fd, NVME_IOCTL_ADMIN_CMD, &c);
+    if (result) {
+        *result = c.result;
+    }
+    return r;
+}
+
+/* Linux can cap the queue limit even when Identify reports a larger ZASL. */
+static int check_append_limit(void)
+{
+    uint8_t id[BLK] __attribute__((aligned(BLK))) = { 0 };
+    char bytes[32];
+    unsigned int mdts;
+    int ctl = open("/dev/nvme0", O_RDWR);
+
+    if (ctl < 0 || admin(ctl, 0x06, 0, 1, 0, id, BLK, NULL)) {
+        return fail("append", "identify-ctrl");
+    }
+    mdts = id[77];
+    memset(id, 0xff, sizeof(id));
+    /* Identify I/O Command Set specific Controller, CSI Zoned. */
+    if (admin(ctl, 0x06, 0, 6, 2 << 24, id, BLK, NULL)) {
+        return fail("append", "identify-zns");
+    }
+    close(ctl);
+    if (!read_line("/sys/block/nvme0n1/queue/zone_append_max_bytes",
+                   bytes, sizeof(bytes))) {
+        return fail("append", "queue-limit");
+    }
+    printf("FEMU-CHECK append ok mdts=%u zasl=%u bytes=%s\n",
+           mdts, id[0], bytes);
+    return 0;
+}
+
 /*
  * Zone 0: sequential writes move the write pointer, the data reads back,
  * a reset moves the pointer back, and a second epoch writes again. Then
@@ -725,7 +771,8 @@ static int check_zone(int expected_lba)
         errno = 0;
         return fail("zone", "not-host-managed");
     }
-    if (expected_lba && zone_geometry(fd, expected_lba)) {
+    if (check_append_limit() ||
+        (expected_lba && zone_geometry(fd, expected_lba))) {
         return 1;
     }
     if (!zone0(fd, &z)) {
@@ -768,25 +815,6 @@ static int check_zone(int expected_lba)
 }
 
 #define FDP_NRUH    4       /* fdp.nruh of the host's femu-subsys */
-
-static int admin(int fd, uint8_t opc, uint32_t nsid, uint32_t cdw10,
-                 uint32_t cdw11, void *data, uint32_t len, uint32_t *result)
-{
-    struct nvme_admin_cmd c = { 0 };
-    int r;
-
-    c.opcode = opc;
-    c.nsid = nsid;
-    c.cdw10 = cdw10;
-    c.cdw11 = cdw11;
-    c.addr = (uintptr_t)data;
-    c.data_len = len;
-    r = ioctl(fd, NVME_IOCTL_ADMIN_CMD, &c);
-    if (result) {
-        *result = c.result;
-    }
-    return r;
-}
 
 /* RUAMW of each placement handle, from I/O Management Receive */
 static int ruh_status(int fd, uint64_t ruamw[FDP_NRUH], uint16_t *nruhsd)
