@@ -164,6 +164,22 @@ one pair and moves only its unit. Events carry the group of the unit they
 are about. [`query-femu`](../reference/query-femu.md) lists each group with
 its dies and free units. NoSSD takes any `fdp.nrg` up to 128.
 
+### Linux write streams with multiple groups
+
+Check the guest queue's `max_write_streams` before using the
+`io_uring` write stream field. With two reclaim groups, Linux 7.3.5
+logs `FDP NRG > 1 not supported` and reports zero streams. An explicit
+nonzero stream then returns `EINVAL` before a Write reaches FEMU.
+An ordinary write with an inode lifetime hint still reaches FEMU
+without a placement directive.
+
+For direct NVMe placement, use the identifiers from RUH Status.
+With four placement handles and two groups, the first two identifiers
+are `0x0000` and `0x8000`. Both select handle 0, in groups 0 and 1
+respectively. NVMe passthrough with directive type 2 can select all
+eight pairs on this guest. Use one reclaim group to exercise the Linux
+block write stream interface on this kernel.
+
 ### Several namespaces
 
 Reclaim units and handles belong to the endurance group, so namespaces of
@@ -287,8 +303,9 @@ sudo nvme write /dev/nvme0n1 -s 0 -c 7 -z 4096 -d data.bin -T 2 -S 1
 
 A write with no directive goes through placement handle 0, in a reclaim
 group the controller selects. So does a write with an identifier the
-namespace does not have. An invalid identifier also logs host event 03h,
-with the group and handle the controller selected.
+namespace does not have. When enabled, host event 03h records the
+invalid identifier as submitted, along with the group and reclaim unit
+handle the controller selected for the write.
 
 ### Enable the Data Placement Directive
 
