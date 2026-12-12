@@ -146,7 +146,7 @@ static int mi_chsp(MiRig *t, int i, uint32_t nmd0, uint32_t nmd1,
 /*
  * mi-caps: with nvme_mi=on, Identify NVMSR is 01h with VWCI and MEC 0,
  * OACS bit 6 is set, log 05h lists 1Dh and 1Eh, and log 13h lists MI
- * opcodes 01h to 05h (03h with CSP bit 1). With nvme_mi off, all of them
+ * opcodes 00h to 05h (03h with CSP bit 1). With nvme_mi off, all of them
  * are clear and 1Dh and 1Eh are Invalid Opcode.
  */
 void femu_test_mi_caps(void *obj, void *data, QGuestAllocator *alloc)
@@ -176,7 +176,7 @@ void femu_test_mi_caps(void *obj, void *data, QGuestAllocator *alloc)
         for (int opc = 0; opc < 1024; opc++) {
             uint32_t want = 0;
 
-            if (on && opc >= 1 && opc <= 5) {
+            if (on && opc <= 5) {
                 want = opc == 3 ? 1 | 1u << 21 : 1;
             }
             g_assert_cmphex(ldl_le_p(&d[opc * 4]), ==, want);
@@ -242,7 +242,9 @@ void femu_test_mi_header(void *obj, void *data, QGuestAllocator *alloc)
     /* opcodes: unknown, not taken yet, and the wrong direction */
     g_assert_cmphex(mi_recv(c, 0x0f, 0, 0, t.buf, &dw0), ==, NVME_SUCCESS);
     g_assert_cmphex(dw0, ==, 0x03);
-    g_assert_cmphex(mi_recv(c, 0x00, 0, 0, t.buf, &dw0), ==, NVME_SUCCESS);
+    g_assert_cmphex(mi_recv(c, 0x06, 0, 0, t.buf, &dw0), ==, NVME_SUCCESS);
+    g_assert_cmphex(dw0, ==, 0x03);
+    g_assert_cmphex(mi_send(c, 0x00, 0, 0, &dw0), ==, NVME_SUCCESS);
     g_assert_cmphex(dw0, ==, 0x03);
     g_assert_cmphex(mi_send(c, 0x01, 0, 0, &dw0), ==, NVME_SUCCESS);
     g_assert_cmphex(dw0, ==, 0x03);
@@ -262,6 +264,36 @@ void femu_test_mi_header(void *obj, void *data, QGuestAllocator *alloc)
                     NVME_DATA_TRAS_ERROR);
     g_assert_cmphex(dw0, ==, 0);
     mi_stop(&t);
+}
+
+/* the PCIe link fields as the host reads them from config space */
+typedef struct MiLinkWant {
+    uint8_t mps, slsv, cls, mlw, nlw, pn;
+} MiLinkWant;
+
+static MiLinkWant mi_link_want(QPCIDevice *pdev)
+{
+    uint8_t cap = qpci_find_capability(pdev, 0x10, 0);
+    MiLinkWant w = { .slsv = 1, .mlw = 1 };
+    uint32_t lnkcap;
+    uint16_t lnksta;
+
+    if (!cap) {
+        return w;
+    }
+    lnkcap = qpci_config_readl(pdev, cap + 0x0c);
+    lnksta = qpci_config_readw(pdev, cap + 0x12);
+    w.mps = (qpci_config_readw(pdev, cap + 0x08) >> 5) & 7;
+    w.slsv = (qpci_config_readl(pdev, cap + 0x2c) >> 1) & 0x3f;
+    if (!w.slsv) {
+        w.slsv = (1 << (lnkcap & 0xf)) - 1;
+    }
+    w.mlw = (lnkcap >> 4) & 0x3f;
+    w.pn = lnkcap >> 24;
+    w.nlw = (lnksta >> 4) & 0x3f;
+    w.cls = w.nlw ? lnksta & 0xf : 0;
+    g_assert_cmpint(w.mlw, >=, 1);
+    return w;
 }
 
 /* the IPMI checksum: the bytes and the checksum add up to 0 */
@@ -297,7 +329,8 @@ static size_t mi_field(const uint8_t *p, const void *s, size_t len)
  * checksums, the Product Info fields and the Topology MultiRecord with
  * its three elements.
  */
-static void mi_fru_check(const uint8_t *fru, const uint8_t *id)
+static void mi_fru_check(const uint8_t *fru, const uint8_t *id,
+                         const MiLinkWant *w)
 {
     const uint8_t *p = fru + fru[4] * 8;
     const uint8_t *m = fru + fru[5] * 8;
@@ -341,13 +374,16 @@ static void mi_fru_check(const uint8_t *fru, const uint8_t *id)
     g_assert_cmphex(e[0], ==, 0x02);
     g_assert_cmphex(e[10], ==, 1);
     g_assert_cmphex(e[11], ==, 0x01);
+    g_assert_cmphex(e[13], ==, 0);
+    g_assert_cmphex(e[14], ==, w->mlw - 1);
     g_assert_cmphex(e[15], ==, 1);
     e += e[2];
-    /* index 1: NVM Subsystem, one port, PORTID 0, x4 */
+    /* index 1: NVM Subsystem, one port, PORTID 0, the link of Figure 115 */
     g_assert_cmphex(e[0], ==, 0x07);
     g_assert_cmphex(e[1], ==, 0x01);
     g_assert_cmphex(e[5], ==, 1);
-    g_assert_cmphex(e[9], ==, 4);
+    g_assert_cmphex(e[8], ==, w->slsv);
+    g_assert_cmphex(e[9], ==, w->mlw);
     g_assert_cmphex(e[11], ==, 0);
     e += e[2];
     /* index 2: FRU Information Device, 256 bytes */
@@ -372,6 +408,7 @@ void femu_test_mi_vpd(void *obj, void *data, QGuestAllocator *alloc)
     FemuCtrlState *c;
     uint8_t fru[2][256];
     uint8_t id[4096];
+    MiLinkWant w;
     uint8_t d[16];
     uint32_t dw0;
 
@@ -408,7 +445,8 @@ void femu_test_mi_vpd(void *obj, void *data, QGuestAllocator *alloc)
     qtest_memread(t.qts, t.buf, id, sizeof(id));
     g_assert_cmphex(mi_recv(c, 0x05, 0, 256, t.buf, &dw0), ==, 0);
     qtest_memread(t.qts, t.buf, fru[0], 256);
-    mi_fru_check(fru[0], id);
+    w = mi_link_want(t.pdev[0]);
+    mi_fru_check(fru[0], id, &w);
     /* a read at an offset is the same bytes */
     g_assert_cmphex(mi_recv(c, 0x05, 100, 12, t.buf, &dw0), ==, 0);
     qtest_memread(t.qts, t.buf, d, 12);
@@ -422,7 +460,8 @@ void femu_test_mi_vpd(void *obj, void *data, QGuestAllocator *alloc)
     g_assert_cmpmem(fru[0], 256, fru[1], 256);
     g_assert_cmphex(femu_identify(&t.c[2], 0, 1, 0, t.buf), ==, 0);
     qtest_memread(t.qts, t.buf, id, sizeof(id));
-    mi_fru_check(fru[0], id);
+    w = mi_link_want(t.pdev[2]);
+    mi_fru_check(fru[0], id, &w);
     mi_stop(&t);
 }
 
@@ -705,4 +744,206 @@ void femu_test_mi_subsys(void *obj, void *data, QGuestAllocator *alloc)
                             "nvme_mi needs a mode other than OC-SSD"));
     qobject_unref(rsp);
     mi_stop(&t);
+}
+
+/* Read NVMe-MI Data Structure with DTYP @dtyp; returns RDL */
+static uint32_t mi_ds(MiRig *t, int i, uint8_t dtyp, uint8_t portid,
+                      uint16_t ctrlid, uint8_t *d, uint32_t len)
+{
+    uint32_t dw0;
+
+    memset(d, 0xaa, len);
+    qtest_memwrite(t->qts, t->buf, d, len);
+    g_assert_cmphex(mi_recv(&t->c[i], 0x00,
+                            (uint32_t)dtyp << 24 | portid << 16 | ctrlid,
+                            0, t->buf, &dw0), ==, NVME_SUCCESS);
+    g_assert_cmphex(dw0 & 0xff0000ff, ==, 0);
+    qtest_memread(t->qts, t->buf, d, len);
+    return dw0 >> 8;
+}
+
+static void mi_zero(const uint8_t *d, uint32_t from, uint32_t to)
+{
+    for (uint32_t i = from; i < to; i++) {
+        g_assert_cmphex(d[i], ==, 0);
+    }
+}
+
+/*
+ * mi-read-ds: Read NVMe-MI Data Structure (00h), NVMe-MI 2.1 5.7. NVM
+ * Subsystem Information is version 2.1 with SRE and one port. Port
+ * Information of port 0 is PCIe with the link the host reads from config
+ * space; port 1 names PORTID. The Controller List starts at CTRLID. The
+ * Controller Information of a subsystem peer gives its routing ID and PCI
+ * IDs; a missing CTRLID names CTRLID. The optional commands are 00h, 03h
+ * and 04h. DTYP 05h (no Management Endpoint Buffer) and 06h name DTYP.
+ * PORTID and CTRLID are ignored where they do not apply.
+ */
+void femu_test_mi_read_ds(void *obj, void *data, QGuestAllocator *alloc)
+{
+    MiRig t;
+    uint8_t d[64];
+    uint32_t dw0;
+    MiLinkWant w;
+
+    mi_start(&t);
+    /* NVM Subsystem Information; PORTID and CTRLID ignored */
+    g_assert_cmphex(mi_ds(&t, 0, 0x00, 7, 9, d, 36), ==, 32);
+    g_assert_cmphex(d[0], ==, 0);
+    g_assert_cmphex(d[1], ==, 2);
+    g_assert_cmphex(d[2], ==, 1);
+    g_assert_cmphex(d[3], ==, 1);
+    mi_zero(d, 4, 32);
+    g_assert_cmphex(d[32], ==, 0xaa);
+
+    /* Port Information */
+    w = mi_link_want(t.pdev[0]);
+    g_assert_cmphex(mi_ds(&t, 0, 0x01, 0, 9, d, 32), ==, 32);
+    g_assert_cmphex(d[0], ==, 1);
+    mi_zero(d, 1, 8);
+    g_assert_cmphex(d[8], ==, w.mps);
+    g_assert_cmphex(d[9], ==, w.slsv);
+    g_assert_cmphex(d[10], ==, w.cls);
+    g_assert_cmphex(d[11], ==, w.mlw);
+    g_assert_cmphex(d[12], ==, w.nlw);
+    g_assert_cmphex(d[13], ==, w.pn);
+    mi_zero(d, 14, 32);
+    g_assert_cmphex(mi_recv(&t.c[0], 0x00, 1u << 24 | 1 << 16, 0, t.buf,
+                            &dw0), ==, 0);
+    g_assert_cmphex(dw0, ==, mi_pel(10, 0));
+
+    /* Controller List: a lone controller, then the subsystem */
+    g_assert_cmphex(mi_ds(&t, 0, 0x02, 3, 0, d, 8), ==, 4);
+    g_assert_cmphex(lduw_le_p(&d[0]), ==, 1);
+    g_assert_cmphex(lduw_le_p(&d[2]), ==, 0);
+    g_assert_cmphex(d[4], ==, 0xaa);
+    g_assert_cmphex(mi_ds(&t, 3, 0x02, 0, 0, d, 8), ==, 6);
+    g_assert_cmphex(lduw_le_p(&d[0]), ==, 2);
+    g_assert_cmphex(lduw_le_p(&d[2]), ==, 0);
+    g_assert_cmphex(lduw_le_p(&d[4]), ==, 1);
+    g_assert_cmphex(lduw_le_p(&d[6]), ==, 0);   /* the dword pad */
+    g_assert_cmphex(mi_ds(&t, 2, 0x02, 0, 1, d, 8), ==, 4);
+    g_assert_cmphex(lduw_le_p(&d[0]), ==, 1);
+    g_assert_cmphex(lduw_le_p(&d[2]), ==, 1);
+    g_assert_cmphex(mi_ds(&t, 2, 0x02, 0, 2, d, 8), ==, 2);
+    g_assert_cmphex(lduw_le_p(&d[0]), ==, 0);
+    g_assert_cmphex(lduw_le_p(&d[2]), ==, 0);
+    g_assert_cmphex(d[4], ==, 0xaa);
+    g_assert_cmphex(mi_ds(&t, 2, 0x02, 0, 0xffff, d, 8), ==, 2);
+
+    /* Controller Information of the peer at slot 7 */
+    g_assert_cmphex(mi_ds(&t, 2, 0x03, 5, 1, d, 32), ==, 32);
+    g_assert_cmphex(d[0], ==, 0);
+    mi_zero(d, 1, 5);
+    g_assert_cmphex(d[5], ==, 1);
+    g_assert_cmphex(lduw_le_p(&d[6]), ==, QPCI_DEVFN(7, 0));
+    g_assert_cmphex(lduw_le_p(&d[8]), ==,
+                    qpci_config_readw(t.pdev[3], 0x00));
+    g_assert_cmphex(lduw_le_p(&d[10]), ==,
+                    qpci_config_readw(t.pdev[3], 0x02));
+    g_assert_cmphex(lduw_le_p(&d[12]), ==,
+                    qpci_config_readw(t.pdev[3], 0x2c));
+    g_assert_cmphex(lduw_le_p(&d[14]), ==,
+                    qpci_config_readw(t.pdev[3], 0x2e));
+    mi_zero(d, 16, 32);
+    g_assert_cmphex(mi_recv(&t.c[2], 0x00, 3u << 24 | 2, 0, t.buf, &dw0),
+                    ==, 0);
+    g_assert_cmphex(dw0, ==, mi_pel(8, 0));
+    g_assert_cmphex(mi_recv(&t.c[0], 0x00, 3u << 24 | 1, 0, t.buf, &dw0),
+                    ==, 0);
+    g_assert_cmphex(dw0, ==, mi_pel(8, 0));
+
+    /* Optionally Supported Command List; CTRLID and IOCSI ignored */
+    g_assert_cmphex(mi_ds(&t, 0, 0x04, 0, 0x1234, d, 12), ==, 8);
+    g_assert_cmphex(lduw_le_p(&d[0]), ==, 3);
+    g_assert_cmphex(lduw_be_p(&d[2]), ==, 0x0800);
+    g_assert_cmphex(lduw_be_p(&d[4]), ==, 0x0803);
+    g_assert_cmphex(lduw_be_p(&d[6]), ==, 0x0804);
+    g_assert_cmphex(d[8], ==, 0xaa);
+
+    for (int i = 0; i < 3; i++) {
+        static const uint32_t dtyp[] = { 0x05, 0x06, 0xff };
+
+        g_assert_cmphex(mi_recv(&t.c[0], 0x00, dtyp[i] << 24, 0, t.buf,
+                                &dw0), ==, 0);
+        g_assert_cmphex(dw0, ==, mi_pel(11, 0));
+    }
+    g_assert_cmphex(mi_recv(&t.c[0], 0x00, 0, 0, MI_NOWHERE, &dw0), ==,
+                    NVME_DATA_TRAS_ERROR);
+    g_assert_cmphex(dw0, ==, 0);
+    mi_stop(&t);
+}
+
+/* clear the change flags and CCSF of responder @i */
+static void mi_clear(MiRig *t, int i, int nctrl)
+{
+    uint8_t d[255 * 16];
+
+    g_assert_cmpint(mi_chsp(t, i, MI_ALL, MI_CCF, d), ==, nctrl);
+    mi_nshds(t, i, true, d);
+    g_assert_cmphex(mi_ccs(t, i), ==, 0);
+}
+
+/* NAC in CHDS, CHSCF and CCSF of each controller, seen from @i */
+static void mi_nac_set(MiRig *t, int i, int nctrl)
+{
+    uint8_t d[255 * 16];
+
+    g_assert_cmpint(mi_chsp(t, i, MI_ALL, 0, d), ==, nctrl);
+    for (int k = 0; k < nctrl; k++) {
+        g_assert_cmphex(lduw_le_p(&d[16 * k + 2]) & (1 << 6), ==, 1 << 6);
+        g_assert_cmphex(lduw_le_p(&d[16 * k + 9]) & (1 << 6), ==, 1 << 6);
+    }
+    g_assert_cmphex(mi_ccs(t, i) & (1 << 6), ==, 1 << 6);
+}
+
+/*
+ * mi-nac: a change of the allocated namespace list sets NAC for every
+ * controller of the subsystem (NVMe-MI 2.1 Figure 97, Base 2.3 Figure
+ * 154), with no namespace attached: a create, then a delete of the new
+ * namespace from the other controller.
+ */
+void femu_test_mi_nac(void *obj, void *data, QGuestAllocator *alloc)
+{
+    MiRig t = { 0 };
+    uint32_t nsid;
+
+    t.qts = qtest_init(
+        "-machine pc -m 256M -nodefaults "
+        "-device femu-subsys,id=nsub,nqn=nsub,ns_mgmt=on "
+        "-device femu,addr=04.0,femu_mode=2,devsz_mb=16,subsys=nsub,"
+        "nvme_mi=on "
+        "-device femu,addr=05.0,femu_mode=2,devsz_mb=16,subsys=nsub,"
+        "nvme_mi=on");
+    pc_alloc_init(&t.al, t.qts, ALLOC_NO_FLAGS);
+    t.bus = qpci_new_pc(t.qts, &t.al);
+    for (int i = 0; i < 2; i++) {
+        t.pdev[i] = qpci_device_find(t.bus, QPCI_DEVFN(4 + i, 0));
+        g_assert_nonnull(t.pdev[i]);
+        femu_enable(&t.c[i], t.pdev[i], &t.al);
+    }
+    t.buf = QEMU_ALIGN_UP(guest_alloc(&t.al, 3 * 4096), 4096);
+
+    g_assert_cmphex(femu_ns_delete(&t.c[0], 1), ==, NVME_SUCCESS);
+    for (int i = 0; i < 2; i++) {
+        mi_clear(&t, i, 2);
+    }
+    g_assert_cmphex(femu_ns_create(&t.c[0], t.buf, 16, 0, &nsid), ==,
+                    NVME_SUCCESS);
+    for (int i = 0; i < 2; i++) {
+        mi_nac_set(&t, i, 2);
+        mi_clear(&t, i, 2);
+    }
+    g_assert_cmphex(femu_ns_delete(&t.c[1], nsid), ==, NVME_SUCCESS);
+    for (int i = 0; i < 2; i++) {
+        mi_nac_set(&t, i, 2);
+    }
+
+    for (int i = 0; i < 2; i++) {
+        femu_disable(&t.c[i]);
+        g_free(t.pdev[i]);
+    }
+    qpci_free_pc(t.bus);
+    alloc_destroy(&t.al);
+    qtest_quit(t.qts);
 }

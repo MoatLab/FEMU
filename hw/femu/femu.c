@@ -8365,11 +8365,17 @@ static void femu_pci_reset(DeviceState *dev)
          */
         if (n->starting) {
             nvme_write_bar(n, 0x14, n->bar.cc & ~1u, 4);
+        } else {
+            /* the NVMe-MI responder resets with the function (Figure 97) */
+            femu_mi_ctrl_reset(n, false);
         }
         return;
     }
     if (NVME_CC_EN(n->bar.cc)) {
+        /* the CC write also resets the NVMe-MI responder */
         nvme_write_bar(n, 0x14, 0, 4);
+    } else {
+        femu_mi_ctrl_reset(n, false);
     }
     n->bar.cc = 0;
     n->bar.csts = 0;

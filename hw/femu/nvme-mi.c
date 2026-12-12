@@ -14,9 +14,10 @@
  * Each Send and each Receive is one round trip. No MIC goes over the
  * tunnel, and only NVMe-MI commands (NMIMT 1h) are taken in-band.
  *
- * MI commands: NVM Subsystem Health Status Poll (01h), Controller Health
- * Status Poll (02h), Configuration Set and Get (03h, 04h) for Health
- * Status Change (02h) only, and VPD Read (05h).
+ * MI commands: Read NVMe-MI Data Structure (00h), NVM Subsystem Health
+ * Status Poll (01h), Controller Health Status Poll (02h), Configuration
+ * Set and Get (03h, 04h) for Health Status Change (02h) only, and VPD
+ * Read (05h).
  *
  * Each controller is a responder with its own change flags (Figures 98,
  * 107): one Composite Controller Status Flags field, and one view per
@@ -39,6 +40,9 @@
 #include "qemu/bswap.h"
 #include "qemu/timer.h"
 #include "qapi/error.h"
+#include "hw/pci/pci.h"
+#include "hw/pci/pci_device.h"
+#include "hw/pci/pcie.h"
 #include "nvme.h"
 
 /* MI status values (Figure 29) */
@@ -47,6 +51,7 @@
 #define MI_INVALID_PARAM        0x04
 
 /* NVMe-MI command opcodes (Figure 68) */
+#define MI_OPC_READ_DS          0x00
 #define MI_OPC_SUBSYS_HEALTH    0x01
 #define MI_OPC_CTRL_HEALTH      0x02
 #define MI_OPC_CONFIG_SET       0x03
@@ -219,6 +224,25 @@ void femu_mi_latch(FemuCtrl *t, FemuMiEvent what)
         if (!(v->sticky & map[what].csts)) {
             v->sticky |= map[what].csts;
             mi_flag(r->mi, v, map[what].flag | MI_CF_CSTS);
+        }
+    }
+}
+
+/**
+ * femu_mi_latch_all - femu_mi_latch() for each controller of the subsystem
+ * @n: a controller of the subsystem
+ * @what: the event
+ *
+ * For a change of the allocated namespace list, which every controller
+ * can see, attached or not.
+ */
+void femu_mi_latch_all(FemuCtrl *n, FemuMiEvent what)
+{
+    for (uint32_t i = 0; i < NVME_MAX_CONTROLLERS; i++) {
+        FemuCtrl *t = mi_ctrl(n, i);
+
+        if (t) {
+            femu_mi_latch(t, what);
         }
     }
 }
@@ -434,12 +458,55 @@ static uint8_t mi_sum(const uint8_t *p, size_t len)
     return -s;
 }
 
+/* the PCIe link of a controller, in the encodings of Figure 115 */
+typedef struct MiLink {
+    uint8_t mps;        /* Max_Payload_Size, 0h is 128 bytes */
+    uint8_t slsv;       /* supported speeds, bit 0 is 2.5 GT/s */
+    uint8_t cls;        /* current speed, 0h is link not active */
+    uint8_t mlw;        /* maximum width */
+    uint8_t nlw;        /* negotiated width, 0 is link not active */
+    uint8_t pn;         /* port number */
+} MiLink;
+
+/*
+ * Read the link from the PCI Express capability, as the host sees it. A
+ * function on a conventional PCI bus has none: x1 at 2.5 GT/s, with no
+ * active link.
+ */
+static void mi_link(FemuCtrl *n, MiLink *k)
+{
+    PCIDevice *pd = &n->parent_obj;
+    uint8_t cap = pci_find_capability(pd, PCI_CAP_ID_EXP);
+    uint32_t lnkcap;
+    uint32_t lnkcap2;
+    uint16_t lnksta;
+
+    *k = (MiLink) { .slsv = 0x01, .mlw = 1 };
+    if (!cap) {
+        return;
+    }
+    lnkcap = pci_get_long(pd->config + cap + PCI_EXP_LNKCAP);
+    lnkcap2 = pci_get_long(pd->config + cap + PCI_EXP_LNKCAP2);
+    lnksta = pci_get_word(pd->config + cap + PCI_EXP_LNKSTA);
+    k->mps = (pci_get_word(pd->config + cap + PCI_EXP_DEVCTL) &
+              PCI_EXP_DEVCTL_PAYLOAD) >> 5;
+    /* LNKCAP2 bits 7:1 list the speeds; without it, all up to the max */
+    k->slsv = (lnkcap2 >> 1) & 0x3f;
+    if (!k->slsv) {
+        k->slsv = (1u << MIN(lnkcap & PCI_EXP_LNKCAP_SLS, 6)) - 1;
+    }
+    k->mlw = MAX((lnkcap & PCI_EXP_LNKCAP_MLW) >> 4, 1);
+    k->pn = lnkcap >> 24;
+    k->nlw = (lnksta & PCI_EXP_LNKSTA_NLW) >> 4;
+    k->cls = k->nlw ? lnksta & PCI_EXP_LNKSTA_CLS : 0;
+}
+
 /*
  * The FRU image (8.2): Common Header, Product Info Area and one Topology
  * MultiRecord with an Upstream Connector, the NVM Subsystem and the FRU
- * Information Device. The PCIe values describe FEMU's port model: one x4
- * port with 2.5 to 16 GT/s and common RefClk. No 2-Wire port exists, so
- * the 2-Wire fields and the timeouts are 0h.
+ * Information Device. The port speeds and width come from the PCI
+ * Express capability, with common RefClk. No 2-Wire port exists, so the
+ * 2-Wire fields and the timeouts are 0h.
  */
 static void mi_fru(FemuCtrl *n, uint8_t *fru)
 {
@@ -451,6 +518,7 @@ static void mi_fru(FemuCtrl *n, uint8_t *fru)
     uint16_t watts;
     const char *sn;
     const char *mn;
+    MiLink k;
 
     /*
      * One FRU for the subsystem: the model and serial numbers of its
@@ -467,6 +535,7 @@ static void mi_fru(FemuCtrl *n, uint8_t *fru)
     sn = (const char *)n->id_ctrl.sn;
     mn = (const char *)n->id_ctrl.mn;
     watts = MIN(n->ps_max_watts, UINT16_MAX);
+    mi_link(n, &k);
 
     memset(fru, 0, MI_FRU_SIZE);
 
@@ -494,7 +563,7 @@ static void mi_fru(FemuCtrl *n, uint8_t *fru)
     m[5 + e++] = 0x00;                          /* VNUM */
     m[5 + e++] = 0x00;
     m[5 + e++] = 3;                             /* ELEMC */
-    /* index 0: Upstream Connector, PCIe Other, one x4 PCIe port */
+    /* index 0: Upstream Connector, PCIe Other, one PCIe port to index 1 */
     {
         static const uint8_t up[] = {
             0x02, 0x00, 17, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 1,
@@ -503,6 +572,7 @@ static void mi_fru(FemuCtrl *n, uint8_t *fru)
 
         memcpy(&m[5 + e], up, sizeof(up));
         stw_le_p(&m[5 + e + 8], watts);
+        m[5 + e + 14] = k.mlw - 1;              /* the width less 1 */
         e += sizeof(up);
     }
     /* index 1: the NVM Subsystem with port 0 */
@@ -514,6 +584,8 @@ static void mi_fru(FemuCtrl *n, uint8_t *fru)
         };
 
         memcpy(&m[5 + e], ss, sizeof(ss));
+        m[5 + e + 8] = k.slsv;
+        m[5 + e + 9] = k.mlw;
         e += sizeof(ss);
     }
     /* index 2: the FRU Information Device, 2^8 bytes */
@@ -668,6 +740,99 @@ static uint16_t mi_vpd_read(FemuCtrl *n, NvmeCmd *cmd, uint32_t nmd0,
     return mi_reply(n, cmd, fru, len);
 }
 
+/*
+ * Read NVMe-MI Data Structure (5.7). NMD0: DTYP 31:24, PORTID 23:16,
+ * CTRLID 15:0. The response is RDL in bits 15:0.
+ *
+ *   DTYP 00h  NVM Subsystem Information, 32 bytes
+ *        01h  Port Information of PORTID 0, the one PCIe port, 32 bytes
+ *        02h  Controller List from CTRLID up, 2 + 2 * NUMID bytes
+ *        03h  Controller Information of CTRLID, 32 bytes
+ *        04h  Optionally Supported Command List: 00h, 03h, 04h
+ *        05h  reserved: no Management Endpoint Buffer (MEBS 0)
+ */
+static uint16_t mi_read_ds(FemuCtrl *n, NvmeCmd *cmd, uint32_t nmd0,
+                           uint32_t *dw0)
+{
+    static const uint8_t opt[] = { MI_OPC_READ_DS, MI_OPC_CONFIG_SET,
+                                   MI_OPC_CONFIG_GET };
+    uint8_t buf[2 + 2 * 2047 + 4] = { 0 };
+    uint8_t dtyp = nmd0 >> 24;
+    uint16_t ctrlid = nmd0 & 0xffff;
+    uint32_t len = 32;
+    FemuCtrl *t;
+    MiLink k;
+
+    switch (dtyp) {
+    case 0x00:
+        buf[0] = 0;                             /* NUMP: one port */
+        buf[1] = 2;                             /* MJR */
+        buf[2] = 1;                             /* MNR */
+        buf[3] = 1;                             /* NNSC.SRE */
+        break;
+    case 0x01:
+        if ((nmd0 >> 16) & 0xff) {
+            *dw0 = mi_pel(10, 0);
+            return NVME_SUCCESS;
+        }
+        mi_link(n, &k);
+        buf[0] = 1;                             /* PRTTYP: PCIe */
+        buf[8] = k.mps;
+        buf[9] = k.slsv;
+        buf[10] = k.cls;
+        buf[11] = k.mlw;
+        buf[12] = k.nlw;
+        buf[13] = k.pn;
+        break;
+    case 0x02: {
+        uint16_t num = 0;
+
+        for (uint32_t i = ctrlid; i < NVME_MAX_CONTROLLERS && num < 2047;
+             i++) {
+            if (mi_ctrl(n, i)) {
+                stw_le_p(&buf[2 + 2 * num++], i);
+            }
+        }
+        stw_le_p(&buf[0], num);
+        len = 2 + 2 * num;
+        break;
+    }
+    case 0x03: {
+        PCIDevice *pd;
+
+        t = ctrlid < NVME_MAX_CONTROLLERS ? mi_ctrl(n, ctrlid) : NULL;
+        if (!t) {
+            *dw0 = mi_pel(8, 0);
+            return NVME_SUCCESS;
+        }
+        pd = &t->parent_obj;
+        buf[0] = 0;                             /* PORTID */
+        buf[5] = 1;                             /* PCIERIV */
+        stw_le_p(&buf[6], pci_requester_id(pd));
+        stw_le_p(&buf[8], pci_get_word(pd->config + PCI_VENDOR_ID));
+        stw_le_p(&buf[10], pci_get_word(pd->config + PCI_DEVICE_ID));
+        stw_le_p(&buf[12], pci_get_word(pd->config +
+                                        PCI_SUBSYSTEM_VENDOR_ID));
+        stw_le_p(&buf[14], pci_get_word(pd->config + PCI_SUBSYSTEM_ID));
+        break;
+    }
+    case 0x04:
+        /* no NVMe Admin commands in-band, so CTRLID and IOCSI do nothing */
+        stw_le_p(&buf[0], ARRAY_SIZE(opt));
+        for (size_t i = 0; i < ARRAY_SIZE(opt); i++) {
+            buf[2 + 2 * i] = 0x1 << 3;          /* CTYP: NMIMT 1h */
+            buf[3 + 2 * i] = opt[i];
+        }
+        len = 2 + 2 * ARRAY_SIZE(opt);
+        break;
+    default:
+        *dw0 = mi_pel(11, 0);
+        return NVME_SUCCESS;
+    }
+    *dw0 = len << 8;
+    return mi_reply(n, cmd, buf, len);
+}
+
 /**
  * femu_mi_admin - an NVMe-MI Send (1Dh) or NVMe-MI Receive (1Eh)
  * @n: the controller that received the command
@@ -692,6 +857,9 @@ uint16_t femu_mi_admin(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe)
     if (dw0 == MI_SUCCESS) {
         /* each opcode has one direction (Figure 70) */
         switch (send ? 0x100 | opc : opc) {
+        case MI_OPC_READ_DS:
+            status = mi_read_ds(n, cmd, nmd0, &dw0);
+            break;
         case MI_OPC_SUBSYS_HEALTH:
             status = mi_subsys_health(n, cmd, nmd1, &dw0);
             break;
@@ -732,6 +900,7 @@ uint32_t femu_mi_effects(FemuCtrl *n, uint8_t opc)
         return 0;
     }
     switch (opc) {
+    case MI_OPC_READ_DS:
     case MI_OPC_SUBSYS_HEALTH:
     case MI_OPC_CTRL_HEALTH:
     case MI_OPC_CONFIG_GET:

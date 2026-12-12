@@ -6112,6 +6112,8 @@ static uint16_t nvme_ns_mgmt(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe)
                 nvme_ns_destroy(n, ns);
             }
         }
+        /* the allocated list changed for every controller (MI NAC) */
+        femu_mi_latch_all(n, FEMU_MI_NAC);
         nvme_pel_ns_change(n, cmd, nsid == NVME_NSID_BROADCAST ? NULL : &id,
                            nsid);
         nvme_resume_pollers(n, resume);
@@ -6216,6 +6218,7 @@ static uint16_t nvme_ns_mgmt(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe)
     if (status) {
         return status;
     }
+    femu_mi_latch_all(n, FEMU_MI_NAC);
     nvme_pel_ns_change(n, cmd, &id, nsid);
     cqe->n.result = cpu_to_le32(nsid);
     return NVME_SUCCESS;

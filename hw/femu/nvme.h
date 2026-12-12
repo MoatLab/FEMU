@@ -4442,6 +4442,7 @@ bool femu_mi_check(FemuCtrl *n, Error **errp);
 void femu_mi_init(FemuCtrl *n);
 void femu_mi_exit(FemuCtrl *n);
 void femu_mi_note(FemuCtrl *t);
+void femu_mi_latch_all(FemuCtrl *n, FemuMiEvent what);
 void femu_mi_latch(FemuCtrl *t, FemuMiEvent what);
 void femu_mi_ctrl_reset(FemuCtrl *r, bool fw_new);
 uint16_t femu_mi_admin(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe);

@@ -26,7 +26,7 @@ There are two error layers:
 
 ```
  tunnel fault (PSDT, FUSE, MDTS, a failed DMA)
-   --> NVMe error status, DW0 = 0, no flag changes
+   --> NVMe error status, DW0 = 0, the command clears no flags
  NVMe-MI fault (header, opcode, parameter)
    --> NVMe success, NVMe-MI status in DW0 7:0
 ```
@@ -41,6 +41,7 @@ the bit of the first bad field, in byte order.
 ```
  opcode  name                                 way      data to host
  ------  -----------------------------------  -------  --------------------
+ 00h     Read NVMe-MI Data Structure          Receive  RDL bytes (below)
  01h     NVM Subsystem Health Status Poll     Receive  8 bytes (NSHDS)
  02h     Controller Health Status Poll        Receive  16 bytes per CHDS
  03h     Configuration Set                    Send     none
@@ -54,6 +55,32 @@ Health Status Change (02h). Other identifiers get Invalid Parameter.
 
 Receive data goes to the host in whole dwords; FEMU pads the last
 dword with zeros. A command with no data does no DMA.
+
+## Data structures (00h)
+
+NMD0 holds DTYP in bits 31:24, PORTID in bits 23:16 and CTRLID in bits
+15:0. DW0 bits 23:8 give the Response Data Length (RDL).
+
+```
+ DTYP  structure                          RDL        bad field
+ ----  ---------------------------------  ---------  ----------------
+ 00h   NVM Subsystem Information          32         -
+ 01h   Port Information, PORTID 0 only    32         PORTID: PEL 10
+ 02h   Controller List from CTRLID up     2 + 2 * n  -
+ 03h   Controller Information of CTRLID   32         CTRLID: PEL 8
+ 04h   Optionally Supported Command List  8          -
+ 05h+  reserved (no Management Endpoint   -          DTYP: PEL 11
+       Buffer, so 05h is reserved too)
+```
+
+- NVM Subsystem Information gives one port (NUMP 0), version 2.1 and
+  the status reporting enhancements (SRE).
+- Port Information gives a PCIe port with no MCTP and no buffer. The
+  link fields come from the PCI Express capability of the controller.
+- Controller Information gives PORTID 0, the routing ID and the PCI
+  vendor, device and subsystem IDs.
+- The optional command list holds 00h, 03h and 04h. In-band, NVMe Admin
+  commands are not allowed, so CTRLID and IOCSI have no effect.
 
 ## Health change flags
 
@@ -87,14 +114,16 @@ Sticky events:
 
 ## FRU data (VPD Read)
 
-The FRU is 256 bytes in the IPMI FRU format (NVMe-MI 2.1, 8.2):
+The FRU is 256 bytes in the IPMI FRU format (NVMe-MI 2.1, 8.2). The
+port speeds and width come from the PCI Express capability, as in Port
+Information:
 
 ```
  offset 0    Common Header
  offset 8    Product Info area: "FEMU", MN (24), MN (40), "01", SN
  next        MultiRecord 0Dh (NVMe-MI topology):
                0  Upstream Connector, one PCIe port to element 1
-               1  NVM Subsystem, one port (PORTID 0), x4
+               1  NVM Subsystem, one port (PORTID 0)
                2  FRU Information Device, 256 bytes
  rest        zero
 ```
@@ -114,18 +143,17 @@ past the end gets PEL byte 12. DLEN 0 is a success with no data.
 In a `femu-subsys`, `nvme_mi` must be the same on every controller.
 OC-SSD mode refuses `nvme_mi`. The Commands Supported and Effects log
 (05h) lists 1Dh and 1Eh, and OACS bit 6 is set. The NVMe-MI Commands
-Supported and Effects log (13h) lists opcodes 01h to 05h.
+Supported and Effects log (13h) lists opcodes 00h to 05h.
 
 ## Limits
 
-- No Read NVMe-MI Data Structure (00h) yet.
 - No NVMe Admin Commands over NVMe-MI (NMIMT 2h) and no PCIe commands.
 - No out-of-band path (MCTP over SMBus or PCIe VDM).
 - One port and one FRU for each subsystem (CMIC.MPORTS is 0).
 
 ## Tests
 
-The qtests `mi-caps`, `mi-header`, `mi-vpd`, `mi-health`, `mi-reset`
-and `mi-subsys` in `hw/femu/tests/qtest/femu-test-mi.c` cover these
+The qtests `mi-caps`, `mi-header`, `mi-vpd`, `mi-health`, `mi-reset`,
+`mi-subsys` and `mi-read-ds` in `hw/femu/tests/qtest/femu-test-mi.c` cover these
 rules. The FRU test parses the image on its own and checks it against
 Identify.
