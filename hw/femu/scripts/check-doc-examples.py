@@ -795,9 +795,9 @@ SELF_TEST = [
      "femu-config-check.py exited with 0, expected 1"),
     ("config-check-warning",
      "<!-- femu-example: st-config-warn -->\n```sh\n"
-     "femu-config-check.py -device femu,femu_mode=2,devsz_mb=64,serial=x\n"
+     "femu-config-check.py -device femu,femu_mode=2,devsz_mb=64,dlfeat=0\n"
      "```\n",
-     "serial has no effect"),
+     "dlfeat has no effect"),
     ("config-check-passes",
      "<!-- femu-example: st-config-good -->\n```sh\n"
      "femu-config-check.py -device femu,femu_mode=3,devsz_mb=64\n```\n",

@@ -1181,10 +1181,13 @@ def self_test(qemu: str) -> int:
             code == 2 and r.get("result") == "incomplete", json.dumps(r)[:400])
     code, r = check(qemu, ["-m", "1M", "-device",
                            "femu,femu_mode=2,devsz_mb=64,serial=x"])
-    t.check("1 MiB of RAM: queues in low memory; a warning is reported",
+    t.check("1 MiB of RAM: queues in low memory, serial accepted quietly",
             code == 0 and ns1(r).get("capacity-bytes") == 64 << 20
-            and any("serial has no effect" in w for w in r["warnings"]),
-            json.dumps(r)[:600])
+            and not r["warnings"], str(r.get("warnings")))
+    code, r = check(qemu, ["-device", "femu,femu_mode=2,devsz_mb=64,dlfeat=0"])
+    t.check("an ignored compatibility property produces a warning",
+            code == 0 and any("dlfeat has no effect" in w
+                              for w in r["warnings"]), str(r.get("warnings")))
     code, r = check(qemu, ["-chardev", "socket,id=c0,path=/nonexistent,"
                            "server=on,wait=on", "-device",
                            "isa-serial,chardev=c0", "-device",
