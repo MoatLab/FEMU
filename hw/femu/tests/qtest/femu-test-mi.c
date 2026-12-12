@@ -914,6 +914,10 @@ void femu_test_mi_read_ds(void *obj, void *data, QGuestAllocator *alloc)
         g_assert_cmphex(mi_ds(&t, i, 1, 0, 0, d + 32 * (i - 2), 32), ==, 32);
     }
     g_assert_cmpmem(d, 32, d + 32, 32);
+    w = mi_link_want(t.pdev[2]);
+    mi_zero(d, 1, 8);
+    g_assert_cmphex(d[8], ==, w.mps);
+    g_assert_cmphex(d[13], ==, w.pn);
     g_assert_cmphex(d[9], ==, 1);
     g_assert_cmphex(d[10], ==, 1);
     g_assert_cmphex(d[11], ==, 1);
@@ -1035,7 +1039,7 @@ void femu_test_mi_peer_shutdown(void *obj, void *data, QGuestAllocator *alloc)
 {
     MiRig t = { 0 };
     uint8_t d[255 * 16];
-    bool peer_change = false;
+    int peer_changes = 0;
 
     mi_start(&t);
     for (int i = 2; i < 4; i++) {
@@ -1068,9 +1072,9 @@ void femu_test_mi_peer_shutdown(void *obj, void *data, QGuestAllocator *alloc)
         g_assert_cmphex(lduw_le_p(&d[16 * self + 9]) & 4, ==, 0);
         shst = lduw_le_p(&d[16 * peer + 9]) & 4;
         g_assert_cmphex(mi_ccs(&t, i) & 4, ==, shst);
-        peer_change |= shst != 0;
+        peer_changes += shst != 0;
     }
-    g_assert_true(peer_change);
+    g_assert_cmpint(peer_changes, ==, 1);
     mi_stop(&t);
 }
 
@@ -1145,6 +1149,18 @@ void femu_test_mi_flr(void *obj, void *data, QGuestAllocator *alloc)
     mi_stop(&t);
 }
 
+static void mi_nac_clear_check(MiRig *t, int r)
+{
+    uint8_t d[255 * 16];
+
+    g_assert_cmpint(mi_chsp(t, r, MI_ALL, 0, d), ==, 2);
+    for (int i = 0; i < 2; i++) {
+        g_assert_cmphex(lduw_le_p(&d[16 * i + 2]) & (1 << 6), ==, 0);
+        g_assert_cmphex(lduw_le_p(&d[16 * i + 9]) & (1 << 6), ==, 0);
+    }
+    g_assert_cmphex(mi_ccs(t, r) & (1 << 6), ==, 0);
+}
+
 /*
  * mi-nac: a change of the allocated namespace list sets NAC for every
  * controller of the subsystem (NVMe-MI 2.1 Figure 97, Base 2.3 Figure
@@ -1155,7 +1171,6 @@ void femu_test_mi_flr(void *obj, void *data, QGuestAllocator *alloc)
 void femu_test_mi_nac(void *obj, void *data, QGuestAllocator *alloc)
 {
     MiRig t = { 0 };
-    uint8_t d[255 * 16];
     uint32_t nsid;
 
     t.qts = qtest_init(
@@ -1213,13 +1228,13 @@ void femu_test_mi_nac(void *obj, void *data, QGuestAllocator *alloc)
     mi_clear(&t, 0, 2);
     g_assert_cmphex(femu_ns_delete(&t.c[1], UINT32_MAX), ==, NVME_SUCCESS);
 
-    g_assert_cmpint(mi_chsp(&t, 0, MI_ALL, 0, d), ==, 2);
-    for (int i = 0; i < 2; i++) {
-        g_assert_cmphex(lduw_le_p(&d[16 * i + 2]) & (1 << 6), ==, 0);
-        g_assert_cmphex(lduw_le_p(&d[16 * i + 9]) & (1 << 6), ==, 0);
-    }
-    g_assert_cmphex(mi_ccs(&t, 0) & (1 << 6), ==, 0);
+    /* Responder 1 keeps the first change until its own clear. */
     mi_nac_set(&t, 1, 2);
+    mi_nac_clear_check(&t, 0);
+    mi_clear(&t, 1, 2);
+    g_assert_cmphex(femu_ns_delete(&t.c[1], UINT32_MAX), ==, NVME_SUCCESS);
+    mi_nac_clear_check(&t, 0);
+    mi_nac_clear_check(&t, 1);
 
     for (int i = 0; i < 2; i++) {
         femu_disable(&t.c[i]);
