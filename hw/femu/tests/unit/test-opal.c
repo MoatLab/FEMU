@@ -3642,6 +3642,7 @@ static int ossl_run(const char *ossl, const char *const *args, char **out)
 {
     g_autoptr(GPtrArray) argv = g_ptr_array_new();
     g_autoptr(GError) err = NULL;
+    GSpawnFlags flags = G_SPAWN_STDERR_TO_DEV_NULL;
     int status = -1;
 
     g_ptr_array_add(argv, (char *)ossl);
@@ -3649,9 +3650,12 @@ static int ossl_run(const char *ossl, const char *const *args, char **out)
         g_ptr_array_add(argv, (char *)*args);
     }
     g_ptr_array_add(argv, NULL);
-    g_assert_true(g_spawn_sync(NULL, (char **)argv->pdata, NULL,
-                               G_SPAWN_STDERR_TO_DEV_NULL, NULL, NULL, out,
-                               NULL, &status, &err));
+    /* Keep unrequested child output out of the test's TAP stream. */
+    if (!out) {
+        flags |= G_SPAWN_STDOUT_TO_DEV_NULL;
+    }
+    g_assert_true(g_spawn_sync(NULL, (char **)argv->pdata, NULL, flags,
+                               NULL, NULL, out, NULL, &status, &err));
     g_assert_no_error(err);
     return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
 }
