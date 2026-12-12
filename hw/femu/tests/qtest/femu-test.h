@@ -1995,6 +1995,7 @@ void femu_test_mi_health(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_mi_reset(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_mi_subsys(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_mi_read_ds(void *obj, void *data, QGuestAllocator *alloc);
+void femu_test_mi_wear(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_mi_nac(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_spdm_nvme_reset_fail(void *obj, void *data,
                                     QGuestAllocator *alloc);

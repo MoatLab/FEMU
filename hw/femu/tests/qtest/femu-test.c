@@ -3431,6 +3431,13 @@ static void femu_register_nodes(void)
     qos_add_test("mi-reset", "femu", femu_test_mi_reset, NULL);
     qos_add_test("mi-subsys", "femu", femu_test_mi_subsys, NULL);
     qos_add_test("mi-read-ds", "femu", femu_test_mi_read_ds, NULL);
+    qos_add_test("mi-wear", "femu", femu_test_mi_wear,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts =
+            "nvme_mi=on,devsz_mb=32,femu_mode=3,secsz=512,zns_num_ch=1,"
+            "zns_num_lun=1,zns_num_plane=2,zns_num_blk=32,zns_flash_type=1,"
+            "pe_cycles_rated=1"
+    });
     qos_add_test("mi-nac", "femu", femu_test_mi_nac, NULL);
     qos_add_test("kpio-multi", "femu", femu_test_kpio_multi,
                  &(QOSGraphTestOptions) {

@@ -1056,3 +1056,33 @@ void femu_test_mi_nac(void *obj, void *data, QGuestAllocator *alloc)
     alloc_destroy(&t.al);
     qtest_quit(t.qts);
 }
+
+/*
+ * Zone Reset erases two of 64 blocks without a health event. Before
+ * the periodic sample, Configuration Set must sample wear and then
+ * clear CCSF.PDLU. The controller change flag still records the wear.
+ */
+void femu_test_mi_wear(void *obj, void *data, QGuestAllocator *alloc)
+{
+    QFemu *femu = obj;
+    MiRig t = { .qts = femu->dev.bus->qts };
+    FemuCtrlState *c = &t.c[0];
+    uint8_t d[255 * 16];
+
+    femu_enable(c, &femu->dev, alloc);
+    femu_create_io_queues(c);
+    t.buf = guest_alloc(alloc, FEMU_DATA_SIZE);
+    mi_clear(&t, 0, 1);
+    qtest_memset(t.qts, t.buf, 0x5a, FEMU_DATA_SIZE);
+    g_assert_cmpint(FEMU_SC(femu_rw(c, NVME_CMD_WRITE, 0, t.buf)), ==,
+                    NVME_SUCCESS);
+    g_assert_cmpint(femu_zone_action(c, 0, 0x04), ==, NVME_SUCCESS);
+    mi_ccsf_clear(&t, 0, 1u << 9);
+    g_assert_cmphex(mi_ccs(&t, 0) & (1u << 10), ==, 0);
+    g_assert_cmpint(mi_chsp(&t, 0, MI_ALL, 0, d), ==, 1);
+    g_assert_cmpuint(d[6], ==, 2 * 100 / 64);
+    g_assert_cmphex(lduw_le_p(&d[9]) & (1u << 10), !=, 0);
+    guest_free(alloc, t.buf);
+    femu_queue_free(c, &c->io);
+    femu_disable(c);
+}

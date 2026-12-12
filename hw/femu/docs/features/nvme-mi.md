@@ -77,8 +77,9 @@ NMD0 holds DTYP in bits 31:24, PORTID in bits 23:16 and CTRLID in bits
   the status reporting enhancements (SRE).
 - Port Information gives a PCIe port with no MCTP and no buffer. The
   link fields come from the PCI Express capability of the controller.
-- Controller Information gives PORTID 0, the routing ID and the PCI
-  vendor, device and subsystem IDs.
+- Controller Information gives PORTID 0, the PCI vendor, device and
+  subsystem IDs, and the bus, device and function of the controller.
+  A bridge can supply a different requester ID for DMA.
 - The optional command list holds 00h, 03h and 04h. In-band, NVMe Admin
   commands are not allowed, so CTRLID and IOCSI have no effect.
 
@@ -154,6 +155,7 @@ Supported and Effects log (13h) lists opcodes 00h to 05h.
 ## Tests
 
 The qtests `mi-caps`, `mi-header`, `mi-vpd`, `mi-health`, `mi-reset`,
-`mi-subsys` and `mi-read-ds` in `hw/femu/tests/qtest/femu-test-mi.c` cover these
-rules. The FRU test parses the image on its own and checks it against
+`mi-subsys`, `mi-read-ds`, `mi-nac` and `mi-wear` cover these
+rules. The wear test checks the effect of Zone Reset on both sets of
+health change flags. The FRU test parses the image and compares it to
 Identify.
