@@ -1411,6 +1411,33 @@ void femu_test_dma_error(void *obj, void *data, QGuestAllocator *alloc)
     femu_disable(&c);
 }
 
+/* Two one-block ranges, first from namespace 1 and then from namespace 2. */
+static uint16_t femu_copy_fmt2_pair(FemuCtrlState *c, uint64_t list)
+{
+    QTestState *qts = c->pdev->bus->qts;
+
+    qtest_memset(qts, list, 0, 64);
+    qtest_writel(qts, list, 1);
+    qtest_writeq(qts, list + 8, 16);
+    qtest_writel(qts, list + 32, 2);
+    qtest_writeq(qts, list + 40, 1);
+    return femu_pi_copy(c, list, 64, 2, 2, 0, 0, 0, 0);
+}
+
+/* Read all eight destination LBAs, including any beyond a short Copy. */
+static void femu_check_copy_dst(FemuCtrlState *c, uint64_t buf,
+                                const uint8_t *expected)
+{
+    QTestState *qts = c->pdev->bus->qts;
+    uint8_t got[FEMU_DATA_SIZE];
+
+    qtest_memset(qts, buf, 0, sizeof(got));
+    g_assert_cmphex(femu_rw_ns(c, NVME_CMD_READ, 1, 64, buf), ==,
+                    NVME_SUCCESS);
+    qtest_memread(qts, buf, got, sizeof(got));
+    g_assert_cmpmem(got, sizeof(got), expected, sizeof(got));
+}
+
 /*
  * Copy descriptor format 2 (NVM 1.2, 3.3.2): each range names the namespace
  * it comes from, which has to be a block namespace formatted the same way;
@@ -1425,7 +1452,6 @@ void femu_test_copy_fmt2(void *obj, void *data, QGuestAllocator *alloc)
     uint64_t buf = guest_alloc(alloc, 4096);
     uint64_t list = guest_alloc(alloc, 4096);
     uint8_t w[FEMU_DATA_SIZE];
-    uint8_t r[FEMU_DATA_SIZE];
     int i;
 
     femu_enable(&c, &femu->dev, alloc);
@@ -1461,11 +1487,7 @@ void femu_test_copy_fmt2(void *obj, void *data, QGuestAllocator *alloc)
     g_assert_cmpint(femu_rw_ns(&c, NVME_CMD_WRITE, 2, 16, buf), ==,
                     NVME_SUCCESS);
     g_assert_cmpint(femu_copy_fmt2(&c, list, 64, 2, 16, 8), ==, NVME_SUCCESS);
-    qtest_memset(qts, buf, 0, sizeof(r));
-    g_assert_cmpint(femu_rw_ns(&c, NVME_CMD_READ, 1, 64, buf), ==,
-                    NVME_SUCCESS);
-    qtest_memread(qts, buf, r, sizeof(r));
-    g_assert_cmpint(memcmp(w, r, sizeof(r)), ==, 0);
+    femu_check_copy_dst(&c, buf, w);
 
     /* the source has to exist */
     g_assert_cmpint(femu_copy_fmt2(&c, list, 64, 0, 16, 8), ==,
@@ -1477,18 +1499,38 @@ void femu_test_copy_fmt2(void *obj, void *data, QGuestAllocator *alloc)
     g_assert_cmpint(femu_copy_fmt2(&c, list, 64, 1, 60, 8), ==,
                     FEMU_OVERLAP_IO_RANGE);
 
-    /* and it has to be formatted like the destination */
-    {
-        NvmeCmd f = { 0 };
-
-        f.opcode = NVME_ADM_CMD_FORMAT_NVM;
-        f.nsid = cpu_to_le32(2);
-        f.cdw10 = cpu_to_le32(3);                 /* 4 KiB blocks */
-        g_assert_cmpint(FEMU_SC(femu_admin(&c, &f)), ==, NVME_SUCCESS);
-    }
+    /* A 4 KiB source block cannot replace a 512-byte destination block. */
+    g_assert_cmphex(femu_format(&c, 2, 3, 0), ==, NVME_SUCCESS);
+    qtest_memset(qts, buf, 0x65, sizeof(w));
+    g_assert_cmphex(femu_pi_io(&c, NVME_CMD_WRITE, 2, 1, 1, buf,
+                               0, 0, 0, 0, 0), ==, NVME_SUCCESS);
+    femu_check_copy_dst(&c, buf, w);
     g_assert_cmpint(femu_copy_fmt2(&c, list, 64, 2, 1, 1), ==,
                     FEMU_NS_INCOMPATIBLE);
+    femu_check_copy_dst(&c, buf, w);
 
+    /* A later incompatible range must not commit the valid first range. */
+    qtest_memset(qts, buf, 0x39, sizeof(w));
+    g_assert_cmphex(femu_rw_ns(&c, NVME_CMD_WRITE, 1, 16, buf), ==,
+                    NVME_SUCCESS);
+    g_assert_cmphex(femu_copy_fmt2_pair(&c, list), ==, FEMU_NS_INCOMPATIBLE);
+    femu_check_copy_dst(&c, buf, w);
+
+    /* Retry at 512 bytes and check the untouched tail after each Copy. */
+    g_assert_cmphex(femu_format(&c, 2, 0, 0), ==, NVME_SUCCESS);
+    qtest_memset(qts, buf, 0x46, sizeof(w));
+    qtest_memset(qts, buf, 0xb7, 512);
+    g_assert_cmphex(femu_rw_ns(&c, NVME_CMD_WRITE, 2, 1, buf), ==,
+                    NVME_SUCCESS);
+    g_assert_cmphex(femu_copy_fmt2(&c, list, 64, 2, 1, 1), ==, NVME_SUCCESS);
+    memset(w, 0xb7, 512);
+    femu_check_copy_dst(&c, buf, w);
+    g_assert_cmphex(femu_copy_fmt2_pair(&c, list), ==, NVME_SUCCESS);
+    memset(w, 0x39, 512);
+    memset(w + 512, 0xb7, 512);
+    femu_check_copy_dst(&c, buf, w);
+
+    femu_queue_free(&c, &c.io);
     femu_disable(&c);
     guest_free(alloc, list);
     guest_free(alloc, buf);
