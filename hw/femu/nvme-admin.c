@@ -6066,6 +6066,8 @@ static uint16_t nvme_ns_mgmt(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe)
         return NVME_INVALID_OPCODE | NVME_DNR;
     }
     if (sel == 1) {
+        bool deleted = false;
+
         if (!nvme_nsid_valid(n, nsid)) {
             return NVME_INVALID_NSID | NVME_DNR;
         }
@@ -6112,10 +6114,13 @@ static uint16_t nvme_ns_mgmt(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe)
                     }
                 }
                 nvme_ns_destroy(n, ns);
+                deleted = true;
             }
         }
-        /* the allocated list changed for every controller (MI NAC) */
-        femu_mi_latch_all(n, FEMU_MI_NAC);
+        /* A successful broadcast can leave an empty list unchanged. */
+        if (deleted) {
+            femu_mi_latch_all(n, FEMU_MI_NAC);
+        }
         nvme_pel_ns_change(n, cmd, nsid == NVME_NSID_BROADCAST ? NULL : &id,
                            nsid);
         nvme_resume_pollers(n, resume);

@@ -1054,6 +1054,7 @@ void femu_test_mi_flr(void *obj, void *data, QGuestAllocator *alloc)
 void femu_test_mi_nac(void *obj, void *data, QGuestAllocator *alloc)
 {
     MiRig t = { 0 };
+    uint8_t d[255 * 16];
     uint32_t nsid;
 
     t.qts = qtest_init(
@@ -1100,6 +1101,24 @@ void femu_test_mi_nac(void *obj, void *data, QGuestAllocator *alloc)
     for (int i = 0; i < 2; i++) {
         mi_nac_set(&t, i, 2);
     }
+
+    /* Only the first broadcast changes the allocated list. */
+    for (int i = 0; i < 2; i++) {
+        mi_clear(&t, i, 2);
+    }
+    g_assert_cmphex(femu_ns_delete(&t.c[0], UINT32_MAX), ==, NVME_SUCCESS);
+    mi_nac_set(&t, 0, 2);
+    mi_nac_set(&t, 1, 2);
+    mi_clear(&t, 0, 2);
+    g_assert_cmphex(femu_ns_delete(&t.c[1], UINT32_MAX), ==, NVME_SUCCESS);
+
+    g_assert_cmpint(mi_chsp(&t, 0, MI_ALL, 0, d), ==, 2);
+    for (int i = 0; i < 2; i++) {
+        g_assert_cmphex(lduw_le_p(&d[16 * i + 2]) & (1 << 6), ==, 0);
+        g_assert_cmphex(lduw_le_p(&d[16 * i + 9]) & (1 << 6), ==, 0);
+    }
+    g_assert_cmphex(mi_ccs(&t, 0) & (1 << 6), ==, 0);
+    mi_nac_set(&t, 1, 2);
 
     for (int i = 0; i < 2; i++) {
         femu_disable(&t.c[i]);
