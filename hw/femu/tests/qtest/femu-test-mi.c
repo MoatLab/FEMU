@@ -151,7 +151,7 @@ static int mi_chsp(MiRig *t, int i, uint32_t nmd0, uint32_t nmd1,
  */
 void femu_test_mi_caps(void *obj, void *data, QGuestAllocator *alloc)
 {
-    MiRig t;
+    MiRig t = { 0 };
     uint8_t d[4096];
     uint32_t dw0;
 
@@ -213,7 +213,7 @@ void femu_test_mi_header(void *obj, void *data, QGuestAllocator *alloc)
         { 0x30805, 0x00000004 },                /* MT before MEB, CIAP */
         { 0x31004, 0x00010304 },                /* NMIMT before MEB */
     };
-    MiRig t;
+    MiRig t = { 0 };
     FemuCtrlState *c;
     uint8_t d[8];
     uint32_t dw0;
@@ -411,7 +411,7 @@ static void mi_fru_check(const uint8_t *fru, const uint8_t *id,
  */
 void femu_test_mi_vpd(void *obj, void *data, QGuestAllocator *alloc)
 {
-    MiRig t;
+    MiRig t = { 0 };
     FemuCtrlState *c;
     uint8_t fru[2][256];
     uint8_t id[4096];
@@ -499,7 +499,7 @@ static void mi_ccsf_clear(MiRig *t, int i, uint32_t nmd1)
  */
 void femu_test_mi_health(void *obj, void *data, QGuestAllocator *alloc)
 {
-    MiRig t;
+    MiRig t = { 0 };
     FemuCtrlState *c;
     uint8_t d[255 * 16];
     uint8_t warn;
@@ -669,7 +669,7 @@ static void mi_reset(MiRig *t, int i)
  */
 void femu_test_mi_reset(void *obj, void *data, QGuestAllocator *alloc)
 {
-    MiRig t;
+    MiRig t = { 0 };
     uint8_t d[255 * 16];
     uint16_t csts;
 
@@ -731,7 +731,7 @@ void femu_test_mi_reset(void *obj, void *data, QGuestAllocator *alloc)
  */
 void femu_test_mi_subsys(void *obj, void *data, QGuestAllocator *alloc)
 {
-    MiRig t;
+    MiRig t = { 0 };
     uint8_t d[255 * 16];
     uint32_t dw0;
     QDict *rsp;
@@ -839,7 +839,7 @@ static void mi_zero(const uint8_t *d, uint32_t from, uint32_t to)
  */
 void femu_test_mi_read_ds(void *obj, void *data, QGuestAllocator *alloc)
 {
-    MiRig t;
+    MiRig t = { 0 };
     uint8_t d[64];
     uint32_t dw0;
     MiLinkWant w;

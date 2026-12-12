@@ -1417,7 +1417,7 @@ void femu_test_spdm_nvme_caps(void *obj, void *data, QGuestAllocator *alloc)
         { 5, 0x00, 0x01, 0x02, 0x03, 0xe8 },
     };
     SpFake *f[3] = { sp_fake_new(), sp_fake_new(), sp_fake_new() };
-    SpNvme t;
+    SpNvme t = { 0 };
     uint8_t d[4096];
 
     sp_nvme_start(&t, f);
@@ -1485,7 +1485,7 @@ void femu_test_spdm_nvme_exchange(void *obj, void *data,
 {
     static const uint8_t caps[4] = { 0x12, 0xe1, 0x00, 0x00 };
     SpFake *f[3] = { sp_fake_new(), sp_fake_new(), sp_fake_new() };
-    SpNvme t;
+    SpNvme t = { 0 };
     FemuCtrlState *c;
     uint8_t d[64];
 
@@ -1607,7 +1607,7 @@ static int sp_nvme_msg(SpNvme *t, int i, int cid, uint8_t code)
 void femu_test_spdm_nvme_reset(void *obj, void *data, QGuestAllocator *alloc)
 {
     SpFake *f[3] = { sp_fake_new(), sp_fake_new(), sp_fake_new() };
-    SpNvme t;
+    SpNvme t = { 0 };
 
     sp_set(f[0], &f[0]->max_cid, 3);
     sp_nvme_start(&t, f);
@@ -1670,7 +1670,7 @@ void femu_test_spdm_nvme_reset_fail(void *obj, void *data,
 
     for (int i = 0; i < ARRAY_SIZE(modes); i++) {
         SpFake *f[3] = { sp_fake_new(), sp_fake_new(), sp_fake_new() };
-        SpNvme t;
+        SpNvme t = { 0 };
         int64_t t0;
         uint16_t st;
 
@@ -1719,7 +1719,7 @@ void femu_test_spdm_nvme_coexist(void *obj, void *data,
                                  QGuestAllocator *alloc)
 {
     SpFake *f[3] = { sp_fake_new(), sp_fake_new(), sp_fake_new() };
-    SpNvme t;
+    SpNvme t = { 0 };
     FemuTb tb = { .n = 0 };
     uint8_t pkt[2048] = { 0 };
     uint8_t r[2048];
@@ -1769,7 +1769,7 @@ void femu_test_spdm_nvme_coexist(void *obj, void *data,
 void femu_test_spdm_nvme_ops(void *obj, void *data, QGuestAllocator *alloc)
 {
     SpFake *f[3] = { sp_fake_new(), sp_fake_new(), sp_fake_new() };
-    SpNvme t;
+    SpNvme t = { 0 };
     uint8_t d[16];
 
     sp_nvme_start(&t, f);
@@ -1853,7 +1853,7 @@ void femu_test_spdm_nvme_framing(void *obj, void *data,
 
     for (int i = 0; i < ARRAY_SIZE(modes); i++) {
         SpFake *f[3] = { sp_fake_new(), sp_fake_new(), sp_fake_new() };
-        SpNvme t;
+        SpNvme t = { 0 };
 
         sp_nvme_start(&t, f);
         g_assert_cmphex(sp_sec(&t.c[0], true, 0xe8, SP_SPSP(SP_OP_MSG, 0), 0,
