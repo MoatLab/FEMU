@@ -8538,6 +8538,12 @@ static void femu_register_nodes(void)
         .edge.extra_device_opts =
             "femu_mode=3,secsz=512,zns_max_open=2,zns_max_active=2"
     });
+    qos_add_test("zns-write-errors", "femu", femu_test_zns_write_errors,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts =
+            "devsz_mb=32,femu_mode=3,secsz=512,oncs=8,mdts=5,zns_num_ch=1,"
+            "zns_num_lun=1,zns_num_plane=2,zns_num_blk=32,zns_flash_type=1"
+    });
     qos_add_test("zoned-compare", "femu", femu_test_zoned_compare,
                  &(QOSGraphTestOptions) {
         .edge.extra_device_opts = "femu_mode=3,secsz=512,oncs=0x1"

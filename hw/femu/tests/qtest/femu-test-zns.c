@@ -3059,6 +3059,120 @@ void femu_test_zone_reset_inflight(void *obj, void *data,
     femu_disable(&c);
 }
 
+static void femu_zns_check_page(FemuCtrlState *c, uint64_t buf, uint64_t lba,
+                                uint8_t value)
+{
+    QTestState *qts = c->pdev->bus->qts;
+    uint8_t want[4096];
+    uint8_t got[4096];
+
+    memset(want, value, sizeof(want));
+    qtest_memset(qts, buf, value ^ 0xff, sizeof(got));
+    g_assert_cmphex(femu_rw(c, NVME_CMD_READ, lba, buf), ==, NVME_SUCCESS);
+    qtest_memread(qts, buf, got, sizeof(got));
+    g_assert_cmpmem(got, sizeof(got), want, sizeof(want));
+}
+
+/* Every refusal must preserve both zone descriptors and the two markers. */
+static void femu_zns_unchanged(FemuCtrlState *c, uint64_t buf,
+                               const uint8_t *before)
+{
+    uint8_t after[192];
+
+    femu_zone_report(c, buf, after);
+    g_assert_cmpmem(after, sizeof(after), before, sizeof(after));
+    femu_zns_check_page(c, buf, 0, 0x35);
+    femu_zns_check_page(c, buf, 4096, 0x76);
+}
+
+/*
+ * ZNS 1.4 Figure 19. Cross the boundary from the actual write pointer
+ * so the command has just one error. The last page then fits exactly.
+ */
+void femu_test_zns_write_errors(void *obj, void *data, QGuestAllocator *alloc)
+{
+    QFemu *femu = obj;
+    FemuCtrlState c = { 0 };
+    QTestState *qts = femu->dev.bus->qts;
+    NvmeRwCmd zero = { 0 };
+    uint64_t mem = guest_alloc(alloc, 3 * 4096);
+    uint64_t buf = QEMU_ALIGN_UP(mem, 4096);
+    uint64_t list = buf + 4096;
+    uint8_t report[192];
+
+    femu_enable_csi(&c, &femu->dev, alloc);
+    femu_create_io_queues(&c);
+    g_assert_cmphex(femu_get_log_csi(&c, NVME_LOG_CMD_EFFECTS, FEMU_CSI_ZONED,
+                                     buf, 4096, 0), ==, NVME_SUCCESS);
+    g_assert_cmphex(qtest_readl(qts, buf + 1024 + 4 * NVME_CMD_WRITE) &
+                    NVME_CMD_EFF_CSUPP, ==, NVME_CMD_EFF_CSUPP);
+    g_assert_cmphex(qtest_readl(qts, buf + 1024 + 4 * NVME_CMD_WRITE_ZEROES),
+                    ==, 0);
+
+    /* The two zones have 4096 LBAs each, eight LBAs per page. */
+    femu_zone_report(&c, buf, report);
+    g_assert_cmpuint(ldq_le_p(report + 64 + 8), ==, 4096);
+    g_assert_cmpuint(ldq_le_p(report + 128 + 16), ==, 4096);
+    qtest_memset(qts, buf, 0x35, 4096);
+    g_assert_cmphex(femu_rw(&c, NVME_CMD_WRITE, 0, buf), ==, NVME_SUCCESS);
+    qtest_memset(qts, buf, 0x76, 4096);
+    g_assert_cmphex(femu_rw(&c, NVME_CMD_WRITE, 4096, buf), ==, NVME_SUCCESS);
+    femu_zone_report(&c, buf, report);
+    for (int i = 0; i < 2; i++) {
+        g_assert_cmpint(femu_zr_state(report, i), ==,
+                        NVME_ZONE_STATE_IMPLICITLY_OPEN);
+        g_assert_cmpuint(ldq_le_p(report + 64 + 64 * i + 24), ==, 4096 * i + 8);
+    }
+
+    qtest_memset(qts, buf, 0xad, 4096);
+    g_assert_cmphex(FEMU_SC(femu_rw(&c, NVME_CMD_WRITE, 0, buf)), ==,
+                    NVME_ZONE_INVALID_WRITE);
+    femu_zns_unchanged(&c, buf, report);
+    femu_zns_check_page(&c, buf, 8, 0);
+
+    /* Write Zeroes at a valid pointer is unsupported for this CSI. */
+    zero.opcode = NVME_CMD_WRITE_ZEROES;
+    zero.nsid = cpu_to_le32(1);
+    zero.slba = cpu_to_le64(8);
+    zero.nlb = cpu_to_le16(7);
+    g_assert_cmphex(femu_io(&c, (NvmeCmd *)&zero), ==, NVME_INVALID_OPCODE);
+    femu_zns_unchanged(&c, buf, report);
+    femu_zns_check_page(&c, buf, 8, 0);
+
+    qtest_memset(qts, buf, 0x42, 4096);
+    for (int page = 1; page < 511; page += 32) {
+        g_assert_cmphex(femu_write_pages(&c, page, MIN(32, 511 - page),
+                                         buf, list), ==, NVME_SUCCESS);
+    }
+    femu_zone_report(&c, buf, report);
+    g_assert_cmpint(femu_zr_state(report, 0), ==,
+                    NVME_ZONE_STATE_IMPLICITLY_OPEN);
+    g_assert_cmpuint(ldq_le_p(report + 64 + 24), ==, 4088);
+    g_assert_cmpuint(ldq_le_p(report + 128 + 24), ==, 4104);
+    qtest_memset(qts, buf, 0xad, 4096);
+    g_assert_cmphex(FEMU_SC(femu_write_pages(&c, 511, 2, buf, list)), ==,
+                    NVME_ZONE_BOUNDARY_ERROR);
+    femu_zns_unchanged(&c, buf, report);
+    femu_zns_check_page(&c, buf, 4080, 0x42);
+    femu_zns_check_page(&c, buf, 4088, 0);
+
+    qtest_memset(qts, buf, 0x58, 4096);
+    g_assert_cmphex(femu_rw(&c, NVME_CMD_WRITE, 4088, buf), ==, NVME_SUCCESS);
+    femu_zone_report(&c, buf, report);
+    g_assert_cmpint(femu_zr_state(report, 0), ==, NVME_ZONE_STATE_FULL);
+    g_assert_cmphex(ldq_le_p(report + 64 + 24), ==, UINT64_MAX);
+    qtest_memset(qts, buf, 0xad, 4096);
+    g_assert_cmphex(FEMU_SC(femu_rw(&c, NVME_CMD_WRITE, 0, buf)), ==,
+                    NVME_ZONE_FULL);
+    femu_zns_unchanged(&c, buf, report);
+    femu_zns_check_page(&c, buf, 4088, 0x58);
+
+    guest_free(alloc, mem);
+    femu_queue_free(&c, &c.io);
+    femu_disable(&c);
+    qos_invalidate_command_line();
+}
+
 #define FEMU_ZONE_BOUNDARY_ERROR    0x1b8   /* command specific */
 
 /* Compare reads a zone, so it may not run across a zone boundary either */

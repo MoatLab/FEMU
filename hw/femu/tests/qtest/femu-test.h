@@ -1647,6 +1647,7 @@ void femu_test_zone_report_unlocked(void *obj, void *data,
                                     QGuestAllocator *alloc);
 void femu_test_zone_reset_inflight(void *obj, void *data,
                                    QGuestAllocator *alloc);
+void femu_test_zns_write_errors(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_zoned_compare(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_zone_change_notice(void *obj, void *data,
                                   QGuestAllocator *alloc);
