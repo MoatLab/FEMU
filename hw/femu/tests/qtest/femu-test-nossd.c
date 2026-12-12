@@ -12467,8 +12467,9 @@ static uint16_t femu_dpt_qio(FemuDpt *t, FemuQueue *q, NvmeCmd *cmd,
  * FEMU polls the queues, so its SQ EventIdx is one behind the tail and the
  * host never has to write the register; each sweep publishes it. With no
  * MSI or MSI-X, as here, the CQ EventIdx is the head that the controller
- * read when it posted the last entry. The host took that entry after, so
- * the value is one behind its head, and the pin gets a write per entry.
+ * sampled after posting the last entry. The host may already have
+ * advanced the shadow head by then. With one outstanding command the
+ * controller can observe only the previous head or the current one.
  */
 static void femu_dpt_ei_is(FemuDpt *t, FemuDptEi *e, FemuQueue *q)
 {
@@ -12478,8 +12479,13 @@ static void femu_dpt_ei_is(FemuDpt *t, FemuDptEi *e, FemuQueue *q)
     uint32_t want_cq = (q->cq_head + FEMU_QSIZE - 1) % FEMU_QSIZE;
     int waited = 0;
 
-    while (qtest_readl(t->qts, sq_ei) != want_sq ||
-           qtest_readl(t->qts, cq_ei) != want_cq) {
+    for (;;) {
+        uint32_t sq = qtest_readl(t->qts, sq_ei);
+        uint32_t cq = qtest_readl(t->qts, cq_ei);
+
+        if (sq == want_sq && (cq == want_cq || cq == q->cq_head)) {
+            return;
+        }
         g_assert_cmpint(waited, <, FEMU_POLL_LIMIT_MS);
         g_usleep(1000);
         waited++;
