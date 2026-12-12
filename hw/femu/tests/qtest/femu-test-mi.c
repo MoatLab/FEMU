@@ -34,18 +34,18 @@ typedef struct MiRig {
  * Slot 4: mi0, nvme_mi=on with firmware slots. Slot 5: mioff, nvme_mi
  * off. Slots 6 and 7: ms0 and ms1, two controllers of one femu-subsys.
  */
-static void mi_start(MiRig *t)
+static void mi_start_opts(MiRig *t, const char *opts)
 {
-    t->qts = qtest_init(
+    t->qts = qtest_initf(
         "-machine pc -m 256M "
         "-device femu,id=mi0,addr=04.0,femu_mode=1,devsz_mb=16,nvme_mi=on,"
-        "fw_slots=3 "
+        "fw_slots=3%s "
         "-device femu,id=mioff,addr=05.0,femu_mode=1,devsz_mb=16 "
         "-device femu-subsys,id=msub,nqn=msub "
         "-device femu,id=ms0,addr=06.0,femu_mode=1,devsz_mb=16,subsys=msub,"
         "nvme_mi=on "
         "-device femu,id=ms1,addr=07.0,femu_mode=1,devsz_mb=16,subsys=msub,"
-        "nvme_mi=on");
+        "nvme_mi=on", opts);
     pc_alloc_init(&t->al, t->qts, ALLOC_NO_FLAGS);
     t->bus = qpci_new_pc(t->qts, &t->al);
     for (int i = 0; i < 4; i++) {
@@ -55,6 +55,11 @@ static void mi_start(MiRig *t)
     }
     t->buf = guest_alloc(&t->al, 3 * 4096);
     t->buf = QEMU_ALIGN_UP(t->buf, 4096);
+}
+
+static void mi_start(MiRig *t)
+{
+    mi_start_opts(t, "");
 }
 
 static void mi_stop(MiRig *t)
@@ -989,6 +994,54 @@ static void mi_nac_set(MiRig *t, int i, int nctrl)
         g_assert_cmphex(lduw_le_p(&d[16 * k + 9]) & (1 << 6), ==, 1 << 6);
     }
     g_assert_cmphex(mi_ccs(t, i) & (1 << 6), ==, 1 << 6);
+}
+
+/* Check Identify FR and the NAC and FA bits in all three MI views. */
+static void mi_flr_check(MiRig *t, const char *fr, uint16_t want)
+{
+    uint8_t d[255 * 16];
+    const uint16_t mask = 1u << 6 | 1u << 7;
+
+    g_assert_cmphex(femu_identify(&t->c[0], 0, 1, 0, t->buf), ==, 0);
+    qtest_memread(t->qts, t->buf + 64, d, 8);
+    g_assert_cmpmem(d, 8, fr, 8);
+    g_assert_cmpint(mi_chsp(t, 0, MI_ALL, 0, d), ==, 1);
+    g_assert_cmphex(lduw_le_p(&d[2]) & mask, ==, want);
+    g_assert_cmphex(lduw_le_p(&d[9]) & mask, ==, want);
+    g_assert_cmphex(mi_ccs(t, 0) & mask, ==, want);
+    mi_nac_set(t, 2, 2);
+}
+
+/*
+ * An FLR that activates firmware must preserve FA from the CC.EN reset.
+ * An FLR without activation clears FA, even when CC.EN is already zero.
+ * The other subsystem retains NAC throughout.
+ */
+void femu_test_mi_flr(void *obj, void *data, QGuestAllocator *alloc)
+{
+    MiRig t = { 0 };
+    FemuCtrlState *c = &t.c[0];
+
+    mi_start_opts(&t, ",ocp=on");
+    mi_clear(&t, 0, 1);
+    mi_clear(&t, 2, 2);
+    g_assert_cmphex(femu_format(c, 1, 0, 0), ==, NVME_SUCCESS);
+    g_assert_cmphex(femu_format(&t.c[2], 1, 0, 0), ==, NVME_SUCCESS);
+    mi_nac_set(&t, 0, 1);
+    mi_nac_set(&t, 2, 2);
+
+    mi_fw_load(&t, c, "MI-FLR-2");
+    femu_flr_reenable(c, true);
+    mi_flr_check(&t, "MI-FLR-2", 1u << 7);
+    femu_flr_reenable(c, true);
+    mi_flr_check(&t, "MI-FLR-2", 0);
+
+    /* Activate on CC.EN 1 to 0, then issue FLR before enabling again. */
+    mi_fw_load(&t, c, "MI-FLR-3");
+    qpci_io_writel(c->pdev, c->bar, 0x14, 0);
+    femu_flr_reenable(c, false);
+    mi_flr_check(&t, "MI-FLR-3", 0);
+    mi_stop(&t);
 }
 
 /*

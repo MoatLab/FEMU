@@ -155,7 +155,8 @@ Supported and Effects log (13h) lists opcodes 00h to 05h.
 ## Tests
 
 The qtests `mi-caps`, `mi-header`, `mi-vpd`, `mi-health`, `mi-reset`,
-`mi-subsys`, `mi-read-ds`, `mi-nac` and `mi-wear` cover these
-rules. The wear test checks the effect of Zone Reset on both sets of
+`mi-flr`, `mi-subsys`, `mi-read-ds`, `mi-nac` and `mi-wear` cover these
+rules. The FLR test checks firmware activation and a reset with CC.EN
+already zero. The wear test checks the effect of Zone Reset on both sets of
 health change flags. The FRU test parses the image and compares it to
 Identify.
