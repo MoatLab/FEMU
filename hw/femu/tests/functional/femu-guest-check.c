@@ -14,6 +14,7 @@
  *   nossd, bbssd: dev serial queues data
  *   fdp:          dev serial queues fdp data
  *   zns:          dev serial queues zone
+ *   zns-cap-*:    dev serial queues zone and two sets of zone reports
  *   kv:           kvdev serial irq kv
  *
  * Built static on the host (gcc -static), so the initramfs needs no
@@ -22,6 +23,7 @@
 
 #define _GNU_SOURCE
 #include <dirent.h>
+#include <endian.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -526,7 +528,7 @@ static int io_cmd(int fd, uint8_t opc, uint64_t slba, void *data,
  * back, and a passthru write into it fails with Zone Is Full. The block
  * layer of Linux 6.10 and later stops a plain write to a Full zone
  * before the device sees it, so passthru is the one way to test the
- * device. The host checks one Full zone.
+ * device. The reduced-capacity tests also finish zone 2.
  */
 static int zone_fill(int fd, struct blk_zone *z0)
 {
@@ -578,12 +580,84 @@ static int zone_fill(int fd, struct blk_zone *z0)
     return 0;
 }
 
+/* Linux reports 512-byte sectors even on a namespace with 4 KiB LBAs. */
+#define ZONE_SECTORS 8192
+#define CAP_SECTORS  6144
+
+static int zone_geometry(int fd, int expected_lba)
+{
+    unsigned int nr;
+    int lba;
+
+    if (strcmp(g_serial, "vZNSSD0") || ioctl(fd, NVME_IOCTL_ID) != 1 ||
+        ioctl(fd, BLKSSZGET, &lba) || lba != expected_lba ||
+        g_size != 64 * 1024 * 1024 || ioctl(fd, BLKGETNRZONES, &nr) ||
+        nr != 16) {
+        return fail("zone", "namespace-geometry");
+    }
+    for (unsigned int i = 0; i < nr; i++) {
+        struct blk_zone z;
+        uint32_t flags;
+
+        if (!zone_at(fd, i * ZONE_SECTORS, &z, &flags) ||
+            !(flags & BLK_ZONE_REP_CAPACITY) || z.start != i * ZONE_SECTORS ||
+            z.len != ZONE_SECTORS || z.capacity != CAP_SECTORS ||
+            z.cond != BLK_ZONE_COND_EMPTY || z.wp != z.start) {
+            return fail("zone", "initial-geometry");
+        }
+    }
+    return 0;
+}
+
+/* Keep the two reports separate. Linux synthesizes the WP of a Full zone. */
+static int zone_finish_reports(int fd)
+{
+    struct blk_zone_range range = {
+        .sector = 2 * ZONE_SECTORS, .nr_sectors = ZONE_SECTORS,
+    };
+    off_t base = range.sector * 512;
+    uint64_t raw[BLK / 8] __attribute__((aligned(BLK))) = { 0 };
+    int err = zone_write_n(fd, base, 1, 5);
+
+    if (err) {
+        errno = -err;
+        return fail("zone", "finish-write");
+    }
+    if (ioctl(fd, BLKFINISHZONE, &range)) {
+        return fail("zone", errno == ENOTTY || errno == EOPNOTSUPP ?
+                    "finish-unsupported" : "finish");
+    }
+    if (zone_verify_n(fd, base, 1, 5)) {
+        return fail("zone", "finish-prefix");
+    }
+    /* Zone Management Receive, Report Zones. CDW12 counts dwords. */
+    if (io_cmd(fd, 0x7a, 0, raw, BLK, 4, 0, 0) || le64toh(raw[0]) != 16) {
+        return fail("zone", "raw-report");
+    }
+    for (unsigned int i = 1; i <= 3; i++) {
+        const uint64_t *d = raw + (i + 1) * 8; /* 64-byte header and entries */
+        struct blk_zone z;
+        uint32_t flags;
+
+        if (!zone_at(fd, i * ZONE_SECTORS, &z, &flags)) {
+            return fail("zone", "linux-report");
+        }
+        printf("FEMU-ZONE linux %u %u %u %llu %llu %llu %llu\n",
+               i, flags & BLK_ZONE_REP_CAPACITY, z.cond, z.start, z.len,
+               z.capacity, z.wp);
+        printf("FEMU-ZONE raw %u %u %" PRIu64 " %" PRIu64 " %" PRIu64 "\n",
+               i, (unsigned int)(le64toh(d[0]) >> 12) & 15,
+               le64toh(d[2]), le64toh(d[1]), le64toh(d[3]));
+    }
+    return 0;
+}
+
 /*
  * Zone 0: sequential writes move the write pointer, the data reads back,
  * a reset moves the pointer back, and a second epoch writes again. Then
  * zone 1 is written to its capacity (zone_fill).
  */
-static int check_zone(void)
+static int check_zone(int expected_lba)
 {
     char buf[32];
     struct blk_zone z;
@@ -598,6 +672,9 @@ static int check_zone(void)
         strcmp(buf, "host-managed")) {
         errno = 0;
         return fail("zone", "not-host-managed");
+    }
+    if (expected_lba && zone_geometry(fd, expected_lba)) {
+        return 1;
     }
     if (!zone0(fd, &z)) {
         return fail("zone", "report");
@@ -631,7 +708,7 @@ static int check_zone(void)
         errno = -err;
         return fail("zone", "rewrite");
     }
-    if (zone_fill(fd, &z)) {
+    if (zone_fill(fd, &z) || (expected_lba && zone_finish_reports(fd))) {
         return 1;
     }
     close(fd);
@@ -865,7 +942,13 @@ int main(int argc, char **argv)
         return 1;
     }
     if (!strcmp(g_mode, "zns")) {
-        return check_zone();
+        return check_zone(0);
+    }
+    if (!strcmp(g_mode, "zns-cap-512")) {
+        return check_zone(512);
+    }
+    if (!strcmp(g_mode, "zns-cap-4096")) {
+        return check_zone(4096);
     }
     if (!strcmp(g_mode, "fdp") && check_fdp()) {
         return 1;

@@ -48,6 +48,11 @@ MODES = {
                checks=['kvdev', 'serial', 'irq', 'kv']),
 }
 
+for lba, index in ((512, 0), (4096, 3)):
+    MODES[f'zns-cap-{lba}'] = dict(
+        MODES['zns'], full=2, lba=lba, size=64 * MIB,
+        dev=f'femu_mode=3,devsz_mb=64,zns_zone_cap=3M,lba_index={index}')
+
 BAD = (b'Kernel panic', b'Call Trace', b'BUG:', b'Oops')
 DEADLINE = 240
 
@@ -161,6 +166,8 @@ class FemuGuest(QemuSystemTest):
         ns = None
         if name == 'bbssd':
             ns = self.query_ns(vm, kind='lines', limit=4096)
+        elif 'lba' in m:
+            ns = self.query_ns(vm, kind='zones', limit=16)
         elif name in ('zns', 'fdp'):
             ns = self.query_ns(vm)
         vm.shutdown()
@@ -218,6 +225,43 @@ class FemuGuest(QemuSystemTest):
             self.assertEqual(ns['zone-counts']['full'], m['full'],
                              'Full zones differ')
 
+        if 'lba' in m:
+            self.check_zone_reports(m['lba'], text, ns)
+
+    def check_zone_reports(self, lba, text, ns):
+        """Linux uses sectors. Report Zones and query-femu use LBAs."""
+        stride = 4 * MIB // lba
+        cap = 3 * MIB // lba
+        self.assertEqual(ns['nsid'], 1)
+        self.assertEqual(ns['lba-size'], lba)
+        self.assertEqual(ns['zone-size'], stride)
+        self.assertEqual(ns['zone-capacity'], cap)
+        self.assertEqual(ns['zone-counts']['total'], 16)
+        self.assertEqual(len(ns['zones']), 16)
+        reports = [t for t in text if t.startswith('FEMU-ZONE ')]
+        expected = []
+        for i in (1, 2, 3):
+            full = i in (1, 2)
+            cond = 14 if full else 1
+            # Linux reports the length endpoint, even with a smaller cap.
+            sector = i * 8192
+            wp = sector + 8192 if full else sector
+            expected.append(f'FEMU-ZONE linux {i} 1 {cond} {sector} '
+                            f'8192 6144 {wp}')
+            start = i * stride
+            raw_wp = (1 << 64) - 1 if full else start
+            expected.append(f'FEMU-ZONE raw {i} {cond} {start} {cap} {raw_wp}')
+            zone = ns['zones'][i]
+            self.assertEqual(zone['index'], i)
+            self.assertEqual(zone['start-lba'], start)
+            self.assertEqual(zone['capacity'], cap)
+            self.assertEqual(zone['state'], 'full' if full else 'empty')
+            if full:
+                self.assertNotIn('write-pointer', zone)
+            else:
+                self.assertEqual(zone['write-pointer'], start)
+        self.assertEqual(reports, expected)
+
     def expected_size(self, name, ns):
         if name != 'zns':
             return MODES[name]['size']
@@ -235,6 +279,8 @@ class FemuGuest(QemuSystemTest):
 
     def test_zns(self):
         self.check_mode('zns')
+        self.check_mode('zns-cap-512')
+        self.check_mode('zns-cap-4096')
 
     def test_kv(self):
         self.check_mode('kv')

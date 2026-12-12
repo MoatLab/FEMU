@@ -262,7 +262,7 @@ MSI-X queues, and block-layer I/O.
  build-guest-kernel.sh     pinned 6.12 tinyconfig + tests/functional/guest.config
  build-guest-initramfs.sh  busybox, femu-guest-check (static), /init
         |
- test_x86_64_femu_guest.py  one VM per mode, -smp 2, 512 MiB
+ test_x86_64_femu_guest.py  seven boots across five modes, -smp 2, 512 MiB
         |
  guest: FEMU-READY, FEMU-CHECK <name> ok|fail, FEMU-DMESG <NVMe error>,
         FEMU-DONE rc=N
@@ -271,7 +271,8 @@ MSI-X queues, and block-layer I/O.
         bbssd: GC count > 0 and
         valid pages equal the namespace pages;
         FDP: GC count > 0, 4 handles, handle 1 has 4096 host bytes;
-        ZNS: one Full zone; then QMP quit
+        ZNS: one Full zone by default, two at reduced capacity
+        QMP quit
 ```
 
 The checks of each mode:
@@ -282,6 +283,14 @@ The checks of each mode:
 | FDP | as NoSSD, after the FDP check: Identify FDP support, the FDP feature on, RUH Status with 4 handles, and one write placed on handle 1 that lowers only that handle's RUAMW |
 | ZNS | as above, then zone 0: reset, write, write pointer, read back, reset, rewrite; then zone 1 written to its capacity: Full, read back, a write into it fails |
 | KV | generic node `/dev/ng0n1`, serial, MSI-X, Store, Retrieve, Delete, then Retrieve gives 87h |
+
+The ZNS test also boots two 64 MiB namespaces with 512-byte and
+4096-byte logical blocks. Each 4 MiB zone holds 3 MiB. The guest fills
+zone 1, writes one page to zone 2 and finishes it, then checks that
+zone 3 stayed empty. The host checks three views of each Full zone.
+Linux reports the write pointer at the end of the 4 MiB zone in
+512-byte sectors. NVMe Report Zones returns all ones. The QMP command
+`query-femu` omits the write pointer.
 
 The interrupt checks read the vector mode from
 `/sys/class/nvme/nvme0/device/msi_irqs/`. Linux 6.1 names MSI-X vectors
