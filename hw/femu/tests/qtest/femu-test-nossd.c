@@ -3393,7 +3393,7 @@ void femu_test_pci_pm(void *obj, void *data, QGuestAllocator *alloc)
 }
 
 /*
- * QEMU trace points (hw/femu/trace-events): QMP lists the nine femu_*
+ * QEMU trace points (hw/femu/trace-events): QMP lists the femu_*
  * events, one turns on, and commands still run with it on.
  */
 void femu_test_trace_events(void *obj, void *data,
@@ -3406,18 +3406,21 @@ void femu_test_trace_events(void *obj, void *data,
     QDict *rsp;
     QList *list;
     bool io = false;
+    bool zms = false;
     QListEntry *e;
 
     rsp = qtest_qmp(qts, "{'execute':'trace-event-get-state','arguments':"
                     "{'name':'femu_*'}}");
     list = qdict_get_qlist(rsp, "return");
-    g_assert_cmpuint(qlist_size(list), ==, 9);
+    g_assert_cmpuint(qlist_size(list), ==, 10);
     QLIST_FOREACH_ENTRY(list, e) {
         QDict *ev = qobject_to(QDict, qlist_entry_obj(e));
 
         io |= !strcmp(qdict_get_str(ev, "name"), "femu_io_cmd");
+        zms |= !strcmp(qdict_get_str(ev, "name"), "femu_zms_cqe");
     }
     g_assert_true(io);
+    g_assert_true(zms);
     qobject_unref(rsp);
     qtest_qmp_assert_success(qts, "{'execute':'trace-event-set-state',"
                              "'arguments':{'name':'femu_admin_cmd',"

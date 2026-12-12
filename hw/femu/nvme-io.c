@@ -1192,6 +1192,15 @@ static void nvme_post_cqe(NvmeCQueue *cq, NvmeRequest *req)
     if (unlikely(qatomic_read(&n->iotrace_on)) && cq->cqid) {
         femu_iotrace_note(n, req, req->t_cqe);
     }
+    if (unlikely(req->cmd_opcode == NVME_CMD_ZONE_MGMT_SEND) && cq->cqid &&
+        req->ns && req->ns->csi == NVME_CSI_ZONED) {
+        const NvmeCmd *cmd = &req->cmd;
+        uint32_t dw13 = le32_to_cpu(cmd->cdw13);
+
+        trace_femu_zms_cqe(sq->sqid, le16_to_cpu(cqe->cid),
+                           le32_to_cpu(cmd->nsid), ldq_le_p(&cmd->cdw10),
+                           dw13 & 0xff, !!(dw13 & 0x100), req->status);
+    }
     /* OCP latency monitor: SQ fetch to CQE write, I/O queues only */
     if (unlikely(n->ocp) && cq->cqid) {
         femu_ocp_lat_note(n, req, req->t_cqe);

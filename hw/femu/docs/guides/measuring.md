@@ -260,6 +260,25 @@ tracing: no NSID and no submit time.
 `femu-trace2fio.py` turns the trace into an fio I/O log and a shape
 report. See [trace replay and I/O shapes](trace-replay.md).
 
+### Zone management completions
+
+The CSV records Zone Management Send as opcode `0x79`. To see which
+action completed, add `-trace femu_zms_cqe -D zones.log` to the QEMU
+command line with the log backend. This event covers I/O completions
+with a zoned namespace. It leaves the CSV format unchanged.
+
+For example, `sq 1 cid 747 nsid 1 slba 32768 action 0x2 all 0 status 0x0`
+records a successful Finish on one zone. The action is the low byte of
+command dword 13. Close is 1, Finish is 2, Open is 3 and Reset is 4.
+The `all` field gives the Select All bit. The event reports the submitted
+SLBA even when Select All makes it irrelevant. A failed command carries
+its NVMe status including DNR.
+
+Match the submission queue, command ID and namespace to the corresponding
+CSV completion. Command IDs can recur, so keep the order of repeated
+IDs within each queue. A zone that fills on a Write or Zone Append has
+no separate Finish command.
+
 ## Timed actions (events_file)
 
 `events_file=PATH` gives the controller a list of actions at fixed times,
