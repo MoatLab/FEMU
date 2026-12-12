@@ -3418,6 +3418,7 @@ static void femu_register_nodes(void)
     qos_add_test("spdm-nvme-coexist", "femu", femu_test_spdm_nvme_coexist,
                  NULL);
     qos_add_test("spdm-nvme-reset", "femu", femu_test_spdm_nvme_reset, NULL);
+    qos_add_test("spdm-nvme-flr", "femu", femu_test_spdm_nvme_flr, NULL);
     qos_add_test("spdm-nvme-reset-failure", "femu",
                  femu_test_spdm_nvme_reset_fail, NULL);
     qos_add_test("spdm-nvme-exchange", "femu", femu_test_spdm_nvme_exchange,

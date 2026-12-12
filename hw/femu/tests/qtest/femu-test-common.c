@@ -207,6 +207,39 @@ void femu_disable(FemuCtrlState *c)
     qpci_iounmap(c->pdev, c->bar);
 }
 
+/*
+ * FLR on a controller with only the admin queue pair allocated by the
+ * test. Let the PCI reset path handle CC.EN. Re-enable PCI memory
+ * decoding before checking the registers and creating new queues.
+ */
+void femu_flr_reenable(FemuCtrlState *c, bool enabled)
+{
+    QPCIDevice *pdev = c->pdev;
+    QGuestAllocator *alloc = c->alloc;
+    uint8_t cap = qpci_find_capability(pdev, PCI_CAP_ID_EXP, 0);
+    uint16_t ctl;
+
+    g_assert_cmphex(cap, !=, 0);
+    g_assert_cmphex(qpci_config_readl(pdev, cap + PCI_EXP_DEVCAP) &
+                    PCI_EXP_DEVCAP_FLR, !=, 0);
+    g_assert_cmphex(qpci_io_readl(pdev, c->bar, 0x14) & 1, ==, enabled);
+    g_assert_cmphex(qpci_io_readl(pdev, c->bar, 0x1c) & 1, ==, enabled);
+    ctl = qpci_config_readw(pdev, cap + PCI_EXP_DEVCTL);
+    qpci_config_writew(pdev, cap + PCI_EXP_DEVCTL,
+                       ctl | PCI_EXP_DEVCTL_BCR_FLR);
+    qpci_iounmap(pdev, c->bar);
+    femu_queue_free(c, &c->admin);
+
+    qpci_device_enable(pdev);
+    c->bar = qpci_iomap(pdev, 0, NULL);
+    g_assert_cmphex(qpci_io_readl(pdev, c->bar, 0x14), ==, 0);
+    g_assert_cmphex(qpci_io_readl(pdev, c->bar, 0x1c), ==, 0);
+    g_assert_cmphex(qpci_io_readl(pdev, c->bar, 0x24), ==, 0);
+    qpci_iounmap(pdev, c->bar);
+    memset(c, 0, sizeof(*c));
+    femu_enable(c, pdev, alloc);
+}
+
 /* one I/O queue pair with interrupts left off: completions are polled */
 void femu_create_io_queues(FemuCtrlState *c)
 {

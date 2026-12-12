@@ -493,6 +493,7 @@ void femu_enable(FemuCtrlState *c, QPCIDevice *pdev, QGuestAllocator *alloc);
 void femu_enable_csi(FemuCtrlState *c, QPCIDevice *pdev,
                      QGuestAllocator *alloc);
 void femu_disable(FemuCtrlState *c);
+void femu_flr_reenable(FemuCtrlState *c, bool enabled);
 void femu_create_io_queues(FemuCtrlState *c);
 uint16_t femu_rw(FemuCtrlState *c, uint8_t opcode, uint64_t slba,
                  uint64_t data);
@@ -1989,6 +1990,7 @@ void femu_test_spdm_nvme_framing(void *obj, void *data,
 void femu_test_spdm_nvme_coexist(void *obj, void *data,
                                  QGuestAllocator *alloc);
 void femu_test_spdm_nvme_reset(void *obj, void *data, QGuestAllocator *alloc);
+void femu_test_spdm_nvme_flr(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_mi_caps(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_mi_header(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_mi_vpd(void *obj, void *data, QGuestAllocator *alloc);

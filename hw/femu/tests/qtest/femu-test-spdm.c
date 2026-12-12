@@ -1366,19 +1366,19 @@ typedef struct SpNvme {
  * A pc machine with four controllers at slots 4 to 7: spdm_trans=nvme
  * alone, with x-opal, with kpio, and one with no SPDM.
  */
-static void sp_nvme_start(SpNvme *t, SpFake **f)
+static void sp_nvme_start_opts(SpNvme *t, SpFake **f, const char *opts)
 {
     t->qts = qtest_initf(
         "-machine pc -m 256M "
         "-device femu,id=sp0,addr=04.0,femu_mode=1,devsz_mb=16,spdm_port=%u,"
         "spdm_trans=nvme,x-spdm-timeout-ms=%d,buffer_size=16,vwc=1,"
-        "power_loss=on "
+        "power_loss=on%s "
         "-device femu,addr=05.0,femu_mode=2,devsz_mb=16,x-opal=on,"
         "spdm_port=%u,spdm_trans=nvme "
         "-device femu,addr=06.0,femu_mode=2,devsz_mb=16,kpio=on,"
         "serial=sp-kpio,spdm_port=%u,spdm_trans=nvme "
         "-device femu,addr=07.0,femu_mode=1,devsz_mb=16",
-        f[0]->port, SP_TIMEOUT_MS, f[1]->port, f[2]->port);
+        f[0]->port, SP_TIMEOUT_MS, opts, f[1]->port, f[2]->port);
     pc_alloc_init(&t->al, t->qts, ALLOC_NO_FLAGS);
     t->bus = qpci_new_pc(t->qts, &t->al);
     for (int i = 0; i < 4; i++) {
@@ -1388,6 +1388,11 @@ static void sp_nvme_start(SpNvme *t, SpFake **f)
     }
     t->buf = guest_alloc(&t->al, 3 * 4096);
     t->buf = QEMU_ALIGN_UP(t->buf, 4096);
+}
+
+static void sp_nvme_start(SpNvme *t, SpFake **f)
+{
+    sp_nvme_start_opts(t, f, "");
 }
 
 static void sp_nvme_stop(SpNvme *t)
@@ -1650,6 +1655,42 @@ void femu_test_spdm_nvme_reset(void *obj, void *data, QGuestAllocator *alloc)
     qpci_free_pc(t.bus);
     alloc_destroy(&t.al);
     qtest_quit(t.qts);
+    for (int i = 0; i < 3; i++) {
+        sp_fake_free(f[i]);
+    }
+}
+
+/*
+ * FLR reaches both the PCI and controller reset hooks. The two hooks
+ * must send just one GET_VERSION on CID 3 and none on the idle CIDs.
+ * A second FLR without traffic leaves every count unchanged.
+ */
+void femu_test_spdm_nvme_flr(void *obj, void *data, QGuestAllocator *alloc)
+{
+    SpFake *f[3] = { sp_fake_new(), sp_fake_new(), sp_fake_new() };
+    SpNvme t = { 0 };
+
+    sp_set(f[0], &f[0]->max_cid, 3);
+    sp_nvme_start_opts(&t, f, ",ocp=on");
+    for (int cid = 0; cid < 4; cid++) {
+        g_assert_cmpint(sp_get(f[0], &f[0]->cid_versions[cid]), ==, 1);
+    }
+    g_assert_cmpint(sp_nvme_msg(&t, 0, 3, 0xe4), ==, 1);
+    g_assert_cmpint(sp_nvme_msg(&t, 1, 0, 0xe4), ==, 1);
+    for (int i = 0; i < 2; i++) {
+        femu_flr_reenable(&t.c[0], true);
+        for (int cid = 0; cid < 4; cid++) {
+            g_assert_cmpint(sp_get(f[0], &f[0]->cid_versions[cid]), ==,
+                            cid == 3 ? 2 : 1);
+        }
+        g_assert_cmpint(sp_get(f[0], &f[0]->session), ==, 0);
+        g_assert_cmpint(sp_get(f[1], &f[1]->versions), ==, 1);
+        g_assert_cmpint(sp_nvme_msg(&t, 1, 0, 0x81), ==, 1);
+    }
+    g_assert_cmpint(sp_nvme_msg(&t, 0, 3, 0x81), ==, 0);
+    g_assert_cmpint(sp_get(f[0], &f[0]->accepts), ==, 1);
+    g_assert_cmpint(sp_get(f[1], &f[1]->accepts), ==, 1);
+    sp_nvme_stop(&t);
     for (int i = 0; i < 3; i++) {
         sp_fake_free(f[i]);
     }
