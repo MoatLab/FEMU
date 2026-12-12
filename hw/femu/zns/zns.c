@@ -2519,13 +2519,18 @@ static int zns_start_ctrl(FemuCtrl *n)
     }
 
     if (!n->zasl_bs) {
-        n->zasl = n->mdts;
+        /* Keep inheritance on the checked MDTS path, even for MDTS >= 20. */
+        n->zasl = 0;
     } else {
         if (n->zasl_bs < n->page_size) {
             femu_err("ZASL too small (%dB), must >= 1 page (4K)\n", n->zasl_bs);
             return -1;
         }
+        /* ZNS 1.4 Figure 51. A uint32_t cap gives at most 2^19 pages. */
         n->zasl = 31 - clz32(n->zasl_bs / n->page_size);
+        if (n->mdts && n->zasl > n->mdts) {
+            n->zasl = n->mdts;
+        }
     }
 
     return 0;

@@ -2436,14 +2436,14 @@ typedef struct FemuZoneDesc {
 
 /* Report Zones over every zone into @zd; returns the zone count. */
 static uint32_t femu_zone_report_all(FemuCtrlState *c, uint64_t buf,
-                                     FemuZoneDesc *zd)
+                                     uint32_t nsid, FemuZoneDesc *zd)
 {
     QTestState *qts = c->pdev->bus->qts;
     NvmeCmd cmd = { 0 };
     uint64_t nr;
 
     cmd.opcode = NVME_CMD_ZONE_MGMT_RECV;
-    cmd.nsid = cpu_to_le32(1);
+    cmd.nsid = cpu_to_le32(nsid);
     cmd.dptr.prp1 = cpu_to_le64(buf);
     cmd.cdw12 = cpu_to_le32(4096 / 4 - 1);
     g_assert_cmpint(femu_io(c, &cmd), ==, NVME_SUCCESS);
@@ -2488,7 +2488,7 @@ static void femu_query_zns_check(FemuCtrlState *c, uint64_t buf,
 {
     QTestState *qts = c->pdev->bus->qts;
     FemuZoneDesc zd[FEMU_ZQ_MAX_ZONES];
-    uint32_t nr = femu_zone_report_all(c, buf, zd);
+    uint32_t nr = femu_zone_report_all(c, buf, 1, zd);
     uint32_t seen[16] = { 0 };
     uint32_t next = 0;
     uint32_t got = 0;
@@ -2590,7 +2590,7 @@ void femu_test_query_zns(void *obj, void *data, QGuestAllocator *alloc)
     femu_create_io_queues(&c);
     qtest_memset(qts, buf, 0x3c, 4096);
 
-    nr = femu_zone_report_all(&c, rpt, zd);
+    nr = femu_zone_report_all(&c, rpt, 1, zd);
     g_assert_cmpuint(nr, >=, 6);
     zsze = zd[1].zslba - zd[0].zslba;
     ns = femu_query_ns(qts, "", &rsp);
@@ -3605,6 +3605,142 @@ void femu_test_log_contents_zoned(void *obj, void *data,
                     ==, 1);
     guest_free(alloc, buf);
     femu_disable(&c);
+}
+
+/* Only the append target can consume open or active resources. */
+static void femu_zasl_report(FemuCtrlState *c, uint64_t buf,
+                             const FemuZaslCase *t, uint64_t wp)
+{
+    FemuZoneDesc zd[FEMU_ZQ_MAX_ZONES];
+    uint32_t nr = femu_zone_report_all(c, buf, t->nsid, zd);
+
+    g_assert_cmpuint(nr, ==, 16);
+    for (uint32_t i = 0; i < nr; i++) {
+        g_assert_cmpuint(zd[i].zslba, ==, i * 1024 * t->lbas_per_page);
+        if (i == 1 && wp != zd[i].zslba) {
+            g_assert_cmpuint(zd[i].zs, ==, NVME_ZONE_STATE_IMPLICITLY_OPEN);
+            g_assert_cmpuint(zd[i].wp, ==, wp);
+        } else {
+            g_assert_cmpuint(zd[i].zs, ==, NVME_ZONE_STATE_EMPTY);
+            g_assert_cmpuint(zd[i].wp, ==, zd[i].zslba);
+        }
+    }
+}
+
+/* Each namespace has sixteen 4 MiB zones. Use zone 1 for a nonzero LBA. */
+static uint16_t femu_zasl_io(FemuCtrlState *c, const FemuZaslCase *t,
+                             uint64_t buf, uint8_t op, unsigned nlb,
+                             uint32_t lba)
+{
+    NvmeCmd cmd = { 0 };
+    unsigned pages = DIV_ROUND_UP(nlb, t->lbas_per_page);
+    uint64_t slot = c->io.cq_addr + c->io.cq_head * sizeof(NvmeCqe);
+    uint32_t start = 1024 * t->lbas_per_page;
+    uint16_t want = c->cid;
+    uint16_t got;
+    uint16_t status;
+
+    cmd.opcode = op;
+    cmd.nsid = cpu_to_le32(t->nsid);
+    cmd.cdw10 = cpu_to_le32(op == NVME_CMD_ZONE_APPEND ? start : lba);
+    cmd.cdw12 = cpu_to_le32(nlb - 1);
+    femu_g1_prps_at(c, &cmd, buf, pages, buf + pages * 4096,
+                    FEMU_G1_LIST_ENTS);
+    femu_submit(c, &c->io, &cmd);
+    status = femu_complete(c, &c->io, &got, NULL);
+    g_assert_cmpuint(got, ==, want);
+    if (op == NVME_CMD_ZONE_APPEND && status == NVME_SUCCESS) {
+        g_assert_cmpuint(qtest_readq(c->pdev->bus->qts, slot), ==, lba);
+    }
+    return FEMU_SC(status);
+}
+
+/*
+ * ZNS 1.4 Figure 51: zero inherits MDTS. Exercise a small append even
+ * when the inherited limit is too large to express in 32 bits.
+ */
+void femu_test_zasl(void *obj, void *data, QGuestAllocator *alloc)
+{
+    QFemu *femu = obj;
+    QTestState *qts = femu->dev.bus->qts;
+    FemuCtrlState c = { 0 };
+    const FemuZaslCase *t = data;
+    unsigned limit = t->zasl ? t->zasl : t->mdts;
+    unsigned pages = limit <= 5 ? 1u << limit : 2;
+    unsigned unit = t->lbas_per_page;
+    unsigned nlb = pages * unit;
+    uint32_t start = 1024 * unit;
+    uint32_t wp = start + nlb;
+    uint64_t mem = guest_alloc(alloc, (pages + 3) * 4096);
+    uint64_t buf = QEMU_ALIGN_UP(mem, 4096);
+
+    femu_enable_csi(&c, &femu->dev, alloc);
+    for (int i = 0; i < 2; i++) {
+        if (i) {
+            femu_disable(&c);
+            femu_enable_csi(&c, &femu->dev, alloc);
+        }
+        g_assert_cmpuint(femu_g1_mdts(&c, buf), ==, t->mdts);
+        qtest_memset(qts, buf, 0xff, 4096);
+        g_assert_cmphex(femu_identify(&c, 0, FEMU_CNS_CS_CTRL,
+                                     FEMU_CSI_ZONED << 24, buf), ==,
+                        NVME_SUCCESS);
+        g_assert_cmpuint(qtest_readb(qts, buf), ==, t->zasl);
+    }
+    femu_create_io_queues(&c);
+    if (limit <= 5) {
+        /* One LBA too many must leave an empty zone empty. */
+        qtest_memset(qts, buf, 0xb4, (pages + 1) * 4096);
+        g_assert_cmphex(femu_zasl_io(&c, t, buf, NVME_CMD_ZONE_APPEND,
+                                    nlb + 1, start), ==, NVME_INVALID_FIELD);
+        femu_zasl_report(&c, buf, t, start);
+    }
+    qtest_memset(qts, buf, 0x35, pages * 4096);
+    g_assert_cmphex(femu_zasl_io(&c, t, buf, NVME_CMD_ZONE_APPEND, nlb, start),
+                    ==, NVME_SUCCESS);
+    femu_zasl_report(&c, buf, t, wp);
+
+    if (limit <= 5) {
+        qtest_memset(qts, buf, 0xad, (pages + 1) * 4096);
+        g_assert_cmphex(femu_zasl_io(&c, t, buf, NVME_CMD_ZONE_APPEND,
+                                    nlb + unit, wp), ==, NVME_INVALID_FIELD);
+        femu_zasl_report(&c, buf, t, wp);
+        qtest_memset(qts, buf, 0xff, 4096);
+        g_assert_cmphex(femu_zasl_io(&c, t, buf, NVME_CMD_READ, unit, wp), ==,
+                        NVME_SUCCESS);
+        femu_g1_all(qts, buf, 4096, 0);
+    }
+    qtest_memset(qts, buf, 0, pages * 4096);
+    g_assert_cmphex(femu_zasl_io(&c, t, buf, NVME_CMD_READ, nlb, start), ==,
+                    NVME_SUCCESS);
+    femu_g1_all(qts, buf, pages * 4096, 0x35);
+    qtest_memset(qts, buf, 0x76, 4096);
+    g_assert_cmphex(femu_zasl_io(&c, t, buf, NVME_CMD_ZONE_APPEND, unit, wp),
+                    ==, NVME_SUCCESS);
+    qtest_memset(qts, buf, 0, 4096);
+    g_assert_cmphex(femu_zasl_io(&c, t, buf, NVME_CMD_READ, unit, wp), ==,
+                    NVME_SUCCESS);
+    femu_g1_all(qts, buf, 4096, 0x76);
+    wp += unit;
+    femu_zasl_report(&c, buf, t, wp);
+    if (t->zasl == 1 && t->mdts != 1) {
+        /* The 8 KiB append cap must still allow a 12 KiB Write. */
+        qtest_memset(qts, buf, 0x41, 3 * 4096);
+        g_assert_cmphex(femu_zasl_io(&c, t, buf, NVME_CMD_WRITE, 3 * unit, wp),
+                        ==, NVME_SUCCESS);
+        femu_zasl_report(&c, buf, t, wp + 3 * unit);
+        if (t->nsid == 2) {
+            FemuZaslCase nvm = *t;
+
+            nvm.nsid = 1;
+            g_assert_cmphex(femu_zasl_io(&c, &nvm, buf, NVME_CMD_WRITE,
+                                        3 * unit, 0), ==, NVME_SUCCESS);
+        }
+    }
+    guest_free(alloc, mem);
+    femu_queue_free(&c, &c.io);
+    femu_disable(&c);
+    qos_invalidate_command_line();
 }
 
 /* ZASL 0 means the append limit is MDTS, and MDTS 0 means there is none */

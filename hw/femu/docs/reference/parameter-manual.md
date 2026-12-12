@@ -197,7 +197,8 @@ Interactions:
   commands. Flush is always accepted and drains the bbssd write buffer even
   with `vwc=0`, though Linux sends no Flush to a controller that advertises
   no cache.
-- With ZNS, `mdts` also caps Zone Append when `zns_zasl_bs=0`.
+- With ZNS, a nonzero `mdts` also caps Zone Append. Values 0 and 4096
+  of `zns_zasl_bs` both select the controller transfer limit.
 - With `nlbaf` 8 or more, one Read or Write of 65536 blocks of 64 KiB
   moves 4 GiB. The data path refuses a transfer of 4 GiB or more. So at
   realize, `mdts=0` or an `mdts` with a limit of 4 GiB or more becomes
@@ -491,7 +492,7 @@ Reference: [ZNS](properties.md#zns). Design: [ZNS](../design/zns.md).
 | `zns_rrl_sec` | seconds | 0 = no refresh; needs `zns_rzr_sec` | RRL: after it the controller refreshes an RZR zone and clears RZR |
 | `zns_max_open`, `zns_max_active` | zones | <= zone count, open <= active; 0 = no limit | Maximum Open and Active Resources |
 | `zns_num_wc` | write caches | <= zone count; 0 picks from `zns_max_open` | zone write caches |
-| `zns_zasl_bs` | bytes | power-of-two multiple of 4 KiB; 0 follows `mdts` | Zone Append size limit |
+| `zns_zasl_bs` | bytes | power-of-two multiple of 4 KiB, capped by nonzero `mdts`. 0 or 4096 follows `mdts` | Zone Append size limit |
 | `zns_zd_ext_size` | bytes | multiple of 64, up to 16320 | zone descriptor extension size |
 | `zns_num_conv_zones` | zones | capped at the zone count | leading conventional zones; Linux rejects them |
 | `zns_slc_zones` | zones | at most the sequential zones; needs a zoned namespace; not with `zns_flash_type=1` | leading sequential zones in SLC mode, with a smaller capacity |

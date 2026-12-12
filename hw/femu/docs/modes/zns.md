@@ -246,11 +246,12 @@ All of these are off by default.
   allows it and advertises OZCS bit 0, which tells the host it may issue
   one. Every zone the read spans must still be in a readable state.
 - **Zone Append size limit.** `zns_zasl_bs` (default 128 KiB) caps one Zone
-  Append, and must be a power-of-two multiple of 4 KiB, because Identify
-  reports the limit (ZASL) as a power-of-two count of 4 KiB pages; other
-  values are refused, not rounded down. 0 follows `mdts`. The host reads
-  ZASL to size its appends, and a larger append fails with Invalid Field in
-  Command.
+  Append. A nonzero `mdts` also caps the reported and enforced limit.
+  For example, `mdts=2` limits the default to 16 KiB. A nonzero setting
+  must be a power-of-two multiple of 4 KiB. Identify encodes both 0 and
+  4096 as ZASL zero, so both follow `mdts`. To set a separate append
+  limit, use at least 8192 bytes. A larger append than the effective
+  limit fails with Invalid Field in Command.
 - **Zone descriptor extensions.** `zns_zd_ext_size` in bytes, a multiple of
   64.
 - **Write failures.** `err_write_fail_ppm` fails a fixed share of writes. The

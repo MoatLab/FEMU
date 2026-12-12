@@ -1661,6 +1661,16 @@ void femu_test_zone_list_ack_race(void *obj, void *data,
                                   QGuestAllocator *alloc);
 void femu_test_log_contents_zoned(void *obj, void *data,
                                   QGuestAllocator *alloc);
+typedef struct FemuZaslCase {
+    const char *name;
+    const char *opts;
+    unsigned mdts;
+    unsigned zasl;
+    unsigned nsid;
+    unsigned lbas_per_page;
+} FemuZaslCase;
+
+void femu_test_zasl(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_zoned_append_mdts0(void *obj, void *data,
                                   QGuestAllocator *alloc);
 void femu_test_zone_active_limit(void *obj, void *data, QGuestAllocator *alloc);

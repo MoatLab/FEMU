@@ -1430,7 +1430,7 @@ static const FemuPropDesc femu_ctrl_descs[] = {
       "Boundaries)" },
     { "zns_zasl_bs",
       "ZNS: Zone Append size limit in bytes, a power-of-two multiple of 4 "
-      "KiB; 0 follows mdts" },
+      "KiB. A nonzero mdts also caps this limit. 0 or 4096 follows mdts" },
 
     /* OCSSD */
     { "lver",

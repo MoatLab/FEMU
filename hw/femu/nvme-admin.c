@@ -1386,9 +1386,7 @@ static uint16_t nvme_identify_ctrl_csi(FemuCtrl *n, NvmeCmd *cmd)
         nvm[16] = n->kpio ? 0x1 : 0;
         return dma_read_prp(n, nvm, sizeof(nvm), prp1, prp2);
     } else if (c->csi == NVME_CSI_ZONED) {
-        if (n->zasl_bs) {
-            id.zasl = n->zasl;
-        }
+        id.zasl = n->zasl;
         if (!OCSSD(n)) {
             id.ver = cpu_to_le32(NVME_ZNS_SPEC_VER);
         }

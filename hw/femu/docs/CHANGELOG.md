@@ -129,6 +129,9 @@ listed one by one.
 
 #### ZNS
 
+- Identify now reports a Zone Append limit within a nonzero MDTS.
+  With `zns_zasl_bs=0`, a large MDTS no longer breaks small appends.
+
 - Write buffer and FTL for the ZNS SSD, and zone reset charged with erase time (0326ab489, b3272c013).
 - Configurable zone resource limits (`zns_max_active`, `zns_max_open`) and zone descriptor extension size (6404dd233).
 - Optional conventional zones (`zns_num_conv_zones`) (6e7395b55).

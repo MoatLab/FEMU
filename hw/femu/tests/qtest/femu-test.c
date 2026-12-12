@@ -8466,6 +8466,36 @@ static void femu_register_nodes(void)
                  &(QOSGraphTestOptions) {
         .edge.extra_device_opts = "aerl=255"
     });
+    {
+        static const FemuZaslCase cases[] = {
+            { "zasl-clamp", "femu_mode=3,mdts=2", 2, 2, 1, 8 },
+            { "zasl-mixed", "devsz_mb=128,femu_mode=1,namespaces=2,"
+              "namespace_modes=bbssd,,znssd,mdts=2", 2, 2, 2, 8 },
+            { "zasl-mixed-cap", "devsz_mb=128,femu_mode=1,namespaces=2,"
+              "namespace_modes=bbssd,,znssd,mdts=3,zns_zasl_bs=8192",
+              3, 1, 2, 8 },
+            { "zasl-mdts1", "femu_mode=3,mdts=1,zns_zasl_bs=16384",
+              1, 1, 1, 8 },
+            { "zasl-inherit", "femu_mode=3,mdts=2,zns_zasl_bs=0", 2, 0, 1, 8 },
+            { "zasl-mdts20", "femu_mode=3,nlbaf=1,mdts=20,zns_zasl_bs=0",
+              20, 0, 1, 8 },
+            { "zasl-mdts32", "femu_mode=3,nlbaf=1,mdts=32,zns_zasl_bs=0",
+              32, 0, 1, 8 },
+            { "zasl-explicit", "femu_mode=3,mdts=3,zns_zasl_bs=8192,"
+              "lba_index=3", 3, 1, 1, 1 },
+            { "zasl-default", "femu_mode=3,mdts=0", 0, 5, 1, 8 },
+            { "zasl-mdts0", "femu_mode=3,nlbaf=1,mdts=0,zns_zasl_bs=8192",
+              0, 1, 1, 8 },
+        };
+
+        for (size_t i = 0; i < ARRAY_SIZE(cases); i++) {
+            qos_add_test(cases[i].name, "femu", femu_test_zasl,
+                         &(QOSGraphTestOptions) {
+                .edge.extra_device_opts = cases[i].opts,
+                .arg = (void *)&cases[i],
+            });
+        }
+    }
     qos_add_test("zoned-append-mdts0", "femu", femu_test_zoned_append_mdts0,
                  &(QOSGraphTestOptions) {
         .edge.extra_device_opts = "femu_mode=3,secsz=512,mdts=0,zns_zasl_bs=0"

@@ -308,10 +308,12 @@ Boundary Error when it would cross the zone capacity.
 
 The limit comes from `zns_zasl_bs` in bytes. At controller enable,
 `zns_start_ctrl()` converts it to ZASL, a power of two in units of the
-4 KiB controller page, which Identify Controller for CSI 2 reports. With
-`zns_zasl_bs=0` Identify reports ZASL 0, and appends are held to MDTS
-instead. Realize refuses a value that is not a power-of-two multiple of
-4 KiB, rather than round it down.
+4 KiB minimum memory page. A nonzero MDTS bounds that exponent.
+Identify Controller for CSI 2 reports the result. Both 0 and 4096
+encode as ZASL zero. In that case the common MDTS check handles the
+transfer size, including exponents too large for a 32-bit byte count.
+Realize refuses a nonzero value unless it is a power-of-two multiple
+of 4 KiB.
 
 ### Zone Management Send
 

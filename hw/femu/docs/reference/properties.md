@@ -392,7 +392,7 @@ Devices:
 | `zns_zrwafg_size` | `uint64` | `0` | ZNS: ZRWA flush granularity in logical blocks, 1 to 65535 with ZRWA and 0 without; the zone capacity must be a multiple of it |
 | `zns_zrwa_num` | `uint32` | `0` | ZNS: number of zones that may hold a ZRWA at once, 1 or more with ZRWA and 0 without |
 | `zns_cross_zone_read` | `bool` | `off` | ZNS: allow reads that cross zone boundaries (Read Across Zone Boundaries) |
-| `zns_zasl_bs` | `uint32` | `131072` | ZNS: Zone Append size limit in bytes, a power-of-two multiple of 4 KiB; 0 follows mdts |
+| `zns_zasl_bs` | `uint32` | `131072` | ZNS: Zone Append size limit in bytes, a power-of-two multiple of 4 KiB. A nonzero mdts also caps this limit. 0 or 4096 follows mdts |
 
 ### OCSSD (Open-Channel)
 
