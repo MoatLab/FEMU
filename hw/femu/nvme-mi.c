@@ -820,7 +820,7 @@ static uint16_t mi_read_ds(FemuCtrl *n, NvmeCmd *cmd, uint32_t nmd0,
         pd = &t->parent_obj;
         buf[0] = 0;                             /* PORTID */
         buf[5] = 1;                             /* PCIERIV */
-        stw_le_p(&buf[6], pci_requester_id(pd));
+        stw_le_p(&buf[6], pci_get_bdf(pd));
         stw_le_p(&buf[8], pci_get_word(pd->config + PCI_VENDOR_ID));
         stw_le_p(&buf[10], pci_get_word(pd->config + PCI_DEVICE_ID));
         stw_le_p(&buf[12], pci_get_word(pd->config +

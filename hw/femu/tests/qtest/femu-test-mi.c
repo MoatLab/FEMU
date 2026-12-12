@@ -801,6 +801,24 @@ void femu_test_mi_subsys(void *obj, void *data, QGuestAllocator *alloc)
                                           "desc"),
                             "nvme_mi needs a mode other than OC-SSD"));
     qobject_unref(rsp);
+
+    /* Observe shutdown and a failed start on ms1 through ms0. */
+    FemuCtrlState *peer = &t.c[3];
+    uint32_t cc = qpci_io_readl(peer->pdev, peer->bar, 0x14);
+    uint16_t flags;
+
+    qpci_io_writel(peer->pdev, peer->bar, 0x14, cc | (1u << 14));
+    g_assert_cmphex(mi_ccs(&t, 2) & 6, ==, 4);
+    qpci_io_writel(peer->pdev, peer->bar, 0x14, 0);
+    /* An admin CQ of one entry is invalid. */
+    qpci_io_writel(peer->pdev, peer->bar, 0x24, 15);
+    qpci_io_writel(peer->pdev, peer->bar, 0x14, cc);
+    flags = mi_ccs(&t, 2);
+    g_assert_cmphex(flags & 6, ==, 6);
+    mi_ccsf_clear(&t, 2, 1u << 1);
+    g_assert_cmphex(mi_ccs(&t, 2), ==, flags & ~2u);
+    mi_ccsf_clear(&t, 2, 1u << 2);
+    g_assert_cmphex(mi_ccs(&t, 2), ==, flags & ~6u);
     mi_stop(&t);
 }
 
@@ -911,13 +929,19 @@ void femu_test_mi_read_ds(void *obj, void *data, QGuestAllocator *alloc)
                     ==, 0);
     g_assert_cmphex(dw0, ==, mi_pel(8, 0));
 
-    /* Optionally Supported Command List; CTRLID and IOCSI ignored */
+    /* Optionally Supported Command List ignores all three selectors. */
     g_assert_cmphex(mi_ds(&t, 0, 0x04, 0, 0x1234, d, 12), ==, 8);
     g_assert_cmphex(lduw_le_p(&d[0]), ==, 3);
     g_assert_cmphex(lduw_be_p(&d[2]), ==, 0x0800);
     g_assert_cmphex(lduw_be_p(&d[4]), ==, 0x0803);
     g_assert_cmphex(lduw_be_p(&d[6]), ==, 0x0804);
     g_assert_cmphex(d[8], ==, 0xaa);
+    qtest_memset(t.qts, t.buf, 0xaa, 12);
+    g_assert_cmphex(mi_recv(&t.c[0], 0x00, 0x04071234, 1, t.buf, &dw0),
+                    ==, 0);
+    g_assert_cmphex(dw0, ==, 8 << 8);
+    qtest_memread(t.qts, t.buf, d + 12, 12);
+    g_assert_cmpmem(d, 12, d + 12, 12);
 
     for (int i = 0; i < 3; i++) {
         static const uint32_t dtyp[] = { 0x05, 0x06, 0xff };
