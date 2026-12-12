@@ -190,6 +190,10 @@ parse_args() {
     done
     [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] ||
         die "--name takes a plain file name, not '$name'"
+    case "$name" in
+    femu-guest-key|femu-guest-key.pub|provision.log|check.log|cache)
+        die "$name is reserved for guest setup" ;;
+    esac
     [[ "$timeout_s" =~ ^[0-9]+$ ]] || die "--timeout takes a number of seconds"
     classify_kernel "$kernel"
     local pins
@@ -384,6 +388,11 @@ run_self_test() {
     expect fail parse_args --base-sha256 "${PIN_SHA256^^}"
     expect fail parse_args --base-sha256 ""
     expect fail parse_args --name a/b
+    local reserved
+    for reserved in femu-guest-key femu-guest-key.pub \
+                    provision.log check.log cache; do
+        expect fail parse_args -n "$reserved"
+    done
     expect fail parse_args --name .hidden
     expect fail parse_args --timeout 5m
     expect fail parse_args --packages "fio,a;b"
@@ -1281,15 +1290,19 @@ main() {
     mkdir -p "$outdir"
     outdir=$(cd "$outdir" && pwd)
     local out="$outdir/$name"
-    if [[ -e "$out" ]] && (( ! force )); then
-        die "$out exists; pass --force to replace it"
-    fi
+    local target
+    for target in "$out" "$out.sha256" "$out.manifest"; do
+        [[ ! -d "$target" ]] || die "$target is a directory"
+        if [[ -e "$target" || -L "$target" ]] && (( ! force )); then
+            die "$target exists; pass --force to replace it"
+        fi
+    done
 
     [[ -n "$cache" ]] || cache="$outdir/cache"
     # a private folder per run: the seed may hold a password
     local work
     work=$(mktemp -d "$outdir/.make-guest-image.XXXXXX")
-    local disk="$work/$name"
+    local disk="$work/disk.qcow2"
     local seed="$work/seed.iso"
     local log="$outdir/provision.log"
     local clog="$outdir/check.log"
@@ -1353,14 +1366,14 @@ main() {
         die "cannot read the virtual size of $disk"
     local sum
     sum=$(sha256sum "$disk" | cut -d' ' -f1)
-    echo "$sum  $name" > "$work/$name.sha256"
-    write_manifest "$sum" > "$work/$name.manifest"
+    echo "$sum  $name" > "$disk.sha256"
+    write_manifest "$sum" > "$disk.manifest"
 
     # old metadata goes first, so a stale .sha256 never names a new image
     rm -f "$out.sha256" "$out.manifest"
     mv -f "$disk" "$out"
-    mv -f "$work/$name.sha256" "$out.sha256"
-    mv -f "$work/$name.manifest" "$out.manifest"
+    mv -f "$disk.sha256" "$out.sha256"
+    mv -f "$disk.manifest" "$out.manifest"
     rm -rf "$work"
 
     if (( shareable )); then

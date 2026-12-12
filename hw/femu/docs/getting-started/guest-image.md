@@ -106,8 +106,9 @@ cloud-init stays on, so the next boot of the image starts a new instance.
 A user of the shared image adds their own key in one boot:
 
 ```sh
-sha256sum -c femu-guest.qcow2.sha256
-./make-guest-image.sh --personalize femu-guest.qcow2 -n u20s.qcow2
+images=${IMGDIR:-"$HOME/images"}
+(cd "$images" && sha256sum -c femu-guest.qcow2.sha256)
+./make-guest-image.sh --personalize "$images/femu-guest.qcow2" -n u20s.qcow2
 ```
 
 ```

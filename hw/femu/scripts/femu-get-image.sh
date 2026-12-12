@@ -96,6 +96,10 @@ parse_args() {
         die "--release takes YY.MM, not '$release'"
     [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] ||
         die "--image-name takes a plain file name"
+    case "$name" in
+    femu-guest-key|femu-guest-key.pub|provision.log|check.log|cache)
+        die "$name is reserved for guest setup" ;;
+    esac
     local given=0
     [[ -z "$user_name$email$org$advisor" ]] || given=1
     if (( anonymous && given )); then
@@ -288,6 +292,11 @@ MOCK
     expect fail parse_args "${u[@]}" --org "$(printf 'Ex\nample')"
     expect fail parse_args --release 26
     expect fail parse_args --image-name ../x
+    local reserved
+    for reserved in femu-guest-key femu-guest-key.pub \
+                    provision.log check.log cache; do
+        expect fail parse_args -n "$reserved"
+    done
     # no terminal and no answer: exit status 2
     local rc=0
     ( parse_args; resolve_details ) < /dev/null > /dev/null 2>&1 || rc=$?
