@@ -3112,6 +3112,7 @@ void femu_test_zns_write_errors(void *obj, void *data, QGuestAllocator *alloc)
     /* The two zones have 4096 LBAs each, eight LBAs per page. */
     femu_zone_report(&c, buf, report);
     g_assert_cmpuint(ldq_le_p(report + 64 + 8), ==, 4096);
+    g_assert_cmpuint(ldq_le_p(report + 64 + 16), ==, 0);
     g_assert_cmpuint(ldq_le_p(report + 128 + 16), ==, 4096);
     qtest_memset(qts, buf, 0x35, 4096);
     g_assert_cmphex(femu_rw(&c, NVME_CMD_WRITE, 0, buf), ==, NVME_SUCCESS);
