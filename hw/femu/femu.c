@@ -8351,6 +8351,7 @@ static void femu_pci_write_config(PCIDevice *dev, uint32_t addr,
 static void femu_pci_reset(DeviceState *dev)
 {
     FemuCtrl *n = FEMU(dev);
+    bool enabled = NVME_CC_EN(n->bar.cc);
 
     /* a PCI function reset ends the SPDM sessions, whatever ocp is */
     femu_spdm_reset(n);
@@ -8372,14 +8373,17 @@ static void femu_pci_reset(DeviceState *dev)
         }
         return;
     }
-    if (NVME_CC_EN(n->bar.cc)) {
+    if (enabled) {
         /* the CC write also resets the NVMe-MI responder */
         nvme_write_bar(n, 0x14, 0, 4);
-    } else {
-        femu_mi_ctrl_reset(n, false);
     }
     n->bar.cc = 0;
     n->bar.csts = 0;
+    if (!enabled) {
+        /* A failed shutdown can leave CFS set with EN clear. */
+        femu_mi_note(n);
+        femu_mi_ctrl_reset(n, false);
+    }
     n->bar.aqa = 0;
     n->bar.asq = 0;
     n->bar.acq = 0;

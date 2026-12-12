@@ -1027,6 +1027,45 @@ static void mi_flr_check(MiRig *t, const char *fr, uint16_t want)
 }
 
 /*
+ * A failed write-back during a shutdown that also clears CC.EN leaves
+ * CFS set. FLR clears CFS before the responder records its reset state.
+ * On the next enable, only RDY and CC.EN change in Controller Status.
+ */
+void femu_test_mi_flr_cfs(void *obj, void *data, QGuestAllocator *alloc)
+{
+    MiRig t = { 0 };
+    FemuCtrlState *c = &t.c[0];
+    g_autofree char *dir = g_dir_make_tmp("femu-mi-XXXXXX", NULL);
+    g_autofree char *path = NULL;
+    g_autofree char *opts = NULL;
+    uint8_t d[255 * 16];
+    const uint16_t mask = 0x127; /* CSTS, CECO, SHST, CFS and RDY flags */
+
+    g_assert_nonnull(dir);
+    path = g_build_filename(dir, "events", NULL);
+    opts = g_strdup_printf(
+        ",ocp=on,buffer_size=16,vwc=1,power_loss=on,events_file=%s", path);
+    g_assert_true(g_file_set_contents(path, "@write,lba=8-15#1 wb-fail\n",
+                                      -1, NULL));
+    mi_start_opts(&t, opts);
+    unlink(path);
+    rmdir(dir);
+    femu_create_io_queues(c);
+    qtest_memset(t.qts, t.buf, 0xa5, FEMU_DATA_SIZE);
+    g_assert_cmphex(femu_rw(c, NVME_CMD_WRITE, 8, t.buf), ==, NVME_SUCCESS);
+    qpci_io_writel(c->pdev, c->bar, 0x14, FEMU_CC_SHN_NORMAL);
+    g_assert_cmphex(qpci_io_readl(c->pdev, c->bar, 0x1c), ==, NVME_CSTS_FAILED);
+    femu_queue_free(c, &c->io);
+    memset(&c->io, 0, sizeof(c->io));
+    femu_flr_reenable(c, false);
+    g_assert_cmpint(mi_chsp(&t, 0, MI_ALL, 0, d), ==, 1);
+    g_assert_cmphex(lduw_le_p(&d[2]) & 0x2f, ==, 0x21);
+    g_assert_cmphex(lduw_le_p(&d[9]) & mask, ==, 0x121);
+    g_assert_cmphex(mi_ccs(&t, 0) & mask, ==, 0x121);
+    mi_stop(&t);
+}
+
+/*
  * An FLR that activates firmware must preserve FA from the CC.EN reset.
  * An FLR without activation clears FA, even when CC.EN is already zero.
  * The other subsystem retains NAC throughout.
