@@ -8476,6 +8476,8 @@ static void femu_register_nodes(void)
               3, 1, 2, 8 },
             { "zasl-mdts1", "femu_mode=3,mdts=1,zns_zasl_bs=16384",
               1, 1, 1, 8 },
+            { "zasl-one-page", "femu_mode=3,mdts=2,zns_zasl_bs=4096",
+              2, 0, 1, 8 },
             { "zasl-inherit", "femu_mode=3,mdts=2,zns_zasl_bs=0", 2, 0, 1, 8 },
             { "zasl-mdts20", "femu_mode=3,nlbaf=1,mdts=20,zns_zasl_bs=0",
               20, 0, 1, 8 },

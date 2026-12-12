@@ -654,6 +654,7 @@ static int zone_geometry(int fd, int expected_lba, unsigned int capacity)
         if (!zone_at(fd, i * ZONE_SECTORS, &z, &flags) ||
             !(flags & BLK_ZONE_REP_CAPACITY) || z.start != i * ZONE_SECTORS ||
             z.len != ZONE_SECTORS || z.capacity != capacity ||
+            z.type != BLK_ZONE_TYPE_SEQWRITE_REQ ||
             z.cond != BLK_ZONE_COND_EMPTY || z.wp != z.start) {
             return fail("zone", "initial-geometry");
         }
