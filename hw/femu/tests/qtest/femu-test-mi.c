@@ -319,6 +319,13 @@ static size_t mi_trim(const uint8_t *f, size_t len)
 /* the next Product Info type/length field must be ASCII text @s */
 static size_t mi_field(const uint8_t *p, const void *s, size_t len)
 {
+    /* one character is two bytes with a NUL: C1h is End of Record */
+    if (len == 1) {
+        g_assert_cmphex(p[0], ==, 0xc2);
+        g_assert_cmphex(p[1], ==, *(const uint8_t *)s);
+        g_assert_cmphex(p[2], ==, 0);
+        return 3;
+    }
     g_assert_cmphex(p[0], ==, 0xc0 | len);
     g_assert_cmpmem(&p[1], len, s, len);
     return len + 1;
@@ -347,7 +354,7 @@ static void mi_fru_check(const uint8_t *fru, const uint8_t *id,
     g_assert_cmphex(p[2], ==, 0x19);
     mi_sum0(p, p[1] * 8);
     i += mi_field(&p[i], "FEMU", 4);
-    i += mi_field(&p[i], &id[24], MIN(mn, 24));
+    i += mi_field(&p[i], &id[24], mi_trim(&id[24], 24));
     i += mi_field(&p[i], &id[24], mn);
     i += mi_field(&p[i], "01", 2);
     i += mi_field(&p[i], &id[4], sn);
@@ -440,6 +447,9 @@ void femu_test_mi_vpd(void *obj, void *data, QGuestAllocator *alloc)
     g_assert_cmphex(dw0, ==, mi_pel(12, 0));
     g_assert_cmphex(mi_recv(c, 0x05, 255, 1, t.buf, &dw0), ==, 0);
     g_assert_cmphex(dw0, ==, 0);
+    /* DOFST is checked first, also with DLEN 0 */
+    g_assert_cmphex(mi_recv(c, 0x05, 256, 0, MI_NOWHERE, &dw0), ==, 0);
+    g_assert_cmphex(dw0, ==, mi_pel(8, 0));
 
     g_assert_cmphex(femu_identify(c, 0, 1, 0, t.buf), ==, 0);
     qtest_memread(t.qts, t.buf, id, sizeof(id));
@@ -499,10 +509,27 @@ void femu_test_mi_health(void *obj, void *data, QGuestAllocator *alloc)
 
     mi_start(&t);
     c = &t.c[0];
-    /* the enable set RDY, CECO and CSTS; Clear Status returns them */
-    mi_nshds(&t, 0, true, d);
-    g_assert_cmphex(lduw_le_p(&d[4]), ==, 1 << 0 | 1 << 5 | 1 << 8);
+    /*
+     * The enable set RDY, CECO and CSTS. Configuration Set clears them
+     * one at a time: NMD1 bits 0, 4 and 7 are CCSF bits 0, 5 and 8.
+     * Configuration Get takes CID 02h; another CID names byte 8.
+     */
+    g_assert_cmphex(mi_ccs(&t, 0), ==, 1 << 0 | 1 << 5 | 1 << 8);
+    g_assert_cmphex(mi_recv(c, 0x04, 0x02, 0, t.buf, &dw0), ==, 0);
+    g_assert_cmphex(dw0, ==, 0);
+    g_assert_cmphex(mi_recv(c, 0x04, 0x01, 0, t.buf, &dw0), ==, 0);
+    g_assert_cmphex(dw0, ==, mi_pel(8, 0));
+    g_assert_cmphex(mi_send(&t.c[0], 0x03, 0x05, ~0u, &dw0), ==, 0);
+    g_assert_cmphex(dw0, ==, mi_pel(8, 0));
+    g_assert_cmphex(mi_ccs(&t, 0), ==, 1 << 0 | 1 << 5 | 1 << 8);
+    mi_ccsf_clear(&t, 0, 1u << 0);
+    g_assert_cmphex(mi_ccs(&t, 0), ==, 1 << 5 | 1 << 8);
+    mi_ccsf_clear(&t, 0, 1u << 4);
+    g_assert_cmphex(mi_ccs(&t, 0), ==, 1 << 8);
+    mi_ccsf_clear(&t, 0, 1u << 7);
     g_assert_cmphex(mi_ccs(&t, 0), ==, 0);
+    mi_nshds(&t, 0, true, d);
+    g_assert_cmphex(lduw_le_p(&d[4]), ==, 0);
 
     k = femu_smart_temp(c, t.buf, &warn);
     g_assert_cmphex(warn, ==, 0);
@@ -572,6 +599,7 @@ void femu_test_mi_health(void *obj, void *data, QGuestAllocator *alloc)
     g_assert_cmphex(lduw_le_p(&d[9]) & (1 << 12), ==, 1 << 12);
     g_assert_cmpint(mi_chsp(&t, 0, MI_ALL, 0, d), ==, 1);
     g_assert_cmphex(lduw_le_p(&d[9]), ==, 0);
+
     mi_stop(&t);
 }
 
@@ -659,6 +687,19 @@ void femu_test_mi_reset(void *obj, void *data, QGuestAllocator *alloc)
                     1 << 13 | 1 << 6 | 1 << 8);
     g_assert_cmphex(mi_ccs(&t, 0) & (1 << 13 | 1 << 6), ==, 1 << 13 | 1 << 6);
 
+    /*
+     * A plain reset ends NAC. TCIDA stays, and the CSTS change bit with
+     * it, so a poll that selects CSTS (NMD1 bit 0) still finds it.
+     */
+    mi_reset(&t, 0);
+    g_assert_cmpint(mi_chsp(&t, 0, MI_ALL, 0, d), ==, 1);
+    g_assert_cmphex(lduw_le_p(&d[2]) & (1 << 8 | 1 << 6), ==, 1 << 8);
+    g_assert_cmphex(lduw_le_p(&d[9]) & (1 << 13 | 1 << 8 | 1 << 6), ==,
+                    1 << 13 | 1 << 8);
+    g_assert_cmpint(mi_chsp(&t, 0, 1u << 24 | 0xfe << 16, 1, d), ==, 1);
+    g_assert_cmphex(mi_ccs(&t, 0) & (1 << 13 | 1 << 8 | 1 << 6), ==,
+                    1 << 13 | 1 << 8);
+
     mi_fw_load(&t, &t.c[0], "MI-2");
     mi_reset(&t, 0);
     g_assert_cmpint(mi_chsp(&t, 0, MI_ALL, 0, d), ==, 1);
@@ -675,6 +716,7 @@ void femu_test_mi_reset(void *obj, void *data, QGuestAllocator *alloc)
     g_assert_cmpint(mi_chsp(&t, 0, MI_ALL, 0, d), ==, 1);
     csts = lduw_le_p(&d[2]);
     g_assert_cmphex(csts & (1 << 8 | 1 << 7), ==, 0);
+    g_assert_cmphex(lduw_le_p(&d[9]) & (1 << 13 | 1 << 7), ==, 0);
     mi_stop(&t);
 }
 
@@ -683,7 +725,8 @@ void femu_test_mi_reset(void *obj, void *data, QGuestAllocator *alloc)
  * ID order; MAXRENT 0 returns one, SCTLID 1 the second, SCTLID 2 is past
  * the end. Clear Changed Flags clears only what it returned, and only
  * for the controller that took the command. Clear Status on one leaves
- * the CCSF of the other. A controller with a different nvme_mi, and
+ * the CCSF of the other. TCIDA of a peer survives a responder reset and
+ * a CSTS-only poll finds it. A controller with a different nvme_mi, and
  * nvme_mi in OC-SSD mode, are refused.
  */
 void femu_test_mi_subsys(void *obj, void *data, QGuestAllocator *alloc)
@@ -726,6 +769,21 @@ void femu_test_mi_subsys(void *obj, void *data, QGuestAllocator *alloc)
     mi_reset(&t, 3);
     g_assert_cmphex(mi_ccs(&t, 2) & (1 << 0 | 1 << 5 | 1 << 8), ==,
                     1 << 0 | 1 << 5 | 1 << 8);
+
+    /*
+     * TCIDA of ms1 outlives a reset of ms0, the responder, and so does
+     * its CSTS change bit: a poll that selects only CSTS still finds ms1.
+     */
+    g_assert_cmpint(mi_chsp(&t, 2, MI_ALL, MI_CCF, d), ==, 2);
+    qtest_qmp_assert_success(t.qts, "{'execute':'qom-set','arguments':{"
+                             "'path':'/machine/peripheral/ms1',"
+                             "'property':'x-telemetry-trigger',"
+                             "'value':true}}");
+    mi_reset(&t, 2);
+    g_assert_cmpint(mi_chsp(&t, 2, 1u << 24 | 1, 1, d), ==, 1);
+    g_assert_cmphex(lduw_le_p(&d[0]), ==, 1);
+    g_assert_cmphex(lduw_le_p(&d[9]) & (1 << 13 | 1 << 8), ==,
+                    1 << 13 | 1 << 8);
 
     rsp = qtest_qmp(t.qts, "{'execute':'device_add','arguments':{"
                     "'driver':'femu','id':'mi-x','addr':'08.0',"
@@ -901,7 +959,8 @@ static void mi_nac_set(MiRig *t, int i, int nctrl)
  * mi-nac: a change of the allocated namespace list sets NAC for every
  * controller of the subsystem (NVMe-MI 2.1 Figure 97, Base 2.3 Figure
  * 154), with no namespace attached: a create, then a delete of the new
- * namespace from the other controller.
+ * namespace from the other controller. A Format of a namespace that one
+ * controller has sets NAC for the other too.
  */
 void femu_test_mi_nac(void *obj, void *data, QGuestAllocator *alloc)
 {
@@ -935,6 +994,20 @@ void femu_test_mi_nac(void *obj, void *data, QGuestAllocator *alloc)
         mi_clear(&t, i, 2);
     }
     g_assert_cmphex(femu_ns_delete(&t.c[1], nsid), ==, NVME_SUCCESS);
+    for (int i = 0; i < 2; i++) {
+        mi_nac_set(&t, i, 2);
+    }
+
+    /* a Format of a namespace attached to controller 0 alone */
+    g_assert_cmphex(femu_ns_create(&t.c[0], t.buf, 16, 0, &nsid), ==,
+                    NVME_SUCCESS);
+    g_assert_cmphex(femu_ns_attach(&t.c[0], t.buf, nsid, 0, true), ==,
+                    NVME_SUCCESS);
+    for (int i = 0; i < 2; i++) {
+        mi_clear(&t, i, 2);
+    }
+    g_assert_cmphex(FEMU_SC(femu_format(&t.c[0], nsid, 0, 0)), ==,
+                    NVME_SUCCESS);
     for (int i = 0; i < 2; i++) {
         mi_nac_set(&t, i, 2);
     }

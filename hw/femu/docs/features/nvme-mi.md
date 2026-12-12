@@ -131,7 +131,7 @@ Information:
 The subsystem has one FRU. Each controller of a `femu-subsys` returns
 the same image, from the model and serial numbers of the controller
 with the lowest ID. DOFST past the end gets PEL byte 8; DOFST plus DLEN
-past the end gets PEL byte 12. DLEN 0 is a success with no data.
+past the end gets PEL byte 12. With a good DOFST, DLEN 0 is a success with no data.
 
 ## Use
 

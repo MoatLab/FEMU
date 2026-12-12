@@ -1010,6 +1010,8 @@ static void nvme_ns_changed(FemuCtrl *n, uint32_t nsid, bool notify)
 /* Acknowledging this log must leave unrelated Notice events alone. */
 static void nvme_ns_format_changed(FemuCtrl *n, NvmeNamespace *ns)
 {
+    /* an allocated namespace changed for every controller (MI NAC) */
+    femu_mi_latch_all(n, FEMU_MI_NAC);
     if (!nvme_ns_shared(n)) {
         nvme_ns_changed(n, ns->id, true);
         return;

@@ -281,10 +281,15 @@ void femu_mi_ctrl_reset(FemuCtrl *r, bool fw_new)
     if (!mi) {
         return;
     }
+    /* TCIDA stays, and with it CSTS, the selection bit that finds it */
     mi->ccsf &= MI_CF_TCIDA;
+    mi->ccsf |= mi->ccsf ? MI_CF_CSTS : 0;
     for (uint32_t i = 0; i < NVME_MAX_CONTROLLERS; i++) {
-        mi->view[i].sticky &= MI_CSTS_TCIDA;
-        mi->view[i].chscf &= MI_CF_TCIDA;
+        FemuMiView *v = &mi->view[i];
+
+        v->sticky &= MI_CSTS_TCIDA;
+        v->chscf &= MI_CF_TCIDA;
+        v->chscf |= v->chscf ? MI_CF_CSTS : 0;
     }
     if (fw_new) {
         FemuMiView *v = &mi->view[r->cntlid];
@@ -439,12 +444,17 @@ static void mi_chds(FemuCtrl *t, const FemuMiView *v, uint8_t *d)
 /* one ASCII type/length field of the Product Info Area, spaces trimmed */
 static size_t mi_fru_str(uint8_t *p, const char *s, size_t len, size_t max)
 {
+    len = MIN(len, max);
     while (len && (s[len - 1] == ' ' || s[len - 1] == '\0')) {
         len--;
     }
-    len = MIN(len, max);
-    p[0] = 0xc0 | len;
     memcpy(&p[1], s, len);
+    /* C1h is End of Record (IPMI FRU 13): one character gets a NUL pad */
+    if (len == 1) {
+        p[2] = '\0';
+        len = 2;
+    }
+    p[0] = 0xc0 | len;
     return len + 1;
 }
 
@@ -709,13 +719,15 @@ static uint16_t mi_config(FemuCtrl *n, bool set, uint32_t nmd0, uint32_t nmd1,
         return NVME_SUCCESS;
     }
     if (set) {
+        /* take the changes so far, so a clear is not undone at once */
+        mi_note_all(n);
         n->mi->ccsf &= ~((nmd1 & 0x7) | (nmd1 & 0x1ff8) << 1);
     }
     *dw0 = MI_SUCCESS;
     return NVME_SUCCESS;
 }
 
-/* VPD Read (5.11): DLEN 0 is a success; DOFST is checked before DLEN */
+/* VPD Read (5.11): DOFST is checked first; then DLEN 0 is a success */
 static uint16_t mi_vpd_read(FemuCtrl *n, NvmeCmd *cmd, uint32_t nmd0,
                             uint32_t nmd1, uint32_t *dw0)
 {
@@ -724,11 +736,11 @@ static uint16_t mi_vpd_read(FemuCtrl *n, NvmeCmd *cmd, uint32_t nmd0,
     uint32_t len = nmd1 & 0xffff;
 
     *dw0 = MI_SUCCESS;
-    if (!len) {
-        return NVME_SUCCESS;
-    }
     if (off >= MI_FRU_SIZE) {
         *dw0 = mi_pel(8, 0);
+        return NVME_SUCCESS;
+    }
+    if (!len) {
         return NVME_SUCCESS;
     }
     if (off + len > MI_FRU_SIZE) {

@@ -8358,6 +8358,7 @@ static void femu_pci_reset(DeviceState *dev)
     femu_hmb_off(n);
     /* a device reset ends a shutdown, whatever EN and ocp are */
     femu_shut_clear(n);
+    femu_mi_note(n);
     if (!n->ocp && !n->power_limit && !n->test_fuzz) {
         /*
          * The controller keeps its state, but a start under way ends: its
