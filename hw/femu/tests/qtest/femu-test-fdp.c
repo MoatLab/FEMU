@@ -4469,7 +4469,9 @@ void femu_test_fdp_rg_place(void *obj, void *data,
     uint16_t pid[16], ruhid[16];
     uint64_t ruamw[16], full;
     uint8_t hev[64 + 8 * 64];
-    uint16_t bad_pid;
+    unsigned int pages[FEMU_RG_MAX][4] = { 0 };
+    uint16_t valid = ((nrg - 1) << (16 - want->rgif)) | 1;
+    uint16_t dest[] = { 1 << (15 - want->rgif), 9, valid };
 
     femu_enable(&c, &femu->dev, alloc);
     femu_create_io_queues(&c);
@@ -4526,6 +4528,7 @@ void femu_test_fdp_rg_place(void *obj, void *data,
     femu_rg_units(qts, vpc, erases);
     for (uint32_t g = 0; g < nrg; g++) {
         g_assert_cmpuint(vpc[g][0], ==, 2);
+        pages[g][0] = pages[g][1] = 2;
     }
 
     /*
@@ -4533,36 +4536,66 @@ void femu_test_fdp_rg_place(void *obj, void *data,
      * placement handle 2^(15 - RGIF), which the namespace does not have.
      * With nrg 3 the group field also holds 3, which is no group.
      */
-    bad_pid = 1 << (15 - want->rgif);
     if (nrg == 3) {
-        bad_pid = 3 << (16 - want->rgif);
+        dest[0] = 3 << (16 - want->rgif);
     }
     g_assert_cmpuint(femu_fdp_host_events(&c, log, NULL), ==, 0);
-    g_assert_cmphex(femu_fdpns_io(&c, NVME_CMD_WRITE, 1, 80, 1, buf, list,
-                                  bad_pid), ==, NVME_SUCCESS);
-    g_assert_cmpuint(femu_fdp_host_events(&c, log, NULL), ==, 1);
-    qtest_memread(qts, log, hev, sizeof(hev));
-    g_assert_cmphex(hev[64], ==, 0x03);
-    g_assert_cmphex(hev[64 + 1], ==, 0x7);
-    g_assert_cmphex(lduw_le_p(hev + 64 + 2), ==, bad_pid);
-    g_assert_cmpuint(lduw_le_p(hev + 64 + 32), <, nrg);
-    g_assert_cmpuint(lduw_le_p(hev + 64 + 34), ==, 0);
+
+    /*
+     * All groups still tie on free units. After two full rotations,
+     * invalid PIDs take handle 0 in groups 0 and 1. A subsequent valid
+     * PID must still reach handle 1 in the last group.
+     */
+    for (unsigned int i = 0; i < ARRAY_SIZE(dest); i++) {
+        unsigned int events = MIN(i + 1, 2);
+
+        femu_fdpns_fill(qts, buf, 1, 80 + i, 1);
+        g_assert_cmphex(femu_fdpns_io(&c, NVME_CMD_WRITE, 1, 80 + i, 1,
+                                      buf, list, dest[i]), ==, NVME_SUCCESS);
+        g_assert_cmpuint(femu_fdp_host_events(&c, log, NULL), ==, events);
+        qtest_memread(qts, log, hev, sizeof(hev));
+        for (unsigned int g = 0; g < events; g++) {
+            const uint8_t *event = hev + 64 * (1 + g);
+
+            g_assert_cmphex(event[0], ==, 0x03);
+            g_assert_cmphex(event[1], ==, 0x7);
+            g_assert_cmphex(lduw_le_p(event + 2), ==, dest[g]);
+            g_assert_cmpuint(ldl_le_p(event + 12), ==, 1);
+            g_assert_cmpuint(lduw_le_p(event + 32), ==, g);
+            g_assert_cmpuint(lduw_le_p(event + 34), ==, 0);
+        }
+        if (i < 2) {
+            pages[i][0]++;
+        } else {
+            pages[nrg - 1][1]++;
+        }
+        femu_rg_units(qts, vpc, erases);
+        g_assert_cmpuint(femu_rg_ruhs(&c, log, pid, ruhid, ruamw), ==, 4 * nrg);
+        for (unsigned int g = 0; g < nrg; g++) {
+            for (unsigned int h = 0; h < 4; h++) {
+                g_assert_cmpuint(vpc[g][h], ==, pages[g][h]);
+                g_assert_cmpuint(ruamw[h * nrg + g], ==, full - pages[g][h]);
+            }
+        }
+    }
+    for (unsigned int i = 0; i < ARRAY_SIZE(dest); i++) {
+        femu_fdpns_verify(&c, buf, list, 1, 80 + i, 1);
+    }
 
     /* RUH Update of (group nrg - 1, handle 1) moves that pair alone */
-    qtest_writew(qts, buf, ((nrg - 1) << (16 - want->rgif)) | 1);
+    qtest_writew(qts, buf, valid);
     g_assert_cmpint(femu_ruh_update(&c, buf, 1), ==, NVME_SUCCESS);
     femu_rg_ruhs(&c, log, pid, ruhid, ruamw);
     for (uint32_t g = 0; g < nrg; g++) {
         g_assert_cmpuint(ruamw[1 * nrg + g], ==,
                          g == nrg - 1 ? full : full - 2);
     }
-    g_assert_cmpuint(femu_fdp_host_events(&c, log, NULL), ==, 2);
+    g_assert_cmpuint(femu_fdp_host_events(&c, log, NULL), ==, 3);
     qtest_memread(qts, log, hev, sizeof(hev));
-    g_assert_cmphex(hev[64 + 64], ==, 0x00);
-    g_assert_cmphex(lduw_le_p(hev + 128 + 2), ==,
-                    ((nrg - 1) << (16 - want->rgif)) | 1);
-    g_assert_cmpuint(lduw_le_p(hev + 128 + 32), ==, nrg - 1);
-    g_assert_cmpuint(lduw_le_p(hev + 128 + 34), ==, 1);
+    g_assert_cmphex(hev[192], ==, 0x00);
+    g_assert_cmphex(lduw_le_p(hev + 192 + 2), ==, valid);
+    g_assert_cmpuint(lduw_le_p(hev + 192 + 32), ==, nrg - 1);
+    g_assert_cmpuint(lduw_le_p(hev + 192 + 34), ==, 1);
     g_assert_cmpuint(femu_fdp_check(qts), ==, 0);
 
     /* a 512-byte block would let one page hold blocks of two groups */
