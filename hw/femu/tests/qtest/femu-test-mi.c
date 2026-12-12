@@ -317,8 +317,10 @@ static size_t mi_trim(const uint8_t *f, size_t len)
 }
 
 /* the next Product Info type/length field must be ASCII text @s */
-static size_t mi_field(const uint8_t *p, const void *s, size_t len)
+static size_t mi_field(const uint8_t *p, const uint8_t *end,
+                       const void *s, size_t len)
 {
+    g_assert_cmpint(end - p, >=, len == 1 ? 3 : 1 + len);
     /* one character is two bytes with a NUL: C1h is End of Record */
     if (len == 1) {
         g_assert_cmphex(p[0], ==, 0xc2);
@@ -339,8 +341,7 @@ static size_t mi_field(const uint8_t *p, const void *s, size_t len)
 static void mi_fru_check(const uint8_t *fru, const uint8_t *id,
                          const MiLinkWant *w)
 {
-    const uint8_t *p = fru + fru[4] * 8;
-    const uint8_t *m = fru + fru[5] * 8;
+    const uint8_t *p, *end, *m;
     const uint8_t *e;
     size_t i = 3;
     size_t mn = mi_trim(&id[24], 40);
@@ -349,22 +350,30 @@ static void mi_fru_check(const uint8_t *fru, const uint8_t *id,
     mi_sum0(fru, 8);
     g_assert_cmphex(fru[0], ==, 0x01);
     g_assert_cmphex(fru[4], ==, 1);
+    g_assert_cmpint(fru[5], >, fru[4]);
+    /* The record needs a 5-byte header and 3 + 17 + 19 + 6 bytes. */
+    g_assert_cmpint(fru[5] * 8 + 5 + 45, <=, 256);
+    p = fru + fru[4] * 8;
+    m = fru + fru[5] * 8;
+    end = m - 1; /* product checksum */
 
     g_assert_cmphex(p[0], ==, 0x01);
+    g_assert_cmpint(p[1] * 8, ==, m - p);
     g_assert_cmphex(p[2], ==, 0x19);
-    mi_sum0(p, p[1] * 8);
-    i += mi_field(&p[i], "FEMU", 4);
-    i += mi_field(&p[i], &id[24], mi_trim(&id[24], 24));
-    i += mi_field(&p[i], &id[24], mn);
-    i += mi_field(&p[i], "01", 2);
-    i += mi_field(&p[i], &id[4], sn);
+    mi_sum0(p, m - p);
+    i += mi_field(&p[i], end, "FEMU", 4);
+    i += mi_field(&p[i], end, &id[24], mi_trim(&id[24], 24));
+    i += mi_field(&p[i], end, &id[24], mn);
+    i += mi_field(&p[i], end, "01", 2);
+    i += mi_field(&p[i], end, &id[4], sn);
+    g_assert_cmpint(end - &p[i], >=, 3);
     g_assert_cmphex(p[i++], ==, 0xc0);
     g_assert_cmphex(p[i++], ==, 0xc0);
     g_assert_cmphex(p[i], ==, 0xc1);
-    g_assert_cmpint(fru[5] * 8, ==, 8 + p[1] * 8);
 
     g_assert_cmphex(m[0], ==, 0x0d);
     g_assert_cmphex(m[1], ==, 0x82);
+    g_assert_cmpint(m[2], ==, 45);
     mi_sum0(m, 5);
     {
         uint8_t s = m[3];
@@ -379,6 +388,7 @@ static void mi_fru_check(const uint8_t *fru, const uint8_t *id,
     e = &m[8];
     /* index 0: Upstream Connector with one PCIe port to index 1 */
     g_assert_cmphex(e[0], ==, 0x02);
+    g_assert_cmpint(e[2], ==, 17);
     g_assert_cmphex(e[10], ==, 1);
     g_assert_cmphex(e[11], ==, 0x01);
     g_assert_cmphex(e[13], ==, 0);
@@ -387,6 +397,7 @@ static void mi_fru_check(const uint8_t *fru, const uint8_t *id,
     e += e[2];
     /* index 1: NVM Subsystem, one port, PORTID 0, the link of Figure 115 */
     g_assert_cmphex(e[0], ==, 0x07);
+    g_assert_cmpint(e[2], ==, 19);
     g_assert_cmphex(e[1], ==, 0x01);
     g_assert_cmphex(e[5], ==, 1);
     g_assert_cmphex(e[8], ==, w->slsv);
@@ -395,6 +406,7 @@ static void mi_fru_check(const uint8_t *fru, const uint8_t *id,
     e += e[2];
     /* index 2: FRU Information Device, 256 bytes */
     g_assert_cmphex(e[0], ==, 0x08);
+    g_assert_cmpint(e[2], ==, 6);
     g_assert_cmphex(e[1], ==, 0x01);
     g_assert_cmphex(e[5], ==, 8);
     e += e[2];
