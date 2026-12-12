@@ -4185,6 +4185,33 @@ void femu_test_zrwa_odd_granule(void *obj, void *data,
     femu_disable(&c);
 }
 
+/* Extended Report Zones interleaves each descriptor with its extension. */
+static void femu_check_zd_ext(FemuCtrlState *c, uint64_t buf, uint64_t second,
+                              const uint8_t ext[2][64])
+{
+    QTestState *qts = c->pdev->bus->qts;
+    NvmeCmd cmd = { 0 };
+    uint8_t report[64 + 2 * (64 + 64)];
+
+    cmd.opcode = NVME_CMD_ZONE_MGMT_RECV;
+    cmd.nsid = cpu_to_le32(1);
+    cmd.dptr.prp1 = cpu_to_le64(buf);
+    cmd.cdw12 = cpu_to_le32(sizeof(report) / 4 - 1);
+    cmd.cdw13 = cpu_to_le32(NVME_ZONE_REPORT_EXTENDED);
+    qtest_memset(qts, buf, 0xaa, sizeof(report));
+    g_assert_cmphex(femu_io(c, &cmd), ==, NVME_SUCCESS);
+    qtest_memread(qts, buf, report, sizeof(report));
+    for (int i = 0; i < 2; i++) {
+        uint8_t *desc = report + 64 + i * 128;
+
+        g_assert_cmpuint(ldq_le_p(desc + 16), ==, i ? second : 0);
+        g_assert_cmpint(desc[1] >> 4, ==, NVME_ZONE_STATE_CLOSED);
+        g_assert_cmphex(desc[2] & NVME_ZA_ZD_EXT_VALID, !=, 0);
+        g_assert_cmpint(!!(desc[2] & NVME_ZA_ZRWA_VALID), ==, i);
+        g_assert_cmpmem(desc + 64, 64, ext[i], 64);
+    }
+}
+
 /*
  * ZNS 1.4, 3.4.3.1.4.1: Set Zone Descriptor Extension allocates a ZRWA just
  * as Open Zone does, and takes it from the same pool.
@@ -4195,7 +4222,8 @@ void femu_test_zrwa_zd_ext(void *obj, void *data,
     QFemu *femu = obj;
     FemuCtrlState c = { 0 };
     uint32_t open = NVME_ZONE_ACTION_OPEN | (NVME_ZSFLAG_ZRWA_ALLOC << 8);
-    uint8_t report[192];
+    QTestState *qts = femu->dev.bus->qts;
+    uint8_t report[192], ext[2][64];
     uint64_t mem, buf, second;
     NvmeCmd cmd = { 0 };
 
@@ -4206,6 +4234,11 @@ void femu_test_zrwa_zd_ext(void *obj, void *data,
     femu_zone_report(&c, buf, report);
     second = ldq_le_p(report + 128 + 16);
 
+    for (int i = 0; i < 64; i++) {
+        ext[0][i] = i;
+        ext[1][i] = 0xff - i;
+    }
+    qtest_memwrite(qts, buf, ext[1], sizeof(ext[1]));
     cmd.opcode = NVME_CMD_ZONE_MGMT_SEND;
     cmd.nsid = cpu_to_le32(1);
     cmd.dptr.prp1 = cpu_to_le64(buf);
@@ -4221,6 +4254,26 @@ void femu_test_zrwa_zd_ext(void *obj, void *data,
     g_assert_cmpint(report[128 + 2] & NVME_ZA_ZRWA_VALID, !=, 0);
     /* the only resource is taken */
     g_assert_cmpint(femu_zone_action(&c, 0, open), ==, NVME_NOZRWA);
+
+    /* Give the adjacent zone its own extension without a ZRWA. */
+    cmd.cdw10 = 0;
+    cmd.cdw11 = 0;
+    cmd.cdw13 = cpu_to_le32(NVME_ZONE_ACTION_SET_ZD_EXT);
+    qtest_memwrite(qts, buf, ext[0], sizeof(ext[0]));
+    g_assert_cmphex(femu_io(&c, &cmd), ==, NVME_SUCCESS);
+    femu_check_zd_ext(&c, buf, second, ext);
+
+    /* A refused replacement on the Closed zone must preserve both. */
+    cmd.cdw10 = cpu_to_le32(second);
+    cmd.cdw11 = cpu_to_le32(second >> 32);
+    qtest_memset(qts, buf, 0x5a, sizeof(ext[1]));
+    g_assert_cmphex(FEMU_SC(femu_io(&c, &cmd)), ==,
+                    NVME_ZONE_INVAL_TRANSITION);
+    femu_check_zd_ext(&c, buf, second, ext);
+    g_assert_cmphex(femu_zone_action(&c, 0, NVME_ZONE_ACTION_RESET), ==,
+                    NVME_SUCCESS);
+
+    g_assert_cmphex(femu_zone_action(&c, 0, open), ==, NVME_NOZRWA);
 
     /* the window takes random writes, then Finish gives the resource back */
     g_assert_cmpint(femu_zrwa_write(&c, second + 64, 8, buf), ==,
