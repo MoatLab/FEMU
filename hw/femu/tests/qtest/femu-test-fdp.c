@@ -1270,6 +1270,8 @@ void femu_test_fdp_features(void *obj, void *data,
     guest_free(alloc, buf);
     femu_queue_free(&c, &c.io);
     femu_disable(&c);
+    /* The host event log retains the RUH update across controller resets. */
+    qos_invalidate_command_line();
 }
 
 #define FEMU_LOG_FDP_RUH_USAGE  0x21
