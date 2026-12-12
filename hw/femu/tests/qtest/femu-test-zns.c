@@ -46,6 +46,20 @@ void femu_test_zoned_format_index(void *obj, void *data,
     femu_disable(&c);
 }
 
+static void femu_zns_check_page(FemuCtrlState *c, uint64_t buf, uint64_t lba,
+                                uint8_t value)
+{
+    QTestState *qts = c->pdev->bus->qts;
+    uint8_t want[4096];
+    uint8_t got[4096];
+
+    memset(want, value, sizeof(want));
+    qtest_memset(qts, buf, value ^ 0xff, sizeof(got));
+    g_assert_cmphex(femu_rw(c, NVME_CMD_READ, lba, buf), ==, NVME_SUCCESS);
+    qtest_memread(qts, buf, got, sizeof(got));
+    g_assert_cmpmem(got, sizeof(got), want, sizeof(want));
+}
+
 /*
  * A zoned write refused for its data pointer wrote nothing, so the zone's
  * write pointer must not move: the next write at the reported pointer has
@@ -57,13 +71,16 @@ void femu_test_zone_bad_dptr(void *obj, void *data,
     QFemu *femu = obj;
     FemuCtrlState c = { 0 };
     NvmeRwCmd rw;
-    uint8_t report[192];
-    uint64_t buf;
+    uint8_t before[192], report[192];
+    uint64_t mem, buf, step;
 
     femu_enable(&c, &femu->dev, alloc);
     femu_create_io_queues(&c);
-    buf = guest_alloc(alloc, 3 * 4096);
-    buf = (buf + 4095) & ~4095ULL;
+    mem = guest_alloc(alloc, 3 * 4096);
+    buf = QEMU_ALIGN_UP(mem, 4096);
+    step = FEMU_DATA_SIZE / c.lba_size;
+    femu_zone_report(&c, buf, before);
+    qtest_memset(femu->dev.bus->qts, buf, 0x36, 2 * 4096);
 
     /* 4 KiB from mid-page needs a second PRP, and this one is unaligned */
     memset(&rw, 0, sizeof(rw));
@@ -71,19 +88,29 @@ void femu_test_zone_bad_dptr(void *obj, void *data,
     rw.nsid = cpu_to_le32(1);
     rw.dptr.prp1 = cpu_to_le64(buf + 0x800);
     rw.dptr.prp2 = cpu_to_le64(buf + 4096 + 8);
-    rw.nlb = cpu_to_le16(FEMU_DATA_SIZE / c.lba_size - 1);
+    rw.nlb = cpu_to_le16(step - 1);
     femu_submit(&c, &c.io, (NvmeCmd *)&rw);
     g_assert_cmpint(FEMU_SC(femu_complete(&c, &c.io, NULL, NULL)), ==,
                     NVME_INVALID_PRP_OFFSET);
 
     femu_zone_report(&c, buf, report);
+    g_assert_cmpmem(report, sizeof(report), before, sizeof(before));
     g_assert_cmpuint(ldq_le_p(report + 64 + 24), ==, 0);
-    g_assert_cmpint(FEMU_SC(femu_rw(&c, NVME_CMD_WRITE, 0, buf)), ==,
-                    NVME_SUCCESS);
-    femu_zone_report(&c, buf, report);
-    g_assert_cmpuint(ldq_le_p(report + 64 + 24), ==,
-                     FEMU_DATA_SIZE / c.lba_size);
 
+    /* Retry at the original pointer, then write the next page. */
+    qtest_memset(femu->dev.bus->qts, buf, 0xa9, FEMU_DATA_SIZE);
+    g_assert_cmphex(femu_rw(&c, NVME_CMD_WRITE, 0, buf), ==, NVME_SUCCESS);
+    femu_zone_report(&c, buf, report);
+    g_assert_cmpuint(ldq_le_p(report + 64 + 24), ==, step);
+    qtest_memset(femu->dev.bus->qts, buf, 0x72, FEMU_DATA_SIZE);
+    g_assert_cmphex(femu_rw(&c, NVME_CMD_WRITE, step, buf), ==, NVME_SUCCESS);
+    femu_zone_report(&c, buf, report);
+    g_assert_cmpuint(ldq_le_p(report + 64 + 24), ==, 2 * step);
+    femu_zns_check_page(&c, buf, 0, 0xa9);
+    femu_zns_check_page(&c, buf, step, 0x72);
+
+    guest_free(alloc, mem);
+    femu_queue_free(&c, &c.io);
     femu_disable(&c);
 }
 
@@ -3060,20 +3087,6 @@ void femu_test_zone_reset_inflight(void *obj, void *data,
     femu_queue_free(&c, &q2);
     femu_queue_free(&c, &q1);
     femu_disable(&c);
-}
-
-static void femu_zns_check_page(FemuCtrlState *c, uint64_t buf, uint64_t lba,
-                                uint8_t value)
-{
-    QTestState *qts = c->pdev->bus->qts;
-    uint8_t want[4096];
-    uint8_t got[4096];
-
-    memset(want, value, sizeof(want));
-    qtest_memset(qts, buf, value ^ 0xff, sizeof(got));
-    g_assert_cmphex(femu_rw(c, NVME_CMD_READ, lba, buf), ==, NVME_SUCCESS);
-    qtest_memread(qts, buf, got, sizeof(got));
-    g_assert_cmpmem(got, sizeof(got), want, sizeof(want));
 }
 
 /*
