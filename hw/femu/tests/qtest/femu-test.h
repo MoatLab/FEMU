@@ -1665,6 +1665,8 @@ void femu_test_zoned_append_mdts0(void *obj, void *data,
                                   QGuestAllocator *alloc);
 void femu_test_zone_active_limit(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_zrwa_write_bounds(void *obj, void *data, QGuestAllocator *alloc);
+void femu_test_zrwa_explicit_flush(void *obj, void *data,
+                                   QGuestAllocator *alloc);
 void femu_test_zrwa_odd_granule(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_zrwa_zd_ext(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_mdts0_zone_report(void *obj, void *data, QGuestAllocator *alloc);

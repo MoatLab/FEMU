@@ -1582,6 +1582,13 @@ static void femu_register_nodes(void)
             "devsz_mb=512,femu_mode=3,secsz=512,zns_chnls_per_zone=1,"
             "zns_zrwa_size=128,zns_zrwafg_size=32,zns_zrwa_num=1"
     });
+    qos_add_test("zrwa-explicit-flush", "femu", femu_test_zrwa_explicit_flush,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts =
+            "devsz_mb=32,femu_mode=3,secsz=512,zns_num_ch=1,zns_num_lun=1,"
+            "zns_num_plane=2,zns_num_blk=32,zns_flash_type=1,zns_zone_cap=32K,"
+            "zns_zrwa_size=32,zns_zrwafg_size=8,zns_zrwa_num=1"
+    });
     qos_add_test("zrwa-odd-granule", "femu", femu_test_zrwa_odd_granule,
                  &(QOSGraphTestOptions) {
         .edge.extra_device_opts =

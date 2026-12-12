@@ -3751,6 +3751,107 @@ void femu_test_zrwa_write_bounds(void *obj, void *data,
     femu_disable(&c);
 }
 
+/* A refused flush keeps the descriptors and the data in the active window. */
+static void femu_zrwa_unchanged(FemuCtrlState *c, uint64_t buf,
+                                const uint8_t *before, bool last)
+{
+    uint8_t after[192];
+
+    femu_zone_report(c, buf, after);
+    g_assert_cmpmem(after, sizeof(after), before, sizeof(after));
+    femu_zns_check_page(c, buf, 0, 0x35);
+    if (last) {
+        femu_zns_check_page(c, buf, 56, 0x76);
+    }
+}
+
+/*
+ * ZNS 1.4 sections 3.4.3.1.3 and 5.7.1. The end LBA is inclusive.
+ * A 32-block window initially ends before capacity. After two flushes
+ * it extends past capacity. Test each limit without violating the other.
+ */
+void femu_test_zrwa_explicit_flush(void *obj, void *data,
+                                   QGuestAllocator *alloc)
+{
+    QFemu *femu = obj;
+    FemuCtrlState c = { 0 };
+    QTestState *qts = femu->dev.bus->qts;
+    uint32_t open = NVME_ZONE_ACTION_OPEN | (NVME_ZSFLAG_ZRWA_ALLOC << 8);
+    uint32_t flush = NVME_ZONE_ACTION_ZRWA_FLUSH;
+    uint64_t mem = guest_alloc(alloc, 2 * 4096);
+    uint64_t buf = QEMU_ALIGN_UP(mem, 4096);
+    uint8_t report[192];
+    uint16_t status;
+
+    femu_enable_csi(&c, &femu->dev, alloc);
+    femu_create_io_queues(&c);
+    g_assert_cmphex(femu_identify(&c, 1, NVME_ID_CNS_CS_NS,
+                                  FEMU_CSI_ZONED << 24, buf), ==, NVME_SUCCESS);
+    g_assert_cmphex(qtest_readw(qts, buf + 2) & NVME_ID_NS_ZONED_OZCS_ZRWASUP,
+                    !=, 0);
+    g_assert_cmpuint(qtest_readl(qts, buf + 44), ==, 0);
+    g_assert_cmpuint(qtest_readw(qts, buf + 48), ==, 8);
+    g_assert_cmpuint(qtest_readw(qts, buf + 50), ==, 32);
+    g_assert_cmphex(qtest_readb(qts, buf + 52) &
+                    NVME_ID_NS_ZONED_ZRWACAP_EXPFLUSHSUP, !=, 0);
+
+    g_assert_cmphex(femu_zone_action(&c, 0, open), ==, NVME_SUCCESS);
+    qtest_memset(qts, buf, 0x35, 4096);
+    g_assert_cmphex(femu_rw(&c, NVME_CMD_WRITE, 0, buf), ==, NVME_SUCCESS);
+    femu_zone_report(&c, buf, report);
+    g_assert_cmpuint(ldq_le_p(report + 64 + 8), ==, 64);
+    g_assert_cmpuint(ldq_le_p(report + 64 + 16), ==, 0);
+    g_assert_cmpuint(ldq_le_p(report + 64 + 24), ==, 0);
+    g_assert_cmpuint(ldq_le_p(report + 128 + 16), ==, 4096);
+    g_assert_cmpint(femu_zr_state(report, 0), ==,
+                    NVME_ZONE_STATE_EXPLICITLY_OPEN);
+    g_assert_cmphex(femu_zr_za(report, 0) & NVME_ZA_ZRWA_VALID, !=, 0);
+
+    /* End 39 lies inside the zone but beyond the window [0, 31]. */
+    g_assert_cmphex(femu_zone_action(&c, 39, flush), ==, NVME_INVALID_ZONE_OP);
+    femu_zrwa_unchanged(&c, buf, report, false);
+    g_assert_cmphex(femu_zone_action(&c, 23, flush | 0x100), ==,
+                    NVME_INVALID_FIELD);
+    femu_zrwa_unchanged(&c, buf, report, false);
+    g_assert_cmphex(femu_zone_action(&c, 23, flush), ==, NVME_SUCCESS);
+    g_assert_cmpuint(femu_zone0_wp(&c, buf), ==, 24);
+    g_assert_cmphex(femu_zone_action(&c, 47, flush), ==, NVME_SUCCESS);
+    g_assert_cmpuint(femu_zone0_wp(&c, buf), ==, 48);
+
+    qtest_memset(qts, buf, 0x76, 4096);
+    g_assert_cmphex(femu_rw(&c, NVME_CMD_WRITE, 56, buf), ==, NVME_SUCCESS);
+    femu_zone_report(&c, buf, report);
+    g_assert_cmpuint(ldq_le_p(report + 64 + 24), ==, 48);
+    g_assert_cmphex(femu_zr_za(report, 0) & NVME_ZA_ZRWA_VALID, !=, 0);
+    /* End 71 lies inside [48, 79] but exceeds the last writable LBA, 63. */
+    status = femu_zone_action(&c, 71, flush);
+    g_test_message("explicit flush past capacity returned 0x%x", status);
+    g_assert_cmphex(status, !=, NVME_SUCCESS);
+    femu_zrwa_unchanged(&c, buf, report, true);
+    /* End 62 asks for 15 blocks, short of two whole granules. */
+    g_assert_cmphex(femu_zone_action(&c, 62, flush), ==, NVME_INVALID_FIELD);
+    femu_zrwa_unchanged(&c, buf, report, true);
+    g_assert_cmphex(femu_zone_action(&c, 4096, open), ==, NVME_NOZRWA);
+    femu_zrwa_unchanged(&c, buf, report, true);
+
+    g_assert_cmphex(femu_zone_action(&c, 63, flush), ==, NVME_SUCCESS);
+    femu_zone_report(&c, buf, report);
+    g_assert_cmpint(femu_zr_state(report, 0), ==, NVME_ZONE_STATE_FULL);
+    g_assert_cmphex(ldq_le_p(report + 64 + 24), ==, UINT64_MAX);
+    g_assert_cmphex(femu_zr_za(report, 0) & NVME_ZA_ZRWA_VALID, ==, 0);
+    g_assert_cmphex(femu_zone_action(&c, 4096, open), ==, NVME_SUCCESS);
+    femu_zone_report(&c, buf, report);
+    g_assert_cmphex(femu_zr_za(report, 1) & NVME_ZA_ZRWA_VALID, !=, 0);
+    femu_zns_check_page(&c, buf, 0, 0x35);
+    femu_zns_check_page(&c, buf, 48, 0);
+    femu_zns_check_page(&c, buf, 56, 0x76);
+
+    guest_free(alloc, mem);
+    femu_queue_free(&c, &c.io);
+    femu_disable(&c);
+    qos_invalidate_command_line();
+}
+
 /*
  * Only sizes and flush lengths have to be whole flush granules (ZNS 1.4, 5.7);
  * a zone's start LBA need not be. With a granule of 3 blocks the second zone
