@@ -3207,6 +3207,22 @@ void femu_test_self_test(void *obj, void *data, QGuestAllocator *alloc)
     femu_disable(&c);
 }
 
+/* One read must produce exactly one visible completion with its own CID. */
+static void femu_intx_read_one(FemuCtrlState *c, uint64_t buf)
+{
+    QTestState *qts = c->pdev->bus->qts;
+    uint16_t want = c->cid, got;
+    uint64_t next;
+
+    femu_read_unconsumed(c, buf);
+    FEMU_WAIT_FOR(femu_intx_asserted(c));
+    g_assert_cmphex(femu_complete(c, &c->io, &got, NULL), ==, NVME_SUCCESS);
+    g_assert_cmphex(got, ==, want);
+    next = c->io.cq_addr + c->io.cq_head * sizeof(NvmeCqe);
+    g_assert_cmphex(qtest_readw(qts, next + offsetof(NvmeCqe, status)) & 1,
+                    !=, c->io.phase);
+}
+
 /*
  * On the pin with shadow doorbells, the host consumes a completion by moving
  * the shadow head and rings the register only when EventIdx asks. EventIdx
@@ -3242,10 +3258,7 @@ void femu_test_intx_shadow_doorbell(void *obj, void *data,
         uint16_t old_head = c.io.cq_head;
         uint16_t ei;
 
-        femu_read_unconsumed(&c, buf);
-        FEMU_WAIT_FOR(femu_intx_asserted(&c));
-        g_assert_cmpint(femu_complete(&c, &c.io, NULL, NULL), ==,
-                        NVME_SUCCESS);
+        femu_intx_read_one(&c, buf);
         /* ring only when EventIdx asks, as Linux's nvme_dbbuf_need_event() */
         ei = qtest_readl(qts, eis_addr + femu_cq_doorbell(&c, c.io.qid) -
                          0x1000);
@@ -3255,7 +3268,31 @@ void femu_test_intx_shadow_doorbell(void *obj, void *data,
                            c.io.cq_head);
         }
         g_assert_false(femu_intx_asserted(&c));
+
+        /* Repeating an empty CQ's head must leave the next IRQ intact. */
+        if (!i) {
+            qpci_io_writel(c.pdev, c.bar, femu_cq_doorbell(&c, c.io.qid),
+                           c.io.cq_head);
+            g_assert_false(femu_intx_asserted(&c));
+        }
     }
+
+    /* Clear CC.EN with a visible completion still holding the pin high. */
+    femu_read_unconsumed(&c, buf);
+    FEMU_WAIT_FOR(femu_intx_asserted(&c));
+    femu_disable(&c);
+    g_assert_false(femu_intx_asserted(&c));
+    femu_queue_free(&c, &c.io);
+    guest_free(alloc, c.dbs_addr);
+    guest_free(alloc, eis_addr);
+
+    /* Recreate the queues without DBBUF and acknowledge by MMIO. */
+    memset(&c, 0, sizeof(c));
+    femu_enable(&c, &femu->dev, alloc);
+    femu_create_io_queues_irq(&c, 0);
+    g_assert_false(femu_intx_asserted(&c));
+    femu_intx_read_one(&c, buf);
+    g_assert_false(femu_intx_asserted(&c));
 
     guest_free(alloc, buf);
     femu_queue_free(&c, &c.io);
