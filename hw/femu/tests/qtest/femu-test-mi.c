@@ -1027,6 +1027,54 @@ static void mi_flr_check(MiRig *t, const char *fr, uint16_t want)
 }
 
 /*
+ * End shutdown on both members of a subsystem. Whichever responder
+ * resets first sees the other member's SHST change after its own reset.
+ * Neither responder should report a new SHST change for itself.
+ */
+void femu_test_mi_peer_shutdown(void *obj, void *data, QGuestAllocator *alloc)
+{
+    MiRig t = { 0 };
+    uint8_t d[255 * 16];
+    bool peer_change = false;
+
+    mi_start(&t);
+    for (int i = 2; i < 4; i++) {
+        FemuCtrlState *c = &t.c[i];
+
+        qpci_io_writel(c->pdev, c->bar, 0x14, FEMU_CC_SHN_NORMAL);
+        g_assert_cmpint(FEMU_CSTS_SHST(qpci_io_readl(c->pdev, c->bar, 0x1c)),
+                        ==, 2);
+    }
+    qtest_system_reset(t.qts);
+    for (int i = 0; i < 4; i++) {
+        FemuCtrlState *c = &t.c[i];
+
+        /* System reset also clears PCI memory decoding and mappings. */
+        qpci_iounmap(c->pdev, c->bar);
+        qpci_device_enable(c->pdev);
+        c->bar = qpci_iomap(c->pdev, 0, NULL);
+        if (i >= 2) {
+            g_assert_cmpint(FEMU_CSTS_SHST(qpci_io_readl(c->pdev, c->bar,
+                                                         0x1c)), ==, 0);
+            mi_reset(&t, i);
+        }
+    }
+    for (int i = 2; i < 4; i++) {
+        int self = i - 2;
+        int peer = 1 - self;
+        uint16_t shst;
+
+        g_assert_cmpint(mi_chsp(&t, i, MI_ALL, 0, d), ==, 2);
+        g_assert_cmphex(lduw_le_p(&d[16 * self + 9]) & 4, ==, 0);
+        shst = lduw_le_p(&d[16 * peer + 9]) & 4;
+        g_assert_cmphex(mi_ccs(&t, i) & 4, ==, shst);
+        peer_change |= shst != 0;
+    }
+    g_assert_true(peer_change);
+    mi_stop(&t);
+}
+
+/*
  * A failed write-back during a shutdown that also clears CC.EN leaves
  * CFS set. FLR clears CFS before the responder records its reset state.
  * On the next enable, only RDY and CC.EN change in Controller Status.

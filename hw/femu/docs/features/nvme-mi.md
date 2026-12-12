@@ -160,4 +160,5 @@ rules. The FLR test checks firmware activation and a reset with CC.EN
 already zero. `mi-flr-cfs` checks that a fatal shutdown with CC.EN clear
 does not report a new fatal status change after FLR. The wear test checks
 the effect of Zone Reset on both sets of health change flags. The FRU
-test parses the image and compares it to Identify.
+test parses the image and compares it to Identify. `mi-peer-shutdown`
+checks the SHST flags of two controllers across a machine reset.

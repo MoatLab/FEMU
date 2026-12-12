@@ -3432,6 +3432,7 @@ static void femu_register_nodes(void)
     qos_add_test("mi-reset", "femu", femu_test_mi_reset, NULL);
     qos_add_test("mi-flr-cfs", "femu", femu_test_mi_flr_cfs, NULL);
     qos_add_test("mi-flr", "femu", femu_test_mi_flr, NULL);
+    qos_add_test("mi-peer-shutdown", "femu", femu_test_mi_peer_shutdown, NULL);
     qos_add_test("mi-subsys", "femu", femu_test_mi_subsys, NULL);
     qos_add_test("mi-read-ds", "femu", femu_test_mi_read_ds, NULL);
     qos_add_test("mi-wear", "femu", femu_test_mi_wear,
