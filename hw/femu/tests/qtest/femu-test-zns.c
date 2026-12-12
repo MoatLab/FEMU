@@ -3819,6 +3819,114 @@ void femu_test_zone_active_limit(void *obj, void *data,
     femu_disable(&c);
 }
 
+/*
+ * Explicit opens prevent automatic close. Close frees only the open
+ * slot. Finish and Reset each make room for one more active zone.
+ */
+void femu_test_zone_recovery(void *obj, void *data, QGuestAllocator *alloc)
+{
+    enum { A, B, C, D, E, NZONES = 16, ZSIZE = 4096 };
+    static const uint8_t next[] = {
+        [NVME_ZONE_ACTION_OPEN] = NVME_ZONE_STATE_EXPLICITLY_OPEN,
+        [NVME_ZONE_ACTION_CLOSE] = NVME_ZONE_STATE_CLOSED,
+        [NVME_ZONE_ACTION_FINISH] = NVME_ZONE_STATE_FULL,
+        [NVME_ZONE_ACTION_RESET] = NVME_ZONE_STATE_EMPTY,
+    };
+    static const struct {
+        unsigned zone;
+        uint32_t action;
+        uint16_t status;
+    } steps[] = {
+        { A, NVME_ZONE_ACTION_OPEN, NVME_SUCCESS },
+        { A, NVME_CMD_ZONE_APPEND, NVME_SUCCESS },
+        { B, NVME_ZONE_ACTION_OPEN, FEMU_TOO_MANY_OPEN },
+        { A, NVME_ZONE_ACTION_CLOSE, NVME_SUCCESS },
+        { B, NVME_ZONE_ACTION_OPEN, NVME_SUCCESS },
+        { B, NVME_CMD_ZONE_APPEND, NVME_SUCCESS },
+        { B, NVME_ZONE_ACTION_CLOSE, NVME_SUCCESS },
+        { C, NVME_ZONE_ACTION_OPEN, FEMU_TOO_MANY_ACTIVE },
+        { A, NVME_ZONE_ACTION_FINISH, NVME_SUCCESS },
+        { C, NVME_ZONE_ACTION_OPEN, NVME_SUCCESS },
+        { C, NVME_CMD_ZONE_APPEND, NVME_SUCCESS },
+        { C, NVME_ZONE_ACTION_CLOSE, NVME_SUCCESS },
+        { D, NVME_ZONE_ACTION_OPEN, FEMU_TOO_MANY_ACTIVE },
+        { B, NVME_ZONE_ACTION_RESET, NVME_SUCCESS },
+        { D, NVME_ZONE_ACTION_OPEN, NVME_SUCCESS },
+        { D, NVME_CMD_ZONE_APPEND, NVME_SUCCESS },
+        { D, NVME_ZONE_ACTION_CLOSE, NVME_SUCCESS },
+        { E, NVME_ZONE_ACTION_OPEN, FEMU_TOO_MANY_ACTIVE },
+        { A, NVME_ZONE_ACTION_RESET | FEMU_ZONE_SELECT_ALL, NVME_SUCCESS },
+    };
+    QFemu *femu = obj;
+    QTestState *qts = femu->dev.bus->qts;
+    FemuCtrlState c = { 0 };
+    uint64_t buf = guest_alloc(alloc, 4096);
+    uint8_t state[NZONES];
+    bool written[NZONES] = { false };
+
+    femu_enable_csi(&c, &femu->dev, alloc);
+    femu_create_io_queues(&c);
+    g_assert_cmphex(femu_identify(&c, 1, NVME_ID_CNS_CS_NS,
+                                  FEMU_CSI_ZONED << 24, buf), ==, NVME_SUCCESS);
+    g_assert_cmpuint(qtest_readl(qts, buf + 4), ==, 1); /* MAR */
+    g_assert_cmpuint(qtest_readl(qts, buf + 8), ==, 0); /* MOR */
+
+    memset(state, NVME_ZONE_STATE_EMPTY, sizeof(state));
+    for (unsigned pass = 0; pass < 2; pass++) {
+        uint8_t seed = 0x31 + 0x10 * pass;
+
+        for (unsigned i = 0; i < ARRAY_SIZE(steps); i++) {
+            FemuZoneDesc zd[FEMU_ZQ_MAX_ZONES];
+            unsigned z = (steps[i].zone + pass) % 5;
+            uint64_t start = z * ZSIZE;
+            uint32_t action = steps[i].action;
+
+            g_test_message("pass %u step %u zone %u", pass, i, z);
+            if (action == NVME_CMD_ZONE_APPEND) {
+                uint64_t slot = c.io.cq_addr + c.io.cq_head * sizeof(NvmeCqe);
+
+                qtest_memset(qts, buf, seed + z, 4096);
+                g_assert_cmphex(femu_rw(&c, action, start, buf), ==,
+                                NVME_SUCCESS);
+                g_assert_cmpuint(qtest_readq(qts, slot), ==, start);
+                written[z] = true;
+            } else {
+                bool all = action & FEMU_ZONE_SELECT_ALL;
+                uint16_t status = femu_zone_action(&c, all ? 0 : start, action);
+
+                g_assert_cmphex(status, ==, steps[i].status);
+                if (all) {
+                    memset(state, NVME_ZONE_STATE_EMPTY, sizeof(state));
+                    memset(written, 0, sizeof(written));
+                } else if (steps[i].status == NVME_SUCCESS) {
+                    state[z] = next[action];
+                    if (action == NVME_ZONE_ACTION_RESET) {
+                        written[z] = false;
+                    }
+                }
+            }
+
+            g_assert_cmpuint(femu_zone_report_all(&c, buf, 1, zd), ==, NZONES);
+            for (unsigned j = 0; j < NZONES; j++) {
+                uint64_t wp = j * ZSIZE + (written[j] ? 8 : 0);
+
+                g_assert_cmpuint(zd[j].zslba, ==, j * ZSIZE);
+                g_assert_cmpuint(zd[j].zcap, ==, GPOINTER_TO_UINT(data));
+                g_assert_cmpuint(zd[j].zs, ==, state[j]);
+                g_assert_cmpuint(zd[j].wp, ==,
+                                 state[j] == NVME_ZONE_STATE_FULL ?
+                                 UINT64_MAX : wp);
+                if (written[j]) {
+                    femu_zns_check_page(&c, buf, j * ZSIZE, seed + j);
+                }
+            }
+        }
+    }
+    guest_free(alloc, buf);
+    femu_queue_free(&c, &c.io);
+    femu_disable(&c);
+}
+
 #define FEMU_ZRWA_SZ    128
 #define FEMU_ZRWA_FG    32
 
