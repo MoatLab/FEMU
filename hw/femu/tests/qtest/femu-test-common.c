@@ -219,6 +219,10 @@ void femu_flr_reenable(FemuCtrlState *c, bool enabled)
     uint8_t cap = qpci_find_capability(pdev, PCI_CAP_ID_EXP, 0);
     uint16_t ctl;
 
+    g_assert_cmphex(c->io.sq_addr, ==, 0);
+    g_assert_cmphex(c->io.cq_addr, ==, 0);
+    g_assert_cmphex(qpci_config_readw(pdev, PCI_COMMAND) &
+                    PCI_COMMAND_MEMORY, !=, 0);
     g_assert_cmphex(cap, !=, 0);
     g_assert_cmphex(qpci_config_readl(pdev, cap + PCI_EXP_DEVCAP) &
                     PCI_EXP_DEVCAP_FLR, !=, 0);
@@ -227,6 +231,8 @@ void femu_flr_reenable(FemuCtrlState *c, bool enabled)
     ctl = qpci_config_readw(pdev, cap + PCI_EXP_DEVCTL);
     qpci_config_writew(pdev, cap + PCI_EXP_DEVCTL,
                        ctl | PCI_EXP_DEVCTL_BCR_FLR);
+    g_assert_cmphex(qpci_config_readw(pdev, PCI_COMMAND) &
+                    PCI_COMMAND_MEMORY, ==, 0);
     qpci_iounmap(pdev, c->bar);
     femu_queue_free(c, &c->admin);
 
@@ -235,6 +241,8 @@ void femu_flr_reenable(FemuCtrlState *c, bool enabled)
     g_assert_cmphex(qpci_io_readl(pdev, c->bar, 0x14), ==, 0);
     g_assert_cmphex(qpci_io_readl(pdev, c->bar, 0x1c), ==, 0);
     g_assert_cmphex(qpci_io_readl(pdev, c->bar, 0x24), ==, 0);
+    g_assert_cmphex(qpci_io_readq(pdev, c->bar, 0x28), ==, 0);
+    g_assert_cmphex(qpci_io_readq(pdev, c->bar, 0x30), ==, 0);
     qpci_iounmap(pdev, c->bar);
     memset(c, 0, sizeof(*c));
     femu_enable(c, pdev, alloc);
