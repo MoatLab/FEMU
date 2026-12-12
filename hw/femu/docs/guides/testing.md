@@ -284,6 +284,12 @@ The checks of each mode:
 | ZNS | as above, then zone 0: reset, write, write pointer, read back, reset, rewrite; then zone 1 written to its capacity: Full, read back, a write into it fails |
 | KV | generic node `/dev/ng0n1`, serial, MSI-X, Store, Retrieve, Delete, then Retrieve gives 87h |
 
+After the direct passes, NoSSD checks page-cache coherence. A buffered
+write changes the last 512 bytes of one page and the first 512 bytes
+of the next. After `fsync`, a direct read verifies both pages and
+their untouched neighbors. The guest then reads through the cache,
+overwrites one page with direct I/O and checks the cached view again.
+
 The ZNS test also boots two 64 MiB namespaces with 512-byte and
 4096-byte logical blocks. Each 4 MiB zone holds 3 MiB. The guest fills
 zone 1, writes one page to zone 2 and finishes it, then checks that

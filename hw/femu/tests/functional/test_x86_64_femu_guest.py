@@ -28,7 +28,7 @@ BBSSD_GEOMETRY = ('secsz=512,secs_per_pg=8,pgs_per_blk=16,blks_per_pl=40,'
 
 MODES = {
     'nossd': dict(dev='femu_mode=2,devsz_mb=64', serial='vNoSSD0',
-                  checks=['dev', 'serial', 'queues', 'data'],
+                  checks=['dev', 'serial', 'queues', 'data', 'buffered'],
                   size=64 * MIB),
     'bbssd': dict(dev='femu_mode=1,devsz_mb=4,' + BBSSD_GEOMETRY,
                   serial='vSSD0',

@@ -11,7 +11,8 @@
  * The dev check prints the namespace size in bytes; the host compares
  * it with the size of the device line.
  *
- *   nossd, bbssd: dev serial queues data
+ *   nossd:        dev serial queues data buffered
+ *   bbssd:        dev serial queues data
  *   fdp:          dev serial queues fdp data
  *   zns:          dev serial queues zone
  *   zns-cap-*:    dev serial queues zone and two sets of zone reports
@@ -418,6 +419,57 @@ static int check_data(void)
         return fail("data", "idle-queue");
     }
     return ok("data");
+}
+
+/*
+ * The last direct pass left epoch 2 on even blocks and 0 on odd ones.
+ * Overwrite a sector on each side of a page boundary through the cache.
+ * Use blocks 1 and 4 as guards, and read back through the other path.
+ */
+static int check_buffered(void)
+{
+    uint64_t want[4 * BLK / 8] __attribute__((aligned(BLK)));
+    uint64_t got[4 * BLK / 8] __attribute__((aligned(BLK)));
+    uint8_t patch[1024];
+    int direct = open("/dev/nvme0n1", O_RDWR | O_DIRECT);
+    int cached = open("/dev/nvme0n1", O_RDWR);
+    int lba;
+
+    if (direct < 0 || cached < 0 || strcmp(g_serial, "vNoSSD0") ||
+        g_size != 64 * 1024 * 1024 || ioctl(direct, NVME_IOCTL_ID) != 1 ||
+        ioctl(direct, BLKSSZGET, &lba) || lba != 512) {
+        return fail("buffered", "geometry");
+    }
+    for (int i = 0; i < 4; i++) {
+        fill(want + i * BLK / 8, i + 1, i % 2 ? 2 : 0);
+    }
+    memset(patch, 0x53, 512);
+    memset(patch + 512, 0x97, 512);
+    if (pwrite(cached, patch, sizeof(patch), 3 * BLK - 512) != sizeof(patch) ||
+        fsync(cached)) {
+        return fail("buffered", "write");
+    }
+    memcpy((uint8_t *)want + 2 * BLK - 512, patch, sizeof(patch));
+    if (pread(direct, got, sizeof(got), BLK) != sizeof(got) ||
+        memcmp(got, want, sizeof(got))) {
+        return fail("buffered", "direct-read");
+    }
+    if (pread(cached, got, sizeof(got), BLK) != sizeof(got) ||
+        memcmp(got, want, sizeof(got))) {
+        return fail("buffered", "prime");
+    }
+    fill(want + BLK / 8, 2, 3);
+    if (pwrite(direct, want + BLK / 8, BLK, 2 * BLK) != BLK ||
+        fsync(direct)) {
+        return fail("buffered", "direct-write");
+    }
+    if (pread(cached, got, sizeof(got), BLK) != sizeof(got) ||
+        memcmp(got, want, sizeof(got))) {
+        return fail("buffered", "cached-read");
+    }
+    close(cached);
+    close(direct);
+    return ok("buffered");
 }
 
 /* the zone that holds @sector; false on a failed report */
@@ -953,5 +1005,8 @@ int main(int argc, char **argv)
     if (!strcmp(g_mode, "fdp") && check_fdp()) {
         return 1;
     }
-    return check_data();
+    if (check_data()) {
+        return 1;
+    }
+    return !strcmp(g_mode, "nossd") && check_buffered();
 }
