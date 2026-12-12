@@ -636,7 +636,7 @@ static int zone_fill(int fd, struct blk_zone *z0)
 #define ZONE_SECTORS 8192
 #define CAP_SECTORS  6144
 
-static int zone_geometry(int fd, int expected_lba)
+static int zone_geometry(int fd, int expected_lba, unsigned int capacity)
 {
     unsigned int nr;
     int lba;
@@ -653,7 +653,7 @@ static int zone_geometry(int fd, int expected_lba)
 
         if (!zone_at(fd, i * ZONE_SECTORS, &z, &flags) ||
             !(flags & BLK_ZONE_REP_CAPACITY) || z.start != i * ZONE_SECTORS ||
-            z.len != ZONE_SECTORS || z.capacity != CAP_SECTORS ||
+            z.len != ZONE_SECTORS || z.capacity != capacity ||
             z.cond != BLK_ZONE_COND_EMPTY || z.wp != z.start) {
             return fail("zone", "initial-geometry");
         }
@@ -717,7 +717,7 @@ static int zone_resources(int fd, int lba)
     if (ioctl(fd, BLKRESETZONE, &all)) {
         return fail("resources", "cleanup");
     }
-    return zone_geometry(fd, lba) || ok("resources");
+    return zone_geometry(fd, lba, CAP_SECTORS) || ok("resources");
 }
 
 /* Keep the two reports separate. Linux synthesizes the WP of a Full zone. */
@@ -807,21 +807,17 @@ static bool append_at(int fd, uint64_t start, int lba, uint32_t bytes,
     return !status && cmd.result == expected;
 }
 
-static int check_append_io(int fd, unsigned int limit, bool over)
+static int check_append_io(int fd, int lba, unsigned int limit, bool over)
 {
     struct blk_zone z;
-    struct blk_zone_range range;
-    int lba;
-    uint64_t start;
+    struct blk_zone_range range = {
+        .sector = ZONE_SECTORS, .nr_sectors = ZONE_SECTORS,
+    };
+    uint64_t start = range.sector * 512 / lba;
 
-    if (ioctl(fd, BLKSSZGET, &lba) || lba <= 0 || BLK % lba ||
-        !zone0(fd, &z) || !z.len || !zone_at(fd, z.len, &z, NULL) ||
-        z.cond != BLK_ZONE_COND_EMPTY || z.start != z.len ||
-        limit < BLK || limit > 128 * 1024 || limit % BLK) {
-        return fail("append", "geometry");
+    if (limit < BLK || limit > 128 * 1024 || limit % BLK) {
+        return fail("append", "queue-limit");
     }
-    range = (struct blk_zone_range) { .sector = z.start, .nr_sectors = z.len };
-    start = z.start * 512 / lba;
     if (over) {
         void *data;
         int sc;
@@ -856,7 +852,7 @@ static int check_append_io(int fd, unsigned int limit, bool over)
 }
 
 /* Linux can cap the queue limit even when Identify reports a larger ZASL. */
-static int check_append_limit(int fd)
+static int check_append_limit(int fd, int lba)
 {
     uint8_t id[BLK] __attribute__((aligned(BLK))) = { 0 };
     char bytes[32];
@@ -877,7 +873,7 @@ static int check_append_limit(int fd)
                    bytes, sizeof(bytes)) || sscanf(bytes, "%u", &limit) != 1) {
         return fail("append", "queue-limit");
     }
-    if (check_append_io(fd, limit, id[0] && mdts > id[0])) {
+    if (check_append_io(fd, lba, limit, id[0] && mdts > id[0])) {
         return 1;
     }
     printf("FEMU-CHECK append ok mdts=%u zasl=%u bytes=%s\n",
@@ -890,7 +886,7 @@ static int check_append_limit(int fd)
  * a reset moves the pointer back, and a second epoch writes again. Then
  * zone 1 is written to its capacity (zone_fill).
  */
-static int check_zone(int expected_lba)
+static int check_zone(int lba, unsigned int capacity)
 {
     char buf[32];
     struct blk_zone z;
@@ -906,9 +902,9 @@ static int check_zone(int expected_lba)
         errno = 0;
         return fail("zone", "not-host-managed");
     }
-    if (check_append_limit(fd) ||
-        (expected_lba && (zone_geometry(fd, expected_lba) ||
-                          zone_resources(fd, expected_lba)))) {
+    if (zone_geometry(fd, lba, capacity) || check_append_limit(fd, lba) ||
+        zone_geometry(fd, lba, capacity) ||
+        (capacity < ZONE_SECTORS && zone_resources(fd, lba))) {
         return 1;
     }
     if (!zone0(fd, &z)) {
@@ -943,7 +939,8 @@ static int check_zone(int expected_lba)
         errno = -err;
         return fail("zone", "rewrite");
     }
-    if (zone_fill(fd, &z) || (expected_lba && zone_finish_reports(fd))) {
+    if (zone_fill(fd, &z) ||
+        (capacity < ZONE_SECTORS && zone_finish_reports(fd))) {
         return 1;
     }
     close(fd);
@@ -1158,13 +1155,13 @@ int main(int argc, char **argv)
         return 1;
     }
     if (!strcmp(g_mode, "zns")) {
-        return check_zone(0);
+        return check_zone(512, ZONE_SECTORS);
     }
     if (!strcmp(g_mode, "zns-cap-512")) {
-        return check_zone(512);
+        return check_zone(512, CAP_SECTORS);
     }
     if (!strcmp(g_mode, "zns-cap-4096")) {
-        return check_zone(4096);
+        return check_zone(4096, CAP_SECTORS);
     }
     if (!strcmp(g_mode, "fdp") && check_fdp()) {
         return 1;
