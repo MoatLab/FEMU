@@ -12164,8 +12164,10 @@ void femu_test_dma_peer_pause(void *obj, void *data, QGuestAllocator *unused)
     g_mutex_init(&d.lock);
     g_cond_init(&d.cond);
     watchdog = g_thread_new("peer-pause", femu_pause_deadline, &d);
-    for (int round = 0; round < 4; round++) {
+    for (int round = 0; round < 5; round++) {
         uint8_t seed = FEMU_DPT_NEW_SEED + round;
+        uint8_t format = (round + 1) & 1;
+        bool hold = round == 4;
         bool seen[NR] = { false };
         uint16_t first;
 
@@ -12196,9 +12198,22 @@ void femu_test_dma_peer_pause(void *obj, void *data, QGuestAllocator *unused)
                            &rw, sizeof(rw));
             q->sq_tail = (q->sq_tail + 1) % FEMU_QSIZE;
         }
+        if (hold) {
+            femu_fetch_hold(t.qts, "dpt-a", 1);
+        }
         qpci_io_writel(c->pdev, c->bar, femu_sq_doorbell(c, q->qid),
                        q->sq_tail);
-        g_assert_cmphex(femu_format(c, 2, 0, 0), ==, NVME_SUCCESS);
+        if (hold) {
+            g_assert_false(femu_cq_ready(c, q));
+        }
+        g_assert_cmphex(femu_format(c, 2, format, 0), ==, NVME_SUCCESS);
+        g_assert_cmphex(femu_identify(c, 2, 0, 0, t.scratch), ==,
+                        NVME_SUCCESS);
+        g_assert_cmpuint(qtest_readb(t.qts, t.scratch + 26), ==, format);
+        if (hold) {
+            g_assert_false(femu_cq_ready(c, q));
+            femu_fetch_hold(t.qts, "dpt-a", 0);
+        }
         for (int i = 0; i < NR; i++) {
             uint16_t cid;
 
