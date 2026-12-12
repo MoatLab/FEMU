@@ -8575,6 +8575,18 @@ static void femu_register_nodes(void)
         .edge.extra_device_opts =
             "femu_mode=3,secsz=512,zns_max_open=2,zns_max_active=2"
     });
+    qos_add_test("zone-full-wp-512", "femu", femu_test_zone_full_wp,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts =
+            "devsz_mb=64,femu_mode=3,zns_zone_cap=32K,lba_index=0",
+        .arg = GUINT_TO_POINTER(512),
+    });
+    qos_add_test("zone-full-wp-4096", "femu", femu_test_zone_full_wp,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts =
+            "devsz_mb=64,femu_mode=3,zns_zone_cap=32K,lba_index=3",
+        .arg = GUINT_TO_POINTER(4096),
+    });
     qos_add_test("zone-recovery", "femu", femu_test_zone_recovery,
                  &(QOSGraphTestOptions) {
         .edge.extra_device_opts =

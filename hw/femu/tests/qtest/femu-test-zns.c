@@ -2525,6 +2525,9 @@ static void femu_query_zns_check(FemuCtrlState *c, uint64_t buf,
                             zd[idx].zt == 1 ? "conventional" : "sequential");
             g_assert_cmpint(qdict_get_bool(z, "zrwa"), ==,
                             !!(zd[idx].za & 0x8));
+            if (zs == NVME_ZONE_STATE_FULL) {
+                g_assert_false(qdict_haskey(z, "write-pointer"));
+            }
             if (qdict_haskey(z, "write-pointer")) {
                 g_assert_cmphex(qdict_get_int(z, "write-pointer"), ==,
                                 zd[idx].wp);
@@ -3071,6 +3074,61 @@ static void femu_zns_check_page(FemuCtrlState *c, uint64_t buf, uint64_t lba,
     g_assert_cmphex(femu_rw(c, NVME_CMD_READ, lba, buf), ==, NVME_SUCCESS);
     qtest_memread(qts, buf, got, sizeof(got));
     g_assert_cmpmem(got, sizeof(got), want, sizeof(want));
+}
+
+/*
+ * Only eight pages fit in each 4 MiB zone. Fill zone 1 and finish
+ * zone 2 early. Neither Full zone has a valid write pointer.
+ */
+void femu_test_zone_full_wp(void *obj, void *data, QGuestAllocator *alloc)
+{
+    QFemu *femu = obj;
+    FemuCtrlState c = { 0 };
+    QTestState *qts = femu->dev.bus->qts;
+    uint64_t buf = guest_alloc(alloc, 4096);
+    unsigned unit = 4096 / GPOINTER_TO_UINT(data);
+    unsigned stride = 1024 * unit;
+    uint64_t nsze;
+    FemuZoneDesc zd[FEMU_ZQ_MAX_ZONES];
+    uint32_t counts[16] = { 0 };
+
+    femu_enable_csi(&c, &femu->dev, alloc);
+    femu_create_io_queues(&c);
+    femu_identify_ns(&c, &nsze, &c.lba_size);
+    g_assert_cmpuint(nsze, ==, 16 * stride);
+    g_assert_cmpuint(c.lba_size, ==, GPOINTER_TO_UINT(data));
+    for (unsigned i = 0; i < 8; i++) {
+        qtest_memset(qts, buf, 0x50 + i, 4096);
+        g_assert_cmphex(femu_rw(&c, NVME_CMD_WRITE, stride + i * unit, buf),
+                        ==, NVME_SUCCESS);
+    }
+    qtest_memset(qts, buf, 0x71, 4096);
+    g_assert_cmphex(femu_rw(&c, NVME_CMD_WRITE, 2 * stride, buf), ==,
+                    NVME_SUCCESS);
+    g_assert_cmphex(femu_zone_action(&c, 2 * stride, NVME_ZONE_ACTION_FINISH),
+                    ==, NVME_SUCCESS);
+
+    g_assert_cmpuint(femu_zone_report_all(&c, buf, 1, zd), ==, 16);
+    for (unsigned i = 0; i < 16; i++) {
+        bool full = i == 1 || i == 2;
+
+        g_assert_cmpuint(zd[i].zslba, ==, i * stride);
+        g_assert_cmpuint(zd[i].zcap, ==, 8 * unit);
+        g_assert_cmpuint(zd[i].zs, ==, full ? NVME_ZONE_STATE_FULL :
+                         NVME_ZONE_STATE_EMPTY);
+        g_assert_cmpuint(zd[i].wp, ==, full ? UINT64_MAX : i * stride);
+    }
+    femu_query_zns_check(&c, buf, 2, counts);
+    g_assert_cmpuint(counts[NVME_ZONE_STATE_FULL], ==, 2);
+    for (unsigned i = 0; i < 8; i++) {
+        femu_zns_check_page(&c, buf, stride + i * unit, 0x50 + i);
+    }
+    femu_zns_check_page(&c, buf, 2 * stride, 0x71);
+    g_assert_cmphex(femu_zone_action(&c, 0, FEMU_ZONE_ACTION_RESET |
+                                     FEMU_ZONE_SELECT_ALL), ==, NVME_SUCCESS);
+    guest_free(alloc, buf);
+    femu_queue_free(&c, &c.io);
+    femu_disable(&c);
 }
 
 /* Every refusal must preserve both zone descriptors and the two markers. */
