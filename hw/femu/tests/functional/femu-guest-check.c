@@ -567,7 +567,7 @@ static int io_cmd(int fd, uint8_t opc, uint64_t slba, void *data,
     c.data_len = len;
     c.cdw10 = (uint32_t)slba;
     c.cdw11 = (uint32_t)(slba >> 32);
-    c.cdw12 = (len / lbasz - 1) | cdw12;
+    c.cdw12 = len ? (len / lbasz - 1) | cdw12 : cdw12;
     c.cdw13 = cdw13;
     r = ioctl(fd, NVME_IOCTL_IO_CMD, &c);
     return r < 0 ? -1 : (r & 0x7ff);
@@ -659,6 +659,65 @@ static int zone_geometry(int fd, int expected_lba)
         }
     }
     return 0;
+}
+
+/* Use passthrough for refusals so we can distinguish both NVMe statuses. */
+static bool open_refused(int fd, int lba, uint64_t sector, int expected)
+{
+    struct blk_zone z;
+    int status = io_cmd(fd, 0x79, sector * 512 / lba, NULL, 0, lba, 0, 3);
+
+    printf("FEMU-OPEN sector=%" PRIu64 " status=0x%x\n", sector, status);
+    return status == expected && zone_at(fd, sector, &z, NULL) &&
+           z.start == sector && z.cond == BLK_ZONE_COND_EMPTY && z.wp == sector;
+}
+
+static int zone_resources(int fd, int lba)
+{
+    struct blk_zone_range zones[4];
+    struct blk_zone_range all = {
+        .sector = 4 * ZONE_SECTORS, .nr_sectors = 4 * ZONE_SECTORS,
+    };
+    char buf[32];
+
+    for (unsigned int i = 0; i < 4; i++) {
+        zones[i].sector = all.sector + i * ZONE_SECTORS;
+        zones[i].nr_sectors = ZONE_SECTORS;
+    }
+    if (!read_line("/sys/block/nvme0n1/queue/max_open_zones",
+                   buf, sizeof(buf)) || strcmp(buf, "1") ||
+        !read_line("/sys/block/nvme0n1/queue/max_active_zones",
+                   buf, sizeof(buf)) || strcmp(buf, "2")) {
+        return fail("resources", "queue-limits");
+    }
+    /* Write before Close so the zone stays active. */
+    if (ioctl(fd, BLKOPENZONE, &zones[0]) ||
+        zone_write_n(fd, zones[0].sector * 512, 1, 6) ||
+        !open_refused(fd, lba, zones[1].sector, 0x1be) ||
+        ioctl(fd, BLKCLOSEZONE, &zones[0]) ||
+        ioctl(fd, BLKOPENZONE, &zones[1])) {
+        return fail("resources", "close-retry");
+    }
+    if (zone_write_n(fd, zones[1].sector * 512, 1, 7) ||
+        ioctl(fd, BLKCLOSEZONE, &zones[1]) ||
+        !open_refused(fd, lba, zones[2].sector, 0x1bd) ||
+        ioctl(fd, BLKFINISHZONE, &zones[0]) ||
+        ioctl(fd, BLKOPENZONE, &zones[2]) ||
+        zone_verify_n(fd, zones[0].sector * 512, 1, 6)) {
+        return fail("resources", "finish-retry");
+    }
+    if (zone_write_n(fd, zones[2].sector * 512, 1, 8) ||
+        ioctl(fd, BLKCLOSEZONE, &zones[2]) ||
+        !open_refused(fd, lba, zones[3].sector, 0x1bd) ||
+        ioctl(fd, BLKRESETZONE, &zones[1]) ||
+        ioctl(fd, BLKOPENZONE, &zones[3]) ||
+        zone_verify_n(fd, zones[2].sector * 512, 1, 8)) {
+        return fail("resources", "reset-retry");
+    }
+    if (ioctl(fd, BLKRESETZONE, &all)) {
+        return fail("resources", "cleanup");
+    }
+    return zone_geometry(fd, lba) || ok("resources");
 }
 
 /* Keep the two reports separate. Linux synthesizes the WP of a Full zone. */
@@ -772,7 +831,8 @@ static int check_zone(int expected_lba)
         return fail("zone", "not-host-managed");
     }
     if (check_append_limit() ||
-        (expected_lba && zone_geometry(fd, expected_lba))) {
+        (expected_lba && (zone_geometry(fd, expected_lba) ||
+                          zone_resources(fd, expected_lba)))) {
         return 1;
     }
     if (!zone0(fd, &z)) {

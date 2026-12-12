@@ -55,7 +55,9 @@ for lba, index, opts, limits in (
         (4096, 3, 'mdts=3,zns_zasl_bs=0', (3, 0, 32768))):
     MODES[f'zns-cap-{lba}'] = dict(
         MODES['zns'], full=2, lba=lba, size=64 * MIB,
+        checks=['dev', 'serial', 'queues', 'append', 'resources', 'zone'],
         append=limits, dev=(f'femu_mode=3,devsz_mb=64,zns_zone_cap=3M,'
+                            'zns_max_open=1,zns_max_active=2,'
                             f'lba_index={index},{opts}'))
 
 BAD = (b'Kernel panic', b'Call Trace', b'BUG:', b'Oops')

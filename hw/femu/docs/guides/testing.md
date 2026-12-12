@@ -298,6 +298,14 @@ Linux reports the write pointer at the end of the 4 MiB zone in
 512-byte sectors. NVMe Report Zones returns all ones. The QMP command
 `query-femu` omits the write pointer.
 
+Both reduced-capacity boots check that Linux reports one open slot
+and two active slots. With a written zone explicitly open, a passthrough
+Open on another zone returns Too Many Open Zones (0x1be). Close lets
+the guest retry that Open. With two written zones closed, the next
+Open returns Too Many Active Zones (0x1bd). The guest checks that
+Finish and Reset each free an active slot, then resets the test zones
+and verifies all 16 zones are Empty before the fill test.
+
 Each ZNS boot checks MDTS and ZASL in Identify Controller and compares
 the Linux queue's `zone_append_max_bytes` with the expected limit.
 The default is 128 KiB. With 512-byte logical blocks the test sets
