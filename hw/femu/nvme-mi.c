@@ -511,6 +511,19 @@ static void mi_link(FemuCtrl *n, MiLink *k)
     k->cls = k->nlw ? lnksta & PCI_EXP_LNKSTA_CLS : 0;
 }
 
+/* Port zero and the FRU use the controller with the lowest ID. */
+static FemuCtrl *mi_port_owner(FemuCtrl *n)
+{
+    for (uint32_t c = 0; c < NVME_MAX_CONTROLLERS; c++) {
+        FemuCtrl *t = mi_ctrl(n, c);
+
+        if (t) {
+            return t;
+        }
+    }
+    return n;
+}
+
 /*
  * The FRU image (8.2): Common Header, Product Info Area and one Topology
  * MultiRecord with an Upstream Connector, the NVM Subsystem and the FRU
@@ -530,18 +543,7 @@ static void mi_fru(FemuCtrl *n, uint8_t *fru)
     const char *mn;
     MiLink k;
 
-    /*
-     * One FRU for the subsystem: the model and serial numbers of its
-     * controller with the lowest ID, whichever controller reads it.
-     */
-    for (uint32_t c = 0; c < NVME_MAX_CONTROLLERS; c++) {
-        FemuCtrl *t = mi_ctrl(n, c);
-
-        if (t) {
-            n = t;
-            break;
-        }
-    }
+    n = mi_port_owner(n);
     sn = (const char *)n->id_ctrl.sn;
     mn = (const char *)n->id_ctrl.mn;
     watts = MIN(n->ps_max_watts, UINT16_MAX);
@@ -787,7 +789,7 @@ static uint16_t mi_read_ds(FemuCtrl *n, NvmeCmd *cmd, uint32_t nmd0,
             *dw0 = mi_pel(10, 0);
             return NVME_SUCCESS;
         }
-        mi_link(n, &k);
+        mi_link(mi_port_owner(n), &k);
         buf[0] = 1;                             /* PRTTYP: PCIe */
         buf[8] = k.mps;
         buf[9] = k.slsv;

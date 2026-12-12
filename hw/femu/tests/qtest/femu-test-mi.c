@@ -905,6 +905,20 @@ void femu_test_mi_read_ds(void *obj, void *data, QGuestAllocator *alloc)
                             &dw0), ==, 0);
     g_assert_cmphex(dw0, ==, mi_pel(10, 0));
 
+    /* Both responders describe the same active x1 link at 2.5 GT/s. */
+    for (int i = 2; i < 4; i++) {
+        uint8_t cap = qpci_find_capability(t.pdev[i], 0x10, 0);
+
+        g_assert_cmphex(cap, !=, 0);
+        g_assert_cmphex(qpci_config_readw(t.pdev[i], cap + 2) & 15, ==, 2);
+        g_assert_cmphex(mi_ds(&t, i, 1, 0, 0, d + 32 * (i - 2), 32), ==, 32);
+    }
+    g_assert_cmpmem(d, 32, d + 32, 32);
+    g_assert_cmphex(d[9], ==, 1);
+    g_assert_cmphex(d[10], ==, 1);
+    g_assert_cmphex(d[11], ==, 1);
+    g_assert_cmphex(d[12], ==, 1);
+
     /* Controller List: a lone controller, then the subsystem */
     g_assert_cmphex(mi_ds(&t, 0, 0x02, 3, 0, d, 8), ==, 4);
     g_assert_cmphex(lduw_le_p(&d[0]), ==, 1);
