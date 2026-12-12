@@ -319,6 +319,13 @@ when `/dev/kvm` opens; `FEMU_GUEST_ACCEL=tcg` or `kvm` forces one. The
 machine is `pc-q35-10.1`; `FEMU_MACHINE` sets another, with options after
 a comma (for example `pc-q35-10.1,smm=off`).
 
+For a kernel matrix, set `FEMU_GUEST_RELEASE` to the expected kernel
+release including any local suffix. Set `FEMU_GUEST_UTS` to the exact
+`UTS_VERSION` string to distinguish builds of the same release. Either
+setting requires one Linux version banner on every boot, including each
+of the three ZNS configurations. The test also checks that each guest
+reports the requested mode.
+
 ## Guest-side tests
 
 These need a booted guest; CI does not run them. Copy the files into the

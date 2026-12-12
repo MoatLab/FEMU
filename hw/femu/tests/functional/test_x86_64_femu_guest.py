@@ -178,11 +178,28 @@ class FemuGuest(QemuSystemTest):
             self.assertNotIn(bad, out, 'QEMU reported a sanitizer error')
         return m, lines, ns
 
+    def check_boot(self, name, text):
+        """Check each VM separately, including all three ZNS boots."""
+        ready = [t for t in text if t.startswith('FEMU-READY')]
+        self.assertEqual(ready, [f'FEMU-READY mode={name}'])
+        release = os.environ.get('FEMU_GUEST_RELEASE')
+        stamp = os.environ.get('FEMU_GUEST_UTS')
+        if release is None and stamp is None:
+            return
+        banners = [t for t in text if re.match(
+            r'^(?:\[ *[0-9.]+\] )?Linux version ', t)]
+        self.assertEqual(len(banners), 1, f'{name}: {banners!r}')
+        banner = re.search(r'Linux version (\S+) \(.*\) (#.*)$', banners[0])
+        self.assertIsNotNone(banner, banners[0])
+        if release is not None:
+            self.assertEqual(banner[1], release, name)
+        if stamp is not None:
+            self.assertEqual(banner[2], stamp, name)
+
     def check_mode(self, name):
         m, lines, ns = self.run_mode(name)
         text = [ln.decode(errors='replace') for ln in lines]
-        self.assertTrue(any(t.startswith('FEMU-READY') for t in text),
-                        'no FEMU-READY')
+        self.check_boot(name, text)
         got = {}
         for t in text:
             g = re.match(r'FEMU-CHECK (\S+) (ok|fail)(.*)', t)
