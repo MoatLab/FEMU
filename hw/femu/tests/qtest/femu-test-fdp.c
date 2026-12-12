@@ -1196,17 +1196,21 @@ void femu_test_fdp_features(void *obj, void *data,
     for (int handle = 0; handle < 2; handle++) {
         /* Only handle 0 has the first event disabled. */
         descr[1] = (descr[1] & ~1u) | handle;
-        for (i = 3; i >= 0; i--) {
+        for (i = 5; i >= 0; i--) {
+            static const uint32_t noet[] = { 0, 1, 0xff };
+
             /* End with both fields zero to check for side effects. */
-            cmd.cdw11 = cpu_to_le32(handle | ((i & 1) << 16));
-            cmd.cdw12 = cpu_to_le32(i >> 1);
+            cmd.cdw11 = cpu_to_le32(handle | (noet[i >> 1] << 16));
+            cmd.cdw12 = cpu_to_le32(i & 1);
             qtest_memset(qts, buf, 0xaa, sizeof(check));
             g_assert_cmpint(femu_admin_result(&c, &cmd, &result), ==,
                             NVME_SUCCESS);
             g_assert_cmpuint(result, ==, count);
             qtest_memread(qts, buf, check, sizeof(check));
             g_assert_cmpmem(check, count * 2, descr, count * 2);
-            g_assert_cmphex(check[count * 2], ==, 0xaa);
+            for (size_t j = count * 2; j < sizeof(check); j++) {
+                g_assert_cmphex(check[j], ==, 0xaa);
+            }
         }
     }
 
