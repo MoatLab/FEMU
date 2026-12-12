@@ -1215,6 +1215,34 @@ void femu_test_fdp_features(void *obj, void *data,
     }
 
     /*
+     * Base 2.3, 5.2.26.1.21: Set also refuses the broadcast NSID. Try
+     * enabling handle 0 and disabling handle 1. Neither filter may change.
+     */
+    for (int target = 0; target < 2; target++) {
+        NvmeCmd set = { 0 };
+
+        qtest_writeb(qts, buf, FEMU_FDP_EVT_RU_NOT_FULLY_WRITTEN);
+        set.opcode = NVME_ADM_CMD_SET_FEATURES;
+        set.nsid = cpu_to_le32(NVME_NSID_BROADCAST);
+        set.dptr.prp1 = cpu_to_le64(buf);
+        set.cdw10 = cpu_to_le32(FEMU_FEAT_FDP_EVENTS);
+        set.cdw11 = cpu_to_le32((1 << 16) | target);
+        set.cdw12 = cpu_to_le32(!target);
+        g_assert_cmphex(FEMU_SC(femu_admin(&c, &set)), ==, NVME_INVALID_FIELD);
+
+        for (int handle = 0; handle < 2; handle++) {
+            descr[1] = (descr[1] & ~1u) | handle;
+            cmd.cdw11 = cpu_to_le32(handle);
+            qtest_memset(qts, buf, 0xaa, sizeof(check));
+            g_assert_cmphex(femu_admin_result(&c, &cmd, &result), ==,
+                            NVME_SUCCESS);
+            g_assert_cmpuint(result, ==, count);
+            qtest_memread(qts, buf, check, count * 2);
+            g_assert_cmpmem(check, count * 2, descr, count * 2);
+        }
+    }
+
+    /*
      * Moving both handles now reports only the one still enabled. Tests with
      * the same options share a subsystem, so count from where the log is.
      */
