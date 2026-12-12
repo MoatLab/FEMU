@@ -311,8 +311,15 @@ the Linux queue's `zone_append_max_bytes` with the expected limit.
 The default is 128 KiB. With 512-byte logical blocks the test sets
 `mdts=4`, which caps ZASL at 4 and the queue at 64 KiB. With 4096-byte
 logical blocks it sets `mdts=3,zns_zasl_bs=0`. Identify reports ZASL
-zero and the queue inherits 32 KiB from MDTS. These checks cover limit
-reporting. The append qtests exercise command sizes and placement.
+zero and the queue inherits 32 KiB from MDTS.
+
+The guest submits a Zone Append at that boot's limit and another
+4 KiB append to the same zone start through NVMe passthrough. It checks
+both returned LBAs, reads back both payloads, checks the write pointer
+and resets zone 1 before the fill test. On the default device, MDTS
+allows an extra LBA beyond ZASL. The guest first submits that oversized
+append and expects Invalid Field with the zone still Empty. The qtests
+also exercise oversized commands that exceed MDTS.
 
 The interrupt checks read the vector mode from
 `/sys/class/nvme/nvme0/device/msi_irqs/`. Linux 6.1 names MSI-X vectors

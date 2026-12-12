@@ -782,12 +782,85 @@ static int admin(int fd, uint8_t opc, uint32_t nsid, uint32_t cdw10,
     return r;
 }
 
+/* Append always targets the zone start. CQE DW0 and DW1 give placement. */
+static bool append_at(int fd, uint64_t start, int lba, uint32_t bytes,
+                      uint64_t epoch, uint64_t expected)
+{
+    uint64_t *data;
+    struct nvme_passthru_cmd64 cmd = {
+        .opcode = 0x7d, .nsid = 1, .data_len = bytes,
+        .cdw10 = start, .cdw11 = start >> 32, .cdw12 = bytes / lba - 1,
+    };
+    int status;
+
+    if (posix_memalign((void **)&data, BLK, bytes)) {
+        return false;
+    }
+    for (unsigned int i = 0; i < bytes / BLK; i++) {
+        fill(data + i * BLK / 8, i, epoch);
+    }
+    cmd.addr = (uintptr_t)data;
+    status = ioctl(fd, NVME_IOCTL_IO64_CMD, &cmd);
+    free(data);
+    printf("FEMU-APPEND bytes=%u status=%d lba=%llu\n", bytes, status,
+           (unsigned long long)cmd.result);
+    return !status && cmd.result == expected;
+}
+
+static int check_append_io(int fd, unsigned int limit, bool over)
+{
+    struct blk_zone z;
+    struct blk_zone_range range;
+    int lba;
+    uint64_t start;
+
+    if (ioctl(fd, BLKSSZGET, &lba) || lba <= 0 || BLK % lba ||
+        !zone0(fd, &z) || !z.len || !zone_at(fd, z.len, &z, NULL) ||
+        z.cond != BLK_ZONE_COND_EMPTY || z.start != z.len ||
+        limit < BLK || limit > 128 * 1024 || limit % BLK) {
+        return fail("append", "geometry");
+    }
+    range = (struct blk_zone_range) { .sector = z.start, .nr_sectors = z.len };
+    start = z.start * 512 / lba;
+    if (over) {
+        void *data;
+        int sc;
+
+        if (posix_memalign(&data, BLK, limit + lba)) {
+            return fail("append", "alloc");
+        }
+        memset(data, 0xa5, limit + lba);
+        sc = io_cmd(fd, 0x7d, start, data, limit + lba, lba, 0, 0);
+        free(data);
+        printf("FEMU-OVER bytes=%u status=%d\n", limit + lba, sc);
+        /* Invalid Field, with no write pointer movement. */
+        if (sc != 2 || !zone_at(fd, range.sector, &z, NULL) ||
+            z.cond != BLK_ZONE_COND_EMPTY || z.wp != range.sector) {
+            return fail("append", "over-limit");
+        }
+    }
+    if (!append_at(fd, start, lba, limit, 9, start) ||
+        !append_at(fd, start, lba, BLK, 10, start + limit / lba)) {
+        return fail("append", "placement");
+    }
+    if (!zone_at(fd, range.sector, &z, NULL) ||
+        z.wp != range.sector + (limit + BLK) / 512 ||
+        zone_verify_n(fd, range.sector * 512, limit / BLK, 9) ||
+        zone_verify_n(fd, range.sector * 512 + limit, 1, 10)) {
+        return fail("append", "readback");
+    }
+    if (ioctl(fd, BLKRESETZONE, &range)) {
+        return fail("append", "reset");
+    }
+    return 0;
+}
+
 /* Linux can cap the queue limit even when Identify reports a larger ZASL. */
-static int check_append_limit(void)
+static int check_append_limit(int fd)
 {
     uint8_t id[BLK] __attribute__((aligned(BLK))) = { 0 };
     char bytes[32];
-    unsigned int mdts;
+    unsigned int mdts, limit;
     int ctl = open("/dev/nvme0", O_RDWR);
 
     if (ctl < 0 || admin(ctl, 0x06, 0, 1, 0, id, BLK, NULL)) {
@@ -801,8 +874,11 @@ static int check_append_limit(void)
     }
     close(ctl);
     if (!read_line("/sys/block/nvme0n1/queue/zone_append_max_bytes",
-                   bytes, sizeof(bytes))) {
+                   bytes, sizeof(bytes)) || sscanf(bytes, "%u", &limit) != 1) {
         return fail("append", "queue-limit");
+    }
+    if (check_append_io(fd, limit, id[0] && mdts > id[0])) {
+        return 1;
     }
     printf("FEMU-CHECK append ok mdts=%u zasl=%u bytes=%s\n",
            mdts, id[0], bytes);
@@ -830,7 +906,7 @@ static int check_zone(int expected_lba)
         errno = 0;
         return fail("zone", "not-host-managed");
     }
-    if (check_append_limit() ||
+    if (check_append_limit(fd) ||
         (expected_lba && (zone_geometry(fd, expected_lba) ||
                           zone_resources(fd, expected_lba)))) {
         return 1;

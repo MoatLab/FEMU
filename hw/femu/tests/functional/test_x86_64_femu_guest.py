@@ -247,6 +247,17 @@ class FemuGuest(QemuSystemTest):
             mdts, zasl, size = m['append']
             self.assertEqual(got['append'],
                              f'mdts={mdts} zasl={zasl} bytes={size}')
+            lba = m.get('lba', 512)
+            start = 4 * MIB // lba
+            expected = []
+            if name == 'zns':
+                expected.append(f'FEMU-OVER bytes={size + lba} status=2')
+            expected.extend([
+                f'FEMU-APPEND bytes={size} status=0 lba={start}',
+                f'FEMU-APPEND bytes=4096 status=0 lba={start + size // lba}',
+            ])
+            self.assertEqual([t for t in text if t.startswith(
+                ('FEMU-OVER ', 'FEMU-APPEND '))], expected)
         if 'full' in m:
             # the guest filled zone 1; a zone left Full by FEMU itself
             # or a fill that never reached Full changes this count
