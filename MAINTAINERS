@@ -4724,11 +4724,9 @@ F: hw/femu/
 F: hw/Kconfig
 F: hw/meson.build
 F: qapi/femu.json
-F: tests/qtest/femu-test*.c
 F: tests/qtest/meson.build
 F: tests/qtest/qmp-cmd-test.c
 F: tests/qtest/libqos/qgraph.h
-F: tests/qtest/fuzz/generic_fuzz_configs.h
 F: scripts/checkpatch.pl
 F: hw/femu/docs/development/good-first-tasks.md
 F: CONTRIBUTING.md
