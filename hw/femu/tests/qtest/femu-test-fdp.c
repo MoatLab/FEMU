@@ -1109,7 +1109,8 @@ void femu_test_fdp_features(void *obj, void *data,
     QTestState *qts = femu->dev.bus->qts;
     FemuCtrlState c = { 0 };
     uint16_t list[2] = { cpu_to_le16(0), cpu_to_le16(1) };
-    uint8_t descr[16];
+    uint8_t descr[16], check[sizeof(descr) + 1];
+    uint32_t count;
     uint64_t buf, log, pids;
     uint32_t result;
     uint32_t before;
@@ -1161,6 +1162,7 @@ void femu_test_fdp_features(void *obj, void *data,
     g_assert_cmpint(femu_admin_result(&c, &cmd, &result), ==, NVME_SUCCESS);
     g_assert_cmpint(result, >=, 2);
     g_assert_cmpint(result, <=, sizeof(descr) / 2);
+    count = result;
     qtest_memread(qts, buf, descr, result * 2);
     for (i = 1; i < result; i++) {
         g_assert_cmpint(descr[2 * i], >, descr[2 * (i - 1)]);
@@ -1190,11 +1192,23 @@ void femu_test_fdp_features(void *obj, void *data,
     cmd.nsid = cpu_to_le32(1);
     cmd.dptr.prp1 = cpu_to_le64(buf);
     cmd.cdw10 = cpu_to_le32(FEMU_FEAT_FDP_EVENTS);
-    g_assert_cmpint(femu_admin(&c, &cmd), ==, NVME_SUCCESS);
-    g_assert_cmpint(qtest_readb(qts, buf + 1) & 1, ==, 0);
-    cmd.cdw11 = cpu_to_le32(1);
-    g_assert_cmpint(femu_admin(&c, &cmd), ==, NVME_SUCCESS);
-    g_assert_cmpint(qtest_readb(qts, buf + 1) & 1, ==, 1);
+    /* Get ignores NOET and FDPEE (Base 2.3, Figures 437 and 438). */
+    for (int handle = 0; handle < 2; handle++) {
+        /* Only handle 0 has the first event disabled. */
+        descr[1] = (descr[1] & ~1u) | handle;
+        for (i = 3; i >= 0; i--) {
+            /* End with both fields zero to check for side effects. */
+            cmd.cdw11 = cpu_to_le32(handle | ((i & 1) << 16));
+            cmd.cdw12 = cpu_to_le32(i >> 1);
+            qtest_memset(qts, buf, 0xaa, sizeof(check));
+            g_assert_cmpint(femu_admin_result(&c, &cmd, &result), ==,
+                            NVME_SUCCESS);
+            g_assert_cmpuint(result, ==, count);
+            qtest_memread(qts, buf, check, sizeof(check));
+            g_assert_cmpmem(check, count * 2, descr, count * 2);
+            g_assert_cmphex(check[count * 2], ==, 0xaa);
+        }
+    }
 
     /*
      * Moving both handles now reports only the one still enabled. Tests with
