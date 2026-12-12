@@ -129,6 +129,8 @@ void femu_tel_temp_edge(FemuCtrl *n)
         femu_tel_capture(n, FEMU_TEL_TEMPERATURE);
     }
     n->tel_temp_prev = cond;
+    /* the temperature or a threshold moved: NVMe-MI flags see it now */
+    femu_mi_note(n);
 }
 
 /* HCTMA: the throttle is on, so feature 10h has an effect */

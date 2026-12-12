@@ -100,25 +100,30 @@ static void fw_run(FemuCtrl *n, uint8_t slot)
         }
     }
     fw_floor_note(fw, &fw->running);
+    femu_mi_latch(n, FEMU_MI_FA);
 }
 
 /*
  * A Controller Level Reset or a power cycle: staging goes, and a pending
- * slot runs, unless its image is now below the floor.
+ * slot runs, unless its image is now below the floor. True when a new
+ * image runs.
  */
-void femu_fw_reset(FemuCtrl *n)
+bool femu_fw_reset(FemuCtrl *n)
 {
     FemuFw *fw = &n->fw;
+    bool run = false;
 
     if (n->fw_slots <= 1) {
-        return;
+        return false;
     }
     fw_drop_stage(fw);
     if (fw->pending && fw->slot[fw->pending].valid &&
         fw->slot[fw->pending].svn >= fw->floor) {
         fw_run(n, fw->pending);
+        run = true;
     }
     fw->pending = 0;
+    return run;
 }
 
 uint16_t femu_fw_download(FemuCtrl *n, NvmeCmd *cmd)

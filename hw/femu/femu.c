@@ -1180,6 +1180,7 @@ static void femu_ctrl_ready(FemuCtrl *n)
     n->recovery_pending = false;
     nvme_start_dataplane(n);
     n->bar.csts = NVME_CSTS_READY;
+    femu_mi_note(n);
     femu_lsi_eval(n);
     /* the first ready controller starts the events_file times */
     femu_events_start(n);
@@ -1229,6 +1230,7 @@ static void femu_shut_clear(FemuCtrl *n)
 static void femu_shst_set(FemuCtrl *n, uint32_t shst)
 {
     n->bar.csts = (n->bar.csts & ~(CSTS_SHST_MASK << CSTS_SHST_SHIFT)) | shst;
+    femu_mi_note(n);
 }
 
 /* one wait of a shutdown ended; SHST 10b when no other is left */
@@ -1298,6 +1300,7 @@ static void nvme_write_bar(FemuCtrl *n, hwaddr offset, uint64_t data, unsigned s
         bool shutdown = NVME_CC_SHN(data) && !NVME_CC_SHN(cc) &&
                         (start || n->shut == FEMU_SHUT_NONE);
         uint16_t fail = 0;
+        bool fw_new = false;
 
         /*
          * A controller that an events_file cfs stopped does no shutdown
@@ -1373,11 +1376,13 @@ static void nvme_write_bar(FemuCtrl *n, hwaddr offset, uint64_t data, unsigned s
                 nvme_timestamp_set(n, 0, 0);
             }
             n->clr_ms = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
-            femu_fw_reset(n);
+            fw_new = femu_fw_reset(n);
             femu_pel_reset(n);
             /* the E8h SPDM sessions end; the DOE ones live on */
             femu_spdm_ctrl_reset(n);
             n->bar.cc = data;
+            /* after CC.EN goes to 0: the reset state is the new base */
+            femu_mi_ctrl_reset(n, fw_new);
         } else if (!NVME_CC_EN(data)) {
             /* the other fields are the host's to set while disabled */
             n->bar.cc = data;
@@ -1435,6 +1440,7 @@ static void nvme_write_bar(FemuCtrl *n, hwaddr offset, uint64_t data, unsigned s
             }
         }
         /* SHN back to 00b has no shutdown effect: SHST stays */
+        femu_mi_note(n);
         break;
     }
     case 0x24:
@@ -4322,6 +4328,7 @@ static void femu_realize_undo(FemuCtrl *n)
     g_clear_pointer(&n->wrr_tried, g_free);
     femu_opal_stop(n);
     femu_spdm_exit(n);
+    femu_mi_exit(n);
     if (!n->shared_storage) {
         femu_exit_extensions(n);
     }
@@ -5511,7 +5518,7 @@ static void femu_realize_steps(PCIDevice *pci_dev, Error **errp)
     }
     if (!femu_apply_nand_profile(n, errp) || !femu_ocp_resolve(n, errp) ||
         !femu_fw_resolve(n, errp) || !femu_plane_reads_check(n, errp) ||
-        !femu_spdm_check(n, errp) ||
+        !femu_spdm_check(n, errp) || !femu_mi_check(n, errp) ||
         !nvme_resv_check_props(n, errp) || !nvme_ana_check_props(n, errp)) {
         return;
     }
@@ -6100,6 +6107,7 @@ static void femu_realize_steps(PCIDevice *pci_dev, Error **errp)
     }
     femu_thermal_start(n);
     femu_pmeas_start(n);
+    femu_mi_init(n);
 }
 
 static DeviceRealize femu_parent_realize;
@@ -6238,6 +6246,8 @@ static void femu_aer_bh(void *opaque)
 
     /* a warning that began is a controller-initiated telemetry trigger too */
     femu_tel_capture(n, qatomic_xchg(&n->tel_req, 0));
+    /* a health warning moved: NVMe-MI flags see it now, not at the tick */
+    femu_mi_note(n);
 
     if (bits & aec & NVME_SMART_SPARE) {
         nvme_enqueue_event(n, NVME_AER_TYPE_SMART,
@@ -6325,6 +6335,7 @@ static void femu_exit(PCIDevice *pci_dev)
         femu_exit_extensions(n);
     }
     femu_spdm_exit(n);
+    femu_mi_exit(n);
     femu_mem_check_empty(&n->mem, "a controller");
 
     nvme_clear_ctrl(n, true, FEMU_FS_WHY_UNPLUG);
@@ -6464,6 +6475,7 @@ static const Property femu_props[] = {
     DEFINE_PROP_BOOL("reservations", FemuCtrl, reservations, false),
     DEFINE_PROP_BOOL("power_states", FemuCtrl, power_states, false),
     DEFINE_PROP_BOOL("ana", FemuCtrl, ana, false),
+    DEFINE_PROP_BOOL("nvme_mi", FemuCtrl, nvme_mi, false),
     DEFINE_PROP_UINT32("sanitize_ms", FemuCtrl, sanitize_ms, 0),
     DEFINE_PROP_BOOL("sanitize_ops", FemuCtrl, sanitize_ops, false),
     DEFINE_PROP_UINT8("ps_max_watts", FemuCtrl, ps_max_watts, 25),
@@ -7857,7 +7869,7 @@ void femu_power_cut(FemuCtrl *n, bool at_cmd)
     }
     nvme_timestamp_set(n, 0, 0);
     n->clr_ms = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
-    femu_fw_reset(n);
+    femu_mi_ctrl_reset(n, femu_fw_reset(n));
     femu_pel_reset(n);
     femu_pel_power_loss(n);
     /* a power cycle ends a lockdown (Base 2.3, 8.1.5) */

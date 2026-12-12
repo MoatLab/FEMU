@@ -92,7 +92,9 @@ DEVICES = [
                 "kind": "static",
                 "props": [
                     "vid", "did", "pci_pm", "acl", "cqr", "vwc", "temperature", "mpsmin",
-                    "mpsmax", "oacs", "oncs", "sgl", "cmbsz", "cmbloc", "fw_slots", "sanitize_ms", "sanitize_ops", "ana", "power_states", "lockdown", "reservations", "ps_max_watts",
+                    "mpsmax", "oacs", "oncs", "sgl", "cmbsz", "cmbloc",
+                    "fw_slots", "sanitize_ms", "sanitize_ops", "ana", "nvme_mi",
+                    "power_states", "lockdown", "reservations", "ps_max_watts",
                     "power_limit", "ns_wp", "sanitize_ns", "cancel", "fused_cw",
                     "plm", "plm_dtwin_ms", "plm_dtwin_reads",
                     "plm_dtwin_writes",

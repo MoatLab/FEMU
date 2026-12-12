@@ -975,6 +975,8 @@ static void nvme_ns_changed(FemuCtrl *n, uint32_t nsid, bool notify)
 {
     uint32_t i;
 
+    /* NVMe-MI NAC: any condition that can cause the event (Figure 97) */
+    femu_mi_latch(n, FEMU_MI_NAC);
     if (!nvme_ns_mgmt_cmds(n)) {
         return;
     }
@@ -3124,8 +3126,8 @@ static uint16_t nvme_fid_effects(FemuCtrl *n, NvmeCmd *cmd, uint8_t csi,
 }
 
 /*
- * NVMe-MI Commands Supported and Effects (13h). There is no NVMe-MI Send or
- * Receive, so no Management Interface command is supported and the whole
+ * NVMe-MI Commands Supported and Effects (13h): one dword per NVMe-MI
+ * command opcode. With nvme_mi off no command is supported and the whole
  * 4 KiB page is zero.
  */
 static uint16_t nvme_mi_effects(FemuCtrl *n, NvmeCmd *cmd, uint32_t buf_len,
@@ -3133,6 +3135,10 @@ static uint16_t nvme_mi_effects(FemuCtrl *n, NvmeCmd *cmd, uint32_t buf_len,
 {
     uint8_t page[4096] = {};
     uint32_t trans_len;
+
+    for (int opc = 0; opc < 256; opc++) {
+        stl_le_p(&page[opc * 4], femu_mi_effects(n, opc));
+    }
 
     if (off >= sizeof(page)) {
         return NVME_INVALID_FIELD | NVME_DNR;
@@ -3866,6 +3872,9 @@ void femu_tel_capture(FemuCtrl *n, uint32_t reasons)
     memcpy(n->tel_rid, rid->str, MIN(rid->len, sizeof(n->tel_rid)));
     g_string_free(rid, true);
     n->tel_tcdgn++;                     /* FFh rolls over to 0 */
+    if (!n->tel_tcda) {
+        femu_mi_latch(n, FEMU_MI_TCIDA);
+    }
     n->tel_tcda = true;
     if (n->features.async_config & NVME_AEC_TELEMETRY) {
         nvme_enqueue_event(n, NVME_AER_TYPE_NOTICE, NVME_AER_INFO_TELEMETRY,
@@ -6432,6 +6441,8 @@ static bool nvme_sanitize_allows(NvmeCmd *cmd)
     case NVME_ADM_CMD_IDENTIFY:
     case NVME_ADM_CMD_SANITIZE:
     case 0x18:                          /* Keep Alive */
+    case NVME_ADM_CMD_MI_SEND:          /* NVMe-MI 2.1, Figure 142 */
+    case NVME_ADM_CMD_MI_RECV:
         return true;
     case NVME_ADM_CMD_SET_FEATURES:
         /* not Namespace Write Protection Config */
@@ -6814,6 +6825,9 @@ static uint16_t nvme_admin_cmd(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe)
             return femu_fw_download(n, cmd);
         }
         return NVME_INVALID_OPCODE | NVME_DNR;
+    case NVME_ADM_CMD_MI_SEND:
+    case NVME_ADM_CMD_MI_RECV:
+        return femu_mi_admin(n, cmd, cqe);
     case NVME_ADM_CMD_SECURITY_SEND:
     case NVME_ADM_CMD_SECURITY_RECV:
         /* x-opal, kpio, or spdm_trans=nvme */

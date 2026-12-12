@@ -654,6 +654,7 @@ own description allows. A message keeps its format directives (`%s`,
 - FEMU kvssd: gc_policy=%s is not supported; KV mode always reclaims the emptiest line
 - csd_pause: namespace %d runs a mode other than bbssd or CSD
 - der=cylon requires cylon-kernel-ack=on after reviewing the host dual-mode leaf lifetime fix
+- femu: nvme_mi needs a mode other than OC-SSD
 - mem_limit is not available in %s mode
 - meta: namespace %d runs a mode without metadata support (block or no-SSD only)
 - mode '%s' is not one of ocssd, bbssd, nossd, zns, csd or kv
@@ -826,6 +827,11 @@ own description allows. A message keeps its format directives (`%s`,
 ## `ns_wp`
 
 - femu: ns_wp is not supported with %s
+
+## `nvme_mi`
+
+- femu: nvme_mi must be the same on every controller of a femu-subsys
+- femu: nvme_mi needs a mode other than OC-SSD
 
 ## `oacs`
 
@@ -1335,6 +1341,7 @@ own description allows. A message keeps its format directives (`%s`,
 - ana must be the same on every controller of a femu-subsys
 - femu-subsys with fdp=on takes a single controller
 - femu-subsys: memory limit: the FDP reclaim units and handles need %
+- femu: nvme_mi must be the same on every controller of a femu-subsys
 - fw_slots above 1%s does not work with a femu-subsys or a CXL device yet
 - io_causes is not supported with a femu-subsys (FDP), a CXL link or shared_ftl
 - lockdown does not work with a femu-subsys yet

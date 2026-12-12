@@ -191,6 +191,9 @@ uint32_t nvme_admin_effects(FemuCtrl *n, uint8_t opc)
         return n->fw_slots > 1 ? NVME_CMD_EFF_CSUPP : 0;
     case NVME_ADM_CMD_LOCKDOWN:
         return n->lockdown ? NVME_CMD_EFF_CSUPP : 0;
+    case NVME_ADM_CMD_MI_SEND:
+    case NVME_ADM_CMD_MI_RECV:
+        return n->nvme_mi ? NVME_CMD_EFF_CSUPP : 0;
     case NVME_ADM_CMD_SECURITY_SEND:
     case NVME_ADM_CMD_SECURITY_RECV:
         return n->opal || n->kpio || femu_spdm_nvme(n) ?
@@ -485,6 +488,7 @@ void nvme_caps_id_ctrl(FemuCtrl *n, NvmeIdCtrl *id)
         { NVME_ADM_CMD_NS_MGMT,         NVME_OACS_NS_MGMT },
         { NVME_ADM_CMD_DEV_SELF_TEST,   NVME_OACS_DST },
         { NVME_ADM_CMD_DIRECTIVE_SEND,  NVME_OACS_DIRECTIVES },
+        { NVME_ADM_CMD_MI_SEND,         NVME_OACS_MI },
         { NVME_ADM_CMD_SET_DB_MEMORY,   NVME_OACS_DBBUF },
         { NVME_ADM_CMD_GET_LBA_STATUS,  NVME_OACS_GLSS },
         { NVME_ADM_CMD_LOCKDOWN,        NVME_OACS_CFLS },
@@ -562,6 +566,13 @@ void nvme_caps_id_ctrl(FemuCtrl *n, NvmeIdCtrl *id)
     /* block erase; with sanitize_ops crypto erase and overwrite too */
     /* Key Per I/O on each namespace alone: KPIOS 1, KPIOSC 0 */
     id->kpioc = n->kpio ? 0x1 : 0;
+    /*
+     * NVMe-MI: NVMESD for a storage device that takes the in-band tunnel.
+     * VPD Write and out-of-band endpoints are absent, so VWCI and MEC are 0.
+     */
+    id->nvmsr = n->nvme_mi ? 0x1 : 0;
+    id->vwci = 0;
+    id->mec = 0;
     id->sanicap = cpu_to_le32(nvme_admin_effects(n, NVME_ADM_CMD_SANITIZE) ?
                               1 << 1 | (n->sanitize_ops ? 1 << 0 | 1 << 2 :
                                         0) : 0);

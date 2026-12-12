@@ -846,6 +846,8 @@ enum NvmeAdminCommands {
     NVME_ADM_CMD_NS_ATTACHMENT  = 0x15,
     NVME_ADM_CMD_DIRECTIVE_SEND = 0x19,
     NVME_ADM_CMD_DIRECTIVE_RECV = 0x1a,
+    NVME_ADM_CMD_MI_SEND        = 0x1d,
+    NVME_ADM_CMD_MI_RECV        = 0x1e,
     NVME_ADM_CMD_IDENTIFY       = 0x06,
     NVME_ADM_CMD_ABORT          = 0x08,
     NVME_ADM_CMD_SET_FEATURES   = 0x09,
@@ -1532,7 +1534,10 @@ typedef struct QEMU_PACKED NvmeIdCtrl {
     uint8_t     fguid[16];
     uint8_t     rsvd128[6];
     uint8_t     crcap;          /* Controller Reachability Capabilities */
-    uint8_t     rsvd135[121];
+    uint8_t     rsvd135[118];
+    uint8_t     nvmsr;          /* NVM Subsystem Report */
+    uint8_t     vwci;           /* VPD Write Cycle Information */
+    uint8_t     mec;            /* Management Endpoint Capabilities */
     uint16_t    oacs;
     uint8_t     acl;
     uint8_t     aerl;
@@ -1607,6 +1612,7 @@ enum NvmeIdCtrlOacs {
     NVME_OACS_NS_MGMT       = 1 << 3,
     NVME_OACS_DST           = 1 << 4,
     NVME_OACS_DIRECTIVES    = 1 << 5,
+    NVME_OACS_MI            = 1 << 6,
     NVME_OACS_DBBUF         = 1 << 8,
     NVME_OACS_GLSS          = 1 << 9,
     NVME_OACS_CFLS          = 1 << 10,
@@ -3293,6 +3299,9 @@ typedef struct FemuCtrl {
     int             rn_len;
     uint64_t        rn_lpc;
     bool            rn_gone;        /* leaving: no more notices */
+    /* NVMe-MI in-band tunnel (nvme-mi.c); mi is NULL with nvme_mi off */
+    bool            nvme_mi;
+    struct FemuMi   *mi;
     /* ANA (nvme-ana.c): one group per namespace, states through this path */
     bool            ana;
     uint8_t         ana_state[NVME_MAX_NAMESPACES];
@@ -3917,7 +3926,7 @@ uint64_t nvme_ns_nuse(FemuCtrl *n, NvmeNamespace *ns);
 void femu_ocp_lat_init(FemuCtrl *n);
 void femu_fw_init(FemuCtrl *n);
 void femu_fw_exit(FemuCtrl *n);
-void femu_fw_reset(FemuCtrl *n);
+bool femu_fw_reset(FemuCtrl *n);
 uint16_t femu_fw_download(FemuCtrl *n, NvmeCmd *cmd);
 uint16_t femu_fw_commit(FemuCtrl *n, NvmeCmd *cmd);
 void femu_fw_log_commit(FemuCtrl *n, NvmeCmd *cmd, uint16_t status);
@@ -4422,6 +4431,21 @@ bool femu_spdm_init(FemuCtrl *n, uint16_t offset, Error **errp);
 void femu_spdm_exit(FemuCtrl *n);
 void femu_spdm_reset(FemuCtrl *n);
 void femu_spdm_ctrl_reset(FemuCtrl *n);
+
+/* NVMe-MI over the in-band tunnel (nvme-mi.c) */
+typedef enum FemuMiEvent {
+    FEMU_MI_NAC,
+    FEMU_MI_FA,
+    FEMU_MI_TCIDA,
+} FemuMiEvent;
+bool femu_mi_check(FemuCtrl *n, Error **errp);
+void femu_mi_init(FemuCtrl *n);
+void femu_mi_exit(FemuCtrl *n);
+void femu_mi_note(FemuCtrl *t);
+void femu_mi_latch(FemuCtrl *t, FemuMiEvent what);
+void femu_mi_ctrl_reset(FemuCtrl *r, bool fw_new);
+uint16_t femu_mi_admin(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe);
+uint32_t femu_mi_effects(FemuCtrl *n, uint8_t opc);
 bool femu_spdm_nvme(const FemuCtrl *n);
 uint16_t femu_spdm_nvme_send(FemuCtrl *n, uint16_t spsp, const uint8_t *data,
                              uint32_t len);

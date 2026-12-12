@@ -811,6 +811,11 @@
     "kind": "static",
     "type": "bool"
    },
+   "nvme_mi": {
+    "default": false,
+    "kind": "static",
+    "type": "bool"
+   },
    "oacs": {
     "default": 2,
     "kind": "static",

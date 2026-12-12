@@ -2530,6 +2530,7 @@ static void femu_fsched_park_bh(void *opaque)
     nvme_pause_pollers(n);
     n->fs_cfs = true;
     n->bar.csts |= NVME_CSTS_FAILED;
+    femu_mi_note(n);
     rec = femu_fsched_park_rec(n, FEMU_FR_PHASE_APPLY, FEMU_FR_OUT_DONE);
     femu_fsched_put(n, &rec);
 }

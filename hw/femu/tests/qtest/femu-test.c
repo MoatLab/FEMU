@@ -3424,6 +3424,12 @@ static void femu_register_nodes(void)
                  NULL);
     qos_add_test("spdm-nvme-lifecycle", "femu", femu_test_spdm_nvme_lifecycle,
                  NULL);
+    qos_add_test("mi-caps", "femu", femu_test_mi_caps, NULL);
+    qos_add_test("mi-header", "femu", femu_test_mi_header, NULL);
+    qos_add_test("mi-vpd", "femu", femu_test_mi_vpd, NULL);
+    qos_add_test("mi-health", "femu", femu_test_mi_health, NULL);
+    qos_add_test("mi-reset", "femu", femu_test_mi_reset, NULL);
+    qos_add_test("mi-subsys", "femu", femu_test_mi_subsys, NULL);
     qos_add_test("kpio-multi", "femu", femu_test_kpio_multi,
                  &(QOSGraphTestOptions) {
         .edge.extra_device_opts = "kpio=on,kpio_tags=4,serial=kpio-m,"

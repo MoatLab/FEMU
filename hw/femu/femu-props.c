@@ -361,6 +361,13 @@ static const FemuPropDesc femu_ctrl_descs[] = {
       "CMIC bit 3 and the ANA Change notice; the runtime property ana-state "
       "sets a group's state through this controller; must match on every "
       "controller of a femu-subsys; off (default)" },
+    { "nvme_mi",
+      "NVMe-MI 2.1 over the in-band tunnel: admin NVMe-MI Send (1Dh) and "
+      "Receive (1Eh) with health polls (01h, 02h), Configuration Set and "
+      "Get for the health change flags and a 256 byte FRU (VPD Read); "
+      "NVMSR 01h and OACS bit 6; not with OC-SSD; must match on every "
+      "controller of a femu-subsys ([NVMe-MI](../features/nvme-mi.md)); "
+      "off (default)" },
     { "power_limit",
       "with power_states: Power Limit (feature 23h, Base 2.3 8.1.18.6); a "
       "host limit in watts prohibits the power states whose MP is above "

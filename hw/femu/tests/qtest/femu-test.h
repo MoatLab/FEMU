@@ -1988,6 +1988,12 @@ void femu_test_spdm_nvme_framing(void *obj, void *data,
 void femu_test_spdm_nvme_coexist(void *obj, void *data,
                                  QGuestAllocator *alloc);
 void femu_test_spdm_nvme_reset(void *obj, void *data, QGuestAllocator *alloc);
+void femu_test_mi_caps(void *obj, void *data, QGuestAllocator *alloc);
+void femu_test_mi_header(void *obj, void *data, QGuestAllocator *alloc);
+void femu_test_mi_vpd(void *obj, void *data, QGuestAllocator *alloc);
+void femu_test_mi_health(void *obj, void *data, QGuestAllocator *alloc);
+void femu_test_mi_reset(void *obj, void *data, QGuestAllocator *alloc);
+void femu_test_mi_subsys(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_spdm_nvme_reset_fail(void *obj, void *data,
                                     QGuestAllocator *alloc);
 void femu_test_spdm_nvme_exchange(void *obj, void *data,

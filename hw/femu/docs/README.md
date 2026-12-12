@@ -57,6 +57,7 @@ and what the guest needs. In short:
 | A TCG Opal self-encrypting drive: locking ranges and an MBR shadow | NoSSD or BBSSD with `x-opal=on` | none | [TCG Opal](features/tcg-opal.md) |
 | TCG Key Per I/O: host MEKs by KMIP and a key tag on each I/O | NoSSD with `kpio=on` | none | [Key Per I/O](features/key-per-io.md) |
 | SPDM device identity and sessions over PCIe DOE or Security Send/Receive (E8h), with an outside responder | any NVMe mode with `spdm_port`; DOE needs q35 | none | [SPDM](features/spdm.md) |
+| Health polls, health change flags and FRU data over the NVMe-MI in-band tunnel (1Dh, 1Eh) | any NVMe mode but OC-SSD, with `nvme_mi=on` | none | [NVMe-MI](features/nvme-mi.md) |
 | Several namespaces on one controller | any NVMe mode | none | [Several namespaces](features/multi-namespace.md) |
 | An LSM-tree key index for KV namespaces | KV with `kv_index=lsm` | `run-kvssd.sh` with `KV_INDEX=lsm` | [LSM-tree key index](features/kv-lsm-index.md) |
 | Small KV values packed into shared NAND pages | KV (default; `kv_pack=off` for one value a page) | `run-kvssd.sh` | [KV value packing](features/kv-value-packing.md) |
