@@ -5,33 +5,38 @@
 
 # The digest is the linux/amd64 image, not the multi-platform index, so the
 # image is x86_64 on every host.
-FROM docker.io/library/ubuntu:24.04@sha256:9a04f13b3f80ef056361e30868593b1cfd2279fe19e4081cb93a90bf56819d6a AS deps
+FROM docker.io/library/ubuntu:24.04@sha256:9a04f13b3f80ef056361e30868593b1cfd2279fe19e4081cb93a90bf56819d6a AS base
+
+# Bootstrap HTTPS separately so newer packages from the live archive
+# cannot affect the dependency versions in the build stage.
+FROM base AS certs
+# hadolint ignore=DL3008
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates && \
+    rm -rf /var/lib/apt/lists/*
+
+FROM base AS deps
+COPY --from=certs /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 
 # Packages come from the Ubuntu archive as it was at this time. An empty
 # value takes the current archive, for example to get security fixes.
 # A pin of priority 1001 makes apt take the snapshot version of each
-# package, also one older than the base image or the first install.
+# package, even when the base image has a newer version.
 ARG UBUNTU_SNAPSHOT=20261111T000000Z
 ARG DEBIAN_FRONTEND=noninteractive
 
-# The snapshot service needs HTTPS, so ca-certificates comes from the base
-# archive first. That archive moves, so openssl and libssl3t64 can come
-# out newer than the snapshot; dist-upgrade takes them back to it.
-# That list is the CI build list without ccache, plus the extras that
+# Install the CI build list without ccache, plus the extras that
 # check-container.py names; the check fails when the lists differ.
 # The snapshot pins the versions, so DL3008 does not apply. preserve_groups
 # keeps the host kvm group that rootless podman passes in when the launchers
 # run QEMU through sudo.
 # hadolint ignore=DL3008
-RUN apt-get update && \
-    apt-get install -y --no-install-recommends ca-certificates && \
-    if [ -n "$UBUNTU_SNAPSHOT" ]; then \
+RUN if [ -n "$UBUNTU_SNAPSHOT" ]; then \
         echo "APT::Snapshot \"$UBUNTU_SNAPSHOT\";" > /etc/apt/apt.conf.d/50femu-snapshot; \
         printf 'Package: *\nPin: release o=Ubuntu\nPin-Priority: 1001\n' \
             > /etc/apt/preferences.d/50femu-snapshot; \
     fi && \
     apt-get update && \
-    apt-get -y --allow-downgrades dist-upgrade && \
     apt-get install -y --no-install-recommends --allow-downgrades \
         build-essential pkg-config libglib2.0-dev \
         libpixman-1-dev libfdt-dev zlib1g-dev libaio-dev \
