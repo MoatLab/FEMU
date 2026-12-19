@@ -83,13 +83,20 @@ int nvme_streams_open(NvmeNamespace *ns, NvmeCmd *cmd)
         NvmeNamespace *owner = nvme_ns_allocated(n, n->stream_slots[i].nsid);
 
         if (owner == ns && n->stream_slots[i].sid == sid) {
+            if (n->streams_lru) {
+                n->stream_slots[i].last_use = ++n->stream_access;
+            }
             return i;
         }
         if (!owner) {
             free_slot = i;
         } else if (ns->streams_allocated ? owner == ns :
                                           !owner->streams_allocated) {
-            victim = i;
+            if (!n->streams_lru || victim < 0 ||
+                n->stream_slots[i].last_use <
+                n->stream_slots[victim].last_use) {
+                victim = i;
+            }
         }
     }
     if (count >= limit) {
@@ -98,6 +105,9 @@ int nvme_streams_open(NvmeNamespace *ns, NvmeCmd *cmd)
         nvme_stream_close(n, free_slot);
     }
     assert(free_slot >= 0);
+    if (n->streams_lru) {
+        n->stream_slots[free_slot].last_use = ++n->stream_access;
+    }
     n->stream_slots[free_slot].nsid = ns->id;
     n->stream_slots[free_slot].sid = sid;
     n->stream_slots[free_slot].tag = ++n->stream_generation;

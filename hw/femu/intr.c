@@ -272,10 +272,9 @@ void nvme_irq_update(FemuCtrl *n)
         if (!cq || !cq->irq_enabled) {
             continue;
         }
-        if (qid) {
-            nvme_update_cq_head(cq);
-        }
-        pending = cq->head != cq->tail;
+        uint32_t head = qid ? nvme_cq_read_head(cq) : cq->head;
+
+        pending = head != qatomic_read(&cq->tail);
     }
 
     n->irq_status = pending ? 1 : 0;
@@ -348,8 +347,7 @@ void nvme_isr_notify_admin(void *opaque)
         NvmeIcVector *v = &n->features.ic_vec[cq->vector];
 
         qemu_spin_lock(&v->lock);
-        v->pending = 0;
-        v->urgent = false;
+        nvme_ic_clear(n, v);
         qemu_spin_unlock(&v->lock);
     }
     nvme_isr_notify_legacy(opaque);

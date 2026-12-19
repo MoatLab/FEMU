@@ -62,9 +62,15 @@ own description allows. A message keeps its format directives (`%s`,
 
 - FEMU bbssd: with a read-only end of life, failed_die leaves no spare, so the media would start read-only; lower devsz_mb or raise blks_per_pl
 - femu: spare_lines (%u) must be below blks_per_pl (%d)
+- nand_tiers needs at least two types totaling blks_per_pl (%d)
+
+## `buffer_adaptive`
+
+- FEMU bbssd: buffer_adaptive needs buffer_low_pcent
 
 ## `buffer_low_pcent`
 
+- FEMU bbssd: buffer_adaptive needs buffer_low_pcent
 - FEMU bbssd: buffer_low_pcent needs buffer_size, must be below buffer_thres_pcent, and does not work with shared namespaces or power_loss, got %d
 
 ## `buffer_size`
@@ -95,6 +101,16 @@ own description allows. A message keeps its format directives (`%s`,
 
 - FEMU bbssd: read_prio needs the plain channel model: no cmd_addr_lat, pg_xfer_lat, ch_xfer_lat or status_lat
 - OC 1.2 ch_xfer_lat must be nonnegative
+- OC 2.0 ch_xfer_lat must be nonnegative
+
+## `channel_hot_k`
+
+- channel_hot_k needs channel_mw and die_thermal_tau_ms
+
+## `channel_mw`
+
+- channel_hot_k needs channel_mw and die_thermal_tau_ms
+- channel_mw requires die_stats and all three NAND energy costs without io_causes or shared_nand_bus
 
 ## `cmbloc`
 
@@ -108,6 +124,18 @@ own description allows. A message keeps its format directives (`%s`,
 ## `cmd_addr_lat`
 
 - FEMU bbssd: read_prio needs the plain channel model: no cmd_addr_lat, pg_xfer_lat, ch_xfer_lat or status_lat
+
+## `controller_iops_limit`
+
+- controller_iops_limit and controller_mbps_limit require rate_per_ns=on
+
+## `controller_mbps_limit`
+
+- controller_iops_limit and controller_mbps_limit require rate_per_ns=on
+
+## `coordinated_idle`
+
+- coordinated_idle needs gc_idle_ms without maint_idle or plm
 
 ## `cqr`
 
@@ -138,6 +166,7 @@ own description allows. A message keeps its format directives (`%s`,
 - csd_pause supports KVM only on x86
 - csd_pause: namespace %d runs a mode other than bbssd or CSD
 - events_file does not work with csd_pause
+- shared_nand_bus needs static independent FTLs without ns_channel_groups, csd_pause or precon_fill_pct
 
 ## `csd_pause_max_ms`
 
@@ -170,8 +199,10 @@ own description allows. A message keeps its format directives (`%s`,
 - femu: onfi_mode is not supported with cxl_ssd
 - femu: the pd_* properties are not supported with cxl_ssd
 - hmb_mb is not supported with cxl_ssd
+- hot_window_lines needs hot_cold_sep with page or dftl mapping and no Streams or cxl_ssd
 - kpio does not work with cxl_ssd: CXL.mem loads and stores skip the key checks
 - mem_limit is not available with cxl_ssd
+- ns_channel_groups needs static bbssd namespaces without namespace_modes, shared_ftl, cxl_ssd or a subsystem
 
 ## `devsz_mb`
 
@@ -199,9 +230,20 @@ own description allows. A message keeps its format directives (`%s`,
 
 ## `die_stats`
 
+- channel_mw requires die_stats and all three NAND energy costs without io_causes or shared_nand_bus
 - die_stats does not count plane_reads, pe_suspend, read priority, cache reads or bus timing yet
 - die_stats requires bbssd, with no namespace_modes, subsystem or cxl_ssd
+- die_thermal_tau_ms and die_thermal_r need each other, die_stats and at least one of energy_read_nj, energy_prog_nj or energy_erase_nj
 - namespace %u: kind 'dies' needs die_stats=on
+
+## `die_thermal_r`
+
+- die_thermal_tau_ms and die_thermal_r need each other, die_stats and at least one of energy_read_nj, energy_prog_nj or energy_erase_nj
+
+## `die_thermal_tau_ms`
+
+- channel_hot_k needs channel_mw and die_thermal_tau_ms
+- die_thermal_tau_ms and die_thermal_r need each other, die_stats and at least one of energy_read_nj, energy_prog_nj or energy_erase_nj
 
 ## `dpc`
 
@@ -231,6 +273,18 @@ own description allows. A message keeps its format directives (`%s`,
 ## `ecc_step_ns`
 
 - femu: the pd_* program disturb read terms need ecc_step_ns above 0
+
+## `energy_erase_nj`
+
+- die_thermal_tau_ms and die_thermal_r need each other, die_stats and at least one of energy_read_nj, energy_prog_nj or energy_erase_nj
+
+## `energy_prog_nj`
+
+- die_thermal_tau_ms and die_thermal_r need each other, die_stats and at least one of energy_read_nj, energy_prog_nj or energy_erase_nj
+
+## `energy_read_nj`
+
+- die_thermal_tau_ms and die_thermal_r need each other, die_stats and at least one of energy_read_nj, energy_prog_nj or energy_erase_nj
 
 ## `entries`
 
@@ -314,7 +368,7 @@ own description allows. A message keeps its format directives (`%s`,
 
 - FEMU %s: fdp.nrg above 1 needs a logical block of whole NAND pages (%
 - FEMU bbssd: fdp.nrg (%u) must divide nchs (%d), or be a multiple of nchs that divides the %u dies of nchs x luns_per_ch: a reclaim group is a set of whole channels, or of LUNs of one channel
-- FEMU bbssd: fdp.runs must be %
+- FEMU bbssd: fdp.runs must be unset or a whole multiple of the group superblock (%
 - fdp.nrg (%u) leaves the placement handle %u bits, too few for fdp.nruh (%u) handles
 - fdp.nrg (%u) must not exceed %u
 - fdp.nrg must be non-zero
@@ -331,14 +385,18 @@ own description allows. A message keeps its format directives (`%s`,
 
 - fdp_trim_erase_all erases every namespace; it needs a single namespace
 
+## `fdp_wear_scan`
+
+- fdp_wear_scan needs FDP and at most 64 units
+
 ## `femu_mode`
 
+- %s needs a key-value namespace (femu_mode=5 or kvssd in namespace_modes)
 - csd_slm_size and csd_cp need femu_mode=4
 - femu_mode must be 0 (OpenChannel), 1 (black-box), 2 (no-SSD), 3 (zoned), 4 (computational storage) or 5 (key-value)
 - io_causes needs femu_mode=1 and no namespace_modes
 - kv_index=lsm and the kv_lsm_* knobs need a key-value namespace (femu_mode=5 or kvssd in namespace_modes)
 - kv_max_keys needs a key-value namespace (femu_mode=5 or kvssd in namespace_modes)
-- kv_pack=off needs a key-value namespace (femu_mode=5 or kvssd in namespace_modes)
 - kv_timing=model and kv_model_coeffs need a key-value namespace (femu_mode=5 or kvssd in namespace_modes)
 - mode=%s and femu_mode=%u name different modes
 - ocssd is a controller mode: femu_mode and namespace_modes must both select it, or neither
@@ -369,6 +427,10 @@ own description allows. A message keeps its format directives (`%s`,
 - fw_slots must be 0 (auto) to 7
 - ocp needs fw_slots of 3 or more (FWUP-6)
 
+## `gc_adaptive`
+
+- gc_adaptive needs gc_idle_ms or gc_pace
+
 ## `gc_bg_invalid_pcent`
 
 - gc_bg_invalid_pcent must be 0 to 100, got %d
@@ -395,17 +457,20 @@ own description allows. A message keeps its format directives (`%s`,
 - FEMU %s: maint_idle needs gc_idle_ms
 - FEMU: gc_idle_ms is not supported with %s
 - FEMU: gc_idle_ms is not supported with shared namespaces
+- coordinated_idle needs gc_idle_ms without maint_idle or plm
 - gc idle check requires gc_idle_ms
 - gc idle hold requires gc_idle_ms
 - gc idle kick requires gc_idle_ms
 - gc idle latch requires gc_idle_ms
 - gc idle order requires gc_idle_ms
+- gc_adaptive needs gc_idle_ms or gc_pace
 - maint_idle needs gc_idle_ms
 - maintenance check requires gc_idle_ms
 
 ## `gc_pace`
 
 - FEMU bbssd: rain_parity is 0 or 1, and does not work with die_parity, prog_pass2_ns, wl_spread, pd_open_close_sec, Streams, durable_at_done, gc_pace or the pSLC tier; with failed_die it needs three dies, and it takes at most 1024 dies
+- gc_adaptive needs gc_idle_ms or gc_pace
 
 ## `gc_policy`
 
@@ -416,7 +481,7 @@ own description allows. A message keeps its format directives (`%s`,
 ## `gc_strategy`
 
 - FEMU %s: set gc_policy or gc_strategy under FDP, not both
-- FEMU bbssd: gc_strategy must be %d (greedy), %d (cost-benefit), %d (random) or %d (per-handle)
+- FEMU bbssd: gc_strategy must be %d (greedy), %d (cost-benefit), %d (random), %d (per-handle) or %d (placement)
 
 ## `gc_thres_base`
 
@@ -446,10 +511,15 @@ own description allows. A message keeps its format directives (`%s`,
 ## `hot_cold_sep`
 
 - FEMU %s: hot_cold_sep is not supported under FDP: the placement handle of a write chooses its reclaim unit, and the overwrite pointer writes past it; give hot data a handle of its own
+- hot_window_lines needs hot_cold_sep with page or dftl mapping and no Streams or cxl_ssd
 
 ## `hot_k`
 
 - femu: hot_k needs throttle=on
+
+## `hot_window_lines`
+
+- hot_window_lines needs hot_cold_sep with page or dftl mapping and no Streams or cxl_ssd
 
 ## `inject_die`
 
@@ -462,10 +532,20 @@ own description allows. A message keeps its format directives (`%s`,
 ## `io_causes`
 
 - FEMU: the host has no memory for the io_causes owner table
+- channel_mw requires die_stats and all three NAND energy costs without io_causes or shared_nand_bus
 - io_causes is not supported with %s
 - io_causes is not supported with a femu-subsys (FDP), a CXL link or shared_ftl
 - io_causes needs femu_mode=1 and no namespace_modes
 - io_causes needs io_stages=on
+
+## `io_numa_node`
+
+- io_numa_node must be -1 or a host NUMA node
+- io_numa_node requires a NUMA-enabled build
+- io_numa_node=%d cannot enumerate CPUs
+- io_numa_node=%d has no allowed CPUs
+- io_numa_node=%d is unavailable
+- numa_local_memory requires io_numa_node
 
 ## `io_stages`
 
@@ -507,21 +587,25 @@ own description allows. A message keeps its format directives (`%s`,
 - kv_index=%s is not hash or lsm
 - kv_index=lsm and the kv_lsm_* knobs need a key-value namespace (femu_mode=5 or kvssd in namespace_modes)
 - kv_index=lsm and the kv_lsm_* knobs need a key-value namespace; shared namespaces are NoSSD or bbssd
-- kv_lsm_memtable_keys, kv_lsm_size_ratio and kv_lsm_pinned_levels need kv_index=lsm
+- kv_lsm_memtable_keys, kv_lsm_size_ratio, kv_lsm_paced and kv_lsm_pinned_levels need kv_index=lsm
 
 ## `kv_lsm_memtable_keys`
 
-- kv_lsm_memtable_keys, kv_lsm_size_ratio and kv_lsm_pinned_levels need kv_index=lsm
+- kv_lsm_memtable_keys, kv_lsm_size_ratio, kv_lsm_paced and kv_lsm_pinned_levels need kv_index=lsm
 - kv_lsm_memtable_keys=%u is not %d to %d
+
+## `kv_lsm_paced`
+
+- kv_lsm_memtable_keys, kv_lsm_size_ratio, kv_lsm_paced and kv_lsm_pinned_levels need kv_index=lsm
 
 ## `kv_lsm_pinned_levels`
 
-- kv_lsm_memtable_keys, kv_lsm_size_ratio and kv_lsm_pinned_levels need kv_index=lsm
+- kv_lsm_memtable_keys, kv_lsm_size_ratio, kv_lsm_paced and kv_lsm_pinned_levels need kv_index=lsm
 - kv_lsm_pinned_levels=%u is not 0 to %d
 
 ## `kv_lsm_size_ratio`
 
-- kv_lsm_memtable_keys, kv_lsm_size_ratio and kv_lsm_pinned_levels need kv_index=lsm
+- kv_lsm_memtable_keys, kv_lsm_size_ratio, kv_lsm_paced and kv_lsm_pinned_levels need kv_index=lsm
 - kv_lsm_size_ratio=%u is not %d to %d
 
 ## `kv_max_keys`
@@ -538,7 +622,6 @@ own description allows. A message keeps its format directives (`%s`,
 
 ## `kv_pack`
 
-- kv_pack=off needs a key-value namespace (femu_mode=5 or kvssd in namespace_modes)
 - kv_pack=off needs a key-value namespace; shared namespaces are NoSSD or bbssd
 
 ## `kv_timing`
@@ -593,6 +676,8 @@ own description allows. A message keeps its format directives (`%s`,
 
 - FEMU bbssd: fdp.nrg (%u) must divide nchs (%d), or be a multiple of nchs that divides the %u dies of nchs x luns_per_ch: a reclaim group is a set of whole channels, or of LUNs of one channel
 - die_slow: nchs must be 1 to %d and luns_per_ch 1 to %d
+- ns_channel_groups must divide namespaces and nchs, and namespaces per group must divide luns_per_ch
+- ns_channel_groups needs nchs <= %d and luns_per_ch <= %d
 
 ## `lver`
 
@@ -601,6 +686,7 @@ own description allows. A message keeps its format directives (`%s`,
 ## `maint_idle`
 
 - FEMU %s: maint_idle needs gc_idle_ms
+- coordinated_idle needs gc_idle_ms without maint_idle or plm
 - maint_idle needs gc_idle_ms
 
 ## `mapping`
@@ -613,6 +699,7 @@ own description allows. A message keeps its format directives (`%s`,
 - Streams requires page or dftl mapping
 - femu: pd_open_read_limit and pd_open_close_sec are not supported with mapping=%s
 - hmb_mb %u MiB is smaller than the mapping table of this device (8 bytes per page)
+- hot_window_lines needs hot_cold_sep with page or dftl mapping and no Streams or cxl_ssd
 - persist_ftl needs mapping=page
 - the FTL section comes from other FTL properties (geometry, mapping, GC, NAND timing or aging)
 
@@ -705,16 +792,18 @@ own description allows. A message keeps its format directives (`%s`,
 
 ## `namespace_modes`
 
+- %s needs a key-value namespace (femu_mode=5 or kvssd in namespace_modes)
 - FEMU bbssd: die_parity and rain_parity need two dies at least and mapping=page, and does not work with mp_program, mp_read, onfi_cache_read, gc_copyback, rber_ppb, KV, namespace_modes or FDP; parity_xor_ns (0 or more) and failed_die (-1 to dies - 1) need die_parity
 - die_slow requires bbssd or CSD with one namespace, and no ns_mgmt, namespace_modes, subsystem or cxl_ssd
 - die_stats requires bbssd, with no namespace_modes, subsystem or cxl_ssd
 - io_causes needs femu_mode=1 and no namespace_modes
 - kv_index=lsm and the kv_lsm_* knobs need a key-value namespace (femu_mode=5 or kvssd in namespace_modes)
 - kv_max_keys needs a key-value namespace (femu_mode=5 or kvssd in namespace_modes)
-- kv_pack=off needs a key-value namespace (femu_mode=5 or kvssd in namespace_modes)
 - kv_timing=model and kv_model_coeffs need a key-value namespace (femu_mode=5 or kvssd in namespace_modes)
 - namespace_modes count must equal namespaces=%u
 - namespace_modes: unknown mode '%s'
+- nand_tiers needs independent bbssd with at most %d pages per block and no namespace_modes, FDP, nand_cell_type, nand_profile, tier_mode, wl_spread or spare_lines
+- ns_channel_groups needs static bbssd namespaces without namespace_modes, shared_ftl, cxl_ssd or a subsystem
 - ocssd is a controller mode: femu_mode and namespace_modes must both select it, or neither
 - zns_slc_zones needs a zoned namespace (femu_mode=3 or znssd in namespace_modes)
 
@@ -772,34 +861,64 @@ own description allows. A message keeps its format directives (`%s`,
 - namespace_sizes count must equal namespaces=%u
 - namespaces must be in [1, %d]
 - nand_profile needs bbssd, CSD, KV or ZNS namespaces; namespace %d is %s
+- ns_channel_groups must divide namespaces and nchs, and namespaces per group must divide luns_per_ch
+- ns_channel_groups needs static bbssd namespaces without namespace_modes, shared_ftl, cxl_ssd or a subsystem
 - ocp is not supported with the CSD memory or program namespaces (csd_slm_size, csd_cp)
 - ocp needs bbssd or CSD namespaces; namespace %d is mode %u
 - plane_reads works with bbssd, CSD or KV namespaces only (KV keeps the LUN rule)
 - power_loss requires page-aligned namespaces and whole LBAs per NAND page
 - power_states works with bbssd or CSD namespaces only
 - shared namespaces require homogeneous NoSSD or bbssd without Streams or default protection
+- shared_nand_bus needs two NAND namespaces
 - streams requires NVM namespaces
 - the loss scan needs a controller whose namespaces are its own
 - zoned namespaces need a logical block of 4 KiB or less; lba_index selects %u bytes
+
+## `nand_block_ppm`
+
+- nand_block_ppm must be at most 1000000
 
 ## `nand_cell_type`
 
 - FEMU bbssd: nand_cell_type supports at most %d pgs_per_blk
 - femu: tier_mode=%s needs nand_cell_type 2 (MLC), 3 (TLC) or 4 (QLC): the pool programs dense blocks one bit per NAND unit
 - femu: tier_mode=%s needs pgs_per_blk of at least %d at nand_cell_type %u
+- nand_tiers needs independent bbssd with at most %d pages per block and no namespace_modes, FDP, nand_cell_type, nand_profile, tier_mode, wl_spread or spare_lines
+
+## `nand_jitter_ppm`
+
+- femu: nand_jitter_ppm and nand_tail_ppm must be at most 1000000 and nand_tail_pct at most 1000
 
 ## `nand_profile`
 
+- femu-reload-nand needs nand_profile at startup
 - nand_profile needs a controller that owns its media; a shared or CXL linked FTL takes its timing elsewhere
 - nand_profile needs bbssd, CSD, KV or ZNS namespaces; namespace %d is %s
 - nand_profile sets the base timing, so %s must keep its default
 - nand_profile: %s
 - nand_profile: %s holds a NUL byte
+- nand_tiers needs independent bbssd with at most %d pages per block and no namespace_modes, FDP, nand_cell_type, nand_profile, tier_mode, wl_spread or spare_lines
+
+## `nand_tail_pct`
+
+- femu: nand_jitter_ppm and nand_tail_ppm must be at most 1000000 and nand_tail_pct at most 1000
+
+## `nand_tail_ppm`
+
+- femu: nand_jitter_ppm and nand_tail_ppm must be at most 1000000 and nand_tail_pct at most 1000
+
+## `nand_tiers`
+
+- nand_tiers expects increasing cell types and positive counts, for example slc:16+tlc:240
+- nand_tiers needs at least two types totaling blks_per_pl (%d)
+- nand_tiers needs independent bbssd with at most %d pages per block and no namespace_modes, FDP, nand_cell_type, nand_profile, tier_mode, wl_spread or spare_lines
 
 ## `nchs`
 
 - FEMU bbssd: fdp.nrg (%u) must divide nchs (%d), or be a multiple of nchs that divides the %u dies of nchs x luns_per_ch: a reclaim group is a set of whole channels, or of LUNs of one channel
 - die_slow: nchs must be 1 to %d and luns_per_ch 1 to %d
+- ns_channel_groups must divide namespaces and nchs, and namespaces per group must divide luns_per_ch
+- ns_channel_groups needs nchs <= %d and luns_per_ch <= %d
 
 ## `nlbaf`
 
@@ -814,6 +933,14 @@ own description allows. A message keeps its format directives (`%s`,
 
 - CSD nr_thread must be non-zero
 
+## `ns_channel_groups`
+
+- ns_channel_groups exceeds total NAND limit
+- ns_channel_groups must divide namespaces and nchs, and namespaces per group must divide luns_per_ch
+- ns_channel_groups needs nchs <= %d and luns_per_ch <= %d
+- ns_channel_groups needs static bbssd namespaces without namespace_modes, shared_ftl, cxl_ssd or a subsystem
+- shared_nand_bus needs static independent FTLs without ns_channel_groups, csd_pause or precon_fill_pct
+
 ## `ns_mgmt`
 
 - csd_slm_size and csd_cp cannot be used with ns_mgmt, power_loss or a CXL link
@@ -827,6 +954,11 @@ own description allows. A message keeps its format directives (`%s`,
 ## `ns_wp`
 
 - femu: ns_wp is not supported with %s
+
+## `numa_local_memory`
+
+- numa_local_memory requires a private backend
+- numa_local_memory requires io_numa_node
 
 ## `nvme_mi`
 
@@ -997,6 +1129,12 @@ own description allows. A message keeps its format directives (`%s`,
 - persist_file: '%s' ends in .lock, which names a lock file
 - persist_file: '%s' is a link to nothing
 - persist_file: '%s' is an io_trace or events_log of a device
+- persist_file: cannot compare old chunk
+- persist_file: cannot read checkpoint root
+- persist_file: expected a regular checkpoint
+- persist_file: incremental checkpoint too large
+- persist_file: invalid incremental checkpoint index
+- persist_file: no valid incremental checkpoint root
 - persist_ftl needs persist_file
 - persist_load_only needs an existing persist_file; '%s' does not exist
 - persist_load_only needs persist_file
@@ -1013,6 +1151,11 @@ own description allows. A message keeps its format directives (`%s`,
 - persist_ftl: a fetched request left without reaching the FTL (a queue deleted or a reset under I/O, or a drain that timed out); nothing saved
 - persist_ftl: fetched requests stayed on the FTL queue; nothing saved
 - persist_ftl: namespace %u has an FTL larger than 4 GiB to save
+- persist_incremental needs persist_ftl
+
+## `persist_incremental`
+
+- persist_incremental needs persist_ftl
 
 ## `persist_load_only`
 
@@ -1024,6 +1167,7 @@ own description allows. A message keeps its format directives (`%s`,
 ## `pg_xfer_lat`
 
 - FEMU bbssd: read_prio needs the plain channel model: no cmd_addr_lat, pg_xfer_lat, ch_xfer_lat or status_lat
+- shared_nand_bus needs NAND bus timing such as pg_xfer_lat
 
 ## `pgs_per_blk`
 
@@ -1046,6 +1190,7 @@ own description allows. A message keeps its format directives (`%s`,
 
 ## `plm`
 
+- coordinated_idle needs gc_idle_ms without maint_idle or plm
 - femu: %s needs plm=on
 - femu: plm is not supported with %s
 - femu: plm needs %s
@@ -1134,6 +1279,7 @@ own description allows. A message keeps its format directives (`%s`,
 - precon_fill_pct: persist_file '%s' holds data but no FTL state
 - precon_fill_pct: the LBAs of namespace %u do not tile its flash pages
 - precon_overwrite_pct and precon_pattern need precon_fill_pct
+- shared_nand_bus needs static independent FTLs without ns_channel_groups, csd_pause or precon_fill_pct
 
 ## `precon_overwrite_pct`
 
@@ -1190,12 +1336,30 @@ own description allows. A message keeps its format directives (`%s`,
 
 - FEMU bbssd: rain_rebuild needs rain_parity
 
+## `rate_per_ns`
+
+- controller_iops_limit and controller_mbps_limit require rate_per_ns=on
+
+## `rber_age_double_sec`
+
+- rber_age_temp_k and rber_age_pe need rber_ppb and rber_age_double_sec
+
+## `rber_age_pe`
+
+- rber_age_temp_k and rber_age_pe need rber_ppb and rber_age_double_sec
+
+## `rber_age_temp_k`
+
+- rber_age_temp_k and rber_age_pe need rber_ppb and rber_age_double_sec
+
 ## `rber_ppb`
 
 - FEMU %s: rber_ppb is not supported with %s
 - FEMU bbssd: die_parity and rain_parity need two dies at least and mapping=page, and does not work with mp_program, mp_read, onfi_cache_read, gc_copyback, rber_ppb, KV, namespace_modes or FDP; parity_xor_ns (0 or more) and failed_die (-1 to dies - 1) need die_parity
 - FEMU: rber_ppb is not supported with %s
 - femu: rber_timing_only needs rber_ppb
+- rber_age_temp_k and rber_age_pe need rber_ppb and rber_age_double_sec
+- rr_depth_ns needs rber_ppb and at most 10000000 ns
 - x-rber-u requires rber_ppb
 
 ## `rber_timing_only`
@@ -1236,6 +1400,10 @@ own description allows. A message keeps its format directives (`%s`,
 
 - a rotational subsystem does not offer FDP
 - a rotational subsystem needs NVM namespaces; namespace %d is %s
+
+## `rr_depth_ns`
+
+- rr_depth_ns needs rber_ppb and at most 10000000 ns
 
 ## `rrl`
 
@@ -1288,10 +1456,20 @@ own description allows. A message keeps its format directives (`%s`,
 ## `shared_ftl`
 
 - io_causes is not supported with a femu-subsys (FDP), a CXL link or shared_ftl
+- ns_channel_groups needs static bbssd namespaces without namespace_modes, shared_ftl, cxl_ssd or a subsystem
 - shared_ftl is not supported with %s
 - shared_ftl is not supported with a femu-subsys (FDP shares its FTL already)
 - shared_ftl needs every namespace in bbssd mode; namespace %d is not
 - shared_ftl needs namespace sizes in whole NAND pages (%
+
+## `shared_nand_bus`
+
+- channel_mw requires die_stats and all three NAND energy costs without io_causes or shared_nand_bus
+- shared_nand_bus has invalid channel count
+- shared_nand_bus needs NAND bus timing such as pg_xfer_lat
+- shared_nand_bus needs ZNS bus timing such as zns_pg_xfer_lat
+- shared_nand_bus needs static independent FTLs without ns_channel_groups, csd_pause or precon_fill_pct
+- shared_nand_bus needs two NAND namespaces
 
 ## `shutdown_ms`
 
@@ -1301,6 +1479,7 @@ own description allows. A message keeps its format directives (`%s`,
 
 - femu: spare_lines (%u) must be below blks_per_pl (%d)
 - femu: spare_lines needs blk_pe_limit
+- nand_tiers needs independent bbssd with at most %d pages per block and no namespace_modes, FDP, nand_cell_type, nand_profile, tier_mode, wl_spread or spare_lines
 
 ## `spdm_port`
 
@@ -1331,6 +1510,11 @@ own description allows. A message keeps its format directives (`%s`,
 - streams requires NVM namespaces
 - streams requires bbssd or NoSSD with FDP disabled
 - streams.max must be between 1 and 32
+- streams_lru needs streams
+
+## `streams_lru`
+
+- streams_lru needs streams
 
 ## `stride`
 
@@ -1390,6 +1574,10 @@ own description allows. A message keeps its format directives (`%s`,
 - femu: throttle needs 100 <= throttle_light_pct <= throttle_heavy_pct <= 1000
 - power_states needs 100 <= throttle_light_pct <= throttle_heavy_pct <= 1000
 
+## `tier_adaptive`
+
+- femu: tier_adaptive requires tier_mode=dynamic
+
 ## `tier_full_policy`
 
 - femu: tier_full_policy must be direct or through, got %s
@@ -1404,11 +1592,13 @@ own description allows. A message keeps its format directives (`%s`,
 
 ## `tier_mode`
 
+- femu: tier_adaptive requires tier_mode=dynamic
 - femu: tier_mode must be off, static or dynamic, got %s
 - femu: tier_mode=%s is not supported with %s
 - femu: tier_mode=%s needs nand_cell_type 2 (MLC), 3 (TLC) or 4 (QLC): the pool programs dense blocks one bit per NAND unit
 - femu: tier_mode=%s needs pgs_per_blk of at least %d at nand_cell_type %u
 - femu: tier_mode=%s needs tier_static_mb above 0%s
+- nand_tiers needs independent bbssd with at most %d pages per block and no namespace_modes, FDP, nand_cell_type, nand_profile, tier_mode, wl_spread or spare_lines
 
 ## `tier_pslc_erase_ns`
 
@@ -1452,6 +1642,7 @@ own description allows. A message keeps its format directives (`%s`,
 
 - FEMU bbssd: rain_parity is 0 or 1, and does not work with die_parity, prog_pass2_ns, wl_spread, pd_open_close_sec, Streams, durable_at_done, gc_pace or the pSLC tier; with failed_die it needs three dies, and it takes at most 1024 dies
 - FEMU bbssd: wl_spread must not be negative
+- nand_tiers needs independent bbssd with at most %d pages per block and no namespace_modes, FDP, nand_cell_type, nand_profile, tier_mode, wl_spread or spare_lines
 
 ## `wrr`
 
@@ -1465,8 +1656,17 @@ own description allows. A message keeps its format directives (`%s`,
 
 - zns_chnls_per_zone %u must divide zns_num_ch %u
 
+## `zns_ecc_disturb_reads`
+
+- zns_ecc_retention_sec must be nonnegative and retention or zns_ecc_disturb_reads needs zns_ecc_step_ns
+
+## `zns_ecc_retention_sec`
+
+- zns_ecc_retention_sec must be nonnegative and retention or zns_ecc_disturb_reads needs zns_ecc_step_ns
+
 ## `zns_ecc_step_ns`
 
+- zns_ecc_retention_sec must be nonnegative and retention or zns_ecc_disturb_reads needs zns_ecc_step_ns
 - zns_ecc_step_ns, and zns_pg_rd_lat with zns_page_types, must be at most %
 
 ## `zns_flash_type`
@@ -1525,8 +1725,17 @@ own description allows. A message keeps its format directives (`%s`,
 
 - zns_flash_type %d has no built-in timing; set zns_pg_rd_lat, zns_pg_wr_lat and zns_blk_er_lat
 
+## `zns_pg_xfer_lat`
+
+- shared_nand_bus needs ZNS bus timing such as zns_pg_xfer_lat
+
+## `zns_refresh_media`
+
+- zns_refresh_media needs zns_rrl_sec
+
 ## `zns_rrl_sec`
 
+- zns_refresh_media needs zns_rrl_sec
 - zns_rrl_sec needs zns_rzr_sec: the limit follows Reset Zone Recommended
 
 ## `zns_rzr_sec`

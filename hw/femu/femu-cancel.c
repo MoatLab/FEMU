@@ -70,12 +70,6 @@ bool femu_cancel_check(FemuCtrl *n, Error **errp)
     return true;
 }
 
-/* the poller that owns @sq, as the sweep assigns queues */
-static int femu_cancel_poller(FemuCtrl *n, NvmeSQueue *sq)
-{
-    return 1 + (sq->sqid - 1) % n->nr_pollers;
-}
-
 /*
  * The state of namespace @ns that fails I/O to it: an ANA state without
  * access (8.1.1), or a Sanitize Namespace in progress (8.1.26.5).
@@ -151,10 +145,10 @@ uint16_t femu_cancel_cmd(FemuCtrl *n, NvmeCmd *cmd, NvmeRequest *req)
  * The poller that fetched Cancel @req: a held one waits for cancel_bh,
  * any other completes through the backlog, without the FTL.
  */
-void femu_cancel_fetched(FemuCtrl *n, NvmeRequest *req, int poller)
+void femu_cancel_fetched(FemuCtrl *n, NvmeRequest *req)
 {
     if (req->status != NVME_NO_COMPLETE) {
-        QTAILQ_INSERT_TAIL(&n->cpl_backlog[poller], req, entry);
+        nvme_backlog_push(req);
         return;
     }
     req->status = NVME_SUCCESS;
@@ -236,7 +230,7 @@ static void femu_cancel_walk(FemuCtrl *n, FemuCancelOp *op)
 {
     struct rte_ring *done = n->use_ftl_thread ? n->to_poller[op->p] : NULL;
     struct rte_ring *ftl = n->to_ftl[op->p];
-    union cq_req_list *backlog = &n->cpl_backlog[op->p];
+    union cq_req_list *backlog = &op->c->sq->backlog->pending;
     pqueue_t *pq = n->pq[op->p];
     NvmeRequest **kept;
     NvmeRequest *t;
@@ -263,7 +257,7 @@ static void femu_cancel_walk(FemuCtrl *n, FemuCancelOp *op)
             }
             femu_cancel_abort(n, op, t);
             nvme_req_release_ranges(t);
-            QTAILQ_INSERT_TAIL(backlog, t, entry);
+            nvme_backlog_push(t);
         } else {
             rc = femu_ring_enqueue(done, (void **)&t, 1);
             assert(rc == 1);
@@ -276,7 +270,7 @@ static void femu_cancel_walk(FemuCtrl *n, FemuCancelOp *op)
         if (femu_cancel_match(op, t) && femu_cancel_take(op, t, false)) {
             femu_cancel_abort(n, op, t);
             nvme_req_release_ranges(t);
-            QTAILQ_INSERT_TAIL(backlog, t, entry);
+            nvme_backlog_push(t);
         } else {
             kept[nkept++] = t;
         }
@@ -290,7 +284,7 @@ static void femu_cancel_walk(FemuCtrl *n, FemuCancelOp *op)
         if (femu_cancel_match(op, t) && femu_cancel_take(op, t, true)) {
             QTAILQ_REMOVE(op->batch, t, entry);
             femu_cancel_abort(n, op, t);
-            QTAILQ_INSERT_TAIL(backlog, t, entry);
+            nvme_backlog_push(t);
         }
     }
     /* before the FTL step: the step runs, then the status changes */
@@ -316,7 +310,7 @@ static void femu_cancel_run(FemuCtrl *n, NvmeRequest *c,
     FemuCancelOp op = {
         .c = c,
         .batch = batch,
-        .p = femu_cancel_poller(n, c->sq),
+        .p = nvme_sq_poller(n, c->sq),
         .single = !(le32_to_cpu(c->cmd.cdw11) & 0x3),
         .cid = dw10 >> 16,
         .nsid = le32_to_cpu(c->cmd.nsid),
@@ -389,13 +383,12 @@ static void femu_cancel_bh(void *opaque)
     while ((c = QTAILQ_FIRST(&batch))) {
         QTAILQ_REMOVE(&batch, c, entry);
         femu_cancel_run(n, c, &batch);
-        QTAILQ_INSERT_TAIL(&n->cpl_backlog[femu_cancel_poller(n, c->sq)], c,
-                           entry);
+        nvme_backlog_push(c);
     }
     nvme_resume_pollers(n, resume);
 }
 
-/* the held Cancels of @sq go with it (the dataplane is paused) */
+/* Drop held Cancels of @sq, or all on reset, with the dataplane paused. */
 void femu_cancel_drop_sq(FemuCtrl *n, NvmeSQueue *sq)
 {
     NvmeRequest *t;
@@ -406,7 +399,7 @@ void femu_cancel_drop_sq(FemuCtrl *n, NvmeSQueue *sq)
     }
     qemu_mutex_lock(&n->cancel_lock);
     QTAILQ_FOREACH_SAFE(t, &n->cancel_list, entry, next) {
-        if (t->sq == sq) {
+        if (!sq || t->sq == sq) {
             QTAILQ_REMOVE(&n->cancel_list, t, entry);
         }
     }
@@ -414,9 +407,9 @@ void femu_cancel_drop_sq(FemuCtrl *n, NvmeSQueue *sq)
 }
 
 /*
- * Namespace @ns retires its requests with @status (the dataplane is
- * paused): a held Cancel that names it completes with that status and
- * never runs. One for all namespaces runs later and finds nothing there.
+ * With the dataplane paused, retire held Cancels naming @ns or, when
+ * NULL, any allocated namespace. A controller-wide Cancel still runs
+ * later and finds no requests for the retired namespaces.
  */
 void femu_cancel_retire_ns(FemuCtrl *n, NvmeNamespace *ns, uint16_t status)
 {
@@ -428,12 +421,13 @@ void femu_cancel_retire_ns(FemuCtrl *n, NvmeNamespace *ns, uint16_t status)
     }
     qemu_mutex_lock(&n->cancel_lock);
     QTAILQ_FOREACH_SAFE(t, &n->cancel_list, entry, next) {
-        if (le32_to_cpu(t->cmd.nsid) == ns->id) {
+        uint32_t nsid = le32_to_cpu(t->cmd.nsid);
+
+        if (ns ? nsid == ns->id : nvme_ns_allocated(n, nsid) != NULL) {
             QTAILQ_REMOVE(&n->cancel_list, t, entry);
             t->status = status;
             t->cqe.res64 = 0;
-            QTAILQ_INSERT_TAIL(&n->cpl_backlog[femu_cancel_poller(n, t->sq)],
-                               t, entry);
+            nvme_backlog_push(t);
         }
     }
     qemu_mutex_unlock(&n->cancel_lock);

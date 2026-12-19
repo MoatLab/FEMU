@@ -22,6 +22,21 @@
 #include "qapi/error.h"
 #include "exec/icount.h"
 #include "nvme.h"
+#include "nand/nand-media.h"
+
+/* Each media instance borrows its own controller's composite temperature. */
+void femu_nand_environment(FemuCtrl *n, NandMedia *media)
+{
+    media->cfg.temperature_k = n->nand_temp_ppm_per_k ? &n->temperature : NULL;
+    media->cfg.temp_ppm_per_k = n->nand_temp_ppm_per_k;
+    media->cfg.block_ppm = n->nand_block_ppm;
+    media->cfg.suspend_floor_ns = n->suspend_floor_ns;
+    media->cfg.jitter_ppm = n->nand_jitter_ppm;
+    media->cfg.tail_ppm = n->nand_tail_ppm;
+    media->cfg.tail_pct = n->nand_tail_pct;
+    media->cfg.timing_seed = n->nand_timing_seed;
+    media->cfg.wear_ppm_per_pe = n->nand_wear_ppm_per_pe;
+}
 
 #define THERMAL_STEP_MAX_MS 60000
 
@@ -39,6 +54,36 @@ bool femu_thermal_check(FemuCtrl *n, Error **errp)
 {
     const char *why = NULL;
 
+    if (n->channel_mw &&
+        (!n->die_stats || !n->energy_read_nj || !n->energy_prog_nj ||
+         !n->energy_erase_nj || n->io_causes || n->shared_nand_bus)) {
+        error_setg(errp, "channel_mw requires die_stats and all three NAND "
+                   "energy costs without io_causes or shared_nand_bus");
+        return false;
+    }
+    if (n->channel_hot_k && (!n->channel_mw || !n->die_thermal_tau_ms)) {
+        error_setg(errp, "channel_hot_k needs channel_mw and "
+                   "die_thermal_tau_ms");
+        return false;
+    }
+    if ((n->die_thermal_tau_ms || n->die_thermal_r) &&
+        (!n->die_stats || !n->die_thermal_tau_ms || !n->die_thermal_r ||
+         !(n->energy_read_nj || n->energy_prog_nj || n->energy_erase_nj))) {
+        error_setg(errp, "die_thermal_tau_ms and die_thermal_r need each "
+                   "other, die_stats and at least one of energy_read_nj, "
+                   "energy_prog_nj or energy_erase_nj");
+        return false;
+    }
+    if (n->nand_block_ppm > 1000000) {
+        error_setg(errp, "nand_block_ppm must be at most 1000000");
+        return false;
+    }
+    if (n->nand_jitter_ppm > 1000000 || n->nand_tail_ppm > 1000000 ||
+        n->nand_tail_pct > 1000) {
+        error_setg(errp, "femu: nand_jitter_ppm and nand_tail_ppm must be "
+                   "at most 1000000 and nand_tail_pct at most 1000");
+        return false;
+    }
     n->throttle_pct_now = 100;
     n->thermal_pct = 100;
     n->ps_pct = 100;
@@ -293,7 +338,8 @@ static void femu_thermal_tick(void *opaque)
 
         if (isfinite(t)) {
             n->thermal_t = t;
-            n->temperature = (uint16_t)lround(MIN(MAX(t, 0.0), 65535.0));
+            qatomic_set(&n->temperature,
+                        (uint16_t)lround(MIN(MAX(t, 0.0), 65535.0)));
             n->ocp_max_temp_k = MAX(n->ocp_max_temp_k, n->temperature);
         }
         n->thermal_last_ns = now;

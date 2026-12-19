@@ -32,6 +32,28 @@ void nvme_mark_written(NvmeNamespace *ns, uint64_t slba, uint32_t nlb)
 }
 
 /*
+ * Both buffers have already been fetched and checked. Publish data,
+ * metadata and allocation state before a competing write can enter.
+ */
+void nvme_store_with_metadata(NvmeNamespace *ns, uint64_t slba, uint32_t nlb,
+                              const uint8_t *data, const uint8_t *meta)
+{
+    SsdDramBackend *b = ns->ctrl->mbe;
+    uint8_t shift = NVME_ID_NS_LBADS(ns);
+    uint16_t ms = nvme_ns_ms(ns);
+    uint64_t off = ns->backend_offset + (slba << shift);
+    uint64_t len = (uint64_t)nlb << shift;
+
+    qemu_mutex_lock(&ns->mdata_lock);
+    backend_lock_range(b, off, len);
+    memcpy((uint8_t *)b->logical_space + off, data, len);
+    memcpy(ns->mdata + slba * ms, meta, (size_t)nlb * ms);
+    nvme_mark_written(ns, slba, nlb);
+    backend_unlock_range(b, off, len);
+    qemu_mutex_unlock(&ns->mdata_lock);
+}
+
+/*
  * Write Uncorrectable: as a write, but the blocks stay tracked. A block
  * already tracked is never cleared on the way, so a repeat on another
  * poller sees no new block.
@@ -59,6 +81,39 @@ void nvme_mark_uncorrectable(NvmeNamespace *ns, uint64_t slba, uint32_t nlb)
     if (store) {
         backend_unlock_range(n->mbe, off, len);
     }
+}
+
+/*
+ * Walk validated DSM descriptors sorted by SLBA. Join adjacent and
+ * overlapping blocks before rounding to NAND pages. A run can exceed
+ * the 32-bit length of one descriptor. Keep the original count for
+ * trim_lat_ns. Copy uses the same storage but keeps its source order.
+ */
+bool nvme_dsm_next(const NvmeDsmRange *ranges, int count, int *index,
+                   uint64_t *slba, uint64_t *nlb)
+{
+    uint64_t first = 0, past = 0;
+
+    while (*index < count) {
+        const NvmeDsmRange *r = &ranges[*index];
+        uint64_t start = le64_to_cpu(r->slba);
+        uint32_t len = le32_to_cpu(r->nlb);
+
+        if (past && start > past) {
+            break;
+        }
+        (*index)++;
+        if (!len) {
+            continue;
+        }
+        if (!past) {
+            first = start;
+        }
+        past = MAX(past, start + len);
+    }
+    *slba = first;
+    *nlb = past - first;
+    return past != 0;
 }
 
 /*
@@ -192,7 +247,7 @@ static bool nvme_pause_wait(FemuCtrl *n, int64_t deadline)
         busy = false;
         if (n->poller_on && n->poller_in_sweep) {
             for (p = 1; p <= (int)n->nr_pollers; p++) {
-                if (n->poller_in_sweep[p]) {
+                if (qatomic_read(&n->poller_in_sweep[p].active)) {
                     busy = true;
                     break;
                 }
@@ -548,59 +603,35 @@ void nvme_write_cqe(FemuCtrl *n, NvmeCQueue *cq, const NvmeCqe *cqe)
 
 void nvme_inc_cq_tail(NvmeCQueue *cq)
 {
-    cq->tail++;
-    if (cq->tail >= cq->size) {
-        cq->tail = 0;
+    uint32_t tail = cq->tail + 1;
+
+    if (tail >= cq->size) {
+        tail = 0;
         cq->phase = !cq->phase;
     }
-}
-
-void nvme_inc_sq_head(NvmeSQueue *sq)
-{
-    sq->head = (sq->head + 1) % sq->size;
+    /* Readers outside post_lock must never see size at wraparound. */
+    qatomic_set(&cq->tail, tail);
 }
 
 /*
- * A doorbell is a position in the ring, so a value at or past the queue size is
- * not one. The register path drops such a write; these read the same position
- * out of the shadow doorbell the guest owns, and took whatever was there. A
- * tail past the end makes the queue never look empty, so the poller consumes
- * ring slots until the free list is gone, and the Abort walk -- which steps a
- * modulo index towards the tail -- never reaches it. Keep the last position the
- * guest gave instead, which is what ignoring the write amounts to.
+ * Inline admission, EventIdx and INTx can sample a shared CQ while another
+ * poller posts. A late observer must not replace the posting path's cached
+ * head with an older sample.
  */
-void nvme_update_sq_tail(NvmeSQueue *sq)
-{
-    uint32_t pos;
-
-    if (sq->db_addr_hva) {
-        pos = *((uint32_t *)sq->db_addr_hva);
-    } else if (sq->db_addr) {
-        nvme_addr_read(sq->ctrl, sq->db_addr, &pos, sizeof(pos));
-    } else {
-        return;
-    }
-
-    if (pos < sq->size) {
-        sq->tail = pos;
-    }
-}
-
-void nvme_update_cq_head(NvmeCQueue *cq)
+uint32_t nvme_cq_read_head(NvmeCQueue *cq)
 {
     uint32_t pos;
 
     if (cq->db_addr_hva) {
-        pos = *(uint32_t *)(cq->db_addr_hva);
-    } else if (cq->db_addr) {
-        nvme_addr_read(cq->ctrl, cq->db_addr, &pos, sizeof(pos));
-    } else {
-        return;
+        pos = qatomic_read((uint32_t *)cq->db_addr_hva);
+    } else if (!cq->db_addr ||
+               nvme_addr_read(cq->ctrl, cq->db_addr, &pos,
+                              sizeof(pos)) != MEMTX_OK) {
+        return qatomic_read(&cq->head);
     }
 
-    if (pos < cq->size) {
-        cq->head = pos;
-    }
+    pos = le32_to_cpu(pos);
+    return pos < cq->size ? pos : qatomic_read(&cq->head);
 }
 
 void nvme_update_cq_eventidx(NvmeCQueue *cq)
@@ -610,21 +641,19 @@ void nvme_update_cq_eventidx(NvmeCQueue *cq)
      * eventidx is a pure CQ-head-doorbell MMIO-suppression hint. Publishing
      * ei == cq->head makes the guest cross it on its next CQ-head update and
      * take a doorbell exit every completion batch. FEMU reads the CQ head from
-     * the shadow doorbell every poll (nvme_update_cq_head) and never blocks on
+     * the shadow doorbell every poll (nvme_cq_read_head) and never blocks on
      * a guest notification, so publish one slot behind the current head to keep
      * need_event() false for all advances. The same busy-poll INVARIANT as the
      * SQ side applies: correct only while the poller sweeps unconditionally.
      *
-     * Refresh cq->head from the shadow doorbell first: unlike the SQ tail (read
-     * every sweep in nvme_process_sq_io), the completion path does not otherwise
-     * re-read the CQ head, so without this the published eventidx would trail a
-     * stale head and suppress only a fraction of the CQ-head doorbell MMIOs.
+     * Use a fresh sample here. The host may have consumed entries since
+     * the last completion was posted.
      */
-    if (cq->size == 0) {
+    if (!cq->size || (!cq->eventidx_addr_hva && !cq->eventidx_addr)) {
         return;
     }
-    nvme_update_cq_head(cq);
-    uint32_t ei = (cq->head + cq->size - 1) % cq->size;
+    uint32_t head = nvme_cq_read_head(cq);
+    uint32_t ei = nvme_ring_prev(head, cq->size);
     PCIDevice *pci = &cq->ctrl->parent_obj;
 
     /*
@@ -635,10 +664,11 @@ void nvme_update_cq_eventidx(NvmeCQueue *cq)
      * head itself so the host rings after every batch.
      */
     if (!msix_enabled(pci) && !msi_enabled(pci)) {
-        ei = cq->head;
+        ei = head;
     }
+    ei = cpu_to_le32(ei);
     if (cq->eventidx_addr_hva) {
-        *((uint32_t *)(cq->eventidx_addr_hva)) = ei;
+        qatomic_set((uint32_t *)cq->eventidx_addr_hva, ei);
         return;
     }
     if (cq->eventidx_addr) {
@@ -646,16 +676,23 @@ void nvme_update_cq_eventidx(NvmeCQueue *cq)
     }
 }
 
-uint8_t nvme_cq_full(NvmeCQueue *cq)
+/* Advisory only. Recheck under post_lock before consuming a slot. */
+bool nvme_cq_may_be_full(NvmeCQueue *cq)
 {
-    nvme_update_cq_head(cq);
+    uint32_t tail = qatomic_read(&cq->tail);
 
-    return (cq->tail + 1) % cq->size == cq->head;
+    return nvme_ring_next(tail, cq->size) == nvme_cq_read_head(cq);
 }
 
-uint8_t nvme_sq_empty(NvmeSQueue *sq)
+uint8_t nvme_cq_full(NvmeCQueue *cq)
 {
-    return sq->head == sq->tail;
+    uint32_t head = nvme_cq_read_head(cq);
+
+    /* Only the serialized producer caches shadow updates. */
+    if (cq->db_addr || cq->db_addr_hva) {
+        qatomic_set(&cq->head, head);
+    }
+    return nvme_ring_next(cq->tail, cq->size) == head;
 }
 
 uint64_t *nvme_setup_discontig(FemuCtrl *n, uint64_t prp_addr, uint16_t
@@ -797,8 +834,79 @@ uint16_t femu_nvme_rw_check_req(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
     return 0;
 }
 
+static int nvme_req_on_sq(void *item, void *sq)
+{
+    return ((NvmeRequest *)item)->sq == sq;
+}
+
+/* Rotate each original entry once, retaining the order of other SQs. */
+static void nvme_drain_ring(FemuCtrl *n, struct rte_ring *ring,
+                            NvmeSQueue *sq, bool to_ftl)
+{
+    void *batch[32];
+    size_t left = femu_ring_count(ring);
+
+    while (left) {
+        size_t count = femu_ring_dequeue(ring, batch,
+                                         MIN(left, ARRAY_SIZE(batch)));
+        size_t kept = 0;
+
+        assert(count);
+        left -= count;
+        for (size_t i = 0; i < count; i++) {
+            NvmeRequest *req = batch[i];
+
+            if (sq && req->sq != sq) {
+                batch[kept++] = req;
+            } else if (req->fused) {
+                /* Release staging and credits of a pair that never ran. */
+                femu_fused_drop(n, req);
+            } else if (to_ftl) {
+                /* The backend saw the data but the FTL did not. */
+                n->persist_torn = true;
+            }
+        }
+        if (kept) {
+            size_t sent = femu_ring_enqueue(ring, batch, kept);
+
+            assert(sent == kept);
+        }
+    }
+}
+
+/* The departing SQ releases its request payloads in nvme_free_sq(). */
+static void nvme_drain_backlog(NvmeCplBacklog *backlog, NvmeSQueue *sq)
+{
+    NvmeCplGroup *group;
+    NvmeRequest *req, *next;
+
+    if (!sq) {
+        while ((group = QTAILQ_FIRST(backlog))) {
+            QTAILQ_REMOVE(backlog, group, entry);
+            QTAILQ_INIT(&group->pending);
+        }
+        return;
+    }
+    group = sq->backlog;
+    if (QTAILQ_EMPTY(&group->pending)) {
+        return;
+    }
+    if (group->users == 1) {
+        QTAILQ_INIT(&group->pending);
+    } else {
+        QTAILQ_FOREACH_SAFE(req, &group->pending, entry, next) {
+            if (req->sq == sq) {
+                QTAILQ_REMOVE(&group->pending, req, entry);
+            }
+        }
+    }
+    if (QTAILQ_EMPTY(&group->pending)) {
+        QTAILQ_REMOVE(backlog, group, entry);
+    }
+}
+
 /*
- * Drop every request that belongs to sq from the dataplane's queues.
+ * Drop requests of one I/O SQ, or all queues on reset (sq == NULL).
  *
  * Deleting a submission queue frees the request array that backs it, but
  * requests from it may still be sitting in the ring towards the FTL, the ring
@@ -813,83 +921,29 @@ uint16_t femu_nvme_rw_check_req(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
  */
 void nvme_drain_sq(FemuCtrl *n, NvmeSQueue *sq)
 {
-    NvmeRequest *req;
-    void **kept;
-    size_t count, i, nkept;
-    int p;
+    int first = sq ? nvme_sq_poller(n, sq) : 1;
+    int last = sq ? first : n->nr_pollers;
 
-    /* first, so nothing posts a completion for this queue after the drain */
+    /* Stop asynchronous producers before inspecting any pending requests. */
+    if (sq) {
+        femu_rate_withdraw(n, sq->sqid);
+    }
     femu_csd_drain_sq(n, sq);
     femu_cancel_drop_sq(n, sq);
 
-    for (p = 1; p <= (int)n->nr_pollers; p++) {
-        struct rte_ring *rings[2];
-        int r;
-
-        rings[0] = n->to_ftl ? n->to_ftl[p] : NULL;
-        rings[1] = n->to_poller ? n->to_poller[p] : NULL;
-
-        for (r = 0; r < 2; r++) {
-            if (!rings[r]) {
-                continue;
-            }
-            count = femu_ring_count(rings[r]);
-            if (!count) {
-                continue;
-            }
-            kept = g_new(void *, count);
-            nkept = 0;
-            for (i = 0; i < count; i++) {
-                if (femu_ring_dequeue(rings[r], (void **)&req, 1) != 1) {
-                    break;
-                }
-                if (req->sq != sq) {
-                    kept[nkept++] = req;
-                    continue;
-                }
-                /* a pair that did not run: drop its staging and credits */
-                if (req->fused) {
-                    femu_fused_drop(n, req);
-                } else if (r == 0) {
-                    /* its data is in the backend; the FTL never saw it */
-                    n->persist_torn = true;
-                }
-            }
-            /* put the survivors back in the order they were taken */
-            for (i = 0; i < nkept; i++) {
-                femu_ring_enqueue(rings[r], &kept[i], 1);
-            }
-            g_free(kept);
+    for (int p = first; p <= last; p++) {
+        if (n->to_ftl && n->to_ftl[p]) {
+            nvme_drain_ring(n, n->to_ftl[p], sq, true);
         }
-
+        if (n->to_poller && n->to_poller[p]) {
+            nvme_drain_ring(n, n->to_poller[p], sq, false);
+        }
         if (n->cpl_backlog) {
-            NvmeRequest *next;
-
-            QTAILQ_FOREACH_SAFE(req, &n->cpl_backlog[p], entry, next) {
-                if (req->sq == sq) {
-                    QTAILQ_REMOVE(&n->cpl_backlog[p], req, entry);
-                }
-            }
+            nvme_drain_backlog(&n->cpl_backlog[p], sq);
         }
-
-        if (!n->pq || !n->pq[p]) {
-            continue;
+        if (n->pq && n->pq[p]) {
+            pqueue_remove_if(n->pq[p], sq ? nvme_req_on_sq : NULL, sq);
         }
-        count = pqueue_size(n->pq[p]);
-        if (!count) {
-            continue;
-        }
-        kept = g_new(void *, count);
-        nkept = 0;
-        while (nkept < count && (req = pqueue_pop(n->pq[p])) != NULL) {
-            if (req->sq != sq) {
-                kept[nkept++] = req;
-            }
-        }
-        for (i = 0; i < nkept; i++) {
-            pqueue_insert(n->pq[p], kept[i]);
-        }
-        g_free(kept);
     }
 }
 
@@ -959,8 +1013,8 @@ int femu_fused_retire(FemuCtrl *n, NvmeNamespace *ns, uint16_t status)
             w = femu_fused_drop(n, req);
             nvme_retire_ns_request(req, false, status);
             nvme_retire_ns_request(w, false, NVME_CMD_ABORT_FAILED_FUSE);
-            QTAILQ_INSERT_TAIL(&n->cpl_backlog[p], req, entry);
-            QTAILQ_INSERT_TAIL(&n->cpl_backlog[p], w, entry);
+            nvme_backlog_push(req);
+            nvme_backlog_push(w);
             nr++;
         }
     }
@@ -978,6 +1032,12 @@ void nvme_retire_ns_requests(FemuCtrl *n, NvmeNamespace *ns)
     nvme_retire_ns_requests_status(n, ns, NVME_INVALID_FIELD);
 }
 
+/* A broadcast targets all live namespaces, never a detached completion. */
+static bool nvme_retiring(NvmeRequest *req, NvmeNamespace *ns)
+{
+    return req->ns && (!ns || req->ns == ns);
+}
+
 void nvme_retire_ns_requests_status(FemuCtrl *n, NvmeNamespace *ns,
                                     uint16_t status)
 {
@@ -991,7 +1051,7 @@ void nvme_retire_ns_requests_status(FemuCtrl *n, NvmeNamespace *ns,
     int q;
 
     assert(!n->dataplane_started);
-    assert(ns);
+    femu_rate_forget_ns(n, ns);
     femu_cancel_retire_ns(n, ns, status);
     femu_fused_retire(n, ns, status);
     for (p = 1; p <= n->nr_pollers; p++) {
@@ -999,9 +1059,13 @@ void nvme_retire_ns_requests_status(FemuCtrl *n, NvmeNamespace *ns,
         int r;
 
         if (n->cpl_backlog) {
-            QTAILQ_FOREACH(req, &n->cpl_backlog[p], entry) {
-                if (req->ns == ns) {
-                    nvme_retire_ns_request(req, true, status);
+            NvmeCplGroup *group;
+
+            QTAILQ_FOREACH(group, &n->cpl_backlog[p], entry) {
+                QTAILQ_FOREACH(req, &group->pending, entry) {
+                    if (nvme_retiring(req, ns)) {
+                        nvme_retire_ns_request(req, true, status);
+                    }
                 }
             }
         }
@@ -1018,16 +1082,17 @@ void nvme_retire_ns_requests_status(FemuCtrl *n, NvmeNamespace *ns,
 
                 assert(rc == 1);
                 /* events_file hang: it ran, and it posts no CQE */
-                if (r == 1 && unlikely(req->fs_hang) && req->ns == ns) {
+                if (r == 1 && unlikely(req->fs_hang) &&
+                    nvme_retiring(req, ns)) {
                     femu_fsched_hang(n, p, req);
                     continue;
                 }
-                if (req->ns == ns) {
+                if (nvme_retiring(req, ns)) {
                     bool completed = req->status != NVME_SUCCESS ||
                         req->fused_ran ||
                         ((!n->use_ftl_thread || r == 1) &&
                          !n->pcie_enabled && !n->fw_enabled &&
-                         !n->crypto_mbps &&
+                         !n->dram_mbps && !n->crypto_mbps &&
                          req->expire_time <= femu_dev_now(n));
 
                     /* a bbssd fused Write that ran: counted on return */
@@ -1036,7 +1101,7 @@ void nvme_retire_ns_requests_status(FemuCtrl *n, NvmeNamespace *ns,
                         femu_fused_account(n, p, req);
                     }
                     nvme_retire_ns_request(req, completed, status);
-                    QTAILQ_INSERT_TAIL(&n->cpl_backlog[p], req, entry);
+                    nvme_backlog_push(req);
                 } else {
                     rc = femu_ring_enqueue(rings[r], (void **)&req, 1);
                     assert(rc == 1);
@@ -1050,12 +1115,12 @@ void nvme_retire_ns_requests_status(FemuCtrl *n, NvmeNamespace *ns,
         kept = g_new(NvmeRequest *, count);
         nkept = 0;
         while ((req = pqueue_pop(n->pq[p]))) {
-            if (req->ns == ns) {
+            if (nvme_retiring(req, ns)) {
                 nvme_retire_ns_request(req, req->status != NVME_SUCCESS ||
                                         req->fused_ran ||
                                         req->expire_time <=
                                         femu_dev_now(n), status);
-                QTAILQ_INSERT_TAIL(&n->cpl_backlog[p], req, entry);
+                nvme_backlog_push(req);
             } else {
                 kept[nkept++] = req;
             }
@@ -1070,12 +1135,11 @@ void nvme_retire_ns_requests_status(FemuCtrl *n, NvmeNamespace *ns,
             continue;
         }
         QTAILQ_FOREACH_SAFE(req, &n->cq[q]->req_list, entry, next) {
-            if (req->ns == ns) {
+            if (nvme_retiring(req, ns)) {
                 QTAILQ_REMOVE(&n->cq[q]->req_list, req, entry);
                 nvme_retire_ns_request(req, true, status);
                 /* Only the SQ's owning poller may recycle its requests. */
-                p = 1 + (req->sq->sqid - 1) % n->nr_pollers;
-                QTAILQ_INSERT_TAIL(&n->cpl_backlog[p], req, entry);
+                nvme_backlog_push(req);
             }
         }
     }
@@ -1104,9 +1168,50 @@ bool nvme_take_abort(NvmeSQueue *sq, uint16_t cid)
     return nvme_take_mark(sq, cid) == NVME_ABORT_MARKED;
 }
 
+/*
+ * Each poller owns a stride of 16-bit SQIDs. The admin path publishes
+ * both ends in one word after installing a queue. Only deletion shrinks
+ * the interval, with all pollers paused. Admin serializes bitmap updates.
+ */
+static void nvme_update_sq_bounds(FemuCtrl *n, NvmeSQueue *sq, bool add)
+{
+    NvmePollerThreadArgument *owner;
+    uint32_t ids, first, last, bit, mask, *word, q = sq->sqid;
+
+    if (!q || !n->poller_args) {
+        return;
+    }
+    owner = &n->poller_args[nvme_sq_poller(n, sq)];
+    bit = owner->sq_base + (q - 1) / n->nr_pollers;
+    word = &n->sq_live[bit / 32];
+    mask = 1u << (bit % 32);
+    qatomic_set(word, add ? (*word | mask) : (*word & ~mask));
+    ids = qatomic_read(&owner->sq_ids);
+    first = (uint16_t)ids;
+    last = ids >> 16;
+    if (add) {
+        first = first ? MIN(first, q) : q;
+        last = MAX(last, q);
+    } else if (first == last) {
+        first = last = 0;
+    } else if (q == first) {
+        do {
+            first += n->nr_pollers;
+        } while (first < last && !n->sq[first]);
+    } else if (q == last) {
+        do {
+            last -= n->nr_pollers;
+        } while (last > first && !n->sq[last]);
+    } else {
+        return;
+    }
+    qatomic_store_release(&owner->sq_ids, (last << 16) | first);
+}
+
 void nvme_free_sq(NvmeSQueue *sq, FemuCtrl *n)
 {
     n->sq[sq->sqid] = NULL;
+    nvme_update_sq_bounds(n, sq, false);
     if (sq->dma_addr_hva) {
         dma_memory_unmap(pci_get_address_space(&n->parent_obj),
                          (void *)sq->dma_addr_hva, sq->dma_map_len, 0, 0);
@@ -1135,8 +1240,36 @@ void nvme_free_sq(NvmeSQueue *sq, FemuCtrl *n)
         g_free(sq->prp_list);
     }
     if (sq->sqid) {
+        if (!--sq->backlog->users) {
+            assert(QTAILQ_EMPTY(&sq->backlog->pending));
+            g_free(sq->backlog);
+        }
         g_free(sq);
     }
+}
+
+/* SQ creation is serialized. A shared CQ may span several pollers. */
+static NvmeCplGroup *nvme_backlog_attach(FemuCtrl *n, NvmeSQueue *sq,
+                                         NvmeCQueue *cq)
+{
+    NvmeCplBacklog *owner = &n->cpl_backlog[nvme_sq_poller(n, sq)];
+    NvmeCplGroup *group;
+    NvmeSQueue *peer;
+
+    if (n->nr_pollers < n->nr_io_queues) {
+        QTAILQ_FOREACH(peer, &cq->sq_list, entry) {
+            if (peer->backlog->owner == owner) {
+                peer->backlog->users++;
+                return peer->backlog;
+            }
+        }
+    }
+    group = g_new0(NvmeCplGroup, 1);
+    group->owner = owner;
+    group->cq = cq;
+    group->users = 1;
+    QTAILQ_INIT(&group->pending);
+    return group;
 }
 
 uint16_t nvme_init_sq(NvmeSQueue *sq, FemuCtrl *n, uint64_t dma_addr, uint16_t
@@ -1213,8 +1346,13 @@ uint16_t nvme_init_sq(NvmeSQueue *sq, FemuCtrl *n, uint64_t dma_addr, uint16_t
 
     assert(n->cq[cqid]);
     cq = n->cq[cqid];
+    if (sqid) {
+        sq->backlog = nvme_backlog_attach(n, sq, cq);
+    }
     QTAILQ_INSERT_TAIL(&(cq->sq_list), sq, entry);
-    n->sq[sqid] = sq;
+    /* Publish the complete SQ and its CQ link to nvme_active_sq(). */
+    qatomic_store_release(&n->sq[sqid], sq);
+    nvme_update_sq_bounds(n, sq, true);
 
     return NVME_SUCCESS;
 }
@@ -1281,6 +1419,9 @@ uint16_t nvme_init_cq(NvmeCQueue *cq, FemuCtrl *n, uint64_t dma_addr, uint16_t
     }
     msix_vector_use(&n->parent_obj, cq->vector);
     nvme_cq_irq_init(cq);
+    if (cqid && irq_enabled && vector <= n->nr_io_queues) {
+        n->features.ic_vec[vector].io_users++;
+    }
     n->cq[cqid] = cq;
 
     return NVME_SUCCESS;
@@ -1299,19 +1440,15 @@ void nvme_free_cq(NvmeCQueue *cq, FemuCtrl *n)
     if (cq->irq_enabled && n->features.ic_vec &&
         cq->vector <= n->nr_io_queues) {
         NvmeIcVector *v = &n->features.ic_vec[cq->vector];
-        bool shared = false;
 
-        for (uint32_t i = 1; i <= n->nr_io_queues && !shared; i++) {
-            NvmeCQueue *other = n->cq[i];
-
-            shared = other && other != cq && other->irq_enabled &&
-                     other->vector == cq->vector;
+        if (cq->cqid) {
+            assert(v->io_users);
+            v->io_users--;
         }
-        if ((v->pending || shared) && !n->cq_teardown) {
+        if (!n->cq_teardown && (v->pending || v->io_users)) {
             nvme_isr_notify_now(cq);
         }
-        v->pending = 0;
-        v->urgent = false;
+        nvme_ic_clear(n, v);
         if (v->cq == cq) {
             v->cq = NULL;
         }

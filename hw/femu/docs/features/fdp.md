@@ -9,9 +9,8 @@ finds it mostly invalid and copies less, so write amplification drops.
 
 FDP is not a `femu_mode`. It is a property of an NVMe subsystem,
 `femu-subsys`, which a [BlackBox](../modes/blackbox.md) controller joins.
-In FEMU a reclaim unit is one superblock of the BlackBox FTL. With one
-reclaim group it is a whole line. With more, it holds the blocks of the
-dies of its group.
+A reclaim unit contains one or more superblocks of its reclaim group.
+A superblock spans every plane of each die in that group.
 FEMU's FDP support comes from WARP; if you use it, cite WARP as well as FEMU
 ([citation](#citation)).
 
@@ -66,9 +65,10 @@ Properties: [Flexible Data Placement](../reference/properties.md#flexible-data-p
   subsystem takes a single controller.
 - `fdp.nruh`: number of reclaim unit handles, that is, placement handles the
   host can name. Required, at least 1.
-- `fdp.nru`: reclaim units per reclaim group (default 128). FEMU uses at most
-  one per superblock, so the effective count is the smaller of `fdp.nru` and
-  `blks_per_pl`. It needs at least `2 * fdp.nruh + 1` of them: one open unit
+- `fdp.nru`: reclaim units per reclaim group (default 128). The effective
+  count is the smaller of `fdp.nru` and the number of complete units
+  that fit after setting spare lines aside. Allow at least
+  `2 * fdp.nruh + 1` units for one open unit
   per handle, one spare per handle for GC, and one more. The namespace gets
   what is left once each handle has a unit open, each Persistently Isolated
   handle one to collect into, and forced GC its free units (at least one
@@ -79,10 +79,12 @@ Properties: [Flexible Data Placement](../reference/properties.md#flexible-data-p
   [the reserve](../design/fdp.md#configuration).
 - `fdp.nrg`: reclaim groups (default 1, at most 128). With BlackBox each
   group is a set of dies; see [Reclaim groups](#reclaim-groups).
-- `fdp.runs`: reclaim unit size in bytes. Leave it at 0, or set it to the
-  size of one superblock of a group: `nchs * luns_per_ch * pls_per_lun *
-  pgs_per_blk * secs_per_pg * secsz / fdp.nrg` (64 MiB with the default
-  geometry and one group).
+- `fdp.runs` sets the reclaim unit size in bytes. Zero selects one
+  superblock of a group, or `nchs * luns_per_ch * pls_per_lun *
+  pgs_per_blk * secs_per_pg * secsz / fdp.nrg` bytes. With the default
+  geometry and one group, that is 64 MiB. Setting `fdp.runs=128M`
+  groups two superblocks into each reclaim unit and halves the number
+  of complete units that fit in a fixed number of lines.
 - `fdp.isolation_mode`: 0 makes every handle Persistently Isolated; any other
   value makes the last handle Initially Isolated.
 
@@ -94,7 +96,9 @@ apply. Two properties are specific to FDP
 ([garbage collection, mapping and caches](../reference/properties.md#garbage-collection-mapping-and-caches)):
 
 - `gc_strategy`: how GC picks a victim reclaim unit: 0 greedy (default),
-  1 cost-benefit, 2 random, 4 per-handle.
+  1 cost-benefit, 2 random, 4 per-handle or 7 placement-aware.
+  Strategy 7 checks whether the destination can take every live page.
+  It minimizes copies, then favors keeping the destination open.
   The random strategy draws from a generator seeded by `gc_seed`, so it
   repeats run to run.
 - `gc_policy`: the same choice by name. `cost-benefit` and `random` are
@@ -375,7 +379,7 @@ reclaim unit handle wrote and moved, and the state of each reclaim unit:
 | `FDP needs namespaces of the NVM command set; namespace 1 is zoned (znssd)` | ZNS, and the same for OCSSD. |
 | `FEMU bbssd: placement needs N reclaim units in each group for M handles and this geometry gives K; raise blks_per_pl or fdp.nru, or lower fdp.nruh` | Too few reclaim units for the handles. |
 | `FEMU bbssd: namespace 1 exposes 1024 KiB, but placement keeps 9 of the 24 reclaim units for 4 handles and collection, leaving 960 KiB; lower devsz_mb or fdp.nruh, raise blks_per_pl, or raise op_pcent` | The namespace does not fit in what placement leaves. |
-| `FEMU bbssd: fdp.runs must be 67108864, the size of one superblock of the dies of a reclaim group of this geometry, or unset` | `fdp.runs` does not match the geometry. |
+| `FEMU bbssd: fdp.runs must be unset or a whole multiple of the group superblock (67108864 bytes) within blks_per_pl and INT_MAX pages` | `fdp.runs` does not match the geometry. |
 | `FDP with more than one namespace needs every namespace in bbssd mode or every one in nossd mode` | Namespaces of other modes, or of mixed modes, with `namespaces` above 1. |
 | `FDP with more than one namespace needs namespace sizes in whole NAND pages (4096 bytes); namespace 1 has 526336 bytes` | Set `namespace_sizes` to multiples of the page size. |
 | `fdp_trim_erase_all erases every namespace; it needs a single namespace` | The test knob with more than one namespace. |

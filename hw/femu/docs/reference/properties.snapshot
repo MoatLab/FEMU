@@ -6,6 +6,11 @@
     "kind": "static",
     "type": "uint8"
    },
+   "adaptive_batch": {
+    "default": false,
+    "kind": "static",
+    "type": "bool"
+   },
    "aerl": {
     "default": 3,
     "kind": "static",
@@ -76,6 +81,11 @@
     "kind": "static",
     "type": "int32"
    },
+   "buffer_adaptive": {
+    "default": false,
+    "kind": "static",
+    "type": "bool"
+   },
    "buffer_low_pcent": {
     "default": 0,
     "kind": "static",
@@ -111,6 +121,16 @@
     "kind": "static",
     "type": "int32"
    },
+   "channel_hot_k": {
+    "default": 0,
+    "kind": "static",
+    "type": "uint16"
+   },
+   "channel_mw": {
+    "default": 0,
+    "kind": "static",
+    "type": "uint32"
+   },
    "cmbloc": {
     "default": 0,
     "kind": "static",
@@ -130,6 +150,21 @@
     "default": 200,
     "kind": "static",
     "type": "uint64"
+   },
+   "controller_iops_limit": {
+    "default": 0,
+    "kind": "static",
+    "type": "uint32"
+   },
+   "controller_mbps_limit": {
+    "default": 0,
+    "kind": "static",
+    "type": "uint32"
+   },
+   "coordinated_idle": {
+    "default": false,
+    "kind": "static",
+    "type": "bool"
    },
    "cqr": {
     "default": 1,
@@ -216,6 +251,16 @@
     "kind": "static",
     "type": "bool"
    },
+   "die_thermal_r": {
+    "default": 0,
+    "kind": "static",
+    "type": "uint32"
+   },
+   "die_thermal_tau_ms": {
+    "default": 0,
+    "kind": "static",
+    "type": "uint32"
+   },
    "dlfeat": {
     "default": 1,
     "kind": "static",
@@ -235,6 +280,11 @@
     "default": 0,
     "kind": "static",
     "type": "int32"
+   },
+   "dram_mbps": {
+    "default": 0,
+    "kind": "static",
+    "type": "uint32"
    },
    "durable_at_done": {
     "default": false,
@@ -256,6 +306,11 @@
     "kind": "static",
     "type": "uint32"
    },
+   "ecc_hard_cw_ns": {
+    "default": 0,
+    "kind": "static",
+    "type": "uint32"
+   },
    "ecc_retention_sec": {
     "default": 0,
     "kind": "static",
@@ -263,6 +318,11 @@
    },
    "ecc_soft_bits": {
     "default": 72,
+    "kind": "static",
+    "type": "uint32"
+   },
+   "ecc_soft_cw_ns": {
+    "default": 0,
     "kind": "static",
     "type": "uint32"
    },
@@ -356,6 +416,11 @@
     "kind": "static",
     "type": "int32"
    },
+   "fdp_wear_scan": {
+    "default": 0,
+    "kind": "static",
+    "type": "uint16"
+   },
    "femu_mode": {
     "default": 2,
     "kind": "static",
@@ -405,6 +470,11 @@
     "default": 0,
     "kind": "static",
     "type": "uint64"
+   },
+   "gc_adaptive": {
+    "default": false,
+    "kind": "static",
+    "type": "bool"
    },
    "gc_bg_invalid_pcent": {
     "default": 0,
@@ -496,6 +566,16 @@
     "kind": "static",
     "type": "uint16"
    },
+   "hot_window_lines": {
+    "default": 0,
+    "kind": "static",
+    "type": "uint32"
+   },
+   "idle_backoff": {
+    "default": false,
+    "kind": "static",
+    "type": "bool"
+   },
    "idle_mw": {
     "default": 0,
     "kind": "static",
@@ -526,6 +606,11 @@
     "kind": "static",
     "type": "bool"
    },
+   "io_numa_node": {
+    "default": -1,
+    "kind": "static",
+    "type": "int32"
+   },
    "io_stages": {
     "default": false,
     "kind": "static",
@@ -551,6 +636,11 @@
     "kind": "static",
     "type": "uint16"
    },
+   "kv_gc_idle_ms": {
+    "default": 0,
+    "kind": "static",
+    "type": "uint32"
+   },
    "kv_index": {
     "default": null,
     "kind": "static",
@@ -560,6 +650,11 @@
     "default": 1024,
     "kind": "static",
     "type": "uint32"
+   },
+   "kv_lsm_paced": {
+    "default": false,
+    "kind": "static",
+    "type": "bool"
    },
    "kv_lsm_pinned_levels": {
     "default": 1,
@@ -771,15 +866,55 @@
     "kind": "static",
     "type": "uint32"
    },
+   "nand_block_ppm": {
+    "default": 0,
+    "kind": "static",
+    "type": "uint32"
+   },
    "nand_cell_type": {
     "default": 0,
     "kind": "static",
     "type": "uint8"
    },
+   "nand_jitter_ppm": {
+    "default": 0,
+    "kind": "static",
+    "type": "uint32"
+   },
    "nand_profile": {
     "default": null,
     "kind": "static",
     "type": "str"
+   },
+   "nand_tail_pct": {
+    "default": 0,
+    "kind": "static",
+    "type": "uint32"
+   },
+   "nand_tail_ppm": {
+    "default": 0,
+    "kind": "static",
+    "type": "uint32"
+   },
+   "nand_temp_ppm_per_k": {
+    "default": 0,
+    "kind": "static",
+    "type": "uint32"
+   },
+   "nand_tiers": {
+    "default": null,
+    "kind": "static",
+    "type": "str"
+   },
+   "nand_timing_seed": {
+    "default": 0,
+    "kind": "static",
+    "type": "uint32"
+   },
+   "nand_wear_ppm_per_pe": {
+    "default": 0,
+    "kind": "static",
+    "type": "uint32"
    },
    "nchs": {
     "default": 8,
@@ -801,12 +936,22 @@
     "kind": "static",
     "type": "uint8"
    },
+   "ns_channel_groups": {
+    "default": 0,
+    "kind": "static",
+    "type": "uint32"
+   },
    "ns_mgmt": {
     "default": false,
     "kind": "static",
     "type": "bool"
    },
    "ns_wp": {
+    "default": false,
+    "kind": "static",
+    "type": "bool"
+   },
+   "numa_local_memory": {
     "default": false,
     "kind": "static",
     "type": "bool"
@@ -822,6 +967,16 @@
     "type": "uint16"
    },
    "oc12_channel_timing": {
+    "default": false,
+    "kind": "static",
+    "type": "bool"
+   },
+   "oc12_write_once": {
+    "default": false,
+    "kind": "static",
+    "type": "bool"
+   },
+   "oc20_channel_timing": {
     "default": false,
     "kind": "static",
     "type": "bool"
@@ -972,6 +1127,11 @@
     "type": "str"
    },
    "persist_ftl": {
+    "default": false,
+    "kind": "static",
+    "type": "bool"
+   },
+   "persist_incremental": {
     "default": false,
     "kind": "static",
     "type": "bool"
@@ -1176,7 +1336,22 @@
     "kind": "static",
     "type": "bool"
    },
+   "rate_per_ns": {
+    "default": false,
+    "kind": "static",
+    "type": "bool"
+   },
    "rber_age_double_sec": {
+    "default": 0,
+    "kind": "static",
+    "type": "uint32"
+   },
+   "rber_age_pe": {
+    "default": 0,
+    "kind": "static",
+    "type": "uint32"
+   },
+   "rber_age_temp_k": {
     "default": 0,
     "kind": "static",
     "type": "uint32"
@@ -1241,6 +1416,11 @@
     "kind": "static",
     "type": "int32"
    },
+   "rr_depth_ns": {
+    "default": 0,
+    "kind": "static",
+    "type": "uint32"
+   },
    "rr_floor_pct": {
     "default": 10,
     "kind": "static",
@@ -1248,6 +1428,11 @@
    },
    "rr_gain": {
     "default": 2,
+    "kind": "static",
+    "type": "uint32"
+   },
+   "rr_set_ns": {
+    "default": 0,
     "kind": "static",
     "type": "uint32"
    },
@@ -1270,6 +1455,16 @@
     "default": false,
     "kind": "static",
     "type": "bool"
+   },
+   "rw_iops_limit": {
+    "default": 0,
+    "kind": "static",
+    "type": "uint32"
+   },
+   "rw_mbps_limit": {
+    "default": 0,
+    "kind": "static",
+    "type": "uint32"
    },
    "sanitize_ms": {
     "default": 0,
@@ -1331,6 +1526,11 @@
     "kind": "static",
     "type": "bool"
    },
+   "shared_nand_bus": {
+    "default": false,
+    "kind": "static",
+    "type": "bool"
+   },
    "shutdown_ms": {
     "default": 0,
     "kind": "static",
@@ -1345,6 +1545,11 @@
     "default": 0,
     "kind": "static",
     "type": "uint32"
+   },
+   "sparse_maps": {
+    "default": false,
+    "kind": "static",
+    "type": "bool"
    },
    "spdm_port": {
     "default": 0,
@@ -1376,6 +1581,11 @@
     "kind": "static",
     "type": "uint16"
    },
+   "streams_lru": {
+    "default": false,
+    "kind": "static",
+    "type": "bool"
+   },
    "stride": {
     "default": 0,
     "kind": "static",
@@ -1385,6 +1595,11 @@
     "default": null,
     "kind": "static",
     "type": "link<femu-subsys>"
+   },
+   "suspend_floor_ns": {
+    "default": 0,
+    "kind": "static",
+    "type": "uint32"
    },
    "telemetry_da4": {
     "default": false,
@@ -1425,6 +1640,11 @@
     "default": 150,
     "kind": "static",
     "type": "uint32"
+   },
+   "tier_adaptive": {
+    "default": false,
+    "kind": "static",
+    "type": "bool"
    },
    "tier_full_policy": {
     "default": null,
@@ -1536,6 +1756,16 @@
     "kind": "static",
     "type": "int32"
    },
+   "write_iops_limit": {
+    "default": 0,
+    "kind": "static",
+    "type": "uint32"
+   },
+   "write_mbps_limit": {
+    "default": 0,
+    "kind": "static",
+    "type": "uint32"
+   },
    "wrr": {
     "default": false,
     "kind": "static",
@@ -1575,6 +1805,16 @@
     "default": false,
     "kind": "static",
     "type": "bool"
+   },
+   "zns_ecc_disturb_reads": {
+    "default": 0,
+    "kind": "static",
+    "type": "uint32"
+   },
+   "zns_ecc_retention_sec": {
+    "default": 0,
+    "kind": "static",
+    "type": "int32"
    },
    "zns_ecc_step_ns": {
     "default": 0,
@@ -1646,6 +1886,11 @@
     "kind": "static",
     "type": "uint32"
    },
+   "zns_open_lru": {
+    "default": false,
+    "kind": "static",
+    "type": "bool"
+   },
    "zns_page_types": {
     "default": 0,
     "kind": "static",
@@ -1670,6 +1915,11 @@
     "default": 0,
     "kind": "static",
     "type": "int64"
+   },
+   "zns_refresh_media": {
+    "default": false,
+    "kind": "static",
+    "type": "bool"
    },
    "zns_reset_by_fill": {
     "default": 0,
@@ -1738,6 +1988,11 @@
    }
   },
   "femu-cxl-ssd": {
+   "adaptive-prefetch": {
+    "default": false,
+    "kind": "static",
+    "type": "bool"
+   },
    "blocks-per-plane": {
     "default": 0,
     "kind": "static",
@@ -1842,6 +2097,16 @@
     "default": 4,
     "kind": "static",
     "type": "uint32"
+   },
+   "checkpoint-in": {
+    "default": null,
+    "kind": "static",
+    "type": "str"
+   },
+   "checkpoint-save": {
+    "default": null,
+    "kind": "runtime",
+    "type": "string"
    },
    "concurrent-misses": {
     "default": "auto",
@@ -2098,6 +2363,11 @@
     "kind": "static",
     "type": "bool"
    },
+   "ftl-precopy": {
+    "default": false,
+    "kind": "static",
+    "type": "bool"
+   },
    "gc-stall-max-ns": {
     "default": null,
     "kind": "runtime",
@@ -2173,6 +2443,11 @@
     "kind": "runtime",
     "type": "uint64"
    },
+   "live-migration": {
+    "default": false,
+    "kind": "static",
+    "type": "bool"
+   },
    "log-dir": {
     "default": null,
     "kind": "static",
@@ -2203,10 +2478,25 @@
     "kind": "static",
     "type": "uint32"
    },
+   "media-borrow": {
+    "default": false,
+    "kind": "static",
+    "type": "bool"
+   },
    "media-full": {
     "default": null,
     "kind": "runtime",
     "type": "uint64"
+   },
+   "media-mbps": {
+    "default": 0,
+    "kind": "static",
+    "type": "uint32"
+   },
+   "media-nvme-pct": {
+    "default": 0,
+    "kind": "static",
+    "type": "uint32"
    },
    "media-reads": {
     "default": null,
@@ -2243,6 +2533,11 @@
     "kind": "runtime",
     "type": "uint64"
    },
+   "nvme-link-blocks": {
+    "default": null,
+    "kind": "runtime",
+    "type": "uint64"
+   },
    "pages-per-block": {
     "default": 256,
     "kind": "static",
@@ -2271,6 +2566,26 @@
    "program-ns": {
     "default": 200000,
     "kind": "static",
+    "type": "uint64"
+   },
+   "qos-cxl-bytes": {
+    "default": null,
+    "kind": "runtime",
+    "type": "uint64"
+   },
+   "qos-cxl-ns": {
+    "default": null,
+    "kind": "runtime",
+    "type": "uint64"
+   },
+   "qos-nvme-bytes": {
+    "default": null,
+    "kind": "runtime",
+    "type": "uint64"
+   },
+   "qos-nvme-ns": {
+    "default": null,
+    "kind": "runtime",
     "type": "uint64"
    },
    "read-hits": {

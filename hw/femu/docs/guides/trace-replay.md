@@ -42,6 +42,44 @@ The trace holds completed commands only. A command that is not complete
 when QEMU exits is not in it, and the file does not show that. QEMU
 prints a warning when it drops trace lines.
 
+## Replay directly against FEMU
+
+Run from the source tree with an x86 FEMU build that includes qtest.
+The driver starts an empty RAM-backed device, programs its PCI BAR,
+creates NVMe queues and submits commands through their doorbells.
+It needs no guest image. The output must be a new file.
+
+```sh
+python3 hw/femu/scripts/femu_replay.py --qemu build/qemu-system-x86_64 \
+    --mode bbssd --size-mb 256 --namespaces 2 --block-size 512 \
+    --speed 2 --depth 32 --timing pg_wr_lat=180000 input.csv measured.csv
+```
+
+Choose bbssd, nossd, znssd or csd. Capacity is total MiB, divided
+across namespaces. Supply the original namespace count if the trace
+omits the highest namespace. The default is the largest observed ID.
+Use 512 or 4096 bytes per LBA. Repeat `--timing` for additional
+nanosecond overrides.
+
+The driver sorts by submission time, keeping file order for ties within
+a queue. A speed of 2 halves the gaps. Each queue can hold up to
+`--depth` outstanding commands. A full queue delays its own submissions
+while others continue. Completion order and command IDs can change.
+The JSON report compares requested and measured submission spans.
+Maximum dispatch lag includes the time to publish a batch. Check it
+before interpreting rates, especially for dense bursts where qtest
+and host scheduling can dominate the gaps.
+
+The driver supports successful reads, writes, write zeroes and flushes.
+Zone appends become writes at the recorded landing address. Writes
+use synthetic bytes. Start with a trace valid on an empty device,
+especially for sequential zones. Unsupported commands, failed I/O,
+ranges past capacity and transfers over 2 MiB stop the run. Queue and
+namespace IDs must be in 1..256. Reduce depth if read buffers exhaust
+the 128 MiB guest RAM. The schedule and resulting trace must fit in host
+memory. Before publishing the CSV the driver verifies the completed
+command counts by queue, namespace, opcode, range and status.
+
 ## Convert the trace
 
 ```sh

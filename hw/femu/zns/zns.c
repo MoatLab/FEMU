@@ -433,7 +433,9 @@ static void zns_free_params(NvmeNamespace *ns)
     }
 
     nand_media_destroy(&zns->media);
-    g_free(zns->maptbl);
+    if (zns->maptbl) {
+        munmap(zns->maptbl, zns->l2p_sz * sizeof(*zns->maptbl));
+    }
     g_free(zns->zone_wp_slot);
     g_free(zns->zone_wp_plane);
     g_free(zns->zgen);
@@ -809,6 +811,20 @@ uint16_t zns_check_compare(NvmeNamespace *ns, NvmeCmd *cmd)
     return status ? status | NVME_DNR : NVME_SUCCESS;
 }
 
+/*
+ * The implicit list doubles as an LRU under zone_lock. Only an admitted
+ * write or ZRWA flush refreshes position. Newly opened zones start last.
+ */
+static void zns_touch_open_zone(NvmeNamespace *ns, NvmeZone *zone)
+{
+    if (ns->max_open_zones && ns->ctrl->zns_params.zns_open_lru &&
+        zns_get_zone_state(zone) == NVME_ZONE_STATE_IMPLICITLY_OPEN &&
+        QTAILQ_LAST(&ns->imp_open_zones) != zone) {
+        QTAILQ_REMOVE(&ns->imp_open_zones, zone, entry);
+        QTAILQ_INSERT_TAIL(&ns->imp_open_zones, zone, entry);
+    }
+}
+
 static void zns_auto_transition_zone(NvmeNamespace *ns)
 {
     NvmeZone *zone;
@@ -817,8 +833,7 @@ static void zns_auto_transition_zone(NvmeNamespace *ns)
         ns->nr_open_zones == ns->max_open_zones) {
         zone = QTAILQ_FIRST(&ns->imp_open_zones);
         if (zone) {
-             /* Automatically close this implicitly open zone */
-            QTAILQ_REMOVE(&ns->imp_open_zones, zone, entry);
+            /* State assignment also unlinks the old list entry. */
             zns_aor_dec_open(ns);
             zns_assign_zone_state(ns, zone, NVME_ZONE_STATE_CLOSED);
         }
@@ -1008,6 +1023,30 @@ static void zns_deallocate_zone(NvmeNamespace *ns, NvmeZone *zone)
     }
 }
 
+static void zns_record_change(NvmeZoneChanges *changes, uint32_t zone,
+                              uint32_t gen)
+{
+    NvmeZoneChange change = { .zone = zone, .gen = gen };
+
+    if (!changes->nr) {
+        changes->one = change;
+        changes->nr = 1;
+        return;
+    }
+    if (changes->nr == 1) {
+        NvmeZoneChange first = changes->one;
+
+        changes->capacity = 4;
+        changes->many = g_new(NvmeZoneChange, changes->capacity);
+        changes->many[0] = first;
+    } else if (changes->nr == changes->capacity) {
+        changes->capacity = MIN(2ULL * changes->capacity, UINT32_MAX);
+        changes->many = g_renew(NvmeZoneChange, changes->many,
+                                changes->capacity);
+    }
+    changes->many[changes->nr++] = change;
+}
+
 /*
  * Move the zone descriptor to Empty and record the zone for the FTL thread.
  *
@@ -1042,13 +1081,8 @@ static void zns_zone_reset_state(NvmeRequest *req, NvmeZone *zone)
     }
 
     /* the zone takes writes again, in a new generation */
-    req->zone_reset_gens = g_renew(uint32_t, req->zone_reset_gens,
-                                   req->nr_zone_resets + 1);
-    req->zone_reset_gens[req->nr_zone_resets] =
-        qatomic_inc_fetch(&ns->zns->zgen[zone_idx]);
-    req->zone_resets = g_renew(uint32_t, req->zone_resets,
-                               req->nr_zone_resets + 1);
-    req->zone_resets[req->nr_zone_resets++] = zone_idx;
+    zns_record_change(&req->zone_resets, zone_idx,
+                      qatomic_inc_fetch(&ns->zns->zgen[zone_idx]));
 }
 
 typedef uint16_t (*op_handler_t)(NvmeNamespace *, NvmeZone *, NvmeZoneState,
@@ -1192,6 +1226,17 @@ static void zns_release_zone_resources(NvmeNamespace *ns, NvmeZone *zone)
     zns_zrwa_release(ns, zone);
 }
 
+/* Publish only the transition from an empty producer batch. */
+static void zns_queue_finish(struct zns_ssd *zns, ZnsFinEvent ev)
+{
+    QEMU_LOCK_GUARD(&zns->fin_lock);
+
+    g_array_append_val(zns->fin_ev, ev);
+    if (zns->fin_ev->len == 1) {
+        qatomic_set(&zns->fin_any, 1);
+    }
+}
+
 /*
  * A finished zone takes no more writes, so a real device programs what its
  * write buffer holds for the zone. The FTL thread owns the write caches, so
@@ -1214,18 +1259,10 @@ static void zns_finish_note(NvmeNamespace *ns, NvmeZone *zone,
     };
 
     if (record) {
-        WITH_QEMU_LOCK_GUARD(&zns->fin_lock) {
-            g_array_append_val(zns->fin_ev, ev);
-        }
-        qatomic_set(&zns->fin_any, 1);
+        zns_queue_finish(zns, ev);
     }
     if (req) {
-        req->zone_finishes = g_renew(uint32_t, req->zone_finishes,
-                                     req->nr_zone_finishes + 1);
-        req->zone_finish_gens = g_renew(uint32_t, req->zone_finish_gens,
-                                        req->nr_zone_finishes + 1);
-        req->zone_finish_gens[req->nr_zone_finishes] = ev.gen;
-        req->zone_finishes[req->nr_zone_finishes++] = idx;
+        zns_record_change(&req->zone_finishes, idx, ev.gen);
     }
 }
 
@@ -1247,10 +1284,7 @@ static void zns_fill_note(NvmeNamespace *ns, NvmeZone *zone)
         .fill = true,
     };
 
-    WITH_QEMU_LOCK_GUARD(&zns->fin_lock) {
-        g_array_append_val(zns->fin_ev, ev);
-    }
-    qatomic_set(&zns->fin_any, 1);
+    zns_queue_finish(zns, ev);
 }
 
 static uint16_t zns_finish_zone(NvmeNamespace *ns, NvmeZone *zone,
@@ -1310,6 +1344,18 @@ static void zns_rzr_check(NvmeNamespace *ns, NvmeZone *zone, uint64_t now)
         zone->d.za &= ~NVME_ZA_RESET_RECOMMENDED;
         zone->rzr_ns = 0;
         zone->full_ns = now;
+        if (ns->ctrl->zns_params.zns_refresh_media) {
+            uint32_t idx = zns_zone_idx(ns, zone->d.zslba);
+            ZnsFinEvent ev = {
+                .ns = femu_io_now(ns->ctrl),
+                .zone = idx,
+                .gen = qatomic_read(&zns->zgen[idx]),
+                .refresh = true,
+            };
+
+            zns_queue_finish(zns, ev);
+            qatomic_store_release(&ns->ctrl->zns_refresh_pending, 1);
+        }
         zns_record_changed_zone(ns, zone->d.zslba);
     }
 }
@@ -1580,11 +1626,6 @@ static inline uint16_t zns_check_bounds(NvmeNamespace *ns, uint64_t slba,
     return NVME_SUCCESS;
 }
 
-static uint16_t zns_map_dptr(FemuCtrl *n, size_t len, NvmeRequest *req)
-{
-    return femu_map_dptr(n, &req->cmd, &req->qsg, &req->iov, len);
-}
-
 /*
  * qtest: wait up to *@ms milliseconds, or until a test sets it to 0, with
  * test_zone_held counting the waiters so a test can see the hold begin.
@@ -1607,6 +1648,7 @@ static void zns_test_hold(FemuCtrl *n, uint32_t *ms)
 static uint16_t zns_nvme_rw(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
                            NvmeRequest *req,bool append)
 {
+    FemuBlockMap map;
     int ret;
     NvmeRwCmd *rw = (NvmeRwCmd *)&req->cmd;
     uint64_t slba = le64_to_cpu(rw->slba);
@@ -1642,7 +1684,7 @@ static uint16_t zns_nvme_rw(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
      * pointer, and a write refused afterwards for its pointer would leave
      * the zone expecting blocks that never arrive.
      */
-    status = zns_map_dptr(n, data_size, req);
+    status = femu_map_blocks(n, &req->cmd, &map, data_size);
     if (status) {
         goto err;
     }
@@ -1689,6 +1731,7 @@ static uint16_t zns_nvme_rw(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
                 zone->inflight++;
                 ns->zns->inflight_total++;
                 wp = zns_advance_zone_wp(ns, zone, nlb);
+                zns_touch_open_zone(ns, zone);
             }
         }
         if (status) {
@@ -1737,12 +1780,12 @@ static uint16_t zns_nvme_rw(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
     req->status = NVME_SUCCESS;
     req->nlb = nlb;
 
-    ret = backend_rw(n->mbe, &req->qsg, &data_offset, req->is_write);
+    ret = backend_rw(n, req, &map, data_offset);
 
     /*
      * The write pointer moved when the write was accepted, so a write whose
      * transfer failed still has to be finalized, or the zone would never catch
-     * up with it. Nothing reached the media, so nothing is marked written.
+     * up with it. Only a complete transfer marks the range written.
      */
     if (ret && req->is_write) {
         WITH_QEMU_LOCK_GUARD(&ns->zns->zone_lock) {
@@ -1756,14 +1799,6 @@ static uint16_t zns_nvme_rw(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
     if(req->is_write)
     {
         struct zns_ssd *zns = ns->zns;
-
-        /*
-         * Record the blocks as written, as the NVM path does. Without it the
-         * allocation map stays empty for a zoned namespace, so the
-         * deallocated-or-unwritten error the controller advertises could never
-         * be reported for any block, written or not.
-         */
-        nvme_mark_written(ns, slba, nlb);
 
         WITH_QEMU_LOCK_GUARD(&zns->zone_lock) {
             zns_finalize_zoned_write(ns, req, false);
@@ -1809,11 +1844,7 @@ static uint16_t zns_nvme_rw(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
     ns->zns->active_zone = zns_zone_idx(ns,slba);
     return NVME_SUCCESS;
 unmap:
-    if (req->qsg.nsg) {
-        qemu_sglist_destroy(&req->qsg);
-    } else {
-        qemu_iovec_destroy(&req->iov);
-    }
+    femu_unmap_blocks(&map);
 err:
     return status | NVME_DNR;
 }
@@ -1952,6 +1983,7 @@ static uint16_t zns_zone_mgmt_send(FemuCtrl *n, NvmeRequest *req)
             zns_aor_inc_open(ns);
             zns_assign_zone_state(ns, zone, NVME_ZONE_STATE_IMPLICITLY_OPEN);
         }
+        zns_touch_open_zone(ns, zone);
         zone->w_ptr = slba + 1;
         zone->d.wp = zone->w_ptr;
         if (zone->w_ptr >= zns_zone_wr_boundary(zone)) {
@@ -2274,7 +2306,8 @@ static void zns_set_ctrl(FemuCtrl *n)
 static void zns_init_blk(struct zns_blk *blk,int num_blk,int blkidx,int flash_type)
 {
     blk->nand_type = flash_type;
-    blk->next_blk_avail_time = 0;
+    blk->reads = 0;
+    blk->programmed_ns = 0;
     blk->page_wp = 0;
 }
 
@@ -2306,12 +2339,37 @@ static void zns_init_ch(struct zns_ch *ch, uint8_t num_lun,uint8_t num_plane, ui
     ch->next_ch_avail_time = 0;
 }
 
-static void zns_init_params(FemuCtrl *n, NvmeNamespace *ns)
+static bool zns_init_params(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
 {
     struct zns_ssd *id_zns;
     int i;
 
     id_zns = g_malloc0(sizeof(struct zns_ssd));
+    /* Inverted entries make untouched anonymous pages empty mappings. */
+    id_zns->l2p_sz = ns->size / LOGICAL_PAGE_SIZE;
+    if (id_zns->l2p_sz > SIZE_MAX / sizeof(*id_zns->maptbl)) {
+        error_setg(errp, "FEMU ZNS: L2P table exceeds address space");
+        g_free(id_zns);
+        return false;
+    }
+    id_zns->maptbl = mmap(NULL, id_zns->l2p_sz * sizeof(*id_zns->maptbl),
+                          PROT_READ | PROT_WRITE,
+                          MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (id_zns->maptbl != MAP_FAILED && n->numa_local_memory) {
+        size_t bytes = id_zns->l2p_sz * sizeof(*id_zns->maptbl);
+
+        if (!backend_bind_node(id_zns->maptbl, bytes, n->io_numa_node)) {
+            error_setg_errno(errp, errno, "cannot bind ZNS mapping table");
+            munmap(id_zns->maptbl, bytes);
+            g_free(id_zns);
+            return false;
+        }
+    }
+    if (id_zns->maptbl == MAP_FAILED) {
+        error_setg_errno(errp, errno, "FEMU ZNS: cannot map L2P table");
+        g_free(id_zns);
+        return false;
+    }
     id_zns->num_ch = n->zns_params.zns_num_ch;
     id_zns->num_lun = n->zns_params.zns_num_lun;
     id_zns->num_plane = n->zns_params.zns_num_plane;
@@ -2342,14 +2400,6 @@ static void zns_init_params(FemuCtrl *n, NvmeNamespace *ns)
 
     id_zns->wp.ch = 0;
     id_zns->wp.lun = 0;
-
-    /* init the mapping table */
-    id_zns->l2p_sz = ns->size/LOGICAL_PAGE_SIZE;
-    id_zns->maptbl = g_malloc0(sizeof(struct ppa) * id_zns->l2p_sz);
-    /* the table can pass 2^31 entries: a 64-bit index */
-    for (uint64_t lpn = 0; lpn < id_zns->l2p_sz; lpn++) {
-        id_zns->maptbl[lpn].ppa = UNMAPPED_PPA;
-    }
 
     /* init the SRAM */
     /* one program covers every plane of a die; the flush walks the same set */
@@ -2445,6 +2495,8 @@ static void zns_init_params(FemuCtrl *n, NvmeNamespace *ns)
     id_zns->timing.reset_by_fill = (n->zns_params.zns_reset_by_fill != 0);
     /* page types and ECC wear: default off, so a read keeps one latency */
     id_zns->timing.page_types = (n->zns_params.zns_page_types != 0);
+    id_zns->timing.ecc_retention_sec = n->zns_params.zns_ecc_retention_sec;
+    id_zns->timing.ecc_disturb_reads = n->zns_params.zns_ecc_disturb_reads;
     id_zns->timing.ecc_step_ns = n->zns_params.zns_ecc_step_ns;
     if (id_zns->timing.page_types) {
         init_nand_flash(n);     /* the shared per-page-type tables */
@@ -2468,16 +2520,10 @@ static void zns_init_params(FemuCtrl *n, NvmeNamespace *ns)
 
     id_zns->dataplane_started_ptr = &n->dataplane_started;
 
-    /*
-     * Hand the timing to the shared media layer now that it is populated and
-     * the channel/LUN/plane arrays exist; the datapath goes through it from
-     * here on.
-     */
-    zns_nand_media_init(id_zns);
-
     ns->zns = id_zns;
     qemu_mutex_init(&id_zns->zone_lock);
     qemu_cond_init(&id_zns->zone_cond);
+    return true;
 }
 
 static int zns_init_zone_cap(FemuCtrl *n, NvmeNamespace *ns)
@@ -2617,6 +2663,13 @@ static bool zns_check_params(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
         error_setg(errp, "zns NAND timing knobs must not be negative");
         return false;
     }
+    if (p->zns_ecc_retention_sec < 0 ||
+        ((p->zns_ecc_retention_sec || p->zns_ecc_disturb_reads) &&
+         !p->zns_ecc_step_ns)) {
+        error_setg(errp, "zns_ecc_retention_sec must be nonnegative and "
+                   "retention or zns_ecc_disturb_reads needs zns_ecc_step_ns");
+        return false;
+    }
     /*
      * The page type spread multiplies the read time by up to the number of
      * page types, and four ECC steps add four times the step; keep both
@@ -2650,11 +2703,12 @@ static void zns_mem_charge(NvmeNamespace *ns)
     uint64_t dies = zns->num_ch * zns->num_lun;
     uint64_t planes = dies * zns->num_plane;
 
-    now[FEMU_MEM_MAPPING] = sizeof(struct ppa) * zns->l2p_sz;
+    now[FEMU_MEM_MAPPING] = sizeof(*zns->maptbl) * zns->l2p_sz;
     now[FEMU_MEM_MEDIA] = sizeof(*zns) + zns->num_ch * sizeof(struct zns_ch) +
                           dies * sizeof(struct zns_fc) +
                           planes * sizeof(struct zns_plane) +
                           planes * zns->num_blk * sizeof(struct zns_blk);
+    now[FEMU_MEM_MEDIA] += nand_media_bytes(&zns->media);
     /* the zone descriptors and the arrays zns_init_zoned_state() sizes */
     now[FEMU_MEM_MEDIA] += ns->num_zones *
         (sizeof(NvmeZone) + sizeof(*zns->zone_wp_slot) +
@@ -2734,8 +2788,15 @@ static void zns_init(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
         zns_set_ctrl_str(n, ns);
     }
     zns_set_ctrl(n);
-    zns_init_params(n, ns);
+    if (!zns_init_params(n, ns, errp)) {
+        return;
+    }
+    if (!zns_nand_media_init(ns->zns, n->nand_bus)) {
+        error_setg(errp, "FEMU ZNS: cannot allocate NAND timing state");
+        return;
+    }
 
+    femu_nand_environment(n, &ns->zns->media);
     if (n->zns_params.zns_frl_sec && !n->zns_params.zns_fzr_sec) {
         error_setg(errp, "zns_frl_sec needs zns_fzr_sec: an excursion "
                    "follows Finish Zone Recommended");
@@ -2746,6 +2807,10 @@ static void zns_init(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
     if (n->zns_params.zns_rrl_sec && !n->zns_params.zns_rzr_sec) {
         error_setg(errp, "zns_rrl_sec needs zns_rzr_sec: the limit follows "
                    "Reset Zone Recommended");
+        return;
+    }
+    if (n->zns_params.zns_refresh_media && !n->zns_params.zns_rrl_sec) {
+        error_setg(errp, "zns_refresh_media needs zns_rrl_sec");
         return;
     }
     ns->zns->rzr_sec = n->zns_params.zns_rzr_sec;

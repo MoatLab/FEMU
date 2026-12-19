@@ -34,6 +34,67 @@ bool oc_timing_geometry_ok(FemuCtrl *n, Error **errp)
     return true;
 }
 
+/* pollers time commands in parallel: one channel, bus and LUNs, at a time */
+void oc_channel_lock(void *opaque, const NandLoc *loc)
+{
+    pthread_spin_lock(&((FemuCtrl *)opaque)->chnl_locks[loc->ch]);
+}
+
+void oc_channel_unlock(void *opaque, const NandLoc *loc)
+{
+    pthread_spin_unlock(&((FemuCtrl *)opaque)->chnl_locks[loc->ch]);
+}
+
+void oc_charge_media(void *opaque, uint64_t bytes)
+{
+    FemuCtrl *n = opaque;
+
+    femu_mem_charge(&n->mem, FEMU_MEM_MEDIA, bytes);
+}
+
+bool oc_media_init(FemuCtrl *n, NandMedia *m, NandMediaConfig *cfg, bool bus)
+{
+    cfg->nchs = n->oc_params.num_ch;
+    cfg->luns_per_ch = n->oc_params.num_lun;
+    cfg->planes_per_lun = 1;
+    cfg->secs_per_page = n->oc_params.secs_per_pg;
+    cfg->policy.array_contend = NAND_CONTEND_LUN_ONLY;
+    cfg->policy.channel_mode = bus ? NAND_CH_STAGED : NAND_CH_OFF;
+    cfg->policy.bus_res_unbounded = true;
+    cfg->timeline_opaque = n;
+    if (nand_media_try_init(m, cfg)) {
+        return false;
+    }
+    femu_nand_environment(n, m);
+    if (bus) {
+        for (uint32_t i = 0; i < cfg->nchs; i++) {
+            int ret = pthread_spin_init(&n->chnl_locks[i],
+                                        PTHREAD_PROCESS_PRIVATE);
+
+            if (ret) {
+                while (i) {
+                    pthread_spin_destroy(&n->chnl_locks[--i]);
+                }
+                nand_media_destroy(m);
+                return false;
+            }
+        }
+        oc_charge_media(n, nand_media_bytes(m));
+    }
+    return true;
+}
+
+void oc_media_exit(FemuCtrl *n, NandMedia *m)
+{
+    if (m->bus_res) {
+        for (uint32_t i = 0; i < m->cfg.nchs; i++) {
+            pthread_spin_destroy(&n->chnl_locks[i]);
+        }
+        femu_mem_release(&n->mem, FEMU_MEM_MEDIA, nand_media_bytes(m));
+    }
+    nand_media_destroy(m);
+}
+
 void set_latency(FemuCtrl *n)
 {
     int ft = n->flash_type;

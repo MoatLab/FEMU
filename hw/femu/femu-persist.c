@@ -15,7 +15,10 @@
  *         per namespace: allocation bitmap, uncorrectable bitmap |
  *         version 3 with flag 2: u64 length + LBA status section |
  *         version 3 with flag 1: per namespace, u64 length + FTL section
- *   save: file.XXXXXX, write, fsync, rename, fsync the directory
+ *   flat save: file.XXXXXX, write, fsync, rename, fsync the directory
+ *
+ * persist_incremental wraps this same byte stream in an indexed file.
+ * Only the active file is updated in place. Exports stay flat.
  *
  * The FTL state must match the data: before a save with persist_ftl, the
  * requests already fetched must leave the FTL (persist_drain()).
@@ -42,6 +45,7 @@
 #include "qemu/thread.h"
 #include "qapi/qapi-events-femu.h"
 #include "nvme.h"
+#include "femu-checkpoint.h"
 #include "nvme-opal.h"
 
 #define PERSIST_MAGIC     "FEMUDATA"
@@ -95,25 +99,6 @@ static bool persist_write(int fd, const void *buf, size_t len)
     return !len || qemu_write_full(fd, buf, len) == len;
 }
 
-/* pread @len bytes at @off, retrying an interrupted call; false on EOF */
-static bool persist_read(int fd, void *buf, size_t len, off_t off)
-{
-    while (len) {
-        ssize_t got = pread(fd, buf, len, off);
-
-        if (got < 0 && errno == EINTR) {
-            continue;
-        }
-        if (got <= 0) {
-            return false;
-        }
-        buf = (uint8_t *)buf + got;
-        len -= got;
-        off += got;
-    }
-    return true;
-}
-
 /*
  * The properties an FTL section depends on: the layout, the mapping, the
  * GC choices and the NAND times. Each enters as "name=<JSON value>;", so
@@ -153,6 +138,8 @@ static const char *const persist_aging_props[] = {
  */
 static const char *const persist_aging_opt_props[] = {
     "blk_early_ppm", "blk_early_pe",
+    "rr_set_ns", "ecc_hard_cw_ns", "ecc_soft_cw_ns",
+    "rr_depth_ns", "rber_age_temp_k", "rber_age_pe",
 };
 
 /* the aging models: a device with one keeps a history across restarts */
@@ -205,6 +192,15 @@ static uint64_t persist_digest(FemuCtrl *n, bool aging)
         for (size_t k = 0; k < s->len; k++) {
             h = (h ^ (uint8_t)s->str[k]) * 0x100000001b3ULL;
         }
+    }
+    if (n->bb_params.nand_tiers) {
+        for (int ft = SLC; ft <= QLC; ft++) {
+            h = (h ^ n->bb_params.tier_lines[ft]) * 0x100000001b3ULL;
+        }
+    }
+    /* Preserve the existing digest for devices with independent arrays. */
+    if (n->ns_channel_groups) {
+        h = (h ^ n->ns_channel_groups) * 0x100000001b3ULL;
     }
     return h;
 }
@@ -330,14 +326,6 @@ static bool persist_drain(FemuCtrl *n, bool *resume, Error **errp)
     }
 }
 
-/* one piece of the file, in file order */
-typedef struct PersistSeg {
-    const void *p;
-    size_t len;
-    void *own;              /* freed with the list */
-    GByteArray *ba;         /* freed with the list */
-} PersistSeg;
-
 static void persist_seg(GArray *segs, const void *p, size_t len, void *own,
                         GByteArray *ba)
 {
@@ -460,7 +448,8 @@ static GArray *persist_segs(FemuCtrl *n, void **pre)
  * Write @segs to @path through a temporary file and a rename. It reads only
  * @segs, so a thread without the BQL may run it.
  */
-static bool persist_write_file(const char *path, GArray *segs, Error **errp)
+static bool persist_write_file(const char *path, GArray *segs, bool indexed,
+                               Error **errp)
 {
     g_autofree char *tmp = g_strconcat(path, ".XXXXXX", NULL);
     g_autofree char *dir = g_path_get_dirname(path);
@@ -468,13 +457,28 @@ static bool persist_write_file(const char *path, GArray *segs, Error **errp)
     int saved_errno;
     bool ok = true;
 
+    if (indexed) {
+        bool replace;
+
+        if (!femu_checkpoint_update(path, segs, &replace, errp)) {
+            return false;
+        }
+        if (!replace) {
+            return true;
+        }
+    }
     fd = g_mkstemp(tmp);
     if (fd < 0) {
         error_setg_errno(errp, errno, "persist_file: cannot create '%s'",
                          tmp);
         return false;
     }
-    for (guint i = 0; ok && i < segs->len; i++) {
+    if (indexed && !femu_checkpoint_create(fd, segs, errp)) {
+        close(fd);
+        unlink(tmp);
+        return false;
+    }
+    for (guint i = 0; !indexed && ok && i < segs->len; i++) {
         PersistSeg *seg = &g_array_index(segs, PersistSeg, i);
 
         ok = persist_write(fd, seg->p, seg->len);
@@ -527,7 +531,28 @@ static bool persist_save_to(FemuCtrl *n, const char *path, Error **errp)
         return false;
     }
     segs = persist_segs(n, NULL);
-    ok = persist_write_file(path, segs, errp);
+    if (n->persist_incremental && !strcmp(n->persist_path, path)) {
+        SsdDramBackend *b = n->mbe;
+        PersistSeg *media = &g_array_index(segs, PersistSeg, 1);
+        size_t count = DIV_ROUND_UP(b->size, FEMU_DIRTY_UNIT);
+
+        assert(media->p == b->logical_space);
+        media->dirty = b->dirty;
+        media->baseline = &b->checkpoint;
+        ok = persist_write_file(path, segs, true, errp);
+        /* Workers are paused. On failure force a full scan next time. */
+        if (ok && !stat(path, &b->checkpoint)) {
+            if (!b->dirty) {
+                b->dirty = g_try_malloc0(count);
+            } else {
+                memset(b->dirty, 0, count);
+            }
+        } else {
+            g_clear_pointer(&b->dirty, g_free);
+        }
+    } else {
+        ok = persist_write_file(path, segs, false, errp);
+    }
     persist_segs_free(segs);
     return ok;
 }
@@ -554,7 +579,7 @@ static void *persist_job_run(void *opaque)
     FemuSaveJob *job = opaque;
 
     qemu_event_wait(&job->go);
-    persist_write_file(job->path, job->segs, &job->err);
+    persist_write_file(job->path, job->segs, false, &job->err);
     qemu_bh_schedule(job->bh);
     return NULL;
 }
@@ -1034,7 +1059,8 @@ static bool persist_probe_dir(FemuCtrl *n, Error **errp)
  * The FTL sections at @off, one per FTL namespace: every one is checked
  * before any FTL changes, so a bad section leaves every FTL fresh.
  */
-static bool persist_load_ftl(FemuCtrl *n, int fd, off_t off, Error **errp)
+static bool persist_load_ftl(FemuCtrl *n, FemuCheckpoint *cp,
+                             off_t off, Error **errp)
 {
     SsdPersistKey key = {
         .digest = persist_digest(n, true),
@@ -1043,14 +1069,8 @@ static bool persist_load_ftl(FemuCtrl *n, int fd, off_t off, Error **errp)
     };
     g_autoptr(GPtrArray) secs = g_ptr_array_new_with_free_func(
                                     (GDestroyNotify)g_byte_array_unref);
-    struct stat st;
     uint32_t k;
 
-    if (fstat(fd, &st) < 0) {
-        error_setg_errno(errp, errno, "persist_file: cannot stat '%s'",
-                         n->persist_path);
-        return false;
-    }
     for (uint32_t i = 0; i < n->num_namespaces; i++) {
         GByteArray *sec;
         uint8_t lb[8];
@@ -1059,7 +1079,7 @@ static bool persist_load_ftl(FemuCtrl *n, int fd, off_t off, Error **errp)
         if (!persist_ftl_ns(&n->namespaces[i])) {
             continue;
         }
-        if (!persist_read(fd, lb, 8, off)) {
+        if (!femu_checkpoint_read(cp, lb, 8, off)) {
             goto short_file;
         }
         len = ldq_le_p(lb);
@@ -1070,18 +1090,18 @@ static bool persist_load_ftl(FemuCtrl *n, int fd, off_t off, Error **errp)
                        i + 1);
             return false;
         }
-        if (len > (uint64_t)st.st_size || off > st.st_size - (off_t)len) {
+        if (len > (uint64_t)cp->size || off > cp->size - (off_t)len) {
             goto short_file;
         }
         sec = g_byte_array_sized_new(len);
         g_byte_array_set_size(sec, len);
         g_ptr_array_add(secs, sec);
-        if (!persist_read(fd, sec->data, len, off)) {
+        if (!femu_checkpoint_read(cp, sec->data, len, off)) {
             goto short_file;
         }
         off += len;
     }
-    if (off != st.st_size) {
+    if (off != cp->size) {
         error_setg(errp, "persist_file '%s' has bytes past its FTL state",
                    n->persist_path);
         return false;
@@ -1115,20 +1135,15 @@ short_file:
 }
 
 /* the LBA status section at *@off; a file without one keeps empty state */
-static bool persist_load_lsi(FemuCtrl *n, int fd, off_t *off, Error **errp)
+static bool persist_load_lsi(FemuCtrl *n, FemuCheckpoint *cp,
+                             off_t *off, Error **errp)
 {
     g_autofree uint8_t *sec = NULL;
     Error *local = NULL;
-    struct stat st;
     uint8_t lb[8];
     uint64_t len;
 
-    if (fstat(fd, &st) < 0) {
-        error_setg_errno(errp, errno, "persist_file: cannot stat '%s'",
-                         n->persist_path);
-        return false;
-    }
-    if (!persist_read(fd, lb, 8, *off)) {
+    if (!femu_checkpoint_read(cp, lb, 8, *off)) {
         goto short_file;
     }
     len = ldq_le_p(lb);
@@ -1138,11 +1153,11 @@ static bool persist_load_lsi(FemuCtrl *n, int fd, off_t *off, Error **errp)
                    "long", n->persist_path);
         return false;
     }
-    if (*off > st.st_size || len > (uint64_t)(st.st_size - *off)) {
+    if (*off > cp->size || len > (uint64_t)(cp->size - *off)) {
         goto short_file;
     }
     sec = g_malloc(len);
-    if (!persist_read(fd, sec, len, *off)) {
+    if (!femu_checkpoint_read(cp, sec, len, *off)) {
         goto short_file;
     }
     if (!femu_lsi_load(n, sec, len, &local)) {
@@ -1165,20 +1180,15 @@ short_file:
  * (femu_opal_load()), then each namespace needs exactly one key id per
  * block. The Power Cycle in femu_opal_load() leaves the key ids alone.
  */
-static bool persist_load_tcg(FemuCtrl *n, int fd, off_t *off, Error **errp)
+static bool persist_load_tcg(FemuCtrl *n, FemuCheckpoint *cp,
+                             off_t *off, Error **errp)
 {
     g_autofree uint8_t *sec = NULL;
     const char *why;
-    struct stat st;
     uint8_t lb[8];
     uint64_t len;
 
-    if (fstat(fd, &st) < 0) {
-        error_setg_errno(errp, errno, "persist_file: cannot stat '%s'",
-                         n->persist_path);
-        return false;
-    }
-    if (!persist_read(fd, lb, 8, *off)) {
+    if (!femu_checkpoint_read(cp, lb, 8, *off)) {
         goto short_file;
     }
     len = ldq_le_p(lb);
@@ -1188,11 +1198,11 @@ static bool persist_load_tcg(FemuCtrl *n, int fd, off_t *off, Error **errp)
                    "long", n->persist_path);
         return false;
     }
-    if (*off > st.st_size || len > (uint64_t)(st.st_size - *off)) {
+    if (*off > cp->size || len > (uint64_t)(cp->size - *off)) {
         goto short_file;
     }
     sec = g_malloc(len);
-    if (!persist_read(fd, sec, len, *off)) {
+    if (!femu_checkpoint_read(cp, sec, len, *off)) {
         goto short_file;
     }
     why = femu_opal_load(n->opal_tper, sec, len);
@@ -1205,7 +1215,7 @@ static bool persist_load_tcg(FemuCtrl *n, int fd, off_t *off, Error **errp)
         NvmeNamespace *ns = &n->namespaces[i];
         uint64_t nb = ns->kpio_kid ? le64_to_cpu(ns->id_ns.nsze) : 0;
 
-        if (!persist_read(fd, lb, 8, *off)) {
+        if (!femu_checkpoint_read(cp, lb, 8, *off)) {
             goto short_file;
         }
         *off += 8;
@@ -1215,9 +1225,10 @@ static bool persist_load_tcg(FemuCtrl *n, int fd, off_t *off, Error **errp)
                        ldq_le_p(lb));
             return false;
         }
-        if (*off > st.st_size ||
-            nb > (uint64_t)(st.st_size - *off) / sizeof(uint64_t) ||
-            !persist_read(fd, ns->kpio_kid, nb * sizeof(uint64_t), *off)) {
+        if (*off > cp->size ||
+            nb > (uint64_t)(cp->size - *off) / sizeof(uint64_t) ||
+            !femu_checkpoint_read(cp, ns->kpio_kid,
+                                  nb * sizeof(uint64_t), *off)) {
             goto short_file;
         }
         for (uint64_t b = 0; b < nb; b++) {
@@ -1234,7 +1245,7 @@ short_file:
     return false;
 }
 
-static bool persist_load(FemuCtrl *n, int fd, Error **errp)
+static bool persist_load(FemuCtrl *n, FemuCheckpoint *cp, Error **errp)
 {
     size_t len = persist_meta_len(n);
     g_autofree uint8_t *want = NULL;
@@ -1242,7 +1253,7 @@ static bool persist_load(FemuCtrl *n, int fd, Error **errp)
     uint32_t version = 0, flags = 0;
     off_t off = len;
 
-    if (persist_read(fd, got, len, 0)) {
+    if (femu_checkpoint_read(cp, got, len, 0)) {
         version = ldl_le_p(got + 8);
         flags = ldl_le_p(got + 28);
     }
@@ -1268,7 +1279,7 @@ static bool persist_load(FemuCtrl *n, int fd, Error **errp)
                    n->kpio ? "has" : "has no");
         return false;
     }
-    if (!persist_read(fd, n->mbe->logical_space, n->mbe->size, off)) {
+    if (!femu_checkpoint_read(cp, n->mbe->logical_space, n->mbe->size, off)) {
         goto short_file;
     }
     n->persist_file_loaded = true;
@@ -1277,24 +1288,22 @@ static bool persist_load(FemuCtrl *n, int fd, Error **errp)
         NvmeNamespace *ns = &n->namespaces[i];
         size_t blen = persist_bitmap_len(ns);
 
-        if (!persist_read(fd, ns->util, blen, off) ||
-            !persist_read(fd, ns->uncorrectable, blen, off + blen)) {
+        if (!femu_checkpoint_read(cp, ns->util, blen, off) ||
+            !femu_checkpoint_read(cp, ns->uncorrectable, blen, off + blen)) {
             goto short_file;
         }
         femu_lsi_loaded(ns);
         off += 2 * blen;
     }
-    if ((flags & PERSIST_F_LSI) && !persist_load_lsi(n, fd, &off, errp)) {
+    if ((flags & PERSIST_F_LSI) && !persist_load_lsi(n, cp, &off, errp)) {
         return false;
     }
-    if ((flags & PERSIST_F_TCG) && !persist_load_tcg(n, fd, &off, errp)) {
+    if ((flags & PERSIST_F_TCG) && !persist_load_tcg(n, cp, &off, errp)) {
         return false;
     }
     /* kpio is NoSSD only, so no FTL section follows; the file ends here */
     if ((flags & PERSIST_F_TCG) && !(flags & PERSIST_F_FTL)) {
-        struct stat st;
-
-        if (fstat(fd, &st) < 0 || off != st.st_size) {
+        if (off != cp->size) {
             error_setg(errp, "persist_file '%s' has bytes after its Key Per "
                        "I/O section", n->persist_path);
             return false;
@@ -1311,7 +1320,7 @@ static bool persist_load(FemuCtrl *n, int fd, Error **errp)
         return false;
     }
     if (n->persist_ftl && (flags & PERSIST_F_FTL)) {
-        if (!persist_load_ftl(n, fd, off, errp)) {
+        if (!persist_load_ftl(n, cp, off, errp)) {
             return false;
         }
         n->persist_ftl_loaded = true;
@@ -1337,6 +1346,10 @@ bool femu_persist_init(FemuCtrl *n, Error **errp)
     bool ok;
 
     n->persist_lock_fd = -1;
+    if (n->persist_incremental && !n->persist_ftl) {
+        error_setg(errp, "persist_incremental needs persist_ftl");
+        return false;
+    }
     if (!n->persist_file) {
         if (n->persist_ftl) {
             error_setg(errp, "persist_ftl needs persist_file");
@@ -1418,7 +1431,24 @@ bool femu_persist_init(FemuCtrl *n, Error **errp)
         return false;
     }
     if (fd >= 0) {
-        ok = persist_load(n, fd, errp);
+        FemuCheckpoint cp = { 0 };
+        uint64_t limit = 0;
+
+        if (n->persist_incremental) {
+            limit = persist_meta_len(n) + n->mbe->size + 8 +
+                    femu_lsi_save_max(n);
+            for (uint32_t i = 0; i < n->num_namespaces; i++) {
+                NvmeNamespace *ns = &n->namespaces[i];
+
+                limit += 2 * persist_bitmap_len(ns);
+                if (persist_ftl_ns(ns)) {
+                    limit += 8 + ssd_persist_max_len(ns->ssd);
+                }
+            }
+        }
+        ok = femu_checkpoint_open(&cp, fd, limit, errp) &&
+             persist_load(n, &cp, errp);
+        g_free(cp.map);
         if (!n->persist_lock_on_file) {
             close(fd);
         }

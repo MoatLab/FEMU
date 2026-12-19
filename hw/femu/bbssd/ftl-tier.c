@@ -148,7 +148,7 @@ uint64_t bb_fdp_slc_units(FemuCtrl *n)
     }
     nrg = MAX(n->subsys->endgrp.fdp.nrg, 1);
     dies = (uint64_t)p->nchs * p->luns_per_ch / nrg;
-    unit_pgs = dies * p->pls_per_lun * blk_pgs;
+    unit_pgs = dies * p->pls_per_lun * blk_pgs * bb_fdp_lines_per_ru(n);
     return tier_pool_lines(p->tier_static_mb,
                            (uint64_t)p->secs_per_pg * p->secsz, unit_pgs);
 }
@@ -272,6 +272,10 @@ bool bb_tier_check_props(FemuCtrl *n, Error **errp)
                    "got %s", mode);
         return false;
     }
+    if (p->tier_adaptive && !ftl_tier_dynamic(p)) {
+        error_setg(errp, "femu: tier_adaptive requires tier_mode=dynamic");
+        return false;
+    }
     if (!ftl_tier_on(p)) {
         if (p->tier_static_mb || (pol && *pol) || p->tier_pslc_pe_cycles ||
             p->tier_pslc_read_ns != FTL_TIER_READ_NS ||
@@ -383,7 +387,8 @@ bool ftl_tier_init(struct ssd *ssd, FemuCtrl *n)
     }
 
     /* attached at once, so ftl_tier_free() finds the arrays of a failure */
-    t = ssd_try_alloc(ssd, 1, sizeof(*t), "tier");
+    t = ssd_try_alloc(ssd, 1, sizeof(*t) + spp->tt_luns * sizeof(int),
+                      "tier");
     if (!t) {
         return false;
     }
@@ -413,6 +418,7 @@ bool ftl_tier_init(struct ssd *ssd, FemuCtrl *n)
                  tier_cap_lines(p->tier_max_mb,
                                 (uint64_t)p->secs_per_pg * p->secsz,
                                 t->line_pgs) : (uint64_t)spp->tt_lines;
+    t->target = p->tier_adaptive ? 1 : 0;
     t->shrink_pct = p->tier_shrink_pct;
     t->idle_ns = (uint64_t)p->tier_idle_ms * 1000000;
     t->lazy_pct = p->tier_lazy_pct;
@@ -429,8 +435,9 @@ bool ftl_tier_init(struct ssd *ssd, FemuCtrl *n)
     t->slc_limit = tier_slc_limit(p->tier_pslc_pe_cycles,
                                   ssd->rated_pe_cycles);
     ssd_mem_hold(ssd, &ssd->mem_held.tier, FEMU_MEM_MEDIA,
-                 sizeof(*t) + (2 * sizeof(uint8_t) + sizeof(uint64_t)) *
-                 spp->tt_lines + sizeof(uint32_t) * spp->tt_blks);
+                 sizeof(*t) + spp->tt_luns * sizeof(int) +
+                 (2 * sizeof(uint8_t) + sizeof(uint64_t)) * spp->tt_lines +
+                 sizeof(uint32_t) * spp->tt_blks);
     return true;
 }
 
@@ -575,16 +582,43 @@ static uint64_t ftl_tier_cap(struct ssd *ssd, int k)
     return dense > 0 ? (uint64_t)dense * ssd->sp.pgs_per_line : 0;
 }
 
+/*
+ * One line of host programs per sample. Overwrites and trims reduce net
+ * growth. Move one line at a time with a dead band to avoid oscillation.
+ * Internal relocation never opens a sample or advances the window.
+ */
+void ftl_tier_sample(struct ssd *ssd)
+{
+    struct ftl_tier *t = ssd->tier;
+    uint64_t live, growth;
+
+    if (!t->target || ++t->window_pages < t->line_pgs) {
+        return;
+    }
+    live = ftl_tier_live(t);
+    growth = live - MIN(live, t->window_live);
+    if (growth * 4 <= t->window_pages * 3ULL) {
+        t->target = MIN(t->target + 1, t->dyn_max);
+    } else if (growth * 8 >= t->window_pages * 7ULL && t->target > 1) {
+        t->target--;
+    }
+    t->window_live = live;
+    t->window_pages = 0;
+}
+
 /* the borrowed lines the fill allows now; 0 for a static pool */
 static uint64_t ftl_tier_allowed(struct ssd *ssd)
 {
     struct ftl_tier *t = ssd->tier;
+    uint64_t allowed;
 
     if (t->mode != FTL_TIER_DYNAMIC) {
         return 0;
     }
-    return tier_allowed(t->dyn_max, ftl_tier_live(t), t->user_pgs,
-                        t->shrink_pct);
+    allowed = tier_allowed(t->dyn_max, ftl_tier_live(t), t->user_pgs,
+                           t->shrink_pct);
+
+    return t->target ? MIN(allowed, t->target) : allowed;
 }
 
 /*
@@ -851,36 +885,53 @@ static uint64_t ftl_tier_fold_n(struct ssd *ssd, struct line *victim,
      * them first, so no fold read comes before the program it reads.
      */
     t->mp_drain_lat = MAX(t->mp_drain_lat, ssd_mp_drain_programs(ssd));
-    t->fold_line = victim;
+    if (!t->fold_line) {
+        memset(t->fold_cursor, 0, spp->tt_luns * sizeof(int));
+        t->fold_line = victim;
+    }
     if (!t->fold_start) {
         t->fold_start = now;
     }
     fence = MAX(t->fold_fence, now);
     ppa.g.blk = victim->id;
-    for (int ch = 0; ch < spp->nchs; ch++) {
-        ppa.g.ch = ch;
-        for (int lun = 0; lun < spp->luns_per_ch; lun++) {
-            bool took = false;
+    /*
+     * A closed line only loses valid pages. Resume after successful moves
+     * and leave the current page for retry if dense placement stops.
+     */
+    for (int l = 0; l < spp->tt_luns && victim->vpc; l++) {
+        int *cursor = &t->fold_cursor[l];
+        int pg = *cursor % t->blk_pgs;
+        bool took = false;
 
-            ppa.g.lun = lun;
-            for (int pl = 0; pl < spp->pls_per_lun && !took; pl++) {
-                ppa.g.pl = pl;
-                for (int pg = 0; pg < t->blk_pgs && victim->vpc && !took;
-                     pg++) {
-                    ppa.g.pg = pg;
-                    if (get_pg(ssd, &ppa)->status != PG_VALID) {
-                        continue;
-                    }
-                    if ((!idle && ftl_tier_test_stop(ssd, moved)) ||
-                        !ftl_tier_fold_page(ssd, &ppa, now, &fence, idle)) {
-                        t->fold_fence = fence;
-                        t->idle_fence = MAX(t->idle_fence, fence);
-                        return 0;
-                    }
-                    moved++;
-                    took = idle;
+        ppa.g.ch = l / spp->luns_per_ch;
+        ppa.g.lun = l % spp->luns_per_ch;
+        for (int pl = *cursor / t->blk_pgs; pl < spp->pls_per_lun; pl++) {
+            struct nand_block *blk;
+
+            ppa.g.pl = pl;
+            blk = get_blk(ssd, &ppa);
+            while ((pg = next_valid_page(blk, pg, t->blk_pgs)) < t->blk_pgs) {
+                ppa.g.pg = pg;
+                *cursor = pl * t->blk_pgs + pg;
+                if ((!idle && ftl_tier_test_stop(ssd, moved)) ||
+                    !ftl_tier_fold_page(ssd, &ppa, now, &fence, idle)) {
+                    t->fold_fence = fence;
+                    t->idle_fence = MAX(t->idle_fence, fence);
+                    return 0;
+                }
+                moved++;
+                (*cursor)++;
+                pg++;
+                if (idle) {
+                    took = true;
+                    break;
                 }
             }
+            if (took) {
+                break;
+            }
+            *cursor = (pl + 1) * t->blk_pgs;
+            pg = 0;
         }
     }
     if (idle && victim->vpc) {

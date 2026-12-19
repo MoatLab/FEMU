@@ -205,142 +205,64 @@ static int oc12_read_oob_meta(Oc12Ctrl *ln, uint64_t ppa, void *meta)
     return 0;
 }
 
-static int oc12_meta_state_get(Oc12Ctrl *ln, uint64_t ppa, uint32_t *state)
+/*
+ * A plane occupies one contiguous run per page in the metadata store.
+ * Erase all planes with one fill, or only the selected run on each page.
+ */
+static void oc12_erase_meta(Oc12Ctrl *ln, uint64_t ppa, bool multi)
 {
-    uint64_t oft;
+    uint64_t base = ppa & (ln->ppaf.ch_mask | ln->ppaf.lun_mask |
+                           ln->ppaf.blk_mask);
+    uint64_t off;
+    uint64_t stride = (uint64_t)ln->params.pg_units * ln->meta_len;
+    uint64_t bytes = (uint64_t)ln->params.pl_units * ln->meta_len;
 
-    if (!oc12_meta_offset(ln, ppa, 0, ln->meta_len, &oft)) {
-        return 1;
+    if (!multi) {
+        base |= ppa & ln->ppaf.pln_mask;
     }
-    /* Only need the internal oob area */
-    memcpy(state, &ln->meta_buf[oft], ln->int_meta_size);
-
-    return 0;
+    if (!oc12_meta_offset(ln, base, 0, bytes, &off)) {
+        return;
+    }
+    if (multi || bytes == stride) {
+        bytes = (uint64_t)ln->params.pgs_per_blk * stride;
+        if (bytes <= ln->meta_tbytes - off) {
+            memset(ln->meta_buf + off, 0, bytes);
+        }
+        return;
+    }
+    for (uint32_t pg = 0; pg < ln->params.pgs_per_blk; pg++, off += stride) {
+        if (off > ln->meta_tbytes || bytes > ln->meta_tbytes - off) {
+            break;
+        }
+        memset(ln->meta_buf + off, 0, bytes);
+    }
 }
 
 /*
- * Similar to oc12_meta_set_written, however, this function sets not a single
- * but multiple ppas. The bad block table is checked by the callers.
+ * Reserve in vector order under program_lock. A repeated address sees the
+ * earlier reservation. Undo the prefix on a conflict or failed transfer.
  */
-static int oc12_meta_blk_set_erased(NvmeNamespace *ns, Oc12Ctrl *ln,
-                                    uint64_t *psl, int nr_ppas)
+static uint32_t oc12_reserve(Oc12Ctrl *ln, uint64_t *ppas, uint32_t count)
 {
-    Oc12IdGroup *c = &ln->id_ctrl.groups[0];
-    uint64_t mask = 0;
-    uint32_t cur_state, state = OC12_SEC_ERASED;
-    int sec, pg;
-    int i;
+    for (uint32_t i = 0; i < count; i++) {
+        uint64_t off;
 
-    /* Disable erase state tracking due to its high computational overhead */
-    return 0;
-
-    if (ln->strict && nr_ppas != 1) {
-        printf("_erase_meta: Erase command unfolds on device\n");
-        return NVME_INVALID_FIELD | NVME_DNR;
+        if (!oc12_meta_offset(ln, ppas[i], 0, ln->meta_len, &off) ||
+            ln->meta_buf[off] != OC12_SEC_ERASED) {
+            return i;
+        }
+        ln->meta_buf[off] = OC12_SEC_WRITTEN;
     }
-
-    int pmode = Oc12PMODE_DUAL;
-#if 1
-    switch (pmode) {     /* Check that pmode is supported */
-    case Oc12PMODE_DUAL:
-        if (c->num_pln != 2) {
-            printf("_erase_meta: Unsupported pmode(%d) for num_pln(%d)\n",
-                   pmode, c->num_pln);
-            return -1;
-        }
-        break;
-    case Oc12PMODE_QUAD:
-        if (c->num_pln != 4) {
-            printf("_erase_meta: Unsupported pmode(%d) for num_pln(%d)\n",
-                   pmode, c->num_pln);
-            return -1;
-        }
-        break;
-    case Oc12PMODE_SNGL:
-        break;
-    default:
-        printf("_erase_meta: Unsupported pmode(%d)\n", pmode);
-    }
-#endif
-
-    mask |= ln->ppaf.ch_mask;   /* Construct mask */
-    mask |= ln->ppaf.lun_mask;
-    mask |= ln->ppaf.blk_mask;
-
-    for (i = 0; i < nr_ppas; ++i) {
-        uint64_t ppa = psl[i];
-        size_t pl_bgn, pl_end;
-        size_t pl;
-
-        if (pmode) {
-            pl_bgn = 0;
-            pl_end = c->num_pln - 1;
-        } else {
-            pl_bgn = (ppa & ln->ppaf.pln_mask) >> ln->ppaf.pln_offset;
-            pl_end = pl_bgn;
-        }
-
-        for (pl = pl_bgn; pl <= pl_end; ++pl) {
-            uint64_t ppa_pl;
-
-            ppa_pl = ppa & mask;
-            ppa_pl |= pl << ln->ppaf.pln_offset;
-
-            /* Check state of first sector to error on double-erase */
-            if (oc12_meta_state_get(ln, ppa_pl, &cur_state)) {
-                printf("_erase_meta: failed: reading current state\n");
-                return -1;
-            }
-            if (cur_state == OC12_SEC_ERASED) {
-                printf("_erase_meta: failed -- already erased\n");
-            }
-
-            for (pg = 0; pg < ln->params.pgs_per_blk; ++pg) {
-                for (sec = 0; sec < ln->params.sec_per_pg; ++sec) {
-                    uint64_t ppa_sec, off;
-
-                    ppa_sec = ppa & mask;
-                    ppa_sec |= pg << ln->ppaf.pg_offset;
-                    ppa_sec |= pl << ln->ppaf.pln_offset;
-                    ppa_sec |= sec << ln->ppaf.sec_offset;
-
-                    if (!oc12_meta_offset(ln, ppa_sec, 0, ln->meta_len,
-                                          &off)) {
-                        continue;
-                    }
-                    memcpy(&ln->meta_buf[off], &state, ln->int_meta_size);
-                }
-            }
-        }
-    }
-
-    return 0;
+    return count;
 }
 
-/* Internal metadata to track NAND program/erase status */
-static int oc12_meta_state_set_written(Oc12Ctrl *ln, uint64_t ppa)
+static void oc12_unreserve(Oc12Ctrl *ln, uint64_t *ppas, uint32_t count)
 {
-    uint32_t new_state = OC12_SEC_WRITTEN;
-    uint8_t *tgt_sec_meta_buf;
-    uint64_t oft;
+    for (uint32_t i = 0; i < count; i++) {
+        uint64_t off = ppa2secidx(ln, ppas[i]) * ln->meta_len;
 
-    if (!oc12_meta_offset(ln, ppa, 0, ln->meta_len, &oft)) {
-        return 1;
+        ln->meta_buf[off] = OC12_SEC_ERASED;
     }
-    tgt_sec_meta_buf = &ln->meta_buf[oft];
-
-    /* Make sure it was not already written */
-#if 0
-    uint32_t cur_state = ((uint32_t *)tgt_sec_meta_buf)[0];
-    if (cur_state == OC12_SEC_WRITTEN) {
-        femu_err("oc12_meta_state_set_written failed, already written!\n");
-        return 1;
-    }
-#endif
-
-    memcpy(tgt_sec_meta_buf, &new_state, ln->int_meta_size);
-
-    return 0;
 }
 
 static void *oc12_meta_index(Oc12Ctrl *ln, void *meta, uint32_t index)
@@ -348,108 +270,23 @@ static void *oc12_meta_index(Oc12Ctrl *ln, void *meta, uint32_t index)
     return meta + (index * ln->params.sos);
 }
 
-static uint16_t oc12_rw_check_req(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
-                                  NvmeRequest *req, uint64_t *psl, uint32_t
-                                  nr_pages, uint32_t nlb, uint64_t data_size,
-                                  uint64_t meta_size)
-{
-    Oc12Ctrl *ln = n->oc12_ctrl;
-    Oc12RwCmd *ocrw = (Oc12RwCmd *)cmd;
-    uint64_t spba = le64_to_cpu(ocrw->spba);
-    uint64_t slba = psl[0];
-    uint64_t elba = psl[nr_pages-1];
-    uint16_t is_write = (ocrw->opcode == OC12_CMD_WRITE);
-    int i;
-
-    assert(nr_pages == nlb);
-
-    if (nlb > ln->params.max_sec_per_rq) {
-        femu_err("oc12_rw: npages too large (%u). Max:%u supported\n", nlb,
-                 ln->params.max_sec_per_rq);
-        return NVME_INVALID_FIELD | NVME_DNR;
-    }
-    if ((is_write) && (nlb < ln->params.sec_per_pl)) {
-        femu_err("oc12_rw: I/O does not respect device write constrains."
-                 "Sectors send: (%u). Min:%u sectors required\n", nlb,
-                 ln->params.sec_per_pl);
-        return NVME_INVALID_FIELD | NVME_DNR;
-    }
-    if (spba == OC12_PBA_UNMAPPED) {
-        femu_err("oc12_rw: unmapped PBA\n");
-        return NVME_INVALID_FIELD | NVME_DNR;
-    }
-
-    for (i = 0; i < nr_pages; i++) {
-        if (psl[i] > le64_to_cpu(ns->id_ns.nsze) ||
-            !oc12_ppa_in_geometry(ln, psl[i])) {
-            return NVME_LBA_RANGE | NVME_DNR;
-        }
-    }
-    if (nvme_check_mdts(n, data_size)) {
-        return NVME_INVALID_FIELD | NVME_DNR;
-    }
-    if (meta_size) {
-        return NVME_INVALID_FIELD | NVME_DNR;
-    }
-    if (!req->is_write && find_next_bit(ns->uncorrectable, elba, slba) < elba) {
-        return NVME_UNRECOVERED_READ | NVME_DNR;
-    }
-
-    return 0;
-}
-
-static void oc12_read_ppa_list(FemuCtrl *n, Oc12RwCmd *cmd, uint64_t *ppa_list)
+/* One inline address or a list of little-endian physical addresses. */
+static uint16_t oc12_read_ppa_list(FemuCtrl *n, Oc12RwCmd *cmd,
+                                   uint64_t *ppas, uint32_t count)
 {
     uint64_t spba = le64_to_cpu(cmd->spba);
-    uint32_t nlb = le16_to_cpu(cmd->nlb) + 1;
 
-    if (nlb > 1) {
-        nvme_addr_read(n, spba, (void *)ppa_list, nlb * sizeof(uint64_t));
+    if (count == 1) {
+        ppas[0] = spba;
     } else {
-        ppa_list[0] = spba;
-    }
-}
-
-/*
- * Given the LBA list within a command, get the statistics about the access
- * frequency to different NAND flash pages, this helps us later decide how much
- * latency to emulate for the entire command.
- *
- * Results are stored in @bucket and @n
- */
-static void parse_ppa_list(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
-                           NvmeRequest *req, AddrBucket *bucket, int *nr)
-{
-    Oc12RwCmd *ocrw = (Oc12RwCmd *)cmd;
-    Oc12Ctrl *ln = n->oc12_ctrl;
-    uint16_t nlb  = le16_to_cpu(ocrw->nlb) + 1;
-    int max_sec_per_rq = ln->params.max_sec_per_rq;
-    uint64_t cur_pg_addr, prev_pg_addr = ~(0ULL);
-    int secs_idx = -1;
-    uint64_t ppa;
-    int i;
-
-    memset(bucket, 0, sizeof(AddrBucket) * max_sec_per_rq);
-    for (i = 0; i < nlb; i++) {
-        ppa = ((uint64_t *)(req->slba))[i];
-        cur_pg_addr = (ppa & (~(ln->ppaf.sec_mask)) & (~(ln->ppaf.pln_mask)));
-        if (cur_pg_addr == prev_pg_addr) {
-            /* Accessing another secotr in the same NAND page */
-            bucket[secs_idx].cnt++;
-        } else {
-            /* Accessing a new NAND page addr */
-            secs_idx++;
-            bucket[secs_idx].cnt++;
-            bucket[secs_idx].ch = PPA_CH(ln, ppa);
-            bucket[secs_idx].lun = PPA_LUN(ln, ppa);
-            bucket[secs_idx].pg = PPA_PG(ln, ppa);
-            bucket[secs_idx].page_type = get_page_type(n->flash_type, bucket[secs_idx].pg);
-
-            prev_pg_addr = cur_pg_addr;
+        if (nvme_addr_read(n, spba, ppas, count * sizeof(*ppas))) {
+            return NVME_DATA_TRAS_ERROR | NVME_DNR;
+        }
+        for (uint32_t i = 0; i < count; i++) {
+            le64_to_cpus(&ppas[i]);
         }
     }
-
-    *nr = secs_idx + 1;
+    return NVME_SUCCESS;
 }
 
 /* Record the command's modelled time for x-oc12-trace, when a test asks. */
@@ -484,329 +321,161 @@ static int64_t oc12_media_op(FemuCtrl *n, int ch, int lun, uint8_t page_type,
     return nand_media_op(&ln->media, &loc, op, now).done_ns;
 }
 
-static int oc12_advance_status(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
-                               NvmeRequest *req)
+/*
+ * A read or program spans consecutive sectors of the same NAND page
+ * across planes. An erase charges every block, even on the same LUN.
+ */
+static void oc12_advance_status(FemuCtrl *n, NvmeRequest *req,
+                                const uint64_t *ppas, uint32_t count)
 {
-    Oc12RwCmd *ocrw = (Oc12RwCmd *)cmd;
-    uint8_t opcode = ocrw->opcode;
-    int ch;
-    int lun;
-    int64_t io_done_ts = 0;
-    int64_t total_time_need_to_emulate = 0;
-    int64_t cur_time_need_to_emulate;
     Oc12Ctrl *ln = n->oc12_ctrl;
-    int max_sec_per_rq = ln->params.max_sec_per_rq;
+    uint64_t mask = ~(ln->ppaf.sec_mask | ln->ppaf.pln_mask);
+    int64_t done = req->stime;
+    uint32_t i = 0;
 
-    int64_t now = req->stime;
-    uint64_t ppa;
-    int i;
+    while (i < count) {
+        uint32_t first = i;
+        uint64_t ppa = ppas[i++];
+        NandMediaOp op = NAND_MEDIA_ERASE;
+        uint32_t sectors = 0;
+        uint8_t type = 0;
+        int64_t end;
 
-    /*
-     * Erase. The address list is the one the erase handler read from the
-     * command, the same way read and write pass theirs; this used to read
-     * req->slba, which erase never sets, so the chip it charged came from
-     * whatever the previous command on this request left behind -- a freed
-     * list pointer, whose address bits are not a chip of this device. Every
-     * block in the list is erased, so every chip it names is busy, not just
-     * the first.
-     */
-    if (opcode == OC12_CMD_ERASE) {
-        uint32_t nlb = le16_to_cpu(ocrw->nlb) + 1;
-
-        for (i = 0; i < nlb; i++) {
-            int64_t ts;
-
-            ppa = ((uint64_t *)req->slba)[i];
-            lun = PPA_LUN(ln, ppa);
-            ch = PPA_CH(ln, ppa);
-
-            ts = oc12_media_op(n, ch, lun, 0, 0, now, NAND_MEDIA_ERASE);
-            if (ts > req->expire_time) {
-                req->expire_time = ts;
+        if (req->cmd_opcode != OC12_CMD_ERASE) {
+            while (i < count && !((ppas[i] ^ ppa) & mask)) {
+                i++;
+            }
+            op = req->is_write ? NAND_MEDIA_PROGRAM : NAND_MEDIA_READ;
+            type = get_page_type(n->flash_type, PPA_PG(ln, ppa));
+            if (n->oc_params.channel_timing) {
+                sectors = i - first;
             }
         }
-        oc12_trace(n, opcode, req);
-
-        return 0;
+        end = oc12_media_op(n, PPA_CH(ln, ppa), PPA_LUN(ln, ppa), type,
+                            sectors, req->stime, op);
+        done = MAX(done, end);
     }
-
-    int secs_idx = -1;
-
-    AddrBucket *addr_bucket = g_malloc0(sizeof(AddrBucket) * max_sec_per_rq);
-    parse_ppa_list(n, ns, cmd, req, addr_bucket, &secs_idx);
-
-    /*
-     * Read & Write. A write moves its data over the channel and then
-     * programs; a read's data-out is booked after its array time. One page
-     * per plane; partial pages pay only for their sectors.
-     */
-    for (i = 0; i < secs_idx; i++) {
-        uint32_t xfer_secs = n->oc_params.channel_timing ?
-                             addr_bucket[i].cnt : 0;
-
-        io_done_ts = oc12_media_op(n, addr_bucket[i].ch, addr_bucket[i].lun,
-                                   addr_bucket[i].page_type, xfer_secs, now,
-                                   req->is_write ? NAND_MEDIA_PROGRAM :
-                                                   NAND_MEDIA_READ);
-
-        /* Coperd: the time need to emulate is (io_done_ts - now) */
-        cur_time_need_to_emulate = io_done_ts - now;
-        if (cur_time_need_to_emulate > total_time_need_to_emulate) {
-            total_time_need_to_emulate = cur_time_need_to_emulate;
-        }
-    }
-
-    req->expire_time = now + total_time_need_to_emulate;
-    oc12_trace(n, opcode, req);
-    g_free(addr_bucket);
-    return 0;
+    req->expire_time = done;
+    oc12_trace(n, req->cmd_opcode, req);
 }
 
-static uint16_t oc12_read(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
-                          NvmeRequest *req)
+/* Keep the default vector on the stack and support larger device limits. */
+#define OC12_INLINE_SECTORS 64
+
+static uint16_t oc12_rw(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
+                        NvmeRequest *req)
 {
-    int ret;
     Oc12Ctrl *ln = n->oc12_ctrl;
-    Oc12RwCmd *ocrw = (Oc12RwCmd *)cmd;
-    uint32_t nlb  = le16_to_cpu(ocrw->nlb) + 1;     /* # of logical blocks */
-    uint64_t prp1 = le64_to_cpu(ocrw->prp1);        /* PRP1 */
-    uint64_t prp2 = le64_to_cpu(ocrw->prp2);        /* PRP2 */
-    uint64_t meta = le64_to_cpu(ocrw->metadata);    /* OOB */
-    const uint8_t lbaid = NVME_ID_NS_FLBAS_INDEX(ns->id_ns.flbas);
-    const uint8_t lbads = NVME_ID_NS_LBAF_DS(ns, lbaid);
-    const uint16_t ms = NVME_ID_NS_LBAF_MS(ns, lbaid);
-    uint64_t data_size = (uint64_t)nlb << lbads;
-    uint64_t meta_size = (uint64_t)nlb * ms;
-    uint64_t *psl;
-    uint64_t ppa;
-    void *msl;
+    Oc12RwCmd *rw = (Oc12RwCmd *)cmd;
+    uint32_t nlb = le16_to_cpu(rw->nlb) + 1;
+    uint64_t meta = le64_to_cpu(rw->metadata);
+    uint8_t lbaid = NVME_ID_NS_FLBAS_INDEX(ns->id_ns.flbas);
+    uint8_t lbads = NVME_ID_NS_LBAF_DS(ns, lbaid);
+    uint64_t bytes = (uint64_t)nlb << lbads;
+    uint32_t oob_bytes = nlb * ln->params.sos;
+    uint64_t local[2 * OC12_INLINE_SECTORS];
+    g_autofree uint64_t *large = NULL;
+    g_autofree uint8_t *oob = NULL;
+    bool once = n->oc_params.oc12_write_once;
+    uint64_t *ppas = local;
+    uint64_t *offsets;
     uint16_t err;
-    int i;
+    int ret;
 
-
-    /*
-     * The count is 0's based and reaches 65536, which did not fit the 16 bit
-     * variable it was kept in: at the top of the range it wrapped to zero, the
-     * list below was allocated empty, and the helper that fills it -- which
-     * computes the same count in 32 bits -- wrote half a megabyte into it.
-     * The device would refuse a request this size anyway, but only after the
-     * list had been filled, so refuse it here instead.
-     */
-    if (nlb > ln->params.max_sec_per_rq) {
+    req->is_write = cmd->opcode == OC12_CMD_WRITE;
+    if (nlb > ln->params.max_sec_per_rq ||
+        (req->is_write && nlb < ln->params.sec_per_pl) ||
+        le64_to_cpu(rw->spba) == OC12_PBA_UNMAPPED) {
         return NVME_INVALID_FIELD | NVME_DNR;
     }
-    req->is_write = false;
-    req->slba = (uint64_t)g_malloc0(sizeof(uint64_t) * nlb);
-    /* To save some ugly type casts later */
-    psl = (uint64_t *)req->slba;
-
-    msl = g_malloc0(ln->params.sos * nlb);
-
-    oc12_read_ppa_list(n, ocrw, psl);
-
-    /* Must come after req->slba is correctly read from the host side */
-    err = oc12_rw_check_req(n, ns, cmd, req, (uint64_t *)req->slba, nlb, nlb,
-                            data_size, meta_size);
+    if (nlb > OC12_INLINE_SECTORS) {
+        large = g_new(uint64_t, 2 * nlb);
+        ppas = large;
+    }
+    offsets = ppas + nlb;
+    err = oc12_read_ppa_list(n, rw, ppas, nlb);
     if (err) {
-        femu_err("oc12_rw: failed nvme_rw_check (0x%x)\n", err);
-        goto fail_free;
+        return err;
     }
-
-    for (i = 0; i < nlb; i++) {
-        uint32_t state;
-        ppa = psl[i];
-        oc12_meta_state_get(ln, ppa, &state);
-        if (meta) {
-            oc12_read_oob_meta(ln, ppa, oc12_meta_index(ln, msl, i));
+    for (uint32_t i = 0; i < nlb; i++) {
+        if (ppas[i] >= le64_to_cpu(ns->id_ns.nsze) ||
+            !oc12_ppa_in_geometry(ln, ppas[i])) {
+            return NVME_LBA_RANGE | NVME_DNR;
         }
-        psl[i] = ns->start_block + (ppa << lbads);
+        offsets[i] = ns->backend_offset + (ppas[i] << lbads);
     }
-
-    /* DMA OOB metadata back to host first */
-    if (meta) {
-        nvme_addr_write(n, meta, (void *)msl, nlb * ln->params.sos);
-    }
-
-    /* DMA user data */
-    if (nvme_map_prp(&req->qsg, &req->iov, prp1, prp2, data_size, n)) {
-        femu_err("oc12_read: malformed prp (sz:%lu)\n", data_size);
-        err = NVME_INVALID_FIELD | NVME_DNR;
-        goto fail_free;
-    }
-
-    /*
-     * The offset list holds one entry per address, and the backend walks it
-     * one entry per scatter-gather entry. Those agree only while each entry
-     * covers exactly one sector, which a data pointer that is not page
-     * aligned breaks: the first entry is then a part page and the mapping
-     * produces one entry more than there are addresses, so the backend reads
-     * past the end of the list -- and pairs every address with the wrong
-     * piece of the transfer besides.
-     *
-     * A page that holds several sectors is split into one entry per sector
-     * first; only what still does not pair up is refused.
-     */
-    femu_sglist_split(n, &req->qsg, 1U << lbads);
-    if (req->qsg.nsg != nlb) {
-        femu_err("%s: %d data segments for %u addresses\n", __func__,
-                 req->qsg.nsg, nlb);
-        err = NVME_INVALID_FIELD | NVME_DNR;
-        goto fail_free;
-    }
-    /* an address the backing store does not cover must fail, not succeed */
-    ret = backend_rw(n->mbe, &req->qsg, psl, req->is_write);
-    if (ret) {
-        err = ret == -EIO ? NVME_DATA_TRAS_ERROR | NVME_DNR :
-                            NVME_LBA_RANGE | NVME_DNR;
-        goto fail_free;
-    }
-
-    /* The backend consumed byte offsets; timing needs the validated PPAs. */
-    for (i = 0; i < nlb; i++) {
-        psl[i] = (psl[i] - ns->start_block) >> lbads;
-    }
-    oc12_advance_status(n, ns, cmd, req);
-
-    g_free(msl);
-    g_free((void *)req->slba);
-    req->slba = 0;
-
-    return NVME_SUCCESS;
-
-fail_free:
-    g_free(msl);
-    g_free((void *)req->slba);
-    req->slba = 0;
-
-    return err;
-}
-
-static uint16_t oc12_write(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
-                           NvmeRequest *req)
-{
-    int ret;
-    Oc12Ctrl *ln = n->oc12_ctrl;
-    Oc12RwCmd *ocrw = (Oc12RwCmd *)cmd;
-    uint32_t nlb  = le16_to_cpu(ocrw->nlb) + 1;     /* # of logical blocks */
-    uint64_t prp1 = le64_to_cpu(ocrw->prp1);        /* PRP1 */
-    uint64_t prp2 = le64_to_cpu(ocrw->prp2);        /* PRP2 */
-    uint64_t meta = le64_to_cpu(ocrw->metadata);    /* OOB */
-    const uint8_t lbaid = NVME_ID_NS_FLBAS_INDEX(ns->id_ns.flbas);
-    const uint8_t lbads = NVME_ID_NS_LBAF_DS(ns, lbaid);
-    const uint16_t ms = NVME_ID_NS_LBAF_MS(ns, lbaid);
-    uint64_t data_size = (uint64_t)nlb << lbads;
-    uint64_t meta_size = (uint64_t)nlb * ms;
-    uint64_t *psl;
-    uint64_t ppa;
-    void *msl;
-    uint16_t err;
-    int i;
-
-
-    /*
-     * The count is 0's based and reaches 65536, which did not fit the 16 bit
-     * variable it was kept in: at the top of the range it wrapped to zero, the
-     * list below was allocated empty, and the helper that fills it -- which
-     * computes the same count in 32 bits -- wrote half a megabyte into it.
-     * The device would refuse a request this size anyway, but only after the
-     * list had been filled, so refuse it here instead.
-     */
-    if (nlb > ln->params.max_sec_per_rq) {
+    if (nvme_check_mdts(n, bytes) || NVME_ID_NS_LBAF_MS(ns, lbaid)) {
         return NVME_INVALID_FIELD | NVME_DNR;
     }
-    req->is_write = true;
-    req->slba = (uint64_t)g_malloc0(sizeof(uint64_t) * nlb);
-    psl = (uint64_t *)req->slba;
-
-    msl = g_malloc0(ln->params.sos * nlb);
-
-    oc12_read_ppa_list(n, ocrw, psl);
-
-    /* Must come after req->slba is correctly read from the host side */
-
-    err = oc12_rw_check_req(n, ns, cmd, req, psl, nlb, nlb, data_size,
-                            meta_size);
-    if (err) {
-        femu_err("oc12_write: failed nvme_rw_check (0x%x)\n", err);
-        goto fail_free;
-    }
-    err = oc12_check_bad_blocks(ln, ns, req, psl, nlb,
-                                le16_to_cpu(ocrw->control));
-    if (err) {
-        goto fail_free;
-    }
-
-    /* Read host-passed metadata to a temporary buffer */
-    if (meta) {
-        nvme_addr_read(n, meta, (void *)msl, nlb * ln->params.sos);
-    }
-
-    for (i = 0; i < nlb; i++) {
-        ppa = psl[i];
-        oc12_meta_state_set_written(ln, ppa);
-        if (meta) {
-            oc12_write_oob_meta(ln, ppa, oc12_meta_index(ln, msl, i));
+    if (req->is_write) {
+        err = oc12_check_bad_blocks(ln, ns, req, ppas, nlb,
+                                    le16_to_cpu(rw->control));
+        if (err) {
+            return err;
         }
-        psl[i] = ns->start_block + (ppa << lbads);
+    } else {
+        /* A vector can be sparse, out of order or a single sector. */
+        for (uint32_t i = 0; i < nlb; i++) {
+            if (test_bit(ppas[i], ns->uncorrectable)) {
+                return NVME_UNRECOVERED_READ | NVME_DNR;
+            }
+        }
     }
+    if (meta && oob_bytes) {
+        oob = g_malloc0(oob_bytes);
+        if (req->is_write && nvme_addr_read(n, meta, oob, oob_bytes)) {
+            return NVME_DATA_TRAS_ERROR | NVME_DNR;
+        }
+    }
+    err = femu_map_oc_vector(n, req, le64_to_cpu(rw->prp1),
+                             le64_to_cpu(rw->prp2), nlb, lbads);
+    if (err) {
+        return err;
+    }
+    if (once) {
+        qemu_mutex_lock(&ln->program_lock);
+        if (req->is_write) {
+            uint32_t nr = oc12_reserve(ln, ppas, nlb);
 
-    /* DMA OOB metadata back to host first */
-    if (meta) {
-        nvme_addr_write(n, meta, (void *)msl, nlb * ln->params.sos);
+            if (nr != nlb) {
+                oc12_unreserve(ln, ppas, nr);
+                qemu_mutex_unlock(&ln->program_lock);
+                qemu_sglist_destroy(&req->qsg);
+                req->cqe.res64 = cpu_to_le64(nlb >= 64 ? ~0ULL :
+                                             (1ULL << nlb) - 1);
+                return NVME_WRITE_FAULT | NVME_DNR;
+            }
+        }
     }
+    ret = backend_rw_vector(n->mbe, &req->qsg, offsets, req->is_write, 0, 0);
+    if (ret && once && req->is_write) {
+        oc12_unreserve(ln, ppas, nlb);
+    }
+    if (!ret && oob) {
+        for (uint32_t i = 0; i < nlb; i++) {
+            void *entry = oc12_meta_index(ln, oob, i);
 
-    /* DMA user data */
-    if (nvme_map_prp(&req->qsg, &req->iov, prp1, prp2, data_size, n)) {
-        femu_err("oc12_write: malformed prp (sz:%lu)\n", data_size);
-        err = NVME_INVALID_FIELD | NVME_DNR;
-        goto fail_free;
+            if (req->is_write) {
+                oc12_write_oob_meta(ln, ppas[i], entry);
+            } else {
+                oc12_read_oob_meta(ln, ppas[i], entry);
+            }
+        }
     }
-
-    /*
-     * The offset list holds one entry per address, and the backend walks it
-     * one entry per scatter-gather entry. Those agree only while each entry
-     * covers exactly one sector, which a data pointer that is not page
-     * aligned breaks: the first entry is then a part page and the mapping
-     * produces one entry more than there are addresses, so the backend reads
-     * past the end of the list -- and pairs every address with the wrong
-     * piece of the transfer besides.
-     *
-     * A page that holds several sectors is split into one entry per sector
-     * first; only what still does not pair up is refused.
-     */
-    femu_sglist_split(n, &req->qsg, 1U << lbads);
-    if (req->qsg.nsg != nlb) {
-        femu_err("%s: %d data segments for %u addresses\n", __func__,
-                 req->qsg.nsg, nlb);
-        err = NVME_INVALID_FIELD | NVME_DNR;
-        goto fail_free;
+    if (once) {
+        qemu_mutex_unlock(&ln->program_lock);
     }
-    /* an address the backing store does not cover must fail, not succeed */
-    ret = backend_rw(n->mbe, &req->qsg, psl, req->is_write);
     if (ret) {
-        err = ret == -EIO ? NVME_DATA_TRAS_ERROR | NVME_DNR :
-                            NVME_LBA_RANGE | NVME_DNR;
-        goto fail_free;
+        return ret == -EIO ? NVME_DATA_TRAS_ERROR | NVME_DNR :
+                             NVME_LBA_RANGE | NVME_DNR;
     }
-
-    /* The backend consumed byte offsets; timing needs the validated PPAs. */
-    for (i = 0; i < nlb; i++) {
-        psl[i] = (psl[i] - ns->start_block) >> lbads;
+    if (!req->is_write && oob && femu_dma_write(n, meta, oob, oob_bytes)) {
+        return NVME_DATA_TRAS_ERROR | NVME_DNR;
     }
-    oc12_advance_status(n, ns, cmd, req);
-
-    g_free(msl);
-    g_free((void *)req->slba);
-    req->slba = 0;
-
+    req->slba = ppas[0];
+    req->nlb = nlb;
+    oc12_advance_status(n, req, ppas, nlb);
     return NVME_SUCCESS;
-
-fail_free:
-    g_free(msl);
-    g_free((void *)req->slba);
-    req->slba = 0;
-
-    return err;
 }
 
 /* bytes: 4 GiB or more from 2^29 entries, so not a 32-bit value */
@@ -1031,33 +700,19 @@ static uint16_t oc12_erase_async(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
     Oc12Ctrl *ln = n->oc12_ctrl;
     Oc12RwCmd *dm = (Oc12RwCmd *)cmd;
     uint32_t nlb = le16_to_cpu(dm->nlb) + 1;
-    uint64_t *psl;
+    uint64_t psl[UINT8_MAX]; /* max_sec_per_rq is an eight-bit count */
     uint16_t err;
     uint32_t i;
 
-    /*
-     * The list below holds max_sec_per_rq entries while nlb comes from the
-     * command and reaches 65536. Read and write size their own list by nlb;
-     * this path does not, so refuse a request larger than the list.
-     */
     if (nlb > ln->params.max_sec_per_rq) {
         return NVME_INVALID_FIELD | NVME_DNR;
     }
-
-    psl = g_malloc0(sizeof(uint64_t) * ln->params.max_sec_per_rq);
-
-    oc12_read_ppa_list(n, dm, psl);
-
-    /*
-     * Read and write check every address against the geometry; erase never
-     * did, and the timing model turns the channel and lun fields into an
-     * index into its per-chip array. A geometry whose axis counts are not
-     * powers of two leaves those fields holding values the device does not
-     * have, and the product of the two maxima can exceed the array.
-     */
+    err = oc12_read_ppa_list(n, dm, psl, nlb);
+    if (err) {
+        return err;
+    }
     for (i = 0; i < nlb; i++) {
         if (!oc12_ppa_in_geometry(ln, psl[i])) {
-            g_free(psl);
             return NVME_INVALID_FIELD | NVME_DNR;
         }
     }
@@ -1065,17 +720,20 @@ static uint16_t oc12_erase_async(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
     err = oc12_check_bad_blocks(ln, ns, req, psl, nlb,
                                 le16_to_cpu(dm->control));
     if (err) {
-        g_free(psl);
         return err;
     }
 
-    oc12_meta_blk_set_erased(ns, ln, psl, nlb);
+    if (n->oc_params.oc12_write_once) {
+        bool multi = (le16_to_cpu(dm->control) & 3) != Oc12PMODE_SNGL;
 
-    req->slba = (uint64_t)psl;
-    oc12_advance_status(n, ns, cmd, req);
-    req->slba = 0;
+        QEMU_LOCK_GUARD(&ln->program_lock);
+        for (i = 0; i < nlb; i++) {
+            oc12_erase_meta(ln, psl[i], multi);
+        }
+    }
 
-    g_free(psl);
+    req->slba = psl[0];
+    oc12_advance_status(n, req, psl, nlb);
     return NVME_SUCCESS;
 }
 
@@ -1174,33 +832,6 @@ static int oc12_init_bbtbl(FemuCtrl *n, NvmeNamespace *ns)
     return ret;
 }
 
-static void oc12_release_locks(FemuCtrl *n)
-{
-    int ret;
-    int i;
-
-    for (i = 0; i < FEMU_MAX_NUM_CHNLS; i++) {
-        ret = pthread_spin_destroy(&n->chnl_locks[i]);
-        assert(ret == 0);
-    }
-}
-
-static int oc12_init_misc(FemuCtrl *n)
-{
-    int ret;
-    int i;
-
-	set_latency(n);
-
-    for (i = 0; i < FEMU_MAX_NUM_CHNLS; i++) {
-        /* FIXME: Can we use PTHREAD_PROCESS_PRIVATE here? */
-        ret = pthread_spin_init(&n->chnl_locks[i], PTHREAD_PROCESS_SHARED);
-        assert(ret == 0);
-    }
-
-    return 0;
-}
-
 static uint64_t *oc12_tl_lun_avail(void *opaque, const NandLoc *loc)
 {
     Oc12Ctrl *ln = ((FemuCtrl *)opaque)->oc12_ctrl;
@@ -1213,22 +844,12 @@ static uint64_t *oc12_tl_ch_avail(void *opaque, uint32_t ch)
     return &((FemuCtrl *)opaque)->oc12_ctrl->ch_avail[ch];
 }
 
-/* pollers time commands in parallel: one channel, bus and LUNs, at a time */
-static void oc12_tl_lock(void *opaque, const NandLoc *loc)
-{
-    pthread_spin_lock(&((FemuCtrl *)opaque)->chnl_locks[loc->ch]);
-}
-
-static void oc12_tl_unlock(void *opaque, const NandLoc *loc)
-{
-    pthread_spin_unlock(&((FemuCtrl *)opaque)->chnl_locks[loc->ch]);
-}
-
 static const NandTimelineOps oc12_timeline_ops = {
+    .bus_grow   = oc_charge_media,
     .ch_avail   = oc12_tl_ch_avail,
     .lun_avail  = oc12_tl_lun_avail,
-    .lock_lun   = oc12_tl_lock,
-    .unlock_lun = oc12_tl_unlock,
+    .lock_lun   = oc_channel_lock,
+    .unlock_lun = oc_channel_unlock,
 };
 
 /* Copy this flash type's page, erase and transfer times into the media. */
@@ -1253,26 +874,17 @@ static void oc12_fill_timing(FemuCtrl *n, NandMediaTiming *t)
  * over the channel and a read's data-out is booked in the window after its
  * array time, with no cap on queued reads; off, the bus costs nothing.
  */
-static void oc12_media_init(FemuCtrl *n)
+static bool oc12_media_init(FemuCtrl *n)
 {
     Oc12Ctrl *ln = n->oc12_ctrl;
     NandMediaConfig cfg = {0};
 
     ln->num_lun = n->oc_params.num_lun;
-    cfg.nchs = n->oc_params.num_ch;
-    cfg.luns_per_ch = n->oc_params.num_lun;
-    cfg.planes_per_lun = 1;
-    cfg.secs_per_page = n->oc_params.secs_per_pg;
     oc12_fill_timing(n, &cfg.timing);
     cfg.policy.use_flat_timing = false;
     cfg.flash_row = n->flash_type;
-    cfg.policy.array_contend = NAND_CONTEND_LUN_ONLY;
-    cfg.policy.channel_mode = n->oc_params.channel_timing ? NAND_CH_STAGED :
-                                                            NAND_CH_OFF;
-    cfg.policy.bus_res_unbounded = true;
     cfg.timeline = &oc12_timeline_ops;
-    cfg.timeline_opaque = n;
-    nand_media_init(&ln->media, &cfg);
+    return oc_media_init(n, &ln->media, &cfg, n->oc_params.channel_timing);
 }
 
 /* Vendor command 0xEE changed the times this mode charges. */
@@ -1319,6 +931,7 @@ static int oc12_init_more(FemuCtrl *n, Error **errp)
     int i;
 
     ln = n->oc12_ctrl = g_malloc0(sizeof(Oc12Ctrl));
+    qemu_mutex_init(&ln->program_lock);
     ppaf = &ln->id_ctrl.ppaf;
     lps = &ln->params;
 
@@ -1341,8 +954,11 @@ static int oc12_init_more(FemuCtrl *n, Error **errp)
         return -1;
     }
 
-    oc12_init_misc(n);
-    oc12_media_init(n);
+    set_latency(n);
+    if (!oc12_media_init(n)) {
+        error_setg(errp, "FEMU ocssd: cannot allocate NAND timing state");
+        return -1;
+    }
 
     for (i = 0; i < n->num_namespaces; i++) {
         ns = &n->namespaces[i];
@@ -1503,7 +1119,6 @@ static void oc12_exit(FemuCtrl *n)
     Oc12Ctrl *ln = n->oc12_ctrl;
     int i;
 
-    oc12_release_locks(n);
     g_clear_pointer(&n->oc12_trace, g_free);
 
     /*
@@ -1533,9 +1148,10 @@ static void oc12_exit(FemuCtrl *n)
         if (ln->meta_buf) {
             femu_mem_release(&n->mem, FEMU_MEM_MEDIA, ln->meta_tbytes);
         }
+        qemu_mutex_destroy(&ln->program_lock);
         g_free(ln->meta_buf);
         ln->meta_buf = NULL;
-        nand_media_destroy(&ln->media);
+        oc_media_exit(n, &ln->media);
     }
     g_free(n->oc12_ctrl);
     n->oc12_ctrl = NULL;
@@ -1555,9 +1171,8 @@ static uint16_t oc12_io_cmd(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
     case NVME_CMD_WRITE:
         return NVME_INVALID_OPCODE | NVME_DNR;
     case OC12_CMD_READ:
-        return oc12_read(n, ns, cmd, req);
     case OC12_CMD_WRITE:
-        return oc12_write(n, ns, cmd, req);
+        return oc12_rw(n, ns, cmd, req);
     case OC12_CMD_ERASE:
         return oc12_erase_async(n, ns, cmd, req);
     default:

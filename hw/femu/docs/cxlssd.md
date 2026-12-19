@@ -8,8 +8,61 @@ The opt-in `femu-cxl-ssd` device subclasses QEMU's CXL Type-3 device. It takes
 an ordinary volatile memory backend, preserving standard decoder translation,
 capacity reporting, CDAT construction, and media-disable checks. It has no
 NVMe controller of its own and changes no existing FEMU mode; a bbssd `femu`
-controller can optionally share its medium (see "NVMe front end"). Migration
-is explicitly blocked because the FTL and cache do not have migration state.
+controller can optionally share its medium (see "NVMe front end"). An
+unlinked device supports opt-in pre-copy migration and cold media transfer.
+
+## Live VM migration
+
+Use `live-migration=on,der=off,cca=off` on both source and destination.
+Put the device directly below a CXL root port. Match the machine, PCI and
+CXL topology, device IDs, RAM backend names, capacity, cache size and
+policy, label configuration, NAND geometry, timings and FTL settings.
+Both `ftl=on` and `ftl=off` work. Use the same FEMU build at both ends.
+Start the destination with `-incoming defer`, issue QMP `migrate-incoming`
+there and then `migrate` on the running source with the same URI. Use
+`query-migrate` at both ends to check completion.
+
+The payload and 128 MiB internal label area use QEMU RAM pre-copy.
+On little-endian hosts the written-sector bitmap also uses pre-copy.
+Stores mark changed pages dirty for the next pass. Use matching device
+versions and host byte order on both endpoints. At switchover the worker
+drains posted DMA and waits for outstanding NAND time with a 100 ms drain budget.
+The final device section carries the FTL, dirty cache entries,
+replacement order, S3-FIFO ghosts, external label data, mailbox, event
+records and counters. Big-endian hosts also send written-sector bits here.
+The root port, host bridge and endpoint restore routing and decoder
+registers. No guest cache flush or decoder setup is
+needed on the destination. Large FTL and external label sections can extend the
+stop time beyond the drain budget.
+
+Disable fast load, tracing and I/O logging first. Finish outstanding
+management work and clear injected errors, maintenance records and poison
+before migration. Switchover fails if the device remains busy or the
+backlog exceeds its drain budget. A linked NVMe controller still blocks
+migration. Direct mappings, CCA, switch topologies and post-copy are
+outside this migration profile. Migration is disabled by default.
+
+## Cold media transfer
+
+1. Quiesce the guest, detach the NVMe peer and stop the VM. Disable fast
+   load and direct mapping ratios. The source must have CCA disabled.
+2. Set the device's QOM property `flush-cache` to true and wait for it to
+   finish. The cache must be empty and posted work must have drained.
+3. Set `checkpoint-save` to a new file name. The operation is synchronous.
+   It writes the full media size plus metadata. An existing file is
+   refused. A failed write can leave an incomplete file.
+4. Transfer the completed file unchanged. Start a fresh device with
+   `checkpoint-in=FILE`, matching capacity, FTL setting, geometry, GC
+   thresholds, NAND timings and LSA setting. Leave the file unchanged
+   during realize. Reconnect any NVMe peer after the device starts.
+
+The little-endian image contains the payload, optional label storage,
+written sectors and, with the FTL enabled, mappings, line lists, erase
+counts and other schema-2 media state. Realize checks the header, SHA-256
+and FTL consistency before copying data to the memory backend. The cache,
+worker timelines, PCI registers, decoder configuration and runtime controls
+start fresh. This is a media checkpoint for a new boot. It does not resume
+a guest or provide automatic persistence after later writes.
 
 ## QEMU integration
 
@@ -1214,8 +1267,8 @@ synchronization have no defined order, as on hardware.
 
 The model state follows these rules:
 
-1. Write, Write Zeroes, Copy (its destination) and Deallocate make each page
-   they cover non-resident before the command completes. Direct mappings are
+1. Write, Write Zeroes, Copy (its destination) and Deallocate evict unpinned
+   pages they cover before the command completes. Direct mappings are
    revoked first, discarding a Cylon dirty sample, and the entry is dropped
    without a writeback: the command already programmed or unmapped the page,
    so a writeback would program it twice or map a deallocated page again.
@@ -1229,9 +1282,8 @@ The model state follows these rules:
 4. A CXL store marks the namespace's written-block bitmap for the bytes it
    covers, and installing a direct mapping marks its whole page, since direct
    stores are invisible. Deallocated-or-unwritten errors (DULBE) and LBA
-   status thus see CXL writes. Setting a direct ratio marks its pages; at link
-   time every block is marked if the medium was already accessed or has a
-   ratio. Stores through a ratio never trap, so a Deallocate leaves the
+   status thus see CXL writes. Setting a direct ratio marks its pages.
+   Stores through a ratio never trap, so a Deallocate leaves the
    ratio-selected pages it covers marked written, and DULBE and Get LBA
    Status report them as written.
 5. NVMe Flush does not flush the cache; the medium is volatile memory.
@@ -1267,6 +1319,16 @@ direct store can be discarded with the entry; both affect only accounting,
 and only for racing guests.
 
 ### Lifetime
+
+A medium with an FTL keeps one written bit per 512-byte sector while
+unlinked (256 KiB per GiB of capacity). A controller that detaches hands
+back the namespace bitmap, including deallocations. Subsequent CXL stores
+and writable direct mappings update the medium bitmap. Ordinary trapped
+reads leave it unchanged. When another controller attaches, a logical
+block counts as written if any sector in it was written. Switching back
+to smaller blocks preserves the full written extent of each larger block.
+The read-only `nvme-link-blocks` property reports the number of blocks
+inherited at the latest attachment.
 
 While linked, `device_del` of the medium fails with "in use by NVMe controller
 <id>". A guest can still remove the medium by powering its root port slot
@@ -1318,7 +1380,7 @@ include a mutation restoring the no-op and demonstrate the missing program.
 
 The caching API's data rings are not implemented; their header fields stay
 zero (see "Caching API").
-Persistent CXL storage, dynamic capacity and migration are outside this
+Persistent CXL memory and dynamic capacity are outside this
 implementation. Guest kernel
 boot/enumeration and long-running workloads require separate system testing.
 

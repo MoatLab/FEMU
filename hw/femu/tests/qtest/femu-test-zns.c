@@ -708,6 +708,39 @@ void femu_test_zns_page_types_plc(void *obj, void *data,
     qobject_unref(rsp);
 }
 
+void femu_test_zns_age(void *obj, void *data, QGuestAllocator *alloc)
+{
+    QFemu *femu = obj;
+    QTestState *qts = femu->dev.bus->qts;
+    FemuCtrlState c = { 0 };
+    const int expected[] = { 50, 200, 350, 650, 50 };
+    uint64_t buf;
+
+    femu_enable(&c, &femu->dev, alloc);
+    femu_create_io_queues(&c);
+    buf = guest_alloc(alloc, FEMU_DATA_SIZE);
+    qtest_memset(qts, buf, 0x3c, FEMU_DATA_SIZE);
+    femu_zns_fill_wordline(&c, buf);
+    for (unsigned i = 0; i < ARRAY_SIZE(expected); i++) {
+        int64_t ms;
+
+        if (i == 1 || i == 3) {
+            qtest_clock_step(qts, (i == 1 ? 10LL : 50LL) * 1000000000);
+        } else if (i == 4) {
+            g_assert_cmpint(femu_zone_action(&c, 0, FEMU_ZONE_ACTION_RESET),
+                            ==, NVME_SUCCESS);
+            femu_zns_fill_wordline(&c, buf);
+        }
+        ms = femu_zns_read_ms(&c, 0, buf);
+        g_test_message("read %u: %" PRId64 " ms", i, ms);
+        g_assert_cmpint(ms, >=, expected[i] - 1);
+        g_assert_cmpint(ms, <, expected[i] + 90);
+    }
+    guest_free(alloc, buf);
+    femu_queue_free(&c, &c.io);
+    femu_disable(&c);
+}
+
 void femu_test_zns_ecc(void *obj, void *data, QGuestAllocator *alloc)
 {
     QFemu *femu = obj;
@@ -724,7 +757,7 @@ void femu_test_zns_ecc(void *obj, void *data, QGuestAllocator *alloc)
     femu_zns_fill_wordline(&c, buf);
     before = femu_zns_read_ms(&c, 0, buf);
 
-    for (i = 0; i < 760; i++) {
+    for (i = 0; i < (data ? 0 : 760); i++) {
         g_assert_cmpint(femu_zone_action(&c, 0, FEMU_ZONE_ACTION_RESET), ==,
                         NVME_SUCCESS);
         g_assert_cmpint(FEMU_SC(femu_rw(&c, NVME_CMD_WRITE, 0, buf)), ==,
@@ -734,10 +767,10 @@ void femu_test_zns_ecc(void *obj, void *data, QGuestAllocator *alloc)
                     NVME_SUCCESS);
     femu_zns_fill_wordline(&c, buf);
     after = femu_zns_read_ms(&c, 0, buf);
-    g_test_message("ECC: read %" PRId64 " ms new, %" PRId64
-                   " ms after 760 resets", before, after);
-    g_assert_cmpint(before, >=, 50);
-    g_assert_cmpint(before, <, 110);
+    g_test_message("read %" PRId64 " ms new, %" PRId64
+                   " ms after %d resets", before, after, i + 1);
+    g_assert_cmpint(before, >=, data ? 125 : 50);
+    g_assert_cmpint(before, <, data ? 185 : 110);
     g_assert_cmpint(after, >=, 200);
     g_assert_cmpint(after, <, 260);
 
@@ -1238,11 +1271,15 @@ void femu_test_zns_finish_flush(void *obj, void *data,
         g_test_message("page-overruns %" PRId64,
                        qdict_get_int(ns, "page-overruns"));
         g_assert_cmpint(qdict_get_int(ns, "page-overruns"), ==, 63);
+        g_assert_cmpint(qdict_get_int(ns, "padding-bytes"), ==,
+                        256 * 12 * 1024);
         qobject_unref(rsp);
         g_assert_cmpint(femu_zone_action(&c, zsze, NVME_ZONE_ACTION_FINISH),
                         ==, NVME_SUCCESS);
         ns = femu_query_ns(qts, "'kind':'zones','limit':1", &rsp);
         g_assert_cmpint(qdict_get_int(ns, "page-overruns"), ==, 64);
+        g_assert_cmpint(qdict_get_int(ns, "padding-bytes"), ==,
+                        256 * 12 * 1024);
         qobject_unref(rsp);
         for (int i = 0; i < 160; i += 31) {
             g_assert_cmpint(FEMU_SC(femu_rw(&c, NVME_CMD_READ, i * lpb,
@@ -1985,6 +2022,32 @@ void femu_test_zns_rzr(void *obj, void *data, QGuestAllocator *alloc)
             set = k;
         } else if (clear < 0) {
             clear = k;
+            if (data) {
+                int64_t ms;
+                uint8_t wear = 0;
+
+                /* SMART sees one refreshed plane before any more data I/O. */
+                for (int i = 0; i < 100 && !wear; i++) {
+                    uint16_t sc = femu_get_log(&c, NVME_LOG_SMART_INFO,
+                                               page, 512, 0);
+
+                    g_assert_cmpint(FEMU_SC(sc), ==, NVME_SUCCESS);
+                    wear = qtest_readb(qts, page + 5);
+                    if (!wear) {
+                        g_usleep(1000);
+                    }
+                }
+                g_assert_cmpuint(wear, ==, 100 / 64);
+                qtest_memset(qts, buf, 0, FEMU_DATA_SIZE);
+                ms = femu_zns_read_ms(&c, 0, buf);
+                g_test_message("read during refresh: %" PRId64 " ms", ms);
+                g_assert_cmpint(ms, >=, 480);
+                g_assert_cmphex(qtest_readb(qts, buf), ==, 0x5a);
+                ms = femu_zns_read_ms(&c, 0, buf);
+                g_test_message("read after refresh: %" PRId64 " ms", ms);
+                g_assert_cmpint(ms, >=, 199);
+                g_assert_cmpint(ms, <, 290);
+            }
         } else {
             again = k;
             break;
@@ -2422,13 +2485,18 @@ void femu_test_zone_open_limits(void *obj, void *data,
     g_assert_cmpint(zs[0], ==, FEMU_ZS_IMP_OPEN);
     g_assert_cmpint(zs[1], ==, FEMU_ZS_IMP_OPEN);
 
-    /* explicitly opening zone 2 closes one of them */
+    /* Refresh zone 0, then reject a write at the old pointer of zone 1. */
+    g_assert_cmpint(femu_rw(&c, NVME_CMD_ZONE_APPEND, 0, buf), ==,
+                    NVME_SUCCESS);
+    g_assert_cmpint(femu_rw(&c, NVME_CMD_WRITE, zsze, buf), !=, NVME_SUCCESS);
+
+    /* Explicitly opening zone 2 closes the least recent or the oldest. */
     g_assert_cmpint(femu_zone_action(&c, 2 * zsze, FEMU_ZONE_ACTION_OPEN), ==,
                     NVME_SUCCESS);
     femu_zone_states(&c, buf, zs, &zsze);
     g_assert_cmpint(zs[2], ==, FEMU_ZS_EXP_OPEN);
-    g_assert_cmpint((zs[0] == FEMU_ZS_CLOSED) + (zs[1] == FEMU_ZS_CLOSED), ==,
-                    1);
+    g_assert_cmpint(zs[data ? 1 : 0], ==, FEMU_ZS_CLOSED);
+    g_assert_cmpint(zs[data ? 0 : 1], ==, FEMU_ZS_IMP_OPEN);
 
     /* two closed zones and one open do not fit in two: nothing changes */
     g_assert_cmpint(femu_zone_action(&c, zs[0] == FEMU_ZS_CLOSED ? zsze : 0,
@@ -3165,6 +3233,8 @@ void femu_test_zns_write_errors(void *obj, void *data, QGuestAllocator *alloc)
     QFemu *femu = obj;
     FemuCtrlState c = { 0 };
     QTestState *qts = femu->dev.bus->qts;
+    bool cross = data != NULL;
+    NvmeRwCmd read = { 0 };
     NvmeRwCmd zero = { 0 };
     uint64_t mem = guest_alloc(alloc, 3 * 4096);
     uint64_t buf = QEMU_ALIGN_UP(mem, 4096);
@@ -3238,6 +3308,23 @@ void femu_test_zns_write_errors(void *obj, void *data, QGuestAllocator *alloc)
                     NVME_ZONE_FULL);
     femu_zns_unchanged(&c, buf, report);
     femu_zns_check_page(&c, buf, 4088, 0x58);
+
+    /* A Read can cross the boundary only if Identify advertises RAZB. */
+    g_assert_cmphex(femu_identify(&c, 1, NVME_ID_CNS_CS_NS,
+                                  FEMU_CSI_ZONED << 24, buf), ==, NVME_SUCCESS);
+    g_assert_cmpuint(qtest_readw(qts, buf + 2) & 1, ==, cross);
+    read.opcode = NVME_CMD_READ;
+    read.nsid = cpu_to_le32(1);
+    read.slba = cpu_to_le64(4088);
+    read.nlb = cpu_to_le16(15);
+    read.dptr.prp1 = cpu_to_le64(buf);
+    read.dptr.prp2 = cpu_to_le64(buf + 4096);
+    qtest_memset(qts, buf, 0xbd, 8192);
+    g_assert_cmphex(femu_io(&c, (NvmeCmd *)&read), ==,
+                    cross ? NVME_SUCCESS : NVME_ZONE_BOUNDARY_ERROR);
+    femu_g1_all(qts, buf, 4096, cross ? 0x58 : 0xbd);
+    femu_g1_all(qts, buf + 4096, 4096, cross ? 0x76 : 0xbd);
+    femu_zns_unchanged(&c, buf, report);
 
     guest_free(alloc, mem);
     femu_queue_free(&c, &c.io);
@@ -3996,6 +4083,110 @@ void femu_test_zone_recovery(void *obj, void *data, QGuestAllocator *alloc)
     guest_free(alloc, buf);
     femu_queue_free(&c, &c.io);
     femu_disable(&c);
+}
+
+/*
+ * Two pollers try to open different empty zones with one resource left.
+ * Match completions by CID on their common CQ. Either SQ may win.
+ */
+void femu_test_zone_contend(void *obj, void *data, QGuestAllocator *alloc)
+{
+    enum { ZSIZE = 4096, ANCHOR = 2 * ZSIZE };
+    QFemu *f = obj;
+    QTestState *qts = f->dev.bus->qts;
+    FemuCtrlState c = { 0 };
+    FemuQueue sq2;
+    FemuQueue *sq[] = { &c.io, &sq2 };
+    bool active = GPOINTER_TO_UINT(data);
+    uint16_t limit = active ? FEMU_TOO_MANY_ACTIVE : FEMU_TOO_MANY_OPEN;
+    uint64_t eis = guest_alloc(alloc, 4096);
+    uint64_t buf = guest_alloc(alloc, 4096);
+
+    femu_enable_csi(&c, &f->dev, alloc);
+    femu_create_shared_io(&c, &sq2, eis);
+    g_assert_cmpuint(c.db_stride, ==, 0);
+    if (active) {
+        /* Hold an active resource without using either open slot. */
+        qtest_memset(qts, buf, 0x53, 4096);
+        g_assert_cmphex(femu_rw(&c, NVME_CMD_WRITE, ANCHOR, buf), ==,
+                        NVME_SUCCESS);
+        g_assert_cmphex(femu_zone_action(&c, ANCHOR, NVME_ZONE_ACTION_CLOSE),
+                        ==, NVME_SUCCESS);
+    }
+
+    for (unsigned round = 0; round < FEMU_QSIZE; round++) {
+        FemuZoneDesc zd[FEMU_ZQ_MAX_ZONES];
+        uint32_t db[3];
+        uint16_t first = c.cid;
+        uint16_t status[2] = { UINT16_MAX, UINT16_MAX };
+        NvmeCmd cmd[2] = { 0 };
+        uint16_t retry;
+        unsigned winner;
+        uint32_t start[2] = { (round % 2) * ZSIZE, (1 - round % 2) * ZSIZE };
+
+        for (unsigned i = 0; i < 2; i++) {
+            cmd[i].opcode = NVME_CMD_ZONE_MGMT_SEND;
+            cmd[i].nsid = cpu_to_le32(1);
+            cmd[i].cdw10 = cpu_to_le32(start[i]);
+            cmd[i].cdw13 = cpu_to_le32(NVME_ZONE_ACTION_OPEN);
+            femu_stage_cmd(&c, sq[i], &cmd[i]);
+        }
+        /* Publish both tails in one guest write, preserving CQ1's head. */
+        db[0] = cpu_to_le32(c.io.sq_tail);
+        db[1] = cpu_to_le32(c.io.cq_head);
+        db[2] = cpu_to_le32(sq2.sq_tail);
+        qtest_memwrite(qts, c.dbs_addr + femu_sq_doorbell(&c, 1) - 0x1000,
+                       db, sizeof(db));
+        for (unsigned i = 0; i < 2; i++) {
+            uint64_t slot = c.io.cq_addr + c.io.cq_head * sizeof(NvmeCqe);
+            uint16_t cid;
+            uint16_t sc = FEMU_SC(femu_complete(&c, &c.io, &cid, NULL));
+            unsigned idx = cid - first;
+
+            g_assert_cmpuint(idx, <, 2);
+            g_assert_cmphex(status[idx], ==, UINT16_MAX);
+            /* Neither slot can be reused until the next submission. */
+            g_assert_cmpuint(qtest_readw(qts, slot + offsetof(NvmeCqe, sq_id)),
+                             ==, sq[idx]->qid);
+            status[idx] = sc;
+        }
+        winner = status[0] == NVME_SUCCESS ? 0 : 1;
+        g_assert_cmphex(status[winner], ==, NVME_SUCCESS);
+        g_assert_cmphex(status[1 - winner], ==, limit);
+        g_assert_cmpuint(femu_zone_report_all(&c, buf, 1, zd), ==, 16);
+        for (unsigned i = 0; i < 2; i++) {
+            FemuZoneDesc *zone = &zd[start[i] / ZSIZE];
+
+            g_assert_cmpuint(zone->zs, ==, i == winner ?
+                             NVME_ZONE_STATE_EXPLICITLY_OPEN :
+                             NVME_ZONE_STATE_EMPTY);
+            g_assert_cmpuint(zone->wp, ==, start[i]);
+        }
+        if (active) {
+            g_assert_cmpuint(zd[2].zs, ==, NVME_ZONE_STATE_CLOSED);
+            g_assert_cmpuint(zd[2].wp, ==, ANCHOR + 8);
+        }
+        g_assert_cmphex(femu_zone_action(&c, start[winner],
+                                        NVME_ZONE_ACTION_RESET), ==,
+                        NVME_SUCCESS);
+        /* Retry the refused Open on its original SQ after freeing a slot. */
+        femu_submit(&c, sq[1 - winner], &cmd[1 - winner]);
+        g_assert_cmphex(femu_complete(&c, &c.io, &retry, NULL), ==,
+                        NVME_SUCCESS);
+        g_assert_cmpuint(retry, ==, le16_to_cpu(cmd[1 - winner].cid));
+        g_assert_cmphex(femu_zone_action(&c, start[1 - winner],
+                                        NVME_ZONE_ACTION_RESET), ==,
+                        NVME_SUCCESS);
+    }
+    if (active) {
+        femu_zns_check_page(&c, buf, ANCHOR, 0x53);
+    }
+    femu_disable(&c);
+    femu_queue_free(&c, &sq2);
+    femu_queue_free(&c, &c.io);
+    guest_free(alloc, c.dbs_addr);
+    guest_free(alloc, eis);
+    guest_free(alloc, buf);
 }
 
 #define FEMU_ZRWA_SZ    128

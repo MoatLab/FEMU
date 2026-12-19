@@ -842,10 +842,9 @@ static uint64_t phase_overlaps(void)
 static uint32_t history(const NandMedia *m, uint64_t t)
 {
     const NandBusResList *l = &m->bus_res[0];
-    const NandBusRes *r = l->grown ? l->grown : l->r;
     uint32_t k = 0;
 
-    while (k < (uint32_t)l->n && r[k].end <= t) {
+    while (k < (uint32_t)l->n && nand_bus_window(l, k)->end <= t) {
         k++;
     }
     return k;
@@ -966,8 +965,8 @@ static void test_bus_history(void)
                 uint32_t k = history(&m, high);
                 uint64_t want = l->low;
 
-                if (k > c && l->grown[k - c / 2 - 1].end > want) {
-                    want = l->grown[k - c / 2 - 1].end;
+                if (k > c && nand_bus_window(l, k - c / 2 - 1)->end > want) {
+                    want = nand_bus_window(l, k - c / 2 - 1)->end;
                 }
                 at_cap |= k == c;
                 past_cap |= k == c + 1;
@@ -1913,12 +1912,11 @@ static uint64_t legacy_run(bool staged, bool suspend, bool unbounded,
     if (m.bus_res) {
         for (int ch = 0; ch < T_CHS; ch++) {
             const NandBusResList *l = &m.bus_res[ch];
-            const NandBusRes *r = l->grown ? l->grown : l->r;
 
             h = fnv(h, (uint64_t)l->n);
             for (int i = 0; i < l->n; i++) {
-                h = fnv(h, r[i].start);
-                h = fnv(h, r[i].end);
+                h = fnv(h, nand_bus_window(l, i)->start);
+                h = fnv(h, nand_bus_window(l, i)->end);
             }
         }
     }

@@ -70,7 +70,7 @@ expands it to:
 
 Properties: [OCSSD](../reference/properties.md#ocssd-open-channel). The
 BlackBox geometry and timing properties do not apply, except `ch_xfer_lat`
-with `oc12_channel_timing`.
+with `oc12_channel_timing` or `oc20_channel_timing`.
 
 ### Geometry
 
@@ -84,13 +84,20 @@ with `oc12_channel_timing`.
 - `lsec_size` and `lmetasize`: sector and out-of-band metadata size for 1.2.
   2.0 always uses 4096-byte sectors with 16 bytes of metadata.
 - `devsz_mb` sets the capacity, and with it the number of blocks per LUN.
+  Version 2.0 needs at least one chunk per unit at 4096 bytes per sector.
+  With the default geometry this takes 256 MiB. For 64 MiB use
+  `lpgs_per_blk=64`.
 
 ### Timing
 
 Read, program and erase times come from the `flash_type` table: 1 SLC,
 2 MLC (the default), 3 TLC or 4 QLC. Open-Channel 1.2 also charges channel
 transfer time when `oc12_channel_timing=on`, using `ch_xfer_lat` per page or
-the table value when it is 0. Open-Channel 2.0 charges no channel time.
+the table value when it is 0. Open-Channel 2.0 offers the same
+model with `oc20_channel_timing=on`. Both switches default to off.
+For example, with `lsecs_per_pg=4,ch_xfer_lat=40000`, a one-sector
+transfer takes 10 microseconds. Units in the same group share that bus.
+Enabling channel timing also splits runs at NAND page boundaries.
 Open-Channel 2.0 charges the lower page time by default. With
 `oc20_page_types=on` each chip operation takes the time of its page type,
 and a run of sectors splits at each NAND page. A page spans `lsecs_per_pg`

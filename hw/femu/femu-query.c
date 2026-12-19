@@ -24,6 +24,7 @@
 #include "bbssd/ftl.h"
 #include "kvssd/kvssd.h"
 #include "femu-query.h"
+#include "femu-writes.h"
 
 /* How long the FTL thread may take to pick a request up. */
 #define FEMU_QUERY_TIMEOUT_NS   (5 * NANOSECONDS_PER_SECOND)
@@ -579,6 +580,21 @@ static FemuDieInfo *femu_query_die(const FemuQueryNs *q, uint32_t idx,
     di->waits = d->waits;
     di->wait_ns = d->wait_ns;
     di->array_ns = d->array_ns;
+    if (q->die_tau_ns) {
+        uint64_t base = (uint64_t)q->die_ambient_k * 1000;
+        uint64_t rise = nand_die_rise_uk(d, q->die_now_ns, q->die_tau_ns);
+        __uint128_t power = d->array_ns ?
+            (__uint128_t)d->energy_nj * 1000000 / d->array_ns : 0;
+
+        di->has_energy_nj = true;
+        di->energy_nj = d->energy_nj;
+        di->has_active_power_uw = true;
+        di->active_power_uw = MIN(power, UINT64_MAX);
+        di->has_temperature_mk = true;
+        di->temperature_mk = base + rise / 1000;
+        di->has_peak_mk = true;
+        di->peak_mk = base + d->peak_uk / 1000;
+    }
     return di;
 }
 
@@ -795,9 +811,9 @@ static FemuNamespaceInfo *femu_query_ns_info(FemuQueryNs *q, bool lines)
         pc->block_erases = q->precon_erases;
         /* the same ratio as counters.waf, from the saved components */
         pc->waf = q->precon_host ?
-                  (double)(q->precon_nand + q->precon_gc + q->precon_map +
-                           q->precon_pad + q->precon_parity) /
-                  q->precon_host : 0;
+            (double)femu_media_pages(q->precon_nand, q->precon_gc,
+                                     q->precon_map, q->precon_pad,
+                                     q->precon_parity) / q->precon_host : 0;
         pc->elapsed_ms = q->precon_ms;
         info->precondition = pc;
     }
@@ -852,9 +868,9 @@ static FemuNamespaceInfo *femu_query_ns_info(FemuQueryNs *q, bool lines)
     }
     if (q->host_pages) {
         ctr->has_waf = true;
-        ctr->waf = ((double)q->nand_pages + (double)q->gc_pages +
-                    (double)q->map_pages + (double)q->pad_pages +
-                    (double)q->parity_pages) / (double)q->host_pages;
+        ctr->waf = (double)femu_media_pages(q->nand_pages, q->gc_pages,
+                                            q->map_pages, q->pad_pages,
+                                            q->parity_pages) / q->host_pages;
     }
     info->counters = ctr;
     if (q->shared_nsid) {
@@ -869,8 +885,9 @@ static FemuNamespaceInfo *femu_query_ns_info(FemuQueryNs *q, bool lines)
         nc->gc_write_pages = q->ns_gc_pages;
         if (q->ns_host_pages) {
             nc->has_waf = true;
-            nc->waf = ((double)q->ns_nand_pages + (double)q->ns_gc_pages) /
-                      (double)q->ns_host_pages;
+            nc->waf = (double)femu_media_pages(q->ns_nand_pages,
+                                               q->ns_gc_pages, 0, 0, 0) /
+                      q->ns_host_pages;
         }
         info->namespace_counters = nc;
     }
@@ -961,6 +978,8 @@ static FemuNamespaceInfo *femu_query_ns_info(FemuQueryNs *q, bool lines)
             FemuLineInfo *li = g_new0(FemuLineInfo, 1);
 
             li->id = q->lines[i].id;
+            li->has_cell_bits = q->lines[i].cell_bits != 0;
+            li->cell_bits = q->lines[i].cell_bits;
             li->state = q->lines[i].state;
             li->vpc = q->lines[i].vpc;
             li->ipc = q->lines[i].ipc;
@@ -992,6 +1011,7 @@ static FemuNamespaceInfo *femu_query_zoned_info(FemuQueryZoned *q)
     info->zone_capacity = q->zone_cap;
     info->max_open = q->max_open;
     info->max_active = q->max_active;
+    info->padding_bytes = q->padding_bytes;
     info->page_overruns = q->page_overruns;
 
     cnt->empty = q->counts[FEMU_ZONE_STATE_EMPTY];
@@ -1245,6 +1265,15 @@ static void femu_query_stage_copy(FemuStageSet *set, FemuStageSet *out)
         seq = seqlock_read_begin(&set->seq);
         femu_query_stage_load(set, out);
     } while (seqlock_read_retry(&set->seq, seq));
+}
+
+void qmp_femu_reload_nand(const char *path, const char *file, Error **errp)
+{
+    FemuCtrl *n = femu_query_find(path, errp);
+
+    if (n) {
+        femu_reload_nand(n, file, errp);
+    }
 }
 
 void qmp_femu_save_data(const char *path, const char *file,

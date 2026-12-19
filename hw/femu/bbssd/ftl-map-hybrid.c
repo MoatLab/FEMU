@@ -327,19 +327,6 @@ static void femu_map_hybrid_gc_relocate_commit(struct ssd *ssd, uint64_t lpn,
     set_rmap_ent(ssd, lpn, new_ppa);
 }
 
-/* Trim changes logical validity, not the number of programmed log slots. */
-static void femu_map_hybrid_trim(struct ssd *ssd, uint64_t lpn)
-{
-    struct ppa old = get_maptbl_ent(ssd, lpn);
-
-    if (mapped_ppa(&old)) {
-        mark_page_invalid(ssd, &old);
-        set_rmap_ent(ssd, INVALID_LPN, &old);
-        old.ppa = UNMAPPED_PPA;
-        set_maptbl_ent(ssd, lpn, &old);
-    }
-}
-
 static void femu_map_hybrid_exit(struct ssd *ssd)
 {
     struct femu_map_hybrid *h = ssd->map_priv;
@@ -368,7 +355,6 @@ const struct femu_mapping_ops femu_mapping_hybrid_ops = {
     .needs_reclaim      = femu_map_hybrid_needs_reclaim,
     .reclaim            = femu_map_hybrid_reclaim,
     .gc_relocate_commit = femu_map_hybrid_gc_relocate_commit,
-    .trim               = femu_map_hybrid_trim,
 };
 
 /* Add only hybrid costs; physical line GC is accounted separately. */

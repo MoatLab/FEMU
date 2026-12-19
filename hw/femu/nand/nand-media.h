@@ -243,9 +243,30 @@ typedef struct NandTimelineOps {
     /* optional, as bus_phase, for each CA bus phase (policy.ca_separate) */
     void      (*ca_phase)(void *opaque, uint32_t ch, uint64_t start,
                           uint64_t end);
+    /* A shared bus owner serializes reservations from independent FTLs. */
+    void      (*lock_channel)(void *opaque, uint32_t ch);
+    void      (*unlock_channel)(void *opaque, uint32_t ch);
+    /* Optional charge for additional bus storage, under the channel lock. */
+    void      (*bus_grow)(void *opaque, uint64_t bytes);
 } NandTimelineOps;
 
 typedef struct NandMediaConfig {
+    /* Optional array-time slopes. The controller owns the temperature. */
+    const uint16_t *temperature_k;
+    uint32_t channel_mw;
+    uint16_t channel_hot_k;
+    uint64_t die_tau_ns;
+    uint32_t die_r;
+    uint16_t die_ambient_k;
+    uint32_t die_energy_nj[NAND_MEDIA_COPYBACK + 1];
+    uint32_t temp_ppm_per_k;
+    uint32_t block_ppm;
+    uint32_t suspend_floor_ns;
+    uint32_t jitter_ppm;
+    uint32_t tail_ppm;
+    uint32_t tail_pct;
+    uint32_t timing_seed;
+    uint32_t wear_ppm_per_pe;
     uint32_t nchs;
     uint32_t luns_per_ch;
     uint32_t planes_per_lun;
@@ -255,6 +276,8 @@ typedef struct NandMediaConfig {
     NandMediaPolicy  policy;
     const NandTimelineOps *timeline;
     void                  *timeline_opaque;
+    /* Optional owner of the channel timelines and reservation lists. */
+    struct NandMedia      *shared_bus;
 } NandMediaConfig;
 
 /*
@@ -283,15 +306,14 @@ typedef struct NandBusRes {
 } NandBusRes;
 
 typedef struct NandBusResList {
-    NandBusRes r[NAND_BUS_RES_MAX];
+    NandBusRes *base; /* allocation or fixed channel slice */
+    uint32_t head;    /* first live window in the circular array */
     int n;
-    /* policy.bus_res_unbounded: the windows live here instead of in r[] */
-    NandBusRes *grown;
     int cap;
     /*
-     * ONFI ordering only. @high is the latest op start time seen on the
-     * channel. No phase of a later op starts before @low, and @low never
-     * falls, so windows that end at or before it can go. A bounded list
+     * No later bus phase may start before @low. Ordinary staged timing
+     * advances it to the last pruned end. With ONFI ordering @high is
+     * the latest op start time seen on the channel. A bounded list
      * keeps @low at @high. A grown list raises @low only when more than
      * @hist_cap windows end at or before @high, so an older op can still
      * use an idle gap before @high.
@@ -299,7 +321,14 @@ typedef struct NandBusResList {
     uint64_t high;
     uint64_t low;
     uint32_t hist_cap;
+    bool growable; /* a separate allocation for this channel's windows */
 } NandBusResList;
+
+/* Capacity starts at NAND_BUS_RES_MAX and doubles on growth. */
+static inline NandBusRes *nand_bus_window(const NandBusResList *l, uint32_t i)
+{
+    return &l->base[(l->head + i) & (l->cap - 1)];
+}
 
 /*
  * What occupies an array position, which the busy-until timelines do not say:
@@ -342,7 +371,14 @@ typedef struct NandDieStat {
     uint64_t waits;
     uint64_t wait_ns;
     uint64_t array_ns;
+    uint64_t energy_nj;
+    uint64_t end_ns;
+    uint64_t rise_uk;
+    uint64_t peak_uk;
+    uint64_t channel_ready; /* first die of each channel owns its budget */
 } NandDieStat;
+
+uint64_t nand_die_rise_uk(const NandDieStat *d, uint64_t now, uint64_t tau);
 
 typedef struct NandMedia {
     NandMediaConfig cfg;
@@ -414,9 +450,10 @@ void nand_media_idle(NandMedia *m);
  * priority. Returns -1 when out of memory.
  */
 int nand_media_track(NandMedia *m);
+uint64_t nand_media_owner_bytes(const NandMedia *m);
 /* the owner of the LUN word of @loc (@plane < 0) or of plane @plane */
 uint8_t nand_media_owner(const NandMedia *m, const NandLoc *loc, int plane);
-/* the bytes the media holds now: bus window lists and suspend state */
+/* the bytes the media holds now: bus lists, suspend state and owners */
 uint64_t nand_media_bytes(const NandMedia *m);
 uint64_t nand_media_cfg_bytes(const NandMediaConfig *cfg);
 

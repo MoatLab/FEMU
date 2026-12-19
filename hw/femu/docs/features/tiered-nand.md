@@ -1,4 +1,48 @@
-# Tiered NAND: a pSLC pool in front of dense NAND
+# Tiered NAND
+
+## Mixed physical NAND
+
+Use `nand_tiers` on a BlackBox SSD to model two to four native NAND
+types in one FTL. For example, this controller has 256 blocks per plane
+and directs overwrites toward the lower density media.
+
+<!-- femu-example: tiered-nand-native -->
+```
+-device femu,femu_mode=1,devsz_mb=1024,blks_per_pl=256,nand_tiers=slc:16+mlc:32+tlc:80+qlc:128,hot_cold_sep=on
+```
+
+List positive counts in increasing density order. Their sum must be
+`blks_per_pl`. Each count is a number of physical lines. Each line
+spans the same block index on every plane and keeps its type across
+erasure. Here lines 0–15 are SLC, 16–47 MLC, 48–127 TLC and 128–255
+QLC. All have `pgs_per_blk` native pages per block. No pages are
+reserved for folding. The model keeps the channel and die geometry
+common across types.
+
+With `hot_cold_sep=on`, the existing hot classifier sends rewrites to
+the lowest density available. Set `hot_window_lines` to restrict this
+to recent rewrites. Cold writes prefer the highest density available.
+Without separation the ordinary data pointer starts at the lowest
+density. A separate GC pointer (`gc_frontier=on`) prefers high density.
+A pointer keeps its line until rollover. At allocation time, empty
+tiers are skipped in preference order. Reclaimed lines return to the
+tail of their type's free list. Idle time alone does not move data.
+
+Use `query-femu` with `kind=lines` to see each line's `cell-bits`,
+valid pages and erase counts. The physical type selects the page
+pairing, read, program and erase timing tables. A GC copy between
+types goes through the controller. The default SMART erase budget
+sums the native ratings of all blocks. Explicit `pe_cycles_rated` or
+per-block wear limits retain their usual precedence. When using
+`persist_ftl`, restore with the same line counts. The existing
+checkpoint restrictions on open write pointers still apply.
+
+Use up to 512 pages per block and independent BBSSD media. Omit
+`namespace_modes`, FDP, shared namespaces, CXL-linked storage,
+`nand_cell_type`, `nand_profile`, `tier_mode`, `wl_spread` and
+`spare_lines`. The pSLC model below is a separate configuration.
+
+## A pSLC pool in front of dense NAND
 
 Many TLC and QLC SSDs write host data to a fast cache first. The cache is
 ordinary NAND that the drive programs with one bit per NAND unit (pSLC).
@@ -86,6 +130,7 @@ pool takes 4 lines.
 | `tier_pslc_erase_ns` | `3500000` | pSLC block erase time in ns |
 | `tier_pslc_pe_cycles` | `0` | pSLC erase rating; 0 is 30 times the dense rating |
 | `tier_max_mb` | `0` | `dynamic`: cap of the borrowed lines in MiB; 0 sets no cap |
+| `tier_adaptive` | `off` | adapt dynamic borrowing to changes in mapped pages |
 | `tier_shrink_pct` | `50` | `dynamic`: fill in % where the pool starts to shrink |
 | `tier_idle_ms` | `0` | quiet time in ms before an idle fold; 0 turns idle folds off |
 | `tier_lazy_pct` | `0` | idle folds: 0 folds every closed line; else only while use is above this % |
@@ -125,6 +170,14 @@ The number of borrowed lines the pool may hold falls as the device fills:
   after it fills.
 - When the pool has no line and may borrow none, the end of the request
   folds the oldest pool line, as in a static pool.
+
+With `tier_adaptive=on`, the dynamic pool starts with a target of one
+borrowed line. After each line of host page programs, a net increase in
+mapped pages of 75% of the window or less raises the target by one line.
+Growth of at least 87.5% lowers it by one, down to one. Overwrites and
+trims therefore favor caching, while sustained new writes conserve dense
+space. The smaller of the target and the fill allowance applies. Static
+lines and the dense reserves remain unchanged.
 
 FEMU borrows a line only when three rules hold:
 

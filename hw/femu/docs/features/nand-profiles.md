@@ -56,7 +56,7 @@ source.read_ns = Example datasheet rev 2, Table 12; tR max at 25 C
   the key.
 
 `query-femu` lists the seven values in `nand-profile-values`, in the
-order of their lines. Each entry holds the value realize used, its line,
+order of their lines. Each entry holds the active value, its line,
 and its source when the file has one. A time reads in canonical form:
 `0040000` reads `40000`. Realize keeps a copy, so a later change to the
 file does not change the reply.
@@ -66,6 +66,28 @@ file does not change the reply.
  file line 7: source.read_ns = Table 12       "line": 6, "source-line": 7,
                                               "source": "Table 12"}
 ```
+
+## Changing timing during a run
+
+Start with `nand_profile` and issue `femu-reload-nand` over QMP. Omit
+`file` to reread the current profile or supply a new one. Omit `path`
+when the machine has one FEMU controller.
+
+```json
+{"execute":"femu-reload-nand","arguments":{"path":"/machine/peripheral/femu0","file":"next.nprof"}}
+```
+
+The new profile must keep the NAND type and the channel model. A staged
+bus has at least one nonzero bus phase. Any of the six times can change
+within that constraint. FEMU parses the whole file before pausing I/O.
+A failed reload leaves all namespaces and the current file selection
+unchanged.
+
+The update takes effect at the next media booking on every namespace.
+Requests already booked finish at their original times. Die and channel
+reservations, data, mappings, wear and open zones survive. ZNS still
+multiplies page program time by wordline width and recalculates its SLC
+timing cap. `query-femu` reports the new profile and effective times.
 
 ## Rules
 

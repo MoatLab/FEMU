@@ -122,9 +122,9 @@ namespace; see the [BlackBox guide](blackbox.md#configuration).
   configurations still start. They have no effect, and a value other than
   the default prints a warning at realize.
 
-A copy from the namespace into device memory costs one `pg_rd_lat`,
-whatever its size, when any page of the range has been written, and nothing
-otherwise. See the
+A copy from the namespace into device memory uses the FTL read path.
+The time depends on the mapped pages, cache hits, and how many reads can
+run in parallel across LUNs and channels. See the
 [timing model](../concepts/timing-model.md#kv-and-csd).
 
 ### Program types

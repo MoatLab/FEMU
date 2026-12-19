@@ -225,7 +225,8 @@ inside writes.
 - `greedy` (the default): the line with the fewest valid pages.
 - `random`: a random line among the GC candidates.
 - `cost-benefit`: the line with the largest age x (1 - u) / 2u, where u is
-  the share of valid pages.
+  the share of valid pages. Background passes rank only lines that meet
+  the invalid-page threshold. Forced passes consider all candidates.
 - `fifo`: the oldest closed line.
 - `d-choice`: samples 4 candidate lines at random (a line can be drawn
   twice) and takes the one with the fewest valid pages.

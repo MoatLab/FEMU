@@ -370,7 +370,7 @@ uint16_t femu_pi_transfer(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
         g_autofree uint8_t *buf = g_malloc(len);
 
         if (!to_host) {
-            status = dma_write_cmd(n, cmd, buf, len);
+            status = dma_write_cmd_exact(n, cmd, buf, len);
             if (status) {
                 return status;
             }
@@ -384,7 +384,8 @@ uint16_t femu_pi_transfer(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
                 memcpy(meta + i * ms, buf + (size_t)i * unit + ds, ms);
             }
         }
-        return to_host ? dma_read_cmd(n, cmd, buf, len) : NVME_SUCCESS;
+        return to_host ? dma_read_cmd_exact(n, cmd, buf, len) :
+                         NVME_SUCCESS;
     }
     if (ms && (cmd->psdt == NVME_PSDT_SGL_MPTR_SGL || (mptr & 3) ||
                mptr > UINT64_MAX - (uint64_t)nlb * ms)) {
@@ -394,8 +395,8 @@ uint16_t femu_pi_transfer(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
         femu_dma_read(n, mptr, meta, (size_t)nlb * ms)) {
         return NVME_DATA_TRAS_ERROR | NVME_DNR;
     }
-    status = to_host ? dma_read_cmd(n, cmd, data, len) :
-                       dma_write_cmd(n, cmd, data, len);
+    status = to_host ? dma_read_cmd_exact(n, cmd, data, len) :
+                       dma_write_cmd_exact(n, cmd, data, len);
     if (!status && to_host && ms &&
         femu_dma_write(n, mptr, meta, (size_t)nlb * ms)) {
         return NVME_DATA_TRAS_ERROR | NVME_DNR;
@@ -443,16 +444,7 @@ uint16_t femu_pi_rw(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
                 return status;
             }
         }
-        qemu_mutex_lock(&ns->mdata_lock);
-        backend_lock_range(n->mbe, ns->backend_offset +
-                           (slba << NVME_ID_NS_LBADS(ns)), len);
-        memcpy((uint8_t *)n->mbe->logical_space + ns->backend_offset +
-               (slba << NVME_ID_NS_LBADS(ns)), data, len);
-        backend_unlock_range(n->mbe, ns->backend_offset +
-                             (slba << NVME_ID_NS_LBADS(ns)), len);
-        memcpy(ns->mdata + slba * ms, meta, (size_t)nlb * ms);
-        nvme_mark_written(ns, slba, nlb);
-        qemu_mutex_unlock(&ns->mdata_lock);
+        nvme_store_with_metadata(ns, slba, nlb, data, meta);
     } else {
         femu_pi_snapshot(ns, slba, nlb, data, meta);
         status = femu_pi_check(ns, data, meta, nlb, control, slba,
@@ -569,9 +561,9 @@ uint16_t femu_pi_zeroes(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd)
         femu_pi_generate(ns, data, meta, nlb, femu_pi_ref(ns, rw),
                          le16_to_cpu(rw->apptag));
     }
+    nvme_mark_written(ns, slba, nlb);
     backend_unlock_range(n->mbe, ns->backend_offset + slba * ds,
                          (uint64_t)nlb * ds);
-    nvme_mark_written(ns, slba, nlb);
     qemu_mutex_unlock(&ns->mdata_lock);
     return NVME_SUCCESS;
 }

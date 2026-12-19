@@ -78,7 +78,11 @@ own media counters, little-endian at these offsets (`FemuStatsLog` in
 Bytes 4-7 and 496-511 are reserved and read as zero. The counters are summed
 over the controller's bbssd, CSD and KV namespaces (the block read count is the
 largest of them); other modes leave them zero. The write amplification factor
-stays zero until the host has written a page.
+stays zero until the host has written a page. The controller sums the
+program counts and scales the ratio in 128 bits before dividing. A result
+above the 32-bit field's limit reports 0xffffffff. QMP uses the same
+program counts for the device ratio. Namespace ratios on a shared FTL
+include only the data programs and relocations attributed to that namespace.
 Bytes 8 and 24 are equal when no write buffer is configured; a buffer that
 absorbs repeated writes to one page makes the factor drop below 1.
 For bbssd, CSD and FDP, offset 24 counts host pages only. The data pages

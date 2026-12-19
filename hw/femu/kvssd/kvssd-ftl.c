@@ -1,6 +1,7 @@
 #include "qemu/osdep.h"
 #include "qapi/error.h"
 #include "qemu/error-report.h"
+#include "qemu/rcu.h"
 
 #include "kvssd.h"
 #include "kv-pack.h"
@@ -21,6 +22,31 @@
 
 #define KV_DEFAULT_KEY_MAX    16
 #define KV_DEFAULT_VALUE_MAX  (2u << 20)    /* 2 MiB max value (KVVML) */
+
+/*
+ * Single-page addresses travel with the entry through hash backshift,
+ * table growth and LSM reinsertion. Only multi-page values own a vector.
+ * The Store command supplies a 32-bit length, arena offsets remain 64-bit.
+ */
+struct FemuKvssdMappingEntry {
+    uint8_t key[FEMU_KVSSD_KEY_MAX];
+    uint8_t key_len;
+    bool packed;
+    bool stale; /* an older LSM record can still own NAND pages */
+    uint32_t length;
+    uint64_t value_off;
+    union {
+        struct ppa one; /* KV_PPA_OPEN while buffered in DRAM */
+        struct ppa *many;
+    } pages;
+    uint32_t nr_ppas;
+    uint32_t pack_off;
+};
+
+static struct ppa *kv_entry_pages(FemuKvssdMappingEntry *e)
+{
+    return e->nr_ppas == 1 ? &e->pages.one : e->pages.many;
+}
 
 static uint32_t kv_fnv1a(const uint8_t *key, uint8_t kl)
 {
@@ -44,8 +70,10 @@ static void kv_entry_clear(FemuKvssdMappingEntry *e)
 
 static void kv_entry_drop_ppas(FemuKvssdMappingEntry *e)
 {
-    g_free(e->ppas);
-    e->ppas = NULL;
+    if (e->nr_ppas > 1) {
+        g_free(e->pages.many);
+    }
+    e->pages.many = NULL;
     e->nr_ppas = 0;
 }
 
@@ -161,7 +189,7 @@ static int kv_pack_owned(FemuKvssdState *s, const FemuKvssdMappingEntry *e,
     if (!e->packed || e->nr_ppas != 1) {
         return -1;
     }
-    pg = kv_pack_page(s, e->ppas[0].ppa);
+    pg = kv_pack_page(s, e->pages.one.ppa);
     i = pg ? kv_pack_find(pg, e->pack_off) : -1;
     if (i < 0 || !pg->item[i].live || pg->item[i].owner != owner) {
         return -1;
@@ -193,8 +221,10 @@ static void kv_move_owner(FemuKvssdState *s, const FemuKvssdMappingEntry *e,
         return;
     }
     for (uint32_t k = 0; k < e->nr_ppas; k++) {
-        if (kv_page_owned(s, &e->ppas[k], from)) {
-            set_rmap_ent(s->ssd, to, &e->ppas[k]);
+        struct ppa ppa = e->nr_ppas == 1 ? e->pages.one : e->pages.many[k];
+
+        if (kv_page_owned(s, &ppa, from)) {
+            set_rmap_ent(s->ssd, to, &ppa);
         }
     }
 }
@@ -213,7 +243,13 @@ static void kv_release_value(FemuKvssdState *s, const FemuKvssdMappingEntry *e,
         }
         return;
     }
-    kv_release_ppas(s, e->ppas, e->nr_ppas, owner);
+    if (e->nr_ppas == 1) {
+        struct ppa ppa = e->pages.one;
+
+        kv_release_page(s, &ppa, owner);
+    } else if (e->nr_ppas) {
+        kv_release_ppas(s, e->pages.many, e->nr_ppas, owner);
+    }
 }
 
 static void kv_discard_value_ppas(FemuKvssdState *s, FemuKvssdMappingEntry *e,
@@ -258,7 +294,7 @@ static void kv_entry_set_value(FemuKvssdState *s, FemuKvssdMappingEntry *e,
 {
     e->value_off = v->value_off;
     e->length = v->length;
-    e->ppas = v->ppas;
+    e->pages = v->pages;
     e->nr_ppas = v->nr_ppas;
     e->packed = v->packed;
     e->pack_off = v->pack_off;
@@ -701,6 +737,10 @@ static void kv_tree_issue(FemuKvssdState *s)
         kv_tree_issue_one(s, s->lsm_pend[i].id, s->lsm_pend[i].program);
     }
     s->lsm_npend = 0;
+    if (s->lsm && s->lsm->paced) {
+        /* The next command may merge the output of this one. */
+        s->lsm_ready = MAX(s->lsm_ready, s->lsm_mend);
+    }
 }
 
 /*
@@ -930,8 +970,8 @@ static uint32_t kv_value_pages(FemuKvssdState *s, uint64_t bytes)
  * owner until the index takes the value.
  */
 static uint16_t kv_program_ppas(FemuKvssdState *s, NvmeRequest *req,
-                                uint64_t bytes, struct ppa **out,
-                                uint32_t *out_nr, uint64_t *lat, int64_t stime)
+                                uint64_t bytes, FemuKvssdMappingEntry *v,
+                                uint64_t *lat, int64_t stime)
 {
     struct ssd *ssd = s->ssd;
     uint32_t pages = kv_value_pages(s, bytes);
@@ -943,8 +983,8 @@ static uint16_t kv_program_ppas(FemuKvssdState *s, NvmeRequest *req,
         .stime = stime,
     };
 
-    *out = NULL;
-    *out_nr = 0;
+    v->pages.many = NULL;
+    v->nr_ppas = 0;
     if (!pages) {
         return NVME_SUCCESS;
     }
@@ -953,7 +993,7 @@ static uint16_t kv_program_ppas(FemuKvssdState *s, NvmeRequest *req,
         return NVME_CAP_EXCEEDED | NVME_DNR;
     }
 
-    ppas = g_try_new0(struct ppa, pages);
+    ppas = pages == 1 ? &v->pages.one : g_try_new(struct ppa, pages);
     if (!ppas) {
         return NVME_INTERNAL_DEV_ERROR | NVME_DNR;
     }
@@ -964,7 +1004,9 @@ static uint16_t kv_program_ppas(FemuKvssdState *s, NvmeRequest *req,
 
         if (!kv_wp_line(s, &ssd->wp)) {
             kv_release_ppas(s, ppas, i, KV_OWNER_NONE);
-            g_free(ppas);
+            if (pages > 1) {
+                g_free(ppas);
+            }
             return NVME_CAP_EXCEEDED | NVME_DNR;
         }
 
@@ -988,8 +1030,10 @@ static uint16_t kv_program_ppas(FemuKvssdState *s, NvmeRequest *req,
         kv_wp_step(s, &ssd->wp);
     }
 
-    *out = ppas;
-    *out_nr = pages;
+    if (pages > 1) {
+        v->pages.many = ppas;
+    }
+    v->nr_ppas = pages;
     return NVME_SUCCESS;
 }
 
@@ -1088,9 +1132,9 @@ static uint16_t kv_pack_program(FemuKvssdState *s, int64_t stime,
             continue;
         }
         if (it->owner < s->hash_slots) {
-            s->table[it->owner].ppas[0] = ppa;
+            s->table[it->owner].pages.one = ppa;
         } else if (v && v->packed && v->pack_off == it->off) {
-            v->ppas[0] = ppa;
+            v->pages.one = ppa;
         }
     }
     g_hash_table_insert(s->packed, &pg->id, pg);
@@ -1125,10 +1169,9 @@ static uint16_t kv_place_value(FemuKvssdState *s, NvmeRequest *req,
     v->packed = false;
     v->pack_off = 0;
     if (!kv_packs(s, len)) {
-        return kv_program_ppas(s, req, len, &v->ppas, &v->nr_ppas, lat,
-                               req->stime);
+        return kv_program_ppas(s, req, len, v, lat, req->stime);
     }
-    v->ppas = NULL;
+    v->pages.many = NULL;
     v->nr_ppas = 0;
     *lat = MAX(*lat, kv_reclaim_empty_lines(s, req->stime));
     if (s->open && !kv_pack_fits(s->open, len, s->pgsz) &&
@@ -1147,13 +1190,10 @@ static uint16_t kv_place_value(FemuKvssdState *s, NvmeRequest *req,
             return NVME_INTERNAL_DEV_ERROR | NVME_DNR;
         }
     }
-    v->ppas = g_try_new(struct ppa, 1);
-    if (!v->ppas || kv_pack_append(s->open, KV_OWNER_NONE, len, &off)) {
-        g_free(v->ppas);
-        v->ppas = NULL;
+    if (kv_pack_append(s->open, KV_OWNER_NONE, len, &off)) {
         return NVME_INTERNAL_DEV_ERROR | NVME_DNR;
     }
-    v->ppas[0].ppa = KV_PPA_OPEN;
+    v->pages.one.ppa = KV_PPA_OPEN;
     v->nr_ppas = 1;
     v->packed = true;
     v->pack_off = off;
@@ -1165,9 +1205,7 @@ static uint16_t kv_place_value(FemuKvssdState *s, NvmeRequest *req,
         status = kv_pack_program(s, req->stime, &t, true, v);
         if (status) {
             kv_release_value(s, v, KV_OWNER_NONE);
-            g_free(v->ppas);
-            v->ppas = NULL;
-            v->nr_ppas = 0;
+            kv_entry_drop_ppas(v);
             v->packed = false;
             return status;
         }
@@ -1192,7 +1230,7 @@ static void kv_pack_settle(FemuKvssdState *s, NvmeRequest *req,
         return;
     }
     s->pack_values++;
-    if (v->ppas[0].ppa != KV_PPA_OPEN) {
+    if (v->pages.one.ppa != KV_PPA_OPEN) {
         return;
     }
     if (s->open && kv_pack_full(s->open, s->pgsz) &&
@@ -1218,7 +1256,7 @@ static uint16_t kv_read_ppas(FemuKvssdState *s, NvmeRequest *req,
 
     /* a packed value is in one page; still in DRAM it costs no read */
     if (e->packed && pages && e->nr_ppas == 1 &&
-        e->ppas[0].ppa == KV_PPA_OPEN) {
+        e->pages.one.ppa == KV_PPA_OPEN) {
         *lat = MAX(*lat, wait + ssd_buffer_hit_lat(s->ssd));
         s->pack_buf_reads++;
         return NVME_SUCCESS;
@@ -1230,7 +1268,7 @@ static uint16_t kv_read_ppas(FemuKvssdState *s, NvmeRequest *req,
         return NVME_KV_UNRECOVERED_ERROR | NVME_DNR;
     }
     for (uint32_t i = 0; i < pages; i++) {
-        struct ppa ppa = e->ppas[i];
+        struct ppa ppa = e->nr_ppas == 1 ? e->pages.one : e->pages.many[i];
         uint64_t sub;
 
         if (!valid_ppa(s->ssd, &ppa) || get_pg(s->ssd, &ppa)->status != PG_VALID) {
@@ -1440,8 +1478,8 @@ static struct line *kv_gc_victim(FemuKvssdState *s, KvGcFull *f, bool want,
 static void kv_entry_forget_ppa(FemuKvssdMappingEntry *e, struct ppa *ppa)
 {
     for (uint32_t i = 0; i < e->nr_ppas; i++) {
-        if (e->ppas[i].ppa == ppa->ppa) {
-            e->ppas[i].ppa = UNMAPPED_PPA;
+        if (kv_entry_pages(e)[i].ppa == ppa->ppa) {
+            kv_entry_pages(e)[i].ppa = UNMAPPED_PPA;
         }
     }
 }
@@ -1463,7 +1501,7 @@ static void kv_gc_reinsert(FemuKvssdState *s, uint32_t slot)
     }
     s->table[to] = s->table[slot];
     e = &s->table[slot];
-    e->ppas = NULL;
+    e->pages.many = NULL;
     e->nr_ppas = 0;
     e->packed = false;
     e->stale = true;
@@ -1471,7 +1509,7 @@ static void kv_gc_reinsert(FemuKvssdState *s, uint32_t slot)
     if (kv_lsm_reinsert(s->lsm, s->table[to].key, s->table[to].key_len,
                         to)) {
         e = &s->table[slot];
-        e->ppas = s->table[to].ppas;
+        e->pages = s->table[to].pages;
         e->nr_ppas = s->table[to].nr_ppas;
         e->packed = s->table[to].packed;
         e->pack_off = s->table[to].pack_off;
@@ -1569,13 +1607,13 @@ static bool kv_gc_pack_program(FemuKvssdState *s, KvGcPack *gp,
         int k = src ? kv_pack_find(src, m->src_off) : -1;
         uint32_t off;
 
-        if (k < 0 || !e->packed || e->ppas[0].ppa != m->src ||
+        if (k < 0 || !e->packed || e->pages.one.ppa != m->src ||
             e->pack_off != m->src_off) {
             continue;
         }
         /* the reserve above leaves no allocation to fail here */
         kv_pack_append(pg, m->owner, m->len, &off);
-        e->ppas[0] = np;
+        e->pages.one = np;
         e->pack_off = off;
         kv_pack_kill(s, src, k);
     }
@@ -1689,8 +1727,8 @@ static bool kv_gc_packed(FemuKvssdState *s, struct ppa *ppa, int64_t tmove,
                 FemuKvssdMappingEntry *e = &s->table[it->owner];
 
                 if (e->packed && e->nr_ppas == 1 &&
-                    e->ppas[0].ppa == ppa->ppa && e->pack_off == it->off) {
-                    e->ppas[0].ppa = UNMAPPED_PPA;
+                    e->pages.one.ppa == ppa->ppa && e->pack_off == it->off) {
+                    e->pages.one.ppa = UNMAPPED_PPA;
                 }
             }
             if (it->owner < s->hash_slots) {
@@ -1740,6 +1778,9 @@ static bool kv_gc_line(FemuKvssdState *s, int64_t t0, KvGcFull *f,
 
     if (!victim) {
         return false;
+    }
+    if (spp->fw_gc_page_ns && (int64_t)victim->gc_fence > tdone) {
+        tmove = tdone = victim->gc_fence;
     }
     victim->reclaiming = true;
     pg = g_new(KvGcPage, spp->pgs_per_line);
@@ -1849,8 +1890,8 @@ static bool kv_gc_line(FemuKvssdState *s, int64_t t0, KvGcFull *f,
             FemuKvssdMappingEntry *e = &s->table[owner];
 
             for (uint32_t k = 0; k < e->nr_ppas; k++) {
-                if (e->ppas[k].ppa == pg[i].ppa.ppa) {
-                    e->ppas[k] = np;
+                if (kv_entry_pages(e)[k].ppa == pg[i].ppa.ppa) {
+                    kv_entry_pages(e)[k] = np;
                 }
             }
             s->gc_wr_pages++;
@@ -1923,6 +1964,9 @@ static void kv_gc_run(FemuKvssdState *s, NvmeRequest *req, uint64_t need,
     uint32_t tries;
     KvGcFull f;
 
+    if (s->gc_idle_ns && !should_gc_high(ssd) && kv_room(s) >= need) {
+        return;
+    }
     *lat = MAX(*lat, kv_reclaim_empty_lines(s, req->stime));
     if (!should_gc(ssd) && kv_room(s) >= need) {
         return;
@@ -2060,6 +2104,80 @@ static void kv_apply_lat(NvmeRequest *req, uint64_t lat)
     req->expire_time += lat;
 }
 
+/* Move a pending deadline on activity. Only the first wake needs a signal. */
+static void kv_idle_arm(FemuKvssdState *s, int64_t ready)
+{
+    if (s->gc_idle_ns && (should_gc(s->ssd) ||
+                          (s->lsm && s->lsm->pending))) {
+        if (!s->gc_deadline) {
+            qemu_cond_signal(&s->gc_wake);
+        }
+        s->gc_deadline = MAX(s->gc_deadline, ready + s->gc_idle_ns);
+    }
+}
+
+/*
+ * Run one collection or merge per quiet interval. The namespace lock keeps
+ * ownership, index updates and media reservations ordered with Store. A
+ * stalled pass sleeps until more activity changes the candidate set.
+ */
+static void *kv_idle_worker(void *opaque)
+{
+    FemuKvssdState *s = opaque;
+
+    rcu_register_thread();
+    qemu_mutex_lock(&s->lock);
+    while (!s->gc_stop) {
+        int64_t now, end;
+        KvGcFull f = { 0 };
+        uint64_t before;
+        bool full, ran, merged = false;
+
+        if (!s->gc_deadline) {
+            qemu_cond_wait(&s->gc_wake, &s->lock);
+            continue;
+        }
+        now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+        if (now < s->gc_deadline) {
+            int64_t ms = DIV_ROUND_UP(s->gc_deadline - now, SCALE_MS);
+
+            qemu_cond_timedwait(&s->gc_wake, &s->lock, MIN(ms, INT_MAX));
+            continue;
+        }
+        s->gc_deadline = 0;
+        if (!s->ssd->n->dataplane_started) {
+            continue;
+        }
+        /* Give value GC first use of the reserve under space pressure. */
+        kv_tree_begin(s, now);
+        before = kv_room(s) + kv_wp_remaining(s, s->meta_wp);
+        end = now;
+        ran = false;
+        if (should_gc(s->ssd)) {
+            kv_gc_cand_init(s, &f);
+            ran = kv_gc_line(s, now, &f, false, &full, &end);
+            g_free(f.cand);
+        }
+        if (!ran && s->lsm && s->lsm->pending) {
+            merged = kv_lsm_step(s->lsm);
+        }
+        if (s->lsm_npend) {
+            kv_tree_issue(s);
+        }
+        if (ran || merged) {
+            kv_check(s);
+            /* Outstanding debt alone cannot justify retrying a stalled GC. */
+            if (merged ||
+                kv_room(s) + kv_wp_remaining(s, s->meta_wp) > before) {
+                kv_idle_arm(s, MAX(end, s->lsm_ready));
+            }
+        }
+    }
+    qemu_mutex_unlock(&s->lock);
+    rcu_unregister_thread();
+    return NULL;
+}
+
 /* --- the host byte arena --- */
 
 static int kv_entry_value_off_cmp(const void *a, const void *b)
@@ -2180,6 +2298,9 @@ bool kvssd_ftl_exists(FemuKvssdState *s, const uint8_t *key, uint8_t kl)
 
 static void kv_tick(FemuKvssdState *s)
 {
+    if (s->gc_deadline) {
+        kv_idle_arm(s, qemu_clock_get_ns(QEMU_CLOCK_REALTIME));
+    }
     if (s->check && ++s->check_tick % KV_CHECK_EVERY == 0) {
         kv_check(s);
     }
@@ -2314,7 +2435,7 @@ uint16_t kvssd_ftl_store(FemuCtrl *n, FemuKvssdState *s, NvmeRequest *req,
     status = s->index->upsert(s, key, kl, &v);
     if (status) {
         kv_release_value(s, &v, KV_OWNER_NONE);
-        g_free(v.ppas);
+        kv_entry_drop_ppas(&v);
         s->value_next = off;
         kv_unlock(s);
         kv_apply_lat(req, lat);
@@ -2341,6 +2462,10 @@ uint16_t kvssd_ftl_store(FemuCtrl *n, FemuKvssdState *s, NvmeRequest *req,
     lat = kv_model_lat(s, existing >= 0 ? KV_OP_UPDATE : KV_OP_INSERT, vsize,
                        lat);
 
+    if (s->lsm && s->lsm->pending) {
+        kv_lsm_step(s->lsm);
+    }
+    kv_idle_arm(s, req->stime + lat);
     kv_unlock(s);
     kv_apply_lat(req, lat);
     return NVME_SUCCESS;
@@ -2455,9 +2580,13 @@ uint16_t kvssd_ftl_delete(FemuCtrl *n, FemuKvssdState *s, NvmeRequest *req,
     }
     if (s->lsm) {
         lat = MAX(lat, probe);
+        if (removed >= 0 && s->lsm->pending) {
+            kv_lsm_step(s->lsm);
+        }
     } else {
         lat = kv_charge_stages(s, req, key, kl);
     }
+    kv_idle_arm(s, req->stime + lat);
     kv_unlock(s);
 
     kv_apply_lat(req, lat);
@@ -2481,6 +2610,9 @@ static uint16_t kv_flush(FemuKvssdState *s, NvmeRequest *req)
     /* values that left DRAM earlier may still be in their program */
     if (s->pack_persist > now) {
         lat = MAX(lat, (uint64_t)(s->pack_persist - now));
+    }
+    if (req) {
+        kv_idle_arm(s, now + lat);
     }
     qemu_mutex_unlock(&s->lock);
     if (req) {
@@ -2704,7 +2836,7 @@ static void kvssd_reset_table(FemuKvssdState *s)
 {
     for (uint32_t i = 0; i < s->hash_slots; i++) {
         /* a write to a slot never used would cost its page host memory */
-        if (!s->table[i].key_len && !s->table[i].ppas) {
+        if (!s->table[i].key_len && !s->table[i].nr_ppas) {
             continue;
         }
         if (s->ssd) {
@@ -3031,6 +3163,7 @@ FemuKvssdState *kvssd_ftl_alloc(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
             error_setg(errp, "KVSSD LSM index allocation failed");
             goto fail;
         }
+        s->lsm->paced = n->kv_lsm_paced;
         s->index = &kv_index_lsm;
         kv_tree_reset(s);
     }
@@ -3053,6 +3186,12 @@ FemuKvssdState *kvssd_ftl_alloc(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
 
     if (getenv("FEMU_KV_SELFTEST") && !kvssd_ftl_selftest(s, errp)) {
         goto fail;
+    }
+    if (n->kv_gc_idle_ms) {
+        s->gc_idle_ns = (int64_t)n->kv_gc_idle_ms * SCALE_MS;
+        qemu_cond_init(&s->gc_wake);
+        qemu_thread_create(&s->gc_thread, "femu-kv-gc", kv_idle_worker, s,
+                           QEMU_THREAD_JOINABLE);
     }
     return s;
 
@@ -3114,7 +3253,7 @@ static uint16_t kv_selftest_store_one(FemuKvssdState *s, NvmeRequest *req,
     status = s->index->upsert(s, key, kl, &v);
     if (status) {
         kv_release_value(s, &v, KV_OWNER_NONE);
-        g_free(v.ppas);
+        kv_entry_drop_ppas(&v);
         s->value_next = off;
         return status;
     }
@@ -3478,7 +3617,7 @@ static bool kv_check_pack(FemuKvssdState *s, KvPackPage *pg, struct ppa *ppa)
         e = it->owner < s->hash_slots ? &s->table[it->owner] : NULL;
         if (!e || !e->packed || e->nr_ppas != 1 || e->pack_off != it->off ||
             e->length != it->len ||
-            e->ppas[0].ppa != (ppa ? ppa->ppa : KV_PPA_OPEN)) {
+            e->pages.one.ppa != (ppa ? ppa->ppa : KV_PPA_OPEN)) {
             kv_check_fail("packed item owner", it->owner, it->off);
         }
     }
@@ -3634,7 +3773,7 @@ static void kv_check(FemuKvssdState *s)
                             FemuKvssdMappingEntry *e = &s->table[owner];
 
                             for (uint32_t i = 0; i < e->nr_ppas; i++) {
-                                held |= e->ppas[i].ppa == ppa.ppa;
+                                held |= kv_entry_pages(e)[i].ppa == ppa.ppa;
                             }
                         }
                         if (!held) {
@@ -3668,14 +3807,15 @@ static void kv_check(FemuKvssdState *s)
         KvPackPage *pk;
 
         if (e->packed && (e->nr_ppas != 1 || !s->pack ||
-                          (e->ppas[0].ppa != UNMAPPED_PPA &&
+                          (e->pages.one.ppa != UNMAPPED_PPA &&
                            kv_pack_owned(s, e, i, &pk) < 0))) {
-            kv_check_fail("packed value not owned", i, e->ppas[0].ppa);
+            kv_check_fail("packed value not owned", i, e->pages.one.ppa);
         }
         for (uint32_t k = 0; !e->packed && k < e->nr_ppas; k++) {
-            if (e->ppas[k].ppa != UNMAPPED_PPA &&
-                !kv_page_owned(s, &e->ppas[k], i)) {
-                kv_check_fail("entry page not owned", i, e->ppas[k].ppa);
+            struct ppa *page = &kv_entry_pages(e)[k];
+
+            if (page->ppa != UNMAPPED_PPA && !kv_page_owned(s, page, i)) {
+                kv_check_fail("entry page not owned", i, page->ppa);
             }
         }
         if (!e->key_len) {
@@ -3689,7 +3829,7 @@ static void kv_check(FemuKvssdState *s)
                 kv_check_fail("live value pages", i, e->nr_ppas);
             }
             for (uint32_t k = 0; k < e->nr_ppas; k++) {
-                if (e->ppas[k].ppa == UNMAPPED_PPA) {
+                if (kv_entry_pages(e)[k].ppa == UNMAPPED_PPA) {
                     kv_check_fail("live value lost a page", i, k);
                 }
             }
@@ -3800,6 +3940,14 @@ void kvssd_ftl_free(FemuKvssdState *s)
 {
     if (!s) {
         return;
+    }
+    if (s->gc_idle_ns) {
+        qemu_mutex_lock(&s->lock);
+        s->gc_stop = true;
+        qemu_cond_signal(&s->gc_wake);
+        qemu_mutex_unlock(&s->lock);
+        qemu_thread_join(&s->gc_thread);
+        qemu_cond_destroy(&s->gc_wake);
     }
     qemu_mutex_destroy(&s->lock);
     kvssd_reset_table(s);

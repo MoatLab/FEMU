@@ -17,31 +17,7 @@ struct write_pointer;
 
 #define FEMU_KVSSD_KEY_MAX 16          /* NVMe-KV: max KV key size is 16 bytes */
 
-/*
- * KV index entry. The value lives in the NAND-backed value space at byte
- * `value_off` (the host-visible KV value bytes), with `length` bytes. The index
- * itself is the device-side key->location map a KV-SSD FTL owns.
- */
-typedef struct FemuKvssdMappingEntry {
-    uint8_t  key[FEMU_KVSSD_KEY_MAX];
-    uint8_t  key_len;
-    uint64_t value_off;                /* offset into the value backing store */
-    uint64_t length;                   /* value length in bytes */
-    struct ppa *ppas;                  /* NAND pages holding this value */
-    uint32_t nr_ppas;
-    /*
-     * kv_pack: the value shares page ppas[0] with other values, at byte
-     * pack_off. ppas[0] is KV_PPA_OPEN while the page is still in DRAM.
-     */
-    bool packed;
-    uint32_t pack_off;
-    /*
-     * kv_index=lsm: a newer record of the key shadows this version. It holds
-     * no arena bytes, but its pages stay valid until the tree drops its
-     * record or value GC finds them stale.
-     */
-    bool stale;
-} FemuKvssdMappingEntry;
+typedef struct FemuKvssdMappingEntry FemuKvssdMappingEntry;
 
 struct FemuKvssdState;
 struct KvPackPage;
@@ -179,6 +155,12 @@ typedef struct FemuKvssdState {
     bool check;
     uint64_t check_tick;
 
+    /* The optional worker and pollers share the namespace lock. */
+    QemuThread gc_thread;
+    QemuCond gc_wake;
+    int64_t gc_idle_ns;
+    int64_t gc_deadline;
+    bool gc_stop;
     QemuMutex lock;
 } FemuKvssdState;
 

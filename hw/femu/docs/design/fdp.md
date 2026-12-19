@@ -44,7 +44,7 @@ host side of FDP ([NoSSD namespaces](#nossd-namespaces)).
                                               collection RU; counters
                      FemuReclaimGroup[nrg]    its dies, free list, full
                                               list, victim queues
-                     FemuReclaimUnit[nrg][nru] one block index on the dies
+                     FemuReclaimUnit[nrg][nru] block indices on the dies
                                               of its group, write pointer,
                                               valid pages
                      lines -> blocks on the channels, LUNs and planes of
@@ -69,7 +69,7 @@ with a single FDP configuration when the subsystem is realized:
 | Reclaim units per group | as set, at most 65536 | `fdp.nru` |
 | Reclaim unit handles (NRUH) | 1 to `fdp.nru`, at most 16366 (the descriptor size of log 20h is 16 bits); must be set | `fdp.nruh` |
 | Handle type (RUHT) | Persistently Isolated; with `fdp.isolation_mode` non-zero the last handle is Initially Isolated | `fdp.isolation_mode` |
-| Reclaim unit size (RUNS) | one BlackBox superblock of the dies of a group (see below); the subsystem default of 96 MiB applies only when no bbssd controller overwrites it | `fdp.runs` |
+| Reclaim unit size (RUNS) | one or more superblocks of a group (see below), the subsystem default of 96 MiB applies only when no bbssd controller overwrites it | `fdp.runs` |
 | Reclaim group identifier format (RGIF) | the bits that hold `nrg - 1`: 0 with one group, 1 with two; the placement handle keeps the rest, at least enough for `MIN(nruh, 128)` handles | derived |
 | MAXPIDS | `MIN(128, NRG x NRUH)`, reported zero-based, so below NRG x NRUH (Base 2.3, Figure 287) | derived |
 | Event filter | every supported event type enabled on every handle | Set Features 1Eh |
@@ -94,12 +94,15 @@ The BlackBox side (`bb.c`, `ftl-fdp.c`) adds the following, for a CSD
 namespace as for a bbssd one, since CSD runs the same FTL
 (`bb_init_fdp()`):
 
-- RUNS is overwritten with the bytes of one superblock of a group:
+- One superblock in a group holds
   `nchs * luns_per_ch * pls_per_lun * pgs_per_blk * secs_per_pg * secsz /
-  fdp.nrg`. `fdp.runs` must be unset or exactly that.
-- Each group has `min(lines, fdp.nru)` reclaim units (`lines_per_ru = 1`).
-  A unit is one block index on the dies of the group. Lines left over are
-  not used by the placement write path.
+  fdp.nrg` bytes. RUNS defaults to that size. A nonzero `fdp.runs` must
+  select a whole number of superblocks and fit in INT_MAX pages.
+- Each group has `min(floor(lines / lines_per_ru), fdp.nru)` complete
+  units after setting aside spare lines. A partial unit stays unused.
+  The write pointer advances to the next line of its unit before it
+  rotates the handle. The same grouping applies to relocation, capacity
+  checks, pSLC pool sizing and the end-of-life reserve.
 - Each group needs at least `2 * fdp.nruh + 1` units: one open unit per
   handle, one collection unit per handle, and one spare.
 - `gc_thres_pcent` and `gc_thres_pcent_high` set the free-unit watermarks
@@ -239,7 +242,7 @@ superblock of those dies.
                                      channel per group
    anything else               --> refused at realize (bb_check_fdp_groups())
 
- unit (g, j) = block index b_j on every plane of every die of group g
+ unit (g, j) = one or more block indices on every plane of group g
  write pointer of a unit: steps over the window ch0..ch0+nch-1,
                           lun0..lun0+nlun-1 of its group (ssd_wp_step())
 ```
@@ -331,7 +334,7 @@ buses.
 
 ### Reclaim units over NAND
 
-An RU is one BlackBox line: block `b` on every channel, LUN and plane. Its
+With the defaults, an RU spans one BlackBox line across all dies. Its
 write pointer moves across channels first, then LUNs, then planes, then
 down the pages of the block, so consecutive pages of one handle land on
 different dies:
@@ -434,7 +437,9 @@ whose RUAMW differs from the room they leave.
   ones it never wrote. `gc_bg_invalid_pcent` sets another share than 1/8
   for this check. Cost-benefit skips units that fail this check and
   takes the best-scoring unit that passes, so an old unit with little to
-  free does not stall the pass.
+  free does not stall the pass. Dense units in a group have equal capacity.
+  If the unit with the fewest live pages fails the check, cost-benefit
+  skips the entire scan. The pSLC tier has its own list.
 - Foreground: before a placed write and before each of its pages, it
   checks the free units of the write's group. While they are at or below
   `(1 - gc_thres_pcent_high / 100) * units` (at least one unless
@@ -457,6 +462,23 @@ the choice to `gc_strategy`.
 | - | `fifo` | the unit retired first; an empty unit goes before it, and a background pass takes the oldest unit it accepts |
 | - | `d-choice` | the fewest valid pages among 4 random draws from the victims, with replacement; the first of equal counts wins; an empty unit goes first |
 | 4 | - | per handle: the unit with the fewest valid pages among the per-handle queues, in the group, of Persistently Isolated handles that hold units there, falling back to greedy |
+| 7 | - | placement-aware, fewest valid pages that can be moved, then an open destination with space left, then oldest closure |
+
+Strategy 7 checks the private collection unit of a Persistently Isolated
+handle or the shared destination of Initially Isolated handles in the same
+group. Invalidated pages still consume space. With no free unit, a move
+must fit entirely in that destination. An exact fill is legal but closes
+the unit. Empty victims win immediately. The search skips heap subtrees
+whose root already costs more copies than the best feasible candidate or
+fails the background threshold. It never allocates a unit while scoring.
+
+Each reclaim group keeps its dense victims in one heap ordered by
+valid page count. An empty unit is therefore at the root whenever one
+exists. Cost-benefit compares eligible units with integer cross products
+at collection time. Age is elapsed device microseconds plus one, so a
+unit invalidated in the current microsecond still has a positive score.
+The first equal score in heap order wins. A background pass skips units
+below its reclaimable space threshold.
 
 ### Where relocated data goes
 
@@ -503,12 +525,20 @@ overwrites data.
 
 ### Deallocate
 
-Dataset Management deallocate on an FDP namespace unmaps the given ranges;
-the pages become invalid and GC reclaims their units later. Write Zeroes
-with the Deallocate bit does the same. `fdp_trim_erase_all` (test only)
-instead resets every unit, handle and mapping on any Dataset Management
-deallocate, ignoring the ranges; Write Zeroes with Deallocate still unmaps
-only its range.
+Dataset Management deallocate joins touching and overlapping ranges in
+the command. The FTL clears the written bitmap for each run of whole
+pages in one operation and checks the buffer masks of partially covered
+boundary pages. A series of partial discards can remove the last written
+block of a page. The NAND mapping and the buffered copy have separate
+masks. Each goes away when its own mask becomes empty, so a later Flush
+only programs surviving writes. Without a written bitmap the FTL keeps
+partially covered pages. GC reclaims invalidated pages when it collects
+their units. Write Zeroes with the Deallocate bit follows the same rules.
+
+With `fdp_trim_erase_all` (test only), a Dataset Management deallocate
+covering at least one block resets every unit, handle and mapping.
+Hints and lists containing only zero-length ranges leave mappings intact.
+Write Zeroes with Deallocate still unmaps only its range.
 
 ### Block wear-out
 
@@ -644,8 +674,8 @@ in 22h.
 
 | Counter | Grows by | Where |
 | --- | --- | --- |
-| HBMW (host bytes with metadata written) | bytes of the logical blocks a Write, Copy or Write Zeroes without Deallocate wrote, in the pages it actually programmed or the buffer took (`fdp_host_bytes()`); and the bytes of the blocks of a Write Zeroes with Deallocate or a Write Uncorrectable, which NVM Command Set 1.2, 4.1.4.6 counts too, though they program no page | `fdp_count_write()`, `fdp_buffered_write()`, `ssd_fdp_count_unprogrammed()` |
-| MBMW (media bytes with metadata written) | the bytes of the pages programmed for the host, plus bytes relocated by GC, plus pad bytes (`pd_open_close_sec`) | `fdp_count_write()`, `do_gc_fdp_style()`, `fdp_pd_leave_ru()` |
+| HBMW (host bytes with metadata written) | bytes of the logical blocks a Write, Copy or Write Zeroes without Deallocate wrote, in the pages it actually programmed or the buffer took; and the bytes of the blocks of a Write Zeroes with Deallocate or a Write Uncorrectable, which NVM Command Set 1.2, 4.1.4.6 counts too, though they program no page | `fdp_account_write()`, `ssd_fdp_count_unprogrammed()` |
+| MBMW (media bytes with metadata written) | the bytes of the pages programmed for the host, plus bytes relocated by GC, plus pad bytes (`pd_open_close_sec`) | `fdp_account_write()`, `fdp_buffer_destage()`, `do_gc_fdp_style()`, `fdp_pd_leave_ru()` |
 | MBE (media bytes erased) | bytes of every block erased by GC | `do_gc_fdp_style()` |
 
 The ratio MBMW / HBMW is the write amplification of the endurance group.
@@ -706,6 +736,11 @@ The FTL maps whole pages. A host write of part of a page programs the whole
 page through the write's handle. The other blocks of that page then change
 handle with it. That is a host action, and FEMU logs no 80h for it.
 
+FDP Events applies to a reclaim unit handle. NSID and the placement
+handle select it. Get Features with SEL=3 therefore returns NSSPEC clear.
+Base 2.1 has no reclaim unit handle bit in the FID Supported and Effects
+log, so the scope field for this feature is zero.
+
 Get and Set Features 1Eh (FDP Events) read and change the enabled event
 types of one placement handle, named in CDW11; an unsupported type in a Set
 fails with Invalid Field. Get Features 1Dh (FDP Mode) for endurance group 1
@@ -743,13 +778,13 @@ of the property reference; the controller-side ones are under
 | `fdp.nruh` | `femu-subsys` | Handles and placement handles. Required. Raises the units the geometry must supply. |
 | `fdp.nru` | `femu-subsys` | Units per group; the FTL uses at most one per line. |
 | `fdp.nrg` | `femu-subsys` | Groups; with bbssd a set of dies each, see [Reclaim groups](#reclaim-groups). |
-| `fdp.runs` | `femu-subsys` | Unset, or the superblock size of a group. |
+| `fdp.runs` | `femu-subsys` | Unset, or a whole multiple of the group superblock size. |
 | `fdp.isolation_mode` | `femu-subsys` | Non-zero makes the last handle Initially Isolated. |
 | `gc_strategy` | `femu` | Victim policy, above. No effect without FDP. |
 | `fdp_trim_erase_all` | `femu` | Whole-device reset on deallocate. No effect without FDP. |
 | `gc_thres_pcent`, `gc_thres_pcent_high` | `femu` | Background and foreground watermarks, as fractions of the units. |
 | `gc_copyback` | `femu` | Moves collected pages on their die; off by default. A copyback skips ECC (timing only in FEMU). |
-| BlackBox geometry (`nchs`, `luns_per_ch`, `pls_per_lun`, `blks_per_pl`, `pgs_per_blk`, `secs_per_pg`, `secsz`) | `femu` | Sets RUNS (one superblock of a group) and the number of lines, hence units. |
+| BlackBox geometry (`nchs`, `luns_per_ch`, `pls_per_lun`, `blks_per_pl`, `pgs_per_blk`, `secs_per_pg`, `secsz`) | `femu` | Sets the default RUNS and the number of lines, hence units. |
 
 Refused under FDP on a bbssd controller:
 
@@ -784,8 +819,10 @@ The refresh logs the same FDP events as a collection pass (see
 
 `buffer_size` puts the write buffer in front of placed writes. The buffer
 models time only: it holds page numbers, and the backend holds the data.
-Each held page keeps the handle and group of its last write. A write-back
-programs each page into the active unit of its own handle in its own
+Each held page keeps the handle and group of its last write. When piece
+tracking is active, the same allocation holds a bitmap of the buffered
+blocks. Write-back merges this bitmap with the page's existing written
+pieces one word at a time. It programs each page into the active unit of its own handle in its own
 group, so a unit takes only the pages of its handle.
 
 ```
@@ -812,7 +849,8 @@ different blocks of it. The other commands:
 | Flush | writes every held page back; Capacity Exceeded if one finds no room, and those stay held |
 | Write with FUA, Write Zeroes without Deallocate | program at once; a held copy of a page goes when this command programs that page |
 | Volatile Write Cache off (feature 06h) | writes every held page back first; if one finds no room, the command fails and the cache stays on |
-| DSM Deallocate, Write Zeroes with Deallocate, Format | drop the held copy, which never reaches the media |
+| DSM Deallocate, Write Zeroes with Deallocate | clear discarded pieces and drop fully discarded entries |
+| Format | drop every held page of the namespace |
 | I/O Management Send, RUH Update | writes back the held pages of the named (handle, group) pairs first, so they land in the units the handles named before the update; if one of them finds no room, no handle moves and the command returns Capacity Exceeded |
 | Read | a held page is served from the buffer |
 
@@ -882,7 +920,7 @@ last:
 ## Limits
 
 - One FDP configuration and one controller per FDP subsystem.
-- An RU is exactly one block index on the dies of its group; RUNS cannot
+- An RU is exactly block indices on the dies of its group; RUNS cannot
   be smaller or larger than that superblock.
 - Only bbssd places data. A NoSSD controller counts the host side
   ([NoSSD namespaces](#nossd-namespaces)). CSD uses the bbssd path, with
@@ -948,3 +986,12 @@ last:
 - [BlackBox mode](../modes/blackbox.md)
 - [Namespaces and subsystems](namespaces.md)
 - [Property reference: Flexible Data Placement](../reference/properties.md#flexible-data-placement)
+
+### Choosing the next free unit
+
+Set `fdp_wear_scan` to sample up to 64 units at the head of the eligible
+free list. The lowest erase count wins, with FIFO ties. A sample uses
+the first block of the first line in the reclaim group. Erases operate
+on the unit together, though a replaced block can differ. The allocator
+keeps pSLC and dense lists separate and preserves all handle isolation
+and group rules. Zero and one retain the original FIFO selection.

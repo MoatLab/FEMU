@@ -92,7 +92,7 @@ namespace. A controller can mix KV namespaces with block namespaces
 
 - **Index.** A hash table with linear probing on a 32-bit FNV-1a hash of the
   key bytes. Deletion shifts following entries back so probe runs stay
-  intact. The table lives in host memory, 64 bytes a slot, and costs no
+  intact. The table lives in host memory, 48 bytes a slot, and costs no
   flash reads.
 - **Key limit.** `kv_index_size()` sets `kv_max_keys`, which the
   namespace reports as MNK. The property `kv_max_keys` sets it, or else
@@ -106,8 +106,10 @@ namespace. A controller can mix KV namespaces with block namespaces
   `value_next`. An overwrite or delete leaves the old bytes behind as dead
   space (`value_reclaimable`).
 - **Value pages.** Each entry also records the NAND pages that hold its
-  value (`ppas`), `ceil(length / page size)` of them, where the page size is
-  `secsz * secs_per_pg`. Those pages exist only in the timing model.
+  value, `ceil(length / page size)` of them, where the page size is
+  `secsz * secs_per_pg`. A single page address lives in the slot itself,
+  including the open-page marker for packed values. Only larger values
+  allocate an address vector. Those pages exist only in the timing model.
   `ssd->rmap` names the owner of each programmed page: the table slot of
   its value, or the LSM tree for a meta page. A page is released only
   through its owner.
@@ -347,7 +349,7 @@ LUN. It runs at the start of GC and before a Store programs its value.
 
 ### Value GC
 
-`kv_gc_run()` runs at the start of a Store, and with the LSM index at the
+By default `kv_gc_run()` runs at the start of a Store, and with LSM at the
 start of a Delete. It collects victims while the free lines are at or
 below `gc_thres_lines`, or while a Store has too little room:
 
@@ -450,7 +452,17 @@ KV reads only part of the black-box properties:
 | [Mode, capacity and namespaces](../reference/properties.md#mode-capacity-and-namespaces) | `devsz_mb`, `namespaces`, `namespace_sizes`, `namespace_modes` | namespace size, KV next to other modes |
 | [Queues, pollers and interrupts](../reference/properties.md#queues-pollers-and-interrupts) | `mdts` | largest value, retrieve or list one command moves |
 
-The mapping, cache, write buffer and background GC properties do not apply.
+With `kv_gc_idle_ms` above zero, each KV namespace starts a worker that
+sleeps until the free-line count reaches the normal threshold. After the
+configured quiet interval it collects one victim under the namespace lock.
+New activity postpones collection. A pass that gains space can schedule
+another after its modeled completion and another quiet interval. A pass
+that makes no progress waits for new activity. The worker uses the same
+NAND resources, packed-page owners and LSM merge ordering as Store.
+Foreground collection still runs at the forced threshold or when a value
+and its reserve need room. The default of zero starts no worker.
+
+The BlackBox mapping, cache, write buffer and idle GC settings do not apply.
 KV runs the black-box geometry check, but not its capacity check: a
 namespace larger than the NAND still starts, and its value space is clamped
 as above. `meta` and FDP are refused for a KV namespace.
@@ -521,7 +533,6 @@ bytes actually moved.
 - One key-value format: keys up to 16 bytes, values up to 2 MiB.
 - Values are held in host memory as well as in the timing model's page
   states, so a KV namespace costs host memory equal to its value capacity.
-- Value GC runs in the Store that needs room, not in the background.
 - With `kv_pack=off`, a value takes whole pages. Small values then use
   more NAND than their bytes. A Store can get Capacity Exceeded before
   NUSE reaches NSZE. With packing, a record still takes a 32 byte header,
@@ -547,8 +558,6 @@ Refusal messages are listed in the
   from `probe` the time of its lookup reads, as the LSM tree does. Add a
   `kv_index` value and set `s->index` to the new table in
   `kvssd_ftl_alloc()`.
-- **Background GC.** `kv_gc_run()` runs in the command; a timer could run
-  it between commands, as the black-box GC in `hw/femu/bbssd/` does.
 - **More KV formats.** `kvssd_fill_id_ns()` reports one format; additional
   formats need a Format NVM path that changes `kv_key_max` and
   `kv_value_max`.

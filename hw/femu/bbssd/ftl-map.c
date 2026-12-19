@@ -13,6 +13,17 @@ bool ssd_init_maptbl(struct ssd *ssd)
 {
     struct ssdparams *spp = &ssd->sp;
 
+#ifdef CONFIG_LINUX
+    if (ssd->n->sparse_maps && spp->tt_pgs >= SSD_LAZY_MIN / sizeof(uint64_t) &&
+        SSD_LEAF_BYTES % qemu_real_host_page_size() == 0) {
+        ssd->map_leaves = DIV_ROUND_UP(spp->tt_pgs, SSD_LEAF_ENTRIES);
+        ssd->map_live = ssd_alloc(ssd, FEMU_MEM_MAPPING, 2 * ssd->map_leaves,
+                                  sizeof(*ssd->map_live), "map directory");
+        if (!ssd->map_live) {
+            return false;
+        }
+    }
+#endif
     ssd->maptbl = ssd_alloc_lazy(ssd, FEMU_MEM_MAPPING, spp->tt_pgs,
                                  sizeof(struct ppa), "L2P table");
     return ssd->maptbl != NULL;
@@ -55,6 +66,7 @@ static struct map_write_plan femu_map_page_prepare_write(struct ssd *ssd,
                                                          uint64_t lpn, int io_type)
 {
     struct ppa old;
+    bool hot;
 
     (void)io_type;
 
@@ -63,10 +75,21 @@ static struct map_write_plan femu_map_page_prepare_write(struct ssd *ssd,
     }
 
     old = get_maptbl_ent(ssd, lpn);
+    hot = mapped_ppa(&old);
+    if (hot && ssd->sp.hot_window_lines) {
+        struct line *line = get_line(ssd, &old);
 
+        /*
+         * Open lines may retain a sequence from a previous erase cycle.
+         * The most recently closed line is one behind next_close_seq.
+         */
+        hot = line == ssd->wp.curline || line == ssd->hot_wp.curline ||
+              line == ssd->gc_wp.curline ||
+              ssd->lm.next_close_seq - line->close_seq <=
+              ssd->sp.hot_window_lines;
+    }
     return (struct map_write_plan){
-        .target_class = mapped_ppa(&old) ? FEMU_MAP_CLASS_HOT
-                                         : FEMU_MAP_CLASS_DATA,
+        .target_class = hot ? FEMU_MAP_CLASS_HOT : FEMU_MAP_CLASS_DATA,
     };
 }
 
@@ -120,18 +143,6 @@ static void femu_map_dftl_gc_relocate_commit(struct ssd *ssd, uint64_t lpn,
     tp_note(ssd, lpn);
 }
 
-/* dftl deallocate: the flat invalidation of ssd_deallocate_lpns(), noted */
-static void femu_map_dftl_trim(struct ssd *ssd, uint64_t lpn)
-{
-    struct ppa ppa = get_maptbl_ent(ssd, lpn);
-
-    mark_page_invalid(ssd, &ppa);
-    set_rmap_ent(ssd, INVALID_LPN, &ppa);
-    ppa.ppa = UNMAPPED_PPA;
-    set_maptbl_ent(ssd, lpn, &ppa);
-    tp_note(ssd, lpn);
-}
-
 static const struct femu_mapping_ops femu_mapping_page_ops = {
     .name          = "page",
     .uses_cmt      = false,
@@ -148,7 +159,6 @@ static const struct femu_mapping_ops femu_mapping_dftl_ops = {
     .prepare_write = femu_map_page_prepare_write,
     .commit_write  = femu_map_dftl_commit_write,
     .gc_relocate_commit = femu_map_dftl_gc_relocate_commit,
-    .trim          = femu_map_dftl_trim,
 };
 
 /*

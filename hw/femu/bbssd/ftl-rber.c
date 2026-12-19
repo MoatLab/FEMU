@@ -70,6 +70,18 @@ static double rber_lambda(struct ssd *ssd, struct ppa *ppa, uint64_t now,
         double age = (double)ssd_data_age_ns(ssd, from, now) /
                      NANOSECONDS_PER_SECOND;
 
+        const BbCtrlParams *p = &ssd->n->bb_params;
+
+        if (p->rber_age_temp_k) {
+            int k = qatomic_read(&ssd->n->temperature);
+
+            /* A read-time estimate, without storing temperature history. */
+            age *= exp2(fmin(10.0, (double)MAX(0, k - 300) /
+                                  p->rber_age_temp_k));
+        }
+        if (p->rber_age_pe) {
+            age *= 1.0 + (double)get_blk(ssd, ppa)->erase_cnt / p->rber_age_pe;
+        }
         lg += age / spp->rber_age_double_sec;
     }
     if (spp->rber_read_double) {
@@ -105,7 +117,10 @@ uint64_t ssd_rber_read(struct ssd *ssd, struct ppa *ppa, const NandLoc *loc,
     double soft = 0;
     uint64_t first = done;
     uint32_t retries = 0;
-    bool need_soft = false;
+    uint8_t finished[FTL_RBER_STEPS_MAX + 1] = { 0 };
+    uint32_t computed = 0;
+    uint32_t soft_cws = 0;
+    uint64_t decode_ns = 0;
     bool limit = false;
     double att = 1.0;
     int level = ssd->n->rrl && ssd->rrl_read ?
@@ -113,28 +128,26 @@ uint64_t ssd_rber_read(struct ssd *ssd, struct ppa *ppa, const NandLoc *loc,
     uint32_t steps = level >= NVME_RRL_FAST_FAIL ? 0 : spp->rr_steps;
     bool soft_ok = level <= NVME_RRL_DEFAULT && spp->ecc_soft_bits;
 
-    for (uint32_t k = 0; k <= spp->rr_steps; k++) {
-        hard[k] = rber_cdf(spp->ecc_hard_bits, lam * (f + (1 - f) * att),
-                           rber_logj);
-        att /= spp->rr_gain;
-    }
-    if (spp->ecc_soft_bits) {
-        att *= spp->rr_gain;
-        soft = rber_cdf(spp->ecc_soft_bits, lam * (f + (1 - f) * att),
-                        rber_logj);
-    }
-
     for (uint32_t i = 0; i < cws; i++) {
         uint32_t depth = steps;
         bool hard_ok = false;
 
         for (uint32_t k = 0; k <= steps; k++) {
+            /* Compute each probability once, only if a codeword needs it. */
+            if (k == computed) {
+                double mean = lam * (f + (1 - f) * att);
+
+                hard[k] = rber_cdf(spp->ecc_hard_bits, mean, rber_logj);
+                att /= spp->rr_gain;
+                computed++;
+            }
             if (rber_pass(rber_draw(ssd), hard[k])) {
                 depth = k;
                 hard_ok = true;
                 break;
             }
         }
+        finished[depth]++;
         retries = MAX(retries, depth);
         if (hard_ok) {
             continue;
@@ -145,7 +158,13 @@ uint64_t ssd_rber_read(struct ssd *ssd, struct ppa *ppa, const NandLoc *loc,
          * rule that charges time only.
          */
         if (soft_ok) {
-            need_soft = true;
+            if (!soft_cws) {
+                double last = att * spp->rr_gain;
+
+                soft = rber_cdf(spp->ecc_soft_bits, lam * (f + (1 - f) * last),
+                                rber_logj);
+            }
+            soft_cws++;
             if (!rber_pass(rber_draw(ssd), soft)) {
                 limit = true;
                 ssd->rber_failed |= !ssd->sp.rber_timing_only;
@@ -164,23 +183,39 @@ uint64_t ssd_rber_read(struct ssd *ssd, struct ppa *ppa, const NandLoc *loc,
         qatomic_set(&ssd->rber_ctr[0], ssd->rber_ctr[0] + 1);
         qatomic_set(&ssd->rber_ctr[1], ssd->rber_ctr[1] + retries);
     }
-    if (need_soft) {
+    if (soft_cws) {
         qatomic_set(&ssd->rber_ctr[2], ssd->rber_ctr[2] + 1);
     }
-    if ((retries || need_soft) && ssd->rber_recovered != UINT64_MAX) {
+    if ((retries || soft_cws) && ssd->rber_recovered != UINT64_MAX) {
         qatomic_set(&ssd->rber_recovered, ssd->rber_recovered + 1);
     }
     if (limit) {
         qatomic_set(&ssd->rber_ctr[3], ssd->rber_ctr[3] + 1);
     }
-    for (uint32_t k = 0; k < retries; k++) {
-        done = ssd_media_read_pass(ssd, ppa, loc, done);
+    /* Corrected codewords leave the decoder before the next retry. */
+    for (uint32_t k = 0; k <= retries; k++) {
+        uint64_t extra = (uint64_t)k * ssd->n->bb_params.rr_depth_ns;
+        uint64_t cost = (uint64_t)cws * (spp->ecc_hard_cw_ns + extra);
+
+        if (k) {
+            done = ssd_media_read_pass(ssd, ppa, loc, done + spp->rr_set_ns);
+        }
+        done += cost;
+        decode_ns += cost;
+        cws -= finished[k];
     }
-    if (need_soft) {
+    if (soft_cws) {
+        uint64_t cost = (uint64_t)soft_cws * spp->ecc_soft_cw_ns;
+
         for (uint32_t s = 0; s < spp->rr_soft_senses; s++) {
             done = ssd_media_read_pass(ssd, ppa, loc, done);
         }
-        done += spp->rr_soft_ns;
+        done += spp->rr_soft_ns + cost;
+        decode_ns += cost;
+    }
+    if (ssd->wc_on) {
+        ssd->wc_last.ns[FEMU_WAIT_ECC] += decode_ns;
+        ssd->wc_last.ns[FEMU_WAIT_RETRY] += done - first - decode_ns;
     }
     qatomic_set(&ssd->rber_last_extra_ns, done - first);
     return done;

@@ -29,72 +29,88 @@ static void nvme_stage_add(FemuStageHist *h, int64_t ns)
     qatomic_set(&h->buckets[b], h->buckets[b] + 1);
 }
 
+/* KV Store and Retrieve share the block Write and Read opcodes. */
+static inline bool nvme_host_rw(uint8_t op)
+{
+    return op == NVME_CMD_READ || op == NVME_CMD_WRITE ||
+           op == NVME_CMD_ZONE_APPEND || op == NVME_CMD_OC_READ ||
+           op == NVME_CMD_OC_WRITE;
+}
+
+/* KV reports the transferred value length, not the host buffer capacity. */
+static inline uint64_t nvme_payload_bytes(const NvmeRequest *req)
+{
+    if (NS_KVSSD(req->ns) || NS_SLM(req->ns) || NS_CP(req->ns)) {
+        return req->xfer_bytes;
+    }
+    /* A Format can change the block size after a fused pair was staged. */
+    if (unlikely(req->fused_bytes)) {
+        return req->fused_bytes;
+    }
+    return (uint64_t)req->nlb << NVME_ID_NS_LBADS(req->ns);
+}
+
 /*
- * The optional host-link model moves the data of reads and writes, of
- * key-value commands, and of memory and program commands that carry data.
+ * Count once on the execution owner, before any CQ retries. Power-loss
+ * emulation executes on the FTL thread. Fused writes settle separately.
  */
+void nvme_account_host_io(FemuCtrl *n, int index, const NvmeRequest *req)
+{
+    FemuPollerCtr *ctr = &n->poller_ctr[index];
+    uint64_t bytes;
+
+    if (req->status != NVME_SUCCESS || !req->ns ||
+        !nvme_host_rw(req->cmd_opcode) || NS_SLM(req->ns) || NS_CP(req->ns)) {
+        return;
+    }
+    bytes = nvme_payload_bytes(req);
+    /* The main loop samples these counters for SMART and query-stats. */
+    if (req->cmd_opcode == NVME_CMD_READ ||
+        req->cmd_opcode == NVME_CMD_OC_READ) {
+        qatomic_set(&ctr->nr_host_rd_cmds, ctr->nr_host_rd_cmds + 1);
+        qatomic_set(&ctr->nr_host_rd_bytes, ctr->nr_host_rd_bytes + bytes);
+    } else {
+        qatomic_set(&ctr->nr_host_wr_cmds, ctr->nr_host_wr_cmds + 1);
+        qatomic_set(&ctr->nr_host_wr_bytes, ctr->nr_host_wr_bytes + bytes);
+    }
+}
+
 static bool nvme_link_applies(const NvmeRequest *req)
 {
-    if (!req->ns) {
+    if (!req->ns || req->status != NVME_SUCCESS) {
         return false;
     }
     if (NS_SLM(req->ns) || NS_CP(req->ns)) {
         return req->xfer_bytes != 0;
     }
-    return req->cmd_opcode == NVME_CMD_READ ||
-           req->cmd_opcode == NVME_CMD_WRITE;
+    return nvme_host_rw(req->cmd_opcode);
 }
 
 /*
- * The bytes a command passes through the inline encryption engine: the data
+ * The bytes a command passes through the media side of the controller: data
  * it reads from or programs to the media. A Copy decrypts its source and
  * encrypts its destination. A failed command moved no data.
  */
-static uint64_t nvme_crypto_bytes(const NvmeRequest *req)
+static uint64_t nvme_media_payload(const NvmeRequest *req)
 {
-    uint64_t blocks;
-
     if (!req->ns || req->status != NVME_SUCCESS) {
         return 0;
     }
-    if (NS_KVSSD(req->ns) || NS_SLM(req->ns) || NS_CP(req->ns)) {
-        return req->xfer_bytes;
+    if (nvme_host_rw(req->cmd_opcode) || NS_KVSSD(req->ns) ||
+        NS_SLM(req->ns) || NS_CP(req->ns)) {
+        return nvme_payload_bytes(req);
     }
     switch (req->cmd_opcode) {
-    case NVME_CMD_READ:
-    case NVME_CMD_WRITE:
-    case NVME_CMD_ZONE_APPEND:
     case NVME_CMD_COMPARE:
     case NVME_CMD_VERIFY:
-        blocks = req->nlb;
-        break;
+        return nvme_payload_bytes(req);
     case NVME_CMD_WRITE_ZEROES:
-        blocks = req->wz_deac ? 0 : req->nlb;
-        break;
+        return req->wz_deac ? 0 : nvme_payload_bytes(req);
     case NVME_CMD_COPY:
-        blocks = 2 * (uint64_t)req->nlb;
-        break;
+        return 2 * nvme_payload_bytes(req);
     default:
         return 0;
     }
-    return blocks << req->ns->id_ns.lbaf[NVME_ID_NS_FLBAS_INDEX(
-                         req->ns->id_ns.flbas)].lbads;
-}
-
-/*
- * The bytes a command moves over the link. A key-value store and retrieve
- * share the Read and Write opcodes and carry no block count.
- */
-static uint64_t nvme_link_bytes(const NvmeRequest *req)
-{
-    uint8_t lbads;
-
-    if (NS_KVSSD(req->ns) || NS_SLM(req->ns) || NS_CP(req->ns)) {
-        return req->xfer_bytes;
-    }
-    lbads = req->ns->id_ns.lbaf[NVME_ID_NS_FLBAS_INDEX(req->ns->id_ns.flbas)]
-            .lbads;
-    return (uint64_t)req->nlb << lbads;
 }
 
 /*
@@ -120,6 +136,44 @@ static bool nvme_link_write_first(FemuCtrl *n, const NvmeRequest *req)
 }
 
 /*
+ * Only pollers book controller resources. Reset clears their timelines
+ * after pausing the dataplane, so a sole poller has exclusive access.
+ */
+static inline void nvme_resource_lock(FemuCtrl *n, pthread_spinlock_t *lock)
+{
+    if (n->nr_pollers > 1) {
+        pthread_spin_lock(lock);
+    }
+}
+
+static inline void nvme_resource_unlock(FemuCtrl *n, pthread_spinlock_t *lock)
+{
+    if (n->nr_pollers > 1) {
+        pthread_spin_unlock(lock);
+    }
+}
+
+/*
+ * One shared buffer port for both directions. Count the media side and
+ * the host side as one reservation. Internal Copy already includes both
+ * legs. Compare also transfers a reference buffer from the host.
+ */
+static void nvme_dram_book(FemuCtrl *n, NvmeRequest *req, uint64_t bytes)
+{
+    uint64_t start, duration;
+
+    if (nvme_link_applies(req) || req->cmd_opcode == NVME_CMD_COMPARE) {
+        bytes *= 2;
+    }
+    duration = DIV_ROUND_UP(bytes * 1000, n->dram_mbps);
+    nvme_resource_lock(n, &n->dram_lock);
+    start = MAX(n->dram_next_avail_time, (uint64_t)req->expire_time);
+    n->dram_next_avail_time = start + duration;
+    req->expire_time = n->dram_next_avail_time;
+    nvme_resource_unlock(n, &n->dram_lock);
+}
+
+/*
  * Book @bytes on the link in one direction, no earlier than @ready, and
  * return when the data arrives. The link is one physical resource, so
  * transfers queue behind each other through a next-available time, kept
@@ -133,12 +187,12 @@ static int64_t nvme_link_book(FemuCtrl *n, bool to_device, uint64_t bytes,
     uint64_t *next;
     uint64_t start;
 
-    pthread_spin_lock(&n->pcie_lock);
+    nvme_resource_lock(n, &n->pcie_lock);
     next = to_device ? &n->pcie_rx_next_avail_time :
                        &n->pcie_tx_next_avail_time;
     start = MAX(*next, (uint64_t)ready);
     *next = start + trans_ns;
-    pthread_spin_unlock(&n->pcie_lock);
+    nvme_resource_unlock(n, &n->pcie_lock);
     return (int64_t)(start + trans_ns + n->pcie_prop_delay_ns);
 }
 
@@ -274,6 +328,11 @@ static void nvme_stages_note(FemuCtrl *n, int index_poller, NvmeRequest *req,
     if (req->expire_time < req->t_submit) {
         return;
     }
+    /* One event per CQE, independent of per-namespace aggregation. */
+    trace_femu_io_stages(n->devname, req->sq ? req->sq->sqid : 0,
+                         le16_to_cpu(req->cqe.cid), le32_to_cpu(req->cmd.nsid),
+                         req->cmd.opcode, req->t_submit, req->t_handoff,
+                         req->t_return, req->expire_time, post);
     /* io_causes needs the class also without stage_ns */
     cls = n->io_causes || n->stage_ns_sets ? nvme_stage_class(req) : -1;
     nvme_stages_note_set(n, &n->stage_sets[index_poller], req, post, true,
@@ -304,68 +363,224 @@ static inline void nvme_cq_unlock(FemuCtrl *n, NvmeCQueue *cq)
     }
 }
 
-static inline bool *nvme_should_isr(FemuCtrl *n, int index_poller)
+/*
+ * Each poller owns its scratch space across sweeps. Sparse sweeps only
+ * touch the bitmap words they use. For dense sweeps one byte per CQ
+ * avoids a read-modify-write and a bit search for each notification.
+ */
+typedef struct NvmeCqBatch {
+    bool flags[NVME_MAX_QS + 1];
+    bool dense;
+    uint32_t groups;
+    uint64_t bits[DIV_ROUND_UP(NVME_MAX_QS + 1, 64)];
+} NvmeCqBatch;
+
+static inline void nvme_batch_add(NvmeCqBatch *batch, NvmeCQueue *cq)
 {
-    return &n->should_isr[index_poller * (n->nr_io_queues + 1)];
+    unsigned group = cq->cqid / 64;
+    uint32_t flag = 1U << group;
+    uint64_t bit = UINT64_C(1) << (cq->cqid % 64);
+
+    QEMU_BUILD_BUG_ON(ARRAY_SIZE(batch->bits) > 32);
+    if (batch->dense) {
+        batch->flags[cq->cqid] = true;
+        return;
+    }
+    /* Word zero covers the common case without a summary lookup. */
+    if (likely(!group)) {
+        batch->bits[0] |= bit;
+    } else if (batch->groups & flag) {
+        batch->bits[group] |= bit;
+    } else {
+        batch->bits[group] = bit;
+        batch->groups |= flag;
+    }
 }
 
+static inline void nvme_notify_posted(FemuCtrl *n, unsigned id)
+{
+    NvmeCQueue *cq = n->cq[id];
+
+    /* Publish EventIdx before the host takes the interrupt. */
+    nvme_update_cq_eventidx(cq);
+    nvme_cq_notify(n, cq);
+}
+
+static inline unsigned nvme_notify_word(FemuCtrl *n, unsigned group,
+                                        uint64_t bits)
+{
+    unsigned count = 0;
+
+    while (bits) {
+        nvme_notify_posted(n, group * 64 + ctz64(bits));
+        bits &= bits - 1;
+        count++;
+    }
+    return count;
+}
+
+static void nvme_batch_notify(FemuCtrl *n, NvmeCqBatch *batch)
+{
+    unsigned count = 0;
+
+    if (batch->dense) {
+        for (unsigned i = 1; i <= n->nr_io_queues; i++) {
+            if (batch->flags[i]) {
+                batch->flags[i] = false;
+                nvme_notify_posted(n, i);
+                count++;
+            }
+        }
+    } else {
+        count = nvme_notify_word(n, 0, batch->bits[0]);
+        batch->bits[0] = 0;
+        while (batch->groups) {
+            unsigned group = ctz32(batch->groups);
+
+            batch->groups &= batch->groups - 1;
+            count += nvme_notify_word(n, group, batch->bits[group]);
+        }
+    }
+
+    /* Switch only between sweeps. Repeated CQIDs count once. */
+    batch->dense = count > 1 && count * 2 >= n->nr_io_queues;
+}
+
+typedef enum NvmePostResult {
+    NVME_POST_OK,
+    NVME_POST_FULL,
+    NVME_POST_FENCED,
+} NvmePostResult;
+
 /*
- * Post a completion unless its queue is full, and report whether it was
- * posted. A full queue takes nothing until the host frees a slot (Base 2.3,
+ * A full queue takes nothing until the host frees a slot (Base 2.3,
  * 3.3.1.2.1); writing anyway overwrites entries it has not read yet.
  *
  * events_file: a slot that the host freed after a fence takes nothing.
  * The check before the lock can read the fence before it is set, and a
  * poller that stops there can then post into that slot.
  */
-static bool nvme_try_post_cqe(FemuCtrl *n, NvmeCQueue *cq, NvmeRequest *req)
+static NvmePostResult nvme_try_post_cqe(FemuCtrl *n, NvmeCQueue *cq,
+                                        NvmeRequest *req)
 {
-    bool full;
+    NvmePostResult result = NVME_POST_OK;
 
     nvme_cq_lock(n, cq);
-    full = nvme_cq_full(cq);
-    if (!full && unlikely(n->fsched)) {
+    if (nvme_cq_full(cq)) {
+        result = NVME_POST_FULL;
+    } else if (unlikely(n->fsched)) {
         /* the head read above is before the fence read */
         smp_rmb();
-        full = qatomic_read(&n->fs_fence) != 0;
+        if (qatomic_read(&n->fs_fence)) {
+            result = NVME_POST_FENCED;
+        }
     }
-    if (!full) {
+    if (result == NVME_POST_OK) {
         nvme_post_cqe(cq, req);
     }
     nvme_cq_unlock(n, cq);
 
-    return !full;
+    return result;
+}
+
+/* The common case avoids touching the individual group. */
+static inline bool nvme_cq_waiting(FemuCtrl *n, int poller, NvmeSQueue *sq)
+{
+    return unlikely(!QTAILQ_EMPTY(&n->cpl_backlog[poller])) &&
+           !QTAILQ_EMPTY(&sq->backlog->pending);
+}
+
+/*
+ * A newly due command follows any earlier blocked completion. Even if
+ * the guest frees space in mid-sweep, only the FIFO head may use it.
+ */
+static inline bool nvme_post_ready(FemuCtrl *n, int poller, NvmeCQueue *cq,
+                                   NvmeRequest *req)
+{
+    FemuPollerCtr *ctr = &n->poller_ctr[poller];
+    bool full;
+
+    if (nvme_cq_waiting(n, poller, req->sq)) {
+        full = req->sq->backlog->full;
+    } else {
+        NvmePostResult result = nvme_try_post_cqe(n, cq, req);
+
+        if (result == NVME_POST_OK) {
+            return true;
+        }
+        full = result == NVME_POST_FULL;
+    }
+    nvme_backlog_push(req);
+    if (full) {
+        req->sq->backlog->full = true;
+        qatomic_set(&ctr->nr_cq_full, ctr->nr_cq_full + 1);
+    }
+    return false;
+}
+
+/* Count a command once, when its CQE is visible, even after a retry. */
+static inline void nvme_account_post(FemuCtrl *n, int index_poller,
+                                     NvmeRequest *req)
+{
+    FemuPollerCtr *ctr = &n->poller_ctr[index_poller];
+
+    ctr->nr_tt_ios++;
+    ctr->nr_model_ns += req->reqlat;
+    if (unlikely(n->fsched)) {
+        ctr->nr_fs_cqes++;
+    }
+    if (unlikely(n->stage_sets)) {
+        nvme_stages_note(n, index_poller, req, req->t_cqe);
+    }
 }
 
 /* Retry the completions this poller is holding for a full completion queue. */
-static int nvme_post_backlog(FemuCtrl *n, int index_poller, bool *should_isr)
+static bool nvme_post_backlog(FemuCtrl *n, int index_poller,
+                              NvmeCqBatch *batch)
 {
-    union cq_req_list *backlog = &n->cpl_backlog[index_poller];
-    NvmeRequest *req, *next;
-    int posted = 0;
+    NvmeCplBacklog *backlog = &n->cpl_backlog[index_poller];
+    NvmeCplGroup *group, *next;
+    bool posted = false;
 
-    QTAILQ_FOREACH_SAFE(req, backlog, entry, next) {
-        NvmeCQueue *cq = n->cq[req->sq->cqid];
+    QTAILQ_FOREACH_SAFE(group, backlog, entry, next) {
+        NvmeCQueue *cq = group->cq;
+        NvmeRequest *req;
+        bool notified = false;
 
-        /* events_file: a fence set during this pass posts nothing more */
-        if (unlikely(n->fsched) && qatomic_read(&n->fs_fence)) {
-            break;
-        }
-        if (!nvme_try_post_cqe(n, cq, req)) {
+        /* Avoid bouncing a shared lock while the host is still behind. */
+        if (n->nr_pollers > 1 && nvme_cq_may_be_full(cq)) {
+            group->full = true;
             continue;
         }
-        if (unlikely(n->fsched)) {
-            n->poller_ctr[index_poller].nr_fs_cqes++;
-        }
-        QTAILQ_REMOVE(backlog, req, entry);
-        if (n->stage_sets) {
-            nvme_stages_note(n, index_poller, req, req->t_cqe);
-        }
-        QTAILQ_INSERT_TAIL(&req->sq->req_list, req, entry);
-        should_isr[cq->cqid] = true;
-        posted++;
-    }
+        while ((req = QTAILQ_FIRST(&group->pending))) {
+            NvmePostResult result;
 
+            /* A fence set during this pass stops every queue. */
+            if (unlikely(n->fsched) && qatomic_read(&n->fs_fence)) {
+                return posted;
+            }
+            result = nvme_try_post_cqe(n, cq, req);
+            if (result != NVME_POST_OK) {
+                group->full = result == NVME_POST_FULL;
+                break;
+            }
+            QTAILQ_REMOVE(&group->pending, req, entry);
+            nvme_account_post(n, index_poller, req);
+            /* Namespace retirement clears the completion deadline. */
+            if (req->expire_time &&
+                femu_io_now(n) - req->expire_time >= 20000) {
+                n->poller_ctr[index_poller].nr_tt_late_ios++;
+            }
+            QTAILQ_INSERT_TAIL(&req->sq->req_list, req, entry);
+            if (!notified) {
+                nvme_batch_add(batch, cq);
+                posted = notified = true;
+            }
+        }
+        if (QTAILQ_EMPTY(&group->pending)) {
+            QTAILQ_REMOVE(backlog, group, entry);
+        }
+    }
     return posted;
 }
 
@@ -376,8 +591,8 @@ static void nvme_update_sq_eventidx(const NvmeSQueue *sq)
      * The guest skips its SQ-tail doorbell write (a VM-exit) when
      * need_event(ei, new, old) is false, i.e. when its new tail has not
      * crossed our published eventidx `ei`. FEMU busy-polls the SQ tail from
-     * the shadow doorbell every sweep (nvme_update_sq_tail at the top of
-     * nvme_process_sq_io) and never blocks on a guest notification, so it
+     * the shadow doorbell every sweep before choosing work and never
+     * blocks on a guest notification, so it
      * never needs one. Publishing ei == sq->tail (the value the guest just
      * wrote -- what upstream QEMU's trap-driven model does) is wrong for a
      * poller: the guest crosses it on its very next submission and takes a
@@ -391,17 +606,20 @@ static void nvme_update_sq_eventidx(const NvmeSQueue *sq)
      * MUST revert to echoing the position (== upstream QEMU) or the guest will
      * suppress the only wakeup and the device will stall.
      *
-     * Guard size == 0: at high queue-creation rates a poller can observe a
-     * freshly published n->sq[q] pointer whose size store has not landed yet;
-     * the modulo would then trap (divide error). Skipping the hint for one
-     * sweep is harmless -- the next sweep republishes once size is visible.
+     * Skip unconfigured hints and queues whose size is not yet visible.
      */
-    if (sq->size == 0) {
+    if (!sq->size || (!sq->eventidx_addr_hva && !sq->eventidx_addr)) {
         return;
     }
-    uint32_t ei = (sq->tail + sq->size - 1) % sq->size;
+    uint32_t ei = nvme_ring_prev(qatomic_read(&sq->tail), sq->size);
+
     if (sq->eventidx_addr_hva) {
-        *((uint32_t *)(sq->eventidx_addr_hva)) = ei;
+        uint32_t *hint = (uint32_t *)sq->eventidx_addr_hva;
+
+        /* Idle sweeps should not keep taking ownership of the guest line. */
+        if (qatomic_read(hint) != ei) {
+            qatomic_set(hint, ei);
+        }
         return;
     }
 
@@ -539,7 +757,7 @@ static void nvme_handoff_failed(FemuCtrl *n, NvmeRequest *req,
         w->reqlat = 0;
         w->expire_time = MIN(w->expire_time, now);
         w->status = NVME_CMD_ABORT_FAILED_FUSE;
-        QTAILQ_INSERT_TAIL(&n->cpl_backlog[index_poller], w, entry);
+        nvme_backlog_push(w);
     }
     nvme_req_release_ranges(req);
     nvme_eol_release(req);
@@ -556,7 +774,7 @@ static void nvme_handoff_failed(FemuCtrl *n, NvmeRequest *req,
         /* a write may have changed data that the FTL does not map */
         n->persist_torn = true;
     }
-    QTAILQ_INSERT_TAIL(&n->cpl_backlog[index_poller], req, entry);
+    nvme_backlog_push(req);
 }
 
 /*
@@ -575,7 +793,13 @@ static inline void nvme_req_start(FemuCtrl *n, NvmeRequest *req,
      */
     req->cqe.res64 = 0;
     req->ns = NULL;
+    /* Early failures and commands without a range still reach the trace. */
+    req->slba = 0;
+    req->nlb = 0;
+    req->is_write = false;
     req->xfer_bytes = 0;
+    /* KV, CSD and scheduled delays add to the current command's latency. */
+    req->reqlat = 0;
     /* io_causes: no wait carries over from the last use of the slot */
     req->wait_covered = false;
     if (unlikely(n->io_causes)) {
@@ -586,12 +810,8 @@ static inline void nvme_req_start(FemuCtrl *n, NvmeRequest *req,
     req->dsm_ranges = NULL;
     req->dsm_nr_ranges = 0;
     req->dsm_attributes = 0;
-    req->zone_resets = NULL;
-    req->zone_reset_gens = NULL;
-    req->nr_zone_resets = 0;
-    req->zone_finishes = NULL;
-    req->zone_finish_gens = NULL;
-    req->nr_zone_finishes = 0;
+    req->zone_resets.nr = 0;
+    req->zone_finishes.nr = 0;
     req->fdp_pids = NULL;
     req->nr_fdp_pids = 0;
     req->fdp_dtype = 0;
@@ -655,9 +875,7 @@ static inline void nvme_req_handoff(FemuCtrl *n, NvmeSQueue *sq,
 {
     if (req->status != NVME_SUCCESS) {
         /* Clean up DSM ranges on error */
-        g_free(req->dsm_ranges);
-        req->dsm_ranges = NULL;
-        req->dsm_nr_ranges = 0;
+        nvme_req_release_dsm(req);
     }
 
     /*
@@ -666,7 +884,7 @@ static inline void nvme_req_handoff(FemuCtrl *n, NvmeSQueue *sq,
      * cannot complete inline.
      */
     if (inline_mode && !n->pcie_enabled && !n->fw_enabled &&
-        !n->crypto_mbps && req->ns && NS_NOSSD(req->ns)) {
+        !n->dram_mbps && !n->crypto_mbps && req->ns && NS_NOSSD(req->ns)) {
         /*
          * Inline completion: NoSSD has zero latency, so the request is
          * ready now. Post the CQE directly here instead of bouncing it
@@ -684,20 +902,14 @@ static inline void nvme_req_handoff(FemuCtrl *n, NvmeSQueue *sq,
          * lock, so another poller sharing the queue may have filled it
          * since: hold the completion for the next sweep then.
          */
-        if (cq && cq->is_active && !nvme_try_post_cqe(n, cq, req)) {
-            n->poller_ctr[index_poller].nr_cq_full++;
-            QTAILQ_INSERT_TAIL(&n->cpl_backlog[index_poller], req, entry);
-        } else {
-            if (cq && cq->is_active) {
-                *did_isr = true;
-                n->poller_ctr[index_poller].nr_tt_ios++;
-                n->poller_ctr[index_poller].nr_model_ns += req->reqlat;
-                if (n->stage_sets) {
-                    nvme_stages_note(n, index_poller, req, req->t_cqe);
-                }
+        if (cq && cq->is_active) {
+            if (!nvme_post_ready(n, index_poller, cq, req)) {
+                return;
             }
-            QTAILQ_INSERT_TAIL(&sq->req_list, req, entry);
+            *did_isr = true;
+            nvme_account_post(n, index_poller, req);
         }
+        QTAILQ_INSERT_TAIL(&sq->req_list, req, entry);
     } else if (req->defer) {
         req->defer(n, req, index_poller);
     } else {
@@ -801,7 +1013,7 @@ static uint32_t nvme_fused_take(FemuCtrl *n, NvmeSQueue *sq, NvmeCmd *first,
     uint32_t pages = 0;
     int eol = -1;
 
-    if (next == sq->tail) {
+    if (next == qatomic_read(&sq->tail)) {
         goto alone;
     }
     nvme_sq_slot(n, sq, next, &second);
@@ -920,18 +1132,29 @@ alone:
     return 1;
 }
 
+/* A stalled inline CQ must not hold the controller's next rate grant. */
+static inline bool nvme_inline_blocked(FemuCtrl *n, int index, NvmeSQueue *sq)
+{
+    NvmeCQueue *cq = n->cq[sq->cqid];
+
+    if (cq && cq->is_active &&
+        (nvme_cq_waiting(n, index, sq) || nvme_cq_may_be_full(cq))) {
+        femu_rate_withdraw(n, sq->sqid);
+        return true;
+    }
+    return false;
+}
+
 /* Take at most @burst commands of one queue; returns how many it took. */
-static uint32_t nvme_process_sq_io(void *opaque, int index_poller,
+static uint32_t nvme_process_sq_io(NvmeSQueue *sq, int index_poller,
                                    uint32_t burst)
 {
-    NvmeSQueue *sq = opaque;
     FemuCtrl *n = sq->ctrl;
 
     uint16_t status;
     hwaddr addr;
     NvmeCmd cmd;
     NvmeRequest *req;
-    int processed = 0;
     bool aborted;
     uint32_t mark;
     int eol = -1;
@@ -952,7 +1175,6 @@ static uint32_t nvme_process_sq_io(void *opaque, int index_poller,
     bool inline_mode = NOSSD(n) && n->hiops_inline;
     bool did_isr = false;
 
-    nvme_update_sq_tail(sq);
     /*
      * One request per ring slot, handed to the FTL and only returned on
      * completion, so a guest that keeps submitting without waiting empties the
@@ -970,11 +1192,11 @@ static uint32_t nvme_process_sq_io(void *opaque, int index_poller,
          * deep SQ feeding a smaller, slowly-drained CQ would overwrite CQEs the
          * guest has not read and flip the phase tag early.
          */
-        if (inline_mode) {
-            NvmeCQueue *cq = n->cq[sq->cqid];
-            if (cq && cq->is_active && nvme_cq_full(cq)) {
-                break;
-            }
+        if (inline_mode && nvme_inline_blocked(n, index_poller, sq)) {
+            break;
+        }
+        if (unlikely(n->rate) && femu_rate_waiting(n, sq)) {
+            break;
         }
         if (sq->phys_contig) {
             addr = sq->dma_addr + sq->head * n->sqe_size;
@@ -988,10 +1210,8 @@ static uint32_t nvme_process_sq_io(void *opaque, int index_poller,
              * work. Pure hint -- no correctness impact, bounded to the ring.
              */
             {
-                uint32_t nh = sq->head + 1;
-                if (nh >= sq->size) {
-                    nh = 0;
-                }
+                uint32_t nh = nvme_ring_next(sq->head, sq->size);
+
                 __builtin_prefetch(&((NvmeCmd *)sq->dma_addr_hva)[nh], 0, 3);
             }
             nvme_copy_cmd(&cmd, (void *)&(((NvmeCmd *)sq->dma_addr_hva)[sq->head]));
@@ -1003,15 +1223,17 @@ static uint32_t nvme_process_sq_io(void *opaque, int index_poller,
         /* the SQ fetch: the start of the latency a host sees */
         fetched = femu_io_now(n);
         if (unlikely(n->fused_cw) && cmd.fuse == FEMU_FUSE_FIRST) {
-            uint32_t got = nvme_fused_take(n, sq, &cmd, index_poller,
-                                           fetched, inline_mode, &did_isr);
+            uint32_t got;
+
+            femu_rate_withdraw(n, sq->sqid);
+            got = nvme_fused_take(n, sq, &cmd, index_poller, fetched,
+                                  inline_mode, &did_isr);
 
             if (!got) {
                 break;
             }
             /* a pair is one unit of the Arbitration Burst */
             taken++;
-            processed += got;
             continue;
         }
         /*
@@ -1021,6 +1243,21 @@ static uint32_t nvme_process_sq_io(void *opaque, int index_poller,
         if (unlikely(n->eol_admit)) {
             eol = nvme_eol_peek(n, sq, &cmd, &eol_pages);
             if (eol == FEMU_EOL_WAIT) {
+                femu_rate_withdraw(n, sq->sqid);
+                break;
+            }
+        }
+        if (unlikely(n->rate)) {
+            if (eol == FEMU_EOL_READ_ONLY ||
+                nvme_mark_status(sq, sq->head, cmd.cid)) {
+                femu_rate_withdraw(n, sq->sqid);
+            } else if (!femu_rate_admit(n, sq, &cmd, fetched)) {
+                /* Leave the SQE untouched and return any media reserve. */
+                if (eol == FEMU_EOL_ADMITTED) {
+                    NvmeNamespace *ns = nvme_ns(n, le32_to_cpu(cmd.nsid));
+
+                    ssd_eol_release(ns->ssd, eol_pages);
+                }
                 break;
             }
         }
@@ -1057,60 +1294,12 @@ static uint32_t nvme_process_sq_io(void *opaque, int index_poller,
         req->status = status;
         /* a Cancel completes without the FTL (femu-cancel.c) */
         if (unlikely(req->cmd_opcode == NVME_CMD_CANCEL) && n->cancel) {
-            femu_cancel_fetched(n, req, index_poller);
-            processed++;
+            femu_cancel_fetched(n, req);
             continue;
         }
 
-        /*
-         * Host I/O totals for the SMART health log, counted here so every mode
-         * is covered: this is the one point each I/O command passes through
-         * before it is handed to whichever mode owns the namespace. Only
-         * commands that moved host data count, and only when they succeeded.
-         * Zone Append is a write that names no LBA, so it is counted as one.
-         */
-        /* memory and program commands move no logical blocks */
-        if (!n->power_loss && status == NVME_SUCCESS && req->ns &&
-            !NS_SLM(req->ns) && !NS_CP(req->ns)) {
-            FemuPollerCtr *ctr = &n->poller_ctr[index_poller];
-            uint64_t bytes;
-
-            /*
-             * A key-value command carries the size of its value in CDW10 and
-             * never sets nlb, so the block arithmetic below yields zero for it.
-             * Store and Retrieve share their opcodes with Write and Read, so
-             * they are counted as commands either way; without this they were
-             * counted as commands that moved no data at all.
-             */
-            if (NS_KVSSD(req->ns)) {
-                /*
-                 * The field in the command is the size of the host's buffer,
-                 * not what the device put in it, so a retrieve naming a buffer
-                 * of four gigabytes for a one-byte value used to add four
-                 * gigabytes to the figure the health log reports.
-                 */
-                bytes = req->xfer_bytes;
-            } else {
-                bytes = (uint64_t)req->nlb <<
-                    req->ns->id_ns.lbaf[NVME_ID_NS_FLBAS_INDEX(req->ns->id_ns.flbas)].lbads;
-            }
-
-            /* query-stats reads these from the main loop */
-            switch (req->cmd_opcode) {
-            case NVME_CMD_READ:
-                qatomic_set(&ctr->nr_host_rd_cmds, ctr->nr_host_rd_cmds + 1);
-                qatomic_set(&ctr->nr_host_rd_bytes,
-                            ctr->nr_host_rd_bytes + bytes);
-                break;
-            case NVME_CMD_WRITE:
-            case NVME_CMD_ZONE_APPEND:
-                qatomic_set(&ctr->nr_host_wr_cmds, ctr->nr_host_wr_cmds + 1);
-                qatomic_set(&ctr->nr_host_wr_bytes,
-                            ctr->nr_host_wr_bytes + bytes);
-                break;
-            default:
-                break;
-            }
+        if (!n->power_loss) {
+            nvme_account_host_io(n, index_poller, req);
         }
 
         /*
@@ -1121,7 +1310,7 @@ static uint32_t nvme_process_sq_io(void *opaque, int index_poller,
          */
         if (unlikely(n->pcie_enabled) && n->pcie_write_first &&
             status == NVME_SUCCESS && nvme_link_write_first(n, req)) {
-            int64_t shift = nvme_link_book(n, true, nvme_link_bytes(req),
+            int64_t shift = nvme_link_book(n, true, nvme_payload_bytes(req),
                                            req->stime) - req->stime;
 
             req->stime += shift;
@@ -1130,7 +1319,6 @@ static uint32_t nvme_process_sq_io(void *opaque, int index_poller,
         }
 
         nvme_req_handoff(n, sq, req, index_poller, inline_mode, &did_isr);
-        processed++;
     }
 
     /*
@@ -1148,7 +1336,6 @@ static uint32_t nvme_process_sq_io(void *opaque, int index_poller,
     }
 
     nvme_update_sq_eventidx(sq);
-    sq->completed += processed;
     return taken;
 }
 
@@ -1224,14 +1411,14 @@ static void nvme_post_cqe(NvmeCQueue *cq, NvmeRequest *req)
 
         qemu_spin_lock(&v->lock);
         if (!v->pending) {
-            v->first_ns = femu_dev_now(n);
+            qatomic_set(&v->first_ns, femu_dev_now(n));
         }
         v->pending++;
         /* the spec recommends no coalescing for a completion with an error */
         if (req->status) {
             v->urgent = true;
         }
-        v->cq = cq;
+        qatomic_set(&v->cq, cq);
         qemu_spin_unlock(&v->lock);
     }
 }
@@ -1295,13 +1482,57 @@ static void nvme_cq_notify(FemuCtrl *n, NvmeCQueue *cq)
         (!nvme_cq_coalesces(n, cq, &thr, &time_ns) || v->urgent ||
          v->pending >= thr ||
          femu_dev_now(n) - v->first_ns >= time_ns)) {
-        v->pending = 0;
-        v->urgent = false;
+        nvme_ic_clear(n, v);
         fire = true;
+    } else if (v->pending && !v->held) {
+        /* Other pollers may arm different vectors in this same word. */
+        v->held = true;
+        qatomic_or(&n->ic_held[v->held_word], BIT_MASK(v->held_bit));
     }
     qemu_spin_unlock(&v->lock);
     if (fire) {
         nvme_isr_notify_io(cq);
+    }
+}
+
+/*
+ * Posts check threshold and urgency themselves. Between posts only the
+ * deadline needs polling. Read the clock once for all nonempty words and
+ * leave the queue and vector lock alone until a deadline is due.
+ */
+static void nvme_ic_poll(FemuCtrl *n, unsigned index)
+{
+    unsigned first = index == n->nr_pollers ? 0 : index;
+    unsigned long *held = n->ic_held + first * n->ic_words;
+    int64_t delay = NVME_INTC_TIME(n->features.int_coalescing) * 100 * SCALE_US;
+    int64_t now = -1;
+
+    for (unsigned w = 0; w < n->ic_words; w++) {
+        unsigned long bits = qatomic_load_acquire(&held[w]);
+
+        if (!bits) {
+            continue;
+        }
+        if (now < 0) {
+            now = femu_dev_now(n);
+        }
+        while (bits) {
+            unsigned slot = w * BITS_PER_LONG + ctzl(bits);
+            unsigned i = first + slot * n->nr_pollers;
+            NvmeIcVector *v = &n->features.ic_vec[i];
+            NvmeCQueue *cq;
+
+            bits &= bits - 1;
+            if (now - qatomic_read(&v->first_ns) < delay) {
+                continue;
+            }
+            /* A concurrent send can clear the bit. Recheck under lock. */
+            cq = qatomic_read(&v->cq);
+            if (cq && cq->is_active) {
+                nvme_update_cq_eventidx(cq);
+                nvme_cq_notify(n, cq);
+            }
+        }
     }
 }
 
@@ -1315,8 +1546,7 @@ void nvme_cq_notify_now(FemuCtrl *n, NvmeCQueue *cq)
         NvmeIcVector *v = &n->features.ic_vec[cq->vector];
 
         qemu_spin_lock(&v->lock);
-        v->pending = 0;
-        v->urgent = false;
+        nvme_ic_clear(n, v);
         qemu_spin_unlock(&v->lock);
     }
     nvme_isr_notify_io(cq);
@@ -1335,8 +1565,7 @@ void nvme_ic_flush(FemuCtrl *n)
         if (v->pending && v->cq) {
             nvme_isr_notify_now(v->cq);
         }
-        v->pending = 0;
-        v->urgent = false;
+        nvme_ic_clear(n, v);
     }
 }
 
@@ -1350,29 +1579,73 @@ static uint64_t nvme_fw_cost(FemuCtrl *n, uint8_t opcode)
 {
     switch (opcode) {
     case NVME_CMD_READ:
+    case NVME_CMD_OC_READ:
         return n->fw_read_ns ? n->fw_read_ns : n->fw_cpu_ns;
     case NVME_CMD_WRITE:
     case NVME_CMD_ZONE_APPEND:
+    case NVME_CMD_OC_WRITE:
         return n->fw_write_ns ? n->fw_write_ns : n->fw_cpu_ns;
     default:
         return n->fw_other_ns;
     }
 }
 
-static void nvme_process_cq_cpl(void *arg, int index_poller)
+/*
+ * Firmware cores are interchangeable. For more than four cores keep the
+ * earliest available time at the root. Only that time increases, so one
+ * sift down restores the heap. The caller serializes poller bookings.
+ */
+static uint64_t nvme_fw_book(FemuCtrl *n, uint64_t ready, uint64_t cost)
+{
+    uint64_t *times = n->fw_core_avail;
+    uint64_t done;
+    uint32_t pos = 0;
+
+    if (n->fw_cores <= 4) {
+        uint64_t *core = times;
+
+        for (uint32_t i = 1; i < n->fw_cores; i++) {
+            if (times[i] < *core) {
+                core = &times[i];
+            }
+        }
+        *core = MAX(*core, ready) + cost;
+        return *core;
+    }
+
+    done = MAX(times[0], ready) + cost;
+    while (pos < n->fw_cores / 2) {
+        uint32_t child = 2 * pos + 1;
+
+        if (child + 1 < n->fw_cores && times[child + 1] < times[child]) {
+            child++;
+        }
+        if (times[child] >= done) {
+            break;
+        }
+        times[pos] = times[child];
+        pos = child;
+    }
+    times[pos] = done;
+    return done;
+}
+
+static bool nvme_process_cq_cpl(void *arg, int index_poller,
+                                NvmeCqBatch *batch, unsigned limit)
 {
     FemuCtrl *n = (FemuCtrl *)arg;
     NvmeCQueue *cq = NULL;
     NvmeRequest *req = NULL;
     struct rte_ring *rp = n->to_ftl[index_poller];
     pqueue_t *pq = n->pq[index_poller];
-    bool *should_isr = nvme_should_isr(n, index_poller);
     uint32_t hold = qatomic_read(&n->test_cpl_hold);
     bool fs = unlikely(n->fsched != NULL);
+    bool posted = false;
     uint64_t now;
-    int processed = 0;
-    int rc;
-    int i;
+    void *returned[32];
+    bool received = false;
+    size_t next = 0;
+    size_t count = 0;
 
     if (n->use_ftl_thread) {
         rp = n->to_poller[index_poller];
@@ -1392,7 +1665,7 @@ static void nvme_process_cq_cpl(void *arg, int index_poller)
         if (fence && !(index_poller == n->nr_pollers &&
                        unlikely(qatomic_read(&n->test_cpl_hold) == 3))) {
             qatomic_store_release(&n->fs_fence_ack[index_poller], fence);
-            return;
+            return true;
         }
     }
     /* x-cpl-hold 3 holds nothing more: the checks in the pass decide */
@@ -1400,12 +1673,21 @@ static void nvme_process_cq_cpl(void *arg, int index_poller)
         hold = 0;
     }
 
-    while (hold != 1 && femu_ring_count(rp)) {
-        req = NULL;
-        rc = femu_ring_dequeue(rp, (void *)&req, 1);
-        if (rc != 1) {
-            femu_err("dequeue from to_poller request failed\n");
+    /*
+     * Take up to one burst of ready requests per ring synchronization.
+     * The dequeue returns a short batch immediately, including zero when
+     * idle. Keep FIFO order for link and firmware resource accounting.
+     */
+    while (hold != 1) {
+        if (next == count) {
+            count = femu_ring_dequeue(rp, returned, limit);
+            if (!count) {
+                break;
+            }
+            received = true;
+            next = 0;
         }
+        req = returned[next++];
         assert(req);
         if (n->stage_sets) {
             req->t_return = femu_io_now(n);
@@ -1425,27 +1707,28 @@ static void nvme_process_cq_cpl(void *arg, int index_poller)
         if (unlikely(n->pcie_enabled) && !req->link_early &&
             nvme_link_applies(req)) {
             req->expire_time = nvme_link_book(n, req->is_write,
-                                              nvme_link_bytes(req),
+                                              nvme_payload_bytes(req),
                                               req->expire_time);
         }
 
-        /*
-         * Optional inline encryption engine (crypto_mbps): the data a
-         * command reads or programs passes the one engine, at its
-         * throughput, so a slow engine caps the drive's bandwidth. 1 MB/s
-         * is one byte per microsecond. Requests take the engine in the
-         * order the poller sees them, as they take the link.
-         */
-        if (unlikely(n->crypto_mbps) && nvme_crypto_bytes(req)) {
-            uint64_t ns = nvme_crypto_bytes(req) * 1000 / n->crypto_mbps;
-            uint64_t start;
+        /* Book each shared resource once, after media and link timing. */
+        if (unlikely(n->dram_mbps || n->crypto_mbps)) {
+            uint64_t bytes = nvme_media_payload(req);
 
-            pthread_spin_lock(&n->crypto_lock);
-            start = MAX(n->crypto_next_avail_time,
-                        (uint64_t)req->expire_time);
-            n->crypto_next_avail_time = start + ns;
-            req->expire_time = (int64_t)n->crypto_next_avail_time;
-            pthread_spin_unlock(&n->crypto_lock);
+            if (n->dram_mbps && bytes) {
+                nvme_dram_book(n, req, bytes);
+            }
+            if (n->crypto_mbps && bytes) {
+                uint64_t ns = bytes * 1000 / n->crypto_mbps;
+                uint64_t start;
+
+                nvme_resource_lock(n, &n->crypto_lock);
+                start = MAX(n->crypto_next_avail_time,
+                            (uint64_t)req->expire_time);
+                n->crypto_next_avail_time = start + ns;
+                req->expire_time = (int64_t)n->crypto_next_avail_time;
+                nvme_resource_unlock(n, &n->crypto_lock);
+            }
         }
 
         /*
@@ -1459,20 +1742,9 @@ static void nvme_process_cq_cpl(void *arg, int index_poller)
             uint64_t cost = nvme_fw_cost(n, req->cmd_opcode);
 
             if (cost) {
-                uint64_t *core = &n->fw_core_avail[0];
-                uint64_t start;
-
-                pthread_spin_lock(&n->fw_cpu_lock);
-                for (uint32_t c = 1; c < n->fw_cores; c++) {
-                    if (n->fw_core_avail[c] < *core) {
-                        core = &n->fw_core_avail[c];
-                    }
-                }
-                start = MAX(*core, (uint64_t)req->expire_time);
-                *core = start + cost;
-                n->fw_cpu_next_avail_time = *core;
-                req->expire_time = (int64_t)*core;
-                pthread_spin_unlock(&n->fw_cpu_lock);
+                nvme_resource_lock(n, &n->fw_cpu_lock);
+                req->expire_time = nvme_fw_book(n, req->expire_time, cost);
+                nvme_resource_unlock(n, &n->fw_cpu_lock);
             }
         }
 
@@ -1504,7 +1776,7 @@ static void nvme_process_cq_cpl(void *arg, int index_poller)
     }
 
     if (!QTAILQ_EMPTY(&n->cpl_backlog[index_poller])) {
-        processed += nvme_post_backlog(n, index_poller, should_isr);
+        posted = nvme_post_backlog(n, index_poller, batch);
     }
 
     while (!hold && (req = pqueue_peek(pq))) {
@@ -1514,7 +1786,12 @@ static void nvme_process_cq_cpl(void *arg, int index_poller)
         }
         now = femu_io_now(n);
         if (now < req->expire_time) {
-            break;
+            if (likely(!n->replay_clock)) {
+                break;
+            }
+            /* Single poller, qtest serial replay. Advance to this deadline. */
+            now = req->expire_time;
+            qatomic_set(&n->replay_done, now);
         }
         /*
          * A linked CXL medium still caches what this command replaced. Hold
@@ -1550,23 +1827,11 @@ static void nvme_process_cq_cpl(void *arg, int index_poller)
             QTAILQ_INSERT_TAIL(&req->sq->req_list, req, entry);
             continue;
         }
-        if (!nvme_try_post_cqe(n, cq, req)) {
-            n->poller_ctr[index_poller].nr_cq_full++;
-            QTAILQ_INSERT_TAIL(&n->cpl_backlog[index_poller], req, entry);
+        if (!nvme_post_ready(n, index_poller, cq, req)) {
             continue;
         }
-        if (n->stage_sets) {
-            /* the time the entry was written, as the host sees it */
-            nvme_stages_note(n, index_poller, req, req->t_cqe);
-        }
-        if (fs) {
-            n->poller_ctr[index_poller].nr_fs_cqes++;
-        }
+        nvme_account_post(n, index_poller, req);
         QTAILQ_INSERT_TAIL(&req->sq->req_list, req, entry);
-        processed++;
-        /* per-poller counters: no shared cacheline on the hot path */
-        n->poller_ctr[index_poller].nr_tt_ios++;
-        n->poller_ctr[index_poller].nr_model_ns += req->reqlat;
         if (now - req->expire_time >= 20000) {
             n->poller_ctr[index_poller].nr_tt_late_ios++;
             if (n->print_log) {
@@ -1576,29 +1841,13 @@ static void nvme_process_cq_cpl(void *arg, int index_poller)
                            n->poller_ctr[index_poller].nr_tt_ios);
             }
         }
-        should_isr[req->sq->cqid] = true;
+        nvme_batch_add(batch, cq);
+        posted = true;
     }
 
-    /*
-     * Coalesced entries wait for their aggregation time. Each vector is
-     * checked by one poller: vector v by the poller with v % pollers equal
-     * to its own index % pollers.
-     */
     if (n->features.int_coalescing) {
-        for (i = 0; i <= n->nr_io_queues; i++) {
-            NvmeIcVector *v = &n->features.ic_vec[i];
-            NvmeCQueue *vcq = qatomic_read(&v->cq);
-
-            if (i % n->nr_pollers == index_poller % n->nr_pollers &&
-                qatomic_read(&v->pending) && vcq && vcq->is_active) {
-                nvme_update_cq_eventidx(vcq);
-                nvme_cq_notify(n, vcq);
-            }
-        }
+        nvme_ic_poll(n, index_poller);
     }
-
-    if (processed == 0)
-        return;
 
     /*
      * One interrupt per completion queue this sweep posted to, with the CQ
@@ -1607,53 +1856,147 @@ static void nvme_process_cq_cpl(void *arg, int index_poller)
      * its submission queue names, which need not be in this poller's shard.
      * Interrupt coalescing may hold the interrupt back.
      */
-    for (i = 1; i <= n->nr_io_queues; i++) {
-        if (should_isr[i]) {
-            /* the host reads EventIdx once interrupted, so publish it first */
-            nvme_update_cq_eventidx(n->cq[i]);
-            nvme_cq_notify(n, n->cq[i]);
-            should_isr[i] = false;
-        }
+    if (posted) {
+        nvme_batch_notify(n, batch);
     }
+    return received || posted || pqueue_size(pq) ||
+           !QTAILQ_EMPTY(&n->cpl_backlog[index_poller]);
 }
 
 /* the active I/O queue @q with its completion queue, or NULL */
-static NvmeSQueue *nvme_wrr_sq(FemuCtrl *n, uint32_t q)
+static inline NvmeSQueue *nvme_active_sq(FemuCtrl *n, uint32_t q)
 {
-    NvmeSQueue *sq = n->sq[q];
-    NvmeCQueue *cq = sq ? n->cq[sq->cqid] : NULL;
+    NvmeSQueue *sq = qatomic_load_acquire(&n->sq[q]);
+    NvmeCQueue *cq;
 
-    if (!sq || !sq->is_active || !cq || !cq->is_active) {
+    /* Acquire the SQ before using its CQ ID, including for shared CQs. */
+    if (!sq) {
         return NULL;
     }
-    /* acquire: pair with the smp_wmb() before is_active=true */
-    smp_rmb();
-    return sq;
+    cq = n->cq[sq->cqid];
+    return cq && cq->is_active ? sq : NULL;
+}
+
+/*
+ * After a missing SQ, skip to the next installed one in this shard.
+ * The final word may also contain bits from another poller. Clamp the
+ * result to this sweep's bounds, including during concurrent creation.
+ */
+static uint32_t nvme_sq_after_gap(NvmePollerThreadArgument *owner,
+                                  uint32_t q, uint32_t last)
+{
+    FemuCtrl *n = owner->n;
+    uint32_t stride = n->nr_pollers;
+    uint32_t bit = owner->sq_base + (q - 1) / stride + 1;
+    uint32_t end = owner->sq_base + (last - 1) / stride;
+    uint32_t mask = UINT32_MAX << (bit % 32);
+
+    for (uint32_t w = bit / 32; w <= end / 32; w++) {
+        uint32_t live = qatomic_read(&n->sq_live[w]) & mask;
+
+        if (live) {
+            uint32_t next = w * 32 + ctz32(live);
+
+            if (next <= end) {
+                return owner->index + (next - owner->sq_base) * stride;
+            }
+            break;
+        }
+        mask = UINT32_MAX;
+    }
+    return last + 1;
 }
 
 static uint32_t nvme_sq_avail(NvmeSQueue *sq)
 {
-    return (sq->tail + sq->size - sq->head) % sq->size;
+    uint32_t tail = qatomic_read(&sq->tail);
+    uint32_t head = sq->head;
+
+    return tail >= head ? tail - head : sq->size - head + tail;
 }
 
 /*
- * The next queue of class @prio with commands, from the class cursor on,
- * that this grant has not found blocked.
+ * Nonempty SQs in ascending ID order. Queue deletion waits for this
+ * sweep to finish. Rebuild the list before following any pointer on
+ * the next sweep. Commands arriving on idle SQs wait for that sweep.
  */
-static NvmeSQueue *nvme_wrr_pick(FemuCtrl *n, uint8_t prio)
+typedef struct NvmeWrrReady {
+    uint32_t count;
+    uint32_t prefix;
+    NvmeSQueue *sq[];
+} NvmeWrrReady;
+
+/* Find the first ready ID after the last winner, wrapping at the end. */
+static uint32_t nvme_wrr_start(const NvmeWrrReady *r, uint32_t cursor)
 {
-    uint32_t nq = n->nr_io_queues;
+    uint32_t lo = r->prefix, hi = r->count;
 
-    for (uint32_t k = 0; k < nq; k++) {
-        uint32_t q = (n->wrr_cursor[prio] + k) % nq + 1;
-        NvmeSQueue *sq = nvme_wrr_sq(n, q);
+    /* Ready IDs 1 through prefix need no scratch entries. */
+    if (cursor < lo) {
+        return cursor;
+    }
+    if (lo == hi || cursor >= r->sq[hi - 1]->sqid) {
+        return 0;
+    }
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
 
-        if (sq && sq->qprio == prio && !n->wrr_tried[q] &&
-            nvme_sq_avail(sq)) {
-            return sq;
+        if (r->sq[mid]->sqid <= cursor) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
         }
     }
-    return NULL;
+    return lo;
+}
+
+/* A blocked queue consumes neither credit nor a cursor turn. */
+static bool nvme_wrr_try_class(FemuCtrl *n, const NvmeWrrReady *r, int index,
+                               uint8_t cls, uint32_t budget)
+{
+    uint32_t start = nvme_wrr_start(r, n->wrr_cursor[cls]);
+    uint32_t pos = start;
+
+    do {
+        NvmeSQueue *sq = pos < r->prefix ? qatomic_read(&n->sq[pos + 1]) :
+                                          r->sq[pos];
+
+        if (sq->qprio == cls) {
+            uint32_t avail = nvme_sq_avail(sq);
+            uint32_t taken = nvme_process_sq_io(sq, index, MIN(budget, avail));
+
+            if (taken) {
+                if (cls != NVME_Q_PRIO_URGENT) {
+                    n->wrr_credit[cls] -= taken;
+                }
+                n->wrr_cursor[cls] = sq->sqid;
+                return true;
+            }
+        }
+        pos = nvme_ring_next(pos, r->count);
+    } while (pos != start);
+    return false;
+}
+
+/*
+ * Leave rate waiters out of every class scan. Admission still checks the
+ * head at fetch time, since another SQ can change the order in this sweep.
+ */
+static inline bool nvme_wrr_ready(FemuCtrl *n, NvmeSQueue *sq, int index)
+{
+    nvme_update_sq_tail(sq);
+    if (nvme_sq_empty(sq)) {
+        nvme_update_sq_eventidx(sq);
+        return false;
+    }
+    if (unlikely(n->rate) && femu_rate_waiting(n, sq)) {
+        if (NOSSD(n) && n->hiops_inline) {
+            nvme_inline_blocked(n, index, sq);
+        }
+        nvme_update_sq_eventidx(sq);
+        return false;
+    }
+    return true;
 }
 
 /*
@@ -1665,66 +2008,66 @@ static NvmeSQueue *nvme_wrr_pick(FemuCtrl *n, uint8_t prio)
  * queue, admission) is passed over without a charge and tried again in
  * the next grant.
  */
-static void nvme_wrr_grant(FemuCtrl *n, int index)
+static bool nvme_wrr_grant(FemuCtrl *n, NvmeWrrReady *r, int index,
+                           uint32_t burst, uint32_t first, uint32_t last)
 {
-    uint32_t arb = qatomic_read(&n->features.arbitration);
-    uint32_t ab = NVME_ARB_AB(arb) == 7 ? UINT32_MAX : 1u << NVME_ARB_AB(arb);
-    bool refilled = false;
+    uint32_t pending = 0, q;
 
-    /* the admin queue goes before any I/O */
+    /* The admin queue goes before any I/O. */
     if (qatomic_read(&n->admin_busy)) {
-        return;
+        return false;
     }
-    for (uint32_t q = 1; q <= n->nr_io_queues; q++) {
-        NvmeSQueue *sq = nvme_wrr_sq(n, q);
+    /* A busy prefix already has an ordered index in n->sq. */
+    for (q = 1; first == 1 && q <= last; q++) {
+        NvmeSQueue *sq = nvme_active_sq(n, q);
 
-        n->wrr_tried[q] = false;
-        if (sq) {
-            nvme_update_sq_tail(sq);
+        if (!sq || !nvme_wrr_ready(n, sq, index)) {
+            break;
         }
+        pending |= 1u << sq->qprio;
     }
-    for (;;) {
-        NvmeSQueue *sq = nvme_wrr_pick(n, NVME_Q_PRIO_URGENT);
-        uint8_t cls = NVME_Q_PRIO_URGENT;
-        uint32_t budget;
-        uint32_t taken;
+    r->count = r->prefix = q - 1;
+    for (q = first == 1 ? q + 1 : first; q <= last; ) {
+        NvmeSQueue *sq = nvme_active_sq(n, q);
 
-        for (uint8_t c = NVME_Q_PRIO_HIGH; !sq && c <= NVME_Q_PRIO_LOW; c++) {
-            if (n->wrr_credit[c]) {
-                sq = nvme_wrr_pick(n, c);
-                cls = c;
-            }
-        }
         if (!sq) {
-            bool waiting = false;
-
-            for (uint8_t c = NVME_Q_PRIO_HIGH; c <= NVME_Q_PRIO_LOW; c++) {
-                waiting |= nvme_wrr_pick(n, c) != NULL;
-            }
-            if (!waiting || refilled) {
-                return;
-            }
-            n->wrr_credit[NVME_Q_PRIO_HIGH] = NVME_ARB_HPW(arb) + 1;
-            n->wrr_credit[NVME_Q_PRIO_NORMAL] = NVME_ARB_MPW(arb) + 1;
-            n->wrr_credit[NVME_Q_PRIO_LOW] = NVME_ARB_LPW(arb) + 1;
-            refilled = true;
+            q = nvme_sq_after_gap(&n->poller_args[index], q, last);
             continue;
         }
-        budget = MIN(ab, nvme_sq_avail(sq));
-        if (cls != NVME_Q_PRIO_URGENT) {
-            budget = MIN(budget, n->wrr_credit[cls]);
+        q++;
+        if (nvme_wrr_ready(n, sq, index)) {
+            r->sq[r->count++] = sq;
+            pending |= 1u << sq->qprio;
         }
-        taken = nvme_process_sq_io(sq, index, budget);
-        if (taken) {
-            if (cls != NVME_Q_PRIO_URGENT) {
-                n->wrr_credit[cls] -= taken;
-            }
-            /* the next grant of this class starts after this queue */
-            n->wrr_cursor[cls] = sq->sqid % n->nr_io_queues;
-            return;
-        }
-        n->wrr_tried[sq->sqid] = true;
     }
+    if (pending & (1u << NVME_Q_PRIO_URGENT)) {
+        if (nvme_wrr_try_class(n, r, index, NVME_Q_PRIO_URGENT, burst)) {
+            return true;
+        }
+        pending &= ~(1u << NVME_Q_PRIO_URGENT);
+    }
+    while (pending) {
+        uint32_t arb;
+
+        for (uint8_t c = NVME_Q_PRIO_HIGH; c <= NVME_Q_PRIO_LOW; c++) {
+            if ((pending & (1u << c)) && n->wrr_credit[c]) {
+                if (nvme_wrr_try_class(n, r, index, c,
+                                       MIN(burst, n->wrr_credit[c]))) {
+                    return true;
+                }
+                pending &= ~(1u << c);
+            }
+        }
+        /* Only classes that started without credit can remain. */
+        if (!pending) {
+            return false;
+        }
+        arb = qatomic_read(&n->features.arbitration);
+        n->wrr_credit[NVME_Q_PRIO_HIGH] = NVME_ARB_HPW(arb) + 1;
+        n->wrr_credit[NVME_Q_PRIO_NORMAL] = NVME_ARB_MPW(arb) + 1;
+        n->wrr_credit[NVME_Q_PRIO_LOW] = NVME_ARB_LPW(arb) + 1;
+    }
+    return false;
 }
 
 /* Clear the credits and cursors; the pollers must be paused. */
@@ -1741,155 +2084,115 @@ static bool nvme_wrr_on(FemuCtrl *n)
 
 void *nvme_poller(void *arg)
 {
-    FemuCtrl *n = ((NvmePollerThreadArgument *)arg)->n;
-    int index = ((NvmePollerThreadArgument *)arg)->index;
+    NvmePollerThreadArgument *owner = arg;
+    FemuCtrl *n = owner->n;
+    int index = owner->index;
+    g_autofree NvmeWrrReady *ready = n->wrr ?
+        g_malloc(sizeof(*ready) + n->nr_io_queues * sizeof(*ready->sq)) : NULL;
+    NvmeCqBatch batch = { 0 };
+    unsigned limit = n->adaptive_batch ? 4 : 16;
+    unsigned idle = 0;
     uint32_t burst;
     uint32_t fz;
-    int i;
 
+    femu_place_worker(n, index - 1 + n->use_ftl_thread);
     /* the log trace backend reads its file under RCU */
     rcu_register_thread();
-    switch (n->multipoller_enabled) {
-    case 1:
-        while (!n->poller_stopping) {
-            if ((!n->dataplane_started)) {
-                n->poller_in_sweep[index] = false;
-                usleep(1000);
-                continue;
-            }
+    while (!n->poller_stopping) {
+        uint32_t ids, first, last;
+        uint64_t fetched = 0;
+        bool busy;
 
-            /*
-             * Quiesce handshake (Dekker-style): mark in_sweep, barrier, then
-             * re-check dataplane_started. If nvme_clear_ctrl() cleared it after
-             * our top check but before this barrier, we observe it here and
-             * back off, so we never touch queue / dbbuf shadow memory that
-             * clear_ctrl is about to free. Conversely clear_ctrl, after
-             * clearing dataplane_started, waits for in_sweep==false, so it
-             * never frees under an active sweep.
-             */
-            n->poller_in_sweep[index] = true;
-            smp_mb();
-            if (!n->dataplane_started) {
-                n->poller_in_sweep[index] = false;
-                usleep(1000);
-                continue;
-            }
-
-            /*
-             * Sweep this poller's round-robin shard of queues. With M:N
-             * (poller_ratio > 1) one poller owns queues {index, index+M,
-             * index+2M, ...} where M = nr_pollers. With ratio == 1,
-             * nr_pollers == nr_io_queues and the loop runs once for q == index
-             * -- identical to the original one-queue-per-poller behavior.
-             */
-            fz = qatomic_load_acquire(&n->adm_freeze);
-            burst = fz || qatomic_read(&n->test_fetch_hold) ? 0 :
-                    nvme_arb_burst(n);
-            if (burst && nvme_wrr_on(n)) {
-                nvme_wrr_grant(n, index);
-                burst = 0;
-            }
-            for (int q = index; burst && q <= n->nr_io_queues;
-                 q += n->nr_pollers) {
-                NvmeSQueue *sq = n->sq[q];
-                NvmeCQueue *cq = sq ? n->cq[sq->cqid] : NULL;
-                if (sq && sq->is_active && cq && cq->is_active) {
-                    /* acquire: pair with the smp_wmb() before is_active=true
-                     * in nvme_create_sq so we see a fully-initialized sq/cq */
-                    smp_rmb();
-                    /*
-                     * Pass the POLLER index, not q. to_ftl/to_poller/pq are
-                     * poller-indexed (sized nr_pollers+1); every SQ in this
-                     * poller's shard intentionally funnels its requests through
-                     * ring `index`, and the FTL thread / completion path key off
-                     * the same poller index. Using `q` here would index those
-                     * poller-sized arrays out of bounds. Do NOT change to `q`.
-                     */
-                    nvme_process_sq_io(sq, index, burst);
-                }
-            }
-            nvme_process_cq_cpl(n, index);
-            if (unlikely(fz)) {
-                /* this sweep took no SQE: the drain may count on it */
-                qatomic_store_release(&n->adm_freeze_ack[index], fz);
-            }
-            /* release: queue / eventidx writes in this sweep must be globally
-             * visible before clear_ctrl can observe in_sweep==false and free */
-            smp_mb();
-            n->poller_in_sweep[index] = false;
+        if (!n->dataplane_started) {
+            qatomic_set(&n->poller_in_sweep[index].active, false);
+            usleep(1000);
+            continue;
         }
-        break;
-    default:
-        while (!n->poller_stopping) {
-            if ((!n->dataplane_started)) {
-                n->poller_in_sweep[index] = false;
-                usleep(1000);
-                continue;
-            }
 
-            n->poller_in_sweep[index] = true;
-            smp_mb();
-            if (!n->dataplane_started) {
-                n->poller_in_sweep[index] = false;
-                usleep(1000);
-                continue;
-            }
-
-            /*
-             * The only poller sweeps every queue; realize refuses settings
-             * that would start more than one here. Several submission queues
-             * may share one completion queue, so the queue to check is the one
-             * this submission queue names, not the one with the same number.
-             */
-            fz = qatomic_load_acquire(&n->adm_freeze);
-            burst = fz || qatomic_read(&n->test_fetch_hold) ? 0 :
-                    nvme_arb_burst(n);
-            if (burst && nvme_wrr_on(n)) {
-                nvme_wrr_grant(n, index);
-                burst = 0;
-            }
-            for (i = 1; burst && i <= n->nr_io_queues; i++) {
-                NvmeSQueue *sq = n->sq[i];
-                NvmeCQueue *cq = sq ? n->cq[sq->cqid] : NULL;
-                if (sq && sq->is_active && cq && cq->is_active) {
-                    /* acquire: pair with the smp_wmb() before is_active=true
-                     * in nvme_create_sq so we see a fully-initialized sq/cq */
-                    smp_rmb();
-                    nvme_process_sq_io(sq, index, burst);
-                }
-            }
-            nvme_process_cq_cpl(n, index);
-            if (unlikely(fz)) {
-                /* this sweep took no SQE: the drain may count on it */
-                qatomic_store_release(&n->adm_freeze_ack[index], fz);
-            }
-            /* release: queue / eventidx writes in this sweep must be globally
-             * visible before clear_ctrl can observe in_sweep==false and free */
-            smp_mb();
-            n->poller_in_sweep[index] = false;
+        /*
+         * Pair with the pause in nvme_clear_ctrl(). Either we see the
+         * stop before touching queue memory or the pausing thread sees
+         * this sweep and waits for us before freeing it.
+         */
+        qatomic_set(&n->poller_in_sweep[index].active, true);
+        smp_mb(); /* publish before rechecking dataplane_started */
+        if (!n->dataplane_started) {
+            qatomic_set(&n->poller_in_sweep[index].active, false);
+            usleep(1000);
+            continue;
         }
-        break;
+
+        fz = qatomic_load_acquire(&n->adm_freeze);
+        ids = qatomic_load_acquire(&owner->sq_ids);
+        first = (uint16_t)ids;
+        last = ids >> 16;
+        burst = !ids || fz || qatomic_read(&n->test_fetch_hold) ? 0 :
+                nvme_arb_burst(n);
+        if (burst && nvme_wrr_on(n)) {
+            fetched = nvme_wrr_grant(n, ready, index, burst, first, last);
+        } else if (burst) {
+            if (n->adaptive_batch && first != last) {
+                burst = MIN(burst, limit);
+            }
+            /*
+             * With one poller the stride is one. All SQs in a shard
+             * share the poller's rings and priority queue, so pass the
+             * poller index to the submission and completion paths.
+             */
+            for (uint32_t q = first; q <= last; ) {
+                NvmeSQueue *sq = nvme_active_sq(n, q);
+
+                if (!sq) {
+                    q = nvme_sq_after_gap(owner, q, last);
+                    continue;
+                }
+                q += n->nr_pollers;
+                nvme_update_sq_tail(sq);
+                if (nvme_sq_empty(sq)) {
+                    /* A new shadow buffer can still need its first hint. */
+                    nvme_update_sq_eventidx(sq);
+                    continue;
+                }
+                fetched += nvme_process_sq_io(sq, index, burst);
+            }
+        }
+        busy = nvme_process_cq_cpl(n, index, &batch, limit);
+        if (unlikely(fz)) {
+            /* this sweep took no SQE: the drain may count on it */
+            qatomic_store_release(&n->adm_freeze_ack[index], fz);
+        }
+        /* Publish queue and EventIdx writes before ending this sweep. */
+        smp_mb();
+        qatomic_set(&n->poller_in_sweep[index].active, false);
+
+        /* Never sleep holding queue references or during an admin drain. */
+        if (n->adaptive_batch) {
+            if (fetched >= limit && limit < 32) {
+                limit *= 2;
+            } else if (!busy && !fetched && limit > 4) {
+                limit /= 2;
+            }
+        }
+        if (n->idle_backoff) {
+            if (busy || fetched || fz || n->fsched) {
+                idle = 0;
+            } else if (++idle >= 256) {
+                idle = MIN(idle, 261u);
+                g_usleep(1u << (idle - 256));
+            }
+        }
     }
-
-    n->poller_in_sweep[index] = false;
+    qatomic_set(&n->poller_in_sweep[index].active, false);
 
     rcu_unregister_thread();
     return NULL;
 }
 
-/*
- * Map an SGL data pointer. A controller without SGLs, or a reserved PSDT, is an
- * invalid field; a malformed list reports the status the mapper chose.
- */
-static uint16_t nvme_rw_map_sgl(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
-                                NvmeRequest *req, uint64_t data_size)
+static uint16_t nvme_rw_map(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
+                            NvmeRequest *req, FemuBlockMap *map, uint32_t len)
 {
-    uint16_t status = NVME_INVALID_FIELD | NVME_DNR;
+    uint16_t status = femu_map_blocks(n, cmd, map, len);
 
-    if (n->sgl && cmd->psdt <= NVME_PSDT_SGL_MPTR_SGL) {
-        status = nvme_map_sgl(&req->qsg, &req->iov, cmd->dptr.sgl, data_size,
-                              true, n);
-    }
     if (status) {
         nvme_set_error_page(n, req->sq->sqid, cmd->cid, status & ~NVME_DNR,
                             offsetof(NvmeRwCmd, prp1), 0, ns->id,
@@ -1926,7 +2229,7 @@ static uint16_t nvme_rw_extended(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
     }
     buf = g_malloc(len);
     if (req->is_write) {
-        status = dma_write_cmd(n, cmd, buf, len);
+        status = dma_write_cmd_exact(n, cmd, buf, len);
         if (status) {
             return status;
         }
@@ -1936,9 +2239,9 @@ static uint16_t nvme_rw_extended(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
             memcpy(data + i * ds, buf + i * unit, ds);
             memcpy(ns->mdata + (slba + i) * ms, buf + i * unit + ds, ms);
         }
+        nvme_mark_written(ns, slba, nlb);
         backend_unlock_range(n->mbe, data_offset, nlb * ds);
         qemu_mutex_unlock(&ns->mdata_lock);
-        nvme_mark_written(ns, slba, nlb);
     } else {
         qemu_mutex_lock(&ns->mdata_lock);
         backend_lock_range(n->mbe, data_offset, nlb * ds);
@@ -1948,7 +2251,7 @@ static uint16_t nvme_rw_extended(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
         }
         backend_unlock_range(n->mbe, data_offset, nlb * ds);
         qemu_mutex_unlock(&ns->mdata_lock);
-        status = dma_read_cmd(n, cmd, buf, len);
+        status = dma_read_cmd_exact(n, cmd, buf, len);
         if (status) {
             return status;
         }
@@ -1960,28 +2263,13 @@ static uint16_t nvme_rw_extended(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
     return NVME_SUCCESS;
 }
 
-typedef struct NvmeMarkRange {
-    NvmeNamespace *ns;
-    uint64_t slba;
-    uint32_t nlb;
-} NvmeMarkRange;
-
-static void nvme_mark_range_cb(void *opaque)
-{
-    NvmeMarkRange *m = opaque;
-
-    nvme_mark_written(m->ns, m->slba, m->nlb);
-}
-
 uint16_t nvme_rw(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd, NvmeRequest *req)
 {
     NvmeRwCmd *rw = (NvmeRwCmd *)cmd;
-    NvmeMarkRange mark;
+    FemuBlockMap map;
     uint16_t ctrl = le16_to_cpu(rw->control);
     uint32_t nlb  = le16_to_cpu(rw->nlb) + 1;
     uint64_t slba = le64_to_cpu(rw->slba);
-    uint64_t prp1 = le64_to_cpu(rw->prp1);
-    uint64_t prp2 = le64_to_cpu(rw->prp2);
     const uint8_t lba_index = NVME_ID_NS_FLBAS_INDEX(ns->id_ns.flbas);
     const uint16_t ms = le16_to_cpu(ns->id_ns.lbaf[lba_index].ms);
     const uint8_t data_shift = ns->id_ns.lbaf[lba_index].lbads;
@@ -2027,7 +2315,7 @@ uint16_t nvme_rw(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd, NvmeRequest *req)
     if (n->power_loss && req->is_write) {
         uint8_t *data = g_malloc(data_size);
 
-        err = dma_write_cmd(n, cmd, data, data_size);
+        err = dma_write_cmd_exact(n, cmd, data, data_size);
         if (err) {
             g_free(data);
             return err;
@@ -2042,9 +2330,9 @@ uint16_t nvme_rw(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd, NvmeRequest *req)
         req->slba = slba;
         req->nlb = nlb;
         backend_lock_range(n->mbe, data_offset, data_size);
-        err = dma_read_cmd(n, cmd,
-                           (uint8_t *)n->mbe->logical_space + data_offset,
-                           data_size);
+        err = dma_read_cmd_exact(n, cmd,
+                                 (uint8_t *)n->mbe->logical_space + data_offset,
+                                 data_size);
         backend_unlock_range(n->mbe, data_offset, data_size);
         return err;
     }
@@ -2081,130 +2369,21 @@ uint16_t nvme_rw(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd, NvmeRequest *req)
             if (femu_dma_read(n, mptr, mbuf, meta_size)) {
                 return NVME_DATA_TRAS_ERROR | NVME_DNR;
             }
-            err = dma_write_cmd(n, cmd, dbuf, data_size);
+            err = dma_write_cmd_exact(n, cmd, dbuf, data_size);
             if (err) {
                 return err;
             }
-            qemu_mutex_lock(&ns->mdata_lock);
-            backend_lock_range(n->mbe, data_offset, data_size);
-            memcpy((uint8_t *)n->mbe->logical_space + data_offset, dbuf,
-                   data_size);
-            backend_unlock_range(n->mbe, data_offset, data_size);
-            memcpy(ns->mdata + slba * ms, mbuf, meta_size);
-            qemu_mutex_unlock(&ns->mdata_lock);
+            nvme_store_with_metadata(ns, slba, nlb, dbuf, mbuf);
             req->slba = slba;
             req->nlb = nlb;
             req->status = NVME_SUCCESS;
-            nvme_mark_written(ns, slba, nlb);
             return NVME_SUCCESS;
         }
     }
 
-    /*
-     * SGL data transfers map their scatter-gather list here and join the
-     * shared backend path below, bypassing the PRP fast path and PRP mapper.
-     */
-    if (cmd->psdt) {
-        err = nvme_rw_map_sgl(n, ns, cmd, req, data_size);
-        if (err) {
-            return err;
-        }
-        goto mapped;
-    }
-
-    /*
-     * Single-PRP fast path (NoSSD inline only). The common 4 KiB-class
-     * read/write needs at most prp1 (one page) plus optionally prp2 (a second
-     * contiguous page) -- never an indirect PRP list. The generic
-     * nvme_map_prp + backend_rw stack costs a per-I/O sglist g_malloc/g_free
-     * and a cross-core object_ref/unref atomic on the shared PCIDevice. When
-     * the whole transfer fits in one or two PRP pages, copy each page directly
-     * between guest memory and the backend with dma_memory_rw, with no list.
-     *
-     * Falls through to the generic path for anything needing an indirect PRP
-     * list (transfer spanning > 2 pages), a CMB, or any non-inline / FTL mode.
-     * NoSSD does not inject uncorrectable read errors, so skipping that check
-     * (done on the generic read path) is correct here.
-     */
-    /* the data moves from here, and a later fault keeps what moved */
-    if (req->is_write) {
-        nvme_note_ns_write(ns);
-    }
-    if (NOSSD(n) && n->hiops_inline && !n->cmbsz && prp1) {
-        uint64_t pg = n->page_size;
-        uint64_t off0 = prp1 & (pg - 1);
-        uint64_t len0 = MIN(data_size, pg - off0);
-        uint64_t rem = data_size - len0;
-        /* a misaligned first entry takes the checked path below */
-        if (NS_NOSSD(ns) && !meta_size && !(prp1 & 0x3) &&
-            (rem == 0 || (rem <= pg && prp2 && (prp2 & (pg - 1)) == 0))) {
-            uint8_t *mb = n->mbe->logical_space;
-            uint64_t moff = data_offset;
-
-            req->slba = slba;
-            req->nlb = nlb;
-            req->status = NVME_SUCCESS;
-            if (req->is_write && n->subsys && n->subsys->endgrp.fdp.enabled) {
-                req->fdp_dspec = le16_to_cpu(rw->dspec);
-                req->fdp_dtype = (le16_to_cpu(rw->control) >> 4) & 0xF;
-            }
-
-            backend_lock_range(n->mbe, moff, data_size);
-            if (femu_dma_rw(n, prp1, mb + moff, len0, !req->is_write)) {
-                backend_unlock_range(n->mbe, moff, data_size);
-                return NVME_DATA_TRAS_ERROR | NVME_DNR;
-            }
-            if (rem && femu_dma_rw(n, prp2, mb + moff + len0, rem,
-                                   !req->is_write)) {
-                backend_unlock_range(n->mbe, moff, data_size);
-                /* the whole blocks of the first page are in the backend */
-                if (req->is_write) {
-                    nvme_fdp_host_write(n, ns, req->fdp_dtype,
-                                        req->fdp_dspec, len0 >> data_shift,
-                                        true);
-                }
-                return NVME_DATA_TRAS_ERROR | NVME_DNR;
-            }
-            if (req->is_write) {
-                nvme_mark_written(ns, slba, nlb);
-            }
-            backend_unlock_range(n->mbe, moff, data_size);
-            if (req->is_write) {
-                nvme_fdp_host_write(n, ns, req->fdp_dtype, req->fdp_dspec,
-                                    nlb, true);
-            }
-            return NVME_SUCCESS;
-        }
-    }
-
-    err = nvme_map_prp(&req->qsg, &req->iov, prp1, prp2, data_size, n);
+    err = nvme_rw_map(n, ns, cmd, req, &map, data_size);
     if (err) {
-        nvme_set_error_page(n, req->sq->sqid, cmd->cid, err & ~NVME_DNR,
-                            offsetof(NvmeRwCmd, prp1), 0, ns->id,
-                            cmd->opcode, ns->csi);
         return err;
-    }
-
-mapped:
-    /*
-     * A data buffer in the controller memory buffer is described by an iovec
-     * rather than a scatter list, and the media path below takes the scatter
-     * list, so the transfer would move nothing. The assertion that the two
-     * agree aborted the process on a guest command instead of refusing it.
-     */
-    if (!req->qsg.nsg) {
-        qemu_iovec_destroy(&req->iov);
-        nvme_set_error_page(n, req->sq->sqid, cmd->cid, NVME_INVALID_FIELD,
-                            offsetof(NvmeRwCmd, prp1), 0, ns->id,
-                            cmd->opcode, ns->csi);
-        return NVME_INVALID_FIELD | NVME_DNR;
-    }
-    if (((uint64_t)nlb << data_shift) != req->qsg.size) {
-        qemu_sglist_destroy(&req->qsg);
-        nvme_set_error_page(n, req->sq->sqid, cmd->cid, NVME_INVALID_FIELD,
-                            offsetof(NvmeRwCmd, prp1), 0, ns->id,
-                            cmd->opcode, ns->csi);
-        return NVME_INVALID_FIELD | NVME_DNR;
     }
 
     req->slba = slba;
@@ -2224,33 +2403,18 @@ mapped:
     if (meta_size) {
         qemu_mutex_lock(&ns->mdata_lock);
     }
-    /* a PRP, SGL or CMB write moves data from here, also when it then fails */
-    if (req->is_write) {
-        nvme_note_ns_write(ns);
-    }
-    /*
-     * Without metadata, a write marks its blocks inside the range lock;
-     * with it, they are marked once the metadata is in, under mdata_lock.
-     */
-    mark = (NvmeMarkRange){ .ns = ns, .slba = slba, .nlb = nlb };
-    ret = backend_rw_done(n->mbe, &req->qsg, &data_offset, req->is_write,
-                          req->is_write && !meta_size ? nvme_mark_range_cb :
-                          NULL, &mark);
+    ret = backend_rw(n, req, &map, data_offset);
     if (!ret && meta_size &&
         femu_dma_write(n, mptr, ns->mdata + slba * ms, meta_size)) {
         ret = -EIO;
     }
-    if (!ret && meta_size && req->is_write) {
-        nvme_mark_written(ns, slba, nlb);
-    }
     if (meta_size) {
         qemu_mutex_unlock(&ns->mdata_lock);
     }
+    if (!ret && req->is_write) {
+        nvme_fdp_host_write(n, ns, req->fdp_dtype, req->fdp_dspec, nlb, true);
+    }
     if (!ret) {
-        if (req->is_write) {
-            nvme_fdp_host_write(n, ns, req->fdp_dtype, req->fdp_dspec, nlb,
-                                true);
-        }
         return NVME_SUCCESS;
     }
 
@@ -2323,45 +2487,35 @@ static uint16_t nvme_verify(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
     return status;
 }
 
+static int nvme_dsm_compare(const void *a, const void *b)
+{
+    const NvmeDsmRange *ra = a, *rb = b;
+    uint64_t x = le64_to_cpu(ra->slba);
+    uint64_t y = le64_to_cpu(rb->slba);
+
+    return (x > y) - (x < y);
+}
+
 static uint16_t nvme_dsm(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
                          NvmeRequest *req)
 {
     uint32_t cdw10 = le32_to_cpu(cmd->cdw10);
     uint32_t cdw11 = le32_to_cpu(cmd->cdw11);
-    uint16_t nr_ranges;
-    NvmeDsmRange *ranges = NULL;
+    int nr_ranges = (cdw10 & 0xff) + 1;
+    NvmeDsmRange *ranges;
+    size_t ranges_size = sizeof(*ranges) * nr_ranges;
+    uint64_t ns_size = le64_to_cpu(ns->id_ns.nsze);
+    uint64_t total_blocks = 0;
+    uint64_t start, left;
+    bool ordered = true;
     int i;
     uint16_t status;
 
-    /* Extract number of ranges from CDW10 (bits 7:0, 0-based) */
-    nr_ranges = (cdw10 & 0xFF) + 1;
-
-    /* Validate range count - NVMe supports up to 256 ranges */
-    if (nr_ranges > 256) {
-        femu_err("DSM: Invalid range count %u (max 256)\n", nr_ranges);
-        nvme_set_error_page(n, req->sq->sqid, cmd->cid, NVME_INVALID_FIELD,
-                            offsetof(NvmeCmd, cdw10), nr_ranges, ns->id,
-                            cmd->opcode, ns->csi);
-        return NVME_INVALID_FIELD | NVME_DNR;
-    }
-
-    /* Check if any deallocate operation is requested */
-    bool has_deallocate = (cdw11 & NVME_DSMGMT_AD) != 0;
-
-    /* If no deallocate attribute, no need to process further for TRIM */
-    if (!has_deallocate) {
-        femu_err("DSM: No deallocate attribute set, skipping\n");
+    if (!(cdw11 & NVME_DSMGMT_AD)) {
         return NVME_SUCCESS;
     }
 
-    /* Allocate buffer for DSM ranges */
-    size_t ranges_size = sizeof(NvmeDsmRange) * nr_ranges;
-    ranges = g_malloc0(ranges_size);
-    if (!ranges) {
-        femu_err("DSM: Failed to allocate memory for %u ranges\n", nr_ranges);
-        return NVME_INTERNAL_DEV_ERROR | NVME_DNR;
-    }
-
+    ranges = g_new(NvmeDsmRange, nr_ranges);
     status = dma_write_cmd(n, cmd, (uint8_t *)ranges, ranges_size);
     if (status) {
         status = n->power_loss ? status : NVME_INVALID_FIELD | NVME_DNR;
@@ -2371,9 +2525,6 @@ static uint16_t nvme_dsm(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
         g_free(ranges);
         return status;
     }
-    /* Validate and process each range */
-    uint64_t total_blocks = 0;
-    uint64_t ns_size = le64_to_cpu(ns->id_ns.nsze);
 
     /*
      * Validate every range before mutating anything. Deallocate zeroes the
@@ -2396,13 +2547,10 @@ static uint16_t nvme_dsm(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
             return NVME_LBA_RANGE | NVME_DNR;
         }
 
-        /* Check for integer overflow in block count accumulation */
-        if (total_blocks > UINT64_MAX - nlb) {
-            femu_err("DSM: Total block count overflow\n");
-            g_free(ranges);
-            return NVME_INVALID_FIELD | NVME_DNR;
+        if (i && slba < le64_to_cpu(ranges[i - 1].slba)) {
+            ordered = false;
         }
-
+        /* At most 256 descriptors of UINT32_MAX blocks each. */
         total_blocks += nlb;
     }
     /* x-opal: a write-locked range refuses the whole command */
@@ -2427,16 +2575,20 @@ static uint16_t nvme_dsm(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
         return status;
     }
 
-    /*
-     * All ranges valid: deallocate each. Clear the util bits and zero the
-     * backing store so a later read returns deterministic zeros (DLFEAT
-     * DRB=001b) and the Deallocated-or-Unwritten Logical Block error can apply.
-     */
-    for (i = 0; i < nr_ranges; i++) {
-        nvme_deallocate_range(n, ns, le64_to_cpu(ranges[i].slba),
-                              le32_to_cpu(ranges[i].nlb));
-        bbssd_durable_patch(ns, le64_to_cpu(ranges[i].slba),
-                            le32_to_cpu(ranges[i].nlb), FEMU_DURABLE_DEALLOC);
+    /* Preserve host order through validation, then clear each block once. */
+    if (!ordered) {
+        qsort(ranges, nr_ranges, sizeof(*ranges), nvme_dsm_compare);
+    }
+    i = 0;
+    while (nvme_dsm_next(ranges, nr_ranges, &i, &start, &left)) {
+        while (left) {
+            uint32_t blocks = MIN(left, UINT32_MAX);
+
+            nvme_deallocate_range(n, ns, start, blocks);
+            bbssd_durable_patch(ns, start, blocks, FEMU_DURABLE_DEALLOC);
+            start += blocks;
+            left -= blocks;
+        }
     }
 
     femu_debug("DSM: Total blocks to deallocate: %lu\n", total_blocks);
@@ -2887,7 +3039,7 @@ static uint16_t nvme_compare_extended(FemuCtrl *n, NvmeNamespace *ns,
         return NVME_UNRECOVERED_READ | NVME_DNR;
     }
     host = g_malloc(len);
-    status = dma_write_cmd(n, cmd, host, len);
+    status = dma_write_cmd_exact(n, cmd, host, len);
     if (status) {
         return status;
     }
@@ -2907,12 +3059,12 @@ static uint16_t nvme_compare_extended(FemuCtrl *n, NvmeNamespace *ns,
 static uint16_t nvme_compare(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
                              NvmeRequest *req)
 {
+    FemuBlockMap map;
     uint64_t bad;
     NvmeRwCmd *rw = (NvmeRwCmd *)cmd;
     uint32_t nlb  = le16_to_cpu(rw->nlb) + 1;
     uint64_t slba = le64_to_cpu(rw->slba);
-    uint64_t prp1 = le64_to_cpu(rw->prp1);
-    uint64_t prp2 = le64_to_cpu(rw->prp2);
+    uint16_t sc;
     int i;
 
     uint64_t elba = slba + nlb;
@@ -2962,7 +3114,7 @@ static uint16_t nvme_compare(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
         if (femu_lba_bad(ns, slba, elba, &bad)) {
             return nvme_read_fail(n, req, cmd, ns, bad);
         }
-        status = dma_write_cmd(n, cmd, host, data_size);
+        status = dma_write_cmd_exact(n, cmd, host, data_size);
         if (status) {
             return status;
         }
@@ -2973,35 +3125,12 @@ static uint16_t nvme_compare(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
         backend_unlock_range(n->mbe, offset, data_size);
         return status;
     }
-    if (cmd->psdt) {
-        uint16_t sc = nvme_rw_map_sgl(n, ns, cmd, req, data_size);
-
-        if (sc) {
-            return sc;
-        }
-    } else {
-        /* the mapper names the fault, as it does for a Read */
-        uint16_t sc = nvme_map_prp(&req->qsg, &req->iov, prp1, prp2,
-                                   data_size, n);
-
-        if (sc) {
-            nvme_set_error_page(n, req->sq->sqid, cmd->cid, sc & ~NVME_DNR,
-                                offsetof(NvmeRwCmd, prp1), 0, ns->id,
-                                cmd->opcode, ns->csi);
-            return sc;
-        }
-    }
-    /*
-     * Same as the read and write path: a buffer in the controller memory buffer
-     * comes back as an iovec, and the loop below walks the scatter list. With
-     * none it compared nothing at all and reported a match.
-     */
-    if (!req->qsg.nsg) {
-        qemu_iovec_destroy(&req->iov);
-        return NVME_INVALID_FIELD | NVME_DNR;
+    sc = nvme_rw_map(n, ns, cmd, req, &map, data_size);
+    if (sc) {
+        return sc;
     }
     if (femu_lba_bad(ns, slba, elba, &bad)) {
-        qemu_sglist_destroy(&req->qsg);
+        femu_unmap_blocks(&map);
         return nvme_read_fail(n, req, cmd, ns, bad);
     }
 
@@ -3011,59 +3140,29 @@ static uint16_t nvme_compare(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
     }
     lock_off = offset;
     backend_lock_range(n->mbe, lock_off, data_size);
-    for (i = 0; i < req->qsg.nsg; i++) {
-        uint32_t len = req->qsg.sg[i].len;
-        uint8_t *host = g_malloc(len);
+    for (i = 0; i < map.sg.nsg; i++) {
+        const ScatterGatherEntry *sg = &map.sg.sg[i];
         const uint8_t *dev = (const uint8_t *)n->mbe->logical_space + offset;
-        int cmp;
 
-        /*
-         * Compare the host-supplied buffer against the device media at offset;
-         * the previous code compared against a zeroed buffer, so any non-zero
-         * device data spuriously failed the compare.
-         */
-        /* not nvme_addr_read(): its int size is negative from 2 GiB */
-        if (femu_dma_read(n, req->qsg.sg[i].base, host, len)) {
-            g_free(host);
-            qemu_sglist_destroy(&req->qsg);
-            backend_unlock_range(n->mbe, lock_off, data_size);
-            if (ns->mdata) {
-                qemu_mutex_unlock(&ns->mdata_lock);
-            }
-            return NVME_DATA_TRAS_ERROR | NVME_DNR;
+        sc = femu_dma_compare(n, sg->base, dev, sg->len);
+        if (sc) {
+            break;
         }
-        cmp = memcmp(dev, host, len);
-        g_free(host);
-        if (cmp) {
-            qemu_sglist_destroy(&req->qsg);
-            backend_unlock_range(n->mbe, lock_off, data_size);
-            if (ns->mdata) {
-                qemu_mutex_unlock(&ns->mdata_lock);
-            }
-            return NVME_CMP_FAILURE | NVME_DNR;
-        }
-        offset += len;
+        offset += sg->len;
     }
     backend_unlock_range(n->mbe, lock_off, data_size);
-
-    qemu_sglist_destroy(&req->qsg);
+    femu_unmap_blocks(&map);
 
     if (ns->mdata) {
-        uint16_t ms = nvme_ns_ms(ns);
-        uint64_t mlen = (uint64_t)nlb * ms;
-        g_autofree uint8_t *host = g_malloc(mlen);
-        uint16_t status = NVME_SUCCESS;
+        if (!sc) {
+            uint16_t ms = nvme_ns_ms(ns);
 
-        if (femu_dma_read(n, le64_to_cpu(rw->mptr), host, mlen)) {
-            status = NVME_DATA_TRAS_ERROR | NVME_DNR;
-        } else if (memcmp(ns->mdata + slba * ms, host, mlen)) {
-            status = NVME_CMP_FAILURE | NVME_DNR;
+            sc = femu_dma_compare(n, le64_to_cpu(rw->mptr),
+                                  ns->mdata + slba * ms, (uint64_t)nlb * ms);
         }
         qemu_mutex_unlock(&ns->mdata_lock);
-        return status;
     }
-
-    return NVME_SUCCESS;
+    return sc;
 }
 
 static uint16_t nvme_flush(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,

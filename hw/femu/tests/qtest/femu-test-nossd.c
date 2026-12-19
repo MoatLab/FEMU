@@ -15,7 +15,7 @@
 /* the femu device's queues property default, which these tests do not set */
 #define FEMU_DEFAULT_IO_QUEUES  8
 
-/* Invalid namespace commands must not inherit a recycled transfer. */
+/* Rejected commands must not inherit a recycled transfer. */
 void femu_test_invalid_nsid_reuse(void *obj, void *data,
                                   QGuestAllocator *alloc)
 {
@@ -39,6 +39,16 @@ void femu_test_invalid_nsid_reuse(void *obj, void *data,
     femu_submit(&c, &c.io, &cmd);
     g_assert_cmpint(FEMU_SC(femu_complete(&c, &c.io, NULL, NULL)), ==,
                    NVME_INVALID_NSID);
+    g_assert_cmpint(g_get_monotonic_time() - start, <, G_USEC_PER_SEC);
+
+    /* A valid namespace alone does not mean the read moved any data. */
+    cmd.nsid = cpu_to_le32(1);
+    cmd.cdw11 = cpu_to_le32(1);
+    cmd.dptr.prp1 = cpu_to_le64(buf);
+    start = g_get_monotonic_time();
+    femu_submit(&c, &c.io, &cmd);
+    g_assert_cmpint(FEMU_SC(femu_complete(&c, &c.io, NULL, NULL)), ==,
+                    NVME_LBA_RANGE);
     g_assert_cmpint(g_get_monotonic_time() - start, <, G_USEC_PER_SEC);
 
     guest_free(alloc, buf);
@@ -1488,6 +1498,40 @@ void femu_test_rw_atomic_wu(void *obj, void *data, QGuestAllocator *alloc)
     femu_disable(&c);
 }
 
+/* Two pollers, opposite directions, one 1 MB/s controller buffer port. */
+void femu_test_dram_port(void *obj, void *data, QGuestAllocator *alloc)
+{
+    QFemu *femu = obj;
+    FemuCtrlState c = { 0 };
+    FemuQueue q[2];
+    uint64_t buf = guest_alloc(alloc, 8192);
+    int64_t start;
+
+    femu_enable(&c, &femu->dev, alloc);
+    for (int i = 0; i < 2; i++) {
+        NvmeRwCmd rw = { 0 };
+
+        femu_zap_create_queue(&c, &q[i], i + 1);
+        rw.opcode = i ? NVME_CMD_READ : NVME_CMD_WRITE;
+        rw.nsid = cpu_to_le32(1);
+        rw.slba = cpu_to_le64(8 * i);
+        rw.nlb = cpu_to_le16(7);
+        rw.dptr.prp1 = cpu_to_le64(buf + 4096 * i);
+        femu_zap_queue(&c, &q[i], (NvmeCmd *)&rw);
+    }
+    start = g_get_monotonic_time();
+    femu_zap_ring(&c, &q[0]);
+    femu_zap_ring(&c, &q[1]);
+    for (int i = 0; i < 2; i++) {
+        g_assert_cmpint(femu_zap_complete(&c, &q[i], NULL), ==, NVME_SUCCESS);
+    }
+    g_assert_cmpint(g_get_monotonic_time() - start, >=, 4 * 4096);
+    femu_queue_free(&c, &q[0]);
+    femu_queue_free(&c, &q[1]);
+    femu_disable(&c);
+    guest_free(alloc, buf);
+}
+
 /*
  * The shortest of @tries rounds, each of @nr commands @op sent together from
  * @slba on, in microseconds. A round completes before the next starts, so
@@ -1777,7 +1821,6 @@ void femu_test_shared_cq(void *obj, void *data, QGuestAllocator *alloc)
     FemuCtrlState c = { 0 };
     FemuQueue sq2;
     NvmeRwCmd rw;
-    NvmeCmd cmd;
     NvmeCqe cqe;
     uint64_t buf;
     uint8_t *wbuf = g_malloc(FEMU_DATA_SIZE);
@@ -1788,14 +1831,7 @@ void femu_test_shared_cq(void *obj, void *data, QGuestAllocator *alloc)
 
     femu_enable(&c, &femu->dev, alloc);
     femu_create_io_queues(&c);
-    femu_queue_init(&c, &sq2, 2);
-
-    memset(&cmd, 0, sizeof(cmd));
-    cmd.opcode = NVME_ADM_CMD_CREATE_SQ;
-    cmd.dptr.prp1 = cpu_to_le64(sq2.sq_addr);
-    cmd.cdw10 = cpu_to_le32(((FEMU_QSIZE - 1) << 16) | sq2.qid);
-    cmd.cdw11 = cpu_to_le32((c.io.qid << 16) | NVME_SQ_PC);
-    g_assert_cmpint(femu_admin(&c, &cmd), ==, NVME_SUCCESS);
+    femu_share_cq(&c, &sq2);
 
     buf = guest_alloc(alloc, FEMU_DATA_SIZE);
     for (i = 0; i < FEMU_DATA_SIZE; i++) {
@@ -1833,6 +1869,153 @@ void femu_test_shared_cq(void *obj, void *data, QGuestAllocator *alloc)
     femu_disable(&c);
     g_free(rbuf);
     g_free(wbuf);
+}
+
+static unsigned femu_wait_full_cq(FemuCtrlState *c)
+{
+    NvmeCqe cqe;
+    unsigned waited = 0;
+    /*
+     * Earlier I/O moved the head, so the last entry need not be in the last
+     * slot. Wait for it at the phase its lap carries; otherwise the queue may
+     * still have room when the caller snapshots it.
+     */
+    uint16_t last = (c->io.cq_head + FEMU_QSIZE - 2) % FEMU_QSIZE;
+    uint16_t phase = last < c->io.cq_head ? !c->io.phase : c->io.phase;
+
+    do {
+        qtest_memread(c->pdev->bus->qts, c->io.cq_addr + last * sizeof(cqe),
+                      &cqe, sizeof(cqe));
+        g_assert_cmpuint(waited++, <, FEMU_POLL_LIMIT_MS);
+        g_usleep(1000);
+    } while ((le16_to_cpu(cqe.status) & 1) != phase);
+    return last;
+}
+
+/*
+ * Both SQs reuse the same command IDs. Fill the shared CQ twice per
+ * round, accepting either posting order. Each round shifts the first
+ * completion by two slots so the full queue straddles the phase change.
+ */
+void femu_test_shared_cq_wrap(void *obj, void *data, QGuestAllocator *alloc)
+{
+    enum { DEPTH = FEMU_QSIZE - 1, TOTAL = 2 * DEPTH };
+    QFemu *f = obj;
+    QTestState *qts = f->dev.bus->qts;
+    FemuCtrlState c = { 0 };
+    FemuQueue sq2;
+    FemuQueue *sq[] = { &c.io, &sq2 };
+    uint64_t eis = guest_alloc(alloc, 4096);
+    uint64_t buf = guest_alloc(alloc, TOTAL * FEMU_DATA_SIZE);
+    uint8_t page[FEMU_DATA_SIZE];
+
+    femu_enable(&c, &f->dev, alloc);
+    femu_create_shared_io(&c, &sq2, eis);
+
+    for (int i = 0; i < TOTAL; i++) {
+        qtest_memset(qts, buf, i + 1, FEMU_DATA_SIZE);
+        g_assert_cmpint(femu_rw(&c, NVME_CMD_WRITE, i * FEMU_DATA_SIZE /
+                                c.lba_size, buf), ==, NVME_SUCCESS);
+    }
+    for (int round = 0; round < FEMU_QSIZE / 2; round++) {
+        bool seen[2][DEPTH] = { 0 };
+        uint16_t first = c.cid;
+        NvmeCqe ring[FEMU_QSIZE];
+        unsigned gap = (c.io.cq_head + DEPTH) % FEMU_QSIZE;
+        NvmeCqe spare;
+
+        qtest_memread(qts, c.io.cq_addr + gap * sizeof(spare), &spare,
+                      sizeof(spare));
+        qtest_memset(qts, buf, 0, TOTAL * FEMU_DATA_SIZE);
+        for (int i = 0; i < 2; i++) {
+            for (int j = 0; j < DEPTH; j++) {
+                unsigned block = i * DEPTH + j;
+                NvmeRwCmd rw = { .opcode = NVME_CMD_READ,
+                                 .cid = cpu_to_le16(first + j),
+                                 .nsid = cpu_to_le32(1) };
+
+                rw.slba = cpu_to_le64(block * FEMU_DATA_SIZE / c.lba_size);
+                rw.nlb = cpu_to_le16(FEMU_DATA_SIZE / c.lba_size - 1);
+                rw.dptr.prp1 = cpu_to_le64(buf + block * FEMU_DATA_SIZE);
+                qtest_memwrite(qts, sq[i]->sq_addr +
+                               sq[i]->sq_tail * sizeof(rw), &rw, sizeof(rw));
+                sq[i]->sq_tail = (sq[i]->sq_tail + 1) % FEMU_QSIZE;
+            }
+        }
+        c.cid += DEPTH;
+        for (int i = 0; i < 2; i++) {
+            FemuQueue *q = sq[(i + round) % 2];
+
+            qtest_writel(qts, c.dbs_addr + femu_sq_doorbell(&c, q->qid) -
+                         0x1000, q->sq_tail);
+        }
+        for (int lap = 0; lap < 2; lap++) {
+            unsigned last = femu_wait_full_cq(&c);
+
+            qtest_memread(qts, c.io.cq_addr, ring, sizeof(ring));
+            g_assert_cmpmem(&ring[gap], sizeof(spare), &spare, sizeof(spare));
+            gap = last;
+            spare = ring[last];
+            for (int j = 0; j < DEPTH; j++) {
+                NvmeCqe *entry = &ring[c.io.cq_head];
+                unsigned id = le16_to_cpu(entry->sq_id);
+                unsigned tag = le16_to_cpu(entry->cid) - first;
+                uint16_t cid;
+
+                g_assert_cmpuint(le16_to_cpu(entry->status), ==, c.io.phase);
+                g_assert_true(id == 1 || id == 2);
+                g_assert_cmpuint(tag, <, DEPTH);
+                g_assert_false(seen[id - 1][tag]);
+                seen[id - 1][tag] = true;
+                g_assert_cmpint(femu_complete(&c, &c.io, &cid, NULL), ==,
+                                NVME_SUCCESS);
+                g_assert_cmpuint(cid, ==, first + tag);
+            }
+        }
+        g_assert_false(femu_cq_ready(&c, &c.io));
+        for (int i = 0; i < TOTAL; i++) {
+            qtest_memread(qts, buf + i * FEMU_DATA_SIZE, page, sizeof(page));
+            for (int j = 0; j < sizeof(page); j++) {
+                g_assert_cmpuint(page[j], ==, i + 1);
+            }
+        }
+    }
+    if (data) {
+        FemuQueue other;
+        NvmeCmd flush = { .opcode = NVME_CMD_FLUSH, .nsid = cpu_to_le32(1) };
+        uint16_t cid, survivor;
+
+        femu_burst_queue(&c, &other, 3);
+        for (int j = 0; j < DEPTH; j++) {
+            femu_submit(&c, &c.io, &flush);
+        }
+        femu_wait_full_cq(&c);
+
+        /* Both SQs wait for CQ1. CQ3 must progress on the same poller. */
+        femu_submit(&c, &sq2, &flush);
+        survivor = c.cid;
+        femu_submit(&c, &c.io, &flush);
+        femu_submit(&c, &other, &flush);
+        g_assert_cmpint(femu_complete(&c, &other, &cid, NULL), ==,
+                        NVME_SUCCESS);
+        g_assert_cmpuint(cid, ==, le16_to_cpu(flush.cid));
+
+        /* Delete one producer while the shared queue is still full. */
+        g_assert_cmpint(femu_delete_sq(&c, sq2.qid), ==, NVME_SUCCESS);
+        for (int j = 0; j <= DEPTH; j++) {
+            g_assert_cmpint(femu_complete(&c, &c.io, &cid, NULL), ==,
+                            NVME_SUCCESS);
+        }
+        g_assert_cmpuint(cid, ==, survivor);
+        g_assert_false(femu_cq_ready(&c, &c.io));
+        femu_queue_free(&c, &other);
+    }
+    femu_disable(&c);
+    femu_queue_free(&c, &sq2);
+    femu_queue_free(&c, &c.io);
+    guest_free(alloc, c.dbs_addr);
+    guest_free(alloc, eis);
+    guest_free(alloc, buf);
 }
 
 #define FEMU_BURST_QUEUES   4
@@ -1917,6 +2100,27 @@ static const struct {
     const char *args;
     const char *names;
 } femu_refused[] = {
+    { "'femu_mode':2,'controller_iops_limit':100", "rate_per_ns" },
+    { "'femu_mode':1,'namespaces':2,'shared_nand_bus':true",
+      "shared_nand_bus" },
+    { "'femu_mode':1,'pg_xfer_lat':20,'shared_nand_bus':true",
+      "shared_nand_bus" },
+    { "'femu_mode':1,'namespaces':3,'ns_channel_groups':2",
+      "ns_channel_groups" },
+    { "'femu_mode':1,'namespaces':2,'ns_channel_groups':1,'luns_per_ch':3",
+      "ns_channel_groups" },
+    { "'femu_mode':1,'namespaces':2,'ns_channel_groups':2,'nchs':3",
+      "ns_channel_groups" },
+    { "'femu_mode':1,'hot_window_lines':4", "hot_window_lines" },
+    { "'femu_mode':1,'cache_evict':'fifo'", "unknown cache_evict" },
+    { "'max_sqes':5", "max_sqes" },
+    { "'max_sqes':7", "max_sqes" },
+    { "'max_cqes':3", "max_cqes" },
+    { "'max_cqes':5", "max_cqes" },
+    { "'nand_block_ppm':1000001", "nand_block_ppm" },
+    { "'numa_local_memory':true", "io_numa_node" },
+    { "'io_numa_node':-2", "io_numa_node" },
+    { "'io_numa_node':2147483647", "io_numa_node" },
     { "'multipoller_enabled':2", "multipoller_enabled" },
     { "'multipoller_enabled':255", "multipoller_enabled" },
     { "'femu_mode':6", "femu_mode" },
@@ -2203,7 +2407,8 @@ void femu_test_intc_msix(void *obj, void *data, QGuestAllocator *alloc)
     QPCIDevice *dev = &femu->dev;
     FemuCtrlState c = { 0 };
     uint64_t buf = guest_alloc(alloc, 4096);
-    bool held = g_str_equal(data, "held");
+    bool held = !g_str_equal(data, "clear");
+    uint16_t vector = g_str_equal(data, "sharded") ? 130 : 1;
     uint8_t cap;
     uint16_t flags;
     int64_t t0, ms;
@@ -2230,15 +2435,15 @@ void femu_test_intc_msix(void *obj, void *data, QGuestAllocator *alloc)
                        flags | PCI_MSIX_FLAGS_MASKALL);
     memset(&c, 0, sizeof(c));
     femu_enable(&c, dev, alloc);
-    femu_create_io_queues_irq(&c, 1);
+    femu_create_io_queues_irq(&c, vector);
     g_assert_cmpint(femu_set_feature(&c, 0x08, false, 0, 3 | (255 << 8),
                                      NULL), ==, NVME_SUCCESS);
 
     t0 = g_get_monotonic_time();
     femu_read_unconsumed(&c, buf);
-    g_assert_false(qpci_msix_pending(dev, 1));
+    g_assert_false(qpci_msix_pending(dev, vector));
     if (held) {
-        FEMU_WAIT_FOR(qpci_msix_pending(dev, 1));
+        FEMU_WAIT_FOR(qpci_msix_pending(dev, vector));
         ms = (g_get_monotonic_time() - t0) / 1000;
         g_test_message("MSI-X, THR 3, TIME 25.5 ms: pending after %" PRId64
                        " ms", ms);
@@ -2248,7 +2453,7 @@ void femu_test_intc_msix(void *obj, void *data, QGuestAllocator *alloc)
         t0 = g_get_monotonic_time();
         g_assert_cmpint(femu_set_feature(&c, 0x08, false, 0, 0, NULL), ==,
                         NVME_SUCCESS);
-        FEMU_WAIT_FOR(qpci_msix_pending(dev, 1));
+        FEMU_WAIT_FOR(qpci_msix_pending(dev, vector));
         ms = (g_get_monotonic_time() - t0) / 1000;
         g_test_message("Feature 08h cleared: pending after %" PRId64 " ms",
                        ms);
@@ -2690,6 +2895,63 @@ void femu_test_features_reset(void *obj, void *data,
     }
     femu_disable(&c);
 }
+
+/* Match the configured Identify fields to the live log and Feature 08h. */
+void femu_test_ctrl_defaults(void *obj, void *data, QGuestAllocator *alloc)
+{
+    QFemu *femu = obj;
+    QTestState *qts = femu->dev.bus->qts;
+    FemuCtrlState c = { 0 };
+    uint64_t buf = guest_alloc(alloc, 4096);
+    uint16_t first;
+    uint32_t result;
+
+    femu_enable(&c, &femu->dev, alloc);
+    g_assert_cmphex(femu_identify(&c, 0, NVME_ID_CNS_CTRL, 0, buf), ==,
+                    NVME_SUCCESS);
+    g_assert_cmphex(qtest_readb(qts, buf + offsetof(NvmeIdCtrl, sqes)), ==,
+                    0x66);
+    g_assert_cmphex(qtest_readb(qts, buf + offsetof(NvmeIdCtrl, cqes)), ==,
+                    0x44);
+    g_assert_cmpuint(qtest_readb(qts, buf + offsetof(NvmeIdCtrl, elpe)), ==, 1);
+
+    /* ELPE is zero based. Three errors wrap the two-entry ring. */
+    femu_create_io_queues(&c);
+    first = c.cid;
+    for (int i = 0; i < 3; i++) {
+        g_assert_cmphex(FEMU_SC(femu_rw(&c, NVME_CMD_READ, 0xfffff000, buf)),
+                        ==, NVME_LBA_RANGE);
+    }
+    g_assert_cmphex(femu_get_log(&c, FEMU_LOG_ERROR_INFO, buf, 128, 0), ==,
+                    NVME_SUCCESS);
+    g_assert_cmpuint(qtest_readw(qts, buf + 10), ==, first + 2);
+    g_assert_cmpuint(qtest_readw(qts, buf + 74), ==, first + 1);
+    g_assert_cmphex(FEMU_SC(femu_get_log(&c, FEMU_LOG_ERROR_INFO, buf, 64,
+                                         128)), ==, NVME_INVALID_FIELD);
+
+    g_assert_cmphex(femu_get_feature(&c, NVME_INTERRUPT_COALESCING, 0,
+                                     0, 0, &result), ==, NVME_SUCCESS);
+    g_assert_cmphex(result, ==, 0x2b07);
+    g_assert_cmphex(femu_set_feature(&c, NVME_INTERRUPT_COALESCING, false,
+                                     0, 0x0304, NULL), ==, NVME_SUCCESS);
+    for (int sel = 0; sel <= 1; sel++) {
+        g_assert_cmphex(femu_get_feature(&c, NVME_INTERRUPT_COALESCING, sel,
+                                         0, 0, &result), ==, NVME_SUCCESS);
+        g_assert_cmphex(result, ==, sel ? 0x2b07 : 0x0304);
+    }
+    femu_queue_free(&c, &c.io);
+    femu_disable(&c);
+
+    memset(&c, 0, sizeof(c));
+    femu_enable(&c, &femu->dev, alloc);
+    g_assert_cmphex(femu_get_feature(&c, NVME_INTERRUPT_COALESCING, 0,
+                                     0, 0, &result), ==, NVME_SUCCESS);
+    g_assert_cmphex(result, ==, 0x2b07);
+    femu_disable(&c);
+    guest_free(alloc, buf);
+    qos_invalidate_command_line();
+}
+
 #define FEMU_INVALID_NSID       0x0b
 #define FEMU_AEC_TEMPERATURE    0x02
 
@@ -6507,34 +6769,14 @@ static uint16_t femu_shared_create(FemuCtrlState *c, uint64_t buf,
 static void femu_shared_full_cq(FemuCtrlState *c, FemuQueue *sq)
 {
     NvmeCmd cmd = { 0 };
-    NvmeCqe cqe;
-    unsigned waited = 0;
-    /*
-     * Earlier I/O moved the head, so the last entry need not be in the last
-     * slot. Wait for it at the phase its lap carries; otherwise the queue may
-     * still have room when the caller snapshots it.
-     */
-    uint16_t last = (c->io.cq_head + FEMU_QSIZE - 2) % FEMU_QSIZE;
-    uint16_t phase = last < c->io.cq_head ? !c->io.phase : c->io.phase;
 
-    femu_queue_init(c, sq, 2);
-    cmd.opcode = NVME_ADM_CMD_CREATE_SQ;
-    cmd.dptr.prp1 = cpu_to_le64(sq->sq_addr);
-    cmd.cdw10 = cpu_to_le32(((FEMU_QSIZE - 1) << 16) | 2);
-    cmd.cdw11 = cpu_to_le32((1 << 16) | NVME_SQ_PC);
-    g_assert_cmpint(femu_admin(c, &cmd), ==, NVME_SUCCESS);
-    memset(&cmd, 0, sizeof(cmd));
+    femu_share_cq(c, sq);
     cmd.opcode = NVME_CMD_FLUSH;
     cmd.nsid = cpu_to_le32(1);
     for (int i = 0; i < FEMU_QSIZE - 1; i++) {
         femu_submit(c, &c->io, &cmd);
     }
-    do {
-        qtest_memread(c->pdev->bus->qts, c->io.cq_addr + last * sizeof(cqe),
-                      &cqe, sizeof(cqe));
-        g_assert_cmpuint(waited++, <, FEMU_POLL_LIMIT_MS);
-        g_usleep(1000);
-    } while ((le16_to_cpu(cqe.status) & 1) != phase);
+    femu_wait_full_cq(c);
 }
 
 static void femu_shared_retired(FemuCtrlState *c)
@@ -8099,6 +8341,75 @@ static void femu_prio_queue(FemuCtrlState *c, FemuQueue *q, uint16_t qid,
     cmd.cdw10 = cpu_to_le32(((FEMU_QSIZE - 1) << 16) | qid);
     cmd.cdw11 = cpu_to_le32((qid << 16) | (prio << 1) | NVME_SQ_PC);
     g_assert_cmpint(femu_admin(c, &cmd), ==, NVME_SUCCESS);
+}
+
+/* Allow a full initial burst, even on hosts that start with less credit. */
+static void femu_rate_run(void *obj, void *data, QGuestAllocator *alloc,
+                          bool wrr)
+{
+    QFemu *femu = obj;
+    FemuCtrlState c = { 0 };
+    FemuQueue q[4];
+    uint64_t buf[4];
+    /* The mixed case shares both budgets across two readers and writers. */
+    int queues = data ? 2 : 4;
+    int64_t minimum = data ? GPOINTER_TO_INT(data) : 15 * 10000;
+    int64_t start;
+
+    if (wrr) {
+        c.pdev = &femu->dev;
+        c.alloc = alloc;
+        femu_queue_init(&c, &c.admin, 0);
+        femu_enable_cc(&c, c.pdev, alloc,
+                       (6 << 16) | (4 << 20) | (1 << 11) | 1);
+        femu_set_arbitration(&c, FEMU_ARB(3, 1, 0, 0));
+    } else {
+        femu_enable(&c, &femu->dev, alloc);
+    }
+    for (int i = 0; i < queues; i++) {
+        NvmeCmd cmd = { 0 };
+
+        if (wrr) {
+            /* One SQ per class with gaps across bitmap words. */
+            femu_prio_queue(&c, &q[i], 1 + 40 * i, i);
+        } else {
+            femu_zap_create_queue(&c, &q[i], i + 1);
+        }
+        buf[i] = guest_alloc(alloc, 4096);
+        cmd.opcode = i % 2 ? NVME_CMD_WRITE : NVME_CMD_READ;
+        cmd.nsid = cpu_to_le32(i % 2 + 1);
+        cmd.dptr.prp1 = cpu_to_le64(buf[i]);
+        cmd.cdw12 = cpu_to_le32(7);
+        for (int j = 0; j < 8; j++) {
+            femu_zap_queue(&c, &q[i], &cmd);
+        }
+    }
+    start = g_get_monotonic_time();
+    for (int i = 0; i < queues; i++) {
+        femu_zap_ring(&c, &q[i]);
+    }
+    for (int i = 0; i < queues; i++) {
+        for (int j = 0; j < 8; j++) {
+            g_assert_cmpint(femu_zap_complete(&c, &q[i], NULL), ==,
+                            NVME_SUCCESS);
+        }
+    }
+    g_assert_cmpint(g_get_monotonic_time() - start, >=, minimum);
+    for (int i = 0; i < queues; i++) {
+        guest_free(alloc, buf[i]);
+        femu_queue_free(&c, &q[i]);
+    }
+    femu_disable(&c);
+}
+
+void femu_test_rate_limit(void *obj, void *data, QGuestAllocator *alloc)
+{
+    femu_rate_run(obj, data, alloc, false);
+}
+
+void femu_test_rate_wrr(void *obj, void *data, QGuestAllocator *alloc)
+{
+    femu_rate_run(obj, NULL, alloc, true);
 }
 
 /* queue @nr reads in @q and ring its doorbell */
@@ -11506,17 +11817,6 @@ static void femu_dpt_peer_ok(FemuDpt *t, FemuCtrlState *c,
     femu_dpt_regs_is(t);
 }
 
-/* page 0 of the namespace: new data in its first @len bytes, old after */
-static void femu_dpt_ns_half(FemuDpt *t, FemuCtrlState *c, uint32_t len)
-{
-    qtest_memset(t->qts, t->scratch, 0, FEMU_DPT_PAGE);
-    g_assert_cmphex(femu_dpt_cmd(c, NVME_CMD_READ, 0, FEMU_DPT_PAGE,
-                                 t->scratch, 0, NULL), ==, NVME_SUCCESS);
-    femu_dpt_mem_is(t, t->scratch, len, FEMU_DPT_NEW_SEED, 0);
-    femu_dpt_mem_is(t, t->scratch + len, FEMU_DPT_PAGE - len,
-                    FEMU_DPT_NS_SEED, len);
-}
-
 /*
  * Compare returns the status of the PRP mapper, as Read and Write do. It
  * returned Invalid Field for each mapper failure: a list page that cannot
@@ -11637,8 +11937,7 @@ void femu_test_dma_target_prp1(void *obj, void *data,
  * PRP2 and PRP lists. An entry after the first may name the CMB of the
  * same device, and so may the list page itself. The list page and any
  * entry may name the CMB of the peer. A refused list page moves nothing.
- * A refused entry after the first fails the command, and the entries
- * before it have moved: a Read filled them and a Write stored them.
+ * A failed Read fills earlier entries. A failed Write leaves media intact.
  */
 void femu_test_dma_target_prp_list(void *obj, void *data,
                                    QGuestAllocator *unused)
@@ -11758,7 +12057,7 @@ void femu_test_dma_target_prp_list(void *obj, void *data,
         femu_dpt_target_intact(&t, &tg[i]);
     }
 
-    /* the last entry is not memory: the first two pages have moved */
+    /* only a Read transfers the first two pages on a refused third */
     for (i = 0; i < ARRAY_SIZE(tg); i++) {
         femu_dpt_target_prep(&t, &tg[i]);
         ents[1] = cpu_to_le64(tg[i].addr);
@@ -11781,9 +12080,7 @@ void femu_test_dma_target_prp_list(void *obj, void *data,
                          FEMU_DPT_PAGE);
         g_assert_cmphex(femu_dpt_cmd(c, NVME_CMD_WRITE, 0, len3, t.ent[0],
                                      t.list, NULL), ==, NVME_DATA_TRAS_ERROR);
-        femu_dpt_ns_is(&t, c, 0, 2 * FEMU_DPT_PAGE, FEMU_DPT_NEW_SEED);
-        femu_dpt_ns_is(&t, c, 2 * FEMU_DPT_PAGE, 2 * FEMU_DPT_PAGE,
-                       FEMU_DPT_NS_SEED);
+        femu_dpt_ns_is(&t, c, 0, FEMU_DPT_NS_BYTES, FEMU_DPT_NS_SEED);
         femu_dpt_target_intact(&t, &tg[i]);
         femu_dpt_ns_put(&t, c, FEMU_DPT_NS_SEED);
     }
@@ -11798,9 +12095,7 @@ void femu_test_dma_target_prp_list(void *obj, void *data,
     g_assert_cmphex(femu_dpt_cmd(c, NVME_CMD_WRITE, 0, 2 * FEMU_DPT_PAGE, low,
                                  FEMU_DPT_RAM_TOP, NULL), ==,
                     NVME_DATA_TRAS_ERROR);
-    femu_dpt_ns_is(&t, c, 0, FEMU_DPT_PAGE, FEMU_DPT_NEW_SEED);
-    femu_dpt_ns_is(&t, c, FEMU_DPT_PAGE, 3 * FEMU_DPT_PAGE,
-                   FEMU_DPT_NS_SEED);
+    femu_dpt_ns_is(&t, c, 0, FEMU_DPT_NS_BYTES, FEMU_DPT_NS_SEED);
 
     femu_dpt_stop(&t);
 }
@@ -11873,8 +12168,8 @@ void femu_test_dma_target_sgl(void *obj, void *data,
  * SGL segments. A list may lie in the CMB of the same device or of the
  * peer, and so may a data block. A list that is not memory fails the
  * command before any data moves, also when a Segment chains to it. A data
- * block that is not memory, after a block in RAM, fails the command, and
- * the block before it has moved.
+ * block outside memory fails the command. Only a Read transfers the
+ * preceding block.
  */
 void femu_test_dma_target_sgl_chain(void *obj, void *data,
                                     QGuestAllocator *unused)
@@ -11997,7 +12292,7 @@ void femu_test_dma_target_sgl_chain(void *obj, void *data,
         femu_dpt_mem_is(&t, t.ent[0], half, FEMU_DPT_GUARD_SEED, 0);
         femu_dpt_target_intact(&t, &tg[i]);
 
-        /* the second data block is not memory: the first has moved */
+        /* only a Read transfers the first block on a refused second */
         femu_dpt_mem_put(&t, t.ent[0], half, FEMU_DPT_GUARD_SEED, 0);
         d[1] = femu_dpt_blk(tg[i].addr, half);
         seg = femu_dpt_seg(&t, t.list, d, 2,
@@ -12010,7 +12305,7 @@ void femu_test_dma_target_sgl_chain(void *obj, void *data,
         femu_dpt_mem_put(&t, t.ent[0], half, FEMU_DPT_NEW_SEED, 0);
         g_assert_cmphex(femu_dpt_cmd(c, NVME_CMD_WRITE, 0, FEMU_DPT_PAGE, 0,
                                      0, &seg), ==, NVME_DATA_TRAS_ERROR);
-        femu_dpt_ns_half(&t, c, half);
+        femu_dpt_ns_is(&t, c, 0, FEMU_DPT_NS_BYTES, FEMU_DPT_NS_SEED);
         femu_dpt_target_intact(&t, &tg[i]);
         femu_dpt_ns_put(&t, c, FEMU_DPT_NS_SEED);
     }
@@ -12022,7 +12317,7 @@ void femu_test_dma_target_sgl_chain(void *obj, void *data,
  * Device C has no CMB, so a Read or Write of one or two pages takes the
  * short PRP path, which copies each page itself. The CMBs of A and B are
  * both peer memory here and take the data. A refused first page moves
- * nothing, and a refused second page leaves the first one moved.
+ * nothing. Only a Read transfers the first page on a refused second.
  */
 void femu_test_dma_target_single_prp(void *obj, void *data,
                                      QGuestAllocator *unused)
@@ -12098,7 +12393,7 @@ void femu_test_dma_target_single_prp(void *obj, void *data,
         femu_dpt_ns_is(&t, c, 0, FEMU_DPT_NS_BYTES, FEMU_DPT_NS_SEED);
         femu_dpt_target_intact(&t, &tg[i]);
 
-        /* the second page is refused, after the first has moved */
+        /* a refused second page leaves the entire Write unapplied */
         femu_dpt_mem_put(&t, t.ent[0], FEMU_DPT_PAGE, FEMU_DPT_GUARD_SEED, 0);
         g_assert_cmphex(femu_dpt_cmd(c, NVME_CMD_READ, 0, 2 * FEMU_DPT_PAGE,
                                      t.ent[0], tg[i].addr, NULL), ==,
@@ -12108,9 +12403,7 @@ void femu_test_dma_target_single_prp(void *obj, void *data,
         g_assert_cmphex(femu_dpt_cmd(c, NVME_CMD_WRITE, 0, 2 * FEMU_DPT_PAGE,
                                      t.ent[0], tg[i].addr, NULL), ==,
                         NVME_DATA_TRAS_ERROR);
-        femu_dpt_ns_is(&t, c, 0, FEMU_DPT_PAGE, FEMU_DPT_NEW_SEED);
-        femu_dpt_ns_is(&t, c, FEMU_DPT_PAGE, 3 * FEMU_DPT_PAGE,
-                       FEMU_DPT_NS_SEED);
+        femu_dpt_ns_is(&t, c, 0, FEMU_DPT_NS_BYTES, FEMU_DPT_NS_SEED);
         femu_dpt_target_intact(&t, &tg[i]);
         femu_dpt_ns_put(&t, c, FEMU_DPT_NS_SEED);
     }
@@ -13424,6 +13717,7 @@ void femu_test_fused_cw_refused(void *obj, void *data,
         { "'femu_mode':1,'secsz':512,'secs_per_pg':8,'pgs_per_blk':16,"
           "'blks_per_pl':80,'pls_per_lun':1,'luns_per_ch':1,'nchs':1,"
           "'buffer_size':16,'vwc':1,'power_loss':true", "power_loss" },
+        { "'femu_mode':1,'buffer_adaptive':true", "buffer_adaptive" },
         { "'meta':8,'mc':3", "metadata" },
         { "'oncs':412", "Compare" },
         { "'mdts':1,'nlbaf':6", "MDTS" },

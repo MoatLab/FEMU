@@ -967,6 +967,8 @@ static void ftlp_commit(struct ssd *ssd, FtlpState *s)
         pqueue_pop(lm->victim_line_pq);
     }
     QTAILQ_INIT(&lm->free_line_list);
+    memset(lm->first, 0, sizeof(lm->first));
+    memset(lm->last, 0, sizeof(lm->last));
     QTAILQ_INIT(&lm->full_line_list);
     for (int i = 0; i < lm->tt_lines; i++) {
         struct line *line = &lm->lines[i];
@@ -986,8 +988,7 @@ static void ftlp_commit(struct ssd *ssd, FtlpState *s)
         }
     }
     for (uint64_t j = 0; j < s->norder[0]; j++) {
-        QTAILQ_INSERT_TAIL(&lm->free_line_list, &lm->lines[s->order[0][j]],
-                           entry);
+        ssd_free_line_append(lm, &lm->lines[s->order[0][j]]);
     }
     lm->free_line_cnt = s->norder[0];
     for (uint64_t j = 0; j < s->norder[1]; j++) {

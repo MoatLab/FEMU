@@ -24,6 +24,7 @@
  */
 
 
+#include <stdbool.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -74,8 +75,9 @@ size_t pqueue_size(pqueue_t *q)
     return (q->size - 1);
 }
 
-static void bubble_up(pqueue_t *q, size_t i)
+static inline void bubble_up(pqueue_t *q, size_t i, bool positioned)
 {
+    size_t start = i;
     size_t parent_node;
     void *moving_node = q->d[i];
     pqueue_pri_t moving_pri = q->getpri(moving_node);
@@ -87,8 +89,18 @@ static void bubble_up(pqueue_t *q, size_t i)
         q->setpos(q->d[i], i);
     }
 
-    q->d[i] = moving_node;
-    q->setpos(moving_node, i);
+    if (!positioned || i != start) {
+        q->d[i] = moving_node;
+        q->setpos(moving_node, i);
+    }
+}
+
+void pqueue_priority_improved(pqueue_t *q, size_t pos)
+{
+    /* An improved key cannot fall below either child. */
+    if (pos > 1) {
+        bubble_up(q, pos, true);
+    }
 }
 
 static size_t maxchild(pqueue_t *q, size_t i)
@@ -122,6 +134,33 @@ static void percolate_down(pqueue_t *q, size_t i)
     q->setpos(moving_node, i);
 }
 
+void pqueue_remove_if(pqueue_t *q, int (*match)(void *, void *), void *arg)
+{
+    size_t dst = 1;
+
+    for (size_t src = 1; src < q->size; src++) {
+        void *node = q->d[src];
+
+        if (!match || match(node, arg)) {
+            q->setpos(node, 0);
+        } else {
+            if (src != dst) {
+                q->d[dst] = node;
+                q->setpos(node, dst);
+            }
+            dst++;
+        }
+    }
+    if (dst == q->size) {
+        return;
+    }
+    q->size = dst;
+    /* Restore the compacted heap bottom up in linear time. */
+    for (size_t i = (dst - 1) / 2; i > 0; i--) {
+        percolate_down(q, i);
+    }
+}
+
 int pqueue_insert(pqueue_t *q, void *d)
 {
     void *tmp;
@@ -142,7 +181,7 @@ int pqueue_insert(pqueue_t *q, void *d)
     /* insert item */
     i = q->size++;
     q->d[i] = d;
-    bubble_up(q, i);
+    bubble_up(q, i, false);
 
     return 0;
 }
@@ -155,7 +194,7 @@ void pqueue_change_priority(pqueue_t *q, pqueue_pri_t new_pri, void *d)
     posn = q->getpos(d);
     if (posn > 1 &&
         q->cmppri(q->getpri(q->d[parent(posn)]), q->getpri(d))) {
-        bubble_up(q, posn);
+        bubble_up(q, posn, false);
     } else {
         percolate_down(q, posn);
     }
@@ -171,7 +210,7 @@ int pqueue_remove(pqueue_t *q, void *d)
     size_t posn = q->getpos(d);
     q->d[posn] = q->d[--q->size];
     if (q->cmppri(q->getpri(d), q->getpri(q->d[posn])))
-        bubble_up(q, posn);
+        bubble_up(q, posn, false);
     else
         percolate_down(q, posn);
     q->setpos(d, 0);
@@ -227,7 +266,7 @@ void *pqueue_randpop(pqueue_t *q, uint64_t r)
      * would leave an invalid heap when the replacement must move up.
      */
     if (q->cmppri(q->getpri(head), q->getpri(q->d[ra])))
-        bubble_up(q, ra);
+        bubble_up(q, ra, false);
     else
         percolate_down(q, ra);
     q->setpos(head, 0);

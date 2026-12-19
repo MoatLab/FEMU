@@ -99,9 +99,10 @@ struct nand_cmd {
 
 struct zns_blk {
     int nand_type;
-    uint64_t next_blk_avail_time;
+    uint32_t reads;
+    uint64_t programmed_ns; /* first program in virtual time */
     uint64_t page_wp; /* next free page */
-    uint32_t erase_cnt;     /* erases by Zone Reset; FTL thread only */
+    uint32_t erase_cnt;     /* resets and refreshes, FTL thread only */
 };
 
 struct zns_plane{
@@ -139,6 +140,8 @@ typedef struct SSDNandFlashTiming {
     bool     page_types;
     /* ECC read time per wear step (ns); 0 = off */
     int64_t  ecc_step_ns;
+    int32_t ecc_retention_sec;
+    uint32_t ecc_disturb_reads;
 } SSDNandFlashTiming;
 
 struct zns_write_cache{
@@ -160,6 +163,7 @@ typedef struct ZnsFinEvent {
     uint32_t gen;
     /* a write filled the zone: that write programs the cache, not the drain */
     bool fill;
+    bool refresh; /* controller refresh at the Reset Recommended Limit */
 } ZnsFinEvent;
 
 struct zns_ssd {
@@ -248,7 +252,7 @@ struct zns_ssd {
 
     /*Misao: we still need a ftl in consumer devices*/
     uint64_t l2p_sz; /* = # of 4KiB pages*/
-    struct ppa *maptbl; /* (page - chunk - block) hybrid L2P mapping table */
+    uint64_t *maptbl; /* inverted PPAs, zero for an unmapped page */
 
     /* lockless ring for communication with NVMe IO thread */
     struct rte_ring **to_ftl;
@@ -289,8 +293,8 @@ struct zns_ssd {
      * The FTL thread owns the rest: ftl_gen is the generation of its last
      * reset of the zone, ftl_fin and ftl_fin_ns tell that this generation
      * finished and when, fin_done when its programs end, and fin_wait
-     * keeps the newest record of each zone whose reset it has not seen
-     * yet; ftl_wait_new tells a reset may have made one current. ftl_late
+     * keeps up to 64 pending generations per zone. ftl_wait_new tells
+     * whether a reset may have made one current. ftl_late
      * lists finished zones whose cache took a write since: the next
      * command that is not a read programs them. ftl_lbas counts the LBAs
      * the writes of this generation brought to the thread, so the thread
@@ -316,6 +320,7 @@ struct zns_ssd {
      * pages of partial flushes, or rewrites, used up the zone's blocks.
      */
     uint64_t page_overruns;
+    uint64_t padding_bytes;
     GArray *fin_wait;
 };
 

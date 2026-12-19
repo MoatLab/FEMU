@@ -34,6 +34,42 @@ static uint64_t femu_kv_ns_used(FemuCtrlState *c, uint64_t buf, uint32_t nsid)
     return le64_to_cpu(nuse);
 }
 
+/* Independent mappings on a shared channel, including a narrower ZNS FTL. */
+void femu_test_shared_nand(void *obj, void *data, QGuestAllocator *alloc)
+{
+    QFemu *femu = obj;
+    FemuCtrlState c = { 0 };
+    QTestState *qts = femu->dev.bus->qts;
+    uint64_t buf = guest_alloc(alloc, 4096);
+    NvmeCmd cmd = {
+        .opcode = FEMU_KV_CMD_STORE,
+        .nsid = cpu_to_le32(3),
+        .dptr.prp1 = cpu_to_le64(buf),
+        .res1 = cpu_to_le64(42),
+        .cdw10 = cpu_to_le32(4096),
+        .cdw11 = cpu_to_le32(8),
+    };
+
+    femu_enable_csi(&c, &femu->dev, alloc);
+    femu_create_io_queues(&c);
+    for (uint32_t ns = 1; ns <= 2; ns++) {
+        qtest_memset(qts, buf, ns, 4096);
+        g_assert_cmpint(femu_rw_ns(&c, NVME_CMD_WRITE, ns, 0, buf), ==,
+                        NVME_SUCCESS);
+    }
+    qtest_memset(qts, buf, 3, 4096);
+    g_assert_cmpint(femu_io(&c, &cmd), ==, NVME_SUCCESS);
+    for (uint32_t ns = 1; ns <= 2; ns++) {
+        g_assert_cmpint(femu_rw_ns(&c, NVME_CMD_READ, ns, 0, buf), ==,
+                        NVME_SUCCESS);
+        g_assert_cmpint(qtest_readb(qts, buf), ==, ns);
+    }
+    g_assert_cmpuint(femu_kv_ns_used(&c, buf, 3), >, 0);
+    guest_free(alloc, buf);
+    femu_queue_free(&c, &c.io);
+    femu_disable(&c);
+}
+
 /*
  * Each key-value namespace owns its own key space and value store. The state
  * slot was copied into the namespace before its own setup ran, and a setup that
@@ -112,7 +148,7 @@ void femu_test_kv_accounting(void *obj, void *data,
     cmd.nsid = cpu_to_le32(1);
     cmd.dptr.prp1 = cpu_to_le64(buf);
     cmd.res1 = cpu_to_le64(0x4b4b4b4b4b4b4b4bULL);
-    cmd.cdw10 = cpu_to_le32(4096);
+    cmd.cdw10 = cpu_to_le32(64);
     cmd.cdw11 = cpu_to_le32(8);
     want = c.cid;
     femu_submit(&c, &c.io, &cmd);
@@ -124,8 +160,9 @@ void femu_test_kv_accounting(void *obj, void *data,
                                          sizeof(page), 0)), ==, NVME_SUCCESS);
     qtest_memread(femu->dev.bus->qts, log, page, sizeof(page));
     units_before = ldq_le_p(page + 32);
+    g_assert_cmpuint(ldq_le_p(page + 48), ==, 1); /* one 64-byte Store */
 
-    /* four retrieves of the same page, each naming a four-gigabyte buffer */
+    /* four retrieves of the same value, each naming a four-gigabyte buffer */
     for (i = 0; i < 4; i++) {
         memset(&cmd, 0, sizeof(cmd));
         cmd.opcode = FEMU_KV_CMD_RETRIEVE;
@@ -146,11 +183,8 @@ void femu_test_kv_accounting(void *obj, void *data,
     qtest_memread(femu->dev.bus->qts, log, page, sizeof(page));
     units_after = ldq_le_p(page + 32);
 
-    /*
-     * Sixteen kilobytes really moved, which is under one reported unit. With
-     * the buffer size counted instead this grows by millions.
-     */
-    g_assert_cmpint(units_after - units_before, <, 1000);
+    /* The 256 bytes transferred round up to one unit, not four buffers. */
+    g_assert_cmpuint(units_after - units_before, ==, 1);
 
     g_assert_cmpint(FEMU_SC(femu_get_log(&c, FEMU_LOG_FEMU_STATS, log,
                                          sizeof(page), 0)), ==, NVME_SUCCESS);
@@ -962,6 +996,14 @@ void femu_test_kv_gc_victim(void *obj, void *data,
         }
     }
     moved = femu_c0h_field(&c, log, 16);
+    if (data) {
+        g_assert_cmpuint(moved, ==, 0);
+        /* Only log reads while the namespace worker recovers a line. */
+        for (int retry = 0; retry < 200 && !moved; retry++) {
+            g_usleep(5000);
+            moved = femu_c0h_field(&c, log, 16);
+        }
+    }
     g_test_message("gc moved %" PRIu64 " pages; slowest Store %" PRId64
                    " us", moved, worst);
     /* GC ran and moved cold pages */
@@ -1933,6 +1975,29 @@ void femu_test_kv_lsm_query(void *obj, void *data,
     guest_free(alloc, raw);
 }
 
+/* Six flushes give L2 two runs of 48. Idle time must move them to L3. */
+void femu_test_kv_lsm_idle(void *obj, void *data, QGuestAllocator *alloc)
+{
+    QFemu *femu = obj;
+    QTestState *qts = femu->dev.bus->qts;
+    FemuCtrlState c = { 0 };
+    uint64_t raw = guest_alloc(alloc, 3 * 4096);
+    uint64_t buf = (raw + 4095) & ~4095ULL;
+
+    femu_enable_csi(&c, &femu->dev, alloc);
+    femu_create_io_queues(&c);
+    for (int i = 0; i < 97; i++) {
+        g_assert_cmphex(femu_lsm_store(&c, i, buf, 16, 0), ==, NVME_SUCCESS);
+    }
+    for (int i = 0; i < 200 && femu_lsm_stat(qts, "compactions") < 3; i++) {
+        g_usleep(5000);
+    }
+    g_assert_cmpint(femu_lsm_stat(qts, "flushes"), ==, 6);
+    g_assert_cmpint(femu_lsm_stat(qts, "compactions"), ==, 3);
+    femu_disable(&c);
+    guest_free(alloc, raw);
+}
+
 /* each kv_index refusal, with a hint of its message */
 void femu_test_kv_lsm_refused(void *obj, void *data,
                               QGuestAllocator *alloc)
@@ -1945,6 +2010,7 @@ void femu_test_kv_lsm_refused(void *obj, void *data,
     } bad[] = {
         { 5, "'kv_index':'btree'", "is not hash or lsm" },
         { 1, "'kv_index':'btree'", "is not hash or lsm" },
+        { 5, "'kv_lsm_paced':true", "need kv_index=lsm" },
         { 5, "'kv_lsm_size_ratio':4", "need kv_index=lsm" },
         { 5, "'kv_index':'hash','kv_lsm_pinned_levels':0",
           "need kv_index=lsm" },
@@ -3150,7 +3216,14 @@ void femu_test_memory_kv_lsm(void *obj, void *data,
                                        "kv_index=lsm,"
                                        "kv_lsm_memtable_keys=2048");
 
+    uint64_t few = femu_mem_kv_index("femu_mode=5,devsz_mb=64,"
+                                     "kv_max_keys=3000");
+    uint64_t many = femu_mem_kv_index("femu_mode=5,devsz_mb=64,"
+                                      "kv_max_keys=6000");
+
     g_assert_cmpuint(large - small, ==, 1024 * 24);
+    /* The hash adds 4000 slots for 3000 additional keys. */
+    g_assert_cmpuint(many - few, ==, 4000 * 48);
 }
 
 /*

@@ -56,6 +56,20 @@ static const FtlTraceMp ftl_trace_mp_on = {
     .base_seq_ns = FTL_TRACE_MP_OFF_SEQ_NS,
 };
 
+/* two private collection frontiers */
+static const FtlTraceVar ftl_trace_fdp_placement = {
+    .want = "732 2390000000 10306 10306 4925 3740 5053 15231 3740 "
+            "1716280681544815548",
+    .pids = { 0, 1 },
+    .npids = 2,
+};
+/* handle 3 is initially isolated and has no heap of its own */
+static const FtlTraceVar ftl_trace_fdp_placement_ii = {
+    .want = "732 2180000000 10306 10306 4107 3536 4235 14413 3536 "
+            "10562025474109316346",
+    .pids = { 0, 3 },
+    .npids = 2,
+};
 /* two handles, so the per-handle heaps compare their tops */
 static const FtlTraceVar ftl_trace_fdp_noisy = {
     .want = "732 2340000000 10306 10306 4892 3732 5020 15198 3732 "
@@ -451,7 +465,8 @@ static const FemuCapsCfg femu_caps_cfgs[] = {
       "subsys=nssub," FEMU_CAPS_GEO, FEMU_ONCS_DEFAULT, true,
       femu_ns_subsys_before },
     { "caps-oc12", "femu_mode=0,lver=1", FEMU_ONCS_OCSSD, true },
-    { "caps-oc20", "femu_mode=0,lver=2,sgl=on", FEMU_ONCS_OCSSD, true },
+    { "caps-oc20", "femu_mode=0,lver=2,lpgs_per_blk=64,sgl=on",
+      FEMU_ONCS_OCSSD, true },
     { "caps-mixed", "femu_mode=1,namespaces=3,"
       "namespace_modes=bbssd,,znssd,,kvssd," FEMU_CAPS_GEO,
       FEMU_ONCS_DEFAULT, true },
@@ -498,6 +513,8 @@ static void femu_register_nodes(void)
             "fdp.nruh=4,fdp.runs=64K "
             "-device femu-subsys,id=fdpsub-tiny,nqn=fdpsub-tiny,fdp=on,"
             "fdp.nruh=4,fdp.runs=1K "
+            "-device femu-subsys,id=fdpsub-wide,nqn=fdpsub-wide,fdp=on,"
+            "fdp.nruh=4,fdp.nrg=2,fdp.runs=64K "
             "-device femu-subsys,id=fdpsub-rg2,nqn=fdpsub-rg2,fdp=on,"
             "fdp.nruh=4,fdp.nrg=2 "
             "-device femu-subsys,id=fdpsub-rg2-ii,nqn=fdpsub-rg2-ii,fdp=on,"
@@ -575,6 +592,7 @@ static void femu_register_nodes(void)
                  &(QOSGraphTestOptions) { .arg = (void *)1 });
     qos_add_test("cxl-compat", "femu", femu_test_cxl_compat, NULL);
     qos_add_test("cxl-capacity", "femu", femu_test_cxl_capacity, NULL);
+    qos_add_test("cxl-adaptive", "femu", femu_test_cxl_adaptive, NULL);
     qos_add_test("cxl-prefetch", "femu", femu_test_cxl_prefetch, NULL);
     qos_add_test("cxl-nand-reserve", "femu", femu_test_cxl_nand_reserve,
                  NULL);
@@ -606,6 +624,12 @@ static void femu_register_nodes(void)
                  NULL);
     qos_add_test("cxl-slot-reservation", "femu",
                  femu_test_cxl_slot_reservation, NULL);
+    qos_add_test("cxl-migrate-incremental", "femu", femu_test_cxl_migrate,
+                 &(QOSGraphTestOptions) { .arg = (void *)"incremental" });
+    qos_add_test("cxl-migrate-flat", "femu", femu_test_cxl_migrate,
+                 &(QOSGraphTestOptions) { .arg = (void *)"flat" });
+    qos_add_test("cxl-migrate", "femu", femu_test_cxl_migrate, NULL);
+    qos_add_test("cxl-checkpoint", "femu", femu_test_cxl_checkpoint, NULL);
     qos_add_test("cxl-ftl-fail-sweep", "femu", femu_test_cxl_ftl_fail_sweep,
                  NULL);
     qos_add_test("mem-limit", "femu", femu_test_mem_limit, NULL);
@@ -779,6 +803,11 @@ static void femu_register_nodes(void)
     qos_add_test("cxl-cca-interleave", "femu", femu_test_cca_interleave,
                  NULL);
     qos_add_test("cxl-nvme-link", "femu", femu_test_cxl_nvme_link, NULL);
+    qos_add_test("cxl-media-qos", "femu", femu_test_cxl_media_qos, NULL);
+    qos_add_test("cxl-media-borrow", "femu", femu_test_cxl_media_qos,
+                 &(QOSGraphTestOptions) { .arg = (void *)2 });
+    qos_add_test("cxl-media-split", "femu", femu_test_cxl_media_qos,
+                 &(QOSGraphTestOptions) { .arg = (void *)1 });
     qos_add_test("cxl-nvme-data", "femu", femu_test_cxl_nvme_data, NULL);
     qos_add_test("cxl-nvme-data-4k", "femu", femu_test_cxl_nvme_data,
                  &(QOSGraphTestOptions) { .arg = (void *)1 });
@@ -804,6 +833,7 @@ static void femu_register_nodes(void)
                  femu_test_cxl_nvme_ratio_dulbe, NULL);
     qos_add_test("cxl-nvme-flip", "femu", femu_test_cxl_nvme_flip, NULL);
     qos_add_test("cxl-nvme-pin", "femu", femu_test_cxl_nvme_pin, NULL);
+    qos_add_test("cxl-nvme-relink", "femu", femu_test_cxl_nvme_relink, NULL);
     qos_add_test("cxl-nvme-unplug", "femu", femu_test_cxl_nvme_unplug, NULL);
     qos_add_test("cxl-nvme-slot-off", "femu", femu_test_cxl_nvme_unplug,
                  &(QOSGraphTestOptions) { .arg = (void *)1 });
@@ -1145,8 +1175,8 @@ static void femu_register_nodes(void)
          * QEMU of oc20-vector-io, whose chunks are no longer free.
          */
         .edge.extra_device_opts =
-            "devsz_mb=768,femu_mode=0,lver=2,lnum_ch=3,lnum_lun=5,"
-            "lsecs_per_pg=4,lpgs_per_blk=256,learly_reset=1"
+            "devsz_mb=768,femu_mode=0,lver=2,lnum_ch=3,lnum_lun=2,"
+            "lsecs_per_pg=4,lpgs_per_blk=192,learly_reset=1"
     });
     qos_add_test("zoned-format-index", "femu", femu_test_zoned_format_index,
                  &(QOSGraphTestOptions) {
@@ -1199,6 +1229,8 @@ static void femu_register_nodes(void)
             "femu_mode=1,devsz_mb=8,secsz=512,secs_per_pg=8,pgs_per_blk=16,"
             "blks_per_pl=80,pls_per_lun=1,luns_per_ch=2,nchs=2,"
             "perf_hints=on" });
+    qos_add_test("nand-profile-reload", "femu", femu_test_profile_reload,
+                 NULL);
     qos_add_test("nand-profile", "femu", femu_test_nand_profile, NULL);
     qos_add_test("nand-profile-refused", "femu",
                  femu_test_nand_profile_refused, NULL);
@@ -1453,6 +1485,11 @@ static void femu_register_nodes(void)
             "blks_per_pl=80,pls_per_lun=1,luns_per_ch=1,nchs=1,"
             "pg_rd_lat=50000000,mapping=dftl,x-cmt-slots=1,hmb_mb=1,"
             "hmb_ns=1000000"
+    });
+    qos_add_test("dram-port", "femu", femu_test_dram_port,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts = "femu_mode=2,devsz_mb=16,queues=2,"
+                                  "multipoller_enabled=1,dram_mbps=1"
     });
     qos_add_test("crypto-on", "femu", femu_test_crypto,
                  &(QOSGraphTestOptions) {
@@ -1794,6 +1831,18 @@ static void femu_register_nodes(void)
                  &(QOSGraphTestOptions) {
         .edge.extra_device_opts = "femu_mode=3,secsz=512"
     });
+    qos_add_test("zns-refresh", "femu", femu_test_zns_rzr,
+                 &(QOSGraphTestOptions) {
+        .arg = (void *)"refresh",
+        .edge.extra_device_opts =
+            "devsz_mb=32,femu_mode=3,secsz=512,zns_num_ch=1,zns_num_lun=1,"
+            "zns_num_plane=2,zns_num_blk=32,zns_flash_type=1,"
+            "zns_rzr_sec=2,zns_rrl_sec=4,zns_refresh_media=on,"
+            "zns_pg_rd_lat=100000000,zns_pg_wr_lat=10000000,"
+            "zns_blk_er_lat=300000000,pe_cycles_rated=1,"
+            "nand_wear_ppm_per_pe=1000000,zns_ecc_retention_sec=3,"
+            "zns_ecc_step_ns=100000000"
+    });
     qos_add_test("zns-rzr", "femu", femu_test_zns_rzr,
                  &(QOSGraphTestOptions) {
         .edge.extra_device_opts =
@@ -1860,6 +1909,15 @@ static void femu_register_nodes(void)
                  &(QOSGraphTestOptions) {
         .edge.extra_device_opts = "devsz_mb=32,femu_mode=3"
     });
+    qos_add_test("zns-age", "femu", femu_test_zns_age,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts =
+            "devsz_mb=32,femu_mode=3,secsz=512,zns_num_ch=1,zns_num_lun=1,"
+            "zns_num_plane=1,zns_num_blk=32,zns_num_wc=1,"
+            "zns_pg_wr_lat=1000000,zns_blk_er_lat=1000,zns_pg_rd_lat=50000000,"
+            "zns_ecc_step_ns=150000000,zns_ecc_retention_sec=10,"
+            "zns_ecc_disturb_reads=2"
+    });
     qos_add_test("zns-ecc", "femu", femu_test_zns_ecc,
                  &(QOSGraphTestOptions) {
         .edge.extra_device_opts =
@@ -1867,6 +1925,17 @@ static void femu_register_nodes(void)
             "zns_num_plane=1,zns_num_blk=32,zns_num_wc=1,"
             "zns_pg_wr_lat=1000000,zns_blk_er_lat=1000,zns_pg_rd_lat=50000000,"
             "zns_ecc_step_ns=150000000"
+    });
+    qos_add_test("zns-array-environment", "femu", femu_test_zns_ecc,
+                 &(QOSGraphTestOptions) {
+        .arg = (void *)"environment",
+        .edge.extra_device_opts =
+            "devsz_mb=32,femu_mode=3,secsz=512,zns_num_ch=1,zns_num_lun=1,"
+            "zns_num_plane=1,zns_num_blk=32,zns_num_wc=1,temperature=325,"
+            "zns_pg_wr_lat=1000000,zns_blk_er_lat=1000,zns_pg_rd_lat=100000000,"
+            "nand_temp_ppm_per_k=10000,nand_wear_ppm_per_pe=750000,"
+            "nand_jitter_ppm=1,nand_tail_ppm=1,nand_tail_pct=10,"
+            "nand_timing_seed=42"
     });
     qos_add_test("zns-lun-off", "femu", femu_test_zns_lun,
                  &(QOSGraphTestOptions) {
@@ -1961,7 +2030,7 @@ static void femu_register_nodes(void)
     qos_add_test("identify-other-csi", "femu", femu_test_identify_other_csi,
                  &(QOSGraphTestOptions) {
         /* Open-Channel 2.0, whose state object is far smaller than KV's */
-        .edge.extra_device_opts = "femu_mode=0,lver=2"
+        .edge.extra_device_opts = "femu_mode=0,lver=2,lpgs_per_blk=64"
     });
     qos_add_test("delete-sq-in-flight", "femu",
                  femu_test_delete_sq_in_flight, &(QOSGraphTestOptions) {
@@ -2048,6 +2117,15 @@ static void femu_register_nodes(void)
             "pgs_per_blk=16,blks_per_pl=80,pls_per_lun=1,luns_per_ch=1,"
             "nchs=1,gc_thres_pcent=90,gc_thres_pcent_high=95"
             ",gc_idle_ms=5,gc_idle_pcent=75" });
+    qos_add_test("gc-idle-recover-adaptive", "femu", femu_test_gc_idle_recover,
+                 &(QOSGraphTestOptions) {
+        .arg = (void *)"adaptive",
+        .edge.extra_device_opts =
+            "gc_adaptive=on,"
+            "id=gc-test,femu_mode=1,devsz_mb=3,secsz=512,secs_per_pg=8,"
+            "pgs_per_blk=16,blks_per_pl=80,pls_per_lun=1,luns_per_ch=1,"
+            "nchs=1,gc_thres_pcent=90,gc_thres_pcent_high=95"
+            ",gc_idle_ms=100,gc_idle_pcent=75" });
     qos_add_test("gc-idle-fence", "femu", femu_test_gc_idle_fence,
                  &(QOSGraphTestOptions) {
         .edge.extra_device_opts =
@@ -2189,6 +2267,22 @@ static void femu_register_nodes(void)
             "pgs_per_blk=16,blks_per_pl=80,pls_per_lun=1,luns_per_ch=1,"
             "nchs=1,rber_ppb=1"
             ",pg_rd_lat=100000000" });
+    qos_add_test("rber-variable", "femu", femu_test_rber_scripted,
+                 &(QOSGraphTestOptions) { .arg = (void *)"variable",
+        .edge.extra_device_opts =
+            "id=rber-test,femu_mode=1,devsz_mb=3,secsz=512,secs_per_pg=8,"
+            "pgs_per_blk=16,blks_per_pl=80,pls_per_lun=1,luns_per_ch=1,"
+            "nchs=1,rber_ppb=1,rr_set_ns=300,ecc_hard_cw_ns=100,"
+            "ecc_soft_cw_ns=500,rr_steps=2,rr_soft_ns=10000000,"
+            "pg_rd_lat=100000000" });
+    qos_add_test("rber-depth", "femu", femu_test_rber_scripted,
+                 &(QOSGraphTestOptions) { .arg = (void *)"depth",
+        .edge.extra_device_opts =
+            "id=rber-test,femu_mode=1,devsz_mb=3,secsz=512,secs_per_pg=8,"
+            "pgs_per_blk=16,blks_per_pl=80,pls_per_lun=1,luns_per_ch=1,"
+            "nchs=1,rber_ppb=1,rr_set_ns=300,ecc_hard_cw_ns=100,"
+            "ecc_soft_cw_ns=500,rr_steps=2,rr_soft_ns=10000000,"
+            "rr_depth_ns=200,pg_rd_lat=100000000" });
     qos_add_test("rber-soft", "femu", femu_test_rber_scripted,
                  &(QOSGraphTestOptions) { .arg = (void *)"soft",
         .edge.extra_device_opts =
@@ -2233,6 +2327,30 @@ static void femu_register_nodes(void)
             "blks_per_pl=80,pls_per_lun=1,luns_per_ch=1,nchs=1,"
             "pg_rd_lat=100000000,buffer_size=16"
     });
+#define FEMU_CACHE_GEO \
+    "id=trace,femu_mode=1,devsz_mb=3,secsz=512,secs_per_pg=8,pgs_per_blk=16," \
+    "blks_per_pl=80,pls_per_lun=1,luns_per_ch=1,nchs=1,read_cache_mb=1"
+    qos_add_test("cache-evict-clock", "femu", femu_test_cache_evict,
+                 &(QOSGraphTestOptions) {
+        .arg = GUINT_TO_POINTER(0),
+        .edge.extra_device_opts = FEMU_CACHE_GEO ",cache_evict=clock"
+    });
+    qos_add_test("cache-evict-lru", "femu", femu_test_cache_evict,
+                 &(QOSGraphTestOptions) {
+        .arg = GUINT_TO_POINTER(1),
+        .edge.extra_device_opts = FEMU_CACHE_GEO ",cache_evict=lru"
+    });
+    qos_add_test("cache-evict-arc", "femu", femu_test_cache_evict,
+                 &(QOSGraphTestOptions) {
+        .arg = GUINT_TO_POINTER(2),
+        .edge.extra_device_opts = FEMU_CACHE_GEO ",cache_evict=arc"
+    });
+    qos_add_test("cache-evict-random", "femu", femu_test_cache_evict,
+                 &(QOSGraphTestOptions) {
+        .arg = GUINT_TO_POINTER(16),
+        .edge.extra_device_opts = FEMU_CACHE_GEO ",cache_evict=random"
+    });
+#undef FEMU_CACHE_GEO
     qos_add_test("dram-hit-cache-on", "femu", femu_test_dram_hit,
                  &(QOSGraphTestOptions) {
         .arg = (void *)"cache-on",
@@ -2312,6 +2430,13 @@ static void femu_register_nodes(void)
         .arg = (void *)"fast",
         .edge.extra_device_opts =
             FEMU_GC_FW_GEO ",mapping=fast,fw_gc_page_ns=1000000"
+    });
+    /* FAST merge diagnostics must leave media accounting unchanged. */
+    qos_add_test("gc-fw-fast-debug", "femu", femu_test_gc_fw_path,
+                 &(QOSGraphTestOptions) {
+        .arg = (void *)"fast",
+        .edge.extra_device_opts =
+            FEMU_GC_FW_GEO ",mapping=fast,fw_gc_page_ns=1000000,debug_ftl=on"
     });
     /* one LUN of TLC: pool lines of 16 pSLC pages; 10 ms slots */
 #define FEMU_GC_FW_TIER_GEO \
@@ -2893,6 +3018,13 @@ static void femu_register_nodes(void)
             "pgs_per_blk=16,blks_per_pl=80,pls_per_lun=1,luns_per_ch=1,"
             "nchs=1,rber_ppb=1,pd_open_age=on,age_scale=1000000,"
             "rber_age_double_sec=1000" });
+    qos_add_test("rber-age-hot", "femu", femu_test_rber_age,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts =
+            "id=rber-test,femu_mode=1,devsz_mb=3,secsz=512,secs_per_pg=8,"
+            "pgs_per_blk=16,blks_per_pl=80,pls_per_lun=1,luns_per_ch=1,"
+            "nchs=1,rber_ppb=1,pd_open_age=on,age_scale=1000000,"
+            "rber_age_double_sec=1000000,temperature=350,rber_age_temp_k=5" });
     qos_add_test("rber-wear", "femu", femu_test_rber_wear,
                  &(QOSGraphTestOptions) {
         .edge.extra_device_opts =
@@ -2946,7 +3078,7 @@ static void femu_register_nodes(void)
         .edge.extra_device_opts = "id=err21adm,ns_mgmt=on" });
     qos_add_test("error-log-fields-ocssd", "femu", femu_test_error_log_fields,
                  &(QOSGraphTestOptions) { .arg = (void *)"ocssd",
-        .edge.extra_device_opts = "id=err21oc,femu_mode=0" });
+        .edge.extra_device_opts = "id=err21oc,femu_mode=0,lpgs_per_blk=64" });
     qos_add_test("dpc-first-refused", "femu", femu_test_dpc_first_refused,
                  NULL);
     qos_add_test("format-pi-needs-metadata", "femu",
@@ -3144,6 +3276,11 @@ static void femu_register_nodes(void)
     qos_add_test("pel-file-invalid", "femu", femu_test_pel_file_invalid, NULL);
     qos_add_test("pel-file", "femu", femu_test_pel_file, NULL);
     qos_add_test("persist-bbssd", "femu", femu_test_persist, NULL);
+    qos_add_test("persist-nand-tiers", "femu", femu_test_persist_ftl,
+                 &(QOSGraphTestOptions) {
+        .arg = (void *)",nand_tiers=slc:4+mlc:8+tlc:12+qlc:16",
+    });
+    qos_add_test("persist-incremental", "femu", femu_test_incremental, NULL);
     qos_add_test("persist-ftl", "femu", femu_test_persist_ftl, NULL);
     qos_add_test("precon-base", "femu", femu_test_precon,
                  &(QOSGraphTestOptions) { .arg = (void *)&femu_precon_base });
@@ -3191,6 +3328,14 @@ static void femu_register_nodes(void)
                  &(QOSGraphTestOptions) {
         .edge.extra_device_opts =
             "id=dst,femu_mode=1,devsz_mb=64,pg_rd_lat=20000000,die_stats=on",
+    });
+    qos_add_test("die-thermal", "femu", femu_test_die_stats,
+                 &(QOSGraphTestOptions) {
+        .arg = (void *)"thermal",
+        .edge.extra_device_opts =
+            "id=dst,femu_mode=1,devsz_mb=64,pg_rd_lat=20000000,die_stats=on,"
+            "die_thermal_tau_ms=100,die_thermal_r=50,temperature=300,"
+            "energy_read_nj=10000000,energy_prog_nj=200000",
     });
     qos_add_test("die-stats-refused", "femu", femu_test_die_stats_refused,
                  &(QOSGraphTestOptions) {
@@ -3508,11 +3653,11 @@ static void femu_register_nodes(void)
     });
     qos_add_test("oc20-set-chunks", "femu", femu_test_oc20_set_chunks,
                  &(QOSGraphTestOptions) {
-        .edge.extra_device_opts = "femu_mode=0,lver=2"
+        .edge.extra_device_opts = "femu_mode=0,lver=2,lpgs_per_blk=64"
     });
     qos_add_test("oc20-log-length", "femu", femu_test_oc20_log_length,
                  &(QOSGraphTestOptions) {
-        .edge.extra_device_opts = "femu_mode=0,lver=2"
+        .edge.extra_device_opts = "femu_mode=0,lver=2,lpgs_per_blk=64"
     });
     /* 19 lines of 16 pages: the forced watermark is zero free lines */
     qos_add_test("wear-off", "femu", femu_test_wear,
@@ -3793,6 +3938,21 @@ static void femu_register_nodes(void)
             "id=gc-test,devsz_mb=1,femu_mode=1,secsz=512,secs_per_pg=8,"
             "pgs_per_blk=4,blks_per_pl=40,pls_per_lun=1,luns_per_ch=2,nchs=2,"
             "oncs=12"
+    });
+    qos_add_test("dsm-partial-buffer", "femu", femu_test_dsm_partial,
+                 &(QOSGraphTestOptions) {
+        .arg = (void *)"buffer",
+        .edge.extra_device_opts =
+            "id=gc-test,devsz_mb=1,femu_mode=1,secsz=512,secs_per_pg=8,"
+            "pgs_per_blk=4,blks_per_pl=40,pls_per_lun=1,luns_per_ch=2,nchs=2,"
+            "oncs=12,buffer_size=32"
+    });
+    qos_add_test("dsm-partial-fdp", "femu", femu_test_dsm_partial,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts =
+            "id=gc-test,devsz_mb=1,femu_mode=1,secsz=512,secs_per_pg=8,"
+            "pgs_per_blk=4,blks_per_pl=40,pls_per_lun=1,luns_per_ch=2,nchs=2,"
+            "oncs=12,subsys=fdpsub"
     });
     qos_add_test("eol-wzsl-meta", "femu", femu_test_eol_wzsl,
                  &(QOSGraphTestOptions) {
@@ -4533,6 +4693,15 @@ static void femu_register_nodes(void)
             "pgs_per_blk=128,blks_per_pl=32,pls_per_lun=1,luns_per_ch=1,"
             "nchs=1,gc_thres_pcent=87,gc_thres_pcent_high=90,gc_pace=on"
     });
+    qos_add_test("gc-pace-budget-adaptive", "femu", femu_test_gc_pace_budget,
+                 &(QOSGraphTestOptions) {
+        .arg = (void *)"adaptive",
+        .edge.extra_device_opts =
+            "gc_adaptive=on,"
+            "id=gc-test,devsz_mb=14,femu_mode=1,secsz=512,secs_per_pg=8,"
+            "pgs_per_blk=128,blks_per_pl=32,pls_per_lun=1,luns_per_ch=1,"
+            "nchs=1,gc_thres_pcent=87,gc_thres_pcent_high=90,gc_pace=on"
+    });
     qos_add_test("gc-pace-format", "femu", femu_test_gc_pace,
                  &(QOSGraphTestOptions) {
         .arg = (void *)"format",
@@ -4718,6 +4887,14 @@ static void femu_register_nodes(void)
             ",tier_mode=static,tier_static_mb=1,tier_full_policy=through,"
             "tier_pslc_read_ns=5000000"
     });
+    qos_add_test("tier-pslc-wear", "femu", femu_test_tier_through,
+                 &(QOSGraphTestOptions) {
+        .arg = (void *)1,
+        .edge.extra_device_opts =
+            "id=gc-test,devsz_mb=16,femu_mode=1," FEMU_TIER_GEO
+            ",tier_mode=static,tier_static_mb=1,tier_full_policy=through,"
+            "tier_pslc_read_ns=5000000,tier_pslc_pe_cycles=8000"
+    });
     qos_add_test("tier-busy", "femu", femu_test_tier_busy,
                  &(QOSGraphTestOptions) {
         .edge.extra_device_opts =
@@ -4730,6 +4907,13 @@ static void femu_register_nodes(void)
         .edge.extra_device_opts =
             "id=gc-test,devsz_mb=16,femu_mode=1," FEMU_TIER_GEO
             ",tier_mode=dynamic"
+    });
+    qos_add_test("tier-adaptive", "femu", femu_test_tier_dyn_cap,
+                 &(QOSGraphTestOptions) {
+        .arg = (void *)"adaptive",
+        .edge.extra_device_opts =
+            "id=gc-test,devsz_mb=16,femu_mode=1," FEMU_TIER_GEO
+            ",tier_mode=dynamic,tier_max_mb=1,tier_adaptive=on"
     });
     qos_add_test("tier-dyn-cap", "femu", femu_test_tier_dyn_cap,
                  &(QOSGraphTestOptions) {
@@ -4778,6 +4962,13 @@ static void femu_register_nodes(void)
         .edge.extra_device_opts =
             "id=gc-test,devsz_mb=16,femu_mode=1," FEMU_TIER_GEO
             ",tier_mode=static,tier_static_mb=1,tier_idle_ms=20"
+    });
+    qos_add_test("tier-idle-coordinated", "femu", femu_test_tier_idle_eager,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts =
+            "id=gc-test,devsz_mb=16,femu_mode=1," FEMU_TIER_GEO
+            ",tier_mode=static,tier_static_mb=1,tier_idle_ms=20"
+            ",gc_idle_ms=3,coordinated_idle=on"
     });
     qos_add_test("tier-idle-wait", "femu", femu_test_tier_idle_wait,
                  &(QOSGraphTestOptions) {
@@ -4920,6 +5111,68 @@ static void femu_register_nodes(void)
             "mp_program=1,mp_read=1,"
             "energy_read_nj=100,energy_prog_nj=1000,energy_erase_nj=10000"
     });
+    qos_add_test("rate-rw-mbps", "femu", femu_test_rate_limit,
+                 &(QOSGraphTestOptions) {
+        .arg = GINT_TO_POINTER(14 * 4096),
+        .edge.extra_device_opts = "femu_mode=2,queues=2,namespaces=2,mdts=1,"
+                                  "multipoller_enabled=1,rw_mbps_limit=1"
+    });
+    qos_add_test("rate-tree-iops", "femu", femu_test_rate_limit,
+                 &(QOSGraphTestOptions) {
+        .arg = GINT_TO_POINTER(15 * 5000),
+        .edge.extra_device_opts = "femu_mode=2,queues=2,namespaces=2,mdts=1,"
+            "multipoller_enabled=1,rate_per_ns=on,rw_iops_limit=160,"
+            "controller_iops_limit=200"
+    });
+    qos_add_test("rate-tree-bytes", "femu", femu_test_rate_limit,
+                 &(QOSGraphTestOptions) {
+        .arg = GINT_TO_POINTER(14 * 4096),
+        .edge.extra_device_opts = "femu_mode=2,queues=2,namespaces=2,mdts=1,"
+            "multipoller_enabled=1,rate_per_ns=on,write_iops_limit=250,"
+            "controller_mbps_limit=1"
+    });
+    qos_add_test("rate-tree-wrr", "femu", femu_test_rate_wrr,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts = "femu_mode=2,queues=121,namespaces=2,mdts=1,"
+            "wrr=on,rate_per_ns=on,rw_iops_limit=200,write_iops_limit=100,"
+            "controller_iops_limit=250,controller_mbps_limit=2"
+    });
+    qos_add_test("rate-per-ns", "femu", femu_test_rate_limit,
+                 &(QOSGraphTestOptions) {
+        .arg = GINT_TO_POINTER(7 * 5000),
+        .edge.extra_device_opts = "femu_mode=2,queues=2,namespaces=2,mdts=1,"
+                                  "multipoller_enabled=1,rw_iops_limit=200,"
+                                  "rate_per_ns=on"
+    });
+    qos_add_test("rate-rw-iops", "femu", femu_test_rate_limit,
+                 &(QOSGraphTestOptions) {
+        .arg = GINT_TO_POINTER(15 * 5000),
+        .edge.extra_device_opts = "femu_mode=2,queues=2,namespaces=2,mdts=1,"
+                                  "multipoller_enabled=1,rw_iops_limit=200"
+    });
+    qos_add_test("rate-wrr", "femu", femu_test_rate_wrr,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts = "femu_mode=2,queues=121,namespaces=2,mdts=1,"
+                                  "wrr=on,rw_iops_limit=250,write_iops_limit=100"
+    });
+    qos_add_test("rate-mixed", "femu", femu_test_rate_limit,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts = "femu_mode=2,queues=4,namespaces=2,mdts=1,"
+                                  "multipoller_enabled=1,rw_iops_limit=250,"
+                                  "write_iops_limit=100"
+    });
+    qos_add_test("rate-write-mbps", "femu", femu_test_rate_limit,
+                 &(QOSGraphTestOptions) {
+        .arg = GINT_TO_POINTER(6 * 4096),
+        .edge.extra_device_opts = "femu_mode=2,queues=2,namespaces=2,mdts=1,"
+                                  "multipoller_enabled=1,write_mbps_limit=1"
+    });
+    qos_add_test("rate-write-iops", "femu", femu_test_rate_limit,
+                 &(QOSGraphTestOptions) {
+        .arg = GINT_TO_POINTER(7 * 10000),
+        .edge.extra_device_opts = "femu_mode=2,queues=2,namespaces=2,mdts=1,"
+                                  "multipoller_enabled=1,write_iops_limit=100"
+    });
     qos_add_test("fw-cost-read", "femu", femu_test_fw_cost,
                  &(QOSGraphTestOptions) {
         .arg = (void *)"read",
@@ -5046,6 +5299,16 @@ static void femu_register_nodes(void)
             "pgs_per_blk=4,blks_per_pl=19,pls_per_lun=1,luns_per_ch=2,nchs=2,"
             "hot_cold_sep=on",
     });
+    qos_add_test("ftl-trace-hot-window", "femu", femu_test_ftl_trace,
+                 &(QOSGraphTestOptions) {
+        .arg = (void *)
+            "732 20100000000 10306 10306 79888 22484 80016 90194 22484 "
+            "12088009688807047440",
+        .edge.extra_device_opts =
+            "id=trace,devsz_mb=1,femu_mode=1,secsz=512,secs_per_pg=8,"
+            "pgs_per_blk=4,blks_per_pl=19,pls_per_lun=1,luns_per_ch=2,nchs=2,"
+            "hot_cold_sep=on,hot_window_lines=3",
+    });
     qos_add_test("ftl-trace-fdp", "femu", femu_test_ftl_trace,
                  &(QOSGraphTestOptions) {
         .arg = (void *)"732 2190000000 10306 10306 4416 3616 4544 14722 3616 "
@@ -5162,6 +5425,22 @@ static void femu_register_nodes(void)
             "id=trace,devsz_mb=1,femu_mode=1,secsz=512,secs_per_pg=8,"
             "pgs_per_blk=4,blks_per_pl=25,pls_per_lun=1,luns_per_ch=2,nchs=2,"
             "subsys=fdpsub,gc_policy=greedy,mapping=page,buffer_size=0",
+    });
+    qos_add_test("ftl-trace-fdp-placement", "femu", femu_test_ftl_trace_var,
+                 &(QOSGraphTestOptions) {
+        .arg = (void *)&ftl_trace_fdp_placement,
+        .edge.extra_device_opts =
+            "id=trace,devsz_mb=1,femu_mode=1,secsz=512,secs_per_pg=8,"
+            "pgs_per_blk=4,blks_per_pl=25,pls_per_lun=1,luns_per_ch=2,nchs=2,"
+            "subsys=fdpsub,gc_strategy=7",
+    });
+    qos_add_test("ftl-trace-fdp-placement-ii", "femu", femu_test_ftl_trace_var,
+                 &(QOSGraphTestOptions) {
+        .arg = (void *)&ftl_trace_fdp_placement_ii,
+        .edge.extra_device_opts =
+            "id=trace,devsz_mb=1,femu_mode=1,secsz=512,secs_per_pg=8,"
+            "pgs_per_blk=4,blks_per_pl=25,pls_per_lun=1,luns_per_ch=2,nchs=2,"
+            "subsys=fdpsub-ii,gc_strategy=7",
     });
     qos_add_test("ftl-trace-fdp-noisy", "femu", femu_test_ftl_trace_var,
                  &(QOSGraphTestOptions) {
@@ -5290,6 +5569,13 @@ static void femu_register_nodes(void)
     });
     qos_add_test("fdp-gc-strategy-refused", "femu",
                  femu_test_fdp_gc_strategy_refused, NULL);
+    qos_add_test("nand-tiers", "femu", femu_test_nand_tiers,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts =
+            "id=mixed,devsz_mb=1,femu_mode=1,secsz=512,secs_per_pg=8,"
+            "pgs_per_blk=4,blks_per_pl=32,pls_per_lun=1,luns_per_ch=2,"
+            "nchs=2,nand_tiers=slc:1+mlc:1+tlc:28+qlc:2,hot_cold_sep=on"
+    });
     qos_add_test("query-bbssd", "femu", femu_test_query,
                  &(QOSGraphTestOptions) {
         .edge.extra_device_opts =
@@ -5402,7 +5688,7 @@ static void femu_register_nodes(void)
     qos_add_test("query-media-oc20", "femu", femu_test_query_media,
                  &(QOSGraphTestOptions) {
         .arg = (void *)"oc20",
-        .edge.extra_device_opts = "femu_mode=0,lver=2"
+        .edge.extra_device_opts = "femu_mode=0,lver=2,lpgs_per_blk=64"
     });
     qos_add_test("query-media-fdp", "femu", femu_test_query_media,
                  &(QOSGraphTestOptions) {
@@ -5422,6 +5708,19 @@ static void femu_register_nodes(void)
                  &(QOSGraphTestOptions) {
         .arg = (void *)"gap-no-bus",
         .edge.extra_device_opts = FEMU_ONFI_GEO "luns_per_ch=2,tplebsy=900"
+    });
+    qos_add_test("shared-nand-onfi", "femu", femu_test_query_media_mixed,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts =
+            "femu_mode=1,namespaces=2,namespace_modes=bbssd,,kvssd,"
+            FEMU_CAPS_GEO ",onfi_mode=26,shared_nand_bus=on"
+    });
+    qos_add_test("shared-nand-mixed", "femu", femu_test_shared_nand,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts =
+            "femu_mode=1,namespaces=3,namespace_modes=bbssd,,znssd,,kvssd,"
+            FEMU_CAPS_GEO ",shared_nand_bus=on,pg_xfer_lat=20000,"
+            "zns_pg_xfer_lat=25000,kv_gc_idle_ms=10"
     });
     qos_add_test("query-media-mixed", "femu", femu_test_query_media_mixed,
                  &(QOSGraphTestOptions) {
@@ -5784,6 +6083,9 @@ static void femu_register_nodes(void)
         static const FemuFdpConfWant conf2 = {
             .nrg = 2, .rgif = 1, .nruh = 4, .runs = 32 * 1024,
         };
+        static const FemuFdpConfWant wide = {
+            .nrg = 2, .rgif = 1, .nruh = 4, .runs = 64 * 1024,
+        };
         static const FemuRgWant rg2 = {
             .nrg = 2, .rgif = 1, .nchs = 2, .luns = 2,
         };
@@ -5800,6 +6102,38 @@ static void femu_register_nodes(void)
             .nrg = 2, .rgif = 1, .nchs = 2, .luns = 2, .burst = 16,
         };
 
+        qos_add_test("fdp-wide-confs", "femu", femu_test_fdp_confs,
+                     &(QOSGraphTestOptions) {
+            .arg = (void *)&wide,
+            .edge.extra_device_opts =
+                "id=gc-test,devsz_mb=1,femu_mode=1,secsz=512,secs_per_pg=8,"
+                "pgs_per_blk=4,blks_per_pl=65,pls_per_lun=1,luns_per_ch=2,"
+                "nchs=2,lba_index=3,subsys=fdpsub-wide",
+        });
+        qos_add_test("fdp-wide-place", "femu", femu_test_fdp_rg_place,
+                     &(QOSGraphTestOptions) {
+            .arg = (void *)&rg2,
+            .edge.extra_device_opts =
+                "id=gc-test,devsz_mb=1,femu_mode=1,secsz=512,secs_per_pg=8,"
+                "pgs_per_blk=4,blks_per_pl=65,pls_per_lun=1,luns_per_ch=2,"
+                "nchs=2,lba_index=3,subsys=fdpsub-wide",
+        });
+        qos_add_test("fdp-wide-gc", "femu", femu_test_fdp_rg_gc,
+                     &(QOSGraphTestOptions) {
+            .arg = (void *)&rg2_burst,
+            .edge.extra_device_opts =
+                "id=gc-test,devsz_mb=1,femu_mode=1,secsz=512,secs_per_pg=8,"
+                "pgs_per_blk=4,blks_per_pl=65,pls_per_lun=1,luns_per_ch=2,"
+                "nchs=2,lba_index=3,subsys=fdpsub-wide",
+        });
+        qos_add_test("fdp-wide-copyback", "femu", femu_test_fdp_rg_gc,
+                     &(QOSGraphTestOptions) {
+            .arg = (void *)&rg2,
+            .edge.extra_device_opts =
+                "id=gc-test,devsz_mb=1,femu_mode=1,secsz=512,secs_per_pg=8,"
+                "pgs_per_blk=4,blks_per_pl=65,pls_per_lun=1,luns_per_ch=2,"
+                "nchs=2,lba_index=3,subsys=fdpsub-wide,gc_copyback=on",
+        });
         qos_add_test("fdp-confs-rg2", "femu", femu_test_fdp_confs,
                      &(QOSGraphTestOptions) {
             .arg = (void *)&conf2,
@@ -5891,6 +6225,15 @@ static void femu_register_nodes(void)
                 "id=gc-test,devsz_mb=1,femu_mode=1,secsz=512,secs_per_pg=8,"
                 "pgs_per_blk=4,blks_per_pl=64,pls_per_lun=1,luns_per_ch=4,"
                 "nchs=2,lba_index=3,subsys=fdpsub-rg4",
+        });
+        /* The last group starts at a nonzero channel and LUN. */
+        qos_add_test("fdp-rg4-gc-cb", "femu", femu_test_fdp_rg_gc,
+                     &(QOSGraphTestOptions) {
+            .arg = (void *)&rg4,
+            .edge.extra_device_opts =
+                "id=gc-test,devsz_mb=1,femu_mode=1,secsz=512,secs_per_pg=8,"
+                "pgs_per_blk=4,blks_per_pl=64,pls_per_lun=1,luns_per_ch=4,"
+                "nchs=2,lba_index=3,gc_copyback=on,subsys=fdpsub-rg4",
         });
     }
     qos_add_test("fdp-invalid-pid", "femu", femu_test_fdp_invalid_pid,
@@ -6349,6 +6692,14 @@ static void femu_register_nodes(void)
     qos_add_test("fdp-buffer-dealloc", "femu", femu_test_fdp_buffer,
                  &(QOSGraphTestOptions) {
         .arg = (void *)"dealloc",
+        .edge.extra_device_opts =
+            "id=gc-test,devsz_mb=11,secsz=512,secs_per_pg=8,"
+            "pgs_per_blk=32,blks_per_pl=32,pls_per_lun=1,luns_per_ch=2,"
+            "nchs=2,subsys=fdpsub,femu_mode=1,buffer_size=128"
+    });
+    qos_add_test("fdp-buffer-partial", "femu", femu_test_fdp_buffer,
+                 &(QOSGraphTestOptions) {
+        .arg = (void *)"partial",
         .edge.extra_device_opts =
             "id=gc-test,devsz_mb=11,secsz=512,secs_per_pg=8,"
             "pgs_per_blk=32,blks_per_pl=32,pls_per_lun=1,luns_per_ch=2,"
@@ -6858,6 +7209,15 @@ static void femu_register_nodes(void)
             "pgs_per_blk=16,blks_per_pl=80,pls_per_lun=1,luns_per_ch=1,"
             "nchs=8,pg_rd_lat=25000000"
     });
+    qos_add_test("kv-gc-idle", "femu", femu_test_kv_gc_victim,
+                 &(QOSGraphTestOptions) {
+        .arg = (void *)"idle",
+        .edge.extra_device_opts =
+            "devsz_mb=1,femu_mode=5,secsz=512,secs_per_pg=8,"
+            "pgs_per_blk=16,blks_per_pl=64,pls_per_lun=1,luns_per_ch=1,"
+            "nchs=1,pg_wr_lat=10000,pg_rd_lat=1000,blk_er_lat=1000,"
+            "kv_gc_idle_ms=100"
+    });
     qos_add_test("kv-gc-victim", "femu", femu_test_kv_gc_victim,
                  &(QOSGraphTestOptions) {
         .edge.extra_device_opts =
@@ -6923,6 +7283,13 @@ static void femu_register_nodes(void)
     });
     qos_add_test("kv-model-refused", "femu", femu_test_kv_model_refused,
                  NULL);
+    qos_add_test("kv-lsm-paced-many-keys", "femu", femu_test_kv_lsm_many_keys,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts =
+            "devsz_mb=16,femu_mode=5,secsz=512,secs_per_pg=8,"
+            "pgs_per_blk=16,blks_per_pl=80,pls_per_lun=1,luns_per_ch=1,"
+            "nchs=8," FEMU_LSM_KNOBS "kv_lsm_paced=on,kv_lsm_pinned_levels=1"
+    });
     qos_add_test("kv-lsm-many-keys", "femu", femu_test_kv_lsm_many_keys,
                  &(QOSGraphTestOptions) {
         .edge.extra_device_opts =
@@ -6954,6 +7321,13 @@ static void femu_register_nodes(void)
             "pgs_per_blk=16,blks_per_pl=64,pls_per_lun=1,luns_per_ch=1,"
             "nchs=1,pg_wr_lat=200000000,pg_rd_lat=1000,blk_er_lat=1000,"
             FEMU_LSM_KNOBS "kv_lsm_pinned_levels=0,kv_pack=off"
+    });
+    qos_add_test("kv-lsm-paced-idle", "femu", femu_test_kv_lsm_idle,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts =
+            "devsz_mb=16,femu_mode=5,secsz=512,secs_per_pg=8,"
+            "pgs_per_blk=16,blks_per_pl=80,pls_per_lun=1,luns_per_ch=1,"
+            "nchs=8," FEMU_LSM_KNOBS "kv_lsm_paced=on,kv_gc_idle_ms=10"
     });
     qos_add_test("kv-lsm-query", "femu", femu_test_kv_lsm_query,
                  &(QOSGraphTestOptions) {
@@ -7054,6 +7428,14 @@ static void femu_register_nodes(void)
             "pgs_per_blk=16,blks_per_pl=8,pls_per_lun=1,luns_per_ch=1,"
             "nchs=1,pg_wr_lat=1000,pg_rd_lat=1000,blk_er_lat=1000,"
             FEMU_LSM_KNOBS "kv_lsm_pinned_levels=24"
+    });
+    qos_add_test("kv-lsm-paced-churn", "femu", femu_test_kv_lsm_churn,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts =
+            "devsz_mb=1,femu_mode=5,secsz=512,secs_per_pg=8,"
+            "pgs_per_blk=16,blks_per_pl=12,pls_per_lun=1,luns_per_ch=1,"
+            "nchs=1,pg_wr_lat=1000,pg_rd_lat=1000,blk_er_lat=1000,"
+            FEMU_LSM_KNOBS "kv_lsm_paced=on,kv_lsm_pinned_levels=0"
     });
     qos_add_test("kv-lsm-churn", "femu", femu_test_kv_lsm_churn,
                  &(QOSGraphTestOptions) {
@@ -7193,6 +7575,12 @@ static void femu_register_nodes(void)
             FEMU_LSM_KNOBS "kv_lsm_pinned_levels=0",
         .arg = (void *)1,
     });
+    qos_add_test("oc20-channel-timing", "femu", femu_test_oc20_channel,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts =
+            "devsz_mb=256,femu_mode=0,lver=2,lnum_ch=2,lnum_lun=2,"
+            "lsecs_per_pg=4,lpgs_per_blk=256,oc20_channel_timing=on",
+    });
     qos_add_test("oc20-page-types-on", "femu", femu_test_oc20_page_types,
                  &(QOSGraphTestOptions) {
         .edge.extra_device_opts =
@@ -7280,6 +7668,12 @@ static void femu_register_nodes(void)
             "id=ns-test,namespaces=2,ns_mgmt=on,"
             "multipoller_enabled=1"
     });
+    qos_add_test("ns-retire-broadcast", "femu", femu_test_ns_retire,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts =
+            "id=ns-test,namespaces=2,ns_mgmt=on,multipoller_enabled=1",
+        .arg = GUINT_TO_POINTER(2),
+    });
     qos_add_test("shared-cq", "femu", femu_test_shared_cq, NULL);
     qos_add_test("cq-full", "femu", femu_test_cq_full, NULL);
     qos_add_test("io-interrupts", "femu", femu_test_io_interrupts, NULL);
@@ -7288,6 +7682,13 @@ static void femu_register_nodes(void)
                  &(QOSGraphTestOptions) {
         .edge.extra_device_opts = "id=ich",
         .arg = (void *)"held",
+    });
+    /* SQ 1 posts to vector 130 in the second word owned by poller 2. */
+    qos_add_test("intc-msix-sharded", "femu", femu_test_intc_msix,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts = "id=ics,queues=130,multipoller_enabled=1,"
+                                  "poller_ratio=65",
+        .arg = (void *)"sharded",
     });
     qos_add_test("intc-shared-delete", "femu", femu_test_intc_shared,
                  &(QOSGraphTestOptions) {
@@ -7822,6 +8223,14 @@ static void femu_register_nodes(void)
                  femu_test_io_stages_ns_refused, &(QOSGraphTestOptions) {
         .edge.extra_device_opts = "femu_mode=1,devsz_mb=16,io_stages=on",
     });
+    qos_add_test("ns-channel-groups", "femu", femu_test_ns_channels,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts = "id=nsgrp,femu_mode=1,devsz_mb=4,"
+            "secsz=512,secs_per_pg=8,pgs_per_blk=16,blks_per_pl=24,"
+            "pls_per_lun=1,luns_per_ch=4,nchs=4,namespaces=4,"
+            "pg_xfer_lat=20000,cmd_addr_lat=300,ns_channel_groups=2,"
+            "op_pcent=50",
+    });
     qos_add_test("shared-ftl", "femu", femu_test_shared_ftl,
                  &(QOSGraphTestOptions) {
         .edge.extra_device_opts = "id=shftl,femu_mode=1,devsz_mb=1,"
@@ -7950,6 +8359,11 @@ static void femu_register_nodes(void)
                  NULL);
     qos_add_test("cc-states", "femu", femu_test_cc_states, NULL);
     qos_add_test("features-reset", "femu", femu_test_features_reset, NULL);
+    qos_add_test("ctrl-defaults", "femu", femu_test_ctrl_defaults,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts =
+            "max_sqes=6,max_cqes=4,elpe=1,intc_thresh=7,intc_time=43"
+    });
     qos_add_test("error-log", "femu", femu_test_error_log, NULL);
     qos_add_test("prp-status", "femu", femu_test_prp_status, NULL);
     qos_add_test("doorbell-errors", "femu", femu_test_doorbell_errors, NULL);
@@ -8001,6 +8415,14 @@ static void femu_register_nodes(void)
             "femu_mode=1,secsz=512,secs_per_pg=8,pgs_per_blk=16,"
             "blks_per_pl=80,pls_per_lun=1,luns_per_ch=4,nchs=4,"
             "sgl=on,vwc=1,oncs=0x19f,subsys=fdpsub"
+    });
+    qos_add_test("fdp-dsm-reset", "femu", femu_test_fdp_dsm_empty,
+                 &(QOSGraphTestOptions) {
+        .arg = (void *)"reset",
+        .edge.extra_device_opts =
+            "id=gc-test,devsz_mb=1,femu_mode=1,secsz=512,secs_per_pg=8,"
+            "pgs_per_blk=4,blks_per_pl=25,pls_per_lun=1,luns_per_ch=2,nchs=2,"
+            "subsys=fdpsub,gc_strategy=4,fdp_trim_erase_all=1"
     });
     qos_add_test("io-fuzz-fdp", "femu", femu_test_io_fuzz,
                  &(QOSGraphTestOptions) {
@@ -8059,11 +8481,18 @@ static void femu_register_nodes(void)
     });
     qos_add_test("oc12-small-sectors", "femu", femu_test_oc12_small_sectors,
                  &(QOSGraphTestOptions) {
-        .edge.extra_device_opts = "femu_mode=0,lver=1"
+        .edge.extra_device_opts = "femu_mode=0,lver=1,lmax_sec_per_rq=8"
     });
     qos_add_test("oc12-l2p-bounds", "femu", femu_test_oc12_l2p_bounds,
                  &(QOSGraphTestOptions) {
         .edge.extra_device_opts = "id=oc12-l2p,femu_mode=0,lver=1"
+    });
+    qos_add_test("oc12-write-once", "femu", femu_test_oc12_bad_blocks,
+                 &(QOSGraphTestOptions) {
+        .arg = (void *)"once",
+        .edge.extra_device_opts =
+            "femu_mode=0,lver=1,lsec_size=512,lsecs_per_pg=4,lnum_pln=2,"
+            "lnum_ch=2,lnum_lun=2,oc12_write_once=on"
     });
     qos_add_test("oc12-bad-blocks", "femu", femu_test_oc12_bad_blocks,
                  &(QOSGraphTestOptions) {
@@ -8090,11 +8519,11 @@ static void femu_register_nodes(void)
     qos_add_test("oc20-sgl-refused", "femu", femu_test_oc_sgl_refused,
                  &(QOSGraphTestOptions) {
         .arg = GUINT_TO_POINTER(2),
-        .edge.extra_device_opts = "femu_mode=0,lver=2,sgl=on"
+        .edge.extra_device_opts = "femu_mode=0,lver=2,lpgs_per_blk=64,sgl=on"
     });
     qos_add_test("oc20-fuzz", "femu", femu_test_oc20_fuzz,
                  &(QOSGraphTestOptions) {
-        .edge.extra_device_opts = "femu_mode=0,lver=2,sgl=on"
+        .edge.extra_device_opts = "femu_mode=0,lver=2,lpgs_per_blk=64,sgl=on"
     });
     qos_add_test("csd-cpslm-default", "femu", femu_test_cps_default,
                  &(QOSGraphTestOptions) {
@@ -8157,6 +8586,12 @@ static void femu_register_nodes(void)
     qos_add_test("iu-rmw-off", "femu", femu_test_iu_rmw,
                  &(QOSGraphTestOptions) {
         .edge.extra_device_opts = "femu_mode=1,devsz_mb=64",
+    });
+    qos_add_test("buffer-adaptive", "femu", femu_test_buffer_bg,
+                 &(QOSGraphTestOptions) {
+        .arg = (void *)1,
+        .edge.extra_device_opts = "femu_mode=1,devsz_mb=64,buffer_size=64,"
+            "buffer_thres_pcent=90,buffer_low_pcent=25,buffer_adaptive=on",
     });
     qos_add_test("buffer-bg", "femu", femu_test_buffer_bg,
                  &(QOSGraphTestOptions) {
@@ -8597,6 +9032,26 @@ static void femu_register_nodes(void)
             "zns_max_open=1,zns_max_active=2",
         .arg = GUINT_TO_POINTER(4096),
     });
+    qos_add_test("zone-contend-open", "femu",
+                 femu_test_zone_contend,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts =
+            "devsz_mb=32,femu_mode=3,secsz=512,zns_num_ch=1,zns_num_lun=1,"
+            "zns_num_plane=2,zns_num_blk=32,zns_flash_type=1,"
+            "queues=2,multipoller_enabled=1,poller_ratio=1,"
+            "zns_max_open=1,zns_max_active=2",
+        .arg = GUINT_TO_POINTER(0),
+    });
+    qos_add_test("zone-contend-active", "femu",
+                 femu_test_zone_contend,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts =
+            "devsz_mb=32,femu_mode=3,secsz=512,zns_num_ch=1,zns_num_lun=1,"
+            "zns_num_plane=2,zns_num_blk=32,zns_flash_type=1,"
+            "queues=2,multipoller_enabled=1,poller_ratio=1,"
+            "zns_max_open=2,zns_max_active=2",
+        .arg = GUINT_TO_POINTER(1),
+    });
     qos_add_test("zone-recovery-cap", "femu", femu_test_zone_recovery,
                  &(QOSGraphTestOptions) {
         .edge.extra_device_opts =
@@ -8611,9 +9066,23 @@ static void femu_register_nodes(void)
             "devsz_mb=32,femu_mode=3,secsz=512,oncs=8,mdts=5,zns_num_ch=1,"
             "zns_num_lun=1,zns_num_plane=2,zns_num_blk=32,zns_flash_type=1"
     });
+    qos_add_test("zns-cross-zone-read", "femu", femu_test_zns_write_errors,
+                 &(QOSGraphTestOptions) {
+        .arg = (void *)1,
+        .edge.extra_device_opts =
+            "devsz_mb=32,femu_mode=3,secsz=512,oncs=8,mdts=5,zns_num_ch=1,"
+            "zns_num_lun=1,zns_num_plane=2,zns_num_blk=32,zns_flash_type=1,"
+            "zns_cross_zone_read=on"
+    });
     qos_add_test("zoned-compare", "femu", femu_test_zoned_compare,
                  &(QOSGraphTestOptions) {
         .edge.extra_device_opts = "femu_mode=3,secsz=512,oncs=0x1"
+    });
+    qos_add_test("zone-open-lru", "femu", femu_test_zone_open_limits,
+                 &(QOSGraphTestOptions) {
+        .arg = GUINT_TO_POINTER(1),
+        .edge.extra_device_opts =
+            "femu_mode=3,secsz=512,zns_max_open=2,zns_open_lru=on"
     });
     qos_add_test("zone-open-limits", "femu", femu_test_zone_open_limits,
                  &(QOSGraphTestOptions) {
@@ -8658,6 +9127,22 @@ static void femu_register_nodes(void)
     qos_add_test("shared-cq-pollers", "femu", femu_test_shared_cq,
                  &(QOSGraphTestOptions) {
         .edge.extra_device_opts = "multipoller_enabled=1"
+    });
+    qos_add_test("shared-cq-retry", "femu", femu_test_shared_cq_wrap,
+                 &(QOSGraphTestOptions) {
+        .arg = (void *)"retry",
+        .edge.extra_device_opts = "queues=3,multipoller_enabled=0,"
+                                  "hiops_inline=off"
+    });
+    qos_add_test("shared-cq-wrap-inline", "femu", femu_test_shared_cq_wrap,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts = "queues=2,multipoller_enabled=1,"
+                                  "poller_ratio=1,hiops_inline=on"
+    });
+    qos_add_test("shared-cq-wrap-deferred", "femu", femu_test_shared_cq_wrap,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts = "queues=2,multipoller_enabled=1,"
+                                  "poller_ratio=1,hiops_inline=off"
     });
     qos_add_test("poller-burst", "femu", femu_test_poller_burst, NULL);
     qos_add_test("poller-burst-per-queue", "femu", femu_test_poller_burst,
@@ -8740,6 +9225,21 @@ static void femu_register_nodes(void)
         .edge.extra_device_opts = g_strdup_printf(
             "id=csd-pause,femu_mode=4,fdm_size=16,nr_cu=1,"
             "csd_program_dir=%s", femu_csd_slow_dir),
+    });
+    qos_add_test("csd-copy-media", "femu", femu_test_csd_copy_media,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts =
+            "femu_mode=4,fdm_size=1,devsz_mb=1,lba_index=3,nchs=1,"
+            "luns_per_ch=1,pls_per_lun=1,pgs_per_blk=16,blks_per_pl=64,"
+            "pg_rd_lat=100000000,pg_wr_lat=10000,ch_xfer_lat=0"
+    });
+    qos_add_test("csd-copy-striped", "femu", femu_test_csd_copy_media,
+                 &(QOSGraphTestOptions) {
+        .arg = (void *)"striped",
+        .edge.extra_device_opts =
+            "femu_mode=4,fdm_size=1,devsz_mb=1,lba_index=3,nchs=2,"
+            "luns_per_ch=1,pls_per_lun=1,pgs_per_blk=16,blks_per_pl=64,"
+            "pg_rd_lat=100000000,pg_wr_lat=10000,ch_xfer_lat=0"
     });
     qos_add_test("csd-opcodes", "femu", femu_test_csd_opcodes,
                  &(QOSGraphTestOptions) {

@@ -440,6 +440,64 @@ static void cxl_gc_stall_warn(FemuCxlMedia *s)
 }
 
 /*
+ * Admit FTL payload before booking NAND. The worker and the linked NVMe
+ * thread already serialize here, including posted DMA and write-back.
+ * Use virtual time, never sleep with the FTL lock held. Fixed shares are
+ * isolated. Optional borrowing consumes only immediately idle capacity.
+ */
+static uint64_t cxl_media_admit(FemuCxlMedia *s, NvmeNamespace *ns,
+                                NvmeRequest *req)
+{
+    bool nvme = ns != &s->ns;
+    unsigned lane = s->media_nvme_pct && nvme;
+    unsigned pct = !s->media_nvme_pct ? 100 :
+                   nvme ? s->media_nvme_pct : 100 - s->media_nvme_pct;
+    uint64_t rate = (uint64_t)s->media_mbps * pct;
+    uint64_t bytes, start, service, delay;
+
+    if (req->status != NVME_SUCCESS && !nvme_req_media_checked(req)) {
+        return 0;
+    }
+    switch (req->cmd.opcode) {
+    case NVME_CMD_WRITE:
+    case NVME_CMD_WRITE_ZEROES:
+    case NVME_CMD_READ:
+    case NVME_CMD_VERIFY:
+    case NVME_CMD_COMPARE:
+    case NVME_CMD_COPY:
+        bytes = (uint64_t)req->nlb << ns->lbaf.lbads;
+        break;
+    default:
+        return 0;
+    }
+    if (!bytes) {
+        return 0;
+    }
+    if (req->cmd.opcode == NVME_CMD_COPY) {
+        bytes *= 2;
+    }
+    start = MAX(s->media_ready[lane], (uint64_t)req->stime);
+    if (s->media_borrow && s->media_ready[!lane] <= req->stime) {
+        /*
+         * Split this payload in proportion to the two lane rates. The
+         * peer serves its piece now, even if our own lane has a backlog.
+         * Both pieces take one full-rate service interval. Never queue
+         * another loan behind one already granted to the same borrower.
+         */
+        service = DIV_ROUND_UP(bytes * 1000, s->media_mbps);
+        s->media_ready[!lane] = req->stime + service;
+    } else {
+        /* Decimal MB/s, scaled by 100 to retain fractional shares. */
+        service = DIV_ROUND_UP(bytes * 100000, rate);
+    }
+    s->media_ready[lane] = start + service;
+    delay = s->media_ready[lane] - req->stime;
+    qatomic_set(&s->qos_ns[nvme], s->qos_ns[nvme] + delay);
+    qatomic_set(&s->qos_bytes[nvme], s->qos_bytes[nvme] + bytes);
+    return delay;
+}
+
+/*
  * A write that finds free lines at the forced threshold blocks until
  * collection has freed one, as a real SSD's foreground collection does. The
  * FTL frees the line in its metadata at once and books the copies and erases
@@ -451,14 +509,20 @@ static uint64_t cxl_ftl_request(FemuCxlMedia *s, FemuCtrl *n,
 {
     struct ssd *ssd = ns->ssd;
     uint64_t timed = ssd->forced_gc_timed;
-    uint64_t lat = bb_ftl_process_req(n, ns, req);
-    uint64_t wait;
+    uint64_t delay = s->media_mbps ? cxl_media_admit(s, ns, req) : 0;
+    uint64_t lat, wait;
+    int64_t arrival = req->stime;
+
+    req->stime += delay;
+    lat = bb_ftl_process_req(n, ns, req);
+    req->stime = arrival;
 
     /* Collection without GC delay books no NAND time to wait for. */
-    if (ssd->forced_gc_timed == timed || ssd->forced_gc_end <= req->stime) {
-        return lat;
+    if (ssd->forced_gc_timed == timed ||
+        ssd->forced_gc_end <= arrival + delay) {
+        return delay + lat;
     }
-    wait = ssd->forced_gc_end - req->stime;
+    wait = ssd->forced_gc_end - (arrival + delay);
     s->ftl_gc_stalls++;
     s->ftl_gc_stall_ns += wait;
     s->ftl_gc_stall_max_ns = MAX(s->ftl_gc_stall_max_ns, wait);
@@ -466,7 +530,7 @@ static uint64_t cxl_ftl_request(FemuCxlMedia *s, FemuCtrl *n,
         qatomic_set(&s->gc_stall_long_ns, wait);
         qemu_bh_schedule(s->posted_bh);
     }
-    return MAX(lat, wait);
+    return delay + MAX(lat, wait);
 }
 
 /*
@@ -575,8 +639,6 @@ static void cxl_worker_yield(FemuCxlMedia *s)
     qemu_mutex_lock(&s->lock);
 }
 
-static uint64_t cxl_timing_horizon(struct ssd *ssd);
-
 /*
  * Once the device DMA operations queued before fast load went off are
  * booked, the NAND horizon includes them: report the backlog from the
@@ -590,7 +652,7 @@ static void cxl_drain_settle(FemuCxlMedia *s)
         s->posted_taken < qatomic_read(&s->post_barrier)) {
         return;
     }
-    end = cxl_timing_horizon(s->ns.ssd);
+    end = ssd_media_last_end(s->ns.ssd);
     qatomic_set(&s->nand_horizon, end);
     qemu_mutex_lock(&s->post_lock);
     /* A later switch may have moved the barrier meanwhile. */
@@ -941,16 +1003,24 @@ bool femu_cxl_evict(void *opaque, FemuCxlEntry *e)
 void femu_cxl_nvme_mark(FemuCxlMedia *s, uint64_t dpa, uint64_t len)
 {
     NvmeNamespace *ns = s->nvme_ns;
-    uint64_t lba;
+    unsigned long *map = ns ? ns->util : s->unlinked_written;
+    unsigned shift = ns ? ns->lbaf.lbads : BDRV_SECTOR_BITS;
+    uint64_t limit = ns ? ns->ns_blks : s->backend.size >> shift;
+    uint64_t lba = dpa >> shift;
     uint64_t end;
 
-    if (!ns || !ns->util || !len || !ns->ns_blks) {
+    /* CXL window accesses bypass the RAM MemoryRegion's write handlers. */
+    if (unlikely(s->migration_ram) && len) {
+        memory_region_set_dirty(s->migration_ram, dpa, len);
+    }
+    if (!map || !len || lba >= limit) {
         return;
     }
-    lba = dpa >> ns->lbaf.lbads;
-    end = MIN((dpa + len - 1) >> ns->lbaf.lbads, ns->ns_blks - 1);
-    if (lba <= end) {
-        bitmap_set_atomic(ns->util, lba, end - lba + 1);
+    end = (dpa + MIN(len, s->backend.size - dpa) - 1) >> shift;
+    bitmap_set_atomic(map, lba, MIN(end + 1, limit) - lba);
+    if (unlikely(s->migration_map) && !ns) {
+        memory_region_set_dirty(s->migration_map, lba / 8,
+                                end / 8 - lba / 8 + 1);
     }
 }
 
@@ -960,7 +1030,7 @@ void femu_cxl_nvme_mark_ratio(FemuCxlMedia *s, uint64_t first, uint64_t last)
     uint64_t period = femu_cxl_ratio_period(s->direct.ratio);
     uint64_t lpn = first;
 
-    while (period && s->nvme_ns && lpn <= last) {
+    while (period && (s->nvme_ns || s->unlinked_written) && lpn <= last) {
         uint64_t end = last;
 
         if (period != 1) {
@@ -1009,11 +1079,9 @@ static void cxl_fold(FemuCxlMedia *s, FemuCxlOp *op, uint64_t lpn)
  * before @lock, so this runs from the main loop. It reads what the worker
  * published instead of taking @lock, which a collection can hold for long.
  */
-static void cxl_posted_bh(void *opaque)
+static void cxl_publish_posted(FemuCxlMedia *s)
 {
-    FemuCxlMedia *s = opaque;
     uint64_t failures = qatomic_read(&s->posted_failures);
-    FEMU_CXL_LOCK_GUARD();
 
     s->media_writes = MAX(s->media_writes, qatomic_read(&s->posted_writes));
     s->gc_stalls = MAX(s->gc_stalls, qatomic_read(&s->posted_stalls));
@@ -1024,6 +1092,80 @@ static void cxl_posted_bh(void *opaque)
     while (s->posted_failures_seen < failures) {
         s->posted_failures_seen++;
         cxl_media_full(s);
+    }
+}
+
+static void cxl_posted_bh(void *opaque)
+{
+    FEMU_CXL_LOCK_GUARD();
+
+    cxl_publish_posted(opaque);
+}
+
+/*
+ * At switchover no new DMA can enter. The worker needs neither the BQL
+ * nor the CXL lock. Drain its posted queue and publish its last counters
+ * before VMState takes them. Limit the added pause to 100 ms.
+ */
+bool femu_cxl_drain_for_migration(FemuCxlMedia *s)
+{
+    int64_t deadline = g_get_monotonic_time() + 100000;
+    uint64_t end;
+    int64_t now;
+
+    assert(femu_cxl_locked());
+    if (!s->ftl) {
+        return true;
+    }
+    WITH_QEMU_LOCK_GUARD(&s->post_lock) {
+        while (s->posted_done != qatomic_read(&s->posted)) {
+            int64_t left = deadline - g_get_monotonic_time();
+
+            if (left <= 0) {
+                return false;
+            }
+            qemu_cond_timedwait(&s->posted_cond, &s->post_lock,
+                                DIV_ROUND_UP(left, 1000));
+        }
+    }
+    cxl_publish_posted(s);
+    WITH_QEMU_LOCK_GUARD(&s->lock) {
+        end = ssd_media_last_end(s->ns.ssd);
+    }
+    now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    if (end > now) {
+        int64_t left = deadline - g_get_monotonic_time();
+        uint64_t us = DIV_ROUND_UP(end - now, 1000);
+
+        if (left <= 0 || us > left) {
+            return false;
+        }
+        g_usleep(us);
+    }
+    return true;
+}
+
+/*
+ * Observe distinct demand reads, including hits on earlier predictions.
+ * Two equal forward deltas start a stream. A changed delta immediately
+ * stops speculation, and a steady stream grows to the configured depth.
+ */
+static void cxl_train_read(FemuCxlMedia *s, uint64_t lpn)
+{
+    FemuCxlReadStream *stream = &s->stream;
+    uint64_t prev = stream->last_plus_one;
+    uint32_t step;
+
+    if (lpn + 1 == prev) {
+        return;
+    }
+    step = prev && lpn + 1 > prev ? lpn + 1 - prev : 0;
+    stream->last_plus_one = lpn + 1;
+    if (step && step == stream->step) {
+        stream->depth = MIN(stream->depth + 1, s->prefetch_degree);
+    } else {
+        stream->step = step;
+        stream->depth = 0;
     }
 }
 
@@ -1195,19 +1337,33 @@ static MemTxResult cxl_access(FemuCxlMedia *s, uint64_t hpa, uint64_t dpa,
         if (e && write) {
             e->dirty = true;
         }
-        if (e && miss) {
-            uint64_t next;
-            /* More than the cache holds only evicts what was just fetched. */
-            uint64_t degree = MIN(s->prefetch_degree, s->cache_pages);
-            uint64_t end = MIN(s->backend.size / 4096,
-                              lpn + s->prefetch_stride + degree);
+        if (e && s->adaptive_prefetch && !write && s->prefetch_degree) {
+            cxl_train_read(s, lpn);
+        }
+        if (e && miss && (!s->adaptive_prefetch || !write)) {
+            /* Snapshot the prediction before a write-back drops the guard. */
+            uint32_t step = s->adaptive_prefetch ? s->stream.step : 1;
+            uint32_t degree = s->adaptive_prefetch ? s->stream.depth :
+                              s->prefetch_degree;
+            uint64_t next = lpn + (s->adaptive_prefetch ? step :
+                                   s->prefetch_stride);
+            uint64_t end = s->backend.size / 4096;
+            uint32_t same_set = 0;
 
-            for (next = lpn + s->prefetch_stride; next < end; next++) {
+            degree = MIN(degree, s->cache_pages);
+            for (uint32_t k = 0; k < degree && next < end;
+                 k++, next += step) {
                 FemuCxlEntry *prefetched;
                 uint64_t next_hpa = hpa - dpa + next * 4096;
                 /* The prefetch's own hold on @next; see below. */
                 uint64_t held = next;
 
+                /* Avoid a full turn through the demand set on a stride. */
+                if (s->adaptive_prefetch &&
+                    next % s->cache.nsets == lpn % s->cache.nsets &&
+                    ++same_set >= s->cache.ways) {
+                    break;
+                }
                 /* A held page is being filled or written back. */
                 if (g_hash_table_contains(s->cache.entries, &next) ||
                     g_hash_table_contains(s->pages, &next) ||
@@ -1698,34 +1854,6 @@ void femu_cxl_unprotect(FemuCxlMedia *s, int owner, uint64_t lpn)
 }
 
 /*
- * When the modelled NAND goes idle: the latest LUN and channel busy-until
- * time and the end of every booked data-out window. Caller holds @lock.
- */
-static uint64_t cxl_timing_horizon(struct ssd *ssd)
-{
-    uint64_t end = 0;
-    int i;
-    int j;
-
-    for (i = 0; i < ssd->sp.nchs; i++) {
-        struct ssd_channel *ch = &ssd->ch[i];
-
-        end = MAX(end, ch->next_ch_avail_time);
-        for (j = 0; j < ch->nluns; j++) {
-            end = MAX(end, ch->lun[j].next_lun_avail_time);
-        }
-        if (ssd->media.bus_res) {
-            NandBusResList *l = &ssd->media.bus_res[i];
-
-            for (j = 0; j < l->n; j++) {
-                end = MAX(end, l->r[j].end);
-            }
-        }
-    }
-    return end;
-}
-
-/*
  * Nanoseconds from now until the NAND timelines go idle, 0 once they are.
  * Never waits for @lock: while another thread holds it, or device DMA
  * operations are queued, report the last horizon seen, and at least 1.
@@ -1744,7 +1872,7 @@ uint64_t femu_cxl_nand_idle(FemuCxlMedia *s)
         end = qatomic_read(&s->nand_horizon);
         busy = true;
     } else {
-        end = cxl_timing_horizon(s->ns.ssd);
+        end = ssd_media_last_end(s->ns.ssd);
         busy = !QSIMPLEQ_EMPTY(&s->work) || cxl_posted_pending(s);
         qatomic_set(&s->nand_horizon, end);
         qemu_mutex_unlock(&s->lock);
@@ -1803,7 +1931,7 @@ void femu_cxl_backlog(FemuCxlMedia *s)
         end = qatomic_read(&s->nand_horizon);
     } else {
         cxl_drain_settle(s);
-        end = cxl_timing_horizon(s->ns.ssd);
+        end = ssd_media_last_end(s->ns.ssd);
         qatomic_set(&s->nand_horizon, end);
         qemu_mutex_unlock(&s->lock);
     }
@@ -1943,11 +2071,12 @@ uint64_t femu_cxl_nvme_ftl(FemuCtrl *n, NvmeNamespace *ns, NvmeRequest *req)
     FemuCxlMedia *s = n->cxl_media;
     const NvmeRwCmd *rw = (const NvmeRwCmd *)&req->cmd;
     bool recorded = false;
+    bool empty;
     uint64_t lat;
-    int i;
 
     assert(!bql_locked());
     cxl_ftl_lock_after_barrier(s);
+    empty = !s->nvme_ranges->len;
     /*
      * The poller already changed the payload, whatever the FTL decides.
      * Record from the command: the FTL frees DSM ranges as it trims.
@@ -1963,13 +2092,16 @@ uint64_t femu_cxl_nvme_ftl(FemuCtrl *n, NvmeNamespace *ns, NvmeRequest *req)
                                    (uint64_t)le32_to_cpu(req->cmd.cdw11) << 32,
                                    req->nlb);
         break;
-    case NVME_CMD_DSM:
-        for (i = 0; req->dsm_ranges && i < req->dsm_nr_ranges; i++) {
-            recorded |= cxl_nvme_record(s, ns,
-                                        le64_to_cpu(req->dsm_ranges[i].slba),
-                                        le32_to_cpu(req->dsm_ranges[i].nlb));
+    case NVME_CMD_DSM: {
+        uint64_t slba, nlb;
+        int i = 0;
+
+        while (nvme_dsm_next(req->dsm_ranges, req->dsm_nr_ranges, &i,
+                             &slba, &nlb)) {
+            recorded |= cxl_nvme_record(s, ns, slba, nlb);
         }
         break;
+    }
     default:
         break;
     }
@@ -1980,7 +2112,8 @@ uint64_t femu_cxl_nvme_ftl(FemuCtrl *n, NvmeNamespace *ns, NvmeRequest *req)
     qatomic_set(&s->nvme_after_posted, s->posted_taken);
     lat = cxl_ftl_request(s, n, ns, req);
     qemu_mutex_unlock(&s->lock);
-    if (req->cxl_seq) {
+    /* The first producer wakes the BH. A busy guard rearms it on exit. */
+    if (empty && recorded) {
         qemu_bh_schedule(s->nvme_bh);
     }
     return lat;
@@ -1988,6 +2121,19 @@ uint64_t femu_cxl_nvme_ftl(FemuCtrl *n, NvmeNamespace *ns, NvmeRequest *req)
 
 /* Revoking page by page costs two VM-wide flushes each under Cylon. */
 #define FEMU_CXL_NVME_CLEAR 64
+
+static void cxl_nvme_drop_entry(FemuCxlMedia *s, FemuCxlEntry *e, bool clear)
+{
+    if (!clear && !femu_cxl_ratio_selected(s->direct.ratio, e->lpn)) {
+        femu_cxl_der_remove(&s->direct, e->lpn);
+    }
+    s->nvme_drops++;
+    if (e->queue == FEMU_CXL_PINNED) {
+        e->dirty = false;
+    } else {
+        femu_cxl_cache_remove(&s->cache, e, NULL, NULL);
+    }
+}
 
 /*
  * The NVMe command already programmed or unmapped these pages, so a cached
@@ -1998,12 +2144,9 @@ uint64_t femu_cxl_nvme_ftl(FemuCtrl *n, NvmeNamespace *ns, NvmeRequest *req)
  */
 static void cxl_nvme_drop(FemuCxlMedia *s, uint64_t first, uint64_t last)
 {
-    g_autoptr(GPtrArray) victims = g_ptr_array_new();
     uint64_t pages = s->backend.size / 4096;
     FemuCxlEntry *e;
-    uint64_t lpn;
     bool clear;
-    guint i;
 
     if (first >= pages) {
         return;
@@ -2017,14 +2160,24 @@ static void cxl_nvme_drop(FemuCxlMedia *s, uint64_t first, uint64_t last)
     } else {
         femu_cxl_overflow_drop(s, first, last);
     }
+    /*
+     * Stores through a ratio alias never trap, so a Deallocate cannot learn
+     * that selected pages are written again; keep them marked written.
+     */
+    femu_cxl_nvme_mark_ratio(s, first, last);
+    if (!g_hash_table_size(s->cache.entries)) {
+        return;
+    }
     if (last - first + 1 <= g_hash_table_size(s->cache.entries)) {
-        for (lpn = first; lpn <= last; lpn++) {
+        for (uint64_t lpn = first; lpn <= last; lpn++) {
             e = g_hash_table_lookup(s->cache.entries, &lpn);
             if (e) {
-                g_ptr_array_add(victims, e);
+                cxl_nvme_drop_entry(s, e, clear);
             }
         }
     } else {
+        /* Removing an entry would invalidate the hash table iterator. */
+        g_autoptr(GPtrArray) victims = g_ptr_array_new();
         GHashTableIter it;
         gpointer value;
 
@@ -2035,22 +2188,8 @@ static void cxl_nvme_drop(FemuCxlMedia *s, uint64_t first, uint64_t last)
                 g_ptr_array_add(victims, e);
             }
         }
-    }
-    /*
-     * Stores through a ratio alias never trap, so a Deallocate cannot learn
-     * that selected pages are written again; keep them marked written.
-     */
-    femu_cxl_nvme_mark_ratio(s, first, last);
-    for (i = 0; i < victims->len; i++) {
-        e = g_ptr_array_index(victims, i);
-        if (!clear && !femu_cxl_ratio_selected(s->direct.ratio, e->lpn)) {
-            femu_cxl_der_remove(&s->direct, e->lpn);
-        }
-        s->nvme_drops++;
-        if (e->queue == FEMU_CXL_PINNED) {
-            e->dirty = false;
-        } else {
-            femu_cxl_cache_remove(&s->cache, e, NULL, NULL);
+        for (guint i = 0; i < victims->len; i++) {
+            cxl_nvme_drop_entry(s, g_ptr_array_index(victims, i), clear);
         }
     }
 }
@@ -2072,9 +2211,12 @@ void femu_cxl_nvme_bh(void *opaque)
         return;
     }
     femu_cxl_enter(s);
+    if (!s->nvme_spare) {
+        s->nvme_spare = g_array_new(false, false, sizeof(FemuCxlRange));
+    }
     cxl_ftl_lock(s);
     ranges = s->nvme_ranges;
-    s->nvme_ranges = g_array_new(false, false, sizeof(FemuCxlRange));
+    s->nvme_ranges = g_steal_pointer(&s->nvme_spare);
     done = ++s->nvme_taken;
     qemu_mutex_unlock(&s->lock);
     if (!s->direct.cylon) {
@@ -2088,7 +2230,12 @@ void femu_cxl_nvme_bh(void *opaque)
     if (!s->direct.cylon) {
         memory_region_transaction_commit();
     }
-    g_array_free(ranges, true);
+    /* Retain at most 64 KiB of range payload per reusable batch. */
+    if (ranges->len <= 4096) {
+        s->nvme_spare = g_array_set_size(ranges, 0);
+    } else {
+        g_array_free(ranges, true);
+    }
     s->cache_entries = g_hash_table_size(s->cache.entries);
     cxl_ftl_lock(s);
     s->media_writes = ssd_nand_write_pages(s->ns.ssd);
@@ -2184,6 +2331,12 @@ void femu_cxl_free_ftl(FemuCxlMedia *s)
     if (!s->ctrl) {
         return;
     }
+    if (s->migration_map) {
+        /* The device owns this RAM block through finalization. */
+        s->unlinked_written = NULL;
+    } else {
+        g_clear_pointer(&s->unlinked_written, g_free);
+    }
     ssd_free(s->ns.ssd);
     g_free(s->ns.ssd);
     s->ns.ssd = NULL;
@@ -2197,12 +2350,6 @@ void femu_cxl_start(FemuCxlMedia *s, void *payload, uint64_t size,
 {
     s->backend.size = size;
     s->backend.logical_space = payload;
-    /*
-     * A linked controller copies through backend_rw(), which takes a zero
-     * mode for OCSSD and reads one offset per scatter entry: every transfer
-     * past one page then read its offsets from beyond the caller's one.
-     */
-    s->backend.femu_mode = FEMU_BBSSD_MODE;
     femu_cxl_cache_init(&s->cache, s->cache_pages, s->cache_ways, policy);
     /*
      * No run yet: no access ends at UINT64_MAX, so the first one, even an
@@ -2267,6 +2414,7 @@ void femu_cxl_stop(FemuCxlMedia *s)
     g_clear_pointer(&s->nvme_bh, qemu_bh_delete);
     g_array_free(s->nvme_ranges, true);
     s->nvme_ranges = NULL;
+    g_clear_pointer(&s->nvme_spare, g_array_unref);
     s->started = false;
     femu_cxl_cache_destroy(&s->cache);
     if (nvme) {

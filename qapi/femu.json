@@ -89,11 +89,23 @@
 # @array-ns: the sum of the array time booked.  Bookings on several
 #     planes overlap, so this can exceed the elapsed time.
 #
+# @energy-nj: cumulative dynamic NAND energy with die thermal modeling
+#
+# @active-power-uw: mean dynamic power over booked array time, or
+#     zero when no array time has been booked
+#
+# @temperature-mk: modeled temperature at query time or the end of
+#     booked work, whichever is later
+#
+# @peak-mk: peak temperature since initialization
+#
 # Since: 10.1
 ##
 { 'struct': 'FemuDieInfo',
   'data': { 'channel': 'uint32', 'lun': 'uint32', 'ops': 'uint64',
-            'waits': 'uint64', 'wait-ns': 'uint64', 'array-ns': 'uint64' } }
+            'waits': 'uint64', 'wait-ns': 'uint64', 'array-ns': 'uint64',
+            '*energy-nj': 'uint64', '*active-power-uw': 'uint64',
+            '*temperature-mk': 'uint64', '*peak-mk': 'uint64' } }
 
 ##
 # @FemuBlockInfo:
@@ -322,6 +334,8 @@
 #
 # @id: line index, from 0
 #
+# @cell-bits: native bits per cell for a mixed NAND layout (1 to 4)
+#
 # @state: where the FTL holds the line
 #
 # @vpc: valid pages in the line
@@ -336,7 +350,8 @@
 ##
 { 'struct': 'FemuLineInfo',
   'data': { 'id': 'uint32', 'state': 'FemuLineState', 'vpc': 'uint32',
-            'ipc': 'uint32', 'erase-min': 'uint32', 'erase-max': 'uint32' } }
+            'ipc': 'uint32', 'erase-min': 'uint32', 'erase-max': 'uint32',
+            '*cell-bits': 'uint8' } }
 
 ##
 # @FemuZoneState:
@@ -804,9 +819,8 @@
 # @nand-profile-file: the profile file as given.  Absent without a
 #     profile.
 #
-# @nand-profile-values: the seven values of the profile that realize
-#     used, in the order of their lines in the file.  Absent without a
-#     profile.
+# @nand-profile-values: the seven values of the active profile, in the
+#     order of their lines in the file.  Absent without a profile.
 #
 # @slow-luns: the LUNs that die-slow made slow, with their factors.
 #     Absent when no LUN is slow, and without die_slow.
@@ -1193,6 +1207,9 @@
 #
 # @zone-counts: zones in each state
 #
+# @padding-bytes: Unused bytes in programmed NAND pages from partial
+#     cache flushes, excluding pages that could not be placed.
+#
 # @page-overruns: NAND pages a write cache flush could not take, as
 #     no block of the zone had a free page left.  Padded pages of
 #     partial flushes, and rewrites, use up the blocks before the
@@ -1215,6 +1232,7 @@
   'data': { 'lba-size': 'uint32', 'zone-size': 'uint64',
             'zone-capacity': 'uint64', 'max-open': 'uint32',
             'max-active': 'uint32', 'zone-counts': 'FemuZoneCounts',
+            'padding-bytes': 'uint64',
             'page-overruns': 'uint64', 'media': 'FemuMediaTiming',
             '*zones': [ 'FemuZoneInfo' ], '*offset': 'uint32',
             '*next-offset': 'uint32' } }
@@ -1353,6 +1371,7 @@
 #                               "explicitly-open": 0, "closed": 0,
 #                               "read-only": 0, "full": 1,
 #                               "offline": 0, "total": 16 },
+#              "padding-bytes": 0,
 #              "page-overruns": 0,
 #              "media": { "staged-bus": false, "onfi-profile": false,
 #                         "column-cycles": 0, "row-cycles": 0,
@@ -2312,7 +2331,9 @@
 #     only one.
 #
 # @file: host file to write.  It must not be the persist_file of
-#     another device.
+#     another device.  With persist_incremental enabled, saving to
+#     this device's own persist_file commits a new index of changed
+#     data and FTL chunks.  Other files receive a flat checkpoint.
 #
 # @background: copy the state with the I/O paused, reply at once, and
 #     write the file in a thread, so QEMU does not wait for the disk.
@@ -2349,3 +2370,22 @@
 ##
 { 'event': 'FEMU_SAVE_DATA_DONE',
   'data': { 'path': 'str', 'file': 'str', '*error': 'str' } }
+
+##
+# @femu-reload-nand:
+#
+# Replace the active NAND timing profile for future media operations.
+# Existing reservations, mappings and wear counters are retained.
+#
+# @path: QOM path of the femu device.  Optional for a single device.
+#
+# @file: New profile file.  Omit to reread the active file.
+#
+# Errors:
+#     - the controller has no NAND profile
+#     - the profile is invalid or changes NAND type or bus topology
+#
+# Since: 10.1
+##
+{ 'command': 'femu-reload-nand',
+  'data': { '*path': 'str', '*file': 'str' } }

@@ -22,7 +22,7 @@ Devices:
 
 ## `femu`: NVMe controller
 
-`-device femu` has 343 properties of its own and 4 QOM properties listed in [runtime-properties.md](runtime-properties.md).
+`-device femu` has 393 properties of its own and 4 QOM properties listed in [runtime-properties.md](runtime-properties.md).
 
 ### Mode, capacity and namespaces
 
@@ -42,6 +42,7 @@ Devices:
 | `pel_file` | `str` | unset | Host file that keeps the Persistent Event Log and power cycle count across runs, created if missing; a corrupt or incompatible file fails realize, and so does a name that ends in .lock |
 | `persist_file` | `str` | unset | bbssd, NoSSD: host file that keeps the data and the deallocated and uncorrectable blocks across runs; realize loads it, unplug or the end of QEMU saves it (not with persist_load_only). A file of another mode, size, namespace layout or LBA format fails realize, and FILE.lock keeps a second user out (readers of persist_load_only share it). FILE.lock is empty and stays after unplug. Format NVM keeps the LBA format. The FTL state is kept only with persist_ftl. Not with namespace_modes, ns_mgmt, shared namespaces, cxl_ssd, metadata or sanitize_ms |
 | `persist_ftl` | `bool` | `off` | bbssd with mapping=page: persist_file keeps the FTL state too (mapping, page and block state, lines, write pointer, counters, and the wear, retention, read reclaim, levelling and RBER state), so a restarted drive continues as it was; a file of other geometry, mapping, GC, NAND timing or aging properties fails realize, and so does a file without FTL state on a device with an aging model. Not with FDP or the FTL features whose state it does not keep (realize names the property); off (default) |
+| `persist_incremental` | `bool` | `off` | with persist_ftl, append changed data and FTL chunks to persist_file and recover from the last committed index. Exports stay flat |
 | `persist_load_only` | `bool` | `off` | with persist_file: the file is a checkpoint that realize loads and nothing saves, so each run starts from it. The file must exist. FILE.lock is made if missing and held shared, so other devices and QEMU processes can load the same file, and a device that saves it cannot start. With no FILE.lock in a read-only directory of a local file system the device holds the file itself, shared, and warns. The guest still writes the device; femu-save-data can write another file. off (default) |
 | `io_trace` | `str` | unset | host file for an I/O trace: one CSV line per completed I/O command (t_submit_ns, t_cqe_ns, sqid, cid, nsid, opcode, slba, nlb, status), in every mode; the file must not exist; unset (default) is off |
 | `events_file` | `str` | unset | host file of timed actions, read at realize: lines '<ms> <action>' or '<ms>+<window>~<seed> <action>', the action ana=<group>:<state> (state 1 to 3, needs ana=on), power-loss (needs power_loss=on) or slow=<ch>:<lun>:<pct> (needs die_slow=on); times count from the first enable and survive resets; see query-femu-events; bbssd: lines '@<op>[,ns=N][,lba=A-B]#N <action>' or '@...%PPM~SEED <action>' select commands; each action has an effect, except ana= and slow=, which act on time lines only; not with csd_pause; unset (default) is off |
@@ -61,6 +62,10 @@ Devices:
 | `max_sqes` | `uint8` | `6` | Submission queue entry size as a power of two (Identify SQES); must be 6, 64-byte entries |
 | `max_cqes` | `uint8` | `4` | Completion queue entry size as a power of two (Identify CQES); must be 4, 16-byte entries |
 | `stride` | `uint8` | `0` | Doorbell stride (CAP.DSTRD): doorbells are 4 << stride bytes apart, 0 to 12 |
+| `adaptive_batch` | `bool` | `off` | Adapt round-robin submission and completion ring bursts to load, within the host arbitration limit for submissions |
+| `idle_backoff` | `bool` | `off` | After 256 idle sweeps request progressively longer sleeps up to 32 us. Host scheduling can add further wakeup latency |
+| `numa_local_memory` | `bool` | `off` | Bind the private backend and large anonymous FTL tables to io_numa_node before first touch. Requires a host NUMA node |
+| `io_numa_node` | `int32` | `-1` | Host NUMA node for FTL and poller threads. -1 keeps inherited CPU affinity. Otherwise assign workers round robin across allowed CPUs on that node, starting with the FTL thread when present |
 | `multipoller_enabled` | `uint8` | `0` | 0 runs one poller thread for all I/O queues; 1 runs ceil(queues / poller_ratio) pollers, each owning a round-robin share of the queues; other values fail realize |
 | `poller_ratio` | `uint32` | `1` | I/O queues per poller thread when multipoller_enabled=1; 0 is treated as 1, one poller per queue |
 | `hiops_inline` | `bool` | `on` | NoSSD only: performance option, on by default; set off only when debugging |
@@ -115,6 +120,8 @@ Devices:
 | `plm_ndwin_min_ms` | `uint32` | `0` | plm: NDWIN Time Minimum Low (NTWTML) of log 0Ah, in ms, 0 to plm_ndwin_ms; a Set Features 14h DTWIN completes no earlier than this after the NDWIN starts, but with plm_ndwin_gc_us above 0 the 30 s hold cap ends the wait first; 0 (default) |
 | `plm_ndwin_lines` | `uint32` | `0` | plm: free lines that the NDWIN preparation GC collects up to, from one above the gc_thres_pcent_high lines to what the user data leaves free; DTWWT follows it; realize refuses a value out of that range, or plm when no value fits; 0 (default): gc_thres_lines, kept in that range |
 | `plm_ndwin_gc_us` | `uint32` | `1000` | plm: the GC horizon of an NDWIN, in us, 0 to 1000000; GC copies a page only while its LUNs end within this time of now, so a read waits for this, a copy and an erase at most; a Set Features 14h DTWIN then waits for the later of the plm_ndwin_min_ms end and that GC to reach plm_ndwin_lines and end, or to stall, but never more than 30 s after the Set 14h; 0: one burst per line freed, and the Set 14h waits for all media work booked at its arrival; 1000 (default) |
+| `ns_channel_groups` | `uint32` | `0` | Static bbssd namespaces divide nchs into this many equal groups. Within a group they share channel buses and split luns_per_ch equally. Zero gives each namespace the full geometry |
+| `shared_nand_bus` | `bool` | `off` | Share channel reservations across static bbssd, CSD, KVSSD and ZNS namespaces by channel number. Requires bus timing for each mode. Off by default |
 | `shared_ftl` | `bool` | `off` | bbssd: the namespaces share the FTL and NAND array of namespace 1, each in its own slice of the logical pages, so writes and GC of one slow the I/O of another; sizes in whole NAND pages; needs mapping=page; not with a femu-subsys, ns_mgmt, power_loss, persist_ftl, ns_wp, sanitize_ns or telemetry_da4; off (default) |
 | `x-opal` | `bool` | `off` | TCG Opal security, experimental and not yet conformant: Security Send (81h) and Receive (82h), OACS bit 0, Level 0 discovery, ComID 1000h with STACK_RESET, Admin SP sessions with MSID, SID, PSID, Activate, Revert and transactions, Block SID and TPER_RESET; the Locking SP with 8 ranges, GenKey erase, an MBR shadow and the DataStore, a cryptographic erase in Format NVM (FNA bit 2), checked on every I/O command ([TCG Opal](../features/tcg-opal.md)); MSID and PSID are FEMU-MSID- and FEMU-PSID- plus the serial; one NoSSD or page-mapped bbssd namespace without metadata, not with a femu-subsys, CXL, CSD, ns_mgmt, power_loss, sanitize_ns, ns_wp or persist_file; off (default) |
 | `x-opal-mpa` | `bool` | `off` | x-opal: TCG MEK Multiparty Authorization 1.00, experimental: 4 AccessConditions with InitializeAccessCondition, TestAccessKey, ChangeAccessKey, EnableAccess and DisableAccess over HPKE (X25519, HKDF-SHA256, ChaCha20-Poly1305), an ephemeral KEM certificate signed by an Ed25519 identity certificate, Active and Pending lists on each K_AES_256 row (2 per key), Level 0 feature 040Ch; emulation only, not constant time ([TCG Opal](../features/tcg-opal.md)); needs x-opal; off (default) |
@@ -134,7 +141,7 @@ Devices:
 | `perf_hints` | `bool` | `off` | bbssd, CSD: report the optimal write and deallocate granularity (NPWG, NPWA, NPDG, NPDA) as one flash page and NOWS as one stripe, for the format in use; off (default) reports 0 (one block). Refused with FDP and ns_mgmt |
 | `hmb_mb` | `uint32` | `0` | bbssd with mapping=dftl: ask the host for a Host Memory Buffer of this many MiB (Identify HMPRE and HMMIN). While the host has it enabled (Set Features 0Dh), the mapping table lives there: a lookup costs hmb_ns and reads no translation page. 0 (default) is off |
 | `hmb_ns` | `int32` | `1000` | with hmb_mb, ns per mapping lookup in the Host Memory Buffer, the PCIe round trip; 0 or more (default 1000) |
-| `crypto_mbps` | `uint32` | `0` | throughput in MB/s of the inline encryption engine of a self-encrypting drive; the data a command reads or programs (Read, Write, Zone Append, Compare, Verify, Write Zeroes that programs, twice for Copy, key-value and memory transfers) passes the one engine, after the media and the host link; a failed command pays nothing, and a reset clears the engine; not 0 also offers a cryptographic erase in Format NVM (FNA bit 2). 0 (default) is off |
+| `crypto_mbps` | `uint32` | `0` | throughput in MB/s of the inline encryption engine of a self-encrypting drive; the data a command reads or programs (Read, Write, Zone Append, Open-Channel vectors, Compare, Verify, Write Zeroes that programs, twice for Copy, key-value and memory transfers) passes the one engine, after the media and the host link; a failed command pays nothing, and a reset clears the engine; not 0 also offers a cryptographic erase in Format NVM (FNA bit 2). 0 (default) is off |
 | `telemetry_da4` | `bool` | `off` | report Data Area 4 in the telemetry logs (07h, 08h) when the host sets ETDAS in Host Behavior Support: one 512-byte counter block per namespace after the controller block; also the Maximum Created Data Area field of log 07h; not with FDP; off (default) |
 | `ocp` | `bool` | `off` | bbssd, CSD: report the OCP 2.7 SMART Extended (C0h) and Error Recovery (C1h) logs behind the OCP UUID; the FEMU C0h counters move to UUID index 2; not with a femu-subsys; off (default) keeps C0h as the FEMU counters |
 | `ocp_profile` | `str` | unset | with ocp=on: 13 letters, A or B, one per OCP 2.7 device profile setting DP-CFG-1 to DP-CFG-13; unset (default) is BAABABAAAABAB, the settings FEMU meets; B for DP-CFG-7 turns on Write Uncorrectable; A for DP-CFG-1, 4, 6, 11 or 13 is refused, and ocp needs lba_index 0 |
@@ -154,6 +161,8 @@ Devices:
 
 | Property | Type | Default | Description |
 | --- | --- | --- | --- |
+| `streams_lru` | `bool` | `off` | With Streams, keep recently written stream identifiers open when all eligible placement slots are in use |
+| `fdp_wear_scan` | `uint16` | `0` | With FDP, choose the lowest sampled erase count among this many free units of the same group and media type, 0 to 64 units |
 | `ns_mgmt` | `bool` | `off` | Enable Namespace Management and Attachment on a standalone NoSSD or bbssd controller whose namespaces all run femu_mode with dps 0, otherwise it stays off without an error; with a shared subsystem use femu-subsys ns_mgmt |
 | `bbssd_ns_limit` | `uint32` | `4` | Most bbssd namespaces that may be allocated with ns_mgmt, including detached ones, 1 to 256 and at least namespaces; each has its own FTL |
 | `streams` | `bool` | `off` | Enable the Streams directive; bbssd separates streams per FTL page (SWS) and needs page or dftl mapping, NoSSD has no placement effect; not with FDP or a shared subsystem |
@@ -191,7 +200,7 @@ Devices:
 | `pg_rd_lat` | `int32` | `40000` | bbssd, CSD, KV: NAND page read time in ns when nand_cell_type is 0 |
 | `pg_wr_lat` | `int32` | `200000` | bbssd, CSD, KV: NAND page program time in ns when nand_cell_type is 0 |
 | `blk_er_lat` | `int32` | `2000000` | bbssd, CSD, KV: NAND block erase time in ns when nand_cell_type is 0 |
-| `ch_xfer_lat` | `int32` | `0` | Channel transfer time per page in ns: the data phase for bbssd, CSD and KV when pg_xfer_lat is 0, and the OCSSD 1.2 transfer time with oc12_channel_timing |
+| `ch_xfer_lat` | `int32` | `0` | Channel transfer time per page in ns: the data phase for bbssd, CSD and KV when pg_xfer_lat is 0, and the OCSSD transfer time with oc12_channel_timing or oc20_channel_timing |
 | `cmd_addr_lat` | `int32` | `0` | bbssd, CSD, KV: command and address phase on the channel bus in ns; the bus is modelled only when this, pg_xfer_lat (or ch_xfer_lat) or status_lat is non-zero |
 | `pg_xfer_lat` | `int32` | `0` | bbssd, CSD, KV: page data transfer phase on the channel bus in ns; 0 uses ch_xfer_lat |
 | `status_lat` | `int32` | `0` | bbssd, CSD, KV: status read phase on the channel bus in ns |
@@ -226,6 +235,7 @@ Devices:
 | `failed_die` | `int32` | `-1` | bbssd, CSD: with die_parity or rain_parity, the die (channel * luns_per_ch + LUN) that has failed: a host read there reads the other dies of its stripe in parallel; -1 (default) is none |
 | `inject_die` | `int32` | `0` | bbssd, CSD: with ocp=on, the die (channel * luns_per_ch + LUN) that OCP event injection 0016h (NAND Die Offline) takes offline; with rain_parity, accepted while each live stripe keeps one lost member at most; 0 (default) |
 | `nand_cell_type` | `uint8` | `0` | bbssd, CSD, KV: 0 uses the flat pg_rd_lat, pg_wr_lat and blk_er_lat; 1 SLC, 2 MLC, 3 TLC or 4 QLC uses built-in per-page-type timing (other values fall back to 0) |
+| `nand_tiers` | `str` | unset | bbssd physical lines by cell type in increasing density order, e.g. slc:16+tlc:80+qlc:160 totaling blks_per_pl. Hot data takes the lowest density first, cold data the highest |
 | `cell_pages` | `int32` | `0` | bbssd, CSD, KV: bits per cell (pages per wordline) for the pgtype_lat model, 0 to 5; 0 with pgtype_lat means 3 |
 | `pgtype_lat` | `int32` | `0` | bbssd, CSD, KV: non-zero scales the program time by page type (lower to upper) using cell_pages, when nand_cell_type is 0 |
 
@@ -237,6 +247,9 @@ Devices:
 | `ecc_retention_sec` | `int32` | `0` | bbssd, CSD, KV: data age in seconds that adds one ECC tier, with ecc_step_ns; 0 counts wear only |
 | `rber_ppb` | `uint32` | `0` | bbssd: fresh raw bit error rate of host reads in parts per 10^9; it adds read-retry and soft decode time to host reads, and a codeword that no decode corrects fails the read with Unrecovered Read Error. 0 (default) turns the model off. At most 10^9; refused with bus phase or ONFI timing, pe_suspend, read_prio, mp_read, onfi_cache_read, gc_copyback, ecc_step_ns, the pSLC tier and cxl_ssd |
 | `rber_timing_only` | `bool` | `off` | bbssd with rber_ppb: on lets a read whose codeword no decode corrects pass, charging only the time (the earlier rule); levels 9 and 15 of rrl still fail it. Off (default): it fails with Unrecovered Read Error |
+| `rr_depth_ns` | `uint32` | `0` | With rber_ppb, extra hard decode ns per remaining codeword per retry depth, at most 10000000 ns |
+| `rber_age_temp_k` | `uint32` | `0` | With rber_age_double_sec, kelvin above 300 K per doubling of effective age at read time, limited to ten doublings |
+| `rber_age_pe` | `uint32` | `0` | With rber_age_double_sec, erases per additional unit of age acceleration from block wear |
 | `rber_pe_double` | `uint32` | `0` | bbssd with rber_ppb: block erases that double the raw bit error rate; 0 (default) leaves wear out |
 | `rber_age_double_sec` | `uint32` | `0` | bbssd with rber_ppb: data age in seconds that doubles the raw bit error rate, from the line close, or the first program with pd_open_age; 0 (default) leaves age out |
 | `rber_read_double` | `uint32` | `0` | bbssd with rber_ppb: block reads since its erase that double the raw bit error rate; 0 (default) leaves read disturb out |
@@ -246,6 +259,9 @@ Devices:
 | `rr_steps` | `uint32` | `4` | bbssd with rber_ppb: read-retry steps before soft decode, 0 to 16; each step is one more page read |
 | `rr_gain` | `uint32` | `2` | bbssd with rber_ppb: each retry step divides the reducible part of the error mean by this, 2 to 16 |
 | `rr_floor_pct` | `uint8` | `10` | bbssd with rber_ppb: percent of the error mean that no retry removes, 0 to 100 |
+| `rr_set_ns` | `uint32` | `0` | bbssd with rber_ppb: controller setup before each retry read in ns, 0 to 10000000 |
+| `ecc_hard_cw_ns` | `uint32` | `0` | bbssd with rber_ppb: ns per codeword processed on each hard decode attempt, 0 to 10000000 |
+| `ecc_soft_cw_ns` | `uint32` | `0` | bbssd with rber_ppb: ns per codeword reaching soft decode in addition to rr_soft_ns per page, 0 to 10000000 |
 | `rr_soft_senses` | `uint32` | `3` | bbssd with rber_ppb: page reads of one soft decode, 0 to 8 |
 | `rr_soft_ns` | `uint32` | `20000` | bbssd with rber_ppb: controller time in ns of one soft decode, at most 10^7; it does not hold the LUN |
 | `rrl` | `bool` | `off` | bbssd: Read Recovery Levels (Feature 12h, levels 4, 9 and 15). With rber_ppb, level 4 (default) recovers as the retry model does; 9 skips soft decode and 15 (Fast Fail) makes one hard decode, and a codeword they leave uncorrected fails the read. Without rber_ppb a level changes no read. One controller per subsystem; off (default) |
@@ -271,10 +287,22 @@ Devices:
 | `energy_prog_nj` | `uint32` | `0` | bbssd, CSD, KV: energy of one plane program in nJ, for the energy total in log page C0h; 0 (default) gives no figure |
 | `energy_erase_nj` | `uint32` | `0` | bbssd, CSD, KV: energy of one plane erase in nJ, for the energy total in log page C0h; 0 (default) gives no figure |
 | `thermal_tau_ms` | `uint32` | `0` | time constant of the package, ms: the composite temperature moves towards temperature + power * thermal_r at this rate, where power is idle_mw plus the energy of the NAND plane operations (energy_*_nj) per second; 0 (default) turns the model off |
+| `channel_mw` | `uint32` | `0` | Per-channel NAND energy admission budget in milliwatts. Needs die_stats and operation energy costs. Zero disables pacing |
+| `channel_hot_k` | `uint16` | `0` | With channel_mw and die thermal modeling, halve channel power for a booking on a die at or above this temperature in kelvin |
+| `die_thermal_tau_ms` | `uint32` | `0` | Time constant in ms for independent LUN heating and cooling. Needs die_stats, die_thermal_r and at least one energy price. Zero disables per-die thermal reporting |
+| `die_thermal_r` | `uint32` | `0` | Die thermal resistance in mK per mW above the configured ambient temperature. Set with die_thermal_tau_ms |
 | `thermal_r` | `uint32` | `0` | thermal resistance from the package to ambient, mK per mW (K per W); needed with thermal_tau_ms |
 | `idle_mw` | `uint32` | `0` | power with no NAND operations, mW, for the thermal model and power_meas |
 | `power_meas` | `bool` | `off` | Power Measurement (Base 2.3, 8.1.19.1): log page 25h and feature 25h, estimated from idle_mw and energy_*_nj; one controller, not with persist_file, ns_mgmt or shared namespaces; off (default) |
 | `thermal_step_ms` | `uint32` | `100` | how often the thermal model updates the temperature, ms, 1 to 60000; 100 (default) |
+| `nand_block_ppm` | `uint32` | `0` | Stable per-block manufacturing spread in array timing, 0 to 1000000 parts per million either way, keyed by nand_timing_seed |
+| `suspend_floor_ns` | `uint32` | `0` | With program or erase suspend, wait out remaining work of at most this many ns instead of opening a new suspension |
+| `nand_jitter_ppm` | `uint32` | `0` | symmetric triangular array time spread in ppm (1000000 is 100%) |
+| `nand_tail_ppm` | `uint32` | `0` | fraction of slow NAND pages in ppm, up to 1000000 |
+| `nand_tail_pct` | `uint32` | `0` | extra array time on slow NAND pages in percent, up to 1000 |
+| `nand_timing_seed` | `uint32` | `0` | seed for repeatable physical NAND page timing variation |
+| `nand_temp_ppm_per_k` | `uint32` | `0` | NAND array latency increase in ppm per kelvin above 300 K. Combined temperature and wear increase is capped at 100%. 0 (default) disables temperature scaling |
+| `nand_wear_ppm_per_pe` | `uint32` | `0` | NAND array latency increase in ppm per block erase where the FTL supplies erase counts. Combined increase with temperature is capped at 100%. 0 (default) disables wear scaling |
 | `throttle` | `bool` | `off` | bbssd, CSD: thermal throttling on the thermal model (needs thermal_tau_ms); enables feature 10h (HCTM) and stretches NAND array time at the light or heavy level |
 | `throttle_light_pct` | `uint32` | `150` | with throttle: NAND array time at the light level, in percent of nominal, 100 to throttle_heavy_pct |
 | `throttle_heavy_pct` | `uint32` | `300` | with throttle: NAND array time at the heavy level, in percent of nominal, up to 1000 |
@@ -296,9 +324,10 @@ Devices:
 | `gc_bg_invalid_pcent` | `uint8` | `0` | bbssd, CSD, FDP: least percent of invalid pages in the victim of a background garbage collection pass, 1 to 100; FDP counts every page an erase gives back, unwritten ones too; a victim with no valid page always passes; 0 (default) keeps the 1/8 rule, rounded down; forced collection does not use it |
 | `gc_policy` | `str` | unset | bbssd, CSD: victim policy, one of greedy, random, cost-benefit, fifo or d-choice; unset is greedy. Under FDP it picks the reclaim unit strategy, and a name other than greedy needs gc_strategy=0 |
 | `gc_seed` | `uint64` | `0` | bbssd, CSD: seed for the victims the random and d-choice gc_policy and the FDP random gc_strategy pick; the same seed and workload pick the same victims, so vary it to vary runs |
-| `gc_strategy` | `int32` | `0` | bbssd with FDP: reclaim unit victim strategy, 0 greedy, 1 cost-benefit, 2 random or 4 per-handle; a gc_policy other than greedy picks it instead |
+| `gc_strategy` | `int32` | `0` | bbssd with FDP: reclaim unit victim strategy, 0 greedy, 1 cost-benefit, 2 random, 4 per-handle or 7 placement-aware. A gc_policy other than greedy picks it instead |
 | `wl_spread` | `int32` | `0` | bbssd, CSD: static wear levelling starts when the erases of lines in service differ by more than this and stops at half of it; it moves the least worn full line into the most worn free line and copies at most a quarter of the host pages; 0 (default) turns it off |
 | `gc_pace` | `bool` | `off` | bbssd, CSD: collect the victim line a few pages per host page written, in proportion to its valid pages, instead of in one pass; the forced pass stays as the last resort; off (default) |
+| `gc_adaptive` | `bool` | `off` | As free space approaches the forced GC threshold, reduce the gc_idle_ms quiet interval to as little as one eighth or increase gc_pace copy credit up to twofold. Off by default |
 | `precon_fill_pct` | `uint8` | `0` | bbssd: at realize, write this percent of the namespace's logical pages once, in order, through the FTL write and collection path with no host time, so the device starts aged; the write counters then start at zero and the wear stays. One namespace with page mapping only, and not with knobs whose decisions read the clock or data age (realize names them); a saved FTL (persist_ftl) wins. 0 (default) is off |
 | `precon_overwrite_pct` | `uint32` | `0` | bbssd with precon_fill_pct: page writes after the fill, in percent of the filled pages, 0 to 1000; 0 (default) writes none |
 | `precon_pattern` | `str` | unset | bbssd with precon_fill_pct: order of the writes after the fill, rand (uniform over the filled pages, default) or seq (in order, round again) |
@@ -306,19 +335,23 @@ Devices:
 | `gc_copyback` | `bool` | `off` | bbssd, CSD, FDP: collection moves a page on its die (copyback) when the destination is on the same channel, LUN and plane; collection takes victim pages in the order of the destination dies. A copyback skips ECC: the data never reaches the controller, so a real SSD does not correct its bit errors, and they can add up over repeated copybacks. FEMU models no bit errors, so here only the timing changes. For that reason a page whose read has extra ECC time, and every read reclaim or retention refresh, moves off-chip. Not for KV. Refused with gc_pace, pe_suspend, read_prio, cxl_ssd, namespace_modes, ns_mgmt, shared namespaces and the hybrid and fast mappings; off (default) |
 | `gc_erase_order` | `bool` | `on` | bbssd, CSD, FDP: collection and hybrid or fast merges program a copy when its read ends and erase a victim line after the latest copy program of its pages ends, as a real SSD must; with pe_suspend or read_prio the LUN of each copy is sealed before its read and after its program, so a read does not move either past the erase. KV books this order always. on (default); off restores the old timing of each path: each collection read, program and erase starts at the time collection runs, and a DFTL translation page copy still programs after its read |
 | `mapping` | `str` | unset | bbssd, CSD: logical-to-physical mapping scheme, one of page, dftl, hybrid or fast; unset is page, and FDP takes page or dftl |
-| `mapping_cache_mb` | `uint32` | `0` | bbssd, CSD with mapping=dftl: size of the cached mapping table in MiB; 0 means 4 |
+| `sparse_maps` | `bool` | `off` | BBSSD and CSD reclaim empty 64 KiB leaves of large forward and reverse mapping tables on Linux |
+| `mapping_cache_mb` | `uint32` | `0` | BBSSD and CSD cached mapping table in MiB. Zero selects 4 MiB with dftl or disables demand caching with hybrid |
 | `read_cache_mb` | `uint32` | `0` | bbssd, CSD: size of the DRAM read cache in MiB; 0 disables it |
 | `cache_evict` | `str` | unset | bbssd, CSD: read cache eviction policy, one of clock, random, lru or arc; unset is clock |
 | `hot_cold_sep` | `bool` | `off` | bbssd, CSD with mapping page or dftl: write overwrites of mapped pages to separate hot lines; refused with FDP |
+| `hot_window_lines` | `uint32` | `0` | With hot_cold_sep, classify overwrites as hot only for open lines and this many recently closed lines. Zero keeps every overwrite hot |
 | `gc_frontier` | `bool` | `off` | bbssd, CSD: write the pages garbage collection copies to lines of their own, apart from host writes; refused with FDP, cxl_ssd, gc_pace, Streams, and retention_limit_sec without pd_open_close_sec |
 | `gc_idle_ms` | `uint32` | `0` | bbssd with one namespace and page mapping: quiet time in ms after which the device collects lines in the background, one victim at a time; 0 (default) collects only on the write path |
 | `gc_idle_pcent` | `uint8` | `0` | bbssd with gc_idle_ms: idle collection runs while the line fill is above this percent, as gc_thres_pcent counts it; 0 (default) takes gc_thres_pcent, else 1 to 99 |
+| `coordinated_idle` | `bool` | `off` | With gc_idle_ms, schedule one of collection, buffer drain or tier folding per idle turn. Allows idle GC with the pSLC tier |
 | `maint_idle` | `bool` | `off` | bbssd with gc_idle_ms: idle steps also run the queued read reclaim and scan closed lines for retention age, 16 line ids a step, in turns with idle collection; a reclaim that waits for free lines lets collection run first; off (default) leaves both to the write path |
 | `buffer_size` | `int32` | `0` | bbssd, CSD: DRAM write buffer capacity in NAND pages, not bytes; 0 programs every write directly |
 | `l2p_dram_ns` | `int32` | `0` | bbssd, CSD: controller DRAM time in ns of each logical-to-physical lookup, added to the mapping cost of every host page read and written, 0 or more; not with onfi_cache_read or FDP; 0 (default) charges none |
 | `dram_hit_ns` | `int32` | `0` | bbssd, CSD: controller DRAM time in ns of one page that the write buffer or the read cache answers, 0 or more; a read takes the most of its pages, and a buffered write pays it once; 0 (default) is pg_rd_lat / 16 (1 ns at least), or 1000 ns when pg_rd_lat is 0 |
 | `fw_gc_page_ns` | `int32` | `0` | bbssd, CSD, KV: controller firmware time in ns of each page that garbage collection, read reclaim, refresh, wear levelling, a hybrid or FAST merge, a pSLC tier fold or KV collection moves, on one GC firmware line per FTL; the program of a move starts after its read and its slot; 0 or more; needs gc_erase_order; not with pe_suspend, cxl_ssd, shared namespaces, or read_prio in KV mode; 0 (default) charges none |
 | `iu_pages` | `int32` | `0` | bbssd, CSD: the indirection unit in pages, 0 to 64; above 1, a write that covers part of a unit reads the unit's other mapped pages and programs them again (read-modify-write) on the write path, not for Write Zeroes; not with buffer_size, streams, mp_program, end-of-life read-only or FDP; 0 or 1 (default) maps each page |
+| `buffer_adaptive` | `bool` | `off` | bbssd, CSD: scale idle write-back batches with buffer occupancy and net refill since the previous batch. Requires buffer_low_pcent. Off by default |
 | `buffer_low_pcent` | `int32` | `0` | bbssd, CSD: with buffer_size, an idle FTL thread writes buffered pages back, one per die once all dies are free, until the fill level falls to this percent; below buffer_thres_pcent; not with shared namespaces or power_loss; 0 (default) writes back only when the buffer reaches buffer_thres_pcent |
 | `buffer_thres_pcent` | `int32` | `90` | bbssd, CSD: buffer fill level in percent at which buffered pages are written to NAND, 1 to 100 when buffer_size > 0 |
 | `fdp_trim_erase_all` | `int32` | `0` | bbssd with FDP: non-zero makes a deallocate reset every reclaim unit instead of the given ranges |
@@ -335,6 +368,7 @@ Devices:
 | `tier_pslc_prog_ns` | `uint64` | `200000` | bbssd with a tier_mode: time in ns of one pSLC page program, at most 10 s |
 | `tier_pslc_erase_ns` | `uint64` | `3500000` | bbssd with a tier_mode: time in ns of one pSLC block erase, at most 10 s |
 | `tier_pslc_pe_cycles` | `uint32` | `0` | bbssd with a tier_mode: rated erase cycles of a block in pSLC mode, for the tier wear figure; 0 (default) takes 30 times the dense rating |
+| `tier_adaptive` | `bool` | `off` | adapt dynamic pSLC borrowing to recent overwrite and trim activity |
 | `tier_max_mb` | `uint32` | `0` | bbssd with tier_mode=dynamic: host data in MiB the borrowed lines may hold at most; 0 (default) sets no cap, and the free space alone limits the pool |
 | `tier_shrink_pct` | `uint32` | `50` | bbssd with tier_mode=dynamic: logical fill in percent at which the pool starts to give borrowed lines back, 0 to 99; above it the allowance falls in a line to 0 at a full device |
 | `tier_idle_ms` | `uint32` | `0` | bbssd with a tier_mode: quiet time in ms after which the device folds pool lines in the background, one bounded step at a time; 0 (default) folds only when a write needs room |
@@ -344,13 +378,21 @@ Devices:
 
 | Property | Type | Default | Description |
 | --- | --- | --- | --- |
-| `pcie_bandwidth_mbps` | `uint32` | `0` | Host link bandwidth in MB/s (10^6 bytes); each Read or Write is charged its transfer time on a per-direction link queue; 0 disables the bandwidth charge |
-| `pcie_prop_delay_ns` | `uint32` | `0` | Host link propagation delay in ns added to each Read or Write after its link transfer; 0 disables it |
+| `pcie_bandwidth_mbps` | `uint32` | `0` | Host link bandwidth in MB/s (10^6 bytes); each Read, Write, Open-Channel vector transfer or Zone Append is charged its transfer time on a per-direction link queue; 0 disables the bandwidth charge |
+| `pcie_prop_delay_ns` | `uint32` | `0` | Host link propagation delay in ns added to each Read, Write, Open-Channel vector transfer or Zone Append after its link transfer; 0 disables it |
 | `pcie_write_first` | `bool` | `on` | with the host link model: on (default) books a write's transfer before its media, as on a real drive; off charges it after the programs, the order before this option |
-| `fw_cpu_ns` | `uint64` | `0` | Controller firmware time in ns charged to each Read, Write and Zone Append, serialized on one modelled core; 0 disables it |
-| `fw_read_ns` | `uint64` | `0` | Controller firmware time in ns for each Read; 0 (default) takes fw_cpu_ns |
-| `fw_write_ns` | `uint64` | `0` | Controller firmware time in ns for each Write and Zone Append; 0 (default) takes fw_cpu_ns |
-| `fw_other_ns` | `uint64` | `0` | Controller firmware time in ns for each I/O command other than Read, Write and Zone Append; 0 (default) charges none |
+| `dram_mbps` | `uint32` | `0` | Aggregate controller buffer bandwidth in MB/s (10^6 bytes/s) shared by both directions and all queues. Host data passes through the buffer twice. 0 (default) disables contention |
+| `fw_cpu_ns` | `uint64` | `0` | Controller firmware time in ns charged to each Read, Write and Zone Append, including Open-Channel vector reads and writes, serialized on a modelled core. 0 disables it |
+| `controller_iops_limit` | `uint32` | `0` | With rate_per_ns, aggregate Read/Write commands per second across namespace budgets. Zero disables the aggregate limit |
+| `controller_mbps_limit` | `uint32` | `0` | With rate_per_ns, aggregate Read/Write MB/s across namespace budgets. Zero disables the aggregate limit |
+| `rate_per_ns` | `bool` | `off` | apply MB/s and IOPS limits independently per namespace instead of sharing controller credit |
+| `rw_mbps_limit` | `uint32` | `0` | Controller-wide Read/Write limit in MB/s (0 = unlimited) |
+| `rw_iops_limit` | `uint32` | `0` | Controller-wide Read/Write commands per second (0 = unlimited) |
+| `write_mbps_limit` | `uint32` | `0` | Controller-wide Write limit in MB/s (0 = unlimited) |
+| `write_iops_limit` | `uint32` | `0` | Controller-wide Write commands per second (0 = unlimited) |
+| `fw_read_ns` | `uint64` | `0` | Controller firmware time in ns for each Read or vector read. 0 (default) takes fw_cpu_ns |
+| `fw_write_ns` | `uint64` | `0` | Controller firmware time in ns for Write, vector write and Zone Append. 0 (default) takes fw_cpu_ns |
+| `fw_other_ns` | `uint64` | `0` | Controller firmware time in ns for each I/O command other than Read, Write, vector read or write and Zone Append. 0 charges none |
 | `fw_cores` | `uint32` | `1` | Controller firmware cores, 1 (default) to 64; each command takes the core that is free soonest |
 
 ### ZNS
@@ -376,10 +418,14 @@ Devices:
 | `zns_rzr_sec` | `uint32` | `0` | ZNS: seconds a zone may stay Full before the controller sets Reset Zone Recommended and reports the zone as changed; 0 disables |
 | `zns_rrl_sec` | `uint32` | `0` | ZNS: Reset Recommended Limit in seconds: after it, the controller refreshes a zone with Reset Zone Recommended itself and clears it; 0 means no refresh; needs zns_rzr_sec |
 | `zns_page_types` | `int32` | `0` | ZNS: non-zero gives each read the latency of its page type (lower to upper page), spread around the read latency of the flash type; programs keep one latency per wordline |
+| `zns_refresh_media` | `bool` | `off` | ZNS: charge NAND reads, erases and programs on controller refresh, needs zns_rrl_sec |
+| `zns_ecc_retention_sec` | `int32` | `0` | virtual seconds since first block program per ECC step, needs zns_ecc_step_ns, 0 disables retention |
+| `zns_ecc_disturb_reads` | `uint32` | `0` | prior NAND reads per block per ECC step, needs zns_ecc_step_ns, 0 disables read disturb |
 | `zns_ecc_step_ns` | `int64` | `0` | ZNS: ECC read time in ns added per 750 erases of the block, up to 4 steps, as bbssd ecc_step_ns; 0 or more |
 | `zns_tsusp_ns` | `int64` | `0` | ZNS: overhead in ns added to a read that suspends a program or erase, 0 or more |
 | `zns_max_active` | `uint32` | `0` | ZNS: Maximum Active Resources (zones), at most the zone count; 0 means no limit |
 | `zns_max_open` | `uint32` | `0` | ZNS: Maximum Open Resources (zones), at most the zone count and zns_max_active; 0 means no limit |
+| `zns_open_lru` | `bool` | `off` | ZNS: at zns_max_open close the least recently written implicitly open zone. Off by default, which closes the earliest opened zone |
 | `zns_num_wc` | `uint32` | `0` | ZNS: number of zone write caches; 0 uses zns_max_open, or 3 when that is 0 |
 | `zns_slc_zones` | `uint32` | `0` | ZNS: the first N sequential zones of each zoned namespace run their blocks in SLC mode: one bit per storage element, the SLC read, program and erase times and the SLC P/E rating. Their Zone Capacity is what the blocks hold in SLC mode (num_page / zns_flash_type pages a block), at most zns_zone_cap. An SLC time is never above the native time that zns_pg_rd_lat, zns_pg_wr_lat or zns_blk_er_lat sets. Needs a zoned namespace, not with zns_flash_type 1; 0 (default) is off |
 | `zns_zd_ext_size` | `uint32` | `0` | ZNS: zone descriptor extension size in bytes, a multiple of 64 up to 16320; 0 means none |
@@ -401,6 +447,8 @@ Devices:
 | `lver` | `uint8` | `2` | OCSSD: Open-Channel version, 1 for 1.2 or 2 for 2.0; other values fail realize |
 | `flash_type` | `uint8` | `2` | OCSSD: cell type for the built-in timing tables, 1 SLC, 2 MLC, 3 TLC or 4 QLC; other values fail realize |
 | `oc12_channel_timing` | `bool` | `off` | OCSSD 1.2: charge channel transfer time for each page accessed, scaled by the sectors used out of lsecs_per_pg; ch_xfer_lat sets ns per page and 0 uses the flash_type value; off, transfers take no time |
+| `oc12_write_once` | `bool` | `off` | Open-Channel 1.2: allow one program per physical sector between erases, starting with blank media |
+| `oc20_channel_timing` | `bool` | `off` | OCSSD 2.0: model channel contention for reads and programs. Charge ch_xfer_lat ns per lsecs_per_pg sectors, using the flash_type table when ch_xfer_lat is 0. Off by default |
 | `oc20_page_types` | `bool` | `off` | OCSSD 2.0: charge each read and program the time of its page type (lower to upper page) from the flash_type tables, as OCSSD 1.2 does; off, every page takes the lower page time |
 | `lsec_size` | `uint16` | `4096` | OCSSD 1.2: sector size in bytes reported in the geometry, greater than 0 in both versions; data moves at the namespace block size, and OCSSD 2.0 always uses 4096 |
 | `lsecs_per_pg` | `uint8` | `4` | OCSSD: sectors per page, greater than 0 |
@@ -438,9 +486,11 @@ Devices:
 | `kv_index` | `str` | unset | KV: the key index; hash (default) is an open-addressed hash in device DRAM, lsm a PinK-style LSM tree whose unpinned levels cost flash reads on lookup and flash reads and programs on compaction |
 | `kv_lsm_memtable_keys` | `uint32` | `1024` | KV with kv_index=lsm: keys the DRAM memtable holds before it flushes to level 1, 16 to 65536 |
 | `kv_lsm_size_ratio` | `uint32` | `10` | KV with kv_index=lsm: how many times more entries a level holds than the one above, 2 to 64; level i holds memtable keys times ratio^i entries |
+| `kv_lsm_paced` | `bool` | `off` | KV with kv_index=lsm: schedule one overfull level per Store, Delete or kv_gc_idle_ms interval. Off by default for immediate cascades |
 | `kv_lsm_pinned_levels` | `uint32` | `1` | KV with kv_index=lsm: top levels held whole in DRAM, with no flash I/O, 0 to 24 |
 | `kv_pack` | `bool` | `on` | KV: on (default) packs values below a page into shared NAND pages through an open page in controller DRAM; off gives each value whole pages, the model before packing |
 | `kv_max_keys` | `uint32` | `0` | KV: the key limit of each KV namespace, reported as MNK; 0 (default) sizes it from the flash: with kv_pack the 1-byte values it holds, at most 4194303, else the old two index slots per 4 KiB; 1 to 1610612735 sets it, at 85 bytes of hash index DRAM a key |
+| `kv_gc_idle_ms` | `uint32` | `0` | KVSSD: quiet milliseconds before collecting a victim at the free line threshold. Zero keeps collection in the foreground |
 
 ### Generic PCI device properties
 
@@ -463,7 +513,7 @@ QEMU's internal compatibility properties (`x-max-bounce-buffer-size`, `x-pcie-ar
 | Property | Type | Default | Description |
 | --- | --- | --- | --- |
 | `fdp` | `bool` | `off` | Enable Flexible Data Placement in endurance group 1 for controllers that join this subsystem; only bbssd places data by reclaim unit |
-| `fdp.runs` | `size` | `0` | Reclaim unit size in bytes; 0 means 96 MiB, and a bbssd controller accepts only 0 or the size of one superblock of the dies of a reclaim group, which it then uses |
+| `fdp.runs` | `size` | `0` | Reclaim unit size in bytes. BBSSD and CSD accept whole multiples of a reclaim group superblock. Zero selects one superblock there and 96 MiB otherwise |
 | `fdp.nrg` | `uint32` | `1` | Number of FDP reclaim groups, from 1 to 128; with bbssd a group is a set of dies (whole channels, or LUNs of one channel), nrg must divide nchs or be a multiple of it that divides nchs * luns_per_ch, a logical block must be whole NAND pages, and each group must hold the whole namespace |
 | `fdp.nruh` | `uint16` | `0` | Number of FDP reclaim unit handles (placement handles), from 1 to fdp.nru and at most 16366; must be set when fdp=on |
 | `fdp.nru` | `uint64` | `128` | Number of reclaim units in each reclaim group, from fdp.nruh to 65536; bbssd uses at most one per superblock and needs at least 2 * fdp.nruh + 1 of them, and the namespace must fit in the units left once each handle has one open, each Persistently Isolated handle one to collect into, and forced collection its free ones |
@@ -478,19 +528,26 @@ QEMU's internal compatibility properties (`x-max-bounce-buffer-size`, `x-pcie-ar
 
 ## `femu-cxl-ssd`: CXL Type-3 SSD
 
-`-device femu-cxl-ssd` has 28 properties of its own, 12 inherited from `cxl-type3` and 80 QOM properties listed in [runtime-properties.md](runtime-properties.md).
+`-device femu-cxl-ssd` has 35 properties of its own, 12 inherited from `cxl-type3` and 86 QOM properties listed in [runtime-properties.md](runtime-properties.md).
 
 ### Cache
 
 | Property | Type | Default | Description |
 | --- | --- | --- | --- |
+| `checkpoint-in` | `str` | unset | Cold CXL media checkpoint to restore before starting the worker |
+| `live-migration` | `bool` | `off` | Enable RAM pre-copy and CXL state migration on a root port with DER and CCA disabled |
+| `ftl-precopy` | `bool` | `off` | With live-migration and ftl, pre-copy a RAM baseline and transfer only changed FTL chunks at switchover |
 | `cache-pages` | `uint32` | `1024` | Number of 4 KiB pages the device cache holds; 0 sends every access to the media, otherwise at most the media page count and divisible by cache-ways |
 | `cache-policy` | `str` | unset | Cache replacement policy, one of fifo, lifo, clock or s3-fifo; unset is fifo |
+| `adaptive-prefetch` | `bool` | `off` | Learn forward demand-read strides and grow lookahead up to prefetch-degree. Overrides prefetch-stride. Off by default |
 
 ### NAND geometry and timing
 
 | Property | Type | Default | Description |
 | --- | --- | --- | --- |
+| `media-mbps` | `uint32` | `0` | FTL admission bandwidth shared by CXL and NVMe in decimal MB/s. Zero disables shaping |
+| `media-nvme-pct` | `uint32` | `0` | Reserve 1 to 99 percent of media-mbps for NVMe and the remainder for CXL. Zero uses a common queue |
+| `media-borrow` | `bool` | `off` | Allow one request to use an idle peer share until the peer's next available slot. Requires media-nvme-pct |
 | `ftl` | `bool` | `on` | Charge cache misses and write-backs to the FTL and NAND model; off keeps memory behaviour with no media timing and cannot be linked to an NVMe controller |
 | `channels` | `uint32` | `4` | Number of NAND channels, 1 to 4096 |
 | `luns-per-channel` | `uint32` | `4` | NAND LUNs per channel, 1 to 128, with one plane per LUN |
@@ -556,7 +613,7 @@ QEMU's internal compatibility properties (`x-max-bounce-buffer-size`, `x-pcie-ar
 
 These exist only when QEMU runs under qtest (`-accel qtest`) and serve FEMU's own tests. They are not part of the user interface.
 
-- `femu`: `x-backend-size`, `x-cmt-slots`, `x-copy-held`, `x-copy-hold`, `x-cpl-count`, `x-cpl-hold`, `x-csd-pause-stats`, `x-durable-check`, `x-eol-enter`, `x-events-now`, `x-fault-bh-hold`, `x-fault-draw`, `x-fault-held`, `x-fault-hold`, `x-fault-hung`, `x-fault-lie-lost`, `x-fault-log-hold`, `x-fault-parked`, `x-fault-sel`, `x-fault-wbf-aer`, `x-fdp-check`, `x-fdp-ns-mapped`, `x-fdp-slc`, `x-fetch-hold`, `x-flush-check`, `x-ftl-check`, `x-ftl-fail-at`, `x-ftl-hold`, `x-ftl-probe`, `x-ftl-ring-full`, `x-ftl-state`, `x-ftl-trace`, `x-fused-inflight`, `x-fuzz`, `x-fuzz-control`, `x-gc-clock`, `x-gc-frontier`, `x-gc-fw`, `x-gc-hold-us`, `x-gc-idle`, `x-gc-idle-hold`, `x-gc-idle-kick`, `x-gc-idle-latch`, `x-gc-idle-order`, `x-gc-lines`, `x-gc-order`, `x-gc-pass-off`, `x-idle-mw`, `x-lsi`, `x-lsi-state`, `x-maint-idle`, `x-mem-taken`, `x-ns-test`, `x-oc12-clock`, `x-oc12-trace`, `x-ocp-lat-skew-ms`, `x-opal-gkey`, `x-opal-power-cycle`, `x-persist-schema`, `x-place-fail`, `x-place-skip`, `x-plm-after-copy`, `x-plm-dtwwt`, `x-plm-event`, `x-plm-ftl`, `x-plm-gc-us`, `x-plm-hold-cap`, `x-plm-lines`, `x-plm-pace`, `x-precon-break`, `x-query-delay-ms`, `x-rain-check`, `x-rain-fail`, `x-range-waits`, `x-rber-u`, `x-ring-slots`, `x-save-hold`, `x-sdc`, `x-stage-hold-ms`, `x-stream-test`, `x-telemetry-trigger`, `x-tier-check`, `x-tier-fold-stop`, `x-tp-hold`, `x-zone-draining`, `x-zone-held`, `x-zone-lock-hold-ms`, `x-zone-log-changes`, `x-zone-log-hold-ms`, `x-zone-report-hold-ms`, `x-zone-write-hold-ms`
+- `femu`: `x-backend-size`, `x-cmt-slots`, `x-copy-held`, `x-copy-hold`, `x-cpl-count`, `x-cpl-hold`, `x-csd-pause-stats`, `x-durable-check`, `x-eol-enter`, `x-events-now`, `x-fault-bh-hold`, `x-fault-draw`, `x-fault-held`, `x-fault-hold`, `x-fault-hung`, `x-fault-lie-lost`, `x-fault-log-hold`, `x-fault-parked`, `x-fault-sel`, `x-fault-wbf-aer`, `x-fdp-check`, `x-fdp-ns-mapped`, `x-fdp-slc`, `x-fetch-hold`, `x-flush-check`, `x-ftl-check`, `x-ftl-fail-at`, `x-ftl-hold`, `x-ftl-probe`, `x-ftl-ring-full`, `x-ftl-state`, `x-ftl-trace`, `x-fused-inflight`, `x-fuzz`, `x-fuzz-control`, `x-gc-clock`, `x-gc-frontier`, `x-gc-fw`, `x-gc-hold-us`, `x-gc-idle`, `x-gc-idle-hold`, `x-gc-idle-kick`, `x-gc-idle-latch`, `x-gc-idle-order`, `x-gc-lines`, `x-gc-order`, `x-gc-pass-off`, `x-idle-mw`, `x-lsi`, `x-lsi-state`, `x-maint-idle`, `x-mem-taken`, `x-ns-test`, `x-oc12-clock`, `x-oc12-trace`, `x-ocp-lat-skew-ms`, `x-opal-gkey`, `x-opal-power-cycle`, `x-persist-schema`, `x-place-fail`, `x-place-skip`, `x-plm-after-copy`, `x-plm-dtwwt`, `x-plm-event`, `x-plm-ftl`, `x-plm-gc-us`, `x-plm-hold-cap`, `x-plm-lines`, `x-plm-pace`, `x-precon-break`, `x-query-delay-ms`, `x-rain-check`, `x-rain-fail`, `x-range-waits`, `x-rber-u`, `x-replay-clock`, `x-ring-slots`, `x-save-hold`, `x-sdc`, `x-stage-hold-ms`, `x-stream-test`, `x-telemetry-trigger`, `x-tier-check`, `x-tier-fold-stop`, `x-tp-hold`, `x-zone-draining`, `x-zone-held`, `x-zone-lock-hold-ms`, `x-zone-log-changes`, `x-zone-log-hold-ms`, `x-zone-report-hold-ms`, `x-zone-write-hold-ms`
 - `femu-subsys`: `x-fdp-state`, `x-mem-taken`
 - `femu-cxl-ssd`: `test-change-dpa`, `test-fault`, `test-fault-decode`, `test-fault-delivery`, `test-fault-fill`, `test-fault-repeats`, `test-fault-version`, `test-fault-walk`, `test-fill`, `test-fill-race`, `test-ftl-delay`, `test-ftl-fail-at`, `test-ftl-hold`, `test-ftl-holding`, `test-guarded-write`, `test-lock-mutex`, `test-lock-wanted`, `test-map`, `test-media-disabled`, `test-nvme-after-posted`, `test-owner`, `test-posted-done`, `test-prefetch-race`, `test-prefetch-race-end`, `test-protect`, `test-protect-window`, `test-revoke-ahead`, `test-revoke-ahead-keep`, `test-rip`, `test-slot-reservation`, `test-storm`, `test-storm-ns`, `test-storm-served`, `test-storm-stops`, `test-storm-wait`, `test-thread-read`, `test-unprotect`
 

@@ -50,6 +50,7 @@ and what the guest needs. In short:
 | NVMe Computational Programs and Subsystem Local Memory | CSD with `csd_slm_size`, `csd_cp=on` | none | [CP and SLM](features/cp-slm.md) |
 | Flexible Data Placement | BBSSD with `femu-subsys,fdp=on` | `run-blackbox-fdp.sh` | [FDP](features/fdp.md) |
 | One NAND timing file for bbssd and ZNS | `nand_profile` | none | [NAND profiles](features/nand-profiles.md) |
+| SLC, MLC, TLC and QLC in one device | BBSSD with `nand_tiers` and optional `hot_cold_sep` | none | [Mixed physical NAND](features/tiered-nand.md#mixed-physical-nand) |
 | A pSLC cache in front of MLC, TLC or QLC NAND | BBSSD with `nand_cell_type` and `tier_mode=static` | none | [Tiered NAND](features/tiered-nand.md) |
 | Host-selected windows that keep a short read tail (Predictable Latency Mode) | BBSSD with `femu-subsys`, `rrl=on`, `plm=on` | none | [PLM](features/plm.md) |
 | Create and delete namespaces from the guest | NoSSD or BBSSD with `ns_mgmt=on` | none | [Namespace management](features/ns-management-and-pi.md#namespace-management) |

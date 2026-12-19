@@ -311,10 +311,40 @@ static void test_randpop_is_remove_at(void)
     }
 }
 
+static int match_even(void *item, void *arg)
+{
+    return !(get_priority(item) & 1);
+}
+
+static void test_remove_if(void)
+{
+    const pqueue_pri_t priorities[] = { 6, 5, 2, 9, 4, 1, 8, 7, 3 };
+    TestNode nodes[G_N_ELEMENTS(priorities)];
+    pqueue_t *q = queue_new(nodes, priorities, G_N_ELEMENTS(priorities));
+
+    pqueue_remove_if(q, match_even, NULL);
+    g_assert_cmpuint(pqueue_size(q), ==, 5);
+    g_assert_true(pqueue_is_valid(q));
+    for (size_t i = 0; i < G_N_ELEMENTS(nodes); i++) {
+        if (priorities[i] & 1) {
+            g_assert_true(q->d[nodes[i].position] == &nodes[i]);
+        } else {
+            g_assert_cmpuint(nodes[i].position, ==, 0);
+        }
+    }
+    pqueue_remove_if(q, NULL, NULL);
+    g_assert_cmpuint(pqueue_size(q), ==, 0);
+    for (size_t i = 0; i < G_N_ELEMENTS(nodes); i++) {
+        g_assert_cmpuint(nodes[i].position, ==, 0);
+    }
+    pqueue_free(q);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
 
+    g_test_add_func("/femu/pqueue/remove-if", test_remove_if);
     g_test_add_func("/femu/pqueue/pop-order", test_pop_order);
     g_test_add_func("/femu/pqueue/change-preupdated-priority",
                     test_change_preupdated_priority);

@@ -57,6 +57,12 @@ typedef struct FemuCxlRange {
     uint64_t last;
 } FemuCxlRange;
 
+typedef struct FemuCxlReadStream {
+    uint64_t last_plus_one; /* zero until the first demand read */
+    uint32_t step;
+    uint32_t depth;
+} FemuCxlReadStream;
+
 struct FemuCxlMedia {
     /* The device, for references that bottom halves hold. */
     Object *owner;
@@ -67,6 +73,8 @@ struct FemuCxlMedia {
     uint32_t cache_pages;
     uint32_t cache_ways;
     char *cache_policy;
+    bool adaptive_prefetch;
+    FemuCxlReadStream stream;
     uint32_t prefetch_degree;
     uint32_t prefetch_stride;
     uint64_t prefetch_inserts;
@@ -93,6 +101,19 @@ struct FemuCxlMedia {
     uint64_t control_command;
     bool tracing;
     uint64_t snapshot[8];
+    bool live_migration;
+    bool ftl_precopy;
+    MemoryRegion *migration_ram;
+    MemoryRegion *migration_map;
+    Error *migration_blocker;
+    char *checkpoint_in;
+    /* Under the FTL lock. Lane 0 serves both unless a split is set. */
+    uint32_t media_mbps;
+    uint32_t media_nvme_pct;
+    bool media_borrow;
+    uint64_t media_ready[2];
+    uint64_t qos_ns[2];     /* atomic snapshots, CXL then NVMe */
+    uint64_t qos_bytes[2];
     bool ftl;
     /* qtest: the FTL allocation that fails; 0 is off */
     uint32_t test_ftl_fail_at;
@@ -261,6 +282,9 @@ struct FemuCxlMedia {
     /* A linked NVMe controller and its namespace; BQL and CXL lock. */
     FemuCtrl *nvme;
     NvmeNamespace *nvme_ns;
+    /* Written 512-byte sectors while no NVMe namespace is attached. */
+    unsigned long *unlinked_written;
+    uint64_t nvme_link_blocks;
     Error *nvme_blocker;
     /*
      * The NVMe FTL thread appends what its writes replaced under @lock,
@@ -270,6 +294,7 @@ struct FemuCxlMedia {
      * the NVMe completions wait for.
      */
     GArray *nvme_ranges;
+    GArray *nvme_spare; /* emptied batch, owned by the main loop */
     uint64_t nvme_taken;
     uint64_t nvme_done;
     QEMUBH *nvme_bh;
@@ -417,6 +442,7 @@ void femu_cxl_enter_access(FemuCxlMedia *s);
 void femu_cxl_leave_access(FemuCxlMedia *s);
 void femu_cxl_release_later(FemuCxlMedia *s);
 void femu_cxl_delay(uint64_t ns);
+bool femu_cxl_drain_for_migration(FemuCxlMedia *s);
 bool femu_cxl_media(FemuCxlOp *op, uint64_t lpn, bool write);
 bool femu_cxl_evict(void *opaque, FemuCxlEntry *e);
 MemTxResult femu_cxl_access(FemuCxlMedia *s, uint64_t hpa, uint64_t dpa,

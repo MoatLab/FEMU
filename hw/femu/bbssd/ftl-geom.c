@@ -259,6 +259,19 @@ uint64_t bb_eol_reserve_lines(FemuCtrl *n)
     return DIV_ROUND_UP(pages, line);
 }
 
+/* Capacity validation rejects fractional and oversized units. */
+uint32_t bb_fdp_lines_per_ru(FemuCtrl *n)
+{
+    const BbCtrlParams *p = &n->bb_params;
+    uint64_t runs = n->subsys->params.fdp.runs;
+    uint64_t bytes = (uint64_t)p->nchs * p->luns_per_ch * p->pls_per_lun *
+                     p->pgs_per_blk * p->secs_per_pg * p->secsz /
+                     MAX(n->subsys->endgrp.fdp.nrg, 1);
+    uint64_t lines = bytes ? runs / bytes : 0;
+
+    return lines && lines <= p->blks_per_pl ? lines : 1;
+}
+
 /*
  * Under FDP, the units the admitted writes may fill: the credit cap is this
  * many units of pages. Each reclaim group holds this many erased units plus
@@ -281,6 +294,7 @@ uint64_t bb_fdp_eol_units(FemuCtrl *n)
     if (!unit) {
         return 0;
     }
+    unit *= bb_fdp_lines_per_ru(n);
     return DIV_ROUND_UP(DIV_ROUND_UP(femu_eol_max_bytes(n), page) + 1, unit);
 }
 
@@ -382,6 +396,7 @@ void bb_fdp_gc_levels(FemuCtrl *n, NvmeNamespace *ns, uint64_t units,
     int64_t user = 0;
     int64_t hi = 0;
 
+    unit *= bb_fdp_lines_per_ru(n);
     if (page && unit) {
         user = DIV_ROUND_UP(DIV_ROUND_UP(bb_ftl_bytes(n, ns), page), unit);
     }
@@ -427,6 +442,14 @@ int bb_pd_wl_pages(FemuCtrl *n)
 {
     const BbCtrlParams *p = &n->bb_params;
 
+    /* Validate the edge region against the fewest wordlines per block. */
+    if (p->nand_tiers) {
+        for (int ft = QLC; ft >= SLC; ft--) {
+            if (p->tier_lines[ft]) {
+                return ft;
+            }
+        }
+    }
     if (n->nand_cell_type >= SLC && n->nand_cell_type <= QLC) {
         return n->nand_cell_type;
     }
@@ -530,11 +553,13 @@ int bb_check_geometry(FemuCtrl *n, Error **errp)
     /* the other FDP strategy numbers fall back to greedy or never collect */
     if (p->gc_strategy != GC_GLOBAL_GREEDY && p->gc_strategy != GC_GLOBAL_CB &&
         p->gc_strategy != GC_GLOBAL_RAND &&
-        p->gc_strategy != GC_NOISY_RUH_CUSTOM) {
+        p->gc_strategy != GC_NOISY_RUH_CUSTOM &&
+        p->gc_strategy != GC_PLACEMENT) {
         error_setg(errp, "FEMU bbssd: gc_strategy must be %d (greedy), %d "
-                   "(cost-benefit), %d (random) or %d (per-handle)",
+                   "(cost-benefit), %d (random), %d (per-handle) "
+                   "or %d (placement)",
                    GC_GLOBAL_GREEDY, GC_GLOBAL_CB, GC_GLOBAL_RAND,
-                   GC_NOISY_RUH_CUSTOM);
+                   GC_NOISY_RUH_CUSTOM, GC_PLACEMENT);
         return -1;
     }
 
@@ -753,6 +778,10 @@ int bb_check_geometry(FemuCtrl *n, Error **errp)
      * runs on one controller's FTL thread, so not on shared namespaces. A
      * power cut does not undo the programs it booked, so not with power_loss.
      */
+    if (p->buffer_adaptive && !p->buffer_low_pcent) {
+        error_setg(errp, "FEMU bbssd: buffer_adaptive needs buffer_low_pcent");
+        return -1;
+    }
     if (p->buffer_low_pcent &&
         (p->buffer_size <= 0 || p->buffer_low_pcent < 0 ||
          p->buffer_low_pcent >= p->buffer_thres_pcent ||
@@ -891,17 +920,20 @@ void ssd_init_params(struct ssdparams *spp, FemuCtrl *n)
     /* DRAM write buffer */
     spp->buffer_size = n->bb_params.buffer_size;
     spp->buffer_thres_pcent = n->bb_params.buffer_thres_pcent / 100.0;
+    spp->buffer_adaptive = n->bb_params.buffer_adaptive;
     spp->buffer_low_pcent = n->bb_params.buffer_low_pcent / 100.0;
     spp->iu_pages = MAX(n->bb_params.iu_pages, 1);
     spp->l2p_dram_ns = n->bb_params.l2p_dram_ns;
     spp->dram_hit_ns = n->bb_params.dram_hit_ns;
     spp->fw_gc_page_ns = n->bb_params.fw_gc_page_ns;
+    spp->hot_window_lines = n->bb_params.hot_window_lines;
     spp->hot_cold_sep = n->bb_params.hot_cold_sep;
     spp->gc_frontier = n->bb_params.gc_frontier;
     spp->read_reclaim_limit = n->bb_params.read_reclaim_limit;
     spp->retention_limit_sec = n->bb_params.retention_limit_sec;
     spp->age_scale = n->bb_params.age_scale;
     spp->wl_spread = n->bb_params.wl_spread;
+    spp->gc_adaptive = n->bb_params.gc_adaptive;
     spp->gc_pace = n->bb_params.gc_pace;
     spp->gc_copyback = n->bb_params.gc_copyback;
     spp->gc_erase_order = n->bb_params.gc_erase_order;
@@ -921,6 +953,9 @@ void ssd_init_params(struct ssdparams *spp, FemuCtrl *n)
     spp->rr_gain = n->bb_params.rr_gain;
     spp->rr_floor_pct = n->bb_params.rr_floor_pct;
     spp->rr_soft_senses = n->bb_params.rr_soft_senses;
+    spp->rr_set_ns = n->bb_params.rr_set_ns;
+    spp->ecc_hard_cw_ns = n->bb_params.ecc_hard_cw_ns;
+    spp->ecc_soft_cw_ns = n->bb_params.ecc_soft_cw_ns;
     spp->rr_soft_ns = n->bb_params.rr_soft_ns;
     spp->pd_open_read_limit = n->bb_params.pd_open_read_limit;
     spp->pd_open_close_sec = n->bb_params.pd_open_close_sec;

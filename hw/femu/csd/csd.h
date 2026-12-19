@@ -163,6 +163,8 @@ typedef struct QEMU_PACKED NvmeCsdDeallocAfdmCmd {
     uint32_t    rsvd11[5];
 } NvmeCsdDeallocAfdmCmd;
 
+uint64_t csd_ftl_nvm_to_afdm(FemuCtrl *n, NvmeRequest *req);
+
 typedef struct QEMU_PACKED NvmeCsdNvmToAfdmCmd {
     uint8_t     opcode;
     uint8_t     flags;

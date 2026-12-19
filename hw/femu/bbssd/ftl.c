@@ -1,5 +1,7 @@
 #include "ftl.h"
 #include "ftl-internal.h"
+#include "../femu-writes.h"
+#include "../csd/csd.h"
 
 
 
@@ -52,7 +54,8 @@ static void ssd_init_wear(struct ssd *ssd, FemuCtrl *n, NvmeNamespace *ns)
     if (ssd->eol_ro_mode && n->subsys && n->subsys->params.fdp.enabled) {
         /* each reclaim group holds the reserve; the cap is in its units */
         ssd->eol_cap = bb_fdp_eol_units(n) * (spp->pgs_per_line /
-                       MAX(n->subsys->endgrp.fdp.nrg, 1));
+                       MAX(n->subsys->endgrp.fdp.nrg, 1)) *
+                       bb_fdp_lines_per_ru(n);
         ssd->fdp_eol_reserve = bb_fdp_eol_reserve(n);
     }
     ssd->eol_word = 0;
@@ -112,13 +115,15 @@ static void ssd_init_wear(struct ssd *ssd, FemuCtrl *n, NvmeNamespace *ns)
      */
     if (n->subsys && n->subsys->params.fdp.enabled) {
         NvmeEnduranceGroup *endgrp = &n->subsys->endgrp;
-        uint64_t pool = endgrp->fdp.nru ?
-                        MIN((uint64_t)spp->tt_lines, endgrp->fdp.nru) :
-                        (uint64_t)spp->tt_lines;
-        uint64_t unit = spp->pgs_per_line / MAX(endgrp->fdp.nrg, 1);
+        uint32_t lines = bb_fdp_lines_per_ru(n);
+        uint64_t pool = (spp->tt_lines - ssd->spare_lines) / lines;
+        uint64_t unit = spp->pgs_per_line / MAX(endgrp->fdp.nrg, 1) * lines;
         uint64_t pages = DIV_ROUND_UP(bb_ftl_bytes(n, ns),
                                       (uint64_t)spp->secsz * spp->secs_per_pg);
 
+        if (endgrp->fdp.nru) {
+            pool = MIN(pool, endgrp->fdp.nru);
+        }
         ssd->wear_floor_lines = DIV_ROUND_UP(pages, unit) +
                                 bb_fdp_reserve_units(n, ns, pool) + 1;
         return;
@@ -334,7 +339,7 @@ void ssd_release(struct ssd *ssd, FemuMemCat cat, void *p, uint64_t nmemb,
  * MCL_FUTURE and no MCL_ONFAULT (-overcommit mem-lock=on) the kernel fills
  * the whole mapping at mmap() time, so the saving is lost there.
  */
-#define SSD_LAZY_MIN (1 * MiB)
+
 
 /*
  * ssd_alloc_lazy - ssd_alloc() for a large table of zero bytes that the
@@ -361,6 +366,11 @@ void *ssd_alloc_lazy(struct ssd *ssd, FemuMemCat cat, uint64_t nmemb,
     }
     p = mmap(NULL, bytes, PROT_READ | PROT_WRITE,
              MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (p != MAP_FAILED && ssd->n && ssd->n->numa_local_memory &&
+        !backend_bind_node(p, bytes, ssd->n->io_numa_node)) {
+        munmap(p, bytes);
+        p = MAP_FAILED;
+    }
     if (p == MAP_FAILED) {
         ssd_give(ssd, bytes);
         ssd->alloc_fail = what;
@@ -495,16 +505,24 @@ static bool ssd_wait_init(struct ssd *ssd, FemuCtrl *n, NvmeNamespace *ns,
                           Error **errp)
 {
     const char *why = ssd_wait_unsupported(ssd, n, ns);
+    uint64_t bytes = nand_media_owner_bytes(&ssd->media);
 
     if (why) {
         error_setg(errp, "io_causes is not supported with %s", why);
         return false;
     }
+    if (!ssd_take(ssd, bytes, "io_causes owner table")) {
+        femu_mem_budget_error(&n->budget, errp);
+        return false;
+    }
     if (nand_media_track(&ssd->media)) {
+        ssd_give(ssd, bytes);
         error_setg(errp, "FEMU: the host has no memory for the io_causes "
                    "owner table");
         return false;
     }
+    ssd_mem_hold(ssd, &ssd->mem_held.media, FEMU_MEM_MEDIA,
+                 nand_media_bytes(&ssd->media));
     ssd->wc_on = true;
     return true;
 }
@@ -670,6 +688,19 @@ bool ssd_init(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
     ssd->total_erases = 0;
     ssd->rated_pe_cycles = n->pe_cycles_rated ? n->pe_cycles_rated :
                            get_rated_pe_cycles(n->nand_cell_type);
+    ssd->tier_pe_total = 0;
+    ssd->mixed_nand = n->bb_params.nand_tiers != NULL;
+    if (ssd->mixed_nand) {
+        uint64_t planes = spp->tt_blks / spp->blks_per_pl;
+
+        for (int ft = SLC; ft <= QLC; ft++) {
+            uint32_t cycles = n->pe_cycles_rated ?
+                              n->pe_cycles_rated : get_rated_pe_cycles(ft);
+
+            ssd->tier_pe_total += planes * n->bb_params.tier_lines[ft] *
+                                  cycles;
+        }
+    }
     ssd_init_wear(ssd, n, ns);
 
     /* the pSLC tier, before the media layer takes its timing row */
@@ -713,11 +744,6 @@ bool ssd_init(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
         ftl_tier_take_lines(ssd);
     }
 
-    /*
-     * L2P mapping scheme: "page" (default, full DRAM L2P, bit-identical) vs "dftl"
-     * (demand-cached L2P via the CMT). The CMT turns on when dftl is named or
-     * mapping_cache_mb is set; a named dftl with no explicit size gets 4 MB.
-     */
     ssd->mapping = femu_mapping_scheme_lookup(n->bb_params.mapping_scheme);
     /* schemes that keep private state allocate it here; page/dftl keep it NULL */
     ssd->map_priv = NULL;
@@ -728,10 +754,15 @@ bool ssd_init(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
     if (femu_mapping_scheme_uses_cmt(ssd->mapping) && map_cache_mb == 0) {
         map_cache_mb = 4; /* default dftl cache when no explicit size given */
     }
-    /* the CMT is a dftl-only cost model: never charge it under the page scheme,
-     * even if mapping_cache_mb was set */
-    if (!cmt_init(ssd, femu_mapping_scheme_uses_cmt(ssd->mapping) ?
-                  map_cache_mb : 0)) {
+    /*
+     * An explicit cache size models demand paging of hybrid log mappings.
+     * Hybrid keeps its own block allocator. Only DFTL owns physical TPs.
+     */
+    if (!femu_mapping_scheme_uses_cmt(ssd->mapping) &&
+        ssd->mapping != &femu_mapping_hybrid_ops) {
+        map_cache_mb = 0;
+    }
+    if (!cmt_init(ssd, map_cache_mb)) {
         return ssd_init_fail(ssd, errp);
     }
     /*
@@ -778,6 +809,22 @@ bool ssd_init(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
         if (!femu_fdp_ssd_init_ru_handles(n, ssd)) {
             return ssd_init_fail(ssd, errp);
         }
+    }
+
+    /* The FTL thread collects one victim at a time, in one group. */
+    if (spp->gc_copyback) {
+        ssd->copyback_slots = ssd->fdp_enabled ?
+            ssd->rg_dies * spp->pls_per_lun * spp->lines_per_ru :
+            spp->blks_per_line;
+        ssd->copyback_next = ssd_alloc(ssd, FEMU_MEM_MEDIA,
+                                        ssd->copyback_slots, sizeof(int),
+                                        "copyback cursors");
+        if (!ssd->copyback_next) {
+            return ssd_init_fail(ssd, errp);
+        }
+    }
+
+    if (ssd->fdp_enabled) {
         /* the last step that can fail is done: now the subsystem sees it */
         femu_fdp_ssd_publish(n, ssd);
         femu_fdp_ssd_mem_charge(ssd);
@@ -816,15 +863,12 @@ bool ssd_init(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
 uint32_t ssd_waf_x1000(struct ssd *ssd)
 {
     uint64_t host = ssd->host_write_pages;
-    uint64_t total = ssd->nand_write_pages + ssd->gc_write_pages +
-                     ssd->map_write_pages + ssd->pd_pad_pages +
-                     ssd->parity_pages;
+    __uint128_t total = femu_media_pages(ssd->nand_write_pages,
+                                         ssd->gc_write_pages,
+                                         ssd->map_write_pages,
+                                         ssd->pd_pad_pages, ssd->parity_pages);
 
-    if (host == 0) {
-        return 1000;
-    }
-
-    return (uint32_t)((total * 1000ull) / host);
+    return host ? femu_waf_milli32(total, host) : 1000;
 }
 
 /* struct ssd is opaque outside the FTL, so the raw counters need accessors */
@@ -1127,7 +1171,7 @@ static uint64_t ssd_copy(FemuCtrl *n, struct ssd *ssd, NvmeRequest *req)
     req->nlb = dnlb;
     req->stime = stime + rlat;
     if (ssd->fdp_enabled) {
-        wlat = nvme_do_write_fdp(n, req, dslba, dnlb);
+        wlat = ssd_write_fdp(ssd, req);
     } else {
         wlat = ssd_write(ssd, req);
     }
@@ -1376,21 +1420,20 @@ uint64_t ssd_max_block_reads(struct ssd *ssd)
     uint64_t most = 0;
     int ch, lun, pl, blk;
 
-    ssd_wear_lock(ssd);
+    /* Live log reads sample each block once. The layout stays fixed. */
     for (ch = 0; ch < spp->nchs; ch++) {
         for (lun = 0; lun < spp->luns_per_ch; lun++) {
             for (pl = 0; pl < spp->pls_per_lun; pl++) {
                 struct nand_plane *plane = &ssd->ch[ch].lun[lun].pl[pl];
 
                 for (blk = 0; blk < spp->blks_per_pl; blk++) {
-                    if (plane->blk[blk].read_cnt > most) {
-                        most = plane->blk[blk].read_cnt;
-                    }
+                    uint64_t reads = qatomic_read(&plane->blk[blk].read_cnt);
+
+                    most = MAX(most, reads);
                 }
             }
         }
     }
-    ssd_wear_unlock(ssd);
 
     return most;
 }
@@ -1421,6 +1464,10 @@ uint8_t ssd_percentage_used(struct ssd *ssd)
     if (ssd->wear_on) {
         pct = ssd->total_erases * 100ull / ssd->wear_pe_total;
         return pct > 255 ? 255 : (uint8_t)pct;
+    }
+    if (ssd->tier_pe_total) {
+        pct = ssd->total_erases * 100ull / ssd->tier_pe_total;
+        return MIN(pct, 255);
     }
     if (!ssd->rated_pe_cycles || spp->tt_blks <= 0) {
         return 0;
@@ -1530,33 +1577,28 @@ uint8_t ssd_available_spare(struct ssd *ssd)
     return MIN(rain, bad_pct >= 100 ? 0 : (uint8_t)(100 - bad_pct));
 }
 
-void ssd_wear_health(struct ssd *ssd, FemuWearHealth *h)
+void ssd_wear_health(struct ssd *ssd, FemuWearHealth *h, bool need_spare)
 {
     memset(h, 0, sizeof(*h));
-    /* a failed die stays failed: the media is less reliable from then on */
-    h->die_failed = ssd->sp.rain_parity && ssd->sp.rain_nfail > 0;
-    if (!ssd->wear_on) {
-        /* rain_read_only: a die failure can end the life of the media */
-        if (ssd->eol_ro_mode) {
-            qemu_mutex_lock(&ssd->wear_lock);
-            h->media_ro = ssd->media_ro;
-            qemu_mutex_unlock(&ssd->wear_lock);
-        }
-        /*
-         * After the bit: media_ro never clears, so a set bit means the
-         * spare reads 0 here too.
-         */
-        h->spare = ssd_available_spare(ssd);
+    if (!ssd->wear_on && !need_spare) {
         return;
     }
-    qemu_mutex_lock(&ssd->wear_lock);
-    h->spare = ssd_spare_locked(ssd);
+
+    ssd_wear_lock(ssd);
+    /* Spare may walk every plane or FDP group. Counter logs omit it. */
+    if (need_spare) {
+        h->spare = ssd->wear_on ? ssd_spare_locked(ssd) :
+                   ssd_available_spare(ssd);
+    }
+    h->die_failed = ssd->sp.rain_parity && ssd->sp.rain_nfail > 0;
     h->media_ro = ssd->media_ro;
-    h->overworn = ssd->overworn_blocks;
-    h->grown_bad = ssd->grown_bad_blocks;
-    h->erase_fails = ssd->erase_fails;
-    h->retired = ssd->lm.retired_line_cnt;
-    qemu_mutex_unlock(&ssd->wear_lock);
+    if (ssd->wear_on) {
+        h->overworn = ssd->overworn_blocks;
+        h->grown_bad = ssd->grown_bad_blocks;
+        h->erase_fails = ssd->erase_fails;
+        h->retired = ssd->lm.retired_line_cnt;
+    }
+    ssd_wear_unlock(ssd);
 }
 
 
@@ -1675,9 +1717,8 @@ uint64_t bb_ftl_process_req(FemuCtrl *n, NvmeNamespace *ns, NvmeRequest *req)
     /*
      * A request that already failed validation in the I/O layer is only routed
      * through the FTL ring so the poller completes it with its carried error
-     * status. It must not run any opcode handler: req->slba and req->nlb may be
-     * stale (the I/O layer returns before setting them) and ssd_read/ssd_write
-     * would then touch unrelated mapping state and overwrite the error. Leave
+     * status. Running an opcode handler without a validated range could
+     * touch unrelated mapping state and overwrite the error. Leave
      * latency at zero and let the poller post the carried status.
      */
     if (req->status != NVME_SUCCESS && !nvme_req_media_checked(req)) {
@@ -1790,7 +1831,7 @@ uint64_t bb_ftl_process_req(FemuCtrl *n, NvmeNamespace *ns, NvmeRequest *req)
         break;
     case NVME_CMD_WRITE:
         if (ssd->fdp_enabled) {
-            lat = nvme_do_write_fdp(n, req, req->slba, req->nlb);
+            lat = ssd_write_fdp(ssd, req);
         } else {
             lat = ssd_write(ssd, req);
             ssd_wait_take(ssd, req);
@@ -1800,6 +1841,11 @@ uint64_t bb_ftl_process_req(FemuCtrl *n, NvmeNamespace *ns, NvmeRequest *req)
             (++ssd->err_write_counter % ssd->err_write_fail_period) == 0) {
             req->status = NVME_WRITE_FAULT;
             ssd->err_write_injected++;
+        }
+        break;
+    case NVME_CMD_CSD_NVM_TO_AFDM:
+        if (NS_CSD(ns)) {
+            lat = csd_ftl_nvm_to_afdm(n, req);
         }
         break;
     case NVME_CMD_COPY:
@@ -1855,10 +1901,10 @@ uint64_t bb_ftl_process_req(FemuCtrl *n, NvmeNamespace *ns, NvmeRequest *req)
         }
         break;
     case NVME_CMD_DSM:
-        if (ssd->fdp_enabled) {
-            lat = ssd_trim_fdp_style(n, req, req->slba, req->nlb);
-        } else if (req->dsm_ranges && req->dsm_nr_ranges > 0) {
-            lat = ssd_trim(ssd, req);
+        /* A DSM hint has no deallocation list, even in FDP reset mode. */
+        if (req->dsm_ranges && req->dsm_nr_ranges > 0) {
+            lat = ssd->fdp_enabled ? ssd_trim_fdp_style(n, req) :
+                                     ssd_trim(ssd, req);
         }
         break;
     default:
@@ -1994,9 +2040,16 @@ void ssd_free(struct ssd *ssd)
     cmt_destroy(ssd);
     ftl_tier_free(ssd);
     ssd_free_lines(ssd);
+    ssd_release(ssd, FEMU_MEM_MEDIA, ssd->copyback_next, ssd->copyback_slots,
+                sizeof(int));
+    ssd->copyback_next = NULL;
     g_clear_pointer(&ssd->plm_pace_cur, g_free);
     ssd_free_write_buffer(ssd);
 
+    ssd_release(ssd, FEMU_MEM_MAPPING, ssd->map_live, 2 * ssd->map_leaves,
+                sizeof(*ssd->map_live));
+    ssd->map_live = NULL;
+    ssd->map_leaves = 0;
     ssd_release_lazy(ssd, FEMU_MEM_MAPPING, ssd->rmap, spp->tt_pgs,
                      sizeof(uint64_t));
     ssd->rmap = NULL;

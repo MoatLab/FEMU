@@ -9,41 +9,21 @@
 #include "qemu/osdep.h"
 #include "ftl.h"
 #include "ftl-internal.h"
+#include "ftl-cache-index.h"
 
-/* Open-address hash over the rcache slot array: find the slot holding lpn, or -1. */
-static int32_t rcache_lookup(struct ssd *ssd, uint64_t lpn)
+static uint64_t rcache_key(const void *slots, uint32_t slot)
 {
-    uint32_t h = (lpn * 2654435761u) % ssd->rcache.hash_sz;
-    for (uint32_t probe = 0; probe < ssd->rcache.hash_sz; probe++) {
-        int32_t slot = ssd->rcache.hash[h];
-        if (slot < 0) {
-            return -1; /* empty bucket -> not present */
-        }
-        if (ssd->rcache.slots[slot].valid &&
-            ssd->rcache.slots[slot].lpn == lpn) {
-            return slot;
-        }
-        h = (h + 1) % ssd->rcache.hash_sz;
-    }
-    return -1;
+    return ((const struct rcache_slot *)slots)[slot].lpn;
 }
 
-/* Rebuild the open-address hash from current slot contents (after an eviction). */
-static void rcache_rehash(struct ssd *ssd)
+static inline FtlCacheIndex rcache_index(struct ssd *ssd)
 {
-    for (uint32_t i = 0; i < ssd->rcache.hash_sz; i++) {
-        ssd->rcache.hash[i] = -1;
-    }
-    for (uint32_t s = 0; s < ssd->rcache.capacity; s++) {
-        if (!ssd->rcache.slots[s].valid) {
-            continue;
-        }
-        uint32_t h = (ssd->rcache.slots[s].lpn * 2654435761u) % ssd->rcache.hash_sz;
-        while (ssd->rcache.hash[h] >= 0) {
-            h = (h + 1) % ssd->rcache.hash_sz;
-        }
-        ssd->rcache.hash[h] = s;
-    }
+    return (FtlCacheIndex) {
+        .hash = ssd->rcache.hash,
+        .size = ssd->rcache.hash_sz,
+        .slots = ssd->rcache.slots,
+        .key = rcache_key,
+    };
 }
 
 /* Pick a victim slot by CLOCK (second chance) and return its index. */
@@ -51,7 +31,7 @@ static uint32_t rcache_clock_evict(struct ssd *ssd)
 {
     for (;;) {
         uint32_t s = ssd->rcache.hand;
-        ssd->rcache.hand = (ssd->rcache.hand + 1) % ssd->rcache.capacity;
+        ssd->rcache.hand = cache_next(s, ssd->rcache.capacity);
         if (!ssd->rcache.slots[s].valid) {
             return s;
         }
@@ -75,72 +55,59 @@ static uint32_t rcache_random_evict(struct ssd *ssd)
 }
 
 /*
- * True LRU: evict the slot with the smallest last_used tick (least recently
- * accessed). O(capacity) scan -- exact recency, the reference point CLOCK
- * approximates cheaply.
+ * LRU uses the protected ring alone. The 2Q variant inserts cold pages
+ * into the other ring and promotes on a hit. Each head is the oldest
+ * slot and its predecessor is the most recent one.
  */
-static uint32_t rcache_lru_evict(struct ssd *ssd)
+static void rcache_unlink(struct ssd *ssd, int32_t slot)
 {
-    uint32_t victim = 0;
-    uint64_t oldest = (uint64_t)-1;
+    struct rcache_slot *slots = ssd->rcache.slots;
+    struct rcache_slot *v = &slots[slot];
+    int32_t *head = &ssd->rcache.oldest[v->ref];
 
-    for (uint32_t s = 0; s < ssd->rcache.capacity; s++) {
-        if (!ssd->rcache.slots[s].valid) {
-            return s;
-        }
-        if (ssd->rcache.slots[s].last_used < oldest) {
-            oldest = ssd->rcache.slots[s].last_used;
-            victim = s;
-        }
+    if (v->next == slot) {
+        *head = -1;
+        return;
     }
-    return victim;
+    slots[v->prev].next = v->next;
+    slots[v->next].prev = v->prev;
+    if (*head == slot) {
+        *head = v->next;
+    }
 }
 
-/*
- * Scan-resistant 2Q-style eviction. The `ref` bit acts as a "protected" flag: a
- * page is inserted unprotected (ref=false, seen once) and only promoted to
- * protected (ref=true) on a second access (a real hit). Eviction prefers the LRU
- * among unprotected slots -- so scan traffic (touched once, never re-referenced)
- * is reclaimed before re-referenced pages, defeating the looping-scan pathology
- * that sinks LRU/CLOCK. Falls back to LRU among protected slots if every slot is
- * protected.
- */
-static uint32_t rcache_2q_evict(struct ssd *ssd)
+static void rcache_append(struct ssd *ssd, int32_t slot)
 {
-    uint32_t victim = 0;
-    uint64_t oldest_unprot = (uint64_t)-1, oldest_any = (uint64_t)-1;
-    int unprot_victim = -1;
+    struct rcache_slot *slots = ssd->rcache.slots;
+    struct rcache_slot *v = &slots[slot];
+    int32_t *head = &ssd->rcache.oldest[v->ref];
 
-    for (uint32_t s = 0; s < ssd->rcache.capacity; s++) {
-        if (!ssd->rcache.slots[s].valid) {
-            return s;
-        }
-        if (ssd->rcache.slots[s].last_used < oldest_any) {
-            oldest_any = ssd->rcache.slots[s].last_used;
-            victim = s;
-        }
-        if (!ssd->rcache.slots[s].ref &&
-            ssd->rcache.slots[s].last_used < oldest_unprot) {
-            oldest_unprot = ssd->rcache.slots[s].last_used;
-            unprot_victim = (int)s;
-        }
+    if (*head < 0) {
+        *head = v->prev = v->next = slot;
+        return;
     }
-    return (unprot_victim >= 0) ? (uint32_t)unprot_victim : victim;
+    v->next = *head;
+    v->prev = slots[*head].prev;
+    slots[v->prev].next = slot;
+    slots[*head].prev = slot;
 }
 
-/* Eviction-policy dispatch: 0 = CLOCK (default), 1 = random, 2 = LRU, 3 = 2Q. */
 static uint32_t rcache_evict(struct ssd *ssd)
 {
+    int32_t victim;
+
+    if (ssd->rcache.evict_policy == 0) {
+        return rcache_clock_evict(ssd);
+    }
     if (ssd->rcache.evict_policy == 1) {
         return rcache_random_evict(ssd);
     }
-    if (ssd->rcache.evict_policy == 2) {
-        return rcache_lru_evict(ssd);
+    victim = ssd->rcache.oldest[0];
+    if (victim < 0) {
+        victim = ssd->rcache.oldest[1];
     }
-    if (ssd->rcache.evict_policy == 3) {
-        return rcache_2q_evict(ssd);
-    }
-    return rcache_clock_evict(ssd);
+    rcache_unlink(ssd, victim);
+    return victim;
 }
 
 /*
@@ -155,99 +122,72 @@ uint64_t rcache_touch(struct ssd *ssd, uint64_t lpn)
         return 0;
     }
 
-    int32_t slot = rcache_lookup(ssd, lpn);
+    FtlCacheIndex idx = rcache_index(ssd);
+    uint32_t bucket = cache_probe(idx, lpn);
+    int32_t slot = idx.hash[bucket];
+    uint32_t victim;
+
     if (slot >= 0) {
-        ssd->rcache.slots[slot].ref = true;
-        ssd->rcache.slots[slot].last_used = ++ssd->rcache.tick;
+        struct rcache_slot *v = &ssd->rcache.slots[slot];
+
+        if (ssd->rcache.evict_policy >= 2) {
+            if (!v->ref || v->next != ssd->rcache.oldest[1]) {
+                rcache_unlink(ssd, slot);
+                v->ref = true;
+                rcache_append(ssd, slot);
+            }
+        } else {
+            v->ref = true;
+        }
         ssd->rcache.hits++;
         return ssd->rcache.hit_lat;
     }
 
     ssd->rcache.misses++;
-    uint32_t victim;
-    if (ssd->rcache.used < ssd->rcache.capacity) {
+    if (ssd->rcache.free_head >= 0) {
+        victim = ssd->rcache.free_head;
+        ssd->rcache.free_head = ssd->rcache.slots[victim].next;
+    } else if (ssd->rcache.used < ssd->rcache.capacity) {
         victim = ssd->rcache.used++;
-        ssd->rcache.slots[victim].valid = true;
-        ssd->rcache.slots[victim].lpn = lpn;
-        /*
-         * 2Q (policy 3): new pages enter unprotected (probation), promoted on a
-         * second hit. Other policies keep ref=true on insert (unchanged behavior).
-         */
-        ssd->rcache.slots[victim].ref = (ssd->rcache.evict_policy != 3);
-        ssd->rcache.slots[victim].last_used = ++ssd->rcache.tick;
-        uint32_t h = (lpn * 2654435761u) % ssd->rcache.hash_sz;
-        while (ssd->rcache.hash[h] >= 0) {
-            h = (h + 1) % ssd->rcache.hash_sz;
-        }
-        ssd->rcache.hash[h] = victim;
     } else {
         victim = rcache_evict(ssd);
-        /*
-         * The victim may be a slot that a prior rcache_invalidate() marked dead
-         * (valid=false, left in the used prefix); revive it so the insert stays
-         * visible to rcache_rehash() and later lookups.
-         */
-        ssd->rcache.slots[victim].valid = true;
-        ssd->rcache.slots[victim].lpn = lpn;
-        ssd->rcache.slots[victim].ref = (ssd->rcache.evict_policy != 3);
-        ssd->rcache.slots[victim].last_used = ++ssd->rcache.tick;
-        rcache_rehash(ssd); /* slot's key changed -> rebuild index */
+        cache_erase(idx, cache_probe(idx, ssd->rcache.slots[victim].lpn));
+        /* Closing the hole may have changed the insertion point. */
+        bucket = cache_probe(idx, lpn);
     }
+    ssd->rcache.slots[victim] = (struct rcache_slot) {
+        .lpn = lpn,
+        .valid = true,
+        .ref = ssd->rcache.evict_policy != 3,
+    };
+    if (ssd->rcache.evict_policy >= 2) {
+        rcache_append(ssd, victim);
+    }
+    idx.hash[bucket] = victim;
     return 0;
 }
 
-/*
- * Drop any cached entry for lpn so a subsequent read does not return a stale
- * DRAM-hit after the page is overwritten or trimmed. No-op when disabled or when
- * the lpn is not cached.
- */
+/* Reuse invalidated slots before evicting live data under any policy. */
 void rcache_invalidate(struct ssd *ssd, uint64_t lpn)
 {
+    FtlCacheIndex idx;
+    uint32_t bucket;
+    int32_t slot;
+
     if (!ssd->rcache.capacity) {
         return;
     }
-
-    /* find the hash bucket holding this lpn */
-    uint32_t hs = ssd->rcache.hash_sz;
-    uint32_t i = (lpn * 2654435761u) % hs;
-    uint32_t probe;
-    for (probe = 0; probe < hs; probe++) {
-        int32_t s = ssd->rcache.hash[i];
-        if (s < 0) {
-            return; /* not present */
+    idx = rcache_index(ssd);
+    bucket = cache_probe(idx, lpn);
+    slot = idx.hash[bucket];
+    if (slot >= 0) {
+        cache_erase(idx, bucket);
+        if (ssd->rcache.evict_policy >= 2) {
+            rcache_unlink(ssd, slot);
         }
-        if (ssd->rcache.slots[s].valid && ssd->rcache.slots[s].lpn == lpn) {
-            /*
-             * Mark the slot dead but leave `used`: the slot index stays within
-             * the allocated prefix and is reclaimed by normal eviction; a dead
-             * slot is simply never a lookup hit (valid=false).
-             */
-            ssd->rcache.slots[s].valid = false;
-            ssd->rcache.slots[s].ref = false;
-            break;
-        }
-        i = (i + 1) % hs;
-    }
-    if (probe == hs) {
-        return;
-    }
-
-    /*
-     * Backward-shift deletion: removing one open-addressed bucket means clearing
-     * it and re-inserting the following contiguous run so no lookup chain breaks.
-     * O(cluster length), not O(capacity) -- this runs on the write hot path.
-     */
-    ssd->rcache.hash[i] = -1;
-    uint32_t j = (i + 1) % hs;
-    while (ssd->rcache.hash[j] >= 0) {
-        int32_t moved = ssd->rcache.hash[j];
-        ssd->rcache.hash[j] = -1;
-        uint32_t k = (ssd->rcache.slots[moved].lpn * 2654435761u) % hs;
-        while (ssd->rcache.hash[k] >= 0) {
-            k = (k + 1) % hs;
-        }
-        ssd->rcache.hash[k] = moved;
-        j = (j + 1) % hs;
+        ssd->rcache.slots[slot].valid = false;
+        ssd->rcache.slots[slot].next = ssd->rcache.free_head;
+        ssd->rcache.free_head = slot;
     }
 }
 
@@ -277,10 +217,11 @@ bool rcache_init(struct ssd *ssd, uint32_t read_cache_mb,
         cap = 1;
     }
     ssd->rcache.used = 0;
+    ssd->rcache.free_head = -1;
     ssd->rcache.hand = 0;
     ssd->rcache.evict_policy = evict_policy; /* 0 = CLOCK, 1 = random, 2 = LRU, 3 = 2Q */
     ssd->rcache.rand_state = 0x9e3779b97f4a7c15ull; /* fixed seed -> reproducible */
-    ssd->rcache.tick = 0; /* LRU recency counter */
+    ssd->rcache.oldest[0] = ssd->rcache.oldest[1] = -1;
     ssd->rcache.hits = 0;
     ssd->rcache.misses = 0;
     /* a hit must return a nonzero latency: rcache_touch() signals a miss with 0 */

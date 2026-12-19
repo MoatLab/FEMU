@@ -377,14 +377,58 @@ a `power_loss=on` device, which drops the write buffer. Stopping QEMU loses
 it, unless the device has `persist_file`. That property keeps a bbssd or
 NoSSD device in a host file across runs, and `persist_ftl` keeps the FTL
 state too. QMP `femu-save-data` writes a checkpoint at any time.
-Snapshots and migration are refused
-([security and limits](concepts/security-and-limits.md#migration-and-snapshots)).
+NVMe controllers block VM migration and snapshots. For a standalone
+CXL SSD, use `live-migration=on` for pre-copy or `checkpoint-save` on
+stopped media for a cold transfer.
 
 **Workaround:** use `persist_file` on bbssd or NoSSD. To start many runs
 from one aged state, save a checkpoint once and load it with
 `persist_load_only=on`. In other modes, keep data on the guest's boot disk.
 
 Related issues: #52.
+
+## How do I save only changed data and FTL chunks?
+
+On a page-mapped BBSSD, enable incremental saves for the active file.
+
+<!-- femu-untested: creates a persistent image in the working directory, covered by the persist-incremental qtest -->
+```
+-device femu,id=ssd0,femu_mode=1,devsz_mb=1024,persist_file=drive.img,persist_ftl=on,persist_incremental=on
+```
+
+Use the same properties on restart. An existing flat file loads normally
+and converts on its next save. Add `persist_load_only=on` to leave it
+unchanged. To take a live incremental checkpoint, use the active path
+with the synchronous QMP command.
+
+```json
+{"execute":"femu-save-data","arguments":{"path":"/machine/peripheral/ssd0","file":"drive.img"}}
+```
+
+A new path produces a flat, self-contained export. Background saves
+always use a separate path. Use an export to start another run with
+`persist_incremental` off. Keep the same FTL settings.
+
+The first save writes the nonzero chunks and an index. Later saves
+reuse unchanged 64 KiB chunks of the data, bitmaps and serialized FTL.
+Each index entry takes 16 bytes. The writer syncs changed chunks and
+the complete index before updating one of two alternating root slots.
+Recovery reads the highest intact root and its index directly. A torn
+root leaves the preceding generation available. A bad committed index
+or data checksum stops the load. Keep a separate backup.
+
+The first successful save starts tracking writes at one byte per 64 KiB
+of backend storage. Subsequent saves reuse clean data chunks without
+reading their contents. Mixed accesses may conservatively mark data
+dirty. A replaced or externally modified file, compaction, or a failed
+save triggers a full comparison or rewrite. The writer still pauses I/O
+to serialize the FTL, compare metadata and changed data, and commit the
+new index. Budget for two indexes in memory during updates. This mode suits repeated
+checkpoints with small changes. Heavy rewrites may cost more than a flat
+save. Old chunks remain in the file until compaction. When the existing
+file exceeds twice the logical image size plus 8 KiB, the next save
+builds a new file and replaces the old one by rename. Allow disk space
+for both during that save.
 
 ## Why is there a FILE.lock next to my persist_file?
 

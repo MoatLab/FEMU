@@ -249,7 +249,8 @@ void bbssd_durable_patch(NvmeNamespace *ns, uint64_t slba, uint32_t nlb,
     }
     page_size = ssd_page_size(ssd);
     QTAILQ_FOREACH(g, &ssd->gens, link) {
-        uint64_t first = (g->lpn * page_size - ns->backend_offset) >> shift;
+        uint64_t offset = g->lpn * page_size - ssd_ns_byte_base(ssd, ns);
+        uint64_t first = offset >> shift;
         uint64_t count = page_size >> shift;
         uint64_t lo = MAX(first, slba);
         uint64_t hi = MIN(first + count, slba + nlb);
@@ -308,7 +309,7 @@ void ssd_page_restore(struct ssd *ssd, NvmeNamespace *ns, uint64_t lpn,
 {
     uint32_t page_size = ssd_page_size(ssd);
     uint8_t shift = ns->lbaf.lbads;
-    uint64_t offset = lpn * page_size - ns->backend_offset;
+    uint64_t offset = lpn * page_size - ssd_ns_byte_base(ssd, ns);
     uint64_t slba = offset >> shift;
     uint8_t *base = (uint8_t *)ssd->n->mbe->logical_space + ns->backend_offset;
     uint64_t added = 0;

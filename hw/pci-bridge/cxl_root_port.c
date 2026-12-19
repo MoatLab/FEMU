@@ -28,6 +28,7 @@
 #include "hw/core/sysbus.h"
 #include "qapi/error.h"
 #include "hw/cxl/cxl.h"
+#include "migration/vmstate.h"
 
 #define CXL_ROOT_PORT_DID 0x7075
 
@@ -265,6 +266,24 @@ static void cxl_rp_write_config(PCIDevice *d, uint32_t address, uint32_t val,
     cxl_rp_dvsec_write_config(d, address, val, len);
 }
 
+/* CXL root ports use MSI, unlike the generic MSI-X root port. */
+static const VMStateDescription vmstate_cxl_rp = {
+    .name = "cxl-root-port",
+    .priority = MIG_PRI_PCI_BUS,
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .post_load = pcie_cap_slot_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_PCI_DEVICE(parent_obj.parent_obj.parent_obj.parent_obj,
+                           CXLRootPort),
+        VMSTATE_STRUCT(parent_obj.parent_obj.parent_obj.parent_obj.exp.aer_log,
+                       CXLRootPort, 0, vmstate_pcie_aer_log, PCIEAERLog),
+        VMSTATE_UINT32_ARRAY(cxl_cstate.crb.cache_mem_registers, CXLRootPort,
+                             CXL2_COMPONENT_CM_REGION_SIZE / 4),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static void cxl_root_port_class_init(ObjectClass *oc, const void *data)
 {
     DeviceClass *dc        = DEVICE_CLASS(oc);
@@ -275,6 +294,7 @@ static void cxl_root_port_class_init(ObjectClass *oc, const void *data)
     k->vendor_id = PCI_VENDOR_ID_INTEL;
     k->device_id = CXL_ROOT_PORT_DID;
     dc->desc     = "CXL Root Port";
+    dc->vmsd = &vmstate_cxl_rp;
     k->revision  = 0;
     device_class_set_props(dc, gen_rp_props);
     k->config_write = cxl_rp_write_config;

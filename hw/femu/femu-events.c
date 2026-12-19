@@ -2368,7 +2368,7 @@ static bool femu_fsched_fenced(FemuCtrl *n, uint32_t g)
             continue;
         }
         if (!qatomic_read(&n->dataplane_started) &&
-            !n->poller_in_sweep[p]) {
+            !qatomic_read(&n->poller_in_sweep[p].active)) {
             continue;
         }
         return false;

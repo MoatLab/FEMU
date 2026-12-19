@@ -14,21 +14,26 @@
 /* DRAM backend SSD address space */
 typedef struct SsdDramBackend {
     void    *logical_space;
+    uint8_t *dirty;         /* one byte per 64 KiB of backend data */
+    struct stat checkpoint; /* last successful synchronous save */
     int64_t size; /* in bytes */
-    int     femu_mode;
+    bool    mapped;
     bool    pinned;           /* mlock() took the whole backend */
     QemuMutex *range_locks; /* NULL: accesses take no lock */
     uint64_t range_waits;   /* lock takes that found the lock held */
 } SsdDramBackend;
 
-int init_dram_backend(SsdDramBackend **mbe, int64_t nbytes);
+bool backend_bind_node(void *p, size_t len, int node);
+int init_dram_backend(SsdDramBackend **mbe, int64_t nbytes, int node,
+                      Error **errp);
 void free_dram_backend(SsdDramBackend *);
 
-int backend_rw(SsdDramBackend *, QEMUSGList *, uint64_t *, bool);
-int backend_rw_done(SsdDramBackend *, QEMUSGList *, uint64_t *, bool,
-                    void (*done)(void *), void *opaque);
+int backend_rw_vector(SsdDramBackend *, QEMUSGList *, const uint64_t *, bool,
+                      uint64_t fill_mask, uint8_t fill_byte);
 void backend_init_range_locks(SsdDramBackend *b);
 void backend_free_range_locks(SsdDramBackend *b);
+#define FEMU_DIRTY_UNIT 65536
+void backend_mark_dirty(SsdDramBackend *b, uint64_t off, uint64_t len);
 void backend_lock_range(SsdDramBackend *b, uint64_t off, uint64_t len);
 void backend_unlock_range(SsdDramBackend *b, uint64_t off, uint64_t len);
 

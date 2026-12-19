@@ -1,4 +1,4 @@
-#include "./nvme.h"
+#include "dma.h"
 #include "system/memory_cached.h"
 
 /*
@@ -36,31 +36,35 @@ bool nvme_addr_is_cmb(FemuCtrl *n, uint64_t addr, uint64_t len)
  * ROM the guest maps over the buffer in between is never dispatched to, as
  * a second lookup by pci_dma_rw() could do.
  */
-typedef struct FemuDmaSpan {
-    MemoryRegion *mr;
-    hwaddr xlat;
-    hwaddr len;
-} FemuDmaSpan;
-
-static MemTxResult femu_dma_direct(FemuCtrl *n, dma_addr_t addr, uint8_t *buf,
-                                   uint8_t c, dma_addr_t len, bool to_host)
+static bool femu_dma_append(FemuDmaList *list, MemoryRegion *mr,
+                            hwaddr xlat, hwaddr len)
 {
-    AddressSpace *as = pci_get_address_space(&n->parent_obj);
-    FemuDmaSpan local[4];
-    FemuDmaSpan *span = local;
-    size_t nr = 0;
-    size_t cap = ARRAY_SIZE(local);
-    MemTxResult ret = MEMTX_OK;
-    FlatView *fv;
-    size_t i;
+    if (unlikely(list->nr == list->cap)) {
+        FemuDmaSpan *more = g_try_new(FemuDmaSpan, list->cap * 2);
 
+        if (!more) {
+            return false;
+        }
+        memcpy(more, list->v, list->nr * sizeof(*more));
+        if (list->heap) {
+            g_free(list->v);
+        }
+        list->v = more;
+        list->cap *= 2;
+        list->heap = true;
+    }
+    list->v[list->nr++] = (FemuDmaSpan) { .mr = mr, .xlat = xlat, .len = len };
+    return true;
+}
+
+/* Keep the same RCU read section through the last use of the spans. */
+static MemTxResult femu_dma_collect(FemuCtrl *n, FlatView *fv, dma_addr_t addr,
+                                    dma_addr_t len, bool to_host,
+                                    FemuDmaList *list)
+{
     if (len && addr > UINT64_MAX - (len - 1)) {
         return MEMTX_ACCESS_ERROR;
     }
-    /* as dma_memory_rw() does, order the copy after earlier accesses */
-    smp_mb();
-    RCU_READ_LOCK_GUARD();
-    fv = address_space_to_flatview(as);
     while (len) {
         hwaddr xlat;
         hwaddr l = len;
@@ -70,8 +74,7 @@ static MemTxResult femu_dma_direct(FemuCtrl *n, dma_addr_t addr, uint8_t *buf,
         /* RAM only: a translation is clamped to its section only for RAM */
         if (!l || !memory_region_is_ram(mr) ||
             !memory_access_is_direct(mr, to_host, FEMU_DMA_ATTRS)) {
-            ret = MEMTX_ACCESS_ERROR;
-            goto out;
+            return MEMTX_ACCESS_ERROR;
         }
         /*
          * x-fuzz: the generic fuzzer fills what the controller reads, as it
@@ -84,49 +87,90 @@ static MemTxResult femu_dma_direct(FemuCtrl *n, dma_addr_t addr, uint8_t *buf,
             }
             femu_fuzz_touch(n, addr, l);
         }
-        if (nr == cap) {
-            FemuDmaSpan *more = g_new(FemuDmaSpan, cap * 2);
-
-            memcpy(more, span, nr * sizeof(*span));
-            if (span != local) {
-                g_free(span);
-            }
-            span = more;
-            cap *= 2;
+        if (!femu_dma_append(list, mr, xlat, l)) {
+            return MEMTX_ERROR;
         }
-        span[nr++] = (FemuDmaSpan) { .mr = mr, .xlat = xlat, .len = l };
         addr += l;
         len -= l;
     }
+    return MEMTX_OK;
+}
 
-    for (i = 0; i < nr; i++) {
+static inline void femu_dma_store_span(const FemuDmaSpan *span, uint8_t *ram,
+                                       const uint8_t *buf, uint8_t c)
+{
+    MemoryRegionCache dirty = {
+        .ptr = ram, .xlat = span->xlat, .is_write = true, .mrs.mr = span->mr,
+    };
+
+    if (buf) {
+        memcpy(ram, buf, span->len);
+    } else {
+        memset(ram, c, span->len);
+    }
+    /* Dirty logging and stale translated code, as a store does. */
+    address_space_cache_invalidate(&dirty, 0, span->len);
+}
+
+void femu_dma_store_blocks(FemuCtrl *n, const FemuDmaSpan *spans, size_t nr,
+                           const uint8_t *src, uint8_t fill)
+{
+    for (size_t i = 0; i < nr; i++) {
+        const FemuDmaSpan *s = &spans[i];
+
+        if (s->mr) {
+            uint8_t *ram = qemu_map_ram_ptr(s->mr->ram_block, s->xlat);
+
+            femu_dma_store_span(s, ram, src, fill);
+        } else if (src) {
+            memcpy(n->cmbuf + s->xlat, src, s->len);
+        } else {
+            memset(n->cmbuf + s->xlat, fill, s->len);
+        }
+        if (src) {
+            src += s->len;
+        }
+    }
+}
+
+static MemTxResult femu_dma_direct(FemuCtrl *n, dma_addr_t addr, uint8_t *buf,
+                                   dma_addr_t len, bool to_host,
+                                   bool *match)
+{
+    AddressSpace *as = pci_get_address_space(&n->parent_obj);
+    FemuDmaSpan local[4];
+    FemuDmaList list = { .v = local, .cap = ARRAY_SIZE(local) };
+    FemuDmaSpan *span;
+    MemTxResult ret;
+    size_t i;
+
+    /* as dma_memory_rw() does, order the copy after earlier accesses */
+    smp_mb();
+    RCU_READ_LOCK_GUARD();
+    ret = femu_dma_collect(n, address_space_to_flatview(as), addr, len,
+                           to_host, &list);
+    if (ret) {
+        goto out;
+    }
+    span = list.v;
+    for (i = 0; i < list.nr; i++) {
         uint8_t *ram = qemu_map_ram_ptr(span[i].mr->ram_block, span[i].xlat);
         hwaddr l = span[i].len;
 
-        if (!to_host) {
+        if (match) {
+            if (memcmp(buf, ram, l)) {
+                *match = false;
+                break;
+            }
+        } else if (!to_host) {
             memcpy(buf, ram, l);
         } else {
-            MemoryRegionCache dirty = {
-                .ptr = ram, .xlat = span[i].xlat, .is_write = true,
-                .mrs.mr = span[i].mr,
-            };
-
-            if (buf) {
-                memcpy(ram, buf, l);
-            } else {
-                memset(ram, c, l);
-            }
-            /* dirty logging and stale translated code, as a store does */
-            address_space_cache_invalidate(&dirty, 0, l);
+            femu_dma_store_span(&span[i], ram, buf, 0);
         }
-        if (buf) {
-            buf += l;
-        }
+        buf += l;
     }
 out:
-    if (span != local) {
-        g_free(span);
-    }
+    femu_dma_list_release(&list);
     return ret;
 }
 
@@ -171,17 +215,64 @@ MemTxResult femu_dma_rw(FemuCtrl *n, dma_addr_t addr, void *buf,
         memcpy(to_host ? cmb : buf, to_host ? buf : cmb, len);
         return MEMTX_OK;
     }
-    return femu_dma_direct(n, addr, buf, 0, len, to_host);
+    return femu_dma_direct(n, addr, buf, len, to_host, NULL);
 }
 
-MemTxResult femu_dma_set(FemuCtrl *n, dma_addr_t addr, uint8_t c,
-                         dma_addr_t len)
+/*
+ * On failure retain only complete earlier entries. A Read can still
+ * deliver those entries. A Write discards the entire list.
+ * The caller releases the list on both success and failure.
+ */
+int femu_dma_map_blocks(FemuCtrl *n, const QEMUSGList *sg, bool to_host,
+                        FemuDmaList *list)
 {
-    if (nvme_addr_is_cmb(n, addr, len)) {
-        memset(&n->cmbuf[addr - n->ctrl_mem.addr], c, len);
-        return MEMTX_OK;
+    FlatView *fv;
+
+    if (sg->nsg > list->cap) {
+        list->v = g_try_new(FemuDmaSpan, sg->nsg);
+        if (!list->v) {
+            return -EIO;
+        }
+        list->cap = sg->nsg;
+        list->heap = true;
     }
-    return femu_dma_direct(n, addr, NULL, c, len, true);
+    /* Order all entries after earlier accesses with one DMA barrier. */
+    smp_mb();
+    fv = address_space_to_flatview(pci_get_address_space(&n->parent_obj));
+    for (int i = 0; i < sg->nsg; i++) {
+        dma_addr_t addr = sg->sg[i].base;
+        dma_addr_t len = sg->sg[i].len;
+        size_t start = list->nr;
+
+        if (!len) {
+            continue;
+        }
+        if (nvme_addr_is_cmb(n, addr, len)) {
+            /* A NULL region denotes this controller's own CMB. */
+            if (!femu_dma_append(list, NULL, addr - n->ctrl_mem.addr, len)) {
+                return -EIO;
+            }
+        } else if (femu_dma_collect(n, fv, addr, len, to_host, list)) {
+            list->nr = start;
+            return -EIO;
+        }
+    }
+    return 0;
+}
+
+/* Validate the whole entry before reporting a mismatch in any span. */
+uint16_t femu_dma_compare(FemuCtrl *n, dma_addr_t addr, const void *expected,
+                          dma_addr_t len)
+{
+    bool match = true;
+
+    if (nvme_addr_is_cmb(n, addr, len)) {
+        match = !memcmp(expected, &n->cmbuf[addr - n->ctrl_mem.addr], len);
+    } else if (femu_dma_direct(n, addr, (void *)expected, len, false,
+                               &match)) {
+        return NVME_DATA_TRAS_ERROR | NVME_DNR;
+    }
+    return match ? NVME_SUCCESS : NVME_CMP_FAILURE | NVME_DNR;
 }
 
 MemTxResult nvme_addr_read(FemuCtrl *n, hwaddr addr, void *buf, int size)
@@ -608,33 +699,33 @@ inval:
     return status | NVME_DNR;
 }
 
+/* The caller owns the mapping, which may live on the poller stack. */
+static uint16_t dma_copy_sg(FemuCtrl *n, QEMUSGList *qsg, uint8_t *ptr,
+                            uint32_t len, bool to_host)
+{
+    if (n->power_loss) {
+        return nvme_power_dma(n, qsg, ptr, to_host);
+    }
+    for (int i = 0; i < qsg->nsg && len; i++) {
+        dma_addr_t l = MIN(len, qsg->sg[i].len);
+
+        if (femu_dma_rw(n, qsg->sg[i].base, ptr, l, to_host)) {
+            return NVME_DATA_TRAS_ERROR | NVME_DNR;
+        }
+        ptr += l;
+        len -= l;
+    }
+    return len ? NVME_DATA_TRAS_ERROR | NVME_DNR : NVME_SUCCESS;
+}
+
 /* Copy between a buffer and a mapped transfer, then release the mapping. */
 static uint16_t dma_copy(FemuCtrl *n, QEMUSGList *qsg, QEMUIOVector *iov,
-                         uint8_t *ptr,
-                         uint32_t len, bool to_host)
+                         uint8_t *ptr, uint32_t len, bool to_host)
 {
     uint16_t status = NVME_SUCCESS;
 
-    if (n->power_loss && qsg->nsg > 0) {
-        status = nvme_power_dma(n, qsg, ptr, to_host);
-        qemu_sglist_destroy(qsg);
-    } else if (qsg->nsg > 0) {
-        uint32_t left = len;
-        int i;
-
-        for (i = 0; i < qsg->nsg && left; i++) {
-            dma_addr_t l = MIN(left, qsg->sg[i].len);
-
-            if (femu_dma_rw(n, qsg->sg[i].base, ptr, l, to_host)) {
-                status = NVME_DATA_TRAS_ERROR | NVME_DNR;
-                break;
-            }
-            ptr += l;
-            left -= l;
-        }
-        if (left && status == NVME_SUCCESS) {
-            status = NVME_DATA_TRAS_ERROR | NVME_DNR;
-        }
+    if (qsg->nsg > 0) {
+        status = dma_copy_sg(n, qsg, ptr, len, to_host);
         qemu_sglist_destroy(qsg);
     } else {
         size_t done = to_host ? qemu_iovec_from_buf(iov, 0, ptr, len) :
@@ -767,43 +858,128 @@ uint16_t dma_read_prp_fill(FemuCtrl *n, const uint8_t *ptr, uint32_t len,
 }
 
 /*
+ * Open-Channel pairs each physical address with one whole data sector.
+ * Both versions use PRPs and pass one backend offset per scatter entry.
+ */
+uint16_t femu_map_oc_vector(FemuCtrl *n, NvmeRequest *req, uint64_t prp1,
+                            uint64_t prp2, uint32_t count, uint8_t lbads)
+{
+    QEMUSGList *sg = &req->qsg;
+    uint64_t bytes = (uint64_t)count << lbads;
+    uint64_t unit = 1ULL << lbads;
+    uint32_t dst = count;
+
+    if (bytes > UINT32_MAX ||
+        nvme_map_prp(sg, &req->iov, prp1, prp2, bytes, n)) {
+        return NVME_INVALID_FIELD | NVME_DNR;
+    }
+    if (!sg->nsg || sg->size != bytes || sg->nsg > count) {
+        goto invalid;
+    }
+    for (int i = 0; i < sg->nsg; i++) {
+        if (!sg->sg[i].len || (sg->sg[i].len & (unit - 1))) {
+            goto invalid;
+        }
+    }
+    if (sg->nsg == count) {
+        return NVME_SUCCESS;
+    }
+
+    /*
+     * Every source entry produces one or more sectors. Expanding backward
+     * leaves unread entries intact and retains the device reference.
+     */
+    if (sg->nalloc < count) {
+        sg->sg = g_renew(ScatterGatherEntry, sg->sg, count);
+        sg->nalloc = count;
+    }
+    for (int i = sg->nsg - 1; i >= 0; i--) {
+        ScatterGatherEntry src = sg->sg[i];
+
+        while (src.len) {
+            src.len -= unit;
+            sg->sg[--dst].base = src.base + src.len;
+            sg->sg[dst].len = unit;
+        }
+    }
+    sg->nsg = count;
+    return NVME_SUCCESS;
+
+invalid:
+    dma_unmap(sg, &req->iov);
+    return NVME_INVALID_FIELD | NVME_DNR;
+}
+
+/*
+ * Block transfers consume the entire host buffer as a scatter list.
+ * A PRP mapping into the controller memory buffer returns an iovec
+ * instead. Reject it before admitting a write or advancing a zone.
+ */
+uint16_t femu_map_blocks(FemuCtrl *n, NvmeCmd *cmd, FemuBlockMap *map,
+                         uint32_t len)
+{
+    QEMUSGList *sg = &map->sg;
+    QEMUIOVector iov;
+    uint16_t status;
+
+    if (cmd->psdt == NVME_PSDT_PRP) {
+        uint64_t first = le64_to_cpu(cmd->dptr.prp1);
+        uint64_t second = le64_to_cpu(cmd->dptr.prp2);
+        uint32_t mask = n->page_size - 1;
+        uint32_t head = MIN(len, n->page_size - (first & mask));
+        uint32_t tail = len - head;
+
+        /* A direct PRP pair needs neither a heap list nor a device ref. */
+        if (!n->cmbsz && first && !(first & 3) &&
+            (!tail || (tail <= n->page_size && second && !(second & mask)))) {
+            map->local[0] = (ScatterGatherEntry){ .base = first, .len = head };
+            if (tail) {
+                map->local[1] = (ScatterGatherEntry){
+                    .base = second, .len = tail,
+                };
+            }
+            sg->sg = map->local;
+            sg->nsg = tail ? 2 : 1;
+            sg->size = len;
+            return NVME_SUCCESS;
+        }
+        status = nvme_map_prp(sg, &iov, first, second, len, n);
+    } else if (n->sgl && cmd->psdt <= NVME_PSDT_SGL_MPTR_SGL) {
+        NvmeSglDescriptor desc = cmd->dptr.sgl;
+
+        if (!desc.type && le32_to_cpu(desc.len) == len) {
+            map->local[0] = (ScatterGatherEntry){
+                .base = le64_to_cpu(desc.addr), .len = len,
+            };
+            sg->sg = map->local;
+            sg->nsg = 1;
+            sg->size = len;
+            return NVME_SUCCESS;
+        }
+        status = nvme_map_sgl(sg, &iov, desc, len, true, n);
+    } else {
+        return NVME_INVALID_FIELD | NVME_DNR;
+    }
+    if (status) {
+        return status;
+    }
+    if (!sg->nsg) {
+        qemu_iovec_destroy(&iov);
+        return NVME_INVALID_FIELD | NVME_DNR;
+    }
+    if (sg->size != len) {
+        qemu_sglist_destroy(sg);
+        return NVME_INVALID_FIELD | NVME_DNR;
+    }
+    return NVME_SUCCESS;
+}
+
+/*
  * Map the data pointer of an I/O command: a PRP pair, or an SGL descriptor
  * when PSDT says so. SGL support is reported for the whole controller, so
  * every I/O command with a data buffer has to honour it, not only Read and
  * Write.
  */
-/*
- * Rebuild @qsg with one entry per @unit bytes. The Open-Channel backends pair
- * each scatter entry with one address, so a page that holds several sectors
- * has to become one entry per sector. An entry that is not a whole number of
- * units cannot be paired this way and the list is left as it is, for the
- * caller's own check to refuse.
- */
-void femu_sglist_split(FemuCtrl *n, QEMUSGList *qsg, uint32_t unit)
-{
-    QEMUSGList split;
-    dma_addr_t off;
-    int i;
-
-    for (i = 0; i < qsg->nsg; i++) {
-        if (qsg->sg[i].len % unit) {
-            return;
-        }
-    }
-    if (qsg->nsg == 0 || qsg->nsg == qsg->size / unit) {
-        return;
-    }
-
-    pci_dma_sglist_init(&split, &n->parent_obj, qsg->size / unit);
-    for (i = 0; i < qsg->nsg; i++) {
-        for (off = 0; off < qsg->sg[i].len; off += unit) {
-            qemu_sglist_add(&split, qsg->sg[i].base + off, unit);
-        }
-    }
-    qemu_sglist_destroy(qsg);
-    *qsg = split;
-}
-
 uint16_t femu_map_dptr(FemuCtrl *n, NvmeCmd *cmd, QEMUSGList *qsg,
                        QEMUIOVector *iov, uint32_t len)
 {
@@ -834,51 +1010,41 @@ uint16_t dma_write_cmd(FemuCtrl *n, NvmeCmd *cmd, uint8_t *ptr, uint32_t len)
     return dma_copy(n, &qsg, &iov, ptr, len, false);
 }
 
-/*
- * As dma_write_cmd(), but an SGL must describe exactly @len bytes, as a
- * Read or Write takes it (Data SGL Length Invalid otherwise).
- */
+/* Staged data commands also require a mapping of exactly @len bytes. */
+static uint16_t dma_cmd_exact(FemuCtrl *n, NvmeCmd *cmd, uint8_t *ptr,
+                              uint32_t len, bool to_host)
+{
+    FemuBlockMap map;
+    uint16_t status;
+
+    /* Staged transfers can use the PRP mapper's CMB iovec directly. */
+    if (cmd->psdt == NVME_PSDT_PRP && n->cmbsz) {
+        return to_host ? dma_read_cmd(n, cmd, ptr, len) :
+                         dma_write_cmd(n, cmd, ptr, len);
+    }
+    status = femu_map_blocks(n, cmd, &map, len);
+    if (status) {
+        return status;
+    }
+    if (n->power_loss && map.sg.sg == map.local) {
+        /* The power-loss model walks all spans before moving any data. */
+        map.sg.as = pci_get_address_space(&n->parent_obj);
+    }
+    status = dma_copy_sg(n, &map.sg, ptr, len, to_host);
+    femu_unmap_blocks(&map);
+    return status;
+}
+
 uint16_t dma_write_cmd_exact(FemuCtrl *n, NvmeCmd *cmd, uint8_t *ptr,
                              uint32_t len)
 {
-    QEMUSGList qsg;
-    QEMUIOVector iov;
-    uint16_t status;
-
-    if (cmd->psdt == NVME_PSDT_PRP) {
-        return dma_write_cmd(n, cmd, ptr, len);
-    }
-    if (!n->sgl || cmd->psdt > NVME_PSDT_SGL_MPTR_SGL) {
-        return NVME_INVALID_FIELD | NVME_DNR;
-    }
-    status = nvme_map_sgl(&qsg, &iov, cmd->dptr.sgl, len, true, n);
-    if (status) {
-        return status;
-    }
-
-    return dma_copy(n, &qsg, &iov, ptr, len, false);
+    return dma_cmd_exact(n, cmd, ptr, len, false);
 }
 
-/* as dma_read_cmd(), with the exact SGL length of dma_write_cmd_exact() */
 uint16_t dma_read_cmd_exact(FemuCtrl *n, NvmeCmd *cmd, uint8_t *ptr,
                             uint32_t len)
 {
-    QEMUSGList qsg;
-    QEMUIOVector iov;
-    uint16_t status;
-
-    if (cmd->psdt == NVME_PSDT_PRP) {
-        return dma_read_cmd(n, cmd, ptr, len);
-    }
-    if (!n->sgl || cmd->psdt > NVME_PSDT_SGL_MPTR_SGL) {
-        return NVME_INVALID_FIELD | NVME_DNR;
-    }
-    status = nvme_map_sgl(&qsg, &iov, cmd->dptr.sgl, len, true, n);
-    if (status) {
-        return status;
-    }
-
-    return dma_copy(n, &qsg, &iov, ptr, len, true);
+    return dma_cmd_exact(n, cmd, ptr, len, true);
 }
 
 /* as dma_read_cmd(), then zeroes up to @xfer */

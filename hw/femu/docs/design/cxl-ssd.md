@@ -362,7 +362,7 @@ section has the remaining details.
 ### Prefetch
 
 Only a demand miss triggers prefetch, after the demanded page is inserted.
-The device inserts pages `[lpn + prefetch-stride, lpn + prefetch-stride +
+By default it inserts pages `[lpn + prefetch-stride, lpn + prefetch-stride +
 degree)`, where the degree is `prefetch-degree` capped at `cache-pages`.
 Resident, out-of-range and uncached pages, and pages whose set is fully
 pinned, are skipped. A prefetch performs no NAND read and adds no media
@@ -370,6 +370,20 @@ time, but a dirty page it evicts is still programmed. If an insert cannot
 evict, prefetching stops for that access without failing it. Prefetched
 pages may be mapped directly. A small cache may evict the demanded page
 itself while prefetching, following insertion order.
+
+With `adaptive-prefetch=on`, only read misses trigger predictions. A
+nonzero `prefetch-degree` caps the number of predicted pages. The device
+learns the distance between successive distinct demand reads, including
+cache hits, and uses this distance in place of `prefetch-stride`. Reads
+of pages 0, 3 and 6 predict page 9. A hit there trains the predictor,
+so a miss on 12 can fill 15, 18 and 21 with a degree of at least three.
+A different distance or backward read stops prediction immediately.
+Writes leave the read history alone. Prediction stops before a stride
+wraps through every way of the demand set.
+
+There is one stream per device. Interleaved readers can disrupt it.
+A flush or cache tuning change clears the history. Live migration
+preserves it and requires matching adaptive settings.
 
 ### Run-time changes
 
@@ -753,6 +767,7 @@ bytes and one mapping table.
                                      |
    NVMe Write / Write Zeroes / Copy dst / Deallocate:
      FTL thread appends page ranges to nvme_ranges, tags request cxl_seq
+     and wakes the main loop on the first range of each batch
                                      |
                                      v
      main-loop BH femu_cxl_nvme_bh(): takes the guard (or sets nvme_kick
@@ -770,10 +785,10 @@ Consistency rules (the full list is in the design note's
 1. Payload needs no code: CXL accesses, direct mappings and NVMe DMA all
    touch the same host memory. An NVMe read returns the latest CXL store
    whether the page is clean, dirty in the cache or direct-mapped.
-2. Write, Write Zeroes, Copy (destination) and Deallocate make each page
-   they cover non-resident before the command completes. The entry is
-   dropped without write-back, because the command already programmed or
-   unmapped the page.
+2. Write, Write Zeroes, Copy (destination) and Deallocate invalidate
+   covered pages before completion. Pinned entries stay resident and
+   become clean. Other entries drop without write-back because the
+   command already programmed or unmapped the page.
 3. NVMe reads leave the cache alone and charge a NAND read even for
    resident pages.
 4. A CXL store, and every direct mapping, marks the namespace's
@@ -865,7 +880,7 @@ describes each one; this table says where each family comes from.
 | [Media](../reference/runtime-properties.md#media-counters): `media-reads`, `media-writes`, `media-time-ns`, `media-full`, `gc-stalls`, `gc-stall-ns` | `femu_cxl_media()` | Never cleared by `stats-reset`; take differences. `media-writes` comes from the FTL and includes linked NVMe programs |
 | [Direct mapping](../reference/runtime-properties.md#direct-mapping-counters): `der-active`, `der-probes`, `der-mapped`, `der-remaps`, `der-revocations`, `der-quiet-revocations`, `der-replacements`, `der-fallbacks`, `der-emul-exit`, `der-emul-fills`, `der-emul-failures` | DER code in `qemu-adapter.c` | `der-mapped` is a gauge and the evidence that mapping is active |
 | [Caching API](../reference/runtime-properties.md#caching-api-counters): `cca-*` | `cca.c` | `cca-pinned` and `cca-uncached` are gauges |
-| [Other](../reference/runtime-properties.md#other-counters): `invalidations`, `nvme-drops`, `log-dropped` | Invalidation sites, NVMe drop BH, log writers | `invalidations` is a generation, not an error count |
+| [Other](../reference/runtime-properties.md#other-counters): `invalidations`, `nvme-drops`, `nvme-link-blocks`, `log-dropped` | Invalidation sites, NVMe drop BH, peer attachment, log writers | `invalidations` is a generation, not an error count |
 
 Host-side files, all bounded by `log-limit` and written in `log-dir`:
 `cxlssd-stats.log` (command 1 snapshots, ways and prefetch changes),
@@ -893,11 +908,12 @@ has the exact list.
 
 ## Limits
 
-- No migration or snapshot: the device's vmstate is `unmigratable`, because
-  the FTL and cache have no migration state. `migrate` fails with "State
-  blocked by non-migratable device".
-- Volatile only: no persistent memory, no dynamic capacity. Data is lost when
-  QEMU exits.
+- Pre-copy migration requires `live-migration=on` on both endpoints.
+  The supported topology uses a root port with no direct mappings, CCA
+  or linked NVMe peer. See the live VM migration section in the CXL SSD
+  design for transfer order and switchover requirements.
+- The memory is volatile. A stopped device can export a cold media
+  checkpoint for a new boot. Dynamic capacity is unsupported.
 - TCG: `der=memslot` is refused at realize (other vCPUs could keep TLB
   entries for a revoked alias). `der=cylon` needs KVM and falls back to MMIO
   under TCG and qtest. `der=off` works everywhere.
@@ -956,3 +972,20 @@ Keep new QEMU or KVM dependencies in `qemu-adapter.c`, so `cache.c`,
 - [Timing model](../concepts/timing-model.md#cxl-ssd)
 - [Architecture](../concepts/architecture.md)
 - [Security and limits](../concepts/security-and-limits.md)
+
+### Pre-copy the FTL
+
+For standalone devices using live migration with the FTL enabled, set
+`ftl-precopy=on` on both endpoints. Migration setup takes the media lock
+to capture a baseline. A dedicated RAM block the size of the maximum FTL
+image carries that baseline during pre-copy. If setup finds the device
+busy, the existing RAM block still provides a common baseline.
+
+At switchover, the source serializes current state under the usual drain
+rules and sends one bit per 4 KiB chunk followed by only the changed
+chunks. The receiver reconstructs the exact image and runs the normal
+checksum and geometry checks. The trace event `femu_cxl_ftl_delta`
+reports the full serialized size and final bitmap plus changed bytes.
+It excludes the earlier RAM transfer. Serialization and comparison still
+take place at switchover. A heavily changing workload can transfer more
+data overall. The default stream and cold checkpoints are unchanged.

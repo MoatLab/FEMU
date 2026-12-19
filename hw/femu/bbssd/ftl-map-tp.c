@@ -207,13 +207,15 @@ uint64_t tp_read(struct ssd *ssd, uint64_t tp, uint64_t stime, bool timed)
         .type = TP_IO,
         .cmd = NAND_READ,
     };
-    int32_t slot = cmt_slot_of(ssd, tp);
 
-    /* the copy is behind, and nothing holds the changes it lacks */
+    /* Only a stale, non-pending copy needs a dirty-slot check. */
     if (ssd->tp_ver[tp] != ssd->gtd_ver[tp] &&
-        !test_bit(tp, ssd->tp_pending) &&
-        !(slot >= 0 && ssd->cmt.slots[slot].dirty)) {
-        ssd->tp_stale_loads++;
+        !test_bit(tp, ssd->tp_pending)) {
+        int32_t slot = cmt_slot_of(ssd, tp);
+
+        if (slot < 0 || !ssd->cmt.slots[slot].dirty) {
+            ssd->tp_stale_loads++;
+        }
     }
 
     if (!mapped_ppa(&ppa)) {
@@ -282,6 +284,10 @@ void tp_note(struct ssd *ssd, uint64_t lpn)
         return;
     }
     tp = lpn / ssd->cmt.lpn_per_tp;
+    /* A pending page is already queued and cannot be resident. */
+    if (test_bit(tp, ssd->tp_pending)) {
+        return;
+    }
     slot = cmt_slot_of(ssd, tp);
     if (slot >= 0) {
         ssd->cmt.slots[slot].dirty = true;

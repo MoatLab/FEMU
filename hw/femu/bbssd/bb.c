@@ -1,6 +1,7 @@
 #include "../nvme.h"
 #include "qemu/error-report.h"
 #include "./ftl.h"
+#include "ftl-tier.h"
 
 static void bb_init_ctrl_str(FemuCtrl *n, NvmeNamespace *ns)
 {
@@ -71,7 +72,7 @@ static int bb_check_fdp_block(FemuCtrl *n, NvmeNamespace *ns,
     int blk_pgs = bb_fdp_slc_blk_pgs(n) ? bb_fdp_slc_blk_pgs(n) :
                   p->pgs_per_blk;
     uint64_t unit = (uint64_t)p->nchs * p->luns_per_ch * p->pls_per_lun *
-                    blk_pgs * page / nrg;
+                    blk_pgs * page / nrg * bb_fdp_lines_per_ru(n);
     uint64_t block = 1ULL << ns->lbaf.lbads;
 
     if (block > unit) {
@@ -126,6 +127,13 @@ int bb_check_capacity(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
      */
     bb_gc_levels(n, ns, &lv);
     reserve_lines = lv.hi + lv.open;
+    if (p->hot_window_lines &&
+        (!p->hot_cold_sep || n->streams || n->cxl_ssd ||
+         femu_mapping_name_uses_log_class(p->mapping_scheme))) {
+        error_setg(errp, "hot_window_lines needs hot_cold_sep with page or "
+                   "dftl mapping and no Streams or cxl_ssd");
+        return -1;
+    }
     if (n->streams) {
         if (pgs_per_line > UINT16_MAX) {
             error_setg(errp, "Streams SGS exceeds the 16-bit field");
@@ -176,9 +184,9 @@ int bb_check_capacity(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
     if (n->subsys && n->subsys->endgrp.fdp.enabled) {
         NvmeEnduranceGroup *endgrp = &n->subsys->endgrp;
         uint32_t nrg = endgrp->fdp.nrg;
-        /* each group has a unit per block id, on its own dies */
-        uint64_t pool = endgrp->fdp.nru ? MIN(tt_lines, endgrp->fdp.nru) :
-                                          tt_lines;
+        uint32_t lines = bb_fdp_lines_per_ru(n);
+        uint64_t pool = tt_lines / lines;
+        uint64_t runs = n->subsys->params.fdp.runs;
         uint64_t needed = 2 * (uint64_t)endgrp->fdp.nruh + 1;
         uint64_t unit_pgs;
         uint64_t reserve;
@@ -189,18 +197,17 @@ int bb_check_capacity(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
             return -1;
         }
         unit_pgs = pgs_per_line / nrg;
-
-        /*
-         * The FTL's reclaim unit is one superblock of the dies of a group,
-         * and the host sizes its placement by the unit it is told about.
-         */
-        if (n->subsys->params.fdp.runs &&
-            n->subsys->params.fdp.runs != unit_pgs * page_bytes) {
-            error_setg(errp, "FEMU bbssd: fdp.runs must be %" PRIu64 ", the "
-                       "size of one superblock of the dies of a reclaim "
-                       "group of this geometry, or unset",
+        if (unit_pgs > INT_MAX / lines ||
+            (runs && runs != unit_pgs * page_bytes * lines)) {
+            error_setg(errp, "FEMU bbssd: fdp.runs must be unset or a "
+                       "whole multiple of the group superblock (%" PRIu64
+                       " bytes) within blks_per_pl and INT_MAX pages",
                        unit_pgs * page_bytes);
             return -1;
+        }
+        unit_pgs *= lines;
+        if (endgrp->fdp.nru) {
+            pool = MIN(pool, endgrp->fdp.nru);
         }
         if (pool < needed) {
             error_setg(errp, "FEMU bbssd: placement needs %" PRIu64 " reclaim "
@@ -369,6 +376,16 @@ int bb_check_rber(FemuCtrl *n, const char *mode, Error **errp)
     uint64_t pgsz = (uint64_t)p->secs_per_pg * p->secsz;
     const char *why = NULL;
 
+    if (p->rr_depth_ns && (!p->rber_ppb || p->rr_depth_ns > 10000000)) {
+        error_setg(errp, "rr_depth_ns needs rber_ppb and at most 10000000 ns");
+        return -1;
+    }
+    if ((p->rber_age_temp_k || p->rber_age_pe) &&
+        (!p->rber_ppb || !p->rber_age_double_sec)) {
+        error_setg(errp, "rber_age_temp_k and rber_age_pe need rber_ppb "
+                   "and rber_age_double_sec");
+        return -1;
+    }
     if (!p->rber_ppb) {
         return 0;
     }
@@ -421,6 +438,10 @@ int bb_check_rber(FemuCtrl *n, const char *mode, Error **errp)
         why = "rr_floor_pct must be 0 to 100";
     } else if (p->rr_soft_senses > 8) {
         why = "rr_soft_senses must be 0 to 8";
+    } else if (p->rr_set_ns > 10000000 || p->ecc_hard_cw_ns > 10000000 ||
+               p->ecc_soft_cw_ns > 10000000) {
+        why = "rr_set_ns, ecc_hard_cw_ns and ecc_soft_cw_ns must each "
+              "be at most 10000000";
     } else if (p->rr_soft_ns > 10000000) {
         why = "rr_soft_ns must be at most 10000000";
     }
@@ -468,7 +489,8 @@ int bb_check_gc_idle(FemuCtrl *n, const char *mode, Error **errp)
         why = "Streams";
     } else if (n->power_loss) {
         why = "power_loss";
-    } else if (p->tier_mode && strcmp(p->tier_mode, "off")) {
+    } else if (!p->coordinated_idle && p->tier_mode &&
+               strcmp(p->tier_mode, "off")) {
         why = "the pSLC tier";
     } else if (map && *map && strcmp(map, "page")) {
         why = "a mapping other than page";
@@ -510,6 +532,49 @@ void bb_buffer_idle(FemuCtrl *n)
     if (unlikely(n->plm) && n->dataplane_started) {
         femu_plm_publish(n);
     }
+    n->ftl_in_sweep = false;
+}
+
+/*
+ * Single namespace, page mapping. Urgent dense collection precedes
+ * draining. Otherwise drain buffered host data before optional moves.
+ * Alternate eligible folds and normal collections to avoid starvation.
+ */
+void bb_coordinated_idle(FemuCtrl *n)
+{
+    struct ssd *ssd = n->ssd;
+    uint64_t now;
+    bool gc, fold, drain;
+
+    n->ftl_in_sweep = true;
+    smp_mb(); /* Publish the sweep before checking for a pause. */
+    if (!n->dataplane_started || !ssd) {
+        goto out;
+    }
+    now = ssd_now(ssd);
+    if (ssd_durable_on(ssd)) {
+        ssd_durable_retire(ssd, now);
+    }
+    gc = !ssd->gc_idle_hold && ssd_gc_idle_due(ssd, now) &&
+         ssd->lm.free_line_cnt < ssd->sp.gc_idle_lines;
+    drain = n->buffer_bg && ssd_buffer_bg_wants(ssd);
+    fold = n->tier_idle && ftl_tier_idle_due(ssd, now);
+    if (!(gc || drain || fold) || ssd->buffer_bg_fence > now ||
+        ssd_media_last_end(ssd) > now) {
+        goto out;
+    }
+    if (gc && ssd->lm.free_line_cnt <= ssd->sp.gc_thres_lines_high) {
+        ssd_gc_idle_step(ssd, now);
+    } else if (drain) {
+        ssd_buffer_bg_step(ssd, now);
+    } else if (fold && (!gc || ssd->idle_fold_turn)) {
+        ftl_tier_idle_step(ssd, now);
+        ssd->idle_fold_turn = false;
+    } else if (gc) {
+        ssd_gc_idle_step(ssd, now);
+        ssd->idle_fold_turn = true;
+    }
+out:
     n->ftl_in_sweep = false;
 }
 
@@ -669,11 +734,12 @@ int bb_init_fdp(FemuCtrl *n, NvmeNamespace *ns, const char *mode,
         return -1;
     }
 
-    /* a unit is one block of each plane of each die of its group */
+    /* The host and the physical write pointer use the same unit. */
     n->subsys->endgrp.fdp.runs = (uint64_t)p->nchs * p->luns_per_ch *
                                  p->pls_per_lun * p->pgs_per_blk *
                                  p->secs_per_pg * p->secsz /
-                                 n->subsys->endgrp.fdp.nrg;
+                                 n->subsys->endgrp.fdp.nrg *
+                                 bb_fdp_lines_per_ru(n);
     nvme_ns_refresh_fdp(ns);
     return 0;
 }
@@ -694,6 +760,7 @@ void bb_warn_gc_levels(FemuCtrl *n, NvmeNamespace *ns)
         uint64_t lines = (uint64_t)p->blks_per_pl -
                          (n->blk_pe_limit ? n->spare_lines : 0);
 
+        lines /= bb_fdp_lines_per_ru(n);
         bb_fdp_gc_levels(n, ns, nru ? MIN(lines, nru) : lines, &lv);
         if (lv.fallback) {
             warn_report("FEMU bbssd: the namespaces leave %" PRId64 " spare "
@@ -814,6 +881,7 @@ static void bb_init(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
     }
     if (n->bb_params.gc_idle_ms) {
         ssd->gc_idle_ns = (uint64_t)n->bb_params.gc_idle_ms * 1000000;
+        ssd->gc_idle_wait = ssd->gc_idle_ns;
         ssd->maint_idle = n->bb_params.maint_idle;
         n->gc_idle = true;
     }
@@ -933,12 +1001,16 @@ static uint16_t bb_flip(FemuCtrl *n, NvmeCmd *cmd)
         /* counters are sharded per poller (see FemuPollerCtr); sum then reset */
         int64_t tt = 0, late = 0;
         if (n->poller_ctr) {
+            bool resume = nvme_pause_pollers(n);
+
             for (uint32_t p = 1; p <= n->nr_pollers; p++) {
                 tt += n->poller_ctr[p].nr_tt_ios;
                 late += n->poller_ctr[p].nr_tt_late_ios;
                 n->poller_ctr[p].nr_tt_ios = 0;
                 n->poller_ctr[p].nr_tt_late_ios = 0;
+                n->poller_ctr[p].nr_model_ns = 0;
             }
+            nvme_resume_pollers(n, resume);
         }
         femu_log("%s,Reset tt_late_ios/tt_ios,%ld/%ld\n", n->devname, late, tt);
         break;

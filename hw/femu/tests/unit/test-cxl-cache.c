@@ -146,7 +146,7 @@ static void check_links(FemuCxlCache *c)
             for (l = queues[k]->head; l; l = l->next) {
                 FemuCxlEntry *e = l->data;
 
-                g_assert_true(e->link == l);
+                g_assert_true(&e->link == l);
                 g_assert_cmpint(e->queue, ==, kinds[k]);
                 g_assert_true(g_hash_table_lookup(c->entries, &e->lpn) == e);
                 g_assert_cmpuint(e->lpn % c->nsets, ==, i);
@@ -337,10 +337,13 @@ static void rebuild(void)
 {
     FemuCxlCache c;
     FemuCxlEntry *e;
+    FemuCxlEntry *first;
     uint64_t hits;
 
     femu_cxl_cache_init(&c, 8, 2, FEMU_CXL_FIFO);
     e = femu_cxl_cache_insert(&c, 0, NULL, NULL);
+    first = e;
+    first->der_hits = 5;
     e->dirty = true;
     femu_cxl_cache_pin(&c, e);
     e = femu_cxl_cache_insert(&c, 4, NULL, NULL);
@@ -355,20 +358,32 @@ static void rebuild(void)
     /* Two sets of one way hold both pages in set 0. */
     g_assert_false(femu_cxl_cache_pins_fit(&c, 2, 1));
 
+    /* A refill during writeback must keep the current geometry intact. */
+    g_assert_false(femu_cxl_cache_rebuild(&c, 8, 8));
+    g_assert_cmpuint(c.ways, ==, 2);
+    check_links(&c);
     written = 0;
     g_assert_true(femu_cxl_cache_clear(&c, count_write, NULL));
     g_assert_true(femu_cxl_cache_clean_pinned(&c, count_write, NULL));
     g_assert_cmpuint(written, ==, 1);
     g_assert_cmpuint(g_hash_table_size(c.entries), ==, 2);
-    femu_cxl_cache_rebuild(&c, 8, 8);
+    g_assert_false(femu_cxl_cache_rebuild(&c, 2, 1));
+    g_assert_cmpuint(c.generation, ==, 0);
+    check_links(&c);
+    g_assert_true(femu_cxl_cache_rebuild(&c, 8, 8));
     g_assert_cmpuint(c.ways, ==, 8);
     g_assert_cmpuint(c.pinned, ==, 2);
     g_assert_cmpuint(c.generation, ==, 1);
     g_assert_cmpuint(c.hits, ==, hits);
     e = g_hash_table_lookup(c.entries, &(uint64_t){ 0 });
-    g_assert_nonnull(e);
+    g_assert_true(e == first);
+    g_assert_cmpuint(e->der_hits, ==, 0);
     g_assert_false(e->dirty);
     g_assert_cmpint(e->queue, ==, FEMU_CXL_PINNED);
+    check_links(&c);
+    g_assert_true(femu_cxl_cache_rebuild(&c, 8, 1));
+    g_assert_true(c.sets[0].pinned.head->data == first);
+    g_assert_cmpuint(c.sets[4].pinned.length, ==, 1);
     check_links(&c);
     femu_cxl_cache_destroy(&c);
 }
@@ -496,8 +511,8 @@ static void keep_s3fifo_promote(void)
     for (i = 0; i < 19; i++) {
         FemuCxlEntry *e = g_hash_table_lookup(c.entries, &lpns[i]);
 
-        g_queue_unlink(&set->small, e->link);
-        g_queue_push_tail_link(&set->main, e->link);
+        g_queue_unlink(&set->small, &e->link);
+        g_queue_push_tail_link(&set->main, &e->link);
         e->queue = FEMU_CXL_MAIN;
         e->freq = 0;
         g_hash_table_add(kept, &lpns[i]);

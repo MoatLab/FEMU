@@ -18,9 +18,8 @@ enum Oc12DmCommands {
 };
 
 enum Oc12MetaState {
-    OC12_SEC_UNKNOWN = 0x0,
+    OC12_SEC_ERASED  = 0,
     OC12_SEC_WRITTEN = 0xAC,
-    OC12_SEC_ERASED  = 0xDC,
 };
 
 typedef struct Oc12GetL2PTbl {
@@ -223,7 +222,7 @@ typedef struct Oc12Ctrl {
     uint8_t     bbt_auto_gen;
     uint8_t     meta_auto_gen;
     uint8_t     debug;
-    uint8_t     strict;
+    QemuMutex   program_lock;
     uint8_t     *meta_buf;
     uint64_t    meta_tbytes;
     uint32_t    meta_len;
@@ -246,14 +245,6 @@ struct oc12_tgt_meta {
     uint64_t lba;
     uint64_t rsvd;
 } __attribute__((__packed__));
-
-typedef struct AddrBucket {
-    int  ch;
-    int  lun;
-    int  pg;
-    uint8_t  page_type;
-    int  cnt;
-} AddrBucket;
 
 #define OC12_MAX_GRPS_PR_IDENT (20)
 #define OC12_FEAT_EXT_START 64

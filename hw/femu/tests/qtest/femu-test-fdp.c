@@ -1152,6 +1152,11 @@ void femu_test_fdp_features(void *obj, void *data,
                                              &result)),
                     ==, NVME_CMD_SEQ_ERROR);
 
+    /* NSID selects a handle. The feature itself is scoped to the RUH. */
+    g_assert_cmpint(femu_get_feature(&c, FEMU_FEAT_FDP_EVENTS, 3, 1, 0,
+                                     &result), ==, NVME_SUCCESS);
+    g_assert_cmphex(result & 2, ==, 0);
+
     /* 1Eh: every supported type, ascending, with its enable bit */
     memset(&cmd, 0, sizeof(cmd));
     cmd.opcode = NVME_ADM_CMD_GET_FEATURES;
@@ -1656,6 +1661,8 @@ static uint64_t femu_fdp_wb_mapped(QTestState *qts)
  *                whole pages, so the last write's handle takes each page.
  *   "dealloc":   16 pages held; 8 deallocated and 4 written as zeros
  *                (programmed at once); Flush programs the last 4.
+ *   "partial":   separate discards empty the buffer and NAND masks in
+ *                both orders. Flush only programs surviving writes.
  *   "fua":       8 pages held; an FUA write of 4 of them through placement
  *                1 programs them at once; Flush programs the other 4.
  *   "vwc":       8 pages held; disabling the volatile write cache programs
@@ -1771,6 +1778,41 @@ void femu_test_fdp_buffer(void *obj, void *data, QGuestAllocator *alloc)
         g_assert_cmphex(femu_fdp_wb_flush(&c), ==, NVME_SUCCESS);
         g_assert_cmpuint(femu_c0h_field(&c, log, 24), ==, 8);
         g_assert_cmpuint(femu_fdp_wb_mapped(qts), ==, 8);
+    } else if (!strcmp(mode, "partial")) {
+        /* Two discards finish page 0. A rewrite keeps page 1 live. */
+        g_assert_cmphex(femu_fdp_wb_write(&c, 0, 2, buf, list, 0, false), ==,
+                        NVME_SUCCESS);
+        g_assert_cmphex(femu_dealloc_range(&c, 0, 3, list), ==, NVME_SUCCESS);
+        g_assert_cmphex(femu_dealloc_range(&c, 3, 9, list), ==, NVME_SUCCESS);
+        g_assert_cmphex(femu_fdp_wb_block(&c, 8, buf, 1), ==, NVME_SUCCESS);
+        g_assert_cmphex(femu_wz(&c, 12, 4, true), ==, NVME_SUCCESS);
+        g_assert_cmphex(femu_fdp_wb_flush(&c), ==, NVME_SUCCESS);
+        g_assert_cmpuint(femu_c0h_field(&c, log, 24), ==, 1);
+        g_assert_cmpuint(femu_fdp_wb_mapped(qts), ==, 1);
+        g_assert_cmpuint(femu_fdp_handle_vpc(qts, 1), ==, 1);
+
+        /* A buffered update goes away while the old block is still live. */
+        g_assert_cmphex(femu_fdp_wb_block(&c, 9, buf, 0), ==, NVME_SUCCESS);
+        g_assert_cmphex(femu_dealloc_range(&c, 9, 1, list), ==, NVME_SUCCESS);
+        g_assert_cmphex(femu_fdp_wb_flush(&c), ==, NVME_SUCCESS);
+        g_assert_cmpuint(femu_c0h_field(&c, log, 24), ==, 1);
+        g_assert_cmpuint(femu_fdp_wb_mapped(qts), ==, 1);
+        g_assert_cmphex(femu_wz(&c, 8, 1, true), ==, NVME_SUCCESS);
+        g_assert_cmpuint(femu_fdp_wb_mapped(qts), ==, 0);
+        g_assert_cmpuint(femu_fdp_handle_vpc(qts, 1), ==, 0);
+
+        /* Discard the NAND block while a different block waits in DRAM. */
+        g_assert_cmphex(femu_fdp_wb_block(&c, 8, buf, 1), ==, NVME_SUCCESS);
+        g_assert_cmphex(femu_fdp_wb_flush(&c), ==, NVME_SUCCESS);
+        g_assert_cmphex(femu_fdp_wb_block(&c, 9, buf, 0), ==, NVME_SUCCESS);
+        g_assert_cmphex(femu_dealloc_range(&c, 8, 1, list), ==, NVME_SUCCESS);
+        g_assert_cmpuint(femu_fdp_wb_mapped(qts), ==, 0);
+        g_assert_cmphex(femu_fdp_wb_flush(&c), ==, NVME_SUCCESS);
+        g_assert_cmpuint(femu_fdp_handle_vpc(qts, 0), ==, 1);
+        g_assert_cmpuint(femu_fdp_wb_mapped(qts), ==, 1);
+        g_assert_cmphex(femu_read_pages(&c, 1, 1, buf, list), ==, NVME_SUCCESS);
+        g_assert_cmphex(qtest_readb(qts, buf), ==, 0);
+        g_assert_cmphex(qtest_readb(qts, buf + c.lba_size), ==, 0x6b);
     } else if (!strcmp(mode, "fua")) {
         g_assert_cmphex(femu_fdp_wb_write(&c, 0, 8, buf, list, 0, false), ==,
                         NVME_SUCCESS);
@@ -3727,6 +3769,8 @@ void femu_test_fdp_ns_refused(void *obj, void *data,
         /* a 1 KiB unit holds no 4 KiB block */
         { "'devsz_mb':1,'femu_mode':2,'lba_index':3,'subsys':'fdpsub-tiny'",
           "smaller than a logical block" },
+        { "'devsz_mb':1,'femu_mode':1,'subsys':'fdpsub-tiny'",
+          "whole multiple of the group superblock" },
         /* reclaim groups: whole channels or LUNs of one channel */
         { "'devsz_mb':1,'femu_mode':1,'lba_index':3,'subsys':'fdpsub-rg3'",
           "must divide nchs (2)" },
@@ -4856,14 +4900,35 @@ void femu_test_fdp_dsm_empty(void *obj, void *data,
 {
     QFemu *femu = obj;
     FemuCtrlState c = { 0 };
+    QTestState *qts = femu->dev.bus->qts;
     uint64_t list = guest_alloc(alloc, 4096);
+    uint64_t mapped, lost, orphans;
 
     femu_enable(&c, &femu->dev, alloc);
     femu_create_io_queues(&c);
+    if (data) {
+        /* The opt-in full reset still requires a real deallocation. */
+        NvmeCmd hint = { .opcode = NVME_CMD_DSM, .nsid = cpu_to_le32(1) };
+
+        qtest_memset(qts, list, 0x42, 4096);
+        g_assert_cmphex(femu_rw(&c, NVME_CMD_WRITE, 8, list), ==, NVME_SUCCESS);
+        hint.dptr.prp1 = cpu_to_le64(list);
+        g_assert_cmphex(FEMU_SC(femu_io(&c, &hint)), ==, NVME_SUCCESS);
+        femu_ftl_check(qts, &mapped, &lost, &orphans);
+        g_assert_cmpuint(mapped, ==, 1);
+    }
     g_assert_cmphex(FEMU_SC(femu_dealloc_range(&c, 0, 0, list)), ==,
                     NVME_SUCCESS);
+    if (data) {
+        femu_ftl_check(qts, &mapped, &lost, &orphans);
+        g_assert_cmpuint(mapped, ==, 1);
+    }
     g_assert_cmphex(FEMU_SC(femu_dealloc_range(&c, 0, 1, list)), ==,
                     NVME_SUCCESS);
+    if (data) {
+        femu_ftl_check(qts, &mapped, &lost, &orphans);
+        g_assert_cmpuint(mapped, ==, 0);
+    }
     guest_free(alloc, list);
     femu_disable(&c);
 }

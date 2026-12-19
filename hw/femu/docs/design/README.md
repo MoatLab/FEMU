@@ -203,7 +203,11 @@ completion. Time runs downward.
    Read or Write the data is copied between guest memory and the backend now,
    on the poller thread. (With `power_loss=on` the FTL thread executes the
    command, data copy included, in step 5.)
-4. The request goes to the FTL thread through a lock-free ring.
+4. The request goes to the FTL thread through a lock-free ring. The FTL
+   takes up to eight queued requests per poller, bounded by return ring
+   space. It processes them in order and posts the burst before acknowledging
+   a pause. Event injection, power loss and fused Compare and Write use
+   single-command dispatch to preserve command boundaries.
 5. The FTL decides where the page goes, runs GC if needed, and asks the NAND
    model when the program would end. The difference is added to the request's
    completion time.

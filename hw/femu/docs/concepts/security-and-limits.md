@@ -107,15 +107,16 @@ These are chosen on the host, not by the guest:
 
 ## Migration and snapshots
 
-FEMU devices cannot be migrated or saved. Both `femu` and `femu-cxl-ssd`
-mark their state unmigratable, so QEMU refuses these operations and the
-guest keeps running:
+The NVMe controller blocks VM migration and snapshots. The standalone
+CXL SSD supports pre-copy migration with `live-migration=on` on a CXL
+root port, with DER and CCA disabled. The following restrictions apply
+to the default configuration.
 
 | Operation | What QEMU reports |
 | --- | --- |
 | QMP `migrate` | `State blocked by non-migratable device '0000:00:04.0/femu'` |
 | HMP `savevm NAME` | `Error: State blocked by non-migratable device '0000:00:04.0/femu'` |
-| Either, with a CXL SSD | `State blocked by non-migratable device '<path>/femu-cxl-ssd'` |
+| Either, with a default CXL SSD | `femu-cxl-ssd needs live-migration=on for migration` |
 | `-only-migratable` with a FEMU device | `Device femu is not migratable, but --only-migratable was specified`, and QEMU does not start |
 
 The part before `/femu` is the device's PCI address, so it changes with

@@ -24,6 +24,7 @@ typedef struct FemuQueryLine {
     uint32_t ipc;
     uint32_t erase_min;
     uint32_t erase_max;
+    uint8_t cell_bits;
     FemuLineState state;
 } FemuQueryLine;
 
@@ -155,6 +156,9 @@ typedef struct FemuQueryNs {
     uint32_t max_blocks;
     uint32_t nr_blocks;
     FemuQueryBlock *blocks;     /* max_blocks entries, kind blocks only */
+    uint64_t die_now_ns;
+    uint64_t die_tau_ns;
+    uint16_t die_ambient_k;
     uint32_t tt_dies;
     uint32_t max_dies;
     uint32_t nr_dies;
@@ -217,6 +221,7 @@ typedef struct FemuQueryZoned {
     uint32_t num_zones;
     uint32_t counts[FEMU_ZONE_STATE__MAX];
     uint64_t page_overruns;
+    uint64_t padding_bytes;
 
     uint32_t offset;
     uint32_t max_zones;

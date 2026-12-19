@@ -1,5 +1,9 @@
 #include "qemu/osdep.h"
 #include <math.h>
+#ifdef CONFIG_NUMA
+#include <numa.h>
+#endif
+#include "qemu/bitmap.h"
 #include "qemu/cutils.h"
 #include "qemu/error-report.h"
 #include "system/qtest.h"
@@ -12,6 +16,7 @@
 #include "qobject/qstring.h"
 
 #include "./nvme.h"
+#include "trace.h"
 #include "./kvssd/kvssd.h"
 #include "./bbssd/ftl.h"
 #include "./nand/onfi.h"
@@ -727,7 +732,7 @@ static uint64_t nvme_fdp_runs(NvmeNamespace *ns)
     runs = (uint64_t)p->nchs * p->luns_per_ch * p->pls_per_lun *
            p->pgs_per_blk * p->secs_per_pg * p->secsz / endgrp->fdp.nrg;
     /* a geometry the mode refuses later keeps its own error message */
-    return runs ? runs : endgrp->fdp.runs;
+    return n->subsys->params.fdp.runs ?: (runs ? runs : endgrp->fdp.runs);
 }
 
 static bool nvme_ns_init_fdp(NvmeNamespace *ns, Error **errp)
@@ -951,6 +956,7 @@ static void nvme_clear_ctrl(FemuCtrl *n, bool shutdown, uint8_t why)
      * added to do.
      */
     resume = nvme_pause_pollers(n);
+    femu_rate_stop(n);
     /* the queues go below: a held cache disable cannot complete now */
     femu_vwc_drop(n);
     /* nor a held Set 14h */
@@ -982,13 +988,21 @@ static void nvme_clear_ctrl(FemuCtrl *n, bool shutdown, uint8_t why)
     n->temp_warn_issued = 0;
     n->temp_cond_prev = false;
     qatomic_set(&n->health_pending, 0);
+    /* A discarded request must not delay either direction after reset. */
+    pthread_spin_lock(&n->pcie_lock);
+    n->pcie_tx_next_avail_time = 0;
+    n->pcie_rx_next_avail_time = 0;
+    pthread_spin_unlock(&n->pcie_lock);
     /* commands the reset dropped no longer hold a firmware core */
     if (n->fw_core_avail) {
         pthread_spin_lock(&n->fw_cpu_lock);
         memset(n->fw_core_avail, 0, n->fw_cores * sizeof(*n->fw_core_avail));
-        n->fw_cpu_next_avail_time = 0;
         pthread_spin_unlock(&n->fw_cpu_lock);
     }
+    /* Discard outstanding controller buffer transfers. */
+    pthread_spin_lock(&n->dram_lock);
+    n->dram_next_avail_time = 0;
+    pthread_spin_unlock(&n->dram_lock);
     /* nor the encryption engine */
     pthread_spin_lock(&n->crypto_lock);
     n->crypto_next_avail_time = 0;
@@ -1009,9 +1023,9 @@ static void nvme_clear_ctrl(FemuCtrl *n, bool shutdown, uint8_t why)
     if (unlikely(n->fsched)) {
         femu_fsched_reclaim(n, NULL, why);
     }
+    nvme_drain_sq(n, NULL);
     for (i = 0; i <= n->nr_io_queues; i++) {
         if (n->sq[i] != NULL) {
-            nvme_drain_sq(n, n->sq[i]);
             nvme_free_sq(n->sq[i], n);
         }
     }
@@ -1178,6 +1192,7 @@ static void femu_ctrl_ready(FemuCtrl *n)
 {
     n->starting = false;
     n->recovery_pending = false;
+    femu_rate_start(n);
     nvme_start_dataplane(n);
     n->bar.csts = NVME_CSTS_READY;
     femu_mi_note(n);
@@ -1618,9 +1633,9 @@ static void nvme_process_db_io(FemuCtrl *n, hwaddr addr, int val)
             return;
         }
 
-        cq->head = new_val;
+        qatomic_set(&cq->head, new_val);
 
-        if (cq->tail != cq->head) {
+        if (qatomic_read(&cq->tail) != new_val) {
             nvme_cq_notify_now(n, cq);
         }
         nvme_irq_update(n);
@@ -1639,7 +1654,7 @@ static void nvme_process_db_io(FemuCtrl *n, hwaddr addr, int val)
             return;
         }
 
-        sq->tail = new_val;
+        qatomic_set(&sq->tail, new_val);
     }
 }
 
@@ -1681,6 +1696,12 @@ static bool nvme_check_constraints(FemuCtrl *n, Error **errp)
     /* the planted bug is for the fuzzer control, which runs with x-fuzz */
     if (n->fuzz_control_buf && !n->test_fuzz) {
         error_setg(errp, "x-fuzz-control needs x-fuzz");
+        return false;
+    }
+    if ((n->controller_iops_limit || n->controller_mbps_limit) &&
+        !n->rate_per_ns) {
+        error_setg(errp, "controller_iops_limit and controller_mbps_limit "
+                   "require rate_per_ns=on");
         return false;
     }
     /* each core keeps its own busy-until time */
@@ -1816,6 +1837,27 @@ static bool nvme_check_constraints(FemuCtrl *n, Error **errp)
      * The idle maintenance rides on idle collection, whose own checks then
      * name what it does not support.
      */
+    if (n->bb_params.gc_adaptive && !n->bb_params.gc_idle_ms &&
+        !n->bb_params.gc_pace) {
+        error_setg(errp, "gc_adaptive needs gc_idle_ms or gc_pace");
+        return false;
+    }
+    if (n->streams_lru && !n->streams) {
+        error_setg(errp, "streams_lru needs streams");
+        return false;
+    }
+    if (n->fdp_wear_scan &&
+        (n->fdp_wear_scan > 64 || !n->subsys ||
+         !n->subsys->params.fdp.enabled)) {
+        error_setg(errp, "fdp_wear_scan needs FDP and at most 64 units");
+        return false;
+    }
+    if (n->bb_params.coordinated_idle &&
+        (!n->bb_params.gc_idle_ms || n->bb_params.maint_idle || n->plm)) {
+        error_setg(errp, "coordinated_idle needs gc_idle_ms without "
+                   "maint_idle or plm");
+        return false;
+    }
     if (n->bb_params.maint_idle && !n->bb_params.gc_idle_ms) {
         error_setg(errp, "maint_idle needs gc_idle_ms");
         return false;
@@ -2389,6 +2431,7 @@ static bool femu_kv_index_set(FemuCtrl *n)
     return (n->kv_index && strcmp(n->kv_index, "hash")) ||
            n->kv_lsm_memtable_keys != FEMU_KV_LSM_MEMTABLE_DEF ||
            n->kv_lsm_size_ratio != FEMU_KV_LSM_RATIO_DEF ||
+           n->kv_lsm_paced ||
            n->kv_lsm_pinned_levels != FEMU_KV_LSM_PINNED_DEF;
 }
 
@@ -2408,8 +2451,8 @@ static int femu_kv_index_check(FemuCtrl *n, Error **errp)
         return -1;
     }
     if (!lsm && femu_kv_index_set(n)) {
-        error_setg(errp, "kv_lsm_memtable_keys, kv_lsm_size_ratio and "
-                   "kv_lsm_pinned_levels need kv_index=lsm");
+        error_setg(errp, "kv_lsm_memtable_keys, kv_lsm_size_ratio, "
+                   "kv_lsm_paced and kv_lsm_pinned_levels need kv_index=lsm");
         return -1;
     }
     if (n->kv_lsm_memtable_keys < FEMU_KV_LSM_MEMTABLE_MIN ||
@@ -2969,6 +3012,155 @@ static int nvme_check_profile_namespaces(FemuCtrl *n, const uint8_t *modes,
     return 0;
 }
 
+/*
+ * Namespace devices may be rebuilt on Format. The controller owns the
+ * channels until the last mode (including the KV idle worker) has exited.
+ */
+typedef struct FemuBusChannel {
+    QemuMutex lock;
+    uint64_t available;
+} QEMU_ALIGNED(64) FemuBusChannel;
+
+typedef struct FemuNandBus {
+    NandMedia media;
+    FemuCtrl *ctrl;
+    FemuBusChannel ch[];
+} FemuNandBus;
+
+static uint64_t *femu_bus_available(void *opaque, uint32_t ch)
+{
+    FemuNandBus *bus = opaque;
+
+    return &bus->ch[ch].available;
+}
+
+static void femu_bus_lock(void *opaque, uint32_t ch)
+{
+    FemuNandBus *bus = opaque;
+
+    qemu_mutex_lock(&bus->ch[ch].lock);
+}
+
+static void femu_bus_unlock(void *opaque, uint32_t ch)
+{
+    FemuNandBus *bus = opaque;
+
+    qemu_mutex_unlock(&bus->ch[ch].lock);
+}
+
+static void femu_bus_grow(void *opaque, uint64_t bytes)
+{
+    FemuNandBus *bus = opaque;
+
+    femu_mem_charge(&bus->ctrl->mem, FEMU_MEM_MEDIA, bytes);
+}
+
+static const NandTimelineOps femu_bus_ops = {
+    .ch_avail = femu_bus_available,
+    .lock_channel = femu_bus_lock,
+    .unlock_channel = femu_bus_unlock,
+    .bus_grow = femu_bus_grow,
+};
+
+static void femu_bus_free(FemuCtrl *n)
+{
+    if (n->nand_bus) {
+        FemuNandBus *bus = n->nand_bus->cfg.timeline_opaque;
+        uint32_t count = n->nand_bus->cfg.nchs;
+
+        for (uint32_t i = 0; i < count; i++) {
+            qemu_mutex_destroy(&bus->ch[i].lock);
+        }
+        femu_mem_release(&n->mem, FEMU_MEM_MEDIA,
+                         sizeof(*bus) + count * sizeof(*bus->ch) +
+                         nand_media_bytes(n->nand_bus));
+        nand_media_destroy(n->nand_bus);
+        n->nand_bus = NULL;
+        qemu_vfree(bus);
+    }
+}
+
+static bool femu_bus_init(FemuCtrl *n, const uint8_t *modes, Error **errp)
+{
+    BbCtrlParams *p = &n->bb_params;
+    NandMediaConfig cfg = { 0 };
+    FemuNandBus *bus;
+    unsigned users = 0;
+    size_t size;
+
+    if (!n->shared_nand_bus) {
+        return true;
+    }
+    for (unsigned i = 0; i < n->num_namespaces; i++) {
+        int channels;
+
+        switch (modes[i]) {
+        case FEMU_BBSSD_MODE:
+        case FEMU_CSD_MODE:
+        case FEMU_KVSSD_MODE:
+            channels = p->nchs;
+            if (!femu_onfi_on(n) && !p->pg_xfer_lat && !p->ch_xfer_lat &&
+                !p->cmd_addr_lat && !p->status_lat) {
+                error_setg(errp, "shared_nand_bus needs NAND bus timing "
+                           "such as pg_xfer_lat");
+                return false;
+            }
+            break;
+        case FEMU_ZNSSD_MODE:
+            channels = n->zns_params.zns_num_ch;
+            if (!n->zns_params.zns_pg_xfer_lat &&
+                !n->zns_params.zns_cmd_addr_lat &&
+                !n->zns_params.zns_status_lat) {
+                error_setg(errp, "shared_nand_bus needs ZNS bus timing "
+                           "such as zns_pg_xfer_lat");
+                return false;
+            }
+            break;
+        default:
+            continue;
+        }
+        if (channels <= 0 || channels > (1 << CH_BITS)) {
+            error_setg(errp, "shared_nand_bus has invalid channel count");
+            return false;
+        }
+        cfg.nchs = MAX(cfg.nchs, (uint32_t)channels);
+        users++;
+    }
+    if (users < 2) {
+        error_setg(errp, "shared_nand_bus needs two NAND namespaces");
+        return false;
+    }
+    cfg.policy.channel_mode = NAND_CH_STAGED;
+    cfg.policy.bus_res_unbounded = femu_onfi_on(n);
+    cfg.policy.ca_separate = p->onfi_sca;
+    cfg.timeline = &femu_bus_ops;
+    size = sizeof(*bus) + cfg.nchs * sizeof(*bus->ch);
+    if (!femu_mem_take(&n->budget, size + nand_media_cfg_bytes(&cfg),
+                       "shared NAND channels")) {
+        femu_mem_budget_error(&n->budget, errp);
+        return false;
+    }
+    /* Independent channel timelines must not share a lock cache line. */
+    bus = qemu_try_memalign(64, size);
+    if (bus) {
+        memset(bus, 0, size);
+    }
+    cfg.timeline_opaque = bus;
+    if (!bus || nand_media_try_init(&bus->media, &cfg)) {
+        qemu_vfree(bus);
+        error_setg(errp, "cannot allocate shared NAND channels");
+        return false;
+    }
+    bus->ctrl = n;
+    for (uint32_t i = 0; i < cfg.nchs; i++) {
+        qemu_mutex_init(&bus->ch[i].lock);
+    }
+    n->nand_bus = &bus->media;
+    femu_mem_charge(&n->mem, FEMU_MEM_MEDIA,
+                    size + nand_media_bytes(n->nand_bus));
+    return true;
+}
+
 static int nvme_init_namespaces(FemuCtrl *n, Error **errp)
 {
     uint64_t *ns_sizes;
@@ -2990,7 +3182,8 @@ static int nvme_init_namespaces(FemuCtrl *n, Error **errp)
         nvme_check_da4_namespaces(n, errp) ||
         nvme_check_shared_ftl(n, ns_modes, ns_sizes, errp) ||
         nvme_check_hmb_namespaces(n, ns_modes, errp) ||
-        nvme_check_profile_namespaces(n, ns_modes, errp)) {
+        nvme_check_profile_namespaces(n, ns_modes, errp) ||
+        !femu_bus_init(n, ns_modes, errp)) {
         g_free(ns_sizes);
         g_free(ns_modes);
         return 1;
@@ -3248,15 +3441,16 @@ static int nvme_init_namespaces(FemuCtrl *n, Error **errp)
     }
 
     /* value packing places KV values only; elsewhere it does nothing */
-    if (femu_kv_pack_set(n)) {
+    if (femu_kv_pack_set(n) || n->kv_gc_idle_ms) {
         bool any_kv = false;
 
         for (i = 0; i < n->num_namespaces; i++) {
             any_kv |= ns_modes[i] == FEMU_KVSSD_MODE;
         }
         if (!any_kv) {
-            error_setg(errp, "kv_pack=off needs a key-value namespace "
-                       "(femu_mode=5 or kvssd in namespace_modes)");
+            error_setg(errp, "%s needs a key-value namespace "
+                       "(femu_mode=5 or kvssd in namespace_modes)",
+                       n->kv_gc_idle_ms ? "kv_gc_idle_ms" : "kv_pack=off");
             g_free(ns_sizes);
             g_free(ns_modes);
             return 1;
@@ -3291,7 +3485,6 @@ static int nvme_init_namespaces(FemuCtrl *n, Error **errp)
         ns->size = ns_sizes[i];
         ns->extent_size = ns_sizes[i];
         ns->backend_offset = running_offset;
-        ns->start_block = running_offset >> BDRV_SECTOR_BITS;
         running_offset += ns_sizes[i];
         ns->id = i + 1;
         ns->attached = true;
@@ -3698,7 +3891,7 @@ static void femu_ftl_ring_full(FemuCtrl *n, int i)
  * enqueue below copes with that. A tail that moves means the poller is
  * draining: report no room and count nothing, the next pass tries again.
  */
-static bool femu_ftl_ring_room(FemuCtrl *n, int i, uint32_t need)
+static uint32_t femu_ftl_ring_room(FemuCtrl *n, int i, uint32_t need)
 {
     struct rte_ring *r = n->to_poller[i];
     uint32_t cons = r->cons.tail;
@@ -3708,30 +3901,32 @@ static bool femu_ftl_ring_room(FemuCtrl *n, int i, uint32_t need)
     prod = r->prod.tail;
     smp_rmb();  /* and the second consumer tail after the producer tail */
     if (r->cons.tail != cons) {
-        return false;
+        return 0;
     }
-    if (prod - cons + need <= r->capacity) {
-        return true;
+    if (need <= r->capacity && prod - cons <= r->capacity - need) {
+        return r->capacity - (prod - cons);
     }
     femu_ftl_ring_full(n, i);
-    return false;
+    return 0;
 }
 
 /*
- * Give @req back to poller @i. The ring had room, and a CSD worker may take
+ * Give a batch back to poller @i. The ring had room, and a CSD worker may take
  * a slot since. Each request on the ring is a request object of its
  * queues, this one too, and the ring holds all of them (nvme_ring_slots()).
  * So the enqueue cannot fail on a correct device. If it does, wait while
  * the poller drains the ring; a pause stops the poller, so stop the device
  * there instead of losing the command or the pause.
  */
-static void femu_ftl_return(FemuCtrl *n, int i, NvmeRequest *req)
+static void femu_ftl_return(FemuCtrl *n, int i, void **batch, unsigned count)
 {
-    int rc = femu_ring_enqueue(n->to_poller[i], (void *)&req, 1);
+    unsigned rc = femu_ring_enqueue(n->to_poller[i], batch, count);
 
-    while (unlikely(rc != 1) && !n->ftl_stopping) {
+    while (unlikely(rc != count) && !n->ftl_stopping) {
         femu_ftl_ring_full(n, i);
         if (!n->dataplane_started) {
+            NvmeRequest *req = batch[0];
+
             error_report("femu: to_poller[%d] refused command %u "
                          "of queue %u during a pause; the request "
                          "ring size is wrong", i,
@@ -3740,8 +3935,66 @@ static void femu_ftl_return(FemuCtrl *n, int i, NvmeRequest *req)
             abort();
         }
         usleep(100);
-        rc = femu_ring_enqueue(n->to_poller[i], (void *)&req, 1);
+        rc = femu_ring_enqueue(n->to_poller[i], batch, count);
     }
+}
+
+/* A bounded burst keeps the next poller and admin pause from starving. */
+enum { FEMU_FTL_BURST = 8 };
+
+static NvmeRequest *femu_ftl_execute(FemuCtrl *n, int i, NvmeRequest *req,
+                                     bool post)
+{
+    NvmeRequest *pair;
+    uint64_t lat;
+
+    if (nvme_ns_shared(n)) {
+        qemu_mutex_lock(&n->subsys->ns_lock);
+        n->subsys->storage->features.volatile_wc =
+            n->features.volatile_wc;
+    }
+    pair = NULL;
+    if (unlikely(req->fused)) {
+        pair = req->fused;
+        lat = femu_fused_run(n, req, true);
+    } else {
+        lat = femu_ftl_process_req(n, req);
+    }
+    /* log 0Ah's FTL state, and the DTWIN limits (MVEAT) */
+    if (unlikely(n->plm)) {
+        femu_plm_step(n);
+    }
+    /*
+     * A lie marks the pages it left volatile, wb-fail records its
+     * marks, and a draining command reports a failed write-back.
+     * A fused pair reports none: it stays for the next drain.
+     */
+    if (unlikely(post)) {
+        femu_fsched_post(n, req, !pair);
+    }
+    /* idle collection counts quiet time from here (gc_idle_ms) */
+    if (unlikely(n->gc_idle)) {
+        ssd_gc_idle_note(n->ssd, req->stime + lat);
+    }
+    /* the write has programmed what it will: its credits go back */
+    nvme_eol_release(req);
+    g_clear_pointer(&req->write_data, g_free);
+    if (n->power_loss) {
+        nvme_account_host_io(n, i, req);
+    }
+    if (nvme_ns_shared(n)) {
+        qemu_mutex_unlock(&n->subsys->ns_lock);
+    }
+    /* the modelled time the host sees includes a wake from PS3 */
+    req->reqlat = lat + req->wake_ns;
+    req->expire_time += lat;
+    if (unlikely(n->power_states)) {
+        femu_power_busy(n, req->expire_time);
+    }
+    if (unlikely(pair && n->power_states)) {
+        femu_power_busy(n, pair->expire_time);
+    }
+    return pair;
 }
 
 /*
@@ -3753,23 +4006,17 @@ static void femu_ftl_return(FemuCtrl *n, int i, NvmeRequest *req)
 static void *femu_ftl_thread(void *arg)
 {
     FemuCtrl *n = (FemuCtrl *)arg;
-    NvmeRequest *req = NULL;
-    NvmeRequest *pair;
-    uint64_t lat;
+    void *batch[FEMU_FTL_BURST];
     bool busy;
     bool idle;
     uint32_t hold_req;
     uint32_t hold;
     bool stalled;
-    bool post;
-    int rc, i;
+    int i;
 
-    while (!n->dataplane_started) {
-        if (n->ftl_stopping) {
-            return NULL;
-        }
-        usleep(100000);
-    }
+    femu_place_worker(n, 0);
+    /* First enable or shutdown wakes us, even if it preceded this wait. */
+    qemu_event_wait(&n->ftl_start);
 
     /* the log trace backend reads its file under RCU */
     rcu_register_thread();
@@ -3787,7 +4034,7 @@ static void *femu_ftl_thread(void *arg)
             continue;
         }
 
-        /* A state query, served between two requests like one of them. */
+        /* Service a state query between bursts. */
         if (unlikely(qatomic_read(&n->query_req))) {
             n->ftl_in_sweep = true;
             smp_mb();   /* publish the flag before re-reading the pause state */
@@ -3820,13 +4067,16 @@ static void *femu_ftl_thread(void *arg)
         busy = false;
         stalled = false;
         for (i = 1; i <= n->nr_pollers; i++) {
+            unsigned room, limit, count;
+            bool post = false;
+
             if (!n->to_ftl[i] || !femu_ring_count(n->to_ftl[i])) {
                 continue;
             }
             busy = true;
 
             /*
-             * Publish the flag only around a request actually being handled.
+             * Publish the flag only around a nonempty burst.
              * Doing it once per pass would put a barrier in the idle spin,
              * which changes how this thread and the pollers interleave.
              */
@@ -3861,15 +4111,22 @@ static void *femu_ftl_thread(void *arg)
              * drain, Cancel and a pause find it.
              */
             /* a fused pair returns two requests (nvme-fused.c) */
-            if (unlikely(!femu_ftl_ring_room(n, i, n->fused_cw ? 2 : 1))) {
+            room = femu_ftl_ring_room(n, i, n->fused_cw ? 2 : 1);
+            if (unlikely(!room)) {
                 stalled = true;
                 n->ftl_in_sweep = false;
                 continue;
             }
 
-            rc = femu_ring_dequeue(n->to_ftl[i], (void *)&req, 1);
-            if (rc != 1) {
-                femu_err("FEMU: FTL to_ftl dequeue failed\n");
+            /*
+             * A park or power cut must never strand a prefetched command.
+             * A fused command needs the next slot for its second completion.
+             */
+            limit = n->fsched || n->power_loss || n->fused_cw ? 1 :
+                    MIN(room, ARRAY_SIZE(batch));
+            count = femu_ring_dequeue(n->to_ftl[i], batch, limit);
+            trace_femu_ftl_burst(i, count);
+            if (unlikely(!count)) {
                 n->ftl_in_sweep = false;
                 continue;
             }
@@ -3880,9 +4137,8 @@ static void *femu_ftl_thread(void *arg)
              * and its Write (req->fused) never comes here, so no action
              * splits the atomic unit the host asked for.
              */
-            post = false;
             if (unlikely(n->fsched)) {
-                int st = femu_fsched_step(n, req);
+                int st = femu_fsched_step(n, batch[0]);
 
                 /* a cfs or power-loss holds it, unrun, until a reclaim */
                 if (unlikely(st == FEMU_FS_STEP_PARK)) {
@@ -3891,74 +4147,27 @@ static void *femu_ftl_thread(void *arg)
                 }
                 post = st == FEMU_FS_STEP_POST;
             }
-            if (nvme_ns_shared(n)) {
-                qemu_mutex_lock(&n->subsys->ns_lock);
-                n->subsys->storage->features.volatile_wc =
-                    n->features.volatile_wc;
-            }
-            pair = NULL;
-            if (unlikely(req->fused)) {
-                pair = req->fused;
-                lat = femu_fused_run(n, req, true);
-            } else {
-                lat = femu_ftl_process_req(n, req);
-            }
-            /* log 0Ah's FTL state, and the DTWIN limits (MVEAT) */
-            if (unlikely(n->plm)) {
-                femu_plm_step(n);
-            }
-            /*
-             * A lie marks the pages it left volatile, wb-fail records its
-             * marks, and a draining command reports a failed write-back.
-             * A fused pair reports none: it stays for the next drain.
-             */
-            if (unlikely(post)) {
-                femu_fsched_post(n, req, !pair);
-            }
-            /* idle collection counts quiet time from here (gc_idle_ms) */
-            if (unlikely(n->gc_idle)) {
-                ssd_gc_idle_note(n->ssd, req->stime + lat);
-            }
-            /* the write has programmed what it will: its credits go back */
-            nvme_eol_release(req);
-            g_clear_pointer(&req->write_data, g_free);
-            if (n->power_loss && req->status == NVME_SUCCESS && req->ns) {
-                FemuPollerCtr *ctr = &n->poller_ctr[i];
-                uint8_t idx = NVME_ID_NS_FLBAS_INDEX(req->ns->id_ns.flbas);
-                uint64_t bytes = (uint64_t)req->nlb <<
-                                 req->ns->id_ns.lbaf[idx].lbads;
+            for (unsigned j = 0; j < count; j++) {
+                NvmeRequest *pair = femu_ftl_execute(n, i, batch[j], post);
 
-                /* query-stats reads these from the main loop */
-                if (req->cmd.opcode == NVME_CMD_WRITE) {
-                    qatomic_set(&ctr->nr_host_wr_cmds,
-                                ctr->nr_host_wr_cmds + 1);
-                    qatomic_set(&ctr->nr_host_wr_bytes,
-                                ctr->nr_host_wr_bytes + bytes);
-                } else if (req->cmd.opcode == NVME_CMD_READ) {
-                    qatomic_set(&ctr->nr_host_rd_cmds,
-                                ctr->nr_host_rd_cmds + 1);
-                    qatomic_set(&ctr->nr_host_rd_bytes,
-                                ctr->nr_host_rd_bytes + bytes);
+                if (unlikely(pair)) {
+                    assert(count == 1);
+                    batch[count++] = pair;
+                    break;
                 }
             }
-            if (nvme_ns_shared(n)) {
-                qemu_mutex_unlock(&n->subsys->ns_lock);
+            femu_ftl_return(n, i, batch, count);
+            n->ftl_in_sweep = false;
+        }
+        /* A timer can request a refresh even without guest I/O. */
+        if (unlikely(n->zns_params.zns_refresh_media &&
+                     qatomic_read(&n->zns_refresh_pending))) {
+            n->ftl_in_sweep = true;
+            smp_mb(); /* publish the sweep before checking for a pause */
+            if (n->dataplane_started) {
+                zns_refresh_service(n);
+                busy = true;
             }
-            /* the modelled time the host sees includes a wake from PS3 */
-            req->reqlat = lat + req->wake_ns;
-            req->expire_time += lat;
-            if (unlikely(n->power_states)) {
-                femu_power_busy(n, req->expire_time);
-            }
-
-            femu_ftl_return(n, i, req);
-            if (unlikely(pair)) {
-                if (unlikely(n->power_states)) {
-                    femu_power_busy(n, pair->expire_time);
-                }
-                femu_ftl_return(n, i, pair);
-            }
-
             n->ftl_in_sweep = false;
         }
         /* a full ring waits for the poller: do not spin on it */
@@ -3982,17 +4191,22 @@ static void *femu_ftl_thread(void *arg)
             if (n->tier_upkeep) {
                 bb_tier_upkeep(n);
             }
-            if (n->tier_idle) {
-                bb_tier_idle(n);
-            }
-            if (n->gc_idle) {
-                bb_gc_idle(n);
+            if (n->bb_params.coordinated_idle && n->gc_idle) {
+                bb_coordinated_idle(n);
+            } else {
+                if (n->tier_idle) {
+                    bb_tier_idle(n);
+                }
+                if (n->gc_idle) {
+                    bb_gc_idle(n);
+                }
             }
             /* after idle collection: the two share gc_idle_fence */
             if (n->plm) {
                 bb_plm_idle(n);
             }
-            if (n->buffer_bg || n->durable_at_done) {
+            if ((n->buffer_bg || n->durable_at_done) &&
+                !(n->bb_params.coordinated_idle && n->gc_idle)) {
                 bb_buffer_idle(n);
             }
         }
@@ -4112,34 +4326,67 @@ static void nvme_register_extensions_ns(FemuCtrl *n, NvmeNamespace *ns)
     ns->ext_ops = femu_ext_ops_copy(ns->femu_mode, n->lver);
 }
 
+/* NULL selects every allocated slot. Publish capacity once per command. */
 void nvme_ns_destroy(FemuCtrl *n, NvmeNamespace *ns)
 {
-    femu_lsi_ns_gone(n, ns);
-    femu_lsi_topology();
-    if (nvme_ns_shared(n)) {
-        n = n->subsys->storage;
+    FemuCtrl *storage = nvme_ns_shared(n) ? n->subsys->storage : n;
+    uint32_t first = ns ? ns->id : 1;
+    uint32_t last = ns ? ns->id : n->namespace_limit;
+
+    for (uint32_t id = first; id <= last; id++) {
+        NvmeNamespace *slot = nvme_ns_allocated(n, id);
+
+        if (slot) {
+            femu_lsi_ns_gone(n, slot);
+            nvme_ns_release(storage, slot);
+        }
     }
-    nvme_ns_release(n, ns);
-    nvme_set_ctrl_capacity(n);
+    femu_lsi_topology();
+    nvme_set_ctrl_capacity(storage);
 }
 
-/* The complement of owned extents coalesces automatically on removal. */
+static int nvme_extent_cmp(const void *a, const void *b)
+{
+    const NvmeNamespace *left = *(NvmeNamespace *const *)a;
+    const NvmeNamespace *right = *(NvmeNamespace *const *)b;
+
+    return (left->backend_offset > right->backend_offset) -
+           (left->backend_offset < right->backend_offset);
+}
+
+/*
+ * First fit in backend order. NSID reuse can put a later extent in an
+ * earlier slot, so sort the live pointers only when that order changed.
+ */
 static bool nvme_ns_find_extent(FemuCtrl *n, uint64_t length, uint64_t *offset)
 {
+    NvmeNamespace *live[NVME_MAX_NUM_NAMESPACES];
     uint64_t start = 0;
-    uint32_t i = 0;
+    uint32_t count = 0;
+    bool ordered = true;
 
-    while (i < n->namespace_limit) {
-        NvmeNamespace *ns = &n->namespaces[i++];
+    assert(n->namespace_limit <= ARRAY_SIZE(live));
+    for (uint32_t i = 0; i < n->namespace_limit; i++) {
+        NvmeNamespace *ns = &n->namespaces[i];
 
-        if (length > n->namespace_pool_size - start) {
-            return false;
+        if (!ns->allocated) {
+            continue;
         }
-        if (ns->allocated && start < ns->backend_offset + ns->extent_size &&
-            ns->backend_offset < start + length) {
-            start = ns->backend_offset + ns->extent_size;
-            i = 0;
+        if (count && live[count - 1]->backend_offset > ns->backend_offset) {
+            ordered = false;
         }
+        live[count++] = ns;
+    }
+    if (!ordered) {
+        qsort(live, count, sizeof(*live), nvme_extent_cmp);
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        NvmeNamespace *ns = live[i];
+
+        if (ns->backend_offset - start >= length) {
+            break;
+        }
+        start = ns->backend_offset + ns->extent_size;
     }
     if (length > n->namespace_pool_size - start) {
         return false;
@@ -4210,7 +4457,6 @@ int nvme_ns_create(FemuCtrl *n, uint32_t nsid, uint64_t nsze, uint8_t flbas,
     ns->size = bytes;
     ns->extent_size = length;
     ns->backend_offset = offset;
-    ns->start_block = offset >> BDRV_SECTOR_BITS;
     ns->femu_mode = mode;
     ns->csi = NVME_CSI_NVM;
     ns->id_ns = id_ns;
@@ -4233,6 +4479,7 @@ int nvme_ns_create(FemuCtrl *n, uint32_t nsid, uint64_t nsze, uint8_t flbas,
         error_setg(errp, "injected namespace initialization failure");
         goto fail;
     }
+    backend_mark_dirty(n->mbe, offset, length);
     memset((uint8_t *)n->mbe->logical_space + offset, 0, length);
     if (nvme_ns_mgmt_supported(n)) {
         stq_le_p(ns->id_ns.nvmcap, length);
@@ -4325,7 +4572,6 @@ static void femu_realize_undo(FemuCtrl *n)
     g_clear_pointer(&n->vwc_timer, timer_free);
     g_clear_pointer(&n->plm_st.hold_timer, timer_free);
     g_clear_pointer(&n->plp_timer, timer_free);
-    g_clear_pointer(&n->wrr_tried, g_free);
     femu_opal_stop(n);
     femu_spdm_exit(n);
     femu_mi_exit(n);
@@ -5054,6 +5300,145 @@ static bool femu_check_gc_fw_props(FemuCtrl *n, Error **errp)
     return true;
 }
 
+static bool femu_read_profile(const char *file, NandProfile *p, Error **errp)
+{
+    g_autofree char *buf = NULL;
+    g_autofree char *err = NULL;
+    g_autoptr(GError) gerr = NULL;
+    gsize len;
+
+    if (!g_file_get_contents(file, &buf, &len, &gerr)) {
+        error_setg(errp, "nand_profile: %s", gerr->message);
+        return false;
+    }
+    /* a NUL byte would hide the rest of the file from the key checks */
+    if (strlen(buf) != len) {
+        error_setg(errp, "nand_profile: %s holds a NUL byte",
+                   file);
+        return false;
+    }
+    if (!nand_profile_parse(file, buf, p, &err)) {
+        error_setg(errp, "nand_profile: %s", err);
+        return false;
+    }
+
+    return true;
+}
+
+/* Future namespace creation and Format use the same values as live FTLs. */
+static void femu_install_profile(FemuCtrl *n, const NandProfile *p)
+{
+    int64_t wordline;
+
+    n->bb_params.pg_rd_lat = p->read_ns;
+    n->bb_params.pg_wr_lat = p->program_ns;
+    n->bb_params.blk_er_lat = p->erase_ns;
+    n->bb_params.cmd_addr_lat = p->cmd_addr_ns;
+    n->bb_params.pg_xfer_lat = p->xfer_ns;
+    n->bb_params.status_lat = p->status_ns;
+    /* a ZNS program covers a wordline: one page per bit each NAND site holds */
+    wordline = MAX(n->zns_params.zns_flash_type, 1);
+    n->zns_params.zns_pg_rd_lat = p->read_ns;
+    n->zns_params.zns_pg_wr_lat = p->program_ns * wordline;
+    n->zns_params.zns_blk_er_lat = p->erase_ns;
+    n->zns_params.zns_cmd_addr_lat = p->cmd_addr_ns;
+    n->zns_params.zns_pg_xfer_lat = p->xfer_ns;
+    n->zns_params.zns_status_lat = p->status_ns;
+    n->pe_cycles_rated = p->nand_type ? get_rated_pe_cycles(p->nand_type) : 0;
+    g_free(n->nand_profile_name);
+    n->nand_profile_name = g_strdup(p->name);
+    g_free(n->nand_profile_data);
+    n->nand_profile_data = g_memdup2(p, sizeof(*p));
+}
+
+static bool femu_profile_staged(const NandProfile *p)
+{
+    return p->cmd_addr_ns || p->xfer_ns || p->status_ns;
+}
+
+/* Preserve every outstanding reservation and the active array geometry. */
+static void femu_refresh_profile(struct ssd *ssd, const NandProfile *p)
+{
+    struct ssdparams *sp = &ssd->sp;
+    NandMediaTiming *t = &ssd->media.cfg.timing;
+
+    sp->pg_rd_lat = p->read_ns;
+    sp->pg_wr_lat = p->program_ns;
+    sp->blk_er_lat = p->erase_ns;
+    bb_nand_media_refresh_timing(ssd);
+    if (!sp->dram_hit_ns) {
+        ssd->rcache.hit_lat = MAX(1, sp->pg_rd_lat / 16);
+    }
+    if (sp->onfi_mode < 0) {
+        sp->cmd_addr_lat = t->cmd_addr_ns = p->cmd_addr_ns;
+        sp->pg_xfer_lat = t->page_xfer_ns = p->xfer_ns;
+        sp->status_lat = t->status_ns = p->status_ns;
+    }
+}
+
+void femu_reload_nand(FemuCtrl *n, const char *file, Error **errp)
+{
+    const NandProfile *old = n->nand_profile_data;
+    NandProfile p;
+    bool resume;
+
+    if (!old) {
+        error_setg(errp, "femu-reload-nand needs nand_profile at startup");
+        return;
+    }
+    if (!femu_read_profile(file ? file : n->nand_profile, &p, errp)) {
+        return;
+    }
+    if (p.nand_type != old->nand_type ||
+        femu_profile_staged(&p) != femu_profile_staged(old)) {
+        error_setg(errp, "keep the NAND type and staged bus setting "
+                   "when reloading a profile");
+        return;
+    }
+
+    /*
+     * No file I/O or fallible validation in the pause. A KV worker can
+     * finish an idle collection outside the poller and FTL sweeps.
+     */
+    resume = nvme_pause_pollers(n);
+    for (uint32_t i = 0; i < n->namespace_limit; i++) {
+        NvmeNamespace *ns = &n->namespaces[i];
+
+        if (ns->allocated && NS_KVSSD(ns) && ns->ext_ops.state) {
+            FemuKvssdState *kv = ns->ext_ops.state;
+
+            qemu_mutex_lock(&kv->lock);
+        }
+    }
+    if (file) {
+        g_free(n->nand_profile);
+        n->nand_profile = g_strdup(file);
+    }
+    femu_install_profile(n, &p);
+    for (uint32_t i = 0; i < n->namespace_limit; i++) {
+        NvmeNamespace *ns = &n->namespaces[i];
+
+        if (!ns->allocated) {
+            continue;
+        }
+        if (NS_ZNSSD(ns) && ns->zns) {
+            zns_refresh_profile(ns);
+        } else if (ns->ssd && !ns->ssd_shared) {
+            femu_refresh_profile(ns->ssd, &p);
+        }
+    }
+    for (uint32_t i = n->namespace_limit; i > 0; i--) {
+        NvmeNamespace *ns = &n->namespaces[i - 1];
+
+        if (ns->allocated && NS_KVSSD(ns) && ns->ext_ops.state) {
+            FemuKvssdState *kv = ns->ext_ops.state;
+
+            qemu_mutex_unlock(&kv->lock);
+        }
+    }
+    nvme_resume_pollers(n, resume);
+}
+
 /*
  * nand_profile: read the file and write its base timing into the timing
  * properties of each mode, before any check reads them. Every property a
@@ -5086,11 +5471,6 @@ static bool femu_apply_nand_profile(FemuCtrl *n, Error **errp)
         { "zns_status_lat", !n->zns_params.zns_status_lat },
         { "zns_page_types", !n->zns_params.zns_page_types },
     };
-    g_autofree char *buf = NULL;
-    g_autofree char *err = NULL;
-    g_autoptr(GError) gerr = NULL;
-    int64_t wordline;
-    gsize len;
     NandProfile p;
 
     if (!n->nand_profile) {
@@ -5109,40 +5489,10 @@ static bool femu_apply_nand_profile(FemuCtrl *n, Error **errp)
             return false;
         }
     }
-    if (!g_file_get_contents(n->nand_profile, &buf, &len, &gerr)) {
-        error_setg(errp, "nand_profile: %s", gerr->message);
+    if (!femu_read_profile(n->nand_profile, &p, errp)) {
         return false;
     }
-    /* a NUL byte would hide the rest of the file from the key checks */
-    if (strlen(buf) != len) {
-        error_setg(errp, "nand_profile: %s holds a NUL byte",
-                   n->nand_profile);
-        return false;
-    }
-    if (!nand_profile_parse(n->nand_profile, buf, &p, &err)) {
-        error_setg(errp, "nand_profile: %s", err);
-        return false;
-    }
-
-    n->bb_params.pg_rd_lat = p.read_ns;
-    n->bb_params.pg_wr_lat = p.program_ns;
-    n->bb_params.blk_er_lat = p.erase_ns;
-    n->bb_params.cmd_addr_lat = p.cmd_addr_ns;
-    n->bb_params.pg_xfer_lat = p.xfer_ns;
-    n->bb_params.status_lat = p.status_ns;
-    /* a ZNS program covers a wordline: one page per bit each NAND site holds */
-    wordline = MAX(n->zns_params.zns_flash_type, 1);
-    n->zns_params.zns_pg_rd_lat = p.read_ns;
-    n->zns_params.zns_pg_wr_lat = p.program_ns * wordline;
-    n->zns_params.zns_blk_er_lat = p.erase_ns;
-    n->zns_params.zns_cmd_addr_lat = p.cmd_addr_ns;
-    n->zns_params.zns_pg_xfer_lat = p.xfer_ns;
-    n->zns_params.zns_status_lat = p.status_ns;
-    n->pe_cycles_rated = p.nand_type ? get_rated_pe_cycles(p.nand_type) : 0;
-    g_free(n->nand_profile_name);
-    n->nand_profile_name = g_strdup(p.name);
-    g_free(n->nand_profile_data);
-    n->nand_profile_data = g_memdup2(&p, sizeof(p));
+    femu_install_profile(n, &p);
     return true;
 }
 
@@ -5482,6 +5832,192 @@ static bool femu_mem_limit_check(FemuCtrl *n, Error **errp)
     return true;
 }
 
+/*
+ * Snapshot the allowed CPUs before the first worker starts. A later CC.EN
+ * may create pollers from a vCPU thread with a different affinity.
+ */
+static bool femu_io_cpus_init(FemuCtrl *n, Error **errp)
+{
+    int node = n->io_numa_node;
+#ifdef CONFIG_NUMA
+    g_autofree unsigned long *allowed = NULL;
+    struct bitmask *cpus;
+    unsigned long nbits;
+    QemuThread self;
+    int ret;
+#endif
+
+    g_clear_pointer(&n->io_cpus, g_free);
+    n->nr_io_cpus = 0;
+    if (node == -1 && n->numa_local_memory) {
+        error_setg(errp, "numa_local_memory requires io_numa_node");
+        return false;
+    }
+    if (node == -1) {
+        return true;
+    }
+    if (node < 0) {
+        error_setg(errp, "io_numa_node must be -1 or a host NUMA node");
+        return false;
+    }
+#ifdef CONFIG_NUMA
+    if (numa_available() < 0 || node > numa_max_node() ||
+        !numa_bitmask_isbitset(numa_all_nodes_ptr, node)) {
+        error_setg(errp, "io_numa_node=%d is unavailable", node);
+        return false;
+    }
+    qemu_thread_get_self(&self);
+    ret = qemu_thread_get_affinity(&self, &allowed, &nbits);
+    if (ret) {
+        error_setg_errno(errp, ABS(ret),
+                         "io_numa_node cannot read CPU affinity");
+        return false;
+    }
+    cpus = numa_allocate_cpumask();
+    if (!cpus || numa_node_to_cpus(node, cpus)) {
+        if (cpus) {
+            numa_free_cpumask(cpus);
+        }
+        error_setg(errp, "io_numa_node=%d cannot enumerate CPUs", node);
+        return false;
+    }
+    n->io_cpus = g_new(unsigned, MIN(nbits, cpus->size));
+    for (unsigned i = 0; i < MIN(nbits, cpus->size); i++) {
+        if (test_bit(i, allowed) && numa_bitmask_isbitset(cpus, i)) {
+            n->io_cpus[n->nr_io_cpus++] = i;
+        }
+    }
+    numa_free_cpumask(cpus);
+    if (!n->nr_io_cpus) {
+        error_setg(errp, "io_numa_node=%d has no allowed CPUs", node);
+        return false;
+    }
+    return true;
+#else
+    error_setg(errp, "io_numa_node requires a NUMA-enabled build");
+    return false;
+#endif
+}
+
+void femu_place_worker(FemuCtrl *n, unsigned worker)
+{
+    g_autofree unsigned long *mask = NULL;
+    QemuThread self;
+    unsigned cpu;
+    int ret;
+
+    if (!n->nr_io_cpus) {
+        return;
+    }
+    cpu = n->io_cpus[worker % n->nr_io_cpus];
+    mask = bitmap_new(cpu + 1);
+    set_bit(cpu, mask);
+    qemu_thread_get_self(&self);
+    ret = qemu_thread_set_affinity(&self, mask, cpu + 1);
+    if (ret) {
+        warn_report("femu: cannot place worker %u on CPU %u: %s",
+                    worker, cpu, strerror(ABS(ret)));
+    }
+}
+
+static bool femu_nand_tiers(FemuCtrl *n, Error **errp)
+{
+    static const char *const names[] = {
+        [SLC] = "slc", [MLC] = "mlc", [TLC] = "tlc", [QLC] = "qlc",
+    };
+    BbCtrlParams *p = &n->bb_params;
+    g_auto(GStrv) parts = NULL;
+    uint64_t total = 0;
+    int last = 0;
+
+    memset(p->tier_lines, 0, sizeof(p->tier_lines));
+    if (!p->nand_tiers) {
+        return true;
+    }
+    if (!BBSSD(n) || n->namespace_modes || n->cxl_ssd ||
+        nvme_ns_shared(n) || (n->subsys && n->subsys->params.fdp.enabled) ||
+        n->nand_cell_type || n->nand_profile || p->tier_mode ||
+        p->wl_spread || n->spare_lines ||
+        p->pgs_per_blk > MAX_SUPPORTED_PAGES_PER_BLOCK) {
+        error_setg(errp, "nand_tiers needs independent bbssd with at most "
+                   "%d pages per block and no namespace_modes, FDP, "
+                   "nand_cell_type, nand_profile, tier_mode, wl_spread "
+                   "or spare_lines", MAX_SUPPORTED_PAGES_PER_BLOCK);
+        return false;
+    }
+    parts = g_strsplit(p->nand_tiers, "+", -1);
+    for (int i = 0; parts[i]; i++) {
+        g_auto(GStrv) pair = g_strsplit(parts[i], ":", 2);
+        uint64_t count;
+        int ft;
+
+        for (ft = last + 1; ft <= QLC; ft++) {
+            if (pair[0] && !strcmp(pair[0], names[ft])) {
+                break;
+            }
+        }
+        if (ft > QLC || !pair[1] || !g_ascii_isdigit(pair[1][0]) ||
+            qemu_strtou64(pair[1], NULL, 10, &count) || !count ||
+            count > INT_MAX) {
+            error_setg(errp, "nand_tiers expects increasing cell types and "
+                       "positive counts, for example slc:16+tlc:240");
+            return false;
+        }
+        p->tier_lines[ft] = count;
+        total += count;
+        last = ft;
+    }
+    if (!parts[0] || !parts[1] || total != p->blks_per_pl) {
+        error_setg(errp, "nand_tiers needs at least two types totaling "
+                   "blks_per_pl (%d)", p->blks_per_pl);
+        return false;
+    }
+    return true;
+}
+
+/*
+ * Keep the QOM dimensions controller-wide. The capacity checks, FTL,
+ * timing tables and queries all use the same namespace-local geometry.
+ */
+static bool femu_partition_nand(FemuCtrl *n, Error **errp)
+{
+    unsigned groups = n->ns_channel_groups;
+    unsigned count = n->num_namespaces;
+    BbCtrlParams *p = &n->bb_params;
+
+    p->nchs = n->configured_nchs;
+    p->luns_per_ch = n->configured_luns;
+    if (n->shared_nand_bus && (groups || n->shared_ftl || n->ns_mgmt ||
+        nvme_ns_shared(n) || n->csd_params.pause || n->precon_fill_pct)) {
+        error_setg(errp, "shared_nand_bus needs static independent FTLs "
+                   "without ns_channel_groups, csd_pause or precon_fill_pct");
+        return false;
+    }
+    if (!groups) {
+        return true;
+    }
+    if (!BBSSD(n) || n->ns_mgmt || n->subsys || n->shared_ftl ||
+        n->cxl_dev || (n->namespace_modes && *n->namespace_modes)) {
+        error_setg(errp, "ns_channel_groups needs static bbssd namespaces "
+                   "without namespace_modes, shared_ftl, cxl_ssd or a subsystem");
+        return false;
+    }
+    if (p->nchs > (1 << CH_BITS) || p->luns_per_ch > (1 << LUN_BITS)) {
+        error_setg(errp, "ns_channel_groups needs nchs <= %d and "
+                   "luns_per_ch <= %d", 1 << CH_BITS, 1 << LUN_BITS);
+        return false;
+    }
+    if (!count || count % groups || p->nchs <= 0 || p->nchs % groups ||
+        p->luns_per_ch <= 0 || p->luns_per_ch % (count / groups)) {
+        error_setg(errp, "ns_channel_groups must divide namespaces and nchs, "
+                   "and namespaces per group must divide luns_per_ch");
+        return false;
+    }
+    p->nchs /= groups;
+    p->luns_per_ch /= count / groups;
+    return true;
+}
+
 static void femu_realize_steps(PCIDevice *pci_dev, Error **errp);
 
 /*
@@ -5503,7 +6039,18 @@ static void femu_realize_steps(PCIDevice *pci_dev, Error **errp)
     int64_t bs_size;
     uint64_t nand_cap = 0;
 
-    if (!femu_mode_resolve(n, errp) || !femu_mem_limit_check(n, errp)) {
+    if (!femu_io_cpus_init(n, errp) || !femu_mode_resolve(n, errp) ||
+        !femu_partition_nand(n, errp) || !femu_nand_tiers(n, errp) ||
+        !femu_mem_limit_check(n, errp)) {
+        return;
+    }
+    if (n->replay_clock &&
+        (n->multipoller_enabled || n->csd_params.pause || n->events_file ||
+         n->cxl_dev || n->subsys || n->namespace_modes ||
+         (n->femu_mode != FEMU_BBSSD_MODE &&
+          n->femu_mode != FEMU_NOSSD_MODE))) {
+        error_setg(errp, "x-replay-clock needs standalone single-poller "
+                   "BBSSD or NoSSD without events");
         return;
     }
     /*
@@ -5744,9 +6291,20 @@ static void femu_realize_steps(PCIDevice *pci_dev, Error **errp)
         }
         nand_cap = (uint64_t)bb->nchs * bb->luns_per_ch * bb->pls_per_lun *
                    bb->blks_per_pl * bb->pgs_per_blk * bb->secs_per_pg * bb->secsz;
+        if (n->ns_channel_groups) {
+            if (nand_cap > FEMU_MAX_NAND_BYTES / n->num_namespaces) {
+                error_setg(errp, "ns_channel_groups exceeds total NAND limit");
+                return;
+            }
+            nand_cap *= n->num_namespaces;
+        }
         bs_size = nand_cap;
     }
 
+    if (n->numa_local_memory && (nvme_ns_shared(n) || n->cxl_dev)) {
+        error_setg(errp, "numa_local_memory requires a private backend");
+        return;
+    }
     if (nvme_ns_shared(n) && n->subsys->storage) {
         n->mbe = n->subsys->storage->mbe;
         n->shared_storage = true;
@@ -5764,12 +6322,10 @@ static void femu_realize_steps(PCIDevice *pci_dev, Error **errp)
         } else if (!femu_mem_take(&n->budget, bs_size, "memory backend")) {
             femu_mem_budget_error(&n->budget, errp);
             return;
-        } else if (init_dram_backend(&n->mbe, bs_size)) {
-            error_setg(errp, "femu: cannot allocate the %" PRId64 " MiB "
-                       "memory backend; lower devsz_mb", bs_size / MiB);
+        } else if (init_dram_backend(&n->mbe, bs_size,
+                                     n->numa_local_memory ? n->io_numa_node :
+                                     -1, errp)) {
             return;
-        } else {
-            n->mbe->femu_mode = n->femu_mode;
         }
     }
 
@@ -5777,11 +6333,14 @@ static void femu_realize_steps(PCIDevice *pci_dev, Error **errp)
     n->pcie_enabled = (n->pcie_bandwidth_mbps || n->pcie_prop_delay_ns);
     n->pcie_tx_next_avail_time = 0;
     n->pcie_rx_next_avail_time = 0;
-    n->fw_cpu_next_avail_time = 0;
     n->fw_enabled = n->fw_cpu_ns || n->fw_read_ns || n->fw_write_ns ||
                     n->fw_other_ns;
-    n->fw_core_avail = g_new0(uint64_t, n->fw_cores);
+    if (n->fw_enabled) {
+        n->fw_core_avail = g_new0(uint64_t, n->fw_cores);
+    }
     pthread_spin_init(&n->pcie_lock, PTHREAD_PROCESS_PRIVATE);
+    pthread_spin_init(&n->dram_lock, PTHREAD_PROCESS_PRIVATE);
+    n->dram_next_avail_time = 0;
     pthread_spin_init(&n->crypto_lock, PTHREAD_PROCESS_PRIVATE);
     n->crypto_next_avail_time = 0;
     pthread_spin_init(&n->fw_cpu_lock, PTHREAD_PROCESS_PRIVATE);
@@ -5939,9 +6498,6 @@ static void femu_realize_steps(PCIDevice *pci_dev, Error **errp)
         /* guest-visible state: it runs on the virtual clock */
         n->san_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL,
                                     nvme_sanitize_timer_cb, n);
-    }
-    if (n->wrr) {
-        n->wrr_tried = g_new0(bool, n->nr_io_queues + 1);
     }
     if (n->shutdown_ms) {
         /* the host polls CSTS.SHST in guest time */
@@ -6101,6 +6657,7 @@ static void femu_realize_steps(PCIDevice *pci_dev, Error **errp)
     n->use_ftl_thread = femu_needs_ftl_thread(n);
     /* x-fuzz: no FEMU thread runs beside the fuzzer's own */
     if (n->use_ftl_thread && !n->test_fuzz) {
+        qemu_event_init(&n->ftl_start, false);
         qemu_thread_create(&n->ftl_thread, "FEMU-FTL-Thread", femu_ftl_thread,
                            n, QEMU_THREAD_JOINABLE);
         n->ftl_thread_running = true;
@@ -6144,7 +6701,9 @@ static void femu_stop_ftl_thread(FemuCtrl *n)
 
     n->ftl_stopping = true;
     smp_mb();   /* publish the flag before waiting on the thread to see it */
+    qemu_event_set(&n->ftl_start);
     qemu_thread_join(&n->ftl_thread);
+    qemu_event_destroy(&n->ftl_start);
     n->ftl_thread_running = false;
     /* nothing serves a query posted after the thread's last pass */
     q = qatomic_xchg(&n->query_req, NULL);
@@ -6195,12 +6754,12 @@ static void nvme_destroy_poller(FemuCtrl *n)
     /* the threads are joined by now, so what they were reading can go */
     g_free(n->poller_args);
     n->poller_args = NULL;
-    g_free(n->should_isr);
     g_free(n->cpl_backlog);
+    g_clear_pointer(&n->ic_held, g_free);
     /* unplug gave back every hung request in femu_events_free() */
     g_clear_pointer(&n->fs_hung, g_free);
     g_clear_pointer(&n->fs_fence_ack, g_free);
-    g_free((void *)n->poller_in_sweep);
+    qemu_vfree(n->poller_in_sweep);
     n->poller_in_sweep = NULL;
     g_clear_pointer(&n->adm_freeze_ack, g_free);
     qemu_vfree(n->poller_ctr);   /* allocated with qemu_memalign */
@@ -6282,6 +6841,7 @@ static void femu_exit_extensions(FemuCtrl *n)
             modes[i]->exit(n);
         }
     }
+    femu_bus_free(n);
 }
 
 static void femu_exit(PCIDevice *pci_dev)
@@ -6341,7 +6901,6 @@ static void femu_exit(PCIDevice *pci_dev)
     nvme_clear_ctrl(n, true, FEMU_FS_WHY_UNPLUG);
     nvme_destroy_poller(n);
     /* the pollers are gone: no grant can read it any more */
-    g_clear_pointer(&n->wrr_tried, g_free);
     femu_opal_stop(n);
     /* the pollers are gone, so nothing can wake the bottom half any more */
     qemu_bh_delete(n->aer_bh);
@@ -6359,6 +6918,7 @@ static void femu_exit(PCIDevice *pci_dev)
         femu_free_namespace_bitmaps(n);
     }
     pthread_spin_destroy(&n->pcie_lock);
+    pthread_spin_destroy(&n->dram_lock);
     pthread_spin_destroy(&n->crypto_lock);
     pthread_spin_destroy(&n->fw_cpu_lock);
     g_free(n->fw_core_avail);
@@ -6406,6 +6966,8 @@ static const Property femu_props[] = {
     DEFINE_PROP_STRING("serial", FemuCtrl, serial),
     DEFINE_PROP_STRING("pel_file", FemuCtrl, pel_file),
     DEFINE_PROP_STRING("persist_file", FemuCtrl, persist_file),
+    DEFINE_PROP_BOOL("persist_incremental", FemuCtrl, persist_incremental,
+                     false),
     DEFINE_PROP_BOOL("persist_ftl", FemuCtrl, persist_ftl, false),
     DEFINE_PROP_BOOL("persist_load_only", FemuCtrl, persist_load_only, false),
     DEFINE_PROP_BOOL("rrl", FemuCtrl, rrl, false),
@@ -6414,6 +6976,10 @@ static const Property femu_props[] = {
     DEFINE_PROP_UINT32("namespaces", FemuCtrl, num_namespaces, 1),
     DEFINE_PROP_UINT32("queues", FemuCtrl, nr_io_queues, 8),
     DEFINE_PROP_UINT32("entries", FemuCtrl, max_q_ents, 0x7ff),
+    DEFINE_PROP_BOOL("adaptive_batch", FemuCtrl, adaptive_batch, false),
+    DEFINE_PROP_BOOL("idle_backoff", FemuCtrl, idle_backoff, false),
+    DEFINE_PROP_BOOL("numa_local_memory", FemuCtrl, numa_local_memory, false),
+    DEFINE_PROP_INT32("io_numa_node", FemuCtrl, io_numa_node, -1),
     DEFINE_PROP_UINT8("multipoller_enabled", FemuCtrl, multipoller_enabled, 0),
     DEFINE_PROP_UINT32("poller_ratio", FemuCtrl, poller_ratio, 1),
     DEFINE_PROP_BOOL("wrr", FemuCtrl, wrr, false),
@@ -6499,6 +7065,8 @@ static const Property femu_props[] = {
      * Bound allocated namespaces, including detached ones, before FTL setup.
      */
     DEFINE_PROP_UINT32("bbssd_ns_limit", FemuCtrl, bbssd_ns_limit, 4),
+    DEFINE_PROP_UINT16("fdp_wear_scan", FemuCtrl, fdp_wear_scan, 0),
+    DEFINE_PROP_BOOL("streams_lru", FemuCtrl, streams_lru, false),
     DEFINE_PROP_BOOL("streams", FemuCtrl, streams, false),
     DEFINE_PROP_UINT16("streams.max", FemuCtrl, streams_max, 8),
     DEFINE_PROP_UINT16("oacs", FemuCtrl, oacs, NVME_OACS_FORMAT),
@@ -6524,11 +7092,19 @@ static const Property femu_props[] = {
     DEFINE_PROP_UINT32("events_max_faults", FemuCtrl, events_max_faults,
                        4096),
     DEFINE_PROP_BOOL("die_slow", FemuCtrl, die_slow, false),
+    DEFINE_PROP_UINT32("die_thermal_tau_ms", FemuCtrl, die_thermal_tau_ms, 0),
+    DEFINE_PROP_UINT32("channel_mw", FemuCtrl, channel_mw, 0),
+    DEFINE_PROP_UINT16("channel_hot_k", FemuCtrl, channel_hot_k, 0),
+    DEFINE_PROP_UINT32("die_thermal_r", FemuCtrl, die_thermal_r, 0),
     DEFINE_PROP_BOOL("die_stats", FemuCtrl, die_stats, false),
     DEFINE_PROP_UINT8("flash_type", FemuCtrl, flash_type, MLC),
     DEFINE_PROP_UINT8("lver", FemuCtrl, lver, 0x2),
+    DEFINE_PROP_BOOL("oc12_write_once", FemuCtrl,
+                     oc_params.oc12_write_once, false),
     DEFINE_PROP_BOOL("oc12_channel_timing", FemuCtrl,
                      oc_params.channel_timing, false),
+    DEFINE_PROP_BOOL("oc20_channel_timing", FemuCtrl,
+                     oc_params.oc20_channel_timing, false),
     DEFINE_PROP_BOOL("oc20_page_types", FemuCtrl, oc_params.page_types, false),
     DEFINE_PROP_UINT16("lsec_size", FemuCtrl, oc_params.sec_size, 4096),
     DEFINE_PROP_UINT8("lsecs_per_pg", FemuCtrl, oc_params.secs_per_pg, 4),
@@ -6567,8 +7143,10 @@ static const Property femu_props[] = {
                        FEMU_KV_LSM_MEMTABLE_DEF),
     DEFINE_PROP_UINT32("kv_lsm_size_ratio", FemuCtrl, kv_lsm_size_ratio,
                        FEMU_KV_LSM_RATIO_DEF),
+    DEFINE_PROP_BOOL("kv_lsm_paced", FemuCtrl, kv_lsm_paced, false),
     DEFINE_PROP_UINT32("kv_lsm_pinned_levels", FemuCtrl, kv_lsm_pinned_levels,
                        FEMU_KV_LSM_PINNED_DEF),
+    DEFINE_PROP_UINT32("kv_gc_idle_ms", FemuCtrl, kv_gc_idle_ms, 0),
     DEFINE_PROP_BOOL("kv_pack", FemuCtrl, kv_pack, true),
     DEFINE_PROP_UINT32("kv_max_keys", FemuCtrl, kv_max_keys, 0),
     DEFINE_PROP_UINT8("zns_num_ch", FemuCtrl, zns_params.zns_num_ch, 2),
@@ -6588,11 +7166,18 @@ static const Property femu_props[] = {
     DEFINE_PROP_UINT32("zns_fzr_sec", FemuCtrl, zns_params.zns_fzr_sec, 0),
     DEFINE_PROP_UINT32("zns_frl_sec", FemuCtrl, zns_params.zns_frl_sec, 0),
     DEFINE_PROP_UINT32("zns_rzr_sec", FemuCtrl, zns_params.zns_rzr_sec, 0),
+    DEFINE_PROP_BOOL("zns_refresh_media", FemuCtrl,
+                     zns_params.zns_refresh_media, false),
     DEFINE_PROP_UINT32("zns_rrl_sec", FemuCtrl, zns_params.zns_rrl_sec, 0),
     DEFINE_PROP_INT32("zns_page_types", FemuCtrl, zns_params.zns_page_types, 0),
+    DEFINE_PROP_INT32("zns_ecc_retention_sec", FemuCtrl,
+                      zns_params.zns_ecc_retention_sec, 0),
+    DEFINE_PROP_UINT32("zns_ecc_disturb_reads", FemuCtrl,
+                       zns_params.zns_ecc_disturb_reads, 0),
     DEFINE_PROP_INT64("zns_ecc_step_ns", FemuCtrl, zns_params.zns_ecc_step_ns, 0),
     DEFINE_PROP_INT64("zns_tsusp_ns", FemuCtrl, zns_params.zns_tsusp_ns, 0),
     DEFINE_PROP_UINT32("zns_max_active", FemuCtrl, zns_params.zns_max_active, 0),
+    DEFINE_PROP_BOOL("zns_open_lru", FemuCtrl, zns_params.zns_open_lru, false),
     DEFINE_PROP_UINT32("zns_max_open", FemuCtrl, zns_params.zns_max_open, 0),
     DEFINE_PROP_UINT32("zns_num_wc", FemuCtrl, zns_params.zns_num_wc, 0),
     DEFINE_PROP_UINT32("zns_slc_zones", FemuCtrl, zns_params.zns_slc_zones, 0),
@@ -6619,8 +7204,8 @@ static const Property femu_props[] = {
     DEFINE_PROP_INT32("pgs_per_blk", FemuCtrl, bb_params.pgs_per_blk, 256),
     DEFINE_PROP_INT32("blks_per_pl", FemuCtrl, bb_params.blks_per_pl, 256),
     DEFINE_PROP_INT32("pls_per_lun", FemuCtrl, bb_params.pls_per_lun, 1),
-    DEFINE_PROP_INT32("luns_per_ch", FemuCtrl, bb_params.luns_per_ch, 8),
-    DEFINE_PROP_INT32("nchs", FemuCtrl, bb_params.nchs, 8),
+    DEFINE_PROP_INT32("luns_per_ch", FemuCtrl, configured_luns, 8),
+    DEFINE_PROP_INT32("nchs", FemuCtrl, configured_nchs, 8),
     DEFINE_PROP_INT32("pg_rd_lat", FemuCtrl, bb_params.pg_rd_lat, 40000),
     DEFINE_PROP_INT32("pg_wr_lat", FemuCtrl, bb_params.pg_wr_lat, 200000),
     DEFINE_PROP_INT32("blk_er_lat", FemuCtrl, bb_params.blk_er_lat, 2000000),
@@ -6638,8 +7223,10 @@ static const Property femu_props[] = {
     DEFINE_PROP_UINT64("precon_seed", FemuCtrl, precon_seed, 0),
     DEFINE_PROP_UINT32("read_cache_mb", FemuCtrl, read_cache_mb, 0),
     DEFINE_PROP_STRING("cache_evict", FemuCtrl, bb_params.cache_evict),
+    DEFINE_PROP_BOOL("sparse_maps", FemuCtrl, sparse_maps, false),
     DEFINE_PROP_STRING("mapping", FemuCtrl, bb_params.mapping_scheme),
     DEFINE_PROP_UINT32("mapping_cache_mb", FemuCtrl, mapping_cache_mb, 0),
+    DEFINE_PROP_STRING("nand_tiers", FemuCtrl, bb_params.nand_tiers),
     DEFINE_PROP_UINT8("nand_cell_type", FemuCtrl, nand_cell_type, 0),
     DEFINE_PROP_UINT32("pe_cycles_rated", FemuCtrl, pe_cycles_rated, 0),
     DEFINE_PROP_STRING("nand_profile", FemuCtrl, nand_profile),
@@ -6652,6 +7239,10 @@ static const Property femu_props[] = {
     DEFINE_PROP_BOOL("rber_timing_only", FemuCtrl, bb_params.rber_timing_only,
                      false),
     DEFINE_PROP_UINT32("rber_pe_double", FemuCtrl, bb_params.rber_pe_double, 0),
+    DEFINE_PROP_UINT32("rr_depth_ns", FemuCtrl, bb_params.rr_depth_ns, 0),
+    DEFINE_PROP_UINT32("rber_age_temp_k", FemuCtrl,
+                       bb_params.rber_age_temp_k, 0),
+    DEFINE_PROP_UINT32("rber_age_pe", FemuCtrl, bb_params.rber_age_pe, 0),
     DEFINE_PROP_UINT32("rber_age_double_sec", FemuCtrl,
                        bb_params.rber_age_double_sec, 0),
     DEFINE_PROP_UINT32("rber_read_double", FemuCtrl,
@@ -6663,6 +7254,9 @@ static const Property femu_props[] = {
     DEFINE_PROP_UINT32("rr_gain", FemuCtrl, bb_params.rr_gain, 2),
     DEFINE_PROP_UINT8("rr_floor_pct", FemuCtrl, bb_params.rr_floor_pct, 10),
     DEFINE_PROP_UINT32("rr_soft_senses", FemuCtrl, bb_params.rr_soft_senses, 3),
+    DEFINE_PROP_UINT32("rr_set_ns", FemuCtrl, bb_params.rr_set_ns, 0),
+    DEFINE_PROP_UINT32("ecc_hard_cw_ns", FemuCtrl, bb_params.ecc_hard_cw_ns, 0),
+    DEFINE_PROP_UINT32("ecc_soft_cw_ns", FemuCtrl, bb_params.ecc_soft_cw_ns, 0),
     DEFINE_PROP_UINT32("rr_soft_ns", FemuCtrl, bb_params.rr_soft_ns, 20000),
     DEFINE_PROP_UINT32("rber_seed", FemuCtrl, bb_params.rber_seed, 1),
     DEFINE_PROP_INT32("cmd_addr_lat", FemuCtrl, bb_params.cmd_addr_lat, 0),
@@ -6715,6 +7309,15 @@ static const Property femu_props[] = {
     DEFINE_PROP_UINT32("energy_read_nj", FemuCtrl, energy_read_nj, 0),
     DEFINE_PROP_UINT32("energy_prog_nj", FemuCtrl, energy_prog_nj, 0),
     DEFINE_PROP_UINT32("energy_erase_nj", FemuCtrl, energy_erase_nj, 0),
+    DEFINE_PROP_UINT32("nand_temp_ppm_per_k", FemuCtrl, nand_temp_ppm_per_k, 0),
+    DEFINE_PROP_UINT32("nand_block_ppm", FemuCtrl, nand_block_ppm, 0),
+    DEFINE_PROP_UINT32("suspend_floor_ns", FemuCtrl, suspend_floor_ns, 0),
+    DEFINE_PROP_UINT32("nand_jitter_ppm", FemuCtrl, nand_jitter_ppm, 0),
+    DEFINE_PROP_UINT32("nand_tail_ppm", FemuCtrl, nand_tail_ppm, 0),
+    DEFINE_PROP_UINT32("nand_tail_pct", FemuCtrl, nand_tail_pct, 0),
+    DEFINE_PROP_UINT32("nand_timing_seed", FemuCtrl, nand_timing_seed, 0),
+    DEFINE_PROP_UINT32("nand_wear_ppm_per_pe", FemuCtrl,
+                       nand_wear_ppm_per_pe, 0),
     DEFINE_PROP_UINT32("thermal_tau_ms", FemuCtrl, thermal_tau_ms, 0),
     DEFINE_PROP_UINT32("thermal_r", FemuCtrl, thermal_r, 0),
     DEFINE_PROP_UINT32("idle_mw", FemuCtrl, idle_mw, 0),
@@ -6736,6 +7339,8 @@ static const Property femu_props[] = {
     DEFINE_PROP_BOOL("sanitize_ns", FemuCtrl, sanitize_ns, false),
     DEFINE_PROP_BOOL("cancel", FemuCtrl, cancel, false),
     DEFINE_PROP_BOOL("fused_cw", FemuCtrl, fused_cw, false),
+    DEFINE_PROP_BOOL("shared_nand_bus", FemuCtrl, shared_nand_bus, false),
+    DEFINE_PROP_UINT32("ns_channel_groups", FemuCtrl, ns_channel_groups, 0),
     DEFINE_PROP_BOOL("shared_ftl", FemuCtrl, shared_ftl, false),
     DEFINE_PROP_BOOL("stage_ns", FemuCtrl, stage_ns, false),
     DEFINE_PROP_BOOL("throttle", FemuCtrl, throttle, false),
@@ -6748,6 +7353,7 @@ static const Property femu_props[] = {
     DEFINE_PROP_BOOL("debug_ftl", FemuCtrl, debug_ftl, false),
     DEFINE_PROP_UINT32("err_read_unc_ppm", FemuCtrl, err_read_unc_ppm, 0),
     DEFINE_PROP_UINT32("err_write_fail_ppm", FemuCtrl, err_write_fail_ppm, 0),
+    DEFINE_PROP_UINT32("dram_mbps", FemuCtrl, dram_mbps, 0),
     DEFINE_PROP_UINT32("pcie_bandwidth_mbps", FemuCtrl, pcie_bandwidth_mbps, 0),
     DEFINE_PROP_UINT32("pcie_prop_delay_ns", FemuCtrl, pcie_prop_delay_ns, 0),
     DEFINE_PROP_BOOL("pcie_write_first", FemuCtrl, pcie_write_first, true),
@@ -6755,6 +7361,15 @@ static const Property femu_props[] = {
     DEFINE_PROP_UINT64("fw_read_ns", FemuCtrl, fw_read_ns, 0),
     DEFINE_PROP_UINT64("fw_write_ns", FemuCtrl, fw_write_ns, 0),
     DEFINE_PROP_UINT64("fw_other_ns", FemuCtrl, fw_other_ns, 0),
+    DEFINE_PROP_UINT32("rw_mbps_limit", FemuCtrl, rw_mbps_limit, 0),
+    DEFINE_PROP_UINT32("controller_iops_limit", FemuCtrl,
+                       controller_iops_limit, 0),
+    DEFINE_PROP_UINT32("controller_mbps_limit", FemuCtrl,
+                       controller_mbps_limit, 0),
+    DEFINE_PROP_BOOL("rate_per_ns", FemuCtrl, rate_per_ns, false),
+    DEFINE_PROP_UINT32("rw_iops_limit", FemuCtrl, rw_iops_limit, 0),
+    DEFINE_PROP_UINT32("write_mbps_limit", FemuCtrl, write_mbps_limit, 0),
+    DEFINE_PROP_UINT32("write_iops_limit", FemuCtrl, write_iops_limit, 0),
     DEFINE_PROP_UINT32("fw_cores", FemuCtrl, fw_cores, 1),
     DEFINE_PROP_STRING("namespace_sizes", FemuCtrl, namespace_sizes),
     DEFINE_PROP_STRING("namespace_modes", FemuCtrl, namespace_modes),
@@ -6765,7 +7380,8 @@ static const Property femu_props[] = {
                      DeviceState *),
     DEFINE_PROP_LINK("subsys", FemuCtrl, subsys, TYPE_NVME_SUBSYS,
                      NvmeSubsystem *),
-    /* pages held in the DRAM write buffer; 0 programs every write directly */
+    DEFINE_PROP_UINT32("hot_window_lines", FemuCtrl,
+                       bb_params.hot_window_lines, 0),
     DEFINE_PROP_BOOL("hot_cold_sep", FemuCtrl, bb_params.hot_cold_sep, false),
     DEFINE_PROP_BOOL("gc_frontier", FemuCtrl, bb_params.gc_frontier, false),
     DEFINE_PROP_INT32("read_reclaim_limit", FemuCtrl,
@@ -6774,6 +7390,7 @@ static const Property femu_props[] = {
                       bb_params.retention_limit_sec, 0),
     DEFINE_PROP_INT32("age_scale", FemuCtrl, bb_params.age_scale, 1),
     DEFINE_PROP_INT32("wl_spread", FemuCtrl, bb_params.wl_spread, 0),
+    DEFINE_PROP_BOOL("gc_adaptive", FemuCtrl, bb_params.gc_adaptive, false),
     DEFINE_PROP_BOOL("gc_pace", FemuCtrl, bb_params.gc_pace, false),
     DEFINE_PROP_BOOL("gc_copyback", FemuCtrl, bb_params.gc_copyback, false),
     DEFINE_PROP_BOOL("gc_erase_order", FemuCtrl, bb_params.gc_erase_order,
@@ -6786,9 +7403,12 @@ static const Property femu_props[] = {
                       bb_params.pd_open_read_limit, 0),
     DEFINE_PROP_INT32("pd_open_close_sec", FemuCtrl,
                       bb_params.pd_open_close_sec, 0),
+    /* pages held in the DRAM write buffer; 0 programs every write directly */
     DEFINE_PROP_INT32("buffer_size", FemuCtrl, bb_params.buffer_size, 0),
     DEFINE_PROP_INT32("buffer_thres_pcent", FemuCtrl,
                       bb_params.buffer_thres_pcent, 90),
+    DEFINE_PROP_BOOL("buffer_adaptive", FemuCtrl,
+                     bb_params.buffer_adaptive, false),
     DEFINE_PROP_INT32("buffer_low_pcent", FemuCtrl,
                       bb_params.buffer_low_pcent, 0),
     DEFINE_PROP_INT32("iu_pages", FemuCtrl, bb_params.iu_pages, 0),
@@ -6811,11 +7431,15 @@ static const Property femu_props[] = {
     DEFINE_PROP_UINT32("tier_max_mb", FemuCtrl, bb_params.tier_max_mb, 0),
     DEFINE_PROP_UINT32("tier_idle_ms", FemuCtrl, bb_params.tier_idle_ms, 0),
     DEFINE_PROP_UINT32("gc_idle_ms", FemuCtrl, bb_params.gc_idle_ms, 0),
+    DEFINE_PROP_BOOL("coordinated_idle", FemuCtrl,
+                     bb_params.coordinated_idle, false),
     DEFINE_PROP_BOOL("maint_idle", FemuCtrl, bb_params.maint_idle, false),
     DEFINE_PROP_UINT8("gc_idle_pcent", FemuCtrl, bb_params.gc_idle_pcent, 0),
     DEFINE_PROP_UINT8("gc_bg_invalid_pcent", FemuCtrl,
                       bb_params.gc_bg_invalid_pcent, 0),
     DEFINE_PROP_UINT32("tier_lazy_pct", FemuCtrl, bb_params.tier_lazy_pct, 0),
+    DEFINE_PROP_BOOL("tier_adaptive", FemuCtrl, bb_params.tier_adaptive,
+                     false),
     DEFINE_PROP_UINT32("tier_shrink_pct", FemuCtrl, bb_params.tier_shrink_pct,
                        FTL_TIER_SHRINK_PCT),
 };
@@ -6892,6 +7516,7 @@ static void femu_test_namespace(Object *obj, const char *value, Error **errp)
         return;
     }
     if (!n->sq[0] && !strcmp(value, "seed-sanitize")) {
+        backend_mark_dirty(n->mbe, 0, n->mbe->size);
         memset(n->mbe->logical_space, 0x5a, n->mbe->size);
         return;
     }
@@ -7451,7 +8076,7 @@ static char *femu_test_gc_frontier(Object *obj, Error **errp)
     return out;
 }
 
-/* qtest only: idle collection counters, "steps victims free target" */
+/* qtest only: steps, victims, free, target and optional adaptive wait. */
 static char *femu_test_gc_idle(Object *obj, Error **errp)
 {
     FemuCtrl *n = FEMU(obj);
@@ -7467,6 +8092,12 @@ static char *femu_test_gc_idle(Object *obj, Error **errp)
     out = g_strdup_printf("%" PRIu64 " %" PRIu64 " %d %d", ssd->gc_idle_steps,
                           ssd->gc_idle_done, ssd->lm.free_line_cnt,
                           ssd->sp.gc_idle_lines);
+    if (ssd->sp.gc_adaptive) {
+        char *counts = out;
+
+        out = g_strdup_printf("%s %" PRIu64, counts, ssd->gc_idle_wait);
+        g_free(counts);
+    }
     nvme_resume_pollers(n, resume);
     return out;
 }
@@ -7763,6 +8394,15 @@ static void femu_test_cpl_count_get(Object *obj, Visitor *v, const char *name,
     uint32_t value = femu_cancel_cpl_count(FEMU(obj));
 
     visit_type_uint32(v, name, &value, errp);
+}
+
+static void femu_replay_clock_set(Object *obj, bool value, Error **errp)
+{
+    if (DEVICE(obj)->realized) {
+        error_setg(errp, "set x-replay-clock before realize");
+        return;
+    }
+    FEMU(obj)->replay_clock = value;
 }
 
 static void femu_test_oc12_clock(Object *obj, bool value, Error **errp)
@@ -8104,6 +8744,7 @@ static void femu_instance_finalize(Object *obj)
     g_free(n->nand_profile_name);
     n->nand_profile_name = NULL;
     g_clear_pointer(&n->nand_profile_data, g_free);
+    g_clear_pointer(&n->io_cpus, g_free);
     g_clear_pointer(&n->fuzz_control_buf, g_free);
     if (n->fuzz_touched) {
         g_array_free(n->fuzz_touched, true);
@@ -8143,6 +8784,8 @@ static void femu_instance_init(Object *obj)
     nvme_ana_add_props(obj);
     femu_ctrl_describe_runtime(obj);
     if (qtest_enabled()) {
+        object_property_add_bool(obj, "x-replay-clock", NULL,
+                                 femu_replay_clock_set);
         object_property_add_bool(obj, "x-oc12-clock", NULL,
                                  femu_test_oc12_clock);
         object_property_add_str(obj, "x-csd-pause-stats",

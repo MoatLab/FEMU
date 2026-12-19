@@ -2,8 +2,7 @@
 #include "./oc-timing.h"
 
 static int64_t oc20_chip_op(FemuCtrl *n, int ch, int lun, uint8_t page_type,
-                            int64_t now, int opcode);
-static uint8_t oc20_page_type(FemuCtrl *n, int sec);
+                            uint32_t sectors, int64_t now, int opcode);
 
 static uint16_t oc20_dma_read(FemuCtrl *n, uint8_t *ptr, uint32_t len,
                               NvmeCmd *cmd)
@@ -49,10 +48,10 @@ static void pr_lba(Oc20Namespace *lns, uint64_t lba)
 {
     Oc20AddrF *addrf = &lns->lbaf;
 
-    uint64_t grp = OC20_LBA_GET_SECTR(addrf, lba);
-    uint64_t lun = OC20_LBA_GET_CHUNK(addrf, lba);
-    uint64_t chk = OC20_LBA_GET_PUNIT(addrf, lba);
-    uint64_t sec = OC20_LBA_GET_GROUP(addrf, lba);
+    uint64_t grp = OC20_LBA_GET_GROUP(addrf, lba);
+    uint64_t lun = OC20_LBA_GET_PUNIT(addrf, lba);
+    uint64_t chk = OC20_LBA_GET_CHUNK(addrf, lba);
+    uint64_t sec = OC20_LBA_GET_SECTR(addrf, lba);
 
     femu_log("LBA(0x%lx): ch(%lu), lun(%lu), blk(%lu), sec(%lu)\n", lba, grp,
              lun, chk, sec);
@@ -62,10 +61,10 @@ static void pr_lba(Oc20Namespace *lns, uint64_t lba)
 static uint16_t oc20_init_chunk_info(Oc20Namespace *lns)
 {
     Oc20CS *cs = lns->chunk_info;
-    int chunks = lns->id_ctrl.geo.num_chk;
-    int punits = lns->id_ctrl.geo.num_lun;
-    int sectors = lns->id_ctrl.geo.clba;
-    int i;
+    uint64_t chunks = lns->id_ctrl.geo.num_chk;
+    uint64_t punits = lns->id_ctrl.geo.num_lun;
+    uint32_t sectors = lns->id_ctrl.geo.clba;
+    uint64_t i;
 
     Oc20AddrF addrf = lns->lbaf;
     for (i = 0; i < lns->chks_total; i++) {
@@ -93,280 +92,128 @@ static Oc20CS *oc20_chunk_get_state(FemuCtrl *n, NvmeNamespace *ns, uint64_t lba
     return &lns->chunk_info[oc20_lba_to_chunk_index(n, ns, lba)];
 }
 
-static uint16_t oc20_advance_wp(FemuCtrl *n, NvmeNamespace *ns, uint64_t lba,
-                                uint16_t nlb, NvmeRequest *req)
+typedef struct Oc20WritePointer {
+    Oc20CS *chunk;
+    uint64_t next;
+} Oc20WritePointer;
+
+/* Commit each sequential chunk once, after all data has transferred. */
+static void oc20_commit_write(const Oc20WritePointer *updates, unsigned nr)
 {
-    Oc20CS *chunk_meta;
+    for (unsigned i = 0; i < nr; i++) {
+        Oc20CS *chunk = updates[i].chunk;
 
-    chunk_meta = oc20_chunk_get_state(n, req->ns, lba);
-    if (!chunk_meta) {
-        return NVME_INTERNAL_DEV_ERROR | NVME_DNR;
+        chunk->wp = updates[i].next;
+        chunk->state = chunk->wp == chunk->cnlb ?
+                       OC20_CHUNK_CLOSED : OC20_CHUNK_OPEN;
     }
-
-    if (chunk_meta->type == OC20_CHUNK_TYPE_RAN) {
-        /* do not modify the chunk state or write pointer for random chunks */
-        return NVME_SUCCESS;
-    }
-
-    if (chunk_meta->state == OC20_CHUNK_FREE) {
-        chunk_meta->state = OC20_CHUNK_OPEN;
-    }
-
-    if (chunk_meta->state != OC20_CHUNK_OPEN) {
-        return NVME_INTERNAL_DEV_ERROR | NVME_DNR;
-    }
-
-    if ((chunk_meta->wp += nlb) == chunk_meta->cnlb) {
-        chunk_meta->state = OC20_CHUNK_CLOSED;
-    }
-
-    return NVME_SUCCESS;
 }
 
 /*
- * Advance the write pointer of every chunk the command touched, each by the
- * run of addresses that landed in it. The validation above already splits the
- * list this way, because a vector write is allowed to span chunks; this used
- * to be called once with the first address and the whole length, which pushed
- * the first chunk's pointer past its capacity -- so it never closed and later
- * writes to it were refused -- and left every other chunk at zero, so reads of
- * data that really was written came back as unwritten.
+ * Charge each consecutive chunk run once. With page or bus timing a
+ * NAND page boundary also starts a new operation. Parallel units share
+ * the command arrival time and the last one sets the completion time.
  */
-static uint16_t oc20_advance_wp_all(FemuCtrl *n, NvmeNamespace *ns,
-                                    NvmeRequest *req)
+static void oc20_advance_status(FemuCtrl *n, NvmeRequest *req,
+                                const uint64_t *lbas)
 {
-    uint64_t lba = ((uint64_t *)req->slba)[0];
-    uint64_t cidx = oc20_lba_to_chunk_index(n, ns, lba);
-    uint16_t ws = 1;
-    uint16_t err;
-    uint16_t i;
+    Oc20Namespace *lns = req->ns->state;
+    const Oc20AddrF *addrf = &lns->lbaf;
+    bool pages = n->oc_params.page_types || n->oc_params.oc20_channel_timing;
+    uint32_t span = n->oc_params.secs_per_pg * n->oc_params.num_pln;
+    int64_t done = req->stime;
 
-    for (i = 1; i < req->nlb; i++) {
-        uint64_t next_lba = ((uint64_t *)req->slba)[i];
-        uint64_t next_cidx = oc20_lba_to_chunk_index(n, ns, next_lba);
+    for (uint32_t i = 0; i < req->nlb; ) {
+        uint64_t lba = lbas[i];
+        uint64_t chunk = lba & ~addrf->sec_mask;
+        uint64_t page = pages ? OC20_LBA_GET_SECTR(addrf, lba) / span : 0;
+        uint32_t first = i++;
+        uint8_t type = 0;
+        int64_t end;
 
-        if (cidx != next_cidx) {
-            err = oc20_advance_wp(n, ns, lba, ws, req);
-            if (err) {
-                return err;
-            }
-            lba = next_lba;
-            cidx = next_cidx;
-            ws = 1;
-            continue;
+        while (i < req->nlb && (lbas[i] & ~addrf->sec_mask) == chunk &&
+               (!pages || OC20_LBA_GET_SECTR(addrf, lbas[i]) / span == page)) {
+            i++;
         }
-        ws++;
-    }
-
-    return oc20_advance_wp(n, ns, lba, ws, req);
-}
-
-#define max_sec_per_rq (64)
-
-/*
- * Given the LBA list within a command, get the statistics about the access
- * frequency to different NAND flash pages, this helps us later decide how much
- * latency to emulate for the entire command.
- *
- * Results are stored in @bucket and @n
- */
-static void oc20_parse_lba_list(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
-                                NvmeRequest *req, Oc20AddrBucket *bucket,
-                                int *nr)
-{
-    Oc20RwCmd *ocrw = (Oc20RwCmd *)cmd;
-    Oc20Namespace *lns = ns->state;
-    Oc20AddrF *addrf = &lns->lbaf;
-    uint32_t nlb  = le16_to_cpu(ocrw->nlb) + 1;   /* 0's based, reaches 65536 */
-    uint64_t cur_pg_addr, prev_pg_addr = ~(0ULL);
-    int span = n->oc_params.secs_per_pg * n->oc_params.num_pln;
-    int cur_page, prev_page = -1;
-    int secs_idx = -1;
-    uint64_t lba;
-    int i;
-
-    memset(bucket, 0, sizeof(Oc20AddrBucket) * max_sec_per_rq);
-    for (i = 0; i < nlb; i++) {
-        lba = ((uint64_t *)(req->slba))[i];
-        cur_pg_addr = (lba & (~(lns->lbaf.sec_mask)));
-        /* page types time each NAND page, so a page boundary splits a run */
-        cur_page = n->oc_params.page_types && span ?
-                   OC20_LBA_GET_SECTR(addrf, lba) / span : 0;
-        if (cur_pg_addr == prev_pg_addr && cur_page == prev_page) {
-            /* Accessing another secotr in the same NAND page */
-            bucket[secs_idx].cnt++;
-        } else {
-            /* Accessing a new NAND page addr */
-            secs_idx++;
-            bucket[secs_idx].cnt++;
-            bucket[secs_idx].ch = OC20_LBA_GET_GROUP(addrf, lba);
-            bucket[secs_idx].lun = OC20_LBA_GET_PUNIT(addrf, lba);
-            bucket[secs_idx].pg = OC20_LBA_GET_SECTR(addrf, lba);
-            bucket[secs_idx].page_type = oc20_page_type(n, bucket[secs_idx].pg);
-
-            prev_pg_addr = cur_pg_addr;
-            prev_page = cur_page;
+        if (n->oc_params.page_types) {
+            type = get_page_type(n->flash_type,
+                                 MIN(page, MAX_SUPPORTED_PAGES_PER_BLOCK - 1));
         }
+        end = oc20_chip_op(n, OC20_LBA_GET_GROUP(addrf, lba),
+                           OC20_LBA_GET_PUNIT(addrf, lba), type, i - first,
+                           req->stime, req->cmd_opcode);
+        done = MAX(done, end);
     }
-
-    *nr = secs_idx + 1;
+    req->expire_time = done;
 }
 
 /*
- * The page type of the NAND page that holds sector @sec of a chunk, with
- * oc20_page_types. A chunk fills one page of every plane, then the next
- * page, so a page spans secs_per_pg x num_pln sectors.
+ * Validate contiguous runs against the position left by earlier runs of
+ * this command. A vector may interleave chunks. Its first visit to each
+ * sequential chunk reserves one local slot, at most one per address.
  */
-static uint8_t oc20_page_type(FemuCtrl *n, int sec)
-{
-    int span = n->oc_params.secs_per_pg * n->oc_params.num_pln;
-    int pg = span ? sec / span : 0;
-
-    if (!n->oc_params.page_types) {
-        return 0;
-    }
-    /* realize refuses blocks the tables do not cover */
-    return get_page_type(n->flash_type,
-                         MIN(pg, MAX_SUPPORTED_PAGES_PER_BLOCK - 1));
-}
-
-static int oc20_advance_status(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
-                               NvmeRequest *req)
-{
-    Oc20RwCmd *ocrw = (Oc20RwCmd *)cmd;
-    uint8_t opcode = ocrw->opcode;
-    int ch, lun;
-    int64_t io_done_ts = 0;
-    int64_t total_time_need_to_emulate = 0;
-    int64_t cur_time_need_to_emulate;
-    int i;
-
-    int64_t now = req->stime;
-
-    int secs_idx = -1;
-
-    Oc20AddrBucket addr_bucket[max_sec_per_rq];
-    oc20_parse_lba_list(n, ns, cmd, req, addr_bucket, &secs_idx);
-
-    /* Read & Write */
-    assert(opcode == NVME_CMD_READ || opcode == OC20_CMD_VECT_READ ||
-           opcode == NVME_CMD_WRITE || opcode == OC20_CMD_VECT_WRITE);
-    assert(secs_idx > 0);
-    for (i = 0; i < secs_idx; i++) {
-        ch = addr_bucket[i].ch;
-        lun = addr_bucket[i].lun;
-
-        /* no channel time: a program and a read are the unit's alone */
-        io_done_ts = oc20_chip_op(n, ch, lun, addr_bucket[i].page_type, now,
-                                  opcode);
-
-        /* Coperd: the time need to emulate is (io_done_ts - now) */
-        cur_time_need_to_emulate = io_done_ts - now;
-        if (cur_time_need_to_emulate > total_time_need_to_emulate) {
-            total_time_need_to_emulate = cur_time_need_to_emulate;
-        }
-    }
-
-    req->expire_time = now + total_time_need_to_emulate;
-
-    return 0;
-}
-
-static uint16_t oc20_rw_check_chunk_write(FemuCtrl *n, NvmeCmd *cmd,
-                                          uint64_t lba, uint32_t ws,
-                                          NvmeRequest *req)
+static uint16_t oc20_prepare_write(FemuCtrl *n, NvmeRequest *req,
+                                   const uint64_t *lbas,
+                                   Oc20WritePointer *updates, unsigned *nr)
 {
     NvmeNamespace *ns = req->ns;
     Oc20Namespace *lns = ns->state;
+    const Oc20AddrF *addrf = &lns->lbaf;
+    uint64_t seen = 0;
+    unsigned i = 0;
 
-    Oc20CS *cnk = oc20_chunk_get_state(n, ns, lba);
-    if (!cnk) {
-        lba &= ~lns->lbaf.sec_mask;
-        return NVME_WRITE_FAULT | NVME_DNR;
-    }
+    while (i < req->nlb) {
+        unsigned first = i;
+        uint64_t lba = lbas[i++];
+        Oc20CS *chunk = oc20_chunk_get_state(n, ns, lba);
+        uint64_t start = OC20_LBA_GET_SECTR(addrf, lba);
+        uint64_t end, bit;
+        unsigned slot = *nr;
 
-    uint32_t start_sectr = lba & lns->lbaf.sec_mask;
-    uint32_t end_sectr = start_sectr + ws;
-
-    if (cnk->state & OC20_CHUNK_OFFLINE || cnk->state & OC20_CHUNK_CLOSED) {
-        return NVME_WRITE_FAULT | NVME_DNR;
-    }
-
-    if (end_sectr > cnk->cnlb) {
-        return NVME_WRITE_FAULT | NVME_DNR;
-    }
-
-    if (cnk->type == OC20_CHUNK_TYPE_RAN) {
-        if (cnk->state != OC20_CHUNK_OPEN) {
+        if (!chunk || (chunk->state != OC20_CHUNK_FREE &&
+                       chunk->state != OC20_CHUNK_OPEN)) {
             return NVME_WRITE_FAULT | NVME_DNR;
         }
-
-        return NVME_SUCCESS;
-    }
-
-    /* Silent the ws vs. ws_min size check to make SPDK happy */
-#if 0
-    Oc20Params *params = &n->params.oc20;
-    if (ws < params->ws_min || (ws % params->ws_min) != 0) {
-        Oc20RwCmd *lrw = (Oc20RwCmd *)cmd;
-        nvme_set_error_page(n, req->sq->sqid, req->cqe.cid,
-                            NVME_INVALID_FIELD, offsetof(Oc20RwCmd, lbal),
-                            lrw->lbal + req->nlb, req->ns->id, 0, 0);
-        return NVME_INVALID_FIELD | NVME_DNR;
-    }
-#endif
-
-    if (start_sectr != cnk->wp) {
-        return OC20_OUT_OF_ORDER_WRITE | NVME_DNR;
-    }
-
-    return NVME_SUCCESS;
-}
-
-static uint16_t oc20_rw_check_write_req(FemuCtrl *n, NvmeCmd *cmd,
-                                        NvmeRequest *req)
-{
-    NvmeNamespace *ns = req->ns;
-    Oc20Namespace *lns = ns->state;
-    Oc20AddrF *addrf = &lns->lbaf;
-
-    uint64_t lba = ((uint64_t *) req->slba)[0];
-    uint64_t cidx = oc20_lba_to_chunk_index(n, ns, lba);
-    uint32_t sectr = OC20_LBA_GET_SECTR(addrf, lba);
-    uint16_t ws = 1;
-
-    for (uint16_t i = 1; i < req->nlb; i++) {
-        uint64_t next_cidx;
-        uint64_t next_lba = ((uint64_t *) req->slba)[i];
-
-        /* it is assumed that LBAs for different chunks are laid out
-           contiguously and sorted with increasing addresses. */
-        next_cidx = oc20_lba_to_chunk_index(n, ns, next_lba);
-        if (cidx != next_cidx) {
-            uint16_t err = oc20_rw_check_chunk_write(n, cmd, lba, ws, req);
-            if (err) {
-                return err;
+        while (i < req->nlb && !((lbas[i] ^ lba) & ~addrf->sec_mask)) {
+            if (lbas[i] != lbas[i - 1] + 1) {
+                return OC20_OUT_OF_ORDER_WRITE | NVME_DNR;
             }
-
-            lba = ((uint64_t *) req->slba)[i];
-            cidx = next_cidx;
-            sectr = OC20_LBA_GET_SECTR(addrf, lba);
-            ws = 1;
-
+            i++;
+        }
+        end = start + (i - first);
+        if (end > chunk->cnlb) {
+            return NVME_WRITE_FAULT | NVME_DNR;
+        }
+        if (chunk->type == OC20_CHUNK_TYPE_RAN) {
+            if (chunk->state != OC20_CHUNK_OPEN) {
+                return NVME_WRITE_FAULT | NVME_DNR;
+            }
             continue;
         }
 
-        if (++sectr != OC20_LBA_GET_SECTR(addrf, next_lba)) {
+        /* A clear bit rules out a revisit. Resolve collisions by identity. */
+        bit = 1ULL << ((chunk - lns->chunk_info) & 63);
+        if (seen & bit) {
+            for (slot = 0; slot < *nr; slot++) {
+                if (updates[slot].chunk == chunk) {
+                    break;
+                }
+            }
+        }
+        if (start != (slot == *nr ? chunk->wp : updates[slot].next)) {
             return OC20_OUT_OF_ORDER_WRITE | NVME_DNR;
         }
-
-        ws++;
+        if (slot == *nr) {
+            seen |= bit;
+            updates[slot].chunk = chunk;
+            (*nr)++;
+        }
+        updates[slot].next = end;
     }
-
-    return oc20_rw_check_chunk_write(n, cmd, lba, ws, req);
+    return NVME_SUCCESS;
 }
 
-static uint16_t oc20_rw_check_chunk_read(FemuCtrl *n, NvmeCmd *cmd,
+static uint16_t oc20_rw_check_chunk_read(FemuCtrl *n,
                                          NvmeRequest *req, uint64_t lba)
 {
     NvmeNamespace *ns = req->ns;
@@ -379,18 +226,9 @@ static uint16_t oc20_rw_check_chunk_read(FemuCtrl *n, NvmeCmd *cmd,
 
     Oc20CS *cnk;
 
-    /*
-     * An address outside the geometry is not addressable at all, which is a
-     * range error, not an unwritten block: reporting it as unwritten let the
-     * read carry on to a transfer the media has no room for.
-     */
-    if (!oc20_lba_valid(n, req->ns, lba)) {
-        return NVME_LBA_RANGE | NVME_DNR;
-    }
-
-    cnk = oc20_chunk_get_state(n, req->ns, lba);
+    cnk = oc20_chunk_get_state(n, ns, lba);
     if (!cnk) {
-        return NVME_DULB;
+        return NVME_LBA_RANGE | NVME_DNR;
     }
 
     sectr = OC20_LBA_GET_SECTR(addrf, lba);
@@ -425,14 +263,15 @@ static uint16_t oc20_rw_check_chunk_read(FemuCtrl *n, NvmeCmd *cmd,
     return NVME_DULB;
 }
 
-static uint16_t oc20_rw_check_read_req(FemuCtrl *n, NvmeCmd *cmd,
-                                       NvmeRequest *req)
+static uint16_t oc20_rw_check_read_req(FemuCtrl *n,
+                                       NvmeRequest *req, const uint64_t *lbas,
+                                       uint64_t *predef)
 {
     uint16_t err;
     int i;
 
     for (i = 0; i < req->nlb; i++) {
-        err = oc20_rw_check_chunk_read(n, cmd, req, ((uint64_t *) req->slba)[i]);
+        err = oc20_rw_check_chunk_read(n, req, lbas[i]);
         if (err) {
             /*
              * Only an unwritten block may be skipped. The range error added
@@ -442,7 +281,7 @@ static uint16_t oc20_rw_check_read_req(FemuCtrl *n, NvmeCmd *cmd,
              */
             if (err == NVME_DULB) {
                 /* one bit per address, and the count reaches 64 */
-                req->predef |= 1ULL << i;
+                *predef |= 1ULL << i;
                 continue;
             }
 
@@ -453,32 +292,16 @@ static uint16_t oc20_rw_check_read_req(FemuCtrl *n, NvmeCmd *cmd,
     return NVME_SUCCESS;
 }
 
-static uint16_t oc20_rw_check_vector_req(FemuCtrl *n, NvmeCmd *cmd,
-                                         NvmeRequest *req)
-{
-    if (req->is_write) {
-        return oc20_rw_check_write_req(n, cmd, req);
-    }
-
-    return oc20_rw_check_read_req(n, cmd, req);
-}
-
 static uint16_t oc20_chunk_set_free(FemuCtrl *n, NvmeNamespace *ns,
-                                    uint64_t lba, NvmeRequest *req,
+                                    uint64_t lba, Oc20CS *chunk_meta,
                                     bool *erased)
 {
     Oc20Params *params = &n->params.oc20;
     Oc20Namespace *lns = ns->state;
 
-    Oc20CS *chunk_meta;
     uint32_t resetfail_prob = 0;
 
     *erased = false;
-    chunk_meta = oc20_chunk_get_state(n, ns, lba);
-    if (!chunk_meta) {
-        return OC20_INVALID_RESET | NVME_DNR;
-    }
-
     if (lns->resetfail) {
         resetfail_prob = lns->resetfail[oc20_lba_to_chunk_index(n, ns, lba)];
     }
@@ -683,86 +506,75 @@ static int oc20_writefail_load(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
     return 0;
 }
 
-static inline NvmeNamespace *cmd_ns(FemuCtrl *n, NvmeCmd *cmd)
+/* Inline addresses are already decoded. Lists are little-endian on DMA. */
+static uint16_t oc20_get_lbas(FemuCtrl *n, NvmeRequest *req, uint64_t lbal,
+                              uint32_t nlb, bool vector, uint64_t *lbas)
 {
-    uint32_t nsid = le32_to_cpu(cmd->nsid);
-    NvmeNamespace *ns = &n->namespaces[nsid - 1];
-
-    return ns;
-}
-
-static uint16_t oc20_rw(FemuCtrl *n, NvmeCmd *cmd, NvmeRequest *req, bool vector)
-{
-    int ret;
-    Oc20RwCmd *lrw = (Oc20RwCmd *)cmd;
-    NvmeNamespace *ns = cmd_ns(n, cmd);
-    uint64_t prp1 = le64_to_cpu(lrw->dptr.prp1);
-    uint64_t prp2 = le64_to_cpu(lrw->dptr.prp2);
-    uint32_t nlb  = le16_to_cpu(lrw->nlb) + 1;
-    uint64_t lbal = le64_to_cpu(lrw->lbal);
-    int lbads = NVME_ID_NS_LBADS(ns);
-    uint16_t err;
-    int i;
-
     if (nlb > OC20_CMD_MAX_LBAS) {
         nvme_set_error_page(n, req->sq->sqid, req->cqe.cid, NVME_INVALID_FIELD,
                             offsetof(Oc20RwCmd, lbal), 0, req->ns->id, 0, 0);
         return NVME_INVALID_FIELD | NVME_DNR;
     }
-
-    req->predef = 0;
+    if (vector && nlb > 1) {
+        if (nvme_addr_read(n, lbal, lbas, nlb * sizeof(*lbas))) {
+            return NVME_DATA_TRAS_ERROR | NVME_DNR;
+        }
+        for (uint32_t i = 0; i < nlb; i++) {
+            le64_to_cpus(&lbas[i]);
+        }
+    } else {
+        for (uint32_t i = 0; i < nlb; i++) {
+            lbas[i] = lbal + i;
+        }
+    }
     req->nlb = nlb;
-    req->slba = (uint64_t)g_malloc0(sizeof(uint64_t) * nlb);
-    req->is_write = oc20_rw_is_write(req) ? true : false;
+    req->slba = lbas[0];
+    return NVME_SUCCESS;
+}
 
-    if (vector) {
-        if (nlb > 1) {
-            uint32_t len = nlb * sizeof(uint64_t);
-            nvme_addr_read(n, lbal, (void *)req->slba, len);
-        } else {
-            ((uint64_t *)req->slba)[0] = lbal;
-        }
-    } else { /* For SPDK quirks */
-        for (i = 0; i < nlb; i++) {
-            ((uint64_t *)req->slba)[i] = lbal + i;
-        }
+static uint16_t oc20_rw(FemuCtrl *n, NvmeCmd *cmd, NvmeRequest *req,
+                        const uint64_t *lbas)
+{
+    int ret;
+    Oc20RwCmd *lrw = (Oc20RwCmd *)cmd;
+    Oc20Namespace *lns = req->ns->state;
+    uint8_t meta[OC20_CMD_MAX_LBAS][OC20_META_BYTES];
+    uint64_t mptr = le64_to_cpu(cmd->mptr);
+    NvmeNamespace *ns = req->ns;
+    uint64_t prp1 = le64_to_cpu(lrw->dptr.prp1);
+    uint64_t prp2 = le64_to_cpu(lrw->dptr.prp2);
+    uint32_t nlb = req->nlb;
+    int lbads = NVME_ID_NS_LBADS(ns);
+    uint16_t err;
+    int i;
+    Oc20WritePointer updates[OC20_CMD_MAX_LBAS];
+    unsigned nr_updates = 0;
+    uint64_t predef = 0;
+    uint8_t pattern = (ns->id_ns.dlfeat & 0x7) == 0x2 ? 0xff : 0x00;
+
+    req->is_write = oc20_rw_is_write(req);
+    if (req->is_write) {
+        err = oc20_prepare_write(n, req, lbas, updates, &nr_updates);
+    } else {
+        err = oc20_rw_check_read_req(n, req, lbas, &predef);
     }
-
-    err = oc20_rw_check_vector_req(n, cmd, req);
     if (err) {
-        goto fail_free;
+        return err;
     }
 
-    if (nvme_map_prp(&req->qsg, &req->iov, prp1, prp2, nlb << lbads, n)) {
-        femu_err("%s,malformed prp\n", __func__);
-        err = NVME_INVALID_FIELD | NVME_DNR;
-        goto fail_free;
+    /* Fetch all write metadata before modifying data or chunk state. */
+    if (mptr && req->is_write &&
+        nvme_addr_read(n, mptr, meta, nlb * OC20_META_BYTES)) {
+        return NVME_DATA_TRAS_ERROR | NVME_DNR;
     }
-
-    /*
-     * The offset list holds one entry per address, and the backend walks it
-     * one entry per scatter-gather entry. Those agree only while each entry
-     * covers exactly one sector, which a data pointer that is not page
-     * aligned breaks: the first entry is then a part page and the mapping
-     * produces one entry more than there are addresses, so the backend reads
-     * past the end of the list -- and pairs every address with the wrong
-     * piece of the transfer besides.
-     *
-     * A page that holds several sectors is split into one entry per sector
-     * first; only what still does not pair up is refused.
-     */
-    femu_sglist_split(n, &req->qsg, 1U << lbads);
-    if (req->qsg.nsg != nlb) {
-        femu_err("%s: %d data segments for %u addresses\n", __func__,
-                 req->qsg.nsg, nlb);
-        err = NVME_INVALID_FIELD | NVME_DNR;
-        goto fail_free;
+    err = femu_map_oc_vector(n, req, prp1, prp2, nlb, lbads);
+    if (err) {
+        return err;
     }
-
     uint64_t aio_sector_list[OC20_CMD_MAX_LBAS];
     for (i = 0; i < nlb; i++) {
 #ifdef DEBUG_OC20
-        pr_lba(lns, ((uint64_t *)req->slba)[i]);
+        pr_lba(ns->state, lbas[i]);
 #endif
         /*
          * The address is sparse -- group/punit/chunk/sector sit at fixed bit
@@ -770,69 +582,48 @@ static uint16_t oc20_rw(FemuCtrl *n, NvmeCmd *cmd, NvmeRequest *req, bool vector
          * the flat backing store. Shifting the raw value ran far past the end
          * of it and wrote over whatever followed.
          */
-        uint64_t sect = oc20_lba_to_sector_index(n, ns,
-                                                 ((uint64_t *)req->slba)[i]);
+        uint64_t sect = oc20_lba_to_sector_index(n, ns, lbas[i]);
 
-        aio_sector_list[i] = sect << lbads;
+        aio_sector_list[i] = ns->backend_offset + (sect << lbads);
     }
-    /*
-     * The geometry can describe more media than devsz_mb backs, in which case a
-     * perfectly valid address still has nowhere to land. Fail the command
-     * rather than report success for a transfer that never happened.
-     */
-    /*
-     * A block that was never written holds nothing, so the host is owed the
-     * pattern the namespace reports in its deallocated block features rather
-     * than whatever the media holds there -- which, once the chunk it sits in
-     * has been reset, is the data written before that reset. The transfer
-     * below consumes the scatter list, so note where those blocks land first.
-     */
-    ScatterGatherEntry predef_sg[OC20_CMD_MAX_LBAS];
-    int npredef = 0;
-
-    if (!req->is_write) {
-        for (i = 0; i < nlb; i++) {
-            if (req->predef & (1ULL << i)) {
-                predef_sg[npredef++] = req->qsg.sg[i];
-            }
-        }
-    }
-
-    ret = backend_rw(n->mbe, &req->qsg, aio_sector_list, req->is_write);
+    /* Fill unreadable sectors in vector order without copying stale data. */
+    ret = backend_rw_vector(n->mbe, &req->qsg, aio_sector_list, req->is_write,
+                            predef, pattern);
     if (ret) {
-        err = ret == -EIO ? NVME_DATA_TRAS_ERROR | NVME_DNR :
-                            NVME_LBA_RANGE | NVME_DNR;
-        goto fail_free;
+        return ret == -EIO ? NVME_DATA_TRAS_ERROR | NVME_DNR :
+                             NVME_LBA_RANGE | NVME_DNR;
     }
 
-    if (npredef) {
-        uint8_t pattern = (ns->id_ns.dlfeat & 0x7) == 0x2 ? 0xff : 0x00;
+    /* Chunk locks cover the data transfer, metadata and pointer commit. */
+    if (mptr && req->is_write && !qatomic_read(&lns->metadata_used)) {
+        qatomic_set(&lns->metadata_used, true);
+    }
+    /* Keep the zero allocation untouched for data-only workloads. */
+    if (mptr || (req->is_write && qatomic_read(&lns->metadata_used))) {
+        for (i = 0; i < nlb; i++) {
+            uint64_t index = (aio_sector_list[i] - ns->backend_offset) >> lbads;
+            uint8_t *entry = lns->metadata[index];
 
-        for (i = 0; i < npredef; i++) {
-            if (femu_dma_set(n, predef_sg[i].base, pattern,
-                             predef_sg[i].len)) {
-                err = NVME_DATA_TRAS_ERROR | NVME_DNR;
-                goto fail_free;
+            if (req->is_write) {
+                if (mptr) {
+                    memcpy(entry, meta[i], OC20_META_BYTES);
+                } else {
+                    memset(entry, 0, OC20_META_BYTES);
+                }
+            } else if (predef & (1ULL << i)) {
+                memset(meta[i], pattern, OC20_META_BYTES);
+            } else {
+                memcpy(meta[i], entry, OC20_META_BYTES);
             }
         }
-    }
-
-    oc20_advance_status(n, ns, cmd, req);
-
-    if (req->is_write) {
-        err = oc20_advance_wp_all(n, ns, req);
-        if (err) {
-            goto fail_free;
+        if (!req->is_write &&
+            femu_dma_write(n, mptr, meta, nlb * OC20_META_BYTES)) {
+            return NVME_DATA_TRAS_ERROR | NVME_DNR;
         }
     }
-
-    g_free((void *)req->slba);
-
+    oc20_advance_status(n, req, lbas);
+    oc20_commit_write(updates, nr_updates);
     return NVME_SUCCESS;
-
-fail_free:
-    g_free((void *)req->slba);
-    return err;
 }
 
 static uint16_t oc20_identify(FemuCtrl *n, NvmeCmd *cmd)
@@ -860,7 +651,8 @@ static void oc20_charge_reset(FemuCtrl *n, NvmeNamespace *ns,
     Oc20Namespace *lns = ns->state;
     int ch = OC20_LBA_GET_GROUP(&lns->lbaf, lba);
     int lun = OC20_LBA_GET_PUNIT(&lns->lbaf, lba);
-    int64_t ts = oc20_chip_op(n, ch, lun, 0, req->stime, OC20_CMD_VECT_ERASE);
+    int64_t ts = oc20_chip_op(n, ch, lun, 0, 0, req->stime,
+                              OC20_CMD_VECT_ERASE);
 
     if (ts > req->expire_time) {
         req->expire_time = ts;
@@ -874,45 +666,19 @@ static void oc20_charge_reset(FemuCtrl *n, NvmeNamespace *ns,
  * With a metadata pointer, each entry gets the chunk descriptor after the
  * command, in list order.
  */
-static uint16_t oc20_erase(FemuCtrl *n, NvmeCmd *cmd, NvmeRequest *req)
+static uint16_t oc20_erase(FemuCtrl *n, NvmeCmd *cmd, NvmeRequest *req,
+                           const uint64_t *lbas)
 {
-    Oc20RwCmd *dm = (Oc20RwCmd *)cmd;
     hwaddr mptr = le64_to_cpu(cmd->mptr);
-    uint64_t lbal = le64_to_cpu(dm->lbal);
-    uint32_t nlb = le16_to_cpu(dm->nlb) + 1;
-    uint64_t *lbas;
     uint64_t failed = 0;
-    int i;
-
     uint16_t status = NVME_SUCCESS;
 
-    /*
-     * The count is 0's based and reaches 65536; read and write refuse more
-     * than the device accepts before allocating, and erase did not, so a
-     * single command could ask for half a megabyte of address list.
-     */
-    if (nlb > OC20_CMD_MAX_LBAS) {
-        nvme_set_error_page(n, req->sq->sqid, req->cqe.cid, NVME_INVALID_FIELD,
-                            offsetof(Oc20RwCmd, lbal), 0, req->ns->id, 0, 0);
-        return NVME_INVALID_FIELD | NVME_DNR;
-    }
-
-    req->nlb = nlb;
-    lbas = g_malloc0(nlb * sizeof(uint64_t));
-    req->slba = (uint64_t)lbas;
-
-    if (nlb > 1) {
-        nvme_addr_read(n, lbal, lbas, nlb * sizeof(uint64_t));
-    } else {
-        lbas[0] = lbal;
-    }
-
-    for (i = 0; i < nlb; i++) {
+    for (uint32_t i = 0; i < req->nlb; i++) {
         Oc20CS *cs = oc20_chunk_get_state(n, req->ns, lbas[i]);
         bool erased = false;
         uint16_t err;
 
-        err = cs ? oc20_chunk_set_free(n, req->ns, lbas[i], req, &erased) :
+        err = cs ? oc20_chunk_set_free(n, req->ns, lbas[i], cs, &erased) :
                    OC20_INVALID_RESET | NVME_DNR;
         if (err) {
             failed |= 1ULL << i;
@@ -921,6 +687,13 @@ static uint16_t oc20_erase(FemuCtrl *n, NvmeCmd *cmd, NvmeRequest *req)
             }
         }
         if (erased) {
+            Oc20Namespace *lns = req->ns->state;
+            uint64_t first = (cs - lns->chunk_info) * lns->secs_per_chk;
+
+            if (qatomic_read(&lns->metadata_used)) {
+                memset(lns->metadata[first], 0,
+                       lns->secs_per_chk * OC20_META_BYTES);
+            }
             oc20_charge_reset(n, req->ns, req, lbas[i]);
         }
 
@@ -933,9 +706,6 @@ static uint16_t oc20_erase(FemuCtrl *n, NvmeCmd *cmd, NvmeRequest *req)
     }
 
     req->cqe.res64 = cpu_to_le64(failed);
-
-    g_free(lbas);
-    req->slba = 0;
 
     return status;
 }
@@ -1055,15 +825,14 @@ static uint16_t oc20_chunk_info(FemuCtrl *n, NvmeCmd *cmd, uint64_t buf_len,
     log_page = (uint8_t *) lns->chunk_info + off;
 
     if (cmd->opcode == NVME_ADM_CMD_GET_LOG_PAGE) {
-        return oc20_dma_read(n, log_page, trans_len, cmd);
-    }
+        /* Copy a coherent descriptor image even with one active poller. */
+        bool resume = nvme_pause_pollers(n);
 
-    ret = oc20_set_chunks(n, lns, off, trans_len, cmd);
-    if (ret) {
+        ret = oc20_dma_read(n, log_page, trans_len, cmd);
+        nvme_resume_pollers(n, resume);
         return ret;
     }
-
-    return NVME_SUCCESS;
+    return oc20_set_chunks(n, lns, off, trans_len, cmd);
 }
 
 static uint16_t oc20_get_log(FemuCtrl *n, NvmeCmd *cmd)
@@ -1134,22 +903,45 @@ static uint16_t oc20_admin_cmd(FemuCtrl *n, NvmeCmd *cmd)
     }
 }
 
-#if 0
-static uint16_t oc20_nvme_rw(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
-                             NvmeRequest *req)
+#define OC20_CHUNK_LOCKS 64
+
+/*
+ * A vector can name several chunks in any order. Acquire their stripes
+ * once, in ascending order, before checking write pointers or read state.
+ * Leave unrelated chunks available to other pollers during the copy.
+ */
+static uint64_t oc20_lock_chunks(Oc20Namespace *lns, const uint64_t *lbas,
+                                 uint32_t count)
 {
-    /* Note: this is not the read/write path for OCSSD */
-    return NVME_DNR;
+    Oc20AddrF *fmt = &lns->lbaf;
+    uint64_t mask = 0;
+
+    for (uint32_t i = 0; i < count; i++) {
+        /* Spread matching chunk numbers even with 64 chunks per unit. */
+        uint64_t unit = OC20_LBA_GET_GROUP(fmt, lbas[i]) *
+                        lns->id_ctrl.geo.num_lun +
+                        OC20_LBA_GET_PUNIT(fmt, lbas[i]);
+        uint64_t idx = OC20_LBA_GET_CHUNK(fmt, lbas[i]) + unit;
+
+        mask |= 1ULL << (idx % OC20_CHUNK_LOCKS);
+    }
+    for (uint64_t left = mask; left; left &= left - 1) {
+        qemu_mutex_lock(&lns->chunk_locks[ctz64(left)]);
+    }
+    return mask;
 }
-#endif
 
 static uint16_t oc20_io_cmd(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
                             NvmeRequest *req)
 {
-    /*
-     * The data path maps PRPs only. A scatter-gather descriptor read as a PRP
-     * pair turns its length into a page address, so refuse one here.
-     */
+    Oc20Namespace *lns = ns->state;
+    Oc20RwCmd *rw = (Oc20RwCmd *)cmd;
+    uint64_t lbas[OC20_CMD_MAX_LBAS];
+    uint32_t count = le16_to_cpu(rw->nlb) + 1;
+    uint64_t locks = 0;
+    uint16_t status;
+    bool vector;
+
     if (cmd->opcode != OC20_CMD_VECT_ERASE && cmd->psdt != NVME_PSDT_PRP) {
         return NVME_INVALID_FIELD | NVME_DNR;
     }
@@ -1157,19 +949,33 @@ static uint16_t oc20_io_cmd(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
     switch (cmd->opcode) {
     case NVME_CMD_READ:
     case NVME_CMD_WRITE:
-        /*
-         * SPDK quirk: Somehow SPDK relies on NVME_CMD_{READ,WRITE} for its
-         * libftl on OCSSD2.0, so let's enable it here
-         */
-        return oc20_rw(n, cmd, req, false);
+        /* SPDK uses ordinary commands for contiguous addresses. */
+        vector = false;
+        break;
     case OC20_CMD_VECT_READ:
     case OC20_CMD_VECT_WRITE:
-        return oc20_rw(n, cmd, req, true);
     case OC20_CMD_VECT_ERASE:
-        return oc20_erase(n, cmd, req);
+        vector = true;
+        break;
     default:
         return NVME_INVALID_OPCODE | NVME_DNR;
     }
+
+    status = oc20_get_lbas(n, req, le64_to_cpu(rw->lbal), count, vector, lbas);
+    if (status) {
+        return status;
+    }
+    if (lns->chunk_locks) {
+        locks = oc20_lock_chunks(lns, lbas, count);
+    }
+
+    status = cmd->opcode == OC20_CMD_VECT_ERASE ?
+             oc20_erase(n, cmd, req, lbas) : oc20_rw(n, cmd, req, lbas);
+
+    for (; locks; locks &= locks - 1) {
+        qemu_mutex_unlock(&lns->chunk_locks[ctz64(locks)]);
+    }
+    return status;
 }
 
 /* charge @ns for its chunk state; see query-femu-memory */
@@ -1180,6 +986,8 @@ static void oc20_mem_charge(NvmeNamespace *ns)
 
     if (lns) {
         now[FEMU_MEM_MEDIA] = sizeof(*lns) + lns->chunkinfo_size +
+            ns->ns_blks * sizeof(*lns->metadata) +
+            (lns->chunk_locks ? OC20_CHUNK_LOCKS * sizeof(QemuMutex) : 0) +
             (lns->resetfail ? lns->chks_total * sizeof(*lns->resetfail) : 0);
     }
     nvme_ns_mem_mode(ns, now);
@@ -1196,63 +1004,27 @@ static void oc20_free_namespace(FemuCtrl *n, NvmeNamespace *ns)
     nvme_ns_mem_mode(ns, none);
     g_free(lns->writefail);
     g_free(lns->resetfail);
+    if (lns->chunk_locks) {
+        for (int i = 0; i < OC20_CHUNK_LOCKS; i++) {
+            qemu_mutex_destroy(&lns->chunk_locks[i]);
+        }
+        g_free(lns->chunk_locks);
+    }
+    g_free(lns->metadata);
     g_free(lns->chunk_info);
     g_free(lns);
     ns->state = NULL;
 }
 
-static void oc20_nvme_ns_init_identify(FemuCtrl *n, NvmeIdNs *id_ns)
-{
-    NvmeParams *params;
-    uint16_t ms_min;
-    int i;
-
-    params = &n->params;
-
-    /* Supports the Deallocated or Unwritten Logical Block error */
-    id_ns->nsfeat = 0x4;
-    id_ns->nlbaf = 0; /* 0's based value */
-    id_ns->flbas = params->extended << 4;
-    id_ns->vs[0] = 0x1;
-    id_ns->lbaf[0].lbads = 12;
-    id_ns->lbaf[0].ms = 0;
-
-    /* Coperd: OC2.0, setup all supported LBA format, shouldn't hurt */
-    ms_min = 8;
-    for (i = 1; i < 16 && ms_min <= n->ms_max; i++) {
-        id_ns->lbaf[i].lbads = 12;
-        id_ns->lbaf[i].ms = ms_min;
-
-        if (params->ms == ms_min) {
-            id_ns->flbas = i | (params->extended << 4);
-        }
-
-        ms_min *= 2;
-        id_ns->nlbaf++;
-    }
-}
-
-static uint64_t nvme_ns_calc_blks(FemuCtrl *n, NvmeNamespace *ns)
-{
-    return n->ns_size / ((1 << NVME_ID_NS_LBADS(ns)) + NVME_ID_NS_MS(ns));
-}
-
-
-static void femu_oc20_init_id_ctrl(FemuCtrl *n, NvmeNamespace *ns,
-                                   Oc20NamespaceGeometry *ln)
+static void femu_oc20_init_id_ctrl(FemuCtrl *n, Oc20NamespaceGeometry *ln,
+                                   uint32_t num_chunks,
+                                   uint32_t num_secs_per_chunk)
 {
     uint8_t mjr, mnr;
     uint16_t num_groups, num_punits;
-    uint32_t num_chunks, num_secs_per_chunk;
     uint32_t mccap, wit, ws_min, ws_opt, mw_cunits;
     uint32_t trdt, trdm, twrt, twrm, tcrst, tcrsm;
     uint32_t max_open_chks, max_open_punits;
-
-    uint8_t sec_per_pg = n->oc_params.secs_per_pg;
-    uint16_t pgs_per_blk = n->oc_params.pgs_per_blk;
-    uint8_t num_ch = n->oc_params.num_ch;
-    uint8_t num_lun = n->oc_params.num_lun;
-    uint8_t num_pln = n->oc_params.num_pln;
 
     /*
      * Byte 0: Major Version Number (MJR)
@@ -1292,18 +1064,8 @@ static void femu_oc20_init_id_ctrl(FemuCtrl *n, NvmeNamespace *ns,
     /* Byte 33-63: Reserved */
 
     /* Byte 64-65: Number of Groups (NUM_GRP) */
-    num_groups = num_ch;
-
-    /* Byte 66-67: Number of parallel units per group (NUM_PU)  */
-    num_punits = num_lun;
-
-    /* Byte 68-71: Number of chunks per parallel unit (NUM_CHK) */
-    num_chunks = ns->ns_blks / (sec_per_pg * pgs_per_blk * num_ch * num_lun * num_pln);
-
-    /* Byte 72-75: Chunk Size (CLBA) - Number of sectors per chunk */
-    num_secs_per_chunk = sec_per_pg * pgs_per_blk * num_pln;
-
-    /* Byte 73-127: Reserved */
+    num_groups = n->oc_params.num_ch;
+    num_punits = n->oc_params.num_lun;
 
     /* Byte 128-131: Minimum Write Size (WS_MIN) */
     ws_min = 4;
@@ -1385,8 +1147,31 @@ static int oc20_init_namespace(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
     Oc20IdGeo *id_geo;
     Oc20AddrF *lbaf;
     Oc20Namespace *lns;
+    uint64_t units = n->oc_params.num_ch * n->oc_params.num_lun;
+    uint64_t sectors = (uint64_t)n->oc_params.secs_per_pg *
+                       n->oc_params.pgs_per_blk * n->oc_params.num_pln;
+    uint64_t chunks = ns->size / ln->blk_hdr.sector_size / (sectors * units);
 
-    oc20_nvme_ns_init_identify(n, id_ns);
+    /*
+     * OC 2.0 always stores 4 KiB of data per sector. Chunk descriptors
+     * and metadata do not consume space in the data backend.
+     */
+    id_ns->nsfeat = 0x4;
+    id_ns->nlbaf = 0;
+    id_ns->flbas = 0;
+    id_ns->lbaf[0].lbads = 63 - clz64(ln->blk_hdr.sector_size);
+    id_ns->lbaf[0].ms = cpu_to_le16(ln->blk_hdr.md_size);
+    id_ns->mc = 2; /* separate metadata buffer */
+    ns->lbaf = id_ns->lbaf[0];
+    if (!chunks) {
+        error_setg(errp, "OC 2.0 needs at least one chunk per parallel unit "
+                   "(%" PRIu64 " sectors at 4096 bytes)", sectors * units);
+        return 1;
+    }
+    if (chunks > UINT32_MAX / units) {
+        error_setg(errp, "OC 2.0 chunk count exceeds the descriptor index");
+        return 1;
+    }
 
     lns = ns->state = g_malloc0(sizeof(Oc20Namespace));
 
@@ -1394,41 +1179,12 @@ static int oc20_init_namespace(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
     id_ctrl = &lns->id_ctrl;
     id_geo = &lns->id_ctrl.geo;
 
-    femu_oc20_init_id_ctrl(n, ns, id_ctrl);
+    femu_oc20_init_id_ctrl(n, id_ctrl, chunks, sectors);
 
     params->mccap = id_ctrl->mccap;
     params->ws_min = id_ctrl->wrt.ws_min;
     params->ws_opt = id_ctrl->wrt.ws_opt;
     params->mw_cunits = id_ctrl->wrt.mw_cunits;
-
-    id_ns->lbaf[0].lbads = 63 - clz64(ln->blk_hdr.sector_size);
-    id_ns->lbaf[0].ms = ln->blk_hdr.md_size;
-    id_ns->nlbaf = 0;
-    id_ns->flbas = 0;
-
-    uint64_t chks_total = (id_ctrl->geo.num_grp * id_ctrl->geo.num_lun *
-                           id_ctrl->geo.num_chk);
-    lns->chunkinfo_size = QEMU_ALIGN_UP(chks_total * sizeof(Oc20CS),
-                                        ln->blk_hdr.sector_size);
-    lns->chunk_info = g_malloc0(lns->chunkinfo_size);
-    ns->ns_blks = nvme_ns_calc_blks(n, ns) - (2 + lns->chunkinfo_size /
-                                              NVME_ID_NS_LBADS_BYTES(ns));
-
-    ns->blk.predef = ns->blk.begin + sizeof(Oc20NamespaceGeometry) +
-        lns->chunkinfo_size + NVME_ID_NS_LBADS_BYTES(ns);
-    ns->blk.data = ns->blk.begin + (2 * NVME_ID_NS_LBADS_BYTES(ns)) +
-        lns->chunkinfo_size;
-    ns->blk.meta = ns->blk.data + NVME_ID_NS_LBADS_BYTES(ns) * ns->ns_blks;
-
-    /*
-     * A read of a block that was never written should come back as the
-     * pattern the specification defines, and this mode does not do that: it
-     * marks such blocks on the read path and then transfers whatever the
-     * media holds. What used to be here allocated a pattern buffer, filled
-     * it, and dropped it -- leaking it once per namespace, twice for one
-     * setting of dlfeat -- without storing it anywhere. Removed rather than
-     * left looking like the feature exists.
-     */
 
     if (params->early_reset) {
         params->mccap |= OC20_PARAMS_MCCAP_EARLY_RESET;
@@ -1442,7 +1198,18 @@ static int oc20_init_namespace(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
     lns->secs_per_chk = id_geo->clba;
     lns->secs_per_lun = lns->secs_per_chk * id_geo->num_chk;
     lns->secs_per_grp = lns->secs_per_lun * id_geo->num_lun;
-    lns->secs_total   = lns->secs_per_grp * id_geo->clba;
+    ns->ns_blks = lns->secs_per_grp * id_geo->num_grp;
+    lns->metadata = g_try_malloc0_n(ns->ns_blks, sizeof(*lns->metadata));
+    if (!lns->metadata) {
+        error_setg(errp, "OC 2.0 cannot allocate sector metadata");
+        return 1;
+    }
+    lns->chunkinfo_size = (uint64_t)lns->chks_total * sizeof(Oc20CS);
+    lns->chunk_info = g_try_new0(Oc20CS, lns->chks_total);
+    if (!lns->chunk_info) {
+        error_setg(errp, "OC 2.0 cannot allocate chunk descriptors");
+        return 1;
+    }
 
     /* Address format: GRP | LUN | CHK | SEC */
     lbaf->sec_offset = 0;
@@ -1452,15 +1219,14 @@ static int oc20_init_namespace(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
                         id_ctrl->lbaf.lun_len);
 
     /* Address component selection MASK */
-    lbaf->grp_mask = ((1 << id_ctrl->lbaf.grp_len) - 1) << lbaf->grp_offset;
-    lbaf->lun_mask = ((1 << id_ctrl->lbaf.lun_len) - 1) << lbaf->lun_offset;
-    lbaf->chk_mask = ((1 << id_ctrl->lbaf.chk_len) - 1) << lbaf->chk_offset;
-    lbaf->sec_mask = ((1 << id_ctrl->lbaf.sec_len) - 1) << lbaf->sec_offset;
+    lbaf->grp_mask = ((1ULL << id_ctrl->lbaf.grp_len) - 1) << lbaf->grp_offset;
+    lbaf->lun_mask = ((1ULL << id_ctrl->lbaf.lun_len) - 1) << lbaf->lun_offset;
+    lbaf->chk_mask = ((1ULL << id_ctrl->lbaf.chk_len) - 1) << lbaf->chk_offset;
+    lbaf->sec_mask = ((1ULL << id_ctrl->lbaf.sec_len) - 1) << lbaf->sec_offset;
 
     /* report size of address space */
     id_ns->nuse = id_ns->ncap = id_ns->nsze =
-        1ULL << (id_ctrl->lbaf.sec_len + id_ctrl->lbaf.chk_len +
-                 id_ctrl->lbaf.lun_len + id_ctrl->lbaf.grp_len);
+        cpu_to_le64(1ULL << (lbaf->grp_offset + id_ctrl->lbaf.grp_len));
 
     if (oc20_init_chunk_info(lns)) {
         femu_err("Could not load chunk info");
@@ -1472,6 +1238,12 @@ static int oc20_init_namespace(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
         lns->resetfail = g_malloc0_n(lns->chks_total, sizeof(*lns->resetfail));
         if (oc20_resetfail_load(n, ns, errp)) {
             return 1;
+        }
+    }
+    if (n->multipoller_enabled && n->nr_io_queues > MAX(1u, n->poller_ratio)) {
+        lns->chunk_locks = g_new(QemuMutex, OC20_CHUNK_LOCKS);
+        for (int i = 0; i < OC20_CHUNK_LOCKS; i++) {
+            qemu_mutex_init(&lns->chunk_locks[i]);
         }
     }
     oc20_mem_charge(ns);
@@ -1507,14 +1279,13 @@ static int oc20_init_namespaces(FemuCtrl *n, Error **errp)
         .num_namespaces = 1,
         .ns_size = n->ns_size,
         .sector_size = 4096,
-        .md_size = 16,
+        .md_size = OC20_META_BYTES,
     };
 
     for (i = 0; i < n->num_namespaces; i++) {
         NvmeNamespace *ns = &n->namespaces[i];
         NvmeIdNs *id_ns = &ns->id_ns;
         id_ns->vs[0] = 0x1;
-        ns->blk.begin = ln->blk_hdr.sector_size + i * ln->blk_hdr.ns_size;
 
         if (oc20_init_namespace(n, ns, errp)) {
             return 1;
@@ -1535,26 +1306,24 @@ static void oc20_set_ctrl_str(FemuCtrl *n, NvmeNamespace *ns)
 
 static uint64_t *oc20_tl_lun_avail(void *opaque, const NandLoc *loc)
 {
-    Oc20Ctrl *ln = opaque;
+    Oc20Ctrl *ln = ((FemuCtrl *)opaque)->ext_ops.state;
 
     return &ln->lun_avail[loc->ch * ln->num_lun + loc->lun];
 }
 
-/* the bus is off and the rule is the LUN, so nothing reads these */
-static uint64_t *oc20_tl_unused(void *opaque, uint32_t ch)
+static uint64_t *oc20_tl_ch_avail(void *opaque, uint32_t ch)
 {
-    return &((Oc20Ctrl *)opaque)->unused_avail;
-}
+    Oc20Ctrl *ln = ((FemuCtrl *)opaque)->ext_ops.state;
 
-static uint64_t *oc20_tl_plane_unused(void *opaque, const NandLoc *loc)
-{
-    return &((Oc20Ctrl *)opaque)->unused_avail;
+    return &ln->ch_avail[ch];
 }
 
 static const NandTimelineOps oc20_timeline_ops = {
-    .ch_avail    = oc20_tl_unused,
-    .lun_avail   = oc20_tl_lun_avail,
-    .plane_avail = oc20_tl_plane_unused,
+    .bus_grow   = oc_charge_media,
+    .ch_avail   = oc20_tl_ch_avail,
+    .lun_avail  = oc20_tl_lun_avail,
+    .lock_lun   = oc_channel_lock,
+    .unlock_lun = oc_channel_unlock,
 };
 
 /* with oc20_page_types: this flash type's times per page type, as OC 1.2 */
@@ -1570,21 +1339,14 @@ static void oc20_fill_tables(FemuCtrl *n, NandMediaTiming *t)
     t->er_table_ns[ft] = n->oc_blk_er_lat;
 }
 
-/*
- * Open-Channel 2.0 charges each parallel unit its flat read, program or erase
- * time after whatever it is already busy with, and moves nothing over the
- * channel: the LUN-only rule with the bus off. oc20_page_types charges the
- * time of each page's type instead of the lower page time.
- */
-static void oc20_media_init(FemuCtrl *n)
+/* Array timing and the shared channel are independent options. */
+static bool oc20_media_init(FemuCtrl *n)
 {
     Oc20Ctrl *ln = n->ext_ops.state;
     NandMediaConfig cfg = {0};
 
     ln->num_lun = n->oc_params.num_lun;
-    cfg.nchs = n->oc_params.num_ch;
-    cfg.luns_per_ch = n->oc_params.num_lun;
-    cfg.planes_per_lun = 1;
+    cfg.timing.page_xfer_ns = n->oc_chnl_pg_xfer_lat;
     cfg.timing.rd_ns = n->oc_pg_rd_lat[0];
     cfg.timing.wr_ns = n->oc_pg_wr_lat[0];
     cfg.timing.er_ns = n->oc_blk_er_lat;
@@ -1593,11 +1355,9 @@ static void oc20_media_init(FemuCtrl *n)
         oc20_fill_tables(n, &cfg.timing);
         cfg.flash_row = n->flash_type;
     }
-    cfg.policy.array_contend = NAND_CONTEND_LUN_ONLY;
-    cfg.policy.channel_mode = NAND_CH_OFF;
     cfg.timeline = &oc20_timeline_ops;
-    cfg.timeline_opaque = ln;
-    nand_media_init(&ln->media, &cfg);
+    return oc_media_init(n, &ln->media, &cfg,
+                         n->oc_params.oc20_channel_timing);
 }
 
 /* Vendor command 0xEE changed the lower-page times this mode charges. */
@@ -1605,6 +1365,7 @@ void oc20_refresh_timing(FemuCtrl *n)
 {
     Oc20Ctrl *ln = n->ext_ops.state;
 
+    ln->media.cfg.timing.page_xfer_ns = n->oc_chnl_pg_xfer_lat;
     ln->media.cfg.timing.rd_ns = n->oc_pg_rd_lat[0];
     ln->media.cfg.timing.wr_ns = n->oc_pg_wr_lat[0];
     ln->media.cfg.timing.er_ns = n->oc_blk_er_lat;
@@ -1615,13 +1376,14 @@ void oc20_refresh_timing(FemuCtrl *n)
 
 /* when an op on parallel unit @ch/@lun issued at @now completes */
 static int64_t oc20_chip_op(FemuCtrl *n, int ch, int lun, uint8_t page_type,
-                            int64_t now, int opcode)
+                            uint32_t sectors, int64_t now, int opcode)
 {
     Oc20Ctrl *ln = n->ext_ops.state;
     NandLoc loc = {
         .ch = ch, .lun = lun,
         .flash_type = n->oc_params.page_types ? n->flash_type : 0,
         .page_type = page_type,
+        .xfer_secs = sectors,
     };
     NandMediaOp op;
 
@@ -1650,6 +1412,10 @@ static void oc20_init(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
     if (!oc_timing_geometry_ok(n, errp)) {
         return;
     }
+    if (n->oc_params.oc20_channel_timing && n->bb_params.ch_xfer_lat < 0) {
+        error_setg(errp, "OC 2.0 ch_xfer_lat must be nonnegative");
+        return;
+    }
     /* the page type tables cover MAX_SUPPORTED_PAGES_PER_BLOCK pages */
     if (n->oc_params.page_types &&
         n->oc_params.pgs_per_blk > MAX_SUPPORTED_PAGES_PER_BLOCK) {
@@ -1666,16 +1432,10 @@ static void oc20_init(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
         return;
     }
 
-    /*
-     * The page and block timings every command is charged from. Open-Channel
-     * 1.2 fills them at init and this mode never did, so the whole table read
-     * as zero: reads, writes and erases all completed as fast as the software
-     * could run, whatever the media was set to.
-     */
-    init_nand_flash(n);
-
     set_latency(n);
-    oc20_media_init(n);
+    if (!oc20_media_init(n)) {
+        error_setg(errp, "FEMU ocssd: cannot allocate NAND timing state");
+    }
 }
 
 static void oc20_exit(FemuCtrl *n)
@@ -1687,7 +1447,7 @@ static void oc20_exit(FemuCtrl *n)
         oc20_free_namespace(n, ns);
     }
 
-    nand_media_destroy(&((Oc20Ctrl *)n->ext_ops.state)->media);
+    oc_media_exit(n, &((Oc20Ctrl *)n->ext_ops.state)->media);
     g_free(n->ext_ops.state);
     n->ext_ops.state = NULL;
 }

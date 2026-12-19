@@ -69,6 +69,7 @@ void femu_test_oc20_vector_io(void *obj, void *data,
     QFemu *femu = obj;
     FemuCtrlState c = { 0 };
     NvmeCmd cmd;
+    QTestState *qts = femu->dev.bus->qts;
     uint64_t geo, buf, lba, other, outside;
     uint8_t g[128], out[4096];
     uint8_t grp_len, lun_len, chk_len, sec_len;
@@ -105,18 +106,16 @@ void femu_test_oc20_vector_io(void *obj, void *data,
 
     lba = 0;                /* group 0, unit 0, chunk 0, sector 0 */
     /*
-     * The first sector of the next parallel unit. An address is sparse -- the
+     * The first sector of the last group. An address is sparse -- the
      * fields sit at fixed bit offsets with gaps the geometry does not fill --
      * so it has to be turned into a position before it can index the backing
      * store, and for this one the raw value and the position differ. Both
      * addresses are written with their own pattern and both are read back, so
      * using the raw value shows up either as one overwriting the other or as a
      * transfer past the end of the store.
-     *
-     * The geometry can describe more media than the device backs, so stay
-     * inside the first group, which is the part that is certainly backed.
      */
-    other = (uint64_t)1 << (sec_len + chk_len);
+    g_assert_cmpuint(ldl_le_p(g + 68), ==, 8);
+    other = (uint64_t)(num_grp - 1) << (sec_len + chk_len + lun_len);
     outside = (uint64_t)num_grp << (sec_len + chk_len + lun_len);
 
     buf = guest_alloc(alloc, 4096);
@@ -130,6 +129,8 @@ void femu_test_oc20_vector_io(void *obj, void *data,
      */
     memset(&cmd, 0, sizeof(cmd));
     cmd.opcode = FEMU_OC20_VECT_WRITE;
+    cmd.mptr = cpu_to_le64(geo);
+    qtest_memset(qts, geo, 0xa1, 16);
     cmd.nsid = cpu_to_le32(1);
     cmd.dptr.prp1 = cpu_to_le64(buf);
     for (i = 0; i <= FEMU_OC20_MW_CUNITS; i++) {
@@ -142,7 +143,9 @@ void femu_test_oc20_vector_io(void *obj, void *data,
         g_assert_cmpint(got, ==, want);
     }
 
-    /* a different pattern at the same sectors of the next parallel unit */
+    /* Use ordinary writes for the same sectors of the last group. */
+    cmd.opcode = NVME_CMD_WRITE;
+    qtest_memset(qts, geo, 0xb2, 16);
     qtest_memset(femu->dev.bus->qts, buf, 0x3c, 4096);
     for (i = 0; i <= FEMU_OC20_MW_CUNITS; i++) {
         cmd.cdw10 = cpu_to_le32((uint32_t)(other + i));
@@ -153,6 +156,27 @@ void femu_test_oc20_vector_io(void *obj, void *data,
                         NVME_SUCCESS);
         g_assert_cmpint(got, ==, want);
     }
+
+    /* Read both metadata entries in reverse order in one vector. */
+    uint64_t second = guest_alloc(alloc, 4096);
+
+    qtest_writeq(qts, geo + 64, other);
+    qtest_writeq(qts, geo + 72, lba);
+    qtest_memset(qts, geo, 0, 32);
+    cmd.opcode = FEMU_OC20_VECT_READ;
+    cmd.cdw10 = cpu_to_le32(geo + 64);
+    cmd.cdw11 = cpu_to_le32((geo + 64) >> 32);
+    cmd.cdw12 = cpu_to_le32(1);
+    cmd.dptr.prp2 = cpu_to_le64(second);
+    femu_submit(&c, &c.io, &cmd);
+    g_assert_cmpint(FEMU_SC(femu_complete(&c, &c.io, &got, NULL)), ==,
+                    NVME_SUCCESS);
+    for (i = 0; i < 32; i++) {
+        g_assert_cmphex(qtest_readb(qts, geo + i), ==, i < 16 ? 0xb2 : 0xa1);
+    }
+    cmd.dptr.prp2 = 0;
+    cmd.cdw12 = 0;
+    guest_free(alloc, second);
 
     /* each address gives back its own sector, not the other's */
     cmd.opcode = FEMU_OC20_VECT_READ;
@@ -198,9 +222,11 @@ void femu_test_oc20_vector_io(void *obj, void *data,
     g_assert_cmpint(got, ==, want);
 
     memset(&cmd, 0, sizeof(cmd));
-    cmd.opcode = FEMU_OC20_VECT_READ;
+    cmd.opcode = NVME_CMD_READ;
     cmd.nsid = cpu_to_le32(1);
     cmd.dptr.prp1 = cpu_to_le64(buf);
+    cmd.mptr = cpu_to_le64(geo);
+    qtest_memset(qts, geo, 0x11, 16);
     qtest_memset(femu->dev.bus->qts, buf, 0x11, 4096);
     cmd.cdw10 = cpu_to_le32((uint32_t)lba);
     cmd.cdw11 = cpu_to_le32((uint32_t)(lba >> 32));
@@ -210,6 +236,9 @@ void femu_test_oc20_vector_io(void *obj, void *data,
                     NVME_SUCCESS);
     g_assert_cmpint(got, ==, want);
     qtest_memread(femu->dev.bus->qts, buf, out, sizeof(out));
+    g_assert_cmphex(qtest_readq(qts, geo), ==, 0);
+    g_assert_cmphex(qtest_readq(qts, geo + 8), ==, 0);
+    cmd.mptr = 0;
     /* this namespace reports that a deallocated block reads as zeros */
     g_assert_cmpint(out[0], ==, 0);
     g_assert_cmpint(out[sizeof(out) - 1], ==, 0);
@@ -224,7 +253,7 @@ void femu_test_oc20_vector_io(void *obj, void *data,
         uint64_t chunk;
 
         for (i = 0; i < 8; i++) {
-            chunk = (uint64_t)(i + 1) << sec_len;
+            chunk = (uint64_t)i << sec_len;
             cmd.opcode = FEMU_OC20_VECT_WRITE;
             cmd.dptr.prp1 = cpu_to_le64(buf);
             cmd.cdw10 = cpu_to_le32((uint32_t)chunk);
@@ -238,7 +267,7 @@ void femu_test_oc20_vector_io(void *obj, void *data,
 
         start = g_get_monotonic_time();
         for (i = 0; i < 8; i++) {
-            chunk = (uint64_t)(i + 1) << sec_len;
+            chunk = (uint64_t)i << sec_len;
             memset(&cmd, 0, sizeof(cmd));
             cmd.opcode = FEMU_OC20_VECT_ERASE;
             cmd.nsid = cpu_to_le32(1);
@@ -319,7 +348,7 @@ void femu_test_oc20_vector_reset(void *obj, void *data,
     outside = (uint64_t)num_grp << (sec_len + chk_len + lun_len);
 
     /*
-     * The device backs the first two units of group 0. Entry i names unit
+     * The first two units of group 0 hold the vector. Entry i names unit
      * i % 2, chunk i / 2. Open the chunks of entries 0 to 32 with one write
      * each; the chunk of entry 33 stays free.
      */
@@ -920,7 +949,8 @@ void femu_test_oc12_small_sectors(void *obj, void *data,
     QFemu *femu = obj;
     QTestState *qts = femu->dev.bus->qts;
     FemuCtrlState c = { 0 };
-    uint64_t buf = guest_alloc(alloc, 2 * 4096);
+    uint64_t mem = guest_alloc(alloc, 3 * 4096);
+    uint64_t buf = QEMU_ALIGN_UP(mem, 4096);
     uint64_t ppas = guest_alloc(alloc, 4096);
     uint8_t wbuf[4096];
     uint8_t rbuf[4096];
@@ -930,8 +960,7 @@ void femu_test_oc12_small_sectors(void *obj, void *data,
 
     femu_enable(&c, &femu->dev, alloc);
     femu_create_io_queues(&c);
-    buf = (buf + 4095) & ~4095ULL;
-    for (i = 0; i < 8; i++) {
+    for (i = 0; i < 9; i++) {
         e = cpu_to_le64(i);
         qtest_memwrite(qts, ppas + 8 * i, &e, sizeof(e));
     }
@@ -940,11 +969,24 @@ void femu_test_oc12_small_sectors(void *obj, void *data,
     }
     qtest_memwrite(qts, buf, wbuf, sizeof(wbuf));
 
+    qtest_memset(qts, buf + 4096, 0x5b, 512);
     cmd.opcode = FEMU_OC20_VECT_WRITE;      /* 91h in 1.2 as well */
     cmd.nsid = cpu_to_le32(1);
     cmd.dptr.prp1 = cpu_to_le64(buf);
     cmd.cdw10 = cpu_to_le32((uint32_t)ppas);
     cmd.cdw11 = cpu_to_le32((uint32_t)(ppas >> 32));
+    /* The configured limit is eight sectors. NLB is zero based. */
+    cmd.dptr.prp2 = cpu_to_le64(buf + 4096);
+    cmd.cdw12 = cpu_to_le32(8);
+    g_assert_cmpint(femu_io(&c, &cmd), ==, NVME_INVALID_FIELD);
+    cmd.opcode = FEMU_OC20_VECT_READ;
+    g_assert_cmpint(femu_io(&c, &cmd), ==, NVME_INVALID_FIELD);
+    femu_g1_all(qts, buf + 4096, 512, 0x5b);
+    qtest_memread(qts, buf, rbuf, sizeof(rbuf));
+    g_assert_cmpmem(wbuf, sizeof(wbuf), rbuf, sizeof(rbuf));
+
+    cmd.opcode = FEMU_OC20_VECT_WRITE;
+    cmd.dptr.prp2 = 0;
     cmd.cdw12 = cpu_to_le32(7);
     g_assert_cmpint(femu_io(&c, &cmd), ==, NVME_SUCCESS);
 
@@ -959,7 +1001,9 @@ void femu_test_oc12_small_sectors(void *obj, void *data,
     cmd.dptr.prp2 = cpu_to_le64(buf + 4096);
     g_assert_cmpint(femu_io(&c, &cmd), ==, NVME_INVALID_FIELD);
 
+    femu_queue_free(&c, &c.io);
     femu_disable(&c);
+    guest_free(alloc, mem);
     guest_free(alloc, ppas);
 }
 
@@ -1181,6 +1225,39 @@ void femu_test_oc12_bad_blocks(void *obj, void *data,
                                           true, buf, &bitmap), ==,
                         blk == 2 ? NVME_SUCCESS : fault);
         g_assert_cmphex(bitmap, ==, blk == 2 ? 0 : 0xff);
+    }
+
+    /* Reprogram block 2, then erase its two planes separately. */
+    for (i = 0; i < 8; i++) {
+        qtest_writeq(qts, list + 8 * i,
+                     femu_oc12_ppa(&f, 0, 2, i / 4, i % 4));
+    }
+    g_assert_cmphex(femu_oc12_ppa_cmd(&c, FEMU_OC20_VECT_WRITE, list, 8,
+                                      true, buf, &bitmap), ==,
+                    data ? fault : NVME_SUCCESS);
+    if (data) {
+        g_assert_cmphex(bitmap, ==, 0xff);
+        for (i = 0; i < 2; i++) {
+            uint64_t ppa = femu_oc12_ppa(&f, 0, 2, i, 0);
+
+            g_assert_cmphex(femu_oc12_ppa_cmd(&c, FEMU_OC20_VECT_ERASE,
+                                              ppa, 1, false, 0, &bitmap), ==,
+                            NVME_SUCCESS);
+            g_assert_cmphex(femu_oc12_ppa_cmd(&c, FEMU_OC20_VECT_WRITE,
+                                              list, 8, true, buf, &bitmap),
+                            ==, i ? NVME_SUCCESS : fault);
+        }
+        g_assert_cmphex(femu_oc12_ppa_cmd(&c, FEMU_OC20_VECT_ERASE,
+                                          femu_oc12_ppa(&f, 0, 2, 0, 0), 1,
+                                          true, 0, &bitmap), ==, NVME_SUCCESS);
+        /* A duplicate at the tail must release the first seven sectors. */
+        qtest_writeq(qts, list + 56, femu_oc12_ppa(&f, 0, 2, 0, 0));
+        g_assert_cmphex(femu_oc12_ppa_cmd(&c, FEMU_OC20_VECT_WRITE, list, 8,
+                                          true, buf, &bitmap), ==, fault);
+        qtest_writeq(qts, list + 56, femu_oc12_ppa(&f, 0, 2, 1, 3));
+        g_assert_cmphex(femu_oc12_ppa_cmd(&c, FEMU_OC20_VECT_WRITE, list, 8,
+                                          true, buf, &bitmap), ==,
+                        NVME_SUCCESS);
     }
 
     /* Factory bad and device reserved fail; host reserved does not. */
@@ -1587,7 +1664,7 @@ void femu_test_oc20_fuzz(void *obj, void *data, QGuestAllocator *alloc)
     g_assert_cmpint(g.clba, >, FEMU_OC20_MW_CUNITS + FEMU_OC_FUZZ_MAX);
 
     /*
-     * A chunk takes thousands of sectors, more than the run writes, so fill
+     * A chunk spans hundreds of sectors. Fill
      * all but the last few of unit 1's first and the run crosses a reset.
      */
     for (i = 0; i + FEMU_OC_FUZZ_MAX <= g.clba - 64; i += FEMU_OC_FUZZ_MAX) {
@@ -1870,6 +1947,49 @@ void femu_test_oc20_page_types(void *obj, void *data,
         g_assert_cmpint(both, <, 110);
     }
 
+    femu_disable(&c);
+    guest_free(alloc, list);
+    guest_free(alloc, buf);
+}
+
+/* Two 100 ms data transfers share a channel or use separate channels. */
+void femu_test_oc20_channel(void *obj, void *data, QGuestAllocator *alloc)
+{
+    QFemu *femu = obj;
+    FemuCtrlState c = { 0 };
+    uint64_t buf = guest_alloc(alloc, 8192);
+    uint64_t list = guest_alloc(alloc, 4096);
+    uint8_t geo[12];
+    uint64_t unit, group;
+    int64_t shared, parallel;
+    NvmeCmd cmd = { 0 };
+
+    femu_enable(&c, &femu->dev, alloc);
+    femu_create_io_queues(&c);
+    cmd.opcode = FEMU_OC20_IDENTIFY;
+    cmd.nsid = cpu_to_le32(1);
+    cmd.dptr.prp1 = cpu_to_le64(buf);
+    g_assert_cmpint(femu_admin(&c, &cmd), ==, NVME_SUCCESS);
+    qtest_memread(femu->dev.bus->qts, buf, geo, sizeof(geo));
+    unit = 1ULL << (geo[10] + geo[11]);
+    group = unit << geo[9];
+    for (int i = 0; i <= FEMU_OC20_MW_CUNITS; i++) {
+        femu_oc20_one(&c, FEMU_OC20_VECT_WRITE, i, buf);
+        femu_oc20_one(&c, FEMU_OC20_VECT_WRITE, unit + i, buf);
+        femu_oc20_one(&c, FEMU_OC20_VECT_WRITE, group + i, buf);
+    }
+    /* 20 ms array read, 400 ms per four sectors. */
+    cmd = (NvmeCmd){ .opcode = 0xee, .cdw11 = cpu_to_le32(20000000),
+                     .cdw15 = cpu_to_le32(400000000) };
+    g_assert_cmpint(femu_admin(&c, &cmd), ==, NVME_SUCCESS);
+    shared = femu_oc20_read2_ms(&c, 0, unit, list, buf);
+    parallel = femu_oc20_read2_ms(&c, 0, group, list, buf);
+    g_test_message("oc20 shared %" PRId64 " ms, parallel %" PRId64 " ms",
+                   shared, parallel);
+    g_assert_cmpint(shared, >=, 220);
+    g_assert_cmpint(shared, <, 300);
+    g_assert_cmpint(parallel, >=, 120);
+    g_assert_cmpint(parallel, <, 200);
     femu_disable(&c);
     guest_free(alloc, list);
     guest_free(alloc, buf);

@@ -798,6 +798,13 @@ void femu_test_dftl_tp_charge(void *obj, void *data,
                          femu_c0h_field(&c, log, 280));
     }
 
+    /* A single deallocation crosses two translation page boundaries. */
+    g_assert_cmphex(FEMU_SC(femu_dealloc_range(&c, 510 * 8, 516 * 8, list)),
+                    ==, NVME_SUCCESS);
+    femu_tp_check(qts, id, v);
+    g_assert_cmpuint(v[0], ==, pages - 516);
+    g_assert_cmpuint(v[1] + v[2] + v[4], ==, 0);
+
     guest_free(alloc, log);
     guest_free(alloc, list);
     guest_free(alloc, buf);
@@ -955,6 +962,7 @@ void femu_test_ns_retire(void *obj, void *data, QGuestAllocator *alloc)
     uint16_t first;
     uint16_t cid;
     uint16_t status;
+    bool broadcast = GPOINTER_TO_UINT(data) == 2;
     int waited = 0;
     int i;
 
@@ -1010,12 +1018,20 @@ void femu_test_ns_retire(void *obj, void *data, QGuestAllocator *alloc)
     qtest_memread(c.pdev->bus->qts, c.io.cq_addr, full, sizeof(full));
 
     femu_ns_fixture(c.pdev->bus->qts, "retire");
-    g_assert_cmpint(femu_ns_delete(&c, 1), ==, NVME_SUCCESS);
+    g_assert_cmpint(femu_ns_delete(&c, broadcast ? NVME_NSID_BROADCAST : 1),
+                    ==, NVME_SUCCESS);
     g_assert_cmpint(femu_ns_create(&c, buf, 1024, 1, &result), ==,
                    NVME_SUCCESS);
     g_assert_cmpuint(result, ==, 1);
     g_assert_cmpint(femu_ns_attach(&c, buf, 1, 0, true), ==, NVME_SUCCESS);
     c.lba_size = 1024;
+    if (broadcast) {
+        /* Both NSIDs are reused before the old completions can post. */
+        g_assert_cmpint(femu_ns_create(&c, buf, 2048, 0, &result), ==,
+                        NVME_SUCCESS);
+        g_assert_cmpuint(result, ==, 2);
+        g_assert_cmpint(femu_ns_attach(&c, buf, 2, 0, true), ==, NVME_SUCCESS);
+    }
 
     memset(&cmd, 0, sizeof(cmd));
     cmd.opcode = NVME_CMD_FLUSH;
@@ -3486,7 +3502,8 @@ void femu_test_memory_ftl(void *obj, void *data,
      */
     for (int v = 1; v <= 2; v++) {
         QTestState *qts = qtest_initf("-machine pc -nodefaults "
-            "-device femu,addr=5,id=mem,devsz_mb=64,femu_mode=0,lver=%d", v);
+            "-device femu,addr=5,id=mem,devsz_mb=64,femu_mode=0,lver=%d,"
+            "lpgs_per_blk=64", v);
         QDict *rsp = qtest_qmp(qts, "{'execute':'query-femu-memory'}");
         QDict *ret = qdict_get_qdict(rsp, "return");
         const QListEntry *e;
@@ -4999,6 +5016,73 @@ static char *femu_np_shipped(const char *name)
     }
     g_assert_true(g_file_test(p, G_FILE_TEST_EXISTS));
     return p;
+}
+
+/* A live media change reaches all three timing clients in one command. */
+void femu_test_profile_reload(void *obj, void *data, QGuestAllocator *alloc)
+{
+    QFemu *femu = obj;
+    QTestState *qts = femu->dev.bus->qts;
+    g_autofree char *initial = femu_np_file(FEMU_NP_CUSTOM);
+    g_autofree char *next = femu_np_file(
+        "femu_nand_profile = 1\nname = retimed\nnand_type = tlc\n"
+        "read_ns = 61000\nprogram_ns = 320000\nerase_ns = 2200000\n"
+        "cmd_addr_ns = 44\nxfer_ns = 55\nstatus_ns = 66\n");
+    g_autofree char *opts = g_strdup_printf(
+        "'femu_mode':1,'devsz_mb':192,'namespaces':3,'nchs':4,"
+        "'luns_per_ch':4,'pgs_per_blk':16,'blks_per_pl':256,"
+        "'namespace_modes':'bbssd,znssd,kvssd','shared_nand_bus':true,"
+        "'kv_gc_idle_ms':10,'nand_profile':'%s'", initial);
+    FemuCtrlState c = { 0 };
+    QPCIDevice *pdev;
+    QDict *rsp;
+    uint64_t buf = guest_alloc(alloc, 4096);
+
+    femu_np_add(qts, "live", 5, opts);
+    pdev = qpci_device_find(femu->dev.bus, QPCI_DEVFN(5, 0));
+    g_assert_nonnull(pdev);
+    femu_enable_csi(&c, pdev, alloc);
+    femu_create_io_queues(&c);
+    qtest_memset(qts, buf, 0x73, 4096);
+    g_assert_cmpint(femu_rw_ns(&c, NVME_CMD_WRITE, 1, 0, buf), ==,
+                    NVME_SUCCESS);
+    qtest_qmp_assert_success(qts, "{'execute':'femu-reload-nand',"
+        "'arguments':{'path':'/machine/peripheral/live','file':%s}}", next);
+
+    /* A rejected reread must leave the installed copy intact. */
+    g_assert_true(g_file_set_contents(next, FEMU_NP_DEFAULT, -1, NULL));
+    rsp = qtest_qmp(qts, "{'execute':'femu-reload-nand',"
+                    "'arguments':{'path':'/machine/peripheral/live'}}");
+    g_assert_true(qdict_haskey(rsp, "error"));
+    qobject_unref(rsp);
+    for (unsigned i = 1; i <= 3; i++) {
+        g_autofree char *args = g_strdup_printf(
+            "'path':'/machine/peripheral/live','nsid':%u", i);
+        QDict *ns = femu_query_ns(qts, args, &rsp);
+        QDict *md = qdict_get_qdict(ns, "media");
+
+        g_assert_cmpstr(qdict_get_str(md, "nand-profile"), ==, "retimed");
+        g_assert_cmpstr(qdict_get_str(md, "nand-profile-file"), ==, next);
+        g_assert_cmpuint(qdict_get_int(md, "read-ns"), ==, 61000);
+        g_assert_cmpuint(qdict_get_int(md, "program-ns"), ==,
+                         i == 2 ? 1280000 : 320000);
+        g_assert_cmpuint(qdict_get_int(md, "erase-ns"), ==, 2200000);
+        g_assert_cmpuint(qdict_get_int(md, "page-transfer-ns"), ==, 55);
+        qobject_unref(rsp);
+    }
+    qtest_memset(qts, buf, 0, 4096);
+    g_assert_cmpint(femu_rw_ns(&c, NVME_CMD_READ, 1, 0, buf), ==, NVME_SUCCESS);
+    g_assert_cmpint(qtest_readb(qts, buf), ==, 0x73);
+    qtest_qmp_assert_success(qts, "{'execute':'femu-reload-nand',"
+        "'arguments':{'path':'/machine/peripheral/live','file':%s}}", initial);
+    g_assert_cmpint(femu_np_qom(qts, "live", "pg_rd_lat"), ==, 51000);
+    femu_queue_free(&c, &c.io);
+    femu_disable(&c);
+    g_free(pdev);
+    guest_free(alloc, buf);
+    qpci_unplug_acpi_device_test(qts, "live", 5);
+    unlink(initial);
+    unlink(next);
 }
 
 /*

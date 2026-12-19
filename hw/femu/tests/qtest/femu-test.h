@@ -480,6 +480,9 @@ uint64_t femu_sq_doorbell(FemuCtrlState *c, uint16_t qid);
 uint64_t femu_cq_doorbell(FemuCtrlState *c, uint16_t qid);
 void femu_queue_init(FemuCtrlState *c, FemuQueue *q, uint16_t qid);
 void femu_queue_free(FemuCtrlState *c, FemuQueue *q);
+void femu_share_cq(FemuCtrlState *c, FemuQueue *sq2);
+void femu_create_shared_io(FemuCtrlState *c, FemuQueue *sq2, uint64_t eis);
+void femu_stage_cmd(FemuCtrlState *c, FemuQueue *q, NvmeCmd *cmd);
 void femu_submit(FemuCtrlState *c, FemuQueue *q, NvmeCmd *cmd);
 uint16_t femu_complete(FemuCtrlState *c, FemuQueue *q, uint16_t *cid,
                        uint32_t *result);
@@ -820,8 +823,12 @@ void femu_test_fused_cw_refused(void *obj, void *data,
                                 QGuestAllocator *alloc);
 void femu_test_fused_lock(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_fused_life(void *obj, void *data, QGuestAllocator *alloc);
+void femu_test_dram_port(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_crypto(void *obj, void *data, QGuestAllocator *alloc);
+void femu_test_rate_wrr(void *obj, void *data, QGuestAllocator *alloc);
+void femu_test_rate_limit(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_fw_cost(void *obj, void *data, QGuestAllocator *alloc);
+void femu_test_shared_cq_wrap(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_shared_cq(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_poller_burst(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_config_refused(void *obj, void *data, QGuestAllocator *alloc);
@@ -834,6 +841,7 @@ void femu_test_queue_create_status(void *obj, void *data,
                                    QGuestAllocator *alloc);
 void femu_test_cc_states(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_features_reset(void *obj, void *data, QGuestAllocator *alloc);
+void femu_test_ctrl_defaults(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_error_log(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_identify_fields(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_prp_status(void *obj, void *data, QGuestAllocator *alloc);
@@ -1038,7 +1046,9 @@ void femu_test_buffer_flush_fence(void *obj, void *data,
 void femu_test_buffer_vwc_drain(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_buffer_place_fail(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_iu_rmw(void *obj, void *data, QGuestAllocator *alloc);
+void femu_test_nand_tiers(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_query(void *obj, void *data, QGuestAllocator *alloc);
+void femu_test_shared_nand(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_query_media_mixed(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_wear_aer(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_wear_query(void *obj, void *data, QGuestAllocator *alloc);
@@ -1253,6 +1263,7 @@ void femu_test_die_stats_refused(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_die_slow(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_die_slow_off(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_die_slow_events(void *obj, void *data, QGuestAllocator *alloc);
+void femu_test_incremental(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_persist_ftl(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_persist_retention(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_mode_names(void *obj, void *data, QGuestAllocator *alloc);
@@ -1312,6 +1323,7 @@ void femu_test_cancel_immediate(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_cancel_stages(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_cancel_checks(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_cancel_refused(void *obj, void *data, QGuestAllocator *alloc);
+void femu_test_ns_channels(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_shared_ftl(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_shared_ftl_format(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_shared_ftl_buffer(void *obj, void *data, QGuestAllocator *alloc);
@@ -1368,6 +1380,7 @@ void femu_test_gc_bg_invalid_refused(void *obj, void *data,
 void femu_test_link_write_order(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_rber_scripted(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_err_inject(void *obj, void *data, QGuestAllocator *alloc);
+void femu_test_cache_evict(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_dram_hit(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_gc_fw(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_gc_fw_path(void *obj, void *data, QGuestAllocator *alloc);
@@ -1618,6 +1631,7 @@ void femu_test_zns_wear(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_zns_page_types(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_zns_page_types_plc(void *obj, void *data,
                                   QGuestAllocator *alloc);
+void femu_test_zns_age(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_zns_ecc(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_zns_lun(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_zns_reset_fill(void *obj, void *data, QGuestAllocator *alloc);
@@ -1674,6 +1688,7 @@ void femu_test_zasl(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_zoned_append_mdts0(void *obj, void *data,
                                   QGuestAllocator *alloc);
 void femu_test_zone_full_wp(void *obj, void *data, QGuestAllocator *alloc);
+void femu_test_zone_contend(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_zone_recovery(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_zone_active_limit(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_zrwa_write_bounds(void *obj, void *data, QGuestAllocator *alloc);
@@ -1712,6 +1727,7 @@ void femu_test_oc12_l2p_bounds(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_oc12_bad_blocks(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_oc12_trace(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_oc20_fuzz(void *obj, void *data, QGuestAllocator *alloc);
+void femu_test_oc20_channel(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_oc20_page_types(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_oc20_page_types_refused(void *obj, void *data,
                                        QGuestAllocator *alloc);
@@ -1743,6 +1759,7 @@ void femu_test_kv_lsm_many_keys(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_kv_lsm_list_order(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_kv_lsm_probe_time(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_kv_lsm_background(void *obj, void *data, QGuestAllocator *alloc);
+void femu_test_kv_lsm_idle(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_kv_lsm_query(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_kv_lsm_refused(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_kv_keys_small(void *obj, void *data, QGuestAllocator *alloc);
@@ -1781,6 +1798,7 @@ void femu_test_csd_fuzz(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_csd_program_dir(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_csd_runtime_floor(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_csd_pause(void *obj, void *data, QGuestAllocator *alloc);
+void femu_test_csd_copy_media(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_csd_opcodes(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_csd_no_namespace(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_csd_exec_concurrency(void *obj, void *data,
@@ -1805,6 +1823,8 @@ void femu_test_cxl_realize_retry(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_cxl_ftl_fail_sweep(void *obj, void *data,
                                   QGuestAllocator *alloc);
 void femu_test_cxl_bg_unplug(void *obj, void *data, QGuestAllocator *alloc);
+void femu_test_cxl_migrate(void *obj, void *data, QGuestAllocator *alloc);
+void femu_test_cxl_checkpoint(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_cxl_window(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_cxl_local_overlay(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_cxl_overlay_scope(void *obj, void *data, QGuestAllocator *alloc);
@@ -1843,6 +1863,7 @@ void femu_test_cxl_gc_reserve_stall(void *obj, void *data,
                                     QGuestAllocator *alloc);
 void femu_test_cxl_gc_stall_warn(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_cxl_gc_wait(void *obj, void *data, QGuestAllocator *alloc);
+void femu_test_cxl_adaptive(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_cxl_prefetch(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_cxl_prefetch_clamp(void *obj, void *data,
                                   QGuestAllocator *alloc);
@@ -1934,6 +1955,7 @@ void femu_test_cxl_storm_unplug(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_cxl_prefetch_race(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_cca_media(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_cxl_nvme_link(void *obj, void *data, QGuestAllocator *alloc);
+void femu_test_cxl_media_qos(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_cxl_nvme_data(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_cxl_nvme_prp(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_cxl_nvme_invalidate(void *obj, void *data,
@@ -1946,6 +1968,7 @@ void femu_test_cxl_nvme_ratio_dulbe(void *obj, void *data,
                                     QGuestAllocator *alloc);
 void femu_test_cxl_nvme_flip(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_cxl_nvme_pin(void *obj, void *data, QGuestAllocator *alloc);
+void femu_test_cxl_nvme_relink(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_cxl_nvme_unplug(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_cxl_nvme_guard(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_cxl_nvme_barrier(void *obj, void *data, QGuestAllocator *alloc);
@@ -2057,6 +2080,7 @@ void femu_test_maint_idle_refused(void *obj, void *data,
                                   QGuestAllocator *alloc);
 void femu_test_gc_idle_refused(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_gc_fw_refused(void *obj, void *data, QGuestAllocator *alloc);
+void femu_test_profile_reload(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_nand_profile(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_nand_profile_refused(void *obj, void *data,
                                     QGuestAllocator *alloc);

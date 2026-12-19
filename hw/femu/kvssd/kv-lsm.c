@@ -218,6 +218,7 @@ void kv_lsm_clear(KvLsm *l)
     for (int i = 0; i < KV_LSM_MAX_LEVELS; i++) {
         kv_lsm_run_free(&l->lvl[i]);
     }
+    l->pending = 0;
     l->flushes = 0;
     l->compactions = 0;
     l->dropped = 0;
@@ -420,6 +421,50 @@ fail:
     return -1;
 }
 
+/* Only the merge destination can gain records. The last level has no cap. */
+static void kv_lsm_note_level(KvLsm *l, int level)
+{
+    if (l->lvl[level - 1].nr > kv_lsm_level_cap(l, level)) {
+        l->pending |= 1u << (level - 1);
+    }
+}
+
+/*
+ * Prefer the largest occupancy relative to capacity, deeper first on
+ * ties to make space below. Only overfull levels participate, so both
+ * capacities fit in 32 bits. Failed merges keep both inputs and their
+ * pending bits for the next command.
+ */
+bool kv_lsm_step(KvLsm *l)
+{
+    int best = 0;
+    uint64_t best_cap = 0;
+
+    if (!l->pending) {
+        return false;
+    }
+    for (int i = 1; i < KV_LSM_MAX_LEVELS; i++) {
+        uint64_t cap;
+
+        if (!(l->pending & (1u << (i - 1)))) {
+            continue;
+        }
+        cap = kv_lsm_level_cap(l, i);
+        if (!best || l->lvl[i - 1].nr * best_cap >=
+                     l->lvl[best - 1].nr * cap) {
+            best = i;
+            best_cap = cap;
+        }
+    }
+    if (kv_lsm_merge(l, &l->lvl[best - 1], best, best + 1)) {
+        return false;
+    }
+    l->compactions++;
+    l->pending &= ~(3u << (best - 1));
+    kv_lsm_note_level(l, best + 1);
+    return true;
+}
+
 /*
  * Merge the memtable into level 1, then each level that is over its
  * capacity into the one below. Only the first merge must succeed: every
@@ -432,6 +477,10 @@ static int kv_lsm_flush(KvLsm *l)
         return -1;
     }
     l->flushes++;
+    if (l->paced) {
+        kv_lsm_note_level(l, 1);
+        return 0;
+    }
     for (int i = 1; i < KV_LSM_MAX_LEVELS; i++) {
         if (l->lvl[i - 1].nr > kv_lsm_level_cap(l, i) &&
             !kv_lsm_merge(l, &l->lvl[i - 1], i, i + 1)) {
@@ -555,6 +604,10 @@ int kv_lsm_compact_all(KvLsm *l)
     l->lvl[to - 1].npg = npg;
     l->lvl[to - 1].pgcap = npg;
     l->dropped += n - m;
+    if (l->paced) {
+        l->pending = 0;
+        kv_lsm_note_level(l, to);
+    }
     l->compactions++;
     for (k = 0; k < ngone; k++) {
         if (l->ops.drop) {

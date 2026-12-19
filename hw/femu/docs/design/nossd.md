@@ -202,9 +202,8 @@ Refusal messages are listed in the
   complete mode. Copy it, declare its table in `hw/femu/femu-ext-ops.h`, and
   return the table from `femu_ext_ops_lookup()` in `hw/femu/femu.c`. Then add the new `femu_mode` value to the enum in
   `hw/femu/nvme.h`, raise the bound in the realize check
-  (`nvme_check_constraints()`, which refuses values above the KV mode), teach
-  `backend_rw()` in `hw/femu/backend/dram.c` the mode (it asserts on an
-  unknown one), add a token to `nvme_mode_from_token()` for
+  (`nvme_check_constraints()`, which refuses values above the KV mode),
+  add a token to `nvme_mode_from_token()` for
   `namespace_modes`, and add a `modes.py` entry.
 
 ## Source map

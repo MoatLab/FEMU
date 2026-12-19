@@ -162,6 +162,7 @@ struct nand_plane {
 struct ssd_mp_batch {
     struct ppa ppa[1 << PL_BITS];
     int n;
+    uint32_t planes; /* one bit per held plane */
     uint64_t stime;
     /* the request start: a batch that waited for a translation starts later */
     uint64_t base;
@@ -193,6 +194,8 @@ static inline uint64_t nand_lun_end(const struct nand_lun *l)
 
 struct ssd_channel {
     struct nand_lun *lun;
+    /* Pending multi-plane batches indexed by NAND_READ or NAND_WRITE. */
+    unsigned long mp_luns[2][BITS_TO_LONGS(1 << LUN_BITS)];
     int nluns;
     uint64_t next_ch_avail_time;
     bool busy;
@@ -298,6 +301,7 @@ struct ssdparams {
 
     int tt_luns;      /* total # of LUNs in the SSD */
 
+    uint32_t hot_window_lines;
     bool hot_cold_sep;  /* place overwrites in blocks of their own */
     bool gc_frontier;   /* GC copies of untagged data go to gc_wp */
     /* reads a block may take before its line is rewritten; 0 = never */
@@ -306,6 +310,7 @@ struct ssdparams {
     int retention_limit_sec;
     int age_scale;
     int wl_spread;
+    bool gc_adaptive;
     bool gc_pace;
     bool gc_copyback; /* collection moves a page on its die when it can */
     /* a copy programs after its read; the victim erases after its copies */
@@ -329,6 +334,9 @@ struct ssdparams {
     uint32_t rr_gain;
     uint32_t rr_floor_pct;
     uint32_t rr_soft_senses;
+    uint32_t rr_set_ns;
+    uint32_t ecc_hard_cw_ns;
+    uint32_t ecc_soft_cw_ns;
     uint32_t rr_soft_ns;
     /* program disturb actions; 0 = off (see do_read_reclaim(), ssd_pd_pad()) */
     int pd_open_read_limit;
@@ -337,6 +345,7 @@ struct ssdparams {
     /* DRAM write buffer: pages held before they are programmed */
     int buffer_size;
     double buffer_thres_pcent;
+    bool buffer_adaptive;
     double buffer_low_pcent;    /* background write-back target, 0 = off */
     int iu_pages;               /* indirection unit, pages; 1 = per page */
     int l2p_dram_ns;            /* DRAM time of one mapping lookup, ns */
@@ -374,6 +383,7 @@ typedef struct line {
     uint64_t close_seq;
     uint64_t stream_tag;
     uint16_t rain_epoch;      /* rain_parity: failures when it opened */
+    uint8_t cell; /* native NAND type in a mixed physical layout */
     /* set while the line is being rewritten, so it stays out of the lists */
     bool reclaiming;
     /* taken out of service for good: worn-out blocks and no room to spare */
@@ -417,6 +427,8 @@ struct write_pointer {
 struct line_mgmt {
     struct line *lines;
     /* free line list, we only need to maintain a list of blk numbers */
+    struct line *first[MAX_FLASH_TYPE];
+    struct line *last[MAX_FLASH_TYPE];
     QTAILQ_HEAD(free_line_list, line) free_line_list;
     pqueue_t *victim_line_pq;
     QTAILQ_HEAD(full_line_list, line) full_line_list;
@@ -449,12 +461,13 @@ typedef struct buffer_entry {
      * the mark fails the page instead of programming it.
      */
     uint16_t wbf;
-    unsigned long *written;
     QTAILQ_ENTRY(buffer_entry) b_entry;
+    /* Allocated only when the FTL tracks FDP written pieces. */
+    unsigned long written[];
 } buffer_entry;
 
-/* the mark sits in padding: every buffered page keeps its size */
-QEMU_BUILD_BUG_ON(sizeof(void *) == 8 && sizeof(buffer_entry) != 56);
+/* Keep the fixed cost of a buffered page independent of FDP geometry. */
+QEMU_BUILD_BUG_ON(sizeof(void *) == 8 && sizeof(buffer_entry) != 48);
 
 struct nand_cmd {
     int type;
@@ -471,7 +484,8 @@ enum {
     GC_GLOBAL_CB                  = 1,
     GC_GLOBAL_RAND                = 2,
     GC_NOISY_RUH_CUSTOM           = 4,
-    /* reached through gc_policy only; gc_strategy keeps the four above */
+    GC_PLACEMENT                  = 7,
+    /* reached through gc_policy only */
     GC_GLOBAL_FIFO                = 5,
     GC_GLOBAL_DCHOICE             = 6,
 };
@@ -480,8 +494,7 @@ typedef struct ru_mgmt {
     int mgmt_type; /* GC strategy: GC_GLOBAL_GREEDY, etc. */
 
     QTAILQ_HEAD(free_ru_list, FemuReclaimUnit) free_ru_list;
-    pqueue_t *victim_ru_pq;  /* greedy/random victim selection */
-    pqueue_t *victim_ru_cb;  /* cost-benefit victim selection */
+    pqueue_t *victim_ru_pq;  /* dense victims ordered by valid pages */
     QTAILQ_HEAD(full_ru_list, FemuReclaimUnit) full_ru_list;
     uint64_t tt_rus;
     uint64_t free_ru_cnt;           /* dense units only */
@@ -521,13 +534,13 @@ struct FemuReclaimUnit {
     int pos;       /* heap index in the per-RG (global) victim pqueue */
     int ruh_pos;   /* heap index in the per-RUH victim pqueue (PI RUHs) */
     int n_lines;
+    int write_line; /* index within lines, reset on reuse */
     int npages;
     /*
      * Usable pages of each block: pgs_per_blk, or fewer for a unit
      * programmed one bit per NAND unit (pSLC). npages counts these.
      */
     int blk_pgs;
-    float utilization;
 
     /* retirement order for the fifo policy; 0 while the unit is free */
     uint64_t close_seq;
@@ -539,7 +552,6 @@ struct FemuReclaimUnit {
 
     /* cost-benefit GC attributes */
     uint64_t last_invalidated_time;
-    float my_cb;
     /* a refresh has taken the unit off every list for its move */
     bool slc;      /* a static pSLC unit: blk_pgs below pgs_per_blk */
     bool reclaiming;
@@ -586,9 +598,10 @@ struct FemuReclaimGroup {
 /* one slot of the optional DRAM read cache (ftl-cache.c) */
 struct rcache_slot {
     uint64_t lpn;
-    uint64_t last_used;  /* recency tick for true-LRU eviction */
+    int32_t prev;
+    int32_t next;        /* recency ring or next free slot */
     bool valid;
-    bool ref;            /* CLOCK reference bit */
+    bool ref;            /* CLOCK reference or protected 2Q slot */
 };
 
 /* one slot of the optional DFTL cached mapping table (ftl-map-cmt.c) */
@@ -661,6 +674,8 @@ struct ssd {
     struct ssdparams sp;
     NandMedia media;    /* uniform NAND media-layer timing handle */
     struct ssd_channel *ch;
+    /* Channels touched since the last flush of each command kind. */
+    unsigned long mp_channels[2][BITS_TO_LONGS(1 << CH_BITS)];
     FemuMemAcct mem;    /* host memory of this FTL, see femu-mem.h */
     uint32_t mem_id;    /* names it in query-femu-memory */
     /* the bytes each optional part holds in @mem, set by ssd_mem_hold() */
@@ -679,6 +694,8 @@ struct ssd {
      * entry, so the empty value (all ones) is stored as 0 and an untouched
      * host page costs no memory. Use the accessors in ftl-internal.h.
      */
+    uint16_t *map_live; /* live entries per 64 KiB leaf, forward then reverse */
+    uint64_t map_leaves;
     struct ppa *maptbl; /* page level mapping table */
     uint64_t *rmap;     /* reverse mapptbl, assume it's stored in OOB */
     /* the page states of all blocks; each blk->pg is a slice of it */
@@ -699,8 +716,10 @@ struct ssd {
     bool wl_active;     /* wear levelling copies into the data pointer */
     /* idle collection (gc_idle_ms), written by the FTL thread only */
     uint64_t gc_idle_ns;    /* quiet time before a step; 0: off */
+    uint64_t gc_idle_wait;  /* quiet time chosen at last request end */
     uint64_t gc_idle_busy;  /* end of the last request and its media work */
     uint64_t gc_idle_fence; /* end of the last step's media work, or a retry */
+    bool idle_fold_turn;
     uint64_t gc_idle_steps; /* steps run */
     uint64_t gc_idle_done;  /* victims reclaimed by steps */
     /*
@@ -810,11 +829,12 @@ struct ssd {
      */
     struct {
         uint32_t capacity;   /* number of cached pages (0 = off) */
+        int32_t free_head;   /* invalidated slots, -1 when empty */
         uint32_t used;
         uint32_t hand;       /* CLOCK hand */
         uint32_t evict_policy; /* 0 = CLOCK, 1 = random, 2 = LRU, 3 = 2Q */
         uint64_t rand_state; /* LCG state for reproducible random eviction */
-        uint64_t tick;       /* monotonic recency counter for LRU */
+        int32_t oldest[2];   /* probationary and protected ring heads */
         uint64_t hit_lat;    /* DRAM read-hit latency (ns) */
         uint64_t hits;
         uint64_t misses;
@@ -834,6 +854,7 @@ struct ssd {
         uint32_t used;
         uint32_t hand;       /* CLOCK hand */
         uint32_t lpn_per_tp; /* LPNs covered by one translation page */
+        uint32_t recent;     /* last translated slot, checked on reuse */
         uint64_t hits;
         uint64_t misses;
         struct cmt_slot *slots;
@@ -927,6 +948,7 @@ struct ssd {
     uint64_t gc_stall_passes;       /* forced passes run inside host writes */
     uint64_t buffer_full_destages;  /* writes that emptied a full buffer */
     uint64_t buffer_bg_pages;       /* pages written back while idle */
+    int buffer_bg_left;             /* residual pages above low after a step */
     uint64_t buffer_bg_fence;       /* end of write-backs no command waits for */
     /*
      * pe_suspend: a read can move a write-back program past its booked end.
@@ -1037,6 +1059,8 @@ struct ssd {
     const void *stats_pub_by;
     uint64_t stats_pub_pass;
     uint64_t *stats_ns_pub;     /* per slice: host, NAND and GC pages */
+    int *copyback_next;         /* one search cursor per victim block */
+    int copyback_slots;
     uint64_t gc_copyback_pages; /* of those, pages moved on their die */
     /*
      * fw_gc_page_ns: when the GC firmware line is free (device time), the
@@ -1108,6 +1132,8 @@ struct ssd {
      * order, so a test can tell two victim orders with the same counts apart.
      */
     uint64_t victim_digest;
+    bool mixed_nand;
+    uint64_t tier_pe_total;
     uint32_t rated_pe_cycles;
 
     bool debug_ftl; /* check FTL invariants on the GC path (off by default) */
@@ -1169,6 +1195,7 @@ uint64_t bb_eol_line_pgs(const BbCtrlParams *p);
 uint8_t bb_rain_spare(int64_t lines, int64_t rows, int dies, int nfail,
                       int64_t need);
 uint64_t bb_eol_reserve_lines(FemuCtrl *n);
+uint32_t bb_fdp_lines_per_ru(FemuCtrl *n);
 uint64_t bb_fdp_eol_units(FemuCtrl *n);
 uint64_t bb_fdp_eol_reserve(FemuCtrl *n);
 bool bb_tp_physical(FemuCtrl *n);
@@ -1231,6 +1258,7 @@ uint64_t ssd_rber_read(struct ssd *ssd, struct ppa *ppa, const NandLoc *loc,
 uint64_t ssd_media_read_pass(struct ssd *ssd, struct ppa *ppa,
                              const NandLoc *loc, uint64_t t);
 void bb_gc_idle(FemuCtrl *n);
+void bb_coordinated_idle(FemuCtrl *n);
 void bb_buffer_idle(FemuCtrl *n);
 uint64_t ssd_buffer_bg_step(struct ssd *ssd, uint64_t now);
 bool ssd_buffer_bg_wants(struct ssd *ssd);

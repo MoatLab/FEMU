@@ -84,6 +84,9 @@ struct ftl_tier {
      */
     uint8_t *dyn;           /* by line id: 1 for a borrowed line */
     int dyn_cnt;
+    uint64_t target;        /* adaptive borrowing limit, zero when off */
+    uint64_t window_live;
+    uint32_t window_pages;
     uint64_t dyn_max;       /* the cap of borrowed lines */
     uint32_t shrink_pct;    /* fill in % where the allowance starts to fall */
     uint64_t user_pgs;      /* host pages the namespace exports */
@@ -153,6 +156,9 @@ struct ftl_tier {
     uint64_t last_fold_ns;          /* to the end of the last erase */
     uint64_t last_fold_prog_ns;     /* to the end of the latest program */
     uint64_t last_fold_erase_ns;    /* to the start of the first erase */
+
+    /* Next physical page of fold_line on each LUN, in plane order. */
+    int fold_cursor[];
 };
 
 /* true when the tier owns @line: a pool line in any state */
@@ -187,6 +193,7 @@ void ftl_tier_media_cfg(struct ssd *ssd, NandMediaConfig *cfg);
 void ftl_tier_decode(struct ssd *ssd, struct ppa *ppa, NandLoc *loc);
 bool ftl_tier_invalidate(struct ssd *ssd, struct line *line);
 void ftl_tier_validate(struct ssd *ssd, struct line *line);
+void ftl_tier_sample(struct ssd *ssd);
 bool ftl_tier_host_page(struct ssd *ssd, struct ppa *ppa, uint64_t *stime,
                         uint64_t *base);
 void ftl_tier_advance(struct ssd *ssd);

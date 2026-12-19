@@ -561,6 +561,7 @@ Reference: [OCSSD](properties.md#ocssd-open-channel).
 | `lnum_pln` | planes | > 0; 1.2: 1, 2 or 4 | planes per LUN |
 | `lpgs_per_blk`, `lsecs_per_pg` | count | > 0; 1.2: pages <= 512 | pages per block, sectors per page |
 | `lsec_size`, `lmetasize`, `lmax_sec_per_rq` | bytes, bytes, sectors | 1.2 only | sector size, out-of-band bytes, most sectors per vector command |
+| `oc20_channel_timing` | bool | 2.0 only | share a channel across units and scale page transfer time by sector count |
 | `oc12_channel_timing` | bool | 1.2 only | charge channel transfer per page, `ch_xfer_lat` or the `flash_type` value |
 | `learly_reset` | flag | 2.0 only | report the early reset capability |
 

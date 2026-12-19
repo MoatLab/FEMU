@@ -1,4 +1,5 @@
 #include "./nvme.h"
+#include "femu-writes.h"
 #include "./femu-fsched.h"
 #include "./bbssd/ftl.h"
 #include "./kvssd/kvssd.h"
@@ -86,8 +87,7 @@ static const uint32_t nvme_feature_cap[NVME_FID_MAX] = {
     [NVME_NS_WRITE_PROTECT]         = NVME_FEAT_CAP_NS | NVME_FEAT_CAP_CHANGE,
     /* configured at realize, which makes it the saved value as well */
     [NVME_FDP_MODE]                 = NVME_FEAT_CAP_SAVE | NVME_FEAT_CAP_CHANGE,
-    [NVME_FDP_EVENTS]               = NVME_FEAT_CAP_SAVE |
-                                      NVME_FEAT_CAP_CHANGE | NVME_FEAT_CAP_NS,
+    [NVME_FDP_EVENTS]               = NVME_FEAT_CAP_SAVE | NVME_FEAT_CAP_CHANGE,
     [NVME_KV_FEAT_CONFIG]           = NVME_FEAT_CAP_CHANGE | NVME_FEAT_CAP_NS,
     [NVME_SOFTWARE_PROGRESS_MARKER] = NVME_FEAT_CAP_CHANGE,
     /* OCP GETF-5: changeable, controller scope, not saveable */
@@ -220,6 +220,15 @@ static uint32_t nvme_feat_cap(FemuCtrl *n, uint8_t fid)
         return nvme_feature_cap[fid] | NVME_FEAT_CAP_SAVE;
     }
     return nvme_feature_cap[fid];
+}
+
+/*
+ * Base 2.1, Figures 195 and 385. NSID and PH select a reclaim unit
+ * handle for FDP Events. This routing need does not set NSSPEC.
+ */
+static bool nvme_feat_uses_nsid(FemuCtrl *n, uint8_t fid)
+{
+    return fid == NVME_FDP_EVENTS || (nvme_feat_cap(n, fid) & NVME_FEAT_CAP_NS);
 }
 
 /*
@@ -418,9 +427,6 @@ static uint16_t nvme_del_sq(FemuCtrl *n, NvmeCmd *cmd)
     }
 
     sq = n->sq[qid];
-    if (!sq->is_active) {
-        return NVME_INVALID_QID | NVME_DNR;
-    }
 
     /*
      * Stop the dataplane before taking the queue apart. The request array
@@ -429,7 +435,6 @@ static uint16_t nvme_del_sq(FemuCtrl *n, NvmeCmd *cmd)
      * requests right now.
      */
     resume = nvme_pause_pollers(n);
-    sq->is_active = false;
     if (!nvme_check_cqid(n, sq->cqid)) {
         cq = n->cq[sq->cqid];
         QTAILQ_REMOVE(&cq->sq_list, sq, entry);
@@ -500,19 +505,6 @@ static uint16_t nvme_create_sq(FemuCtrl *n, NvmeCmd *cmd)
         g_free(sq);
         return NVME_INVALID_FIELD | NVME_DNR;
     }
-
-    assert(sq->is_active == false);
-    /*
-     * Publish is_active LAST, after a write barrier, so a concurrent poller
-     * that observes is_active==true is guaranteed to see a fully-initialized
-     * SQ (size / dma_addr_hva / io_req filled by nvme_init_sq, which also
-     * publishes n->sq[sqid] before returning). Without this, at high
-     * queue-creation rates (e.g. SPDK with many reactors) a poller could race
-     * a half-initialized SQ and segfault on a stale dma_addr_hva. The matching
-     * acquire barrier is the smp_rmb() in nvme_poller().
-     */
-    smp_wmb();
-    sq->is_active = true;
 
     return NVME_SUCCESS;
 }
@@ -685,13 +677,20 @@ static void nvme_init_poller(FemuCtrl *n)
     }
 
     /*
-     * One row of completion-queue flags per poller. A submission queue may
-     * report to a completion queue that another poller also serves, so a
-     * shared row would be written by two threads at once.
+     * Vector i belongs to poller i % nr_pollers (zero is the last).
+     * Pack each owner's strided vectors together for the deadline scan.
      */
-    n->should_isr = g_malloc0(sizeof(bool) * (n->nr_pollers + 1) *
-                              (n->nr_io_queues + 1));
-    n->cpl_backlog = g_new0(union cq_req_list, n->nr_pollers + 1);
+    n->ic_words = BITS_TO_LONGS(n->nr_io_queues / n->nr_pollers + 1);
+    n->ic_held = g_new0(unsigned long, n->ic_words * n->nr_pollers);
+    for (i = 0; i <= n->nr_io_queues; i++) {
+        NvmeIcVector *v = &n->features.ic_vec[i];
+        unsigned slot = i / n->nr_pollers;
+
+        v->held_word = (i % n->nr_pollers) * n->ic_words + BIT_WORD(slot);
+        v->held_bit = slot % BITS_PER_LONG;
+    }
+
+    n->cpl_backlog = g_new0(NvmeCplBacklog, n->nr_pollers + 1);
     for (i = 1; i <= n->nr_pollers; i++) {
         QTAILQ_INIT(&n->cpl_backlog[i]);
     }
@@ -706,7 +705,10 @@ static void nvme_init_poller(FemuCtrl *n)
 
     /* poller quiesce flags (1-based poller indices); see poller_in_sweep */
     if (!n->poller_in_sweep) {
-        n->poller_in_sweep = g_malloc0(sizeof(bool) * (n->nr_pollers + 1));
+        size_t bytes = sizeof(FemuSweep) * (n->nr_pollers + 1);
+
+        n->poller_in_sweep = qemu_memalign(64, bytes);
+        memset(n->poller_in_sweep, 0, bytes);
     }
     if (!n->adm_freeze_ack) {
         n->adm_freeze_ack = g_new0(uint32_t, n->nr_pollers + 1);
@@ -777,11 +779,15 @@ static void nvme_init_poller(FemuCtrl *n)
      */
     NvmePollerThreadArgument *args = g_malloc0(
         sizeof(NvmePollerThreadArgument) * (n->nr_pollers + 1));
+    uint32_t base = 0;
 
     n->poller_args = args;
     for (i = 1; i <= n->nr_pollers; i++) {
         args[i].n = n;
         args[i].index = i;
+        /* Pack each stride contiguously, one bit per configured SQ. */
+        args[i].sq_base = base;
+        base += 1 + (n->nr_io_queues - i) / n->nr_pollers;
         /*
          * Thread name must fit the kernel's 15-char TASK_COMM_LEN limit
          * (incl. NUL), or pthread_setname_np() silently fails and the poller
@@ -814,6 +820,9 @@ void nvme_start_dataplane(FemuCtrl *n)
     /* x-fuzz: no poller runs, so the I/O path stays stopped */
     if (!n->test_fuzz) {
         n->dataplane_started = true;
+        if (n->ftl_thread_running) {
+            qemu_event_set(&n->ftl_start);
+        }
     }
 }
 
@@ -2148,7 +2157,7 @@ static uint16_t nvme_get_feature(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe)
     if (nvme_ocp_subsys_fid(fid) && nsid && nsid != NVME_NSID_BROADCAST) {
         return NVME_INVALID_FIELD | NVME_DNR;
     }
-    if (nvme_feat_cap(n, fid) & NVME_FEAT_CAP_NS) {
+    if (nvme_feat_uses_nsid(n, fid)) {
         /* the events feature says what an all-namespaces NSID returns */
         if (fid == NVME_FDP_EVENTS && nsid == NVME_NSID_BROADCAST) {
             return NVME_INVALID_FIELD | NVME_DNR;
@@ -2401,7 +2410,7 @@ static uint16_t nvme_set_feature(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe)
         return NVME_FID_NOT_SAVEABLE | NVME_DNR;
     }
 
-    if (nvme_feat_cap(n, fid) & NVME_FEAT_CAP_NS) {
+    if (nvme_feat_uses_nsid(n, fid)) {
         if (nsid != NVME_NSID_BROADCAST) {
             if (!nvme_nsid_valid(n, nsid)) {
                 return NVME_INVALID_NSID | NVME_DNR;
@@ -3211,10 +3220,11 @@ static uint16_t nvme_supported_log_pages(FemuCtrl *n, NvmeCmd *cmd,
  * FTL, since this is device-wide.
  */
 typedef struct FemuMediaStats {
-    uint64_t rd_bytes, wr_bytes, rd_cmds, wr_cmds;
-    uint64_t host_pages, gc_pages, nand_pages, map_pages, map_reads;
+    FemuHostTotals host;
+    __uint128_t host_pages, gc_pages, nand_pages, map_pages;
+    uint64_t map_reads;
     uint64_t rber[4];
-    uint64_t max_block_reads, read_reclaims, retention_refreshes;
+    uint64_t read_reclaims, retention_refreshes;
     uint64_t buf_reads, buf_read_hits, buf_writes, buf_write_hits;
     uint64_t hybrid_switches;
     uint64_t hybrid_full;
@@ -3229,75 +3239,98 @@ typedef struct FemuMediaStats {
     uint64_t wl_pages;
     uint64_t gc_copyback_pages;
     uint64_t gc_fw[2];          /* GC firmware slots and their ns */
-    uint64_t pd[3];             /* open reclaims, pad pages, pad closes */
-    uint64_t parity;            /* die parity programs */
+    __uint128_t pd[3];          /* open reclaims, pad pages, pad closes */
+    __uint128_t parity;         /* die parity programs */
     uint64_t pace[3];           /* copies, lines, takeovers */
     uint64_t partial_page_writes;
     uint64_t plane_ops[3];      /* read, program, erase */
     uint64_t stall_writes, stall_passes, stall_destages, cq_full;
     uint64_t media_errors;      /* summed over every namespace */
-    uint64_t media_bytes;       /* host and relocated writes, in bytes */
+    __uint128_t media_bytes;    /* all NAND programs, in bytes */
     uint8_t  available_spare;   /* worst namespace */
     uint8_t  percentage_used;   /* most worn namespace */
 } FemuMediaStats;
+
+typedef enum FemuMediaView {
+    FEMU_MEDIA_HEALTH,
+    FEMU_MEDIA_ENDURANCE,
+    FEMU_MEDIA_DETAIL,
+} FemuMediaView;
 
 /*
  * The media counters of namespace slot @only, or of all namespaces when
  * @only is negative. The host command counters are per controller, so a
  * namespace view leaves them zero.
  */
-static void nvme_collect_media_stats_ns(FemuCtrl *n, FemuMediaStats *st,
-                                        int only)
+static void nvme_collect_media_stats(FemuCtrl *n, FemuMediaStats *st,
+                                     int only, FemuMediaView view)
 {
     uint32_t p;
-    int i;
+    /* DA4 requests one slot at a time. Avoid rescanning its siblings. */
+    int first = only < 0 ? 0 : only;
+    int end = only < 0 ? n->namespace_limit : only + 1;
 
     memset(st, 0, sizeof(*st));
     st->available_spare = 100;
 
-    for (p = 1; only < 0 && n->poller_ctr && p <= n->nr_pollers; p++) {
-        st->rd_cmds  += n->poller_ctr[p].nr_host_rd_cmds;
-        st->wr_cmds  += n->poller_ctr[p].nr_host_wr_cmds;
-        st->rd_bytes += n->poller_ctr[p].nr_host_rd_bytes;
-        st->wr_bytes += n->poller_ctr[p].nr_host_wr_bytes;
-        st->cq_full += n->poller_ctr[p].nr_cq_full;
+    if (only < 0 && view != FEMU_MEDIA_DETAIL) {
+        st->host = femu_host_totals(n);
+    } else if (only < 0 && n->poller_ctr) {
+        for (p = 1; p <= n->nr_pollers; p++) {
+            st->cq_full += qatomic_read(&n->poller_ctr[p].nr_cq_full);
+        }
     }
 
-    for (i = 0; n->namespaces && i < n->namespace_limit; i++) {
+    for (int i = first; n->namespaces && i < end; i++) {
         NvmeNamespace *ns = &n->namespaces[i];
         FemuWearHealth wh;
-        uint64_t reads;
         uint8_t used;
 
-        if (!ns->allocated || (only >= 0 && i != only)) {
+        if (!ns->allocated) {
             continue;
         }
-        st->media_errors += zns_media_errors(ns) +
-                            qatomic_read(&ns->lost_errs);
-        used = zns_percentage_used(ns);
-        if (used > st->percentage_used) {
-            st->percentage_used = used;
+        if (view != FEMU_MEDIA_DETAIL) {
+            st->media_errors += zns_media_errors(ns) +
+                                qatomic_read(&ns->lost_errs);
+            used = zns_percentage_used(ns);
+            st->percentage_used = MAX(st->percentage_used, used);
         }
 
         /* FDP namespaces share the first one's FTL: count it once */
         if (!ns->ssd || ns->ssd_shared) {
             continue;
         }
-        st->media_errors += ssd_media_errors(ns->ssd);
-        ssd_wear_health(ns->ssd, &wh);
-        st->media_ro |= wh.media_ro;
-        st->die_failed |= wh.die_failed;
-        if (wh.spare < st->available_spare) {
-            st->available_spare = wh.spare;
-        }
-        used = ssd_percentage_used(ns->ssd);
-        if (used > st->percentage_used) {
-            st->percentage_used = used;
+        ssd_wear_health(ns->ssd, &wh, view != FEMU_MEDIA_DETAIL);
+        if (view != FEMU_MEDIA_DETAIL) {
+            st->media_errors += ssd_media_errors(ns->ssd);
+            st->media_ro |= wh.media_ro;
+            st->die_failed |= wh.die_failed;
+            st->available_spare = MIN(st->available_spare, wh.spare);
+            used = ssd_percentage_used(ns->ssd);
+            st->percentage_used = MAX(st->percentage_used, used);
         }
 
         if (!(NS_BBSSD(ns) || NS_CSD(ns) || NS_KVSSD(ns))) {
             continue;
         }
+        st->overworn_blocks += wh.overworn;
+        if (view == FEMU_MEDIA_HEALTH) {
+            continue;
+        }
+        if (view == FEMU_MEDIA_ENDURANCE) {
+            uint64_t reclaims, pads, closes;
+
+            ssd_pd_stats(ns->ssd, &reclaims, &pads, &closes);
+            /* Include relocation, padding, translation and parity writes. */
+            st->media_bytes +=
+                femu_media_pages(ssd_nand_write_pages(ns->ssd),
+                                 ssd_gc_write_pages(ns->ssd),
+                                 ssd_map_write_pages(ns->ssd), pads,
+                                 ns->ssd->parity_pages) *
+                ssd_page_size(ns->ssd);
+            continue;
+        }
+
         st->host_pages += ssd_host_write_pages(ns->ssd);
         st->gc_pages   += ssd_gc_write_pages(ns->ssd);
         st->nand_pages += ssd_nand_write_pages(ns->ssd);
@@ -3321,23 +3354,8 @@ static void nvme_collect_media_stats_ns(FemuCtrl *n, FemuMediaStats *st,
             st->pd[1] += pads;
             st->pd[2] += cl;
             st->parity += ns->ssd->parity_pages;
-            /* pad, translation and parity pages are media writes too */
-            st->media_bytes += (ssd_nand_write_pages(ns->ssd) +
-                                ssd_gc_write_pages(ns->ssd) + pads +
-                                ssd_map_write_pages(ns->ssd) +
-                                ns->ssd->parity_pages) *
-                               (uint64_t)ssd_page_size(ns->ssd);
-        }
-        /*
-         * One walk of the media, not two: this is a scan of every block on
-         * the device, and every log page that carries the counters pays it.
-         */
-        reads = ssd_max_block_reads(ns->ssd);
-        if (reads > st->max_block_reads) {
-            st->max_block_reads = reads;
         }
         st->read_reclaims += ssd_read_reclaims(ns->ssd);
-        st->overworn_blocks += wh.overworn;
         st->grown_bad_blocks += wh.grown_bad;
         st->erase_fails += wh.erase_fails;
         st->retired_lines += wh.retired;
@@ -3397,23 +3415,19 @@ static void nvme_femu_stats_fill_ns(FemuCtrl *n, FemuStatsLog *log, int only)
     FemuMediaStats st;
 
     memset(&stats, 0x0, sizeof(stats));
-    nvme_collect_media_stats_ns(n, &st, only);
+    nvme_collect_media_stats(n, &st, only, FEMU_MEDIA_DETAIL);
 
     /*
      * Amplification needs a host write to divide by; the rest are counts and
      * are reported whether or not anything has been written, so a read-only
      * workload can still read its block read counts back.
      */
-    if (st.host_pages) {
-        stats.waf_x1000 = cpu_to_le32((uint32_t)
-            (((st.nand_pages + st.gc_pages + st.map_pages + st.pd[1] +
-               st.parity) *
-              1000ull) / st.host_pages));
-    }
-    stats.host_write_pages = cpu_to_le64(st.host_pages);
-    stats.gc_write_pages = cpu_to_le64(st.gc_pages);
-    stats.nand_write_pages = cpu_to_le64(st.nand_pages);
-    stats.max_block_reads = cpu_to_le64(st.max_block_reads);
+    stats.waf_x1000 = cpu_to_le32(femu_waf_milli32(
+        femu_media_pages(st.nand_pages, st.gc_pages, st.map_pages,
+                         st.pd[1], st.parity), st.host_pages));
+    stats.host_write_pages = cpu_to_le64(femu_count64(st.host_pages));
+    stats.gc_write_pages = cpu_to_le64(femu_count64(st.gc_pages));
+    stats.nand_write_pages = cpu_to_le64(femu_count64(st.nand_pages));
     stats.read_reclaims = cpu_to_le64(st.read_reclaims);
     stats.retention_refreshes = cpu_to_le64(st.retention_refreshes);
     stats.buffer_reads = cpu_to_le64(st.buf_reads);
@@ -3444,10 +3458,10 @@ static void nvme_femu_stats_fill_ns(FemuCtrl *n, FemuStatsLog *log, int only)
     stats.pace_lines = cpu_to_le64(st.pace[1]);
     stats.pace_takeovers = cpu_to_le64(st.pace[2]);
     stats.gc_copyback_pages = cpu_to_le64(st.gc_copyback_pages);
-    stats.pd_open_reclaims = cpu_to_le64(st.pd[0]);
-    stats.pd_pad_pages = cpu_to_le64(st.pd[1]);
-    stats.pd_pad_closes = cpu_to_le64(st.pd[2]);
-    stats.map_write_pages = cpu_to_le64(st.map_pages);
+    stats.pd_open_reclaims = cpu_to_le64(femu_count64(st.pd[0]));
+    stats.pd_pad_pages = cpu_to_le64(femu_count64(st.pd[1]));
+    stats.pd_pad_closes = cpu_to_le64(femu_count64(st.pd[2]));
+    stats.map_write_pages = cpu_to_le64(femu_count64(st.map_pages));
     stats.map_read_pages = cpu_to_le64(st.map_reads);
     stats.rber_retry_reads = cpu_to_le64(st.rber[0]);
     stats.rber_retry_passes = cpu_to_le64(st.rber[1]);
@@ -3463,14 +3477,31 @@ static void nvme_femu_stats_fill_ns(FemuCtrl *n, FemuStatsLog *log, int only)
     *log = stats;
 }
 
-static void nvme_femu_stats_fill(FemuCtrl *n, FemuStatsLog *log)
+/*
+ * This field alone walks every flash block. Feed both areas of a capture
+ * from the same walk, including FTLs outside the requested slot range in
+ * the controller maximum. Shared media belongs to its owner slot.
+ */
+static void nvme_stats_block_reads(FemuCtrl *n, FemuStatsLog *ctrl,
+                                   FemuStatsLog *slots, uint32_t nn)
 {
-    nvme_femu_stats_fill_ns(n, log, -1);
-}
+    uint64_t most = 0;
 
-static void nvme_collect_media_stats(FemuCtrl *n, FemuMediaStats *st)
-{
-    nvme_collect_media_stats_ns(n, st, -1);
+    for (uint32_t i = 0; n->namespaces && i < n->namespace_limit; i++) {
+        NvmeNamespace *ns = &n->namespaces[i];
+        uint64_t reads;
+
+        if (!ns->allocated || !ns->ssd || ns->ssd_shared ||
+            !(NS_BBSSD(ns) || NS_CSD(ns) || NS_KVSSD(ns))) {
+            continue;
+        }
+        reads = ssd_max_block_reads(ns->ssd);
+        most = MAX(most, reads);
+        if (i < nn) {
+            slots[i].max_block_reads = cpu_to_le64(reads);
+        }
+    }
+    ctrl->max_block_reads = cpu_to_le64(most);
 }
 
 /*
@@ -3484,27 +3515,28 @@ static void nvme_collect_media_stats(FemuCtrl *n, FemuMediaStats *st)
  *                 DA1..DA3 ---+
  *                 DA4 ---------------------------------------+
  */
-static uint32_t nvme_tel_da4_fill(FemuCtrl *n, uint8_t **buf)
+static uint32_t nvme_tel_capture(FemuCtrl *n, FemuStatsLog *ctrl,
+                                 uint8_t **buf, bool include_da4)
 {
-    /* one block for each NSID up to NN, which ns_mgmt raises */
-    uint32_t nn = MIN(le32_to_cpu(n->id_ctrl.nn), n->namespace_limit);
-    FemuStatsLog s;
-    uint32_t i;
+    FemuStatsLog *slots = NULL;
+    uint32_t nn = 0;
 
-    g_free(*buf);
-    *buf = NULL;
-    if (!n->telemetry_da4 || n->features.host_behavior[1] != 1 ||
-        !n->namespaces || !nn) {
-        return 0;
-    }
-    *buf = g_malloc0((size_t)nn * sizeof(s));
-    for (i = 0; i < nn; i++) {
-        if (n->namespaces[i].allocated) {
-            nvme_femu_stats_fill_ns(n, &s, i);
-            memcpy(*buf + (size_t)i * sizeof(s), &s, sizeof(s));
+    nvme_femu_stats_fill_ns(n, ctrl, -1);
+    if (include_da4 && n->telemetry_da4 && n->features.host_behavior[1] == 1 &&
+        n->namespaces) {
+        /* One block for each NSID up to NN, which ns_mgmt raises. */
+        nn = MIN(le32_to_cpu(n->id_ctrl.nn), n->namespace_limit);
+        slots = g_new0(FemuStatsLog, nn);
+        for (uint32_t i = 0; i < nn; i++) {
+            if (n->namespaces[i].allocated) {
+                nvme_femu_stats_fill_ns(n, &slots[i], i);
+            }
         }
     }
-    return 1 + nn;
+    nvme_stats_block_reads(n, ctrl, slots, nn);
+    g_free(*buf);
+    *buf = (uint8_t *)slots;
+    return nn ? 1 + nn : 0;
 }
 
 static uint16_t nvme_femu_stats_info(FemuCtrl *n, NvmeCmd *cmd,
@@ -3519,7 +3551,12 @@ static uint16_t nvme_femu_stats_info(FemuCtrl *n, NvmeCmd *cmd,
         return NVME_INVALID_FIELD | NVME_DNR;
     }
     trans_len = MIN(sizeof(stats) - off, buf_len);
-    nvme_femu_stats_fill(n, &stats);
+    nvme_femu_stats_fill_ns(n, &stats, -1);
+    if (off < offsetof(FemuStatsLog, max_block_reads) +
+              sizeof(stats.max_block_reads) &&
+        off + trans_len > offsetof(FemuStatsLog, max_block_reads)) {
+        nvme_stats_block_reads(n, &stats, NULL, 0);
+    }
 
     return dma_read_prp(n, (uint8_t *)&stats + off, trans_len, prp1, prp2);
 }
@@ -3550,14 +3587,13 @@ static uint64_t nvme_ocp_mul(uint64_t a, uint64_t b)
     return hi ? UINT64_MAX : lo;
 }
 
-/* @pages * @page_size bytes into a 16-byte little-endian field */
-static void nvme_ocp_put_bytes(uint8_t *p, uint64_t pages, uint32_t page_size)
+/* NVMe logs store a 128-bit counter with its low word first. */
+static void nvme_put_count128(void *ptr, __uint128_t value)
 {
-    uint64_t lo, hi;
+    uint8_t *p = ptr;
 
-    mulu64(&lo, &hi, pages, page_size);
-    stq_le_p(p, lo);
-    stq_le_p(p + 8, hi);
+    stq_le_p(p, (uint64_t)value);
+    stq_le_p(p + 8, value >> 64);
 }
 
 /*
@@ -3596,17 +3632,17 @@ static uint16_t nvme_ocp_smart_log(FemuCtrl *n, NvmeCmd *cmd, uint32_t buf_len,
                                    uint64_t off)
 {
     uint8_t log[512] = {};
-    uint64_t wr_pages = 0, rd_pages = 0, bad = 0, uncorr = 0, soft = 0;
+    __uint128_t wr_pages = 0, rd_pages = 0;
+    uint64_t bad = 0, uncorr = 0, soft = 0;
     uint64_t refresh = 0, free_lines = 0, empty_lines = 0, nuse = 0;
     uint64_t erase_sum = 0, blocks = 0, dies = 0, unaligned = 0, xor = 0;
     uint32_t max_pe = 0, min_pe = UINT32_MAX, page_size = 0;
     uint16_t max_temp_k = MAX(n->ocp_max_temp_k, n->temperature);
-    FemuMediaStats st;
+    uint8_t spare = 100;
 
     if (off >= sizeof(log) || !nvme_ocp_nsid_ok(cmd)) {
         return NVME_INVALID_FIELD | NVME_DNR;
     }
-    nvme_collect_media_stats(n, &st);
     for (int i = 0; n->namespaces && i < n->namespace_limit; i++) {
         NvmeNamespace *ns = &n->namespaces[i];
         uint64_t r, pads, cl, rr;
@@ -3616,17 +3652,21 @@ static uint16_t nvme_ocp_smart_log(FemuCtrl *n, NvmeCmd *cmd, uint32_t buf_len,
             continue;
         }
         nuse += nvme_ns_nuse(n, ns);
-        if (!ns->ssd || ns->ssd_shared || !(NS_BBSSD(ns) || NS_CSD(ns))) {
+        if (!ns->ssd || ns->ssd_shared) {
+            continue;
+        }
+        spare = MIN(spare, ssd_available_spare(ns->ssd));
+        if (!(NS_BBSSD(ns) || NS_CSD(ns))) {
             continue;
         }
         /* every FTL namespace of one controller shares one page size */
         page_size = ssd_page_size(ns->ssd);
         ssd_pd_stats(ns->ssd, &r, &pads, &cl);
-        wr_pages = nvme_ocp_add(wr_pages, ssd_nand_write_pages(ns->ssd));
-        wr_pages = nvme_ocp_add(wr_pages, ssd_gc_write_pages(ns->ssd));
-        wr_pages = nvme_ocp_add(wr_pages, ssd_map_write_pages(ns->ssd));
-        wr_pages = nvme_ocp_add(wr_pages, pads);
-        rd_pages = nvme_ocp_add(rd_pages, ssd_media_read_pages(ns->ssd));
+        wr_pages += femu_media_pages(ssd_nand_write_pages(ns->ssd),
+                                     ssd_gc_write_pages(ns->ssd),
+                                     ssd_map_write_pages(ns->ssd), pads,
+                                     ns->ssd->parity_pages);
+        rd_pages += ssd_media_read_pages(ns->ssd);
         uncorr = nvme_ocp_add(uncorr, ssd_read_errors(ns->ssd));
         soft = nvme_ocp_add(soft, ssd_recovered_reads(ns->ssd));
         xor = nvme_ocp_add(xor, ssd_degraded_reads(ns->ssd));
@@ -3646,10 +3686,10 @@ static uint16_t nvme_ocp_smart_log(FemuCtrl *n, NvmeCmd *cmd, uint32_t buf_len,
         refresh = nvme_ocp_add(refresh, nvme_ocp_mul(rr, ob.blocks_per_line));
     }
 
-    nvme_ocp_put_bytes(&log[0], wr_pages, page_size);   /* PMUW */
-    nvme_ocp_put_bytes(&log[16], rd_pages, page_size);  /* PMUR */
+    nvme_put_count128(&log[0], wr_pages * page_size);   /* PMUW */
+    nvme_put_count128(&log[16], rd_pages * page_size);  /* PMUR */
     nvme_ocp_put(&log[32], 6, bad);                 /* bad user blocks */
-    stw_le_p(&log[38], st.available_spare);
+    stw_le_p(&log[38], spare);
     nvme_ocp_put(&log[40], 6, UINT64_MAX);          /* in the user field */
     stw_le_p(&log[46], 0xffff);
     nvme_ocp_put(&log[48], 8, xor);                 /* XOR recoveries */
@@ -3682,7 +3722,7 @@ static uint16_t nvme_ocp_smart_log(FemuCtrl *n, NvmeCmd *cmd, uint32_t buf_len,
     nvme_ocp_put(&log[224], 8, blocks ? erase_sum / blocks : 0);
     /* Dies In Use Bad NAND Blocks: 6-byte count, then spare percentage */
     nvme_ocp_put(&log[358], 6, bad);
-    stw_le_p(&log[364], st.available_spare);
+    stw_le_p(&log[364], spare);
     nvme_ocp_trailer(log, 6, nvme_ocp_smart_guid);
 
     buf_len = MIN(sizeof(log) - off, buf_len);
@@ -3859,8 +3899,8 @@ void femu_tel_capture(FemuCtrl *n, uint32_t reasons)
         return;
     }
     resume = nvme_pause_pollers(n);
-    nvme_femu_stats_fill(n, &n->tel_ctrl_data);
-    n->tel_ctrl_da4lb = nvme_tel_da4_fill(n, &n->tel_ctrl_da4);
+    n->tel_ctrl_da4lb = nvme_tel_capture(n, &n->tel_ctrl_data,
+                                        &n->tel_ctrl_da4, true);
     nvme_resume_pollers(n, resume);
     rid = g_string_new("FEMU");
     for (int i = 0; i < ARRAY_SIZE(names); i++) {
@@ -3922,17 +3962,12 @@ static uint16_t nvme_telemetry_log(FemuCtrl *n, NvmeCmd *cmd, uint8_t lid,
             /* both areas of one capture come from one moment */
             bool resume = n->telemetry_da4 && nvme_pause_pollers(n);
 
-            nvme_femu_stats_fill(n, &n->telemetry_data);
+            /* MCDA 1 to 3 asks for no Data Area 4. */
+            n->tel_host_da4lb = nvme_tel_capture(n, &n->telemetry_data,
+                                                &n->tel_host_da4,
+                                                !mcda || mcda == 4);
             n->telemetry_captured = true;
             n->telemetry_dgn++;
-            /* MCDA 1 to 3 asks for no Data Area 4 */
-            if (n->telemetry_da4 && mcda && mcda < 4) {
-                g_free(n->tel_host_da4);
-                n->tel_host_da4 = NULL;
-                n->tel_host_da4lb = 0;
-            } else {
-                n->tel_host_da4lb = nvme_tel_da4_fill(n, &n->tel_host_da4);
-            }
             if (n->telemetry_da4) {
                 nvme_resume_pollers(n, resume);
             }
@@ -4006,6 +4041,29 @@ static uint16_t nvme_telemetry_log(FemuCtrl *n, NvmeCmd *cmd, uint8_t lid,
     return status;
 }
 
+/* The same media warnings feed SMART, EGCWS and the endurance log. */
+static uint8_t nvme_media_warnings(const FemuMediaStats *st)
+{
+    uint8_t warnings = 0;
+
+    if (st->available_spare < NVME_SPARE_THRESHOLD) {
+        warnings |= NVME_SMART_SPARE;
+    }
+    if (st->overworn_blocks || st->die_failed) {
+        warnings |= NVME_SMART_RELIABILITY;
+    }
+    if (st->media_ro) {
+        warnings |= NVME_SMART_MEDIA_READ_ONLY;
+    }
+    return warnings;
+}
+
+/* Round once in bytes, including partial KV sectors, without overflow. */
+static __uint128_t nvme_data_units(__uint128_t bytes, uint32_t unit)
+{
+    return bytes ? 1 + (bytes - 1) / unit : 0;
+}
+
 /*
  * The SMART / Health Information page (Base 2.3, Figure 210) as it stands,
  * without transferring it or touching the events behind it, so the
@@ -4017,22 +4075,22 @@ void nvme_smart_fill(FemuCtrl *n, NvmeSmartLog *smart_out)
     FemuMediaStats st;
 
     memset(&smart, 0x0, sizeof(smart));
-    nvme_collect_media_stats(n, &st);
+    nvme_collect_media_stats(n, &st, -1, FEMU_MEDIA_HEALTH);
 
     /*
      * The log reports data units in thousands of 512 byte units, rounded up,
      * so a workload that moved anything at all reports at least one unit
      * rather than the zero these fields used to carry.
      */
-    smart.data_units_read[0] =
-        cpu_to_le64(DIV_ROUND_UP(st.rd_bytes / 512, 1000));
-    smart.data_units_written[0] =
-        cpu_to_le64(DIV_ROUND_UP(st.wr_bytes / 512, 1000));
-    smart.host_read_commands[0] = cpu_to_le64(st.rd_cmds);
-    smart.host_write_commands[0] = cpu_to_le64(st.wr_cmds);
+    nvme_put_count128(smart.data_units_read,
+                      nvme_data_units(st.host.rd_bytes, 512000));
+    nvme_put_count128(smart.data_units_written,
+                      nvme_data_units(st.host.wr_bytes, 512000));
+    nvme_put_count128(smart.host_read_commands, st.host.rd_cmds);
+    nvme_put_count128(smart.host_write_commands, st.host.wr_cmds);
 
     smart.number_of_error_log_entries[0] = cpu_to_le64(n->num_errors);
-    /* blocks the internal LBA check refused are media integrity errors */
+    /* Include blocks refused by the internal LBA check. */
     smart.media_errors[0] = cpu_to_le64(st.media_errors +
                                         qatomic_read(&n->e2e_detected_all));
     smart.temperature[0] = n->temperature & 0xff;
@@ -4050,31 +4108,16 @@ void nvme_smart_fill(FemuCtrl *n, NvmeSmartLog *smart_out)
     smart.unsafe_shutdowns[1] = cpu_to_le64(n->unsafe_shutdowns[1]);
 
     smart.available_spare_threshold = NVME_SPARE_THRESHOLD;
-    /* the warning is for a spare below the threshold, not one at it */
-    if (smart.available_spare < NVME_SPARE_THRESHOLD) {
-        smart.critical_warning |= NVME_SMART_SPARE;
+    smart.critical_warning = nvme_media_warnings(&st);
+    if (n->subsys) {
+        smart.egcws = smart.critical_warning;
     }
-    /* a block in service past its erase limit makes the media less reliable */
-    /* a block past its erase limit, or a failed die, makes it less reliable */
-    if (st.overworn_blocks || st.die_failed) {
-        smart.critical_warning |= NVME_SMART_RELIABILITY;
-    }
-    /* the end of life: no block left to replace a worn-out one */
-    if (st.media_ro || qatomic_read(&n->plp_ro)) {
+    /* Power-loss protection is controller-local and excludes subsystems. */
+    if (qatomic_read(&n->plp_ro)) {
         smart.critical_warning |= NVME_SMART_MEDIA_READ_ONLY;
     }
-    /* plp: the hold-up energy failed its check */
     if (qatomic_read(&n->plp_failed)) {
         smart.critical_warning |= NVME_SMART_FAILED_VOLATILE_MEDIA;
-    }
-    /*
-     * The one endurance group holds all the media, so its warnings (bits 0,
-     * 2 and 3, Figure 222) are the summary (EGCWS, Figure 210).
-     */
-    if (n->subsys) {
-        smart.egcws = smart.critical_warning &
-                      (NVME_SMART_SPARE | NVME_SMART_RELIABILITY |
-                       NVME_SMART_MEDIA_READ_ONLY);
     }
     if (femu_temp_condition(n)) {
         smart.critical_warning |= NVME_SMART_TEMPERATURE;
@@ -4173,33 +4216,25 @@ static uint16_t nvme_endgrp_info(FemuCtrl *n, uint32_t buf_len,
      * Media units written is what actually reached the flash, relocations
      * included, which is the difference this log is for.
      */
-    nvme_collect_media_stats(n, &st);
+    nvme_collect_media_stats(n, &st, -1, FEMU_MEDIA_ENDURANCE);
     info.egfeat = nvme_subsys_rotational(n->subsys) ? 1 : 0;
     info.avail_spare = st.available_spare;
     info.avail_spare_thres = NVME_SPARE_THRESHOLD;
     info.percet_used = st.percentage_used;
-    if (st.available_spare < NVME_SPARE_THRESHOLD) {
-        info.critical_warning |= NVME_SMART_SPARE;
-    }
-    if (st.overworn_blocks || st.die_failed) {
-        info.critical_warning |= NVME_SMART_RELIABILITY;
-    }
-    if (st.media_ro) {
-        info.critical_warning |= NVME_SMART_MEDIA_READ_ONLY;
-    }
+    info.critical_warning = nvme_media_warnings(&st);
     /*
      * This log counts bytes in billions, rounded up -- not the thousands of
      * 512 byte units the SMART log uses. Media units written covers what the
      * device actually programmed, relocations included.
      */
-    info.data_units_read[0] =
-        cpu_to_le64(DIV_ROUND_UP(st.rd_bytes, 1000000000));
-    info.data_units_written[0] =
-        cpu_to_le64(DIV_ROUND_UP(st.wr_bytes, 1000000000));
-    info.media_units_written[0] =
-        cpu_to_le64(DIV_ROUND_UP(st.media_bytes, 1000000000));
-    info.host_read_commands[0] = cpu_to_le64(st.rd_cmds);
-    info.host_write_commands[0] = cpu_to_le64(st.wr_cmds);
+    nvme_put_count128(info.data_units_read,
+                      nvme_data_units(st.host.rd_bytes, 1000000000));
+    nvme_put_count128(info.data_units_written,
+                      nvme_data_units(st.host.wr_bytes, 1000000000));
+    nvme_put_count128(info.media_units_written,
+                      nvme_data_units(st.media_bytes, 1000000000));
+    nvme_put_count128(info.host_read_commands, st.host.rd_cmds);
+    nvme_put_count128(info.host_write_commands, st.host.wr_cmds);
     info.media_integrity_errors[0] = cpu_to_le64(st.media_errors);
     info.no_err_info_log_entries[0] = cpu_to_le64(n->num_errors);
 
@@ -4698,6 +4733,7 @@ static void nvme_sanitize_apply(FemuCtrl *n, uint32_t dw10, uint32_t dw11)
     uint32_t pat = sanact == 0x3 ? dw11 : 0x5a3c96e1;
     if (!keep && n->ns_mgmt && n->mbe && n->mbe->logical_space) {
         /* The pool includes deleted extents, but excludes spare capacity. */
+        backend_mark_dirty(n->mbe, 0, n->namespace_pool_size);
         memset(n->mbe->logical_space, 0, n->namespace_pool_size);
     }
     for (int i = 0; i < n->namespace_limit; i++) {
@@ -4708,6 +4744,7 @@ static void nvme_sanitize_apply(FemuCtrl *n, uint32_t dw10, uint32_t dw11)
             continue;
         }
         if (n->mbe && n->mbe->logical_space) {
+            backend_mark_dirty(n->mbe, ns->backend_offset, ns->extent_size);
             data = (uint8_t *)n->mbe->logical_space + ns->backend_offset;
         }
         if (keep) {
@@ -5679,6 +5716,7 @@ static uint16_t nvme_format_namespace(NvmeNamespace *ns, uint8_t lba_idx,
      * deallocated-block error disabled reads zeros rather than stale data.
      */
     if (n->mbe && n->mbe->logical_space) {
+        backend_mark_dirty(n->mbe, ns->backend_offset, ns->size);
         memset((uint8_t *)n->mbe->logical_space + ns->backend_offset, 0,
                ns->size);
     }
@@ -5989,7 +6027,7 @@ static void nvme_qtest_seed_ns_requests(FemuCtrl *n)
             req->dsm_ranges = g_new0(NvmeDsmRange, 1);
             req->dsm_nr_ranges = 1;
         }
-        p = 1 + (sq->sqid - 1) % n->nr_pollers;
+        p = nvme_sq_poller(n, sq);
         switch (i < 5 ? i : i - 5) {
         case 0:
             femu_ring_enqueue(n->to_ftl[p], (void **)&req, 1);
@@ -6003,7 +6041,7 @@ static void nvme_qtest_seed_ns_requests(FemuCtrl *n)
             pqueue_insert(n->pq[p], req);
             break;
         case 3:
-            QTAILQ_INSERT_TAIL(&n->cpl_backlog[p], req, entry);
+            nvme_backlog_push(req);
             break;
         case 4:
             QTAILQ_INSERT_TAIL(&n->cq[sq->cqid]->req_list, req, entry);
@@ -6064,63 +6102,63 @@ static uint16_t nvme_ns_mgmt(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe)
         return NVME_INVALID_OPCODE | NVME_DNR;
     }
     if (sel == 1) {
-        bool deleted = false;
+        bool all = nsid == NVME_NSID_BROADCAST;
+        uint32_t first = all ? 1 : nsid;
+        uint32_t last = all ? n->namespace_limit : nsid;
+        uint32_t ctrls = nvme_ns_shared(n) ? NVME_MAX_CONTROLLERS : 1;
 
         if (!nvme_nsid_valid(n, nsid)) {
             return NVME_INVALID_NSID | NVME_DNR;
         }
-        if (nsid != NVME_NSID_BROADCAST && !nvme_ns_allocated(n, nsid)) {
-            return NVME_INVALID_FIELD | NVME_DNR;
-        }
-        if (nsid != NVME_NSID_BROADCAST) {
-            id = nvme_ns_allocated(n, nsid)->id_ns;
-        }
-        resume = nvme_pause_pollers(n);
-        if (qtest_enabled()) {
-            for (uint32_t c = 0; c < NVME_MAX_CONTROLLERS; c++) {
-                FemuCtrl *ctrl = nvme_ns_shared(n) ?
-                                nvme_subsys_ctrl(n->subsys, c) :
-                                c == 0 ? n : NULL;
-
-                if (ctrl && ctrl->test_ns_seed) {
-                    ctrl->test_ns_seed = false;
-                    nvme_qtest_seed_ns_requests(ctrl);
-                }
+        ns = all ? NULL : nvme_ns_allocated(n, nsid);
+        if (!all) {
+            if (!ns) {
+                return NVME_INVALID_FIELD | NVME_DNR;
+            }
+            id = ns->id_ns;
+        } else {
+            while (first <= last && !nvme_ns_allocated(n, first)) {
+                first++;
             }
         }
-        for (uint32_t i = 1; i <= n->namespace_limit; i++) {
-            ns = nvme_ns_allocated(n, i);
-            if (ns && (nsid == NVME_NSID_BROADCAST || nsid == i)) {
-                if (nvme_ns_shared(n)) {
-                    for (uint32_t c = 0; c < NVME_MAX_CONTROLLERS; c++) {
-                        FemuCtrl *ctrl = nvme_subsys_ctrl(n->subsys, c);
+        resume = nvme_pause_pollers(n);
+        /*
+         * Detach requests while all namespace objects are still live.
+         * A broadcast visits each controller's pending work just once.
+         */
+        for (uint32_t c = 0; first <= last && c < ctrls; c++) {
+            FemuCtrl *ctrl = nvme_ns_shared(n) ?
+                             nvme_subsys_ctrl(n->subsys, c) : n;
 
-                        if (!ctrl) {
-                            continue;
-                        }
-                        nvme_retire_ns_requests(ctrl, ns);
-                        if (nvme_ns_attached(ctrl, ns)) {
-                            nvme_ns_changed(ctrl, ns->id, ctrl != n);
-                        }
-                        clear_bit(ns->id - 1, ctrl->attached_ns);
-                    }
-                } else {
-                    nvme_retire_ns_requests(n, ns);
-                    if (ns->attached) {
-                        /* Delete does not notify its issuing controller. */
-                        nvme_ns_changed(n, ns->id, false);
-                    }
+            if (!ctrl) {
+                continue;
+            }
+            if (qtest_enabled() && ctrl->test_ns_seed) {
+                ctrl->test_ns_seed = false;
+                nvme_qtest_seed_ns_requests(ctrl);
+            }
+            nvme_retire_ns_requests(ctrl, ns);
+            for (uint32_t i = first; i <= last; i++) {
+                NvmeNamespace *slot = nvme_ns_allocated(n, i);
+
+                if (!slot) {
+                    continue;
                 }
-                nvme_ns_destroy(n, ns);
-                deleted = true;
+                if (nvme_ns_attached(ctrl, slot)) {
+                    /* No notice to the controller issuing Delete. */
+                    nvme_ns_changed(ctrl, i, ctrl != n);
+                }
+                if (nvme_ns_shared(n)) {
+                    clear_bit(i - 1, ctrl->attached_ns);
+                }
             }
         }
         /* A successful broadcast can leave an empty list unchanged. */
-        if (deleted) {
+        if (first <= last) {
+            nvme_ns_destroy(n, ns);
             femu_mi_latch_all(n, FEMU_MI_NAC);
         }
-        nvme_pel_ns_change(n, cmd, nsid == NVME_NSID_BROADCAST ? NULL : &id,
-                           nsid);
+        nvme_pel_ns_change(n, cmd, all ? NULL : &id, nsid);
         nvme_resume_pollers(n, resume);
         return NVME_SUCCESS;
     }
@@ -6497,7 +6535,7 @@ static uint16_t nvme_sanns_admin_check(FemuCtrl *n, NvmeCmd *cmd)
     case NVME_ADM_CMD_GET_FEATURES:
     case NVME_ADM_CMD_SET_FEATURES:
         fid = NVME_GETSETFEAT_FID(le32_to_cpu(cmd->cdw10));
-        if (!(nvme_feat_cap(n, fid) & NVME_FEAT_CAP_NS)) {
+        if (!nvme_feat_uses_nsid(n, fid)) {
             return NVME_SUCCESS;
         }
         /* a Set for all namespaces would change it too */

@@ -25,6 +25,8 @@ Usage:
   femu-stat.py SOCKET                     # refresh every second, like top
   femu-stat.py SOCKET --once              # one sample, since start
   femu-stat.py SOCKET --json --count 10   # one JSON object per line
+  femu-stat.py SOCKET --memory --once     # include allocation accounting
+  femu-stat.py SOCKET --reload-nand FILE --once  # change one device first
   femu-stat.py --self-test --qemu BUILD/qemu-system-x86_64
 
 SOCKET is a Unix socket path or HOST:PORT of a QMP server, for example
@@ -180,7 +182,8 @@ class Sampler:
     REPROBE = 10
 
     def __init__(self, qmp: QmpClient, paths: List[str],
-                 nsids: Optional[List[int]] = None):
+                 nsids: Optional[List[int]] = None, memory: bool = False):
+        self.memory = memory
         self.qmp = qmp
         self.paths = paths
         self.nsids = nsids
@@ -254,6 +257,12 @@ class Sampler:
                                                  {"path": path})
             except QmpError as e:
                 dev["stages-error"] = e.desc
+            if self.memory:
+                try:
+                    dev["memory"] = self.qmp.execute("query-femu-memory",
+                                                     {"path": path})
+                except QmpError as e:
+                    dev["memory-error"] = e.desc
             devices[path] = dev
         return {"time": time.time(), "mono": time.monotonic(),
                 "devices": devices}
@@ -624,10 +633,11 @@ def pack_text(pack: Dict[str, Any], pad: str) -> List[str]:
 
 
 def media_summary(m: Dict[str, Any]) -> Dict[str, Any]:
-    """The few media timing members that tell the bus models apart."""
+    """Report the effective timing without exposing profile paths."""
     keys = ("staged-bus", "onfi-profile", "onfi-mode", "sca", "cache-read",
             "page-transfer-ns", "read-command-ns", "program-command-ns",
-            "erase-command-ns", "status-ns")
+            "erase-command-ns", "status-ns", "array-timing", "read-ns",
+            "program-ns", "erase-ns", "nand-profile")
     return {k: m[k] for k in keys if k in m}
 
 
@@ -651,6 +661,9 @@ def build_report(cur: Dict[str, Any],
             d["stages"] = stage_report(dev["stages"], pst)
         else:
             d["stages-error"] = dev.get("stages-error")
+        for key in ("memory", "memory-error"):
+            if key in dev:
+                d[key] = dev[key]
         report["devices"].append(d)
     return report
 
@@ -694,6 +707,12 @@ def media_text(m: Dict[str, Any]) -> str:
     else:
         bus = "bus phases charged"
     parts = [bus]
+    if m.get("nand-profile"):
+        parts.append(f"profile {m['nand-profile']}")
+    if "array-timing" in m:
+        parts.append(f"{m['array-timing']} read {fmt_ns(m.get('read-ns'))} "
+                     f"program {fmt_ns(m.get('program-ns'))} "
+                     f"erase {fmt_ns(m.get('erase-ns'))}")
     if m.get("onfi-profile"):
         parts.append(f"ONFI mode {m.get('onfi-mode')}")
     if m.get("sca"):
@@ -848,6 +867,13 @@ def report_text(report: Dict[str, Any], source: str) -> str:
         lines.append(f"{d['path']}  {d.get('mode') or ''}".rstrip())
         if "error" in d:
             lines.append(f"  query-femu: {d['error']}")
+        if "memory" in d:
+            mem = d["memory"]
+            fields = ("backend", "mapping", "media", "values", "index", "other")
+            totals = [f"{k} {sum(o[k] for o in mem['owners'])}" for k in fields]
+            lines.append("  allocated bytes  " + "  ".join(totals))
+        elif "memory-error" in d:
+            lines.append(f"  memory unavailable  {d['memory-error']}")
         for ns in d["namespaces"]:
             lines += namespace_text(ns)
         if "stages" in d:
@@ -1814,6 +1840,11 @@ def main() -> int:
     ap.add_argument("--path", action="append", default=[],
                     help="QOM path of a femu device to show (repeatable; "
                          "default every femu device)")
+    ap.add_argument("--memory", action="store_true",
+                    help="include allocated bytes by memory category")
+    ap.add_argument("--reload-nand", metavar="FILE",
+                    help="apply a profile once before sampling one controller "
+                         "(file on the QEMU host, requires nand_profile)")
     ap.add_argument("--self-test", action="store_true",
                     help="start QEMU under qtest and check this tool")
     ap.add_argument("--qemu", help="qemu-system-x86_64 for --self-test")
@@ -1839,7 +1870,13 @@ def main() -> int:
                 raise ToolError(f"no femu device at {p}; femu devices: "
                                 + ", ".join(found))
         paths = args.path or found
-        sampler = Sampler(qmp, paths, args.ns)
+        if args.reload_nand is not None:
+            if len(paths) != 1 or not args.reload_nand:
+                raise ToolError("--reload-nand requires a file and exactly "
+                                "one device, select one with --path")
+            qmp.execute("femu-reload-nand", {"path": paths[0],
+                                             "file": args.reload_nand})
+        sampler = Sampler(qmp, paths, args.ns, args.memory)
         prev = None
         n = 0
         tty = sys.stdout.isatty() and not args.json and count != 1

@@ -848,8 +848,55 @@ static void test_tombstone_over(void)
     kv_lsm_destroy(&l);
 }
 
+/* The sixth flush fills L2. Defer its merge, fail it once, then retry. */
+static void test_paced(void)
+{
+    KvLsm l;
+    uint32_t slot;
+
+    CHECK(kv_lsm_init(&l, 4, 2, 0, 2, NULL, NULL) == 0);
+    l.paced = true;
+    for (uint32_t i = 1; i <= 25; i++) {
+        put_u(&l, i, i);
+        kv_lsm_step(&l);
+    }
+    CHECK(l.pending == 2 && l.compactions == 2 && l.lvl[1].nr == 24);
+    fail_nth = 1;
+    CHECK(!kv_lsm_step(&l) && l.pending == 2 && l.lvl[1].nr == 24);
+    CHECK(kv_lsm_step(&l) && !l.pending && l.lvl[2].nr == 24);
+    for (uint32_t i = 1; i <= 25; i++) {
+        uint8_t key[4] = { 0, 0, 0, i };
+
+        CHECK(kv_lsm_get(&l, key, 4, &slot, false) && slot == i);
+    }
+    kv_lsm_destroy(&l);
+}
+
+/* Two overfull levels with equal pressure prefer the deeper one. */
+static void test_paced_priority(void)
+{
+    KvLsm l;
+
+    CHECK(kv_lsm_init(&l, 4, 2, 0, 2, NULL, NULL) == 0);
+    l.paced = true;
+    for (uint32_t i = 1; i <= 37; i++) {
+        put_u(&l, i, i);
+        if (i == 25) {
+            CHECK(kv_lsm_step(&l) && l.lvl[1].nr == 24);
+        }
+    }
+    CHECK(l.pending == 3 && l.lvl[0].nr == 12);
+    CHECK(kv_lsm_step(&l) && l.pending == 1 && l.lvl[2].nr == 24);
+    CHECK(kv_lsm_step(&l) && !l.pending && l.lvl[1].nr == 12);
+    kv_lsm_clear(&l);
+    CHECK(l.paced && !l.pending && !l.compactions);
+    kv_lsm_destroy(&l);
+}
+
 int main(void)
 {
+    test_paced_priority();
+    test_paced();
     test_random();
     test_counts();
     test_depth();

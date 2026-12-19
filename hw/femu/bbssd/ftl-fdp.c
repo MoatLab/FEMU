@@ -60,24 +60,35 @@ static inline void victim_ru_set_pos_ruh(void *a, size_t pos)
     ((FemuReclaimUnit *)a)->ruh_pos = pos;
 }
 
-/* FDP: victim RU priority queue callbacks (cost-benefit by my_cb) */
-static inline int victim_ru_cmp_pri_by_cb(pqueue_pri_t next, pqueue_pri_t curr)
-{
-    return (next > curr);
-}
-
-static inline pqueue_pri_t victim_ru_get_pri_by_cb(void *a)
-{
-    /* cast float to pqueue_pri_t for ordering */
-    return (pqueue_pri_t)((FemuReclaimUnit *)a)->my_cb;
-}
-
-static inline void victim_ru_set_pri_by_cb(void *a, pqueue_pri_t pri)
-{
-    ((FemuReclaimUnit *)a)->my_cb = (float)pri;
-}
-
 /* ========== FDP FTL Implementation ========== */
+
+/*
+ * Sample the leading block of each candidate. Units are erased together,
+ * but a replaced block can differ from its peers. Keep the first tie and
+ * never move a handle across groups or across the pSLC boundary.
+ */
+static FemuReclaimUnit *fdp_pick_free(struct ssd *ssd, FemuReclaimGroup *rg,
+                                      FemuReclaimUnit *head)
+{
+    unsigned limit = ssd->n->fdp_wear_scan;
+    FemuReclaimUnit *best = head;
+    uint32_t wear = UINT32_MAX;
+
+    if (limit > 1) {
+        struct nand_lun *lun = &ssd->ch[rg->ch0].lun[rg->lun0];
+
+        for (FemuReclaimUnit *ru = head; ru && limit && wear;
+             ru = QTAILQ_NEXT(ru, entry), limit--) {
+            uint32_t count = lun->pl[0].blk[ru->lines[0]->id].erase_cnt;
+
+            if (count < wear) {
+                best = ru;
+                wear = count;
+            }
+        }
+    }
+    return best;
+}
 
 /*
  * get_next_free_ru - dequeue a free RU from a reclaim group
@@ -88,7 +99,7 @@ static FemuReclaimUnit *get_next_free_ru(struct ssd *ssd,
     struct ru_mgmt *rm = rg->ru_mgmt;
     FemuReclaimUnit *ru;
 
-    ru = QTAILQ_FIRST(&rm->free_ru_list);
+    ru = fdp_pick_free(ssd, rg, QTAILQ_FIRST(&rm->free_ru_list));
     if (!ru) {
         ftl_err("No free RUs left in rg[%d]\n", rg->rgidx);
         return NULL;
@@ -107,6 +118,7 @@ static void fdp_set_ru_write_pointer(struct ssd *ssd, FemuReclaimUnit *ru)
     struct write_pointer *wptr = ru->ssd_wptr;
 
     ftl_assert(wptr != NULL);
+    ru->write_line = 0;
     ssd_wp_reset(wptr, ru->lines[0]);
 }
 
@@ -128,7 +140,7 @@ static FemuReclaimUnit *fdp_get_new_ru(struct ssd *ssd, uint16_t rgidx,
      */
     if (host && rm->slc_free_cnt &&
         eruh->ruh_type == NVME_RUHT_PERSISTENTLY_ISOLATED) {
-        new_ru = QTAILQ_FIRST(&rm->slc_free_list);
+        new_ru = fdp_pick_free(ssd, rg, QTAILQ_FIRST(&rm->slc_free_list));
         QTAILQ_REMOVE(&rm->slc_free_list, new_ru, entry);
         rm->slc_free_cnt--;
     } else {
@@ -141,7 +153,6 @@ static FemuReclaimUnit *fdp_get_new_ru(struct ssd *ssd, uint16_t rgidx,
     new_ru->rgidx = rgidx;
     new_ru->ruh = eruh;
     new_ru->last_invalidated_time = 0;
-    new_ru->my_cb = 0.0f;
     /* RUAMW counts in the blocks of the handle the unit now serves */
     fdp_ru_sync_ruamw(ssd, new_ru);
 
@@ -231,67 +242,115 @@ static void fdp_mark_written(struct ssd *ssd, NvmeRequest *req, uint64_t slba,
     }
 }
 
-/*
- * A deallocate of blocks [@slba, @slba + @nlb): the blocks hold no data
- * now, so their pieces leave fdp_written and the written mask of a held
- * copy. A page the range covers in part keeps its mapping, and a later
- * move of it must count only the blocks that are left.
- */
-static void fdp_clear_written(struct ssd *ssd, NvmeRequest *req,
-                              uint64_t slba, uint64_t nlb)
+/* Clear a half-open interval in the 512-byte written-piece bitmap. */
+static void fdp_clear_pieces(struct ssd *ssd, uint64_t first, uint64_t past)
 {
-    uint64_t per = ((uint64_t)ssd->sp.secsz * ssd->sp.secs_per_pg) >>
-                   FDP_WRITTEN_SHIFT;
-    uint64_t first, last;
-
-    /* a range of no blocks would make last wrap below first at LBA 0 */
-    if (!ssd->fdp_written || !nlb) {
-        return;
-    }
-    ssd_lpn_range(ssd, req, slba, nlb, &first, &last);
-    last = MIN(last, (uint64_t)ssd->sp.tt_pgs - 1);
-    for (uint64_t lpn = first; lpn <= last; lpn++) {
-        struct buffer_entry *e = ssd->write_buffer_cnt ?
-                                 ssd_buffer_lookup(ssd, lpn) : NULL;
-        uint64_t b, end;
-
-        fdp_page_pieces(ssd, req, slba, nlb, lpn, &b, &end);
-        if (e && e->written && b < end) {
-            bitmap_clear(e->written, b - lpn * per, end - b);
-        }
-        end = MIN(end, ssd->fdp_written_bits);
-        if (b < end) {
-            bitmap_clear(ssd->fdp_written, b, end - b);
-        }
+    past = MIN(past, ssd->fdp_written_bits);
+    if (ssd->fdp_written && first < past) {
+        bitmap_clear(ssd->fdp_written, first, past - first);
     }
 }
 
-/*
- * The namespace whose slice holds page @lpn. Every namespace of an FDP
- * controller places into this FTL; a page past every slice, which no write
- * makes, is put down to the namespace that built the FTL.
- */
-static NvmeNamespace *fdp_lpn_ns(struct ssd *ssd, uint64_t lpn)
+/* Drop the NAND copy independently of a newer write still in DRAM. */
+static bool fdp_unmap_page(struct ssd *ssd, uint64_t lpn)
 {
-    uint64_t at = lpn * ssd->sp.secsz * ssd->sp.secs_per_pg;
-    FemuCtrl *n = ssd->n;
+    struct ppa ppa = get_maptbl_ent(ssd, lpn);
 
-    for (int i = 0; n->namespaces && i < n->namespace_limit; i++) {
-        NvmeNamespace *ns = &n->namespaces[i];
-        uint64_t base;
+    if (!mapped_ppa(&ppa) || !valid_ppa(ssd, &ppa)) {
+        return false;
+    }
+    mark_page_invalid_fdp(ssd, &ppa);
+    set_rmap_ent(ssd, INVALID_LPN, &ppa);
+    ppa.ppa = UNMAPPED_PPA;
+    set_maptbl_ent(ssd, lpn, &ppa);
+    rcache_invalidate(ssd, lpn);
+    return true;
+}
 
-        if (!ns->allocated || ns->ssd != ssd) {
-            continue;
-        }
-        base = ssd_ns_byte_base(ssd, ns);
-        if (at >= base && at < base + ns->size) {
-            return ns;
+/*
+ * Each copy keeps its own written pieces. Multiple commands can retire
+ * the last block of either copy without covering a whole page at once.
+ */
+static bool fdp_clear_edge(struct ssd *ssd, uint64_t lpn, uint64_t per,
+                           uint64_t first, uint64_t past)
+{
+    uint64_t base = lpn * per;
+    uint64_t limit = MIN(base + per, ssd->fdp_written_bits);
+
+    if (ssd->write_buffer_cnt) {
+        struct buffer_entry *e = ssd_buffer_lookup(ssd, lpn);
+
+        if (e &&
+            bitmap_test_and_clear(e->written, first - base, past - first) &&
+            bitmap_empty(e->written, per)) {
+            ssd_buffer_remove(ssd, e);
         }
     }
-    return ssd->ns;
+    past = MIN(past, limit);
+    return first < past &&
+           bitmap_test_and_clear(ssd->fdp_written, first, past - first) &&
+           find_next_bit(ssd->fdp_written, limit, base) == limit &&
+           fdp_unmap_page(ssd, lpn);
+}
+
+/*
+ * Only the two boundary pages can keep a subset of their blocks.
+ * ssd_deallocate_fdp_lpns() drops the interior pages and their buffers.
+ */
+static unsigned fdp_clear_partial_pages(struct ssd *ssd, NvmeRequest *req,
+                                        uint64_t slba, uint64_t nlb)
+{
+    uint64_t per, first, past, lpn;
+    uint8_t lbads;
+    unsigned unmapped = 0;
+
+    if (!ssd->fdp_written || !nlb) {
+        return unmapped;
+    }
+    per = ((uint64_t)ssd->sp.secsz * ssd->sp.secs_per_pg) >>
+          FDP_WRITTEN_SHIFT;
+    lbads = req->ns ? req->ns->lbaf.lbads : BDRV_SECTOR_BITS;
+    first = ssd_lba_byte_offset(ssd, req, slba) >> FDP_WRITTEN_SHIFT;
+    past = first + ((nlb << lbads) >> FDP_WRITTEN_SHIFT);
+    lpn = first / per;
+    if (first % per) {
+        uint64_t end = MIN(past, (lpn + 1) * per);
+
+        unmapped += fdp_clear_edge(ssd, lpn, per, first, end);
+        if (end == past) {
+            return unmapped;
+        }
+    }
+    if (past % per) {
+        lpn = past / per;
+        unmapped += fdp_clear_edge(ssd, lpn, per, lpn * per, past);
+    }
+    return unmapped;
 }
 
 static void fdp_report_moves(struct ssd *ssd, struct fdp_moves *mv);
+
+/* One bit per host block in a 512-byte namespace. */
+static void fdp_count_moved_bits(struct ssd *ssd, struct fdp_moves *mv,
+                                 uint64_t base, uint64_t lba, uint64_t end)
+{
+    uint64_t bit = base + lba;
+    uint64_t past = MIN(base + end, ssd->fdp_written_bits);
+
+    while (bit < past) {
+        unsigned shift = bit % BITS_PER_LONG;
+        unsigned count = MIN(past - bit, BITS_PER_LONG - shift);
+        unsigned long word = (ssd->fdp_written[BIT_WORD(bit)] >> shift) &
+                             BITMAP_LAST_WORD_MASK(count);
+
+        if (word && !mv->lbav) {
+            mv->lba = bit - base + ctzl(word);
+            mv->lbav = true;
+        }
+        mv->nlb += ctpopl(word);
+        bit += count;
+    }
+}
 
 /*
  * Count the move of page @lpn, and the blocks of it the FTL holds as written.
@@ -300,19 +359,25 @@ static void fdp_report_moves(struct ssd *ssd, struct fdp_moves *mv);
  */
 static void fdp_moves_add(struct ssd *ssd, struct fdp_moves *mv, uint64_t lpn)
 {
-    NvmeNamespace *ns = fdp_lpn_ns(ssd, lpn);
-    uint64_t pg = (uint64_t)ssd->sp.secsz * ssd->sp.secs_per_pg;
-    uint64_t base, bs, lba, end;
+    NvmeNamespace *ns;
+    uint64_t pg, base, bs, lba, end;
 
+    mv->pages++;
+    /* Persistently isolated moves count toward MBMW but emit no events. */
+    if (mv->victim->ruh->ruh_type == NVME_RUHT_PERSISTENTLY_ISOLATED) {
+        return;
+    }
+    ns = ssd_lpn_ns(ssd, lpn);
     if (mv->unreported && mv->ns != ns) {
         fdp_report_moves(ssd, mv);
     }
     mv->ns = ns;
-    mv->pages++;
     mv->unreported++;
-    if (!ns || !ssd->fdp_written) {
+    /* The event carries a saturating 16-bit block count. */
+    if (!ns || !ssd->fdp_written || mv->nlb >= UINT16_MAX) {
         return;
     }
+    pg = (uint64_t)ssd->sp.secsz * ssd->sp.secs_per_pg;
     base = ssd_ns_byte_base(ssd, ns);
     bs = 1ULL << ns->lbaf.lbads;
     if (lpn * pg + pg <= base) {
@@ -321,6 +386,10 @@ static void fdp_moves_add(struct ssd *ssd, struct fdp_moves *mv, uint64_t lpn)
     lba = lpn * pg < base ? 0 : DIV_ROUND_UP(lpn * pg - base, bs);
     end = MIN(DIV_ROUND_UP(lpn * pg + pg - base, bs),
               le64_to_cpu(ns->id_ns.nsze));
+    if (ns->lbaf.lbads == FDP_WRITTEN_SHIFT) {
+        fdp_count_moved_bits(ssd, mv, base >> FDP_WRITTEN_SHIFT, lba, end);
+        return;
+    }
     for (; lba < end; lba++) {
         uint64_t piece = (base + (lba << ns->lbaf.lbads)) >> FDP_WRITTEN_SHIFT;
 
@@ -390,15 +459,6 @@ static struct ppa fdp_get_new_page(struct ssd *ssd, FemuReclaimUnit *ru)
 }
 
 /*
- * The group heap that holds @rm's victims. Cost-benefit keeps them in its own
- * heap, every other strategy in the vpc one; the other heap stays empty.
- */
-static pqueue_t *fdp_victim_heap(struct ru_mgmt *rm)
-{
-    return rm->mgmt_type == GC_GLOBAL_CB ? rm->victim_ru_cb : rm->victim_ru_pq;
-}
-
-/*
  * The per-handle policy also queues a victim on its handle, whose heap it
  * consults first. Only Persistently Isolated handles have one.
  */
@@ -420,7 +480,7 @@ static void fdp_victim_enqueue(struct ssd *ssd, FemuReclaimUnit *ru)
     struct ru_mgmt *rm = ssd->rg[ru->rgidx].ru_mgmt;
     struct ru_mgmt *hm = fdp_victim_ruh_mgmt(ssd, ru);
 
-    pqueue_insert(fdp_victim_heap(rm), ru);
+    pqueue_insert(rm->victim_ru_pq, ru);
     if (hm) {
         pqueue_insert(hm->victim_ru_pq, ru);
     }
@@ -435,31 +495,10 @@ static void fdp_victim_dequeue(struct ssd *ssd, FemuReclaimUnit *ru)
     struct ru_mgmt *rm = ssd->rg[ru->rgidx].ru_mgmt;
 
     if (ru->pos) {
-        pqueue_remove(fdp_victim_heap(rm), ru);
+        pqueue_remove(rm->victim_ru_pq, ru);
     }
     if (ru->ruh_pos && ru->ruh && ru->ruh->ru_mgmt) {
         pqueue_remove(ru->ruh->ru_mgmt[ru->rgidx].victim_ru_pq, ru);
-    }
-}
-
-/* reorder @ru on each heap it is on after its vpc or my_cb changed */
-static void fdp_victim_reprioritize(struct ssd *ssd, FemuReclaimUnit *ru)
-{
-    struct ru_mgmt *rm = ssd->rg[ru->rgidx].ru_mgmt;
-    struct ru_mgmt *hm = fdp_victim_ruh_mgmt(ssd, ru);
-
-    if (rm->mgmt_type == GC_GLOBAL_CB) {
-        if (ru->pos) {
-            pqueue_change_priority(rm->victim_ru_cb, (pqueue_pri_t)ru->my_cb,
-                                   ru);
-        }
-        return;
-    }
-    if (ru->pos) {
-        pqueue_change_priority(rm->victim_ru_pq, ru->vpc, ru);
-    }
-    if (hm && ru->ruh_pos) {
-        pqueue_change_priority(hm->victim_ru_pq, ru->vpc, ru);
     }
 }
 
@@ -496,21 +535,9 @@ static bool fdp_retire_ru(struct ssd *ssd, FemuReclaimUnit *ru)
         return true;
     }
 
-    ru->utilization = (float)ru->vpc / ru->npages;
-    /*
-     * Cost-benefit ages a unit from its last invalidation. A unit retired
-     * with none, which a handle update can leave part written, would count
-     * from time zero and outscore every other unit; age it from now.
-     */
-    if (ru->last_invalidated_time == 0) {
+    /* A part-written unit without invalidations ages from retirement. */
+    if (rm->mgmt_type == GC_GLOBAL_CB && !ru->last_invalidated_time) {
         ru->last_invalidated_time = ssd_now_us(ssd);
-    }
-    if (rm->mgmt_type == GC_GLOBAL_CB) {
-        if (ru->utilization < 1.0f && ru->last_invalidated_time > 0) {
-            ru->my_cb = (uint64_t)(100000.0f * ru->utilization /
-                ((1.0f - ru->utilization + 0.001f) *
-                (float)ru->last_invalidated_time));
-        }
     }
     fdp_victim_enqueue(ssd, ru);
     return false;
@@ -536,6 +563,11 @@ static FemuReclaimUnit *fdp_advance_ru_pointer(struct ssd *ssd,
     if (!ssd_wp_step_lim(spp, wpp, ru->blk_pgs)) {
         return ru;
     }
+    if (ru->write_line + 1 < ru->n_lines) {
+        ru->write_line++;
+        ssd_wp_reset(wpp, ru->lines[ru->write_line]);
+        return ru;
+    }
     is_full = fdp_retire_ru(ssd, ru);
 
     /* the unit is full: take a free one of its group for the handle */
@@ -555,7 +587,7 @@ static FemuReclaimUnit *fdp_advance_ru_pointer(struct ssd *ssd,
                   "new_ru=%u reason=%s victims %zu\n",
                   ruh->ruhid, ru->ruidx, new_ru->ruidx,
                   is_full ? "full_valid" : "full_victim",
-                  pqueue_size(fdp_victim_heap(rm)));
+                  pqueue_size(rm->victim_ru_pq));
         wpp = new_ru->ssd_wptr;
         wpp->blk = wpp->curline->id;
         check_addr(wpp->blk, spp->blks_per_pl);
@@ -599,17 +631,9 @@ static void mark_page_valid_fdp(struct ssd *ssd, struct ppa *ppa,
         line->open_time = ssd_age_now(ssd);
     }
 
-    /* update RU vpc from its line (single-line RU fast path) */
+    /* One page became valid, independent of the number of lines. */
     ftl_assert(line->my_ru == ru);
-    if (ru->n_lines == 1) {
-        ru->vpc = line->vpc;
-    } else {
-        ru->vpc = 0;
-        for (int i = 0; i < ru->n_lines; i++) {
-            ru->vpc += ru->lines[i]->vpc;
-        }
-    }
-
+    ru->vpc++;
     ru->ruh->ruh_live_pages_cnt++;
 }
 
@@ -623,7 +647,7 @@ static void mark_page_invalid_fdp(struct ssd *ssd, struct ppa *ppa)
     struct line *line;
     FemuReclaimUnit *ru;
     struct ru_mgmt *rm;
-    bool was_full_ru = false;
+    bool was_full_ru;
 
     pg = get_pg(ssd, ppa);
     if (pg->status == PG_INVALID) {
@@ -651,33 +675,22 @@ static void mark_page_invalid_fdp(struct ssd *ssd, struct ppa *ppa)
     line->vpc--;
 
     rm = ssd->rg[ru->rgidx].ru_mgmt;
-    /* aggregate ipc across all lines in this RU (n_lines=1 in typical config) */
-    ru->ipc = 0;
-    for (int li = 0; li < ru->n_lines; li++) {
-        ru->ipc += ru->lines[li]->ipc;
-    }
-
-    /* check if RU was full and needs to move to victim */
-    if (ru->vpc == ru->npages) {
-        was_full_ru = true;
-    }
-
-    /* update RU vpc and victim queue priority based on GC strategy */
+    was_full_ru = ru->vpc == ru->npages;
+    ftl_assert(ru->vpc > 0 && ru->ipc < ru->npages);
+    ru->ipc++;
     ru->vpc--;
-    /*
-     * The share of the unit a collection copies, as at retirement: pages
-     * never written are freed by the erase too, so they count as reclaimable.
-     */
-    ru->utilization = (float)ru->vpc / ru->npages;
-    ru->last_invalidated_time = ssd_now_us(ssd);
-
-    if (rm->mgmt_type == GC_GLOBAL_CB && ru->utilization < 1.0f &&
-        ru->last_invalidated_time > 0) {
-        ru->my_cb = (uint64_t)(100000.0f * ru->utilization /
-            ((1.0f - ru->utilization + 0.001f) *
-             (float)ru->last_invalidated_time));
+    if (rm->mgmt_type == GC_GLOBAL_CB) {
+        ru->last_invalidated_time = ssd_now_us(ssd);
     }
-    fdp_victim_reprioritize(ssd, ru);
+    /* Both heaps rank fewer live pages first, with independent positions. */
+    if (ru->pos) {
+        pqueue_priority_improved(rm->victim_ru_pq, ru->pos);
+    }
+    if (ru->ruh_pos) {
+        struct ru_mgmt *hm = &ru->ruh->ru_mgmt[ru->rgidx];
+
+        pqueue_priority_improved(hm->victim_ru_pq, ru->ruh_pos);
+    }
     /*
      * A unit a refresh or fold is moving is on no list until the move
      * ends. A closed pSLC unit stays on its own list.
@@ -738,6 +751,70 @@ static bool fdp_bg_worth_collecting(struct ssd *ssd, FemuReclaimUnit *ru)
            ssd_bg_share_ok(ssd, ru->npages - ru->vpc, ru->npages);
 }
 
+/*
+ * The handle a unit's valid pages move to: a persistently isolated handle
+ * keeps its own data (gc_rus), and the initially isolated ones share the last
+ * handle's active unit.
+ */
+static FemuRuHandle *fdp_dest_ruh(struct ssd *ssd, FemuReclaimUnit *ru)
+{
+    if (ru->ruh->ruh_type == NVME_RUHT_PERSISTENTLY_ISOLATED) {
+        return ru->ruh;
+    }
+    ftl_assert(ru->ruh->ruh_type == NVME_RUHT_INITIALLY_ISOLATED);
+    return &ssd->ruhs[ssd->nruhs - 1];
+}
+
+/*
+ * Inspect the very frontier fdp_gc_frontier() would use, without opening
+ * one. Invalidated programs still occupy space until the next erase.
+ */
+static int fdp_gc_room(struct ssd *ssd, FemuReclaimUnit *ru)
+{
+    FemuRuHandle *h = fdp_dest_ruh(ssd, ru);
+    FemuReclaimUnit *dst = h->ruh_type == NVME_RUHT_PERSISTENTLY_ISOLATED ?
+                           h->gc_rus[ru->rgidx] : h->rus[ru->rgidx];
+
+    return dst ? dst->npages - dst->vpc - dst->ipc : 0;
+}
+
+/*
+ * Visit only heap branches that can match or beat the best feasible move
+ * count. Equal-size dense units make the background cutoff monotone too.
+ * The stack depth is bounded by the height of the binary heap.
+ */
+static void fdp_pick_placement(struct ssd *ssd, struct ru_mgmt *rm,
+                               size_t i, bool force, FemuReclaimUnit **best)
+{
+    pqueue_t *pq = rm->victim_ru_pq;
+    FemuReclaimUnit *ru;
+    int room;
+
+    if (i >= pq->size) {
+        return;
+    }
+    ru = pq->d[i];
+    if ((*best && ru->vpc > (*best)->vpc) ||
+        (!force && !fdp_bg_worth_collecting(ssd, ru))) {
+        return;
+    }
+
+    room = fdp_gc_room(ssd, ru);
+    if (rm->free_ru_cnt || room >= ru->vpc) {
+        bool fits = room > ru->vpc;
+        bool prev_fits = *best && fdp_gc_room(ssd, *best) > (*best)->vpc;
+
+        /* An exact fill completes the pass but rolls the frontier. */
+        if (!*best || ru->vpc < (*best)->vpc ||
+            (fits && !prev_fits) ||
+            (fits == prev_fits && ru->close_seq < (*best)->close_seq)) {
+            *best = ru;
+        }
+    }
+    fdp_pick_placement(ssd, rm, 2 * i, force, best);
+    fdp_pick_placement(ssd, rm, 2 * i + 1, force, best);
+}
+
 /* units the d-choice policy samples, as FEMU_DCHOICE_D does for lines */
 #define FDP_DCHOICE_D 4
 
@@ -755,50 +832,53 @@ static FemuReclaimUnit *select_victim_ru(struct ssd *ssd, uint16_t rgid,
         victim_ru = pqueue_peek(rm->victim_ru_pq);
         break;
 
+    case GC_PLACEMENT:
+        victim_ru = pqueue_peek(rm->victim_ru_pq);
+        if (victim_ru && victim_ru->vpc) {
+            victim_ru = NULL;
+            fdp_pick_placement(ssd, rm, 1, force, &victim_ru);
+        }
+        break;
+
     case GC_GLOBAL_CB: {
-        /*
-         * Cost-benefit weighs the space a reclaim frees against the copying
-         * it costs, by how long the data has sat: (1 - u) * age / u. The age
-         * only means something at selection time, so scan the heap here as
-         * the line GC does rather than trust a priority fixed at insertion.
-         */
-        pqueue_t *pq = rm->victim_ru_cb;
-        uint64_t now = ssd_now_us(ssd);
-        double best = -1.0;
-        double best_bg = -1.0;
-        bool best_free = false;
-        FemuReclaimUnit *bg_ru = NULL;
+        pqueue_t *pq = rm->victim_ru_pq;
+        __uint128_t best = 0;
+        uint64_t now;
 
-        for (size_t i = 1; i < pq->size; i++) {
-            FemuReclaimUnit *ru = pq->d[i];
-            double u = ru->utilization;
-            double age = (double)(now - ru->last_invalidated_time) + 1.0;
-            double score = (1.0 - u) * age / (u + 1e-6);
-
-            if (ru->vpc == 0) {
-                if (!best_free) {
-                    best_free = true;
-                    victim_ru = ru;
-                }
-            } else if (!best_free) {
-                if (score > best) {
-                    best = score;
-                    victim_ru = ru;
-                }
-                if (score > best_bg && fdp_bg_worth_collecting(ssd, ru)) {
-                    best_bg = score;
-                    bg_ru = ru;
-                }
-            }
+        /* Empty units win outright and sit at the root of the VPC heap. */
+        victim_ru = pqueue_peek(pq);
+        if (!victim_ru || !victim_ru->vpc) {
+            break;
         }
         /*
-         * An old unit with little to free can outscore every unit a
-         * background pass would take. Refusing it then stalls background
-         * collection until the others age past it, so take the best unit
-         * the pass accepts. With none, the refusal below still runs.
+         * All dense units in this group have the same capacity. The root
+         * frees the most pages, and pSLC units live on a separate list.
          */
-        if (!force && !best_free && bg_ru) {
-            victim_ru = bg_ru;
+        if (!force && !fdp_bg_worth_collecting(ssd, victim_ru)) {
+            return NULL;
+        }
+        /*
+         * Rank by age * (npages - vpc) / vpc at selection time. Unwritten
+         * pages of a part-written unit are reclaimed too. Cross products
+         * fit in 128 bits (64-bit time and two signed int page counts).
+         * Keep the first tie and consider only eligible background units.
+         */
+        now = ssd_now_us(ssd);
+        victim_ru = NULL;
+        for (size_t i = 1; i < pq->size; i++) {
+            FemuReclaimUnit *ru = pq->d[i];
+            uint64_t age;
+            __uint128_t score;
+
+            if (!force && !fdp_bg_worth_collecting(ssd, ru)) {
+                continue;
+            }
+            age = now - MIN(now, ru->last_invalidated_time) + 1;
+            score = (__uint128_t)age * (ru->npages - ru->vpc);
+            if (!victim_ru || score * victim_ru->vpc > best * ru->vpc) {
+                best = score;
+                victim_ru = ru;
+            }
         }
         break;
     }
@@ -833,7 +913,7 @@ static FemuReclaimUnit *select_victim_ru(struct ssd *ssd, uint16_t rgid,
             if (!victim_ru || ru->close_seq < victim_ru->close_seq) {
                 victim_ru = ru;
             }
-            if (fdp_bg_worth_collecting(ssd, ru) &&
+            if (!force && fdp_bg_worth_collecting(ssd, ru) &&
                 (!bg_ru || ru->close_seq < bg_ru->close_seq)) {
                 bg_ru = ru;
             }
@@ -909,11 +989,7 @@ static FemuReclaimUnit *select_victim_ru(struct ssd *ssd, uint16_t rgid,
     }
 
     if (!victim_ru) {
-        /*
-         * victim_ru_pq is empty: all in-use RUs are still fully written
-         * with no invalidations yet (e.g., during sequential fill). There is
-         * no victim to reclaim, so returning NULL is the correct behavior.
-         */
+        /* No victim qualifies for this pass. */
         return NULL;
     }
 
@@ -1108,13 +1184,15 @@ static bool fdp_reclaim_ru_copyback(struct ssd *ssd,
 {
     struct ssdparams *spp = &ssd->sp;
     FemuReclaimGroup *rg = &ssd->rg[victim_ru->rgidx];
-    int npos = spp->nchs * spp->luns_per_ch * spp->pls_per_lun;
+    int npos = ssd->rg_dies * spp->pls_per_lun;
     int nlines = spp->lines_per_ru;
-    g_autofree int *next = g_new0(int, nlines * npos);
+    int *next = ssd->copyback_next;
     /* the pages of the victim: its blocks on the dies of its group */
     int total = victim_ru->npages;
     int seq = 0;
 
+    ftl_assert(ssd->copyback_slots == nlines * npos);
+    memset(next, 0, ssd->copyback_slots * sizeof(*next));
     while (victim_ru->vpc) {
         FemuReclaimUnit *dest_ru;
         struct ppa dst = fdp_gc_dest_page(ssd, dest_ruh, victim_ru->rgidx,
@@ -1128,8 +1206,10 @@ static bool fdp_reclaim_ru_copyback(struct ssd *ssd,
         if (!dest_ru) {
             return false;
         }
-        pos = (dst.g.ch * spp->luns_per_ch + dst.g.lun) * spp->pls_per_lun +
-              dst.g.pl;
+        /* Source and destination share this group's die window. */
+        pos = ((dst.g.ch - rg->ch0) * rg->nlun + dst.g.lun - rg->lun0) *
+              spp->pls_per_lun + dst.g.pl;
+        ftl_assert(pos >= 0 && pos < npos);
         src.ppa = 0;
         src.g.ch = dst.g.ch;
         src.g.lun = dst.g.lun;
@@ -1138,15 +1218,15 @@ static bool fdp_reclaim_ru_copyback(struct ssd *ssd,
             int *cur = &next[i * npos + pos];
 
             src.g.blk = victim_ru->lines[i]->id;
-            while (!found && *cur < victim_ru->blk_pgs) {
-                src.g.pg = (*cur)++;
-                found = get_pg(ssd, &src)->status == PG_VALID;
+            if (*cur < victim_ru->blk_pgs) {
+                src.g.pg = *cur;
+                found = gc_seek_valid(ssd, &src, victim_ru->blk_pgs, cur);
+                *cur += found;
             }
         }
         while (!found && seq < total) {
             int i = seq;
 
-            seq++;
             src.ppa = 0;
             src.g.pg = i % victim_ru->blk_pgs;
             i /= victim_ru->blk_pgs;
@@ -1156,7 +1236,8 @@ static bool fdp_reclaim_ru_copyback(struct ssd *ssd,
             i /= rg->nlun;
             src.g.ch = rg->ch0 + i % rg->nch;
             src.g.blk = victim_ru->lines[i / rg->nch]->id;
-            found = get_pg(ssd, &src)->status == PG_VALID;
+            found = gc_seek_valid(ssd, &src, victim_ru->blk_pgs, &seq);
+            seq += found;
         }
         if (!found) {
             /* a valid count with no valid page: never erase such a unit */
@@ -1187,30 +1268,23 @@ static bool clean_one_block_fdp_style(struct ssd *ssd, struct ppa *ppa,
                                       FemuRuHandle *dest_ruh, uint16_t rgidx,
                                       struct fdp_moves *mv)
 {
-    struct ssdparams *spp = &ssd->sp;
-    struct nand_page *pg_iter;
+    struct nand_block *blk = get_blk(ssd, ppa);
+    int limit = mv->victim->blk_pgs;
+    int pg = 0;
 
-    for (int pg = 0; pg < spp->pgs_per_blk; pg++) {
-        ppa->g.pg = pg;
-        pg_iter = get_pg(ssd, ppa);
-        /* a unit a handle update closed early has pages never written */
-        if (pg_iter->status == PG_VALID) {
-            uint64_t ready = gc_read_page(ssd, ppa);
+    /* A handle update can close the unit before the block fills. */
+    while ((pg = next_valid_page(blk, pg, limit)) < limit) {
+        uint64_t ready;
 
-            /*
-             * Nowhere to put this one. Stop here and say so: the pages already
-             * moved keep their new home, and the ones still in this block have
-             * to keep theirs, so the block must not be erased.
-             */
-            if (!gc_write_page_fdp_style(ssd, ppa, dest_ruh, rgidx, mv,
-                                         ready)) {
-                return false;
-            }
+        ppa->g.pg = pg++;
+        ready = gc_read_page(ssd, ppa);
+        if (!gc_write_page_fdp_style(ssd, ppa, dest_ruh, rgidx, mv, ready)) {
+            /* Leave the remaining pages in place for a later retry. */
+            return false;
         }
     }
-
-    ftl_assert(get_blk(ssd, ppa)->vpc == 0);
-    return true;
+    ftl_assert(!blk->vpc);
+    return !blk->vpc;
 }
 
 /*
@@ -1258,8 +1332,7 @@ static void fdp_ru_reset(struct ssd *ssd, FemuReclaimUnit *ru)
     ru->ipc = 0;
     ru->pos = 0;
     ru->ruh_pos = 0;
-    ru->utilization = 0.0f;
-    ru->my_cb = 0.0f;
+    ru->last_invalidated_time = 0;
     ru->close_seq = 0;
     ru->prog_bytes = 0;
     ru->reclaiming = false;
@@ -1419,20 +1492,6 @@ uint8_t ssd_fdp_wear_spare(struct ssd *ssd)
 }
 
 /*
- * The handle a unit's valid pages move to: a persistently isolated handle
- * keeps its own data (gc_rus), and the initially isolated ones share the last
- * handle's active unit.
- */
-static FemuRuHandle *fdp_dest_ruh(struct ssd *ssd, FemuReclaimUnit *ru)
-{
-    if (ru->ruh->ruh_type == NVME_RUHT_PERSISTENTLY_ISOLATED) {
-        return ru->ruh;
-    }
-    ftl_assert(ru->ruh->ruh_type == NVME_RUHT_INITIALLY_ISOLATED);
-    return &ssd->ruhs[ssd->nruhs - 1];
-}
-
-/*
  * File a unit a pass could not empty back where a collection finds it: on
  * the full list while every page is valid, otherwise as a victim.
  */
@@ -1463,7 +1522,7 @@ static int fdp_collect_ru_pass(struct ssd *ssd, FemuReclaimUnit *victim_ru,
     FemuRuHandle *victim_ruh = victim_ru->ruh;
     FemuReclaimGroup *rg = &ssd->rg[victim_ru->rgidx];
     struct fdp_moves mv = { .victim = victim_ru };
-    struct ppa ppa;
+    struct ppa ppa = { .ppa = 0 };
     int blk_cnt = 0;
 
     /*
@@ -1497,7 +1556,7 @@ static int fdp_collect_ru_pass(struct ssd *ssd, FemuReclaimUnit *victim_ru,
      * not moved; a block erased before that point would be counted erased
      * again when the unit is next collected.
      */
-    if (copyback) {
+    if (copyback && victim_ru->vpc) {
         if (!fdp_reclaim_ru_copyback(ssd, victim_ru, dest_ruh, &mv)) {
             fdp_count_gc_writes(ssd, victim_ru, &mv);
             fdp_file_back(ssd, victim_ru);
@@ -1505,7 +1564,7 @@ static int fdp_collect_ru_pass(struct ssd *ssd, FemuReclaimUnit *victim_ru,
         }
     }
     /* the unit's blocks are on the dies of its group only */
-    for (int i = 0; i < spp->lines_per_ru && !copyback; i++) {
+    for (int i = 0; !copyback && victim_ru->vpc && i < spp->lines_per_ru; i++) {
         ppa.g.blk = victim_ru->lines[i]->id;
         for (int ch = rg->ch0; ch < rg->ch0 + rg->nch; ch++) {
             for (int lun = rg->lun0; lun < rg->lun0 + rg->nlun; lun++) {
@@ -1939,6 +1998,34 @@ static bool fdp_host_frontier(struct ssd *ssd, FemuRuHandle *ruh,
 }
 
 /*
+ * Merge the buffered pieces with previously programmed blocks. The page
+ * can straddle bitmap words and the final page can be shorter than @per.
+ */
+static void fdp_merge_written(struct ssd *ssd, uint64_t base, uint64_t per,
+                              const unsigned long *held)
+{
+    unsigned long *dst;
+    unsigned shift = base % BITS_PER_LONG;
+    uint64_t left;
+
+    if (base >= ssd->fdp_written_bits) {
+        return;
+    }
+    dst = ssd->fdp_written + BIT_WORD(base);
+    left = MIN(per, ssd->fdp_written_bits - base);
+    while (left) {
+        unsigned count = MIN(left, BITS_PER_LONG);
+        unsigned long word = *held++ & BITMAP_LAST_WORD_MASK(count);
+
+        *dst++ |= word << shift;
+        if (shift + count > BITS_PER_LONG) {
+            *dst |= word >> (BITS_PER_LONG - shift);
+        }
+        left -= count;
+    }
+}
+
+/*
  * Program host page @lpn into @ruh's active unit, which the caller has made
  * sure exists. The written pieces are those of blocks [@slba, @slba + @nlb)
  * of @req, if given, and those of @held, the mask a buffer entry kept.
@@ -1973,12 +2060,7 @@ static uint64_t fdp_program_page(struct ssd *ssd, FemuReclaimGroup *rg,
         fdp_mark_written(ssd, req, slba, nlb, lpn);
     }
     if (held && ssd->fdp_written) {
-        for (uint64_t i = 0; i < per && lpn * per + i < ssd->fdp_written_bits;
-             i++) {
-            if (test_bit(i, held)) {
-                set_bit(lpn * per + i, ssd->fdp_written);
-            }
-        }
+        fdp_merge_written(ssd, lpn * per, per, held);
     }
     ssd->nand_write_pages++; /* a user page programmed into NAND */
     if (unlikely(ssd->nr_ns_slices)) {
@@ -2002,8 +2084,47 @@ static uint64_t fdp_program_page(struct ssd *ssd, FemuReclaimGroup *rg,
 }
 
 /*
- * ssd_stream_write - FDP write path: placement-aware page allocation
+ * Charge only the accepted prefix. The first page may start before the
+ * host range, and buffered pages count towards MBMW only at writeback.
  */
+static void fdp_account_write(struct ssd *ssd, NvmeRequest *req,
+                              FemuRuHandle *ruh, uint64_t slba, uint64_t nlb,
+                              uint64_t accepted, uint64_t programmed)
+{
+    NvmeEnduranceGroup *eg = req->ns->endgrp;
+    uint64_t pg = (uint64_t)ssd->sp.secsz * ssd->sp.secs_per_pg;
+    uint64_t media = programmed * pg;
+    uint64_t beg, host;
+
+    req->xfer_bytes = accepted * pg;
+    if (!accepted) {
+        return;
+    }
+    beg = ssd_lba_byte_offset(ssd, req, slba);
+    host = MIN(nlb << req->ns->lbaf.lbads, req->xfer_bytes - beg % pg);
+    ssd->host_write_pages += accepted;
+    if (unlikely(ssd->nr_ns_slices)) {
+        ssd_ns_ctr_of(ssd, beg / pg)->host_write_pages += accepted;
+    }
+    /* C0h tracks Write and Copy pages that passed the configured buffer. */
+    if (ssd->sp.buffer_size > 0 && req->cmd.opcode != NVME_CMD_WRITE_ZEROES) {
+        ssd->sp.write_cnt += accepted;
+    }
+
+    qemu_mutex_lock(&eg->fdp.stats_lock);
+    nvme_fdp_stat_add128(eg->fdp.hbmw, host);
+    if (media) {
+        nvme_fdp_stat_add128(eg->fdp.mbmw, media);
+    }
+    qemu_mutex_unlock(&eg->fdp.stats_lock);
+    nvme_fdp_stat_inc(&ruh->hbmw, host);
+    nvme_fdp_stat_inc(&ruh->ruh->hbmw, host);
+    if (media) {
+        nvme_fdp_stat_inc(&ruh->mbmw, media);
+        nvme_fdp_stat_inc(&ruh->ruh->mbmw, media);
+    }
+}
+
 /*
  * Program [start_lpn, end_lpn], the pages of blocks [slba, slba + nlb), into
  * the reclaim unit the request places into. Write and Write Zeroes both land
@@ -2012,10 +2133,9 @@ static uint64_t fdp_program_page(struct ssd *ssd, FemuReclaimGroup *rg,
  * superseded: its entry goes when this write programs the page, and the
  * pieces it covered stay written.
  */
-static uint64_t ssd_stream_write_lpns(FemuCtrl *n, struct ssd *ssd,
-                                      NvmeRequest *req, uint64_t slba,
-                                      uint64_t nlb, uint64_t start_lpn,
-                                      uint64_t end_lpn)
+static uint64_t ssd_stream_write_lpns(struct ssd *ssd, NvmeRequest *req,
+                                      uint64_t slba, uint64_t nlb,
+                                      uint64_t start_lpn, uint64_t end_lpn)
 {
     uint64_t passes;
     struct ssdparams *spp = &ssd->sp;
@@ -2106,25 +2226,13 @@ static uint64_t ssd_stream_write_lpns(FemuCtrl *n, struct ssd *ssd,
         maxlat = MAX(maxlat, curlat);
         /* pe_suspend: the program holds a buffered write; a Flush seals it */
         if (held) {
-            ssd_buffer_discard(ssd, lpn);
+            ssd_buffer_remove(ssd, held);
             ssd->buffer_unsealed = true;
-        }
-        /*
-         * Counted here rather than for the whole command before the loop: the
-         * loop stops when the device runs out of room, so a command that wrote
-         * part of itself used to add all of its pages to the denominator the
-         * amplification figure divides by.
-         */
-        ssd->host_write_pages++;
-        if (unlikely(ssd->nr_ns_slices)) {
-            ssd_ns_ctr_of(ssd, lpn)->host_write_pages++;
         }
         written++;
     }
 
-    /* what the caller charges its byte counters with */
-    req->xfer_bytes = written * (uint64_t)spp->secs_per_pg * spp->secsz;
-
+    fdp_account_write(ssd, req, ruh, slba, nlb, written, written);
     ssd_note_gc_stall(ssd, passes);
     return maxlat;
 }
@@ -2183,7 +2291,7 @@ static uint64_t fdp_buffer_destage_some(struct ssd *ssd, int budget,
                         ssd->n->subsys->endgrp.fdp.mbmw, pg);
         nvme_fdp_stat_inc(&ruh->mbmw, pg);
         nvme_fdp_stat_inc(&ruh->ruh->mbmw, pg);
-        ssd_buffer_discard(ssd, e->lpn);
+        ssd_buffer_remove(ssd, e);
         done++;
     }
     /* pe_suspend: a read can move these programs until a Flush seals them */
@@ -2230,22 +2338,6 @@ uint64_t fdp_buffer_destage_update(struct ssd *ssd, NvmeRequest *req,
 }
 
 /*
- * The bytes of blocks [@slba, @slba + @nlb) of @req that lie in the first
- * @pages pages the write reached: what the host wrote, for HBMW. A write
- * that covers part of a page counts its own blocks, not the whole page.
- */
-static uint64_t fdp_host_bytes(struct ssd *ssd, NvmeRequest *req,
-                               uint64_t slba, uint64_t nlb, uint64_t pages)
-{
-    uint64_t pg = (uint64_t)ssd->sp.secsz * ssd->sp.secs_per_pg;
-    uint8_t lbads = req->ns ? req->ns->lbaf.lbads : BDRV_SECTOR_BITS;
-    uint64_t beg = ssd_lba_byte_offset(ssd, req, slba);
-    uint64_t end = MIN(beg + (nlb << lbads), (beg / pg + pages) * pg);
-
-    return end > beg ? end - beg : 0;
-}
-
-/*
  * Accept a placed write into the write buffer. Each page keeps the handle
  * and group of this write, and the pieces it covers; the page goes to that
  * handle's unit when it is written back. Pages past the watermark first
@@ -2257,14 +2349,15 @@ static uint64_t fdp_buffered_write(struct ssd *ssd, NvmeRequest *req)
     struct ssdparams *spp = &ssd->sp;
     uint64_t pg = (uint64_t)spp->secsz * spp->secs_per_pg;
     uint64_t per = pg >> FDP_WRITTEN_SHIFT;
+    size_t mask_words = ssd->fdp_written ? BITS_TO_LONGS(per) : 0;
     uint64_t start_lpn, end_lpn, lpn;
     uint64_t curlat, maxlat = 0;
     uint64_t passes, accepted = 0, direct = 0;
-    uint64_t host;
     uint16_t rgid, ruhid;
     bool full = false;
-    int batch = ssd_buffer_batch(ssd);
+    int watermark, batch;
 
+    ssd_buffer_limits(ssd, &watermark, &batch);
     ssd_lpn_range(ssd, req, req->slba, req->nlb, &start_lpn, &end_lpn);
     ssd_count_partial_pages(ssd, req, req->slba, req->nlb);
     fdp_place(ssd, req, &rgid, &ruhid);
@@ -2281,16 +2374,15 @@ static uint64_t fdp_buffered_write(struct ssd *ssd, NvmeRequest *req)
     fdp_do_read_reclaim(ssd);
 
     for (lpn = start_lpn; lpn <= end_lpn; lpn++) {
-        struct buffer_entry *e;
+        struct buffer_entry *e = ssd_buffer_lookup(ssd, lpn);
         uint64_t b, end;
-        bool held;
 
         /*
          * Admission per page, so a request larger than the buffer cannot
          * push it past its size. A write-back that frees nothing means the
          * handles it serves have no room: tell the host.
          */
-        if (!ssd_buffer_hit(ssd, lpn) && ssd_buffer_at_watermark(ssd)) {
+        if (!e && ssd->write_buffer_cnt >= watermark) {
             full = true;
             curlat = fdp_buffer_destage(ssd, batch, req->stime);
             maxlat = MAX(maxlat, curlat);
@@ -2300,7 +2392,7 @@ static uint64_t fdp_buffered_write(struct ssd *ssd, NvmeRequest *req)
          * goes to its own unit at once, when its group has room, so a full
          * group does not stop writes to the others.
          */
-        if (!ssd_buffer_hit(ssd, lpn) && ssd_buffer_at_watermark(ssd)) {
+        if (!e && ssd->write_buffer_cnt >= watermark) {
             fdp_gc_until_clear(ssd, rgid, ruhid);
             if (!fdp_ruh_ready(ssd, &ssd->ruhs[ruhid], rgid)) {
                 req->status = NVME_CAP_EXCEEDED | NVME_DNR;
@@ -2319,16 +2411,10 @@ static uint64_t fdp_buffered_write(struct ssd *ssd, NvmeRequest *req)
             continue;
         }
 
-        e = ssd_buffer_insert(ssd, lpn, &held);
-        if (held) {
-            spp->write_hit_cnt++;
-        }
+        e = ssd_buffer_accept(ssd, lpn, e, mask_words);
         e->ruhid = ruhid;
         e->rgid = rgid;
         if (ssd->fdp_written) {
-            if (!e->written) {
-                e->written = bitmap_new(per);
-            }
             fdp_page_pieces(ssd, req, req->slba, req->nlb, lpn, &b, &end);
             if (b < end) {
                 bitmap_set(e->written, b - lpn * per, end - b);
@@ -2337,22 +2423,8 @@ static uint64_t fdp_buffered_write(struct ssd *ssd, NvmeRequest *req)
         accepted++;
     }
 
-    ssd->host_write_pages += accepted;
-    if (unlikely(ssd->nr_ns_slices) && accepted) {
-        ssd_ns_ctr_of(ssd, start_lpn)->host_write_pages += accepted;
-    }
-    spp->write_cnt += accepted;
-    req->xfer_bytes = accepted * pg;
-    host = fdp_host_bytes(ssd, req, req->slba, req->nlb, accepted);
-    nvme_fdp_eg_add(&ssd->n->subsys->endgrp,
-                    ssd->n->subsys->endgrp.fdp.hbmw, host);
-    nvme_fdp_stat_inc(&ssd->ruhs[ruhid].hbmw, host);
-    nvme_fdp_stat_inc(&ssd->ruhs[ruhid].ruh->hbmw, host);
-    /* pages programmed past the buffer reach the media now */
-    nvme_fdp_eg_add(&ssd->n->subsys->endgrp,
-                    ssd->n->subsys->endgrp.fdp.mbmw, direct * pg);
-    nvme_fdp_stat_inc(&ssd->ruhs[ruhid].mbmw, direct * pg);
-    nvme_fdp_stat_inc(&ssd->ruhs[ruhid].ruh->mbmw, direct * pg);
+    fdp_account_write(ssd, req, &ssd->ruhs[ruhid], req->slba, req->nlb,
+                      accepted, direct);
     ssd->buffer_full_destages += full;
 
     /* accepting into DRAM is not free, even though it is not a program */
@@ -2469,80 +2541,20 @@ void ssd_fdp_update_ruhs(FemuCtrl *n, NvmeRequest *req)
     }
 }
 
-static uint64_t ssd_stream_write(FemuCtrl *n, struct ssd *ssd,
-                                NvmeRequest *req)
+uint64_t ssd_write_fdp(struct ssd *ssd, NvmeRequest *req)
 {
+    const NvmeRwCmd *rw = (const NvmeRwCmd *)&req->cmd;
     uint64_t start_lpn, end_lpn;
 
-    ssd_lpn_range(ssd, req, req->slba, req->nlb, &start_lpn, &end_lpn);
-    ssd_count_partial_pages(ssd, req, req->slba, req->nlb);
-
-    return ssd_stream_write_lpns(n, ssd, req, req->slba, req->nlb, start_lpn,
-                                 end_lpn);
-}
-
-/*
- * Charge what a placed write of blocks [@slba, @slba + @nlb) actually
- * programmed to the endurance group and to the handle its placement
- * identifier selects: the host's blocks to HBMW, the pages to MBMW.
- */
-static void fdp_count_write(NvmeNamespace *ns, struct ssd *ssd,
-                            NvmeRequest *req, uint64_t slba, uint64_t nlb)
-{
-    uint64_t pg = (uint64_t)ssd->sp.secsz * ssd->sp.secs_per_pg;
-    uint64_t data_bytes = req->xfer_bytes;
-    uint64_t host_bytes;
-    uint16_t ph, rg, ruhid;
-
-    if (!data_bytes) {
-        return;
-    }
-    host_bytes = fdp_host_bytes(ssd, req, slba, nlb, data_bytes / pg);
-    if (req->fdp_dtype != NVME_DIRECTIVE_DATA_PLACEMENT ||
-        !nvme_parse_pid(ns, req->fdp_dspec, &ph, &rg)) {
-        ph = 0;
-    }
-    ruhid = ns->fdp.phs[ph];
-
-    nvme_fdp_eg_add(ns->endgrp, ns->endgrp->fdp.hbmw, host_bytes);
-    nvme_fdp_eg_add(ns->endgrp, ns->endgrp->fdp.mbmw, data_bytes);
-    nvme_fdp_stat_inc(&ssd->ruhs[ruhid].hbmw, host_bytes);
-    nvme_fdp_stat_inc(&ssd->ruhs[ruhid].ruh->hbmw, host_bytes);
-    nvme_fdp_stat_inc(&ssd->ruhs[ruhid].mbmw, data_bytes);
-    nvme_fdp_stat_inc(&ssd->ruhs[ruhid].ruh->mbmw, data_bytes);
-}
-
-/*
- * nvme_do_write_fdp - top-level FDP write: stats + stream write
- */
-uint64_t nvme_do_write_fdp(FemuCtrl *n, NvmeRequest *req, uint64_t slba,
-                           uint32_t nlb)
-{
-    NvmeNamespace *ns = req->ns;
-    struct ssd *ssd = ns->ssd;
-    const NvmeRwCmd *rw = (const NvmeRwCmd *)&req->cmd;
-    uint64_t lat;
-
-    /* Write and Copy; Force Unit Access goes to the media at once */
+    req->xfer_bytes = 0;
     if (ssd_buffer_enabled(ssd) && !(le16_to_cpu(rw->control) & NVME_RW_FUA)) {
         return fdp_buffered_write(ssd, req);
     }
 
-    lat = ssd_stream_write(n, ssd, req);
-    /* with a buffer, C0h counts every write page the buffer saw go past */
-    if (ssd->sp.buffer_size > 0) {
-        ssd->sp.write_cnt += req->xfer_bytes /
-                             ((uint64_t)ssd->sp.secsz * ssd->sp.secs_per_pg);
-    }
-
-    /*
-     * Charged from what the write actually programmed, after the fact: a
-     * write the device had no room for must not add its length to either
-     * total, or the reported amplification falls below one.
-     */
-    fdp_count_write(ns, ssd, req, slba, nlb);
-
-    return lat;
+    ssd_lpn_range(ssd, req, req->slba, req->nlb, &start_lpn, &end_lpn);
+    ssd_count_partial_pages(ssd, req, req->slba, req->nlb);
+    return ssd_stream_write_lpns(ssd, req, req->slba, req->nlb, start_lpn,
+                                 end_lpn);
 }
 
 /* ========== FDP Init Functions ========== */
@@ -2570,15 +2582,7 @@ static bool femu_fdp_init_ru_mgmt(struct ssd *ssd, FemuReclaimGroup *rg)
                                       victim_ru_get_pri, victim_ru_set_pri,
                                       victim_ru_get_pos, victim_ru_set_pos,
                                       "FDP victim heap");
-    if (!rm->victim_ru_pq) {
-        return false;
-    }
-    rm->victim_ru_cb = ssd_pqueue_new(ssd, rm->tt_rus, victim_ru_cmp_pri_by_cb,
-                                      victim_ru_get_pri_by_cb,
-                                      victim_ru_set_pri_by_cb,
-                                      victim_ru_get_pos, victim_ru_set_pos,
-                                      "FDP cost-benefit heap");
-    return rm->victim_ru_cb != NULL;
+    return rm->victim_ru_pq != NULL;
 }
 
 /*
@@ -2634,7 +2638,7 @@ static bool femu_fdp_init_ssd_reclaim_unit(struct ssd *ssd,
     wpp->nch = rg->nch;
     wpp->lun0 = rg->lun0;
     wpp->nlun = rg->nlun;
-    ssd_wp_reset(wpp, femu_ru->lines[0]);
+    fdp_set_ru_write_pointer(ssd, femu_ru);
     return true;
 }
 
@@ -2747,7 +2751,7 @@ bool femu_fdp_ssd_init_reclaim_group(FemuCtrl *n, struct ssd *ssd)
     struct ssdparams *spp = &ssd->sp;
     uint64_t rgs = subsys->endgrp.fdp.nrg;
     FemuReclaimGroup *rg;
-    /* units per group: every group has a unit per block id of its dies */
+    /* Each group draws the same number of complete units. */
     uint64_t tt_nru = spp->total_ru_cnt;
     g_autofree int *ids = NULL;
 
@@ -3047,9 +3051,10 @@ void ssd_init_fdp_params(struct ssdparams *spp, FemuCtrl *n)
     NvmeSubsystem *subsys = n->subsys;
     NvmeEnduranceGroup *endgrp = &subsys->endgrp;
     uint64_t runs = endgrp->fdp.runs;
+    int lines = spp->tt_lines - (n->blk_pe_limit ? n->spare_lines : 0);
 
     /* lines_per_ru: how many lines (superblocks) per reclaim unit */
-    spp->lines_per_ru = 1; /* M1: 1 line per RU for simplicity */
+    spp->lines_per_ru = bb_fdp_lines_per_ru(n);
 
     /*
      * Compute total RU count from device geometry:
@@ -3057,7 +3062,7 @@ void ssd_init_fdp_params(struct ssdparams *spp, FemuCtrl *n)
      * Clamp to endgrp->fdp.nru to avoid overflowing NvmeReclaimUnit array
      * allocated in nvme_subsys_setup_fdp().
      */
-    spp->total_ru_cnt = spp->tt_lines / spp->lines_per_ru;
+    spp->total_ru_cnt = lines / spp->lines_per_ru;
 
     if (endgrp->fdp.nru == 0) {
         endgrp->fdp.nru = spp->total_ru_cnt;
@@ -3080,11 +3085,20 @@ static void ssd_reset_maptbl(struct ssd *ssd)
 
     /* 0 is the stored empty value; skip an entry that is empty already */
     for (uint64_t i = 0; i < spp->tt_pgs; i++) {
+        if (ssd->map_live && i % SSD_LEAF_ENTRIES == 0) {
+            uint64_t leaf = i / SSD_LEAF_ENTRIES;
+
+            if (!ssd->map_live[leaf] &&
+                !ssd->map_live[ssd->map_leaves + leaf]) {
+                i += SSD_LEAF_ENTRIES - 1;
+                continue;
+            }
+        }
         if (ssd->maptbl[i].ppa) {
-            ssd->maptbl[i].ppa = 0;
+            ssd_map_store(ssd, false, i, 0);
         }
         if (ssd->rmap[i]) {
-            ssd->rmap[i] = 0;
+            ssd_map_store(ssd, true, i, 0);
         }
     }
     if (ssd->fdp_written) {
@@ -3106,31 +3120,14 @@ static uint64_t ssd_deallocate_fdp_lpns(struct ssd *ssd, uint64_t start_lpn,
     uint64_t deallocated = 0;
     uint64_t lpn;
 
+    fdp_clear_pieces(ssd, start_lpn * per, (end_lpn + 1) * per);
+    ssd_buffer_discard_range(ssd, start_lpn, end_lpn);
     for (lpn = start_lpn; lpn <= end_lpn; lpn++) {
-        struct ppa ppa = get_maptbl_ent(ssd, lpn);
-
-        /*
-         * A held copy goes first: a page the buffer holds may have no
-         * mapping yet, and its write-back would bring the data back.
-         */
-        ssd_buffer_discard(ssd, lpn);
-
-        /* the whole page goes, so none of its blocks holds data now */
-        if (ssd->fdp_written && lpn * per < ssd->fdp_written_bits) {
-            bitmap_clear(ssd->fdp_written, lpn * per,
-                         MIN(per, ssd->fdp_written_bits - lpn * per));
-        }
-
-        if (!mapped_ppa(&ppa) || !valid_ppa(ssd, &ppa)) {
+        if (fdp_unmap_page(ssd, lpn)) {
+            deallocated++;
+        } else {
             (*already_invalid)++;
-            continue;
         }
-        mark_page_invalid_fdp(ssd, &ppa);
-        set_rmap_ent(ssd, INVALID_LPN, &ppa);
-        ppa.ppa = UNMAPPED_PPA;
-        set_maptbl_ent(ssd, lpn, &ppa);
-        rcache_invalidate(ssd, lpn);
-        deallocated++;
     }
 
     return deallocated;
@@ -3169,11 +3166,13 @@ void ssd_deallocate_fdp_ns(struct ssd *ssd, NvmeNamespace *ns)
  * Erase is left to GC. This matches a normal SSD's deallocate: a host TRIM of a
  * few LBAs must not disturb any other logical data.
  */
-static void ssd_trim_fdp_range(FemuCtrl *n, NvmeRequest *req)
+static void ssd_trim_fdp_range(NvmeRequest *req)
 {
     struct ssd *ssd = req->ns->ssd;
     struct ssdparams *spp = &ssd->sp;
     NvmeDsmRange *ranges = req->dsm_ranges;
+    uint64_t slba, nlb;
+    int range_idx = 0;
     int nr_ranges = req->dsm_nr_ranges;
     /* read only by the ftl_debug() below, which FEMU_DEBUG_FTL turns on */
     G_GNUC_UNUSED uint64_t total_trimmed_pages = 0;
@@ -3183,21 +3182,16 @@ static void ssd_trim_fdp_range(FemuCtrl *n, NvmeRequest *req)
         return;
     }
 
-    for (int range_idx = 0; range_idx < nr_ranges; range_idx++) {
+    while (nvme_dsm_next(ranges, nr_ranges, &range_idx, &slba, &nlb)) {
         uint64_t start_lpn, end_lpn;
 
-        fdp_clear_written(ssd, req, le64_to_cpu(ranges[range_idx].slba),
-                          le32_to_cpu(ranges[range_idx].nlb));
-        /* only the pages the range covers in full lose their mapping */
-        if (!ssd_lpn_range_full(ssd, req,
-                                le64_to_cpu(ranges[range_idx].slba),
-                                le32_to_cpu(ranges[range_idx].nlb),
-                                &start_lpn, &end_lpn)) {
+        total_trimmed_pages += fdp_clear_partial_pages(ssd, req, slba, nlb);
+        if (!ssd_lpn_range_full(ssd, req, slba, nlb, &start_lpn, &end_lpn)) {
             continue;
         }
         if (end_lpn >= spp->tt_pgs) {
-            ftl_err("FDP TRIM: range %d exceeds capacity (end_lpn=%" PRIu64 " "
-                    "tt_pgs=%" PRId64 ")\n", range_idx, end_lpn, spp->tt_pgs);
+            ftl_err("TRIM: LPN %" PRIu64 " exceeds capacity %" PRId64 "\n",
+                    end_lpn, spp->tt_pgs);
             continue;
         }
 
@@ -3236,21 +3230,16 @@ uint64_t ssd_write_zeroes_fdp_style(FemuCtrl *n, NvmeRequest *req)
      * charged the media nor counted the pages.
      */
     if (!(le16_to_cpu(rw->control) & NVME_WZ_DEAC)) {
-        uint64_t lat;
-
+        req->xfer_bytes = 0;
         ssd_count_partial_pages(ssd, req, le64_to_cpu(rw->slba),
                                 le16_to_cpu(rw->nlb) + 1);
-        lat = ssd_stream_write_lpns(n, ssd, req, le64_to_cpu(rw->slba),
-                                    le16_to_cpu(rw->nlb) + 1, start_lpn,
-                                    end_lpn);
-
-        fdp_count_write(req->ns, ssd, req, le64_to_cpu(rw->slba),
-                        le16_to_cpu(rw->nlb) + 1);
-        return lat;
+        return ssd_stream_write_lpns(ssd, req, le64_to_cpu(rw->slba),
+                                     le16_to_cpu(rw->nlb) + 1, start_lpn,
+                                     end_lpn);
     }
 
-    fdp_clear_written(ssd, req, le64_to_cpu(rw->slba),
-                      le16_to_cpu(rw->nlb) + 1);
+    fdp_clear_partial_pages(ssd, req, le64_to_cpu(rw->slba),
+                            le16_to_cpu(rw->nlb) + 1);
     /* only the pages the range covers in full lose their mapping */
     if (ssd_lpn_range_full(ssd, req, le64_to_cpu(rw->slba),
                            le16_to_cpu(rw->nlb) + 1, &start_lpn, &end_lpn)) {
@@ -3287,8 +3276,7 @@ void ssd_fdp_count_unprogrammed(FemuCtrl *n, NvmeRequest *req, uint64_t nlb)
  * is NOT how DSM-deallocate behaves on a real SSD and ignores the requested LBA
  * range, so it is off by default.
  */
-static void ssd_trim_fdp_reset_all(FemuCtrl *n, NvmeRequest *req, uint64_t slba,
-                                   uint32_t nlb)
+static void ssd_trim_fdp_reset_all(FemuCtrl *n, NvmeRequest *req)
 {
     struct ssd *ssd = req->ns->ssd;
     struct ssdparams *spp = &ssd->sp;
@@ -3309,14 +3297,14 @@ static void ssd_trim_fdp_reset_all(FemuCtrl *n, NvmeRequest *req, uint64_t slba,
 
     /* the pages the buffer holds go with everything else */
     while (QTAILQ_FIRST(&ssd->write_buffer)) {
-        ssd_buffer_discard(ssd, QTAILQ_FIRST(&ssd->write_buffer)->lpn);
+        ssd_buffer_remove(ssd, QTAILQ_FIRST(&ssd->write_buffer));
     }
 
     /* drain victim and full RU queues for all reclaim groups */
     for (rg_idx = 0; rg_idx < (int)ssd->nrg; rg_idx++) {
         struct ru_mgmt *rm = ssd->rg[rg_idx].ru_mgmt;
 
-        while ((v_ru = pqueue_peek(fdp_victim_heap(rm))) != NULL) {
+        while ((v_ru = pqueue_peek(rm->victim_ru_pq)) != NULL) {
             fdp_victim_dequeue(ssd, v_ru);
             mark_ru_free(ssd, v_ru->rgidx, v_ru);
         }
@@ -3398,26 +3386,28 @@ static void ssd_trim_fdp_reset_all(FemuCtrl *n, NvmeRequest *req, uint64_t slba,
  * leaves it for the FTL to release, as ssd_trim() does on the non-FDP path).
  * Returns the trim_lat_ns cost per range, the same charge ssd_trim() makes.
  */
-uint64_t ssd_trim_fdp_style(FemuCtrl *n, NvmeRequest *req, uint64_t slba,
-                            uint32_t nlb)
+uint64_t ssd_trim_fdp_style(FemuCtrl *n, NvmeRequest *req)
 {
     struct ssd *ssd = req->ns->ssd;
     uint64_t lat = 0;
 
-    if (ssd->sp.trim_lat_ns > 0 && req->dsm_ranges &&
-        req->dsm_nr_ranges > 0) {
+    if (ssd->sp.trim_lat_ns > 0) {
         lat = (uint64_t)ssd->sp.trim_lat_ns * req->dsm_nr_ranges;
     }
 
     if (n->bb_params.fdp_trim_erase_all) {
-        ssd_trim_fdp_reset_all(n, req, slba, nlb);
+        /* A list of empty descriptors deallocates nothing. */
+        for (int i = 0; i < req->dsm_nr_ranges; i++) {
+            if (req->dsm_ranges[i].nlb) {
+                ssd_trim_fdp_reset_all(n, req);
+                break;
+            }
+        }
     } else {
-        ssd_trim_fdp_range(n, req);
+        ssd_trim_fdp_range(req);
     }
 
-    g_free(req->dsm_ranges);
-    req->dsm_ranges = NULL;
-    req->dsm_nr_ranges = 0;
+    nvme_req_release_dsm(req);
     req->dsm_attributes = 0;
     return lat;
 }
@@ -3506,7 +3496,7 @@ static uint64_t fdp_check_isolation(struct ssd *ssd)
             continue;
         }
         ru = get_line(ssd, &ppa)->my_ru;
-        ns = fdp_lpn_ns(ssd, lpn);
+        ns = ssd_lpn_ns(ssd, lpn);
         if (!ru || !ru->ruh || !ns ||
             nvme_ns_ruh_ph(ns, ru->ruh->ruhid) < 0) {
             bad++;
@@ -3583,9 +3573,6 @@ uint64_t ssd_fdp_check_units(struct ssd *ssd)
         bad += slc_closed != rm->slc_closed_cnt;
         bad += slc_all != rm->slc_tt;
         fdp_check_heap(ssd, rm->victim_ru_pq, false, in_grp, &bad);
-        if (rm->victim_ru_cb != rm->victim_ru_pq && rm->victim_ru_cb) {
-            fdp_check_heap(ssd, rm->victim_ru_cb, false, in_grp, &bad);
-        }
     }
     for (uint64_t h = 0; h < ssd->nruhs; h++) {
         FemuRuHandle *ruh = &ssd->ruhs[h];
@@ -3715,8 +3702,7 @@ void femu_fdp_ssd_mem_charge(struct ssd *ssd)
             }
         }
         if (rm) {
-            sum += sizeof(*rm) + pqueue_bytes(rm->victim_ru_pq) +
-                   pqueue_bytes(rm->victim_ru_cb);
+            sum += sizeof(*rm) + pqueue_bytes(rm->victim_ru_pq);
         }
     }
     if (ssd->ruhs) {
@@ -3793,7 +3779,6 @@ void femu_fdp_ssd_free(struct ssd *ssd)
             }
             if (rm) {
                 pqueue_free(rm->victim_ru_pq);
-                pqueue_free(rm->victim_ru_cb);
                 g_free(rm);
             }
         }

@@ -52,7 +52,7 @@ the subsystem's storage object) and are built from controller properties.
 | --- | --- | --- |
 | `NvmeSubsystem` | `nvme.h` | `ctrls[256]` (CNTLID slots), `subnqn`, `endgrp` (FDP), `ns_mgmt`, `storage` (the shared storage object), `ns_lock` |
 | `FemuCtrl` | `nvme.h` | `namespaces` (256 slots), `num_namespaces` (boot count), `namespace_limit` (slots in use: the boot count, or 256 with Namespace Management), `namespace_pool_size`, `mbe` (DRAM backend), `attached_ns` (per-controller attachment bitmap for shared namespaces), `cntlid`, `ext_ops` (the controller's mode table) |
-| `NvmeNamespace` | `nvme.h` | `id`, `size` (bytes the host sees), `extent_size` (bytes reserved in the backend), `backend_offset`, `start_block`, `femu_mode`, `csi`, `ext_ops` (this namespace's mode table), `allocated`, `attached`, `util` and `uncorrectable` bitmaps, `mdata`, the mode state (`ssd` for bbssd and CSD, `zns` for ZNS), `endgrp` and `fdp` |
+| `NvmeNamespace` | `nvme.h` | `id`, `size` (bytes the host sees), `extent_size` (bytes reserved in the backend), `backend_offset`, `femu_mode`, `csi`, `ext_ops` (this namespace's mode table), `allocated`, `attached`, `util` and `uncorrectable` bitmaps, `mdata`, the mode state (`ssd` for bbssd and CSD, `zns` for ZNS), `endgrp` and `fdp` |
 
 ## Namespace sizes and backend partitioning
 
@@ -141,7 +141,7 @@ names the controller. When none does (a KV controller whose KV namespace is
 not namespace 1, for example), the controller is named from `femu_mode` once
 its namespaces are up (`nvme_set_ctrl_name()`).
 
-Each namespace keeps its own mode state. Every bbssd or CSD namespace has a
+Each namespace keeps its own mode state. By default each bbssd or CSD has a
 complete FTL with the full NAND geometry, and must fit in that geometry on
 its own with room for GC. Every ZNS namespace builds its own zones from the
 shared `zns_` properties and its own size. Every KV namespace has its own
@@ -155,6 +155,50 @@ key space.
 | `meta` and `streams` need every namespace to be `nossd` or `bbssd` | only the block data path carries them | `nvme_init_namespaces()` |
 | with FDP and more than one namespace: all `bbssd` in whole NAND pages, or all `nossd`; no `fdp_trim_erase_all` | the namespaces share one FTL, one slice each, and the endurance group's handles ([FDP](fdp.md#several-namespaces)) | `nvme_check_fdp_namespaces()` |
 | `shared_ftl`: all `bbssd` in whole NAND pages, `mapping=page`, no femu-subsys | the namespaces share one FTL, one slice each (see below) | `nvme_check_shared_ftl()` |
+
+### Share NAND channels across storage modes
+
+`shared_nand_bus=on` connects static BBSSD, CSD, ZNS and KVSSD
+namespaces on one controller by channel number. A device with two
+channels uses channels 0 and 1 of a four-channel pool. Command, address,
+data and status reservations share the existing bus timing engine.
+Each namespace keeps its own dies, mapping, capacity and latency settings.
+A NoSSD namespace consumes no channels.
+
+Enable bus phases on every participating mode, for example
+`pg_xfer_lat=20000,zns_pg_xfer_lat=25000`. At least two NAND namespaces
+must participate. ONFI timing uses the same reservation lists for all
+participating BBSSD, KVSSD and CSD namespaces. The existing ONFI mode
+restrictions still apply.
+
+The controller owns the reservations across namespace resets and Format.
+Each operation locks only its channel while scheduling its phases.
+Background KV collection takes the same lock. No lock remains held during
+the emulated service interval. The default is independent channels.
+This option cannot be combined with namespace management, shared
+namespaces, `shared_ftl`, `ns_channel_groups`, paused CSD timing or
+preconditioning.
+
+### Partition one NAND array
+
+With `ns_channel_groups=G` above zero, `nchs` and `luns_per_ch` describe
+the entire controller. G divides both the channel count and the namespace
+count. Consecutive groups of R = namespaces / G namespaces each own
+nchs / G channels. Within a group each namespace owns luns_per_ch / R
+dies per channel, also an exact division. For example, four namespaces
+on four channels of four dies with G = 2 give namespaces 1 and 2 the
+first two channels and namespaces 3 and 4 the last two. Each namespace
+uses two dies on each of its channels.
+
+Each FTL has independent mapping, GC and array timelines. Namespaces
+in one group contend for the same command and transfer windows when
+channel timing is enabled. G = 1 shares all buses. G = namespaces gives
+each namespace dedicated channels. Queries and die indices use local
+coordinates. Each namespace must fit its partition, including GC
+headroom. With `op_pcent`, exposed capacity derives from the entire
+array. This option requires static BBSSD namespaces without a subsystem,
+CXL peer, `shared_ftl` or `namespace_modes`. The default of zero keeps
+the original per-namespace geometry.
 
 ### One FTL for several namespaces
 

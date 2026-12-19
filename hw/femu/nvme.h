@@ -1068,6 +1068,9 @@ typedef struct NvmeDsmRange {
     uint64_t    slba;
 } NvmeDsmRange;
 
+bool nvme_dsm_next(const NvmeDsmRange *ranges, int count, int *index,
+                   uint64_t *slba, uint64_t *nlb);
+
 enum NvmeAsyncEventRequest {
     NVME_AER_TYPE_ERROR                     = 0,
     NVME_AER_TYPE_SMART                     = 1,
@@ -2114,6 +2117,21 @@ typedef struct FemuOcpLat {
     FemuOcpLatState s;
 } FemuOcpLat;
 
+typedef struct NvmeZoneChange {
+    uint32_t zone;
+    uint32_t gen;
+} NvmeZoneChange;
+
+/* A single-zone command keeps its only record in the request. */
+typedef struct NvmeZoneChanges {
+    union {
+        NvmeZoneChange one;
+        NvmeZoneChange *many;
+    };
+    uint32_t nr;
+    uint32_t capacity;
+} NvmeZoneChanges;
+
 typedef struct NvmeRequest {
     struct NvmeSQueue       *sq;
     struct NvmeCQueue       *cq;
@@ -2184,9 +2202,6 @@ typedef struct NvmeRequest {
     int64_t                 gcrt;
     int64_t                 expire_time;
 
-    /* OC2.0: sector offset relative to slba where reads become invalid */
-    uint64_t predef;
-
     /* ZNS */
     void                    *opaque;
 
@@ -2208,17 +2223,13 @@ typedef struct NvmeRequest {
      * Zones whose media reset the poller deferred to the FTL thread. See
      * zns_zone_reset_state().
      */
-    uint32_t        *zone_resets;
-    uint32_t        *zone_reset_gens;   /* the generation each reset starts */
-    uint32_t        nr_zone_resets;
+    NvmeZoneChanges zone_resets;
 
     /*
      * Zones a Finish moved to Full. The FTL thread programs what their
      * write caches still hold, and the command ends after that.
      */
-    uint32_t        *zone_finishes;
-    uint32_t        *zone_finish_gens;
-    uint32_t        nr_zone_finishes;
+    NvmeZoneChanges zone_finishes;
     /* a zoned write: the generation of its zone when it was placed */
     uint32_t        zone_gen;
 
@@ -2338,9 +2349,9 @@ typedef struct NvmeSQueue {
     uint64_t    dma_addr;
     uint64_t    dma_addr_hva;
     uint64_t    dma_map_len;    /* bytes mapped at dma_addr_hva */
-    uint64_t    completed;
     uint64_t    *prp_list;
     NvmeRequest *io_req;
+    struct NvmeCplGroup *backlog;
     QTAILQ_HEAD(sq_req_list, NvmeRequest) req_list;
     QTAILQ_HEAD(out_req_list, NvmeRequest) out_req_list;
     QTAILQ_ENTRY(NvmeSQueue) entry;
@@ -2349,7 +2360,6 @@ typedef struct NvmeSQueue {
     uint64_t    db_addr_hva;
     uint64_t    eventidx_addr;
     uint64_t    eventidx_addr_hva;
-    bool        is_active;
     /*
      * Commands an Abort found still queued, by slot: the CID as it appears
      * in the entry, with NVME_ABORT_MARKED set. Kept here because only the
@@ -2358,6 +2368,27 @@ typedef struct NvmeSQueue {
     uint32_t    *abort_cid;
     uint32_t    nr_aborts;
 } NvmeSQueue;
+
+/* Queue depths need not be powers of two. Positions are already in range. */
+static inline uint32_t nvme_ring_next(uint32_t pos, uint32_t size)
+{
+    return pos + 1 == size ? 0 : pos + 1;
+}
+
+static inline uint32_t nvme_ring_prev(uint32_t pos, uint32_t size)
+{
+    return pos ? pos - 1 : size - 1;
+}
+
+static inline void nvme_inc_sq_head(NvmeSQueue *sq)
+{
+    sq->head = nvme_ring_next(sq->head, sq->size);
+}
+
+static inline bool nvme_sq_empty(const NvmeSQueue *sq)
+{
+    return sq->head == qatomic_read(&sq->tail);
+}
 
 typedef struct NvmeCQueue {
     struct FemuCtrl *ctrl;
@@ -2392,6 +2423,34 @@ typedef struct NvmeCQueue {
 } NvmeCQueue;
 
 /*
+ * One FIFO per (poller, CQ) pair with at least one attached SQ. Only
+ * nonempty FIFOs are linked into the poller's retry list. The poller
+ * owns the links and requests unless the dataplane is paused.
+ */
+typedef QTAILQ_HEAD(, NvmeCplGroup) NvmeCplBacklog;
+
+typedef struct NvmeCplGroup {
+    QTAILQ_ENTRY(NvmeCplGroup) entry;
+    union cq_req_list pending;
+    NvmeCplBacklog *owner;
+    NvmeCQueue *cq;
+    unsigned users; /* SQ references, changed under the BQL */
+    bool full; /* FIFO head is waiting for CQ space */
+} NvmeCplGroup;
+
+static inline void nvme_backlog_push(NvmeRequest *req)
+{
+    NvmeCplGroup *group = req->sq->backlog;
+
+    if (QTAILQ_EMPTY(&group->pending)) {
+        group->full = false;
+        QTAILQ_INSERT_TAIL(group->owner, group, entry);
+    }
+    QTAILQ_INSERT_TAIL(&group->pending, req, entry);
+}
+
+
+/*
  * Interrupt coalescing (Feature 08h) of one interrupt vector: entries posted
  * since its last interrupt, when the first of them was posted, whether one
  * carries an error, and the queue to notify through. The aggregation
@@ -2399,6 +2458,10 @@ typedef struct NvmeCQueue {
  */
 struct NvmeIcVector {
     QemuSpin    lock;
+    uint16_t    held_word;
+    uint8_t     held_bit;
+    bool        held;
+    uint16_t    io_users; /* interrupt-enabled I/O CQs, managed under BQL */
     uint32_t    pending;
     int64_t     first_ns;
     bool        urgent;
@@ -2515,7 +2578,6 @@ typedef struct NvmeNamespace {
     uint64_t        size; /* logical data capacity in bytes */
     uint64_t        extent_size; /* owned backend bytes, including padding */
     uint64_t        ns_blks;
-    uint64_t        start_block;
     /*
      * Byte offset of this namespace's slice within the shared backend. Zero for
      * the first namespace, so a single-namespace device addresses the backend
@@ -2528,14 +2590,6 @@ typedef struct NvmeNamespace {
     uint64_t        tbl_entries;
     uint64_t        *tbl;
     Oc12Bbt   **bbtbl;
-
-    /* Coperd: OC20 */
-    struct {
-        uint64_t begin;
-        uint64_t predef;
-        uint64_t data;
-        uint64_t meta;
-    } blk;
 
     bool streams_enabled;
     uint16_t streams_allocated;
@@ -2693,12 +2747,14 @@ typedef struct BbCtrlParams {
     int gc_thres_pcent;
     int gc_thres_pcent_high;
 
+    uint32_t hot_window_lines;
     bool hot_cold_sep;        /* separate overwrites from write-once pages */
     bool gc_frontier;         /* GC copies get a write pointer of their own */
     int read_reclaim_limit;   /* reads before a line is rewritten; 0 = never */
     int retention_limit_sec;  /* age before programmed data is refreshed; 0 = never */
     int age_scale;            /* data age per wall-time unit; 1 = real time */
     int wl_spread;            /* wear gap that starts wear levelling; 0 = off */
+    bool gc_adaptive;         /* vary idle and paced work with free space */
     bool gc_pace;             /* collect a line a few pages per host write */
     bool gc_copyback;         /* collection moves pages on their die */
     bool gc_erase_order;      /* a victim erase waits for its copies */
@@ -2710,6 +2766,7 @@ typedef struct BbCtrlParams {
     int pd_open_close_sec;    /* seconds a frontier stays open before a pad */
     int buffer_size;          /* pages held in the write buffer */
     int buffer_thres_pcent;   /* fill level at which eviction starts */
+    bool buffer_adaptive;
     int buffer_low_pcent;     /* idle write-back stops here; 0 = none */
     int iu_pages;             /* mapping unit in pages; 0 or 1 = a page */
     int l2p_dram_ns;          /* controller DRAM time of a mapping lookup */
@@ -2729,6 +2786,9 @@ typedef struct BbCtrlParams {
     uint32_t rber_ppb;        /* fresh raw bit error rate, parts per 10^9 */
     bool rber_timing_only;    /* an uncorrectable codeword costs time only */
     uint32_t rber_pe_double;  /* erases per doubling; 0 = no wear term */
+    uint32_t rr_depth_ns;
+    uint32_t rber_age_temp_k;
+    uint32_t rber_age_pe;
     uint32_t rber_age_double_sec; /* data age per doubling; 0 = no term */
     uint32_t rber_read_double; /* block reads per doubling; 0 = no term */
     uint32_t ecc_cw_bytes;    /* data bytes per ECC codeword */
@@ -2738,6 +2798,9 @@ typedef struct BbCtrlParams {
     uint32_t rr_gain;         /* error mean divisor per retry step */
     uint8_t rr_floor_pct;     /* part of the error mean no retry removes */
     uint32_t rr_soft_senses;  /* page reads of one soft decode */
+    uint32_t rr_set_ns;
+    uint32_t ecc_hard_cw_ns;
+    uint32_t ecc_soft_cw_ns;
     uint32_t rr_soft_ns;      /* controller time of one soft decode */
     uint32_t rber_seed;       /* seed of the decode outcome generator */
     int cmd_addr_lat; /* command+address bus phase (ns); 0 = off */
@@ -2781,6 +2844,8 @@ typedef struct BbCtrlParams {
     int mp_read;      /* charge same-page reads on several planes as one; 0 = off */
     int plane_first;  /* write pointers step the plane before the channel; 0 = off */
     /* pSLC tier in front of the dense lines (bbssd/ftl-tier.c) */
+    char *nand_tiers;
+    uint32_t tier_lines[MAX_FLASH_TYPE]; /* physical lines per cell type */
     char *tier_mode;          /* off (unset), static or dynamic */
     char *tier_full_policy;   /* direct (unset) or through */
     uint32_t tier_static_mb;  /* host MiB the static pool holds */
@@ -2789,12 +2854,14 @@ typedef struct BbCtrlParams {
     uint64_t tier_pslc_erase_ns;    /* pSLC block erase time */
     uint32_t tier_pslc_pe_cycles;   /* pSLC erase rating; 0: 30 x dense */
     uint32_t tier_max_mb;     /* dynamic: cap of borrowed lines; 0: none */
+    bool tier_adaptive;
     uint32_t tier_shrink_pct; /* dynamic: fill where the allowance falls */
     uint32_t tier_idle_ms;    /* quiet time before an idle fold; 0: off */
     uint32_t gc_idle_ms;      /* quiet time before idle collection; 0: off */
     uint8_t gc_idle_pcent;    /* idle collection target; 0: gc_thres_pcent */
     uint8_t gc_bg_invalid_pcent; /* background victim floor; 0: 1/8 */
     char *gc_thres_base;      /* auto (unset), raw or spare */
+    bool coordinated_idle;
     bool maint_idle;          /* idle steps also reclaim and refresh */
     uint32_t tier_lazy_pct;   /* idle folds: 0 eager; else pool use to keep */
 } BbCtrlParams;
@@ -2833,11 +2900,15 @@ typedef struct ZNSCtrlParams {
     uint32_t zns_rzr_sec;
     /* RRL: seconds from RZR to the controller's own refresh (0 = none) */
     uint32_t zns_rrl_sec;
+    bool zns_refresh_media;
     /* reads take the latency of their page type (0 = off: one latency) */
     int32_t zns_page_types;
     /* ECC read time per wear step, ns (0 = off) */
     int64_t zns_ecc_step_ns;
+    int32_t zns_ecc_retention_sec;
+    uint32_t zns_ecc_disturb_reads;
     uint32_t zns_max_active;  /* max active zones (0 = unlimited) */
+    bool zns_open_lru;        /* keep recently written zones open */
     uint32_t zns_max_open;    /* max open zones (0 = unlimited) */
     uint32_t zns_num_wc;      /* write caches (0 = zns_max_open, or 3 when unlimited) */
     uint32_t zns_slc_zones;   /* first sequential zones that run in SLC mode */
@@ -2879,10 +2950,17 @@ typedef struct OcCtrlParams {
     uint8_t  num_pln;
     uint16_t sos;
     bool channel_timing;
+    bool oc12_write_once;
+    bool oc20_channel_timing;
     bool page_types;        /* OC 2.0: reads and programs by page type */
 } OcCtrlParams;
 
 struct FemuCtrl;
+
+/* Each poller publishes its sweep twice per iteration. */
+typedef struct FemuSweep {
+    bool active;
+} QEMU_ALIGNED(64) FemuSweep;
 
 /*
  * Per-poller I/O accounting, cacheline-isolated. The old single
@@ -2902,10 +2980,10 @@ typedef struct FemuPollerCtr {
      * poller for the same reason the counters above are: this runs on every
      * command, and a shared line would bounce between pollers.
      */
-    int64_t nr_host_rd_cmds;
-    int64_t nr_host_wr_cmds;
-    int64_t nr_host_rd_bytes;
-    int64_t nr_host_wr_bytes;
+    uint64_t nr_host_rd_cmds;
+    uint64_t nr_host_wr_cmds;
+    uint64_t nr_host_rd_bytes;
+    uint64_t nr_host_wr_bytes;
     /* modelled latency of the completed commands, for the qtest trace */
     int64_t nr_model_ns;
     /* completions held back because the host's completion queue was full */
@@ -3038,7 +3116,9 @@ typedef struct FemuCtrl {
     const uint32_t  *iocs;
     uint8_t         csi;
     ZNSCtrlParams zns_params;
+    int zns_refresh_pending;
     QemuThread      ftl_thread; /* one FTL thread serving every namespace */
+    QemuEvent       ftl_start;
     bool            ftl_thread_running;
     bool            ftl_stopping;   /* asks the FTL thread to leave its loop */
     /* times the ring to a poller had no room; 0 on a correct device */
@@ -3082,17 +3162,23 @@ typedef struct FemuCtrl {
     FemuMemBudget budget;       /* takes of the running realize */
     DECLARE_BITMAP(attached_ns, NVME_MAX_NAMESPACES);
     bool        streams;
+    bool        streams_lru;
+    uint16_t    fdp_wear_scan;
     uint16_t    streams_max;
     QemuMutex   streams_lock;
+    uint64_t    stream_access;
     uint64_t    stream_generation;
     struct {
         uint32_t nsid;
         uint16_t sid;
         uint64_t tag;
+        uint64_t last_use;
     } stream_slots[32];
     uint32_t    bbssd_ns_limit;
     bool        test_ns_seed;
     bool        test_oc12_clock;
+    bool        replay_clock;
+    int64_t     replay_done;
     FemuOc12Trace *oc12_trace;
     bool        test_ns_fail;
     /* x-fuzz: no poller thread, and a system reset is a CLR */
@@ -3180,6 +3266,10 @@ typedef struct FemuCtrl {
      */
     bool        die_slow;
     uint32_t    *die_slow_pct;
+    uint32_t    die_thermal_tau_ms;
+    uint32_t    die_thermal_r;
+    uint32_t    channel_mw;
+    uint16_t    channel_hot_k;
     bool        die_stats;      /* per-LUN wait counters (query-femu dies) */
     uint64_t    unsafe_shutdowns[2];
     uint8_t     vwc;
@@ -3349,6 +3439,7 @@ typedef struct FemuCtrl {
     FemuSaveJob     *save_job;       /* femu-save-data background; BQL */
     bool            save_hold;       /* x-save-hold */
     bool            persist_active;  /* loaded; saves at unplug or exit */
+    bool            persist_incremental;
     bool            persist_ftl;     /* the file holds the bbssd FTL too */
     /* persist_file is a checkpoint: load it under a shared lock, never save */
     bool            persist_load_only;
@@ -3490,7 +3581,8 @@ typedef struct FemuCtrl {
     uint64_t        dbs_addr_hva;
     uint64_t        eis_addr_hva;
     uint64_t        dbbuf_map_len;  /* bytes mapped for each of the two above */
-    void            *poller_args;   /* what each poller thread was handed */
+    struct NvmePollerThreadArgument *poller_args;
+    uint32_t        sq_live[DIV_ROUND_UP(NVME_MAX_QS, 32)];
 
     uint8_t         femu_mode;
     uint8_t         lver; /* Coperd: OCSSD version, 0x1 -> OC1.2, 0x2 -> OC2.0 */
@@ -3516,6 +3608,14 @@ typedef struct FemuCtrl {
     uint32_t        energy_prog_nj;
     uint32_t        energy_erase_nj;
     /* thermal model (femu-thermal.c); off while thermal_tau_ms is 0 */
+    uint32_t        nand_temp_ppm_per_k;
+    uint32_t        nand_block_ppm;
+    uint32_t        suspend_floor_ns;
+    uint32_t        nand_jitter_ppm;
+    uint32_t        nand_tail_ppm;
+    uint32_t        nand_tail_pct;
+    uint32_t        nand_timing_seed;
+    uint32_t        nand_wear_ppm_per_pe;
     uint32_t        thermal_tau_ms; /* package time constant */
     uint32_t        thermal_r;      /* mK per mW, package to ambient */
     uint32_t        idle_mw;        /* power with no NAND operations */
@@ -3616,6 +3716,11 @@ typedef struct FemuCtrl {
     bool            sanitize_ns;    /* Sanitize Namespace (8Ch) */
     /* shared_ftl=on: the bbssd namespaces share the FTL of namespace 1 */
     bool            shared_ftl;
+    bool            shared_nand_bus;
+    struct NandMedia *nand_bus;
+    uint32_t        ns_channel_groups;
+    int32_t         configured_nchs;
+    int32_t         configured_luns;
     uint32_t        san_ns_target;  /* NSID being sanitized; 0 = none */
     uint64_t        sanns_genctr;   /* GENCTR of log 7Fh */
     int64_t         san_ns_start_ms;
@@ -3660,6 +3765,16 @@ typedef struct FemuCtrl {
     uint32_t        err_read_unc_ppm;  /* uncorrectable reads per million; 0 = off */
     uint32_t        err_write_fail_ppm; /* write faults per million; 0 = off */
 
+    /* Host-configured block I/O admission, shared by all pollers. */
+    struct FemuRate *rate;
+    uint32_t        rw_mbps_limit;
+    uint32_t        controller_iops_limit;
+    uint32_t        controller_mbps_limit;
+    bool            rate_per_ns;
+    uint32_t        rw_iops_limit;
+    uint32_t        write_mbps_limit;
+    uint32_t        write_iops_limit;
+
     /*
      * Optional host-link and controller-CPU models, both off by default. The
      * link is one physical resource, so transfers serialize through a
@@ -3680,9 +3795,12 @@ typedef struct FemuCtrl {
     uint64_t        fw_other_ns;
     uint32_t        fw_cores;       /* firmware cores, each serial */
     bool            fw_enabled;     /* any firmware time is charged */
-    uint64_t        fw_cpu_next_avail_time;
-    uint64_t        *fw_core_avail; /* fw_cores entries */
+    uint64_t        *fw_core_avail; /* min-heap above four cores */
     pthread_spinlock_t fw_cpu_lock;
+    /* Shared controller buffer port, independent of host DRAM speed. */
+    uint32_t        dram_mbps;
+    uint64_t        dram_next_avail_time;
+    pthread_spinlock_t dram_lock;
     /* inline encryption engine (crypto_mbps): one, shared by all queues */
     uint32_t        crypto_mbps;
     uint64_t        crypto_next_avail_time;
@@ -3699,7 +3817,9 @@ typedef struct FemuCtrl {
     /* kv_index=lsm: memtable keys, level size ratio, levels pinned in DRAM */
     uint32_t        kv_lsm_memtable_keys;
     uint32_t        kv_lsm_size_ratio;
+    bool            kv_lsm_paced;
     uint32_t        kv_lsm_pinned_levels;
+    uint32_t        kv_gc_idle_ms;
     bool            kv_pack;          /* KV: values below a page share pages */
     uint32_t        kv_max_keys;      /* KV: key limit (MNK), 0 = automatic */
 
@@ -3725,11 +3845,12 @@ typedef struct FemuCtrl {
     struct rte_ring **to_ftl;
     struct rte_ring **to_poller;
     pqueue_t        **pq;
-    bool            *should_isr;
     /* pin level in bit 0, or MSI vectors held back by INTMS */
     uint32_t        irq_status;
     /* per poller: completions waiting for space in their completion queue */
-    union cq_req_list *cpl_backlog;
+    NvmeCplBacklog *cpl_backlog;
+    unsigned long   *ic_held;     /* held vectors grouped by owner poller */
+    uint32_t        ic_words;     /* bitmap words per poller */
     bool            poller_on;
 
     FemuPollerCtr   *poller_ctr;   /* per-poller I/O accounting (1-based) */
@@ -3759,12 +3880,19 @@ typedef struct FemuCtrl {
     bool            print_log;
 
     uint8_t         multipoller_enabled;
+    bool            adaptive_batch;
+    bool            idle_backoff;
+    bool            sparse_maps;
+    bool            numa_local_memory;
+    int32_t         io_numa_node;
+    unsigned        *io_cpus;
+    unsigned        nr_io_cpus;
     uint32_t        poller_ratio;  /* queues per poller; nr_pollers = ceil(N/ratio) */
     uint32_t        nr_pollers;
     bool            hiops_inline;  /* NoSSD: complete I/O inline in the SQ sweep */
 
     /*
-     * Poller quiesce handshake. A poller sets poller_in_sweep[idx]=true (with
+     * Poller quiesce handshake. A poller sets poller_in_sweep[idx].active (with
      * a barrier) before touching queue / dbbuf shadow memory and false after.
      * nvme_clear_ctrl() clears dataplane_started, then waits until every
      * in_sweep flag is false before freeing queues / unmapping the dbbuf
@@ -3772,7 +3900,7 @@ typedef struct FemuCtrl {
      * (use-after-free segfault on guest reboot / controller reset). 1-based
      * poller indices; NULL until pollers init.
      */
-    volatile bool   *poller_in_sweep;
+    FemuSweep       *poller_in_sweep;
     /*
      * The same handshake for the FTL thread: it publishes this while it holds
      * a request, so a caller that has cleared dataplane_started can wait until
@@ -3816,14 +3944,13 @@ typedef struct FemuCtrl {
     uint32_t        test_ring_slots;
     /*
      * wrr=on: weighted round robin with an urgent class (CC.AMS 001b).
-     * The one poller owns the credits (high, medium, low) and the next-SQ
+     * The one poller owns the credits (high, medium, low) and the last-winner
      * cursor of each class; admin_busy holds off I/O grants while the
      * admin queue runs.
      */
     bool            wrr;
     uint16_t        wrr_credit[4];
     uint32_t        wrr_cursor[4];
-    bool            *wrr_tried;
     int             admin_busy;
     /* qtest only (x-stage-hold-ms): ms a poller waits inside a stage update */
     uint32_t        test_stage_hold_ms;
@@ -3904,9 +4031,31 @@ typedef struct FemuCxlNvmeOps {
 
 extern const FemuCxlNvmeOps *femu_cxl_nvme_ops;
 
+typedef struct FemuHostTotals {
+    __uint128_t rd_bytes, wr_bytes, rd_cmds, wr_cmds;
+} FemuHostTotals;
+
+/* Sum the poller shards before rounding to the reporting interface's units. */
+static inline FemuHostTotals femu_host_totals(FemuCtrl *n)
+{
+    FemuHostTotals t = { 0 };
+
+    for (uint32_t p = 1; n->poller_ctr && p <= n->nr_pollers; p++) {
+        FemuPollerCtr *c = &n->poller_ctr[p];
+
+        t.rd_cmds += qatomic_read(&c->nr_host_rd_cmds);
+        t.wr_cmds += qatomic_read(&c->nr_host_wr_cmds);
+        t.rd_bytes += qatomic_read(&c->nr_host_rd_bytes);
+        t.wr_bytes += qatomic_read(&c->nr_host_wr_bytes);
+    }
+    return t;
+}
+
 typedef struct NvmePollerThreadArgument {
     FemuCtrl        *n;
     int             index;
+    uint32_t        sq_base; /* first bit of this shard in sq_live */
+    uint32_t        sq_ids; /* lowest and highest live SQIDs, zero if empty */
 } NvmePollerThreadArgument;
 
 typedef struct NvmeDifTuple {
@@ -3992,6 +4141,12 @@ static inline NvmeNamespace *nvme_ns(FemuCtrl *n, uint32_t nsid)
     NvmeNamespace *ns = nvme_ns_allocated(n, nsid);
 
     return ns && nvme_ns_attached(n, ns) ? ns : NULL;
+}
+
+/* Return the poller that owns this I/O SQ in the strided sweep. */
+static inline int nvme_sq_poller(FemuCtrl *n, const NvmeSQueue *sq)
+{
+    return 1 + (sq->sqid - 1) % n->nr_pollers;
 }
 
 #define FEMU_MAX_INF_REQS       (65536)
@@ -4142,6 +4297,11 @@ static inline bool CSD_CP(FemuCtrl *n)
  */
 static inline int64_t femu_dev_now(FemuCtrl *n)
 {
+    if (unlikely(n->replay_clock)) {
+        int64_t done = qatomic_read(&n->replay_done);
+
+        return MAX(done, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+    }
     if (n->csd_params.pause) {
         return femu_freeze_now();
     }
@@ -4150,6 +4310,9 @@ static inline int64_t femu_dev_now(FemuCtrl *n)
 
 static inline int64_t femu_io_now(FemuCtrl *n)
 {
+    if (unlikely(n->replay_clock)) {
+        return femu_dev_now(n);
+    }
     if (n->csd_params.pause) {
         return femu_freeze_now();
     }
@@ -4164,11 +4327,15 @@ static inline int64_t femu_io_now(FemuCtrl *n)
 static inline void femu_note_cqe_time(FemuCtrl *n, NvmeRequest *req)
 {
     if (unlikely(qatomic_read(&n->iotrace_on) || n->ocp || n->stage_sets)) {
-        req->t_cqe = femu_io_now(n);
+        /* Serial replay may have advanced the next arrival after CQ DMA. */
+        req->t_cqe = unlikely(n->replay_clock) ? req->expire_time :
+                     femu_io_now(n);
     }
 }
 
 /* Deallocation-state tracking (TRIM / Write Zeroes / DULBE) from nvme-util.c */
+void nvme_store_with_metadata(NvmeNamespace *ns, uint64_t slba, uint32_t nlb,
+                              const uint8_t *data, const uint8_t *meta);
 void nvme_mark_written(NvmeNamespace *ns, uint64_t slba, uint32_t nlb);
 #define FEMU_ZERO_WRITTEN   (1u << 0)
 #define FEMU_ZERO_CLEAR_LSI (1u << 1)
@@ -4267,6 +4434,10 @@ void femu_pel_warning(FemuCtrl *n, uint8_t warning);
 void femu_pel_temp_warning(FemuCtrl *n, bool on);
 void femu_pel_wear_warning(FemuCtrl *n, uint8_t bits);
 void femu_pel_plp_warning(FemuCtrl *n, uint8_t bits);
+struct NandMedia;
+void femu_reload_nand(FemuCtrl *n, const char *file, Error **errp);
+void zns_refresh_profile(NvmeNamespace *ns);
+void femu_nand_environment(FemuCtrl *n, struct NandMedia *media);
 bool femu_thermal_check(FemuCtrl *n, Error **errp);
 void femu_thermal_start(FemuCtrl *n);
 void femu_throttle_eval(FemuCtrl *n);
@@ -4424,6 +4595,7 @@ uint16_t femu_fused_stage(FemuCtrl *n, NvmeRequest *c, NvmeRequest *w);
 int64_t femu_fused_run(FemuCtrl *n, NvmeRequest *c, bool ftl);
 NvmeRequest *femu_fused_drop(FemuCtrl *n, NvmeRequest *c);
 int femu_fused_retire(FemuCtrl *n, NvmeNamespace *ns, uint16_t status);
+void nvme_account_host_io(FemuCtrl *n, int index, const NvmeRequest *req);
 void femu_fused_account(FemuCtrl *n, int index_poller, NvmeRequest *w);
 void femu_fused_log(FemuCtrl *n, NvmeRequest *req);
 bool femu_spdm_check(FemuCtrl *n, Error **errp);
@@ -4498,7 +4670,7 @@ void femu_plp_enable(FemuCtrl *n);
 void femu_plp_restart(FemuCtrl *n);
 void femu_plp_cut(FemuCtrl *n);
 void femu_power_cut(FemuCtrl *n, bool at_cmd);
-void femu_cancel_fetched(FemuCtrl *n, NvmeRequest *req, int poller);
+void femu_cancel_fetched(FemuCtrl *n, NvmeRequest *req);
 void femu_cancel_drop_sq(FemuCtrl *n, NvmeSQueue *sq);
 void femu_cancel_retire_ns(FemuCtrl *n, NvmeNamespace *ns, uint16_t status);
 uint32_t femu_cancel_cpl_count(FemuCtrl *n);
@@ -4522,11 +4694,10 @@ void femu_pel_media_error(FemuCtrl *n, const NvmeCqe *cqe);
 uint16_t femu_pel_get_log(FemuCtrl *n, NvmeCmd *cmd, uint32_t len,
                           uint64_t off);
 void nvme_timestamp_set(FemuCtrl *n, uint64_t value, uint8_t origin);
-void nvme_inc_sq_head(NvmeSQueue *sq);
-void nvme_update_cq_head(NvmeCQueue *cq);
+uint32_t nvme_cq_read_head(NvmeCQueue *cq);
+bool nvme_cq_may_be_full(NvmeCQueue *cq);
 void nvme_update_cq_eventidx(NvmeCQueue *cq);
 uint8_t nvme_cq_full(NvmeCQueue *cq);
-uint8_t nvme_sq_empty(NvmeSQueue *sq);
 void nvme_start_dataplane(FemuCtrl *n);
 void nvme_wrr_reset(FemuCtrl *n);
 bool nvme_pause_pollers(FemuCtrl *n);
@@ -4558,15 +4729,31 @@ static inline bool nvme_dp_dtype_invalid(NvmeNamespace *ns, uint8_t dtype)
 }
 void nvme_cq_notify_now(FemuCtrl *n, NvmeCQueue *cq);
 void nvme_isr_notify_now(NvmeCQueue *cq);
+/* Hold the vector lock or pause the pollers before dropping a deadline. */
+static inline void nvme_ic_clear(FemuCtrl *n, NvmeIcVector *v)
+{
+    if (v->held) {
+        qatomic_and(&n->ic_held[v->held_word], ~BIT_MASK(v->held_bit));
+        v->held = false;
+    }
+    v->pending = 0;
+    v->urgent = false;
+}
+
 void nvme_ic_flush(FemuCtrl *n);
 void nvme_resume_pollers(FemuCtrl *n, bool was_started);
-void nvme_update_sq_tail(NvmeSQueue *sq);
 bool nvme_take_abort(NvmeSQueue *sq, uint16_t cid);
 uint32_t nvme_take_mark(NvmeSQueue *sq, uint16_t cid);
 void nvme_mark_ns_queued(FemuCtrl *n, uint32_t nsid);
 uint16_t nvme_init_sq(NvmeSQueue *sq, FemuCtrl *n, uint64_t dma_addr, uint16_t
                       sqid, uint16_t cqid, uint16_t size, enum NvmeQueueFlags
                       prio, int contig);
+void femu_rate_start(FemuCtrl *n);
+void femu_rate_stop(FemuCtrl *n);
+void femu_rate_withdraw(FemuCtrl *n, uint16_t sqid);
+void femu_rate_forget_ns(FemuCtrl *n, NvmeNamespace *ns);
+bool femu_rate_waiting(FemuCtrl *n, NvmeSQueue *sq);
+bool femu_rate_admit(FemuCtrl *n, NvmeSQueue *sq, NvmeCmd *cmd, uint64_t now);
 void nvme_drain_sq(FemuCtrl *n, NvmeSQueue *sq);
 void nvme_retire_ns_requests(FemuCtrl *n, NvmeNamespace *ns);
 void nvme_retire_ns_requests_status(FemuCtrl *n, NvmeNamespace *ns,
@@ -4598,8 +4785,8 @@ void femu_fuzz_touch(FemuCtrl *n, uint64_t addr, uint64_t len);
 void femu_fuzz_clear(FemuCtrl *n);
 MemTxResult femu_dma_rw(FemuCtrl *n, dma_addr_t addr, void *buf,
                         dma_addr_t len, bool to_host);
-MemTxResult femu_dma_set(FemuCtrl *n, dma_addr_t addr, uint8_t c,
-                         dma_addr_t len);
+uint16_t femu_dma_compare(FemuCtrl *n, dma_addr_t addr, const void *expected,
+                          dma_addr_t len);
 
 static inline MemTxResult femu_dma_read(FemuCtrl *n, dma_addr_t addr,
                                         void *buf, dma_addr_t len)
@@ -4618,29 +4805,56 @@ bool     nvme_addr_is_cmb(FemuCtrl *n, uint64_t addr, uint64_t len);
 MemTxResult nvme_addr_read(FemuCtrl *n, hwaddr addr, void *buf, int size);
 void     nvme_addr_write(FemuCtrl *n, hwaddr addr, void *buf, int size);
 
-/*
- * DSM hands its range list to whichever mode serves the namespace; bbssd frees
- * it once the ranges are applied, the others never did. Release whatever is
- * still attached when the request goes back on the free list.
- */
+/* Keep the last valid position if the shadow is outside the ring. */
+static inline void nvme_update_sq_tail(NvmeSQueue *sq)
+{
+    uint32_t pos;
+
+    if (sq->db_addr_hva) {
+        pos = qatomic_read((uint32_t *)sq->db_addr_hva);
+    } else if (sq->db_addr) {
+        if (nvme_addr_read(sq->ctrl, sq->db_addr, &pos, sizeof(pos))) {
+            return;
+        }
+    } else {
+        return;
+    }
+
+    if (pos < sq->size && pos != qatomic_read(&sq->tail)) {
+        qatomic_set(&sq->tail, pos);
+    }
+}
+
+static inline void nvme_clear_zone_changes(NvmeZoneChanges *changes)
+{
+    if (unlikely(changes->nr)) {
+        if (changes->nr > 1) {
+            g_free(changes->many);
+        }
+        changes->nr = 0;
+    }
+}
+
+static inline void nvme_req_release_dsm(NvmeRequest *req)
+{
+    if (unlikely(req->dsm_ranges)) {
+        g_free(req->dsm_ranges);
+        req->dsm_ranges = NULL;
+        req->dsm_nr_ranges = 0;
+    }
+}
+
+/* Avoid allocator calls and writes for ordinary reads and writes. */
 static inline void nvme_req_release_ranges(NvmeRequest *req)
 {
-    g_free(req->dsm_ranges);
-    req->dsm_ranges = NULL;
-    req->dsm_nr_ranges = 0;
-    g_free(req->zone_resets);
-    req->zone_resets = NULL;
-    g_free(req->zone_reset_gens);
-    req->zone_reset_gens = NULL;
-    req->nr_zone_resets = 0;
-    g_free(req->zone_finishes);
-    req->zone_finishes = NULL;
-    g_free(req->zone_finish_gens);
-    req->zone_finish_gens = NULL;
-    req->nr_zone_finishes = 0;
-    g_free(req->fdp_pids);
-    req->fdp_pids = NULL;
-    req->nr_fdp_pids = 0;
+    nvme_req_release_dsm(req);
+    nvme_clear_zone_changes(&req->zone_resets);
+    nvme_clear_zone_changes(&req->zone_finishes);
+    if (unlikely(req->fdp_pids)) {
+        g_free(req->fdp_pids);
+        req->fdp_pids = NULL;
+        req->nr_fdp_pids = 0;
+    }
 }
 
 uint16_t nvme_map_prp(QEMUSGList *qsg, QEMUIOVector *iov, uint64_t prp1,
@@ -4648,11 +4862,28 @@ uint16_t nvme_map_prp(QEMUSGList *qsg, QEMUIOVector *iov, uint64_t prp1,
 uint16_t nvme_map_sgl(QEMUSGList *qsg, QEMUIOVector *iov,
                       NvmeSglDescriptor sgl, uint32_t len, bool exact,
                       FemuCtrl *n);
-void femu_sglist_split(FemuCtrl *n, QEMUSGList *qsg, uint32_t unit);
+uint16_t femu_map_oc_vector(FemuCtrl *n, NvmeRequest *req, uint64_t prp1,
+                            uint64_t prp2, uint32_t count, uint8_t lbads);
 uint16_t dma_write_prp(FemuCtrl *n, uint8_t *ptr, uint32_t len, uint64_t
                             prp1, uint64_t prp2);
 uint16_t dma_read_prp(FemuCtrl *n, uint8_t *ptr, uint32_t len, uint64_t
                            prp1, uint64_t prp2);
+/* Synchronous block transfers borrow the device for the poller call. */
+typedef struct FemuBlockMap {
+    QEMUSGList sg;
+    ScatterGatherEntry local[2];
+} FemuBlockMap;
+
+static inline void femu_unmap_blocks(FemuBlockMap *map)
+{
+    if (map->sg.sg != map->local) {
+        qemu_sglist_destroy(&map->sg);
+    }
+}
+
+uint16_t femu_map_blocks(FemuCtrl *n, NvmeCmd *cmd, FemuBlockMap *map,
+                         uint32_t len);
+int backend_rw(FemuCtrl *n, NvmeRequest *req, FemuBlockMap *map, uint64_t off);
 uint16_t femu_map_dptr(FemuCtrl *n, NvmeCmd *cmd, QEMUSGList *qsg,
                        QEMUIOVector *iov, uint32_t len);
 uint16_t dma_write_cmd(FemuCtrl *n, NvmeCmd *cmd, uint8_t *ptr, uint32_t len);
@@ -4752,6 +4983,7 @@ bool nvme_enqueue_ns_event(FemuCtrl *n, uint8_t event_type, uint8_t event_info,
 void nvme_clear_ns_events(FemuCtrl *n, uint8_t event_type, uint8_t log_page,
                           uint32_t nsid, bool drop);
 void nvme_post_cqes_io(void *opaque);
+void femu_place_worker(FemuCtrl *n, unsigned worker);
 void *nvme_poller(void *arg);
 
 /* NVMe I/O */
@@ -4784,8 +5016,6 @@ void nvme_fdp_note_ru_time_limit(FemuCtrl *n, NvmeNamespace *ns, uint16_t rg,
                                  uint16_t ruhid);
 void nvme_fdp_record_event(FemuCtrl *n, NvmeEnduranceGroup *eg, bool host,
                            const NvmeFdpEvent *ev);
-uint64_t nvme_do_write_fdp(FemuCtrl *n, NvmeRequest *req,
-                           uint64_t slba, uint32_t nlb);
 
 void *oc20_ctrl_state_new(void);
 void femu_csd_drain_sq(FemuCtrl *n, struct NvmeSQueue *sq);
@@ -4804,6 +5034,7 @@ uint64_t bb_ftl_read_ranges(FemuCtrl *n, NvmeRequest *req);
 uint64_t bb_ftl_process_req(FemuCtrl *n, NvmeNamespace *ns, NvmeRequest *req);
 bool femu_precon_check(FemuCtrl *n, Error **errp);
 bool femu_precon_run(FemuCtrl *n, Error **errp);
+void zns_refresh_service(FemuCtrl *n);
 uint64_t zns_ftl_process_req(NvmeNamespace *ns, NvmeRequest *req);
 
 #define NVME_NSATTR_CWP 0x01
@@ -4891,7 +5122,7 @@ typedef struct FemuWearHealth {
     uint64_t    retired;        /* lines out of service */
     bool        die_failed;     /* rain_parity: a die has failed */
 } FemuWearHealth;
-void ssd_wear_health(struct ssd *ssd, FemuWearHealth *h);
+void ssd_wear_health(struct ssd *ssd, FemuWearHealth *h, bool need_spare);
 
 /* end-of-life admission and the read-only state; see ssd_eol_admit() */
 enum {

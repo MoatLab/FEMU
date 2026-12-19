@@ -103,6 +103,9 @@ void pqueue_free(pqueue_t *q);
  */
 size_t pqueue_size(pqueue_t *q);
 
+/* Drop matching entries, clearing their positions. A NULL match drops all. */
+void pqueue_remove_if(pqueue_t *q, int (*match)(void *, void *), void *arg);
+
 /**
  * insert an item into the queue.
  * @param q the queue
@@ -119,6 +122,12 @@ int pqueue_insert(pqueue_t *q, void *d);
  */
 void
 pqueue_change_priority(pqueue_t *q, pqueue_pri_t new_pri, void *d);
+
+/**
+ * Restore a queued entry after its priority improved in place.
+ * The caller supplies its current nonzero position in this heap.
+ */
+void pqueue_priority_improved(pqueue_t *q, size_t pos);
 
 /**
  * pop the highest-ranking item from the queue; its position becomes 0.

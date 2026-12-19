@@ -179,6 +179,14 @@ With `run-zns.sh` (8 channels, 4 LUNs, 2 planes, QLC) the program unit is
 pointer `page_wp`; a zone reset sets it, the zone's slot counter and the
 zone's plane cursor back to zero.
 
+The L2P table reserves eight bytes per logical page. Each entry stores
+the bitwise complement of the physical address, so an untouched page
+already represents unmapped data. Physical address zero remains valid.
+Linux can release entire host pages of the table during zone reset.
+Entries on the edges of the zone are cleared individually to preserve
+neighboring zones. `query-femu-memory` reports the reserved mapping
+size, which can exceed the resident memory in use.
+
 A flush of a full write cache uses every plane of each slot. A flush of a
 partial cache (an eviction) can stop after the first planes of a slot. The
 zone then keeps that position in `zone_wp_plane[zone]`, and its next flush
@@ -251,6 +259,11 @@ Reset and Offline also deallocate the zone's slice of the DRAM backend
 (`zns_deallocate_zone()`), so a read of a reset zone returns zeros, as the
 specification requires for Empty and Offline zones.
 
+For a Reset or Finish the poller records each affected zone together with
+its generation. The first record fits in the request. A second zone moves
+both records into an array that doubles as needed. The FTL processes the
+records in order, and completion releases the array.
+
 Zone state lives only in QEMU memory. It survives a controller reset and a
 guest reboot, and is lost when QEMU exits. `zns_ns_shutdown()`, which moves
 open and closed zones to Closed, or to Empty when they hold no data and no
@@ -265,15 +278,30 @@ an open zone is implicitly or explicitly open.
 ```text
  write to an Empty zone, or Open of an Empty zone:
    1. need an active resource      -> else Too Many Active Zones, nothing changes
-   2. at the open limit? close the oldest Implicitly Open zone
+   2. at the open limit? close the head of the Implicitly Open list
    3. need an open resource        -> else Too Many Open Zones
  write to a Closed zone: steps 2 and 3 only
 ```
 
-Only implicitly open zones are closed to make room, oldest first. If every
+Only implicitly open zones are closed to make room, oldest first by default.
+With `zns_open_lru=on` and a finite `zns_max_open`, an admitted write,
+append or explicit ZRWA flush moves its implicitly open zone to the back
+of the list. This keeps recently written streams open when new ones arrive.
+Ordering follows admission under the namespace lock. Reads and rejected
+commands leave the order unchanged. Updates and victim selection take
+constant time and use the existing list.
+
+If every
 open zone is explicitly open, the command fails with Too Many Open Zones.
 Open with Select All opens every closed zone or none: it fails up front if
 the closed zones would not fit under the open limit.
+
+The `zone-contend-open` and `zone-contend-active` tests submit two Opens
+through separate pollers with one resource left. Either command may win.
+The tests match each completion to its submission queue and command ID,
+check both zone descriptors, reset the winning zone and retry the refused
+Open on its original queue. The active-limit case keeps a written zone
+closed throughout and checks its data at the end.
 
 ## Commands
 
@@ -341,8 +369,7 @@ Report Zones (00h) and Extended Report Zones (01h, only with
 then one 64-byte descriptor per zone, followed in the extended report by
 that zone's extension. The filter field takes the states 0 to 7, plus 9 for
 zones with the Finished by Controller, Finish Recommended or Reset
-Recommended attribute; FEMU never sets those attributes, so filter 9 always
-reports none. The Partial Report bit limits the count to the descriptors
+Recommended attribute. The Partial Report bit limits the count to the descriptors
 that fit. The write pointer field is all ones for Full, Read Only and
 Offline zones and for conventional zones. The report is built under
 `zone_lock`, so it is a consistent snapshot.
@@ -416,11 +443,20 @@ Valid attribute, and needs an active resource.
 The Changed Zone List log page (BFh) lists zones whose descriptor changed
 for a reason the host did not cause. The ZNS specification excludes every
 change that follows a Zone Management Send, a write that opens or fills a
-zone, and the controller closing a zone to free a resource. In FEMU the only
-change left is the injected write fault: with `err_write_fail_ppm` set, one
-write in `1000000 / err_write_fail_ppm` completes with Write Fault and its
-zone becomes Read Only. That zone's ZSLBA is added to the list by
+zone, and the controller closing a zone to free a resource. FEMU records the following changes through
 `zns_record_changed_zone()`.
+
+- With `err_write_fail_ppm` set, one write in
+  `1000000 / err_write_fail_ppm` fails and its zone becomes Read Only.
+- `zns_fzr_sec` sets Finish Recommended after the first write ages past
+  the threshold. With `zns_frl_sec` set, the controller can finish the
+  zone once the limit expires and outstanding writes have completed.
+- `zns_rzr_sec` sets Reset Recommended on a Full zone. With `zns_rrl_sec`
+  set, the controller clears the recommendation on expiry and restarts
+  the age counter. The zone stays Full.
+
+The timers use guest time. See the [ZNS guide](../modes/zns.md) for
+examples. An injected write fault follows this notification path.
 
 ```text
  failed write --> zone Read Only --> changed_zones[] (dedup, up to 511)
@@ -498,11 +534,18 @@ puts this in context with the other modes.
 `zns_nand_media_init()` hands the timing to the shared NAND media layer
 (see [NAND timing](nand-timing.md)) with:
 
-- one latency per cell type for read, program and erase, from the
+- base read, program and erase times for each cell type from the
   `zns_flash_type` row of the built-in table in `zns/zns.h` and
   `nand/nand.h`, replaced by `zns_pg_rd_lat`, `zns_pg_wr_lat` and
   `zns_blk_er_lat` when set; MLC and PLC have no built-in row and need all
   three;
+- optional page-type read latencies with `zns_page_types=1` and extra
+  ECC read time with `zns_ecc_step_ns` for each 750 block erases, up to
+  four steps total. With ECC enabled, each `zns_ecc_retention_sec`
+  virtual seconds since the block's first program and each
+  `zns_ecc_disturb_reads` prior NAND reads of that block add one step
+  under the same cap. Both default to zero (disabled). The read counter
+  saturates at UINT32_MAX. Reset clears both histories and retains wear.
 - the array held per plane only (`NAND_CONTEND_PLANE_ONLY`) by default:
   operations on different planes of one LUN overlap, operations on one plane
   queue;
@@ -553,7 +596,7 @@ A device with 64 MiB zones of half width on an 8-channel geometry:
 | Output | What it shows | Source |
 | --- | --- | --- |
 | Zone report (Zone Management Receive) | state, write pointer, capacity and attributes of each zone | `zns_zone_mgmt_recv()` |
-| Changed Zone List (BFh) | zones taken read only by injected write faults | `zns_changed_zone_list()` |
+| Changed Zone List (BFh) | injected write faults, recommendations, controller finishes and refreshes | `zns_changed_zone_list()` |
 | SMART / Health (02h) | host data units and commands read and written, counted on the poller for every mode; Media Errors includes the injected ZNS write faults; Percentage Used counts the block erases of Zone Reset against `pe_cycles_rated`, or the rating of `zns_flash_type` | `nvme-io.c`, `zns_media_errors()`, `zns_percentage_used()` |
 | Vendor log C0h | not filled for zoned namespaces: ZNS runs no garbage collection, so there is no write amplification to report | [log pages and counters](../reference/log-pages-and-counters.md#vendor-log-page-c0h) |
 | QEMU log | the ZNS geometry, program unit, stripe unit and cache count at realize (`[FEMU] Log:` lines) | `zns_init_params()` |
@@ -572,16 +615,20 @@ math has unit tests in `hw/femu/tests/unit/test-nand-media.c`.
 
 ## Limits
 
-- No zone attribute is ever set by the controller: no Finish Recommended,
-  Reset Recommended or Finished by Controller, and ZOC is 0 (no variable
-  zone capacity, no zone active excursions).
-- The only zone change the host does not cause is the injected write fault.
-  Zones never go read only or offline because of wear.
-- No wear, retention or read disturb model, and no garbage collection.
-- Finish does not program the zone's write cache, and Close does not either.
-  A read of data that is still in a write cache costs nothing.
-- One latency per cell type: no page-type (LSB/MSB) difference and no
-  program/erase cycle effect.
+- Reset counts block erases. Wear can increase ECC read time, but
+  wear alone never makes a zone Read Only or Offline.
+- By default the controller refresh after Reset Recommended restarts
+  the descriptor timer only. With `zns_refresh_media=on` and a nonzero
+  `zns_rrl_sec`, the FTL drains the cache and models a read of each
+  programmed physical page, one erase per occupied block and one program
+  per occupied wordline. It resets read and retention history and counts
+  erases toward SMART wear. The descriptor changes at the deadline.
+  Mapped reads of the finished zone wait for its restore to complete.
+  Refresh preserves mappings and write pointers. There is no garbage
+  collection or data relocation.
+- Finish programs the remaining cached data and waits for outstanding
+  programs. Close leaves the cache in place. A read of a page that has
+  no NAND mapping incurs no NAND latency.
 - The zone geometry properties are shared by all zoned namespaces of a
   controller.
 - Zone state and data exist only in QEMU memory and are lost when QEMU

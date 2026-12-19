@@ -29,7 +29,8 @@ no effect on bbssd/zns/ocssd/csd.
 | Shadow doorbell | Publish the dbbuf eventidx one slot behind the ring position so the guest actually suppresses its SQ-tail / CQ-head doorbell MMIO (each a VM-exit). FEMU busy-polls, so it never needs the notification. |
 | Scaling | Shard the per-I/O accounting into cacheline-isolated per-poller counters (removes a shared-line ping-pong across pollers/sockets). |
 | Scaling | Decouple poller threads from queues: `poller_ratio` lets M pollers each sweep a round-robin shard of N≥M queues (default 1 = one poller per queue). |
-| NoSSD fast path | Complete zero-latency NoSSD I/O inline in the SQ sweep (`hiops_inline`, default on) instead of bouncing it through the FTL ring + priority queue; single-PRP transfers copy directly and skip the sglist allocation. |
+| NoSSD fast path | Complete zero-latency NoSSD I/O inline in the SQ sweep (`hiops_inline`, default on) instead of bouncing it through the FTL ring + priority queue. |
+| Block data mapping | NoSSD, BBSSD and ZNS use stack storage for direct PRP pairs without a CMB and for single data-block SGLs. |
 | NUMA placement | `FEMU_MBE_INTERLEAVE=<node>` binds the emulated-SSD backend buffer to a NUMA node — the device half of strict socket isolation. |
 
 ## The configuration that achieves it

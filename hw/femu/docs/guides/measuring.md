@@ -86,8 +86,9 @@ FEMU fills these SMART fields:
   host moved, rounded up.
 - `host_read_commands`, `host_write_commands`.
 - `percentage_used`: wear of the most worn namespace, from erase counts and
-  `pe_cycles_rated` (or the rating of `nand_cell_type`); 0 when neither is
-  set.
+  `pe_cycles_rated`. With no explicit rating, the NAND cell type supplies
+  the rating. Mixed `nand_tiers` sum the erase budgets of all blocks.
+  The value is zero when the device has no endurance estimate.
 - `available_spare`: the worst namespace, from `nand_bad_blocks`.
 - `media_errors`, `num_err_log_entries`, `temperature` (the `temperature`
   property), power-on hours and unsafe shutdowns.
@@ -128,6 +129,23 @@ Then, on the host:
 python3 hw/femu/scripts/femu-stat.py /tmp/femu-qmp.sock
 python3 hw/femu/scripts/femu-stat.py /tmp/femu-qmp.sock --once
 python3 hw/femu/scripts/femu-stat.py localhost:4444 --json --count 60 > stat.jsonl
+```
+
+Use `--memory` to include `query-femu-memory` in every sample. Text totals
+are per controller and count reserved bytes including lazy tables.
+The JSON view includes individual owners. Deduplicate owner IDs across
+controllers before adding their totals.
+
+On a controller started with `nand_profile`, use `--reload-nand FILE`
+to change its timing once before the first sample. The file is read
+by QEMU. Select a single controller with `--path` when several exist.
+This option changes the running emulator. A rejected profile stops
+the command. The normal sampling path remains read-only. The media
+view includes the active profile name and base array timing.
+
+```sh
+python3 hw/femu/scripts/femu-stat.py /tmp/femu-qmp.sock --once --memory \
+    --path /machine/peripheral/femu0 --reload-nand next.profile
 ```
 
 This is a BlackBox namespace after the guest wrote 200 pages in one second:
@@ -933,6 +951,26 @@ wait.
   too. A setting that has no effect (`plane_reads` with one plane) is
   accepted.
 - Off, the media gets no table and the timing is as before.
+
+### Per-die energy and temperature
+
+With `die_stats=on`, set both `die_thermal_tau_ms` and `die_thermal_r`
+above zero and supply at least one of `energy_read_nj`, `energy_prog_nj`
+and `energy_erase_nj`. A zero price contributes no energy. The same
+`query-femu` die records then include `energy-nj`, `active-power-uw`
+(energy divided by total booked array time), `temperature-mk` and
+`peak-mk`. A multi-plane booking pays once per plane. Copyback pays for
+read and program, and a second program pass pays the program price.
+
+Each die starts at the configured `temperature` in kelvin. The model
+advances one implicit Euler step per idle gap and one per booking.
+For a duration D and time constant T in ns, energy E in nJ and resistance
+R in mK/mW, the new rise in microkelvin is
+`(old_rise * T + E * R * 1000000) / (T + D)`. Idle gaps have E = 0.
+A query samples at the later of device time and the die's last booked
+end, without changing future results. The model measures independent
+dynamic heating. It excludes package idle power, leaves controller
+throttling unchanged and starts fresh with the die statistics.
 
 ## Ready and recovery time
 

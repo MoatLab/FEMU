@@ -200,6 +200,7 @@ blocks.
 | `zone-size`, `zone-capacity` | logical blocks per zone, and the writable part of a zone |
 | `max-open`, `max-active` | the zone resource limits; 0 means no limit |
 | `zone-counts` | zones that are `empty`, `implicitly-open`, `explicitly-open`, `closed`, `read-only`, `full` and `offline`, and the `total` |
+| `padding-bytes` | Cumulative unused bytes in programmed NAND pages after partial flushes. Excludes overruns and untouched planes |
 | `page-overruns` | NAND pages a write cache flush could not take, because no block of the zone had a free page. A partial flush (an eviction) pads its page, and a rewrite takes a new page, so these can use up a zone's blocks before the zone is full. The data of such a page reads back, but takes no NAND time. 0 for writes that fill each stripe |
 | `media` | the NAND bus timing: see [Media timing](#media-timing) |
 | `zones` | with `kind` `zones`: `index`, `type`, `state`, `start-lba`, `capacity`, `write-pointer`, `zrwa` and `slc` of each zone |
@@ -279,8 +280,8 @@ command members: `read-command-ns` 184, `program-command-ns` 84,
 A default `bbssd` device has no bus phases: `staged-bus` and every rule
 are false, and every time is 0. With `cmd_addr_lat=1000`, the five
 command phases and `plane-select-ns` report 1000, because they fall back
-to it. OCSSD 1.2 keeps a page time also with `oc12_channel_timing` off,
-but the bus is off, so `page-transfer-ns` reports 0.
+to it. Both Open-Channel versions report 0 for `page-transfer-ns`
+when their channel timing switch is off.
 
 The command reads `media` when it starts, under the BQL. Realize sets
 the values. Later only admin commands change them (delay emulation,
@@ -503,6 +504,7 @@ A zoned namespace with one zone written and one zone finished:
   "zone-counts": {"empty": 14, "implicitly-open": 1, "explicitly-open": 0,
                   "closed": 0, "read-only": 0, "full": 1, "offline": 0,
                   "total": 16},
+  "padding-bytes": 0,
   "page-overruns": 0,
   "media": {"staged-bus": false, "onfi-profile": false, "column-cycles": 0,
             "row-cycles": 0, "page-transfer-ns": 0,

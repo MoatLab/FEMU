@@ -21,10 +21,10 @@ FEMU implements two versions, selected by
 | --- | --- | --- |
 | Address | physical page address (PPA): channel, LUN, block, page, plane, sector | logical block address: group, parallel unit, chunk, sector |
 | Unit of erase | a block on one plane, named by a PPA | a chunk: one block on every plane of a parallel unit |
-| Write rule | none enforced | sequential within a chunk, at the chunk's write pointer |
+| Write rule | optional write-once per sector | sequential within a chunk, at the chunk's write pointer |
 | Per-unit state | sector state and out-of-band bytes | chunk descriptor: state, type, wear index, write pointer |
 | Plain NVMe Read and Write | refused | accepted (SPDK uses them) |
-| Channel transfer time | optional (`oc12_channel_timing`) | none |
+| Channel transfer time | optional (`oc12_channel_timing`) | optional (`oc20_channel_timing`) |
 | Page-type timing | yes (lower, center, upper page) | no (every access is charged as a lower page) |
 | Log page | none | chunk information, CAh |
 | Model string | `FEMU OpenChannel-SSD Controller (v1.2)` | `FEMU OpenChannel-SSD Controller (v2.0)` |
@@ -59,7 +59,7 @@ appears, and SPDK can drive it from user space.
             |  data                    |  data
             v                          v
    +---------------------------------------------+
-   | memory backend: backend_rw()  backend/dram.c|
+   | memory backend: backend_rw_vector()         |
    +---------------------------------------------+
             |  timing                  |  timing
             v                          v
@@ -140,8 +140,8 @@ Per namespace (`NvmeNamespace`):
 
 | Opcode | Kind | Handler | What it does |
 | --- | --- | --- | --- |
-| 0x92 | I/O | `oc12_read()` | vector read of up to `lmax_sec_per_rq` sectors |
-| 0x91 | I/O | `oc12_write()` | vector write; at least `lsecs_per_pg * lnum_pln` sectors |
+| 0x92 | I/O | `oc12_rw()` | vector read of up to `lmax_sec_per_rq` sectors |
+| 0x91 | I/O | `oc12_rw()` | vector write; at least `lsecs_per_pg * lnum_pln` sectors |
 | 0x90 | I/O | `oc12_erase_async()` | vector erase of the listed blocks |
 | 0x01, 0x02 | I/O | | plain Write and Read are refused with Invalid Opcode |
 | 0xE2 | admin | `oc12_identity()` | identity structure |
@@ -155,17 +155,20 @@ for 1.2 it leaves plain Read and Write out.
 
 A vector command carries either one PPA in the command or a list of PPAs in
 host memory. Read and write accept only PRP data pointers, check the list
-against the geometry and MDTS, move the out-of-band bytes, and then copy the
-data. Each PPA must pair with one sector of the data transfer; a data
-pointer that does not split into exactly one segment per address is refused
-with Invalid Field.
+against the geometry and MDTS and keep the original PPAs for timing.
+Each read checks the requested sectors individually, including the last
+entry of an unordered vector. Writes fetch optional out-of-band data once
+and update the sector metadata after a successful data transfer.
+Each PPA must pair with one sector of the data transfer. FEMU returns
+Invalid Field if the data pointer cannot be split into exactly one
+segment per address.
 
 The backend stores 1.2 data at the PPA value itself, used as a sector
-number: `start_block + (ppa << lbads)`. Because the PPA fields are padded to
+number: `backend_offset + (ppa << lbads)`. Because the PPA fields are padded to
 powers of two, this address space can be larger than the device. An address
 that lands past the end of the memory backend fails with LBA Out of Range.
 
-Other refusals: a PPA value above the namespace size fails with LBA Out of
+Other refusals: a PPA value at or above the namespace size fails with LBA Out of
 Range before the backend is reached; an LBA format with metadata (`meta`)
 makes read and write fail with Invalid Field; and an address outside the
 geometry on erase or on a bad block command fails with Invalid Field.
@@ -194,14 +197,19 @@ common handlers address the backing store with a flat LBA. An Open-Channel
 address is sparse, so these handlers would touch the wrong media or memory
 past the store.
 
-### What 1.2 does not enforce
+### Open-Channel 1.2 write rules
 
-1.2 keeps the sector state but does not act on it:
+By default a write may replace existing data. With `oc12_write_once=on`
+each sector starts blank and accepts one program per erase. A previously
+programmed sector or a duplicate PPA in a vector fails the whole write
+with Write Fault and every address marked failed. A failed transfer
+releases the reserved sectors. The controller serializes vector transfers
+and erase state changes across pollers in this mode.
 
-- A write to a sector that was already written succeeds and replaces the
-  data. Real NAND would refuse it.
-- Erase does not reset the sector states: the state update is disabled in
-  `oc12_meta_blk_set_erased()`, which returns at its first line.
+Single-plane erase clears sector state and out-of-band bytes for that
+plane of the block. Multi-plane erase clears all planes of that block.
+Neither operation fills the backing data with an erase pattern.
+
 - Reads do not check the state, so an unwritten sector returns whatever the
   backend holds.
 - Blocks marked bad in `bbtbl` can still be read; write and erase are
@@ -233,13 +241,12 @@ A 2.0 address is a logical block address split into four fields
                                * lnum_ch * lnum_lun * lnum_pln)
 ```
 
-`NUM_CHK` is computed from the namespace's block count in the LBA format
-selected by `lba_index`, before 2.0 switches the namespace to 4096-byte
-sectors. With the default `lba_index=0` (512-byte blocks), the geometry
-therefore describes 8 times the memory that `devsz_mb` provides, and valid
-addresses past the first eighth fail with LBA Out of Range. Set
-`nlbaf=5,lba_index=3` (4096-byte blocks), as `run-whitebox.sh` does, so the
-two agree.
+`NUM_CHK` counts complete chunks per parallel unit using the 4096-byte
+sectors of OC 2.0, independent of `lba_index`. Each unit receives the
+same number of chunks. The unused tail stays outside the geometry.
+The namespace must fit at least one chunk per unit. The default geometry
+requires 256 MiB. For a 64 MiB device, `lpgs_per_blk=64` fits two chunks
+per unit.
 
 The namespace reports its size as `2^(grp_len + lun_len + chk_len +
 sec_len)` sectors, the whole address space including the padding. The
@@ -297,31 +304,44 @@ and metadata size (16) the namespace reports.
    each reset             : wear_index + 1, wp = 0
 ```
 
-The rules, from `oc20_rw_check_chunk_write()` and `oc20_chunk_set_free()`:
+The rules, from `oc20_prepare_write()` and `oc20_chunk_set_free()`:
 
-- A write is split into runs, one per chunk it touches. In each run the
-  sectors must be consecutive and the first must equal the chunk's write
-  pointer. Otherwise the command fails with Out of Order Write (0x2F2).
+- A write is split into runs of consecutive sectors within each chunk.
+  For a sequential chunk the first sector must match the write pointer.
+  If a vector returns to that chunk, its next run must start where the
+  previous run ended. A mismatch fails the entire command with Out of
+  Order Write (0x2F2) before any data or pointer changes.
 - A write to a closed or offline chunk, or one that would pass the chunk's
   capacity, fails with Write Fault.
-- After the data is stored, `oc20_advance_wp_all()` moves each chunk's write
-  pointer by its run. A free chunk becomes open; a chunk whose write pointer
-  reaches `cnlb` becomes closed.
+- After the data is stored, `oc20_commit_write()` advances each sequential
+  chunk's pointer once by the total length of its runs. A free chunk
+  becomes open and a chunk whose write pointer reaches `cnlb` closes.
 - Vector erase (0x90) resets each listed chunk. Resetting a closed chunk is
   always allowed. Resetting an open chunk needs
   [`learly_reset`](../reference/properties.md#ocssd-open-channel). Resetting
   a free chunk is refused, because FEMU does not advertise multiple resets.
   When the command has a metadata pointer, FEMU writes the new descriptor of
   each chunk there.
-- A read of a sector that is not yet readable succeeds and returns zeros. A
-  sector is readable when it is below the write pointer of a closed chunk, or
-  more than `mw_cunits` (24) sectors below the write pointer of an open one.
+- A read of a sector that is not yet readable returns the namespace's
+  deallocated-block pattern, normally zeros. FEMU fills the guest buffer
+  directly in vector order and skips the backing store for that sector.
+  A sequential sector is readable below the write pointer of a closed
+  chunk or more than `mw_cunits` (24) sectors below the write pointer of
+  an open one.
   The 24-sector window models data still held in the device's write cache.
 - Random chunks (type RAN) skip the write pointer: a write run may start at
   any sector of an open random chunk, though its sectors must still be
   consecutive, and it moves neither the write pointer nor the state. Any
   sector of an open random chunk can be read. Chunks only become random
   through Set Log Page.
+
+With multiple pollers, each namespace shares 64 locks among its chunks.
+A command acquires the locks for its chunks in ascending order before
+checking their state. It holds them through data transfer and write
+pointer updates so a concurrent read, write or reset sees consistent
+state. Chunks that share a lock also wait for each other. A single
+poller needs no chunk locks. Get Log Page pauses pollers while copying
+the chunk descriptors.
 
 The minimum write size (4 sectors) is reported but not checked, so that SPDK
 works.
@@ -330,10 +350,10 @@ works.
 
 | Opcode | Kind | Handler | What it does |
 | --- | --- | --- | --- |
-| 0x92 | I/O | `oc20_rw(vector=true)` | vector read, list of up to 64 addresses |
-| 0x91 | I/O | `oc20_rw(vector=true)` | vector write |
+| 0x92 | I/O | `oc20_rw()` | vector read, list of up to 64 addresses |
+| 0x91 | I/O | `oc20_rw()` | vector write |
 | 0x90 | I/O | `oc20_erase()` | vector chunk reset |
-| 0x02, 0x01 | I/O | `oc20_rw(vector=false)` | plain Read and Write over consecutive addresses, with the same chunk rules |
+| 0x02, 0x01 | I/O | `oc20_rw()` | plain Read and Write over consecutive addresses, with the same chunk rules |
 | 0xE2 | admin | `oc20_identify()` | geometry |
 | 0x02 (Get Log Page), LID CAh | admin | `oc20_get_log()` | chunk descriptors |
 | 0xC1 | admin | `oc20_set_log()` | write chunk descriptors (FEMU extension) |
@@ -349,29 +369,45 @@ and the write pointer must suit the state (0 for FREE, below `cnlb` for
 OPEN, at most `cnlb` for CLOSED). It pauses the pollers while it copies the
 descriptors in.
 
-The 2.0 data path does not transfer the metadata buffer, even though the
-namespace reports 16 metadata bytes per sector.
+Plain and vector commands accept a separate metadata buffer of 16 bytes
+per sector, in command order. FEMU indexes this storage by dense sector
+number and charges it to media memory. A write without a metadata pointer
+stores zeros. Data-only workloads leave the zero allocation untouched.
+Reads return the same fill pattern for unreadable metadata as for data.
+Reset clears metadata for each successfully erased chunk and retains its
+descriptor output format. A failed write metadata fetch leaves data,
+metadata and write pointers unchanged.
+
+Both Open-Channel versions pass byte offsets to `backend_rw_vector()`.
+The backend checks every sector against its capacity before copying any
+data. A range error leaves the entire vector untouched. Each sector has
+its own range lock. Writes map every source before changing the backend.
+A read can deliver a prefix before a guest transfer fails.
+
+## Host I/O accounting
+
+Each successful vector read or write adds one host command and the data
+bytes of all its sectors to the controller counters used by SMART and
+query-stats. Address lists and out-of-band metadata add no data bytes.
+Failed vectors, erases and resets contribute no host transfers.
 
 ## Timing
 
 Both versions use the shared media layer (`nand_media_op()` in
 `hw/femu/nand/nand-media.c`), each with its own `NandMedia` and the LUN rule.
-Open-Channel 2.0 charges no channel time and uses flat lower-page times,
-through `oc20_chip_op()`. Open-Channel 1.2 uses per-page-type tables, through
-`oc12_media_op()`; with `oc12_channel_timing=on` the bus is staged, otherwise
-it is off. Vendor command 0xEE refreshes the times of either version
-(`oc20_refresh_timing()`, `oc12_refresh_timing()`). With 1.2 channel timing on,
-one channel lock covers a page's transfer and its chip time together, so two
-commands that reach the same channel and chip at once complete in an order the
-host would also see from one queue; before, their phases could interleave. A
-single command stream gets the same times as before. The controller keeps one
-time per chip (LUN) and, for 1.2, one per channel:
+Open-Channel 2.0 uses lower-page times by default and per-page times with
+`oc20_page_types=on`. Open-Channel 1.2 always uses page-type tables.
+Enable the staged bus with `oc12_channel_timing=on` or
+`oc20_channel_timing=on` for the corresponding version. Vendor command
+0xEE refreshes the read, program, erase and transfer times for future
+operations. Each channel lock covers the transfer and chip reservation
+together, so concurrent pollers book a consistent order.
 
-- `lun_avail[ch * num_lun + lun]` in `Oc12Ctrl` or `Oc20Ctrl`, at most 128
+- `lun_avail[ch * num_lun + lun]` holds the chip timeline for up to 128
   chips.
-- `Oc12Ctrl.ch_avail[ch]`, at most 32 channels, and the media layer's list
-  of booked read windows per channel. For 1.2 the list has no cap
-  (`policy.bus_res_unbounded`).
+- `ch_avail[ch]` holds the channel timeline for up to 32 channels. With
+  channel timing enabled the media layer also keeps a growable list of
+  reserved read windows per channel.
 
 An operation starts at the larger of "now" and the chip's busy-until time,
 adds the operation's latency, and the end becomes the new busy-until
@@ -381,9 +417,12 @@ time. Latencies come from the built-in table for
 NAND timing properties of the black-box mode (`pg_rd_lat` and the others)
 do not apply.
 
-A read or write is first grouped into buckets, one per NAND page touched, by
-`parse_ppa_list()` (1.2) or `oc20_parse_lba_list()` (2.0). Each bucket is
-then charged on its chip and channel:
+Version 1.2 uses `oc12_advance_status()` to charge consecutive entries
+on the same NAND page as a group across planes. Each run contributes
+its actual sector count when channel timing is enabled.
+Version 2.0 decodes at most 64 addresses into a local list and charges each
+run directly in `oc20_advance_status()`. The command waits for the last
+operation to finish.
 
 ```text
   write bucket:  [ channel transfer ][ program on chip ........ ]
@@ -409,13 +448,18 @@ Version differences:
   on, each bucket also pays channel time: `ch_xfer_lat` per page, or the
   `flash_type` table's transfer time when `ch_xfer_lat` is 0, scaled by the
   sectors it carries out of `lsecs_per_pg`.
-- **2.0.** A bucket is one run of addresses inside one chunk, so a command
-  that writes 16 consecutive sectors of a chunk is charged one program. Every
-  operation is charged as page type 0 (the lower page). No channel time is
-  charged.
+- **2.0.** By default a run covers consecutive entries in the same chunk
+  and pays one lower-page operation. With `oc20_page_types=on` or
+  `oc20_channel_timing=on`, crossing
+  a NAND page boundary starts another run. Each page spans
+  `secs_per_pg * num_pln` sectors. Returning to a previous chunk or page
+  after another run incurs a new operation. Transfer time scales by the
+  sectors in the run divided by `lsecs_per_pg`, rounded up to nanoseconds.
+  A full two-plane run therefore transfers two pages. Two parallel units
+  in one group share a channel. Separate groups can transfer concurrently.
 
 The time is computed on the poller when the command arrives, and stored as
-the request's `expire_time`. For 1.2 with channel timing, the channel's spin
+the request's `expire_time`. With channel timing, the channel's spin
 lock (`chnl_locks[]`) covers the bus and its LUNs; otherwise a chip's time
 is updated with a compare-and-swap. So several pollers can time commands at
 once.
@@ -438,7 +482,7 @@ How they interact:
 | `lmetasize` | out-of-band bytes per sector | ignored (16) | |
 | `lmax_sec_per_rq` | addresses per command | ignored (64) | |
 | `flash_type` | timing table | timing table | 1 to 4; others fail realize. |
-| `oc12_channel_timing`, `ch_xfer_lat` | channel time | ignored | `ch_xfer_lat` must not be negative when channel timing is on. |
+| `oc12_channel_timing`, `oc20_channel_timing`, `ch_xfer_lat` | 1.2 switch | 2.0 switch | `ch_xfer_lat` must not be negative when channel timing is on. |
 | `learly_reset` | ignored | early reset capability | |
 | `devsz_mb` | sets blocks per LUN | sets chunks per parallel unit | 1.2 needs 1 to 65535 blocks per LUN. |
 
@@ -471,7 +515,8 @@ mode does report:
   run in CI, has command-level cases for both versions. For 1.2: `oc12-opcodes`,
   `oc12-capabilities`, `oc12-small-sectors`, `oc12-ppa-timing`,
   `oc12-flash-type`, `oc12-page-count`, `oc12-transfer-cost` and the
-  `oc12-channel-*` cases for channel time. For 2.0: `oc20-vector-io`,
+  `oc12-channel-*` cases for channel time. For 2.0: `oc20-channel-timing`,
+  `oc20-vector-io`,
   `oc20-set-chunks`, `oc20-log-length`, `oc20-sgl-refused` and `oc20-fuzz`,
   a fuzzer over the command fields.
 - `oc12-trace-on` and `oc12-trace-off` pin the time of each 1.2 command
@@ -488,11 +533,7 @@ mode does report:
 ## Limits
 
 - One namespace per controller.
-- 1.2 does not enforce erase-before-write and does not reset sector state on
-  erase (see above). Its bad block table is enforced on write and erase only.
-- 2.0 does not model page types or channel transfer, and charges one page
-  time per chunk run regardless of how many pages the run covers.
-- 2.0 does not store per-sector metadata.
+- 1.2 enforces its bad block table on write and erase only.
 - The vendor admin command 0xEE can change the read, program and erase
   times of the lower and upper pages and the channel time at run time, but
   not those of the centre pages of TLC and QLC
@@ -509,12 +550,6 @@ Refusals at realize are listed in the
   `hw/femu/nand/nand.h` and `hw/femu/nand/nand.c`, then widen the
   `flash_type` checks in `nvme_check_constraints()` (`hw/femu/femu.c`) and
   `oc12_init()`.
-- **Page types or channel time in 2.0.** `oc20_advance_status()` passes page
-  type 0 and a transfer time of 0. Look up the page from the sector index
-  and pass a transfer time, as `oc12_advance_status()` does.
-- **Enforcing 1.2 write-once.** `oc12_meta_state_set_written()` already reads
-  the sector state; refuse a write when it is `OC12_SEC_WRITTEN`, and make
-  `oc12_meta_blk_set_erased()` reset the states instead of returning early.
 - **Another log page.** Add a case to `oc20_get_log()`; the generic Get Log
   Page handler offers unknown log IDs to the namespace's `get_log` hook.
 

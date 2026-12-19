@@ -55,6 +55,7 @@ or in the HMP monitor with `qom-get` and `qom-set`. Event counters are cleared b
 | `der-ratio` | `uint64` | Run time only: direct-map this fraction of pages, one of 0, 50, 75, 90, 95, 97, 98, 99, 995 (99.5%), 999 (99.9%) or 100 percent; needs der other than off and no uncached ranges, and der=memslot refuses a ratio whose unmapped gaps outnumber the free aliases |
 | `control-command` | `uint64` | Run time only: writing runs that experiment control command with control-argument before qom-set returns; reading gives the last command |
 | `control-argument` | `uint64` | Argument for the next control-command write; reading gives the last argument used, which a Get LSA control command also sets |
+| `checkpoint-save` | `string` | Write-only file name for a cold checkpoint of stopped, detached media after flush-cache |
 | `control-status` | `uint64` | Read-only result of the last control command: 0 success, 1 error, 2 a Get LSA command still queued |
 | `flush-cache` | `bool` | Write-only: true revokes direct mappings, writes dirty pages back, drops unpinned pages and waits for the modelled media time |
 | `stats-reset` | `bool` | Write-only: true copies the counters to the last-* properties, then clears the event counters |
@@ -102,6 +103,10 @@ or in the HMP monitor with `qom-get` and `qom-set`. Event counters are cleared b
 | `gc-stalls` | `uint64` | Read-only: media requests, linked NVMe and device DMA ones included, that waited for timed forced garbage collection to free a line; refreshed with media-writes; stats-reset keeps it |
 | `gc-stall-ns` | `uint64` | Read-only: total ns from the start of those requests to the end of the collection they waited for, on every LUN; stats-reset keeps it |
 | `gc-stall-max-ns` | `uint64` | Read-only: the longest of those waits in ns; one over a second warns once per device; stats-reset keeps it |
+| `qos-cxl-ns` | `uint64` | Read-only: CXL media admission queue and service time in ns |
+| `qos-nvme-ns` | `uint64` | Read-only: NVMe media admission queue and service time in ns |
+| `qos-cxl-bytes` | `uint64` | Read-only: CXL bytes charged to media-mbps |
+| `qos-nvme-bytes` | `uint64` | Read-only: NVMe bytes charged to media-mbps |
 | `dma-accesses` | `uint64` | Read-only: accesses made inside another device's MMIO handler or bottom half, typically its DMA; served without waiting, they never fill the cache and are not cache hits or misses |
 | `dma-media-ops` | `uint64` | Read-only: media operations queued for dma-accesses to uncached pages, one per run of consecutive accesses to a page within one MMIO handler or bottom half, plus one per run of writes to a page whose write-back is in progress; nobody waits for them; stays 0 with ftl=off |
 | `dma-media-time-ns` | `uint64` | Read-only: modelled media time of dma-media-ops, not part of media-time-ns; a refused program counts in media-full |
@@ -158,4 +163,5 @@ or in the HMP monitor with `qom-get` and `qom-set`. Event counters are cleared b
 | --- | --- | --- |
 | `invalidations` | `uint64` | Read-only: generation count bumped by PCI configuration writes, component register writes, every mailbox command other than a control Get LSA, and reset; each revokes all direct mappings |
 | `nvme-drops` | `uint64` | Read-only: resident pages a linked NVMe write, copy or deallocate dropped or cleaned |
+| `nvme-link-blocks` | `uint64` | Read-only: written logical blocks inherited at the last NVMe attach |
 | `log-dropped` | `uint64` | Read-only: statistics appends refused, I/O logs closed at log-limit and SPT dumps truncated |

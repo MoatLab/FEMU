@@ -87,6 +87,41 @@ geometry and timing properties are ignored.
   too; code 3 restores the medium's `read-ns`, `program-ns`, `erase-ns` and
   `channel-ns`. Codes 5 to 7 affect the NVMe side only.
 
+## Shared media bandwidth
+
+On the CXL device, `media-mbps` sets a common admission rate in decimal
+MB/s before NAND scheduling. Zero leaves the timing unchanged. With
+`media-mbps=128` a 4 KiB request takes 32 µs of admission service. Both
+interfaces use one FIFO in FTL booking order, including posted DMA.
+
+For bandwidth isolation, `media-mbps=128,media-nvme-pct=25` reserves
+32 MB/s for NVMe and 96 MB/s for CXL. These are fixed shares. Unused
+bandwidth stays reserved even when one interface is idle or detached.
+NAND channels and dies still contend after admission.
+
+Add `media-borrow=on` to let a request use an idle peer's share. In
+the example either interface can serve 4 KiB in 32 µs when both
+are idle. The peer starts its share immediately and the requester
+serves its share in queue order. A new arrival on the lending
+interface can wait for that one loan. No further loan can start
+until the lending interface has no backlog. Under contention each
+interface uses its reserved rate. Byte counters attribute the entire
+request to its source. Both endpoints must agree on borrowing for
+live migration.
+
+A CXL cache fill or write-back costs one page. Hits spend no media
+bandwidth. NVMe reads, writes, Compare, Verify and Write Zeroes cost
+their logical length. Copy charges both read and write. Flush and
+deallocation have no payload charge. Existing NVMe queue limits apply
+before this stage. The model adds virtual time without sleeping under
+the FTL lock.
+
+Read `qos-cxl-bytes` and `qos-nvme-bytes` for the charged bytes and
+`qos-cxl-ns` and `qos-nvme-ns` for cumulative queue plus service time.
+Live migration carries the remaining admission time and counters and
+requires matching rates. Cold checkpoints restore media contents with
+fresh bandwidth budgets.
+
 ## Consistency between the two views
 
 The data is consistent without any action from you:

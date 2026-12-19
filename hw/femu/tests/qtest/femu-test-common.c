@@ -35,15 +35,20 @@ void femu_queue_free(FemuCtrlState *c, FemuQueue *q)
     guest_free(c->alloc, q->cq_addr);
 }
 
-/* queue the command and ring the controller, by register or by shadow */
-void femu_submit(FemuCtrlState *c, FemuQueue *q, NvmeCmd *cmd)
+/* Stage a command without publishing the new SQ tail. */
+void femu_stage_cmd(FemuCtrlState *c, FemuQueue *q, NvmeCmd *cmd)
 {
     cmd->cid = cpu_to_le16(c->cid++);
     qtest_memwrite(c->pdev->bus->qts,
                    q->sq_addr + q->sq_tail * sizeof(NvmeCmd), cmd,
                    sizeof(*cmd));
     q->sq_tail = (q->sq_tail + 1) % FEMU_QSIZE;
+}
 
+/* Queue the command and ring the controller by register or shadow. */
+void femu_submit(FemuCtrlState *c, FemuQueue *q, NvmeCmd *cmd)
+{
+    femu_stage_cmd(c, q, cmd);
     if (c->dbs_addr && q->qid) {
         uint32_t tail = q->sq_tail;
 
@@ -268,6 +273,34 @@ void femu_create_io_queues(FemuCtrlState *c)
     cmd.cdw10 = cpu_to_le32(((FEMU_QSIZE - 1) << 16) | c->io.qid);
     cmd.cdw11 = cpu_to_le32((c->io.qid << 16) | NVME_SQ_PC);
     g_assert_cmpint(femu_admin(c, &cmd), ==, NVME_SUCCESS);
+}
+
+void femu_share_cq(FemuCtrlState *c, FemuQueue *sq2)
+{
+    NvmeCmd cmd = { 0 };
+
+    femu_queue_init(c, sq2, 2);
+
+    cmd.opcode = NVME_ADM_CMD_CREATE_SQ;
+    cmd.dptr.prp1 = cpu_to_le64(sq2->sq_addr);
+    cmd.cdw10 = cpu_to_le32(((FEMU_QSIZE - 1) << 16) | sq2->qid);
+    cmd.cdw11 = cpu_to_le32((c->io.qid << 16) | NVME_SQ_PC);
+    g_assert_cmpint(femu_admin(c, &cmd), ==, NVME_SUCCESS);
+}
+
+void femu_create_shared_io(FemuCtrlState *c, FemuQueue *sq2, uint64_t eis)
+{
+    QTestState *qts = c->pdev->bus->qts;
+    NvmeCmd cmd = { .opcode = NVME_ADM_CMD_DBBUF_CONFIG };
+
+    c->dbs_addr = guest_alloc(c->alloc, 4096);
+    qtest_memset(qts, c->dbs_addr, 0, 4096);
+    qtest_memset(qts, eis, 0, 4096);
+    cmd.dptr.prp1 = cpu_to_le64(c->dbs_addr);
+    cmd.dptr.prp2 = cpu_to_le64(eis);
+    g_assert_cmpint(femu_admin(c, &cmd), ==, NVME_SUCCESS);
+    femu_create_io_queues(c);
+    femu_share_cq(c, sq2);
 }
 
 uint16_t femu_rw(FemuCtrlState *c, uint8_t opcode, uint64_t slba,

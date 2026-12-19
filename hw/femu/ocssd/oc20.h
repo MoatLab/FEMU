@@ -8,9 +8,7 @@
 #define OC20_DID            (0x1f1f)
 #define OC20_MAGIC          ('L' << 24 | 'N' << 16 | 'V' << 8 | 'M')
 #define OC20_CMD_MAX_LBAS   (64)
-
-#define OC20_NS_LOGPAGE_CHUNK_INFO_BLK_OFFSET(ns)                             \
-    ((ns)->blk.begin + sizeof(Oc20NamespaceGeometry))
+#define OC20_META_BYTES     16
 
 #define OC20_LBA_GET_SECTR(lbaf, lba) \
     ((lba & (lbaf)->sec_mask) \
@@ -216,7 +214,7 @@ typedef struct Oc20Ctrl {
     /* NAND timing: the shared media layer, one busy-until per parallel unit */
     NandMedia media;
     uint64_t lun_avail[FEMU_MAX_NUM_CHIPS];
-    uint64_t unused_avail;
+    uint64_t ch_avail[FEMU_MAX_NUM_CHNLS];
     int num_lun;
 } Oc20Ctrl;
 
@@ -233,23 +231,17 @@ typedef struct Oc20Namespace {
     /* derived values (for convenience) */
     uint32_t chks_per_grp;
     uint32_t chks_total;
-    uint32_t secs_per_chk;
-    uint32_t secs_per_lun;
-    uint32_t secs_per_grp;
-    uint32_t secs_total;
+    uint64_t secs_per_chk;
+    uint64_t secs_per_lun;
+    uint64_t secs_per_grp;
 
     /* chunk info log page */
     uint64_t chunkinfo_size;
     Oc20CS *chunk_info;
+    bool metadata_used;
+    uint8_t (*metadata)[OC20_META_BYTES]; /* dense sector order */
+    QemuMutex *chunk_locks; /* striped by chunk for multiple pollers */
 } Oc20Namespace;
-
-typedef struct Oc20AddrBucket {
-    int  ch;
-    int  lun;
-    int  pg;
-    uint8_t page_type;
-    int  cnt;
-} Oc20AddrBucket;
 
 typedef struct NvmeRequest NvmeRequest;
 typedef struct FemuCtrl FemuCtrl;
@@ -288,7 +280,8 @@ static inline int oc20_lba_valid(FemuCtrl *n, NvmeNamespace *ns, uint64_t lba)
     Oc20IdGeo *geo = &lns->id_ctrl.geo;
     Oc20AddrF *addrf = &lns->lbaf;
 
-    return (OC20_LBA_GET_SECTR(addrf, lba) < geo->clba &&
+    return (lba < le64_to_cpu(ns->id_ns.nsze) &&
+            OC20_LBA_GET_SECTR(addrf, lba) < geo->clba &&
             OC20_LBA_GET_CHUNK(addrf, lba) < geo->num_chk &&
             OC20_LBA_GET_PUNIT(addrf, lba) < geo->num_lun &&
             OC20_LBA_GET_GROUP(addrf, lba) < geo->num_grp);

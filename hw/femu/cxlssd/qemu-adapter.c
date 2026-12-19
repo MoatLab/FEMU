@@ -11,10 +11,15 @@
 #include "system/qtest.h"
 #include "system/tcg.h"
 #include "migration/vmstate.h"
+#include "migration/misc.h"
+#include "migration/blocker.h"
+#include "migration/qemu-file-types.h"
+#include "hw/pci/msix.h"
 #include "../bbssd/ftl.h"
 #include "cache.h"
 #include "qemu-adapter.h"
 #include "../femu-props.h"
+#include "../trace.h"
 
 #include "qemu/error-report.h"
 #include "qemu/guest-random.h"
@@ -43,6 +48,10 @@ struct FemuCxlSsd {
     CXLType3Dev parent_obj;
     FemuCxlMedia media;
     MemoryRegion component_overlay;
+    MemoryRegion label_ram;
+    MemoryRegion written_ram;
+    MemoryRegion ftl_ram;
+    NotifierWithReturn ftl_setup;
     /* The bridge above the device, set while it is in adapter_live. */
     PCIDevice *port;
     /* The thread that realized the device: the main loop's. */
@@ -1026,6 +1035,7 @@ static void cxl_flush(Object *obj, bool value, Error **errp)
         goto out;
     }
     femu_cxl_der_clear(&s->direct);
+    s->stream = (FemuCxlReadStream) { 0 };
     /* Pinned pages are written back but stay resident. */
     if (!femu_cxl_cache_clear(&s->cache, femu_cxl_evict, &op) ||
         !femu_cxl_cache_clean_pinned(&s->cache, femu_cxl_evict, &op)) {
@@ -1155,11 +1165,11 @@ static void cxl_runtime_get(Object *obj, Visitor *v, const char *name,
     visit_type_uint32(v, name, &value, errp);
 }
 
-/* The FTL worker adds to this without the BQL. */
-static void cxl_dma_media_ns_get(Object *obj, Visitor *v, const char *name,
-                                 void *opaque, Error **errp)
+/* FTL producers add to these counters without the BQL. */
+static void cxl_atomic_get(Object *obj, Visitor *v, const char *name,
+                           void *opaque, Error **errp)
 {
-    uint64_t value = qatomic_read(&FEMU_CXL_SSD(obj)->media.dma_media_ns);
+    uint64_t value = qatomic_read((uint64_t *)opaque);
 
     visit_type_uint64(v, name, &value, errp);
 }
@@ -1193,12 +1203,16 @@ static void cxl_runtime_set(Object *obj, Visitor *v, const char *name,
 
             femu_cxl_der_clear(&s->direct);
             if (!femu_cxl_cache_clear(&s->cache, femu_cxl_evict, &op) ||
-                !femu_cxl_cache_clean_pinned(&s->cache, femu_cxl_evict, &op)) {
+                !femu_cxl_cache_clean_pinned(&s->cache, femu_cxl_evict, &op) ||
+                !femu_cxl_cache_rebuild(&s->cache, s->cache_pages, value)) {
+                s->cache_entries = g_hash_table_size(s->cache.entries);
+                cxl_ratio_restore(FEMU_CXL_SSD(obj), NULL);
+                if (op.ns) {
+                    femu_cxl_delay(op.ns);
+                }
                 error_setg(errp, "CXL cache cannot rebuild: a page is in use");
                 goto out;
             }
-            /* Pinned pages never left DRAM; they return without media cost. */
-            femu_cxl_cache_rebuild(&s->cache, s->cache_pages, value);
             s->cache_entries = g_hash_table_size(s->cache.entries);
             cxl_ratio_restore(FEMU_CXL_SSD(obj), errp);
             if (op.ns) {
@@ -1220,6 +1234,7 @@ static void cxl_runtime_set(Object *obj, Visitor *v, const char *name,
             s->prefetch_stride = value;
         }
     }
+    s->stream = (FemuCxlReadStream) { 0 };
 out:
     femu_cxl_leave(s);
     object_unref(obj);
@@ -1653,6 +1668,10 @@ static void cxl_set_lsa(CXLType3Dev *dev, const void *buf, uint64_t size,
     } else if (offset < FEMU_CXL_LSA_SIZE &&
                size <= FEMU_CXL_LSA_SIZE - offset) {
         memcpy(s->labels + offset, buf, size);
+        if (s->live_migration && size) {
+            memory_region_set_dirty(&FEMU_CXL_SSD(dev)->label_ram,
+                                    offset, size);
+        }
     }
 }
 
@@ -1664,11 +1683,203 @@ static bool adapter_media_enabled(FemuCxlMedia *s)
            !cxl_dev_media_disabled(&dev->parent_obj.cxl_dstate);
 }
 
+/*
+ * Cold checkpoint, version 1. Little-endian header, payload, optional LSA,
+ * little-endian written-sector map, schema-2 FTL section, SHA-256 trailer.
+ * A new device starts with cold caches and new clocks and counters.
+ */
+typedef struct CxlImageHeader {
+    uint64_t magic, size, labels, bitmap, ftl_len;
+    uint64_t channels, luns, blocks, pages, gc, high;
+    uint64_t read_ns, program_ns, erase_ns, channel_ns;
+} CxlImageHeader;
+
+static CxlImageHeader cxl_header(FemuCxlMedia *s, uint64_t size, uint64_t len)
+{
+    return (CxlImageHeader) {
+        .magic = cpu_to_le64(UINT64_C(0x014c5843554d4546)),
+        .size = cpu_to_le64(size),
+        .labels = cpu_to_le64(s->lsa_control ? FEMU_CXL_LSA_SIZE : 0),
+        .bitmap = cpu_to_le64(s->ftl ? size / 4096 : 0),
+        .ftl_len = cpu_to_le64(len),
+        .channels = cpu_to_le64(s->channels),
+        .luns = cpu_to_le64(s->luns_per_channel),
+        .blocks = cpu_to_le64(s->blocks_per_plane),
+        .pages = cpu_to_le64(s->pages_per_block),
+        .gc = cpu_to_le64(s->gc_threshold),
+        .high = cpu_to_le64(s->gc_threshold_high),
+        .read_ns = cpu_to_le64(s->read_ns),
+        .program_ns = cpu_to_le64(s->program_ns),
+        .erase_ns = cpu_to_le64(s->erase_ns),
+        .channel_ns = cpu_to_le64(s->channel_ns),
+    };
+}
+
+static bool cxl_image_write(int fd, GChecksum *sum, const void *buf,
+                            uint64_t size)
+{
+    const uint8_t *p = buf;
+
+    while (size) {
+        size_t part = MIN(size, 4 * MiB);
+
+        g_checksum_update(sum, p, part);
+        if (qemu_write_full(fd, p, part) != part) {
+            return false;
+        }
+        p += part;
+        size -= part;
+    }
+    return true;
+}
+
+static void cxl_checkpoint_save(Object *obj, const char *path, Error **errp)
+{
+    FemuCxlSsd *dev = FEMU_CXL_SSD(obj);
+    FemuCxlMedia *s = &dev->media;
+    g_autoptr(GChecksum) sum = g_checksum_new(G_CHECKSUM_SHA256);
+    g_autoptr(GByteArray) ftl = NULL;
+    g_autofree unsigned long *map = NULL;
+    CxlImageHeader h;
+    uint8_t digest[32];
+    gsize len = sizeof(digest);
+    uint64_t size;
+    int fd;
+    bool ok;
+    FEMU_CXL_LOCK_GUARD();
+
+    size = s->backend.size;
+    if (runstate_is_running() || !s->started || s->closing || s->busy ||
+        s->accesses || s->waiters || s->exclusive_waiters || s->nvme ||
+        s->cca_enabled || dev->lsa_running || s->fast_load ||
+        s->direct.ratio || g_hash_table_size(s->pages) ||
+        g_hash_table_size(s->cache.entries)) {
+        error_setg(errp, "CXL checkpoint requires a stopped VM, detached "
+                   "peer, empty cache, idle device and no CCA, direct "
+                   "ratio or fast load");
+        return;
+    }
+    if (s->ftl) {
+        QEMU_LOCK_GUARD(&s->lock);
+
+        if (s->posted_done != qatomic_read(&s->posted) ||
+            !QSIMPLEQ_EMPTY(&s->work) ||
+            ssd_persist_max_len(s->ns.ssd) > G_MAXUINT) {
+            error_setg(errp, "CXL FTL busy or too large for checkpoint");
+            return;
+        }
+        ftl = ssd_persist_save(s->ns.ssd, 0, 2);
+        map = g_malloc(size / 4096);
+        bitmap_to_le(map, s->unlinked_written, size >> BDRV_SECTOR_BITS);
+    }
+    h = cxl_header(s, size, ftl ? ftl->len : 0);
+    fd = qemu_create(path, O_WRONLY | O_EXCL | O_BINARY, 0600, errp);
+    if (fd < 0) {
+        return;
+    }
+    ok = cxl_image_write(fd, sum, &h, sizeof(h)) &&
+         cxl_image_write(fd, sum, s->backend.logical_space, size) &&
+         cxl_image_write(fd, sum, s->labels, le64_to_cpu(h.labels)) &&
+         cxl_image_write(fd, sum, map, le64_to_cpu(h.bitmap)) &&
+         (!ftl || cxl_image_write(fd, sum, ftl->data, ftl->len));
+    g_checksum_get_digest(sum, digest, &len);
+    if (!ok || qemu_write_full(fd, digest, len) != len || fsync(fd) < 0) {
+        error_setg_errno(errp, errno, "cannot write CXL checkpoint");
+        qemu_close(fd);
+        return;
+    }
+    if (qemu_close(fd) < 0) {
+        error_setg_errno(errp, errno, "cannot close CXL checkpoint");
+    }
+}
+
+/* Validate the complete image before publishing any bytes to the backend. */
+static GMappedFile *cxl_checkpoint_open(FemuCxlMedia *s, uint64_t size,
+                                        Error **errp)
+{
+    g_autoptr(GError) err = NULL;
+    g_autoptr(GMappedFile) file = NULL;
+    g_autoptr(GChecksum) sum = g_checksum_new(G_CHECKSUM_SHA256);
+    SsdPersistKey key = { .aging = true };
+    CxlImageHeader h;
+    const uint8_t *data;
+    uint8_t digest[32];
+    gsize len = sizeof(digest);
+    uint64_t total, base, ftl_len;
+
+    file = g_mapped_file_new(s->checkpoint_in, false, &err);
+    if (!file) {
+        error_setg(errp, "cannot open CXL checkpoint: %s", err->message);
+        return NULL;
+    }
+    total = g_mapped_file_get_length(file);
+    data = (const uint8_t *)g_mapped_file_get_contents(file);
+    base = sizeof(h) + size + (s->lsa_control ? FEMU_CXL_LSA_SIZE : 0);
+    if (total < base + (s->ftl ? size / 4096 : 0) + len ||
+        total > G_MAXSSIZE) {
+        error_setg(errp, "invalid CXL checkpoint length");
+        return NULL;
+    }
+    ftl_len = total - base - (s->ftl ? size / 4096 : 0) - len;
+    h = cxl_header(s, size, ftl_len);
+    if (ftl_len > G_MAXUINT || memcmp(data, &h, sizeof(h)) ||
+        (s->ftl ? (!ftl_len || ftl_len > ssd_persist_max_len(s->ns.ssd)) :
+                  ftl_len != 0)) {
+        error_setg(errp, "CXL checkpoint geometry, format or size mismatch");
+        return NULL;
+    }
+    g_checksum_update(sum, data, total - len);
+    g_checksum_get_digest(sum, digest, &len);
+    if (memcmp(data + total - len, digest, len)) {
+        error_setg(errp, "CXL checkpoint digest mismatch");
+        return NULL;
+    }
+    if (s->ftl) {
+        if (!ssd_persist_load(s->ns.ssd, data + base + size / 4096,
+                              ftl_len, &key, true, errp)) {
+            return NULL;
+        }
+        bitmap_from_le(s->unlinked_written,
+                       (const unsigned long *)(data + base),
+                       size >> BDRV_SECTOR_BITS);
+    }
+    return g_steal_pointer(&file);
+}
+
+/*
+ * Seed a device-owned RAM block before the migration thread starts.
+ * Only the FTL worker changes the standalone map, under the media lock.
+ * The image is a compression dictionary, never authoritative on its own.
+ */
+static int cxl_ftl_setup(NotifierWithReturn *notify, MigrationEvent *event,
+                         Error **errp)
+{
+    FemuCxlSsd *dev = container_of(notify, FemuCxlSsd, ftl_setup);
+    FemuCxlMedia *s = &dev->media;
+    g_autoptr(GByteArray) image = NULL;
+
+    if (event->type != MIG_EVENT_SETUP) {
+        return 0;
+    }
+    WITH_FEMU_CXL_LOCK() {
+        if (!s->started || s->closing || s->nvme || s->busy) {
+            /* A zero or previous baseline also decodes correctly. */
+            return 0;
+        }
+        QEMU_LOCK_GUARD(&s->lock);
+        image = ssd_persist_save(s->ns.ssd, 0, 2);
+    }
+    memcpy(memory_region_get_ram_ptr(&dev->ftl_ram), image->data, image->len);
+    memory_region_set_dirty(&dev->ftl_ram, 0, image->len);
+    return 0;
+}
+
 static void cxl_realize(PCIDevice *dev, Error **errp)
 {
     FemuCxlMedia *s = &FEMU_CXL_SSD(dev)->media;
     CXLType3Dev *ct3d = CXL_TYPE3(dev);
     FemuCxlPolicy policy;
+    g_autoptr(GMappedFile) image = NULL;
     MemoryRegion *mr;
     Error *local_err = NULL;
     uint64_t size;
@@ -1724,6 +1935,19 @@ static void cxl_realize(PCIDevice *dev, Error **errp)
         error_setg(errp, "prefetch value exceeds media pages");
         return;
     }
+    if (s->media_mbps && !s->ftl) {
+        error_setg(errp, "media-mbps requires ftl=on");
+        return;
+    }
+    if (s->media_nvme_pct && (!s->media_mbps || s->media_nvme_pct >= 100)) {
+        error_setg(errp, "media-nvme-pct needs media-mbps and a share "
+                   "from 1 to 99, or 0 for a common queue");
+        return;
+    }
+    if (s->media_borrow && !s->media_nvme_pct) {
+        error_setg(errp, "media-borrow needs a nonzero media-nvme-pct");
+        return;
+    }
     if (!s->cache_ways || s->cache_ways > size / 4096 ||
         (s->cache_pages && (s->cache_pages % s->cache_ways ||
                            s->cache_pages > size / 4096))) {
@@ -1750,10 +1974,24 @@ static void cxl_realize(PCIDevice *dev, Error **errp)
     if (!femu_cxl_geometry(s, size, errp)) {
         return;
     }
+    if (s->ftl_precopy && (!s->live_migration || !s->ftl)) {
+        error_setg(errp, "ftl-precopy requires live-migration and ftl");
+        return;
+    }
+    if (s->live_migration &&
+        (s->cca_enabled || (s->der && strcmp(s->der, "off")) ||
+         !pci_get_bus(dev)->parent_dev ||
+         !object_dynamic_cast(OBJECT(pci_get_bus(dev)->parent_dev),
+                              "cxl-rp"))) {
+        error_setg(errp, "live-migration needs a CXL root port, "
+                   "der=off and cca=off");
+        return;
+    }
     if (s->cca_enabled && !femu_cxl_cca_alloc(s, OBJECT(dev), errp)) {
         return;
     }
     /* before the parent: a refused FTL leaves only the CCA region to undo */
+    s->ns.size = size;
     if (s->ftl && !femu_cxl_build_ftl(s, errp)) {
         if (s->cca_enabled) {
             object_unparent(OBJECT(&s->cca.shm));
@@ -1761,13 +1999,83 @@ static void cxl_realize(PCIDevice *dev, Error **errp)
         return;
     }
     /*
+     * Device-owned metadata participates in RAM pre-copy. Little-endian
+     * bitmap words have the same byte layout as the checkpoint bitmap.
+     * Big-endian hosts keep the explicit conversion at switchover.
+     */
+    if (s->ftl_precopy) {
+        uint64_t len = ssd_persist_max_len(s->ns.ssd);
+
+        if (len > G_MAXUINT) {
+            error_setg(errp, "ftl-precopy requires an FTL below 4 GiB");
+            femu_cxl_free_ftl(s);
+            return;
+        }
+        if (!memory_region_init_ram(&FEMU_CXL_SSD(dev)->ftl_ram, OBJECT(dev),
+                                    "femu-cxl-ftl", len, errp)) {
+            femu_cxl_free_ftl(s);
+            return;
+        }
+    }
+    if (s->live_migration && s->lsa_control) {
+        MemoryRegion *labels = &FEMU_CXL_SSD(dev)->label_ram;
+
+        if (!memory_region_init_ram(labels, OBJECT(dev), "femu-cxl-labels",
+                                    FEMU_CXL_LSA_SIZE, errp)) {
+            femu_cxl_free_ftl(s);
+            return;
+        }
+        s->labels = memory_region_get_ram_ptr(labels);
+    }
+    if (s->live_migration && s->ftl && !HOST_BIG_ENDIAN) {
+        MemoryRegion *map = &FEMU_CXL_SSD(dev)->written_ram;
+
+        if (!memory_region_init_ram(map, OBJECT(dev), "femu-cxl-written",
+                                    size / 4096, errp)) {
+            femu_cxl_free_ftl(s);
+            return;
+        }
+        s->migration_map = map;
+        s->unlinked_written = memory_region_get_ram_ptr(map);
+    } else if (s->ftl) {
+        uint64_t sectors = size >> BDRV_SECTOR_BITS;
+
+        s->unlinked_written = g_try_new0(unsigned long, BITS_TO_LONGS(sectors));
+        if (!s->unlinked_written) {
+            femu_cxl_free_ftl(s);
+            if (s->cca_enabled) {
+                object_unparent(OBJECT(&s->cca.shm));
+            }
+            error_setg(errp, "cannot allocate the CXL written sector bitmap");
+            return;
+        }
+    }
+    if (s->checkpoint_in) {
+        image = cxl_checkpoint_open(s, size, errp);
+        if (!image) {
+            femu_cxl_free_ftl(s);
+            if (s->cca_enabled) {
+                object_unparent(OBJECT(&s->cca.shm));
+            }
+            return;
+        }
+    }
+    /*
      * Realize runs in the main-loop thread, at startup or for device_add.
      * Where the main loop moves to a thread of its own after startup
      * (qemu_main), its accesses keep the full model instead.
      */
     qemu_thread_get_self(&FEMU_CXL_SSD(dev)->main_loop);
-    parent_realize(dev, &local_err);
+    if (!s->live_migration) {
+        error_setg(&s->migration_blocker,
+                   "femu-cxl-ssd needs live-migration=on for migration");
+        migrate_add_blocker(&s->migration_blocker, &local_err);
+    }
+    if (!local_err) {
+        parent_realize(dev, &local_err);
+    }
     if (local_err) {
+        migrate_del_blocker(&s->migration_blocker);
         /* PCI runs no exit for a refused realize */
         femu_cxl_free_ftl(s);
         if (s->cca_enabled) {
@@ -1777,8 +2085,21 @@ static void cxl_realize(PCIDevice *dev, Error **errp)
         error_propagate(errp, local_err);
         return;
     }
-    if (s->lsa_control) {
+    if (s->live_migration) {
+        s->migration_ram = mr;
+        vmstate_register_ram(mr, DEVICE(dev));
+    }
+    if (s->lsa_control && !s->live_migration) {
         s->labels = g_malloc0(FEMU_CXL_LSA_SIZE);
+    }
+    if (image) {
+        const char *data = g_mapped_file_get_contents(image) +
+                           sizeof(CxlImageHeader);
+
+        memcpy(memory_region_get_ram_ptr(mr), data, size);
+        if (s->labels) {
+            memcpy(s->labels, data + size, FEMU_CXL_LSA_SIZE);
+        }
     }
     WITH_FEMU_CXL_LOCK() {
         femu_cxl_start(s, memory_region_get_ram_ptr(mr), size, policy);
@@ -1790,6 +2111,9 @@ static void cxl_realize(PCIDevice *dev, Error **errp)
         }
         FEMU_CXL_SSD(dev)->port = pci_get_bus(dev)->parent_dev;
         g_ptr_array_add(adapter_live, dev);
+    }
+    if (s->ftl_precopy) {
+        migration_add_notifier(&FEMU_CXL_SSD(dev)->ftl_setup, cxl_ftl_setup);
     }
     memory_region_init_io(&FEMU_CXL_SSD(dev)->component_overlay, OBJECT(dev),
                           &adapter_component_ops, ct3d, "femu-cxl-component",
@@ -1815,7 +2139,11 @@ static void cxl_media_release(FemuCxlMedia *s)
 {
     femu_cxl_der_destroy(&s->direct);
     femu_cxl_stop(s);
-    g_clear_pointer(&s->labels, g_free);
+    if (s->live_migration) {
+        s->labels = NULL;
+    } else {
+        g_clear_pointer(&s->labels, g_free);
+    }
     if (s->io_log) {
         fclose(s->io_log);
         s->io_log = NULL;
@@ -1828,6 +2156,9 @@ static void cxl_exit(PCIDevice *dev)
     FEMU_CXL_LOCK_GUARD();
 
     /* A BQL-free fault exit no longer routes here; see adapter_route_fast(). */
+    if (s->ftl_precopy) {
+        migration_remove_notifier(&FEMU_CXL_SSD(dev)->ftl_setup);
+    }
     g_ptr_array_remove(adapter_live, dev);
     femu_cxl_cca_stop(s);
     /*
@@ -1861,6 +2192,10 @@ static void cxl_exit(PCIDevice *dev)
     if (!CXL_TYPE3(dev)->cci.initialized) {
         qemu_mutex_init(&CXL_TYPE3(dev)->cci.bg.lock);
     }
+    if (s->migration_ram) {
+        vmstate_unregister_ram(s->migration_ram, DEVICE(dev));
+    }
+    migrate_del_blocker(&s->migration_blocker);
     parent_exit(dev);
     /* A linked controller keeps using the payload; it releases it. */
     if (!s->nvme) {
@@ -2489,6 +2824,7 @@ static void cxl_init(Object *obj)
     cxl_add_counter(obj, "read-hits", &s->read_hits);
     cxl_add_counter(obj, "invalidations", &s->invalidations);
     cxl_add_counter(obj, "nvme-drops", &s->nvme_drops);
+    cxl_add_counter(obj, "nvme-link-blocks", &s->nvme_link_blocks);
     cxl_add_counter(obj, "log-dropped", &s->log_dropped);
     object_property_add_bool(obj, "der-active", cxl_der_active, NULL);
     cxl_add_counter(obj, "der-remaps", &s->direct.remaps);
@@ -2517,6 +2853,7 @@ static void cxl_init(Object *obj)
     cxl_add_counter(obj, "der-emul-fetch-fills", &s->direct.emul_fetch_fills);
     cxl_add_counter(obj, "der-emul-failures", &s->direct.emul_failures);
     cxl_add_counter(obj, "der-replacements", &s->direct.replacements);
+    object_property_add_str(obj, "checkpoint-save", NULL, cxl_checkpoint_save);
     object_property_add_bool(obj, "flush-cache", NULL, cxl_flush);
     cxl_add_counter(obj, "der-probes", &s->direct.probes);
     cxl_add_counter(obj, "der-mapped", &s->direct.mapped);
@@ -2530,7 +2867,15 @@ static void cxl_init(Object *obj)
     cxl_add_counter(obj, "dma-accesses", &s->dma_accesses);
     cxl_add_counter(obj, "dma-media-ops", &s->dma_media_ops);
     object_property_add(obj, "dma-media-time-ns", "uint64",
-                        cxl_dma_media_ns_get, NULL, NULL, NULL);
+                        cxl_atomic_get, NULL, NULL, &s->dma_media_ns);
+    object_property_add(obj, "qos-cxl-ns", "uint64", cxl_atomic_get,
+                        NULL, NULL, &s->qos_ns[0]);
+    object_property_add(obj, "qos-nvme-ns", "uint64", cxl_atomic_get,
+                        NULL, NULL, &s->qos_ns[1]);
+    object_property_add(obj, "qos-cxl-bytes", "uint64", cxl_atomic_get,
+                        NULL, NULL, &s->qos_bytes[0]);
+    object_property_add(obj, "qos-nvme-bytes", "uint64", cxl_atomic_get,
+                        NULL, NULL, &s->qos_bytes[1]);
     cxl_add_counter(obj, "cache-hits", &s->cache.hits);
     cxl_add_counter(obj, "cache-misses", &s->cache.misses);
     cxl_add_counter(obj, "cache-inserts", &s->cache.inserts);
@@ -2547,12 +2892,20 @@ static void cxl_init(Object *obj)
 }
 
 static const Property cxl_props[] = {
+    DEFINE_PROP_BOOL("ftl-precopy", FemuCxlSsd, media.ftl_precopy, false),
+    DEFINE_PROP_BOOL("live-migration", FemuCxlSsd, media.live_migration, false),
+    DEFINE_PROP_STRING("checkpoint-in", FemuCxlSsd, media.checkpoint_in),
     DEFINE_PROP_UINT32("cache-pages", FemuCxlSsd, media.cache_pages, 1024),
+    DEFINE_PROP_BOOL("adaptive-prefetch", FemuCxlSsd,
+                     media.adaptive_prefetch, false),
     DEFINE_PROP_STRING("cache-policy", FemuCxlSsd, media.cache_policy),
     DEFINE_PROP_BOOL("lsa-control", FemuCxlSsd, media.lsa_control, false),
     DEFINE_PROP_STRING("log-dir", FemuCxlSsd, media.log_dir),
     DEFINE_PROP_STRING("tracefs-dir", FemuCxlSsd, media.tracefs_dir),
     DEFINE_PROP_SIZE("log-limit", FemuCxlSsd, media.log_limit, 64 * MiB),
+    DEFINE_PROP_UINT32("media-mbps", FemuCxlSsd, media.media_mbps, 0),
+    DEFINE_PROP_BOOL("media-borrow", FemuCxlSsd, media.media_borrow, false),
+    DEFINE_PROP_UINT32("media-nvme-pct", FemuCxlSsd, media.media_nvme_pct, 0),
     DEFINE_PROP_BOOL("ftl", FemuCxlSsd, media.ftl, true),
     DEFINE_PROP_BOOL("cylon-first-touch-program", FemuCxlSsd,
                      media.first_touch_program, false),
@@ -2590,9 +2943,484 @@ static const Property cxl_props[] = {
     DEFINE_PROP_BOOL("cca", FemuCxlSsd, media.cca_enabled, false),
 };
 
+/* The RAM section carries the payload, including dirty cache lines. */
+static bool cxl_migration_ready(void *opaque, Error **errp)
+{
+    FemuCxlSsd *dev = opaque;
+    FemuCxlMedia *s = &dev->media;
+    CXLType3Dev *ct = &dev->parent_obj;
+    FEMU_CXL_LOCK_GUARD();
+
+    if (!s->migration_ram || !s->started || s->closing || s->nvme ||
+        s->busy || s->accesses || s->waiters || s->exclusive_waiters ||
+        g_hash_table_size(s->pages) || s->cache.pinned || dev->lsa_running ||
+        s->fast_load || s->io_log || s->tracing) {
+        error_setg(errp, "CXL migration requires an idle, unlinked device "
+                   "without tracing or fast load");
+        return false;
+    }
+    if (ct->cci.bg.runtime || ct->cci.fw.transferring ||
+        !qemu_uuid_is_null(&ct->set_feat_info.uuid) ||
+        ct->doe_cdat.read_mbox_len || ct->doe_cdat.write_mbox_len ||
+        ct->doe_cdat.status.busy || !QTAILQ_EMPTY(&ct->error_list) ||
+        !QLIST_EMPTY(&ct->maint_list) || !QLIST_EMPTY(&ct->poison_list) ||
+        !QLIST_EMPTY(&ct->poison_list_bkp) || ct->poison_list_overflowed ||
+        !QLIST_EMPTY(&ct->scan_media_results)) {
+        error_setg(errp, "CXL management operation or error state pending");
+        return false;
+    }
+    if (!femu_cxl_drain_for_migration(s)) {
+        error_setg(errp, "timed out draining CXL worker or NAND backlog");
+        return false;
+    }
+    return true;
+}
+
+/* The parent's optional label backend is separate from volatile media. */
+static uint8_t *cxl_live_labels(FemuCxlMedia *s, uint64_t *length)
+{
+    CXLType3Dev *ct = CXL_TYPE3(s->owner);
+
+    *length = s->lsa_control ? 0 : cxl_lsa_size(ct);
+    if (!*length) {
+        return NULL;
+    }
+    return memory_region_get_ram_ptr(host_memory_backend_get_memory(ct->lsa));
+}
+
+static uint32_t cxl_live_flags(FemuCxlMedia *s)
+{
+    return s->first_touch_program | (s->free_writeback << 1) |
+           ((s->migration_map != NULL) << 2) | (s->adaptive_prefetch << 3) |
+           ((s->media_mbps != 0) << 4) | (s->media_borrow << 5) |
+           (s->ftl_precopy << 6);
+}
+
+/* One bit per 4 KiB chunk followed by changed chunks in offset order. */
+#define CXL_FTL_STEP 4096
+
+static void cxl_ftl_put(QEMUFile *f, FemuCxlMedia *s, GByteArray *image)
+{
+    FemuCxlSsd *dev = FEMU_CXL_SSD(s->owner);
+    const uint8_t *base = memory_region_get_ram_ptr(&dev->ftl_ram);
+    size_t count = DIV_ROUND_UP((uint64_t)image->len, CXL_FTL_STEP);
+    size_t bytes = DIV_ROUND_UP(count, 8);
+    size_t sent = bytes;
+    g_autofree uint8_t *bits = g_malloc0(bytes);
+
+    for (size_t i = 0; i < count; i++) {
+        size_t off = i * CXL_FTL_STEP;
+        size_t len = MIN(CXL_FTL_STEP, image->len - off);
+
+        if (memcmp(base + off, image->data + off, len)) {
+            sent += len;
+            bits[i / 8] |= 1u << (i % 8);
+        }
+    }
+    qemu_put_buffer(f, bits, bytes);
+    for (size_t i = 0; i < count; i++) {
+        size_t off = i * CXL_FTL_STEP;
+
+        if (bits[i / 8] & (1u << (i % 8))) {
+            qemu_put_buffer(f, image->data + off,
+                            MIN(CXL_FTL_STEP, image->len - off));
+        }
+    }
+    trace_femu_cxl_ftl_delta(image->len, sent);
+}
+
+static bool cxl_ftl_get(QEMUFile *f, FemuCxlMedia *s, uint8_t *buf,
+                        uint64_t len)
+{
+    FemuCxlSsd *dev = FEMU_CXL_SSD(s->owner);
+    size_t count = DIV_ROUND_UP(len, CXL_FTL_STEP);
+    size_t bytes = DIV_ROUND_UP(count, 8);
+    g_autofree uint8_t *bits = g_malloc(bytes);
+
+    if (qemu_get_buffer(f, bits, bytes) != bytes) {
+        return false;
+    }
+    memcpy(buf, memory_region_get_ram_ptr(&dev->ftl_ram), len);
+    for (size_t i = 0; i < count; i++) {
+        size_t off = i * CXL_FTL_STEP;
+        size_t take = MIN(CXL_FTL_STEP, len - off);
+
+        if ((bits[i / 8] & (1u << (i % 8))) &&
+            qemu_get_buffer(f, buf + off, take) != take) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool cxl_media_save(QEMUFile *f, void *pv, size_t size,
+                           const VMStateField *field, JSONWriter *vmdesc,
+                           Error **errp)
+{
+    FemuCxlMedia *s = pv;
+    g_autoptr(GByteArray) ftl = NULL;
+    g_autoptr(GArray) cache = NULL;
+    g_autofree unsigned long *map = NULL;
+    uint64_t bytes = s->backend.size;
+    uint64_t label_size;
+    uint8_t *labels = cxl_live_labels(s, &label_size);
+    CxlImageHeader h;
+
+    /* No access can start while the VM is stopped and the BQL held. */
+    WITH_FEMU_CXL_LOCK() {
+        if (s->ftl) {
+            QEMU_LOCK_GUARD(&s->lock);
+
+            if (!QSIMPLEQ_EMPTY(&s->work) ||
+                s->posted_done != qatomic_read(&s->posted) ||
+                ssd_persist_max_len(s->ns.ssd) > G_MAXUINT) {
+                error_setg(errp, "CXL migration needs an idle FTL with "
+                           "a state section smaller than 4 GiB");
+                return false;
+            }
+            ftl = ssd_persist_save(s->ns.ssd, 0, 2);
+            if (!s->migration_map) {
+                map = g_malloc(bytes / 4096);
+                bitmap_to_le(map, s->unlinked_written,
+                             bytes >> BDRV_SECTOR_BITS);
+            }
+        }
+        cache = femu_cxl_cache_save(&s->cache);
+    }
+    h = cxl_header(s, bytes, ftl ? ftl->len : 0);
+    qemu_put_buffer(f, (uint8_t *)&h, sizeof(h));
+    qemu_put_be64(f, label_size);
+    qemu_put_be32(f, cxl_live_flags(s));
+    qemu_put_be32(f, s->cache.policy);
+    qemu_put_be32(f, s->cache_ways);
+    if (s->adaptive_prefetch) {
+        qemu_put_be64(f, s->stream.last_plus_one);
+        qemu_put_be32(f, s->stream.step);
+        qemu_put_be32(f, s->stream.depth);
+    }
+    if (s->media_mbps) {
+        uint64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+
+        qemu_put_be32(f, s->media_mbps);
+        qemu_put_be32(f, s->media_nvme_pct);
+        for (int i = 0; i < 2; i++) {
+            qemu_put_be64(f, s->qos_ns[i]);
+            qemu_put_be64(f, s->qos_bytes[i]);
+            qemu_put_be64(f, MAX(now, s->media_ready[i]) - now);
+        }
+    }
+    qemu_put_be32(f, cache->len);
+    for (unsigned i = 0; i < cache->len; i++) {
+        qemu_put_be64(f, g_array_index(cache, uint64_t, i));
+    }
+    if (label_size) {
+        qemu_put_buffer(f, labels, label_size);
+    }
+    if (ftl) {
+        if (map) {
+            qemu_put_buffer(f, (uint8_t *)map, bytes / 4096);
+        }
+        if (s->ftl_precopy) {
+            cxl_ftl_put(f, s, ftl);
+        } else {
+            qemu_put_buffer(f, ftl->data, ftl->len);
+        }
+    }
+    return true;
+}
+
+static bool cxl_media_load(QEMUFile *f, void *pv, size_t size,
+                           const VMStateField *field, Error **errp)
+{
+    FemuCxlMedia *s = pv;
+    SsdPersistKey key = { .aging = true };
+    uint64_t bytes = s->backend.size;
+    uint64_t pages = bytes / 4096;
+    uint64_t label_size;
+    uint8_t *labels = cxl_live_labels(s, &label_size);
+    CxlImageHeader h, expected;
+    uint64_t len;
+    uint32_t ways, count;
+    uint64_t qos_ns[2], qos_bytes[2], backlog[2];
+    FemuCxlReadStream stream = { 0 };
+    FemuCxlCache cache;
+
+    if (!s->migration_ram || qemu_get_buffer(f, (uint8_t *)&h, sizeof(h)) !=
+        sizeof(h)) {
+        error_setg(errp, "CXL migration disabled or missing header");
+        return false;
+    }
+    len = le64_to_cpu(h.ftl_len);
+    expected = cxl_header(s, bytes, len);
+    if (memcmp(&h, &expected, sizeof(h)) || len > G_MAXUINT ||
+        (s->ftl ? (!len || len > ssd_persist_max_len(s->ns.ssd)) : len) ||
+        qemu_get_be64(f) != label_size ||
+        qemu_get_be32(f) != cxl_live_flags(s) ||
+        qemu_get_be32(f) != s->cache.policy) {
+        error_setg(errp, "CXL migration configuration mismatch");
+        return false;
+    }
+    ways = qemu_get_be32(f);
+    if (s->adaptive_prefetch) {
+        stream.last_plus_one = qemu_get_be64(f);
+        stream.step = qemu_get_be32(f);
+        stream.depth = qemu_get_be32(f);
+        if (stream.last_plus_one > pages || stream.step >= pages ||
+            stream.depth > s->prefetch_degree ||
+            (stream.depth && !stream.step) ||
+            (stream.step && stream.step >= stream.last_plus_one)) {
+            error_setg(errp, "invalid CXL read stream");
+            return false;
+        }
+    }
+    if (s->media_mbps) {
+        if (qemu_get_be32(f) != s->media_mbps ||
+            qemu_get_be32(f) != s->media_nvme_pct) {
+            error_setg(errp, "CXL media bandwidth configuration mismatch");
+            return false;
+        }
+        for (int i = 0; i < 2; i++) {
+            qos_ns[i] = qemu_get_be64(f);
+            qos_bytes[i] = qemu_get_be64(f);
+            backlog[i] = qemu_get_be64(f);
+            if (backlog[i] > INT64_MAX / 2) {
+                error_setg(errp, "invalid CXL media backlog");
+                return false;
+            }
+        }
+    }
+    count = qemu_get_be32(f);
+    if (!ways || ways > pages || s->cache_pages % ways ||
+        count > 2 * s->cache_pages || s->prefetch_degree > pages ||
+        s->prefetch_stride > pages || qemu_file_get_error(f)) {
+        error_setg(errp, "invalid CXL cache configuration");
+        return false;
+    }
+    femu_cxl_cache_init(&cache, s->cache_pages, ways, s->cache.policy);
+    for (uint32_t i = 0; i < count; i++) {
+        uint64_t word = qemu_get_be64(f);
+
+        if (qemu_file_get_error(f) ||
+            !femu_cxl_cache_restore(&cache, pages, word)) {
+            error_setg(errp, "invalid CXL cache record %u", i);
+            goto fail;
+        }
+    }
+    if (label_size && qemu_get_buffer(f, labels, label_size) != label_size) {
+        error_setg(errp, "short CXL label section");
+        goto fail;
+    }
+    if (s->ftl) {
+        g_autofree unsigned long *map = NULL;
+        g_autofree uint8_t *buf = g_try_malloc(len);
+
+        if (!s->migration_map) {
+            map = g_try_malloc(pages);
+            if (!map || qemu_get_buffer(f, (uint8_t *)map, pages) != pages) {
+                error_setg(errp, "cannot read CXL written sectors");
+                goto fail;
+            }
+        }
+        if (!buf || (s->ftl_precopy ? !cxl_ftl_get(f, s, buf, len) :
+                     qemu_get_buffer(f, buf, len) != len)) {
+            error_setg(errp, "cannot read CXL FTL state");
+            goto fail;
+        }
+        QEMU_LOCK_GUARD(&s->lock);
+        if (!ssd_persist_load(s->ns.ssd, buf, len, &key, true, errp)) {
+            goto fail;
+        }
+        if (map) {
+            bitmap_from_le(s->unlinked_written, map, bytes >> BDRV_SECTOR_BITS);
+        }
+        if (s->media_mbps) {
+            uint64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+
+            for (int i = 0; i < 2; i++) {
+                s->media_ready[i] = now + backlog[i];
+                qatomic_set(&s->qos_ns[i], qos_ns[i]);
+                qatomic_set(&s->qos_bytes[i], qos_bytes[i]);
+            }
+        }
+        s->ftl_gc_stalls = s->gc_stalls;
+        s->ftl_gc_stall_ns = s->gc_stall_ns;
+        s->ftl_gc_stall_max_ns = s->gc_stall_max_ns;
+    }
+    femu_cxl_cache_destroy(&s->cache);
+    s->cache = cache;
+    s->stream = stream;
+    s->cache_ways = ways;
+    s->cache_entries = g_hash_table_size(cache.entries);
+    return true;
+fail:
+    femu_cxl_cache_destroy(&cache);
+    return false;
+}
+
+static const VMStateInfo cxl_media_info = {
+    .name = "femu-cxl-media",
+    .save = cxl_media_save,
+    .load = cxl_media_load,
+};
+
+/* Records already contain CXL wire bytes, including timestamp and handle. */
+static bool cxl_events_save(QEMUFile *f, void *pv, size_t size,
+                            const VMStateField *field, JSONWriter *vmdesc,
+                            Error **errp)
+{
+    CXLEventLog *log = container_of(pv, CXLEventLog, events);
+    CXLEvent *e;
+
+    QSIMPLEQ_FOREACH(e, &log->events, node) {
+        qemu_put_byte(f, 1);
+        qemu_put_buffer(f, (uint8_t *)&e->data, sizeof(e->data));
+    }
+    qemu_put_byte(f, 0);
+    return true;
+}
+
+static bool cxl_events_load(QEMUFile *f, void *pv, size_t size,
+                            const VMStateField *field, Error **errp)
+{
+    CXLEventLog *log = container_of(pv, CXLEventLog, events);
+    CXLEvent *e;
+    int count = 0;
+    int tag;
+
+    while ((e = QSIMPLEQ_FIRST(&log->events))) {
+        QSIMPLEQ_REMOVE_HEAD(&log->events, node);
+        g_free(e);
+    }
+    while ((tag = qemu_get_byte(f))) {
+        /* Match the CXL event model's eight-record limit. */
+        if (tag != 1 || ++count > 8) {
+            error_setg(errp, "invalid CXL event log");
+            return false;
+        }
+        e = g_new0(CXLEvent, 1);
+        if (qemu_get_buffer(f, (uint8_t *)&e->data, sizeof(e->data)) !=
+            sizeof(e->data)) {
+            g_free(e);
+            error_setg(errp, "short CXL event record");
+            return false;
+        }
+        QSIMPLEQ_INSERT_TAIL(&log->events, e, node);
+    }
+    return true;
+}
+
+static const VMStateInfo cxl_events_info = {
+    .name = "femu-cxl-events",
+    .load = cxl_events_load,
+    .save = cxl_events_save,
+};
+
+static const VMStateDescription cxl_event_state = {
+    .name = "femu-cxl-event",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT16(next_handle, CXLEventLog),
+        VMSTATE_UINT16(overflow_err_count, CXLEventLog),
+        VMSTATE_UINT64(first_overflow_timestamp, CXLEventLog),
+        VMSTATE_UINT64(last_overflow_timestamp, CXLEventLog),
+        VMSTATE_BOOL(irq_enabled, CXLEventLog),
+        VMSTATE_INT32_EQUAL(irq_vec, CXLEventLog),
+        VMSTATE_SINGLE(events, CXLEventLog, 1, cxl_events_info,
+                       typeof_field(CXLEventLog, events)),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+/* These packed attributes are the byte strings returned by the mailbox. */
+#define CXL_FEATURE_BYTES(member) \
+    VMSTATE_BUFFER_UNSAFE(member, CXLType3Dev, 1, \
+                          sizeof_field(CXLType3Dev, member))
+
+static const VMStateDescription cxl_type3_state = {
+    .name = "femu-cxl-type3",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_PCI_DEVICE(parent_obj, CXLType3Dev),
+        VMSTATE_MSIX(parent_obj, CXLType3Dev),
+        VMSTATE_STRUCT(parent_obj.exp.aer_log, CXLType3Dev, 1,
+                       vmstate_pcie_aer_log, PCIEAERLog),
+        VMSTATE_UINT64_EQUAL(sn, CXLType3Dev),
+        VMSTATE_BOOL(scan_media_hasrun, CXLType3Dev),
+        CXL_FEATURE_BYTES(alert_config),
+        CXL_FEATURE_BYTES(soft_ppr_attrs),
+        CXL_FEATURE_BYTES(hard_ppr_attrs),
+        CXL_FEATURE_BYTES(patrol_scrub_attrs),
+        CXL_FEATURE_BYTES(ecs_attrs),
+        CXL_FEATURE_BYTES(cacheline_sparing_attrs),
+        CXL_FEATURE_BYTES(row_sparing_attrs),
+        CXL_FEATURE_BYTES(bank_sparing_attrs),
+        CXL_FEATURE_BYTES(rank_sparing_attrs),
+        VMSTATE_UINT32_ARRAY(cxl_cstate.crb.cache_mem_registers, CXLType3Dev,
+                             CXL2_COMPONENT_CM_REGION_SIZE / 4),
+        VMSTATE_BUFFER(cxl_dstate.dev_reg_state, CXLType3Dev),
+        VMSTATE_BUFFER(cxl_dstate.mbox_reg_state, CXLType3Dev),
+        VMSTATE_UINT64(cxl_dstate.event_status, CXLType3Dev),
+        VMSTATE_UINT64(cxl_dstate.memdev_status, CXLType3Dev),
+        VMSTATE_BOOL(cxl_dstate.timestamp.set, CXLType3Dev),
+        VMSTATE_UINT64(cxl_dstate.timestamp.last_set, CXLType3Dev),
+        VMSTATE_UINT64(cxl_dstate.timestamp.host_set, CXLType3Dev),
+        VMSTATE_STRUCT_ARRAY(cxl_dstate.event_logs, CXLType3Dev,
+                             CXL_EVENT_TYPE_MAX, 1, cxl_event_state,
+                             CXLEventLog),
+        VMSTATE_BOOL(doe_cdat.ctrl.intr, CXLType3Dev),
+        VMSTATE_BOOL(doe_cdat.status.intr, CXLType3Dev),
+        VMSTATE_BOOL(doe_cdat.status.error, CXLType3Dev),
+        VMSTATE_UINT16(cci.bg.opcode, CXLType3Dev),
+        VMSTATE_UINT16(cci.bg.complete_pct, CXLType3Dev),
+        VMSTATE_UINT16(cci.bg.ret_code, CXLType3Dev),
+        VMSTATE_BOOL(cci.bg.aborted, CXLType3Dev),
+        VMSTATE_UINT8(cci.fw.active_slot, CXLType3Dev),
+        VMSTATE_UINT8(cci.fw.staged_slot, CXLType3Dev),
+        VMSTATE_BOOL_ARRAY(cci.fw.slot, CXLType3Dev, 4),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+#undef CXL_FEATURE_BYTES
+
 static const VMStateDescription cxl_vmstate = {
     .name = TYPE_FEMU_CXL_SSD,
-    .unmigratable = true,
+    .version_id = 2,
+    .minimum_version_id = 2,
+    .pre_save_errp = cxl_migration_ready,
+    .fields = (const VMStateField[]) {
+        VMSTATE_STRUCT(parent_obj, FemuCxlSsd, 1, cxl_type3_state, CXLType3Dev),
+        VMSTATE_UINT32_EQUAL(media.cache_pages, FemuCxlSsd),
+        VMSTATE_UINT32(media.prefetch_degree, FemuCxlSsd),
+        VMSTATE_UINT32(media.prefetch_stride, FemuCxlSsd),
+        VMSTATE_UINT64(media.read_hits, FemuCxlSsd),
+        VMSTATE_UINT64(media.read_misses, FemuCxlSsd),
+        VMSTATE_UINT64(media.write_hits, FemuCxlSsd),
+        VMSTATE_UINT64(media.write_misses, FemuCxlSsd),
+        VMSTATE_UINT64(media.prefetch_inserts, FemuCxlSsd),
+        VMSTATE_UINT64(media.media_reads, FemuCxlSsd),
+        VMSTATE_UINT64(media.media_writes, FemuCxlSsd),
+        VMSTATE_UINT64(media.media_full, FemuCxlSsd),
+        VMSTATE_UINT64(media.media_ns, FemuCxlSsd),
+        VMSTATE_UINT64(media.gc_stalls, FemuCxlSsd),
+        VMSTATE_UINT64(media.gc_stall_ns, FemuCxlSsd),
+        VMSTATE_UINT64(media.gc_stall_max_ns, FemuCxlSsd),
+        VMSTATE_UINT64(media.dma_accesses, FemuCxlSsd),
+        VMSTATE_UINT64(media.dma_media_ops, FemuCxlSsd),
+        VMSTATE_UINT64(media.dma_media_ns, FemuCxlSsd),
+        VMSTATE_UINT64(media.control_command, FemuCxlSsd),
+        VMSTATE_UINT64(media.control_argument, FemuCxlSsd),
+        VMSTATE_UINT64(media.control_status, FemuCxlSsd),
+        VMSTATE_UINT64_ARRAY(media.snapshot, FemuCxlSsd, 8),
+        VMSTATE_SINGLE(media, FemuCxlSsd, 1, cxl_media_info, FemuCxlMedia),
+        VMSTATE_UINT64(media.cache.hits, FemuCxlSsd),
+        VMSTATE_UINT64(media.cache.misses, FemuCxlSsd),
+        VMSTATE_UINT64(media.cache.inserts, FemuCxlSsd),
+        VMSTATE_UINT64(media.cache.evictions, FemuCxlSsd),
+        VMSTATE_END_OF_LIST()
+    }
 };
 
 static void cxl_class_init(ObjectClass *oc, const void *data)
@@ -2683,6 +3511,34 @@ static bool cxl_nvme_prepare(FemuCtrl *n, Error **errp)
     return true;
 }
 
+/*
+ * Transfer the written ranges while the pollers are stopped and the CXL
+ * lock excludes stores. A larger destination LBA is written if any of its
+ * sectors was written. A smaller destination inherits the whole source LBA.
+ */
+static void cxl_written_copy(unsigned long *dst, unsigned dst_shift,
+                             const unsigned long *src, unsigned src_shift,
+                             uint64_t bytes)
+{
+    uint64_t count = bytes >> src_shift;
+    uint64_t first, end;
+
+    if (src_shift == dst_shift) {
+        bitmap_copy(dst, src, count);
+        return;
+    }
+    bitmap_zero(dst, bytes >> dst_shift);
+    for (first = find_first_bit(src, count); first < count;
+         first = find_next_bit(src, count, end)) {
+        uint64_t start = (first << src_shift) >> dst_shift;
+        uint64_t last;
+
+        end = find_next_zero_bit(src, count, first);
+        last = ((end << src_shift) - 1) >> dst_shift;
+        bitmap_set(dst, start, last - start + 1);
+    }
+}
+
 static void cxl_nvme_attach(FemuCtrl *n, NvmeNamespace *ns)
 {
     FemuCxlMedia *s = &FEMU_CXL_SSD(n->cxl_dev)->media;
@@ -2691,11 +3547,9 @@ static void cxl_nvme_attach(FemuCtrl *n, NvmeNamespace *ns)
     s->nvme_ns = ns;
     n->cxl_done = &s->nvme_done;
     n->cxl_media = s;
-    /* The bitmap cannot tell which pages earlier CXL traffic wrote. */
-    if (s->entries || s->dma_accesses || s->direct.mapped ||
-        s->direct.ratio) {
-        femu_cxl_nvme_mark(s, 0, s->backend.size);
-    }
+    cxl_written_copy(ns->util, ns->lbaf.lbads, s->unlinked_written,
+                     BDRV_SECTOR_BITS, ns->ns_blks << ns->lbaf.lbads);
+    s->nvme_link_blocks = bitmap_count_one(ns->util, ns->ns_blks);
 }
 
 /* The controller's threads are stopped; it may never have attached. */
@@ -2707,6 +3561,12 @@ static void cxl_nvme_detach(FemuCtrl *n)
 
     if (s->nvme != n) {
         return;
+    }
+    if (s->nvme_ns && !s->closing) {
+        NvmeNamespace *ns = s->nvme_ns;
+
+        cxl_written_copy(s->unlinked_written, BDRV_SECTOR_BITS, ns->util,
+                         ns->lbaf.lbads, ns->ns_blks << ns->lbaf.lbads);
     }
     if (s->nvme_owns_ftl) {
         /* The device went away first and left its FTL to this controller. */

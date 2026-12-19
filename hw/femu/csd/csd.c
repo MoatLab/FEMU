@@ -2,9 +2,10 @@
 #include "qapi/error.h"
 #include "qemu/error-report.h"
 #include "csd-int.h"
-#include "../bbssd/ftl.h"
+#include "../bbssd/ftl-internal.h"
 
 static void *csd_worker(void *opaque);
+static void csd_dequeue_locked(FemuCsdState *csd, FemuCsdJob *job);
 static void csd_job_free_locked(FemuCsdJob *job);
 
 static void csd_check_size(void)
@@ -57,6 +58,7 @@ static void csd_program_unload(FemuCsdProgram *program)
 
 static void csd_program_destroy(FemuCsdProgram *program)
 {
+    g_clear_pointer(&program->waiting, g_sequence_free);
     csd_program_unload(program);
     g_free(program->loaded);
     g_free(program->data);
@@ -221,6 +223,7 @@ static void csd_init(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
     qemu_mutex_init(&csd->lock);
     csd->n = n;
     qemu_cond_init(&csd->job_cond);
+    csd->ready = g_sequence_new(NULL);
     QTAILQ_INIT(&csd->pending);
     QTAILQ_INIT(&csd->running);
     QSLIST_INIT(&csd->dead);
@@ -281,11 +284,12 @@ static void csd_exit(FemuCtrl *n)
     while (!QTAILQ_EMPTY(&csd->pending)) {
         FemuCsdJob *job = QTAILQ_FIRST(&csd->pending);
 
-        QTAILQ_REMOVE(&csd->pending, job, entry);
+        csd_dequeue_locked(csd, job);
         csd_job_free_locked(job);
     }
     qemu_mutex_unlock(&csd->lock);
 
+    g_sequence_free(csd->ready);
     g_hash_table_destroy(csd->afdms);
     g_hash_table_destroy(csd->programs);
     g_hash_table_destroy(csd->groups);
@@ -382,48 +386,6 @@ static uint16_t csd_parse_program(FemuCsdProgram *program, const char **path,
     symbol_len = strnlen(*symbol, program->size - path_len - 1);
     if (symbol_len == 0 || path_len + symbol_len + 2 > program->size) {
         return NVME_INVALID_FIELD | NVME_DNR;
-    }
-
-    return NVME_SUCCESS;
-}
-
-/*
- * Look up the mapping state in the FTL of the namespace the command names.
- * n->ssd is whichever namespace initialized its mode first, so on a device that
- * mixes CSD with another FTL mode it is not this namespace's FTL.
- */
-static uint16_t csd_check_nvm_ftl_range(NvmeNamespace *ns, uint64_t slba,
-                                        uint64_t nlb, uint64_t *mapped_pages)
-{
-    struct ssd *ssd = ns->ssd;
-    struct ssdparams *spp;
-    uint64_t start_lpn;
-    uint64_t end_lpn;
-
-    if (!ssd || !ssd->maptbl) {
-        return NVME_INTERNAL_DEV_ERROR | NVME_DNR;
-    }
-
-    spp = &ssd->sp;
-    if (spp->secs_per_pg <= 0 || spp->tt_pgs == 0 || nlb == 0) {
-        return NVME_INTERNAL_DEV_ERROR | NVME_DNR;
-    }
-
-    start_lpn = slba / spp->secs_per_pg;
-    if (slba > UINT64_MAX - nlb + 1) {
-        return NVME_LBA_RANGE | NVME_DNR;
-    }
-
-    end_lpn = (slba + nlb - 1) / spp->secs_per_pg;
-    if (end_lpn >= spp->tt_pgs) {
-        return NVME_LBA_RANGE | NVME_DNR;
-    }
-
-    *mapped_pages = 0;
-    for (uint64_t lpn = start_lpn; lpn <= end_lpn; lpn++) {
-        if (ssd_lpn_mapped(ssd, lpn)) {
-            (*mapped_pages)++;
-        }
     }
 
     return NVME_SUCCESS;
@@ -952,7 +914,7 @@ static void csd_finish_locked(FemuCsdState *csd, FemuCsdJob *job,
     }
 
     if (job->reserved_end) {
-        /* a known runtime took its unit in arrival order at submission */
+        /* A known runtime booked a unit before host execution. */
         req->expire_time = job->reserved_end;
     } else if (!status) {
         /*
@@ -970,6 +932,7 @@ static void csd_finish_locked(FemuCsdState *csd, FemuCsdJob *job,
             req->expire_time = csd_hold_cu_locked(csd, job->arrival, runtime);
         }
     }
+    req->expire_time = MAX(req->expire_time, job->bandwidth_end);
     req->reqlat = req->expire_time - job->arrival;
 
     /*
@@ -985,17 +948,57 @@ static void csd_finish_locked(FemuCsdState *csd, FemuCsdJob *job,
     }
 }
 
-/* the first pending job whose program is not running, or NULL */
+static gint csd_job_cmp(gconstpointer a, gconstpointer b, gpointer opaque)
+{
+    const FemuCsdJob *x = a, *y = b;
+
+    if (x->priority_delta != y->priority_delta) {
+        return y->priority_delta - x->priority_delta;
+    }
+    if (x->deadline != y->deadline) {
+        return x->deadline < y->deadline ? -1 : 1;
+    }
+    return (x->enqueue_id > y->enqueue_id) - (x->enqueue_id < y->enqueue_id);
+}
+
 static FemuCsdJob *csd_next_job_locked(FemuCsdState *csd)
 {
-    FemuCsdJob *job;
+    return g_sequence_is_empty(csd->ready) ? NULL :
+           g_sequence_get(g_sequence_get_begin_iter(csd->ready));
+}
 
-    QTAILQ_FOREACH(job, &csd->pending, entry) {
-        if (!job->req || !job->program->busy) {
-            return job;
-        }
+/* Only the best job of each idle program competes for a compute unit. */
+static void csd_refresh_ready_locked(FemuCsdState *csd, FemuCsdProgram *program)
+{
+    FemuCsdJob *head = NULL;
+
+    if (!program->busy && !g_sequence_is_empty(program->waiting)) {
+        head = g_sequence_get(g_sequence_get_begin_iter(program->waiting));
     }
-    return NULL;
+    if (program->ready_iter) {
+        if (g_sequence_get(program->ready_iter) == head) {
+            return;
+        }
+        g_sequence_remove(program->ready_iter);
+        program->ready_iter = NULL;
+    }
+    if (head) {
+        program->ready_iter = g_sequence_insert_sorted(csd->ready, head,
+                                                       csd_job_cmp, NULL);
+        qemu_cond_signal(&csd->job_cond);
+    }
+}
+
+/* Remove an admitted job, including one cancelled before dispatch. */
+static void csd_dequeue_locked(FemuCsdState *csd, FemuCsdJob *job)
+{
+    g_sequence_remove(job->waiting_iter);
+    job->waiting_iter = NULL;
+    csd_refresh_ready_locked(csd, job->program);
+    QTAILQ_REMOVE(&csd->pending, job, entry);
+    if (job->runtime && !job->reserved_end) {
+        csd->deferred_holds--;
+    }
 }
 
 /*
@@ -1028,14 +1031,18 @@ static void *csd_worker(void *opaque)
             qemu_cond_wait(&csd->job_cond, &csd->lock);
             continue;
         }
-        QTAILQ_REMOVE(&csd->pending, job, entry);
+        job->program->busy = job->req != NULL;
+        csd_dequeue_locked(csd, job);
         if (!job->req) {
             csd_job_free_locked(job);
             continue;
         }
 
+        if (job->runtime && !job->reserved_end) {
+            job->reserved_end = csd_hold_cu_locked(csd, job->arrival,
+                                                   job->runtime);
+        }
         QTAILQ_INSERT_TAIL(&csd->running, job, entry);
-        job->program->busy = true;
         qemu_mutex_unlock(&csd->lock);
 
         /*
@@ -1065,8 +1072,7 @@ static void *csd_worker(void *opaque)
             csd_cp_job_commit_locked(csd, job);
         }
         job->program->busy = false;
-        /* the next run of this program may be waiting for this one */
-        qemu_cond_broadcast(&csd->job_cond);
+        csd_refresh_ready_locked(csd, job->program);
         if (job->req) {
             csd_finish_locked(csd, job, status, result, host_ns);
         }
@@ -1097,17 +1103,27 @@ void csd_exec_defer(FemuCtrl *n, NvmeRequest *req, int poller)
 {
     FemuCsdState *csd = csd_state(n);
     FemuCsdJob *job = req->opaque;
+    FemuCsdProgram *program = job->program;
 
     req->opaque = NULL;
     job->poller = poller;
     qemu_mutex_lock(&csd->lock);
+    if (!job->deadline) {
+        job->deadline = INT64_MAX;
+    }
+    if (!program->waiting) {
+        program->waiting = g_sequence_new(NULL);
+    }
+    job->enqueue_id = ++csd->enqueue_id;
+    job->waiting_iter = g_sequence_insert_sorted(program->waiting, job,
+                                                 csd_job_cmp, NULL);
     QTAILQ_INSERT_TAIL(&csd->pending, job, entry);
-    qemu_cond_signal(&csd->job_cond);
+    csd_refresh_ready_locked(csd, program);
     qemu_mutex_unlock(&csd->lock);
 }
 
 /*
- * A submission queue is about to be freed with the dataplane paused. Forget
+ * Freeing one SQ or all of them (sq == NULL), with pollers paused. Forget
  * its requests held by Execute jobs, so a program that returns later does not
  * complete into freed memory; the caller then drains the rings, which covers
  * any completion posted before this.
@@ -1123,17 +1139,41 @@ void femu_csd_drain_sq(FemuCtrl *n, NvmeSQueue *sq)
 
     qemu_mutex_lock(&csd->lock);
     QTAILQ_FOREACH_SAFE(job, &csd->pending, entry, next) {
-        if (job->req && job->req->sq == sq) {
-            QTAILQ_REMOVE(&csd->pending, job, entry);
+        if (job->req && (!sq || job->req->sq == sq)) {
+            csd_dequeue_locked(csd, job);
             csd_job_free_locked(job);
         }
     }
     QTAILQ_FOREACH(job, &csd->running, entry) {
-        if (job->req && job->req->sq == sq) {
+        if (job->req && (!sq || job->req->sq == sq)) {
             job->req = NULL;
         }
     }
     qemu_mutex_unlock(&csd->lock);
+}
+
+/* Snapshot the policy so Set QoS and Delete never invalidate queued work. */
+static void csd_group_charge(FemuCsdGroup *group, FemuCsdJob *job,
+                             int64_t arrival)
+{
+    job->priority_delta = group->prio - 5;
+    if ((group->qos_flags & 2) && group->deadline) {
+        job->deadline = MIN(arrival, INT64_MAX - group->deadline) +
+                        group->deadline;
+    }
+    if ((group->qos_flags & 1) && group->bandwidth) {
+        uint64_t bytes = 0;
+        int64_t duration;
+
+        /* At most 32768 ranges of UINT32_MAX bytes, in decimal MB/s. */
+        for (int i = 0; i < job->args.numr; i++) {
+            bytes += job->args.mr_len[i];
+        }
+        duration = DIV_ROUND_UP(bytes * 1000, group->bandwidth);
+        group->bandwidth_end = MIN(MAX(arrival, group->bandwidth_end),
+                                   INT64_MAX - duration) + duration;
+        job->bandwidth_end = group->bandwidth_end;
+    }
 }
 
 /*
@@ -1149,6 +1189,7 @@ static uint16_t csd_exec(FemuCtrl *n, NvmeCmd *cmd, NvmeRequest *req)
     uint32_t numr = le32_to_cpu(exec->numr);
     uint32_t dlen = le32_to_cpu(exec->dlen);
     uint32_t group_id = exec->group;
+    FemuCsdGroup *group;
     uint64_t runtime = le32_to_cpu(exec->runtime);
     FemuCsdProgram *program;
     FemuCsdMrs *mrs;
@@ -1185,8 +1226,8 @@ static uint16_t csd_exec(FemuCtrl *n, NvmeCmd *cmd, NvmeRequest *req)
     job = g_new0(FemuCsdJob, 1);
     qemu_mutex_lock(&csd->lock);
     program = csd_get_program_locked(csd, pind);
-    if (!program || !program->active ||
-        (group_id != 0 && !csd_get_group_locked(csd, group_id))) {
+    group = csd_get_group_locked(csd, group_id);
+    if (!program || !program->active || (group_id && !group)) {
         status = NVME_INVALID_FIELD | NVME_DNR;
         goto fail;
     }
@@ -1211,12 +1252,21 @@ static uint16_t csd_exec(FemuCtrl *n, NvmeCmd *cmd, NvmeRequest *req)
         goto fail;
     }
     program->refs++;
+    if (group) {
+        csd_group_charge(group, job, req->expire_time);
+    }
     /*
-     * A known runtime takes its compute unit now, in arrival order, so the
-     * order the host happens to finish programs in does not change it.
+     * With QoS, reserve in dispatch order so a queued lower-priority
+     * job cannot take the next modeled unit before its turn. Include
+     * ungrouped work and drain all such reservations after group deletion.
      */
     if (runtime) {
-        job->reserved_end = csd_hold_cu_locked(csd, req->expire_time, runtime);
+        if (csd->deferred_holds || g_hash_table_size(csd->groups)) {
+            csd->deferred_holds++;
+        } else {
+            job->reserved_end = csd_hold_cu_locked(csd, req->expire_time,
+                                                   runtime);
+        }
     }
     qemu_mutex_unlock(&csd->lock);
 
@@ -1277,11 +1327,15 @@ static uint16_t csd_create_group(FemuCtrl *n, NvmeCmd *cmd, NvmeRequest *req)
     group->deadline = le32_to_cpu(create->deadline);
 
     qemu_mutex_lock(&csd->lock);
-    id = csd->next_group_id++;
-    if (id == 0) {
-        csd->next_group_id = 1;
-        id = csd->next_group_id++;
+    if (g_hash_table_size(csd->groups) == UINT8_MAX) {
+        qemu_mutex_unlock(&csd->lock);
+        g_free(group);
+        return NVME_INVALID_FIELD | NVME_DNR;
     }
+    do {
+        id = csd->next_group_id;
+        csd->next_group_id = id == UINT8_MAX ? 1 : id + 1;
+    } while (csd_get_group_locked(csd, id));
     group->id = id;
     g_hash_table_insert(csd->groups, GUINT_TO_POINTER(id), group);
     qemu_mutex_unlock(&csd->lock);
@@ -1449,64 +1503,55 @@ static uint16_t csd_write_afdm(FemuCtrl *n, NvmeCmd *cmd, NvmeRequest *req)
     return NVME_SUCCESS;
 }
 
-static uint16_t csd_nvm_to_afdm(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
-                                NvmeRequest *req)
+/*
+ * The FTL thread owns mapping lookups and NAND reservations. Hold the
+ * allocation stable through the read and publish bytes only on success.
+ */
+uint64_t csd_ftl_nvm_to_afdm(FemuCtrl *n, NvmeRequest *req)
 {
+    NvmeNamespace *ns = req->ns;
+    const NvmeCsdNvmToAfdmCmd *copy = (const void *)&req->cmd;
     FemuCsdState *csd = csd_state(n);
-    NvmeCsdNvmToAfdmCmd *copy = (NvmeCsdNvmToAfdmCmd *)cmd;
-    const uint8_t lba_index = NVME_ID_NS_FLBAS_INDEX(ns->id_ns.flbas);
-    const uint8_t data_shift = ns->id_ns.lbaf[lba_index].lbads;
-    uint32_t id = le32_to_cpu(copy->id);
     uint64_t offset = le64_to_cpu(copy->offset);
-    uint64_t slba = le64_to_cpu(copy->slba);
-    uint64_t nlb = le16_to_cpu(copy->nlb) + 1;
-    uint64_t size = nlb << data_shift;
-    /*
-     * Address the backend within this namespace's slice, as the NVM read/write
-     * path does. Without the shift a CSD namespace packed after another one
-     * would copy from the earlier namespace's data instead of its own.
-     */
-    uint64_t nvm_offset = ns->backend_offset + (slba << data_shift);
-    uint64_t mapped_pages;
+    uint64_t size = (uint64_t)req->nlb << ns->lbaf.lbads;
+    uint64_t src = ns->backend_offset + (req->slba << ns->lbaf.lbads);
     FemuCsdAfdm *afdm;
-    uint16_t status;
+    uint64_t lat;
 
-    /*
-     * Bound the copy by this namespace's slice rather than the whole backend:
-     * the LBA test already limits it to the namespace, and checking the slice
-     * keeps a range that passes here from reaching another namespace's data.
-     */
-    if (slba > le64_to_cpu(ns->id_ns.nsze) ||
-        nlb > le64_to_cpu(ns->id_ns.nsze) - slba ||
-        size > ns->size || nvm_offset > ns->backend_offset + ns->size - size) {
+    QEMU_LOCK_GUARD(&csd->lock);
+    afdm = csd_get_afdm_locked(csd, le32_to_cpu(copy->id));
+    req->status = csd_check_afdm_range(afdm, offset, size);
+    if (req->status) {
+        return 0;
+    }
+    lat = ssd_read(ns->ssd, req);
+    if (req->status == NVME_SUCCESS) {
+        backend_lock_range(n->mbe, src, size);
+        memcpy(afdm->data + offset, (uint8_t *)n->mbe->logical_space + src,
+               size);
+        backend_unlock_range(n->mbe, src, size);
+        req->cqe.n.result = cpu_to_le32(size);
+    }
+    return lat;
+}
+
+static uint16_t csd_prepare_copy(NvmeNamespace *ns, NvmeCmd *cmd,
+                                 NvmeRequest *req)
+{
+    const NvmeCsdNvmToAfdmCmd *copy = (const void *)cmd;
+    uint64_t slba = le64_to_cpu(copy->slba);
+    uint32_t nlb = le16_to_cpu(copy->nlb) + 1;
+    uint64_t limit = MIN(le64_to_cpu(ns->id_ns.nsze),
+                         ns->size >> ns->lbaf.lbads);
+
+    if (!ns->ssd || !ns->ssd->maptbl) {
+        return NVME_INTERNAL_DEV_ERROR | NVME_DNR;
+    }
+    if (slba >= limit || nlb > limit - slba) {
         return NVME_LBA_RANGE | NVME_DNR;
     }
-
-    status = csd_check_nvm_ftl_range(ns, slba, nlb, &mapped_pages);
-    if (status) {
-        return status;
-    }
-
-    qemu_mutex_lock(&csd->lock);
-    afdm = csd_get_afdm_locked(csd, id);
-    status = csd_check_afdm_range(afdm, offset, size);
-    if (!status) {
-        backend_lock_range(n->mbe, nvm_offset, size);
-        memcpy(afdm->data + offset,
-               (uint8_t *)n->mbe->logical_space + nvm_offset, size);
-        backend_unlock_range(n->mbe, nvm_offset, size);
-    }
-    qemu_mutex_unlock(&csd->lock);
-
-    if (status) {
-        return status;
-    }
-
-    req->cqe.n.result = size;
-    if (mapped_pages && ns->ssd) {
-        req->reqlat += ns->ssd->sp.pg_rd_lat;
-        req->expire_time += ns->ssd->sp.pg_rd_lat;
-    }
+    req->slba = slba;
+    req->nlb = nlb;
     return NVME_SUCCESS;
 }
 
@@ -1556,7 +1601,7 @@ static uint16_t csd_io_cmd(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
     case NVME_CMD_CSD_DEALLOC_AFDM:
         return csd_dealloc_afdm(n, cmd);
     case NVME_CMD_CSD_NVM_TO_AFDM:
-        return csd_nvm_to_afdm(n, ns, cmd, req);
+        return csd_prepare_copy(ns, cmd, req);
     case NVME_CMD_CSD_EXEC:
         return csd_exec(n, cmd, req);
     case NVME_CMD_CSD_READ_AFDM:

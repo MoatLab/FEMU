@@ -244,6 +244,189 @@ void femu_test_cxl_bg_unplug(void *obj, void *data,
     qtest_quit(qts);
 }
 
+static void cxl_wait_migration(QTestState *qts, const char *want)
+{
+    int64_t deadline = g_get_monotonic_time() + 30 * G_USEC_PER_SEC;
+
+    for (;;) {
+        QDict *rsp = qtest_qmp_assert_success_ref(qts,
+            "{'execute':'query-migrate'}");
+        const char *status = qdict_get_try_str(rsp, "status");
+        bool done = !g_strcmp0(status, want);
+
+        if (!g_strcmp0(status, "failed")) {
+            g_error("migration failed: %s", qdict_get_str(rsp, "error-desc"));
+        }
+        qobject_unref(rsp);
+        if (done) {
+            return;
+        }
+        g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+        g_usleep(1000);
+    }
+}
+
+void femu_test_cxl_migrate(void *obj, void *data, QGuestAllocator *alloc)
+{
+    bool incremental = data && !strcmp(data, "incremental");
+    bool flat = data && !incremental;
+    g_autofree char *dir = g_dir_make_tmp("femu-cxl-migrate-XXXXXX", NULL);
+    g_autofree char *uri = g_strdup_printf("unix:%s/socket", dir);
+    g_autofree char *args = g_strdup_printf(FEMU_CXL_MACHINE
+        "%s-device femu-cxl-ssd,id=ssd,bus=rp0,volatile-memdev=mem,"
+        "live-migration=on,cache-pages=16,%s%s",
+        flat ? "" :
+        "-object memory-backend-ram,id=labels,size=1M ",
+        incremental ? "ftl-precopy=on," : "",
+        flat ? "ftl=off,cache-policy=clock,lsa-control=on,"
+               "adaptive-prefetch=on,prefetch-degree=3" :
+               "ftl=on,cache-policy=s3-fifo,lsa=labels,media-mbps=1000,"
+               "media-nvme-pct=25,media-borrow=on");
+    QTestState *src = qtest_init(args);
+    QTestState *dst = qtest_initf("%s -incoming defer", args);
+    uint64_t hits;
+    uint64_t writes;
+    uint64_t admitted;
+    uint64_t mbox = 0x90010000 + CXL_MAILBOX_REGISTERS_OFFSET;
+    uint64_t payload = mbox + CXL_MAILBOX_REGISTERS_SIZE;
+
+    QDict *status = qtest_qmp_assert_success_ref(src,
+        "{'execute':'query-status'}");
+
+    g_assert_true(qdict_get_bool(status, "running"));
+    qobject_unref(status);
+    femu_cxl_decode(src);
+    femu_cxl_config(src, 53, 0x18, 0x90010000);
+    femu_cxl_config(src, 53, 0x1c, 0);
+    qtest_qmp_assert_success(src, "{'execute':'cxl-inject-general-media-event',"
+        "'arguments':{'path':'/machine/peripheral/ssd','log':'informational',"
+        "'flags':0,'dpa':4096,'descriptor':0,'type':0,'transaction-type':0,"
+        "'sub-type':0}}");
+    if (!flat) {
+        qtest_writeq(src, payload, 0);
+        qtest_writeb(src, payload + 8, 42);
+        qtest_writeq(src, mbox + A_CXL_DEV_MAILBOX_CMD, (9ULL << 16) | 0x4103);
+        qtest_writel(src, mbox + A_CXL_DEV_MAILBOX_CTRL, 1);
+    }
+    qtest_writeq(src, payload, 0xabcdef);
+    for (int i = 0; i < 40; i++) {
+        qtest_writeq(src, FEMU_CXL_WINDOW + i * 4096, 0x11220000 + i);
+    }
+    qtest_qmp_assert_success(dst, "{'execute':'migrate-incoming',"
+                             "'arguments':{'uri':%s}}", uri);
+    qtest_qmp_assert_success(src, "{'execute':'migrate-set-capabilities',"
+        "'arguments':{'capabilities':[{'capability':'pause-before-switchover',"
+        "'state':true}]}}");
+    qtest_qmp_assert_success(src, "{'execute':'migrate',"
+                             "'arguments':{'uri':%s}}", uri);
+    cxl_wait_migration(src, "pre-switchover");
+    if (flat) {
+        /* Train a read stride across the migration boundary. */
+        qtest_readq(src, FEMU_CXL_WINDOW + 33 * 4096);
+        qtest_readq(src, FEMU_CXL_WINDOW + 36 * 4096);
+        /* Internal labels use RAM pre-copy. Dirty a page after the pass. */
+        qtest_writeq(src, payload, 4096);
+        qtest_writew(src, payload + 8, 0x5a00);
+        qtest_writeq(src, mbox + A_CXL_DEV_MAILBOX_CMD, (10ULL << 16) | 0x4103);
+        qtest_writel(src, mbox + A_CXL_DEV_MAILBOX_CTRL, 1);
+        qtest_writeq(src, payload, 0xabcdef);
+    }
+    qtest_writeq(src, FEMU_CXL_WINDOW + 39 * 4096, 0xdeadbeef);
+    hits = femu_cxl_stat(src, "read-hits");
+    admitted = femu_cxl_stat(src, "qos-cxl-bytes");
+    writes = femu_cxl_stat(src, "media-writes");
+    if (!flat) {
+        g_assert_cmpuint(writes, >, 0);
+    }
+    qtest_qmp_assert_success(src, "{'execute':'migrate-continue',"
+                             "'arguments':{'state':'pre-switchover'}}");
+    cxl_wait_migration(src, "completed");
+    cxl_wait_migration(dst, "completed");
+    status = qtest_qmp_assert_success_ref(dst, "{'execute':'query-status'}");
+    g_assert_true(qdict_get_bool(status, "running"));
+    qobject_unref(status);
+    g_assert_cmphex(qtest_readq(dst, payload), ==, 0xabcdef);
+    if (!flat) {
+        qtest_writeq(dst, payload, 1ULL << 32);
+        qtest_writeq(dst, mbox + A_CXL_DEV_MAILBOX_CMD, (8ULL << 16) | 0x4102);
+        qtest_writel(dst, mbox + A_CXL_DEV_MAILBOX_CTRL, 1);
+        g_assert_cmpuint(qtest_readb(dst, payload), ==, 42);
+    }
+    /* Get Event Records from the informational log. */
+    qtest_writeq(dst, payload, 0);
+    qtest_writeq(dst, mbox + A_CXL_DEV_MAILBOX_CMD, (1ULL << 16) | 0x0100);
+    qtest_writel(dst, mbox + A_CXL_DEV_MAILBOX_CTRL, 1);
+    g_assert_cmphex(qtest_readq(dst, mbox + A_CXL_DEV_MAILBOX_STS) >> 32,
+                    ==, 0);
+    g_assert_cmpuint(qtest_readw(dst, payload + 20), ==, 1);
+    g_assert_cmphex(qtest_readl(dst, FEMU_CXL_REGS + A_CXL_HDM_DECODER0_CTRL)
+                    & 0x400, ==, 0x400);
+    g_assert_cmphex(qtest_readq(dst, FEMU_CXL_WINDOW + 39 * 4096), ==,
+                    0xdeadbeef);
+    g_assert_cmpuint(femu_cxl_stat(dst, "read-hits"), ==, hits + 1);
+    g_assert_cmpuint(femu_cxl_stat(dst, "qos-cxl-bytes"), ==, admitted);
+    g_assert_cmpuint(femu_cxl_stat(dst, "media-writes"), ==, writes);
+    if (flat) {
+        /* The hit at page 39 sustained the stride. Miss 42 predicts 45, 48. */
+        qtest_readq(dst, FEMU_CXL_WINDOW + 42 * 4096);
+        g_assert_cmpuint(femu_cxl_stat(dst, "prefetch-inserts"), ==, 2);
+    }
+    g_assert_cmphex(qtest_readq(dst, FEMU_CXL_WINDOW), ==, 0x11220000);
+    qtest_writeq(dst, FEMU_CXL_WINDOW, 0x77);
+    qtest_qmp_assert_success(dst, "{'execute':'qom-set','arguments':{"
+                             "'path':'/machine/peripheral/ssd',"
+                             "'property':'flush-cache','value':true}}");
+    g_assert_cmphex(qtest_readq(dst, FEMU_CXL_WINDOW), ==, 0x77);
+    if (!flat) {
+        g_assert_cmpuint(femu_cxl_stat(dst, "media-writes"), ==, writes + 17);
+    }
+    if (flat) {
+        /*
+         * A two-byte label read also flushes the cache and clears counters.
+         * Check byte one after the cache assertions. Byte zero is status.
+         */
+        qtest_writeq(dst, payload, (2ULL << 32) | 4096);
+        qtest_writeq(dst, mbox + A_CXL_DEV_MAILBOX_CMD, (8ULL << 16) | 0x4102);
+        qtest_writel(dst, mbox + A_CXL_DEV_MAILBOX_CTRL, 1);
+        g_assert_cmpuint(qtest_readb(dst, payload + 1), ==, 0x5a);
+    }
+    qtest_quit(dst);
+    qtest_quit(src);
+    rmdir(dir);
+}
+
+void femu_test_cxl_checkpoint(void *obj, void *data, QGuestAllocator *alloc)
+{
+    g_autofree char *dir = g_dir_make_tmp("femu-cxl-state-XXXXXX", NULL);
+    g_autofree char *path = g_build_filename(dir, "image", NULL);
+    const char *args = FEMU_CXL_MACHINE
+        "-device femu-cxl-ssd,id=ssd,bus=rp0,volatile-memdev=mem,ftl=on";
+    g_autofree char *restore = g_strdup_printf("%s,checkpoint-in=%s",
+                                               args, path);
+    QTestState *qts = qtest_init(args);
+
+    femu_cxl_decode(qts);
+    qtest_writeq(qts, FEMU_CXL_WINDOW + 4096, 0x123456789abcdef0ULL);
+    qtest_qmp_assert_success(qts, "{'execute':'stop'}");
+    qtest_qmp_assert_success(qts, "{'execute':'qom-set','arguments':{"
+                             "'path':'/machine/peripheral/ssd',"
+                             "'property':'flush-cache','value':true}}");
+    qtest_qmp_assert_success(qts, "{'execute':'qom-set','arguments':{"
+                             "'path':'/machine/peripheral/ssd',"
+                             "'property':'checkpoint-save','value':%s}}",
+                             path);
+    qtest_quit(qts);
+
+    qts = qtest_init(restore);
+    femu_cxl_decode(qts);
+    g_assert_cmphex(qtest_readq(qts, FEMU_CXL_WINDOW + 4096), ==,
+                    0x123456789abcdef0ULL);
+    g_assert_cmphex(qtest_readq(qts, FEMU_CXL_WINDOW), ==, 0);
+    qtest_quit(qts);
+    unlink(path);
+    rmdir(dir);
+}
+
 void femu_test_cxl_window(void *obj, void *data,
                           QGuestAllocator *alloc)
 {
@@ -1989,6 +2172,33 @@ void femu_test_cxl_gc_wait(void *obj, void *data,
     g_assert_cmpuint(stalled, >, 0);
     g_assert_cmpuint(bound, >, 0);
     g_assert_cmpuint(femu_cxl_stat(qts, "media-full"), ==, 0);
+    qtest_quit(qts);
+}
+
+void femu_test_cxl_adaptive(void *obj, void *data, QGuestAllocator *alloc)
+{
+    QTestState *qts = qtest_init(FEMU_CXL_MACHINE
+        "-device femu-cxl-ssd,id=ssd,bus=rp0,volatile-memdev=mem,"
+        "adaptive-prefetch=on,prefetch-degree=3,cache-pages=16,cache-ways=1");
+
+    femu_cxl_decode(qts);
+    qtest_readq(qts, FEMU_CXL_WINDOW);
+    qtest_readq(qts, FEMU_CXL_WINDOW + 3 * 4096);
+    qtest_readq(qts, FEMU_CXL_WINDOW + 3 * 4096 + 8);
+    g_assert_cmpuint(femu_cxl_stat(qts, "prefetch-inserts"), ==, 0);
+    qtest_readq(qts, FEMU_CXL_WINDOW + 6 * 4096);
+    g_assert_cmpuint(femu_cxl_stat(qts, "prefetch-inserts"), ==, 1);
+    qtest_readq(qts, FEMU_CXL_WINDOW + 9 * 4096);
+    g_assert_cmpuint(femu_cxl_stat(qts, "read-hits"), ==, 2);
+    qtest_readq(qts, FEMU_CXL_WINDOW + 12 * 4096);
+    g_assert_cmpuint(femu_cxl_stat(qts, "prefetch-inserts"), ==, 4);
+    /* Break the stride, then traverse a single direct-mapped set. */
+    qtest_readq(qts, FEMU_CXL_WINDOW + 50 * 4096);
+    qtest_readq(qts, FEMU_CXL_WINDOW + 66 * 4096);
+    qtest_readq(qts, FEMU_CXL_WINDOW + 82 * 4096);
+    g_assert_cmpuint(femu_cxl_stat(qts, "prefetch-inserts"), ==, 4);
+    qtest_readq(qts, FEMU_CXL_WINDOW + 82 * 4096);
+    g_assert_cmpuint(femu_cxl_stat(qts, "read-hits"), ==, 3);
     qtest_quit(qts);
 }
 
@@ -5505,6 +5715,31 @@ static uint16_t femu_link_read(FemuLink *l, uint64_t page, uint8_t *out)
     return status;
 }
 
+/* A 4 KiB request costs 128 us at 32 MB/s and 42.667 us at 96 MB/s. */
+void femu_test_cxl_media_qos(void *obj, void *data, QGuestAllocator *alloc)
+{
+    uint8_t want[FEMU_DATA_SIZE];
+    FemuLink l;
+
+    bool split = data == (void *)1;
+    const char *opt = !data ? ",media-mbps=128" :
+        split ? ",media-mbps=128,media-nvme-pct=25" :
+                ",media-mbps=128,media-nvme-pct=25,media-borrow=on";
+
+    femu_link_start(&l, "", opt, "");
+    femu_link_write(&l, 5, 1, want);
+    g_assert_cmpuint(femu_cxl_stat(l.qts, "qos-nvme-bytes"), ==, 4096);
+    g_assert_cmpuint(femu_cxl_stat(l.qts, "qos-nvme-ns"), ==,
+                     split ? 128000 : 32000);
+    g_assert_cmpuint(qtest_readb(l.qts, FEMU_CXL_WINDOW + 5 * 4096), ==, 1);
+    g_assert_cmpuint(femu_cxl_stat(l.qts, "qos-cxl-ns"), ==,
+                     split ? 42667 : 32000);
+    /* A cache hit spends no additional media bandwidth. */
+    g_assert_cmpuint(qtest_readb(l.qts, FEMU_CXL_WINDOW + 5 * 4096), ==, 1);
+    g_assert_cmpuint(femu_cxl_stat(l.qts, "qos-cxl-bytes"), ==, 4096);
+    femu_link_quit(&l);
+}
+
 static uint16_t femu_link_dsm(FemuLink *l, uint64_t slba, uint32_t nlb)
 {
     NvmeCmd cmd = { 0 };
@@ -6041,6 +6276,38 @@ static void femu_link_unrealize(FemuLink *l)
     qtest_qmp_assert_success(l->qts, "{'execute':'qom-set','arguments':{"
                              "'path':'/machine/peripheral/nvme',"
                              "'property':'realized','value':false}}");
+}
+
+/* Carry NVMe writes, deallocation and unlinked stores across two peers. */
+void femu_test_cxl_nvme_relink(void *obj, void *data, QGuestAllocator *alloc)
+{
+    FemuLink l;
+    uint8_t pattern[FEMU_DATA_SIZE];
+
+    femu_link_start(&l,
+        "-device pcie-root-port,id=hp0,bus=pcie.0,chassis=5,slot=5 "
+        "-device pcie-root-port,id=hp1,bus=pcie.0,chassis=6,slot=6 ",
+        ",der=off", "");
+    g_assert_cmpuint(femu_cxl_stat(l.qts, "nvme-link-blocks"), ==, 0);
+    femu_link_write(&l, 5, 7, pattern);
+    femu_link_write(&l, 6, 9, pattern);
+    g_assert_cmpint(femu_link_dsm(&l, 48, 8), ==, NVME_SUCCESS);
+    femu_link_unrealize(&l);
+    qtest_readq(l.qts, FEMU_CXL_WINDOW + 7 * 4096);
+    qtest_writeq(l.qts, FEMU_CXL_WINDOW + 8 * 4096 + 512, 123);
+    qtest_qmp_assert_success(l.qts, "{'execute':'device_add','arguments':{"
+        "'driver':'femu','id':'wide','bus':'hp0','femu_mode':1,"
+        "'lba_index':3,'cxl_ssd':'ssd'}}");
+    g_assert_cmpuint(femu_cxl_stat(l.qts, "nvme-link-blocks"), ==, 2);
+    qtest_qmp_assert_success(l.qts, "{'execute':'qom-set','arguments':{"
+        "'path':'/machine/peripheral/wide','property':'realized',"
+        "'value':false}}");
+    qtest_writeq(l.qts, FEMU_CXL_WINDOW + 10 * 4096, 456);
+    qtest_qmp_assert_success(l.qts, "{'execute':'device_add','arguments':{"
+        "'driver':'femu','id':'narrow','bus':'hp1','femu_mode':1,"
+        "'cxl_ssd':'ssd'}}");
+    g_assert_cmpuint(femu_cxl_stat(l.qts, "nvme-link-blocks"), ==, 17);
+    femu_link_quit(&l);
 }
 
 /*

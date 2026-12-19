@@ -289,6 +289,9 @@ static void ssd_query_dies(struct ssd *ssd, FemuQueryNs *q)
     const NandDieStat *st = ssd->media.die_stat;
     uint32_t end;
 
+    q->die_tau_ns = ssd->media.cfg.die_tau_ns;
+    q->die_ambient_k = ssd->media.cfg.die_ambient_k;
+    q->die_now_ns = q->die_tau_ns ? ssd_now(ssd) : 0;
     q->tt_dies = ssd->sp.nchs * ssd->sp.luns_per_ch;
     q->nr_dies = 0;
     q->has_most = false;
@@ -408,6 +411,7 @@ void ssd_query_collect(struct ssd *ssd, FemuQueryNs *q)
         out->id = line->id;
         out->vpc = line->vpc;
         out->ipc = line->ipc;
+        out->cell_bits = line->cell;
         out->state = q->state[i];
         ssd_query_line_wear(ssd, i, out);
     }

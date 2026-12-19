@@ -73,18 +73,6 @@ bool ssd_buffer_enabled(struct ssd *ssd)
     return true;
 }
 
-/* fill level at which the buffer starts writing pages back */
-static int buffer_watermark(struct ssd *ssd)
-{
-    int wm = (int)(ssd->sp.buffer_size * ssd->sp.buffer_thres_pcent);
-
-    /*
-     * A threshold that rounds down to zero would write every page back as soon
-     * as it arrived; a buffer of any size holds at least one page first.
-     */
-    return wm > 0 ? wm : 1;
-}
-
 static uint64_t buffer_destage(struct ssd *ssd, int budget, uint64_t stime,
                                bool bg);
 
@@ -97,9 +85,30 @@ bool ssd_buffer_bg_wants(struct ssd *ssd)
            ssd->write_buffer_cnt > low;
 }
 
+/* Called above the low mark. Leave more dies free near the end of a drain. */
+static int buffer_bg_budget(struct ssd *ssd, int excess)
+{
+    int cap = MIN(excess, ssd->sp.nchs * ssd->sp.luns_per_ch);
+    int watermark, batch, span, target;
+
+    if (!ssd->sp.buffer_adaptive) {
+        return cap;
+    }
+    ssd_buffer_limits(ssd, &watermark, &batch);
+    span = MAX(1, watermark - (int)(ssd->sp.buffer_size *
+                                    ssd->sp.buffer_low_pcent));
+    target = DIV_ROUND_UP((uint64_t)cap * MIN(excess, span), span);
+
+    /* Keep up with net arrivals and drain at least one more if possible. */
+    if (ssd->buffer_bg_left && excess > ssd->buffer_bg_left) {
+        target = MAX(target, excess - ssd->buffer_bg_left + 1);
+    }
+    return MIN(cap, target);
+}
+
 /*
  * Background write-back (buffer_low_pcent): on an idle FTL thread, once
- * every die has finished its booked work, write back as many pages as
+ * every die has finished its booked work, write back up to as many pages as
  * there are dies. Repeated while idle, this drains the buffer to the low
  * watermark at the speed of the media, so later reads meet dies that are
  * as busy as the write-back made them. It returns the latency of the
@@ -108,25 +117,23 @@ bool ssd_buffer_bg_wants(struct ssd *ssd)
 uint64_t ssd_buffer_bg_step(struct ssd *ssd, uint64_t now)
 {
     int low = (int)(ssd->sp.buffer_size * ssd->sp.buffer_low_pcent);
-    int dies = ssd->sp.nchs * ssd->sp.luns_per_ch;
     int before = ssd->write_buffer_cnt;
     uint64_t lat;
 
     /* a plm DTWIN holds it; a full buffer and a Flush still destage */
     if (!ssd_buffer_bg_wants(ssd) || unlikely(ssd->plm_hold) ||
+        (ssd->sp.buffer_adaptive && ssd->buffer_bg_fence > now) ||
         ssd_media_last_end(ssd) > now) {
         return 0;
     }
-    lat = buffer_destage(ssd, MIN(before - low, dies), now, true);
+    lat = buffer_destage(ssd, buffer_bg_budget(ssd, before - low), now, true);
+    if (ssd->sp.buffer_adaptive && before > ssd->write_buffer_cnt) {
+        ssd->buffer_bg_left = MAX(0, ssd->write_buffer_cnt - low);
+    }
     ssd->buffer_bg_pages += before - ssd->write_buffer_cnt;
     /* the pages left the buffer, but a Flush must still wait for them */
     ssd->buffer_bg_fence = MAX(ssd->buffer_bg_fence, now + lat);
     return lat;
-}
-
-bool ssd_buffer_at_watermark(struct ssd *ssd)
-{
-    return ssd->write_buffer_cnt >= buffer_watermark(ssd);
 }
 
 /*
@@ -137,23 +144,23 @@ bool ssd_buffer_at_watermark(struct ssd *ssd)
  * most of what makes a buffer worth modelling: pages that leave together can be
  * spread over channels and LUNs, which one-in-one-out eviction cannot do.
  */
-int ssd_buffer_batch(struct ssd *ssd)
+void ssd_buffer_limits(struct ssd *ssd, int *watermark, int *batch)
 {
-    int batch = ssd->sp.buffer_size - buffer_watermark(ssd);
+    int size = ssd->sp.buffer_size;
+    int wm = (int)(size * ssd->sp.buffer_thres_pcent);
 
-    return batch > 0 ? batch : 1;
+    /* Even a one-page buffer can accept a page before writing it back. */
+    *watermark = MAX(wm, 1);
+    *batch = MAX(size - *watermark, 1);
 }
 
-/*
- * The namespace and first block of page @lpn. Pages split no namespace,
- * since a namespace starts on a page.
- */
-static NvmeNamespace *ssd_lpn_ns(struct ssd *ssd, uint64_t lpn);
-
+/* Each fixed namespace starts on a page boundary. */
 static uint64_t buffer_page_slba(struct ssd *ssd, NvmeNamespace *ns,
                                  uint64_t lpn)
 {
-    return (lpn * ssd_page_size(ssd) - ns->backend_offset) >> ns->lbaf.lbads;
+    uint64_t offset = lpn * ssd_page_size(ssd) - ssd_ns_byte_base(ssd, ns);
+
+    return offset >> ns->lbaf.lbads;
 }
 
 /*
@@ -175,7 +182,7 @@ static void buffer_wbf_unmark(struct ssd *ssd, struct buffer_entry *entry,
 }
 
 /* free a buffer entry once its page no longer needs the buffer */
-static void buffer_remove(struct ssd *ssd, struct buffer_entry *entry)
+void ssd_buffer_remove(struct ssd *ssd, struct buffer_entry *entry)
 {
     if (unlikely(entry->wbf)) {
         buffer_wbf_unmark(ssd, entry, NULL);
@@ -184,32 +191,33 @@ static void buffer_remove(struct ssd *ssd, struct buffer_entry *entry)
     g_tree_remove(ssd->wb_tree, entry);
     g_free(entry->undo);
     g_free(entry->lba_state);
-    g_free(entry->written);
     g_free(entry);
     ssd->write_buffer_cnt--;
+    if (ssd->buffer_bg_left &&
+        ssd->write_buffer_cnt <= (int)(ssd->sp.buffer_size *
+                                       ssd->sp.buffer_low_pcent)) {
+        ssd->buffer_bg_left = 0;
+    }
 }
 
 /*
- * Accept a page into the buffer and return its entry. *@held tells whether
- * the page was already held, which is the case the buffer exists for: the
- * earlier write is superseded and no extra program is owed. A page that is
- * already held keeps its identity and is only moved to the tail, so
- * occupancy cannot grow on a repeat write.
+ * The caller looked up @lpn before admission. Only misses can trigger
+ * write-back, which removes entries and cannot turn a miss into a hit.
  */
-struct buffer_entry *ssd_buffer_insert(struct ssd *ssd, uint64_t lpn,
-                                       bool *held)
+struct buffer_entry *ssd_buffer_accept(struct ssd *ssd, uint64_t lpn,
+                                       struct buffer_entry *entry,
+                                       size_t mask_words)
 {
-    struct buffer_entry target = { .lpn = lpn };
-    struct buffer_entry *entry = g_tree_lookup(ssd->wb_tree, &target);
-
-    *held = entry != NULL;
     if (entry) {
-        QTAILQ_REMOVE(&ssd->write_buffer, entry, b_entry);
-        QTAILQ_INSERT_TAIL(&ssd->write_buffer, entry, b_entry);
+        ssd->sp.write_hit_cnt++;
+        if (QTAILQ_NEXT(entry, b_entry)) {
+            QTAILQ_REMOVE(&ssd->write_buffer, entry, b_entry);
+            QTAILQ_INSERT_TAIL(&ssd->write_buffer, entry, b_entry);
+        }
         return entry;
     }
 
-    entry = g_new0(struct buffer_entry, 1);
+    entry = g_malloc0(sizeof(*entry) + mask_words * sizeof(*entry->written));
     entry->lpn = lpn;
     g_tree_insert(ssd->wb_tree, entry, entry);
     QTAILQ_INSERT_TAIL(&ssd->write_buffer, entry, b_entry);
@@ -231,30 +239,55 @@ struct buffer_entry *ssd_buffer_lookup(struct ssd *ssd, uint64_t lpn)
  * deallocated must be removed: otherwise the pending program runs later and
  * data the host discarded reappears. Returns whether the page was held.
  */
-bool ssd_buffer_discard(struct ssd *ssd, uint64_t lpn)
+static bool ssd_buffer_discard(struct ssd *ssd, uint64_t lpn)
 {
-    struct buffer_entry target = { .lpn = lpn };
-    struct buffer_entry *held;
+    struct buffer_entry *held = ssd_buffer_lookup(ssd, lpn);
 
-    if (!ssd->wb_tree) {
-        return false;
-    }
-
-    held = g_tree_lookup(ssd->wb_tree, &target);
     if (!held) {
         return false;
     }
 
-    buffer_remove(ssd, held);
+    ssd_buffer_remove(ssd, held);
     return true;
 }
 
-/* a read served from the buffer does not reach the media */
-bool ssd_buffer_hit(struct ssd *ssd, uint64_t lpn)
-{
-    struct buffer_entry target = { .lpn = lpn };
+struct buffer_range {
+    uint64_t first;
+    uint64_t last;
+};
 
-    return g_tree_lookup(ssd->wb_tree, &target) != NULL;
+/* GTree asks which direction to search from this key. */
+static int buffer_find_range(const void *key, const void *data)
+{
+    const struct buffer_entry *entry = key;
+    const struct buffer_range *range = data;
+
+    if (entry->lpn < range->first) {
+        return 1;
+    }
+    return entry->lpn > range->last ? -1 : 0;
+}
+
+/*
+ * A held page may have no mapping yet. Find the entries independently
+ * of the mapping walk, with at most one miss for the whole interval.
+ * Restart after each removal since the tree can rebalance.
+ */
+void ssd_buffer_discard_range(struct ssd *ssd, uint64_t first, uint64_t last)
+{
+    struct buffer_range range = { first, last };
+    struct buffer_entry *entry;
+
+    if (!ssd->write_buffer_cnt) {
+        return;
+    }
+    if (first == last) {
+        ssd_buffer_discard(ssd, first);
+        return;
+    }
+    while ((entry = g_tree_search(ssd->wb_tree, buffer_find_range, &range))) {
+        ssd_buffer_remove(ssd, entry);
+    }
 }
 
 /*
@@ -292,32 +325,15 @@ void ssd_free_write_buffer(struct ssd *ssd)
         QTAILQ_REMOVE(&ssd->write_buffer, entry, b_entry);
         g_free(entry->undo);
         g_free(entry->lba_state);
-        g_free(entry->written);
         g_free(entry);
     }
     ssd->write_buffer_cnt = 0;
+    ssd->buffer_bg_left = 0;
     ssd->wbf_marks = 0;
     if (ssd->wb_tree) {
         g_tree_destroy(ssd->wb_tree);
         ssd->wb_tree = NULL;
     }
-}
-
-/* the namespace whose slice of the backend holds page @lpn */
-static NvmeNamespace *ssd_lpn_ns(struct ssd *ssd, uint64_t lpn)
-{
-    uint64_t byte = lpn * ssd_page_size(ssd);
-    FemuCtrl *n = ssd->n;
-
-    for (uint32_t i = 0; i < n->namespace_limit; i++) {
-        NvmeNamespace *ns = &n->namespaces[i];
-
-        if (ns->allocated && ns->ssd == ssd && byte >= ns->backend_offset &&
-            byte < ns->backend_offset + ns->size) {
-            return ns;
-        }
-    }
-    return ssd->ns;
 }
 
 /* the bytes and LBA states of page @lpn of @ns, as they are now */
@@ -326,7 +342,7 @@ static void ssd_page_snapshot(struct ssd *ssd, NvmeNamespace *ns,
 {
     uint32_t page_size = ssd_page_size(ssd);
     uint8_t shift = ns->lbaf.lbads;
-    uint64_t offset = lpn * page_size - ns->backend_offset;
+    uint64_t offset = lpn * page_size - ssd_ns_byte_base(ssd, ns);
     uint64_t slba = offset >> shift;
     uint32_t count = page_size >> shift;
     uint8_t *base = (uint8_t *)ssd->n->mbe->logical_space + ns->backend_offset;
@@ -347,13 +363,9 @@ static void ssd_page_snapshot(struct ssd *ssd, NvmeNamespace *ns,
  * last durable ones; else the page as it was before this write.
  */
 static void ssd_durable_direct(struct ssd *ssd, NvmeNamespace *ns,
-                               uint64_t lpn, uint8_t **snap,
-                               uint8_t **snap_state)
+                               uint64_t lpn, struct buffer_entry *entry,
+                               uint8_t **snap, uint8_t **snap_state)
 {
-    struct buffer_entry target = { .lpn = lpn };
-    struct buffer_entry *entry = ssd->wb_tree ?
-        g_tree_lookup(ssd->wb_tree, &target) : NULL;
-
     if (entry && entry->undo) {
         ssd_durable_push(ssd, ns, lpn, entry->undo, entry->lba_state,
                          ssd->last_prog_done);
@@ -402,13 +414,13 @@ static void buffer_misdirect(NvmeNamespace *ns, NvmeRequest *req,
 
 /* Save the last durable bytes once, then apply only this write's LBAs. */
 static void buffer_write_data(struct ssd *ssd, NvmeRequest *req, uint64_t lpn,
-                              bool buffered)
+                              struct buffer_entry *entry)
 {
     NvmeNamespace *ns = req->ns;
     uint32_t page_size = ssd_page_size(ssd);
     uint8_t idx = NVME_ID_NS_FLBAS_INDEX(ns->id_ns.flbas);
     uint8_t shift = ns->id_ns.lbaf[idx].lbads;
-    uint64_t page_start = lpn * page_size - ns->backend_offset;
+    uint64_t page_start = lpn * page_size - ssd_ns_byte_base(ssd, ns);
     uint64_t first = MAX(page_start, req->slba << shift);
     uint64_t end = MIN(page_start + page_size,
                        (req->slba + req->nlb) << shift);
@@ -421,9 +433,7 @@ static void buffer_write_data(struct ssd *ssd, NvmeRequest *req, uint64_t lpn,
     }
     /* a read on another poller sees the page before or after, never part */
     backend_lock_range(ssd->n->mbe, ns->backend_offset + page_start, page_size);
-    if (buffered) {
-        struct buffer_entry target = { .lpn = lpn };
-        struct buffer_entry *entry = g_tree_lookup(ssd->wb_tree, &target);
+    if (entry) {
         uint32_t count = page_size >> shift;
         uint64_t slba = page_start >> shift;
 
@@ -508,7 +518,7 @@ static void buffer_wbf_fail(struct ssd *ssd, struct buffer_entry *entry)
     }
     /* the failure takes the reference the mark held */
     femu_wbf_fail(ssd->n, fslot, ns, slba, lbas, mask, lost, first);
-    buffer_remove(ssd, entry);
+    ssd_buffer_remove(ssd, entry);
 }
 
 /*
@@ -524,7 +534,7 @@ static void buffer_wbf_mark(struct ssd *ssd, NvmeRequest *req,
     NvmeNamespace *ns = req->ns;
     uint8_t shift = ns->lbaf.lbads;
     uint32_t page_size = ssd_page_size(ssd);
-    uint64_t start = entry->lpn * page_size - ns->backend_offset;
+    uint64_t start = entry->lpn * page_size - ssd_ns_byte_base(ssd, ns);
 
     if (entry->wbf && (req->slba << shift) <= start &&
         ((req->slba + req->nlb) << shift) >= start + page_size) {
@@ -616,7 +626,7 @@ static void cut_restore_blocks(struct ssd *ssd, NvmeNamespace *ns,
 {
     uint32_t page_size = ssd_page_size(ssd);
     uint8_t shift = ns->lbaf.lbads;
-    uint64_t offset = entry->lpn * page_size - ns->backend_offset;
+    uint64_t offset = entry->lpn * page_size - ssd_ns_byte_base(ssd, ns);
     uint64_t slba = offset >> shift;
     uint8_t *base = (uint8_t *)ssd->n->mbe->logical_space + ns->backend_offset;
     const uint8_t *state = entry->lba_state;
@@ -753,7 +763,7 @@ bool bbssd_power_loss(NvmeNamespace *ns, struct FemuFsCut *cut)
         lost |= bbssd_cut_keep(ssd, cut);
     }
     QTAILQ_FOREACH(entry, &ssd->write_buffer, b_entry) {
-        uint64_t offset = entry->lpn * page_size - ns->backend_offset;
+        uint64_t offset = entry->lpn * page_size - ssd_ns_byte_base(ssd, ns);
         uint64_t slba = offset >> shift;
         uint64_t added = 0;
         uint64_t gone = 0;
@@ -766,6 +776,7 @@ bool bbssd_power_loss(NvmeNamespace *ns, struct FemuFsCut *cut)
         if (entry->lie) {
             ssd->n->fault_lie_lost++;
         }
+        backend_mark_dirty(ssd->n->mbe, ns->backend_offset + offset, page_size);
         memcpy(base + offset, entry->undo, page_size);
         for (uint32_t i = 0; i < page_size >> shift; i++) {
             if (entry->lba_state[i] & 1) {
@@ -794,7 +805,7 @@ bool bbssd_power_loss(NvmeNamespace *ns, struct FemuFsCut *cut)
         }
     }
     while ((entry = QTAILQ_FIRST(&ssd->write_buffer))) {
-        ssd_buffer_discard(ssd, entry->lpn);
+        ssd_buffer_remove(ssd, entry);
     }
     return lost;
 }
@@ -1004,19 +1015,11 @@ static bool ssd_mp_fits(struct ssd_mp_batch *b, struct ppa *ppa,
                         uint64_t stime)
 {
     struct ppa *first = &b->ppa[0];
-    int i;
 
-    if (b->stime != stime || first->g.ch != ppa->g.ch ||
-        first->g.lun != ppa->g.lun || first->g.blk != ppa->g.blk ||
-        first->g.pg != ppa->g.pg) {
-        return false;
-    }
-    for (i = 0; i < b->n; i++) {
-        if (b->ppa[i].g.pl == ppa->g.pl) {
-            return false;
-        }
-    }
-    return true;
+    /* Each batch belongs to one LUN, so channel and LUN already match. */
+    QEMU_BUILD_BUG_ON((1 << PL_BITS) > 32);
+    return b->stime == stime && first->g.blk == ppa->g.blk &&
+           first->g.pg == ppa->g.pg && !(b->planes & (1U << ppa->g.pl));
 }
 
 /* charge a LUN's held pages as one command and empty the batch */
@@ -1041,6 +1044,7 @@ static uint64_t ssd_mp_charge(struct ssd *ssd, struct ssd_mp_batch *b,
         }
     }
     b->n = 0;
+    b->planes = 0;
     return lat;
 }
 
@@ -1059,11 +1063,15 @@ static uint64_t ssd_mp_add(struct ssd *ssd, struct ppa *ppa, uint64_t stime,
         lat = ssd_mp_charge(ssd, b, cmd);
     }
     if (!b->n) {
+        set_bit(ppa->g.ch, ssd->mp_channels[cmd]);
+        set_bit(ppa->g.lun, ssd->ch[ppa->g.ch].mp_luns[cmd]);
         b->stime = stime;
         b->base = base;
     }
+    b->planes |= 1U << ppa->g.pl;
     b->ppa[b->n++] = *ppa;
     if (b->n == ssd->sp.pls_per_lun) {
+        clear_bit(ppa->g.lun, ssd->ch[ppa->g.ch].mp_luns[cmd]);
         lat = MAX(lat, ssd_mp_charge(ssd, b, cmd));
     }
     return lat;
@@ -1085,19 +1093,20 @@ uint64_t ssd_mp_drain_programs(struct ssd *ssd)
     return ssd_mp_flush(ssd, NAND_WRITE);
 }
 
-static uint64_t ssd_mp_flush(struct ssd *ssd, int cmd)
+static uint64_t ssd_mp_flush_channel(struct ssd *ssd, int ch, int cmd)
 {
-    struct ssdparams *spp = &ssd->sp;
+    struct ssd_channel *c = &ssd->ch[ch];
+    unsigned long *pending = c->mp_luns[cmd];
     uint64_t lat = 0;
-    int ch, lun;
 
-    if (!(cmd == NAND_READ ? ssd_mp_reads(ssd) : spp->mp_program)) {
-        return 0;
-    }
-    for (ch = 0; ch < spp->nchs; ch++) {
-        for (lun = 0; lun < spp->luns_per_ch; lun++) {
-            struct nand_lun *l = &ssd->ch[ch].lun[lun];
+    for (int i = 0; i < BITS_TO_LONGS(ssd->sp.luns_per_ch); i++) {
+        unsigned long bits = pending[i];
 
+        pending[i] = 0;
+        while (bits) {
+            struct nand_lun *l = &c->lun[i * BITS_PER_LONG + ctzl(bits)];
+
+            bits &= bits - 1;
             lat = MAX(lat, ssd_mp_charge(ssd, cmd == NAND_READ ?
                                          &l->mp_rd : &l->mp_prog, cmd));
         }
@@ -1105,10 +1114,38 @@ static uint64_t ssd_mp_flush(struct ssd *ssd, int cmd)
     return lat;
 }
 
+static uint64_t ssd_mp_flush(struct ssd *ssd, int cmd)
+{
+    struct ssdparams *spp = &ssd->sp;
+    unsigned long *channels = ssd->mp_channels[cmd];
+    uint64_t lat = 0;
+
+    if (!(cmd == NAND_READ ? ssd_mp_reads(ssd) : spp->mp_program)) {
+        return 0;
+    }
+    /*
+     * Keep channel then LUN order: changing it changes bus contention.
+     * A full batch clears its LUN immediately. Leave the channel marked
+     * until here so the add path need not check for other pending LUNs.
+     */
+    for (int i = 0; i < BITS_TO_LONGS(spp->nchs); i++) {
+        unsigned long bits = channels[i];
+
+        channels[i] = 0;
+        while (bits) {
+            int ch = i * BITS_PER_LONG + ctzl(bits);
+
+            bits &= bits - 1;
+            lat = MAX(lat, ssd_mp_flush_channel(ssd, ch, cmd));
+        }
+    }
+    return lat;
+}
+
 /*
  * What the translation of @lpn adds to an access that starts at @stime, as
- * a duration; nothing without mapping=dftl. With translation pages on flash
- * the CMT reads and writes them where they are, otherwise (FDP) it charges
+ * a duration when the mapping cache is active. With translation pages on flash
+ * the CMT reads and writes them where they are, otherwise (FDP or hybrid) it charges
  * placeholder pages.
  */
 /*
@@ -1380,6 +1417,9 @@ static uint64_t ssd_program_lpn(struct ssd *ssd, uint64_t lpn, uint64_t stime,
     *placed = true;
 
     mark_page_valid(ssd, &ppa);
+    if (unlikely(ssd->tier)) {
+        ftl_tier_sample(ssd);
+    }
     ssd->nand_write_pages++; /* write amplification: a user page programmed */
     if (unlikely(ssd->nr_ns_slices)) {
         ssd_ns_ctr_of(ssd, lpn)->nand_write_pages++;
@@ -1579,7 +1619,7 @@ static uint64_t buffer_destage(struct ssd *ssd, int budget, uint64_t stime,
             victim->undo = NULL;
             victim->lba_state = NULL;
         }
-        buffer_remove(ssd, victim);
+        ssd_buffer_remove(ssd, victim);
         done++;
     }
     curlat = ssd_mp_flush(ssd, NAND_WRITE);
@@ -1761,7 +1801,7 @@ uint64_t ssd_read(struct ssd *ssd, NvmeRequest *req)
          * checked even when it has stopped accepting writes, since it can still
          * be holding pages that have not been written back yet.
          */
-        if (ssd->write_buffer_cnt && ssd_buffer_hit(ssd, lpn)) {
+        if (ssd->write_buffer_cnt && ssd_buffer_lookup(ssd, lpn)) {
             sublat = ssd_buffer_hit_lat(ssd);
             wc_max(ssd, &maxlat, &best, sublat, NULL);
             ssd->sp.read_hit_cnt++;
@@ -1981,16 +2021,19 @@ uint64_t ssd_write(struct ssd *ssd, NvmeRequest *req)
     if (ssd_buffer_enabled(ssd) && (!fua || femu_plp_ok(ssd->n)) &&
         stream < 0 && !txn &&
         (!ssd->n->power_loss || req->write_data)) {
-        int batch = ssd_buffer_batch(ssd);
+        int watermark, batch;
 
+        ssd_buffer_limits(ssd, &watermark, &batch);
         for (lpn = start_lpn; lpn <= end_lpn; lpn++) {
+            struct buffer_entry *entry = ssd_buffer_lookup(ssd, lpn);
+
             /*
              * Admission control, per page rather than once per request: a
              * request larger than the buffer must not be able to push
              * occupancy past the configured size. Writing back a bounded batch
              * also bounds the latency a single command can absorb.
              */
-            if (!ssd_buffer_hit(ssd, lpn) && ssd_buffer_at_watermark(ssd)) {
+            if (!entry && ssd->write_buffer_cnt >= watermark) {
                 int before = ssd->write_buffer_cnt;
 
                 buffer_full = true;
@@ -2006,21 +2049,15 @@ uint64_t ssd_write(struct ssd *ssd, NvmeRequest *req)
                  * tells the host instead, and so does this one.
                  */
                 if (ssd->write_buffer_cnt >= before &&
-                    ssd_buffer_at_watermark(ssd)) {
+                    ssd->write_buffer_cnt >= watermark) {
                     req->status = NVME_CAP_EXCEEDED | NVME_DNR;
                     ssd_host_pages_back(ssd, lpn, end_lpn - lpn + 1);
                     break;
                 }
             }
 
-            struct buffer_entry *entry;
-            bool held;
-
-            entry = ssd_buffer_insert(ssd, lpn, &held);
-            if (held) {
-                ssd->sp.write_hit_cnt++;
-            }
-            buffer_write_data(ssd, req, lpn, true);
+            entry = ssd_buffer_accept(ssd, lpn, entry, 0);
+            buffer_write_data(ssd, req, lpn, entry);
             if (unlikely(ssd->wbf_marks || req->fs_wbf)) {
                 buffer_wbf_mark(ssd, req, entry);
             }
@@ -2081,6 +2118,7 @@ uint64_t ssd_write(struct ssd *ssd, NvmeRequest *req)
     }
     for (lpn = start_lpn; lpn <= end_lpn; lpn++) {
         struct ppa target = { .ppa = INVALID_PPA };
+        struct buffer_entry *held;
 
         /*
          * Collect per page, as write-back does: one command can span more
@@ -2128,7 +2166,7 @@ uint64_t ssd_write(struct ssd *ssd, NvmeRequest *req)
          * Under power_loss a buffered copy keeps its undo record until this
          * page is placed: a cut after a failed placement restores it.
          */
-        buffer_write_data(ssd, req, lpn, false);
+        buffer_write_data(ssd, req, lpn, NULL);
         /* with dftl, the translation goes with the program */
         curlat = wait + ssd_map_and_program(ssd, lpn, book, stream, &placed);
         wc_max(ssd, &maxlat, &best, curlat, &ssd->wc_last);
@@ -2143,15 +2181,17 @@ uint64_t ssd_write(struct ssd *ssd, NvmeRequest *req)
             }
             break;
         }
+        held = ssd->write_buffer_cnt ? ssd_buffer_lookup(ssd, lpn) : NULL;
         if (snap) {
             ssd_durable_slot_used(ssd, ssd->last_prog_done);
-            ssd_durable_direct(ssd, req->ns, lpn, &snap, &snap_state);
+            ssd_durable_direct(ssd, req->ns, lpn, held, &snap, &snap_state);
         }
         /*
          * pe_suspend: the program holds the bytes of a buffered write the
          * host saw complete, so the next Flush must seal it.
          */
-        if (ssd->write_buffer_cnt && ssd_buffer_discard(ssd, lpn)) {
+        if (held) {
+            ssd_buffer_remove(ssd, held);
             ssd->buffer_unsealed = true;
         }
 
@@ -2225,33 +2265,19 @@ uint64_t ssd_write(struct ssd *ssd, NvmeRequest *req)
  * buffer still owes for them, unmap them, and invalidate the media pages they
  * held. Shared by DSM Deallocate and by Write Zeroes with the Deallocate bit,
  * which owe the device exactly the same thing.
- *
- * Returns the number of pages that had a mapping to invalidate and counts the
- * rest through already_invalid.
  */
-static uint64_t ssd_deallocate_lpns(struct ssd *ssd, uint64_t start_lpn,
-                                    uint64_t end_lpn,
-                                    uint64_t *already_invalid)
+static void ssd_deallocate_lpns(struct ssd *ssd, uint64_t start_lpn,
+                                uint64_t end_lpn)
 {
+    uint64_t next_note = ssd->tp_on ? start_lpn : UINT64_MAX;
     uint64_t deallocated = 0;
     uint64_t lpn;
 
+    ssd_buffer_discard_range(ssd, start_lpn, end_lpn);
     for (lpn = start_lpn; lpn <= end_lpn; lpn++) {
         struct ppa ppa = get_maptbl_ent(ssd, lpn);
 
-        /*
-         * Drop any copy the write buffer is holding first, before the
-         * mapped-page test below can skip past it. A page that was accepted
-         * into the buffer and not yet written back has no mapping at all, so
-         * testing the mapping first would leave the pending program in place
-         * and the data the host just discarded would reach the media after it
-         * had been deallocated.
-         */
-        ssd_buffer_discard(ssd, lpn);
-
-        /* nothing mapped to invalidate; the buffer entry is already gone */
         if (!mapped_ppa(&ppa) || !valid_ppa(ssd, &ppa)) {
-            (*already_invalid)++;
             continue;
         }
 
@@ -2259,11 +2285,7 @@ static uint64_t ssd_deallocate_lpns(struct ssd *ssd, uint64_t start_lpn,
             EXP_LOG("[INVALIDATE:trim] lpn=%lu old " PPA_FMT "\n",
                     lpn, PPA_ARG(&ppa));
 
-        /*
-         * Hand the unmap to the mapping scheme when it keeps state of its own,
-         * so a log-block scheme drops the page from its logs as well. The hook
-         * does the same flat invalidation; without one, do it here.
-         */
+        /* A custom scheme can override the common invalidation. */
         if (ssd->mapping->trim) {
             ssd->mapping->trim(ssd, lpn);
         } else {
@@ -2271,6 +2293,17 @@ static uint64_t ssd_deallocate_lpns(struct ssd *ssd, uint64_t start_lpn,
             set_rmap_ent(ssd, INVALID_LPN, &ppa);
             ppa.ppa = UNMAPPED_PPA;
             set_maptbl_ent(ssd, lpn, &ppa);
+            /*
+             * No CMT replacement or TP publication during this walk.
+             * Count every version change above, but dirty or queue each
+             * translation page only on its first changed mapping.
+             */
+            if (unlikely(lpn >= next_note)) {
+                uint64_t per = ssd->cmt.lpn_per_tp;
+
+                tp_note(ssd, lpn);
+                next_note = lpn - lpn % per + per;
+            }
         }
 
         /* drop any stale read-cache entry for the deallocated page */
@@ -2284,8 +2317,69 @@ static uint64_t ssd_deallocate_lpns(struct ssd *ssd, uint64_t start_lpn,
      * Format and Sanitize clear the stall in bbssd_deallocate_all().
      */
     ssd->plm_trim_pages += deallocated;
+}
 
-    return deallocated;
+/*
+ * Pollers clear the namespace allocation bits before submitting the trim.
+ * Check every LBA intersecting a boundary page, including a wide LBA that
+ * straddles two pages. Never infer the state of a neighbouring namespace.
+ */
+static bool ssd_page_deallocated(NvmeNamespace *ns, uint64_t base,
+                                 uint64_t page, uint64_t pg)
+{
+    uint8_t shift = ns->lbaf.lbads;
+    uint64_t first, past;
+
+    if (!ns->util || page < base) {
+        return false;
+    }
+    first = (page - base) >> shift;
+    past = ((page - base + pg - 1) >> shift) + 1;
+    if (past > ns->ns_blks) {
+        return false;
+    }
+    while (first < past) {
+        unsigned int bit = first % BITS_PER_LONG;
+        unsigned int count = MIN(past - first, BITS_PER_LONG - bit);
+        unsigned long word = qatomic_read(&ns->util[first / BITS_PER_LONG]);
+
+        if ((word >> bit) & BITMAP_LAST_WORD_MASK(count)) {
+            return false;
+        }
+        first += count;
+    }
+    return true;
+}
+
+/*
+ * A previous discard may have cleared the rest of either boundary page.
+ * Inspect at most two pages and keep the interior on the bulk unmap path.
+ */
+static void ssd_deallocate_range(struct ssd *ssd, NvmeNamespace *ns,
+                                 uint64_t slba, uint64_t nlb)
+{
+    uint64_t pg = (uint64_t)ssd->sp.secsz * ssd->sp.secs_per_pg;
+    uint64_t base = ssd_ns_byte_base(ssd, ns);
+    uint64_t begin = base + (slba << ns->lbaf.lbads);
+    uint64_t end = begin + (nlb << ns->lbaf.lbads);
+    uint64_t first = begin / pg;
+    uint64_t past = end / pg;
+
+    if (!nlb || past > ssd->sp.tt_pgs ||
+        (past == ssd->sp.tt_pgs && end % pg)) {
+        return;
+    }
+    /* If both edges share a page, the trailing check alone decides. */
+    if (first < past && begin % pg &&
+        !ssd_page_deallocated(ns, base, first * pg, pg)) {
+        first++;
+    }
+    if (end % pg && ssd_page_deallocated(ns, base, past * pg, pg)) {
+        past++;
+    }
+    if (first < past) {
+        ssd_deallocate_lpns(ssd, first, past - 1);
+    }
 }
 
 /*
@@ -2314,10 +2408,6 @@ uint64_t ssd_write_zeroes(struct ssd *ssd, NvmeRequest *req)
     struct ssdparams *spp = &ssd->sp;
     const NvmeRwCmd *rw = (const NvmeRwCmd *)&req->cmd;
     uint64_t start_lpn, end_lpn;
-    uint64_t already_invalid = 0;
-
-    ssd_lpn_range(ssd, req, le64_to_cpu(rw->slba), le16_to_cpu(rw->nlb) + 1,
-                  &start_lpn, &end_lpn);
 
     if (!(le16_to_cpu(rw->control) & NVME_WZ_DEAC)) {
         uint64_t lpn, curlat, maxlat = 0;
@@ -2341,6 +2431,8 @@ uint64_t ssd_write_zeroes(struct ssd *ssd, NvmeRequest *req)
          * It goes straight to the media rather than through the write buffer,
          * since the host handed over no data to hold.
          */
+        ssd_lpn_range(ssd, req, le64_to_cpu(rw->slba),
+                      le16_to_cpu(rw->nlb) + 1, &start_lpn, &end_lpn);
         if (end_lpn >= spp->tt_pgs) {
             return 0;
         }
@@ -2403,17 +2495,8 @@ uint64_t ssd_write_zeroes(struct ssd *ssd, NvmeRequest *req)
         return maxlat;
     }
 
-    /* only the pages the range covers in full lose their mapping */
-    if (!ssd_lpn_range_full(ssd, req, le64_to_cpu(rw->slba),
-                            le16_to_cpu(rw->nlb) + 1, &start_lpn, &end_lpn)) {
-        return ssd_publish_cmd(ssd, req->stime);
-    }
-    if (end_lpn >= spp->tt_pgs) {
-        return 0;
-    }
-
-    ssd_deallocate_lpns(ssd, start_lpn, end_lpn, &already_invalid);
-
+    ssd_deallocate_range(ssd, req->ns, le64_to_cpu(rw->slba),
+                         le16_to_cpu(rw->nlb) + 1);
     return ssd_publish_cmd(ssd, req->stime);
 }
 
@@ -2429,7 +2512,6 @@ void bbssd_deallocate_lbas(NvmeNamespace *ns, uint64_t slba, uint64_t nlb)
     NvmeRequest req = { .ns = ns };
     uint64_t start_lpn;
     uint64_t end_lpn;
-    uint64_t already_invalid = 0;
 
     if (!ssd || !ssd->sp.tt_pgs || !nlb ||
         !ssd_lpn_range_full(ssd, &req, slba, nlb, &start_lpn, &end_lpn) ||
@@ -2437,8 +2519,7 @@ void bbssd_deallocate_lbas(NvmeNamespace *ns, uint64_t slba, uint64_t nlb)
         return;
     }
     ssd_deallocate_lpns(ssd, start_lpn,
-                        MIN(end_lpn, (uint64_t)ssd->sp.tt_pgs - 1),
-                        &already_invalid);
+                        MIN(end_lpn, (uint64_t)ssd->sp.tt_pgs - 1));
 }
 
 /*
@@ -2450,7 +2531,6 @@ void bbssd_deallocate_lbas(NvmeNamespace *ns, uint64_t slba, uint64_t nlb)
 void bbssd_deallocate_all(NvmeNamespace *ns)
 {
     struct ssd *ssd = ns->ssd;
-    uint64_t already_invalid = 0;
 
     if (!ssd || !ssd->sp.tt_pgs) {
         return;
@@ -2475,10 +2555,10 @@ void bbssd_deallocate_all(NvmeNamespace *ns)
                             (uint64_t)ssd->sp.tt_pgs);
 
         if (last > base / pg) {
-            ssd_deallocate_lpns(ssd, base / pg, last - 1, &already_invalid);
+            ssd_deallocate_lpns(ssd, base / pg, last - 1);
         }
     } else {
-        ssd_deallocate_lpns(ssd, 0, ssd->sp.tt_pgs - 1, &already_invalid);
+        ssd_deallocate_lpns(ssd, 0, ssd->sp.tt_pgs - 1);
         /* the translation pages go with the data, unwritten */
         tp_discard_all(ssd);
         /* the data a pending write-back held is gone: Flush owes it nothing */
@@ -2496,6 +2576,8 @@ uint64_t ssd_trim(struct ssd *ssd, NvmeRequest *req)
 {
     struct ssdparams *spp = &ssd->sp;
     NvmeDsmRange *ranges = req->dsm_ranges;
+    uint64_t slba, nlb;
+    int range_idx = 0;
     int nr_ranges = req->dsm_nr_ranges;
 
     if (!ranges || nr_ranges <= 0) {
@@ -2503,34 +2585,12 @@ uint64_t ssd_trim(struct ssd *ssd, NvmeRequest *req)
         return 0;
     }
 
-    for (int range_idx = 0; range_idx < nr_ranges; range_idx++) {
-        uint64_t start_lpn, end_lpn;
-        uint64_t already_invalid = 0;
-
-        /* only the pages the range covers in full lose their mapping */
-        if (!ssd_lpn_range_full(ssd, req,
-                                le64_to_cpu(ranges[range_idx].slba),
-                                le32_to_cpu(ranges[range_idx].nlb),
-                                &start_lpn, &end_lpn)) {
-            continue;
-        }
-
-        /* Boundary check */
-        if (end_lpn >= spp->tt_pgs) {
-            ftl_err("TRIM: Range %d exceeds FTL capacity - end_lpn=%" PRIu64
-                    ", tt_pgs=%" PRId64 "\n",
-                   range_idx, end_lpn, spp->tt_pgs);
-            continue;  /* Skip this range, continue with others */
-        }
-
-        /* Process each LPN in this range */
-        ssd_deallocate_lpns(ssd, start_lpn, end_lpn, &already_invalid);
+    while (nvme_dsm_next(ranges, nr_ranges, &range_idx, &slba, &nlb)) {
+        ssd_deallocate_range(ssd, req->ns, slba, nlb);
     }
 
     /* Free the ranges array */
-    g_free(ranges);
-    req->dsm_ranges = NULL;
-    req->dsm_nr_ranges = 0;
+    nvme_req_release_dsm(req);
     req->dsm_attributes = 0;
 
     /* right after a TRIM, check whether the marker still remains in the backend */

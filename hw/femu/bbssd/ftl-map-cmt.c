@@ -10,41 +10,64 @@
 #include "qemu/osdep.h"
 #include "ftl.h"
 #include "ftl-internal.h"
+#include "ftl-cache-index.h"
 
-/* Open-address hash over the CMT slot array: find the slot holding tp_id, or -1. */
-static int32_t cmt_lookup(struct ssd *ssd, uint64_t tp_id)
+static uint64_t cmt_key(const void *slots, uint32_t slot)
 {
-    uint32_t h = (tp_id * 2654435761u) % ssd->cmt.hash_sz;
-    for (uint32_t probe = 0; probe < ssd->cmt.hash_sz; probe++) {
-        int32_t slot = ssd->cmt.hash[h];
-        if (slot < 0) {
-            return -1; /* empty bucket -> not present */
-        }
-        if (ssd->cmt.slots[slot].valid &&
-            ssd->cmt.slots[slot].tp_id == tp_id) {
-            return slot;
-        }
-        h = (h + 1) % ssd->cmt.hash_sz;
-    }
-    return -1;
+    return ((const struct cmt_slot *)slots)[slot].tp_id;
 }
 
-/* Rebuild the open-address hash from the current slot contents (after eviction). */
-static void cmt_rehash(struct ssd *ssd)
+static inline FtlCacheIndex cmt_index(struct ssd *ssd)
 {
-    for (uint32_t i = 0; i < ssd->cmt.hash_sz; i++) {
-        ssd->cmt.hash[i] = -1;
+    return (FtlCacheIndex) {
+        .hash = ssd->cmt.hash,
+        .size = ssd->cmt.hash_sz,
+        .slots = ssd->cmt.slots,
+        .key = cmt_key,
+    };
+}
+
+static int32_t cmt_lookup(struct ssd *ssd, uint64_t tp)
+{
+    uint32_t recent = ssd->cmt.recent;
+    const struct cmt_slot *v = &ssd->cmt.slots[recent];
+    FtlCacheIndex idx;
+
+    /* Adjacent LPNs and the following mapping update often share a TP. */
+    if (v->valid && v->tp_id == tp) {
+        return recent;
     }
-    for (uint32_t s = 0; s < ssd->cmt.capacity; s++) {
-        if (!ssd->cmt.slots[s].valid) {
-            continue;
-        }
-        uint32_t h = (ssd->cmt.slots[s].tp_id * 2654435761u) % ssd->cmt.hash_sz;
-        while (ssd->cmt.hash[h] >= 0) {
-            h = (h + 1) % ssd->cmt.hash_sz;
-        }
-        ssd->cmt.hash[h] = s;
+    idx = cmt_index(ssd);
+    return idx.hash[cache_probe(idx, tp)];
+}
+
+static inline void cmt_hit(struct ssd *ssd, uint32_t slot, bool is_write)
+{
+    ssd->cmt.recent = slot;
+    ssd->cmt.slots[slot].ref = true;
+    if (is_write) {
+        ssd->cmt.slots[slot].dirty = true;
     }
+    ssd->cmt.hits++;
+}
+
+/* Commit a replacement only after a dirty victim can be written back. */
+static void cmt_install(struct ssd *ssd, uint32_t victim, uint64_t tp,
+                        bool dirty, uint64_t ready)
+{
+    FtlCacheIndex idx = cmt_index(ssd);
+    struct cmt_slot *v = &ssd->cmt.slots[victim];
+
+    if (v->valid) {
+        cache_erase(idx, cache_probe(idx, v->tp_id));
+    } else {
+        ssd->cmt.used++;
+    }
+    *v = (struct cmt_slot) {
+        .tp_id = tp, .valid = true, .ref = true, .dirty = dirty, .ready = ready,
+    };
+    idx.hash[cache_probe(idx, tp)] = victim;
+    ssd->cmt.recent = victim;
 }
 
 /* Pick a victim slot by CLOCK (second chance) and return its index. */
@@ -52,7 +75,7 @@ static uint32_t cmt_clock_evict(struct ssd *ssd)
 {
     for (;;) {
         uint32_t s = ssd->cmt.hand;
-        ssd->cmt.hand = (ssd->cmt.hand + 1) % ssd->cmt.capacity;
+        ssd->cmt.hand = cache_next(s, ssd->cmt.capacity);
         if (!ssd->cmt.slots[s].valid) {
             return s;
         }
@@ -78,11 +101,7 @@ uint64_t cmt_touch(struct ssd *ssd, uint64_t lpn, uint64_t stime, bool is_write)
     uint64_t lat = 0;
 
     if (slot >= 0) {
-        ssd->cmt.slots[slot].ref = true;
-        if (is_write) {
-            ssd->cmt.slots[slot].dirty = true;
-        }
-        ssd->cmt.hits++;
+        cmt_hit(ssd, slot, is_write);
         return 0;
     }
 
@@ -106,7 +125,6 @@ uint64_t cmt_touch(struct ssd *ssd, uint64_t lpn, uint64_t stime, bool is_write)
                                    .stime = stime};
             wb_lat = ssd_advance_status(ssd, &vppa, &twr);
         }
-        ssd->cmt.used--;
     }
 
     uint32_t home = tp_id % spp->tt_luns;
@@ -117,12 +135,7 @@ uint64_t cmt_touch(struct ssd *ssd, uint64_t lpn, uint64_t stime, bool is_write)
                            .stime = stime + wb_lat};
     lat = wb_lat + ssd_advance_status(ssd, &tppa, &trd);
 
-    ssd->cmt.slots[victim].tp_id = tp_id;
-    ssd->cmt.slots[victim].valid = true;
-    ssd->cmt.slots[victim].ref = true;
-    ssd->cmt.slots[victim].dirty = is_write;
-    ssd->cmt.used++;
-    cmt_rehash(ssd);
+    cmt_install(ssd, victim, tp_id, is_write, 0);
     return lat;
 }
 
@@ -141,7 +154,7 @@ void cmt_drop_all(struct ssd *ssd)
     for (uint32_t i = 0; i < ssd->cmt.hash_sz; i++) {
         ssd->cmt.hash[i] = -1;
     }
-    ssd->cmt.used = ssd->cmt.hand = 0;
+    ssd->cmt.used = ssd->cmt.hand = ssd->cmt.recent = 0;
 }
 
 /**
@@ -178,11 +191,7 @@ uint64_t cmt_access(struct ssd *ssd, uint64_t lpn, uint64_t stime,
     tp_hmb_reconcile(ssd);
     slot = cmt_lookup(ssd, tp);
     if (slot >= 0) {
-        ssd->cmt.slots[slot].ref = true;
-        if (is_write) {
-            ssd->cmt.slots[slot].dirty = true;
-        }
-        ssd->cmt.hits++;
+        cmt_hit(ssd, slot, is_write);
         return MAX(stime, ssd->cmt.slots[slot].ready);
     }
 
@@ -193,19 +202,10 @@ uint64_t cmt_access(struct ssd *ssd, uint64_t lpn, uint64_t stime,
         !tp_program(ssd, v->tp_id, false, MAX(stime, v->ready), true, NULL)) {
         return tp_read(ssd, tp, stime, true);
     }
-    if (v->valid) {
-        ssd->cmt.used--;
-    }
 
     ready = tp_read(ssd, tp, stime, true);
-    v->tp_id = tp;
-    v->valid = true;
-    v->ref = true;
-    v->dirty = is_write || tp_pending(ssd, tp);
-    v->ready = ready;
+    cmt_install(ssd, victim, tp, is_write || tp_pending(ssd, tp), ready);
     tp_pending_drop(ssd, tp);
-    ssd->cmt.used++;
-    cmt_rehash(ssd);
     return ready;
 }
 
@@ -265,7 +265,7 @@ bool cmt_init(struct ssd *ssd, uint32_t cache_mb)
     ssd_mem_hold(ssd, &ssd->mem_held.cmt, FEMU_MEM_MAPPING,
                  sizeof(*ssd->cmt.slots) * ssd->cmt.capacity +
                  sizeof(*ssd->cmt.hash) * ssd->cmt.hash_sz);
-    ssd->cmt.used = ssd->cmt.hand = 0;
+    ssd->cmt.used = ssd->cmt.hand = ssd->cmt.recent = 0;
     ssd->cmt.hits = ssd->cmt.misses = 0;
     return true;
 }

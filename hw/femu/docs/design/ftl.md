@@ -498,6 +498,17 @@ pages that survive a collection join the cold data. The log-block schemes
 ignore the setting, but the extra reserved line is still counted. FDP
 refuses it.
 
+With `hot_window_lines=N` above zero, only overwrites of pages in open
+lines or the last N closed lines use the hot pointer. Older overwrites
+return to ordinary data lines. For example, a sequential rewrite of an
+old dataset can stay cold while repeated updates of a recent working set
+stay hot. The window advances on line closures, including GC and translation
+lines, regardless of idle time. Relocation gives the page a new physical
+age. A short window can increase copying when the rewrite interval
+exceeds the window, as in the three-line `ftl-trace-hot-window` workload.
+The policy uses existing line sequence numbers and adds no per-page state. Zero preserves the original overwrite rule. The window requires
+`hot_cold_sep=on`, page or DFTL mapping and no Streams or CXL peer.
+
 ### Line state machine
 
 ```text
@@ -602,12 +613,14 @@ last line is gone has nowhere to move pages to.
 
 The background pass does not wait for idle time. In `hw/femu/bbssd/ftl.c`,
 the FTL thread makes one attempt after each command. In
-`hw/femu/bbssd/ftl-line-gc.c`, each victim policy applies the 1/8 filter
-after it chooses its line. The filter divides in whole pages:
+`hw/femu/bbssd/ftl-line-gc.c`, cost-benefit applies the default 1/8
+filter during selection. The other policies check the chosen line.
+The filter divides in whole pages.
 
 ```
   background attempt (force = false)
     victim = gc_policy choice
+    if no victim:                                no GC in this attempt
     if victim.ipc < data pages of the line / 8:  no GC in this attempt
     else:                                        copy victim.vpc pages, erase
 
@@ -655,8 +668,8 @@ compared with no division:
           ssd_bg_share_ok(npages - vpc, npages)
 
   users:  each background pass (after a command, gc_pace victim choice,
-          gc_idle_ms steps, FDP groups); a forced pass does not use the
-          result (FDP cost-benefit and fifo compute it while they scan)
+          gc_idle_ms steps, FDP groups)
+          forced passes ignore the filter
 ```
 
 A victim with no valid page always passes when the property is set. Its
@@ -687,7 +700,16 @@ Only lines in the victim queue are candidates. A line that closed with every
 page valid stays in the full list until something invalidates one of its
 pages. Under `fifo` the queue is keyed by `close_seq`, which does not change
 while a line is queued, so an invalidation lowers the valid count without
-moving the line.
+moving the line. In heaps ordered by valid count, invalidation can only
+move a line toward the root. The heap checks its parent and stops as soon
+as the parent has an equal or smaller live count.
+
+Background cost-benefit ranks only lines that pass the invalid-page
+filter. An older line below the threshold cannot block a younger eligible
+one. With uniform capacity the root has the fewest live pages, so even
+counting every remaining page as invalid gives an upper bound on the
+reclaimable share. If that bound falls short the pass skips the scan.
+RAIN epochs can differ in capacity and use per-line checks.
 
 `random`, `d-choice` and the FDP `gc_strategy=2` (random) draw from a
 splitmix64 generator in each namespace's FTL (`ftl_gc_rand()`), seeded from
@@ -938,6 +960,24 @@ Limit of the model: the line serves moves in the order the FTL books
 them. A move with a slow read can hold up a move whose read ended before
 it.
 
+### Adaptive background collection (`gc_adaptive`)
+
+This option is off by default. Enable it with either paced collection
+or idle collection. The FTL measures how much of the free space between
+the selected target and the forced threshold it has consumed. It includes
+the used fraction of the current write line, so a one-line reserve still
+allows gradual changes. Pressure ranges from zero at the target with an
+empty write line to one at the forced threshold. If the target is at or
+below the forced threshold the normal policy applies.
+
+- With `gc_pace`, each programmed host page earns the usual credit plus
+  that credit times pressure, rounded down. The original free-space
+  budget and forced collection still take precedence.
+- With `gc_idle_ms`, each completed request sets the next quiet interval
+  to the configured delay multiplied by `1 - 7 * pressure / 8`. The
+  minimum is one eighth of the configured time. Media completion and
+  PLM fences still apply. A no-gain retry retains its full delay.
+
 ### Paced collection (`gc_pace`)
 
 A whole-line pass books every copy of the victim at one instant, so the next
@@ -983,7 +1023,7 @@ FTL thread collects in idle time, as a real drive does.
 ```text
   request tail (FTL thread): busy = max(busy, end of the request's media work)
   FTL thread pass with no request:
-    due: now >= busy + gc_idle_ms and now >= fence   (timestamps only)
+    due: now >= busy + quiet interval and now >= fence   (timestamps only)
     inside the sweep flag, as a request:
       free lines >= idle target --> nothing to do
       else do_gc(ssd, false): one victim, every normal guard
@@ -1066,6 +1106,13 @@ handle's reclaim unit (`fdp_buffer_destage()` in
   past its size: it writes back a batch whenever the buffer is at the
   watermark. If a write-back frees nothing because the device is out of
   lines, the write fails with Capacity Exceeded.
+- **Adaptive idle write-back** (`buffer_adaptive=on`) needs a positive
+  `buffer_low_pcent`. Each idle step can program at most one page per die
+  and stops at the low mark. The budget scales with the fraction of the
+  low-to-high interval occupied, rounded up. When the buffer refills
+  between steps, the budget covers the net increase plus one page where
+  possible. Reaching the low mark clears this history. Foreground eviction
+  and Flush keep their usual budgets and ordering.
 - **Write-back** (`ssd_buffer_destage()`) takes pages from the head (the
   least recently written), runs forced GC as needed, charges the DFTL lookup and
   programs each page exactly as a direct write would. Hybrid merges after
@@ -1166,7 +1213,7 @@ the page's bytes and LBA states before it, and the program's end time.
   each destination page's before-image, then applies the bytes, as for
   a write. On a namespace with metadata both fail with Invalid Field:
   the before-image holds data bytes only.
-- A deallocate unmaps only the NAND pages it covers in full. A page
+- A deallocate unmaps a NAND page when its last allocated LBA goes. A page
   that keeps some of its LBAs keeps its mapping, so a read of those LBAs
   still costs a NAND read and GC still moves the page.
 
@@ -1450,25 +1497,38 @@ a failure. Off (the default), the old-data rule refuses it.
 ```
 
 - Capacity is `read_cache_mb` MiB divided by the page size.
+- The read cache and DFTL index live slots by linear probing. Eviction
+  repairs only the affected cluster. The read cache fills slots freed by
+  invalidation before selecting another live victim.
 - Only reads fill it. A host overwrite, a deallocate and a power cut remove
   the page's entry. A GC relocation does not, since the content is the same.
 - `cache_evict` picks the victim: `clock` (second chance), `random` (a
-  fixed-seed generator, so runs repeat), `lru` (exact, by scan) or `arc`, a
+  fixed-seed generator, so runs repeat), `lru` (exact) or `arc`, a
   scan-resistant 2Q variant that evicts pages read once before pages read
-  twice. It is not full ARC.
+  twice. LRU keeps a recency ring, and the 2Q variant keeps one per
+  class. Both select a victim in constant time.
 - Hit and miss counts are kept in `ssd->rcache` but not exported.
 
 ## Deallocate, Write Zeroes, Format and Sanitize
 
-- **Dataset Management deallocate** (`ssd_trim()`) unmaps every LPN that a
-  range covers in full: it drops the buffered copy, invalidates the
+- **Dataset Management deallocate** (`ssd_trim()`) unmaps pages with no
+  allocated blocks left. After validating the descriptors in host order,
+  FEMU sorts them if needed and joins touching or overlapping ranges.
+  For a partial first or last page, the line FTL checks the namespace
+  allocation bitmap. A single allocated block keeps the mapping. Separate
+  commands can release the last block, and an intervening write sets its
+  allocation bit again. Pages spanning namespaces stay mapped. For an
+  empty page, the FTL drops the buffered copy, invalidates the
   physical page, clears `maptbl` and `rmap`, and drops the read cache
   entry. A page that keeps some of its LBAs keeps its mapping, so the
-  data of those LBAs stays readable and in its stripe. A log-block scheme does
-  this through its `trim()` hook. A range past the device is skipped. The
-  latency is `trim_lat_ns` times the number of ranges, or 0.
-- **Write Zeroes with Deallocate** unmaps the pages it covers in full in
-  the same way and costs no time. **Without Deallocate** it programs the range directly, after
+  data of those LBAs stays readable and in its stripe. Hybrid and FAST
+  retain programmed log slot counts. DFTL records every mapping version
+  change and marks each affected translation page once per contiguous
+  walk. An out-of-bounds descriptor rejects the
+  command before any block changes. The `trim_lat_ns` charge uses the
+  original descriptor count, including under FDP.
+- **Write Zeroes with Deallocate** uses the same unmap path and has no
+  descriptor charge. **Without Deallocate** it programs the range directly, after
   forced GC if needed, and counts the pages as host writes.
 - **Format** and **Sanitize** call `bbssd_deallocate_all()` on BlackBox
   namespaces (not CSD), which unmaps every LPN of the namespace's FTL. The lines keep their wear.
@@ -1519,6 +1579,16 @@ earlier rule: such a read passes and pays the time only.
   time:     each retry and soft pass is a page read after the last one ends,
             then rr_soft_ns of controller time
 ```
+
+Optional controller costs default to zero. Each hard attempt charges
+`ecc_hard_cw_ns` per codeword still undecoded, including all codewords
+on the initial attempt. Each retry then waits `rr_set_ns` before the
+next NAND read. The final soft decode adds `ecc_soft_cw_ns` per remaining
+codeword to the page cost `rr_soft_ns`. These costs delay data readiness
+without holding the array. For four codewords with one needing two retries,
+the hard decoder processes 4 + 1 + 1 codewords. The page pays for two
+retry setups. The wait breakdown counts variable decoder time under ECC
+and setup, extra reads and the fixed soft page cost under retry.
 
 F is the Poisson CDF, summed in log space. u is a draw from a generator
 seeded with `rber_seed`. Each pass adds to the block read count, so read
@@ -1637,6 +1707,17 @@ stall behind a whole line. One line is refreshed per write at most. Without `mai
 that nothing reads is never refreshed, and a workload that only reads
 refreshes nothing. The request is dropped if GC collects the line first, or if the line is
 still open for writing when the next write checks it.
+
+### Coordinated idle work
+
+With `coordinated_idle=on` and `gc_idle_ms`, a single page-mapped BBSSD
+can combine idle collection, idle buffer write-back and pSLC folds.
+Each turn waits for outstanding media work and the write-back fence.
+Eligible collection at the forced threshold takes priority. Otherwise
+the buffer drains to its low watermark before optional moves. Folds
+and ordinary collection alternate when both are due. Their individual
+quiet times still apply. PLM and `maint_idle` use separate schedulers
+and cannot be combined with this option.
 
 ### Maintenance in idle time (`maint_idle`)
 
@@ -2010,7 +2091,7 @@ does inside the FTL and what it interacts with.
 | `gc_idle_ms`, `gc_idle_pcent` | idle collection ([idle collection](#idle-collection-gc_idle_ms)) | one namespace, page mapping; refused with FDP, `gc_pace`, Streams, the tier |
 | `gc_strategy` | reclaim unit victim selection | FDP only; a `gc_policy` other than `greedy` replaces it |
 | `mapping` | L2P scheme | `hybrid` and `fast` reserve a line and refuse Streams and FDP |
-| `mapping_cache_mb` | DFTL cache size | used only with `mapping=dftl` |
+| `mapping_cache_mb` | Translation cache size in MiB | Zero selects 4 MiB with DFTL. Hybrid uses a timing-only cache when positive, charging a translation read on a miss and a program on dirty eviction. Page and FAST ignore it |
 | `read_cache_mb`, `cache_evict` | read cache size and eviction | hit time is `dram_hit_ns`, or `pg_rd_lat` / 16 at realize (1 ns at least) when that is 0; 0xEF does not change it |
 | `hot_cold_sep` | hot write pointer for overwrites | page or DFTL only; reserves a line; refused with FDP |
 | `buffer_size`, `buffer_thres_pcent` | write buffer capacity in pages, and the write-back watermark | `vwc`, `power_loss`; under FDP each page goes to its handle's unit |
@@ -2110,7 +2191,7 @@ What the automated tests check:
 | Charged work for a fixed workload | qtests `ftl-trace-bbssd`, `ftl-trace-hot-cold`, `ftl-trace-fdp` | a seeded queue-depth-one write and read workload with collection gives exact command, host, NAND, relocated-page and erase counts and exact read, program and erase commands charged to the media layer, and a digest of the order in which lines or reclaim units were collected (qtest-only `x-ftl-trace`; the digest is the last field, a running FNV-style hash of each collected victim's id, updated once per collection, read reclaim included); a refactor of the allocator, collection or media charge must not move them. A different victim policy or a dropped or duplicated charge fails it. The modelled-latency sum depends on host load and is only held to 25%, so NAND timing values are left to `test-femu-nand-media` |
 | Victim order of each policy | qtests `ftl-trace-random`, `ftl-trace-d-choice`, `ftl-trace-fifo`, `ftl-trace-fdp-random`, `ftl-trace-fdp-noisy`, `ftl-trace-fdp-noisy-ii`, `ftl-trace-fdp-reread` | the same workload under `gc_policy=random`, `d-choice` and `fifo`, and under FDP `gc_strategy=2` and `4`, gives exact counts, with a fixed `gc_seed` where the policy samples. The NOISY cases write two placement identifiers, so the per-handle heaps compare their tops; in `-ii` one handle is Initially Isolated and has no heap of its own. `ftl-trace-fdp-reread` reads a page after each overwrite, which adds background passes whose refusals move the greedy tie order. A changed draw, tie break or heap key fails the matching case: the victim digest catches a change that leaves the counts equal, such as FDP random with `gc_seed=7` and each draw one higher; cost-benefit has no exact pin, because it reads the host real-time clock |
 | Read reclaim | qtest `ftl-trace-read-reclaim` | with `read_reclaim_limit=2` and a read after each overwrite, 83 lines are rewritten, some of them taken from the victim heap, and the trace counts are exact |
-| Refused FDP strategies | qtest `fdp-gc-strategy-refused` | `gc_strategy` values other than 0, 1, 2 and 4 are refused at realize |
+| Refused FDP strategies | qtest `fdp-gc-strategy-refused` | `gc_strategy` values other than 0, 1, 2, 4 and 7 are refused at realize |
 | Multi-plane program and read | qtests `ftl-trace-mp-off`, `ftl-trace-mp-on`, `ftl-trace-mp-one-plane`, `ftl-trace-mp-fdp-off`, `ftl-trace-mp-fdp-read`, `mp-program-scopes-off`, `mp-program-scopes-on`, `multiplane-warnings`, `config-refused` | with two planes per LUN and reads of 16 pages, `mp_program=1,mp_read=1` keeps every command, page and erase count of the same workload with them off, issues fewer read and program commands, and models less time before collection starts, where that time is exact; with one plane the trace equals `ftl-trace-bbssd`; under FDP the trace with `mp_read=1` equals the one without it; a full row written by Write Zeroes or by a buffer write-back takes 4 program commands instead of 8; a setting that changes nothing warns and a negative busy time is refused |
 | Format, Sanitize | qtests `format-ftl`, `sanitize` | after Format, GC relocates nothing; Sanitize status and zeroed data (the FTL state is not checked) |
 | Robustness | qtests `io-fuzz`, `io-fuzz-fdp`, `config-refused` | malformed I/O, refused configurations |
@@ -2228,3 +2309,11 @@ never changes in a mode means the mode is not reached.
 - [Measuring](../guides/measuring.md#write-amplification-and-media-counters-c0h)
 - [Log pages and counters](../reference/log-pages-and-counters.md)
 - [Property reference](../reference/properties.md)
+
+### Stream replacement
+
+With `streams=on,streams_lru=on`, writes refresh the recency of their
+stream identifier. When resources run out, the least recently written
+eligible stream releases its write pointer. Namespace reservations and
+shared slots remain separate. Reopening an identifier starts a fresh
+placement lifetime. The default retains the original slot order.

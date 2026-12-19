@@ -179,14 +179,12 @@ the program. `zns_num_wc` sets the number of caches (default:
 
 ## OCSSD
 
-Both Open-Channel versions keep their busy-until times in the shared media
-layer above, with the LUN rule. Open-Channel 1.2 keeps one per chip (LUN)
-and one per channel; Open-Channel 2.0 keeps one per LUN, with the bus off. A
-write first moves its data over the channel, then programs the chip; a read
-occupies the chip, then moves its data out.
-Open-Channel 1.2 charges channel transfer only with `oc12_channel_timing=on`,
-using `ch_xfer_lat` per page or the `flash_type` table value when that is 0.
-Open-Channel 2.0 charges no channel time. Read, program and erase times come
+Both Open-Channel versions use the LUN rule. Enable the shared channel
+with `oc12_channel_timing=on` for 1.2 or `oc20_channel_timing=on` for 2.0.
+A write transfers data before programming the chip. A read occupies the
+chip before transferring its data. Both use `ch_xfer_lat` per page or the
+`flash_type` table value when it is 0. A partial page pays for the sectors
+it transfers. Read, program and erase times come
 from the `flash_type` table (SLC, MLC, TLC, QLC) and can be changed at run
 time with vendor admin command 0xEE. `hw/femu/ocssd/oc-timing.c` copies the
 table times at init and handles 0xEE.
@@ -220,7 +218,8 @@ CSD runs a program on the compute unit that frees up first. A program holds
 its unit for its declared run time, or for its measured host run time
 multiplied by the program's own scale, or by `csf_runtime_scale` when it
 gives none. `nr_cu` sets how many units run at once. A copy from the
-namespace into device memory costs `pg_rd_lat` once. The completion cannot
+namespace into device memory follows the FTL read path. Its mapped pages
+share LUN and channel queues with ordinary reads. The completion cannot
 come before the host has run the program. The opt-in `csd_pause` stops the
 guest and its clocks for the run, which hides the host run
 ([CSD](../modes/csd.md#hide-the-host-run-time-csd_pause)).
@@ -229,18 +228,27 @@ Properties: [CSD](../reference/properties.md#csd-computational-storage).
 
 ## Host link and controller firmware
 
-Three optional models apply to every NVMe mode. They are added in the poller
-after the media time and before the completion is queued:
+Read and Write include Open-Channel vector transfers in the following
+models. Zone Append uses the write direction. The poller charges appends
+and Open-Channel transfers after media timing. For modes that schedule
+programs on the FTL thread, `pcie_write_first` can book the link first.
 
-- `pcie_bandwidth_mbps`: each Read and Write is charged its size divided by
-  this bandwidth, on one queue per direction, so transfers in the same
-  direction wait for each other.
-- `pcie_prop_delay_ns`: a fixed delay added to each Read and Write after its
-  transfer.
-- `fw_cpu_ns`: a fixed cost per Read, Write and Zone Append on one modelled
-  controller core, which caps the command rate at about one per `fw_cpu_ns`.
+- `pcie_bandwidth_mbps` divides payload bytes by link bandwidth. Transfers
+  in the same direction share a queue and wait for each other.
+- `pcie_prop_delay_ns` adds a fixed delay after each link transfer.
+- `dram_mbps` sets the aggregate controller buffer bandwidth in decimal MB/s.
+  The poller reserves one shared port after media and link timing. A host
+  transfer uses the buffer once on each side. For example, a 4 KiB read
+  and a 4 KiB write consume 16 KiB together, even on separate queues.
+  Copy counts its source and destination. Compare counts both operands.
+  Verify and a programmed Write Zeroes count one pass. A deallocating
+  Write Zeroes and failed commands consume no bandwidth. Reset clears
+  reservations. This model covers command payloads. Background GC,
+  mapping traffic and DRAM bank conflicts are outside its scope.
+- `fw_cpu_ns` sets the firmware cost per Read, Write and Zone Append.
+  One modelled core can handle about one command per `fw_cpu_ns`.
 
-All three are 0 (off) by default. With any of them on, NoSSD also completes
+These costs default to 0 (off). With any of them on, NoSSD also completes
 through the priority queue instead of inside the sweep.
 
 Properties: [Host link and controller

@@ -126,9 +126,9 @@ library runs its destructors.
 - **Program.** Indexed by `pind` (1 to 65535). One program may be up to
   16 MiB and all loaded programs together up to 64 MiB.
 - **Group.** A priority (1 to 9, 0 means 5), QoS flags, bandwidth and
-  deadline, kept as CEMU defines them. An execute command may name a group,
-  which must exist, but groups do not change scheduling. The group field of
-  Execute is 8 bits wide, so only groups 1 to 255 can be named.
+  deadline. Execute can name a live group from 1 to 255. Creation fails
+  when all IDs are in use. Deleting a group releases its ID. Jobs retain
+  the settings and bandwidth reservation taken at submission.
 
 ## Commands
 
@@ -139,11 +139,11 @@ I/O commands, on the CSD namespace (`csd_io_cmd()`):
 | 0x01, 0x02 | Write, Read | `nvme_rw()` then the black-box FTL | black-box FTL timing |
 | 0xb0 | Allocate FDM | new AFDM of `size` bytes; Dword 0 = id | none |
 | 0xc0 | Deallocate AFDM | frees it, returns its bytes to the quota | none |
-| 0xd0 | NVM to AFDM | copy `nlb + 1` blocks (`nlb` is 0-based) from `slba` into an AFDM at `offset` | one `pg_rd_lat` if any page of the range is mapped in the FTL, else none |
+| 0xd0 | NVM to AFDM | copy `nlb + 1` blocks (`nlb` is 0-based) from `slba` into an AFDM at `offset` | namespace FTL read time, including media contention |
 | 0xe1 | Execute | run a program on memory ranges; Dword 0 = its return value | compute unit time, below |
 | 0xf2 | Read AFDM | AFDM bytes to the host | none |
 | 0xf5 | Write AFDM | host bytes into an AFDM | none |
-| 0xf6, 0xf7, 0xf8 | Create group, Set QoS, Delete group | group bookkeeping | none |
+| 0xf6, 0xf7, 0xf8 | Create group, Set QoS, Delete group | configure Execute scheduling | none |
 
 Admin commands (`csd_admin_cmd()`):
 
@@ -168,11 +168,13 @@ and refuses the layout that is not in use:
 `hw/femu/tests/csd/csd-passthru.c` builds every one of these commands and is
 the reference for their layouts; `hw/femu/csd/csd.h` declares them.
 
-NVM to AFDM reads the namespace's slice of the memory backend directly and
-checks the black-box mapping table only to decide whether to charge the
-read. It does not go through the FTL's LUN queues. Pages still held in the
-write buffer and deallocated pages are not mapped, so a range of only those
-costs nothing.
+NVM to AFDM validates the namespace range on the poller. The FTL thread
+checks the destination allocation and runs the source range through the
+same read path as block I/O. Cache hits use the cache timing. Flash reads
+on the same LUN queue behind each other and independent channels can run
+in parallel. On success the controller copies the bytes from the namespace
+slice into the allocation and returns the byte count. A failed media read
+leaves the destination unchanged.
 
 When `oncs` turns them on, the generic NVM commands (Dataset Management,
 Compare, Write Zeroes and the others) are handled by the common layer in
@@ -255,14 +257,15 @@ option `femu_csd_ubpf`). Without it, an eBPF load fails with Invalid Field.
    2. lock; check the program exists and is active, and the group exists
    3. map each range to its AFDM buffer (nsid 0, sb = AFDM id), and take
       a reference on each AFDM and on the program
-   4. runtime = command runtime, else program runtime; if there is one,
-      take the compute unit now (see below); unlock
+   4. choose the command runtime or the program default. Reserve a
+      compute unit now for known runtimes outside group scheduling
    5. hand the request to the CSD as a job (req->defer); the poller
       moves on without sending it to the FTL thread
 
   on one of nr_cu femu-csd-cu threads (csd_worker):
-   6. take the oldest job whose program is not running already, mark the
-      program running, and call it without the CSD lock, timing it with
+   6. take the first runnable job in scheduling order and make any
+      deferred compute reservation. Mark the program running and
+      call it without the CSD lock, timing it with
       the host clock:
         phantom    copy range 1 into range 0
         shared lib fn(&args)
@@ -277,9 +280,10 @@ option `femu_csd_ubpf`). Without it, an eBPF load fails with Invalid Field.
 
 Taking the compute unit means: pick the unit that is free first, hold it
 for the runtime from the command's arrival, and set `expire_time` to the end
-of that hold. A known runtime takes its unit on the poller, in arrival
-order, so the order in which the host happens to finish programs does not
-change it; a failed run still holds it. A measured runtime is known only
+of that hold. Normally the poller reserves known runtimes in arrival
+order. While groups exist or deferred reservations remain, workers
+reserve all known runtimes in dispatch order before running the program.
+A failed run still holds its unit. A measured runtime is known only
 after the run, so those take their unit in the order runs end.
 
 The poller then posts the completion once `expire_time` has passed, as for
@@ -406,7 +410,7 @@ properties apply to the namespace as in the black-box mode.
 | `csf_runtime_scale` | host-to-device time factor for programs that give no runtime; not 0 |
 | `csd_program_dir` | where shared-library and eBPF programs load from |
 | `csd_pause`, `csd_pause_max_ms` | stop the guest during a program run, and the longest stop |
-| `pg_rd_lat` | the cost of an NVM to AFDM copy |
+| `pg_rd_lat` | base NAND page read time for NVM to AFDM |
 | `nr_thread`, `time_slice`, `context_switch_time` | accepted for CEMU configurations; no effect, and a non-default value warns at realize (`nr_thread` must still not be 0) |
 
 The smallest device line that loads programs:
@@ -421,8 +425,8 @@ The smallest device line that loads programs:
 - The vendor log page C0h counts the namespace's NAND traffic as for the
   black-box mode
   ([log pages and counters](../reference/log-pages-and-counters.md#vendor-log-page-c0h)).
-  NVM to AFDM copies do not appear there, because they do not go through
-  the FTL.
+  NVM to AFDM uses the namespace media scheduler and shares its read
+  resources with host commands.
 - The SMART log counts plain Read and Write. CSD commands are not counted.
 - FEMU keeps no counter of programs run or compute unit use. Time the
   Execute commands from the guest; `csd-passthru benchmark-kernels` times
@@ -474,9 +478,20 @@ The smallest device line that loads programs:
   returns.
 - The guest's program runs in the QEMU process. Treat `csd_program_dir` as
   code you are choosing to run on the host.
-- NVM to AFDM charges one page read whatever its size, and does not queue on
-  LUNs or channels.
-- Groups and their QoS settings are stored but do not affect scheduling.
+- FEMU models group QoS locally. Workers choose the highest priority
+  runnable job (9 first, default 5), then the earliest absolute deadline,
+  then FIFO. Each program orders its own waiting jobs. Only the first job
+  of each idle program appears in the scheduler's ready queue, so workers
+  skip an entire busy program even when it has a long backlog.
+  Flag bit 1 enables a relative deadline in ns. Zero means no
+  deadline. Deadlines are soft and running programs are never preempted.
+  Group deletion leaves queued jobs and their priorities intact.
+- Flag bit 0 caps each group's aggregate range bandwidth in decimal MB/s.
+  Zero disables the cap. All resolved range lengths count, including
+  repeated ranges. Each job reserves consecutive transfer time starting
+  at the later of arrival and the last reservation's end. Completion
+  waits for both this transfer and compute, which can overlap. The cap
+  affects modeled completion time only. Other flag bits are ignored.
 - Device memory transfers (Read and Write AFDM) take no device time.
 - One CSD namespace per controller. No `meta` and no namespace management.
 
@@ -491,10 +506,6 @@ Refusal messages are listed in the
   compute unit by group priority or deadline would happen in
   `csd_finish_locked()`, where it picks the unit with the smallest
   `cu_next_avail`, and the order jobs leave the queue in `csd_worker()`.
-- **Copy cost from the FTL.** `csd_nvm_to_afdm()` has the mapped page count
-  from `csd_check_nvm_ftl_range()`; charging each mapped page through the
-  media model (`ssd_advance_status()`) instead of one `pg_rd_lat` would add
-  LUN and channel contention.
 - **Preemption.** A compute unit thread runs a program to the end. A time
   slice, which CEMU's `time_slice` and `context_switch_time` describe, would
   need programs that yield.

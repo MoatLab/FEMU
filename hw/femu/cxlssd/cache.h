@@ -35,7 +35,7 @@ typedef struct FemuCxlEntry {
     /* Its direct mapping was revoked before its eviction; see der.h. */
     bool der_ahead;
     /* The entry's own node in the queue @queue, for O(1) removal. */
-    GList *link;
+    GList link;
     FemuCxlQueue queue;
 } FemuCxlEntry;
 
@@ -79,6 +79,8 @@ FemuCxlEntry *femu_cxl_cache_insert_keep(FemuCxlCache *c, uint64_t lpn,
 unsigned femu_cxl_cache_next_victims(FemuCxlCache *c, FemuCxlEntry *victim,
                                      FemuCxlEntry **out, unsigned max);
 bool femu_cxl_cache_clear(FemuCxlCache *c, FemuCxlEvict evict, void *opaque);
+GArray *femu_cxl_cache_save(const FemuCxlCache *c);
+bool femu_cxl_cache_restore(FemuCxlCache *c, uint64_t pages, uint64_t word);
 void femu_cxl_cache_destroy(FemuCxlCache *c);
 
 FemuCxlSet *femu_cxl_cache_set(FemuCxlCache *c, uint64_t lpn);
@@ -92,6 +94,6 @@ bool femu_cxl_cache_remove(FemuCxlCache *c, FemuCxlEntry *e,
 bool femu_cxl_cache_clean_pinned(FemuCxlCache *c, FemuCxlEvict wb,
                                  void *opaque);
 bool femu_cxl_cache_pins_fit(FemuCxlCache *c, uint32_t pages, uint32_t ways);
-void femu_cxl_cache_rebuild(FemuCxlCache *c, uint32_t pages, uint32_t ways);
+bool femu_cxl_cache_rebuild(FemuCxlCache *c, uint32_t pages, uint32_t ways);
 
 #endif

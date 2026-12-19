@@ -228,6 +228,15 @@ static inline bool mapped_ppa(struct ppa *ppa)
     return !(ppa->ppa == UNMAPPED_PPA);
 }
 
+/* Only the channel timeline is shared. The dies stay namespace-local. */
+static inline struct ssd *ssd_bus_owner(struct ssd *ssd)
+{
+    NandMedia *bus = ssd->media.cfg.shared_bus;
+
+    return bus && !bus->cfg.timeline->lock_channel ?
+           bus->cfg.timeline_opaque : ssd;
+}
+
 static inline struct ssd_channel *get_ch(struct ssd *ssd, struct ppa *ppa)
 {
     return &(ssd->ch[ppa->g.ch]);
@@ -316,10 +325,86 @@ static inline struct nand_page *get_pg(struct ssd *ssd, struct ppa *ppa)
 }
 
 /*
+ * Search a closed block in physical order. A short pSLC block only uses
+ * its first limit pages. Keep the dense case to a single status load.
+ */
+static inline int next_valid_page(const struct nand_block *blk, int pg,
+                                  int limit)
+{
+    const uint8_t *found;
+
+    QEMU_BUILD_BUG_ON(sizeof(struct nand_page) != 1);
+    ftl_assert(pg >= 0 && limit <= blk->npgs);
+    if (pg >= limit || !blk->vpc) {
+        return limit;
+    }
+    if (blk->pg[pg].status == PG_VALID) {
+        return pg;
+    }
+    found = memchr(blk->pg + pg, PG_VALID, limit - pg);
+    return found ? found - (const uint8_t *)blk->pg : limit;
+}
+
+/*
+ * Cursor and PPA name the same page in a block-major walk. Advance to
+ * the next live page or to the next block. The caller consumes the page
+ * only after a successful move, so a stalled pass can retry it.
+ */
+static inline bool gc_seek_valid(struct ssd *ssd, struct ppa *ppa, int limit,
+                                 int *cursor)
+{
+    int pg = next_valid_page(get_blk(ssd, ppa), ppa->g.pg, limit);
+
+    *cursor += pg - ppa->g.pg;
+    if (pg == limit) {
+        return false;
+    }
+    ppa->g.pg = pg;
+    return true;
+}
+
+/*
  * mapping accessors (maptbl / rmap) -- hot-path inlines. The tables hold
  * the inverse of each entry, so the all-ones empty values are stored as 0.
  */
 QEMU_BUILD_BUG_ON(UNMAPPED_PPA != ~0ULL || INVALID_LPN != ~0ULL);
+
+#define SSD_LAZY_MIN (1 * MiB)
+#define SSD_LEAF_BYTES 65536
+#define SSD_LEAF_ENTRIES (SSD_LEAF_BYTES / sizeof(uint64_t))
+QEMU_BUILD_BUG_ON(sizeof(struct ppa) != sizeof(uint64_t));
+
+/* The FTL owns both directories. Empty entries are represented by zero. */
+static inline void ssd_map_store(struct ssd *ssd, bool reverse, uint64_t idx,
+                                 uint64_t value)
+{
+    uint64_t *slot = reverse ? &ssd->rmap[idx] : &ssd->maptbl[idx].ppa;
+
+    if (unlikely(ssd->map_live)) {
+        uint64_t leaf = idx / SSD_LEAF_ENTRIES;
+        uint16_t *live = ssd->map_live + (reverse ? ssd->map_leaves : 0);
+
+        if (!*slot && !value) {
+            return;
+        }
+        if (!*slot) {
+            live[leaf]++;
+        } else if (!value && !--live[leaf]) {
+            /* Clear first so locked mappings work even if discard fails. */
+            *slot = 0;
+#ifdef CONFIG_LINUX
+            void *base = reverse ? (void *)ssd->rmap : (void *)ssd->maptbl;
+            uint64_t off = leaf * SSD_LEAF_BYTES;
+            uint64_t left = ssd->sp.tt_pgs * sizeof(*slot) - off;
+
+            madvise((uint8_t *)base + off, MIN(left, SSD_LEAF_BYTES),
+                    MADV_DONTNEED);
+#endif
+            return;
+        }
+    }
+    *slot = value;
+}
 
 static inline struct ppa get_maptbl_ent(struct ssd *ssd, uint64_t lpn)
 {
@@ -331,7 +416,7 @@ static inline struct ppa get_maptbl_ent(struct ssd *ssd, uint64_t lpn)
 static inline void set_maptbl_ent(struct ssd *ssd, uint64_t lpn, struct ppa *ppa)
 {
     ftl_assert(lpn < ssd->sp.tt_pgs);
-    ssd->maptbl[lpn].ppa = ~ppa->ppa;
+    ssd_map_store(ssd, false, lpn, ~ppa->ppa);
     /*
      * Every change of a mapping counts here, so a path that changes one
      * without telling the translation pages leaves a version x-ftl-check
@@ -402,7 +487,7 @@ static inline void set_rmap_ent(struct ssd *ssd, uint64_t lpn, struct ppa *ppa)
 {
     uint64_t pgidx = ppa2pgidx(ssd, ppa);
 
-    ssd->rmap[pgidx] = ~lpn;
+    ssd_map_store(ssd, true, pgidx, ~lpn);
 }
 
 /* geometry setup (hw/femu/bbssd/ftl-geom.c) */
@@ -513,6 +598,7 @@ static inline bool fdp_rg_short(struct ssd *ssd, uint16_t g)
 }
 
 /* line management + garbage collection (hw/femu/bbssd/ftl-line-gc.c) */
+void ssd_free_line_append(struct line_mgmt *lm, struct line *line);
 struct line *get_next_free_line(struct ssd *ssd);
 bool ssd_init_lines(struct ssd *ssd);
 void ssd_init_write_pointer(struct ssd *ssd);
@@ -580,19 +666,12 @@ uint64_t ftl_gc_rand(struct ssd *ssd);
 extern const struct femu_mapping_ops femu_mapping_hybrid_ops;
 extern const struct femu_mapping_ops femu_mapping_fast_ops;
 
-/*
- * The counters of the namespace whose slice holds @lpn, or NULL when one
- * namespace owns the FTL. Slices are packed in order, so the owner is the
- * last slice that starts at or before @lpn.
- */
-static inline struct ssd_ns_ctr *ssd_ns_ctr_of(struct ssd *ssd, uint64_t lpn)
+/* Shared FTL slices are packed in namespace order. */
+static inline uint32_t ssd_ns_slice_index(struct ssd *ssd, uint64_t lpn)
 {
     uint32_t lo = 0;
     uint32_t hi = ssd->nr_ns_slices;
 
-    if (likely(!hi)) {
-        return NULL;
-    }
     while (hi - lo > 1) {
         uint32_t mid = lo + (hi - lo) / 2;
 
@@ -602,24 +681,49 @@ static inline struct ssd_ns_ctr *ssd_ns_ctr_of(struct ssd *ssd, uint64_t lpn)
             hi = mid;
         }
     }
-    return &ssd->ns_ctr[lo];
+    return lo;
+}
+
+/* One namespace owning the whole FTL needs no separate slice counters. */
+static inline struct ssd_ns_ctr *ssd_ns_ctr_of(struct ssd *ssd, uint64_t lpn)
+{
+    return ssd->nr_ns_slices ?
+           &ssd->ns_ctr[ssd_ns_slice_index(ssd, lpn)] : NULL;
 }
 
 /* byte offset in the FTL of block 0 of @ns */
 static inline uint64_t ssd_ns_byte_base(struct ssd *ssd, NvmeNamespace *ns)
 {
-    /* Managed namespaces index their private FTL independently of placement. */
-    if (!ns || (ssd->n->ns_mgmt &&
-                (le16_to_cpu(ssd->n->id_ctrl.oacs) & NVME_OACS_NS_MGMT))) {
+    /* Partitioned and managed FTLs both start at logical page zero. */
+    if (!ns || ssd->n->ns_channel_groups ||
+        (ssd->n->ns_mgmt &&
+         (le16_to_cpu(ssd->n->id_ctrl.oacs) & NVME_OACS_NS_MGMT))) {
         return 0;
     }
     return ns->backend_offset;
 }
 
+/* Attribute a page outside the slices to the FTL's original owner. */
+static inline NvmeNamespace *ssd_lpn_ns(struct ssd *ssd, uint64_t lpn)
+{
+    NvmeNamespace *ns;
+    uint64_t at, base;
+
+    if (!ssd->nr_ns_slices) {
+        return ssd->ns;
+    }
+    ns = &ssd->n->namespaces[ssd_ns_slice_index(ssd, lpn)];
+    at = lpn * ssd->sp.secsz * ssd->sp.secs_per_pg;
+    base = ssd_ns_byte_base(ssd, ns);
+    if (ns->allocated && ns->ssd == ssd && at >= base && at - base < ns->size) {
+        return ns;
+    }
+    return ssd->ns;
+}
+
 /*
  * Translate blocks [slba, slba + nlb) using the namespace's current format.
- * Fixed namespaces retain device-relative numbering; managed namespaces use
- * their private FTL address spaces.
+ * Fixed namespaces outside a partition retain device-relative numbering.
  */
 /* byte offset of block @slba of the request's namespace in the FTL */
 static inline uint64_t ssd_lba_byte_offset(struct ssd *ssd, NvmeRequest *req,
@@ -708,13 +812,13 @@ static inline void ssd_note_gc_stall(struct ssd *ssd, uint64_t passes_before)
 /* DRAM write buffer (hw/femu/bbssd/ftl-datapath.c), shared with FDP */
 int comp_buffer(const void *a, const void *b);
 bool ssd_buffer_enabled(struct ssd *ssd);
-bool ssd_buffer_at_watermark(struct ssd *ssd);
-int ssd_buffer_batch(struct ssd *ssd);
-struct buffer_entry *ssd_buffer_insert(struct ssd *ssd, uint64_t lpn,
-                                       bool *held);
+void ssd_buffer_limits(struct ssd *ssd, int *watermark, int *batch);
+struct buffer_entry *ssd_buffer_accept(struct ssd *ssd, uint64_t lpn,
+                                       struct buffer_entry *entry,
+                                       size_t mask_words);
+void ssd_buffer_remove(struct ssd *ssd, struct buffer_entry *entry);
 struct buffer_entry *ssd_buffer_lookup(struct ssd *ssd, uint64_t lpn);
-bool ssd_buffer_discard(struct ssd *ssd, uint64_t lpn);
-bool ssd_buffer_hit(struct ssd *ssd, uint64_t lpn);
+void ssd_buffer_discard_range(struct ssd *ssd, uint64_t first, uint64_t last);
 uint64_t ssd_buffer_hit_lat(struct ssd *ssd);
 
 /* non-FDP host datapath (hw/femu/bbssd/ftl-datapath.c) */
@@ -741,7 +845,7 @@ void cmt_destroy(struct ssd *ssd);
 void ssd_free_lines(struct ssd *ssd);
 void ssd_free_ch(struct ssd_channel *ch, struct ssdparams *spp,
                  FemuMemAcct *mem);
-/* nvme_do_write_fdp() is declared in nvme.h (included via ftl.h) */
+uint64_t ssd_write_fdp(struct ssd *ssd, NvmeRequest *req);
 int do_gc_fdp_style(struct ssd *ssd, uint16_t rgid, uint16_t ruhid, bool force);
 uint64_t ssd_write_zeroes_fdp_style(FemuCtrl *n, NvmeRequest *req);
 void ssd_fdp_count_unprogrammed(FemuCtrl *n, NvmeRequest *req, uint64_t nlb);
@@ -749,7 +853,6 @@ uint64_t fdp_buffer_destage_update(struct ssd *ssd, NvmeRequest *req,
                                    bool *held);
 void ssd_fdp_update_ruhs(FemuCtrl *n, NvmeRequest *req);
 uint64_t fdp_buffer_destage(struct ssd *ssd, int budget, uint64_t stime);
-uint64_t ssd_trim_fdp_style(FemuCtrl *n, NvmeRequest *req, uint64_t slba,
-                            uint32_t nlb);
+uint64_t ssd_trim_fdp_style(FemuCtrl *n, NvmeRequest *req);
 
 #endif /* __FEMU_BBSSD_FTL_INTERNAL_H */

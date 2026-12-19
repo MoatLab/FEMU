@@ -15,7 +15,7 @@
  * thread on the Compare's request, which carries the Write's request,
  * and runs there, so the Write books from the end of the Compare read.
  * Every other command that changes bytes also changes the block state in
- * the same range lock (nvme_zero_range(), backend_rw_done()), so the pair
+ * the same range lock (nvme_zero_range(), backend_rw()), so the pair
  * never sees a half-done one.
  */
 
@@ -283,18 +283,11 @@ void femu_fused_log(FemuCtrl *n, NvmeRequest *req)
  */
 void femu_fused_account(FemuCtrl *n, int index_poller, NvmeRequest *w)
 {
-    FemuPollerCtr *ctr = &n->poller_ctr[index_poller];
-
     if (w->fused_log) {
         w->fused_log = false;
         femu_fused_log(n, w);
     }
-    if (w->status != NVME_SUCCESS) {
-        return;
-    }
-    qatomic_set(&ctr->nr_host_wr_cmds, ctr->nr_host_wr_cmds + 1);
-    qatomic_set(&ctr->nr_host_wr_bytes,
-                ctr->nr_host_wr_bytes + w->fused_bytes);
+    nvme_account_host_io(n, index_poller, w);
 }
 
 /**

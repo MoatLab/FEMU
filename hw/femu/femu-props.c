@@ -44,9 +44,9 @@ static const FemuPropDesc femu_subsys_descs[] = {
       "Enable Flexible Data Placement in endurance group 1 for controllers "
       "that join this subsystem; only bbssd places data by reclaim unit" },
     { "fdp.runs",
-      "Reclaim unit size in bytes; 0 means 96 MiB, and a bbssd controller "
-      "accepts only 0 or the size of one superblock of the dies of a "
-      "reclaim group, which it then uses" },
+      "Reclaim unit size in bytes. BBSSD and CSD accept whole multiples "
+      "of a reclaim group superblock. Zero selects one superblock there "
+      "and 96 MiB otherwise" },
     { "mem_limit",
       "Startup memory limit in bytes (QEMU size syntax); realize refuses "
       "the subsystem when its FDP reclaim units and handles need more; 0 "
@@ -176,6 +176,19 @@ static const FemuPropDesc femu_ctrl_descs[] = {
       "for a die that turns slow; one namespace only, not with ns_mgmt, "
       "namespace_modes, subsys or cxl_ssd; query-femu lists slow LUNs; "
       "off (default) adds nothing to the media path" },
+    { "die_thermal_tau_ms",
+      "Time constant in ms for independent LUN heating and cooling. "
+      "Needs die_stats, die_thermal_r and at least one energy price. "
+      "Zero disables per-die thermal reporting" },
+    { "channel_mw",
+      "Per-channel NAND energy admission budget in milliwatts. Needs "
+      "die_stats and operation energy costs. Zero disables pacing" },
+    { "channel_hot_k",
+      "With channel_mw and die thermal modeling, halve channel power "
+      "for a booking on a die at or above this temperature in kelvin" },
+    { "die_thermal_r",
+      "Die thermal resistance in mK per mW above the configured ambient "
+      "temperature. Set with die_thermal_tau_ms" },
     { "die_stats",
       "bbssd: count, per LUN, the array bookings, the ones that waited for "
       "a busy LUN, the wait and the array time, for query-femu kind dies; "
@@ -191,6 +204,9 @@ static const FemuPropDesc femu_ctrl_descs[] = {
       "device holds the file itself, shared, and warns. The "
       "guest still writes the device; femu-save-data can write another "
       "file. off (default)" },
+    { "persist_incremental",
+      "with persist_ftl, append changed data and FTL chunks to persist_file "
+      "and recover from the last committed index. Exports stay flat" },
     { "persist_ftl",
       "bbssd with mapping=page: persist_file keeps the FTL state too "
       "(mapping, page and block state, lines, write pointer, counters, "
@@ -224,6 +240,19 @@ static const FemuPropDesc femu_ctrl_descs[] = {
     { "stride",
       "Doorbell stride (CAP.DSTRD): doorbells are 4 << stride bytes apart, "
       "0 to 12" },
+    { "adaptive_batch",
+      "Adapt round-robin submission and completion ring bursts to load, "
+      "within the host arbitration limit for submissions" },
+    { "idle_backoff",
+      "After 256 idle sweeps request progressively longer sleeps up to "
+      "32 us. Host scheduling can add further wakeup latency" },
+    { "numa_local_memory",
+      "Bind the private backend and large anonymous FTL tables to "
+      "io_numa_node before first touch. Requires a host NUMA node" },
+    { "io_numa_node",
+      "Host NUMA node for FTL and poller threads. -1 keeps inherited CPU "
+      "affinity. Otherwise assign workers round robin across allowed CPUs "
+      "on that node, starting with the FTL thread when present" },
     { "multipoller_enabled",
       "0 runs one poller thread for all I/O queues; 1 runs ceil(queues / "
       "poller_ratio) pollers, each owning a round-robin share of the "
@@ -443,6 +472,14 @@ static const FemuPropDesc femu_ctrl_descs[] = {
       "cancel, reservations, power_loss, cxl_ssd, streams, namespace_modes, "
       "a femu-subsys, pcie_bandwidth_mbps, pcie_prop_delay_ns or oncs "
       "without Compare; off (default)" },
+    { "shared_nand_bus",
+      "Share channel reservations across static bbssd, CSD, KVSSD and ZNS "
+      "namespaces by channel number. Requires bus timing for each mode. "
+      "Off by default" },
+    { "ns_channel_groups",
+      "Static bbssd namespaces divide nchs into this many equal groups. "
+      "Within a group they share channel buses and split luns_per_ch "
+      "equally. Zero gives each namespace the full geometry" },
     { "shared_ftl",
       "bbssd: the namespaces share the FTL and NAND array of namespace 1, "
       "each in its own slice of the logical pages, so writes and GC of one "
@@ -526,7 +563,8 @@ static const FemuPropDesc femu_ctrl_descs[] = {
     { "crypto_mbps",
       "throughput in MB/s of the inline encryption engine of a "
       "self-encrypting drive; the data a command reads or programs (Read, "
-      "Write, Zone Append, Compare, Verify, Write Zeroes that programs, "
+      "Write, Zone Append, Open-Channel vectors, Compare, Verify, "
+      "Write Zeroes that programs, "
       "twice for Copy, key-value and memory transfers) passes the one "
       "engine, after the media and the host link; a failed command pays "
       "nothing, and a reset clears the engine; not 0 also offers a "
@@ -615,6 +653,12 @@ static const FemuPropDesc femu_ctrl_descs[] = {
       "Enable the Streams directive; bbssd separates streams per FTL page "
       "(SWS) and needs page or dftl mapping, NoSSD has no placement "
       "effect; not with FDP or a shared subsystem" },
+    { "streams_lru",
+      "With Streams, keep recently written stream identifiers open "
+      "when all eligible placement slots are in use" },
+    { "fdp_wear_scan",
+      "With FDP, choose the lowest sampled erase count among this many "
+      "free units of the same group and media type, 0 to 64 units" },
     { "streams.max",
       "Number of stream slots with streams=on, 1 to 32; bbssd reserves "
       "streams.max + 1 lines for them" },
@@ -704,8 +748,8 @@ static const FemuPropDesc femu_ctrl_descs[] = {
       "0" },
     { "ch_xfer_lat",
       "Channel transfer time per page in ns: the data phase for bbssd, CSD "
-      "and KV when pg_xfer_lat is 0, and the OCSSD 1.2 transfer time with "
-      "oc12_channel_timing" },
+      "and KV when pg_xfer_lat is 0, and the OCSSD transfer time with "
+      "oc12_channel_timing or oc20_channel_timing" },
     { "cmd_addr_lat",
       "bbssd, CSD, KV: command and address phase on the channel bus in "
       "ns; the bus is modelled only when this, pg_xfer_lat (or "
@@ -867,6 +911,10 @@ static const FemuPropDesc femu_ctrl_descs[] = {
       "OCP event injection 0016h (NAND Die Offline) takes offline; with "
       "rain_parity, accepted while each live stripe keeps one lost member "
       "at most; 0 (default)" },
+    { "nand_tiers",
+      "bbssd physical lines by cell type in increasing density order, "
+      "e.g. slc:16+tlc:80+qlc:160 totaling blks_per_pl. Hot data takes "
+      "the lowest density first, cold data the highest" },
     { "nand_cell_type",
       "bbssd, CSD, KV: 0 uses the flat pg_rd_lat, pg_wr_lat and blk_er_lat; "
       "1 SLC, 2 MLC, 3 TLC or 4 QLC uses built-in per-page-type timing "
@@ -902,6 +950,15 @@ static const FemuPropDesc femu_ctrl_descs[] = {
     { "rber_pe_double",
       "bbssd with rber_ppb: block erases that double the raw bit error "
       "rate; 0 (default) leaves wear out" },
+    { "rr_depth_ns",
+      "With rber_ppb, extra hard decode ns per remaining codeword per "
+      "retry depth, at most 10000000 ns" },
+    { "rber_age_temp_k",
+      "With rber_age_double_sec, kelvin above 300 K per doubling of "
+      "effective age at read time, limited to ten doublings" },
+    { "rber_age_pe",
+      "With rber_age_double_sec, erases per additional unit of age "
+      "acceleration from block wear" },
     { "rber_age_double_sec",
       "bbssd with rber_ppb: data age in seconds that doubles the raw "
       "bit error rate, from the line close, or the first program with "
@@ -929,6 +986,15 @@ static const FemuPropDesc femu_ctrl_descs[] = {
       "removes, 0 to 100" },
     { "rr_soft_senses",
       "bbssd with rber_ppb: page reads of one soft decode, 0 to 8" },
+    { "rr_set_ns",
+      "bbssd with rber_ppb: controller setup before each retry read in ns, "
+      "0 to 10000000" },
+    { "ecc_hard_cw_ns",
+      "bbssd with rber_ppb: ns per codeword processed on each hard "
+      "decode attempt, 0 to 10000000" },
+    { "ecc_soft_cw_ns",
+      "bbssd with rber_ppb: ns per codeword reaching soft decode in "
+      "addition to rr_soft_ns per page, 0 to 10000000" },
     { "rr_soft_ns",
       "bbssd with rber_ppb: controller time in ns of one soft decode, "
       "at most 10^7; it does not hold the LUN" },
@@ -1006,6 +1072,28 @@ static const FemuPropDesc femu_ctrl_descs[] = {
     { "energy_erase_nj",
       "bbssd, CSD, KV: energy of one plane erase in nJ, for the energy total "
       "in log page C0h; 0 (default) gives no figure" },
+    { "nand_temp_ppm_per_k",
+      "NAND array latency increase in ppm per kelvin above 300 K. "
+      "Combined temperature and wear increase is capped at 100%. "
+      "0 (default) disables temperature scaling" },
+    { "nand_block_ppm",
+      "Stable per-block manufacturing spread in array timing, 0 to "
+      "1000000 parts per million either way, keyed by nand_timing_seed" },
+    { "suspend_floor_ns",
+      "With program or erase suspend, wait out remaining work of at "
+      "most this many ns instead of opening a new suspension" },
+    { "nand_jitter_ppm",
+      "symmetric triangular array time spread in ppm (1000000 is 100%)" },
+    { "nand_tail_ppm",
+      "fraction of slow NAND pages in ppm, up to 1000000" },
+    { "nand_tail_pct",
+      "extra array time on slow NAND pages in percent, up to 1000" },
+    { "nand_timing_seed",
+      "seed for repeatable physical NAND page timing variation" },
+    { "nand_wear_ppm_per_pe",
+      "NAND array latency increase in ppm per block erase where the "
+      "FTL supplies erase counts. Combined increase with temperature "
+      "is capped at 100%. 0 (default) disables wear scaling" },
     { "thermal_tau_ms",
       "time constant of the package, ms: the composite temperature moves "
       "towards temperature + power * thermal_r at this rate, where power is "
@@ -1074,6 +1162,10 @@ static const FemuPropDesc femu_ctrl_descs[] = {
       "service differ by more than this and stops at half of it; it moves "
       "the least worn full line into the most worn free line and copies at "
       "most a quarter of the host pages; 0 (default) turns it off" },
+    { "gc_adaptive",
+      "As free space approaches the forced GC threshold, reduce the "
+      "gc_idle_ms quiet interval to as little as one eighth or increase "
+      "gc_pace copy credit up to twofold. Off by default" },
     { "gc_pace",
       "bbssd, CSD: collect the victim line a few pages per host page "
       "written, in proportion to its valid pages, instead of in one pass; "
@@ -1156,19 +1248,25 @@ static const FemuPropDesc femu_ctrl_descs[] = {
       "the same seed gives the same pages" },
     { "gc_strategy",
       "bbssd with FDP: reclaim unit victim strategy, 0 greedy, 1 "
-      "cost-benefit, 2 random or 4 per-handle; a gc_policy other than "
-      "greedy picks it instead" },
+      "cost-benefit, 2 random, 4 per-handle or 7 placement-aware. "
+      "A gc_policy other than greedy picks it instead" },
+    { "sparse_maps",
+      "BBSSD and CSD reclaim empty 64 KiB leaves of large forward "
+      "and reverse mapping tables on Linux" },
     { "mapping",
       "bbssd, CSD: logical-to-physical mapping scheme, one of page, dftl, "
       "hybrid or fast; unset is page, and FDP takes page or dftl" },
     { "mapping_cache_mb",
-      "bbssd, CSD with mapping=dftl: size of the cached mapping table in "
-      "MiB; 0 means 4" },
+      "BBSSD and CSD cached mapping table in MiB. Zero selects 4 MiB "
+      "with dftl or disables demand caching with hybrid" },
     { "read_cache_mb",
       "bbssd, CSD: size of the DRAM read cache in MiB; 0 disables it" },
     { "cache_evict",
       "bbssd, CSD: read cache eviction policy, one of clock, random, lru "
       "or arc; unset is clock" },
+    { "hot_window_lines",
+      "With hot_cold_sep, classify overwrites as hot only for open lines "
+      "and this many recently closed lines. Zero keeps every overwrite hot" },
     { "hot_cold_sep",
       "bbssd, CSD with mapping page or dftl: write overwrites of mapped "
       "pages to separate hot lines; refused with FDP" },
@@ -1180,6 +1278,9 @@ static const FemuPropDesc femu_ctrl_descs[] = {
       "bbssd with one namespace and page mapping: quiet time in ms after "
       "which the device collects lines in the background, one victim at a "
       "time; 0 (default) collects only on the write path" },
+    { "coordinated_idle",
+      "With gc_idle_ms, schedule one of collection, buffer drain or "
+      "tier folding per idle turn. Allows idle GC with the pSLC tier" },
     { "maint_idle",
       "bbssd with gc_idle_ms: idle steps also run the queued read reclaim "
       "and scan closed lines for retention age, 16 line ids a step, in turns "
@@ -1222,6 +1323,10 @@ static const FemuPropDesc femu_ctrl_descs[] = {
       "programs them again (read-modify-write) on the write path, not for "
       "Write Zeroes; not with buffer_size, streams, mp_program, "
       "end-of-life read-only or FDP; 0 or 1 (default) maps each page" },
+    { "buffer_adaptive",
+      "bbssd, CSD: scale idle write-back batches with buffer occupancy "
+      "and net refill since the previous batch. Requires buffer_low_pcent. "
+      "Off by default" },
     { "buffer_low_pcent",
       "bbssd, CSD: with buffer_size, an idle FTL thread writes buffered "
       "pages back, one per die once all dies are free, until the fill "
@@ -1268,6 +1373,8 @@ static const FemuPropDesc femu_ctrl_descs[] = {
       "bbssd with tier_mode=dynamic: host data in MiB the borrowed lines may "
       "hold at most; 0 (default) sets no cap, and the free space alone "
       "limits the pool" },
+    { "tier_adaptive",
+      "adapt dynamic pSLC borrowing to recent overwrite and trim activity" },
     { "tier_shrink_pct",
       "bbssd with tier_mode=dynamic: logical fill in percent at which the "
       "pool starts to give borrowed lines back, 0 to 99; above it the "
@@ -1289,12 +1396,18 @@ static const FemuPropDesc femu_ctrl_descs[] = {
       "for hybrid and fast mapping" },
 
     /* host link and controller firmware */
+    { "dram_mbps",
+      "Aggregate controller buffer bandwidth in MB/s (10^6 bytes/s) "
+      "shared by both directions and all queues. Host data passes through "
+      "the buffer twice. 0 (default) disables contention" },
     { "pcie_bandwidth_mbps",
-      "Host link bandwidth in MB/s (10^6 bytes); each Read or Write is "
+      "Host link bandwidth in MB/s (10^6 bytes); each Read, Write, "
+      "Open-Channel vector transfer or Zone Append is "
       "charged its transfer time on a per-direction link queue; 0 "
       "disables the bandwidth charge" },
     { "pcie_prop_delay_ns",
-      "Host link propagation delay in ns added to each Read or Write "
+      "Host link propagation delay in ns added to each Read, Write, "
+      "Open-Channel vector transfer or Zone Append "
       "after its link transfer; 0 disables it" },
     { "pcie_write_first",
       "with the host link model: on (default) books a write's transfer "
@@ -1302,16 +1415,37 @@ static const FemuPropDesc femu_ctrl_descs[] = {
       "programs, the order before this option" },
     { "fw_cpu_ns",
       "Controller firmware time in ns charged to each Read, Write and "
-      "Zone Append, serialized on one modelled core; 0 disables it" },
+      "Zone Append, including Open-Channel vector reads and writes, "
+      "serialized on a modelled core. 0 disables it" },
     { "fw_read_ns",
-      "Controller firmware time in ns for each Read; 0 (default) takes "
+      "Controller firmware time in ns for each Read or vector read. "
+      "0 (default) takes "
       "fw_cpu_ns" },
     { "fw_write_ns",
-      "Controller firmware time in ns for each Write and Zone Append; 0 "
+      "Controller firmware time in ns for Write, vector write and Zone "
+      "Append. 0 "
       "(default) takes fw_cpu_ns" },
     { "fw_other_ns",
       "Controller firmware time in ns for each I/O command other than Read, "
-      "Write and Zone Append; 0 (default) charges none" },
+      "Write, vector read or write and Zone Append. 0 charges none" },
+    { "rw_mbps_limit",
+      "Controller-wide Read/Write limit in MB/s (0 = unlimited)" },
+    { "controller_iops_limit",
+      "With rate_per_ns, aggregate Read/Write commands per second across "
+      "namespace budgets. "
+      "Zero disables the aggregate limit" },
+    { "controller_mbps_limit",
+      "With rate_per_ns, aggregate Read/Write MB/s across namespace budgets. "
+      "Zero disables the aggregate limit" },
+    { "rate_per_ns",
+      "apply MB/s and IOPS limits independently per namespace "
+      "instead of sharing controller credit" },
+    { "rw_iops_limit",
+      "Controller-wide Read/Write commands per second (0 = unlimited)" },
+    { "write_mbps_limit",
+      "Controller-wide Write limit in MB/s (0 = unlimited)" },
+    { "write_iops_limit",
+      "Controller-wide Write commands per second (0 = unlimited)" },
     { "fw_cores",
       "Controller firmware cores, 1 (default) to 64; each command takes the "
       "core that is free soonest" },
@@ -1366,6 +1500,9 @@ static const FemuPropDesc femu_ctrl_descs[] = {
     { "zns_rzr_sec",
       "ZNS: seconds a zone may stay Full before the controller sets Reset "
       "Zone Recommended and reports the zone as changed; 0 disables" },
+    { "zns_refresh_media",
+      "ZNS: charge NAND reads, erases and programs on controller refresh, "
+      "needs zns_rrl_sec" },
     { "zns_rrl_sec",
       "ZNS: Reset Recommended Limit in seconds: after it, the controller "
       "refreshes a zone with Reset Zone Recommended itself and clears it; "
@@ -1374,6 +1511,12 @@ static const FemuPropDesc femu_ctrl_descs[] = {
       "ZNS: non-zero gives each read the latency of its page type (lower "
       "to upper page), spread around the read latency of the flash type; "
       "programs keep one latency per wordline" },
+    { "zns_ecc_retention_sec",
+      "virtual seconds since first block program per ECC step, needs "
+      "zns_ecc_step_ns, 0 disables retention" },
+    { "zns_ecc_disturb_reads",
+      "prior NAND reads per block per ECC step, needs zns_ecc_step_ns, "
+      "0 disables read disturb" },
     { "zns_ecc_step_ns",
       "ZNS: ECC read time in ns added per 750 erases of the block, up to 4 "
       "steps, as bbssd ecc_step_ns; 0 or more" },
@@ -1383,6 +1526,9 @@ static const FemuPropDesc femu_ctrl_descs[] = {
     { "zns_max_active",
       "ZNS: Maximum Active Resources (zones), at most the zone count; 0 "
       "means no limit" },
+    { "zns_open_lru",
+      "ZNS: at zns_max_open close the least recently written implicitly "
+      "open zone. Off by default, which closes the earliest opened zone" },
     { "zns_max_open",
       "ZNS: Maximum Open Resources (zones), at most the zone count and "
       "zns_max_active; 0 means no limit" },
@@ -1440,10 +1586,17 @@ static const FemuPropDesc femu_ctrl_descs[] = {
     { "flash_type",
       "OCSSD: cell type for the built-in timing tables, 1 SLC, 2 MLC, 3 "
       "TLC or 4 QLC; other values fail realize" },
+    { "oc20_channel_timing",
+      "OCSSD 2.0: model channel contention for reads and programs. "
+      "Charge ch_xfer_lat ns per lsecs_per_pg sectors, using the "
+      "flash_type table when ch_xfer_lat is 0. Off by default" },
     { "oc20_page_types",
       "OCSSD 2.0: charge each read and program the time of its page type "
       "(lower to upper page) from the flash_type tables, as OCSSD 1.2 "
       "does; off, every page takes the lower page time" },
+    { "oc12_write_once",
+      "Open-Channel 1.2: allow one program per physical sector between "
+      "erases, starting with blank media" },
     { "oc12_channel_timing",
       "OCSSD 1.2: charge channel transfer time for each page accessed, "
       "scaled by the sectors used out of lsecs_per_pg; ch_xfer_lat sets "
@@ -1531,9 +1684,15 @@ static const FemuPropDesc femu_ctrl_descs[] = {
       "KV with kv_index=lsm: how many times more entries a level holds "
       "than the one above, 2 to 64; level i holds memtable keys times "
       "ratio^i entries" },
+    { "kv_lsm_paced",
+      "KV with kv_index=lsm: schedule one overfull level per Store, Delete "
+      "or kv_gc_idle_ms interval. Off by default for immediate cascades" },
     { "kv_lsm_pinned_levels",
       "KV with kv_index=lsm: top levels held whole in DRAM, with no flash "
       "I/O, 0 to 24" },
+    { "kv_gc_idle_ms",
+      "KVSSD: quiet milliseconds before collecting a victim at the free "
+      "line threshold. Zero keeps collection in the foreground" },
     { "kv_pack",
       "KV: on (default) packs values below a page into shared NAND pages "
       "through an open page in controller DRAM; off gives each value whole "

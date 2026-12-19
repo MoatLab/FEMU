@@ -186,6 +186,32 @@ static uint64_t staged_lat(const NandMediaConfig *cfg, NandMediaOp op)
     }
 }
 
+/* Distinct arrays on the same bus book non-overlapping read transfers. */
+static void test_shared_bus(void)
+{
+    NandMediaConfig cfg;
+    NandMedia owner, peer;
+    NandLoc a = { 0 }, b = { .lun = 1 };
+    uint64_t now = 1000000000ULL;
+
+    bb_config(&cfg);
+    cfg.policy.channel_mode = NAND_CH_STAGED;
+    cfg.timing.page_xfer_ns = 20000;
+    nand_media_init(&owner, &cfg);
+    cfg.shared_bus = &owner;
+    nand_media_init(&peer, &cfg);
+    check("shared bus allocated once", nand_media_bytes(&peer), 0);
+    check("shared bus budget", nand_media_cfg_bytes(&cfg), 0);
+    check("first namespace transfer",
+          nand_media_op(&owner, &a, NAND_MEDIA_READ, now).latency_ns, 30000);
+    check("second namespace waits for transfer",
+          nand_media_op(&peer, &b, NAND_MEDIA_READ, now).latency_ns, 50000);
+    nand_media_destroy(&peer);
+    check("owner retains peer booking", nand_media_last_end(&owner),
+          now + 50000);
+    nand_media_destroy(&owner);
+}
+
 static void test_staged_channel(void)
 {
     NandMediaConfig cfg;
@@ -251,6 +277,83 @@ static void zns_config(NandMediaConfig *cfg)
     cfg->timing.page_xfer_ns = 25000;
     cfg->timeline = &timeline;
     cfg->timeline_opaque = NULL;
+}
+
+typedef struct PoolTest {
+    uint64_t avail[NAND_TEST_CHS];
+    int depth;
+    int calls;
+} PoolTest;
+
+static void pool_lock(void *opaque, uint32_t ch)
+{
+    PoolTest *p = opaque;
+
+    (void)ch;
+    p->depth++;
+    p->calls++;
+}
+
+static void pool_unlock(void *opaque, uint32_t ch)
+{
+    PoolTest *p = opaque;
+
+    (void)ch;
+    p->depth--;
+}
+
+static uint64_t *pool_avail(void *opaque, uint32_t ch)
+{
+    PoolTest *p = opaque;
+
+    if (p->depth != 1) {
+        failures++;
+    }
+    return &p->avail[ch];
+}
+
+static void test_mixed_channels(void)
+{
+    PoolTest p = { 0 };
+    NandTimelineOps ops = {
+        .ch_avail = pool_avail,
+        .lock_channel = pool_lock,
+        .unlock_channel = pool_unlock,
+    };
+    NandMediaConfig cfg = { 0 };
+    NandMedia pool, bb, zns;
+    NandLoc a = { 0 }, b = { .ch = 1 };
+    uint64_t now = 1000000000ULL;
+
+    cfg.nchs = 2;
+    cfg.timeline = &ops;
+    cfg.timeline_opaque = &p;
+    cfg.policy.channel_mode = NAND_CH_STAGED;
+    nand_media_init(&pool, &cfg);
+    bb_config(&cfg);
+    cfg.shared_bus = &pool;
+    cfg.nchs = 2;
+    cfg.policy.channel_mode = NAND_CH_STAGED;
+    cfg.timing.page_xfer_ns = 20000;
+    nand_media_init(&bb, &cfg);
+    zns_config(&cfg);
+    cfg.shared_bus = &pool;
+    cfg.nchs = 1;
+    nand_media_init(&zns, &cfg);
+
+    check("BB books channel zero",
+          nand_media_op(&bb, &a, NAND_MEDIA_PROGRAM, now).latency_ns, 60000);
+    check("ZNS waits for BB data but uses its own plane",
+          nand_media_op(&zns, &a, NAND_MEDIA_PROGRAM, now).latency_ns, 495000);
+    check("second channel independent",
+          nand_media_op(&bb, &b, NAND_MEDIA_PROGRAM, now).latency_ns, 60000);
+    check("owner timeline includes both transfers",
+          nand_media_last_end(&bb), now + 45000);
+    check("three reservations and two snapshots", p.calls, 5);
+    check("balanced channel locks", p.depth, 0);
+    nand_media_destroy(&bb);
+    nand_media_destroy(&zns);
+    nand_media_destroy(&pool);
 }
 
 static void test_plane_contend_with_channel(void)
@@ -621,6 +724,17 @@ static void test_pe_suspend_limits(void)
     lat = nand_media_op(&m, &rd, NAND_MEDIA_READ, t0 + 20000).latency_ns;
     check("limit 1: the second read waits the program out",
           lat, (57000 - 20000) + 10000);
+    nand_media_destroy(&m);
+
+    bb_config(&cfg);
+    cfg.policy.pe_suspend = true;
+    cfg.timing.tsusp_ns = 5000;
+    cfg.suspend_floor_ns = 5000;
+    nand_media_init(&m, &cfg);
+    nand_media_op(&m, &a, NAND_MEDIA_PROGRAM, t0);
+    lat = nand_media_op(&m, &rd, NAND_MEDIA_READ, t0 + 35000).latency_ns;
+    check("at floor: no entry overhead", lat, 15000);
+    check("at floor: no suspension", m.susp[0].nsusp, 0);
     nand_media_destroy(&m);
 
     /* a program queued behind the suspended one does not refill the budget */
@@ -1283,6 +1397,13 @@ static void test_partial_xfer(void)
           partial_lat(&cfg, NAND_MEDIA_READ, 1), 10000 + 52433);
 }
 
+static void count_growth(void *opaque, uint64_t bytes)
+{
+    uint64_t *added = opaque;
+
+    *added += bytes;
+}
+
 /*
  * 40 reads queued on one LUN book 40 data-out windows in the future. The
  * capped list holds 32 and books the rest from busy-until, which then holds
@@ -1290,6 +1411,8 @@ static void test_partial_xfer(void)
  */
 static uint64_t forty_windows(bool unbounded, int *booked)
 {
+    NandTimelineOps ops;
+    uint64_t added = 0;
     NandMediaConfig cfg;
     NandMedia m;
     NandLoc a;
@@ -1303,6 +1426,10 @@ static uint64_t forty_windows(bool unbounded, int *booked)
     cfg.policy.ecc_on_read = false;
     cfg.timing.page_xfer_ns = 1000;
     cfg.policy.bus_res_unbounded = unbounded;
+    ops = *cfg.timeline;
+    ops.bus_grow = count_growth;
+    cfg.timeline = &ops;
+    cfg.timeline_opaque = &added;
     reset_timelines();
     nand_media_init(&m, &cfg);
     memset(&a, 0, sizeof(a));
@@ -1314,6 +1441,10 @@ static uint64_t forty_windows(bool unbounded, int *booked)
     check(unbounded ? "unbounded: the 40th read is 40 x tR + transfer" :
                       "capped: the 40th read is 40 x tR + transfer",
           last, 40 * 10000 + 1000);
+    check("charge only extra windows", added,
+          unbounded ? NAND_BUS_RES_MAX * sizeof(NandBusRes) : 0);
+    check("allocation matches charges", nand_media_bytes(&m),
+          nand_media_cfg_bytes(&cfg) + added);
     *booked = m.bus_res[0].n;
     other = nand_media_op(&m, &b, NAND_MEDIA_READ, 1000000000ULL).latency_ns;
     nand_media_destroy(&m);
@@ -1331,6 +1462,36 @@ static void test_unbounded_windows(void)
     check("unbounded: another LUN's read fits after the first window",
           forty_windows(true, &booked), 10000 + 1000 + 1000);
     check("unbounded: 40 windows booked", booked, 40);
+}
+
+/*
+ * A GC program can advance the submission clock before an earlier host
+ * operation on another LUN is scheduled. A pruned transfer still owns
+ * its interval, even with zero command time and an idle channel clock.
+ */
+static void test_staged_out_of_order(void)
+{
+    NandMediaConfig cfg;
+    NandMedia m;
+    NandLoc loc = { 0 };
+    uint64_t t = 1000000;
+    NandOpCompletion c;
+
+    bb_config(&cfg);
+    cfg.policy.channel_mode = NAND_CH_STAGED;
+    cfg.timing.page_xfer_ns = 1000;
+    nand_media_init(&m, &cfg);
+
+    /* Data out at [10000, 11000), then [22000, 23000) after pruning. */
+    nand_media_op(&m, &loc, NAND_MEDIA_READ, t);
+    loc.lun = 1;
+    nand_media_op(&m, &loc, NAND_MEDIA_READ, t + 12000);
+    loc.lun = 2;
+    c = nand_media_op(&m, &loc, NAND_MEDIA_READ, t + 500);
+    check("late submission cannot overlap pruned data", c.done_ns, t + 12000);
+    check("earlier insertion keeps latest window", nand_media_last_end(&m),
+          t + 23000);
+    nand_media_destroy(&m);
 }
 
 /* plane_reads: a real timeline per plane, 4 planes per LUN */
@@ -1785,6 +1946,33 @@ static void check_die(const char *what, const NandDieStat *d, uint64_t ops,
  * program follows its read, which is no wait). Completions do not change
  * with the counters on.
  */
+static void test_channel_power(void)
+{
+    NandDieStat st[64] = { 0 };
+    NandMediaConfig cfg;
+    NandMedia m;
+    NandLoc a = { 0 }, b = { .lun = 1 }, c = { .ch = 1 };
+
+    bb_config(&cfg);
+    cfg.channel_mw = 100;
+    cfg.die_energy_nj[NAND_MEDIA_READ] = 2000;
+    cfg.channel_hot_k = 310;
+    cfg.die_ambient_k = 300;
+    cfg.die_tau_ns = 100000000;
+    st[0].rise_uk = 10000000;
+    nand_media_init(&m, &cfg);
+    m.die_stat = st;
+    check("hot first grant", nand_media_op(&m, &a, NAND_MEDIA_READ, 0).done_ns,
+          10000);
+    check("other channel", nand_media_op(&m, &c, NAND_MEDIA_READ, 0).done_ns,
+          10000);
+    check("hot interval", nand_media_op(&m, &b, NAND_MEDIA_READ, 0).done_ns,
+          50000);
+    check("cool interval", nand_media_op(&m, &a, NAND_MEDIA_READ, 0).done_ns,
+          70000);
+    nand_media_destroy(&m);
+}
+
 static void test_die_stats(void)
 {
     static NandDieStat st[8 * 8];
@@ -1838,8 +2026,11 @@ static void test_die_stats(void)
     check_die("busy LUN", &st[0], 1, 1, 3000, 10000);
     nand_media_destroy(&m);
 
-    /* a two-plane read is one booking */
+    /* A 10 us burst at 1 W per plane and a 10 us time constant. */
     bb_config(&cfg);
+    cfg.die_tau_ns = 10000;
+    cfg.die_r = 10;
+    cfg.die_energy_nj[NAND_MEDIA_READ] = 10000;
     cfg.planes_per_lun = 2;
     nand_media_init(&m, &cfg);
     m.die_stat = st;
@@ -1851,6 +2042,16 @@ static void test_die_stats(void)
         nand_media_multiplane(&m, locs, 2, NAND_MEDIA_READ, 0);
     }
     check_die("two-plane read", &st[0], 1, 1, 3000, 10000);
+    check("both planes spend energy", st[0].energy_nj, 20000);
+    check("booking heated die", st[0].rise_uk, 10000000);
+    check("independent cold die", st[8].rise_uk, 0);
+    check("query cools without mutation", nand_die_rise_uk(&st[0], 23000,
+                                                            cfg.die_tau_ns),
+          5000000);
+    check("sample leaves die alone", st[0].rise_uk, 10000000);
+    nand_media_op(&m, &a, NAND_MEDIA_READ, 23000);
+    check("next phase uses cooled die", st[0].rise_uk, 7500000);
+    check("peak survives idle", st[0].peak_uk, 10000000);
     nand_media_destroy(&m);
 
     /* a copyback: a read that waits, then a program that does not */
@@ -1960,7 +2161,7 @@ static void test_media_bytes(void)
     NandMediaConfig cfg;
     NandMedia m;
     uint64_t list = 8 * sizeof(NandBusResList);
-    uint64_t grown = (uint64_t)NAND_BUS_RES_MAX * sizeof(NandBusRes);
+    uint64_t windows = 8 * NAND_BUS_RES_MAX * sizeof(NandBusRes);
 
     bb_config(&cfg);
     nand_media_init(&m, &cfg);
@@ -1970,20 +2171,20 @@ static void test_media_bytes(void)
     bb_config(&cfg);
     cfg.policy.channel_mode = NAND_CH_STAGED;
     nand_media_init(&m, &cfg);
-    check("bytes: staged, bounded lists", nand_media_bytes(&m), list);
+    check("bytes: staged, bounded lists", nand_media_bytes(&m), list + windows);
     nand_media_destroy(&m);
 
     cfg.policy.bus_res_unbounded = true;
     nand_media_init(&m, &cfg);
     check("bytes: staged, grown lists", nand_media_bytes(&m),
-          list + 8 * grown);
+          list + windows);
     nand_media_destroy(&m);
 
     cfg.policy.bus_res_unbounded = false;
     cfg.policy.ca_separate = true;
     nand_media_init(&m, &cfg);
     check("bytes: separate command bus", nand_media_bytes(&m),
-          2 * (list + 8 * grown));
+          2 * (list + windows));
     nand_media_destroy(&m);
 
     bb_config(&cfg);
@@ -2358,6 +2559,56 @@ static void test_wait_causes_planes(void)
     }
 }
 
+static void test_array_environment(void)
+{
+    NandMediaConfig cfg;
+    NandMedia m;
+    NandLoc l[2] = { { 0 }, { .pl = 1, .pe_cycles = 1000 } };
+    uint16_t temp = 290;
+
+    bb_config(&cfg);
+    cfg.planes_per_lun = 2;
+    cfg.temperature_k = &temp;
+    cfg.temp_ppm_per_k = 10000;
+    cfg.wear_ppm_per_pe = 500;
+    cfg.timing.ecc_step_ns = 2000;
+    cfg.tail_ppm = 1000000;
+    cfg.tail_pct = 150;
+    check("tail before ECC", read_lat(&cfg, 1000, 0), 39500);
+    cfg.tail_ppm = 0;
+    cfg.jitter_ppm = 200000;
+    for (unsigned i = 0; i < 64; i++) {
+        uint64_t sample;
+
+        cfg.timing_seed = i;
+        sample = read_lat(&cfg, 0, 0);
+        check("repeatable variation", read_lat(&cfg, 0, 0), sample);
+        check("bounded variation", sample >= 8000 && sample <= 12000, 1);
+    }
+    cfg.jitter_ppm = 0;
+    cfg.block_ppm = 200000;
+    cfg.wear_ppm_per_pe = 0;
+    check("block bias survives erase", read_lat(&cfg, 1, 0),
+          read_lat(&cfg, 2, 0));
+    check("block bias is active", read_lat(&cfg, 1, 0) != 10000, 1);
+    cfg.block_ppm = 0;
+    cfg.wear_ppm_per_pe = 500;
+    check("below reference", read_lat(&cfg, 0, 0), 10000);
+    temp = 320;
+    check("temperature only", read_lat(&cfg, 0, 0), 12000);
+    check("wear and temperature before ECC", read_lat(&cfg, 1000, 0), 19000);
+    check("slope cap before ECC", read_lat(&cfg, 4000, 0), 28000);
+    reset_timelines();
+    nand_media_init(&m, &cfg);
+    check("worn plane sets erase time",
+          nand_media_multiplane(&m, l, 2, NAND_MEDIA_ERASE, 0).latency_ns,
+          3400000);
+    temp = 300;
+    check("new temperature leaves previous booking intact",
+          nand_media_op(&m, l, NAND_MEDIA_PROGRAM, 0).done_ns, 3440000);
+    nand_media_destroy(&m);
+}
+
 int main(void)
 {
     /*
@@ -2369,6 +2620,8 @@ int main(void)
     setvbuf(stdout, NULL, _IOLBF, 0);
 
     test_ecc();
+    test_mixed_channels();
+    test_shared_bus();
     test_staged_channel();
     test_plane_contend_with_channel();
     test_multiplane_erase();
@@ -2383,13 +2636,16 @@ int main(void)
     test_media_hold();
     test_partial_xfer();
     test_unbounded_windows();
+    test_staged_out_of_order();
     test_plane_reads();
     test_die_slow();
+    test_channel_power();
     test_die_stats();
     test_media_idle();
     test_media_bytes();
     test_media_fail();
     test_cap_row();
+    test_array_environment();
     test_wait_causes_same_time();
     test_wait_causes_owner();
     test_wait_causes_planes();

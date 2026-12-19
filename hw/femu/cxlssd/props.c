@@ -8,6 +8,14 @@
 #include "../femu-props.h"
 
 static const FemuPropDesc cxl_descs[] = {
+    { "ftl-precopy",
+      "With live-migration and ftl, pre-copy a RAM baseline and transfer "
+      "only changed FTL chunks at switchover" },
+    { "live-migration",
+      "Enable RAM pre-copy and CXL state migration on a root port "
+      "with DER and CCA disabled" },
+    { "checkpoint-in",
+      "Cold CXL media checkpoint to restore before starting the worker" },
     /* cache */
     { "cache-pages",
       "Number of 4 KiB pages the device cache holds; 0 sends every access "
@@ -17,6 +25,15 @@ static const FemuPropDesc cxl_descs[] = {
       "Cache replacement policy, one of fifo, lifo, clock or s3-fifo; "
       "unset is fifo" },
     /* media */
+    { "media-mbps",
+      "FTL admission bandwidth shared by CXL and NVMe in decimal MB/s. "
+      "Zero disables shaping" },
+    { "media-borrow",
+      "Allow one request to use an idle peer share until the peer's next "
+      "available slot. Requires media-nvme-pct" },
+    { "media-nvme-pct",
+      "Reserve 1 to 99 percent of media-mbps for NVMe and the remainder "
+      "for CXL. Zero uses a common queue" },
     { "ftl",
       "Charge cache misses and write-backs to the FTL and NAND model; off "
       "keeps memory behaviour with no media timing and cannot be linked to "
@@ -118,6 +135,9 @@ static const FemuPropDesc cxl_runtime_descs[] = {
       "Entries per cache set, non-zero and dividing cache-pages (1 is direct "
       "mapped); default 16, and a qom-set at run time writes back and "
       "rebuilds the cache" },
+    { "adaptive-prefetch",
+      "Learn forward demand-read strides and grow lookahead up to "
+      "prefetch-degree. Overrides prefetch-stride. Off by default" },
     { "prefetch-degree",
       "Up to this many pages inserted into the cache after each demand "
       "miss, at most the media page count, with no NAND read; default 0, "
@@ -142,6 +162,9 @@ static const FemuPropDesc cxl_runtime_descs[] = {
     { "control-status",
       "Read-only result of the last control command: 0 success, 1 error, "
       "2 a Get LSA command still queued" },
+    { "checkpoint-save",
+      "Write-only file name for a cold checkpoint of stopped, detached "
+      "media after flush-cache" },
     { "flush-cache",
       "Write-only: true revokes direct mappings, writes dirty pages back, "
       "drops unpinned pages and waits for the modelled media time" },
@@ -255,6 +278,14 @@ static const FemuPropDesc cxl_runtime_descs[] = {
       "MMIO handler or bottom half, plus one per run of writes to a page "
       "whose write-back is in progress; nobody waits for them; stays 0 "
       "with ftl=off" },
+    { "qos-cxl-ns",
+      "Read-only: CXL media admission queue and service time in ns" },
+    { "qos-nvme-ns",
+      "Read-only: NVMe media admission queue and service time in ns" },
+    { "qos-cxl-bytes",
+      "Read-only: CXL bytes charged to media-mbps" },
+    { "qos-nvme-bytes",
+      "Read-only: NVMe bytes charged to media-mbps" },
     { "dma-media-time-ns",
       "Read-only: modelled media time of dma-media-ops, not part of "
       "media-time-ns; a refused program counts in media-full" },
@@ -382,6 +413,8 @@ static const FemuPropDesc cxl_runtime_descs[] = {
       "Read-only: generation count bumped by PCI configuration writes, "
       "component register writes, every mailbox command other than a "
       "control Get LSA, and reset; each revokes all direct mappings" },
+    { "nvme-link-blocks",
+      "Read-only: written logical blocks inherited at the last NVMe attach" },
     { "nvme-drops",
       "Read-only: resident pages a linked NVMe write, copy or deallocate "
       "dropped or cleaned" },

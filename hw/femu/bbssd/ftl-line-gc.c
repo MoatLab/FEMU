@@ -50,12 +50,50 @@ static inline void victim_line_set_pos(void *a, size_t pos)
     ((struct line *)a)->pos = pos;
 }
 
+/*
+ * Keep one contiguous FIFO per type on the existing list. This preserves
+ * one inventory for GC and checkpoints. Refilling an empty type costs at
+ * most four comparisons, independent of the number of free lines.
+ */
+void ssd_free_line_append(struct line_mgmt *lm, struct line *line)
+{
+    int ft = line->cell;
+
+    if (likely(!ft)) {
+        QTAILQ_INSERT_TAIL(&lm->free_line_list, line, entry);
+        return;
+    }
+    if (lm->last[ft]) {
+        QTAILQ_INSERT_AFTER(&lm->free_line_list, lm->last[ft], line, entry);
+    } else {
+        int prev = ft - 1;
+
+        while (prev && !lm->last[prev]) {
+            prev--;
+        }
+        if (prev) {
+            QTAILQ_INSERT_AFTER(&lm->free_line_list, lm->last[prev],
+                                line, entry);
+        } else {
+            QTAILQ_INSERT_HEAD(&lm->free_line_list, line, entry);
+        }
+        lm->first[ft] = line;
+    }
+    lm->last[ft] = line;
+}
+
+static struct line *ssd_take_line(struct ssd *ssd, struct write_pointer *wp);
+
 bool ssd_init_lines(struct ssd *ssd)
 {
     struct ssdparams *spp = &ssd->sp;
     struct line_mgmt *lm = &ssd->lm;
     struct line *line;
 
+    int ft = SLC, end = 0;
+
+    memset(lm->first, 0, sizeof(lm->first));
+    memset(lm->last, 0, sizeof(lm->last));
     lm->tt_lines = spp->blks_per_pl;
     ftl_assert(lm->tt_lines == spp->tt_lines);
     QTAILQ_INIT(&lm->free_line_list);
@@ -89,6 +127,13 @@ bool ssd_init_lines(struct ssd *ssd)
     for (int i = 0; i < lm->tt_lines; i++) {
         line = &lm->lines[i];
         line->id = i;
+        if (ssd->mixed_nand) {
+            while (i >= end) {
+                assert(ft <= QLC);
+                end += ssd->n->bb_params.tier_lines[ft++];
+            }
+            line->cell = ft - 1;
+        }
         line->retired = false;
         line->spare = i >= lm->tt_lines - ssd->spare_lines;
         line->reserve = !line->spare &&
@@ -104,7 +149,7 @@ bool ssd_init_lines(struct ssd *ssd)
         line->open_time = 0;
         line->close_seq = 0;
         /* initialize all the lines as free lines */
-        QTAILQ_INSERT_TAIL(&lm->free_line_list, line, entry);
+        ssd_free_line_append(lm, line);
         lm->free_line_cnt++;
     }
 
@@ -117,13 +162,7 @@ bool ssd_init_lines(struct ssd *ssd)
 void ssd_init_write_pointer(struct ssd *ssd)
 {
     struct write_pointer *wpp = &ssd->wp;
-    struct line_mgmt *lm = &ssd->lm;
-    struct line *curline = NULL;
-
-    curline = QTAILQ_FIRST(&lm->free_line_list);
-    QTAILQ_REMOVE(&lm->free_line_list, curline, entry);
-    lm->free_line_cnt--;
-    curline->rain_epoch = ssd->sp.rain_nfail;
+    struct line *curline = ssd_take_line(ssd, wpp);
 
     /* wpp->curline is always our next-to-write super-block */
     ssd_wp_reset(wpp, curline);
@@ -140,12 +179,31 @@ void ssd_init_write_buffer(struct ssd *ssd)
 }
 
 
-struct line *get_next_free_line(struct ssd *ssd)
+static struct line *ssd_take_line(struct ssd *ssd, struct write_pointer *wp)
 {
     struct line_mgmt *lm = &ssd->lm;
-    struct line *curline = NULL;
+    struct line *curline = QTAILQ_FIRST(&lm->free_line_list);
 
-    curline = QTAILQ_FIRST(&lm->free_line_list);
+    if (unlikely(curline && curline->cell)) {
+        bool dense = wp == &ssd->gc_wp || wp == &ssd->stream_gc_wp ||
+                     (wp == &ssd->wp && ssd->sp.hot_cold_sep);
+        int ft = curline->cell;
+
+        if (dense) {
+            for (int i = QLC; i > ft; i--) {
+                if (lm->first[i]) {
+                    ft = i;
+                    break;
+                }
+            }
+        }
+        curline = lm->first[ft];
+        if (curline == lm->last[ft]) {
+            lm->first[ft] = lm->last[ft] = NULL;
+        } else {
+            lm->first[ft] = QTAILQ_NEXT(curline, entry);
+        }
+    }
     if (!curline) {
         ftl_err("No free lines left in [%s] !!!!\n", ssd->ssdname);
         return NULL;
@@ -156,6 +214,11 @@ struct line *get_next_free_line(struct ssd *ssd)
     /* rain_parity: the line leaves out the die that failed before it */
     curline->rain_epoch = ssd->sp.rain_nfail;
     return curline;
+}
+
+struct line *get_next_free_line(struct ssd *ssd)
+{
+    return ssd_take_line(ssd, NULL);
 }
 
 /* a write pointer has filled @line: queue it as full or as a victim */
@@ -207,7 +270,7 @@ static void ssd_advance_write_pointer_common(struct ssd *ssd,
     ssd_line_filled(ssd, wpp->curline);
     /* current line is used up, pick another empty line */
     check_addr(wpp->blk, spp->blks_per_pl);
-    wpp->curline = get_next_free_line(ssd);
+    wpp->curline = ssd_take_line(ssd, wpp);
     if (!wpp->curline) {
         /*
          * Nothing left to program into, and get_next_free_line() has said so.
@@ -231,7 +294,7 @@ static struct ppa ssd_stream_pointer_page(struct ssd *ssd,
     struct ppa ppa = { .ppa = INVALID_PPA };
 
     if (!wp->curline) {
-        wp->curline = get_next_free_line(ssd);
+        wp->curline = ssd_take_line(ssd, wp);
         if (!wp->curline) {
             return ppa;
         }
@@ -274,7 +337,7 @@ static void ssd_stream_close_pointer(struct ssd *ssd, struct write_pointer *wp)
     if (!line->vpc && !line->ipc) {
         line->stream_tag = 0;
         line->kind = LINE_DATA;
-        QTAILQ_INSERT_TAIL(&ssd->lm.free_line_list, line, entry);
+        ssd_free_line_append(&ssd->lm, line);
         ssd->lm.free_line_cnt++;
     } else {
         /* the rows the line ends inside get their parity now */
@@ -507,10 +570,10 @@ static void ssd_rain_loss_mark(struct ssd *ssd, uint64_t lpn)
     uint64_t off;
     uint64_t end;
 
-    if (!ns->lost || lpn * page < ns->backend_offset) {
+    if (!ns->lost || lpn * page < ssd_ns_byte_base(ssd, ns)) {
         return;
     }
-    off = lpn * page - ns->backend_offset;
+    off = lpn * page - ssd_ns_byte_base(ssd, ns);
     end = MIN(((off + page - 1) >> shift) + 1, nsze);
     for (uint64_t b = off >> shift; b < end; ) {
         uint64_t s = find_next_bit(ns->util, end, b);
@@ -981,7 +1044,7 @@ static void ssd_init_class_write_pointer(struct ssd *ssd,
                                          struct write_pointer *wpp,
                                          const char *what)
 {
-    struct line *curline = get_next_free_line(ssd);
+    struct line *curline = ssd_take_line(ssd, wpp);
 
     if (!curline) {
         ftl_err("no free line for the %s class in [%s]\n", what, ssd->ssdname);
@@ -1138,12 +1201,10 @@ void mark_page_invalid(struct ssd *ssd, struct ppa *ppa)
     }
     line->ipc++;
     ftl_assert(line->vpc > 0 && line->vpc <= ssd_line_data_pgs(ssd, line));
-    /* Adjust the position of the victime line in the pq under over-writes */
+    line->vpc--;
+    /* FIFO ranks by close order. Other policies rank fewer live pages first. */
     if (line->pos && !ssd->policy->by_close_order) {
-        /* Note that line->vpc will be updated by this call */
-        pqueue_change_priority(lm->victim_line_pq, line->vpc - 1, line);
-    } else {
-        line->vpc--;
+        pqueue_priority_improved(lm->victim_line_pq, line->pos);
     }
 
     if (was_full_line && !line->reclaiming) {
@@ -1263,7 +1324,7 @@ void mark_block_free(struct ssd *ssd, struct ppa *ppa)
     ssd->total_erases++;
     trace_femu_erase(ppa->g.ch, ppa->g.lun, ppa->g.pl, ppa->g.blk,
                      blk->erase_cnt);
-    blk->read_cnt = 0; /* the stress an erase clears */
+    qatomic_set(&blk->read_cnt, 0);
     blk->wp = 0;
     if (exp_watch_blk[ppa->g.blk])
         EXP_LOG("[ERASE] " PPA_FMT " erase_cnt=%u (vpc/ipc reset)\n",
@@ -1900,41 +1961,41 @@ static struct line *select_victim_line_cb(struct ssd *ssd, bool force)
 {
     struct line_mgmt *lm = &ssd->lm;
     pqueue_t *pq = lm->victim_line_pq;
-    uint64_t now = ssd_age_now(ssd);
+    struct line *root = pqueue_peek(pq);
     struct line *best = NULL;
-    uint64_t best_age = 0, best_inv = 0, best_val = 1;
+    __uint128_t best_score = 0;
+    uint64_t now;
 
-    /* heap is 1-indexed and size is (count + 1), so valid slots are [1, size) */
-    for (size_t i = 1; i < pq->size; i++) {
-        struct line *ln = pq->d[i];
-        uint64_t age = now - ln->close_time;
-        uint64_t inv = ln->ipc;
-        uint64_t val = ln->vpc;
-        bool better;
-
-        if (val == 0) {
-            /* fully invalid: ideal victim (free reclaim), always wins */
-            better = true;
-        } else if (best && best_val == 0) {
-            /* incumbent is already a free-reclaim line; keep it */
-            better = false;
-        } else {
-            /* compare age*(1-u)/(2u) ~ age*inv/val via cross-multiply */
-            better = !best || (__uint128_t)age * inv * best_val >
-                              (__uint128_t)best_age * best_inv * val;
-        }
-        if (better) {
-            best = ln;
-            best_age = age;
-            best_inv = inv;
-            best_val = val;
-        }
-    }
-
-    if (!best) {
+    if (!root) {
         return NULL;
     }
-    if (!gc_line_worth(ssd, best, force)) {
+    /*
+     * The fewest live pages bound the invalid count from above. RAIN
+     * epochs can have different data capacities, so check them individually.
+     */
+    if (!force && !ssd->sp.rain_parity &&
+        !ssd_bg_share_ok(ssd, ssd->sp.pgs_per_line - root->vpc,
+                         ssd->sp.pgs_per_line)) {
+        return NULL;
+    }
+    now = ssd_age_now(ssd);
+    for (size_t i = 1; i < pq->size; i++) {
+        struct line *ln = pq->d[i];
+        uint64_t age = now - MIN(now, ln->close_time);
+        __uint128_t score = (__uint128_t)age * ln->ipc;
+
+        /* Keep the existing last-empty and first-nonempty tie rules. */
+        if (ln->vpc && best &&
+            score * best->vpc <= best_score * ln->vpc) {
+            continue;
+        }
+        /* An old line below the threshold must not hide an eligible one. */
+        if (gc_line_worth(ssd, ln, force)) {
+            best = ln;
+            best_score = score;
+        }
+    }
+    if (!best) {
         return NULL;
     }
     pqueue_remove(pq, best);
@@ -2281,7 +2342,7 @@ static void ssd_read_only_locked(struct ssd *ssd)
 
         if (line->reserve) {
             line->reserve = false;
-            QTAILQ_INSERT_TAIL(&lm->free_line_list, line, entry);
+            ssd_free_line_append(lm, line);
             lm->free_line_cnt++;
         }
     }
@@ -2390,29 +2451,32 @@ static bool gc_relocate(struct ssd *ssd, struct ppa *ppa)
 static bool clean_one_block(struct ssd *ssd, struct ppa *ppa)
 {
     struct ssdparams *spp = &ssd->sp;
-    struct nand_page *pg_iter = NULL;
+    struct nand_block *blk = get_blk(ssd, ppa);
+    int limit = spp->pgs_per_blk;
+    int pg = 0;
 
-    for (int pg = 0; pg < spp->pgs_per_blk; pg++) {
-        ppa->g.pg = pg;
-        pg_iter = get_pg(ssd, ppa);
-        /* a parity page (rain_parity) stays free: it maps no data */
+#if defined(FEMU_DEBUG_FTL) || defined(FEMU_FTL_ASSERT)
+    /* Closed blocks are fully written except for parity and failed dies. */
+    for (int i = 0; i < limit; i++) {
+        ppa->g.pg = i;
         if (ssd_rain_skip(spp, get_line(ssd, ppa)->rain_epoch, ppa->g.ch,
-                          ppa->g.lun, ppa->g.pl, pg)) {
-            ftl_assert(pg_iter->status == PG_FREE);
+                          ppa->g.lun, ppa->g.pl, i)) {
+            ftl_assert(blk->pg[i].status == PG_FREE);
             ftl_assert(get_rmap_ent(ssd, ppa) == INVALID_LPN);
-            continue;
-        }
-        /* there shouldn't be any free page in victim blocks */
-        ftl_assert(pg_iter->status != PG_FREE);
-        if (pg_iter->status == PG_VALID) {
-            if (!gc_relocate(ssd, ppa)) {
-                return false;
-            }
+        } else {
+            ftl_assert(blk->pg[i].status != PG_FREE);
         }
     }
+#endif
 
-    ftl_assert(get_blk(ssd, ppa)->vpc == 0);
-    return true;
+    while ((pg = next_valid_page(blk, pg, limit)) < limit) {
+        ppa->g.pg = pg++;
+        if (!gc_relocate(ssd, ppa)) {
+            return false;
+        }
+    }
+    ftl_assert(!blk->vpc);
+    return !blk->vpc;
 }
 
 void mark_line_free(struct ssd *ssd, struct ppa *ppa)
@@ -2438,7 +2502,7 @@ void mark_line_free(struct ssd *ssd, struct ppa *ppa)
     line->gc_fence = 0;
     line->copy_seen = 0;
     /* move this line to free line list */
-    QTAILQ_INSERT_TAIL(&lm->free_line_list, line, entry);
+    ssd_free_line_append(lm, line);
     lm->free_line_cnt++;
 }
 
@@ -2479,11 +2543,12 @@ static void pace_ppa(struct ssd *ssd, struct line *line, int i,
 static bool reclaim_line_copyback(struct ssd *ssd, struct line *victim)
 {
     struct ssdparams *spp = &ssd->sp;
-    int npos = spp->nchs * spp->luns_per_ch * spp->pls_per_lun;
-    g_autofree int *next = g_new0(int, npos);
+    int *next = ssd->copyback_next;
     uint64_t tag = victim->stream_tag;
     int seq = 0;
 
+    ftl_assert(ssd->copyback_slots == spp->blks_per_line);
+    memset(next, 0, ssd->copyback_slots * sizeof(*next));
     while (victim->vpc) {
         struct write_pointer *stream_wp;
         struct ppa dst = gc_dest_page(ssd, tag, &stream_wp);
@@ -2503,13 +2568,15 @@ static bool reclaim_line_copyback(struct ssd *ssd, struct line *victim)
         src.g.ch = dst.g.ch;
         src.g.lun = dst.g.lun;
         src.g.pl = dst.g.pl;
-        while (!found && next[pos] < spp->pgs_per_blk) {
-            src.g.pg = next[pos]++;
-            found = get_pg(ssd, &src)->status == PG_VALID;
+        if (next[pos] < spp->pgs_per_blk) {
+            src.g.pg = next[pos];
+            found = gc_seek_valid(ssd, &src, spp->pgs_per_blk, &next[pos]);
+            next[pos] += found;
         }
         while (!found && seq < spp->pgs_per_line) {
-            pace_ppa(ssd, victim, seq++, &src);
-            found = get_pg(ssd, &src)->status == PG_VALID;
+            pace_ppa(ssd, victim, seq, &src);
+            found = gc_seek_valid(ssd, &src, spp->pgs_per_blk, &seq);
+            seq += found;
         }
         if (!found) {
             /* a valid count with no valid page: never erase such a line */
@@ -2579,7 +2646,7 @@ static bool reclaim_line_moves(struct ssd *ssd, struct line *victim_line,
     ppa.g.blk = victim_line->id;
     ftl_note_victim(ssd, victim_line->id);
 
-    if (copyback) {
+    if (copyback && victim_line->vpc) {
         if (!reclaim_line_copyback(ssd, victim_line)) {
             requeue_line(ssd, victim_line);
             return false;
@@ -2624,7 +2691,7 @@ static void ssd_reset_lun_block(struct ssd *ssd, int ch, int lun, int blk)
         b->ipc = 0;
         b->vpc = 0;
         b->wp = 0;
-        b->read_cnt = 0;
+        qatomic_set(&b->read_cnt, 0);
     }
 }
 
@@ -3125,21 +3192,57 @@ int do_wear_level(struct ssd *ssd)
 uint64_t ssd_media_last_end(struct ssd *ssd)
 {
     struct ssdparams *spp = &ssd->sp;
+    struct ssd *bus = ssd_bus_owner(ssd);
     uint64_t end = nand_media_last_end(&ssd->media);
+    bool planes = ssd->media.cfg.policy.array_contend != NAND_CONTEND_LUN_ONLY;
 
     for (int ch = 0; ch < spp->nchs; ch++) {
-        end = MAX(end, ssd->ch[ch].next_ch_avail_time);
+        struct ssd_channel *channel = &ssd->ch[ch];
+
+        end = MAX(end, bus->ch[ch].next_ch_avail_time);
         for (int lun = 0; lun < spp->luns_per_ch; lun++) {
-            end = MAX(end, nand_lun_end(&ssd->ch[ch].lun[lun]));
+            struct nand_lun *l = &channel->lun[lun];
+            uint64_t done = planes ? nand_lun_end(l) : l->next_lun_avail_time;
+
+            end = MAX(end, done);
         }
     }
     return end;
 }
 
 /*
+ * Fraction of the reserve consumed between target and forced collection.
+ * Include the active line so even a one-line reserve gives a smooth ramp.
+ * Return 0 at the target with an empty frontier and 1024 at exhaustion.
+ */
+static uint32_t gc_pressure(struct ssd *ssd, int target)
+{
+    int free_lines = ssd->lm.free_line_cnt;
+    int forced = ssd->sp.gc_thres_lines_high;
+    struct line *cur = ssd->wp.curline;
+    uint64_t used;
+
+    if (free_lines > target || target <= forced) {
+        return 0;
+    }
+    if (free_lines <= forced) {
+        return 1024;
+    }
+    used = (uint64_t)(target - free_lines) * 1024;
+    if (cur) {
+        uint64_t pages = ssd_line_data_pgs(ssd, cur);
+
+        if (pages) {
+            used += MIN(pages, (uint64_t)cur->vpc + cur->ipc) * 1024 / pages;
+        }
+    }
+    return used / (target - forced);
+}
+
+/*
  * ssd_gc_idle_due - whether an idle collection step may start at @now
  *
- * The host and the media were quiet for gc_idle_ns, and the work of the
+ * The host and the media were quiet for gc_idle_wait, and the work of the
  * last step ended. It reads only timestamps this thread alone writes, so it
  * runs outside ftl_in_sweep. ssd_gc_idle_step() checks the line rule. A
  * plm DTWIN holds every step, maint_idle work too. In a paced plm NDWIN
@@ -3147,7 +3250,8 @@ uint64_t ssd_media_last_end(struct ssd *ssd)
  */
 bool ssd_gc_idle_due(struct ssd *ssd, uint64_t now)
 {
-    return ssd->gc_idle_ns && now >= ssd->gc_idle_busy + ssd->gc_idle_ns &&
+    return ssd->gc_idle_ns && now >= ssd->gc_idle_busy &&
+           now - ssd->gc_idle_busy >= ssd->gc_idle_wait &&
            now >= ssd->gc_idle_fence && !qatomic_read(&ssd->plm_hold) &&
            (ssd->maint_idle || !ssd_plm_paced(ssd));
 }
@@ -3312,6 +3416,13 @@ void ssd_gc_idle_note(struct ssd *ssd, uint64_t req_end)
 {
     ssd->gc_idle_busy = MAX(ssd->gc_idle_busy,
                             MAX(req_end, ssd_media_last_end(ssd)));
+    if (ssd->sp.gc_adaptive) {
+        uint32_t pressure = gc_pressure(ssd, ssd->sp.gc_idle_lines);
+
+        /* Cache the delay here so the idle loop only reads timestamps. */
+        ssd->gc_idle_wait = ssd->gc_idle_ns -
+                            (ssd->gc_idle_ns / 8) * 7 * pressure / 1024;
+    }
 }
 
 /**
@@ -3433,14 +3544,13 @@ static bool pace_copy_one(struct ssd *ssd)
 
     while (ssd->pace_cursor < ssd->sp.pgs_per_line) {
         pace_ppa(ssd, line, ssd->pace_cursor, &ppa);
-        if (get_pg(ssd, &ppa)->status == PG_VALID) {
+        if (gc_seek_valid(ssd, &ppa, ssd->sp.pgs_per_blk, &ssd->pace_cursor)) {
             if (!gc_relocate(ssd, &ppa)) {
                 return false;
             }
             ssd->pace_cursor++;
             return true;
         }
-        ssd->pace_cursor++;
     }
     return true;
 }
@@ -3596,6 +3706,12 @@ void ssd_pace_program(struct ssd *ssd)
     opened = ssd_gc_pass_begin(ssd);
     r = ssd_line_data_pgs(ssd, ssd->pace_line) - ssd->pace_v0;
     ssd->pace_acc += ssd->pace_v0;
+    if (ssd->sp.gc_adaptive) {
+        uint32_t pressure = gc_pressure(ssd, ssd->sp.gc_thres_lines);
+
+        /* The original minimum rate still protects pace_budget(). */
+        ssd->pace_acc += (uint64_t)ssd->pace_v0 * pressure / 1024;
+    }
     while (ssd->pace_line->vpc && ssd->pace_acc >= r) {
         if (!pace_copy_one(ssd)) {
             pace_fail(ssd);
@@ -3688,10 +3804,10 @@ static bool plm_pace_next(struct ssd *ssd, int l, struct ppa *ppa)
 
     while (ssd->plm_pace_cur[l] < rows) {
         plm_pace_ppa(ssd, ssd->pace_line, l, ssd->plm_pace_cur[l], ppa);
-        if (get_pg(ssd, ppa)->status == PG_VALID) {
+        if (gc_seek_valid(ssd, ppa, ssd->sp.pgs_per_blk,
+                          &ssd->plm_pace_cur[l])) {
             return true;
         }
-        ssd->plm_pace_cur[l]++;
     }
     return false;
 }
@@ -3913,6 +4029,7 @@ void ssd_plm_pace_step(struct ssd *ssd)
             failed = true;
             break;
         }
+        ssd->plm_pace_cur[l]++;
         booked++;
         idle = 0;
     }

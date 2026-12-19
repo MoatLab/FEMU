@@ -26,7 +26,6 @@
  */
 #include "qemu/osdep.h"
 #include "qemu/atomic.h"
-#include "qemu/host-utils.h"
 #include "qemu/module.h"
 #include "qemu/timer.h"
 #include "qapi/qapi-types-stats.h"
@@ -36,6 +35,7 @@
 #include "nvme.h"
 #include "bbssd/ftl.h"
 #include "femu-query.h"
+#include "femu-writes.h"
 
 /* the FTL thread publishes at most this often while it stays busy */
 #define FEMU_STATS_PERIOD_NS    (1 * SCALE_MS)
@@ -159,28 +159,6 @@ static void femu_stat_set(FemuStatVals *sv, int i, uint64_t v)
     sv->v[i] = v;
 }
 
-/* 1000 * @num / @den with a 128-bit product; UINT64_MAX when it overflows */
-static uint64_t femu_stats_milli(uint64_t num, uint64_t den)
-{
-    uint64_t lo;
-    uint64_t hi;
-
-    mulu64(&lo, &hi, num, 1000);
-    if (hi >= den) {
-        return UINT64_MAX;
-    }
-    divu128(&lo, &hi, den);
-    return lo;
-}
-
-/* @a + @b, or UINT64_MAX when the sum overflows */
-static uint64_t femu_stats_add_sat(uint64_t a, uint64_t b)
-{
-    uint64_t r;
-
-    return uadd64_overflow(a, b, &r) ? UINT64_MAX : r;
-}
-
 /*
  * The stats of one result, in schema order: HMP "info stats" walks the
  * schema forward. The names filter applies to every stat, nsid included,
@@ -236,25 +214,13 @@ static void femu_stats_ctrl(FemuCtrl *n, FemuStatVals *sv, strList *names,
                             int64_t deadline)
 {
     g_autofree FemuStageSet *sum = NULL;
-    uint64_t rd_cmds = 0;
-    uint64_t wr_cmds = 0;
-    uint64_t rd_bytes = 0;
-    uint64_t wr_bytes = 0;
+    FemuHostTotals t = femu_host_totals(n);
 
     femu_stat_set(sv, FEMU_STAT_NSID, 0);
-    /* the counters exist once the controller was first enabled */
-    for (uint32_t p = 1; n->poller_ctr && p <= n->nr_pollers; p++) {
-        FemuPollerCtr *c = &n->poller_ctr[p];
-
-        rd_cmds += qatomic_read(&c->nr_host_rd_cmds);
-        wr_cmds += qatomic_read(&c->nr_host_wr_cmds);
-        rd_bytes += qatomic_read(&c->nr_host_rd_bytes);
-        wr_bytes += qatomic_read(&c->nr_host_wr_bytes);
-    }
-    femu_stat_set(sv, FEMU_STAT_HOST_READ_COMMANDS, rd_cmds);
-    femu_stat_set(sv, FEMU_STAT_HOST_WRITE_COMMANDS, wr_cmds);
-    femu_stat_set(sv, FEMU_STAT_HOST_READ_BYTES, rd_bytes);
-    femu_stat_set(sv, FEMU_STAT_HOST_WRITE_BYTES, wr_bytes);
+    femu_stat_set(sv, FEMU_STAT_HOST_READ_COMMANDS, femu_count64(t.rd_cmds));
+    femu_stat_set(sv, FEMU_STAT_HOST_WRITE_COMMANDS, femu_count64(t.wr_cmds));
+    femu_stat_set(sv, FEMU_STAT_HOST_READ_BYTES, femu_count64(t.rd_bytes));
+    femu_stat_set(sv, FEMU_STAT_HOST_WRITE_BYTES, femu_count64(t.wr_bytes));
 
     /* copy the stage sets only when a stage stat is asked for */
     if (!n->io_stages ||
@@ -292,7 +258,7 @@ static bool femu_stats_ns(NvmeNamespace *ns, uint32_t ftl_nsid,
                           FemuStatVals *sv, int64_t deadline)
 {
     FemuStatsNs s;
-    uint64_t media;
+    __uint128_t media;
 
     if (!ssd_stats_read(ns->ssd, ns->id, &s, deadline)) {
         return false;
@@ -305,10 +271,9 @@ static bool femu_stats_ns(NvmeNamespace *ns, uint32_t ftl_nsid,
         femu_stat_set(sv, FEMU_STAT_NS_NAND_WRITE_PAGES, s.ns_nand_pages);
         femu_stat_set(sv, FEMU_STAT_NS_GC_WRITE_PAGES, s.ns_gc_pages);
         if (s.ns_host_pages) {
+            media = femu_media_pages(s.ns_nand_pages, s.ns_gc_pages, 0, 0, 0);
             femu_stat_set(sv, FEMU_STAT_NS_WAF,
-                          femu_stats_milli(femu_stats_add_sat(s.ns_nand_pages,
-                                                              s.ns_gc_pages),
-                                           s.ns_host_pages));
+                          femu_waf_milli(media, s.ns_host_pages));
         }
     }
     if (ftl_nsid) {
@@ -341,12 +306,9 @@ static bool femu_stats_ns(NvmeNamespace *ns, uint32_t ftl_nsid,
     }
     /* the formula of query-femu, from the same copy as the parts */
     if (s.host_pages) {
-        media = femu_stats_add_sat(s.nand_pages, s.gc_pages);
-        media = femu_stats_add_sat(media, s.map_pages);
-        media = femu_stats_add_sat(media, s.pad_pages);
-        media = femu_stats_add_sat(media, s.parity_pages);
-        femu_stat_set(sv, FEMU_STAT_WAF,
-                      femu_stats_milli(media, s.host_pages));
+        media = femu_media_pages(s.nand_pages, s.gc_pages, s.map_pages,
+                                 s.pad_pages, s.parity_pages);
+        femu_stat_set(sv, FEMU_STAT_WAF, femu_waf_milli(media, s.host_pages));
     }
     if (!s.fdp) {
         femu_stat_set(sv, FEMU_STAT_FREE_LINES, s.free_lines);

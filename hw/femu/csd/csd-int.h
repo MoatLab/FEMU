@@ -66,6 +66,8 @@ typedef struct FemuCsdProgram {
     uint32_t refs;
     FemuCsdState *csd;
     /* running on a compute unit; runs of one program take turns */
+    GSequence *waiting;
+    GSequenceIter *ready_iter;
     bool busy;
     QSLIST_ENTRY(FemuCsdProgram) dead;
     uint8_t type;
@@ -100,6 +102,7 @@ typedef struct FemuCsdGroup {
     uint8_t qos_flags;
     uint32_t bandwidth;
     uint32_t deadline;
+    int64_t bandwidth_end;
 } FemuCsdGroup;
 
 typedef struct FemuCsdMrs {
@@ -121,8 +124,13 @@ typedef struct FemuCsdJob {
     NvmeRequest *req;           /* NULL once its submission queue is gone */
     int poller;                 /* whose completion ring it goes back on */
     int64_t arrival;
+    int64_t bandwidth_end;
+    int64_t deadline;
+    GSequenceIter *waiting_iter;
+    uint64_t enqueue_id;
+    int8_t priority_delta;       /* relative to default priority 5 */
     uint64_t runtime;
-    int64_t reserved_end;       /* compute unit hold taken at submission */
+    int64_t reserved_end;       /* end of a known compute reservation */
     FemuCsdProgram *program;
     FemuCsdAfdm **afdms;
     FemuCsdArgs args;
@@ -155,9 +163,12 @@ struct FemuCsdState {
     GHashTable *groups;
     GHashTable *mrs;
     QemuMutex lock;
+    uint32_t deferred_holds;   /* known runtimes awaiting QoS dispatch */
     uint64_t *cu_next_avail;    /* when each compute unit is free again */
     QemuThread *workers;        /* one per compute unit */
     QemuCond job_cond;
+    uint64_t enqueue_id;
+    GSequence *ready;
     QTAILQ_HEAD(, FemuCsdJob) pending;
     QTAILQ_HEAD(, FemuCsdJob) running;
     /* programs whose last reference went, destroyed by a worker unlocked */

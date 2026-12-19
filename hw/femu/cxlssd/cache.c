@@ -19,22 +19,17 @@ bool femu_cxl_policy(const char *name, FemuCxlPolicy *policy)
 void femu_cxl_cache_init(FemuCxlCache *c, uint32_t pages, uint32_t ways,
                          FemuCxlPolicy policy)
 {
-    uint32_t i;
-
     *c = (FemuCxlCache) {
         .ways = ways,
         .nsets = pages ? pages / ways : 0,
         .policy = policy,
-        .entries = g_hash_table_new(g_int64_hash, g_int64_equal),
-        .ghosts = g_hash_table_new(g_int64_hash, g_int64_equal),
+        .entries = g_hash_table_new_full(g_int64_hash, g_int64_equal,
+                                         NULL, g_free),
+        .ghosts = g_hash_table_new_full(g_int64_hash, g_int64_equal,
+                                         NULL, g_free),
     };
+    /* G_QUEUE_INIT is all zeroes. Leave untouched sets demand-paged. */
     c->sets = g_new0(FemuCxlSet, c->nsets);
-    for (i = 0; i < c->nsets; i++) {
-        g_queue_init(&c->sets[i].small);
-        g_queue_init(&c->sets[i].main);
-        g_queue_init(&c->sets[i].ghost);
-        g_queue_init(&c->sets[i].pinned);
-    }
 }
 
 FemuCxlSet *femu_cxl_cache_set(FemuCxlCache *c, uint64_t lpn)
@@ -57,8 +52,8 @@ static GQueue *entry_queue(FemuCxlSet *set, FemuCxlQueue queue)
 /* Moving the node itself keeps e->link valid across rotations. */
 static void entry_move(FemuCxlSet *set, FemuCxlEntry *e, FemuCxlQueue to)
 {
-    g_queue_unlink(entry_queue(set, e->queue), e->link);
-    g_queue_push_tail_link(entry_queue(set, to), e->link);
+    g_queue_unlink(entry_queue(set, e->queue), &e->link);
+    g_queue_push_tail_link(entry_queue(set, to), &e->link);
     e->queue = to;
 }
 
@@ -75,16 +70,139 @@ FemuCxlEntry *femu_cxl_cache_find(FemuCxlCache *c, uint64_t lpn)
     return e;
 }
 
-static bool ghost_remove(FemuCxlCache *c, FemuCxlSet *set, uint64_t lpn)
-{
-    GList *link = g_hash_table_lookup(c->ghosts, &lpn);
+typedef struct FemuCxlGhost {
+    uint64_t lpn;
+    GList link;
+} FemuCxlGhost;
 
-    if (!link) {
+static int set_index_cmp(const void *a, const void *b)
+{
+    uint32_t x = *(const uint32_t *)a;
+    uint32_t y = *(const uint32_t *)b;
+
+    return (x > y) - (x < y);
+}
+
+/* Both tables use page numbers as keys. A set may contain only ghosts. */
+static void cache_collect_sets(GHashTable *table, uint32_t nsets,
+                               uint32_t *ids)
+{
+    GHashTableIter it;
+    gpointer key;
+
+    g_hash_table_iter_init(&it, table);
+    while (g_hash_table_iter_next(&it, &key, NULL)) {
+        *ids++ = *(uint64_t *)key % nsets;
+    }
+}
+
+/*
+ * Migration records are sent in queue order. A page number fits 32 bits
+ * even at maximum capacity. The upper word holds frequency in bits 0..1,
+ * dirty in bit 2, main in bit 3 or ghost in bit 4. No pointers cross.
+ */
+GArray *femu_cxl_cache_save(const FemuCxlCache *c)
+{
+    unsigned residents = g_hash_table_size(c->entries);
+    unsigned count = residents + g_hash_table_size(c->ghosts);
+    GArray *records = g_array_sized_new(false, false, sizeof(uint64_t), count);
+    g_autofree uint32_t *ids = NULL;
+    uint32_t limit = c->nsets;
+
+    if (!count) {
+        return records;
+    }
+    /*
+     * Avoid faulting in empty sets for a sparsely populated cache.
+     * Sort only the occupied indices to retain deterministic set order.
+     * A dense cache is cheaper to walk directly, without scratch space.
+     */
+    if (count <= c->nsets / 16) {
+        ids = g_new(uint32_t, count);
+        cache_collect_sets(c->entries, c->nsets, ids);
+        cache_collect_sets(c->ghosts, c->nsets, ids + residents);
+        qsort(ids, count, sizeof(*ids), set_index_cmp);
+        limit = count;
+    }
+    for (uint32_t i = 0; i < limit; i++) {
+        FemuCxlSet *set = &c->sets[ids ? ids[i] : i];
+        GList *lists[] = { set->small.head, set->main.head };
+
+        if (ids && i && ids[i] == ids[i - 1]) {
+            continue;
+        }
+        for (unsigned j = 0; j < G_N_ELEMENTS(lists); j++) {
+            for (GList *l = lists[j]; l; l = l->next) {
+                FemuCxlEntry *e = l->data;
+                uint64_t flags = e->freq | (e->dirty << 2) | (j << 3);
+                uint64_t word = e->lpn | (flags << 32);
+
+                g_array_append_val(records, word);
+            }
+        }
+        for (GList *l = set->ghost.head; l; l = l->next) {
+            FemuCxlGhost *g = l->data;
+            uint64_t word = g->lpn | (UINT64_C(16) << 32);
+
+            g_array_append_val(records, word);
+        }
+    }
+    return records;
+}
+
+/* Restore into a new cache without counting accesses or running eviction. */
+bool femu_cxl_cache_restore(FemuCxlCache *c, uint64_t pages, uint64_t word)
+{
+    uint64_t lpn = (uint32_t)word;
+    uint32_t flags = word >> 32;
+    FemuCxlSet *set = femu_cxl_cache_set(c, lpn);
+    FemuCxlEntry *e;
+
+    if (!set || lpn >= pages || flags > 16 ||
+        (flags >= 8 && c->policy != FEMU_CXL_S3FIFO) ||
+        g_hash_table_contains(c->entries, &lpn) ||
+        g_hash_table_contains(c->ghosts, &lpn)) {
         return false;
     }
-    g_hash_table_remove(c->ghosts, &lpn);
-    g_free(link->data);
-    g_queue_delete_link(&set->ghost, link);
+    if (flags == 16) {
+        FemuCxlGhost *g;
+
+        if (set->ghost.length >= c->ways) {
+            return false;
+        }
+        g = g_new0(FemuCxlGhost, 1);
+        g->lpn = lpn;
+        g->link.data = g;
+        g_queue_push_tail_link(&set->ghost, &g->link);
+        g_hash_table_insert(c->ghosts, &g->lpn, g);
+        return true;
+    }
+    if (set->small.length + set->main.length >= c->ways) {
+        return false;
+    }
+    e = g_new0(FemuCxlEntry, 1);
+    e->lpn = lpn;
+    e->freq = flags & 3;
+    e->dirty = flags & 4;
+    e->queue = flags & 8 ? FEMU_CXL_MAIN : FEMU_CXL_SMALL;
+    e->link.data = e;
+    g_queue_push_tail_link(entry_queue(set, e->queue), &e->link);
+    g_hash_table_insert(c->entries, &e->lpn, e);
+    return true;
+}
+
+static bool ghost_remove(FemuCxlCache *c, FemuCxlSet *set, uint64_t lpn)
+{
+    gpointer value;
+    FemuCxlGhost *ghost;
+
+    if (c->policy != FEMU_CXL_S3FIFO ||
+        !g_hash_table_steal_extended(c->ghosts, &lpn, NULL, &value)) {
+        return false;
+    }
+    ghost = value;
+    g_queue_unlink(&set->ghost, &ghost->link);
+    g_free(ghost);
     return true;
 }
 
@@ -164,21 +282,20 @@ static bool cache_evict(FemuCxlCache *c, FemuCxlSet *set,
         return false;
     }
     if (ghost) {
-        uint64_t *key = g_new(uint64_t, 1);
+        FemuCxlGhost *g = g_new0(FemuCxlGhost, 1);
 
-        *key = e->lpn;
-        g_queue_push_tail(&set->ghost, key);
-        g_hash_table_insert(c->ghosts, key, set->ghost.tail);
-        while (set->ghost.length > c->ways) {
-            uint64_t *old = g_queue_pop_head(&set->ghost);
+        g->lpn = e->lpn;
+        g->link.data = g;
+        g_queue_push_tail_link(&set->ghost, &g->link);
+        g_hash_table_insert(c->ghosts, &g->lpn, g);
+        if (set->ghost.length > c->ways) {
+            FemuCxlGhost *old = g_queue_pop_head_link(&set->ghost)->data;
 
-            g_hash_table_remove(c->ghosts, old);
-            g_free(old);
+            g_hash_table_remove(c->ghosts, &old->lpn);
         }
     }
-    g_queue_delete_link(queue, e->link);
+    g_queue_unlink(queue, &e->link);
     g_hash_table_remove(c->entries, &e->lpn);
-    g_free(e);
     c->evictions++;
     return true;
 }
@@ -270,20 +387,16 @@ FemuCxlEntry *femu_cxl_cache_insert_keep(FemuCxlCache *c, uint64_t lpn,
      * access may then insert this page or take the freed way: look again
      * after each eviction.
      */
-    for (tries = 0;; tries++) {
+    for (tries = 0; set->small.length + set->main.length >=
+         c->ways - set->pinned.length; tries++) {
+        if (!cache_evict(c, set, evict, keep, opaque)) {
+            return NULL;
+        }
         e = g_hash_table_lookup(c->entries, &lpn);
         if (e) {
             return e;
         }
-        /* A set whose every way is pinned has nothing to evict. */
-        if (set->pinned.length == c->ways || tries > c->ways) {
-            return NULL;
-        }
-        if (set->small.length + set->main.length + set->pinned.length <
-            c->ways) {
-            break;
-        }
-        if (!cache_evict(c, set, evict, keep, opaque)) {
+        if (set->pinned.length == c->ways || tries >= c->ways) {
             return NULL;
         }
     }
@@ -291,8 +404,8 @@ FemuCxlEntry *femu_cxl_cache_insert_keep(FemuCxlCache *c, uint64_t lpn,
     e->lpn = lpn;
     e->freq = c->policy == FEMU_CXL_CLOCK;
     e->queue = main ? FEMU_CXL_MAIN : FEMU_CXL_SMALL;
-    g_queue_push_tail(entry_queue(set, e->queue), e);
-    e->link = entry_queue(set, e->queue)->tail;
+    e->link.data = e;
+    g_queue_push_tail_link(entry_queue(set, e->queue), &e->link);
     g_hash_table_insert(c->entries, &e->lpn, e);
     c->inserts++;
     return e;
@@ -303,6 +416,10 @@ bool femu_cxl_cache_clear(FemuCxlCache *c, FemuCxlEvict evict, void *opaque)
 {
     uint32_t i;
 
+    if (g_hash_table_size(c->entries) == c->pinned &&
+        !g_hash_table_size(c->ghosts)) {
+        return true;
+    }
     for (i = 0; i < c->nsets; i++) {
         FemuCxlSet *set = &c->sets[i];
 
@@ -312,9 +429,9 @@ bool femu_cxl_cache_clear(FemuCxlCache *c, FemuCxlEvict evict, void *opaque)
             }
         }
         while (set->ghost.head) {
-            uint64_t *key = set->ghost.head->data;
+            FemuCxlGhost *g = g_queue_pop_head_link(&set->ghost)->data;
 
-            ghost_remove(c, set, *key);
+            g_hash_table_remove(c->ghosts, &g->lpn);
         }
     }
     return true;
@@ -322,21 +439,12 @@ bool femu_cxl_cache_clear(FemuCxlCache *c, FemuCxlEvict evict, void *opaque)
 
 void femu_cxl_cache_destroy(FemuCxlCache *c)
 {
-    uint32_t i;
-
-    femu_cxl_cache_clear(c, NULL, NULL);
-    for (i = 0; i < c->nsets; i++) {
-        FemuCxlEntry *e;
-
-        while ((e = g_queue_pop_head(&c->sets[i].pinned))) {
-            g_hash_table_remove(c->entries, &e->lpn);
-            g_free(e);
-        }
-    }
+    /* Hash tables own the entries, including their queue links. */
+    g_clear_pointer(&c->entries, g_hash_table_destroy);
+    g_clear_pointer(&c->ghosts, g_hash_table_destroy);
+    g_clear_pointer(&c->sets, g_free);
     c->pinned = 0;
-    g_hash_table_destroy(c->entries);
-    g_hash_table_destroy(c->ghosts);
-    g_free(c->sets);
+    c->nsets = 0;
 }
 
 bool femu_cxl_cache_all_pinned(FemuCxlCache *c, uint64_t lpn)
@@ -395,10 +503,9 @@ bool femu_cxl_cache_remove(FemuCxlCache *c, FemuCxlEntry *e,
     if (e->queue == FEMU_CXL_PINNED) {
         c->pinned--;
     }
-    g_queue_delete_link(entry_queue(set, e->queue), e->link);
+    g_queue_unlink(entry_queue(set, e->queue), &e->link);
     ghost_remove(c, set, e->lpn);
     g_hash_table_remove(c->entries, &e->lpn);
-    g_free(e);
     return true;
 }
 
@@ -442,6 +549,10 @@ bool femu_cxl_cache_pins_fit(FemuCxlCache *c, uint32_t pages, uint32_t ways)
     if (!nsets || c->pinned > pages) {
         return false;
     }
+    /* Even if all pins collide, they fit in one set. */
+    if (c->pinned <= ways) {
+        return true;
+    }
     counts = g_hash_table_new(g_direct_hash, g_direct_equal);
     for (i = 0; i < c->nsets; i++) {
         GList *l;
@@ -465,32 +576,43 @@ bool femu_cxl_cache_pins_fit(FemuCxlCache *c, uint32_t pages, uint32_t ways)
  * evicted everything else and written the pinned pages back, and checked
  * femu_cxl_cache_pins_fit(); event totals carry over.
  */
-void femu_cxl_cache_rebuild(FemuCxlCache *c, uint32_t pages, uint32_t ways)
+bool femu_cxl_cache_rebuild(FemuCxlCache *c, uint32_t pages, uint32_t ways)
 {
-    g_autoptr(GArray) pins = g_array_new(false, false, sizeof(uint64_t));
-    FemuCxlCache previous;
-    uint32_t i;
+    GQueue pins = G_QUEUE_INIT;
+    GList *link;
 
-    for (i = 0; i < c->nsets; i++) {
-        GList *l;
+    /* A write-back callback may have dropped the lock since preflight. */
+    if (g_hash_table_size(c->entries) != c->pinned ||
+        g_hash_table_size(c->ghosts) ||
+        !femu_cxl_cache_pins_fit(c, pages, ways)) {
+        return false;
+    }
 
-        for (l = c->sets[i].pinned.head; l; l = l->next) {
-            g_array_append_val(pins, ((FemuCxlEntry *)l->data)->lpn);
+    /*
+     * Only clean pinned entries remain. Keep the index and gather their
+     * links in set order before releasing the old geometry. In particular
+     * an unpinned resize needs no walk of the old sets.
+     */
+    for (uint32_t i = 0; pins.length < c->pinned && i < c->nsets; i++) {
+        while ((link = g_queue_pop_head_link(&c->sets[i].pinned))) {
+            g_queue_push_tail_link(&pins, link);
         }
     }
-    previous = *c;
-    femu_cxl_cache_destroy(c);
-    femu_cxl_cache_init(c, pages, ways, previous.policy);
-    for (i = 0; i < pins->len; i++) {
-        FemuCxlEntry *e = femu_cxl_cache_insert(c,
-                              g_array_index(pins, uint64_t, i), NULL, NULL);
+    g_free(c->sets);
+    c->ways = ways;
+    c->nsets = pages / ways;
+    c->sets = g_new0(FemuCxlSet, c->nsets);
+    while ((link = g_queue_pop_head_link(&pins))) {
+        FemuCxlEntry *e = link->data;
+        FemuCxlSet *set = femu_cxl_cache_set(c, e->lpn);
 
-        g_assert(e);
-        femu_cxl_cache_pin(c, e);
+        /* Reset the same policy and direct mapping hints as a fresh pin. */
+        e->freq = c->policy == FEMU_CXL_CLOCK;
+        e->der_hits = 0;
+        e->der_displaced = false;
+        e->der_ahead = false;
+        g_queue_push_tail_link(&set->pinned, link);
     }
-    c->hits = previous.hits;
-    c->misses = previous.misses;
-    c->inserts = previous.inserts;
-    c->evictions = previous.evictions;
-    c->generation = previous.generation + 1;
+    c->generation++;
+    return true;
 }

@@ -17,14 +17,14 @@
  * rates. The bottom wordlines of a block take pd_edge_tiers, and a block that
  * is only part programmed takes pd_open_tiers.
  */
-static uint8_t bb_pd_tiers(struct ssd *ssd, struct ppa *ppa)
+static uint8_t bb_pd_tiers(struct ssd *ssd, struct ppa *ppa, int cell)
 {
     struct ssdparams *spp = &ssd->sp;
     struct nand_block *blk;
     int tiers = 0;
 
     if (spp->pd_edge_wls &&
-        ppa->g.pg / spp->pd_wl_pages < spp->pd_edge_wls) {
+        ppa->g.pg / (cell ? cell : spp->pd_wl_pages) < spp->pd_edge_wls) {
         tiers += spp->pd_edge_tiers;
     }
     if (spp->pd_open_tiers) {
@@ -44,7 +44,11 @@ static uint8_t bb_pd_tiers(struct ssd *ssd, struct ppa *ppa)
 static NandLoc bb_decode_loc(struct ssd *ssd, struct ppa *ppa, uint64_t stime,
                              bool data)
 {
-    int ct = (ssd->n) ? ssd->n->nand_cell_type : 0;
+    int ct = ssd->n ? ssd->n->nand_cell_type : 0;
+
+    if (unlikely(ssd->mixed_nand)) {
+        ct = get_line(ssd, ppa)->cell;
+    }
     NandLoc loc = {
         .ch = ppa->g.ch, .lun = ppa->g.lun, .pl = ppa->g.pl,
         .blk = ppa->g.blk, .pg = ppa->g.pg,
@@ -58,12 +62,9 @@ static NandLoc bb_decode_loc(struct ssd *ssd, struct ppa *ppa, uint64_t stime,
         .page_type = ct ? get_page_type(ct, ppa->g.pg) :
                      (uint8_t)(ppa->g.pg % (ssd->sp.cell_pages ?
                                             ssd->sp.cell_pages : 3)),
-        /*
-         * pe_cycles feeds only the wear-dependent ECC-on-read latency tier, which
-         * is active when ecc_step_ns is set. Read the block erase count lazily so
-         * the common path does not chase block metadata on every op.
-         */
-        .pe_cycles = ssd->sp.ecc_step_ns ?
+        /* Avoid a block lookup when timing is independent of wear. */
+        .pe_cycles = (ssd->sp.ecc_step_ns || ssd->media.cfg.wear_ppm_per_pe ||
+                      ssd->media.cfg.jitter_ppm || ssd->media.cfg.tail_ppm) ?
                      (uint32_t)get_blk(ssd, ppa)->erase_cnt : 0,
         .age_sec = 0,
     };
@@ -105,7 +106,7 @@ static NandLoc bb_decode_loc(struct ssd *ssd, struct ppa *ppa, uint64_t stime,
         loc.age_sec = (uint32_t)MIN(age, UINT32_MAX);
     }
     if (data && ssd->sp.ecc_step_ns) {
-        loc.extra_tiers = bb_pd_tiers(ssd, ppa);
+        loc.extra_tiers = bb_pd_tiers(ssd, ppa, ct);
     }
     return loc;
 }
@@ -120,11 +121,23 @@ static inline bool bb_io_meta(int type)
     return type == MAP_IO;
 }
 
+/*
+ * The FTL is the only writer. Publish the new stress count to the admin
+ * log reader and return the previous count for the read error model.
+ */
+static inline uint64_t bb_note_block_read(struct nand_block *blk)
+{
+    uint64_t reads = qatomic_read(&blk->read_cnt);
+
+    qatomic_set(&blk->read_cnt, reads + 1);
+    return reads;
+}
+
 /* timeline-vtable thunks: return pointers into bbssd's own per-resource state */
 static uint64_t *bb_ch_avail(void *opaque, uint32_t ch)
 {
     struct ssd *ssd = opaque;
-    return &ssd->ch[ch].next_ch_avail_time;
+    return &ssd_bus_owner(ssd)->ch[ch].next_ch_avail_time;
 }
 static uint64_t *bb_lun_avail(void *opaque, const NandLoc *loc)
 {
@@ -137,6 +150,14 @@ static uint64_t *bb_plane_avail(void *opaque, const NandLoc *loc)
     return &ssd->ch[loc->ch].lun[loc->lun].pl[loc->pl].next_pl_avail_time;
 }
 
+static void bb_bus_grow(void *opaque, uint64_t bytes)
+{
+    struct ssd *ssd = ssd_bus_owner(opaque);
+
+    ssd_mem_hold(ssd, &ssd->mem_held.media, FEMU_MEM_MEDIA,
+                 ssd->mem_held.media + bytes);
+}
+
 /*
  * lock_lun / unlock_lun are left unset: bbssd runs under a single FTL
  * thread. plane_avail serves plane_reads only.
@@ -145,6 +166,7 @@ static const NandTimelineOps bb_timeline_ops = {
     .ch_avail = bb_ch_avail,
     .lun_avail = bb_lun_avail,
     .plane_avail = bb_plane_avail,
+    .bus_grow = bb_bus_grow,
 };
 
 /*
@@ -157,6 +179,18 @@ bool bb_nand_media_init(struct ssd *ssd)
     struct ssdparams *spp = &ssd->sp;
     NandMediaConfig cfg = {0};
 
+    if (ssd->n && (ssd->n->die_thermal_tau_ms || ssd->n->channel_mw)) {
+        FemuCtrl *n = ssd->n;
+
+        cfg.die_tau_ns = (uint64_t)n->die_thermal_tau_ms * SCALE_MS;
+        cfg.die_r = n->die_thermal_r;
+        cfg.channel_mw = n->channel_mw;
+        cfg.channel_hot_k = n->channel_hot_k;
+        cfg.die_ambient_k = n->temperature;
+        cfg.die_energy_nj[NAND_MEDIA_READ] = n->energy_read_nj;
+        cfg.die_energy_nj[NAND_MEDIA_PROGRAM] = n->energy_prog_nj;
+        cfg.die_energy_nj[NAND_MEDIA_ERASE] = n->energy_erase_nj;
+    }
     cfg.nchs = spp->nchs;
     cfg.luns_per_ch = spp->luns_per_ch;
     cfg.planes_per_lun = spp->pls_per_lun;
@@ -214,17 +248,22 @@ bool bb_nand_media_init(struct ssd *ssd)
      * plus page pairing) instead of the flat latencies. Default (0) keeps the flat
      * path bit-identical.
      */
-    if (ssd->n && ssd->n->nand_cell_type) {
-        int ft = ssd->n->nand_cell_type;
-        init_nand_flash(ssd->n); /* ensure the shared flash tables are populated */
-        for (int p = 0; p < NAND_MEDIA_MAX_PGTYPE; p++) {
-            cfg.timing.rd_table_ns[ft][p] = get_page_read_latency(ft, p);
-            cfg.timing.wr_table_ns[ft][p] = get_page_write_latency(ft, p);
+    if (ssd->n && (ssd->n->nand_cell_type || ssd->mixed_nand)) {
+        init_nand_flash(ssd->n);
+        for (int ft = SLC; ft <= QLC; ft++) {
+            if (ssd->n->nand_cell_type != ft &&
+                !ssd->n->bb_params.tier_lines[ft]) {
+                continue;
+            }
+            for (int p = 0; p < NAND_MEDIA_MAX_PGTYPE; p++) {
+                cfg.timing.rd_table_ns[ft][p] = get_page_read_latency(ft, p);
+                cfg.timing.wr_table_ns[ft][p] = get_page_write_latency(ft, p);
+            }
+            cfg.timing.er_table_ns[ft] = get_blk_erase_latency(ft);
+            cfg.flash_row = ft;
         }
-        cfg.timing.er_table_ns[ft] = get_blk_erase_latency(ft);
         cfg.policy.use_flat_timing = false;
-        cfg.flash_row = ft;
-        cfg.timing.pgtype_lat = false; /* the table path already carries pairing */
+        cfg.timing.pgtype_lat = false;
     }
     if (unlikely(ssd->tier)) {
         ftl_tier_media_cfg(ssd, &cfg);
@@ -329,6 +368,17 @@ bool bb_nand_media_init(struct ssd *ssd)
     }
     cfg.timeline = &bb_timeline_ops;
     cfg.timeline_opaque = ssd;
+    cfg.shared_bus = ssd->n ? ssd->n->nand_bus : NULL;
+    if (ssd->n && ssd->n->ns_channel_groups) {
+        /* NSIDs in a group are consecutive and initialize in order. */
+        unsigned width = ssd->n->num_namespaces / ssd->n->ns_channel_groups;
+        unsigned index = ssd->ns->id - 1;
+        unsigned first = index - index % width;
+
+        if (first != index) {
+            cfg.shared_bus = &ssd->n->namespaces[first].ssd->media;
+        }
+    }
     /* the media layer allocates with malloc(), so ask the hook here */
     if (nand_media_needs_memory(&cfg) &&
         ssd_alloc_refused(ssd, "NAND media lists", 0)) {
@@ -343,7 +393,10 @@ bool bb_nand_media_init(struct ssd *ssd)
         ssd->alloc_fail_bytes = 0;
         return false;
     }
-    /* the start size: a bus window list that grows later is not counted */
+    if (ssd->n) {
+        femu_nand_environment(ssd->n, &ssd->media);
+    }
+    /* bb_bus_grow accounts for later changes to the initial allocation. */
     ssd_mem_hold(ssd, &ssd->mem_held.media, FEMU_MEM_MEDIA,
                  nand_media_bytes(&ssd->media));
     /*
@@ -416,10 +469,11 @@ void bb_nand_media_refresh_timing(struct ssd *ssd)
 bool ssd_pass2_staged(struct ssd *ssd, struct ppa *ppa)
 {
     struct nand_block *blk = get_blk(ssd, ppa);
-    uint64_t wl = ppa->g.pg / ssd->sp.wl_pages;
+    int wlp = ssd->mixed_nand ? get_line(ssd, ppa)->cell : ssd->sp.wl_pages;
+    uint64_t wl = ppa->g.pg / wlp;
 
     return blk->wp < ssd->sp.pgs_per_blk &&
-           (wl + ssd->sp.prog_pass2_lag + 1) * ssd->sp.wl_pages >
+           (wl + ssd->sp.prog_pass2_lag + 1) * wlp >
            (uint64_t)blk->wp;
 }
 
@@ -428,7 +482,7 @@ static void ssd_pass2_book(struct ssd *ssd, struct ppa *ppa,
                            const NandLoc *loc, uint64_t done)
 {
     struct nand_block *blk = get_blk(ssd, ppa);
-    int wlp = ssd->sp.wl_pages;
+    int wlp = ssd->mixed_nand ? loc->flash_type : ssd->sp.wl_pages;
     int lag = ssd->sp.prog_pass2_lag;
     bool full = blk->wp >= ssd->sp.pgs_per_blk;
     int last, first, w;
@@ -705,7 +759,7 @@ static uint64_t ssd_advance_one(struct ssd *ssd, struct ppa *ppa,
         }
     }
     if (op == NAND_MEDIA_READ && !bb_io_meta(ncmd->type)) {
-        reads = get_blk(ssd, ppa)->read_cnt++;
+        reads = bb_note_block_read(get_blk(ssd, ppa));
     }
 
     ssd->media_ops[op]++;
@@ -759,10 +813,6 @@ static uint64_t ssd_advance_one(struct ssd *ssd, struct ppa *ppa,
         ncmd->type == USER_IO) {
         uint64_t done = ssd_rber_read(ssd, ppa, &loc, c.done_ns, reads);
 
-        /* io_causes: the passes start at our own end, so all is retry */
-        if (ssd->wc_on) {
-            ssd->wc_last.ns[FEMU_WAIT_RETRY] += done - c.done_ns;
-        }
         return done - stime;
     }
     return c.latency_ns;
@@ -907,7 +957,7 @@ uint64_t ssd_media_seal_read(struct ssd *ssd, struct ppa *ppa)
 uint64_t ssd_media_read_pass(struct ssd *ssd, struct ppa *ppa,
                              const NandLoc *loc, uint64_t t)
 {
-    get_blk(ssd, ppa)->read_cnt++;
+    bb_note_block_read(get_blk(ssd, ppa));
     ssd->media_ops[NAND_MEDIA_READ]++;
     qatomic_set(&ssd->media_plane_ops[NAND_MEDIA_READ],
                 qatomic_read(&ssd->media_plane_ops[NAND_MEDIA_READ]) + 1);
@@ -957,8 +1007,8 @@ uint64_t ssd_advance_status_multiplane(struct ssd *ssd, struct ppa *ppas,
     }
 
     for (i = 0; i < nppas; i++) {
-        if (op == NAND_MEDIA_READ) {
-            get_blk(ssd, &ppas[i])->read_cnt++;
+        if (op == NAND_MEDIA_READ && !bb_io_meta(ncmd->type)) {
+            bb_note_block_read(get_blk(ssd, &ppas[i]));
         }
         locs[i] = bb_decode_loc(ssd, &ppas[i], stime,
                                !bb_io_meta(ncmd->type));
@@ -995,6 +1045,10 @@ bool ssd_copyback_ok(struct ssd *ssd, struct ppa *src, struct ppa *dst)
         src->g.lun != dst->g.lun || src->g.pl != dst->g.pl) {
         return false;
     }
+    if (ssd->mixed_nand &&
+        get_line(ssd, src)->cell != get_line(ssd, dst)->cell) {
+        return false;
+    }
     /* a parameter page without odd to even copyback (bytes 6-7 bit 4) */
     if (ssd->sp.onfi_cb_parity && ((src->g.pg ^ dst->g.pg) & 1)) {
         return false;
@@ -1015,7 +1069,7 @@ bool ssd_copyback_ok(struct ssd *ssd, struct ppa *src, struct ppa *dst)
  */
 NandLoc ssd_read_hold(struct ssd *ssd, struct ppa *ppa, uint64_t stime)
 {
-    get_blk(ssd, ppa)->read_cnt++;
+    bb_note_block_read(get_blk(ssd, ppa));
     ssd->media_ops[NAND_MEDIA_READ]++;
     qatomic_set(&ssd->media_plane_ops[NAND_MEDIA_READ],
                 qatomic_read(&ssd->media_plane_ops[NAND_MEDIA_READ]) + 1);
@@ -1062,7 +1116,7 @@ uint64_t ssd_advance_copyback(struct ssd *ssd, struct ppa *src,
     NandLoc sloc;
     NandLoc dloc;
 
-    get_blk(ssd, src)->read_cnt++;
+    bb_note_block_read(get_blk(ssd, src));
     ssd->media_ops[NAND_MEDIA_READ]++;
     ssd->media_ops[NAND_MEDIA_PROGRAM]++;
     qatomic_set(&ssd->media_plane_ops[NAND_MEDIA_READ],

@@ -86,6 +86,8 @@ typedef struct KvLsmRun {
 typedef struct KvLsm {
     uint32_t mem_cap;           /* memtable records */
     uint32_t ratio;
+    bool paced;                 /* defer level merges to the scheduler */
+    uint32_t pending;           /* bit i for an overfull level i + 1 */
     uint32_t pinned;            /* levels 1..pinned live in DRAM */
     uint32_t per_page;          /* records of a meta page */
     KvLsmRun mem;
@@ -143,6 +145,9 @@ int kv_lsm_put(KvLsm *l, const uint8_t *key, uint8_t kl, uint32_t slot);
  * short.
  */
 int kv_lsm_put_tombstone(KvLsm *l, const uint8_t *key, uint8_t kl);
+
+/* Run one pending level merge. False if none or no room to commit. */
+bool kv_lsm_step(KvLsm *l);
 
 /*
  * Merge every run down into the deepest level, where tombstones and the

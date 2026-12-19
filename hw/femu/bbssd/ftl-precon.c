@@ -167,7 +167,7 @@ static bool ssd_precon_idle(struct ssd *ssd, Error **errp)
     for (int c = 0; c < spp->nchs; c++) {
         struct ssd_channel *ch = &ssd->ch[c];
 
-        ch->next_ch_avail_time = 0;
+        ssd_bus_owner(ssd)->ch[c].next_ch_avail_time = 0;
         ch->gc_endtime = 0;
         ch->busy = false;
         for (int l = 0; l < ch->nluns; l++) {

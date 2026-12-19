@@ -702,6 +702,56 @@ static uint32_t femu_csd_io_result(FemuCtrlState *c, NvmeCmd *cmd,
     return result;
 }
 
+/* Four pages queue on one LUN or run in pairs on two channels. */
+void femu_test_csd_copy_media(void *obj, void *data, QGuestAllocator *alloc)
+{
+    QFemu *femu = obj;
+    QTestState *qts = femu->dev.bus->qts;
+    FemuCtrlState c = { 0 };
+    NvmeCmd cmd = { .opcode = FEMU_CSD_ALLOC_FDM, .nsid = cpu_to_le32(1) };
+    uint64_t buf = guest_alloc(alloc, 4096);
+    uint32_t id;
+
+    femu_enable(&c, &femu->dev, alloc);
+    femu_create_io_queues(&c);
+    c.lba_size = 4096;
+    cmd.cdw10 = cpu_to_le32(16384);
+    id = femu_csd_io_result(&c, &cmd, NVME_SUCCESS);
+    for (int i = 0; i < 4; i++) {
+        qtest_memset(qts, buf, 0x40 + i, 4096);
+        g_assert_cmpint(FEMU_SC(femu_rw(&c, NVME_CMD_WRITE, i, buf)), ==,
+                        NVME_SUCCESS);
+    }
+    cmd.opcode = FEMU_CSD_NVM_TO_AFDM;
+    cmd.cdw10 = 0;
+    cmd.cdw13 = cpu_to_le32(id);
+    for (int pages = 1; pages <= 4; pages *= 4) {
+        int64_t start = g_get_monotonic_time();
+        int64_t expected = pages == 1 ? 100 : (data ? 200 : 400);
+        int64_t ms;
+
+        cmd.cdw12 = cpu_to_le32(pages - 1);
+        g_assert_cmpuint(femu_csd_io_result(&c, &cmd, NVME_SUCCESS), ==,
+                         pages * 4096);
+        ms = (g_get_monotonic_time() - start) / 1000;
+        g_test_message("pages=%d, elapsed=%" PRId64 " ms", pages, ms);
+        g_assert_cmpint(ms, >=, expected - 2);
+        g_assert_cmpint(ms, <, expected + 80);
+    }
+    cmd.opcode = FEMU_CSD_READ_AFDM;
+    cmd.cdw10 = cpu_to_le32(3 * 4096);
+    cmd.cdw12 = cpu_to_le32(4096);
+    cmd.cdw13 = 0;
+    cmd.cdw14 = cpu_to_le32(id);
+    cmd.dptr.prp1 = cpu_to_le64(buf);
+    qtest_memset(qts, buf, 0, 4096);
+    femu_csd_io_result(&c, &cmd, NVME_SUCCESS);
+    g_assert_cmphex(qtest_readb(qts, buf + 4095), ==, 0x43);
+    guest_free(alloc, buf);
+    femu_queue_free(&c, &c.io);
+    femu_disable(&c);
+}
+
 /*
  * One admin opcode layout answers, and FEMU refuses the other with Invalid
  * Command Opcode. Base 2.3 prohibits 21h, 22h and 25h on a PCIe I/O
@@ -729,6 +779,7 @@ void femu_test_csd_opcodes(void *obj, void *data,
     uint32_t dw[16];
     NvmeCmd cmd;
     uint32_t afdm, rsid, group;
+    int64_t start;
     uint64_t buf;
     int i;
 
@@ -808,8 +859,16 @@ void femu_test_csd_opcodes(void *obj, void *data,
     memset(&cmd, 0, sizeof(cmd));
     cmd.opcode = FEMU_CSD_SET_QOS;
     cmd.nsid = cpu_to_le32(1);
+    cmd.cdw10 = cpu_to_le32(8 | (3 << 8));
+    cmd.cdw11 = cpu_to_le32(1); /* 1 MB/s for the 4096-byte range */
+    cmd.cdw12 = cpu_to_le32(50000);
     cmd.cdw13 = cpu_to_le32(group);
     femu_csd_io_result(&c, &cmd, NVME_SUCCESS);
+    dw[14] = cpu_to_le32(group);
+    dw[15] = cpu_to_le32(10000);
+    start = g_get_monotonic_time();
+    femu_csd_io_result(&c, (NvmeCmd *)dw, NVME_SUCCESS);
+    g_assert_cmpint(g_get_monotonic_time() - start, >=, 4096);
     memset(&cmd, 0, sizeof(cmd));
     cmd.opcode = FEMU_CSD_DEL_GROUP;
     cmd.nsid = cpu_to_le32(1);
