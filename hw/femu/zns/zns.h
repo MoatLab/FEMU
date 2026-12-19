@@ -286,6 +286,7 @@ struct zns_ssd {
      * flush continues there instead of starting over at plane 0.
      */
     uint8_t *zone_wp_plane;
+    uint8_t *plane_base; /* first physical plane per zone */
     /*
      * Finished zones whose write caches the FTL thread programs. Each
      * reset starts a new generation of the zone. Under zone_lock, zgen

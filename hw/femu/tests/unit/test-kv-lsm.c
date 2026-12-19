@@ -893,8 +893,40 @@ static void test_paced_priority(void)
     kv_lsm_destroy(&l);
 }
 
+static void test_probe_admission(void)
+{
+    KvLsm l;
+    uint8_t key[4] = { 0, 0, 0, 2 };
+    uint32_t slot;
+
+    own_reset();
+    CHECK(kv_lsm_init(&l, 4, 2, 0, 2, &count_ops, NULL) == 0);
+    l.bloom = l.cache = true;
+    for (int i = 1; i <= 5; i++) {
+        put_u(&l, i * 2, i);
+    }
+    CHECK(probes(&l, 3) == 0);
+    CHECK(probes(&l, 2) == 1);
+    CHECK(probes(&l, 2) == 1);
+    CHECK(probes(&l, 2) == 0);
+    for (int i = 6; i <= 13; i++) {
+        put_u(&l, i * 2, i);
+    }
+    CHECK(probes(&l, 2) == 1);
+    CHECK(kv_lsm_get(&l, key, 4, &slot, true) && slot == 1);
+    CHECK(!kv_lsm_put_tombstone(&l, key, 4));
+    for (int i = 14; i <= 17; i++) {
+        put_u(&l, i * 2, i);
+    }
+    CHECK(!kv_lsm_get(&l, key, 4, &slot, true));
+    CHECK(!kv_lsm_compact_all(&l));
+    CHECK(!kv_lsm_get(&l, key, 4, &slot, true));
+    kv_lsm_destroy(&l);
+}
+
 int main(void)
 {
+    test_probe_admission();
     test_paced_priority();
     test_paced();
     test_random();

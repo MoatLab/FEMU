@@ -73,6 +73,8 @@ struct FemuCxlMedia {
     uint32_t cache_pages;
     uint32_t cache_ways;
     char *cache_policy;
+    uint32_t cold_hit_ns;
+    uint64_t cache_split_page;
     bool adaptive_prefetch;
     FemuCxlReadStream stream;
     uint32_t prefetch_degree;

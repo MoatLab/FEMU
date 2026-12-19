@@ -110,6 +110,30 @@ static uint32_t rcache_evict(struct ssd *ssd)
     return victim;
 }
 
+/* The write buffer has priority over clean pages in the shared pool. */
+static uint32_t rcache_limit(struct ssd *ssd)
+{
+    if (ssd->n->bb_params.shared_data_cache) {
+        return ssd->rcache.capacity - MIN(ssd->rcache.capacity,
+                                          (uint32_t)ssd->write_buffer_cnt);
+    }
+    return ssd->rcache.capacity;
+}
+
+void rcache_reserve_write(struct ssd *ssd, uint64_t lpn)
+{
+    rcache_invalidate(ssd, lpn);
+    while (ssd->rcache.resident > rcache_limit(ssd)) {
+        int32_t slot = ssd->rcache.oldest[0];
+
+        if (slot < 0) {
+            slot = ssd->rcache.oldest[1];
+        }
+        assert(slot >= 0);
+        rcache_invalidate(ssd, ssd->rcache.slots[slot].lpn);
+    }
+}
+
 /*
  * Consult the read cache for a USER read of `lpn`. On a hit, set the reference
  * bit and return the DRAM hit latency (the caller substitutes it for the NAND
@@ -144,17 +168,22 @@ uint64_t rcache_touch(struct ssd *ssd, uint64_t lpn)
     }
 
     ssd->rcache.misses++;
-    if (ssd->rcache.free_head >= 0) {
-        victim = ssd->rcache.free_head;
-        ssd->rcache.free_head = ssd->rcache.slots[victim].next;
-    } else if (ssd->rcache.used < ssd->rcache.capacity) {
-        victim = ssd->rcache.used++;
-    } else {
+    if (ssd->rcache.resident >= rcache_limit(ssd)) {
+        if (!ssd->rcache.resident) {
+            return 0;
+        }
         victim = rcache_evict(ssd);
         cache_erase(idx, cache_probe(idx, ssd->rcache.slots[victim].lpn));
-        /* Closing the hole may have changed the insertion point. */
         bucket = cache_probe(idx, lpn);
+        ssd->rcache.resident--;
+    } else if (ssd->rcache.free_head >= 0) {
+        victim = ssd->rcache.free_head;
+        ssd->rcache.free_head = ssd->rcache.slots[victim].next;
+    } else {
+        assert(ssd->rcache.used < ssd->rcache.capacity);
+        victim = ssd->rcache.used++;
     }
+    ssd->rcache.resident++;
     ssd->rcache.slots[victim] = (struct rcache_slot) {
         .lpn = lpn,
         .valid = true,
@@ -185,6 +214,7 @@ void rcache_invalidate(struct ssd *ssd, uint64_t lpn)
         if (ssd->rcache.evict_policy >= 2) {
             rcache_unlink(ssd, slot);
         }
+        ssd->rcache.resident--;
         ssd->rcache.slots[slot].valid = false;
         ssd->rcache.slots[slot].next = ssd->rcache.free_head;
         ssd->rcache.free_head = slot;
@@ -217,6 +247,7 @@ bool rcache_init(struct ssd *ssd, uint32_t read_cache_mb,
         cap = 1;
     }
     ssd->rcache.used = 0;
+    ssd->rcache.resident = 0;
     ssd->rcache.free_head = -1;
     ssd->rcache.hand = 0;
     ssd->rcache.evict_policy = evict_policy; /* 0 = CLOCK, 1 = random, 2 = LRU, 3 = 2Q */

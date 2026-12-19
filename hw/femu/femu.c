@@ -1513,6 +1513,61 @@ static uint64_t nvme_mmio_read(void *opaque, hwaddr addr, unsigned size)
 
 static void femu_aer_bh(void *opaque);
 static void femu_exit_extensions(FemuCtrl *n);
+
+/* BQL protects membership. Pollers only touch the two link timelines. */
+static QLIST_HEAD(, FemuFabric) femu_fabrics =
+    QLIST_HEAD_INITIALIZER(femu_fabrics);
+
+static bool femu_fabric_join(FemuCtrl *n, Error **errp)
+{
+    FemuFabric *f;
+    uint32_t rate = n->pcie_fabric_mbps ?: n->pcie_bandwidth_mbps;
+
+    if (!n->pcie_fabric && n->pcie_fabric_mbps) {
+        error_setg(errp, "pcie_fabric_mbps needs a nonzero pcie_fabric");
+        return false;
+    }
+    if (!n->pcie_fabric) {
+        return true;
+    }
+    if (!n->pcie_bandwidth_mbps || n->replay_clock || n->csd_params.pause) {
+        error_setg(errp, "pcie_fabric needs pcie_bandwidth_mbps and a "
+                   "real-time clock");
+        return false;
+    }
+    QLIST_FOREACH(f, &femu_fabrics, entry) {
+        if (f->id == n->pcie_fabric) {
+            if (f->mbps != rate) {
+                error_setg(errp, "pcie_fabric %u already runs at %u MB/s",
+                           f->id, f->mbps);
+                return false;
+            }
+            f->users++;
+            n->fabric = f;
+            return true;
+        }
+    }
+    f = g_new0(FemuFabric, 1);
+    f->id = n->pcie_fabric;
+    f->mbps = rate;
+    f->users = 1;
+    qemu_spin_init(&f->lock);
+    QLIST_INSERT_HEAD(&femu_fabrics, f, entry);
+    n->fabric = f;
+    return true;
+}
+
+static void femu_fabric_leave(FemuCtrl *n)
+{
+    FemuFabric *f = n->fabric;
+
+    if (f && !--f->users) {
+        QLIST_REMOVE(f, entry);
+        qemu_spin_destroy(&f->lock);
+        g_free(f);
+    }
+    n->fabric = NULL;
+}
 static void femu_free_namespace_bitmaps(FemuCtrl *n);
 
 /*
@@ -1841,6 +1896,25 @@ static bool nvme_check_constraints(FemuCtrl *n, Error **errp)
         !n->bb_params.gc_pace) {
         error_setg(errp, "gc_adaptive needs gc_idle_ms or gc_pace");
         return false;
+    }
+    if (n->bb_params.buffer_reuse || n->bb_params.shared_data_cache) {
+        const BbCtrlParams *p = &n->bb_params;
+        uint64_t bytes = (uint64_t)p->secs_per_pg * p->secsz;
+
+        if (n->femu_mode != FEMU_BBSSD_MODE || n->namespace_modes ||
+            p->buffer_size <= 0 || n->subsys || n->cxl_dev) {
+            error_setg(errp, "buffer_reuse and shared_data_cache require "
+                       "standalone BBSSD with buffer_size");
+            return false;
+        }
+        if (p->shared_data_cache &&
+            (!p->cache_evict || (strcmp(p->cache_evict, "lru") &&
+             strcmp(p->cache_evict, "arc")) || !bytes ||
+             (uint64_t)n->read_cache_mb * MiB / bytes < p->buffer_size)) {
+            error_setg(errp, "shared_data_cache needs cache_evict=lru or "
+                       "arc and read_cache_mb covering buffer_size");
+            return false;
+        }
     }
     if (n->streams_lru && !n->streams) {
         error_setg(errp, "streams_lru needs streams");
@@ -2431,7 +2505,8 @@ static bool femu_kv_index_set(FemuCtrl *n)
     return (n->kv_index && strcmp(n->kv_index, "hash")) ||
            n->kv_lsm_memtable_keys != FEMU_KV_LSM_MEMTABLE_DEF ||
            n->kv_lsm_size_ratio != FEMU_KV_LSM_RATIO_DEF ||
-           n->kv_lsm_paced ||
+           n->kv_lsm_paced || n->kv_lsm_admit ||
+           n->kv_lsm_bloom || n->kv_lsm_cache ||
            n->kv_lsm_pinned_levels != FEMU_KV_LSM_PINNED_DEF;
 }
 
@@ -2450,9 +2525,14 @@ static int femu_kv_index_check(FemuCtrl *n, Error **errp)
         error_setg(errp, "kv_index=%s is not hash or lsm", n->kv_index);
         return -1;
     }
+    if (n->kv_lsm_admit && !n->kv_lsm_paced) {
+        error_setg(errp, "kv_lsm_admit needs kv_lsm_paced");
+        return -1;
+    }
     if (!lsm && femu_kv_index_set(n)) {
         error_setg(errp, "kv_lsm_memtable_keys, kv_lsm_size_ratio, "
-                   "kv_lsm_paced and kv_lsm_pinned_levels need kv_index=lsm");
+                   "kv_lsm_paced, kv_lsm_admit, kv_lsm_bloom, kv_lsm_cache "
+                   "and kv_lsm_pinned_levels need kv_index=lsm");
         return -1;
     }
     if (n->kv_lsm_memtable_keys < FEMU_KV_LSM_MEMTABLE_MIN ||
@@ -3998,6 +4078,86 @@ static NvmeRequest *femu_ftl_execute(FemuCtrl *n, int i, NvmeRequest *req,
 }
 
 /*
+ * The parent owns both rings and keeps ftl_in_sweep published until the
+ * worker returns. Only disjoint, static BBSSD media run concurrently.
+ */
+typedef struct FemuReadWorker {
+    QemuThread thread;
+    QemuSemaphore start;
+    QemuSemaphore done;
+    FemuCtrl *n;
+    NvmeRequest *req[FEMU_FTL_BURST];
+    unsigned count;
+    int poller;
+} FemuReadWorker;
+
+static void *femu_read_worker(void *opaque)
+{
+    FemuReadWorker *w = opaque;
+
+    rcu_register_thread();
+    femu_place_worker(w->n, w->n->nr_pollers + 1);
+    for (;;) {
+        qemu_sem_wait(&w->start);
+        if (!w->count) {
+            break;
+        }
+        for (unsigned i = 0; i < w->count; i++) {
+            femu_ftl_execute(w->n, w->poller, w->req[i], false);
+        }
+        qemu_sem_post(&w->done);
+    }
+    rcu_unregister_thread();
+    return NULL;
+}
+
+static bool femu_parallel_read(NvmeRequest *r, uint64_t min_bytes)
+{
+    return r->ns && NS_BBSSD(r->ns) && r->ns->ssd &&
+           r->cmd.opcode == NVME_CMD_READ && !r->fused &&
+           r->status == NVME_SUCCESS && !r->opal_synth &&
+           ((uint64_t)r->nlb << NVME_ID_NS_LBADS(r->ns)) >= min_bytes;
+}
+
+/* Keep each SSD on one lane and return the original ring order. */
+static unsigned femu_read_burst(FemuReadWorker *w, int poller,
+                                void **batch, unsigned count)
+{
+    uint64_t min_bytes = (uint64_t)w->n->parallel_read_kib * KiB;
+    NvmeRequest *first = batch[0];
+    NvmeRequest *local[FEMU_FTL_BURST];
+    unsigned nr = 0, remote = 0, i;
+
+    for (i = 0; i < count; i++) {
+        NvmeRequest *r = batch[i];
+
+        if (!femu_parallel_read(r, min_bytes)) {
+            break;
+        }
+        if (r->ns->ssd == first->ns->ssd) {
+            local[nr++] = r;
+        } else {
+            w->req[remote++] = r;
+        }
+    }
+    if (remote) {
+        for (unsigned j = 0; j < MIN(nr, remote); j++) {
+            trace_femu_ftl_read_pair(local[j]->ns->id, w->req[j]->ns->id);
+        }
+        w->count = remote;
+        w->poller = poller;
+        qemu_sem_post(&w->start);
+    }
+    for (unsigned j = 0; j < nr; j++) {
+        femu_ftl_execute(w->n, poller, local[j], false);
+    }
+    if (remote) {
+        qemu_sem_wait(&w->done);
+    }
+    return i;
+}
+
+/*
  * The controller's FTL thread. It drains the rings the pollers feed and routes
  * each request to its namespace's backend. There is one of these per controller
  * rather than one per mode, so that a controller whose namespaces do not share a
@@ -4006,6 +4166,7 @@ static NvmeRequest *femu_ftl_execute(FemuCtrl *n, int i, NvmeRequest *req,
 static void *femu_ftl_thread(void *arg)
 {
     FemuCtrl *n = (FemuCtrl *)arg;
+    FemuReadWorker worker = { .n = n };
     void *batch[FEMU_FTL_BURST];
     bool busy;
     bool idle;
@@ -4017,6 +4178,12 @@ static void *femu_ftl_thread(void *arg)
     femu_place_worker(n, 0);
     /* First enable or shutdown wakes us, even if it preceded this wait. */
     qemu_event_wait(&n->ftl_start);
+    if (n->parallel_read_kib) {
+        qemu_sem_init(&worker.start, 0);
+        qemu_sem_init(&worker.done, 0);
+        qemu_thread_create(&worker.thread, "femu-read", femu_read_worker,
+                           &worker, QEMU_THREAD_JOINABLE);
+    }
 
     /* the log trace backend reads its file under RCU */
     rcu_register_thread();
@@ -4148,7 +4315,18 @@ static void *femu_ftl_thread(void *arg)
                 post = st == FEMU_FS_STEP_POST;
             }
             for (unsigned j = 0; j < count; j++) {
-                NvmeRequest *pair = femu_ftl_execute(n, i, batch[j], post);
+                NvmeRequest *pair;
+
+                if (unlikely(n->parallel_read_kib) && j + 1 < count) {
+                    unsigned taken = femu_read_burst(&worker, i, batch + j,
+                                                     count - j);
+
+                    if (taken) {
+                        j += taken - 1;
+                        continue;
+                    }
+                }
+                pair = femu_ftl_execute(n, i, batch[j], post);
 
                 if (unlikely(pair)) {
                     assert(count == 1);
@@ -4218,6 +4396,13 @@ static void *femu_ftl_thread(void *arg)
         }
     }
 
+    if (n->parallel_read_kib) {
+        worker.count = 0;
+        qemu_sem_post(&worker.start);
+        qemu_thread_join(&worker.thread);
+        qemu_sem_destroy(&worker.done);
+        qemu_sem_destroy(&worker.start);
+    }
     rcu_unregister_thread();
     return NULL;
 }
@@ -4544,6 +4729,7 @@ static bool femu_cxl_link_check(FemuCtrl *n, Error **errp)
  */
 static void femu_realize_undo(FemuCtrl *n)
 {
+    femu_fabric_leave(n);
     /* a device that never came up keeps the file it was given */
     femu_persist_abort(n);
     femu_iotrace_abort(n);
@@ -5985,6 +6171,16 @@ static bool femu_partition_nand(FemuCtrl *n, Error **errp)
     unsigned count = n->num_namespaces;
     BbCtrlParams *p = &n->bb_params;
 
+    if (n->parallel_read_kib &&
+        (count < 2 || groups != count || n->plm || n->power_loss ||
+         n->events_file || n->streams || n->fused_cw || n->power_states ||
+         p->gc_idle_ms)) {
+        error_setg(errp, "parallel_read_kib needs at least two private "
+                   "channel groups, one per namespace, without plm, "
+                   "power_loss, events_file, streams, fused_cw, "
+                   "power_states or idle GC");
+        return false;
+    }
     p->nchs = n->configured_nchs;
     p->luns_per_ch = n->configured_luns;
     if (n->shared_nand_bus && (groups || n->shared_ftl || n->ns_mgmt ||
@@ -6042,6 +6238,10 @@ static void femu_realize_steps(PCIDevice *pci_dev, Error **errp)
     if (!femu_io_cpus_init(n, errp) || !femu_mode_resolve(n, errp) ||
         !femu_partition_nand(n, errp) || !femu_nand_tiers(n, errp) ||
         !femu_mem_limit_check(n, errp)) {
+        return;
+    }
+    if (n->replay_queued && !n->replay_clock) {
+        error_setg(errp, "x-replay-queued needs x-replay-clock");
         return;
     }
     if (n->replay_clock &&
@@ -6372,6 +6572,7 @@ static void femu_realize_steps(PCIDevice *pci_dev, Error **errp)
                     g_new0(NvmeNamespace, NVME_MAX_NUM_NAMESPACES);
     n->elpes = g_malloc0(sizeof(*n->elpes) * (n->elpe + 1));
     qemu_spin_init(&n->elp_lock);
+    qemu_spin_init(&n->retention_lock);
     for (int d = 0; d < NVME_DST_RESULTS; d++) {
         n->dst_results[d].status = 0xf;     /* entry is empty */
     }
@@ -6398,7 +6599,7 @@ static void femu_realize_steps(PCIDevice *pci_dev, Error **errp)
         qemu_spin_init(&n->features.ic_vec[v].lock);
     }
 
-    if (!nvme_init_pci(n, errp)) {
+    if (!nvme_init_pci(n, errp) || !femu_fabric_join(n, errp)) {
         femu_realize_undo(n);
         return;
     }
@@ -6917,6 +7118,7 @@ static void femu_exit(PCIDevice *pci_dev)
     if (!n->shared_storage) {
         femu_free_namespace_bitmaps(n);
     }
+    femu_fabric_leave(n);
     pthread_spin_destroy(&n->pcie_lock);
     pthread_spin_destroy(&n->dram_lock);
     pthread_spin_destroy(&n->crypto_lock);
@@ -7133,6 +7335,7 @@ static const Property femu_props[] = {
     DEFINE_PROP_BOOL("csd_cp", FemuCtrl, csd_params.cp, false),
     DEFINE_PROP_BOOL("csd_legacy_opcodes", FemuCtrl,
                      csd_params.legacy_opcodes, false),
+    DEFINE_PROP_UINT32("csd_stage_mbps", FemuCtrl, csd_params.stage_mbps, 0),
     DEFINE_PROP_BOOL("csd_pause", FemuCtrl, csd_params.pause, false),
     DEFINE_PROP_UINT32("csd_pause_max_ms", FemuCtrl, csd_params.pause_max_ms,
                        1000),
@@ -7144,6 +7347,9 @@ static const Property femu_props[] = {
     DEFINE_PROP_UINT32("kv_lsm_size_ratio", FemuCtrl, kv_lsm_size_ratio,
                        FEMU_KV_LSM_RATIO_DEF),
     DEFINE_PROP_BOOL("kv_lsm_paced", FemuCtrl, kv_lsm_paced, false),
+    DEFINE_PROP_BOOL("kv_lsm_cache", FemuCtrl, kv_lsm_cache, false),
+    DEFINE_PROP_BOOL("kv_lsm_bloom", FemuCtrl, kv_lsm_bloom, false),
+    DEFINE_PROP_BOOL("kv_lsm_admit", FemuCtrl, kv_lsm_admit, false),
     DEFINE_PROP_UINT32("kv_lsm_pinned_levels", FemuCtrl, kv_lsm_pinned_levels,
                        FEMU_KV_LSM_PINNED_DEF),
     DEFINE_PROP_UINT32("kv_gc_idle_ms", FemuCtrl, kv_gc_idle_ms, 0),
@@ -7166,6 +7372,8 @@ static const Property femu_props[] = {
     DEFINE_PROP_UINT32("zns_fzr_sec", FemuCtrl, zns_params.zns_fzr_sec, 0),
     DEFINE_PROP_UINT32("zns_frl_sec", FemuCtrl, zns_params.zns_frl_sec, 0),
     DEFINE_PROP_UINT32("zns_rzr_sec", FemuCtrl, zns_params.zns_rzr_sec, 0),
+    DEFINE_PROP_BOOL("zns_rotate_planes", FemuCtrl,
+                     zns_params.zns_rotate_planes, false),
     DEFINE_PROP_BOOL("zns_refresh_media", FemuCtrl,
                      zns_params.zns_refresh_media, false),
     DEFINE_PROP_UINT32("zns_rrl_sec", FemuCtrl, zns_params.zns_rrl_sec, 0),
@@ -7340,6 +7548,7 @@ static const Property femu_props[] = {
     DEFINE_PROP_BOOL("cancel", FemuCtrl, cancel, false),
     DEFINE_PROP_BOOL("fused_cw", FemuCtrl, fused_cw, false),
     DEFINE_PROP_BOOL("shared_nand_bus", FemuCtrl, shared_nand_bus, false),
+    DEFINE_PROP_UINT32("parallel_read_kib", FemuCtrl, parallel_read_kib, 0),
     DEFINE_PROP_UINT32("ns_channel_groups", FemuCtrl, ns_channel_groups, 0),
     DEFINE_PROP_BOOL("shared_ftl", FemuCtrl, shared_ftl, false),
     DEFINE_PROP_BOOL("stage_ns", FemuCtrl, stage_ns, false),
@@ -7354,6 +7563,8 @@ static const Property femu_props[] = {
     DEFINE_PROP_UINT32("err_read_unc_ppm", FemuCtrl, err_read_unc_ppm, 0),
     DEFINE_PROP_UINT32("err_write_fail_ppm", FemuCtrl, err_write_fail_ppm, 0),
     DEFINE_PROP_UINT32("dram_mbps", FemuCtrl, dram_mbps, 0),
+    DEFINE_PROP_UINT32("pcie_fabric_mbps", FemuCtrl, pcie_fabric_mbps, 0),
+    DEFINE_PROP_UINT32("pcie_fabric", FemuCtrl, pcie_fabric, 0),
     DEFINE_PROP_UINT32("pcie_bandwidth_mbps", FemuCtrl, pcie_bandwidth_mbps, 0),
     DEFINE_PROP_UINT32("pcie_prop_delay_ns", FemuCtrl, pcie_prop_delay_ns, 0),
     DEFINE_PROP_BOOL("pcie_write_first", FemuCtrl, pcie_write_first, true),
@@ -7407,6 +7618,9 @@ static const Property femu_props[] = {
     DEFINE_PROP_INT32("buffer_size", FemuCtrl, bb_params.buffer_size, 0),
     DEFINE_PROP_INT32("buffer_thres_pcent", FemuCtrl,
                       bb_params.buffer_thres_pcent, 90),
+    DEFINE_PROP_BOOL("buffer_reuse", FemuCtrl, bb_params.buffer_reuse, false),
+    DEFINE_PROP_BOOL("shared_data_cache", FemuCtrl,
+                     bb_params.shared_data_cache, false),
     DEFINE_PROP_BOOL("buffer_adaptive", FemuCtrl,
                      bb_params.buffer_adaptive, false),
     DEFINE_PROP_INT32("buffer_low_pcent", FemuCtrl,
@@ -8405,6 +8619,25 @@ static void femu_replay_clock_set(Object *obj, bool value, Error **errp)
     FEMU(obj)->replay_clock = value;
 }
 
+static void femu_replay_queued_set(Object *obj, bool value, Error **errp)
+{
+    if (DEVICE(obj)->realized) {
+        error_setg(errp, "set x-replay-queued before realize");
+        return;
+    }
+    FEMU(obj)->replay_queued = value;
+}
+
+/* The driver waits for each booking before ringing another doorbell. */
+static char *femu_replay_booking(Object *obj, Error **errp)
+{
+    FemuCtrl *n = FEMU(obj);
+    uint64_t seq = qatomic_load_acquire(&n->replay_booked);
+
+    return g_strdup_printf("%" PRIu64 " %" PRId64, seq,
+                           qatomic_read(&n->replay_deadline));
+}
+
 static void femu_test_oc12_clock(Object *obj, bool value, Error **errp)
 {
     FemuCtrl *n = FEMU(obj);
@@ -8767,6 +9000,24 @@ static void femu_test_save_hold_set(Object *obj, bool v, Error **errp)
     femu_save_hold_set(FEMU(obj), v);
 }
 
+static void femu_grant_get(Object *obj, Visitor *v, const char *name,
+                           void *opaque, Error **errp)
+{
+    uint32_t value = qatomic_read(&FEMU(obj)->grant_bytes);
+
+    visit_type_uint32(v, name, &value, errp);
+}
+
+static void femu_grant_set(Object *obj, Visitor *v, const char *name,
+                           void *opaque, Error **errp)
+{
+    uint32_t value;
+
+    if (visit_type_uint32(v, name, &value, errp)) {
+        qatomic_set(&FEMU(obj)->grant_bytes, value);
+    }
+}
+
 static void femu_instance_init(Object *obj)
 {
     qemu_mutex_init(&FEMU(obj)->ocp_lat.lock);
@@ -8782,8 +9033,14 @@ static void femu_instance_init(Object *obj)
     object_property_add_str(obj, "die-slow", femu_die_slow_get,
                             femu_die_slow_set);
     nvme_ana_add_props(obj);
+    object_property_add(obj, "grant-bytes", "uint32", femu_grant_get,
+                        femu_grant_set, NULL, NULL);
     femu_ctrl_describe_runtime(obj);
     if (qtest_enabled()) {
+        object_property_add_bool(obj, "x-replay-queued", NULL,
+                                 femu_replay_queued_set);
+        object_property_add_str(obj, "x-replay-booking", femu_replay_booking,
+                                NULL);
         object_property_add_bool(obj, "x-replay-clock", NULL,
                                  femu_replay_clock_set);
         object_property_add_bool(obj, "x-oc12-clock", NULL,

@@ -4,6 +4,7 @@
 
 import argparse
 import hashlib
+import heapq
 import json
 import runpy
 import shutil
@@ -241,9 +242,72 @@ def serial_drive(ctrl, active):
                 raise ValueError("serial command timed out")
 
 
+def qmp(proc, command, **arguments):
+    request = dict(execute=command, arguments=arguments)
+    proc.stdin.write(json.dumps(request).encode() + b"\n")
+    proc.stdin.flush()
+    while True:
+        reply = json.loads(proc.stdout.readline())
+        if "error" in reply:
+            raise ValueError(reply["error"])
+        if "return" in reply:
+            return reply["return"]
+
+
+def queued_drive(ctrl, active):
+    """Admit in trace order among ready SQs. Drain deadline ties first."""
+    due = []
+    now = sequence = late = 0
+    queues = {q.qid: q for q in active}
+    while True:
+        arrivals = [(q.schedule[0][0], q.schedule[0][1].line, q.qid)
+                    for q in active if q.schedule and q.free]
+        if not arrivals and not due:
+            return late
+        arrival, _, qid = min(arrivals, default=(1 << 63, 0, 0))
+        if due and due[0][0] <= max(now, arrival + 1):
+            now = max(now, due[0][0])
+            ctrl.batch([f"clock_set {now}"])
+            ready = Counter()
+            while due and due[0][0] <= now:
+                ready[heapq.heappop(due)[1]] += 1
+            timeout = time.monotonic() + 30
+            for queue_id, count in sorted(ready.items()):
+                q = queues[queue_id]
+                while count:
+                    for cid in q.complete(ctrl, count):
+                        q.pending.pop(cid)
+                        q.free.append(cid)
+                        count -= 1
+                    if time.monotonic() > timeout:
+                        raise ValueError("replay completion timed out")
+            continue
+
+        if arrival >= 1 << 62:
+            raise ValueError("arrival outside deterministic clock range")
+        q = queues[qid]
+        _, row = q.schedule.popleft()
+        now = max(now, arrival + 1)
+        late = max(late, now - arrival - 1)
+        ctrl.batch([f"clock_set {now}", q.submit(row), q.ring()])
+        sequence += 1
+        timeout = time.monotonic() + 30
+        while True:
+            booking = qmp(ctrl.proc, "qom-get", path="/machine/peripheral/disk",
+                          property="x-replay-booking")
+            seq, end = map(int, booking.split())
+            if seq == sequence:
+                heapq.heappush(due, (max(now, end), qid))
+                break
+            if seq > sequence or time.monotonic() > timeout:
+                raise ValueError("replay booking out of sequence or timed out")
+
+
 def drive(ctrl, queues, args):
     active = ctrl.enable(queues, args)
     if args.deterministic:
+        if args.depth > 1:
+            return queued_drive(ctrl, active)
         return serial_drive(ctrl, active)
     start = time.monotonic_ns()
     deadline = start + 30_000_000_000
@@ -299,9 +363,11 @@ def replay(args, plan, timings, output):
                 namespaces=namespaces, devsz_mb=args.size_mb,
                 lba_index=args.block_size.bit_length() - 10)
     if args.deterministic:
-        if args.mode not in ("bbssd", "nossd") or args.depth != 1:
-            raise ValueError("--deterministic needs --depth 1 and bbssd/nossd")
+        if args.mode not in ("bbssd", "nossd"):
+            raise ValueError("--deterministic needs bbssd/nossd")
         opts["x-replay-clock"] = "on"
+        if args.depth > 1:
+            opts["x-replay-queued"] = "on"
     if args.mode == "csd":
         opts["fdm_size"] = 16
     for key, value in timings.items():
@@ -322,6 +388,9 @@ def replay(args, plan, timings, output):
         if parent and not parent.is_file():
             raise ValueError("expected a flat checkpoint file")
     device = "femu,addr=04.0," + ",".join(f"{k}={v}" for k, v in opts.items())
+    queued = args.deterministic and args.depth > 1
+    if queued:
+        device += ",id=disk"
     host, peer = socket.socketpair()
     with host, peer, tempfile.TemporaryDirectory() as tmp:
         state = Path(tmp) / "state.img"
@@ -335,16 +404,22 @@ def replay(args, plan, timings, output):
                "-nodefaults", "-display", "none", "-m", "128M",
                "-chardev", f"socket,id=io,fd={peer.fileno()}",
                "-qtest", "chardev:io", "-qtest-log", "/dev/null",
-               "-monitor", "stdio", "-device", device + ",io_trace=result.csv"]
+               "-qmp" if queued else "-monitor", "stdio", "-device", device + ",io_trace=result.csv"]
         with subprocess.Popen(cmd, cwd=tmp, pass_fds=(peer.fileno(),),
                               stdin=subprocess.PIPE,
-                              stdout=subprocess.DEVNULL) as proc:
+                              stdout=subprocess.PIPE if queued else subprocess.DEVNULL) as proc:
             peer.close()
             try:
                 ctrl = Controller(host)
+                if queued:
+                    ctrl.proc = proc
+                    if "QMP" not in json.loads(proc.stdout.readline()):
+                        raise ValueError("expected QMP greeting")
+                    qmp(proc, "qmp_capabilities")
                 with host.makefile("rb") as ctrl.reader:
                     late = drive(ctrl, queues, args)
-                proc.communicate(b"quit\n", timeout=30)
+                quit_cmd = b'{"execute":"quit"}\n' if queued else b"quit\n"
+                proc.communicate(quit_cmd, timeout=30)
                 if proc.returncode:
                     raise ValueError(f"QEMU exited with {proc.returncode}")
             finally:
@@ -373,7 +448,7 @@ def replay(args, plan, timings, output):
 def options(parser):
     parser.add_argument("--qemu", type=Path, required=True)
     parser.add_argument("--deterministic", action="store_true",
-                        help="serial, device-time replay at --depth 1")
+                        help="device-time replay with stable admission across queues")
     parser.add_argument("--mode", choices=MODES, default="bbssd")
     parser.add_argument("--size-mb", type=int, default=64)
     parser.add_argument("--namespaces", type=int)

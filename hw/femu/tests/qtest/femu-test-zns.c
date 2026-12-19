@@ -2045,8 +2045,14 @@ void femu_test_zns_rzr(void *obj, void *data, QGuestAllocator *alloc)
                 g_assert_cmphex(qtest_readb(qts, buf), ==, 0x5a);
                 ms = femu_zns_read_ms(&c, 0, buf);
                 g_test_message("read after refresh: %" PRId64 " ms", ms);
-                g_assert_cmpint(ms, >=, 199);
-                g_assert_cmpint(ms, <, 290);
+                if (!strcmp(data, "rotate")) {
+                    /* The new plane has not been erased. */
+                    g_assert_cmpint(ms, >=, 99);
+                    g_assert_cmpint(ms, <, 190);
+                } else {
+                    g_assert_cmpint(ms, >=, 199);
+                    g_assert_cmpint(ms, <, 290);
+                }
             }
         } else {
             again = k;
@@ -4352,6 +4358,29 @@ void femu_test_zrwa_explicit_flush(void *obj, void *data,
     femu_zns_check_page(&c, buf, 0, 0x35);
     femu_zns_check_page(&c, buf, 48, 0);
     femu_zns_check_page(&c, buf, 56, 0x76);
+
+    /* Crossing the window must have the same effect at either origin. */
+    g_assert_cmphex(femu_zone_action(&c, 4096, NVME_ZONE_ACTION_RESET),
+                    ==, NVME_SUCCESS);
+    g_assert_cmphex(femu_zone_action(&c, 0, NVME_ZONE_ACTION_RESET),
+                    ==, NVME_SUCCESS);
+    for (int z = 0; z < 2; z++) {
+        uint64_t base = z * 4096;
+        const unsigned last[] = { 31, 32, 39, 40 };
+        const unsigned advance[] = { 0, 8, 8, 16 };
+
+        for (size_t i = 0; i < G_N_ELEMENTS(last); i++) {
+            g_assert_cmphex(femu_zone_action(&c, base, open), ==,
+                            NVME_SUCCESS);
+            g_assert_cmphex(femu_rw(&c, NVME_CMD_WRITE, base + last[i] - 7,
+                                    buf), ==, NVME_SUCCESS);
+            femu_zone_report(&c, buf, report);
+            g_assert_cmpuint(ldq_le_p(report + 64 * (z + 1) + 24), ==,
+                             base + advance[i]);
+            g_assert_cmphex(femu_zone_action(&c, base, NVME_ZONE_ACTION_RESET),
+                            ==, NVME_SUCCESS);
+        }
+    }
 
     guest_free(alloc, mem);
     femu_queue_free(&c, &c.io);

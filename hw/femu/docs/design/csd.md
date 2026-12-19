@@ -395,6 +395,21 @@ stop and the restart under the BQL, so the worker never takes the BQL.
   set can undo it to the instant. The service then stops the VM with
   `RUN_STATE_INTERNAL_ERROR` instead of a resume.
 
+### Streaming range staging
+
+`csd_stage_mbps` sets a shared internal transfer rate in decimal MB/s for
+Execute memory ranges. At zero, jobs only reserve their compute unit. Otherwise
+the model splits the total range length into equal slices of up to 4 KiB,
+treating all named bytes as input. The compute unit can start after the
+first slice arrives. The finish time is the later of compute start plus
+runtime and final transfer plus one slice of compute. A one-slice job pays
+both in full. The staging port is available to the next job when transfer
+ends. QoS bandwidth reservations still bound completion.
+
+Staging models internal data movement. It issues no additional NAND commands
+and leaves the atomicity of SLM updates unchanged. Host-measured runtimes
+reserve the port when the runtime becomes known.
+
 ## Parameters
 
 Properties: [CSD](../reference/properties.md#csd-computational-storage). The

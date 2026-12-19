@@ -227,6 +227,27 @@ The hash table leaves `probe` NULL and takes none of these paths, so its
 call order and times are unchanged. The user view is in
 [LSM-tree key index](../features/kv-lsm-index.md).
 
+### LSM pressure and point reads
+
+Three independent options default off. With `kv_lsm_paced=on`,
+`kv_lsm_admit=on` delays Store and Delete issue to the prior merge deadline
+when a level is overfull or the memtable has at most one slot left. An
+overwrite can therefore also wait. This charges virtual latency without
+blocking the host thread. Reads bypass admission.
+
+`kv_lsm_bloom=on` builds an eight-bit-per-record, five-probe filter
+per unpinned index page, including tombstones. Point reads and GC lookups
+select the page before checking its filter. Scans visit ordered pages.
+A partial merge copies untouched filter slices and hashes only rewritten
+pages. An allocation failure falls back to normal probing. The next
+successful allocation rebuilds the filters.
+
+`kv_lsm_cache=on` models 64 direct-mapped flash index pages in DRAM. A second
+probe to a candidate fills a slot. A competing resident hit protects the
+resident by clearing the candidate. A partial merge invalidates rewritten
+pages and remaps surviving tags where the destination slot is available.
+A full rebuild clears all tags. Both options contribute to modeled DRAM.
+
 ## Capacity
 
 `kvssd_ftl_alloc()` sizes the store from two limits and takes the smaller:

@@ -269,7 +269,8 @@ static void cxl_wait_migration(QTestState *qts, const char *want)
 void femu_test_cxl_migrate(void *obj, void *data, QGuestAllocator *alloc)
 {
     bool incremental = data && !strcmp(data, "incremental");
-    bool flat = data && !incremental;
+    bool adaptive = data && !strcmp(data, "adaptive");
+    bool flat = data && !incremental && !adaptive;
     g_autofree char *dir = g_dir_make_tmp("femu-cxl-migrate-XXXXXX", NULL);
     g_autofree char *uri = g_strdup_printf("unix:%s/socket", dir);
     g_autofree char *args = g_strdup_printf(FEMU_CXL_MACHINE
@@ -277,10 +278,13 @@ void femu_test_cxl_migrate(void *obj, void *data, QGuestAllocator *alloc)
         "live-migration=on,cache-pages=16,%s%s",
         flat ? "" :
         "-object memory-backend-ram,id=labels,size=1M ",
-        incremental ? "ftl-precopy=on," : "",
+        adaptive ? "ftl-precopy=on,cache-policy=adaptive,cache-split-page=32,"
+                   "cold-hit-ns=11," :
+        incremental ? "ftl-precopy=on,cache-policy=s3-fifo," :
+        flat ? "" : "cache-policy=s3-fifo,",
         flat ? "ftl=off,cache-policy=clock,lsa-control=on,"
                "adaptive-prefetch=on,prefetch-degree=3" :
-               "ftl=on,cache-policy=s3-fifo,lsa=labels,media-mbps=1000,"
+               "ftl=on,lsa=labels,media-mbps=1000,"
                "media-nvme-pct=25,media-borrow=on");
     QTestState *src = qtest_init(args);
     QTestState *dst = qtest_initf("%s -incoming defer", args);
@@ -439,6 +443,20 @@ void femu_test_cxl_window(void *obj, void *data,
     uint64_t ns;
 
     femu_cxl_decode(qts);
+    if (strstr(options, "cold-hit-ns")) {
+        /* Miss, probationary hit, then a protected hit. */
+        for (int j = 0; j < 3; j++) {
+            qtest_readq(qts, FEMU_CXL_WINDOW);
+            g_assert_cmpuint(femu_cxl_stat(qts, "cold-hits"), ==, j != 0);
+        }
+        /* Eight newer promotions displace page zero to the slow tier. */
+        for (int j = 1; j <= 8; j++) {
+            qtest_readq(qts, FEMU_CXL_WINDOW + j * 4096);
+            qtest_readq(qts, FEMU_CXL_WINDOW + j * 4096);
+        }
+        qtest_readq(qts, FEMU_CXL_WINDOW);
+        g_assert_cmpuint(femu_cxl_stat(qts, "cold-hits"), ==, 10);
+    }
     for (i = 0; i < 32; i++) {
         qtest_writeq(qts, FEMU_CXL_WINDOW + i * 4096, 0x123456780000ULL + i);
     }

@@ -21,8 +21,15 @@ static const FemuPropDesc cxl_descs[] = {
       "Number of 4 KiB pages the device cache holds; 0 sends every access "
       "to the media, otherwise at most the media page count and divisible "
       "by cache-ways" },
+    { "cache-split-page",
+      "Adaptive cache: first 4 KiB page of the upper demand range. "
+      "Zero selects the midpoint" },
+    { "cold-hit-ns",
+      "Adaptive cache: extra nanoseconds per probationary page hit on "
+      "the timed access path. Zero gives both tiers equal latency" },
     { "cache-policy",
-      "Cache replacement policy, one of fifo, lifo, clock or s3-fifo; "
+      "Cache replacement policy, one of fifo, lifo, clock, s3-fifo or "
+      "adaptive (share ways across two address ranges by demand). "
       "unset is fifo" },
     /* media */
     { "media-mbps",
@@ -192,6 +199,9 @@ static const FemuPropDesc cxl_runtime_descs[] = {
     /* cache counters */
     { "cache-entries",
       "Read-only gauge: pages resident in the cache, pinned ones included" },
+    { "cold-hits",
+      "Read-only event counter: probationary hits before promotion in "
+      "the adaptive cache" },
     { "cache-hits",
       "Read-only event counter: MMIO page lookups that found a resident "
       "page" },

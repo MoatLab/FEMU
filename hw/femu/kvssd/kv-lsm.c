@@ -64,6 +64,7 @@ static void kv_lsm_run_free(KvLsmRun *r)
     free(r->rec);
     free(r->pg);
     free(r->dirty);
+    free(r->bloom);
     memset(r, 0, sizeof(*r));
 }
 
@@ -162,11 +163,17 @@ uint64_t kv_lsm_dram_bytes(const KvLsm *l)
     for (int i = 1; i <= KV_LSM_MAX_LEVELS; i++) {
         const KvLsmRun *r = &l->lvl[i - 1];
 
+        if (r->bloom) {
+            b += r->nr;
+        }
         if (kv_lsm_level_pinned(l, i)) {
             b += (uint64_t)r->nr * KV_LSM_REC_BYTES;
         } else {
             b += (uint64_t)r->npg * KV_LSM_LIST_BYTES;
         }
+    }
+    if (l->cache) {
+        b += KV_LSM_SLOTS * (uint64_t)l->per_page * KV_LSM_REC_BYTES;
     }
     return b;
 }
@@ -219,6 +226,7 @@ void kv_lsm_clear(KvLsm *l)
         kv_lsm_run_free(&l->lvl[i]);
     }
     l->pending = 0;
+    memset(l->tags, 0, sizeof(l->tags));
     l->flushes = 0;
     l->compactions = 0;
     l->dropped = 0;
@@ -235,6 +243,119 @@ static bool kv_lsm_deepest(const KvLsm *l, int level)
         }
     }
     return true;
+}
+
+/* Double hashing, including all tombstones. A missing filter passes all. */
+static bool kv_lsm_filter(const KvLsmRun *r, uint32_t page,
+                          const uint8_t *key, uint8_t len,
+                          bool insert)
+{
+    uint32_t hash = 2166136261u;
+
+    if (!r->bloom) {
+        return true;
+    }
+    for (int i = 0; i < len; i++) {
+        hash = (hash ^ key[i]) * 16777619u;
+    }
+    uint32_t step = ((hash >> 16) | (hash << 16)) | 1;
+
+    for (int i = 0; i < 5; i++, hash += step) {
+        uint32_t first = r->pg[page].first;
+        uint32_t bytes = kv_lsm_page_end(r, page) - first;
+        uint32_t byte = first + (hash >> 3) % bytes;
+        uint8_t bit = 1u << (hash & 7);
+
+        if (insert) {
+            r->bloom[byte] |= bit;
+        } else if (!(r->bloom[byte] & bit)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* A page owns one byte per record. Unchanged slices move with the page. */
+static void kv_lsm_reindex(KvLsm *l, int level, const KvLsmRun *old,
+                           uint32_t start, uint32_t after, uint32_t added)
+{
+    KvLsmRun *r = &l->lvl[level - 1];
+
+    if (l->cache) {
+        __typeof__(l->tags) saved;
+
+        memcpy(saved, l->tags, sizeof(saved));
+        for (size_t i = 0; i < KV_LSM_SLOTS; i++) {
+            if ((saved[i].resident >> 32) == (unsigned)level) {
+                l->tags[i].resident = 0;
+            }
+            if ((saved[i].candidate >> 32) == (unsigned)level) {
+                l->tags[i].candidate = 0;
+            }
+        }
+        for (size_t i = 0; old && i < KV_LSM_SLOTS; i++) {
+            for (int j = 0; j < 2; j++) {
+                uint64_t tag = j ? saved[i].candidate : saved[i].resident;
+                uint32_t p = tag;
+
+                if ((tag >> 32) != (unsigned)level || (p >= start && p < after)) {
+                    continue;
+                }
+                if (p >= after) {
+                    p = p - after + start + added;
+                }
+                size_t slot = (level * 17u + p) % KV_LSM_SLOTS;
+                uint64_t *dst = j ? &l->tags[slot].candidate :
+                                    &l->tags[slot].resident;
+
+                if (!*dst) {
+                    *dst = ((uint64_t)level << 32) | p;
+                }
+            }
+        }
+    }
+    if (!l->bloom || !r->nr || kv_lsm_level_pinned(l, level)) {
+        return;
+    }
+    r->bloom = calloc(r->nr, 1);
+    if (!r->bloom) {
+        return;
+    }
+    if (old && old->bloom) {
+        uint32_t prefix = start ? kv_lsm_page_end(old, start - 1) : 0;
+        uint32_t suffix = old->nr - kv_lsm_page_end(old, after - 1);
+
+        memcpy(r->bloom, old->bloom, prefix);
+        memcpy(r->bloom + r->nr - suffix, old->bloom + old->nr - suffix,
+               suffix);
+    } else {
+        start = 0;
+        added = r->npg;
+    }
+    for (uint32_t p = start; p < start + added; p++) {
+        for (uint32_t i = r->pg[p].first; i < kv_lsm_page_end(r, p); i++) {
+            kv_lsm_filter(r, p, r->rec[i].key, r->rec[i].kl, true);
+        }
+    }
+}
+
+/* A one-off probe cannot evict a resident. The second fills the slot. */
+static bool kv_lsm_cached(KvLsm *l, int level, uint32_t page)
+{
+    uint64_t tag = ((uint64_t)level << 32) | page;
+    size_t i = (level * 17u + page) % KV_LSM_SLOTS;
+
+    if (l->tags[i].resident == tag) {
+        l->tags[i].candidate = 0;
+        return true;
+    }
+    if (l->tags[i].candidate == tag) {
+        l->tags[i].resident = tag;
+        l->tags[i].candidate = 0;
+    } else {
+        l->tags[i].candidate = tag;
+    }
+    return false;
 }
 
 static void kv_lsm_free_page(KvLsm *l, uint64_t id)
@@ -392,15 +513,20 @@ static int kv_lsm_merge(KvLsm *l, KvLsmRun *up, int up_level, int level)
         }
     }
 
-    kv_lsm_run_free(lo);
+    KvLsmRun old = *lo;
+
+    memset(lo, 0, sizeof(*lo));
     lo->rec = rec;
     lo->nr = new_nr;
     lo->cap = new_nr;
     lo->pg = pg;
     lo->npg = new_npg;
     lo->pgcap = new_npg;
+    kv_lsm_reindex(l, level, &old, a, b + 1, midp);
+    kv_lsm_run_free(&old);
     if (up_level) {
         kv_lsm_run_free(up);
+        kv_lsm_reindex(l, up_level, NULL, 0, 0, 0);
     } else {
         up->nr = 0;
     }
@@ -603,6 +729,8 @@ int kv_lsm_compact_all(KvLsm *l)
     l->lvl[to - 1].pg = pg;
     l->lvl[to - 1].npg = npg;
     l->lvl[to - 1].pgcap = npg;
+    memset(l->tags, 0, sizeof(l->tags));
+    kv_lsm_reindex(l, to, NULL, 0, 0, 0);
     l->dropped += n - m;
     if (l->paced) {
         l->pending = 0;
@@ -652,7 +780,11 @@ static const KvLsmRec *kv_lsm_find(KvLsm *l, const uint8_t *key, uint8_t kl,
             continue;
         }
         p = kv_lsm_page_of(r, key, kl);
-        if (charge && !kv_lsm_level_pinned(l, i)) {
+        if (!kv_lsm_filter(r, p, key, kl, false)) {
+            continue;
+        }
+        if (charge && !kv_lsm_level_pinned(l, i) &&
+            (!l->cache || !kv_lsm_cached(l, i, p))) {
             kv_lsm_emit(l, r->pg[p].id, KV_LSM_IO_PROBE, i);
         }
         end = kv_lsm_page_end(r, p);
@@ -915,7 +1047,11 @@ static void kv_lsm_gc_mark(KvLsm *l, const uint8_t *key, uint8_t kl,
         KvLsmRun *r = &l->lvl[i - 1];
 
         if (r->dirty && kv_lsm_in_range(r, key, kl)) {
-            r->dirty[kv_lsm_page_of(r, key, kl)] = 1;
+            uint32_t p = kv_lsm_page_of(r, key, kl);
+
+            if (kv_lsm_filter(r, p, key, kl, false)) {
+                r->dirty[p] = 1;
+            }
         }
     }
 }

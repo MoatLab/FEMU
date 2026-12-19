@@ -187,6 +187,34 @@ static int64_t nvme_link_book(FemuCtrl *n, bool to_device, uint64_t bytes,
     uint64_t *next;
     uint64_t start;
 
+    if (unlikely(n->fabric)) {
+        FemuFabric *f = n->fabric;
+        uint64_t shared_ns = n->pcie_fabric_mbps ?
+                             bytes * 1000 / f->mbps : trans_ns;
+        uint64_t endpoint_ns = n->pcie_fabric_mbps ? trans_ns : 0;
+
+        /*
+         * Explicit fabric rate models store-and-forward. The fabric lock
+         * protects both stages so opposite traversals never nest locks.
+         * Without an explicit rate only the shared link is charged.
+         */
+        next = to_device ? &n->pcie_rx_next_avail_time :
+                           &n->pcie_tx_next_avail_time;
+        qemu_spin_lock(&f->lock);
+        start = ready;
+        if (!to_device && endpoint_ns) {
+            *next = MAX(*next, start) + endpoint_ns;
+            start = *next;
+        }
+        start = MAX(f->next[to_device], start) + shared_ns;
+        f->next[to_device] = start;
+        if (to_device && endpoint_ns) {
+            *next = MAX(*next, start) + endpoint_ns;
+            start = *next;
+        }
+        qemu_spin_unlock(&f->lock);
+        return start + n->pcie_prop_delay_ns;
+    }
     nvme_resource_lock(n, &n->pcie_lock);
     next = to_device ? &n->pcie_rx_next_avail_time :
                        &n->pcie_tx_next_avail_time;
@@ -881,9 +909,9 @@ static inline void nvme_req_handoff(FemuCtrl *n, NvmeSQueue *sq,
     /*
      * The host-link, encryption engine and controller-CPU models are
      * applied on the ring path, so a request that should pay them
-     * cannot complete inline.
+     * cannot complete inline. Queued replay also needs the booking event.
      */
-    if (inline_mode && !n->pcie_enabled && !n->fw_enabled &&
+    if (inline_mode && !n->replay_queued && !n->pcie_enabled && !n->fw_enabled &&
         !n->dram_mbps && !n->crypto_mbps && req->ns && NS_NOSSD(req->ns)) {
         /*
          * Inline completion: NoSSD has zero latency, so the request is
@@ -1161,6 +1189,7 @@ static uint32_t nvme_process_sq_io(NvmeSQueue *sq, int index_poller,
     uint32_t eol_pages = 0;
     int64_t fetched = 0;
     uint32_t taken = 0;
+    uint32_t left = qatomic_read(&n->grant_bytes);
 
     /*
      * Inline completion fast path (NoSSD only). NoSSD has a no-op timing model
@@ -1318,6 +1347,19 @@ static uint32_t nvme_process_sq_io(NvmeSQueue *sq, int index_poller,
             req->link_early = true;
         }
 
+        /*
+         * Bound large transfers without splitting a command or rereading
+         * an SQE. The handoff may immediately recycle the request.
+         */
+        if (unlikely(left && !n->power_loss)) {
+            uint64_t bytes = nvme_media_payload(req);
+
+            if (bytes >= left) {
+                burst = taken;
+            } else {
+                left -= bytes;
+            }
+        }
         nvme_req_handoff(n, sq, req, index_poller, inline_mode, &did_isr);
     }
 
@@ -1773,6 +1815,10 @@ static bool nvme_process_cq_cpl(void *arg, int index_poller,
             continue;
         }
         pqueue_insert(pq, req);
+        if (unlikely(n->replay_queued)) {
+            qatomic_set(&n->replay_deadline, req->expire_time);
+            qatomic_store_release(&n->replay_booked, n->replay_booked + 1);
+        }
     }
 
     if (!QTAILQ_EMPTY(&n->cpl_backlog[index_poller])) {
@@ -1786,7 +1832,7 @@ static bool nvme_process_cq_cpl(void *arg, int index_poller,
         }
         now = femu_io_now(n);
         if (now < req->expire_time) {
-            if (likely(!n->replay_clock)) {
+            if (likely(!n->replay_clock) || n->replay_queued) {
                 break;
             }
             /* Single poller, qtest serial replay. Advance to this deadline. */

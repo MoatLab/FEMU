@@ -1268,9 +1268,14 @@ static MemTxResult cxl_access(FemuCxlMedia *s, uint64_t hpa, uint64_t dpa,
         }
     }
     for (lpn = first; lpn <= last; lpn++) {
+        uint64_t cold = s->cache.cold_hits;
         FemuCxlEntry *e = femu_cxl_cache_find(&s->cache, lpn);
-
         bool miss = !e;
+
+        /* The lookup can promote the entry. Charge its incoming tier. */
+        if (unlikely(s->cache.cold_hits != cold)) {
+            op.ns += s->cold_hit_ns;
+        }
 
         if (write) {
             s->write_hits += !miss;
@@ -2351,6 +2356,7 @@ void femu_cxl_start(FemuCxlMedia *s, void *payload, uint64_t size,
     s->backend.size = size;
     s->backend.logical_space = payload;
     femu_cxl_cache_init(&s->cache, s->cache_pages, s->cache_ways, policy);
+    s->cache.split = s->cache_split_page ?: size / 4096 / 2;
     /*
      * No run yet: no access ends at UINT64_MAX, so the first one, even an
      * unguarded read at DPA 0, starts a run and charges its page.

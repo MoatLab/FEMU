@@ -1,6 +1,7 @@
 # See docs/devel/tracing.rst for the syntax documentation.
 
 # femu.c
+femu_ftl_read_pair(unsigned first, unsigned second) "namespaces %u %u"
 femu_ftl_burst(int poller, unsigned count) "poller %d count %u"
 
 # nvme-io.c

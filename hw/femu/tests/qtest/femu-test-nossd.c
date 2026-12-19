@@ -408,8 +408,8 @@ void femu_test_io_by_shadow_doorbell(void *obj, void *data,
  * queue. A controller with more queues than a page holds cannot use them, and
  * the seeding loop wrote past the mapping instead of saying so.
  */
-void femu_test_dbbuf_too_many_queues(void *obj, void *data,
-                                     QGuestAllocator *alloc)
+void femu_test_dbbuf_geometry(void *obj, void *data,
+                              QGuestAllocator *alloc)
 {
     QFemu *femu = obj;
     FemuCtrlState c = { 0 };
@@ -428,15 +428,17 @@ void femu_test_dbbuf_too_many_queues(void *obj, void *data,
     cmd.opcode = NVME_ADM_CMD_DBBUF_CONFIG;
     cmd.dptr.prp1 = cpu_to_le64(dbs);
     cmd.dptr.prp2 = cpu_to_le64(eis);
-    g_assert_cmpint(femu_admin(&c, &cmd), !=, NVME_SUCCESS);
-
-    /* the registers still drive the queue */
-    femu_round_trip(&c, 1);
-
+    if (data) {
+        g_assert_cmpint(femu_admin(&c, &cmd), ==, NVME_SUCCESS);
+    } else {
+        g_assert_cmpint(femu_admin(&c, &cmd), !=, NVME_SUCCESS);
+        /* Rejection leaves ordinary register I/O intact. */
+        femu_round_trip(&c, 1);
+    }
+    femu_disable(&c);
     guest_free(alloc, eis);
     guest_free(alloc, dbs);
     femu_queue_free(&c, &c.io);
-    femu_disable(&c);
 }
 
 /*

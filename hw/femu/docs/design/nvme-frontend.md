@@ -515,6 +515,59 @@ therefore holds the locks of the 4 KiB granules it touches. The granules share
 - Two commands on different blocks wait for each other only when their
   granules share a lock. For random 4 KiB commands that happens once in 1024.
 
+### Poller load adaptation
+
+With `adaptive_batch=on`, each poller starts with a four-entry completion
+ring dequeue. A sweep fetching at least that many commands doubles the
+limit up to 32. Empty sweeps halve it down to four. The limit also caps
+round-robin SQ visits when multiple SQs share that poller. A single SQ
+keeps its full arbitration burst. Weighted arbitration retains its own
+credits and grants.
+
+With `idle_backoff=on`, 256 idle sweeps trigger a one-microsecond sleep.
+Successive idle sweeps double the requested delay up to 32 microseconds.
+Actual wakeup depends on host scheduling. Fetches, completion work, a
+nonempty deadline queue or backlog, and admin freezes reset the count.
+Event schedules disable sleeping. Both options default to off.
+
+### Local memory placement
+
+Set `numa_local_memory=on` with `io_numa_node` to bind the private data
+backend, anonymous BBSSD tables of at least 1 MiB and ZNS mapping tables
+to that node before first touch. The backend uses a dedicated mapping
+and this setting overrides `FEMU_MBE_INTERLEAVE`. A binding error stops
+initialization. Shared namespace storage and linked CXL media have no
+private backend and reject the option. Small heap allocations keep the
+host policy. CPU placement alone retains the previous memory behavior.
+
+### Sparse page maps
+
+On Linux, `sparse_maps=on` adds a directory of live entry counts above
+each BBSSD or CSD forward and reverse mapping table of at least 1 MiB.
+Each 64 KiB leaf costs two bytes in the directory. The FTL discards
+empty leaves after the final invalidation. Full FDP trims skip leaves
+that are empty in both directories. Direct indexing and the configured
+virtual memory budget are unchanged. Locked memory may stay resident.
+Workloads that repeatedly empty and refill a leaf pay extra page faults.
+
+### Runtime grant sizing and workload phases
+
+Set the QOM property `grant-bytes` with `femu-stat.py --grant-bytes N`
+for one controller. The tool verifies the applied value. Zero restores the
+normal command-only budget. Pollers snapshot the value at each grant and
+yield after a whole command reaches or exceeds it. This lets short requests
+share a sweep with fewer large transfers. RR and WRR retain their command
+limits, priority, and credits. The charge uses modeled media bytes (both
+legs of Copy). Commands with zero modeled bytes and commands deferred by
+power-loss emulation retain the command limit alone.
+
+Add `--phases` to a multi-sample run to classify each controller's host
+read/write command mix. The first sample establishes totals. Later intervals
+are read or write at 80 percent dominance, mixed otherwise, or idle with no
+counted commands. A counter decrease starts a fresh baseline. This controller
+view includes all namespaces even with a namespace filter. It cannot infer
+background work or activity in other command classes.
+
 ## Block data mapping
 
 Read, Write, Compare and Zone Append use `femu_map_blocks()` for ordinary
@@ -629,6 +682,31 @@ however long the poller takes to come round.
 
 The clock is `QEMU_CLOCK_REALTIME`. Only the qtest-only property
 `x-oc12-clock` switches it to the virtual clock, for deterministic tests.
+
+### Individual request latency
+
+Enable `io_stages=on` and the QEMU log trace event
+`-trace enable=femu_io_stages`. Convert the trace with
+`python3 hw/femu/scripts/femu-stages.py trace.log`. One CSV record per
+completion identifies the device, queue, command, namespace, opcode and
+submit time. Frontend, worker round trip, remaining modeled hold and
+posting delay sum to the total. Missing handoff or return timestamps
+leave the first two fields empty. Past-due time overlaps these stages.
+The ordinary nine-column I/O trace remains unchanged.
+
+### Shared PCIe bandwidth
+
+A nonzero `pcie_fabric` joins controllers in this QEMU process to one
+full-duplex link. By default all members use the same positive
+`pcie_bandwidth_mbps` and pay one serialization delay. Set
+`pcie_fabric_mbps` to model a shared uplink and a separate private
+endpoint link at `pcie_bandwidth_mbps`. The shared rate must agree
+across members. Endpoint speeds and propagation delays can differ.
+
+The two stages use store-and-forward timing. Host writes book the shared
+uplink first and reads book the endpoint first. Each direction has its own
+queue. Reset leaves peer reservations intact. Last unplug releases the
+group. All members require a common real-time clock.
 
 ## Interrupts
 
@@ -1835,49 +1913,3 @@ The documentation example above (`frontend-sharded-pollers`) is started by
 - [Device property reference](../reference/properties.md)
 - [Log pages and counters](../reference/log-pages-and-counters.md)
 - [Performance tuning](../guides/performance-tuning.md)
-
-### Poller load adaptation
-
-With `adaptive_batch=on`, each poller starts with a four-entry completion
-ring dequeue. A sweep fetching at least that many commands doubles the
-limit up to 32. Empty sweeps halve it down to four. The limit also caps
-round-robin SQ visits when multiple SQs share that poller. A single SQ
-keeps its full arbitration burst. Weighted arbitration retains its own
-credits and grants.
-
-With `idle_backoff=on`, 256 idle sweeps trigger a one-microsecond sleep.
-Successive idle sweeps double the requested delay up to 32 microseconds.
-Actual wakeup depends on host scheduling. Fetches, completion work, a
-nonempty deadline queue or backlog, and admin freezes reset the count.
-Event schedules disable sleeping. Both options default to off.
-
-### Local memory placement
-
-Set `numa_local_memory=on` with `io_numa_node` to bind the private data
-backend, anonymous BBSSD tables of at least 1 MiB and ZNS mapping tables
-to that node before first touch. The backend uses a dedicated mapping
-and this setting overrides `FEMU_MBE_INTERLEAVE`. A binding error stops
-initialization. Shared namespace storage and linked CXL media have no
-private backend and reject the option. Small heap allocations keep the
-host policy. CPU placement alone retains the previous memory behavior.
-
-### Sparse page maps
-
-On Linux, `sparse_maps=on` adds a directory of live entry counts above
-each BBSSD or CSD forward and reverse mapping table of at least 1 MiB.
-Each 64 KiB leaf costs two bytes in the directory. The FTL discards
-empty leaves after the final invalidation. Full FDP trims skip leaves
-that are empty in both directories. Direct indexing and the configured
-virtual memory budget are unchanged. Locked memory may stay resident.
-Workloads that repeatedly empty and refill a leaf pay extra page faults.
-
-### Individual request latency
-
-Enable `io_stages=on` and the QEMU log trace event
-`-trace enable=femu_io_stages`. Convert the trace with
-`python3 hw/femu/scripts/femu-stages.py trace.log`. One CSV record per
-completion identifies the device, queue, command, namespace, opcode and
-submit time. Frontend, worker round trip, remaining modeled hold and
-posting delay sum to the total. Missing handoff or return timestamps
-leave the first two fields empty. Past-due time overlaps these stages.
-The ordinary nine-column I/O trace remains unchanged.

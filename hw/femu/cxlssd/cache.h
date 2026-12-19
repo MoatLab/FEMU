@@ -11,6 +11,7 @@ typedef enum FemuCxlPolicy {
     FEMU_CXL_LIFO,
     FEMU_CXL_CLOCK,
     FEMU_CXL_S3FIFO,
+    FEMU_CXL_ADAPTIVE,
 } FemuCxlPolicy;
 
 typedef enum FemuCxlQueue {
@@ -45,6 +46,7 @@ typedef struct FemuCxlSet {
     GQueue main;
     GQueue ghost;
     GQueue pinned;
+    uint32_t upper; /* unpinned adaptive entries in the upper range */
 } FemuCxlSet;
 
 typedef struct FemuCxlCache {
@@ -54,6 +56,9 @@ typedef struct FemuCxlCache {
     uint32_t nsets;
     uint32_t ways;
     FemuCxlPolicy policy;
+    uint64_t split; /* first page of the upper address range */
+    uint32_t upper_share; /* exponentially weighted demand, Q16 */
+    uint64_t cold_hits;
     uint64_t hits;
     uint64_t misses;
     uint64_t inserts;

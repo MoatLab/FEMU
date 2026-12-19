@@ -455,6 +455,7 @@ typedef struct buffer_entry {
      * wb-fail that rolls the page back counts it (fault_lie_lost).
      */
     bool lie;
+    bool reused;
     /*
      * events_file wb-fail: the fault slot (from 1) of a selected Write
      * whose version of the page this is, or 0. A write-back that meets
@@ -696,6 +697,9 @@ struct ssd {
      */
     uint16_t *map_live; /* live entries per 64 KiB leaf, forward then reverse */
     uint64_t map_leaves;
+    /* Encoded checkpoint maps and one dirty byte per 4 KiB of entries. */
+    uint8_t *saved_maps;
+    uint8_t *map_dirty;
     struct ppa *maptbl; /* page level mapping table */
     uint64_t *rmap;     /* reverse mapptbl, assume it's stored in OOB */
     /* the page states of all blocks; each blk->pg is a slice of it */
@@ -831,6 +835,7 @@ struct ssd {
         uint32_t capacity;   /* number of cached pages (0 = off) */
         int32_t free_head;   /* invalidated slots, -1 when empty */
         uint32_t used;
+        uint32_t resident;
         uint32_t hand;       /* CLOCK hand */
         uint32_t evict_policy; /* 0 = CLOCK, 1 = random, 2 = LRU, 3 = 2Q */
         uint64_t rand_state; /* LCG state for reproducible random eviction */

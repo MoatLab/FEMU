@@ -70,6 +70,21 @@ Maximum dispatch lag includes the time to publish a batch. Check it
 before interpreting rates, especially for dense bursts where qtest
 and host scheduling can dominate the gaps.
 
+For BBSSD and NoSSD, `--deterministic` advances device time under qtest.
+Depth one serializes commands across queues. At higher depths the driver
+waits for each command's modeled deadline to become known before admitting
+the next command. Multiple commands can remain outstanding. Completions at
+the same time drain before new arrivals. Among queues with room, the
+earliest scheduled command wins, with file order breaking ties. Dispatch
+lag in this mode measures simulated backpressure. Host runtime includes a
+monitor exchange for every booking.
+
+The emulation calibration search first measures the midpoint and each
+axis endpoint. Later trials prioritize the largest observed score changes.
+A convex local fit can suggest an intermediate timing within the sampled
+bracket. Only measured fit trials can win. The optimizer narrows the
+bracket after a small gain and evaluates held-out traces after selection.
+
 The driver supports successful reads, writes, write zeroes and flushes.
 Zone appends become writes at the recorded landing address. Writes
 use synthetic bytes. Start with a trace valid on an empty device,

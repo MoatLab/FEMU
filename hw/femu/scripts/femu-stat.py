@@ -182,7 +182,9 @@ class Sampler:
     REPROBE = 10
 
     def __init__(self, qmp: QmpClient, paths: List[str],
-                 nsids: Optional[List[int]] = None, memory: bool = False):
+                 nsids: Optional[List[int]] = None, memory: bool = False,
+                 phases: bool = False):
+        self.phases = phases
         self.memory = memory
         self.qmp = qmp
         self.paths = paths
@@ -250,8 +252,20 @@ class Sampler:
 
     def sample(self) -> Dict[str, Any]:
         devices = {}
+        totals = {}
+        if self.phases:
+            names = ["host-read-commands", "host-write-commands"]
+            results = self.qmp.execute("query-stats", {
+                "target": "femu",
+                "providers": [{"provider": "femu", "names": names}]})
+            for result in results:
+                vals = {s["name"]: s["value"] for s in result["stats"]}
+                if all(k in vals for k in names):
+                    totals[result["qom-path"]] = [vals[k] for k in names]
         for path in self.paths:
             dev = self._device(path)
+            if path in totals:
+                dev["rw"] = totals[path]
             try:
                 dev["stages"] = self.qmp.execute("query-femu-stages",
                                                  {"path": path})
@@ -656,6 +670,14 @@ def build_report(cur: Dict[str, Any],
         pns = {ns.get("nsid"): ns for ns in (pdev or {}).get("namespaces", [])}
         d["namespaces"] = [namespace_report(ns, pns.get(ns.get("nsid")), elapsed)
                            for ns in dev.get("namespaces", [])]
+        if "rw" in dev and pdev and "rw" in pdev:
+            reads, writes = (a - b for a, b in zip(dev["rw"], pdev["rw"]))
+            if min(reads, writes) >= 0:
+                total = reads + writes
+                label = ("idle" if not total else
+                         "read" if reads * 5 >= total * 4 else
+                         "write" if writes * 5 >= total * 4 else "mixed")
+                d["phase"] = {"label": label, "reads": reads, "writes": writes}
         if "stages" in dev:
             pst = pdev.get("stages") if pdev else None
             d["stages"] = stage_report(dev["stages"], pst)
@@ -867,6 +889,10 @@ def report_text(report: Dict[str, Any], source: str) -> str:
         lines.append(f"{d['path']}  {d.get('mode') or ''}".rstrip())
         if "error" in d:
             lines.append(f"  query-femu: {d['error']}")
+        if "phase" in d:
+            phase = d["phase"]
+            lines.append(f"  controller {phase['label']}  "
+                         f"reads {phase['reads']}  writes {phase['writes']}")
         if "memory" in d:
             mem = d["memory"]
             fields = ("backend", "mapping", "media", "values", "index", "other")
@@ -1402,13 +1428,20 @@ def selftest_bbssd(t: SelfTest, tmp: str) -> None:
         ctrls, _ = enable_bus0(q.qmp, q.qt, GuestMemory.of(q.qmp))
         ctrl = ctrls["/machine/peripheral/femu0"]
         ctrl.create_io_queues()
-        sampler = Sampler(q.qmp, find_devices(q.qmp))
+        sampler = Sampler(q.qmp, find_devices(q.qmp), phases=True)
+        prop = {"path": "/machine/peripheral/femu0", "property": "grant-bytes"}
+        q.qmp.execute("qom-set", {**prop, "value": 8192})
+        t.check("bbssd: live grant", q.qmp.execute("qom-get", prop) == 8192)
         t.check("bbssd: 16 pages written", write_pages(ctrl, 1, 0, 16))
         wait_stage_count(q.qmp, "/machine/peripheral/femu0", 16)
         s0 = sampler.sample()
         t.check("bbssd: 48 more pages written", write_pages(ctrl, 1, 16, 48))
         wait_stage_count(q.qmp, "/machine/peripheral/femu0", 64)
         s1 = sampler.sample()
+
+        t.check("bbssd: live write phase",
+                build_report(s1, s0)["devices"][0].get("phase") ==
+                {"label": "write", "reads": 0, "writes": 48})
 
         def counters_ok() -> bool:
             ns = one_ns(build_report(s1, s0))
@@ -1842,6 +1875,10 @@ def main() -> int:
                          "default every femu device)")
     ap.add_argument("--memory", action="store_true",
                     help="include allocated bytes by memory category")
+    ap.add_argument("--phases", action="store_true",
+                    help="classify controller read/write mix per interval")
+    ap.add_argument("--grant-bytes", type=int, metavar="N",
+                    help="set the per-queue grant byte budget, zero to disable")
     ap.add_argument("--reload-nand", metavar="FILE",
                     help="apply a profile once before sampling one controller "
                          "(file on the QEMU host, requires nand_profile)")
@@ -1876,7 +1913,15 @@ def main() -> int:
                                 "one device, select one with --path")
             qmp.execute("femu-reload-nand", {"path": paths[0],
                                              "file": args.reload_nand})
-        sampler = Sampler(qmp, paths, args.ns, args.memory)
+        if args.grant_bytes is not None:
+            if len(paths) != 1 or not 0 <= args.grant_bytes <= 0xffffffff:
+                raise ToolError("--grant-bytes needs one controller and a "
+                                "value from 0 through 4294967295")
+            prop = {"path": paths[0], "property": "grant-bytes"}
+            qmp.execute("qom-set", {**prop, "value": args.grant_bytes})
+            if qmp.execute("qom-get", prop) != args.grant_bytes:
+                raise ToolError("grant changed during readback")
+        sampler = Sampler(qmp, paths, args.ns, args.memory, args.phases)
         prev = None
         n = 0
         tty = sys.stdout.isatty() and not args.json and count != 1

@@ -210,6 +210,7 @@ struct buffer_entry *ssd_buffer_accept(struct ssd *ssd, uint64_t lpn,
 {
     if (entry) {
         ssd->sp.write_hit_cnt++;
+        entry->reused = true;
         if (QTAILQ_NEXT(entry, b_entry)) {
             QTAILQ_REMOVE(&ssd->write_buffer, entry, b_entry);
             QTAILQ_INSERT_TAIL(&ssd->write_buffer, entry, b_entry);
@@ -222,6 +223,9 @@ struct buffer_entry *ssd_buffer_accept(struct ssd *ssd, uint64_t lpn,
     g_tree_insert(ssd->wb_tree, entry, entry);
     QTAILQ_INSERT_TAIL(&ssd->write_buffer, entry, b_entry);
     ssd->write_buffer_cnt++;
+    if (ssd->n->bb_params.shared_data_cache) {
+        rcache_reserve_write(ssd, lpn);
+    }
 
     return entry;
 }
@@ -1145,7 +1149,7 @@ static uint64_t ssd_mp_flush(struct ssd *ssd, int cmd)
 /*
  * What the translation of @lpn adds to an access that starts at @stime, as
  * a duration when the mapping cache is active. With translation pages on flash
- * the CMT reads and writes them where they are, otherwise (FDP or hybrid) it charges
+ * the CMT accesses their physical locations. FDP and hybrid modes charge
  * placeholder pages.
  */
 /*
@@ -1578,6 +1582,16 @@ static uint64_t buffer_destage(struct ssd *ssd, int budget, uint64_t stime,
         victim = QTAILQ_FIRST(&ssd->write_buffer);
         if (!victim) {
             break;
+        }
+        /* Keep hot pages available for coalescing. Full flushes stay FIFO. */
+        if (budget > 0 && ssd->n->bb_params.buffer_reuse) {
+            for (int i = 0; i < 16 && victim->reused &&
+                 QTAILQ_NEXT(victim, b_entry); i++) {
+                victim->reused = false;
+                QTAILQ_REMOVE(&ssd->write_buffer, victim, b_entry);
+                QTAILQ_INSERT_TAIL(&ssd->write_buffer, victim, b_entry);
+                victim = QTAILQ_FIRST(&ssd->write_buffer);
+            }
         }
         /* events_file wb-fail: the program of a marked page fails */
         if (unlikely(victim->wbf)) {

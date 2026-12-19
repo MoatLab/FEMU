@@ -802,8 +802,8 @@ void femu_test_discontig_64k_pages(void *obj, void *data,
 void femu_test_queue_mapping(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_io_by_shadow_doorbell(void *obj, void *data,
                                      QGuestAllocator *alloc);
-void femu_test_dbbuf_too_many_queues(void *obj, void *data,
-                                     QGuestAllocator *alloc);
+void femu_test_dbbuf_geometry(void *obj, void *data,
+                              QGuestAllocator *alloc);
 void femu_test_cq_churn(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_cmb_last_byte(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_cmb_data_buffer(void *obj, void *data, QGuestAllocator *alloc);

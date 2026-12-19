@@ -43,6 +43,31 @@ static void exercise(FemuCxlPolicy policy, unsigned ways)
     femu_cxl_cache_destroy(&c);
 }
 
+static void adaptive(void)
+{
+    FemuCxlCache c;
+    FemuCxlEntry *a, *b;
+
+    femu_cxl_cache_init(&c, 4, 4, FEMU_CXL_ADAPTIVE);
+    c.split = 100;
+    a = femu_cxl_cache_insert(&c, 1, NULL, NULL);
+    b = femu_cxl_cache_insert(&c, 2, NULL, NULL);
+    femu_cxl_cache_insert(&c, 100, NULL, NULL);
+    femu_cxl_cache_insert(&c, 101, NULL, NULL);
+    femu_cxl_cache_find(&c, 1);
+    femu_cxl_cache_find(&c, 2);
+    g_assert_cmpint(a->queue, ==, FEMU_CXL_MAIN);
+    for (unsigned i = 0; i < 256; i++) {
+        femu_cxl_cache_find(&c, 100);
+    }
+    g_assert_cmpint(a->queue, ==, FEMU_CXL_SMALL);
+    g_assert_cmpint(b->queue, ==, FEMU_CXL_MAIN);
+    femu_cxl_cache_insert(&c, 102, NULL, NULL);
+    g_assert_null(femu_cxl_cache_find(&c, 1));
+    g_assert_nonnull(femu_cxl_cache_find(&c, 101));
+    femu_cxl_cache_destroy(&c);
+}
+
 static void ordering(void)
 {
     FemuCxlCache c;
@@ -779,6 +804,8 @@ int main(void)
 
     direct_ratios();
     fully_associative();
+    adaptive();
+    exercise(FEMU_CXL_ADAPTIVE, 16);
     ordering();
     s3_promote();
     for (policy = FEMU_CXL_FIFO; policy <= FEMU_CXL_S3FIFO; policy++) {

@@ -73,12 +73,18 @@ own description allows. A message keeps its format directives (`%s`,
 - FEMU bbssd: buffer_adaptive needs buffer_low_pcent
 - FEMU bbssd: buffer_low_pcent needs buffer_size, must be below buffer_thres_pcent, and does not work with shared namespaces or power_loss, got %d
 
+## `buffer_reuse`
+
+- buffer_reuse and shared_data_cache require standalone BBSSD with buffer_size
+
 ## `buffer_size`
 
 - FEMU bbssd: buffer_low_pcent needs buffer_size, must be below buffer_thres_pcent, and does not work with shared namespaces or power_loss, got %d
 - FEMU bbssd: buffer_size must not be negative
 - FEMU bbssd: iu_pages is 0 to 64, and above 1 not with buffer_size, streams, mp_program, end-of-life read-only or FDP
+- buffer_reuse and shared_data_cache require standalone BBSSD with buffer_size
 - power_loss requires bbssd, buffer_size > 0, and no metadata, namespace management or subsystem
+- shared_data_cache needs cache_evict=lru or arc and read_cache_mb covering buffer_size
 
 ## `buffer_thres_pcent`
 
@@ -88,6 +94,7 @@ own description allows. A message keeps its format directives (`%s`,
 ## `cache_evict`
 
 - FEMU bbssd: unknown cache_evict "%s"; use clock, random, lru or arc
+- shared_data_cache needs cache_evict=lru or arc and read_cache_mb covering buffer_size
 
 ## `cancel`
 
@@ -315,6 +322,7 @@ own description allows. A message keeps its format directives (`%s`,
 - events_log needs events_file
 - events_log: '%s' is the events_file, or a persist_file, pel_file, io_trace or events_log of a device
 - events_start=qmp needs events_file
+- parallel_read_kib needs at least two private channel groups, one per namespace, without plm, power_loss, events_file, streams, fused_cw, power_states or idle GC
 - test clock does not work with events_file
 - the events_file schedule has not started
 - the events_file schedule is stopped already
@@ -411,6 +419,7 @@ own description allows. A message keeps its format directives (`%s`,
 
 - femu: fused_cw is not supported with %s
 - femu: fused_cw needs MDTS to hold one block of the largest LBA format
+- parallel_read_kib needs at least two private channel groups, one per namespace, without plm, power_loss, events_file, streams, fused_cw, power_states or idle GC
 
 ## `fw_cores`
 
@@ -587,25 +596,39 @@ own description allows. A message keeps its format directives (`%s`,
 - kv_index=%s is not hash or lsm
 - kv_index=lsm and the kv_lsm_* knobs need a key-value namespace (femu_mode=5 or kvssd in namespace_modes)
 - kv_index=lsm and the kv_lsm_* knobs need a key-value namespace; shared namespaces are NoSSD or bbssd
-- kv_lsm_memtable_keys, kv_lsm_size_ratio, kv_lsm_paced and kv_lsm_pinned_levels need kv_index=lsm
+- kv_lsm_memtable_keys, kv_lsm_size_ratio, kv_lsm_paced, kv_lsm_admit, kv_lsm_bloom, kv_lsm_cache and kv_lsm_pinned_levels need kv_index=lsm
+
+## `kv_lsm_admit`
+
+- kv_lsm_admit needs kv_lsm_paced
+- kv_lsm_memtable_keys, kv_lsm_size_ratio, kv_lsm_paced, kv_lsm_admit, kv_lsm_bloom, kv_lsm_cache and kv_lsm_pinned_levels need kv_index=lsm
+
+## `kv_lsm_bloom`
+
+- kv_lsm_memtable_keys, kv_lsm_size_ratio, kv_lsm_paced, kv_lsm_admit, kv_lsm_bloom, kv_lsm_cache and kv_lsm_pinned_levels need kv_index=lsm
+
+## `kv_lsm_cache`
+
+- kv_lsm_memtable_keys, kv_lsm_size_ratio, kv_lsm_paced, kv_lsm_admit, kv_lsm_bloom, kv_lsm_cache and kv_lsm_pinned_levels need kv_index=lsm
 
 ## `kv_lsm_memtable_keys`
 
-- kv_lsm_memtable_keys, kv_lsm_size_ratio, kv_lsm_paced and kv_lsm_pinned_levels need kv_index=lsm
+- kv_lsm_memtable_keys, kv_lsm_size_ratio, kv_lsm_paced, kv_lsm_admit, kv_lsm_bloom, kv_lsm_cache and kv_lsm_pinned_levels need kv_index=lsm
 - kv_lsm_memtable_keys=%u is not %d to %d
 
 ## `kv_lsm_paced`
 
-- kv_lsm_memtable_keys, kv_lsm_size_ratio, kv_lsm_paced and kv_lsm_pinned_levels need kv_index=lsm
+- kv_lsm_admit needs kv_lsm_paced
+- kv_lsm_memtable_keys, kv_lsm_size_ratio, kv_lsm_paced, kv_lsm_admit, kv_lsm_bloom, kv_lsm_cache and kv_lsm_pinned_levels need kv_index=lsm
 
 ## `kv_lsm_pinned_levels`
 
-- kv_lsm_memtable_keys, kv_lsm_size_ratio, kv_lsm_paced and kv_lsm_pinned_levels need kv_index=lsm
+- kv_lsm_memtable_keys, kv_lsm_size_ratio, kv_lsm_paced, kv_lsm_admit, kv_lsm_bloom, kv_lsm_cache and kv_lsm_pinned_levels need kv_index=lsm
 - kv_lsm_pinned_levels=%u is not 0 to %d
 
 ## `kv_lsm_size_ratio`
 
-- kv_lsm_memtable_keys, kv_lsm_size_ratio, kv_lsm_paced and kv_lsm_pinned_levels need kv_index=lsm
+- kv_lsm_memtable_keys, kv_lsm_size_ratio, kv_lsm_paced, kv_lsm_admit, kv_lsm_bloom, kv_lsm_cache and kv_lsm_pinned_levels need kv_index=lsm
 - kv_lsm_size_ratio=%u is not %d to %d
 
 ## `kv_max_keys`
@@ -1035,9 +1058,22 @@ own description allows. A message keeps its format directives (`%s`,
 
 - femu: onfi_spare_bytes and onfi_tccs_ns must not be negative
 
+## `parallel_read_kib`
+
+- parallel_read_kib needs at least two private channel groups, one per namespace, without plm, power_loss, events_file, streams, fused_cw, power_states or idle GC
+
 ## `parity_xor_ns`
 
 - FEMU bbssd: die_parity and rain_parity need two dies at least and mapping=page, and does not work with mp_program, mp_read, onfi_cache_read, gc_copyback, rber_ppb, KV, namespace_modes or FDP; parity_xor_ns (0 or more) and failed_die (-1 to dies - 1) need die_parity
+
+## `pcie_bandwidth_mbps`
+
+- pcie_fabric needs pcie_bandwidth_mbps and a real-time clock
+
+## `pcie_fabric`
+
+- pcie_fabric %u already runs at %u MB/s
+- pcie_fabric needs pcie_bandwidth_mbps and a real-time clock
 
 ## `pd_edge_tiers`
 
@@ -1194,6 +1230,7 @@ own description allows. A message keeps its format directives (`%s`,
 - femu: %s needs plm=on
 - femu: plm is not supported with %s
 - femu: plm needs %s
+- parallel_read_kib needs at least two private channel groups, one per namespace, without plm, power_loss, events_file, streams, fused_cw, power_states or idle GC
 - x-plm-after-copy takes ETYP bits 0 to 2, 14 and 15 with plm=on
 - x-plm-dtwwt takes 1 or more with plm=on
 - x-plm-event takes ETYP bits 0 to 2, 14 and 15 with plm=on
@@ -1246,6 +1283,7 @@ own description allows. A message keeps its format directives (`%s`,
 - action power-loss needs power_loss=on
 - csd_slm_size and csd_cp cannot be used with ns_mgmt, power_loss or a CXL link
 - durable_at_done needs power_loss=on
+- parallel_read_kib needs at least two private channel groups, one per namespace, without plm, power_loss, events_file, streams, fused_cw, power_states or idle GC
 - plp needs power_loss=on
 - power_loss requires bbssd, buffer_size > 0, and no metadata, namespace management or subsystem
 - power_loss requires page-aligned namespaces and whole LBAs per NAND page
@@ -1260,6 +1298,7 @@ own description allows. A message keeps its format directives (`%s`,
 
 ## `power_states`
 
+- parallel_read_kib needs at least two private channel groups, one per namespace, without plm, power_loss, events_file, streams, fused_cw, power_states or idle GC
 - power_limit needs power_states
 - power_states does not work with a femu-subsys yet
 - power_states does not work with ocp yet (OCP C7h maps DSSD power states to PS0)
@@ -1366,6 +1405,10 @@ own description allows. A message keeps its format directives (`%s`,
 
 - femu: rber_timing_only needs rber_ppb
 
+## `read_cache_mb`
+
+- shared_data_cache needs cache_evict=lru or arc and read_cache_mb covering buffer_size
+
 ## `read_prio`
 
 - FEMU bbssd: read_prio needs the plain channel model: no cmd_addr_lat, pg_xfer_lat, ch_xfer_lat or status_lat
@@ -1453,6 +1496,11 @@ own description allows. A message keeps its format directives (`%s`,
 
 - femu: onfi_mode needs an even page size on the bus (secsz * secs_per_pg + onfi_spare_bytes)
 
+## `shared_data_cache`
+
+- buffer_reuse and shared_data_cache require standalone BBSSD with buffer_size
+- shared_data_cache needs cache_evict=lru or arc and read_cache_mb covering buffer_size
+
 ## `shared_ftl`
 
 - io_causes is not supported with a femu-subsys (FDP), a CXL link or shared_ftl
@@ -1507,6 +1555,7 @@ own description allows. A message keeps its format directives (`%s`,
 ## `streams`
 
 - FEMU bbssd: iu_pages is 0 to 64, and above 1 not with buffer_size, streams, mp_program, end-of-life read-only or FDP
+- parallel_read_kib needs at least two private channel groups, one per namespace, without plm, power_loss, events_file, streams, fused_cw, power_states or idle GC
 - streams requires NVM namespaces
 - streams requires bbssd or NoSSD with FDP disabled
 - streams.max must be between 1 and 32
@@ -1732,6 +1781,10 @@ own description allows. A message keeps its format directives (`%s`,
 ## `zns_refresh_media`
 
 - zns_refresh_media needs zns_rrl_sec
+
+## `zns_rotate_planes`
+
+- zns_rotate_planes needs at least two planes
 
 ## `zns_rrl_sec`
 

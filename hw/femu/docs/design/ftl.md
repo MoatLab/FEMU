@@ -84,20 +84,23 @@ Two things follow from this picture.
                            background GC check (one victim)
 ```
 
-- **One thread per controller.** `femu_ftl_thread()` in `hw/femu/femu.c`
+- **One dispatcher per controller.** `femu_ftl_thread()` in `hw/femu/femu.c`
   starts at realize when a namespace is bbssd, ZNS or CSD (or the controller
   shares a bbssd subsystem), after every namespace is built. It is joined at
   device removal.
 - **One pair of rings per poller.** Each poller `i` feeds `to_ftl[i]` and
   reads `to_poller[i]`. The FTL thread visits the rings in turn and takes one
-  request from each non-empty ring per pass, so no poller can starve another.
+  bounded burst of up to eight requests per non-empty ring per pass.
+  Event scheduling, power-loss mode and fused operations limit the burst to
+  one dequeued command.
 - **Every I/O command goes through the ring**, including Flush, Dataset
   Management and commands that already failed in the I/O layer. A failed
   request is not processed: `bb_ftl_process_req()` returns 0 for it, and the
   poller posts the carried error status.
-- **No lock protects the FTL state.** The FTL thread is the only writer of
-  the mapping, the lines, the write buffer and the caches. With Streams on,
-  each request runs under `n->streams_lock`; on a shared subsystem namespace
+- **Each private FTL has one execution owner at a time.** The dispatcher
+  can lend one independent namespace to a parallel read worker for a
+  single request. With Streams on, each request runs under
+  `n->streams_lock`. On a shared subsystem namespace
   it runs under the subsystem's `ns_lock`. An NVMe controller linked to a
   `femu-cxl-ssd` runs its requests on its own FTL thread against the
   medium's FTL, under the medium's lock, which also serializes the medium's
@@ -133,6 +136,34 @@ ends, so it costs that read plus the write. A source in a NoSSD namespace
 costs nothing, and a Copy into a NoSSD namespace charges no source read.
 After the opcode handler, the thread runs one background GC step if the
 device is past the background watermark ([Triggers](#triggers-and-watermarks)).
+
+### Parallel reads across channel groups
+
+`parallel_read_kib` enables a second worker for qualifying reads in a
+burst of up to eight commands. Each BBSSD namespace must own a private
+channel group. Zero leaves one worker. The first read's SSD stays on
+the parent thread. The worker processes the other SSDs in arrival order.
+A command below the threshold, a failed read or any other opcode ends the
+group. The parent waits once per group, owns both rings and returns
+completions in burst order. An admin pause waits for the whole sweep.
+
+The worker uses the next CPU after the pollers in the placement list.
+Use a shared submission path with enough outstanding work to form bursts.
+Measure host CPU and throughput since the semaphore cost can outweigh
+short reads.
+
+### Incremental mapping snapshots
+
+With `persist_incremental=on` and FTL persistence, or CXL FTL pre-copy,
+the first save caches the encoded forward and reverse maps. A map store
+marks the corresponding 4 KiB chunk dirty. The next save copies clean
+chunks and encodes changed entries while the FTL is quiescent. The cache
+does not depend on the last successful disk write.
+
+Budget 16 bytes per physical page plus one byte per map chunk for this
+cache. If map allocation fails the save encodes all entries. Each save
+still builds and checksums a full image, including page status, block
+wear and line ages. The wire format is unchanged.
 
 ## Data structures
 
@@ -551,6 +582,14 @@ An open line belongs to no list; invalidations only lower its valid count.
 When a line fills, `close_time` and `close_seq` are set. The free list is a FIFO: lines are
 taken from the head and returned to the tail. The FTL has no explicit wear
 levelling; the FIFO spreads erases over the free lines.
+
+### Stream replacement
+
+With `streams=on,streams_lru=on`, writes refresh the recency of their
+stream identifier. When resources run out, the least recently written
+eligible stream releases its write pointer. Namespace reservations and
+shared slots remain separate. Reopening an identifier starts a fresh
+placement lifetime. The default retains the original slot order.
 
 ## Garbage collection
 
@@ -1294,6 +1333,21 @@ Not with `durable_at_done` or `rain_parity`.
 - `plp_fail_mode` sets the C2h factory value (ROM, ROWTM-1). With
   `ocp=on` and DP-CFG-6 A, Set Features C2h changes it. End of life is
   read-only in every mode.
+
+### Coalescing and shared data capacity
+
+With a standalone BBSSD write buffer, `buffer_reuse=on` gives a rewritten
+page one extra turn during budgeted destage. Each victim selection rotates
+at most 16 such pages. Full drains bypass this policy. Repeated overwrites
+can then coalesce into fewer programs. Compare NAND bytes to host bytes over
+equal workloads **including the final flush** to measure amplification.
+
+With `shared_data_cache=on`, `read_cache_mb` budgets both clean and buffered
+data pages. It must fit the entire dirty buffer. Each new dirty page reclaims
+a clean slot if necessary, taking probationary pages first with `cache_evict=arc`
+or the oldest page with `lru`. Destage makes capacity available to subsequent
+read misses. Map metadata is outside this modeled budget. The backing storage
+and host memory allocated for cache bookkeeping do not shrink.
 
 ## RAIN (rain_parity)
 
@@ -2088,7 +2142,7 @@ does inside the FTL and what it interacts with.
 | `gc_policy` | line victim selection | under FDP, the reclaim unit strategy; needs `gc_strategy=0` |
 | `gc_seed` | seed for the `random` and `d-choice` policies and FDP random reclaim | no effect on the other policies |
 | `gc_pace` | paced collection: copies the victim in step with host writes ([paced collection](#paced-collection-gc_pace)) | replaces the background pass; refused where `blk_pe_limit` is, and under FDP |
-| `gc_idle_ms`, `gc_idle_pcent` | idle collection ([idle collection](#idle-collection-gc_idle_ms)) | one namespace, page mapping; refused with FDP, `gc_pace`, Streams, the tier |
+| `gc_idle_ms`, `gc_idle_pcent` | idle collection ([idle collection](#idle-collection-gc_idle_ms)) | one namespace, page mapping; refused with FDP, `gc_pace`, Streams, the tier unless `coordinated_idle` is enabled |
 | `gc_strategy` | reclaim unit victim selection | FDP only; a `gc_policy` other than `greedy` replaces it |
 | `mapping` | L2P scheme | `hybrid` and `fast` reserve a line and refuse Streams and FDP |
 | `mapping_cache_mb` | Translation cache size in MiB | Zero selects 4 MiB with DFTL. Hybrid uses a timing-only cache when positive, charging a translation read on a miss and a program on dirty eviction. Page and FAST ignore it |
@@ -2309,11 +2363,3 @@ never changes in a mode means the mode is not reached.
 - [Measuring](../guides/measuring.md#write-amplification-and-media-counters-c0h)
 - [Log pages and counters](../reference/log-pages-and-counters.md)
 - [Property reference](../reference/properties.md)
-
-### Stream replacement
-
-With `streams=on,streams_lru=on`, writes refresh the recency of their
-stream identifier. When resources run out, the least recently written
-eligible stream releases its write pointer. Namespace reservations and
-shared slots remain separate. Reopening an identifier starts a fresh
-placement lifetime. The default retains the original slot order.

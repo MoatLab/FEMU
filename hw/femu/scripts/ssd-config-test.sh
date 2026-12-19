@@ -31,8 +31,8 @@ bad()  { echo "  FAIL  $*"; fail=$((fail + 1)); }
 
 # QEMU checks -device properties before it realizes the device, so a bad property
 # or a mis-escaped comma is reported whatever the host can actually support.
-# With -S and no accelerator a device that realizes keeps QEMU waiting until the
-# timeout; one that refuses at realize makes QEMU exit at once with a message.
+# QMP runs query-status only after the machine has been realized. Request a
+# clean shutdown immediately afterwards and treat the timeout as a failure.
 #
 # But "no property error in the output" is not the same as "the device came up".
 # This used to decide purely by grepping, so a binary that died on a signal, an
@@ -54,13 +54,20 @@ check_args() {
     # Shrink the capacity for the check. What is being tested is whether FEMU
     # accepts the properties, not whether this host can hold the device, and a
     # config sized for real use would have the check allocating gigabytes.
-    args="$(sed -E 's/devsz_mb=[0-9]+/devsz_mb=512/' <<<"$1")"
+    args=$1
+    if [[ $args =~ devsz_mb=([0-9]+) ]] &&
+       (( 10#${BASH_REMATCH[1]} > 512 )); then
+        args=${args/"${BASH_REMATCH[0]}"/devsz_mb=512}
+    fi
+    local commands='{"execute":"qmp_capabilities"}
+{"execute":"query-status","id":"realized"}
+{"execute":"quit"}'
     # QEMU frees little at exit by design, so leak reports say nothing about the
     # arguments; everything else a sanitizer prints does. The caller can still
     # add options, and a caller that wants leak checking can turn it back on.
     out="$(ASAN_OPTIONS="detect_leaks=0${ASAN_OPTIONS:+,$ASAN_OPTIONS}" \
            timeout 15 "$FEMU" -machine q35 $args -S -no-user-config -nodefaults \
-           -display none </dev/null 2>&1)"
+           -display none -qmp stdio <<<"$commands" 2>&1)"
     rc=$?
     # A shell reports a signal death as 128+n, so an abort is 134. Sanitizers
     # and a failed assertion print rather than signal, so match those too.
@@ -73,9 +80,8 @@ check_args() {
         printf 'rejected\t%s\n' "$(grep -m1 -E "$REJECT_MSG_RE" <<<"$out")"
         return
     fi
-    # Accepted names say nothing about the values: only a QEMU still running at
-    # the timeout has realized the device.
-    if (( rc != 124 )); then
+    if (( rc != 0 )) || ! grep -E '"id" *: *"realized"' <<<"$out" |
+                            grep -q '"return"'; then
         printf 'refused\t%s\n' "$(grep -m1 'qemu-system' <<<"$out" \
                                    || echo "exit status $rc, no message")"
         return

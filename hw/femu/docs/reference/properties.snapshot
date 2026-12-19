@@ -91,6 +91,11 @@
     "kind": "static",
     "type": "int32"
    },
+   "buffer_reuse": {
+    "default": false,
+    "kind": "static",
+    "type": "bool"
+   },
    "buffer_size": {
     "default": 0,
     "kind": "static",
@@ -202,6 +207,11 @@
     "type": "str"
    },
    "csd_slm_size": {
+    "default": 0,
+    "kind": "static",
+    "type": "uint32"
+   },
+   "csd_stage_mbps": {
     "default": 0,
     "kind": "static",
     "type": "uint32"
@@ -541,6 +551,11 @@
     "kind": "static",
     "type": "int32"
    },
+   "grant-bytes": {
+    "default": null,
+    "kind": "runtime",
+    "type": "uint32"
+   },
    "hiops_inline": {
     "default": true,
     "kind": "static",
@@ -645,6 +660,21 @@
     "default": null,
     "kind": "static",
     "type": "str"
+   },
+   "kv_lsm_admit": {
+    "default": false,
+    "kind": "static",
+    "type": "bool"
+   },
+   "kv_lsm_bloom": {
+    "default": false,
+    "kind": "static",
+    "type": "bool"
+   },
+   "kv_lsm_cache": {
+    "default": false,
+    "kind": "static",
+    "type": "bool"
    },
    "kv_lsm_memtable_keys": {
     "default": 1024,
@@ -1041,6 +1071,11 @@
     "kind": "static",
     "type": "uint32"
    },
+   "parallel_read_kib": {
+    "default": 0,
+    "kind": "static",
+    "type": "uint32"
+   },
    "parity_xor_ns": {
     "default": 0,
     "kind": "static",
@@ -1052,6 +1087,16 @@
     "type": "bool"
    },
    "pcie_bandwidth_mbps": {
+    "default": 0,
+    "kind": "static",
+    "type": "uint32"
+   },
+   "pcie_fabric": {
+    "default": 0,
+    "kind": "static",
+    "type": "uint32"
+   },
+   "pcie_fabric_mbps": {
     "default": 0,
     "kind": "static",
     "type": "uint32"
@@ -1521,6 +1566,11 @@
     "kind": "static",
     "type": "bool"
    },
+   "shared_data_cache": {
+    "default": false,
+    "kind": "static",
+    "type": "bool"
+   },
    "shared_ftl": {
     "default": false,
     "kind": "static",
@@ -1926,6 +1976,11 @@
     "kind": "static",
     "type": "int32"
    },
+   "zns_rotate_planes": {
+    "default": false,
+    "kind": "static",
+    "type": "bool"
+   },
    "zns_rrl_sec": {
     "default": 0,
     "kind": "static",
@@ -2033,6 +2088,11 @@
     "kind": "static",
     "type": "str"
    },
+   "cache-split-page": {
+    "default": 0,
+    "kind": "static",
+    "type": "uint64"
+   },
    "cache-ways": {
     "default": null,
     "kind": "runtime",
@@ -2107,6 +2167,16 @@
     "default": null,
     "kind": "runtime",
     "type": "string"
+   },
+   "cold-hit-ns": {
+    "default": 0,
+    "kind": "static",
+    "type": "uint32"
+   },
+   "cold-hits": {
+    "default": null,
+    "kind": "runtime",
+    "type": "uint64"
    },
    "concurrent-misses": {
     "default": "auto",

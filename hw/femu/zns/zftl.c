@@ -565,6 +565,10 @@ static void zns_reset_block_state(struct zns_ssd *zns, uint32_t zone_idx)
         }
     }
 
+    if (zns->plane_base) {
+        zns->plane_base[zone_idx] =
+            (zns->plane_base[zone_idx] + 1) % zns->num_plane;
+    }
     /* the zone starts filling from its first page again */
     if (zns->zone_wp_slot) {
         zns->zone_wp_slot[zone_idx] = 0;
@@ -671,6 +675,11 @@ static uint64_t zns_read(NvmeNamespace *ns, NvmeRequest *req)
     /* normal IO read path */
     for (lpn = start_lpn; lpn <= end_lpn; lpn++) {
         ppa = get_maptbl_ent(zns, lpn);
+        if (zns->plane_base && mapped_ppa(&ppa)) {
+            uint32_t zone = lpn * secs_per_pg / ns->zone_size;
+
+            ppa.g.pl = (ppa.g.pl + zns->plane_base[zone]) % zns->num_plane;
+        }
         if (!mapped_ppa(&ppa) || !valid_ppa(zns, &ppa)) {
             continue;
         }
@@ -735,7 +744,8 @@ static uint64_t zns_wc_flush(struct zns_ssd* zns, int wcidx, int type,uint64_t s
             }
             /* new write */
             ppa = get_new_page(zns, zone_idx);
-            ppa.g.pl = p;
+            ppa.g.pl = zns->plane_base ?
+                (p + zns->plane_base[zone_idx]) % zns->num_plane : p;
             prog = false;
             for (j = 0; j < flash_type && i < wc->used; j++) {
                 /* a block can end inside a wordline: go on to the next plane */
@@ -754,7 +764,10 @@ static uint64_t zns_wc_flush(struct zns_ssd* zns, int wcidx, int type,uint64_t s
                      subpage++) {
                     lpn = wc->lpns[i + subpage];
                     ppa.g.spg = subpage;
-                    set_maptbl_ent(zns, lpn, &ppa);
+                    struct ppa relative = ppa;
+
+                    relative.g.pl = p;
+                    set_maptbl_ent(zns, lpn, &relative);
                 }
                 /* Only programmed pages consume padding on eviction. */
                 if (subpage < spp) {
@@ -1029,9 +1042,9 @@ static uint64_t zns_zone_reset_deferred(NvmeNamespace *ns, struct zns_ssd *zns,
     return maxlat;
 }
 
-/* Stage one block, erase it, then restore each occupied wordline. */
-static uint64_t zns_refresh_block(struct zns_ssd *zns, struct ppa *ppa,
-                                  uint64_t start)
+/* Stage one block and erase it. Wear remains on the physical block. */
+static uint64_t zns_stage_block(struct zns_ssd *zns, struct ppa *ppa,
+                                uint64_t start)
 {
     struct zns_blk *blk = get_blk(zns, ppa);
     struct nand_cmd cmd = { .cmd = NAND_READ, .stime = start };
@@ -1045,10 +1058,19 @@ static uint64_t zns_refresh_block(struct zns_ssd *zns, struct ppa *ppa,
     cmd.stime += zns_advance_status(zns, ppa, &cmd);
     blk->erase_cnt++;
     blk->reads = 0;
+    blk->programmed_ns = 0;
+    return cmd.stime;
+}
+
+static uint64_t zns_restore_block(struct zns_ssd *zns, struct ppa *ppa,
+                                  uint64_t start)
+{
+    struct zns_blk *blk = get_blk(zns, ppa);
+    struct nand_cmd cmd = { .cmd = NAND_WRITE, .stime = start };
+
     if (zns->timing.ecc_retention_sec) {
         blk->programmed_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     }
-    cmd.cmd = NAND_WRITE;
     for (uint64_t pg = 0; pg < blk->page_wp; pg += blk->nand_type) {
         ppa->g.pg = pg;
         cmd.stime += zns_advance_status(zns, ppa, &cmd);
@@ -1056,7 +1078,9 @@ static uint64_t zns_refresh_block(struct zns_ssd *zns, struct ppa *ppa,
     return cmd.stime;
 }
 
-static void zns_refresh_zone(struct zns_ssd *zns, const ZnsFinEvent *ev)
+/* Move the mapping only after every die has staged its source pages. */
+static void zns_refresh_zone(struct zns_ssd *zns,
+                             const ZnsFinEvent *ev)
 {
     uint32_t ch_lo, lun_lo, blk;
     uint64_t start, erased = 0;
@@ -1067,22 +1091,47 @@ static void zns_refresh_zone(struct zns_ssd *zns, const ZnsFinEvent *ev)
     zns_zone_span(zns, zone, &ch_lo, &lun_lo, &blk);
     for (uint32_t ch = ch_lo; ch < ch_lo + zns->chnls_per_zone; ch++) {
         for (uint32_t lun = lun_lo; lun < lun_lo + zns->luns_per_zone; lun++) {
+            uint64_t pages[1 << PL_BITS];
+            uint64_t ready = start;
+            struct ppa ppa = { .ppa = 0 };
+
             for (uint32_t pl = 0; pl < zns->num_plane; pl++) {
-                struct ppa ppa = { .ppa = 0 };
                 uint64_t done;
 
                 ppa.g.ch = ch;
                 ppa.g.fc = lun;
                 ppa.g.pl = pl;
                 ppa.g.blk = blk;
-                if (!get_blk(zns, &ppa)->page_wp) {
+                ppa.g.pg = 0;
+                pages[pl] = get_blk(zns, &ppa)->page_wp;
+                if (!pages[pl]) {
                     continue;
                 }
-                done = zns_refresh_block(zns, &ppa, start);
-                zns->fin_done[zone] = MAX(zns->fin_done[zone], done);
+                done = zns_stage_block(zns, &ppa, start);
                 erased++;
+                if (zns->plane_base) {
+                    ready = MAX(ready, done);
+                    continue;
+                }
+                done = zns_restore_block(zns, &ppa, done);
+                zns->fin_done[zone] = MAX(zns->fin_done[zone], done);
+            }
+            /* Per-die barrier before reusing a source as a destination. */
+            for (uint32_t pl = 0; zns->plane_base && pl < zns->num_plane;
+                 pl++) {
+                ppa.g.pl = (pl + 1) % zns->num_plane;
+                get_blk(zns, &ppa)->page_wp = pages[pl];
+                if (pages[pl]) {
+                    uint64_t done = zns_restore_block(zns, &ppa, ready);
+
+                    zns->fin_done[zone] = MAX(zns->fin_done[zone], done);
+                }
             }
         }
+    }
+    if (zns->plane_base && erased) {
+        /* Map entries use relative planes, including partially filled stripes. */
+        zns->plane_base[zone] = (zns->plane_base[zone] + 1) % zns->num_plane;
     }
     qatomic_add(&zns->total_erases, erased);
     if (zns_zone_width(zns, zone) != zns->flash_type) {

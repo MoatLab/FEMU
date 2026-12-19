@@ -323,6 +323,61 @@ static double femu_thermal_energy_nj(FemuCtrl *n)
     return e;
 }
 
+static double retention_rate(FemuCtrl *n, int kelvin)
+{
+    return exp2(fmin(10.0, (double)MAX(0, kelvin - 300) /
+                           n->bb_params.rber_age_temp_k));
+}
+
+static void thermal_publish(FemuCtrl *n, uint16_t kelvin)
+{
+    unsigned count = ARRAY_SIZE(n->retention_epochs);
+
+    if (kelvin == n->temperature) {
+        return;
+    }
+    if (n->bb_params.rber_age_temp_k) {
+        unsigned head = n->retention_head;
+        double rate = retention_rate(n, n->temperature);
+
+        qemu_spin_lock(&n->retention_lock);
+        n->retention_epochs[head].end = femu_dev_now(n);
+        n->retention_epochs[head].factor = rate;
+        n->retention_head = (head + 1) % count;
+        n->retention_count = MIN(n->retention_count + 1, count);
+        qatomic_set(&n->temperature, kelvin);
+        qemu_spin_unlock(&n->retention_lock);
+    } else {
+        qatomic_set(&n->temperature, kelvin);
+    }
+}
+
+/* Integrate backwards. Extend the oldest retained sample into prehistory. */
+double femu_retention_factor(FemuCtrl *n, uint64_t now, uint64_t span)
+{
+    unsigned size = ARRAY_SIZE(n->retention_epochs);
+    uint64_t left = span;
+    double total = 0, rate;
+
+    if (!n->thermal_tau_ms || !span) {
+        return retention_rate(n, qatomic_read(&n->temperature));
+    }
+    qemu_spin_lock(&n->retention_lock);
+    rate = retention_rate(n, qatomic_read(&n->temperature));
+    for (unsigned i = 0; left && i < n->retention_count; i++) {
+        unsigned index = (n->retention_head + size - 1 - i) % size;
+        uint64_t end = n->retention_epochs[index].end;
+        uint64_t dt = now > end ? MIN(left, now - end) : 0;
+
+        total += rate * dt;
+        left -= dt;
+        now -= dt;
+        rate = n->retention_epochs[index].factor;
+    }
+    qemu_spin_unlock(&n->retention_lock);
+    return (total + rate * left) / span;
+}
+
 static void femu_thermal_tick(void *opaque)
 {
     FemuCtrl *n = opaque;
@@ -338,8 +393,7 @@ static void femu_thermal_tick(void *opaque)
 
         if (isfinite(t)) {
             n->thermal_t = t;
-            qatomic_set(&n->temperature,
-                        (uint16_t)lround(MIN(MAX(t, 0.0), 65535.0)));
+            thermal_publish(n, (uint16_t)lround(CLAMP(t, 0.0, 65535.0)));
             n->ocp_max_temp_k = MAX(n->ocp_max_temp_k, n->temperature);
         }
         n->thermal_last_ns = now;

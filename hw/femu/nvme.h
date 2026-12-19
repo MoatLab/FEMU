@@ -2766,6 +2766,8 @@ typedef struct BbCtrlParams {
     int pd_open_close_sec;    /* seconds a frontier stays open before a pad */
     int buffer_size;          /* pages held in the write buffer */
     int buffer_thres_pcent;   /* fill level at which eviction starts */
+    bool buffer_reuse;
+    bool shared_data_cache;
     bool buffer_adaptive;
     int buffer_low_pcent;     /* idle write-back stops here; 0 = none */
     int iu_pages;             /* mapping unit in pages; 0 or 1 = a page */
@@ -2901,6 +2903,7 @@ typedef struct ZNSCtrlParams {
     /* RRL: seconds from RZR to the controller's own refresh (0 = none) */
     uint32_t zns_rrl_sec;
     bool zns_refresh_media;
+    bool zns_rotate_planes;
     /* reads take the latency of their page type (0 = off: one latency) */
     int32_t zns_page_types;
     /* ECC read time per wear step, ns (0 = off) */
@@ -2932,6 +2935,7 @@ typedef struct CsdCtrlParams {
     uint64_t time_slice;
     uint64_t context_switch_time;
     uint16_t csf_runtime_scale;
+    uint32_t stage_mbps;
     char     *program_dir;       /* where a loadable program may come from */
     uint32_t slm_size_mb;        /* memory namespace size; 0 adds none */
     bool     cp;                 /* add a compute namespace */
@@ -2961,6 +2965,15 @@ struct FemuCtrl;
 typedef struct FemuSweep {
     bool active;
 } QEMU_ALIGNED(64) FemuSweep;
+
+typedef struct FemuFabric {
+    QLIST_ENTRY(FemuFabric) entry;
+    uint32_t id;
+    uint32_t mbps;
+    unsigned users;
+    QemuSpin lock;
+    uint64_t next[2];
+} FemuFabric;
 
 /*
  * Per-poller I/O accounting, cacheline-isolated. The old single
@@ -3178,6 +3191,9 @@ typedef struct FemuCtrl {
     bool        test_ns_seed;
     bool        test_oc12_clock;
     bool        replay_clock;
+    bool        replay_queued;
+    uint64_t    replay_booked;
+    int64_t     replay_deadline;
     int64_t     replay_done;
     FemuOc12Trace *oc12_trace;
     bool        test_ns_fail;
@@ -3623,6 +3639,13 @@ typedef struct FemuCtrl {
     QEMUTimer       *thermal_timer;
     double          thermal_t;      /* temperature in K, not rounded */
     uint16_t        thermal_ambient; /* the temperature property at realize */
+    QemuSpin retention_lock;
+    struct {
+        uint64_t end;
+        double factor;
+    } retention_epochs[64];
+    unsigned retention_head;
+    unsigned retention_count;
     int64_t         thermal_last_ns;
     int64_t         thermal_deadline;
     uint64_t        *thermal_ops;   /* plane ops priced, 3 per namespace */
@@ -3783,6 +3806,9 @@ typedef struct FemuCtrl {
      */
     bool            pcie_enabled;
     uint32_t        pcie_bandwidth_mbps;
+    uint32_t        pcie_fabric;
+    uint32_t        pcie_fabric_mbps;
+    FemuFabric      *fabric;
     uint32_t        pcie_prop_delay_ns;
     bool            pcie_write_first;   /* a write books the link before media */
     uint64_t        pcie_tx_next_avail_time;
@@ -3818,6 +3844,9 @@ typedef struct FemuCtrl {
     uint32_t        kv_lsm_memtable_keys;
     uint32_t        kv_lsm_size_ratio;
     bool            kv_lsm_paced;
+    bool            kv_lsm_cache;
+    bool            kv_lsm_bloom;
+    bool            kv_lsm_admit;
     uint32_t        kv_lsm_pinned_levels;
     uint32_t        kv_gc_idle_ms;
     bool            kv_pack;          /* KV: values below a page share pages */
@@ -3880,6 +3909,8 @@ typedef struct FemuCtrl {
     bool            print_log;
 
     uint8_t         multipoller_enabled;
+    uint32_t        parallel_read_kib;
+    uint32_t        grant_bytes; /* QOM, sampled once per SQ grant */
     bool            adaptive_batch;
     bool            idle_backoff;
     bool            sparse_maps;
@@ -4439,6 +4470,7 @@ void femu_reload_nand(FemuCtrl *n, const char *file, Error **errp);
 void zns_refresh_profile(NvmeNamespace *ns);
 void femu_nand_environment(FemuCtrl *n, struct NandMedia *media);
 bool femu_thermal_check(FemuCtrl *n, Error **errp);
+double femu_retention_factor(FemuCtrl *n, uint64_t now, uint64_t span);
 void femu_thermal_start(FemuCtrl *n);
 void femu_throttle_eval(FemuCtrl *n);
 /* controller-initiated telemetry reasons; the SMART bits keep their values */
@@ -5075,7 +5107,8 @@ typedef struct SsdPersistKey {
 } SsdPersistKey;
 
 uint64_t ssd_persist_max_len(struct ssd *ssd);
-GByteArray *ssd_persist_save(struct ssd *ssd, uint64_t digest, int schema);
+GByteArray *ssd_persist_save(struct ssd *ssd, uint64_t digest, int schema,
+                             bool incremental);
 bool ssd_persist_load(struct ssd *ssd, const uint8_t *buf, size_t len,
                       const SsdPersistKey *key, bool commit, Error **errp);
 void ssd_set_offline_die(struct ssd *ssd, int die);

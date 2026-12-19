@@ -333,7 +333,7 @@ to `cache-pages` is fully associative.
               v   FemuCxlSet (ways = cache-ways)
   +----------------------------------------------------------------+
   | small : [head: next victim] e e e e [tail: newest]            |
-  | main  : [head] e e e [tail]               (S3-FIFO only)       |
+  | main  : [head] e e e [tail]               (S3-FIFO, adaptive)  |
   | ghost : LPNs recently evicted from small, at most `ways`       |
   | pinned: e e        (caching API; never evicted)                |
   +----------------------------------------------------------------+
@@ -353,6 +353,7 @@ from `small` and `main`; pinned entries have left those queues.
 | `lifo` | Tail of `small` | Tail of `small` (newest) |
 | `clock` | Tail of `small` with its reference set | Rotate from the head, clearing references, until an entry has none |
 | `s3-fifo` | Tail of `small`, or of `main` when the LPN is in the set's ghost queue | Evict from `small` while it holds at least a tenth of the unpinned ways (minimum one) or `main` is empty. An entry leaving `small` with more than one hit moves to `main`; otherwise it is evicted and its LPN joins the ghost queue. In `main`, an entry with hits loses one and rotates |
+| `adaptive` | Tail of `small` | Reclaim from the region above its soft target, preferring cold entries. Reuse promotes to `main`. |
 
 Hits increment `freq` up to 3. With one way, S3-FIFO uses only `small`.
 Removal of a known entry is constant time because each entry keeps its own
@@ -393,6 +394,31 @@ change takes the guard exclusively, refuses before touching anything if the
 pinned pages do not fit the new geometry, then revokes mappings, writes
 dirty pages back, rebuilds the cache with the pinned pages still resident,
 and maps a direct ratio again.
+
+### Adaptive address partitioning and page promotion
+
+`cache-policy=adaptive` divides the address space into two demand regions.
+`cache-split-page` sets the first 4 KiB page of the upper region. Zero
+selects the midpoint. Use disjoint allocations to represent
+two tenants. Requests carry no tenant identity. A device-wide moving average
+weights each demand access by 1/64. Prefetch insertions do not update it.
+On a full set, the policy reclaims a way from an over-budget region first.
+Both regions have a minimum target of one when at least two unpinned ways
+exist. Targets are soft, so a single active region can use the whole cache.
+
+Demand reuse promotes a page into a protected queue of up to half the
+unpinned ways. The least recently reused protected page returns to the
+probationary queue on overflow. Reclamation prefers probationary pages
+within the selected region. Ordinary fills and dirty writeback model movement
+between flash and DRAM. Set `cold-hit-ns` for extra service time in the
+probationary tier. A hit there pays the delay before promotion, and the
+`cold-hits` counter records it even when the delay is zero. Protected and
+pinned hits bypass the delay. This is a timing model for blocking accesses.
+Directly mapped accesses and nonblocking DMA keep their existing behavior.
+Each set tracks upper-region occupancy outside the pinned queue. Eviction
+stops at the first eligible entry in the preferred region. Holds can still
+require a full scan. Live migration preserves the moving average, queue
+order and cold-hit count. Match the split and hit delay at both ends.
 
 ## Dirty data and write-back to the FTL
 
@@ -843,6 +869,24 @@ of access costs, and the architecture page's
 [CXL load walkthrough](../concepts/architecture.md#cxl-load-walkthrough)
 follows one load end to end.
 
+### Pre-copy the FTL
+
+For standalone devices using live migration with the FTL enabled, set
+`ftl-precopy=on` on both endpoints. Migration setup takes the media lock
+to capture a baseline. A dedicated RAM block the size of the maximum FTL
+image carries that baseline during pre-copy. If setup finds the device
+busy, the existing RAM block still provides a common baseline.
+
+At switchover the source reuses clean encoded mapping chunks as described
+in the [FTL snapshot design](ftl.md#incremental-mapping-snapshots). It
+sends one bit per 4 KiB chunk followed by only the changed
+chunks. The receiver reconstructs the exact image and runs the normal
+checksum and geometry checks. The trace event `femu_cxl_ftl_delta`
+reports the full serialized size and final bitmap plus changed bytes.
+It excludes the earlier RAM transfer. Serialization and comparison still
+take place at switchover. A heavily changing workload can transfer more
+data overall. The default stream and cold checkpoints are unchanged.
+
 ## Parameters
 
 The [property reference](../reference/properties.md#femu-cxl-ssd-cxl-type-3-ssd)
@@ -921,7 +965,7 @@ has the exact list.
 - `der=off` costs an exit per access: a hit takes microseconds, so large
   workloads are slow.
 - With `der=off`, `lock`-prefixed operations to the window are not atomic.
-- Direct hits are untimed and uncounted, and do not update CLOCK or S3-FIFO
+- Direct hits are untimed and uncounted, and do not update replacement
   reference state.
 - `der=memslot` holds at most 1024 aliases at once across all devices: one
   page each for cache mappings, while a ratio run counts as one alias.
@@ -951,7 +995,7 @@ Keep new QEMU or KVM dependencies in `qemu-adapter.c`, so `cache.c`,
 | `hw/femu/cxlssd/qemu-adapter.c` | QOM type `femu-cxl-ssd`, realize and exit, window overlay and routing, invalidation hooks, reset chain, LSA control channel and logs, QOM properties, DER (memslot aliases, budget, replacement, ratios; Cylon prepare, install, SPTE map and revoke, listener), NVMe link ops |
 | `hw/femu/cxlssd/qemu-adapter.h` | `FemuCxlMedia`, `FemuCxlOp`, `FemuCxlWork`, guard and access API |
 | `hw/femu/cxlssd/cxlssd.c` | Guard, media delay, FTL worker, `femu_cxl_access()`, eviction callback, geometry checks, FTL start and stop, NVMe link side (`femu_cxl_nvme_ftl()`, drop BH, flips) |
-| `hw/femu/cxlssd/cache.c`, `cache.h` | Set-associative cache and the four policies, pinning |
+| `hw/femu/cxlssd/cache.c`, `cache.h` | Set-associative cache and the five policies, pinning |
 | `hw/femu/cxlssd/der.h` | `FemuCxlDer` and the ratio selection helpers |
 | `hw/femu/cxlssd/spte.h`, `spt.h` | Cylon EPT SPTE encodings and SPT chunk limits |
 | `hw/femu/cxlssd/cca.c`, `cca.h` | Caching API device side: BAR5, thread, commands |
@@ -972,20 +1016,3 @@ Keep new QEMU or KVM dependencies in `qemu-adapter.c`, so `cache.c`,
 - [Timing model](../concepts/timing-model.md#cxl-ssd)
 - [Architecture](../concepts/architecture.md)
 - [Security and limits](../concepts/security-and-limits.md)
-
-### Pre-copy the FTL
-
-For standalone devices using live migration with the FTL enabled, set
-`ftl-precopy=on` on both endpoints. Migration setup takes the media lock
-to capture a baseline. A dedicated RAM block the size of the maximum FTL
-image carries that baseline during pre-copy. If setup finds the device
-busy, the existing RAM block still provides a common baseline.
-
-At switchover, the source serializes current state under the usual drain
-rules and sends one bit per 4 KiB chunk followed by only the changed
-chunks. The receiver reconstructs the exact image and runs the normal
-checksum and geometry checks. The trace event `femu_cxl_ftl_delta`
-reports the full serialized size and final bitmap plus changed bytes.
-It excludes the earlier RAM transfer. Serialization and comparison still
-take place at switchover. A heavily changing workload can transfer more
-data overall. The default stream and cold checkpoints are unchanged.

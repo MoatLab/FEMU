@@ -80,12 +80,21 @@ typedef struct KvLsmRun {
     KvLsmPage *pg;
     uint32_t   npg;
     uint32_t   pgcap;
+    uint8_t   *bloom;
     uint8_t   *dirty;           /* pages a value move touched, or NULL */
 } KvLsmRun;
+
+#define KV_LSM_SLOTS 64
 
 typedef struct KvLsm {
     uint32_t mem_cap;           /* memtable records */
     uint32_t ratio;
+    bool bloom;
+    bool cache;
+    struct {
+        uint64_t resident;
+        uint64_t candidate;
+    } tags[KV_LSM_SLOTS];
     bool paced;                 /* defer level merges to the scheduler */
     uint32_t pending;           /* bit i for an overfull level i + 1 */
     uint32_t pinned;            /* levels 1..pinned live in DRAM */

@@ -682,6 +682,22 @@ media layer, with the profile on or off. The values come after the
 fallbacks: a command phase of 0 takes `cmd_addr_ns`, and with the bus off
 every bus phase is 0.
 
+### Channel power admission
+
+On a BBSSD with `die_stats=on`, set `channel_mw` and all three per-operation
+energy costs. Each channel within an FTL has an independent budget. The
+first array phase may start immediately. For subsequent phases the next
+start is at least the preceding start plus the ceiling of energy in nJ
+times 1000 divided by the budget in mW. Multi-plane operations charge
+each plane. Copyback charges both phases. Die waits include admission
+delay. The model limits sustained power and permits an initial burst.
+
+With per-die thermal modeling, `channel_hot_k` doubles that interval for
+a booking whose die is at or above the threshold at admission. The
+temperature estimate uses the ambient temperature plus the cooled die
+rise. Zero disables the cutoff. Shared NAND buses and `io_causes` are
+incompatible with this model.
+
 ## Plane parallelism and multi-plane operations
 
 The array rule decides which operations exclude each other:
@@ -844,6 +860,20 @@ read and written without a lock, so operations on one position must be
 serialized. BBSSD and ZNS run them on the single FTL thread. A device
 with suspend on also leaves the lock-free fast path described in
 [Concurrency](#concurrency).
+
+### Permanent variation and the suspend cutoff
+
+`nand_block_ppm` gives each physical block a repeatable triangular
+array-time offset. It depends on the channel, die, plane, block and
+`nand_timing_seed`. All pages and erase generations of that block share
+the same multiplier. Page jitter and tails apply afterward, followed by
+temperature, wear and throttling. Bus phases and ECC are independent.
+
+`suspend_floor_ns` keeps a new read from opening a suspension if the
+remaining program or erase time is at or below the cutoff. Set it to
+the entry cost to avoid a suspension that cannot improve read time.
+Joining an active read window still costs no additional entry. The
+default cutoff of zero preserves the original behavior.
 
 ## Read priority
 
@@ -1099,6 +1129,24 @@ without Deallocate serves it too.
 KV, ZNS, OCSSD and NoSSD namespaces, `mapping=fast` and `mapping=hybrid`
 are refused. The ZNS form of this action, a finish recommended limit or a
 zone active excursion, is not modelled.
+
+### Aging and retry depth
+
+With raw bit error modeling enabled, `rr_depth_ns` adds a linear cost to
+each hard decode attempt. At retry depth k the decoder spends
+`ecc_hard_cw_ns + k * rr_depth_ns` per codeword still needing correction.
+The first pass has depth zero. Recovery level limits still apply.
+
+Two optional factors scale the age used by `rber_age_double_sec`.
+`rber_age_temp_k` doubles effective age for each configured rise in kelvin
+above 300 K, capped at ten doublings. With thermal modeling enabled,
+FEMU integrates the rate across the last 64 controller temperature changes.
+Older intervals use the oldest retained temperature. Checkpoints preserve
+line ages and start a new temperature history on a fresh controller.
+`rber_age_pe` multiplies age by one plus the block's
+erase count divided by the configured count. Both factors compound with
+each other and with independent wear and read-disturb terms. Zero disables
+each factor independently. The model leaves physical erase limits intact.
 
 ## From operations to a completion time
 
@@ -1662,49 +1710,3 @@ make -C hw/femu/tests check
 | [`hw/femu/femu.c`](../../femu.c) | FTL thread: `expire_time += latency`; timing properties |
 | [`hw/femu/nvme-io.c`](../../nvme-io.c) | `stime` stamp, host link and firmware CPU models, priority queue and completion |
 | [`hw/femu/tests/unit/test-nand-media.c`](../../tests/unit/test-nand-media.c) | Media layer unit tests |
-
-### Permanent variation and the suspend cutoff
-
-`nand_block_ppm` gives each physical block a repeatable triangular
-array-time offset. It depends on the channel, die, plane, block and
-`nand_timing_seed`. All pages and erase generations of that block share
-the same multiplier. Page jitter and tails apply afterward, followed by
-temperature, wear and throttling. Bus phases and ECC are independent.
-
-`suspend_floor_ns` keeps a new read from opening a suspension if the
-remaining program or erase time is at or below the cutoff. Set it to
-the entry cost to avoid a suspension that cannot improve read time.
-Joining an active read window still costs no additional entry. The
-default cutoff of zero preserves the original behavior.
-
-### Aging and retry depth
-
-With raw bit error modeling enabled, `rr_depth_ns` adds a linear cost to
-each hard decode attempt. At retry depth k the decoder spends
-`ecc_hard_cw_ns + k * rr_depth_ns` per codeword still needing correction.
-The first pass has depth zero. Recovery level limits still apply.
-
-Two optional factors scale the age used by `rber_age_double_sec`.
-`rber_age_temp_k` doubles effective age for each configured rise in kelvin
-above 300 K, capped at ten doublings. It samples the controller temperature
-on each read, so it estimates exposure at that temperature over the full
-retention interval. `rber_age_pe` multiplies age by one plus the block's
-erase count divided by the configured count. Both factors compound with
-each other and with independent wear and read-disturb terms. Zero disables
-each factor independently. The model leaves physical erase limits intact.
-
-### Channel power admission
-
-On a BBSSD with `die_stats=on`, set `channel_mw` and all three per-operation
-energy costs. Each channel within an FTL has an independent budget. The
-first array phase may start immediately. For subsequent phases the next
-start is at least the preceding start plus the ceiling of energy in nJ
-times 1000 divided by the budget in mW. Multi-plane operations charge
-each plane. Copyback charges both phases. Die waits include admission
-delay. The model limits sustained power and permits an initial burst.
-
-With per-die thermal modeling, `channel_hot_k` doubles that interval for
-a booking whose die is at or above the threshold at admission. The
-temperature estimate uses the ambient temperature plus the cooled die
-rise. Zero disables the cutoff. Shared NAND buses and `io_causes` are
-incompatible with this model.

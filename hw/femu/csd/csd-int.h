@@ -164,6 +164,7 @@ struct FemuCsdState {
     GHashTable *mrs;
     QemuMutex lock;
     uint32_t deferred_holds;   /* known runtimes awaiting QoS dispatch */
+    uint64_t stage_ready;       /* end of shared input transfer */
     uint64_t *cu_next_avail;    /* when each compute unit is free again */
     QemuThread *workers;        /* one per compute unit */
     QemuCond job_cond;

@@ -286,11 +286,64 @@ static struct nand_plane *ftlp_pl(struct ssd *ssd, uint64_t i)
 }
 
 /*
+ * Both maps have a fixed wire representation across schemas. The FTL is
+ * quiescent here. Keep a private copy independent of the destination file
+ * and of any background writer holding an older image.
+ */
+static void ftlp_save_maps(struct ssd *ssd, GByteArray *g, bool incremental)
+{
+    uint64_t pages = ssd->sp.tt_pgs;
+    uint64_t entries = pages * 2;
+    size_t chunks = DIV_ROUND_UP(entries, SSD_MAP_CHUNK_ENTRIES);
+    size_t start = g->len;
+
+    if (incremental && !ssd->map_dirty) {
+        ssd->saved_maps = g_try_malloc_n(entries, sizeof(uint64_t));
+        if (ssd->saved_maps) {
+            ssd->map_dirty = g_malloc(chunks);
+            memset(ssd->map_dirty, 1, chunks);
+        }
+    }
+    g_byte_array_set_size(g, start + entries * sizeof(uint64_t));
+    for (size_t chunk = 0; chunk < chunks; chunk++) {
+        uint64_t first = chunk * SSD_MAP_CHUNK_ENTRIES;
+        uint64_t end = MIN(first + SSD_MAP_CHUNK_ENTRIES, entries);
+        size_t offset = first * sizeof(uint64_t);
+        size_t bytes = (end - first) * sizeof(uint64_t);
+        uint8_t *dst = g->data + start + offset;
+
+        if (ssd->map_dirty && !ssd->map_dirty[chunk]) {
+            memcpy(dst, ssd->saved_maps + offset, bytes);
+            continue;
+        }
+        for (uint64_t i = first; i < end; i++) {
+            uint64_t value;
+
+            if (i < pages) {
+                struct ppa ppa = get_maptbl_ent(ssd, i);
+
+                value = mapped_ppa(&ppa) ? ppa2pgidx(ssd, &ppa) : FTLP_NONE;
+            } else {
+                struct ppa ppa = ftlp_idx_ppa(ssd, i - pages);
+
+                value = get_rmap_ent(ssd, &ppa);
+            }
+            stq_le_p(dst + (i - first) * sizeof(uint64_t), value);
+        }
+        if (ssd->map_dirty) {
+            memcpy(ssd->saved_maps + offset, dst, bytes);
+            ssd->map_dirty[chunk] = 0;
+        }
+    }
+}
+
+/*
  * The section of @ssd in @schema: 2, or 1 for a test of old files. The
  * caller holds the workers paused with no request between fetch and the
  * FTL, so no list is in motion.
  */
-GByteArray *ssd_persist_save(struct ssd *ssd, uint64_t digest, int schema)
+GByteArray *ssd_persist_save(struct ssd *ssd, uint64_t digest, int schema,
+                             bool incremental)
 {
     struct ssdparams *spp = &ssd->sp;
     struct line_mgmt *lm = &ssd->lm;
@@ -310,16 +363,7 @@ GByteArray *ssd_persist_save(struct ssd *ssd, uint64_t digest, int schema)
     ftlp_put64(g, lm->tt_lines);
     ftlp_put64(g, FTLP_NSCALARS);
 
-    for (uint64_t i = 0; i < spp->tt_pgs; i++) {
-        struct ppa ppa = get_maptbl_ent(ssd, i);
-
-        ftlp_put64(g, mapped_ppa(&ppa) ? ppa2pgidx(ssd, &ppa) : FTLP_NONE);
-    }
-    for (uint64_t i = 0; i < spp->tt_pgs; i++) {
-        struct ppa ppa = ftlp_idx_ppa(ssd, i);
-
-        ftlp_put64(g, get_rmap_ent(ssd, &ppa));
-    }
+    ftlp_save_maps(ssd, g, incremental);
     for (uint64_t b = 0; b < (uint64_t)spp->tt_blks; b++) {
         struct nand_block *blk = ftlp_blk(ssd, b);
 

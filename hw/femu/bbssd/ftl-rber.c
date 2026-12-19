@@ -73,11 +73,11 @@ static double rber_lambda(struct ssd *ssd, struct ppa *ppa, uint64_t now,
         const BbCtrlParams *p = &ssd->n->bb_params;
 
         if (p->rber_age_temp_k) {
-            int k = qatomic_read(&ssd->n->temperature);
+            uint64_t end = now + ssd->age_off;
 
-            /* A read-time estimate, without storing temperature history. */
-            age *= exp2(fmin(10.0, (double)MAX(0, k - 300) /
-                                  p->rber_age_temp_k));
+            if (from && end > from) {
+                age *= femu_retention_factor(ssd->n, now, end - from);
+            }
         }
         if (p->rber_age_pe) {
             age *= 1.0 + (double)get_blk(ssd, ppa)->erase_cnt / p->rber_age_pe;

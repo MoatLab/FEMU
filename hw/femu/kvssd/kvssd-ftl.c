@@ -2322,7 +2322,19 @@ uint16_t kvssd_ftl_exist(FemuCtrl *n, FemuKvssdState *s, NvmeRequest *req,
     return found ? NVME_SUCCESS : (NVME_KV_KEY_NOT_EXIST | NVME_DNR);
 }
 
-uint16_t kvssd_ftl_store(FemuCtrl *n, FemuKvssdState *s, NvmeRequest *req,
+/* Advance modeled issue time under pressure without sleeping the poller. */
+static void kv_admit(FemuCtrl *n, FemuKvssdState *s, NvmeRequest *req)
+{
+    KvLsm *l = s->lsm;
+
+    if (n->kv_lsm_admit && l && (l->pending || l->mem.nr + 1 >= l->mem_cap) &&
+        s->lsm_ready > req->stime) {
+        kv_apply_lat(req, s->lsm_ready - req->stime);
+        req->stime = s->lsm_ready;
+    }
+}
+
+static uint16_t kv_do_store(FemuCtrl *n, FemuKvssdState *s, NvmeRequest *req,
                          const uint8_t *key, uint8_t kl, uint32_t vsize,
                          bool sike, bool sinke)
 {
@@ -2334,9 +2346,9 @@ uint16_t kvssd_ftl_store(FemuCtrl *n, FemuKvssdState *s, NvmeRequest *req,
     FemuKvssdMappingEntry old = {};
     FemuKvssdMappingEntry v = {};
     uint32_t pages = kv_value_pages(s, vsize);
-    (void)n;
 
     qemu_mutex_lock(&s->lock);
+    kv_admit(n, s, req);
     kv_tree_begin(s, req->stime);   /* for merge I/O the index queues */
     kv_tick(s);
 
@@ -2471,6 +2483,18 @@ uint16_t kvssd_ftl_store(FemuCtrl *n, FemuKvssdState *s, NvmeRequest *req,
     return NVME_SUCCESS;
 }
 
+uint16_t kvssd_ftl_store(FemuCtrl *n, FemuKvssdState *s, NvmeRequest *req,
+                         const uint8_t *key, uint8_t kl, uint32_t vsize,
+                         bool sike, bool sinke)
+{
+    int64_t arrival = req->stime;
+    uint16_t status;
+
+    status = kv_do_store(n, s, req, key, kl, vsize, sike, sinke);
+    req->stime = arrival;
+    return status;
+}
+
 uint16_t kvssd_ftl_retrieve(FemuCtrl *n, FemuKvssdState *s, NvmeRequest *req,
                             const uint8_t *key, uint8_t kl, uint32_t hbs,
                             uint32_t *full_len)
@@ -2543,7 +2567,7 @@ uint16_t kvssd_ftl_retrieve(FemuCtrl *n, FemuKvssdState *s, NvmeRequest *req,
     return NVME_SUCCESS;
 }
 
-uint16_t kvssd_ftl_delete(FemuCtrl *n, FemuKvssdState *s, NvmeRequest *req,
+static uint16_t kv_do_delete(FemuCtrl *n, FemuKvssdState *s, NvmeRequest *req,
                           const uint8_t *key, uint8_t kl, bool *deleted)
 {
     int slot;
@@ -2551,9 +2575,9 @@ uint16_t kvssd_ftl_delete(FemuCtrl *n, FemuKvssdState *s, NvmeRequest *req,
     uint64_t lat = 0;
     uint64_t probe = 0;
     FemuKvssdMappingEntry old = {};
-    (void)n;
 
     qemu_mutex_lock(&s->lock);
+    kv_admit(n, s, req);
     kv_tree_begin(s, req->stime);   /* for merge I/O the index queues */
     kv_tick(s);
     /*
@@ -2592,6 +2616,17 @@ uint16_t kvssd_ftl_delete(FemuCtrl *n, FemuKvssdState *s, NvmeRequest *req,
     kv_apply_lat(req, lat);
     *deleted = removed > 0;
     return removed < 0 ? NVME_INTERNAL_DEV_ERROR | NVME_DNR : NVME_SUCCESS;
+}
+
+uint16_t kvssd_ftl_delete(FemuCtrl *n, FemuKvssdState *s, NvmeRequest *req,
+                          const uint8_t *key, uint8_t kl, bool *deleted)
+{
+    int64_t arrival = req->stime;
+    uint16_t status;
+
+    status = kv_do_delete(n, s, req, key, kl, deleted);
+    req->stime = arrival;
+    return status;
 }
 
 /*
@@ -3164,6 +3199,8 @@ FemuKvssdState *kvssd_ftl_alloc(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
             goto fail;
         }
         s->lsm->paced = n->kv_lsm_paced;
+        s->lsm->bloom = n->kv_lsm_bloom;
+        s->lsm->cache = n->kv_lsm_cache;
         s->index = &kv_index_lsm;
         kv_tree_reset(s);
     }

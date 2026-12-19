@@ -214,6 +214,9 @@ static void zns_init_zoned_state(NvmeNamespace *ns)
     /* per-zone placement progress; zones fill independently of one another */
     g_free(ns->zns->zone_wp_slot);
     ns->zns->zone_wp_slot = g_new0(uint64_t, ns->num_zones);
+    g_free(ns->zns->plane_base);
+    ns->zns->plane_base = ns->ctrl->zns_params.zns_rotate_planes ?
+        g_new0(uint8_t, ns->num_zones) : NULL;
     g_free(ns->zns->zone_wp_plane);
     ns->zns->zone_wp_plane = g_new0(uint8_t, ns->num_zones);
     g_free(ns->zns->zgen);
@@ -437,6 +440,7 @@ static void zns_free_params(NvmeNamespace *ns)
         munmap(zns->maptbl, zns->l2p_sz * sizeof(*zns->maptbl));
     }
     g_free(zns->zone_wp_slot);
+    g_free(zns->plane_base);
     g_free(zns->zone_wp_plane);
     g_free(zns->zgen);
     g_free(zns->ftl_gen);
@@ -2621,6 +2625,10 @@ static bool zns_check_params(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
                    ns->zns_luns_per_zone, p->zns_num_lun);
         return false;
     }
+    if (p->zns_rotate_planes && p->zns_num_plane < 2) {
+        error_setg(errp, "zns_rotate_planes needs at least two planes");
+        return false;
+    }
     if (p->zns_zone_order && strcmp(p->zns_zone_order, "ch") &&
         strcmp(p->zns_zone_order, "lun")) {
         error_setg(errp, "zns_zone_order must be ch or lun, not '%s'",
@@ -2712,6 +2720,7 @@ static void zns_mem_charge(NvmeNamespace *ns)
     /* the zone descriptors and the arrays zns_init_zoned_state() sizes */
     now[FEMU_MEM_MEDIA] += ns->num_zones *
         (sizeof(NvmeZone) + sizeof(*zns->zone_wp_slot) +
+         (zns->plane_base ? sizeof(*zns->plane_base) : 0) +
          sizeof(*zns->zone_wp_plane) + sizeof(*zns->zgen) +
          sizeof(*zns->ftl_gen) + sizeof(*zns->ftl_fin_ns) +
          sizeof(*zns->fin_done) + sizeof(*zns->ftl_lbas) +

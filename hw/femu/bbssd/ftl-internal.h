@@ -371,6 +371,7 @@ QEMU_BUILD_BUG_ON(UNMAPPED_PPA != ~0ULL || INVALID_LPN != ~0ULL);
 
 #define SSD_LAZY_MIN (1 * MiB)
 #define SSD_LEAF_BYTES 65536
+#define SSD_MAP_CHUNK_ENTRIES (4096 / sizeof(uint64_t))
 #define SSD_LEAF_ENTRIES (SSD_LEAF_BYTES / sizeof(uint64_t))
 QEMU_BUILD_BUG_ON(sizeof(struct ppa) != sizeof(uint64_t));
 
@@ -380,6 +381,11 @@ static inline void ssd_map_store(struct ssd *ssd, bool reverse, uint64_t idx,
 {
     uint64_t *slot = reverse ? &ssd->rmap[idx] : &ssd->maptbl[idx].ppa;
 
+    if (unlikely(ssd->map_dirty)) {
+        uint64_t pos = idx + (reverse ? ssd->sp.tt_pgs : 0);
+
+        ssd->map_dirty[pos / SSD_MAP_CHUNK_ENTRIES] = 1;
+    }
     if (unlikely(ssd->map_live)) {
         uint64_t leaf = idx / SSD_LEAF_ENTRIES;
         uint16_t *live = ssd->map_live + (reverse ? ssd->map_leaves : 0);
@@ -831,6 +837,7 @@ void ssd_read_check_wear(struct ssd *ssd, struct ppa *ppa, uint64_t stime);
 bool rcache_init(struct ssd *ssd, uint32_t read_cache_mb,
                  uint32_t evict_policy);
 uint64_t rcache_touch(struct ssd *ssd, uint64_t lpn);
+void rcache_reserve_write(struct ssd *ssd, uint64_t lpn);
 void rcache_invalidate(struct ssd *ssd, uint64_t lpn);
 
 /* Flexible Data Placement (hw/femu/bbssd/ftl-fdp.c) */

@@ -1142,7 +1142,7 @@ static void cxl_stats_reset(Object *obj, bool value, Error **errp)
         s->snapshot[7] = s->prefetch_inserts;
         s->read_hits = s->read_misses = 0;
         s->write_hits = s->write_misses = 0;
-        s->cache.hits = s->cache.misses = 0;
+        s->cache.cold_hits = s->cache.hits = s->cache.misses = 0;
         s->cache.inserts = s->cache.evictions = 0;
         s->prefetch_inserts = 0;
         femu_cxl_cca_stats_reset(&s->cca);
@@ -1306,6 +1306,7 @@ static const char *cxl_policy_name(FemuCxlPolicy policy)
         [FEMU_CXL_LIFO] = "LIFO",
         [FEMU_CXL_CLOCK] = "CLOCK",
         [FEMU_CXL_S3FIFO] = "S3FIFO",
+        [FEMU_CXL_ADAPTIVE] = "ADAPTIVE",
     };
 
     return names[policy];
@@ -1353,7 +1354,7 @@ static void cxl_counters_clear(Object *obj)
     femu_cxl_enter(s);
     s->read_hits = s->read_misses = 0;
     s->write_hits = s->write_misses = 0;
-    s->cache.hits = s->cache.misses = 0;
+    s->cache.cold_hits = s->cache.hits = s->cache.misses = 0;
     s->cache.inserts = s->cache.evictions = 0;
     femu_cxl_leave(s);
     object_unref(obj);
@@ -1768,7 +1769,7 @@ static void cxl_checkpoint_save(Object *obj, const char *path, Error **errp)
             error_setg(errp, "CXL FTL busy or too large for checkpoint");
             return;
         }
-        ftl = ssd_persist_save(s->ns.ssd, 0, 2);
+        ftl = ssd_persist_save(s->ns.ssd, 0, 2, false);
         map = g_malloc(size / 4096);
         bitmap_to_le(map, s->unlinked_written, size >> BDRV_SECTOR_BITS);
     }
@@ -1867,7 +1868,7 @@ static int cxl_ftl_setup(NotifierWithReturn *notify, MigrationEvent *event,
             return 0;
         }
         QEMU_LOCK_GUARD(&s->lock);
-        image = ssd_persist_save(s->ns.ssd, 0, 2);
+        image = ssd_persist_save(s->ns.ssd, 0, 2, s->ftl_precopy);
     }
     memcpy(memory_region_get_ram_ptr(&dev->ftl_ram), image->data, image->len);
     memory_region_set_dirty(&dev->ftl_ram, 0, image->len);
@@ -1962,7 +1963,20 @@ static void cxl_realize(PCIDevice *dev, Error **errp)
         return;
     }
     if (!femu_cxl_policy(s->cache_policy ? s->cache_policy : "fifo", &policy)) {
-        error_setg(errp, "cache-policy must be fifo, lifo, clock or s3-fifo");
+        error_setg(errp, "cache-policy must be fifo, lifo, clock, s3-fifo "
+                   "or adaptive");
+        return;
+    }
+    if (s->cold_hit_ns && (policy != FEMU_CXL_ADAPTIVE ||
+                           s->cold_hit_ns > NANOSECONDS_PER_SECOND)) {
+        error_setg(errp, "cold-hit-ns requires cache-policy=adaptive "
+                   "and a delay of at most one second");
+        return;
+    }
+    if (s->cache_split_page && (policy != FEMU_CXL_ADAPTIVE ||
+                                s->cache_split_page >= size / 4096)) {
+        error_setg(errp, "cache-split-page needs adaptive policy and a "
+                   "page within the device");
         return;
     }
     if (s->read_ns > NANOSECONDS_PER_SECOND ||
@@ -2876,6 +2890,7 @@ static void cxl_init(Object *obj)
                         NULL, NULL, &s->qos_bytes[0]);
     object_property_add(obj, "qos-nvme-bytes", "uint64", cxl_atomic_get,
                         NULL, NULL, &s->qos_bytes[1]);
+    cxl_add_counter(obj, "cold-hits", &s->cache.cold_hits);
     cxl_add_counter(obj, "cache-hits", &s->cache.hits);
     cxl_add_counter(obj, "cache-misses", &s->cache.misses);
     cxl_add_counter(obj, "cache-inserts", &s->cache.inserts);
@@ -2898,6 +2913,9 @@ static const Property cxl_props[] = {
     DEFINE_PROP_UINT32("cache-pages", FemuCxlSsd, media.cache_pages, 1024),
     DEFINE_PROP_BOOL("adaptive-prefetch", FemuCxlSsd,
                      media.adaptive_prefetch, false),
+    DEFINE_PROP_UINT32("cold-hit-ns", FemuCxlSsd, media.cold_hit_ns, 0),
+    DEFINE_PROP_UINT64("cache-split-page", FemuCxlSsd,
+                       media.cache_split_page, 0),
     DEFINE_PROP_STRING("cache-policy", FemuCxlSsd, media.cache_policy),
     DEFINE_PROP_BOOL("lsa-control", FemuCxlSsd, media.lsa_control, false),
     DEFINE_PROP_STRING("log-dir", FemuCxlSsd, media.log_dir),
@@ -3078,7 +3096,7 @@ static bool cxl_media_save(QEMUFile *f, void *pv, size_t size,
                            "a state section smaller than 4 GiB");
                 return false;
             }
-            ftl = ssd_persist_save(s->ns.ssd, 0, 2);
+            ftl = ssd_persist_save(s->ns.ssd, 0, 2, s->ftl_precopy);
             if (!s->migration_map) {
                 map = g_malloc(bytes / 4096);
                 bitmap_to_le(map, s->unlinked_written,
@@ -3093,6 +3111,12 @@ static bool cxl_media_save(QEMUFile *f, void *pv, size_t size,
     qemu_put_be32(f, cxl_live_flags(s));
     qemu_put_be32(f, s->cache.policy);
     qemu_put_be32(f, s->cache_ways);
+    if (s->cache.policy == FEMU_CXL_ADAPTIVE) {
+        qemu_put_be64(f, s->cache.split);
+        qemu_put_be32(f, s->cold_hit_ns);
+        qemu_put_be32(f, s->cache.upper_share);
+        qemu_put_be64(f, s->cache.cold_hits);
+    }
     if (s->adaptive_prefetch) {
         qemu_put_be64(f, s->stream.last_plus_one);
         qemu_put_be32(f, s->stream.step);
@@ -3140,7 +3164,8 @@ static bool cxl_media_load(QEMUFile *f, void *pv, size_t size,
     uint8_t *labels = cxl_live_labels(s, &label_size);
     CxlImageHeader h, expected;
     uint64_t len;
-    uint32_t ways, count;
+    uint32_t ways, count, share = 32768;
+    uint64_t cold_hits = 0;
     uint64_t qos_ns[2], qos_bytes[2], backlog[2];
     FemuCxlReadStream stream = { 0 };
     FemuCxlCache cache;
@@ -3161,6 +3186,15 @@ static bool cxl_media_load(QEMUFile *f, void *pv, size_t size,
         return false;
     }
     ways = qemu_get_be32(f);
+    if (s->cache.policy == FEMU_CXL_ADAPTIVE) {
+        if (qemu_get_be64(f) != s->cache.split ||
+            qemu_get_be32(f) != s->cold_hit_ns ||
+            (share = qemu_get_be32(f)) > 65536) {
+            error_setg(errp, "invalid adaptive cache configuration or demand");
+            return false;
+        }
+        cold_hits = qemu_get_be64(f);
+    }
     if (s->adaptive_prefetch) {
         stream.last_plus_one = qemu_get_be64(f);
         stream.step = qemu_get_be32(f);
@@ -3197,6 +3231,9 @@ static bool cxl_media_load(QEMUFile *f, void *pv, size_t size,
         return false;
     }
     femu_cxl_cache_init(&cache, s->cache_pages, ways, s->cache.policy);
+    cache.split = s->cache.split;
+    cache.upper_share = share;
+    cache.cold_hits = cold_hits;
     for (uint32_t i = 0; i < count; i++) {
         uint64_t word = qemu_get_be64(f);
 

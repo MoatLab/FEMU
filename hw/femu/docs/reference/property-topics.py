@@ -39,7 +39,7 @@ DEVICES = [
                       "x-gc-pass-off",
                       "x-maint-idle",
                       "x-ns-test", "x-oc12-clock", "x-opal-gkey",
-                      "x-replay-clock",
+                      "x-replay-clock", "x-replay-queued", "x-replay-booking",
                       "x-opal-power-cycle",
                       "x-oc12-trace", "x-ocp-lat-skew-ms", "x-idle-mw", "x-telemetry-trigger",
                       "x-precon-break",
@@ -105,6 +105,7 @@ DEVICES = [
                     "plm_dtwin_writes",
                     "plm_ndwin_ms", "plm_ndwin_min_ms", "plm_ndwin_lines",
                     "plm_ndwin_gc_us",
+                    "parallel_read_kib",
                     "ns_channel_groups", "shared_nand_bus", "shared_ftl",
                     "x-opal", "x-opal-mpa", "kpio", "kpio_tags",
                     "spdm_port", "spdm_trans", "x-spdm-timeout-ms",
@@ -217,6 +218,7 @@ DEVICES = [
                     "coordinated_idle", "maint_idle",
                     "buffer_size", "l2p_dram_ns", "dram_hit_ns",
                     "fw_gc_page_ns", "iu_pages",
+                    "shared_data_cache", "buffer_reuse",
                     "buffer_adaptive", "buffer_low_pcent", "buffer_thres_pcent",
                     "fdp_trim_erase_all",
                     "debug_ftl",
@@ -238,6 +240,7 @@ DEVICES = [
                 "title": "Host link and controller firmware",
                 "kind": "static",
                 "props": [
+                    "pcie_fabric", "pcie_fabric_mbps",
                     "pcie_bandwidth_mbps", "pcie_prop_delay_ns", "pcie_write_first",
                     "dram_mbps", "fw_cpu_ns",
                     "controller_iops_limit", "controller_mbps_limit",
@@ -258,7 +261,7 @@ DEVICES = [
                     "zns_lun_contention", "zns_reset_by_fill", "zns_fzr_sec",
                     "zns_frl_sec", "zns_rzr_sec", "zns_rrl_sec",
                     "zns_page_types",
-                    "zns_refresh_media",
+                    "zns_refresh_media", "zns_rotate_planes",
                     "zns_ecc_retention_sec", "zns_ecc_disturb_reads",
                     "zns_ecc_step_ns", "zns_tsusp_ns", "zns_max_active",
                     "zns_max_open", "zns_open_lru", "zns_num_wc",
@@ -289,6 +292,7 @@ DEVICES = [
                     "fdm_size", "nr_cu", "nr_thread", "time_slice",
                     "context_switch_time", "csf_runtime_scale",
                     "csd_program_dir", "csd_slm_size", "csd_cp",
+                    "csd_stage_mbps",
                     "csd_legacy_opcodes", "csd_pause", "csd_pause_max_ms",
                 ],
             },
@@ -299,6 +303,9 @@ DEVICES = [
                     "kv_timing", "kv_model_coeffs", "kv_index",
                     "kv_lsm_memtable_keys", "kv_lsm_size_ratio",
                     "kv_lsm_paced",
+                    "kv_lsm_cache",
+                    "kv_lsm_bloom",
+                    "kv_lsm_admit",
                     "kv_lsm_pinned_levels", "kv_pack", "kv_max_keys",
                     "kv_gc_idle_ms",
                 ],
@@ -316,6 +323,11 @@ DEVICES = [
                 "props": [
                     "ana-state",
                 ],
+            },
+            {
+                "title": "Queue arbitration",
+                "kind": "runtime",
+                "props": ["grant-bytes"],
             },
             {
                 "title": "Slow die",
@@ -387,6 +399,8 @@ DEVICES = [
                 "props": [
                     "checkpoint-in", "live-migration", "ftl-precopy",
                     "cache-pages", "cache-policy", "adaptive-prefetch",
+                    "cold-hit-ns",
+                    "cache-split-page",
                 ],
             },
             {
@@ -440,6 +454,7 @@ DEVICES = [
                 "title": "Cache counters",
                 "kind": "runtime",
                 "props": [
+                    "cold-hits",
                     "cache-entries", "cache-hits", "cache-misses", "read-hits",
                     "read-misses", "write-hits", "write-misses",
                     "cache-inserts", "cache-evictions", "prefetch-inserts",

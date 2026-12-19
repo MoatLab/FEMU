@@ -437,7 +437,7 @@ static GArray *persist_segs(FemuCtrl *n, void **pre)
             continue;
         }
         sec = ssd_persist_save(ns->ssd, persist_digest(n, schema == 2),
-                               schema);
+                               schema, n->persist_incremental);
         persist_seg_len(segs, sec->len);
         persist_seg(segs, sec->data, sec->len, NULL, sec);
     }

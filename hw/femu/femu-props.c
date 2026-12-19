@@ -476,6 +476,9 @@ static const FemuPropDesc femu_ctrl_descs[] = {
       "Share channel reservations across static bbssd, CSD, KVSSD and ZNS "
       "namespaces by channel number. Requires bus timing for each mode. "
       "Off by default" },
+    { "parallel_read_kib",
+      "BBSSD: minimum KiB per read to run adjacent reads on separate "
+      "channel groups concurrently. Zero disables the extra worker" },
     { "ns_channel_groups",
       "Static bbssd namespaces divide nchs into this many equal groups. "
       "Within a group they share channel buses and split luns_per_ch "
@@ -955,7 +958,7 @@ static const FemuPropDesc femu_ctrl_descs[] = {
       "retry depth, at most 10000000 ns" },
     { "rber_age_temp_k",
       "With rber_age_double_sec, kelvin above 300 K per doubling of "
-      "effective age at read time, limited to ten doublings" },
+      "aging rate over the last 64 temperature changes, capped at 10 doublings" },
     { "rber_age_pe",
       "With rber_age_double_sec, erases per additional unit of age "
       "acceleration from block wear" },
@@ -1323,6 +1326,12 @@ static const FemuPropDesc femu_ctrl_descs[] = {
       "programs them again (read-modify-write) on the write path, not for "
       "Write Zeroes; not with buffer_size, streams, mp_program, "
       "end-of-life read-only or FDP; 0 or 1 (default) maps each page" },
+    { "buffer_reuse",
+      "Give rewritten pages a second chance during bounded write-back "
+      "to model workload-dependent write coalescing" },
+    { "shared_data_cache",
+      "Use read_cache_mb as the combined data budget for read cache and "
+      "buffered writes. Requires LRU or ARC and a nonzero buffer" },
     { "buffer_adaptive",
       "bbssd, CSD: scale idle write-back batches with buffer occupancy "
       "and net refill since the previous batch. Requires buffer_low_pcent. "
@@ -1400,6 +1409,12 @@ static const FemuPropDesc femu_ctrl_descs[] = {
       "Aggregate controller buffer bandwidth in MB/s (10^6 bytes/s) "
       "shared by both directions and all queues. Host data passes through "
       "the buffer twice. 0 (default) disables contention" },
+    { "pcie_fabric_mbps",
+      "Shared uplink MB/s after enabling pcie_fabric. Nonzero adds a "
+      "separate private endpoint stage at pcie_bandwidth_mbps" },
+    { "pcie_fabric",
+      "Nonzero ID shares a full-duplex link with controllers of the same "
+      "ID and shared rate. Zero keeps a private link" },
     { "pcie_bandwidth_mbps",
       "Host link bandwidth in MB/s (10^6 bytes); each Read, Write, "
       "Open-Channel vector transfer or Zone Append is "
@@ -1500,6 +1515,9 @@ static const FemuPropDesc femu_ctrl_descs[] = {
     { "zns_rzr_sec",
       "ZNS: seconds a zone may stay Full before the controller sets Reset "
       "Zone Recommended and reports the zone as changed; 0 disables" },
+    { "zns_rotate_planes",
+      "ZNS: rotate each zone's plane allocation on reset and migrate its "
+      "pages during media refresh. Requires at least two planes" },
     { "zns_refresh_media",
       "ZNS: charge NAND reads, erases and programs on controller refresh, "
       "needs zns_rrl_sec" },
@@ -1658,6 +1676,9 @@ static const FemuPropDesc femu_ctrl_descs[] = {
     { "csd_legacy_opcodes",
       "CSD: take the old CEMU admin opcodes 21h, 22h, 23h and 25h instead "
       "of the vendor specific C5h, C8h, C9h and CDh; needs a CSD namespace" },
+    { "csd_stage_mbps",
+      "CSD: shared memory-range staging bandwidth in decimal MB/s. "
+      "Overlap transfer and compute in page-sized slices. Zero disables" },
     { "csd_pause",
       "CSD: stop the guest, its vCPUs and clocks, while the host runs a "
       "program, so the guest sees only the modelled run time; needs KVM on "
@@ -1684,6 +1705,15 @@ static const FemuPropDesc femu_ctrl_descs[] = {
       "KV with kv_index=lsm: how many times more entries a level holds "
       "than the one above, 2 to 64; level i holds memtable keys times "
       "ratio^i entries" },
+    { "kv_lsm_admit",
+      "KV with kv_lsm_paced: delay mutations under flush or level pressure "
+      "until previously issued merges finish" },
+    { "kv_lsm_bloom",
+      "KV with kv_index=lsm: use eight Bloom bits per flash record to "
+      "skip negative point probes" },
+    { "kv_lsm_cache",
+      "KV with kv_index=lsm: admit repeatedly probed index pages into a "
+      "64-page DRAM cache" },
     { "kv_lsm_paced",
       "KV with kv_index=lsm: schedule one overfull level per Store, Delete "
       "or kv_gc_idle_ms interval. Off by default for immediate cascades" },
@@ -1714,6 +1744,9 @@ static const FemuPropDesc femu_ctrl_runtime_descs[] = {
       "Write-only: setting true on a realized controller with power_loss=on "
       "drops the write buffer and resets the controller as a power cut "
       "would" },
+    { "grant-bytes",
+      "End each submission queue grant after at least this many payload "
+      "bytes, subject to the command burst and credits. Zero disables" },
     { "die-slow",
       "with die_slow=on: \"<ch>:<lun>:<pct>\" sets the array time of one "
       "LUN to pct percent of nominal (100 to 10000), for ops booked from "

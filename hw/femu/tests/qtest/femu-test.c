@@ -624,6 +624,8 @@ static void femu_register_nodes(void)
                  NULL);
     qos_add_test("cxl-slot-reservation", "femu",
                  femu_test_cxl_slot_reservation, NULL);
+    qos_add_test("cxl-migrate-adaptive", "femu", femu_test_cxl_migrate,
+                 &(QOSGraphTestOptions) { .arg = (void *)"adaptive" });
     qos_add_test("cxl-migrate-incremental", "femu", femu_test_cxl_migrate,
                  &(QOSGraphTestOptions) { .arg = (void *)"incremental" });
     qos_add_test("cxl-migrate-flat", "femu", femu_test_cxl_migrate,
@@ -838,13 +840,18 @@ static void femu_register_nodes(void)
     qos_add_test("cxl-nvme-slot-off", "femu", femu_test_cxl_nvme_unplug,
                  &(QOSGraphTestOptions) { .arg = (void *)1 });
     qos_add_test("cxl-nvme-guard", "femu", femu_test_cxl_nvme_guard, NULL);
+    qos_add_test("cxl-tier-hits", "femu", femu_test_cxl_window,
+                 &(QOSGraphTestOptions) {
+        .arg = (void *)"cache-pages=16,cache-ways=16,cache-policy=adaptive,"
+                       "cold-hit-ns=100000",
+    });
     qos_add_test("cxl-nvme-barrier", "femu", femu_test_cxl_nvme_barrier,
                  NULL);
     qos_add_test("cxl-nvme-guard-unplug", "femu", femu_test_cxl_nvme_guard,
                  &(QOSGraphTestOptions) { .arg = (void *)1 });
     {
         static const char * const policies[] = {
-            "fifo", "lifo", "clock", "s3-fifo"
+            "fifo", "lifo", "clock", "s3-fifo", "adaptive"
         };
         unsigned i;
         unsigned ways;
@@ -1065,8 +1072,22 @@ static void femu_register_nodes(void)
         /* four megabytes of controller memory on base address register two */
         .edge.extra_device_opts = "cmbsz=0x400000,cmbloc=2"
     });
+    /* Last fitting queue and its successor at two doorbell strides. */
+    for (unsigned stride = 0; stride <= 1; stride++) {
+        for (unsigned over = 0; over <= 1; over++) {
+            unsigned nr = (512 >> stride) - 1 + over;
+            g_autofree char *name = g_strdup_printf("dbbuf-queues-%u", nr);
+
+            qos_add_test(name, "femu", femu_test_dbbuf_geometry,
+                         &(QOSGraphTestOptions) {
+                .arg = GUINT_TO_POINTER(!over),
+                .edge.extra_device_opts =
+                    g_strdup_printf("queues=%u,stride=%u", nr, stride),
+            });
+        }
+    }
     qos_add_test("dbbuf-too-many-queues", "femu",
-                 femu_test_dbbuf_too_many_queues, &(QOSGraphTestOptions) {
+                 femu_test_dbbuf_geometry, &(QOSGraphTestOptions) {
         /* two entries per queue at four bytes each is past a 4 KiB page */
         .edge.extra_device_opts = "queues=1024"
     });
@@ -1838,6 +1859,19 @@ static void femu_register_nodes(void)
             "devsz_mb=32,femu_mode=3,secsz=512,zns_num_ch=1,zns_num_lun=1,"
             "zns_num_plane=2,zns_num_blk=32,zns_flash_type=1,"
             "zns_rzr_sec=2,zns_rrl_sec=4,zns_refresh_media=on,"
+            "zns_pg_rd_lat=100000000,zns_pg_wr_lat=10000000,"
+            "zns_blk_er_lat=300000000,pe_cycles_rated=1,"
+            "nand_wear_ppm_per_pe=1000000,zns_ecc_retention_sec=3,"
+            "zns_ecc_step_ns=100000000"
+    });
+    qos_add_test("zns-refresh-rotate", "femu", femu_test_zns_rzr,
+                 &(QOSGraphTestOptions) {
+        .arg = (void *)"rotate",
+        .edge.extra_device_opts =
+            "devsz_mb=32,femu_mode=3,secsz=512,zns_num_ch=1,zns_num_lun=1,"
+            "zns_num_plane=2,zns_num_blk=32,zns_flash_type=1,"
+            "zns_rzr_sec=2,zns_rrl_sec=4,zns_refresh_media=on,"
+            "zns_rotate_planes=on,"
             "zns_pg_rd_lat=100000000,zns_pg_wr_lat=10000000,"
             "zns_blk_er_lat=300000000,pe_cycles_rated=1,"
             "nand_wear_ppm_per_pe=1000000,zns_ecc_retention_sec=3,"

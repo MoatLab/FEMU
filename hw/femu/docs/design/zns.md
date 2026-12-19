@@ -480,6 +480,19 @@ examples. An injected write fault follows this notification path.
   itself.
 - The supported log pages list (log 00h) shows BFh for CSI 2 only.
 
+### Rotating plane allocation
+
+`zns_rotate_planes=on` requires at least two planes. A reset advances the
+zone's starting plane by one, distributing the first partial stripe across
+successive fills. With `zns_refresh_media=on`, a refresh stages occupied blocks
+per die, waits for their erases, and restores their pages one plane over
+within the same zone. The model accounts for media traffic and assumes
+sufficient staging space. Each mapping stores a plane relative to the
+zone's starting plane. Refresh advances the base once, avoiding a walk of
+the mapping table. Reads resolve the current physical plane. Physical wear
+stays with each block. Logical write pointers, zone ownership and user
+data stay unchanged.
+
 ## Threads, locks and where latency is charged
 
 | Work | Thread | Lock |

@@ -880,21 +880,43 @@ static uint16_t csd_run_program(FemuCsdProgram *program, FemuCsdArgs *args,
  * Hold the compute unit that frees up first for runtime from start, and
  * return when the hold ends; nr_cu bounds how many programs run at once.
  */
-static int64_t csd_hold_cu_locked(FemuCsdState *csd, uint64_t start,
+static int64_t csd_hold_cu_locked(FemuCsdState *csd, FemuCsdJob *job,
                                   uint64_t runtime)
 {
+    uint64_t start = job->arrival;
+    uint64_t floor = 0;
     uint32_t cu = 0;
     uint32_t i;
 
+    runtime = MIN(runtime, INT64_MAX);
     for (i = 1; i < csd->params.nr_cu; i++) {
         if (csd->cu_next_avail[i] < csd->cu_next_avail[cu]) {
             cu = i;
         }
     }
-    if (csd->cu_next_avail[cu] > start) {
-        start = csd->cu_next_avail[cu];
+    if (csd->params.stage_mbps && job->args.numr) {
+        uint64_t bytes = 0;
+
+        for (i = 0; i < job->args.numr; i++) {
+            bytes += job->args.mr_len[i];
+        }
+        if (bytes) {
+            uint64_t slices = DIV_ROUND_UP(bytes, 4096);
+            uint64_t xfer = DIV_ROUND_UP(bytes * 1000, csd->params.stage_mbps);
+            uint64_t tail = runtime / slices + !!(runtime % slices);
+
+            /*
+             * Equal slices: await the first input, then overlap the rest.
+             * Even a fast unit must process the last slice after its DMA.
+             */
+            start = MAX(start, csd->stage_ready);
+            csd->stage_ready = MIN(start, INT64_MAX - xfer) + xfer;
+            start += DIV_ROUND_UP(xfer, slices);
+            floor = csd->stage_ready + tail;
+        }
     }
-    csd->cu_next_avail[cu] = start + runtime;
+    start = MAX(start, csd->cu_next_avail[cu]);
+    csd->cu_next_avail[cu] = MIN(MAX(start + runtime, floor), INT64_MAX);
     return csd->cu_next_avail[cu];
 }
 
@@ -928,8 +950,8 @@ static void csd_finish_locked(FemuCsdState *csd, FemuCsdJob *job,
                            (uint64_t)csd->params.csf_runtime_scale * 10;
 
         runtime = host_ns > 0 ? host_ns * scale10 / 10 : 0;
-        if (runtime) {
-            req->expire_time = csd_hold_cu_locked(csd, job->arrival, runtime);
+        if (runtime || csd->params.stage_mbps) {
+            req->expire_time = csd_hold_cu_locked(csd, job, runtime);
         }
     }
     req->expire_time = MAX(req->expire_time, job->bandwidth_end);
@@ -1039,8 +1061,7 @@ static void *csd_worker(void *opaque)
         }
 
         if (job->runtime && !job->reserved_end) {
-            job->reserved_end = csd_hold_cu_locked(csd, job->arrival,
-                                                   job->runtime);
+            job->reserved_end = csd_hold_cu_locked(csd, job, job->runtime);
         }
         QTAILQ_INSERT_TAIL(&csd->running, job, entry);
         qemu_mutex_unlock(&csd->lock);
@@ -1251,6 +1272,7 @@ static uint16_t csd_exec(FemuCtrl *n, NvmeCmd *cmd, NvmeRequest *req)
     if (status) {
         goto fail;
     }
+    job->arrival = req->expire_time;
     program->refs++;
     if (group) {
         csd_group_charge(group, job, req->expire_time);
@@ -1264,8 +1286,7 @@ static uint16_t csd_exec(FemuCtrl *n, NvmeCmd *cmd, NvmeRequest *req)
         if (csd->deferred_holds || g_hash_table_size(csd->groups)) {
             csd->deferred_holds++;
         } else {
-            job->reserved_end = csd_hold_cu_locked(csd, req->expire_time,
-                                                   runtime);
+            job->reserved_end = csd_hold_cu_locked(csd, job, runtime);
         }
     }
     qemu_mutex_unlock(&csd->lock);
@@ -1279,7 +1300,6 @@ static uint16_t csd_exec(FemuCtrl *n, NvmeCmd *cmd, NvmeRequest *req)
                            dlen - numr * sizeof(NvmeCsdMemoryRange) : 0;
     job->data = data;
     job->runtime = runtime;
-    job->arrival = req->expire_time;
     job->req = req;
     req->opaque = job;
     req->defer = csd_exec_defer;

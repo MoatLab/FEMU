@@ -407,6 +407,15 @@ than a block counts the same on every path. `x-fdp-check` (a test hook)
 counts a unit whose bytes differ from its valid and invalid pages, or
 whose RUAMW differs from the room they leave.
 
+### Choosing the next free unit
+
+Set `fdp_wear_scan` to sample up to 64 units at the head of the eligible
+free list. The lowest erase count wins, with FIFO ties. A sample uses
+the first block of the first line in the reclaim group. Erases operate
+on the unit together, though a replaced block can differ. The allocator
+keeps pSLC and dense lists separate and preserves all handle isolation
+and group rules. Zero and one retain the original FIFO selection.
+
 ## Garbage collection
 
 ```text
@@ -986,12 +995,3 @@ last:
 - [BlackBox mode](../modes/blackbox.md)
 - [Namespaces and subsystems](namespaces.md)
 - [Property reference: Flexible Data Placement](../reference/properties.md#flexible-data-placement)
-
-### Choosing the next free unit
-
-Set `fdp_wear_scan` to sample up to 64 units at the head of the eligible
-free list. The lowest erase count wins, with FIFO ties. A sample uses
-the first block of the first line in the reclaim group. Erases operate
-on the unit together, though a replaced block can differ. The allocator
-keeps pSLC and dense lists separate and preserves all handle isolation
-and group rules. Zero and one retain the original FIFO selection.

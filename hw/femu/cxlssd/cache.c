@@ -4,7 +4,9 @@
 
 bool femu_cxl_policy(const char *name, FemuCxlPolicy *policy)
 {
-    static const char * const names[] = { "fifo", "lifo", "clock", "s3-fifo" };
+    static const char * const names[] = {
+        "fifo", "lifo", "clock", "s3-fifo", "adaptive"
+    };
     unsigned i;
 
     for (i = 0; i < G_N_ELEMENTS(names); i++) {
@@ -23,6 +25,7 @@ void femu_cxl_cache_init(FemuCxlCache *c, uint32_t pages, uint32_t ways,
         .ways = ways,
         .nsets = pages ? pages / ways : 0,
         .policy = policy,
+        .upper_share = 32768,
         .entries = g_hash_table_new_full(g_int64_hash, g_int64_equal,
                                          NULL, g_free),
         .ghosts = g_hash_table_new_full(g_int64_hash, g_int64_equal,
@@ -57,10 +60,33 @@ static void entry_move(FemuCxlSet *set, FemuCxlEntry *e, FemuCxlQueue to)
     e->queue = to;
 }
 
+/* Promote on reuse, demote the least recently used protected page. */
+static void adaptive_touch(FemuCxlCache *c, uint64_t lpn, FemuCxlEntry *e)
+{
+    FemuCxlSet *set;
+    unsigned hot;
+
+    c->upper_share = (63 * c->upper_share + (lpn >= c->split ? 65536 : 0) +
+                      32) / 64;
+    if (!e || e->queue == FEMU_CXL_PINNED || e->writeback) {
+        return;
+    }
+    set = femu_cxl_cache_set(c, lpn);
+    hot = (c->ways - set->pinned.length) / 2;
+    c->cold_hits += e->queue == FEMU_CXL_SMALL;
+    entry_move(set, e, FEMU_CXL_MAIN);
+    while (set->main.length > hot) {
+        entry_move(set, g_queue_peek_head(&set->main), FEMU_CXL_SMALL);
+    }
+}
+
 FemuCxlEntry *femu_cxl_cache_find(FemuCxlCache *c, uint64_t lpn)
 {
     FemuCxlEntry *e = g_hash_table_lookup(c->entries, &lpn);
 
+    if (c->policy == FEMU_CXL_ADAPTIVE) {
+        adaptive_touch(c, lpn, e);
+    }
     if (e) {
         e->freq = MIN(e->freq + 1, 3);
         c->hits++;
@@ -159,7 +185,8 @@ bool femu_cxl_cache_restore(FemuCxlCache *c, uint64_t pages, uint64_t word)
     FemuCxlEntry *e;
 
     if (!set || lpn >= pages || flags > 16 ||
-        (flags >= 8 && c->policy != FEMU_CXL_S3FIFO) ||
+        (flags >= 8 && c->policy != FEMU_CXL_S3FIFO &&
+         (c->policy != FEMU_CXL_ADAPTIVE || flags == 16)) ||
         g_hash_table_contains(c->entries, &lpn) ||
         g_hash_table_contains(c->ghosts, &lpn)) {
         return false;
@@ -187,6 +214,9 @@ bool femu_cxl_cache_restore(FemuCxlCache *c, uint64_t pages, uint64_t word)
     e->queue = flags & 8 ? FEMU_CXL_MAIN : FEMU_CXL_SMALL;
     e->link.data = e;
     g_queue_push_tail_link(entry_queue(set, e->queue), &e->link);
+    if (c->policy == FEMU_CXL_ADAPTIVE && e->lpn >= c->split) {
+        set->upper++;
+    }
     g_hash_table_insert(c->entries, &e->lpn, e);
     return true;
 }
@@ -206,6 +236,44 @@ static bool ghost_remove(FemuCxlCache *c, FemuCxlSet *set, uint64_t lpn)
     return true;
 }
 
+/*
+ * Soft way budgets follow recent demand in each address half. If a tenant
+ * is above budget, reclaim its coldest page first. Otherwise use the oldest
+ * probationary page across tenants. Pins and temporary holds always win.
+ */
+static FemuCxlEntry *adaptive_victim(FemuCxlCache *c, FemuCxlSet *set,
+                                     FemuCxlKeep keep, void *opaque)
+{
+    GQueue *queues[] = { &set->small, &set->main };
+    FemuCxlEntry *first = NULL;
+    uint32_t upper = set->upper, ways = c->ways - set->pinned.length;
+    uint32_t goal = ((uint64_t)ways * c->upper_share + 32768) >> 16;
+
+    if (ways > 1) {
+        goal = CLAMP(goal, 1, ways - 1);
+    }
+    for (unsigned i = 0; i < G_N_ELEMENTS(queues); i++) {
+        for (GList *l = queues[i]->head; l; l = l->next) {
+            FemuCxlEntry *e = l->data;
+            bool hi = e->lpn >= c->split;
+
+            if (first && hi != (upper > goal)) {
+                continue;
+            }
+            if (keep && keep(opaque, e->lpn)) {
+                continue;
+            }
+            if (upper == goal || hi == (upper > goal)) {
+                return e;
+            }
+            if (!first) {
+                first = e;
+            }
+        }
+    }
+    return first;
+}
+
 static bool cache_evict(FemuCxlCache *c, FemuCxlSet *set,
                          FemuCxlEvict evict, FemuCxlKeep keep, void *opaque)
 {
@@ -219,6 +287,16 @@ static bool cache_evict(FemuCxlCache *c, FemuCxlSet *set,
     /* Each entry is rotated, demoted or promoted only a few times. */
     uint64_t budget = 8 * ((uint64_t)c->ways + 1);
 
+    if (c->policy == FEMU_CXL_ADAPTIVE) {
+        /* Clearing the set needs no budget calculation. */
+        e = keep || set->small.length + set->main.length == ways ?
+            adaptive_victim(c, set, keep, opaque) :
+            g_queue_peek_head(set->small.length ? &set->small : &set->main);
+        if (!e) {
+            return false;
+        }
+        goto selected;
+    }
     /*
      * @keep makes the policy pass over an entry: it goes to the far end of
      * its queue, as if just inserted, and the policy goes on with its own
@@ -277,6 +355,7 @@ static bool cache_evict(FemuCxlCache *c, FemuCxlSet *set,
         kept = 0;
     }
     ghost = c->policy == FEMU_CXL_S3FIFO && queue == &set->small;
+selected:
     /* Keep the entry resident if the media cannot accept its write. */
     if (evict && !evict(opaque, e)) {
         return false;
@@ -294,7 +373,11 @@ static bool cache_evict(FemuCxlCache *c, FemuCxlSet *set,
             g_hash_table_remove(c->ghosts, &old->lpn);
         }
     }
-    g_queue_unlink(queue, &e->link);
+    g_queue_unlink(entry_queue(set, e->queue), &e->link);
+    if (c->policy == FEMU_CXL_ADAPTIVE && e->lpn >= c->split &&
+        e->queue != FEMU_CXL_PINNED) {
+        set->upper--;
+    }
     g_hash_table_remove(c->entries, &e->lpn);
     c->evictions++;
     return true;
@@ -406,6 +489,9 @@ FemuCxlEntry *femu_cxl_cache_insert_keep(FemuCxlCache *c, uint64_t lpn,
     e->queue = main ? FEMU_CXL_MAIN : FEMU_CXL_SMALL;
     e->link.data = e;
     g_queue_push_tail_link(entry_queue(set, e->queue), &e->link);
+    if (c->policy == FEMU_CXL_ADAPTIVE && e->lpn >= c->split) {
+        set->upper++;
+    }
     g_hash_table_insert(c->entries, &e->lpn, e);
     c->inserts++;
     return e;
@@ -464,6 +550,9 @@ uint32_t femu_cxl_cache_pin_room(FemuCxlCache *c, uint64_t lpn)
 void femu_cxl_cache_pin(FemuCxlCache *c, FemuCxlEntry *e)
 {
     if (e->queue != FEMU_CXL_PINNED) {
+        if (c->policy == FEMU_CXL_ADAPTIVE && e->lpn >= c->split) {
+            femu_cxl_cache_set(c, e->lpn)->upper--;
+        }
         entry_move(femu_cxl_cache_set(c, e->lpn), e, FEMU_CXL_PINNED);
         c->pinned++;
     }
@@ -473,6 +562,9 @@ void femu_cxl_cache_pin(FemuCxlCache *c, FemuCxlEntry *e)
 void femu_cxl_cache_unpin(FemuCxlCache *c, FemuCxlEntry *e)
 {
     if (e->queue == FEMU_CXL_PINNED) {
+        if (c->policy == FEMU_CXL_ADAPTIVE && e->lpn >= c->split) {
+            femu_cxl_cache_set(c, e->lpn)->upper++;
+        }
         entry_move(femu_cxl_cache_set(c, e->lpn), e,
                    c->policy == FEMU_CXL_S3FIFO && c->ways > 1 ?
                    FEMU_CXL_MAIN : FEMU_CXL_SMALL);
@@ -505,6 +597,10 @@ bool femu_cxl_cache_remove(FemuCxlCache *c, FemuCxlEntry *e,
     }
     g_queue_unlink(entry_queue(set, e->queue), &e->link);
     ghost_remove(c, set, e->lpn);
+    if (c->policy == FEMU_CXL_ADAPTIVE && e->lpn >= c->split &&
+        e->queue != FEMU_CXL_PINNED) {
+        set->upper--;
+    }
     g_hash_table_remove(c->entries, &e->lpn);
     return true;
 }

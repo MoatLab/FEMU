@@ -32,6 +32,12 @@ or in the HMP monitor with `qom-get` and `qom-set`. Event counters are cleared b
 | --- | --- | --- |
 | `ana-state` | `string` | with ana=on: "g:s" sets the ANA state of group g (the namespace ID) through this controller: 1 Optimized, 2 Non-Optimized, 3 Inaccessible, 4 Persistent Loss; reading lists every group |
 
+### Queue arbitration
+
+| Property | Type | Description |
+| --- | --- | --- |
+| `grant-bytes` | `uint32` | End each submission queue grant after at least this many payload bytes, subject to the command burst and credits. Zero disables |
+
 ### Slow die
 
 | Property | Type | Description |
@@ -68,6 +74,7 @@ or in the HMP monitor with `qom-get` and `qom-set`. Event counters are cleared b
 
 | Property | Type | Description |
 | --- | --- | --- |
+| `cold-hits` | `uint64` | Read-only event counter: probationary hits before promotion in the adaptive cache |
 | `cache-entries` | `uint64` | Read-only gauge: pages resident in the cache, pinned ones included |
 | `cache-hits` | `uint64` | Read-only event counter: MMIO page lookups that found a resident page |
 | `cache-misses` | `uint64` | Read-only event counter: MMIO page lookups that missed, including accesses with no cache |
