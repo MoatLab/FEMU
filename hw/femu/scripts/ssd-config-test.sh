@@ -204,6 +204,34 @@ else
     bad "[subsys] custom id escapes commas: ${out:-expansion failed}"
 fi
 
+inc_dir="$(mktemp -d)"
+trap 'rm -rf "$inc_dir" "$t" "$crasher"' EXIT
+cat > "$inc_dir/base.conf" <<'EOF'
+mode = bbssd
+devsz_mb = 256
+nchs = 2
+EOF
+cat > "$inc_dir/child.conf" <<'EOF'
+include = base.conf
+devsz_mb = 512
+EOF
+if out="$("$CFG" "$inc_dir/child.conf" 2>/dev/null)" &&
+   grep -q -- "femu_mode=1" <<<"$out" &&
+   grep -q -- "devsz_mb=512" <<<"$out" &&
+   grep -q -- "nchs=2" <<<"$out"; then
+    ok "include = merges base config and allows child overrides"
+else
+    bad "include = merges base config: ${out:-expansion failed}"
+fi
+cat > "$inc_dir/cyc.conf" <<'EOF'
+include = cyc.conf
+EOF
+if ! "$CFG" "$inc_dir/cyc.conf" >/dev/null 2>&1; then
+    ok "include cycle rejected"
+else
+    bad "include cycle rejected"
+fi
+
 echo "== rejects bad input =="
 printf 'mode = bbssd\nnot_a_real_property = 1\n' > "$t"
 "$CFG" "$t" --check >/dev/null 2>&1 && bad "unknown property rejected" || ok "unknown property rejected"

@@ -157,12 +157,21 @@ void rcache_reserve_write(struct ssd *ssd, uint64_t lpn)
 {
     rcache_invalidate(ssd, lpn);
     while (ssd->rcache.resident > rcache_limit(ssd)) {
-        int32_t slot = ssd->rcache.oldest[0];
+        int32_t slot;
 
-        if (slot < 0) {
-            slot = ssd->rcache.oldest[1];
+        if (ssd->rcache.evict_policy >= 2) {
+            slot = ssd->rcache.oldest[0];
+            if (slot < 0) {
+                slot = ssd->rcache.oldest[1];
+            }
+        } else {
+            slot = (int32_t)rcache_evict(ssd);
+            while (!ssd->rcache.slots[slot].valid) {
+                slot = (int32_t)cache_next((uint32_t)slot,
+                                           ssd->rcache.capacity);
+            }
         }
-        assert(slot >= 0);
+        assert(slot >= 0 && ssd->rcache.slots[slot].valid);
         rcache_invalidate(ssd, ssd->rcache.slots[slot].lpn);
     }
 }
@@ -320,6 +329,25 @@ bool rcache_init(struct ssd *ssd, uint32_t read_cache_mb,
                  sizeof(*ssd->rcache.slots) * ssd->rcache.capacity +
                  sizeof(*ssd->rcache.hash) * ssd->rcache.hash_sz);
     return true;
+}
+
+/* Empty the read cache in O(capacity) without freeing its arrays. */
+void rcache_drop_all(struct ssd *ssd)
+{
+    if (!ssd->rcache.capacity) {
+        return;
+    }
+    memset(ssd->rcache.slots, 0,
+           sizeof(*ssd->rcache.slots) * ssd->rcache.capacity);
+    for (uint32_t i = 0; i < ssd->rcache.hash_sz; i++) {
+        ssd->rcache.hash[i] = -1;
+    }
+    ssd->rcache.used = 0;
+    ssd->rcache.resident = 0;
+    ssd->rcache.hand = 0;
+    ssd->rcache.free_head = -1;
+    ssd->rcache.oldest[0] = -1;
+    ssd->rcache.oldest[1] = -1;
 }
 
 /* release what rcache_init() took */

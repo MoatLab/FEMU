@@ -871,7 +871,7 @@ own description allows. A message keeps its format directives (`%s`,
 - meta: namespace %d runs a mode without metadata support (block or no-SSD only)
 - meta: not supported with placement (fdp)
 - meta: protection information (dpc, dps) is not supported
-- pif is 0 or 2; 2 needs pi=on and meta of 16 or more
+- pif is 0, 1 or 2; 1 and 2 need pi=on and meta of 16 or more
 
 ## `mode`
 
@@ -1102,6 +1102,11 @@ own description allows. A message keeps its format directives (`%s`,
 - femu: nvme_mi must be the same on every controller of a femu-subsys
 - femu: nvme_mi needs a mode other than OC-SSD
 
+## `nvme_spec_profile`
+
+- nvme_spec_profile '2.4' is not supported with OCSSD
+- nvme_spec_profile must be '2.3' or '2.4', got '%s'
+
 ## `oacs`
 
 - oacs may only set Format NVM (0x%x)
@@ -1331,11 +1336,11 @@ own description allows. A message keeps its format directives (`%s`,
 
 ## `pi`
 
-- pif is 0 or 2; 2 needs pi=on and meta of 16 or more
+- pif is 0, 1 or 2; 1 and 2 need pi=on and meta of 16 or more
 
 ## `pif`
 
-- pif is 0 or 2; 2 needs pi=on and meta of 16 or more
+- pif is 0, 1 or 2; 1 and 2 need pi=on and meta of 16 or more
 
 ## `plane_reads`
 

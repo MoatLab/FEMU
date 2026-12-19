@@ -1354,9 +1354,13 @@ enum NvmeLogIdentifier {
     NVME_LOG_CP_MRS_LIST        = 0x84,
     NVME_LOG_FEMU_STATS         = 0xc0,    /* OCP SMART Extended with ocp=on */
     NVME_LOG_OCP_EREC           = 0xc1,    /* OCP Error Recovery, ocp=on */
+    NVME_LOG_OCP_FWACT          = 0xc2,    /* OCP FW Activation History */
     NVME_LOG_OCP_LATENCY        = 0xc3,    /* OCP Latency Monitor, ocp=on */
     NVME_LOG_OCP_DEVCAP         = 0xc4,    /* OCP Device Capabilities, ocp=on */
+    NVME_LOG_OCP_UNSUPP         = 0xc5,    /* OCP Unsupported Requirements */
     NVME_LOG_OCP_HWCOMP         = 0xc6,    /* OCP Hardware Component, ocp=on */
+    NVME_LOG_OCP_TCG            = 0xc7,    /* OCP TCG Configuration, ocp=on */
+    NVME_LOG_OCP_TSTR           = 0xc9,    /* OCP Telemetry String, ocp=on */
 };
 
 /* LID Supported and Effects data structure, one per log page identifier */
@@ -3609,6 +3613,7 @@ typedef struct FemuCtrl {
     /* program/erase cycles the media is rated for; 0 takes the cell type's */
     uint32_t        pe_cycles_rated;
     char            *nand_profile;      /* profile file; NULL = none */
+    char            *nvme_spec_profile; /* "2.3" (default) or "2.4" */
     char            *nand_profile_name; /* its name, once loaded */
     /* the parsed profile realize used, for query-femu; NULL = none */
     struct NandProfile *nand_profile_data;
@@ -5109,6 +5114,11 @@ typedef struct SsdPersistKey {
 uint64_t ssd_persist_max_len(struct ssd *ssd);
 GByteArray *ssd_persist_save(struct ssd *ssd, uint64_t digest, int schema,
                              bool incremental);
+bool ssd_persist_save_parts(struct ssd *ssd, uint64_t digest, int schema,
+                            GByteArray **hdr_out, const uint8_t **maps_out,
+                            size_t *maps_len_out, const uint8_t **dirty_out,
+                            size_t *dirty_unit_out, GByteArray **tail_out);
+void ssd_persist_finish_dirty(struct ssd *ssd, bool ok);
 bool ssd_persist_load(struct ssd *ssd, const uint8_t *buf, size_t len,
                       const SsdPersistKey *key, bool commit, Error **errp);
 void ssd_set_offline_die(struct ssd *ssd, int die);

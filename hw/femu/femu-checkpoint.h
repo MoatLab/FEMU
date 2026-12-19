@@ -9,6 +9,7 @@ typedef struct PersistSeg {
     void *own;
     GByteArray *ba;
     const uint8_t *dirty;
+    size_t dirty_unit;
     const struct stat *baseline;
 } PersistSeg;
 

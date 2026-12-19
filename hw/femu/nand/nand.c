@@ -11,8 +11,21 @@ uint8_t get_page_type(int flash_type, int pg)
 {
     if (pg < 0) {
         pg = 0;
-    } else if (pg >= MAX_SUPPORTED_PAGES_PER_BLOCK) {
-        pg %= MAX_SUPPORTED_PAGES_PER_BLOCK;
+    }
+
+    if (pg >= MAX_SUPPORTED_PAGES_PER_BLOCK) {
+        switch (flash_type) {
+        case SLC:
+            return SLC_PAGE;
+        case MLC:
+            return ((pg / 2) & 1) ? MLC_UPPER_PAGE : MLC_LOWER_PAGE;
+        case TLC:
+            return (uint8_t)(((pg - 8) / 2) % 3);
+        case QLC:
+            return (uint8_t)(((pg - 8) / 2) % 4);
+        default:
+            abort();
+        }
     }
 
     switch (flash_type) {

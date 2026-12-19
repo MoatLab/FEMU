@@ -224,6 +224,62 @@ static uint32_t ftlp_crc(const uint8_t *b, size_t len)
     return crc ^ 0xffffffff;
 }
 
+static uint32_t ftlp_gf2_times(const uint32_t *mat, uint32_t vec)
+{
+    uint32_t sum = 0;
+
+    while (vec) {
+        if (vec & 1U) {
+            sum ^= *mat;
+        }
+        vec >>= 1;
+        mat++;
+    }
+    return sum;
+}
+
+static void ftlp_gf2_square(uint32_t *square, const uint32_t *mat)
+{
+    for (int n = 0; n < 32; n++) {
+        square[n] = ftlp_gf2_times(mat, mat[n]);
+    }
+}
+
+/* Combine CRC-32C(A) and CRC-32C(B) into CRC-32C(A || B) in O(log len2). */
+static uint32_t ftlp_crc_combine(uint32_t crc1, uint32_t crc2, size_t len2)
+{
+    uint32_t even[32];
+    uint32_t odd[32];
+    uint32_t row = 1U;
+
+    if (!len2) {
+        return crc1;
+    }
+    odd[0] = 0x82f63b78U; /* reflected Castagnoli polynomial */
+    for (int n = 1; n < 32; n++) {
+        odd[n] = row;
+        row <<= 1;
+    }
+    ftlp_gf2_square(even, odd);
+    ftlp_gf2_square(odd, even);
+    do {
+        ftlp_gf2_square(even, odd);
+        if (len2 & 1) {
+            crc1 = ftlp_gf2_times(even, crc1);
+        }
+        len2 >>= 1;
+        if (!len2) {
+            break;
+        }
+        ftlp_gf2_square(odd, even);
+        if (len2 & 1) {
+            crc1 = ftlp_gf2_times(odd, crc1);
+        }
+        len2 >>= 1;
+    } while (len2);
+    return crc1 ^ crc2;
+}
+
 static uint64_t ftlp_age(uint64_t now, uint64_t t)
 {
     return now > t ? now - t : 0;
@@ -286,73 +342,80 @@ static struct nand_plane *ftlp_pl(struct ssd *ssd, uint64_t i)
 }
 
 /*
- * Both maps have a fixed wire representation across schemas. The FTL is
- * quiescent here. Keep a private copy independent of the destination file
- * and of any background writer holding an older image.
+ * Sync dirty 4 KiB chunks into ssd->saved_maps and ssd->map_crc.
+ * Returns true if the cache is ready, and writes the combined CRC-32C
+ * across all map chunks into *crc_out. Does not clear ssd->map_dirty
+ * when @clear_dirty is false so the caller can pass map_dirty to the
+ * incremental checkpoint writer and clear it only after commit.
  */
-static void ftlp_save_maps(struct ssd *ssd, GByteArray *g, bool incremental)
+static bool ftlp_sync_maps(struct ssd *ssd, bool clear_dirty,
+                           uint32_t *crc_out)
 {
     uint64_t pages = ssd->sp.tt_pgs;
     uint64_t entries = pages * 2;
     size_t chunks = DIV_ROUND_UP(entries, SSD_MAP_CHUNK_ENTRIES);
-    size_t start = g->len;
+    uint32_t combined = 0;
 
-    if (incremental && !ssd->map_dirty) {
+    if (!ssd->map_dirty || !ssd->saved_maps || !ssd->map_crc) {
+        g_clear_pointer(&ssd->map_dirty, g_free);
+        g_clear_pointer(&ssd->saved_maps, g_free);
+        g_clear_pointer(&ssd->map_crc, g_free);
         ssd->saved_maps = g_try_malloc_n(entries, sizeof(uint64_t));
-        if (ssd->saved_maps) {
-            ssd->map_dirty = g_malloc(chunks);
-            memset(ssd->map_dirty, 1, chunks);
+        if (!ssd->saved_maps) {
+            return false;
         }
+        ssd->map_dirty = g_try_malloc(chunks);
+        ssd->map_crc = g_try_malloc_n(chunks, sizeof(uint32_t));
+        if (!ssd->map_dirty || !ssd->map_crc) {
+            g_clear_pointer(&ssd->map_dirty, g_free);
+            g_clear_pointer(&ssd->saved_maps, g_free);
+            g_clear_pointer(&ssd->map_crc, g_free);
+            return false;
+        }
+        memset(ssd->map_dirty, 1, chunks);
     }
-    g_byte_array_set_size(g, start + entries * sizeof(uint64_t));
     for (size_t chunk = 0; chunk < chunks; chunk++) {
         uint64_t first = chunk * SSD_MAP_CHUNK_ENTRIES;
         uint64_t end = MIN(first + SSD_MAP_CHUNK_ENTRIES, entries);
         size_t offset = first * sizeof(uint64_t);
         size_t bytes = (end - first) * sizeof(uint64_t);
-        uint8_t *dst = g->data + start + offset;
+        uint8_t *dst = ssd->saved_maps + offset;
 
-        if (ssd->map_dirty && !ssd->map_dirty[chunk]) {
-            memcpy(dst, ssd->saved_maps + offset, bytes);
-            continue;
-        }
-        for (uint64_t i = first; i < end; i++) {
-            uint64_t value;
+        if (ssd->map_dirty[chunk]) {
+            for (uint64_t i = first; i < end; i++) {
+                uint64_t value;
 
-            if (i < pages) {
-                struct ppa ppa = get_maptbl_ent(ssd, i);
+                if (i < pages) {
+                    struct ppa ppa = get_maptbl_ent(ssd, i);
 
-                value = mapped_ppa(&ppa) ? ppa2pgidx(ssd, &ppa) : FTLP_NONE;
-            } else {
-                struct ppa ppa = ftlp_idx_ppa(ssd, i - pages);
+                    value = mapped_ppa(&ppa) ? ppa2pgidx(ssd, &ppa) : FTLP_NONE;
+                } else {
+                    struct ppa ppa = ftlp_idx_ppa(ssd, i - pages);
 
-                value = get_rmap_ent(ssd, &ppa);
+                    value = get_rmap_ent(ssd, &ppa);
+                }
+                stq_le_p(dst + (i - first) * sizeof(uint64_t), value);
             }
-            stq_le_p(dst + (i - first) * sizeof(uint64_t), value);
+            ssd->map_crc[chunk] = ftlp_crc(dst, bytes);
+            if (clear_dirty) {
+                ssd->map_dirty[chunk] = 0;
+            }
         }
-        if (ssd->map_dirty) {
-            memcpy(ssd->saved_maps + offset, dst, bytes);
-            ssd->map_dirty[chunk] = 0;
-        }
+        combined = chunk ? ftlp_crc_combine(combined, ssd->map_crc[chunk],
+                                            bytes)
+                         : ssd->map_crc[chunk];
     }
+    if (crc_out) {
+        *crc_out = combined;
+    }
+    return true;
 }
 
-/*
- * The section of @ssd in @schema: 2, or 1 for a test of old files. The
- * caller holds the workers paused with no request between fetch and the
- * FTL, so no list is in motion.
- */
-GByteArray *ssd_persist_save(struct ssd *ssd, uint64_t digest, int schema,
-                             bool incremental)
+static void ftlp_save_hdr(struct ssd *ssd, GByteArray *g, uint64_t digest,
+                          int schema)
 {
     struct ssdparams *spp = &ssd->sp;
     struct line_mgmt *lm = &ssd->lm;
-    GByteArray *g = g_byte_array_new();
-    uint64_t now = ssd_age_now(ssd);
-    uint64_t *sv[FTLP_NSCALARS];
-    uint64_t *av[FTLP_NAGING_U64];
-    struct line *line;
-    uint64_t n;
 
     g_byte_array_append(g, (const uint8_t *)FTLP_MAGIC, 8);
     ftlp_put32(g, schema);
@@ -362,8 +425,18 @@ GByteArray *ssd_persist_save(struct ssd *ssd, uint64_t digest, int schema,
     ftlp_put64(g, spp->tt_blks);
     ftlp_put64(g, lm->tt_lines);
     ftlp_put64(g, FTLP_NSCALARS);
+}
 
-    ftlp_save_maps(ssd, g, incremental);
+static void ftlp_save_tail(struct ssd *ssd, GByteArray *g, int schema)
+{
+    struct ssdparams *spp = &ssd->sp;
+    struct line_mgmt *lm = &ssd->lm;
+    uint64_t now = ssd_age_now(ssd);
+    uint64_t *sv[FTLP_NSCALARS];
+    uint64_t *av[FTLP_NAGING_U64];
+    struct line *line;
+    uint64_t n;
+
     for (uint64_t b = 0; b < (uint64_t)spp->tt_blks; b++) {
         struct nand_block *blk = ftlp_blk(ssd, b);
 
@@ -439,6 +512,102 @@ GByteArray *ssd_persist_save(struct ssd *ssd, uint64_t digest, int schema,
                       (uint64_t)ssd->read_reclaim_line->id : FTLP_NONE);
         ftlp_put64(g, ssd->reclaim_why);
     }
+}
+
+/*
+ * Both maps have a fixed wire representation across schemas. The FTL is
+ * quiescent here. Keep a private copy independent of the destination file
+ * and of any background writer holding an older image.
+ */
+static void ftlp_save_maps(struct ssd *ssd, GByteArray *g, bool incremental)
+{
+    uint64_t pages = ssd->sp.tt_pgs;
+    uint64_t entries = pages * 2;
+    size_t start = g->len;
+
+    if (incremental && ftlp_sync_maps(ssd, true, NULL)) {
+        g_byte_array_append(g, ssd->saved_maps, entries * sizeof(uint64_t));
+        return;
+    }
+    g_byte_array_set_size(g, start + entries * sizeof(uint64_t));
+    for (uint64_t i = 0; i < entries; i++) {
+        uint64_t value;
+
+        if (i < pages) {
+            struct ppa ppa = get_maptbl_ent(ssd, i);
+
+            value = mapped_ppa(&ppa) ? ppa2pgidx(ssd, &ppa) : FTLP_NONE;
+        } else {
+            struct ppa ppa = ftlp_idx_ppa(ssd, i - pages);
+
+            value = get_rmap_ent(ssd, &ppa);
+        }
+        stq_le_p(g->data + start + i * sizeof(uint64_t), value);
+    }
+}
+
+/*
+ * Zero-copy segmented save for in-place incremental checkpoints.
+ * Streams ssd->saved_maps directly and computes the section CRC-32C by
+ * combining per-chunk CRCs without copying or re-hashing clean map chunks.
+ */
+bool ssd_persist_save_parts(struct ssd *ssd, uint64_t digest, int schema,
+                            GByteArray **hdr_out, const uint8_t **maps_out,
+                            size_t *maps_len_out, const uint8_t **dirty_out,
+                            size_t *dirty_unit_out, GByteArray **tail_out)
+{
+    uint64_t entries = (uint64_t)ssd->sp.tt_pgs * 2;
+    size_t maps_len = entries * sizeof(uint64_t);
+    uint32_t maps_crc = 0;
+    uint32_t crc;
+    GByteArray *hdr;
+    GByteArray *tail;
+
+    if (!ftlp_sync_maps(ssd, false, &maps_crc)) {
+        return false;
+    }
+    hdr = g_byte_array_new();
+    ftlp_save_hdr(ssd, hdr, digest, schema);
+    tail = g_byte_array_new();
+    ftlp_save_tail(ssd, tail, schema);
+    crc = ftlp_crc(hdr->data, hdr->len);
+    crc = ftlp_crc_combine(crc, maps_crc, maps_len);
+    crc = ftlp_crc_combine(crc, ftlp_crc(tail->data, tail->len), tail->len);
+    ftlp_put32(tail, crc);
+    assert(hdr->len + maps_len + tail->len <= ssd_persist_max_len(ssd));
+    *hdr_out = hdr;
+    *maps_out = ssd->saved_maps;
+    *maps_len_out = maps_len;
+    *dirty_out = ssd->map_dirty;
+    *dirty_unit_out = SSD_MAP_CHUNK_ENTRIES * sizeof(uint64_t);
+    *tail_out = tail;
+    return true;
+}
+
+void ssd_persist_finish_dirty(struct ssd *ssd, bool ok)
+{
+    uint64_t entries = (uint64_t)ssd->sp.tt_pgs * 2;
+    size_t chunks = DIV_ROUND_UP(entries, SSD_MAP_CHUNK_ENTRIES);
+
+    if (!ssd->map_dirty) {
+        return;
+    }
+    memset(ssd->map_dirty, ok ? 0 : 1, chunks);
+}
+
+/*
+ * The section of @ssd in @schema: 2, or 1 for a test of old files. The
+ * caller holds the workers paused with no request between fetch and the
+ * FTL, so no list is in motion.
+ */
+GByteArray *ssd_persist_save(struct ssd *ssd, uint64_t digest, int schema,
+                             bool incremental)
+{
+    GByteArray *g = g_byte_array_new();
+
+    ftlp_save_hdr(ssd, g, digest, schema);
+    ftlp_save_maps(ssd, g, incremental);
+    ftlp_save_tail(ssd, g, schema);
     ftlp_put32(g, ftlp_crc(g->data, g->len));
     assert(g->len <= ssd_persist_max_len(ssd));
     return g;
@@ -1081,16 +1250,28 @@ static void ftlp_cache_maps(struct ssd *ssd, const uint8_t *maps)
 
     g_clear_pointer(&ssd->map_dirty, g_free);
     g_clear_pointer(&ssd->saved_maps, g_free);
+    g_clear_pointer(&ssd->map_crc, g_free);
     ssd->saved_maps = g_try_malloc_n(entries, sizeof(uint64_t));
     if (!ssd->saved_maps) {
         return;
     }
     ssd->map_dirty = g_try_malloc0(chunks);
-    if (!ssd->map_dirty) {
+    ssd->map_crc = g_try_malloc_n(chunks, sizeof(uint32_t));
+    if (!ssd->map_dirty || !ssd->map_crc) {
+        g_clear_pointer(&ssd->map_dirty, g_free);
         g_clear_pointer(&ssd->saved_maps, g_free);
+        g_clear_pointer(&ssd->map_crc, g_free);
         return;
     }
     memcpy(ssd->saved_maps, maps, entries * sizeof(uint64_t));
+    for (size_t chunk = 0; chunk < chunks; chunk++) {
+        uint64_t first = chunk * SSD_MAP_CHUNK_ENTRIES;
+        uint64_t end = MIN(first + SSD_MAP_CHUNK_ENTRIES, entries);
+        size_t offset = first * sizeof(uint64_t);
+        size_t bytes = (end - first) * sizeof(uint64_t);
+
+        ssd->map_crc[chunk] = ftlp_crc(ssd->saved_maps + offset, bytes);
+    }
 }
 
 /*

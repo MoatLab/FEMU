@@ -22,7 +22,7 @@ Devices:
 
 ## `femu`: NVMe controller
 
-`-device femu` has 403 properties of its own and 5 QOM properties listed in [runtime-properties.md](runtime-properties.md).
+`-device femu` has 404 properties of its own and 5 QOM properties listed in [runtime-properties.md](runtime-properties.md).
 
 ### Mode, capacity and namespaces
 
@@ -146,12 +146,13 @@ Devices:
 | `telemetry_da4` | `bool` | `off` | report Data Area 4 in the telemetry logs (07h, 08h) when the host sets ETDAS in Host Behavior Support: one 512-byte counter block per namespace after the controller block; also the Maximum Created Data Area field of log 07h; not with FDP; off (default) |
 | `ocp` | `bool` | `off` | bbssd, CSD: report the OCP 2.7 SMART Extended (C0h) and Error Recovery (C1h) logs behind the OCP UUID; the FEMU C0h counters move to UUID index 2; not with a femu-subsys; off (default) keeps C0h as the FEMU counters |
 | `ocp_profile` | `str` | unset | with ocp=on: 13 letters, A or B, one per OCP 2.7 device profile setting DP-CFG-1 to DP-CFG-13; unset (default) is BAABABAAAABAB, the settings FEMU meets; B for DP-CFG-7 turns on Write Uncorrectable; A for DP-CFG-1, 4, 6, 11 or 13 is refused, and ocp needs lba_index 0 |
+| `nvme_spec_profile` | `str` | unset | NVMe Base specification version reported in VS and Identify Controller (VER); '2.3' (default, 0x00020300) or '2.4' (0x00020400); refused on OCSSD |
 | `lba_index` | `uint8` | `0` | LBA format the namespaces boot with, below nlbaf; ZNS needs a block size of 4 KiB or less |
 | `extended` | `uint8` | `0` | 1 boots with metadata interleaved with the data (extended LBAs); needs bit 0 of mc; 0 or 1 |
 | `meta` | `uint8` | `0` | Metadata bytes per logical block, NoSSD and bbssd only, not with FDP, dpc or dps; each format is then also offered with metadata |
 | `mc` | `uint8` | `0` | Metadata Capabilities bit mask: bit 0 interleaved (extended LBAs), bit 1 separate buffer; required when meta is set |
 | `pi` | `bool` | `off` | Offer end-to-end protection information types 1 to 3, in the last 8 bytes of metadata, when meta is at least 8 bytes, and allow Format and Create to select them; not with power_loss or cxl_ssd |
-| `pif` | `uint8` | `0` | with pi: the protection information guard; 0 (default) is the 16-bit CRC with 8-byte tuples, 2 the 64-bit CRC with 16-byte tuples and 48-bit reference tags (CTRATT.ELBAS, CNS 05h); 2 needs meta of 16 or more, and Copy is refused on those namespaces |
+| `pif` | `uint8` | `0` | with pi: the protection information guard; 0 (default) is the 16-bit CRC with 8-byte tuples, 1 is the 32-bit CRC-32C with 16-byte tuples, 2 is the 64-bit CRC with 16-byte tuples and 48-bit reference tags (CTRATT.ELBAS, CNS 05h); 1 and 2 need meta of 16 or more, and Copy is refused on those namespaces |
 | `dpc` | `uint8` | `0` | Data Protection Capabilities reported in Identify Namespace when pi is off; must be 0 with meta, and bit 3 (first 8 bytes) is refused except on OCSSD |
 | `dps` | `uint8` | `0` | Data Protection Type Settings reported in Identify Namespace; a non-zero value needs 8 bytes of metadata, which meta refuses, so leave it 0 and use pi |
 | `ms` | `uint8` | `16` | No effect, kept for compatibility; meta sets the metadata size. A value other than the default warns at realize |

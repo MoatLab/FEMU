@@ -1903,6 +1903,7 @@ static int cxl_ftl_setup(NotifierWithReturn *notify, MigrationEvent *event,
 {
     FemuCxlSsd *dev = container_of(notify, FemuCxlSsd, ftl_setup);
     FemuCxlMedia *s = &dev->media;
+    uint8_t *ram = memory_region_get_ram_ptr(&dev->ftl_ram);
     g_autoptr(GByteArray) image = NULL;
 
     if (event->type != MIG_EVENT_SETUP) {
@@ -1914,9 +1915,40 @@ static int cxl_ftl_setup(NotifierWithReturn *notify, MigrationEvent *event,
             return 0;
         }
         QEMU_LOCK_GUARD(&s->lock);
+        if (s->ftl_precopy) {
+            g_autoptr(GByteArray) hdr = NULL;
+            g_autoptr(GByteArray) tail = NULL;
+            const uint8_t *maps = NULL;
+            const uint8_t *dirty = NULL;
+            size_t maps_len = 0;
+            size_t dirty_unit = 0;
+
+            if (ssd_persist_save_parts(s->ns.ssd, 0, 2, &hdr, &maps, &maps_len,
+                                       &dirty, &dirty_unit, &tail)) {
+                size_t chunks = DIV_ROUND_UP(maps_len, dirty_unit);
+
+                memcpy(ram, hdr->data, hdr->len);
+                memory_region_set_dirty(&dev->ftl_ram, 0, hdr->len);
+                for (size_t c = 0; c < chunks; c++) {
+                    size_t off = c * dirty_unit;
+                    size_t len = MIN(dirty_unit, maps_len - off);
+
+                    if (!dirty || dirty[c]) {
+                        memcpy(ram + hdr->len + off, maps + off, len);
+                        memory_region_set_dirty(&dev->ftl_ram,
+                                                hdr->len + off, len);
+                    }
+                }
+                memcpy(ram + hdr->len + maps_len, tail->data, tail->len);
+                memory_region_set_dirty(&dev->ftl_ram, hdr->len + maps_len,
+                                        tail->len);
+                ssd_persist_finish_dirty(s->ns.ssd, true);
+                return 0;
+            }
+        }
         image = ssd_persist_save(s->ns.ssd, 0, 2, s->ftl_precopy);
     }
-    memcpy(memory_region_get_ram_ptr(&dev->ftl_ram), image->data, image->len);
+    memcpy(ram, image->data, image->len);
     memory_region_set_dirty(&dev->ftl_ram, 0, image->len);
     return 0;
 }

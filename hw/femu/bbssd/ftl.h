@@ -700,6 +700,7 @@ struct ssd {
     /* Encoded checkpoint maps and one dirty byte per 4 KiB of entries. */
     uint8_t *saved_maps;
     uint8_t *map_dirty;
+    uint32_t *map_crc;
     struct ppa *maptbl; /* page level mapping table */
     uint64_t *rmap;     /* reverse mapptbl, assume it's stored in OOB */
     /* the page states of all blocks; each blk->pg is a slice of it */

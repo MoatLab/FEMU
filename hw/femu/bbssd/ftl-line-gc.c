@@ -2608,11 +2608,20 @@ static bool reclaim_line_copyback(struct ssd *ssd, struct line *victim)
 {
     struct ssdparams *spp = &ssd->sp;
     int *next = ssd->copyback_next;
+    g_autofree int *pnext = NULL;
     uint64_t tag = victim->stream_tag;
     int seq = 0;
 
     ftl_assert(ssd->copyback_slots == spp->blks_per_line);
-    memset(next, 0, ssd->copyback_slots * sizeof(*next));
+    if (spp->onfi_cb_parity) {
+        pnext = g_new(int, spp->blks_per_line * 2);
+        for (int i = 0; i < spp->blks_per_line; i++) {
+            pnext[i * 2] = 0;
+            pnext[i * 2 + 1] = 1;
+        }
+    } else {
+        memset(next, 0, ssd->copyback_slots * sizeof(*next));
+    }
     while (victim->vpc) {
         struct write_pointer *stream_wp;
         struct ppa dst = gc_dest_page(ssd, tag, &stream_wp);
@@ -2632,7 +2641,18 @@ static bool reclaim_line_copyback(struct ssd *ssd, struct line *victim)
         src.g.ch = dst.g.ch;
         src.g.lun = dst.g.lun;
         src.g.pl = dst.g.pl;
-        if (next[pos] < spp->pgs_per_blk) {
+        if (pnext) {
+            int *cur = &pnext[pos * 2 + (dst.g.pg & 1)];
+
+            while (*cur < spp->pgs_per_blk) {
+                src.g.pg = *cur;
+                *cur += 2;
+                if (get_pg(ssd, &src)->status == PG_VALID) {
+                    found = true;
+                    break;
+                }
+            }
+        } else if (next[pos] < spp->pgs_per_blk) {
             src.g.pg = next[pos];
             found = gc_seek_valid(ssd, &src, spp->pgs_per_blk, &next[pos]);
             next[pos] += found;

@@ -3142,12 +3142,12 @@ static void ssd_reset_maptbl(struct ssd *ssd)
         }
         if (ssd->maptbl[i].ppa) {
             ssd_map_store(ssd, false, i, 0);
-            rcache_invalidate(ssd, i);
         }
         if (ssd->rmap[i]) {
             ssd_map_store(ssd, true, i, 0);
         }
     }
+    rcache_drop_all(ssd);
     if (ssd->fdp_written) {
         bitmap_zero(ssd->fdp_written, ssd->fdp_written_bits);
     }

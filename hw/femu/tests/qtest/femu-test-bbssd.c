@@ -2134,11 +2134,11 @@ void femu_test_gc_copyback(void *obj, void *data,
     } else if (!strcmp(mode, "parity")) {
         /*
          * A parameter page without odd to even copyback (bytes 6-7 bit 4):
-         * a move between pages of other parity goes off the die, and the
-         * extra page above puts every move there.
+         * parity-split copyback cursors pair even sources with even
+         * destinations and odd with odd, so all 64 moves stay on the die.
          */
         g_assert_cmpuint(gc, ==, 64);
-        g_assert_cmpuint(cb, ==, 0);
+        g_assert_cmpuint(cb, ==, 64);
     } else {
         g_assert_cmpuint(gc, ==, 32);
         g_assert_cmpuint(cb, ==, 8);
@@ -14717,7 +14717,9 @@ void femu_test_ocp(void *obj, void *data, QGuestAllocator *alloc)
                     NVME_SUCCESS);
     for (int lid = 0; lid < 256; lid++) {
         uint32_t want = lid == 0 || lid == 0xc0 || lid == 0xc1 ||
-                        lid == 0xc3 || lid == 0xc4 || lid == 0xc6;
+                        lid == 0xc2 || lid == 0xc3 || lid == 0xc4 ||
+                        lid == 0xc5 || lid == 0xc6 || lid == 0xc7 ||
+                        lid == 0xc9;
 
         g_assert_cmphex(qtest_readl(qts, buf + 4 * lid), ==, want);
     }

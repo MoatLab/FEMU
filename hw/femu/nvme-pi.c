@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
-/* Protection information, 16-bit and 64-bit guard, after hw/nvme/dif.c. */
+/* Protection information (16, 32, and 64-bit guard), after hw/nvme/dif.c. */
 #include "nvme-pi.h"
+#include "qemu/crc32c.h"
 
 /* from Linux kernel (crypto/crct10dif_common.c) */
 static const uint16_t crc16_t10dif_table[256] = {
@@ -188,7 +189,7 @@ static uint64_t femu_pi_crc64(uint64_t crc, const uint8_t *buf, size_t len)
     return crc ^ ~0ULL;
 }
 
-/* the guard of one block: CRC16 T10-DIF, or CRC64-NVMe (8 bytes, BE) */
+/* the guard of one block: CRC16 T10-DIF, CRC32C (4 B), or CRC64-NVMe (8 B) */
 static uint64_t femu_pi_guard(NvmeNamespace *ns, const uint8_t *data,
                               size_t ds, const uint8_t *meta, size_t off)
 {
@@ -196,6 +197,14 @@ static uint64_t femu_pi_guard(NvmeNamespace *ns, const uint8_t *data,
         uint64_t crc = femu_pi_crc64(~0ULL, data, ds);
 
         return off ? femu_pi_crc64(~crc, meta, off) : crc;
+    }
+    if (femu_pi_32(ns)) {
+        uint32_t crc = crc32c(0xffffffffU, data, ds) ^ 0xffffffffU;
+
+        if (off) {
+            crc = crc32c(crc, meta, off) ^ 0xffffffffU;
+        }
+        return crc ^ 0xffffffffU;
     }
     return femu_pi_crc(femu_pi_crc(0, data, ds), meta, off);
 }
@@ -208,6 +217,11 @@ static void femu_pi_get(NvmeNamespace *ns, const uint8_t *pi, uint64_t *guard,
         *guard = ldq_be_p(pi);
         *app = lduw_be_p(pi + 8);
         /* ldl_be_p() is signed: keep the tag from widening its sign */
+        *ref = (uint64_t)lduw_be_p(pi + 10) << 32 |
+               (uint32_t)ldl_be_p(pi + 12);
+    } else if (femu_pi_32(ns)) {
+        *guard = (uint32_t)ldl_be_p(pi);
+        *app = lduw_be_p(pi + 4);
         *ref = (uint64_t)lduw_be_p(pi + 10) << 32 |
                (uint32_t)ldl_be_p(pi + 12);
     } else {
@@ -225,6 +239,12 @@ static void femu_pi_put(NvmeNamespace *ns, uint8_t *pi, uint64_t guard,
         stw_be_p(pi + 8, app);
         stw_be_p(pi + 10, ref >> 32);
         stl_be_p(pi + 12, ref);
+    } else if (femu_pi_32(ns)) {
+        stl_be_p(pi, (uint32_t)guard);
+        stw_be_p(pi + 4, app);
+        stl_be_p(pi + 6, 0);
+        stw_be_p(pi + 10, ref >> 32);
+        stl_be_p(pi + 12, ref);
     } else {
         stw_be_p(pi, guard);
         stw_be_p(pi + 2, app);
@@ -232,10 +252,10 @@ static void femu_pi_put(NvmeNamespace *ns, uint8_t *pi, uint64_t guard,
     }
 }
 
-/* the reference tag field's mask: 32 bits, or 48 with the 64-bit guard */
+/* the reference tag field's mask: 32 bits, or 48 with 16-byte PI tuples */
 static uint64_t femu_pi_ref_mask(NvmeNamespace *ns)
 {
-    return femu_pi_64(ns) ? 0xffffffffffffULL : 0xffffffffULL;
+    return femu_pi_ext(ns) ? 0xffffffffffffULL : 0xffffffffULL;
 }
 
 uint16_t femu_pi_check_ref(NvmeNamespace *ns, uint16_t control,
@@ -313,7 +333,8 @@ void femu_pi_snapshot(NvmeNamespace *ns, uint64_t slba, uint32_t nlb,
     for (i = 0; i < nlb; i++) {
         if (!test_bit(slba + i, ns->util)) {
             uint8_t *pi = meta + i * ms + off;
-            uint64_t guard = femu_pi_64(ns) ? ~0ULL : 0xffff;
+            uint64_t guard = femu_pi_64(ns) ? ~0ULL :
+                             (femu_pi_32(ns) ? 0xffffffffU : 0xffff);
 
             if (ns->id_ns.dlfeat & (1 << 4)) {
                 guard = femu_pi_guard(ns, data + (size_t)i * ds, ds,
@@ -580,7 +601,7 @@ uint16_t femu_pi_copy_compatible(NvmeNamespace *src, NvmeNamespace *dst,
         return NVME_NS_INCOMPATIBLE | NVME_DNR;
     }
     /* the 64-bit guard needs descriptor formats 1h or 3h, not offered */
-    if ((spi && femu_pi_64(src)) || (dpi && femu_pi_64(dst))) {
+    if ((spi && femu_pi_ext(src)) || (dpi && femu_pi_ext(dst))) {
         return NVME_INVALID_FIELD | NVME_DNR;
     }
     if (spi && dpi &&

@@ -124,19 +124,98 @@ show(0)
 </script>"""
 
 
+def chrome_trace(devices):
+    """Export phase windows as Perfetto / Chrome Trace Event JSON."""
+    events = []
+    for d in devices:
+        pid = d["device"]
+        for w in d["windows"]:
+            ts_us = w["offset_ns"] / 1000.0
+            dur_us = w["duration_ns"] / 1000.0
+            if w["phase"] != "idle":
+                events.append({
+                    "name": w["phase"],
+                    "cat": "femu.phase",
+                    "ph": "X",
+                    "ts": ts_us,
+                    "dur": dur_us,
+                    "pid": pid,
+                    "tid": 1,
+                    "args": {
+                        "busy": round(w["busy"], 4),
+                        "mean_depth": round(w["mean_depth"], 4),
+                        "peak_depth": w["peak_depth"],
+                        "commands": w["commands"],
+                        "errors": w["errors"],
+                        "p99_ns": w["p99_ns"],
+                    },
+                })
+            events.append({
+                "name": "queue_depth",
+                "cat": "femu.depth",
+                "ph": "C",
+                "ts": ts_us,
+                "pid": pid,
+                "args": {
+                    "mean": round(w["mean_depth"], 4),
+                    "peak": w["peak_depth"],
+                },
+            })
+    return {"traceEvents": events}
+
+
+def self_test():
+    """Run deterministic checks on phase windows and Chrome Trace export."""
+    class Row:
+        def __init__(self, op, t_sub, t_cqe, status=0):
+            self.opcode = op
+            self.t_submit = t_sub
+            self.t_cqe = t_cqe
+            self.status = status
+
+    rows = [
+        Row(2, 1000, 3000),
+        Row(2, 2000, 4000),
+        Row(1, 5000, 7000, status=1),
+    ]
+    wins = list(windows(rows, 1000, 9000, 4000))
+    assert len(wins) == 2
+    assert wins[0]["phase"] == "read"
+    assert wins[0]["peak_depth"] == 2
+    assert wins[1]["phase"] == "write"
+    assert wins[1]["errors"] == 1
+    tr = chrome_trace([{"device": 1, "origin_ns": 1000, "windows": wins}])
+    assert len(tr["traceEvents"]) == 4
+    assert tr["traceEvents"][0]["ph"] == "X"
+    assert tr["traceEvents"][0]["name"] == "read"
+    assert tr["traceEvents"][1]["ph"] == "C"
+    print("femu-phases: self-test passed")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("traces", type=Path, nargs="+")
+    parser.add_argument("traces", type=Path, nargs="*")
     parser.add_argument("--window-ns", type=int, default=1000000)
     parser.add_argument("--align-start", action="store_true")
     parser.add_argument("--html", type=Path)
+    parser.add_argument("--chrome-trace", type=Path)
+    parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
+    if args.self_test:
+        self_test()
+        raise SystemExit(0)
+    if not args.traces:
+        parser.error("provide one or more trace files, or pass --self-test")
     try:
         data = compare(args.traces, args.window_ns, args.align_start)
         if args.html:
             with args.html.open("x", encoding="utf-8") as stream:
                 for line in dashboard(data, args.window_ns):
                     print(line, file=stream)
+        if args.chrome_trace:
+            with args.chrome_trace.open("x", encoding="utf-8") as stream:
+                json.dump(chrome_trace(data), stream, indent=2)
+                stream.write("\n")
         print(json.dumps(data, indent=2))
     except (OSError, ValueError) as exc:
         parser.error(str(exc))

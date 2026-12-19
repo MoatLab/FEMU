@@ -236,11 +236,25 @@ static bool write_generation(int fd, GArray *segs, FemuCheckpoint *old,
             size_t take = MIN(part->len - used, len - done);
 
             if (take == len) {
-                /* The header shifts chunks across two dirty units. */
+                /*
+                 * Check every dirty unit overlapped by this chunk. A segment
+                 * may use a finer unit (e.g. 4 KiB FTL map chunks) than
+                 * CP_CHUNK (64 KiB).
+                 */
                 if (old && part->dirty && off + len <= old->size &&
                     ldl_le_p(old->map + i + 12) == len) {
-                    clean = !part->dirty[used / CP_CHUNK] &&
-                            !part->dirty[(used + len - 1) / CP_CHUNK];
+                    size_t unit = part->dirty_unit ? part->dirty_unit :
+                                  CP_CHUNK;
+                    size_t d0 = used / unit;
+                    size_t d1 = (used + len - 1) / unit;
+
+                    clean = true;
+                    for (size_t d = d0; d <= d1; d++) {
+                        if (part->dirty[d]) {
+                            clean = false;
+                            break;
+                        }
+                    }
                 }
                 data = (const uint8_t *)part->p + used;
             } else if (take) {
@@ -261,24 +275,28 @@ static bool write_generation(int fd, GArray *segs, FemuCheckpoint *old,
         if (buffer_is_zero(data, len)) {
             continue;
         }
-        if (old && off < old->size && ldq_le_p(old->map + i) &&
-            ldl_le_p(old->map + i + 12) == len) {
-            if (!read_at(fd, prior, len, ldq_le_p(old->map + i))) {
-                error_setg(errp, "persist_file: cannot compare old chunk");
-                return false;
+        {
+            uint32_t c = crc32(0, data, len);
+
+            if (old && off < old->size && ldq_le_p(old->map + i) &&
+                ldl_le_p(old->map + i + 12) == len &&
+                (uint32_t)ldl_le_p(old->map + i + 8) == c) {
+                if (!read_at(fd, prior, len, ldq_le_p(old->map + i))) {
+                    error_setg(errp, "persist_file: cannot compare old chunk");
+                    return false;
+                }
+                if (!memcmp(prior, data, len)) {
+                    memcpy(entry, old->map + i, CP_ENTRY);
+                    continue;
+                }
             }
-            if (!memcmp(prior, data, len) &&
-                crc32(0, prior, len) == (uint32_t)ldl_le_p(old->map + i + 8)) {
-                memcpy(entry, old->map + i, CP_ENTRY);
-                continue;
+            if (qemu_write_full(fd, data, len) != len) {
+                goto failed;
             }
+            stq_le_p(entry, pos);
+            stl_le_p(entry + 8, c);
+            pos += len;
         }
-        if (qemu_write_full(fd, data, len) != len) {
-            goto failed;
-        }
-        stq_le_p(entry, pos);
-        stl_le_p(entry + 8, crc32(0, data, len));
-        pos += len;
     }
     if (old && old->size == size && !memcmp(map, old->map, bytes)) {
         return true;

@@ -274,6 +274,42 @@ static void test_value_bounds(void)
     }
 }
 
+static void test_v2_schema(void)
+{
+    NandProfile p;
+    const char *v2 =
+        "femu_nand_profile = 2\n"
+        "name = tlc-v2\n"
+        "nand_type = tlc\n"
+        "read_ns = 40000\n"
+        "program_ns = 200000\n"
+        "erase_ns = 2000000\n"
+        "cmd_addr_ns = 0\n"
+        "xfer_ns = 0\n"
+        "status_ns = 0\n"
+        "read_ns_lower = 30000\n"
+        "read_ns_center = 45000\n"
+        "read_ns_upper = 60000\n"
+        "program_ns_lower = 150000\n"
+        "program_ns_upper = 260000\n"
+        "onfi_mode = 26\n"
+        "pe_cycles_rated = 3000\n";
+    g_autofree char *v1_bad = np_file("", "onfi_mode = 10\n");
+
+    g_assert_null(np_parse(v2, &p));
+    g_assert_cmpint(p.version, ==, 2);
+    g_assert_true(p.has_page_lat);
+    g_assert_cmpint(p.read_page_ns[0], ==, 30000);
+    g_assert_cmpint(p.read_page_ns[1], ==, 45000);
+    g_assert_cmpint(p.read_page_ns[2], ==, 60000);
+    g_assert_cmpint(p.read_page_ns[3], ==, 0);
+    g_assert_cmpint(p.prog_page_ns[0], ==, 150000);
+    g_assert_cmpint(p.prog_page_ns[2], ==, 260000);
+    g_assert_cmpint(p.onfi_mode, ==, 26);
+    g_assert_cmpint(p.pe_cycles_rated, ==, 3000);
+    np_refused(v1_bad, "requires femu_nand_profile = 2");
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -285,5 +321,6 @@ int main(int argc, char **argv)
     g_test_add_func("/femu/nand-profile/value-text", test_value_text);
     g_test_add_func("/femu/nand-profile/value-bounds", test_value_bounds);
     g_test_add_func("/femu/nand-profile/each-bound", test_each_bound);
+    g_test_add_func("/femu/nand-profile/v2-schema", test_v2_schema);
     return g_test_run();
 }

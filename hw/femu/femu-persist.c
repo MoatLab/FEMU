@@ -390,7 +390,7 @@ static void persist_tcg_segs(FemuCtrl *n, GArray *segs)
  * backend and the bitmaps go to the buffers in @pre (backend, then util
  * and uncorrectable of each namespace), so the list holds no live state.
  */
-static GArray *persist_segs(FemuCtrl *n, void **pre)
+static GArray *persist_segs(FemuCtrl *n, void **pre, bool in_place)
 {
     uint8_t *meta = persist_meta(n, PERSIST_V_FTL,
                                  PERSIST_F_LSI |
@@ -431,13 +431,37 @@ static GArray *persist_segs(FemuCtrl *n, void **pre)
     for (uint32_t i = 0; n->persist_ftl && i < n->num_namespaces; i++) {
         NvmeNamespace *ns = &n->namespaces[i];
         int schema = n->test_persist_schema == 1 ? 1 : 2;
+        uint64_t digest = persist_digest(n, schema == 2);
         GByteArray *sec;
 
         if (!persist_ftl_ns(ns)) {
             continue;
         }
-        sec = ssd_persist_save(ns->ssd, persist_digest(n, schema == 2),
-                               schema, n->persist_incremental);
+        if (in_place) {
+            GByteArray *hdr = NULL;
+            GByteArray *tail = NULL;
+            const uint8_t *maps = NULL;
+            const uint8_t *dirty = NULL;
+            size_t maps_len = 0;
+            size_t dirty_unit = 0;
+
+            if (ssd_persist_save_parts(ns->ssd, digest, schema, &hdr, &maps,
+                                       &maps_len, &dirty, &dirty_unit, &tail)) {
+                PersistSeg *mseg;
+
+                persist_seg_len(segs, hdr->len + maps_len + tail->len);
+                persist_seg(segs, hdr->data, hdr->len, NULL, hdr);
+                persist_seg(segs, maps, maps_len, NULL, NULL);
+                mseg = &g_array_index(segs, PersistSeg, segs->len - 1);
+                mseg->dirty = dirty;
+                mseg->dirty_unit = dirty_unit;
+                mseg->baseline = &n->mbe->checkpoint;
+                persist_seg(segs, tail->data, tail->len, NULL, tail);
+                continue;
+            }
+        }
+        sec = ssd_persist_save(ns->ssd, digest, schema,
+                               n->persist_incremental);
         persist_seg_len(segs, sec->len);
         persist_seg(segs, sec->data, sec->len, NULL, sec);
     }
@@ -527,11 +551,13 @@ static bool persist_save_to(FemuCtrl *n, const char *path, Error **errp)
     GArray *segs;
     bool ok;
 
+    bool in_place = n->persist_incremental && !strcmp(n->persist_path, path);
+
     if (!persist_torn_check(n, errp)) {
         return false;
     }
-    segs = persist_segs(n, NULL);
-    if (n->persist_incremental && !strcmp(n->persist_path, path)) {
+    segs = persist_segs(n, NULL, in_place);
+    if (in_place) {
         SsdDramBackend *b = n->mbe;
         PersistSeg *media = &g_array_index(segs, PersistSeg, 1);
         size_t count = DIV_ROUND_UP(b->size, FEMU_DIRTY_UNIT);
@@ -547,8 +573,22 @@ static bool persist_save_to(FemuCtrl *n, const char *path, Error **errp)
             } else {
                 memset(b->dirty, 0, count);
             }
+            for (uint32_t i = 0; n->persist_ftl && i < n->num_namespaces; i++) {
+                NvmeNamespace *ns = &n->namespaces[i];
+
+                if (persist_ftl_ns(ns)) {
+                    ssd_persist_finish_dirty(ns->ssd, true);
+                }
+            }
         } else {
             g_clear_pointer(&b->dirty, g_free);
+            for (uint32_t i = 0; n->persist_ftl && i < n->num_namespaces; i++) {
+                NvmeNamespace *ns = &n->namespaces[i];
+
+                if (persist_ftl_ns(ns)) {
+                    ssd_persist_finish_dirty(ns->ssd, false);
+                }
+            }
         }
     } else {
         ok = persist_write_file(path, segs, false, errp);
@@ -1561,7 +1601,7 @@ static bool persist_job_start(FemuCtrl *n, char *path, int lock_fd,
     }
     job = g_new0(FemuSaveJob, 1);
     /* the list owns the buffers now */
-    job->segs = persist_segs(n, pre);
+    job->segs = persist_segs(n, pre, false);
     nvme_resume_pollers(n, resume);
     job->n = n;
     job->path = path;

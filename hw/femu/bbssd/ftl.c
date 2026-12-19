@@ -2055,6 +2055,7 @@ void ssd_free(struct ssd *ssd)
     ssd->rmap = NULL;
     g_clear_pointer(&ssd->map_dirty, g_free);
     g_clear_pointer(&ssd->saved_maps, g_free);
+    g_clear_pointer(&ssd->map_crc, g_free);
     ssd_release_lazy(ssd, FEMU_MEM_MAPPING, ssd->maptbl, spp->tt_pgs,
                      sizeof(struct ppa));
     ssd->maptbl = NULL;

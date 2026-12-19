@@ -40,7 +40,7 @@ UNIT_TESTS += test-femu-cxl-cache test-femu-pqueue test-femu-ftl-index \
               test-femu-opal test-femu-hpke test-femu-kmip \
               test-femu-tier-math test-femu-rber-math \
               test-femu-precon-math test-femu-nand-profile \
-              test-femu-ext-ops
+              test-femu-ext-ops test-femu-checkpoint-chunks
 endif
 
 test-femu-nand-media: $(TEST_SRC) nand-media.o ../nand/nand-media.h
@@ -128,6 +128,11 @@ test-femu-nand-profile: unit/test-nand-profile.c ../nand/nand-profile.c \
 	$(CC) $(CFLAGS_GLIB_TEST) $(GLIB_INCLUDES) -o $@ \
 	    unit/test-nand-profile.c ../nand/nand-profile.c $(GLIB_LIBS)
 
+test-femu-checkpoint-chunks: unit/test-checkpoint-chunks.c \
+                             ../femu-checkpoint.c ../femu-checkpoint.h
+	$(CC) $(CFLAGS_GLIB_TEST) $(GLIB_INCLUDES) -DFEMU_UNIT_STANDALONE \
+	    -o $@ unit/test-checkpoint-chunks.c $(GLIB_LIBS) -lz
+
 test-femu-ext-ops: unit/test-ext-ops.c ../femu-ext-ops.c ../femu-ext-ops.h \
                    ../bbssd/ftl-ops.c ../bbssd/ftl-ops.h
 	$(CC) $(CFLAGS_GLIB_TEST) $(GLIB_INCLUDES) -o $@ \
@@ -185,6 +190,7 @@ clean:
 	      test-femu-hpke test-femu-kmip test-femu-tier-math \
 	      test-femu-rber-math test-femu-precon-math \
 	      test-femu-nand-profile test-femu-ext-ops \
+	      test-femu-checkpoint-chunks \
 	      nand-media.o onfi.o aes.o
 
 .PHONY: check check-docs check-tools clean

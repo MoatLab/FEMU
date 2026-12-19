@@ -620,9 +620,14 @@ static const FemuPropDesc femu_ctrl_descs[] = {
       "PM capability" },
     { "pif",
       "with pi: the protection information guard; 0 (default) is the "
-      "16-bit CRC with 8-byte tuples, 2 the 64-bit CRC with 16-byte "
-      "tuples and 48-bit reference tags (CTRATT.ELBAS, CNS 05h); 2 needs "
-      "meta of 16 or more, and Copy is refused on those namespaces" },
+      "16-bit CRC with 8-byte tuples, 1 is the 32-bit CRC-32C with 16-byte "
+      "tuples, 2 is the 64-bit CRC with 16-byte tuples and 48-bit reference "
+      "tags (CTRATT.ELBAS, CNS 05h); 1 and 2 need meta of 16 or more, and "
+      "Copy is refused on those namespaces" },
+    { "nvme_spec_profile",
+      "NVMe Base specification version reported in VS and Identify Controller "
+      "(VER); '2.3' (default, 0x00020300) or '2.4' (0x00020400); refused on "
+      "OCSSD" },
     { "dpc",
       "Data Protection Capabilities reported in Identify Namespace when pi "
       "is off; must be 0 with meta, and bit 3 (first 8 bytes) is refused "

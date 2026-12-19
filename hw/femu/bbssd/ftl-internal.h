@@ -839,6 +839,7 @@ bool rcache_init(struct ssd *ssd, uint32_t read_cache_mb,
 uint64_t rcache_touch(struct ssd *ssd, uint64_t lpn);
 void rcache_reserve_write(struct ssd *ssd, uint64_t lpn);
 void rcache_invalidate(struct ssd *ssd, uint64_t lpn);
+void rcache_drop_all(struct ssd *ssd);
 
 /* Flexible Data Placement (hw/femu/bbssd/ftl-fdp.c) */
 void ssd_init_fdp_params(struct ssdparams *spp, FemuCtrl *n);

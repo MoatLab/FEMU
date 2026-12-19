@@ -85,4 +85,27 @@ static inline double rber_unit(uint64_t v)
     return (double)(v >> 11) * 0x1.0p-53;
 }
 
+/*
+ * JEDEC Arrhenius thermal acceleration factor exp((Ea / kB) * (1/Tref - 1/T))
+ * clamped to [0.01, 1000.0] so extreme temperatures stay finite.
+ */
+static inline double rber_arrhenius_factor(double temp_k, double ref_k,
+                                           double ea_ev)
+{
+    const double kb_ev = 0.00008617333262;
+    double exponent;
+
+    if (temp_k <= 0.0 || ref_k <= 0.0 || ea_ev <= 0.0) {
+        return 1.0;
+    }
+    exponent = (ea_ev / kb_ev) * (1.0 / ref_k - 1.0 / temp_k);
+    if (exponent > 6.907755278982137) {
+        return 1000.0;
+    }
+    if (exponent < -4.605170185988091) {
+        return 0.01;
+    }
+    return exp(exponent);
+}
+
 #endif

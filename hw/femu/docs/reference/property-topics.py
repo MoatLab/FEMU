@@ -118,6 +118,7 @@ DEVICES = [
                     "nlbaf", "atomic_write_lbas", "awupf_lbas",
                     "perf_hints", "hmb_mb", "hmb_ns", "crypto_mbps",
                     "telemetry_da4", "ocp", "ocp_profile",
+                    "nvme_spec_profile",
                     "lba_index", "extended", "meta", "mc", "pi", "pif",
                     "dpc", "dps", "ms", "ms_max", "dlfeat",
                 ],

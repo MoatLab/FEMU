@@ -10,12 +10,20 @@
 
 enum {
     K_VERSION, K_NAME, K_TYPE, K_READ, K_PROGRAM, K_ERASE, K_CMD, K_XFER,
-    K_STATUS, K_NR,
+    K_STATUS, K_REQ_NR,
+    /* Version 2 optional keys */
+    K_RD_LOWER = K_REQ_NR, K_RD_CENTER, K_RD_UPPER, K_RD_TOP,
+    K_PG_LOWER, K_PG_CENTER, K_PG_UPPER, K_PG_TOP,
+    K_ONFI_MODE, K_PE_RATED,
+    K_NR,
 };
 
 static const char *const nand_profile_keys[K_NR] = {
     "femu_nand_profile", "name", "nand_type", "read_ns", "program_ns",
     "erase_ns", "cmd_addr_ns", "xfer_ns", "status_ns",
+    "read_ns_lower", "read_ns_center", "read_ns_upper", "read_ns_top",
+    "program_ns_lower", "program_ns_center", "program_ns_upper",
+    "program_ns_top", "onfi_mode", "pe_cycles_rated",
 };
 
 /* a decimal value from @lo to @hi, nothing after it */
@@ -136,6 +144,7 @@ bool nand_profile_parse(const char *path, const char *buf, NandProfile *p,
     bool first = true;
 
     memset(p, 0, sizeof(*p));
+    p->onfi_mode = -1;
     for (int ln = 0; lines[ln]; ln++) {
         char *line = lines[ln];
         char *eq, *key, *val;
@@ -188,16 +197,25 @@ bool nand_profile_parse(const char *path, const char *buf, NandProfile *p,
                                    key);
             return false;
         }
+        if (k >= K_REQ_NR && p->version < 2) {
+            *err = g_strdup_printf("%s:%d: key '%s' requires "
+                                   "femu_nand_profile = 2", path, ln + 1, key);
+            return false;
+        }
         seen[k] = true;
-        if (k >= K_TYPE) {
+        if (k >= K_TYPE && k < K_REQ_NR) {
             p->val[k - K_TYPE].line = ln + 1;
         }
 
         switch (k) {
         case K_VERSION:
-            if (strcmp(val, "1")) {
+            if (!strcmp(val, "1")) {
+                p->version = 1;
+            } else if (!strcmp(val, "2")) {
+                p->version = 2;
+            } else {
                 *err = g_strdup_printf("%s:%d: version '%s' is not supported; "
-                                       "this FEMU reads version 1", path,
+                                       "this FEMU reads version 1 or 2", path,
                                        ln + 1, val);
                 return false;
             }
@@ -219,13 +237,30 @@ bool nand_profile_parse(const char *path, const char *buf, NandProfile *p,
                 return false;
             }
             break;
-        default:
+        case K_ONFI_MODE:
+            if (!nand_profile_num(val, 0, 26, &num)) {
+                *err = g_strdup_printf("%s:%d: onfi_mode must be 0 to 26",
+                                       path, ln + 1);
+                return false;
+            }
+            p->onfi_mode = (int)num;
+            break;
+        case K_PE_RATED:
+            if (!nand_profile_num(val, 1, INT32_MAX, &num)) {
+                *err = g_strdup_printf("%s:%d: pe_cycles_rated must be 1 to "
+                                       "%d", path, ln + 1, INT32_MAX);
+                return false;
+            }
+            p->pe_cycles_rated = num;
+            break;
+        default: {
+            int64_t lo = (k <= K_ERASE || k >= K_REQ_NR) ? 1 : 0;
+
             /* array times are at least 1 ns; bus phases may be 0 */
-            if (!nand_profile_num(val, k <= K_ERASE ? 1 : 0, INT32_MAX,
-                                  &num)) {
+            if (!nand_profile_num(val, lo, INT32_MAX, &num)) {
                 *err = g_strdup_printf("%s:%d: %s must be a whole number of "
-                                       "ns from %d to %d", path, ln + 1, key,
-                                       k <= K_ERASE ? 1 : 0, INT32_MAX);
+                                       "ns from %" PRId64 " to %d", path,
+                                       ln + 1, key, lo, INT32_MAX);
                 return false;
             }
             switch (k) {
@@ -244,14 +279,26 @@ bool nand_profile_parse(const char *path, const char *buf, NandProfile *p,
             case K_XFER:
                 p->xfer_ns = num;
                 break;
-            default:
+            case K_STATUS:
                 p->status_ns = num;
+                break;
+            case K_RD_LOWER:
+            case K_RD_CENTER:
+            case K_RD_UPPER:
+            case K_RD_TOP:
+                p->read_page_ns[k - K_RD_LOWER] = num;
+                p->has_page_lat = true;
+                break;
+            default:
+                p->prog_page_ns[k - K_PG_LOWER] = num;
+                p->has_page_lat = true;
                 break;
             }
             break;
         }
+        }
     }
-    for (int k = 0; k < K_NR; k++) {
+    for (int k = 0; k < K_REQ_NR; k++) {
         if (!seen[k]) {
             *err = g_strdup_printf("%s: missing key '%s' at end of file", path,
                                    nand_profile_keys[k]);

@@ -3826,6 +3826,134 @@ void femu_test_pi64(void *obj, void *data, QGuestAllocator *alloc)
     guest_free(alloc, dbuf);
 }
 
+/*
+ * 32-bit CRC-32C guard protection information (pif=1, NVM 1.2 PIF 01b):
+ * CTRATT.ELBAS, CNS 05h ELBAF PIF=1 and PIC=0x03, PRACT write generates
+ * 16-byte tuples (CRC-32C guard, app tag, 48-bit ref tag), checked read
+ * passes, and corrupted guard or ref tag fails.
+ */
+void femu_test_pi32(void *obj, void *data, QGuestAllocator *alloc)
+{
+    QFemu *femu = obj;
+    QTestState *qts = femu->dev.bus->qts;
+    FemuCtrlState c = { 0 };
+    uint64_t dbuf = guest_alloc(alloc, 4096);
+    uint64_t mbuf = guest_alloc(alloc, 4096);
+    const uint64_t ref = 0x000700000010ULL;
+    uint8_t d[1024];
+    uint8_t m[32];
+
+    femu_enable(&c, &femu->dev, alloc);
+    femu_create_io_queues(&c);
+    g_assert_cmpint(femu_identify(&c, 0, 1, 0, mbuf), ==, NVME_SUCCESS);
+    g_assert_cmphex(qtest_readl(qts, mbuf + 96) & (1u << 15), ==, 1u << 15);
+    g_assert_cmpint(femu_format_dw10(&c, FEMU_MD_NLBAF | 2 << 5), ==,
+                    NVME_SUCCESS);
+    g_assert_cmpint(femu_identify(&c, 1, 0x05, 0, mbuf), ==, NVME_SUCCESS);
+    g_assert_cmphex(qtest_readl(qts, mbuf + 12 + 4 * FEMU_MD_NLBAF), ==,
+                    0x80);
+    g_assert_cmphex(qtest_readb(qts, mbuf + 8), ==, 0x03);
+
+    for (int i = 0; i < sizeof(d); i++) {
+        d[i] = i * 7;
+    }
+    qtest_memwrite(qts, dbuf, d, sizeof(d));
+    g_assert_cmpint(femu_pi64_io(&c, NVME_CMD_WRITE, 16, dbuf, mbuf, 0x8,
+                                 ref, 0x1234), ==, NVME_SUCCESS);
+    qtest_memset(qts, dbuf, 0, 4096);
+    qtest_memset(qts, mbuf, 0, 4096);
+    g_assert_cmpint(femu_pi64_io(&c, NVME_CMD_READ, 16, dbuf, mbuf, 0x7,
+                                 ref, 0x1234), ==, NVME_SUCCESS);
+    qtest_memread(qts, dbuf, d + 512, 512);
+    g_assert_cmpmem(d + 512, 512, d, 512);
+    qtest_memread(qts, mbuf, m, sizeof(m));
+    g_assert_cmphex((uint32_t)ldl_be_p(m), ==, (uint32_t)ldl_be_p(m + 16));
+    g_assert_cmphex((uint32_t)ldl_be_p(m), !=, 0);
+    g_assert_cmphex(lduw_be_p(m + 4), ==, 0x1234);
+    g_assert_cmphex(lduw_be_p(m + 10), ==, 0x0007);
+    g_assert_cmphex(ldl_be_p(m + 12), ==, 0x10);
+    g_assert_cmphex(ldl_be_p(m + 16 + 12), ==, 0x11);
+    g_assert_cmpint(femu_pi64_io(&c, NVME_CMD_READ, 16, dbuf, mbuf, 0x1,
+                                 ref & 0xffffffff, 0x1234), ==, 0x284);
+    m[0] ^= 0xff;
+    qtest_memwrite(qts, mbuf, m, sizeof(m));
+    g_assert_cmpint(femu_pi64_io(&c, NVME_CMD_WRITE, 16, dbuf, mbuf, 0x4,
+                                 ref, 0x1234), ==, 0x282);
+
+    femu_queue_free(&c, &c.io);
+    femu_disable(&c);
+    guest_free(alloc, mbuf);
+    guest_free(alloc, dbuf);
+    qos_invalidate_command_line();
+}
+
+/* OCP 2.7 log pages C2h, C5h, C7h, and C9h under ocp=on. */
+void femu_test_ocp_logs_v27(void *obj, void *data, QGuestAllocator *alloc)
+{
+    QFemu *femu = obj;
+    QTestState *qts = femu->dev.bus->qts;
+    FemuCtrlState c = { 0 };
+    uint64_t buf = guest_alloc(alloc, 4096);
+    static const struct {
+        uint8_t lid;
+        uint32_t len;
+    } logs[] = {
+        { 0xc2, 4096 },
+        { 0xc5, 4096 },
+        { 0xc7, 512 },
+        { 0xc9, 4096 },
+    };
+
+    femu_enable(&c, &femu->dev, alloc);
+    /* Supported Log Pages (LID 00h) must advertise all four pages. */
+    g_assert_cmphex(femu_get_log(&c, 0x00, buf, 1024, 0), ==,
+                    NVME_SUCCESS);
+    for (int i = 0; i < ARRAY_SIZE(logs); i++) {
+        g_assert_cmphex(qtest_readl(qts, buf + 4 * logs[i].lid) & 1u, ==, 1u);
+    }
+    for (int i = 0; i < ARRAY_SIZE(logs); i++) {
+        qtest_memset(qts, buf, 0, 4096);
+        g_assert_cmphex(femu_get_log(&c, logs[i].lid, buf, logs[i].len, 0),
+                        ==, NVME_SUCCESS);
+    }
+    /* C2h log identifier byte 0 == 0xc2, version == 1 at 4078. */
+    g_assert_cmphex(femu_get_log(&c, 0xc2, buf, 4096, 0), ==,
+                    NVME_SUCCESS);
+    g_assert_cmphex(qtest_readb(qts, buf), ==, 0xc2);
+    g_assert_cmpuint(qtest_readw(qts, buf + 4078), ==, 1);
+    /* C7h TCG Configuration version == 1 at 494. */
+    g_assert_cmphex(femu_get_log(&c, 0xc7, buf, 512, 0), ==,
+                    NVME_SUCCESS);
+    g_assert_cmpuint(qtest_readw(qts, buf + 494), ==, 1);
+
+    femu_disable(&c);
+    guest_free(alloc, buf);
+}
+
+/* Opt-in NVMe Base 2.4 version profile (nvme_spec_profile=2.4). */
+void femu_test_nvme_spec_24(void *obj, void *data, QGuestAllocator *alloc)
+{
+    QFemu *femu = obj;
+    QTestState *qts = femu->dev.bus->qts;
+    FemuCtrlState c = { 0 };
+    uint64_t buf = guest_alloc(alloc, 4096);
+    QDict *rsp;
+
+    femu_enable(&c, &femu->dev, alloc);
+    g_assert_cmphex(qpci_io_readl(&femu->dev, c.bar, 0x08), ==, 0x00020400);
+    g_assert_cmphex(femu_identify(&c, 0, 1, 0, buf), ==, NVME_SUCCESS);
+    g_assert_cmphex(qtest_readl(qts, buf + 80), ==, 0x00020400);
+
+    rsp = qtest_qmp(qts, "{'execute':'device_add','arguments':{"
+                    "'driver':'femu','id':'spbad','addr':'5','devsz_mb':4,"
+                    "'nvme_spec_profile':'9.9'}}");
+    g_assert_true(qdict_haskey(rsp, "error"));
+    qobject_unref(rsp);
+
+    femu_disable(&c);
+    guest_free(alloc, buf);
+}
+
 void femu_test_ns_create_pi_validation(void *obj, void *data,
                                                QGuestAllocator *alloc)
 {

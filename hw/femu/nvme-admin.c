@@ -1240,13 +1240,13 @@ QEMU_BUILD_BUG_ON(sizeof(FemuIdNsNvm) != NVME_IDENTIFY_DATA_SIZE);
 static void nvme_fill_ns_nvm(FemuCtrl *n, const NvmeIdNs *id_ns,
                              FemuIdNsNvm *id)
 {
-    if (n->pif != 2) {
+    if (n->pif != 1 && n->pif != 2) {
         return;
     }
-    id->pic = 0x05;
+    id->pic = n->pif == 2 ? 0x05 : 0x03;
     for (int i = 0; i <= id_ns->nlbaf && i < 16; i++) {
         if (le16_to_cpu(id_ns->lbaf[i].ms) >= 16) {
-            id->elbaf[i] = cpu_to_le32(2 << 7);
+            id->elbaf[i] = cpu_to_le32((uint32_t)n->pif << 7);
         }
     }
 }
@@ -3213,9 +3213,13 @@ static uint16_t nvme_supported_log_pages(FemuCtrl *n, NvmeCmd *cmd,
         lids[NVME_LOG_SUPPORTED] = cpu_to_le32(NVME_LIDS_LSUPP);
         lids[NVME_LOG_FEMU_STATS] = cpu_to_le32(NVME_LIDS_LSUPP);
         lids[NVME_LOG_OCP_EREC] = cpu_to_le32(NVME_LIDS_LSUPP);
+        lids[NVME_LOG_OCP_FWACT] = cpu_to_le32(NVME_LIDS_LSUPP);
         lids[NVME_LOG_OCP_LATENCY] = cpu_to_le32(NVME_LIDS_LSUPP);
         lids[NVME_LOG_OCP_DEVCAP] = cpu_to_le32(NVME_LIDS_LSUPP);
+        lids[NVME_LOG_OCP_UNSUPP] = cpu_to_le32(NVME_LIDS_LSUPP);
         lids[NVME_LOG_OCP_HWCOMP] = cpu_to_le32(NVME_LIDS_LSUPP);
+        lids[NVME_LOG_OCP_TCG] = cpu_to_le32(NVME_LIDS_LSUPP);
+        lids[NVME_LOG_OCP_TSTR] = cpu_to_le32(NVME_LIDS_LSUPP);
         break;
     case 2:
         memset(lids, 0, sizeof(lids));
@@ -3886,6 +3890,99 @@ static uint16_t nvme_ocp_erec_log(FemuCtrl *n, NvmeCmd *cmd, uint32_t buf_len,
 
     buf_len = MIN(sizeof(log) - off, buf_len);
     return dma_read_prp(n, log + off, buf_len, le64_to_cpu(cmd->dptr.prp1),
+                        le64_to_cpu(cmd->dptr.prp2));
+}
+
+/* OCP 2.7 Firmware Activation History (C2h, 4096 B, version 1). */
+static const uint8_t nvme_ocp_fwact_guid[16] = {
+    0x6d, 0xcb, 0xa7, 0x3b, 0xdf, 0xf0, 0x4c, 0x41,
+    0x9b, 0x46, 0x4e, 0x52, 0x0e, 0x10, 0x06, 0x76,
+};
+
+static uint16_t nvme_ocp_fwact_log(FemuCtrl *n, NvmeCmd *cmd, uint32_t len,
+                                   uint64_t off)
+{
+    g_autofree uint8_t *log = g_malloc0(4096);
+
+    if (off >= 4096) {
+        return NVME_INVALID_FIELD | NVME_DNR;
+    }
+    log[0] = NVME_LOG_OCP_FWACT;
+    stl_le_p(&log[4], 0);
+    stw_le_p(&log[4078], 1);
+    memcpy(&log[4080], nvme_ocp_fwact_guid, 16);
+
+    len = MIN(4096 - off, len);
+    return dma_read_prp(n, log + off, len, le64_to_cpu(cmd->dptr.prp1),
+                        le64_to_cpu(cmd->dptr.prp2));
+}
+
+/* OCP 2.7 Unsupported Requirements (C5h, 4096 B, version 1). */
+static const uint8_t nvme_ocp_unsupp_guid[16] = {
+    0xd3, 0x26, 0xd4, 0xc7, 0x1e, 0x4f, 0x4d, 0x04,
+    0x9d, 0x3e, 0xb0, 0xe8, 0x7e, 0x9b, 0x10, 0xc7,
+};
+
+static uint16_t nvme_ocp_unsupp_log(FemuCtrl *n, NvmeCmd *cmd, uint32_t len,
+                                    uint64_t off)
+{
+    g_autofree uint8_t *log = g_malloc0(4096);
+
+    if (off >= 4096) {
+        return NVME_INVALID_FIELD | NVME_DNR;
+    }
+    stw_le_p(&log[0], 0);
+    stw_le_p(&log[4078], 1);
+    memcpy(&log[4080], nvme_ocp_unsupp_guid, 16);
+
+    len = MIN(4096 - off, len);
+    return dma_read_prp(n, log + off, len, le64_to_cpu(cmd->dptr.prp1),
+                        le64_to_cpu(cmd->dptr.prp2));
+}
+
+/* OCP 2.7 TCG Configuration (C7h, 512 B, version 1). */
+static const uint8_t nvme_ocp_tcg_guid[16] = {
+    0x17, 0x11, 0x97, 0x9b, 0x28, 0x66, 0x9d, 0xa6,
+    0x09, 0x42, 0x44, 0xd0, 0x59, 0x01, 0x1d, 0xf5,
+};
+
+static uint16_t nvme_ocp_tcg_log(FemuCtrl *n, NvmeCmd *cmd, uint32_t len,
+                                 uint64_t off)
+{
+    uint8_t log[512] = {};
+
+    if (off >= sizeof(log)) {
+        return NVME_INVALID_FIELD | NVME_DNR;
+    }
+    log[0] = (n->opal ? 0x01 : 0) | (n->kpio ? 0x02 : 0);
+    nvme_ocp_trailer(log, 1, nvme_ocp_tcg_guid);
+
+    len = MIN(sizeof(log) - off, len);
+    return dma_read_prp(n, log + off, len, le64_to_cpu(cmd->dptr.prp1),
+                        le64_to_cpu(cmd->dptr.prp2));
+}
+
+/* OCP 2.7 Telemetry String Log (C9h, 4096 B, version 1). */
+static const uint8_t nvme_ocp_tstr_guid[16] = {
+    0x38, 0x63, 0x7d, 0x2d, 0x28, 0x4e, 0x43, 0x8d,
+    0x7c, 0x4f, 0xc9, 0xf5, 0x8e, 0xa5, 0xa6, 0xb1,
+};
+
+static uint16_t nvme_ocp_tstr_log(FemuCtrl *n, NvmeCmd *cmd, uint32_t len,
+                                  uint64_t off)
+{
+    g_autofree uint8_t *log = g_malloc0(4096);
+
+    if (off >= 4096) {
+        return NVME_INVALID_FIELD | NVME_DNR;
+    }
+    log[0] = 1;
+    memcpy(&log[16], nvme_ocp_tstr_guid, 16);
+    stq_le_p(&log[32], 1);
+    memcpy(&log[4080], nvme_ocp_tstr_guid, 16);
+
+    len = MIN(4096 - off, len);
+    return dma_read_prp(n, log + off, len, le64_to_cpu(cmd->dptr.prp1),
                         le64_to_cpu(cmd->dptr.prp2));
 }
 
@@ -5151,8 +5248,10 @@ static uint16_t nvme_get_log(FemuCtrl *n, NvmeCmd *cmd)
         if (uidx > 2 ||
             (uidx == 1 && lid != NVME_LOG_SUPPORTED &&
              lid != NVME_LOG_FEMU_STATS && lid != NVME_LOG_OCP_EREC &&
-             lid != NVME_LOG_OCP_LATENCY && lid != NVME_LOG_OCP_DEVCAP &&
-             lid != NVME_LOG_OCP_HWCOMP) ||
+             lid != NVME_LOG_OCP_FWACT && lid != NVME_LOG_OCP_LATENCY &&
+             lid != NVME_LOG_OCP_DEVCAP && lid != NVME_LOG_OCP_UNSUPP &&
+             lid != NVME_LOG_OCP_HWCOMP && lid != NVME_LOG_OCP_TCG &&
+             lid != NVME_LOG_OCP_TSTR) ||
             (uidx == 2 && lid != NVME_LOG_SUPPORTED &&
              lid != NVME_LOG_FEMU_STATS)) {
             return NVME_INVALID_FIELD | NVME_DNR;
@@ -5216,6 +5315,11 @@ static uint16_t nvme_get_log(FemuCtrl *n, NvmeCmd *cmd)
         return nvme_femu_stats_info(n, cmd, len, off);
     case NVME_LOG_OCP_EREC:
         return nvme_ocp_erec_log(n, cmd, len, off);
+    case NVME_LOG_OCP_FWACT:
+        if (!nvme_ocp_nsid_ok(cmd)) {
+            return NVME_INVALID_FIELD | NVME_DNR;
+        }
+        return nvme_ocp_fwact_log(n, cmd, len, off);
     case NVME_LOG_OCP_LATENCY:
         if (!nvme_ocp_nsid_ok(cmd)) {
             return NVME_INVALID_FIELD | NVME_DNR;
@@ -5226,11 +5330,26 @@ static uint16_t nvme_get_log(FemuCtrl *n, NvmeCmd *cmd)
             return NVME_INVALID_FIELD | NVME_DNR;
         }
         return nvme_ocp_devcap_log(n, cmd, len, off);
+    case NVME_LOG_OCP_UNSUPP:
+        if (!nvme_ocp_nsid_ok(cmd)) {
+            return NVME_INVALID_FIELD | NVME_DNR;
+        }
+        return nvme_ocp_unsupp_log(n, cmd, len, off);
     case NVME_LOG_OCP_HWCOMP:
         if (!nvme_ocp_nsid_ok(cmd)) {
             return NVME_INVALID_FIELD | NVME_DNR;
         }
         return nvme_ocp_hwcomp_log(n, cmd, len, off);
+    case NVME_LOG_OCP_TCG:
+        if (!nvme_ocp_nsid_ok(cmd)) {
+            return NVME_INVALID_FIELD | NVME_DNR;
+        }
+        return nvme_ocp_tcg_log(n, cmd, len, off);
+    case NVME_LOG_OCP_TSTR:
+        if (!nvme_ocp_nsid_ok(cmd)) {
+            return NVME_INVALID_FIELD | NVME_DNR;
+        }
+        return nvme_ocp_tstr_log(n, cmd, len, off);
     case NVME_LOG_FW_SLOT_INFO:
         return nvme_fw_log_info(n, cmd, len, off, rae);
     case NVME_LOG_PLM_SET:

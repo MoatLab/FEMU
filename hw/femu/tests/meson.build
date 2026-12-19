@@ -43,6 +43,8 @@ femu_unit_tests = {
   'test-femu-cxl-spte': files('unit/test-cxl-spte.c'),
   'test-femu-cxl-cca-ring': files('unit/test-cxl-cca-ring.c',
                                   '../cxlssd/cca-ring.c'),
+  'test-femu-checkpoint-chunks': files('unit/test-checkpoint-chunks.c',
+                                       '../femu-checkpoint.c'),
 }
 
 femu_unit_inc = include_directories('..', '../cxlssd')
@@ -51,6 +53,7 @@ femu_unit_extra_deps = {
     threads,
     declare_dependency(link_with: femu_cca_guest),
   ],
+  'test-femu-checkpoint-chunks': [zlib],
 }
 
 foreach test_name, test_src : femu_unit_tests

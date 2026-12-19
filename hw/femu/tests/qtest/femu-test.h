@@ -860,6 +860,9 @@ void femu_test_pi_verify(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_pci_pm(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_trace_events(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_pi64(void *obj, void *data, QGuestAllocator *alloc);
+void femu_test_pi32(void *obj, void *data, QGuestAllocator *alloc);
+void femu_test_ocp_logs_v27(void *obj, void *data, QGuestAllocator *alloc);
+void femu_test_nvme_spec_24(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_ns_create_pi_validation(void *obj, void *data,
                                        QGuestAllocator *alloc);
 void femu_test_pi_compare(void *obj, void *data, QGuestAllocator *alloc);

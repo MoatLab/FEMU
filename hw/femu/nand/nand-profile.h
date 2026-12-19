@@ -21,6 +21,7 @@ typedef struct NandProfileValue {
 } NandProfileValue;
 
 typedef struct NandProfile {
+    int     version;        /* 1 or 2 */
     char    name[NAND_PROFILE_NAME_MAX];
     int     nand_type;      /* 0 none, else SLC (1) to QLC (4) */
     int64_t read_ns;
@@ -29,6 +30,11 @@ typedef struct NandProfile {
     int64_t cmd_addr_ns;
     int64_t xfer_ns;        /* one NAND page of the mode */
     int64_t status_ns;
+    bool    has_page_lat;   /* version 2: per-page-type timing overrides */
+    int64_t read_page_ns[4];    /* lower, center, upper, top (0 = unset) */
+    int64_t prog_page_ns[4];    /* lower, center, upper, top (0 = unset) */
+    int     onfi_mode;      /* version 2: -1 = unset, else 0..26 */
+    int64_t pe_cycles_rated;/* version 2: 0 = unset, else rated P/E cycles */
     NandProfileValue val[NAND_PROFILE_VALUES];
 } NandProfile;
 

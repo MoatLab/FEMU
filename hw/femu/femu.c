@@ -36,7 +36,13 @@
 
 static uint32_t nvme_spec_ver(FemuCtrl *n)
 {
-    return OCSSD(n) ? NVME_SPEC_VER_OCSSD : NVME_SPEC_VER;
+    if (OCSSD(n)) {
+        return NVME_SPEC_VER_OCSSD;
+    }
+    if (n->nvme_spec_profile && !strcmp(n->nvme_spec_profile, "2.4")) {
+        return 0x00020400;
+    }
+    return NVME_SPEC_VER;
 }
 
 /* ========== NVMe Subsystem (femu-subsys) QOM Device ========== */
@@ -2116,10 +2122,22 @@ static bool nvme_check_constraints(FemuCtrl *n, Error **errp)
         error_setg(errp, "dps needs 8 bytes of metadata and a matching dpc");
         return false;
     }
-    /* the 64-bit guard tuple is 16 bytes (NVM 1.2, PIF 10b) */
-    if (n->pif != 0 && (n->pif != 2 || !n->pi || n->meta < 16)) {
-        error_setg(errp, "pif is 0 or 2; 2 needs pi=on and meta of 16 or "
-                   "more");
+    /* the 32-bit and 64-bit guard tuples are 16 bytes (NVM 1.2, PIF 01b/10b) */
+    if (n->pif > 2 || (n->pif && (!n->pi || n->meta < 16))) {
+        error_setg(errp, "pif is 0, 1 or 2; 1 and 2 need pi=on and meta of "
+                   "16 or more");
+        return false;
+    }
+    if (n->nvme_spec_profile && *n->nvme_spec_profile &&
+        strcmp(n->nvme_spec_profile, "2.3") &&
+        strcmp(n->nvme_spec_profile, "2.4")) {
+        error_setg(errp, "nvme_spec_profile must be '2.3' or '2.4', got '%s'",
+                   n->nvme_spec_profile);
+        return false;
+    }
+    if (n->nvme_spec_profile && !strcmp(n->nvme_spec_profile, "2.4") &&
+        OCSSD(n)) {
+        error_setg(errp, "nvme_spec_profile '2.4' is not supported with OCSSD");
         return false;
     }
     if (n->mpsmax > 0xf || n->mpsmax < n->mpsmin) {
@@ -2205,7 +2223,8 @@ static void nvme_ns_init_identify(FemuCtrl *n, NvmeIdNs *id_ns)
     if (n->atomic_write_lbas) {
         id_ns->nsfeat    |= 0x2;
         id_ns->nawun     = cpu_to_le16(n->atomic_write_lbas - 1);
-        id_ns->nawupf    = 0;
+        id_ns->nawupf    = cpu_to_le16(n->awupf_lbas ? n->awupf_lbas - 1 : 0);
+        id_ns->nacwu     = cpu_to_le16(n->fused_acwu ? n->fused_acwu - 1 : 0);
         id_ns->nabsn     = cpu_to_le16(n->atomic_write_lbas - 1);
         id_ns->nabo      = 0;
         id_ns->nabspf    = 0;
@@ -3679,7 +3698,7 @@ static void nvme_init_ctrl(FemuCtrl *n)
         id->ctratt |= cpu_to_le32(NVME_CTRATT_UUIDL);
     }
     /* ELBAS: CNS 05h reports the extended formats (the 64-bit guard) */
-    if (n->pif == 2) {
+    if (n->pif == 1 || n->pif == 2) {
         id->ctratt |= cpu_to_le32(NVME_CTRATT_ELBAS);
     }
     /* HIDS: a 128-bit Host Identifier, for reservations */
@@ -4121,25 +4140,46 @@ static bool femu_parallel_read(NvmeRequest *r, uint64_t min_bytes)
            ((uint64_t)r->nlb << NVME_ID_NS_LBADS(r->ns)) >= min_bytes;
 }
 
-/* Keep each SSD on one lane and return the original ring order. */
+/* Keep each SSD on one worker and balance bytes across the two workers. */
 static unsigned femu_read_burst(FemuReadWorker *w, int poller,
                                 void **batch, unsigned count)
 {
     uint64_t min_bytes = (uint64_t)w->n->parallel_read_kib * KiB;
-    NvmeRequest *first = batch[0];
     NvmeRequest *local[FEMU_FTL_BURST];
-    unsigned nr = 0, remote = 0, i;
+    struct ssd *ssds[FEMU_FTL_BURST];
+    bool ssd_remote[FEMU_FTL_BURST];
+    uint64_t local_bytes = 0, remote_bytes = 0;
+    unsigned nssds = 0, nr = 0, remote = 0, i;
 
     for (i = 0; i < count; i++) {
         NvmeRequest *r = batch[i];
+        uint64_t bytes;
+        unsigned k;
+        bool use_remote;
 
         if (!femu_parallel_read(r, min_bytes)) {
             break;
         }
-        if (r->ns->ssd == first->ns->ssd) {
-            local[nr++] = r;
+        bytes = (uint64_t)r->nlb << NVME_ID_NS_LBADS(r->ns);
+        for (k = 0; k < nssds; k++) {
+            if (ssds[k] == r->ns->ssd) {
+                break;
+            }
+        }
+        if (k == nssds) {
+            ssds[nssds] = r->ns->ssd;
+            use_remote = (nssds > 0) && (remote_bytes < local_bytes);
+            ssd_remote[nssds] = use_remote;
+            nssds++;
         } else {
+            use_remote = ssd_remote[k];
+        }
+        if (use_remote) {
             w->req[remote++] = r;
+            remote_bytes += bytes;
+        } else {
+            local[nr++] = r;
+            local_bytes += bytes;
         }
     }
     if (remote) {
@@ -4175,6 +4215,7 @@ static void *femu_ftl_thread(void *arg)
     uint32_t hold_req;
     uint32_t hold;
     bool stalled;
+    uint32_t idle_spins = 0;
     int i;
 
     femu_place_worker(n, 0);
@@ -4395,6 +4436,14 @@ static void *femu_ftl_thread(void *arg)
         if (busy || idle || n->stats_dirty ||
             qatomic_read(&n->stats_epoch) != n->stats_epoch_seen) {
             femu_stats_tick(n, busy, idle);
+        }
+        if (n->idle_backoff) {
+            if (busy || stalled || n->fsched || !n->dataplane_started) {
+                idle_spins = 0;
+            } else if (++idle_spins >= 256) {
+                idle_spins = MIN(idle_spins, 261u);
+                g_usleep(1u << (idle_spins - 256));
+            }
         }
     }
 
@@ -5532,7 +5581,11 @@ static void femu_install_profile(FemuCtrl *n, const NandProfile *p)
     n->zns_params.zns_cmd_addr_lat = p->cmd_addr_ns;
     n->zns_params.zns_pg_xfer_lat = p->xfer_ns;
     n->zns_params.zns_status_lat = p->status_ns;
-    n->pe_cycles_rated = p->nand_type ? get_rated_pe_cycles(p->nand_type) : 0;
+    n->pe_cycles_rated = p->pe_cycles_rated ? p->pe_cycles_rated :
+                         (p->nand_type ? get_rated_pe_cycles(p->nand_type) : 0);
+    if (p->onfi_mode >= 0 && n->bb_params.onfi_mode < 0) {
+        n->bb_params.onfi_mode = p->onfi_mode;
+    }
     g_free(n->nand_profile_name);
     n->nand_profile_name = g_strdup(p->name);
     g_free(n->nand_profile_data);
@@ -7441,6 +7494,7 @@ static const Property femu_props[] = {
     DEFINE_PROP_UINT8("nand_cell_type", FemuCtrl, nand_cell_type, 0),
     DEFINE_PROP_UINT32("pe_cycles_rated", FemuCtrl, pe_cycles_rated, 0),
     DEFINE_PROP_STRING("nand_profile", FemuCtrl, nand_profile),
+    DEFINE_PROP_STRING("nvme_spec_profile", FemuCtrl, nvme_spec_profile),
     DEFINE_PROP_INT32("cell_pages", FemuCtrl, bb_params.cell_pages, 0),
     DEFINE_PROP_INT32("pgtype_lat", FemuCtrl, bb_params.pgtype_lat, 0),
     DEFINE_PROP_INT32("ecc_step_ns", FemuCtrl, bb_params.ecc_step_ns, 0),

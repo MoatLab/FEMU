@@ -8661,6 +8661,20 @@ static void femu_register_nodes(void)
                  &(QOSGraphTestOptions) {
         .edge.extra_device_opts = "pif=2,pi=on,meta=16,mc=3,oncs=0x19f,mdts=1"
     });
+    qos_add_test("pi32", "femu", femu_test_pi32,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts = "pif=1,pi=on,meta=16,mc=3,oncs=0x19f,mdts=1"
+    });
+    qos_add_test("ocp-logs-v27", "femu", femu_test_ocp_logs_v27,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts =
+            "femu_mode=1,devsz_mb=4,secsz=512,secs_per_pg=8,pgs_per_blk=16,"
+            "blks_per_pl=80,pls_per_lun=1,luns_per_ch=1,nchs=1,ocp=on"
+    });
+    qos_add_test("nvme-spec-24", "femu", femu_test_nvme_spec_24,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts = "nvme_spec_profile=2.4"
+    });
     qos_add_test("pi-verify-16", "femu", femu_test_pi_verify,
                  &(QOSGraphTestOptions) {
         .arg = GUINT_TO_POINTER(16),

@@ -98,42 +98,68 @@ else
 fi
 
 # ---------------------------------------------------------------- parse
-declare -A DEV SUBSYS
+declare -A DEV SUBSYS SEEN_FILES=()
 # initialised, not merely declared: "set -u" trips on an unset array
 DEV_ORDER=()
 SUBSYS_ORDER=()
-section=device
-lineno=0
-while IFS= read -r line || [[ -n "$line" ]]; do
-    lineno=$((lineno + 1))
-    line="${line%%#*}"; line="${line%%;*}"
-    line="${line#"${line%%[![:space:]]*}"}"
-    line="${line%"${line##*[![:space:]]}"}"
-    [[ -z "$line" ]] && continue
 
-    if [[ "$line" == \[*\] ]]; then
-        case "${line,,}" in
-            "[subsys]"|"[subsystem]") section=subsys ;;
-            *)                        section=device ;;   # other headers read as labels
-        esac
-        continue
-    fi
+parse_file() {
+    local file="$1"
+    local canon dir section=device lineno=0 line key val target
 
-    [[ "$line" == *=* ]] || die "$CONF:$lineno: not a 'key = value' line: $line"
-    key="${line%%=*}"; val="${line#*=}"
-    key="${key#"${key%%[![:space:]]*}"}"; key="${key%"${key##*[![:space:]]}"}"
-    val="${val#"${val%%[![:space:]]*}"}"; val="${val%"${val##*[![:space:]]}"}"
-    [[ -n "$key" ]] || die "$CONF:$lineno: empty key"
-    [[ -z "$val" ]] && continue
+    [[ -r "$file" ]] || die "config not readable: $file"
+    canon="$(cd "$(dirname "$file")" && pwd)/$(basename "$file")"
+    [[ -z "${SEEN_FILES[$canon]:-}" ]] || die "include cycle: $file"
+    SEEN_FILES["$canon"]=1
+    dir="$(dirname "$canon")"
 
-    if [[ "$section" == subsys ]]; then
-        [[ -n "${SUBSYS[$key]:-}" ]] || SUBSYS_ORDER+=("$key")
-        SUBSYS["$key"]="$val"
-    else
-        [[ -n "${DEV[$key]:-}" ]] || DEV_ORDER+=("$key")
-        DEV["$key"]="$val"
-    fi
-done < "$CONF"
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        lineno=$((lineno + 1))
+        line="${line%%#*}"; line="${line%%;*}"
+        line="${line#"${line%%[![:space:]]*}"}"
+        line="${line%"${line##*[![:space:]]}"}"
+        [[ -z "$line" ]] && continue
+
+        if [[ "$line" == \[*\] ]]; then
+            case "${line,,}" in
+                "[subsys]"|"[subsystem]") section=subsys ;;
+                *)                        section=device ;;
+            esac
+            continue
+        fi
+
+        [[ "$line" == *=* ]] || \
+            die "$file:$lineno: not a 'key = value' line: $line"
+        key="${line%%=*}"; val="${line#*=}"
+        key="${key#"${key%%[![:space:]]*}"}"
+        key="${key%"${key##*[![:space:]]}"}"
+        val="${val#"${val%%[![:space:]]*}"}"
+        val="${val%"${val##*[![:space:]]}"}"
+        [[ -n "$key" ]] || die "$file:$lineno: empty key"
+        [[ -z "$val" ]] && continue
+
+        if [[ "$key" == include ]]; then
+            if [[ "$val" == /* ]]; then
+                target="$val"
+            else
+                target="$dir/$val"
+            fi
+            parse_file "$target"
+            continue
+        fi
+
+        if [[ "$section" == subsys ]]; then
+            [[ -n "${SUBSYS[$key]:-}" ]] || SUBSYS_ORDER+=("$key")
+            SUBSYS["$key"]="$val"
+        else
+            [[ -n "${DEV[$key]:-}" ]] || DEV_ORDER+=("$key")
+            DEV["$key"]="$val"
+        fi
+    done < "$file"
+    unset 'SEEN_FILES[$canon]'
+}
+
+parse_file "$CONF"
 
 # ---------------------------------------------------------------- mode
 mode_to_int() {

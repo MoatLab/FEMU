@@ -107,6 +107,20 @@ static void test_generator(void)
     g_assert_cmpfloat(rber_unit(UINT64_MAX), ==, 1.0 - 0x1.0p-53);
 }
 
+static void test_arrhenius(void)
+{
+    double cold = rber_arrhenius_factor(298.0, 313.0, 1.1);
+    double ref = rber_arrhenius_factor(313.0, 313.0, 1.1);
+    double warm = rber_arrhenius_factor(358.0, 313.0, 1.1);
+
+    g_assert_cmpfloat_with_epsilon(ref, 1.0, 0.000000000001);
+    g_assert_cmpfloat(cold, <, ref);
+    g_assert_cmpfloat(warm, >, ref);
+    g_assert_cmpfloat(rber_arrhenius_factor(0.0, 313.0, 1.1), ==, 1.0);
+    g_assert_cmpfloat(rber_arrhenius_factor(50.0, 313.0, 1.1), ==, 0.01);
+    g_assert_cmpfloat(rber_arrhenius_factor(1000.0, 313.0, 1.1), ==, 1000.0);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -116,5 +130,6 @@ int main(int argc, char **argv)
     g_test_add_func("/femu/rber/cdf-monotone", test_cdf_monotone);
     g_test_add_func("/femu/rber/pass", test_pass);
     g_test_add_func("/femu/rber/generator", test_generator);
+    g_test_add_func("/femu/rber/arrhenius", test_arrhenius);
     return g_test_run();
 }
