@@ -15,6 +15,7 @@
 typedef int64_t (*FemuCsdSharedLibFn)(FemuCsdArgs *args);
 
 #define CSD_EXEC_DATA_MAX (1U << 20)
+#define CSD_MAX_MRS 4096
 
 /*
  * A program is held whole in host memory while it loads, and the load command
@@ -133,6 +134,10 @@ typedef struct FemuCsdJob {
     int64_t reserved_end;       /* end of a known compute reservation */
     FemuCsdProgram *program;
     FemuCsdAfdm **afdms;
+    uint32_t saved_numr;
+    void **saved_mr_addr;
+    long long *saved_mr_len;
+    uint64_t saved_bytes;
     FemuCsdArgs args;
     uint8_t *data;
     QTAILQ_ENTRY(FemuCsdJob) entry;
@@ -157,7 +162,7 @@ struct FemuCsdState {
     uint64_t prog_used;         /* bytes held by loaded programs */
     uint32_t next_afdm_id;
     uint32_t next_group_id;
-    uint32_t next_rsid;
+    uint16_t next_rsid;
     GHashTable *afdms;
     GHashTable *programs;
     GHashTable *groups;

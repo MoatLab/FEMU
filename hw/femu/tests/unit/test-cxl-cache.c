@@ -1,9 +1,9 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 #include "qemu/osdep.h"
-#include "../cxlssd/cache.h"
-#include "../cxlssd/der.h"
-#include "../cxlssd/spte.h"
 #include <inttypes.h>
+#include "hw/femu/cxlssd/cache.h"
+#include "hw/femu/cxlssd/der.h"
+#include "hw/femu/cxlssd/spte.h"
 
 static unsigned dirty_count;
 
@@ -673,6 +673,106 @@ static void next_victims(FemuCxlPolicy policy)
     femu_cxl_cache_destroy(&c);
 }
 
+static void adaptive_one_unpinned_way(void)
+{
+    FemuCxlCache c;
+    FemuCxlEntry *e;
+    uint32_t i;
+
+    /* A 1-way adaptive set promotes its sole resident on reuse. */
+    femu_cxl_cache_init(&c, 1, 1, FEMU_CXL_ADAPTIVE);
+    e = femu_cxl_cache_insert(&c, 7, NULL, NULL);
+    g_assert_nonnull(e);
+    g_assert_cmpint(e->queue, ==, FEMU_CXL_SMALL);
+    g_assert_true(femu_cxl_cache_find(&c, 7) == e);
+    g_assert_cmpint(e->queue, ==, FEMU_CXL_MAIN);
+    g_assert_cmpuint(c.sets[0].main.length, ==, 1);
+    g_assert_cmpuint(c.sets[0].small.length, ==, 0);
+    g_assert_cmpuint(c.cold_hits, ==, 1);
+    check_links(&c);
+    e = femu_cxl_cache_insert(&c, 8, NULL, NULL);
+    g_assert_nonnull(e);
+    g_assert_null(femu_cxl_cache_find(&c, 7));
+    g_assert_cmpint(e->queue, ==, FEMU_CXL_SMALL);
+    check_links(&c);
+    femu_cxl_cache_destroy(&c);
+
+    /* A 4-way set with 3 pinned ways also keeps 1 hot slot for promotion. */
+    femu_cxl_cache_init(&c, 4, 4, FEMU_CXL_ADAPTIVE);
+    c.split = 100;
+    for (i = 0; i < 3; i++) {
+        e = femu_cxl_cache_insert(&c, i, NULL, NULL);
+        g_assert_nonnull(e);
+        femu_cxl_cache_pin(&c, e);
+    }
+    g_assert_cmpuint(femu_cxl_cache_pin_room(&c, 0), ==, 1);
+    e = femu_cxl_cache_insert(&c, 50, NULL, NULL);
+    g_assert_nonnull(e);
+    g_assert_cmpint(e->queue, ==, FEMU_CXL_SMALL);
+    g_assert_true(femu_cxl_cache_find(&c, 50) == e);
+    g_assert_cmpint(e->queue, ==, FEMU_CXL_MAIN);
+    g_assert_cmpuint(c.sets[0].main.length, ==, 1);
+    g_assert_cmpuint(c.sets[0].range_q[1][0].length, ==, 1);
+    check_links(&c);
+    e = femu_cxl_cache_insert(&c, 150, NULL, NULL);
+    g_assert_nonnull(e);
+    g_assert_null(g_hash_table_lookup(c.entries, &(uint64_t){ 50 }));
+    g_assert_true(femu_cxl_cache_find(&c, 150) == e);
+    g_assert_cmpint(e->queue, ==, FEMU_CXL_MAIN);
+    g_assert_cmpuint(c.sets[0].range_q[1][1].length, ==, 1);
+    check_links(&c);
+    femu_cxl_cache_destroy(&c);
+}
+
+static void adaptive_next_victims_ranges(void)
+{
+    static const uint64_t want_low_share[5] = { 102, 100, 11, 10, 103 };
+    static const uint64_t want_balanced[5] = { 102, 11, 10, 100, 103 };
+    static const uint64_t want_high_share[5] = { 11, 102, 10, 100, 103 };
+    FemuCxlCache c;
+    FemuCxlEntry *victim;
+    FemuCxlEntry *out[8];
+    unsigned n;
+    unsigned i;
+
+    femu_cxl_cache_init(&c, 8, 8, FEMU_CXL_ADAPTIVE);
+    c.split = 100;
+    femu_cxl_cache_pin(&c, femu_cxl_cache_insert(&c, 0, NULL, NULL));
+    femu_cxl_cache_pin(&c, femu_cxl_cache_insert(&c, 200, NULL, NULL));
+    femu_cxl_cache_insert(&c, 10, NULL, NULL);
+    femu_cxl_cache_insert(&c, 100, NULL, NULL);
+    victim = femu_cxl_cache_insert(&c, 101, NULL, NULL);
+    femu_cxl_cache_insert(&c, 102, NULL, NULL);
+    femu_cxl_cache_insert(&c, 103, NULL, NULL);
+    femu_cxl_cache_insert(&c, 11, NULL, NULL);
+    femu_cxl_cache_find(&c, 10);
+    femu_cxl_cache_find(&c, 100);
+    femu_cxl_cache_find(&c, 103);
+
+    c.upper_share = 0;
+    n = femu_cxl_cache_next_victims(&c, victim, out, 8);
+    g_assert_cmpuint(n, ==, 5);
+    for (i = 0; i < 5; i++) {
+        g_assert_cmpuint(out[i]->lpn, ==, want_low_share[i]);
+    }
+
+    c.upper_share = 32768;
+    n = femu_cxl_cache_next_victims(&c, victim, out, 8);
+    g_assert_cmpuint(n, ==, 5);
+    for (i = 0; i < 5; i++) {
+        g_assert_cmpuint(out[i]->lpn, ==, want_balanced[i]);
+    }
+
+    c.upper_share = 65536;
+    n = femu_cxl_cache_next_victims(&c, victim, out, 8);
+    g_assert_cmpuint(n, ==, 5);
+    for (i = 0; i < 5; i++) {
+        g_assert_cmpuint(out[i]->lpn, ==, want_high_share[i]);
+    }
+    check_links(&c);
+    femu_cxl_cache_destroy(&c);
+}
+
 /*
  * A model of version 2 for the flush count: every filled page is mapped and
  * then used (A set), and an eviction that finds A set revokes the victim
@@ -785,7 +885,7 @@ static void revoke_model(unsigned batch)
         model_access(&m, (seed >> 33) % MODEL_PAGES, (seed >> 20) % 4 == 0);
     }
     per_eviction = (double)m.flushes / m.evictions;
-    printf("revocation model, batch %u: %.4f flushes per eviction, "
+    printf("# revocation model, batch %u: %.4f flushes per eviction, "
            "%" PRIu64 " pages revoked ahead, %" PRIu64 " mapped again\n",
            batch, per_eviction, m.ahead, m.remaps);
     g_assert_cmpfloat(per_eviction, <=, 2.0 / batch * 1.1 + 0.001);
@@ -797,17 +897,34 @@ static void revoke_model(unsigned batch)
     femu_cxl_cache_destroy(&m.c);
 }
 
+static int tap_step;
+
+static void tap_ok(const char *name)
+{
+    tap_step++;
+    printf("ok %d - %s\n", tap_step, name);
+}
+
 int main(void)
 {
     FemuCxlPolicy policy;
     unsigned ways;
 
+    puts("1..18");
     direct_ratios();
+    tap_ok("direct-ratios");
     fully_associative();
+    tap_ok("fully-associative");
     adaptive();
+    tap_ok("adaptive");
+    adaptive_one_unpinned_way();
+    tap_ok("adaptive-one-unpinned-way");
     exercise(FEMU_CXL_ADAPTIVE, 16);
+    tap_ok("adaptive-exercise");
     ordering();
+    tap_ok("ordering");
     s3_promote();
+    tap_ok("s3-promote");
     for (policy = FEMU_CXL_FIFO; policy <= FEMU_CXL_S3FIFO; policy++) {
         for (ways = 1; ways <= 32; ways *= 2) {
             exercise(policy, ways);
@@ -817,25 +934,35 @@ int main(void)
             remove_policy(policy, ways);
         }
     }
+    tap_ok("exercise-pin-remove");
     for (policy = FEMU_CXL_FIFO; policy <= FEMU_CXL_S3FIFO; policy++) {
         keep_policy(policy);
     }
-    for (policy = FEMU_CXL_FIFO; policy <= FEMU_CXL_S3FIFO; policy++) {
+    tap_ok("keep-policy");
+    for (policy = FEMU_CXL_FIFO; policy <= FEMU_CXL_ADAPTIVE; policy++) {
         next_victims(policy);
     }
+    tap_ok("next-victims");
+    adaptive_next_victims_ranges();
+    tap_ok("adaptive-next-victims-ranges");
     revoke_model(1);
     revoke_model(8);
     revoke_model(32);
     revoke_model(64);
     revoke_model(256);
+    tap_ok("revoke-model");
     keep_clock();
+    tap_ok("keep-clock");
     keep_s3fifo_promote();
+    tap_ok("keep-s3fifo-promote");
     keep_reinsert();
+    tap_ok("keep-reinsert");
     rotations();
+    tap_ok("rotations");
     rebuild();
+    tap_ok("rebuild");
     fully_associative_pinned();
-    puts("CXL cache: ordering, large keys, dirty eviction, reset, pinning, "
-         "removal, rebuild, keep, next victims, batched revocation, all "
-         "policies PASS");
+    tap_ok("fully-associative-pinned");
+    g_assert_cmpint(tap_step, ==, 18);
     return 0;
 }

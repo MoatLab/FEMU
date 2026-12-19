@@ -1733,6 +1733,8 @@ void femu_test_oc20_page_types_refused(void *obj, void *data,
                                        QGuestAllocator *alloc);
 void femu_test_oc_generic_refused(void *obj, void *data,
                                   QGuestAllocator *alloc);
+void femu_test_pcie_fabric_uplink(void *obj, void *data,
+                                  QGuestAllocator *alloc);
 
 /* femu-test-kv.c */
 void femu_test_kv_namespaces_are_separate(void *obj, void *data,

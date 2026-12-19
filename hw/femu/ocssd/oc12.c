@@ -305,16 +305,78 @@ static void oc12_trace(FemuCtrl *n, uint8_t opcode, NvmeRequest *req)
     }
 }
 
-/* when an op on @ch/@lun issued at @now completes, moving @xfer_secs */
-static int64_t oc12_media_op(FemuCtrl *n, int ch, int lun, uint8_t page_type,
+static uint64_t oc12_blk_base_ppa(Oc12Ctrl *ln, uint64_t ppa, uint64_t pln)
+{
+    return (ppa & (ln->ppaf.ch_mask | ln->ppaf.lun_mask |
+                   ln->ppaf.blk_mask)) |
+           ((pln << ln->ppaf.pln_offset) & ln->ppaf.pln_mask);
+}
+
+static uint32_t oc12_blk_pe(Oc12Ctrl *ln, uint64_t ppa, uint64_t pln)
+{
+    uint64_t base;
+    uint64_t off;
+    const uint8_t *p;
+
+    if (!ln->meta_buf) {
+        return 0;
+    }
+    base = oc12_blk_base_ppa(ln, ppa, pln);
+    if (!oc12_meta_offset(ln, base, 0, ln->int_meta_size, &off)) {
+        return 0;
+    }
+    p = &ln->meta_buf[off];
+    return (uint32_t)qatomic_read(&p[1]) |
+           ((uint32_t)qatomic_read(&p[2]) << 8) |
+           ((uint32_t)qatomic_read(&p[3]) << 16);
+}
+
+static void oc12_record_erase(Oc12Ctrl *ln, uint64_t ppa, bool multi,
+                              bool write_once)
+{
+    Oc12IdGroup *c = &ln->id_ctrl.groups[0];
+    uint64_t start = multi ? 0 : PPA_PLN(ln, ppa);
+    uint64_t end = multi ? c->num_pln : start + 1;
+    uint32_t pe[4] = { 0 };
+    uint64_t pln;
+
+    for (pln = start; pln < end && pln < ARRAY_SIZE(pe); pln++) {
+        pe[pln] = oc12_blk_pe(ln, ppa, pln);
+    }
+    if (write_once) {
+        oc12_erase_meta(ln, ppa, multi);
+    }
+    for (pln = start; pln < end && pln < ARRAY_SIZE(pe); pln++) {
+        uint64_t base = oc12_blk_base_ppa(ln, ppa, pln);
+        uint64_t off;
+        uint8_t *p;
+        uint32_t next = pe[pln] < 0xffffff ? pe[pln] + 1 : pe[pln];
+
+        if (ln->meta_buf &&
+            oc12_meta_offset(ln, base, 0, ln->int_meta_size, &off)) {
+            p = &ln->meta_buf[off];
+            qatomic_set(&p[1], next & 0xff);
+            qatomic_set(&p[2], (next >> 8) & 0xff);
+            qatomic_set(&p[3], (next >> 16) & 0xff);
+        }
+    }
+}
+
+/* when an op at @ppa issued at @now completes, moving @xfer_secs */
+static int64_t oc12_media_op(FemuCtrl *n, uint64_t ppa, uint8_t page_type,
                              uint32_t xfer_secs, int64_t now, NandMediaOp op)
 {
     Oc12Ctrl *ln = n->oc12_ctrl;
+    uint64_t pl = PPA_PLN(ln, ppa);
     NandLoc loc = {
-        .ch = ch,
-        .lun = lun,
+        .ch = PPA_CH(ln, ppa),
+        .lun = PPA_LUN(ln, ppa),
+        .pl = pl,
+        .blk = PPA_BLK(ln, ppa),
+        .pg = PPA_PG(ln, ppa),
         .flash_type = n->flash_type,
         .page_type = page_type,
+        .pe_cycles = oc12_blk_pe(ln, ppa, pl),
         .xfer_secs = xfer_secs,
     };
 
@@ -351,8 +413,7 @@ static void oc12_advance_status(FemuCtrl *n, NvmeRequest *req,
                 sectors = i - first;
             }
         }
-        end = oc12_media_op(n, PPA_CH(ln, ppa), PPA_LUN(ln, ppa), type,
-                            sectors, req->stime, op);
+        end = oc12_media_op(n, ppa, type, sectors, req->stime, op);
         done = MAX(done, end);
     }
     req->expire_time = done;
@@ -609,17 +670,14 @@ static uint16_t oc12_bbt_set(FemuCtrl *n, NvmeCmd *cmd)
     NvmeNamespace *ns;
     Oc12Ctrl *ln = n->oc12_ctrl;
     Oc12BbtSet *bbt_cmd = (Oc12BbtSet *)cmd;
-
     uint32_t nsid = le32_to_cpu(bbt_cmd->nsid);
-    uint64_t prp2 = le64_to_cpu(bbt_cmd->prp2);
-    uint32_t nlb  = le16_to_cpu(bbt_cmd->nlb) + 1;
+    uint32_t nlb = le16_to_cpu(bbt_cmd->nlb) + 1;
     uint64_t spba = le64_to_cpu(bbt_cmd->spba);
     uint8_t value = bbt_cmd->value;
-    uint64_t *ppas = g_malloc0(sizeof(uint64_t) * ln->params.max_sec_per_rq);
-    int i;
+    uint64_t *ppas;
+    uint32_t i;
 
     if (nsid == 0 || nsid > n->num_namespaces) {
-        g_free(ppas);
         return NVME_INVALID_NSID | NVME_DNR;
     }
 
@@ -632,30 +690,33 @@ static uint16_t oc12_bbt_set(FemuCtrl *n, NvmeCmd *cmd)
      */
     if (nlb == 1) {
         if (!oc12_ppa_in_geometry(ln, spba)) {
-            g_free(ppas);
             return NVME_INVALID_FIELD | NVME_DNR;
         }
-        ppas[0] = spba;
-        oc12_bbt_update(ln, ns, ppas[0], value);
+        oc12_bbt_update(ln, ns, spba, value);
+        return NVME_SUCCESS;
+    }
 
-    } else {
-        /* same short list as the erase path above */
-        if (nlb > ln->params.max_sec_per_rq) {
-            g_free(ppas);
-            return NVME_INVALID_FIELD | NVME_DNR;
-        }
-        if (dma_write_prp(n, (uint8_t *)ppas, nlb * 8, spba, prp2)) {
-            g_free(ppas);
-            return NVME_INVALID_FIELD | NVME_DNR;
-        }
+    /* same short list as the erase path above */
+    if (nlb > ln->params.max_sec_per_rq) {
+        return NVME_INVALID_FIELD | NVME_DNR;
+    }
 
-        for (i = 0; i < nlb; i++) {
-            if (!oc12_ppa_in_geometry(ln, ppas[i])) {
-                g_free(ppas);
-                return NVME_INVALID_FIELD | NVME_DNR;
-            }
-            oc12_bbt_update(ln, ns, ppas[i], value);
+    ppas = g_new0(uint64_t, nlb);
+    if (nvme_addr_read(n, spba, ppas, nlb * sizeof(*ppas))) {
+        g_free(ppas);
+        return NVME_DATA_TRAS_ERROR | NVME_DNR;
+    }
+
+    for (i = 0; i < nlb; i++) {
+        le64_to_cpus(&ppas[i]);
+        if (!oc12_ppa_in_geometry(ln, ppas[i])) {
+            g_free(ppas);
+            return NVME_INVALID_FIELD | NVME_DNR;
         }
+    }
+
+    for (i = 0; i < nlb; i++) {
+        oc12_bbt_update(ln, ns, ppas[i], value);
     }
 
     g_free(ppas);
@@ -723,17 +784,19 @@ static uint16_t oc12_erase_async(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
         return err;
     }
 
-    if (n->oc_params.oc12_write_once) {
+    req->slba = psl[0];
+    oc12_advance_status(n, req, psl, nlb);
+
+    {
         bool multi = (le16_to_cpu(dm->control) & 3) != Oc12PMODE_SNGL;
+        bool once = n->oc_params.oc12_write_once;
 
         QEMU_LOCK_GUARD(&ln->program_lock);
         for (i = 0; i < nlb; i++) {
-            oc12_erase_meta(ln, psl[i], multi);
+            oc12_record_erase(ln, psl[i], multi, once);
         }
     }
 
-    req->slba = psl[0];
-    oc12_advance_status(n, req, psl, nlb);
     return NVME_SUCCESS;
 }
 
@@ -1075,12 +1138,18 @@ static int oc12_init_more(FemuCtrl *n, Error **errp)
         ln->ppaf.ch_offset  = ppaf->ch_offset;
 
         /* Address component selection MASK */
-        ln->ppaf.sec_mask = ((1 << ppaf->sect_len) - 1) << ln->ppaf.sec_offset;
-        ln->ppaf.pln_mask = ((1 << ppaf->pln_len) - 1)  << ln->ppaf.pln_offset;
-        ln->ppaf.pg_mask  = ((1 << ppaf->pg_len) - 1)   << ln->ppaf.pg_offset;
-        ln->ppaf.blk_mask = ((1 << ppaf->blk_len) - 1)  << ln->ppaf.blk_offset;
-        ln->ppaf.lun_mask = ((1 << ppaf->lun_len) -1)   << ln->ppaf.lun_offset;
-        ln->ppaf.ch_mask  = ((1 << ppaf->ch_len) - 1)   << ln->ppaf.ch_offset;
+        ln->ppaf.sec_mask =
+            ((1ULL << ppaf->sect_len) - 1) << ln->ppaf.sec_offset;
+        ln->ppaf.pln_mask =
+            ((1ULL << ppaf->pln_len) - 1) << ln->ppaf.pln_offset;
+        ln->ppaf.pg_mask =
+            ((1ULL << ppaf->pg_len) - 1) << ln->ppaf.pg_offset;
+        ln->ppaf.blk_mask =
+            ((1ULL << ppaf->blk_len) - 1) << ln->ppaf.blk_offset;
+        ln->ppaf.lun_mask =
+            ((1ULL << ppaf->lun_len) - 1) << ln->ppaf.lun_offset;
+        ln->ppaf.ch_mask =
+            ((1ULL << ppaf->ch_len) - 1) << ln->ppaf.ch_offset;
 
         ns->tbl_entries = ns->ns_blks;
         if (ns->tbl) {

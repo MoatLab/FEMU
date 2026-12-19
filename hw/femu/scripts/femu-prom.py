@@ -41,8 +41,13 @@ SOCKET is a Unix socket path or HOST:PORT of a QMP server, for example
 import argparse
 import importlib.machinery
 import importlib.util
+import json
 import os
+import shutil
+import socket
 import sys
+import tempfile
+import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 COUNTERS = {
@@ -178,9 +183,10 @@ def scrape_stats(stat, address):
 
 
 def scrape(stat, address):
-    """One query per device; when one namespace cannot be read (a NoSSD
-    namespace, say), one query per namespace instead, as femu-stat.py
-    does, so the others still appear."""
+    """One query per device; when one namespace has an unsupported mode
+    (a NoSSD namespace, say), one query per namespace instead, as
+    femu-stat.py does, so the others still appear. Controller-wide errors
+    stop at once without probing all 256 nsids."""
     qmp = stat.QmpClient.connect(address)
     errors = 0
     try:
@@ -190,8 +196,11 @@ def scrape(stat, address):
                 replies.append((path, qmp.execute("query-femu",
                                                   {"path": path})))
                 continue
-            except stat.QmpError:
-                pass
+            except stat.QmpError as e:
+                if not stat.is_per_ns_fallback_error(e.desc):
+                    errors += 1
+                    replies.append((path, {"namespaces": []}))
+                    continue
             merged = {"namespaces": []}
             for nsid in range(1, stat.MAX_NSID + 1):
                 try:
@@ -200,6 +209,8 @@ def scrape(stat, address):
                 except stat.QmpError as e:
                     if "is not attached" not in e.desc:
                         errors += 1
+                    if stat.is_controller_abort_error(e.desc):
+                        break
                     continue
                 merged["namespaces"].extend(r.get("namespaces", []))
             replies.append((path, merged))
@@ -271,6 +282,90 @@ def self_test():
         w = ('femu_idle_write_back_pages_total{device="/machine/peripheral/'
              'femu0",nsid="1"} %d' % idle)
         assert w in text, (w, text)
+
+    stat = _load_stat()
+    tmp = tempfile.mkdtemp(prefix="femu-prom-")
+    try:
+        def run_mock_scrape(handler):
+            sock_path = os.path.join(tmp, "qmp.sock")
+            if os.path.exists(sock_path):
+                os.unlink(sock_path)
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(sock_path)
+            srv.listen(1)
+            queries = []
+
+            def serve():
+                conn, _ = srv.accept()
+                f = conn.makefile("rwb")
+                f.write(b'{"QMP": {"version": {}}}\n')
+                f.flush()
+                while True:
+                    line = f.readline()
+                    if not line:
+                        break
+                    msg = json.loads(line)
+                    cmd = msg["execute"]
+                    args = msg.get("arguments", {})
+                    if cmd == "qmp_capabilities":
+                        resp = {"return": {}}
+                    elif cmd == "qom-list":
+                        items = ([{"name": "femu0", "type": "child<femu>"}]
+                                 if args.get("path") == "/machine/peripheral"
+                                 else [])
+                        resp = {"return": items}
+                    elif cmd == "query-femu":
+                        queries.append(args)
+                        resp = handler(args)
+                    else:
+                        resp = {"error": {"class": "CommandNotFound",
+                                          "desc": cmd}}
+                    resp["id"] = msg["id"]
+                    f.write(json.dumps(resp).encode() + b"\n")
+                    f.flush()
+                f.close()
+                conn.close()
+                srv.close()
+
+            th = threading.Thread(target=serve)
+            th.start()
+            try:
+                out_text = scrape(stat, sock_path)
+            finally:
+                th.join(timeout=5)
+            return out_text, queries
+
+        for err_desc in (
+            "the femu controller is not enabled",
+            "the FTL thread did not take the query; timed out",
+            "Device '/machine/peripheral/femu0' not found",
+        ):
+            out_text, qs = run_mock_scrape(
+                lambda _a, d=err_desc: {"error": {"class": "GenericError",
+                                                  "desc": d}})
+            assert qs == [{"path": path}], (err_desc, qs)
+            assert "femu_scrape_errors 1" in out_text, out_text
+
+        def mixed_handler(args):
+            nsid = args.get("nsid")
+            if nsid in (None, 1):
+                return {"error": {
+                    "class": "GenericError",
+                    "desc": "namespace 1: query-femu does not support "
+                            "nossd namespaces yet"}}
+            if nsid == 2:
+                return {"return": {"namespaces": [
+                    dict(reply["namespaces"][0], nsid=2)]}}
+            return {"error": {"class": "GenericError",
+                              "desc": "namespace %d is not attached" % nsid}}
+
+        out_text, qs = run_mock_scrape(mixed_handler)
+        assert len(qs) == stat.MAX_NSID + 1, len(qs)
+        assert "femu_scrape_errors 1" in out_text, out_text
+        assert ('femu_host_write_pages_total{device="%s",nsid="2"} 30'
+                % path) in out_text, out_text
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
     print("femu-prom: self-test passed")
 
 

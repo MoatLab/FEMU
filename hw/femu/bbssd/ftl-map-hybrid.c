@@ -218,6 +218,9 @@ static uint64_t hybrid_charge(struct ssd *ssd, struct ppa *ppa, int cmd)
         .type = GC_IO, .cmd = cmd, .stime = ssd->gc_pass_ns,
     };
 
+    if (!ssd->sp.enable_gc_delay) {
+        return 0;
+    }
     return ssd_advance_status(ssd, ppa, &c);
 }
 

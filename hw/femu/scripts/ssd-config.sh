@@ -155,6 +155,7 @@ bad=0
 if (( ${#DEV_PROPS[@]} )); then
     for k in ${DEV_ORDER[@]+"${DEV_ORDER[@]}"}; do
         [[ -n "${DEV[$k]:-}" ]] || continue
+        [[ "$k" == id || "$k" == bus ]] && continue
         if [[ -z "${DEV_PROPS[$k]:-}" ]]; then
             if [[ -n "${SUBSYS_PROPS[$k]:-}" ]]; then
                 warn "'$k' is a subsystem property; move it under [subsys]"
@@ -165,6 +166,7 @@ if (( ${#DEV_PROPS[@]} )); then
         fi
     done
     for k in ${SUBSYS_ORDER[@]+"${SUBSYS_ORDER[@]}"}; do
+        [[ "$k" == id ]] && continue
         [[ -n "${SUBSYS_PROPS[$k]:-}" ]] || { warn "unknown subsystem property '$k'"; bad=1; }
     done
 fi
@@ -180,7 +182,7 @@ dev_args="femu"
 [[ -n "${DEV[id]:-}" ]] || dev_args="${dev_args},id=nvme0"
 
 if (( ${#SUBSYS_ORDER[@]} )); then
-    sub_args="femu-subsys,id=${SUBSYS_ID}"
+    sub_args="femu-subsys,id=$(esc "$SUBSYS_ID")"
     [[ -n "${SUBSYS[nqn]:-}" ]] || sub_args="${sub_args},nqn=subsys0"
     for k in ${SUBSYS_ORDER[@]+"${SUBSYS_ORDER[@]}"}; do
         [[ "$k" == id ]] && continue
@@ -194,7 +196,7 @@ for k in ${DEV_ORDER[@]+"${DEV_ORDER[@]}"}; do
 done
 # tie the device to its subsystem unless the config already did
 if (( ${#SUBSYS_ORDER[@]} )) && [[ -z "${DEV[subsys]:-}" ]]; then
-    dev_args="${dev_args},subsys=${SUBSYS_ID}"
+    dev_args="${dev_args},subsys=$(esc "$SUBSYS_ID")"
 fi
 
 [[ "$MODE_OUT" == check ]] && exit 0

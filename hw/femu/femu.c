@@ -1181,6 +1181,8 @@ static int nvme_start_ctrl(FemuCtrl *n)
      * discarded, so it started anyway.
      */
     if (femu_start_ctrl_extensions(n)) {
+        nvme_free_sq(&n->admin_sq, n);
+        nvme_free_cq(&n->admin_cq, n);
         return -1;
     }
 
@@ -6464,6 +6466,11 @@ static void femu_realize_steps(PCIDevice *pci_dev, Error **errp)
         return;
     }
 
+    if (n->numa_local_memory && (nvme_ns_shared(n) || n->cxl_dev)) {
+        error_setg(errp, "numa_local_memory requires a private backend");
+        return;
+    }
+
     /* Format and Sanitize would rewrite the whole medium under its cache. */
     if (n->cxl_dev) {
         if (!femu_cxl_link_check(n, errp) ||
@@ -6501,10 +6508,6 @@ static void femu_realize_steps(PCIDevice *pci_dev, Error **errp)
         bs_size = nand_cap;
     }
 
-    if (n->numa_local_memory && (nvme_ns_shared(n) || n->cxl_dev)) {
-        error_setg(errp, "numa_local_memory requires a private backend");
-        return;
-    }
     if (nvme_ns_shared(n) && n->subsys->storage) {
         n->mbe = n->subsys->storage->mbe;
         n->shared_storage = true;
@@ -7671,6 +7674,21 @@ static FemuCtrl *nvme_subsys_take_storage(FemuCtrl *n)
         object_property_set_qobject(OBJECT(storage), name, value, &error_abort);
         qobject_unref(value);
     }
+    storage->bb_params.secsz = n->bb_params.secsz;
+    storage->bb_params.secs_per_pg = n->bb_params.secs_per_pg;
+    storage->bb_params.pgs_per_blk = n->bb_params.pgs_per_blk;
+    storage->bb_params.blks_per_pl = n->bb_params.blks_per_pl;
+    storage->bb_params.pls_per_lun = n->bb_params.pls_per_lun;
+    storage->bb_params.luns_per_ch = n->bb_params.luns_per_ch;
+    storage->bb_params.nchs = n->bb_params.nchs;
+    storage->bb_params.onfi_page_loaded = n->bb_params.onfi_page_loaded;
+    storage->bb_params.onfi_page_mode = n->bb_params.onfi_page_mode;
+    storage->bb_params.onfi_page_spare = n->bb_params.onfi_page_spare;
+    storage->bb_params.onfi_page_col = n->bb_params.onfi_page_col;
+    storage->bb_params.onfi_page_row = n->bb_params.onfi_page_row;
+    storage->bb_params.onfi_page_parity = n->bb_params.onfi_page_parity;
+    memcpy(storage->bb_params.tier_lines, n->bb_params.tier_lines,
+           sizeof(storage->bb_params.tier_lines));
     storage->namespaces = n->namespaces;
     storage->namespace_limit = n->namespace_limit;
     storage->namespace_pool_size = n->namespace_pool_size;
@@ -9255,11 +9273,6 @@ static void femu_pci_reset(DeviceState *dev)
 
     /* a PCI function reset ends the SPDM sessions, whatever ocp is */
     femu_spdm_reset(n);
-    /* the host's memory is its own again after any reset */
-    femu_hmb_off(n);
-    /* a device reset ends a shutdown, whatever EN and ocp are */
-    femu_shut_clear(n);
-    femu_mi_note(n);
     if (!n->ocp && !n->power_limit && !n->test_fuzz) {
         /*
          * The controller keeps its state, but a start under way ends: its
@@ -9267,17 +9280,32 @@ static void femu_pci_reset(DeviceState *dev)
          */
         if (n->starting) {
             nvme_write_bar(n, 0x14, n->bar.cc & ~1u, 4);
+            femu_hmb_off(n);
+            femu_shut_clear(n);
+            femu_mi_note(n);
         } else {
+            bool resume = nvme_pause_pollers(n);
+
+            /* the host's memory is its own again after any reset */
+            femu_hmb_off(n);
+            /* a device reset ends a shutdown, whatever EN and ocp are */
+            femu_shut_clear(n);
+            nvme_resume_pollers(n, resume);
+            femu_mi_note(n);
             /* the NVMe-MI responder resets with the function (Figure 97) */
             femu_mi_ctrl_reset(n, false);
         }
         return;
     }
     if (enabled) {
-        /* the CC write also resets the NVMe-MI responder */
+        /* the CC write pauses pollers, clears CC and resets NVMe-MI */
         nvme_write_bar(n, 0x14, 0, 4);
     }
     n->bar.cc = 0;
+    /* the host's memory is its own again after any reset */
+    femu_hmb_off(n);
+    /* a device reset ends a shutdown, whatever EN and ocp are */
+    femu_shut_clear(n);
     n->bar.csts = 0;
     if (!enabled) {
         /* A failed shutdown can leave CFS set with EN clear. */

@@ -119,6 +119,50 @@ void femu_test_kv_namespaces_are_separate(void *obj, void *data,
     femu_disable(&c);
 }
 
+/* Read one cumulative controller counter from QMP query-stats. */
+static uint64_t femu_kv_host_stat(QTestState *qts, const char *name)
+{
+    QDict *rsp = qtest_qmp(qts, "{'execute':'query-stats',"
+                           "'arguments':{'target':'femu'}}");
+    QList *results = qdict_get_qlist(rsp, "return");
+    QListEntry *e;
+    uint64_t val = 0;
+    bool found = false;
+
+    QLIST_FOREACH_ENTRY(results, e) {
+        QDict *r = qobject_to(QDict, qlist_entry_obj(e));
+        QList *stats;
+        QListEntry *f;
+        uint64_t nsid = UINT64_MAX;
+        uint64_t cur = 0;
+        bool has_cur = false;
+
+        if (strcmp(qdict_get_str(r, "provider"), "femu")) {
+            continue;
+        }
+        stats = qdict_get_qlist(r, "stats");
+        QLIST_FOREACH_ENTRY(stats, f) {
+            QDict *st = qobject_to(QDict, qlist_entry_obj(f));
+            const char *st_name = qdict_get_str(st, "name");
+
+            if (!strcmp(st_name, "nsid")) {
+                nsid = qnum_get_uint(qobject_to(QNum, qdict_get(st, "value")));
+            } else if (!strcmp(st_name, name)) {
+                cur = qnum_get_uint(qobject_to(QNum, qdict_get(st, "value")));
+                has_cur = true;
+            }
+        }
+        if (nsid == 0 && has_cur) {
+            val = cur;
+            found = true;
+            break;
+        }
+    }
+    qobject_unref(rsp);
+    g_assert_true(found);
+    return val;
+}
+
 /*
  * What the health log says a key-value namespace read, and what the most-read
  * block figure says it touched. The size field in a retrieve is the host's
@@ -129,9 +173,15 @@ void femu_test_kv_accounting(void *obj, void *data,
                              QGuestAllocator *alloc)
 {
     QFemu *femu = obj;
+    QTestState *qts = femu->dev.bus->qts;
     FemuCtrlState c = { 0 };
     NvmeCmd cmd;
     uint64_t buf, log, units_before, units_after, most_reads;
+    uint64_t wr_units_before, wr_units_after;
+    uint64_t wr_cmds_before, wr_cmds_after;
+    uint64_t rd_cmds_before, rd_cmds_after;
+    uint64_t wr_bytes_before, wr_bytes_after;
+    uint64_t rd_bytes_before, rd_bytes_after;
     uint8_t page[512];
     uint16_t want, got;
     int i;
@@ -141,7 +191,14 @@ void femu_test_kv_accounting(void *obj, void *data,
 
     buf = guest_alloc(alloc, 4096);
     log = guest_alloc(alloc, 4096);
-    qtest_memset(femu->dev.bus->qts, buf, 0x71, 4096);
+    qtest_memset(qts, buf, 0x71, 4096);
+
+    g_assert_cmpint(FEMU_SC(femu_get_log(&c, NVME_LOG_SMART_INFO, log,
+                                         sizeof(page), 0)), ==, NVME_SUCCESS);
+    qtest_memread(qts, log, page, sizeof(page));
+    wr_units_before = ldq_le_p(page + 48);
+    wr_cmds_before = ldq_le_p(page + 80);
+    wr_bytes_before = femu_kv_host_stat(qts, "host-write-bytes");
 
     memset(&cmd, 0, sizeof(cmd));
     cmd.opcode = FEMU_KV_CMD_STORE;
@@ -158,9 +215,21 @@ void femu_test_kv_accounting(void *obj, void *data,
 
     g_assert_cmpint(FEMU_SC(femu_get_log(&c, NVME_LOG_SMART_INFO, log,
                                          sizeof(page), 0)), ==, NVME_SUCCESS);
-    qtest_memread(femu->dev.bus->qts, log, page, sizeof(page));
+    qtest_memread(qts, log, page, sizeof(page));
     units_before = ldq_le_p(page + 32);
-    g_assert_cmpuint(ldq_le_p(page + 48), ==, 1); /* one 64-byte Store */
+    wr_units_after = ldq_le_p(page + 48);
+    rd_cmds_before = ldq_le_p(page + 64);
+    wr_cmds_after = ldq_le_p(page + 80);
+    wr_bytes_after = femu_kv_host_stat(qts, "host-write-bytes");
+    rd_bytes_before = femu_kv_host_stat(qts, "host-read-bytes");
+    /* One 64-byte Store adds one write command and 64 write bytes. */
+    g_assert_cmpuint(wr_cmds_after - wr_cmds_before, ==, 1);
+    g_assert_cmpuint(wr_bytes_after - wr_bytes_before, ==, 64);
+    g_assert_cmpuint(wr_units_after, >=, 1);
+    g_assert_cmpuint(wr_units_after - wr_units_before, <=, 1);
+    if (wr_units_before == 0) {
+        g_assert_cmpuint(wr_units_after, ==, 1);
+    }
 
     /* four retrieves of the same value, each naming a four-gigabyte buffer */
     for (i = 0; i < 4; i++) {
@@ -180,11 +249,19 @@ void femu_test_kv_accounting(void *obj, void *data,
 
     g_assert_cmpint(FEMU_SC(femu_get_log(&c, NVME_LOG_SMART_INFO, log,
                                          sizeof(page), 0)), ==, NVME_SUCCESS);
-    qtest_memread(femu->dev.bus->qts, log, page, sizeof(page));
+    qtest_memread(qts, log, page, sizeof(page));
     units_after = ldq_le_p(page + 32);
+    rd_cmds_after = ldq_le_p(page + 64);
+    rd_bytes_after = femu_kv_host_stat(qts, "host-read-bytes");
 
-    /* The 256 bytes transferred round up to one unit, not four buffers. */
-    g_assert_cmpuint(units_after - units_before, ==, 1);
+    /* The 256 bytes transferred round up to at most one unit, not 4 buffers. */
+    g_assert_cmpuint(rd_cmds_after - rd_cmds_before, ==, 4);
+    g_assert_cmpuint(rd_bytes_after - rd_bytes_before, ==, 256);
+    g_assert_cmpuint(units_after, >=, 1);
+    g_assert_cmpuint(units_after - units_before, <=, 1);
+    if (units_before == 0) {
+        g_assert_cmpuint(units_after, ==, 1);
+    }
 
     g_assert_cmpint(FEMU_SC(femu_get_log(&c, FEMU_LOG_FEMU_STATS, log,
                                          sizeof(page), 0)), ==, NVME_SUCCESS);

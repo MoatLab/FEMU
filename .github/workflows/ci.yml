@@ -346,6 +346,10 @@ jobs:
 
     - name: Run the FEMU unit tests under the sanitizers
       if: matrix.part == 'main0'
+      env:
+        # Stop on the first sanitizer report instead of exiting zero.
+        ASAN_OPTIONS: detect_leaks=0:abort_on_error=1
+        UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
       run: |
         cd build-debug
         ./pyvenv/bin/meson test --suite femu-unit --list > femu-unit.list
@@ -696,6 +700,13 @@ jobs:
         # A hash from before a rebase or a squash names a commit that is not
         # in the public history.
         python3 hw/femu/scripts/check-changelog-hashes.py
+
+    - name: Check the QEMU base file list
+      run: |
+        # Every modified QEMU file outside hw/femu/ and roms/ must appear in
+        # hw/femu/docs/development/qemu-base.md with the matching file count.
+        python3 -I hw/femu/scripts/check-qemu-base.py --self-test
+        python3 -I hw/femu/scripts/check-qemu-base.py
 
     - name: Validate documentation
       run: |

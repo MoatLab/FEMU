@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
 """
-Check that CI runs every FEMU unit test.
+Check that CI runs every FEMU unit test in both meson.build and the Makefile.
 
 The unit tests live in hw/femu/tests/unit/test-NAME.c and build as
 test-femu-NAME. Two lists run them: femu_unit_tests in
 hw/femu/tests/meson.build (the femu-unit suite) and UNIT_TESTS in
-hw/femu/tests/Makefile (make check). A source in neither list never runs.
+hw/femu/tests/Makefile (make check). Every unit test source must appear in
+both lists, and the two lists must have two-way parity.
 
 Usage:
-    check-unit-tests.py                  every unit test is in a list
+    check-unit-tests.py                  meson.build, Makefile and unit/ match
     check-unit-tests.py --meson-names    print the meson test names
     check-unit-tests.py --listed FILE    FILE (meson test --list output) names
                                          every meson test, and no other
@@ -64,6 +65,9 @@ def check_tree(tests):
         srcs = sources(os.path.join(tests, "unit"))
     except OSError as e:
         return [f"cannot read {e.filename}: {e.strerror}"]
+    meson_set = set(meson or [])
+    make_set = set(make)
+    src_set = set(srcs)
     problems = []
     if not meson:
         problems.append("meson.build: no femu_unit_tests entries")
@@ -72,11 +76,16 @@ def check_tree(tests):
     if not srcs:
         problems.append("unit/: no test-*.c source")
     for t in srcs:
-        if t not in (meson or []) and t not in make:
+        if t not in meson_set and t not in make_set:
             problems.append(f"{t}: in neither meson.build nor the Makefile")
-    for t in sorted(set(meson or []) | set(make)):
-        if t not in srcs:
-            problems.append(f"{t}: listed, but unit/{t[len('test-femu-'):]}.c"
+    for t in sorted(meson_set - make_set):
+        problems.append(f"{t}: in meson.build, not in the Makefile")
+    for t in sorted(make_set - meson_set):
+        problems.append(f"{t}: in the Makefile, not in meson.build")
+    for t in sorted(meson_set | make_set):
+        if t not in src_set:
+            stem = t[len("test-femu-"):]
+            problems.append(f"{t}: listed, but unit/test-{stem}.c"
                             " does not exist")
     return problems
 
@@ -110,9 +119,25 @@ MESON = """femu_unit_tests = {
   'test-femu-a': files('unit/test-a.c'),
   'test-femu-b': files('unit/test-b.c',
                        '../x.c'),
+  'test-femu-c': files('unit/test-c.c'),
+  'test-femu-d': files('unit/test-d.c'),
+  'test-femu-e': files('unit/test-e.c'),
 }
 """
-MAKE = """UNIT_TESTS = test-femu-a test-femu-c \\
+MESON_NO_E = """femu_unit_tests = {
+  'test-femu-a': files('unit/test-a.c'),
+  'test-femu-b': files('unit/test-b.c'),
+  'test-femu-c': files('unit/test-c.c'),
+  'test-femu-d': files('unit/test-d.c'),
+}
+"""
+MAKE = """UNIT_TESTS = test-femu-a test-femu-b test-femu-c \\
+             test-femu-d
+ifeq ($(HAVE_GLIB),1)
+UNIT_TESTS += test-femu-e
+endif
+"""
+MAKE_NO_B = """UNIT_TESTS = test-femu-a test-femu-c \\
              test-femu-d
 ifeq ($(HAVE_GLIB),1)
 UNIT_TESTS += test-femu-e
@@ -134,11 +159,13 @@ def self_test():
         return d
 
     cases = [
-        ("all listed", tree("abcde"), 0),
+        ("two-way parity", tree("abcde"), 0),
         ("source in no list", tree("abcdef"), 1),
+        ("in meson, not Makefile", tree("abcde", make=MAKE_NO_B), 1),
+        ("in Makefile, not meson", tree("abcde", meson=MESON_NO_E), 1),
         ("listed, no source", tree("abcd"), 1),
-        ("empty meson list", tree("abcde", meson="x = 1\n"), 2),
-        ("empty Makefile list", tree("abcde", make="all:\n"), 4),
+        ("empty meson list", tree("abcde", meson="x = 1\n"), 6),
+        ("empty Makefile list", tree("abcde", make="all:\n"), 6),
         ("no sources", tree(""), 6),
     ]
     for name, d, want in cases:
@@ -150,11 +177,14 @@ def self_test():
         print("self-test: a missing tree gave no problem")
         bad += 1
     d = tree("abcde")
+    all_five = ("1/5 test-femu-a OK\ntest-femu-b\ntest-femu-c\n"
+                "test-femu-d\ntest-femu-e\n")
     listed = [
-        ("suite matches", "1/2 test-femu-a OK\ntest-femu-b\n", 0),
-        ("suite misses one", "test-femu-a\n", 1),
-        ("suite is empty", "", 2),
-        ("suite has an extra", "test-femu-a test-femu-b test-femu-z\n", 1),
+        ("suite matches", all_five, 0),
+        ("suite misses one", "test-femu-a\ntest-femu-b\ntest-femu-c\n"
+                             "test-femu-d\n", 1),
+        ("suite is empty", "", 5),
+        ("suite has an extra", all_five + "test-femu-z\n", 1),
     ]
     for name, text, want in listed:
         got = len(check_listed(d, text))
@@ -182,7 +212,7 @@ def main():
         print(__doc__, file=sys.stderr)
         return 2
     return report(check_tree(TESTS), "check-unit-tests: every unit test is "
-                                     "in meson.build or the Makefile")
+                                     "in both meson.build and the Makefile")
 
 
 if __name__ == "__main__":

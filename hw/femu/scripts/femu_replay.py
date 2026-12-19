@@ -54,13 +54,15 @@ def workload(path, args, *, allow_append=True):
     for row in rows:
         if (row.status or row.opcode not in (0, 1, 2, 8, 0x7d) or
                 not 1 <= row.sqid <= 256 or not 1 <= row.nsid <= namespaces or
-                (row.opcode and (not row.nlb or row.slba + row.nlb > capacity or
+                (row.opcode and (not row.nlb or
+                                 row.slba + row.nlb > capacity or
                                  row.nlb * args.block_size > 512 * PAGE))):
             raise ValueError(f"{path} line {row.line}: unsupported command, "
                              "status, queue, namespace or transfer range")
         if row.opcode == 0x7d:
             if not allow_append:
-                raise ValueError("append conversion changes calibration groups")
+                raise ValueError(
+                    "append conversion changes calibration groups")
             row = row._replace(opcode=1)
         due = (row.t_submit - rows[0].t_submit) * args.speed.denominator
         queues.setdefault(row.sqid, deque()).append(
@@ -293,7 +295,8 @@ def queued_drive(ctrl, active):
         sequence += 1
         timeout = time.monotonic() + 30
         while True:
-            booking = qmp(ctrl.proc, "qom-get", path="/machine/peripheral/disk",
+            booking = qmp(ctrl.proc, "qom-get",
+                          path="/machine/peripheral/disk",
                           property="x-replay-booking")
             seq, end = map(int, booking.split())
             if seq == sequence:
@@ -404,10 +407,11 @@ def replay(args, plan, timings, output):
                "-nodefaults", "-display", "none", "-m", "128M",
                "-chardev", f"socket,id=io,fd={peer.fileno()}",
                "-qtest", "chardev:io", "-qtest-log", "/dev/null",
-               "-qmp" if queued else "-monitor", "stdio", "-device", device + ",io_trace=result.csv"]
+               "-qmp" if queued else "-monitor", "stdio",
+               "-device", device + ",io_trace=result.csv"]
+        stdout = subprocess.PIPE if queued else subprocess.DEVNULL
         with subprocess.Popen(cmd, cwd=tmp, pass_fds=(peer.fileno(),),
-                              stdin=subprocess.PIPE,
-                              stdout=subprocess.PIPE if queued else subprocess.DEVNULL) as proc:
+                              stdin=subprocess.PIPE, stdout=stdout) as proc:
             peer.close()
             try:
                 ctrl = Controller(host)
@@ -447,8 +451,9 @@ def replay(args, plan, timings, output):
 
 def options(parser):
     parser.add_argument("--qemu", type=Path, required=True)
-    parser.add_argument("--deterministic", action="store_true",
-                        help="device-time replay with stable admission across queues")
+    parser.add_argument(
+        "--deterministic", action="store_true",
+        help="device-time replay with stable admission across queues")
     parser.add_argument("--mode", choices=MODES, default="bbssd")
     parser.add_argument("--size-mb", type=int, default=64)
     parser.add_argument("--namespaces", type=int)
@@ -479,8 +484,8 @@ if __name__ == "__main__":
         info = replay(args, workload(args.trace, args),
                       {k: int(v) for k, v in params.items()}, args.output)
         if args.manifest:
-            files = dict(qemu=args.qemu, workload=args.trace, trace=args.output,
-                         parent=args.from_checkpoint,
+            files = dict(qemu=args.qemu, workload=args.trace,
+                         trace=args.output, parent=args.from_checkpoint,
                          child=args.save_checkpoint)
             info["sha256"] = {k: fingerprint(v) for k, v in files.items() if v}
             info["format"] = "femu-replay-v1"

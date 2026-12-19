@@ -292,7 +292,8 @@ uint16_t nvme_resv_check(FemuCtrl *n, NvmeNamespace *ns, bool write)
 
 /*
  * The admin commands of the write group (Figure 703): Format NVM, Sanitize,
- * Namespace Management and Namespace Attachment, for each namespace they
+ * Sanitize Namespace, Namespace Management, Namespace Attachment, and Set
+ * Features for Namespace Write Protection Config, for each namespace they
  * change.
  */
 uint16_t nvme_resv_admin_check(FemuCtrl *n, NvmeCmd *cmd)
@@ -307,12 +308,26 @@ uint16_t nvme_resv_admin_check(FemuCtrl *n, NvmeCmd *cmd)
     case NVME_ADM_CMD_SANITIZE:
         all = true;
         break;
+    case NVME_ADM_CMD_SANITIZE_NS:
+        if (!n->sanitize_ns) {
+            return NVME_SUCCESS;
+        }
+        all = false;
+        break;
     case NVME_ADM_CMD_NS_MGMT:
         /* a Delete of FFFFFFFFh deletes every namespace */
         all = nsid == NVME_NSID_BROADCAST;
         break;
     case NVME_ADM_CMD_NS_ATTACHMENT:
         all = false;
+        break;
+    case NVME_ADM_CMD_SET_FEATURES:
+        if (!n->ns_wp ||
+            NVME_GETSETFEAT_FID(le32_to_cpu(cmd->cdw10)) !=
+            NVME_NS_WRITE_PROTECT) {
+            return NVME_SUCCESS;
+        }
+        all = nsid == NVME_NSID_BROADCAST;
         break;
     default:
         return NVME_SUCCESS;
@@ -485,14 +500,18 @@ static uint16_t resv_acquire(FemuCtrl *n, NvmeNamespace *ns, NvmeResv *rv,
      * them before it completes.
      */
     if (!rv->rtype) {
-        resv_drop_key(n, ns, rv, me, false, false, prkey);
+        if (!resv_drop_key(n, ns, rv, me, false, false, prkey)) {
+            return NVME_NS_RESV_CONFLICT;
+        }
     } else if (!resv_all_registrants(rv->rtype)) {
         if (prkey == rv->reg[rv->holder].key) {
             /* the holder's key: the issuer keeps its registration */
             resv_drop_key(n, ns, rv, me, true, false, prkey);
             resv_take(n, ns, rv, me, rtype, old);
         } else if (prkey) {
-            resv_drop_key(n, ns, rv, me, false, false, prkey);
+            if (!resv_drop_key(n, ns, rv, me, false, false, prkey)) {
+                return NVME_NS_RESV_CONFLICT;
+            }
         } else {
             return NVME_INVALID_FIELD | NVME_DNR;
         }
@@ -749,6 +768,9 @@ uint16_t nvme_resv_set_feature(FemuCtrl *n, NvmeCmd *cmd)
                                le64_to_cpu(cmd->dptr.prp2));
         if (status) {
             return status;
+        }
+        if (hostid_zero(hostid)) {
+            return NVME_INVALID_FIELD | NVME_DNR;
         }
         if (!hostid_zero(n->hostid)) {
             return NVME_CMD_SEQ_ERROR | NVME_DNR;

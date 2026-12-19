@@ -1130,7 +1130,10 @@ static void zns_refresh_zone(struct zns_ssd *zns,
         }
     }
     if (zns->plane_base && erased) {
-        /* Map entries use relative planes, including partially filled stripes. */
+        /*
+         * Map entries use relative planes, including partially filled
+         * stripes.
+         */
         zns->plane_base[zone] = (zns->plane_base[zone] + 1) % zns->num_plane;
     }
     qatomic_add(&zns->total_erases, erased);

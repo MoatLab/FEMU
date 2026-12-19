@@ -357,6 +357,8 @@ bool bb_tier_check_props(FemuCtrl *n, Error **errp)
     return true;
 }
 
+static uint64_t ftl_tier_cap(struct ssd *ssd, int k);
+
 /**
  * ftl_tier_init - build the tier state of @ssd
  * @ssd: the FTL, with its geometry and wear rating set
@@ -413,19 +415,24 @@ bool ftl_tier_init(struct ssd *ssd, FemuCtrl *n)
     if (!t->slc_erases) {
         return false;
     }
+    /* dftl: the lines its translation pages take, as realize reserves */
+    t->tp_lines = bb_tp_reserve_lines(n, ssd->ns);
     /* a cap holds whole lines; with none, every line is the bound */
     t->dyn_max = p->tier_max_mb ?
                  tier_cap_lines(p->tier_max_mb,
                                 (uint64_t)p->secs_per_pg * p->secsz,
                                 t->line_pgs) : (uint64_t)spp->tt_lines;
-    t->target = p->tier_adaptive ? 1 : 0;
+    if (p->tier_max_mb || t->nlines) {
+        uint64_t max_lines = ftl_tier_cap(ssd, 0) / spp->pgs_per_line;
+
+        t->dyn_max = MIN(t->dyn_max, max_lines);
+    }
+    t->target = (p->tier_adaptive && t->dyn_max) ? 1 : 0;
     t->shrink_pct = p->tier_shrink_pct;
     t->idle_ns = (uint64_t)p->tier_idle_ms * 1000000;
     t->lazy_pct = p->tier_lazy_pct;
     t->user_pgs = DIV_ROUND_UP(ssd->ns->size,
                                (uint64_t)p->secs_per_pg * p->secsz);
-    /* dftl: the lines its translation pages take, as realize reserves */
-    t->tp_lines = bb_tp_reserve_lines(n, ssd->ns);
     QTAILQ_INIT(&t->free_lines);
     QTAILQ_INIT(&t->closed);
     t->read_ns = p->tier_pslc_read_ns;
@@ -574,7 +581,7 @@ static uint64_t ftl_tier_live(struct ftl_tier *t)
 static uint64_t ftl_tier_cap(struct ssd *ssd, int k)
 {
     struct line_mgmt *lm = &ssd->lm;
-    int64_t dense = (int64_t)lm->tt_lines - ssd->tier->nlines - k -
+    int64_t dense = (int64_t)ssd->sp.tt_lines - ssd->tier->nlines - k -
                     ssd->spare_lines - ssd->eol_reserve_lines -
                     lm->retired_line_cnt - ssd->tier->tp_lines -
                     ssd->sp.gc_thres_lines_high - 1;
@@ -686,7 +693,7 @@ static bool ftl_tier_frontier(struct ssd *ssd, uint64_t now, uint64_t *wait)
     if (!line || !wait) {
         return false;
     }
-    *wait = t->ready[line->id];
+    *wait = MAX(*wait, t->ready[line->id]);
 take:
     QTAILQ_REMOVE(&t->free_lines, line, entry);
     t->free_cnt--;
@@ -1067,6 +1074,7 @@ bool ftl_tier_host_page(struct ssd *ssd, struct ppa *ppa, uint64_t *stime,
     struct write_pointer *wp = &t->wp;
     bool through = t->policy == FTL_TIER_THROUGH;
     uint64_t now = *stime ? *stime : ssd_now(ssd);
+    uint64_t cur = now;
     uint64_t wait = 0;
 
     ftl_tier_check_cap(ssd);
@@ -1080,11 +1088,17 @@ bool ftl_tier_host_page(struct ssd *ssd, struct ppa *ppa, uint64_t *stime,
            ftl_tier_live(t) + 1 > ftl_tier_cap(ssd, t->dyn_cnt)) {
         struct line *dyn = ftl_tier_oldest_dyn(ssd);
         int before = t->dyn_cnt;
+        uint64_t done = 0;
 
-        if (!dyn || !ftl_tier_fold(ssd, dyn, now)) {
+        if (dyn) {
+            done = ftl_tier_fold(ssd, dyn, cur);
+        }
+        if (!done) {
             t->cap_fail++;
             break;
         }
+        wait = MAX(wait, done);
+        cur = MAX(cur, done);
         t->rule_b_folds += t->dyn_cnt < before;
     }
     /*
@@ -1092,23 +1106,29 @@ bool ftl_tier_host_page(struct ssd *ssd, struct ppa *ppa, uint64_t *stime,
      * goes back to the dense lines and frees no pool line, so one fold may
      * not be enough. The static floor makes this end.
      */
-    if (!ftl_tier_frontier(ssd, now, through ? &wait : NULL) && through) {
+    if (!ftl_tier_frontier(ssd, cur, through ? &wait : NULL) && through) {
         for (int tries = t->closed_cnt; tries > 0 && t->closed_cnt; tries--) {
-            if (!ftl_tier_fold(ssd, QTAILQ_FIRST(&t->closed), now) ||
-                ftl_tier_frontier(ssd, now, &wait)) {
+            uint64_t done = ftl_tier_fold(ssd, QTAILQ_FIRST(&t->closed), cur);
+
+            if (!done) {
+                break;
+            }
+            wait = MAX(wait, done);
+            cur = MAX(cur, done);
+            if (ftl_tier_frontier(ssd, cur, &wait)) {
                 break;
             }
         }
-    }
-    if (!wp->curline) {
-        t->host_dense++;
-        return false;
     }
     if (wait > now) {
         if (!*base) {
             *base = now;
         }
         *stime = wait;
+    }
+    if (!wp->curline) {
+        t->host_dense++;
+        return false;
     }
     ppa->ppa = 0;
     ppa->g.ch = wp->ch;
@@ -1185,7 +1205,7 @@ static void ftl_tier_note_busy(struct ssd *ssd, uint64_t end)
 void ftl_tier_tick(struct ssd *ssd, uint64_t end)
 {
     struct ftl_tier *t = ssd->tier;
-    uint64_t now = ssd_now(ssd);
+    uint64_t cur = MAX(ssd_now(ssd), end);
     bool shrunk = false;
 
     ftl_tier_check_cap(ssd);
@@ -1194,22 +1214,27 @@ void ftl_tier_tick(struct ssd *ssd, uint64_t end)
         int open = t->wp.curline && t->dyn[t->wp.curline->id];
         struct line *dyn;
         int before;
+        uint64_t done = 0;
 
         if ((uint64_t)(t->dyn_cnt - open) <= ftl_tier_allowed(ssd)) {
             break;
         }
         dyn = ftl_tier_oldest_dyn(ssd);
         before = t->dyn_cnt;
-        if (!dyn || !ftl_tier_fold(ssd, dyn, now)) {
+        if (dyn) {
+            done = ftl_tier_fold(ssd, dyn, cur);
+        }
+        if (!done) {
             break;
         }
+        cur = MAX(cur, done);
         /* a fold that ends a stopped static fold gives no line back */
         t->rule_c_folds += t->dyn_cnt < before;
         shrunk = true;
     }
     if (!shrunk && t->policy == FTL_TIER_DIRECT && !t->wp.curline &&
         !t->free_cnt && t->closed_cnt && !ftl_tier_may_borrow(ssd)) {
-        ftl_tier_fold(ssd, QTAILQ_FIRST(&t->closed), now);
+        ftl_tier_fold(ssd, QTAILQ_FIRST(&t->closed), cur);
     }
     if (t->idle_ns) {
         ftl_tier_note_busy(ssd, end);

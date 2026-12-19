@@ -831,11 +831,10 @@ static uint16_t nvme_set_db_memory(FemuCtrl *n, const NvmeCmd *cmd)
     uint64_t dbs_addr = le64_to_cpu(cmd->dptr.prp1);
     uint64_t eis_addr = le64_to_cpu(cmd->dptr.prp2);
     uint8_t stride = n->db_stride;
-    int dbbuf_entry_sz = 1 << (2 + stride);
+    uint64_t dbbuf_entry_sz;
     AddressSpace *as = pci_get_address_space(&n->parent_obj);
     void *dbs_hva, *eis_hva;
     int i;
-
 
     dma_addr_t dbs_tlen = n->page_size, eis_tlen = n->page_size;
 
@@ -844,16 +843,23 @@ static uint16_t nvme_set_db_memory(FemuCtrl *n, const NvmeCmd *cmd)
             eis_addr & (n->page_size - 1)) {
         return NVME_INVALID_FIELD | NVME_DNR;
     }
-    /* the buffers are set once per controller enable; a second one is refused */
+    /*
+     * The buffers are set once per controller enable; a second one is refused.
+     */
     if (n->dbs_addr) {
         return NVME_INVALID_FIELD | NVME_DNR;
     }
     /*
      * Each buffer is one memory page and holds two entries per queue plus the
-     * admin pair, so a controller with more queues than fit cannot use them.
-     * The loop below wrote past the mapping rather than saying so.
+     * admin pair, with a 4-byte entry at the final slot, so a controller with
+     * more queues or a wider stride than fits cannot use them.
      */
-    if ((2ULL * n->nr_io_queues + 1) * dbbuf_entry_sz > n->page_size) {
+    if (stride >= 62 || n->page_size < sizeof(uint32_t)) {
+        return NVME_INVALID_FIELD | NVME_DNR;
+    }
+    dbbuf_entry_sz = 1ULL << (2 + stride);
+    if (2ULL * n->nr_io_queues + 1 >
+        (n->page_size - sizeof(uint32_t)) / dbbuf_entry_sz) {
         return NVME_INVALID_FIELD | NVME_DNR;
     }
 
@@ -899,42 +905,48 @@ static uint16_t nvme_set_db_memory(FemuCtrl *n, const NvmeCmd *cmd)
     for (i = 1; i <= n->nr_io_queues; i++) {
         NvmeSQueue *sq = n->sq[i];
         NvmeCQueue *cq = n->cq[i];
+        uint64_t sq_off = (uint64_t)(2 * i) * dbbuf_entry_sz;
+        uint64_t cq_off = (uint64_t)(2 * i + 1) * dbbuf_entry_sz;
         uint64_t db_hva, eventidx_hva;
 
         if (sq) {
             /* Submission queue tail pointer location, 2 * QID * stride. */
-            db_hva = n->dbs_addr_hva + 2 * i * dbbuf_entry_sz;
-            eventidx_hva = n->eis_addr_hva + 2 * i * dbbuf_entry_sz;
+            db_hva = n->dbs_addr_hva + sq_off;
+            eventidx_hva = n->eis_addr_hva + sq_off;
             /*
-             * The buffer the host just handed over is zeroed, but the queue
+             * The buffers the host just handed over are zeroed, but the queue
              * may already have advanced through the doorbell registers, so
-             * seed it with where the queue actually stands. Seed before
+             * seed them with where the queue actually stands. Seed before
              * publishing: a poller reads the shadow from the moment
              * db_addr_hva is set, and one that sweeps in between takes the
              * zero as the tail, overwrites sq->tail with it and leaves the
              * queue stalled until the host submits again.
              */
-            *((uint32_t *)db_hva) = sq->tail;
+            stl_le_p((void *)db_hva, sq->tail);
+            stl_le_p((void *)eventidx_hva, sq->tail);
             smp_wmb();  /* seed the shadow before a poller can find it */
-            sq->eventidx_addr = eis_addr + 2 * i * dbbuf_entry_sz;
+            sq->eventidx_addr = eis_addr + sq_off;
             sq->eventidx_addr_hva = eventidx_hva;
-            sq->db_addr = dbs_addr + 2 * i * dbbuf_entry_sz;
+            sq->db_addr = dbs_addr + sq_off;
             sq->db_addr_hva = db_hva;
             femu_debug("DBBUF,sq[%d]:db=%" PRIu64 ",ei=%" PRIu64 "\n", i,
-                    sq->db_addr, sq->eventidx_addr);
+                       sq->db_addr, sq->eventidx_addr);
         }
         if (cq) {
-            /* Completion queue head pointer location, (2 * QID + 1) * stride. */
-            db_hva = n->dbs_addr_hva + (2 * i + 1) * dbbuf_entry_sz;
-            eventidx_hva = n->eis_addr_hva + (2 * i + 1) * dbbuf_entry_sz;
-            *((uint32_t *)db_hva) = cq->head;
+            /*
+             * Completion queue head pointer location, (2 * QID + 1) * stride.
+             */
+            db_hva = n->dbs_addr_hva + cq_off;
+            eventidx_hva = n->eis_addr_hva + cq_off;
+            stl_le_p((void *)db_hva, cq->head);
+            stl_le_p((void *)eventidx_hva, cq->head);
             smp_wmb();  /* seed the shadow before a poller can find it */
-            cq->eventidx_addr = eis_addr + (2 * i + 1) * dbbuf_entry_sz;
+            cq->eventidx_addr = eis_addr + cq_off;
             cq->eventidx_addr_hva = eventidx_hva;
-            cq->db_addr = dbs_addr + (2 * i + 1) * dbbuf_entry_sz;
+            cq->db_addr = dbs_addr + cq_off;
             cq->db_addr_hva = db_hva;
             femu_debug("DBBUF,cq[%d]:db=%" PRIu64 ",ei=%" PRIu64 "\n", i,
-                    cq->db_addr, cq->eventidx_addr);
+                       cq->db_addr, cq->eventidx_addr);
         }
     }
 
@@ -1945,7 +1957,8 @@ static uint16_t nvme_fdp_events_ruh(FemuCtrl *n, uint32_t nsid, uint32_t dw11,
  * enabled on the handle; dword 0 holds how many there are.
  */
 static uint16_t nvme_get_feature_fdp_events(FemuCtrl *n, NvmeCmd *cmd,
-                                            uint32_t dw11, NvmeCqe *cqe)
+                                            uint32_t dw11, bool dflt,
+                                            NvmeCqe *cqe)
 {
     NvmeFdpEventDescr edescr[ARRAY_SIZE(nvme_fdp_events_supported)];
     NvmeRuHandle *ruh;
@@ -1961,7 +1974,8 @@ static uint16_t nvme_get_feature_fdp_events(FemuCtrl *n, NvmeCmd *cmd,
         uint8_t ev = nvme_fdp_events_supported[i];
 
         edescr[i].evt = ev;
-        edescr[i].evta = nvme_fdp_event_enabled(&n->subsys->endgrp, ruh, ev);
+        edescr[i].evta = dflt ? 1 :
+            nvme_fdp_event_enabled(&n->subsys->endgrp, ruh, ev);
     }
 
     cqe->n.result = cpu_to_le32(ARRAY_SIZE(edescr));
@@ -2076,6 +2090,8 @@ static uint16_t nvme_get_feature_default(FemuCtrl *n, NvmeCmd *cmd,
         }
         break;
     }
+    case NVME_FDP_EVENTS:
+        return nvme_get_feature_fdp_events(n, cmd, dw11, true, cqe);
     case NVME_COMMAND_SET_PROFILE:
         /* one combination, index zero, holding every command set at once */
         result = 0;
@@ -2351,7 +2367,7 @@ static uint16_t nvme_get_feature(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe)
         break;
     }
     case NVME_FDP_EVENTS:
-        return nvme_get_feature_fdp_events(n, cmd, dw11, cqe);
+        return nvme_get_feature_fdp_events(n, cmd, dw11, false, cqe);
     case NVME_HOST_BEHAVIOR_SUPPORT:
         return dma_read_prp(n, n->features.host_behavior,
                             sizeof(n->features.host_behavior), prp1, prp2);
@@ -4871,6 +4887,9 @@ static uint16_t nvme_sanitize(FemuCtrl *n, NvmeCmd *cmd)
 
     if (!nvme_can_sanitize(n)) {
         return NVME_INVALID_OPCODE | NVME_DNR;
+    }
+    if (le32_to_cpu(cmd->nsid) != 0) {
+        return NVME_INVALID_NSID | NVME_DNR;
     }
     /* refused while the Locking SP or the KPIO SP is owned */
     if (femu_opal_owned(n)) {

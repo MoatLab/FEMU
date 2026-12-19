@@ -27,7 +27,7 @@ def classify(rows):
 
 def windows(rows, start, stop, width):
     """Integrate concurrency at every arrival/departure and window edge."""
-    edges = sorted((stamp, delta) for r in rows for stamp, delta in
+    edges = sorted((stamp, change) for r in rows for stamp, change in
                    ((r.t_submit, 1), (r.t_cqe, -1)))
     pos = first = depth = 0
     for left in range(start, stop, width):
@@ -36,13 +36,13 @@ def windows(rows, start, stop, width):
         busy = integral = 0
         peak = 0
         while pos < len(edges) and edges[pos][0] < right:
-            stamp, delta = edges[pos]
+            stamp, change = edges[pos]
             if stamp > at and depth:
                 busy += stamp - at
                 integral += (stamp - at) * depth
                 peak = max(peak, depth)
             at = stamp
-            depth += delta
+            depth += change
             pos += 1
         if depth:
             busy += right - at

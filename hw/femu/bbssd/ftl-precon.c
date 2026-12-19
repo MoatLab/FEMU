@@ -183,6 +183,11 @@ static bool ssd_precon_idle(struct ssd *ssd, Error **errp)
     }
     ssd->forced_gc_end = 0;
     ssd->buffer_bg_fence = 0;
+    ssd->buffer_flush_fence = 0;
+    ssd->buffer_unsealed = false;
+    ssd->flush_done = 0;
+    ssd->gc_fw_free = 0;
+    ssd->merge_end = 0;
     ssd->gc_idle_busy = 0;
     ssd->gc_idle_fence = 0;
     ssd->last_prog_done = 0;

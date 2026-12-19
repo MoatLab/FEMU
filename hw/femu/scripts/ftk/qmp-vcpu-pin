@@ -1,4 +1,4 @@
-#!/usr/bin/python3
+#!/usr/bin/env python3
 # QEMU vCPU pinning tool
 #
 # Copyright (C) 2016 Red Hat Inc.
@@ -9,37 +9,64 @@
 # This work is licensed under the terms of the GNU GPL, version 2.  See
 # the COPYING file in the top-level directory
 import argparse
-import json
 import os
+from subprocess import DEVNULL, call
+import sys
 
-from subprocess import call
-from qmp import QEMUMonitorProtocol
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
 
-pinned = []
+import qmp
 
-parser = argparse.ArgumentParser(description='Pin QEMU vCPUs to physical CPUs')
-parser.add_argument('-s', '--server', type=str, required=True,
-                    help='QMP server path or address:port')
-parser.add_argument('cpu', type=int, nargs='+',
-                    help='Physical CPUs IDs')
-args = parser.parse_args()
 
-devnull = open(os.devnull, 'w')
+def parse_server(spec):
+    if not os.path.exists(spec) and ':' in spec:
+        host, port = spec.rsplit(':', 1)
+        if port.isdigit():
+            return (host, int(port))
+    return spec
 
-srv = QEMUMonitorProtocol(args.server)
-srv.connect()
 
-for vcpu in srv.command('query-cpus-fast'):
-    vcpuid = vcpu['cpu-index']
-    tid = vcpu['thread-id']
-    if tid in pinned:
-        printf('vCPU{}\'s tid {} already pinned, skipping'.format(vcpuid, tid))
-        continue
+def main():
+    pinned = []
 
-    cpuid = args.cpu[vcpuid % len(args.cpu)]
-    print('Pin vCPU {} (tid {}) to physical CPU {}'.format(vcpuid, tid, cpuid))
+    parser = argparse.ArgumentParser(
+        description='Pin QEMU vCPUs to physical CPUs'
+    )
+    parser.add_argument('-s', '--server', type=str, required=True,
+                        help='QMP server path or address:port')
+    parser.add_argument('cpu', type=int, nargs='+',
+                        help='Physical CPUs IDs')
+    args = parser.parse_args()
+
+    srv = qmp.connect(parse_server(args.server))
     try:
-        call(['taskset', '-pc', str(cpuid), str(tid)], stdout=devnull)
-        pinned.append(tid)
-    except OSError:
-        print('Failed to pin vCPU{} to CPU{}'.format(vcpuid, cpuid))
+        for vcpu in srv.command('query-cpus-fast'):
+            vcpuid = vcpu['cpu-index']
+            tid = vcpu['thread-id']
+            if tid in pinned:
+                print("vCPU{}'s tid {} already pinned, skipping".format(
+                    vcpuid, tid))
+                continue
+
+            cpuid = args.cpu[vcpuid % len(args.cpu)]
+            print('Pin vCPU {} (tid {}) to physical CPU {}'.format(
+                vcpuid, tid, cpuid))
+            try:
+                rc = call(['taskset', '-pc', str(cpuid), str(tid)],
+                          stdout=DEVNULL)
+                if rc != 0:
+                    print('Failed to pin vCPU{} to CPU{}'.format(
+                        vcpuid, cpuid), file=sys.stderr)
+                else:
+                    pinned.append(tid)
+            except OSError as err:
+                print('Failed to pin vCPU{} to CPU{}: {}'.format(
+                    vcpuid, cpuid, err), file=sys.stderr)
+    finally:
+        srv.close()
+
+
+if __name__ == '__main__':
+    main()

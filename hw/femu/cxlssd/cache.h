@@ -37,6 +37,8 @@ typedef struct FemuCxlEntry {
     bool der_ahead;
     /* The entry's own node in the queue @queue, for O(1) removal. */
     GList link;
+    /* Secondary node in FemuCxlSet.range_q[tier][region] for adaptive. */
+    GList range_link;
     FemuCxlQueue queue;
 } FemuCxlEntry;
 
@@ -46,6 +48,8 @@ typedef struct FemuCxlSet {
     GQueue main;
     GQueue ghost;
     GQueue pinned;
+    /* Adaptive unpinned queues by [0=small, 1=main][0=lower, 1=upper]. */
+    GQueue range_q[2][2];
     uint32_t upper; /* unpinned adaptive entries in the upper range */
 } FemuCxlSet;
 

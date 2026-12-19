@@ -9,7 +9,7 @@ mode changes, and files that FEMU removes.
  QEMU v11.1.3 tree
    + hw/femu/            FEMU devices, tests, docs, scripts (FEMU only)
    + roms/               firmware sources (kept as FEMU ships them)
-   + 27 QEMU files       content changes, listed below
+   + 30 QEMU files       content changes, listed below
 ```
 
 ## Rule
@@ -19,7 +19,9 @@ each one is a conflict at each rebase onto a new QEMU base. Before such a
 change, look for a hook, a callback or an environment setting that keeps
 the code in `hw/femu`. The fuzzer configs are an example: they moved from
 `tests/qtest/fuzz/generic_fuzz_configs.h` to
-`hw/femu/tests/fuzz/femu-generic-fuzz.sh`.
+`hw/femu/tests/fuzz/femu-generic-fuzz.sh`. CI runs
+`hw/femu/scripts/check-qemu-base.py` to check the file list and count
+below against the base tag.
 
 ## Files that FEMU changes
 
@@ -35,6 +37,7 @@ the code in `hw/femu`. The fuzzer configs are an example: they moved from
 | `tests/qtest/qmp-cmd-test.c` | `query-femu` fails without a FEMU device |
 | `scripts/checkpatch.pl` | Allow the test file layout of `hw/femu/tests/` |
 | `.gitignore` | FEMU build folders; object and log patterns are in `hw/femu/.gitignore` |
+| `MAINTAINERS` | Add the FEMU maintainer entry and file list |
 
 ### Core hooks (upstream candidates)
 
@@ -46,6 +49,7 @@ the code in `hw/femu`. The fuzzer configs are an example: they moved from
 | `hw/cxl/cxl-device-utils.c`, `include/hw/cxl/cxl_device.h` | Atomic memory device status, read outside the BQL | Upstream candidate |
 | `hw/cxl/cxl-mailbox-utils.c`, `include/hw/cxl/cxl_device.h` | Hooks before and after each mailbox command | Upstream candidate |
 | `hw/cxl/cxl-host.c` | Turn off the 11.1 direct mapping of CXL decoders | Report the alias bugs first (below) |
+| `hw/pci-bridge/cxl_root_port.c`, `hw/pci-bridge/pci_expander_bridge.c` | Migrate CXL root port and host bridge component registers | Upstream candidate |
 | `qapi/stats.json`, `stats/stats-qmp-cmds.c`, `stats/stats-hmp-cmds.c` | The `query-stats` provider and target `femu`; HMP `info stats` prints the QOM path of each `femu` result | FEMU only; QEMU takes a provider with an in-tree user |
 
 ### Changes that the 11.1 base already holds

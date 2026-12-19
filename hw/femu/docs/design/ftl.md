@@ -1338,7 +1338,7 @@ Not with `durable_at_done` or `rain_parity`.
 
 With a standalone BBSSD write buffer, `buffer_reuse=on` gives a rewritten
 page one extra turn during budgeted destage. Each victim selection rotates
-at most 16 such pages. Full drains bypass this policy. Repeated overwrites
+at most 16 such pages. Full drains skip this policy. Repeated overwrites
 can then coalesce into fewer programs. Compare NAND bytes to host bytes over
 equal workloads **including the final flush** to measure amplification.
 

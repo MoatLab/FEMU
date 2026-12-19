@@ -453,6 +453,7 @@ static uint64_t cxl_media_admit(FemuCxlMedia *s, NvmeNamespace *ns,
     unsigned pct = !s->media_nvme_pct ? 100 :
                    nvme ? s->media_nvme_pct : 100 - s->media_nvme_pct;
     uint64_t rate = (uint64_t)s->media_mbps * pct;
+    uint64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
     uint64_t bytes, start, service, delay;
 
     if (req->status != NVME_SUCCESS && !nvme_req_media_checked(req)) {
@@ -477,7 +478,8 @@ static uint64_t cxl_media_admit(FemuCxlMedia *s, NvmeNamespace *ns,
         bytes *= 2;
     }
     start = MAX(s->media_ready[lane], (uint64_t)req->stime);
-    if (s->media_borrow && s->media_ready[!lane] <= req->stime) {
+    if (s->media_borrow && (uint64_t)req->stime <= now &&
+        s->media_ready[!lane] <= (uint64_t)req->stime) {
         /*
          * Split this payload in proportion to the two lane rates. The
          * peer serves its piece now, even if our own lane has a backlog.
@@ -1009,7 +1011,7 @@ void femu_cxl_nvme_mark(FemuCxlMedia *s, uint64_t dpa, uint64_t len)
     uint64_t lba = dpa >> shift;
     uint64_t end;
 
-    /* CXL window accesses bypass the RAM MemoryRegion's write handlers. */
+    /* CXL window accesses skip the RAM MemoryRegion's write handlers. */
     if (unlikely(s->migration_ram) && len) {
         memory_region_set_dirty(s->migration_ram, dpa, len);
     }
@@ -1147,7 +1149,7 @@ bool femu_cxl_drain_for_migration(FemuCxlMedia *s)
 
 /*
  * Observe distinct demand reads, including hits on earlier predictions.
- * Two equal forward deltas start a stream. A changed delta immediately
+ * Two equal forward strides start a stream. A changed stride immediately
  * stops speculation, and a steady stream grows to the configured depth.
  */
 static void cxl_train_read(FemuCxlMedia *s, uint64_t lpn)
@@ -2026,20 +2028,62 @@ bool femu_cxl_geometry(FemuCxlMedia *s, uint64_t size, Error **errp)
     return false;
 }
 
-/* Queue [slba, slba + nlb) of @ns for dropping; called under @lock. */
-static bool cxl_nvme_record(FemuCxlMedia *s, NvmeNamespace *ns, uint64_t slba,
-                            uint64_t nlb)
+/* Partial-page deallocation: write back dirty surviving bytes before drop. */
+#define FEMU_CXL_RANGE_PARTIAL (1ULL << 63)
+
+static void cxl_nvme_push_range(FemuCxlMedia *s, uint64_t first, uint64_t last)
 {
-    uint64_t off = slba << ns->lbaf.lbads;
     FemuCxlRange r = {
-        .first = off / 4096,
-        .last = (off + (nlb << ns->lbaf.lbads) - 1) / 4096,
+        .first = first,
+        .last = last,
     };
 
-    if (nlb) {
-        g_array_append_val(s->nvme_ranges, r);
+    g_array_append_val(s->nvme_ranges, r);
+}
+
+/*
+ * Queue [slba, slba + nlb) of @ns for dropping; called under @lock. A
+ * deallocating range that covers only part of a 4 KiB page tags that page so
+ * dirty surviving bytes are written back before its cache entry is dropped.
+ */
+static bool cxl_nvme_record(FemuCxlMedia *s, NvmeNamespace *ns, uint64_t slba,
+                            uint64_t nlb, bool deac)
+{
+    uint64_t off = slba << ns->lbaf.lbads;
+    uint64_t len = nlb << ns->lbaf.lbads;
+    uint64_t end = off + len;
+    uint64_t first, last;
+
+    if (!len) {
+        return false;
     }
-    return nlb;
+    first = off / 4096;
+    last = (end - 1) / 4096;
+    if (!deac) {
+        cxl_nvme_push_range(s, first, last);
+        return true;
+    }
+    if (first == last) {
+        if ((off & 4095) != 0 || len < 4096) {
+            cxl_nvme_push_range(s, first | FEMU_CXL_RANGE_PARTIAL, first);
+        } else {
+            cxl_nvme_push_range(s, first, first);
+        }
+        return true;
+    }
+    if ((off & 4095) != 0) {
+        cxl_nvme_push_range(s, first | FEMU_CXL_RANGE_PARTIAL, first);
+        first++;
+    }
+    if ((end & 4095) != 0) {
+        if (first < last) {
+            cxl_nvme_push_range(s, first, last - 1);
+        }
+        cxl_nvme_push_range(s, last | FEMU_CXL_RANGE_PARTIAL, last);
+    } else {
+        cxl_nvme_push_range(s, first, last);
+    }
+    return true;
 }
 
 /*
@@ -2088,14 +2132,20 @@ uint64_t femu_cxl_nvme_ftl(FemuCtrl *n, NvmeNamespace *ns, NvmeRequest *req)
      */
     switch (req->status == NVME_SUCCESS ? req->cmd.opcode : 0) {
     case NVME_CMD_WRITE:
-    case NVME_CMD_WRITE_ZEROES:
         recorded = cxl_nvme_record(s, ns, le64_to_cpu(rw->slba),
-                                   le16_to_cpu(rw->nlb) + 1);
+                                   le16_to_cpu(rw->nlb) + 1, false);
         break;
+    case NVME_CMD_WRITE_ZEROES: {
+        bool deac = req->wz_deac || (le16_to_cpu(rw->control) & NVME_WZ_DEAC);
+
+        recorded = cxl_nvme_record(s, ns, le64_to_cpu(rw->slba),
+                                   le16_to_cpu(rw->nlb) + 1, deac);
+        break;
+    }
     case NVME_CMD_COPY:
         recorded = cxl_nvme_record(s, ns, le32_to_cpu(req->cmd.cdw10) |
                                    (uint64_t)le32_to_cpu(req->cmd.cdw11) << 32,
-                                   req->nlb);
+                                   req->nlb, false);
         break;
     case NVME_CMD_DSM: {
         uint64_t slba, nlb;
@@ -2103,7 +2153,7 @@ uint64_t femu_cxl_nvme_ftl(FemuCtrl *n, NvmeNamespace *ns, NvmeRequest *req)
 
         while (nvme_dsm_next(req->dsm_ranges, req->dsm_nr_ranges, &i,
                              &slba, &nlb)) {
-            recorded |= cxl_nvme_record(s, ns, slba, nlb);
+            recorded |= cxl_nvme_record(s, ns, slba, nlb, true);
         }
         break;
     }
@@ -2199,6 +2249,77 @@ static void cxl_nvme_drop(FemuCxlMedia *s, uint64_t first, uint64_t last)
     }
 }
 
+/* Whether any block of 4 KiB page @lpn remains allocated after deallocate. */
+static bool cxl_nvme_page_live(FemuCxlMedia *s, uint64_t lpn)
+{
+    NvmeNamespace *ns = s->nvme_ns;
+    unsigned shift;
+    uint64_t lba, end;
+
+    if (!ns || !ns->util) {
+        return true;
+    }
+    shift = ns->lbaf.lbads;
+    if (shift >= 12) {
+        return test_bit(lpn >> (shift - 12), ns->util);
+    }
+    lba = (lpn * 4096) >> shift;
+    if (lba >= ns->ns_blks) {
+        return false;
+    }
+    end = MIN(lba + (4096 >> shift), ns->ns_blks);
+    for (; lba < end; lba++) {
+        if (test_bit(lba, ns->util)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool cxl_nvme_replaced_later(GArray *ranges, guint from, uint64_t lpn)
+{
+    guint j;
+
+    for (j = from; j < ranges->len; j++) {
+        FemuCxlRange *r = &g_array_index(ranges, FemuCxlRange, j);
+
+        if (!(r->first & FEMU_CXL_RANGE_PARTIAL) &&
+            lpn >= r->first && lpn <= r->last) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void cxl_nvme_drop_partial(FemuCxlMedia *s, GArray *ranges, guint idx,
+                                  uint64_t lpn, GArray *wb)
+{
+    uint64_t pages = s->backend.size / 4096;
+    FemuCxlEntry *e;
+    bool live;
+
+    if (lpn >= pages) {
+        return;
+    }
+    live = cxl_nvme_page_live(s, lpn);
+    femu_cxl_overflow_drop(s, lpn, lpn);
+    femu_cxl_nvme_mark_ratio(s, lpn, lpn);
+    e = g_hash_table_lookup(s->cache.entries, &lpn);
+    if (!e) {
+        return;
+    }
+    if (!femu_cxl_ratio_selected(s->direct.ratio, lpn)) {
+        femu_cxl_der_remove(&s->direct, lpn);
+    } else if (femu_cxl_der_sample(&s->direct, lpn)) {
+        e->dirty = true;
+    }
+    if (e->dirty && !s->free_writeback && live &&
+        !cxl_nvme_replaced_later(ranges, idx + 1, lpn)) {
+        g_array_append_val(wb, lpn);
+    }
+    cxl_nvme_drop_entry(s, e, true);
+}
+
 /*
  * Apply what linked NVMe writes replaced. Invalidation never waits for the
  * guard: when it is taken, the holder reschedules this as it leaves.
@@ -2206,7 +2327,10 @@ static void cxl_nvme_drop(FemuCxlMedia *s, uint64_t first, uint64_t last)
 void femu_cxl_nvme_bh(void *opaque)
 {
     FemuCxlMedia *s = opaque;
+    GArray *wb = NULL;
     GArray *ranges;
+    uint64_t lat_sum = 0;
+    unsigned full = 0;
     uint64_t done;
     guint i;
     FEMU_CXL_LOCK_GUARD();
@@ -2230,7 +2354,15 @@ void femu_cxl_nvme_bh(void *opaque)
     for (i = 0; i < ranges->len; i++) {
         FemuCxlRange *r = &g_array_index(ranges, FemuCxlRange, i);
 
-        cxl_nvme_drop(s, r->first, r->last);
+        if (r->first & FEMU_CXL_RANGE_PARTIAL) {
+            if (!wb) {
+                wb = g_array_new(false, false, sizeof(uint64_t));
+            }
+            cxl_nvme_drop_partial(s, ranges, i,
+                                  r->first & ~FEMU_CXL_RANGE_PARTIAL, wb);
+        } else {
+            cxl_nvme_drop(s, r->first, r->last);
+        }
     }
     if (!s->direct.cylon) {
         memory_region_transaction_commit();
@@ -2243,11 +2375,33 @@ void femu_cxl_nvme_bh(void *opaque)
     }
     s->cache_entries = g_hash_table_size(s->cache.entries);
     cxl_ftl_lock(s);
+    for (i = 0; wb && i < wb->len; i++) {
+        uint64_t lpn = g_array_index(wb, uint64_t, i);
+        NvmeRequest req = {
+            .cmd.opcode = NVME_CMD_WRITE,
+            .ns = &s->ns,
+            .slba = lpn * 8,
+            .nlb = 8,
+            .stime = qemu_clock_get_ns(QEMU_CLOCK_REALTIME),
+        };
+
+        lat_sum += cxl_ftl_request(s, s->ctrl, &s->ns, &req);
+        if (req.status != NVME_SUCCESS) {
+            full++;
+        }
+    }
     s->media_writes = ssd_nand_write_pages(s->ns.ssd);
     s->gc_stalls = s->ftl_gc_stalls;
     s->gc_stall_ns = s->ftl_gc_stall_ns;
     s->gc_stall_max_ns = s->ftl_gc_stall_max_ns;
     qemu_mutex_unlock(&s->lock);
+    if (wb) {
+        g_array_free(wb, true);
+    }
+    s->media_ns += lat_sum;
+    while (full--) {
+        cxl_media_full(s);
+    }
     qatomic_store_release(&s->nvme_done, done);
     femu_cxl_leave(s);
 }

@@ -3707,20 +3707,23 @@ void femu_test_trace_events(void *obj, void *data,
     QDict *rsp;
     QList *list;
     bool io = false;
+    bool stages = false;
     bool zms = false;
     QListEntry *e;
 
     rsp = qtest_qmp(qts, "{'execute':'trace-event-get-state','arguments':"
                     "{'name':'femu_*'}}");
     list = qdict_get_qlist(rsp, "return");
-    g_assert_cmpuint(qlist_size(list), ==, 10);
+    g_assert_cmpuint(qlist_size(list), ==, 14);
     QLIST_FOREACH_ENTRY(list, e) {
         QDict *ev = qobject_to(QDict, qlist_entry_obj(e));
 
         io |= !strcmp(qdict_get_str(ev, "name"), "femu_io_cmd");
+        stages |= !strcmp(qdict_get_str(ev, "name"), "femu_io_stages");
         zms |= !strcmp(qdict_get_str(ev, "name"), "femu_zms_cqe");
     }
     g_assert_true(io);
+    g_assert_true(stages);
     g_assert_true(zms);
     qobject_unref(rsp);
     qtest_qmp_assert_success(qts, "{'execute':'trace-event-set-state',"
@@ -7038,6 +7041,7 @@ void femu_test_shared_remove(void *obj, void *data,
     qtest_qmp_assert_success(qts,
         "{'execute':'qom-set','arguments':{'path':'/machine/peripheral/shared',"
         "'property':'realized','value':false}}");
+    qos_invalidate_command_line();
     guest_free(alloc, buf);
 }
 
@@ -10620,8 +10624,8 @@ void femu_test_memory_parts(void *obj, void *data,
         { "", ",mapping=hybrid", { 80 + 16 * 24 + 49 * 12, 0, 0 } },
         /* FAST: 96-byte state, 49 dirty flags, 4096 dirty block ids */
         { "", ",mapping=fast", { 96 + 49 + 4096 * 8, 0, 0 } },
-        /* a 32-byte statistics entry per die */
-        { "", ",die_stats=on", { 0, 4 * 32, 0 } },
+        /* a 72-byte statistics entry per die */
+        { "", ",die_stats=on", { 0, 4 * 72, 0 } },
         /*
          * two namespace slices of one shared FTL: an offset, 3 counters
          * and 3 query-stats copies
@@ -13719,7 +13723,10 @@ void femu_test_fused_cw_refused(void *obj, void *data,
         { "'femu_mode':1,'secsz':512,'secs_per_pg':8,'pgs_per_blk':16,"
           "'blks_per_pl':80,'pls_per_lun':1,'luns_per_ch':1,'nchs':1,"
           "'buffer_size':16,'vwc':1,'power_loss':true", "power_loss" },
-        { "'femu_mode':1,'buffer_adaptive':true", "buffer_adaptive" },
+        { "'femu_mode':1,'secsz':512,'secs_per_pg':8,'pgs_per_blk':16,"
+          "'blks_per_pl':80,'pls_per_lun':1,'luns_per_ch':1,'nchs':1,"
+          "'buffer_size':16,'buffer_low_pcent':25,'buffer_adaptive':true",
+          "buffer_adaptive" },
         { "'meta':8,'mc':3", "metadata" },
         { "'oncs':412", "Compare" },
         { "'mdts':1,'nlbaf':6", "MDTS" },

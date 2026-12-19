@@ -345,6 +345,10 @@ static void zns_clear_zone(NvmeNamespace *ns, NvmeZone *zone)
         zns_aor_inc_active(ns);
         QTAILQ_INSERT_HEAD(&ns->closed_zones, zone, entry);
     } else {
+        zns_zrwa_release(ns, zone);
+        zone->d.za = 0;
+        zone->act_ns = 0;
+        zone->fzr_ns = 0;
         zns_set_zone_state(ns, zone, NVME_ZONE_STATE_EMPTY);
     }
 }
@@ -986,16 +990,22 @@ static uint64_t zns_advance_zone_wp(NvmeNamespace *ns, NvmeZone *zone, uint32_t 
 
     zone->w_ptr += nlb;
 
-    if (zone->w_ptr < zns_zone_wr_boundary(zone)) {
-        zs = zns_get_zone_state(zone);
-        switch (zs) {
-        case NVME_ZONE_STATE_EMPTY:
-            zns_aor_inc_active(ns);
-            /* fall through */
-        case NVME_ZONE_STATE_CLOSED:
-            zns_aor_inc_open(ns);
-            zns_assign_zone_state(ns, zone, NVME_ZONE_STATE_IMPLICITLY_OPEN);
-        }
+    /*
+     * Open an empty or closed zone even when this single write reaches the
+     * write boundary: finalization moves the zone to Full and releases the
+     * active and open resources held while the write is in flight.
+     */
+    zs = zns_get_zone_state(zone);
+    switch (zs) {
+    case NVME_ZONE_STATE_EMPTY:
+        zns_aor_inc_active(ns);
+        /* fall through */
+    case NVME_ZONE_STATE_CLOSED:
+        zns_aor_inc_open(ns);
+        zns_assign_zone_state(ns, zone, NVME_ZONE_STATE_IMPLICITLY_OPEN);
+        break;
+    default:
+        break;
     }
 
     return result;

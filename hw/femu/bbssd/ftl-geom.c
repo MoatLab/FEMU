@@ -194,10 +194,16 @@ char *ssd_gc_levels_report(struct ssd *ssd)
  */
 uint64_t bb_line_data_pgs(const BbCtrlParams *p)
 {
-    uint64_t dies = (uint64_t)p->nchs * p->luns_per_ch;
-    uint64_t rows = (uint64_t)p->pls_per_lun * p->pgs_per_blk;
+    uint64_t dies, rows, members;
+
+    if (p->nchs <= 0 || p->luns_per_ch <= 0 ||
+        p->pls_per_lun <= 0 || p->pgs_per_blk <= 0) {
+        return 0;
+    }
+    dies = (uint64_t)p->nchs * p->luns_per_ch;
+    rows = (uint64_t)p->pls_per_lun * p->pgs_per_blk;
     /* a die failed from the start (failed_die) is out of every line */
-    uint64_t members = dies - (p->failed_die >= 0 ? 1 : 0);
+    members = dies - (p->failed_die >= 0 ? 1 : 0);
 
     if (!p->rain_parity || members < 2) {
         return dies * rows;
@@ -215,6 +221,9 @@ uint64_t bb_line_data_pgs(const BbCtrlParams *p)
 uint64_t bb_eol_line_pgs(const BbCtrlParams *p)
 {
     if (p->rain_parity) {
+        if (p->pls_per_lun <= 0 || p->pgs_per_blk <= 0) {
+            return 0;
+        }
         return (uint64_t)p->pls_per_lun * p->pgs_per_blk;
     }
     return bb_line_data_pgs(p);

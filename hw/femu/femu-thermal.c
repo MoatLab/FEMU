@@ -329,7 +329,7 @@ static double retention_rate(FemuCtrl *n, int kelvin)
                            n->bb_params.rber_age_temp_k));
 }
 
-static void thermal_publish(FemuCtrl *n, uint16_t kelvin)
+static void thermal_publish_at(FemuCtrl *n, uint16_t kelvin, uint64_t end_ns)
 {
     unsigned count = ARRAY_SIZE(n->retention_epochs);
 
@@ -337,11 +337,17 @@ static void thermal_publish(FemuCtrl *n, uint16_t kelvin)
         return;
     }
     if (n->bb_params.rber_age_temp_k) {
-        unsigned head = n->retention_head;
+        unsigned head;
         double rate = retention_rate(n, n->temperature);
 
         qemu_spin_lock(&n->retention_lock);
-        n->retention_epochs[head].end = femu_dev_now(n);
+        head = n->retention_head;
+        if (n->retention_count) {
+            unsigned prev = (head + count - 1) % count;
+
+            end_ns = MAX(end_ns, n->retention_epochs[prev].end);
+        }
+        n->retention_epochs[head].end = end_ns;
         n->retention_epochs[head].factor = rate;
         n->retention_head = (head + 1) % count;
         n->retention_count = MIN(n->retention_count + 1, count);
@@ -350,6 +356,26 @@ static void thermal_publish(FemuCtrl *n, uint16_t kelvin)
     } else {
         qatomic_set(&n->temperature, kelvin);
     }
+}
+
+static uint64_t thermal_interp_ns(uint64_t t0, uint64_t span,
+                                  int64_t elapsed, int64_t dt)
+{
+    uint64_t q;
+    uint64_t d;
+
+    if (!span || elapsed <= 0) {
+        return t0;
+    }
+    if (elapsed >= dt) {
+        return t0 + span;
+    }
+    q = (uint64_t)elapsed;
+    d = (uint64_t)dt;
+    if (span == d) {
+        return t0 + q;
+    }
+    return t0 + (uint64_t)((double)span * ((double)q / (double)d));
 }
 
 /* Integrate backwards. Extend the oldest retained sample into prehistory. */
@@ -386,16 +412,60 @@ static void femu_thermal_tick(void *opaque)
     int64_t dt = now - n->thermal_last_ns;
 
     if (dt > 0) {
-        double p_mw = n->idle_mw + 1000.0 * femu_thermal_energy_nj(n) / dt;
+        uint64_t *dev_last = &n->thermal_ops[n->namespace_limit * 3];
+        uint64_t dev_now = femu_dev_now(n);
+        uint64_t dev_t0 = *dev_last;
+        uint64_t dev_span = dev_now > dev_t0 ? dev_now - dev_t0 : 0;
+        double e_nj = femu_thermal_energy_nj(n);
+        double tau_ns = (double)n->thermal_tau_ms * SCALE_MS;
+        double p_mw = n->idle_mw + 1000.0 * e_nj / dt;
         double t_ss = n->thermal_ambient + p_mw * n->thermal_r / 1000.0;
-        double t = n->thermal_t + (t_ss - n->thermal_t) *
-                   -expm1(-(double)dt / ((double)n->thermal_tau_ms * SCALE_MS));
+        double t = n->thermal_t;
+
+        if (dt > 2 * step && step > 0 && isfinite(t_ss)) {
+            uint16_t ss_k = (uint16_t)lround(CLAMP(t_ss, 0.0, 65535.0));
+            int64_t sub = dt / step > 4096 ?
+                          MAX(step, (int64_t)(tau_ns / 1024.0)) : step;
+            double alpha = -expm1(-(double)sub / tau_ns);
+            int64_t elapsed = 0;
+
+            /*
+             * Subdivide a multi-step interval until steady state, then finish
+             * the rest in one step so an idle jump records the cooling curve.
+             */
+            while (dt - elapsed > sub) {
+                uint16_t k;
+                uint64_t end_ns;
+
+                t += (t_ss - t) * alpha;
+                elapsed += sub;
+                if (!isfinite(t)) {
+                    break;
+                }
+                k = (uint16_t)lround(CLAMP(t, 0.0, 65535.0));
+                end_ns = thermal_interp_ns(dev_t0, dev_span, elapsed, dt);
+                thermal_publish_at(n, k, end_ns);
+                n->ocp_max_temp_k = MAX(n->ocp_max_temp_k, n->temperature);
+                if ((k == ss_k && fabs(t - t_ss) < 0.5) ||
+                    fabs(t - t_ss) < 0.001) {
+                    break;
+                }
+            }
+            if (isfinite(t) && elapsed < dt) {
+                t += (t_ss - t) * -expm1(-(double)(dt - elapsed) / tau_ns);
+            }
+        } else {
+            t += (t_ss - t) * -expm1(-(double)dt / tau_ns);
+        }
 
         if (isfinite(t)) {
+            uint16_t k = (uint16_t)lround(CLAMP(t, 0.0, 65535.0));
+
             n->thermal_t = t;
-            thermal_publish(n, (uint16_t)lround(CLAMP(t, 0.0, 65535.0)));
+            thermal_publish_at(n, k, dev_now);
             n->ocp_max_temp_k = MAX(n->ocp_max_temp_k, n->temperature);
         }
+        *dev_last = dev_now;
         n->thermal_last_ns = now;
         femu_throttle_eval(n);
         femu_temp_eval(n);
@@ -424,7 +494,7 @@ void femu_thermal_start(FemuCtrl *n)
     n->thermal_ambient = n->temperature;
     n->thermal_t = n->temperature;
     n->hctm_since_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-    n->thermal_ops = g_new0(uint64_t, n->namespace_limit * 3);
+    n->thermal_ops = g_new0(uint64_t, n->namespace_limit * 3 + 1);
     for (i = 0; i < n->namespace_limit; i++) {
         NvmeNamespace *ns = &n->namespaces[i];
 
@@ -434,6 +504,7 @@ void femu_thermal_start(FemuCtrl *n)
             }
         }
     }
+    n->thermal_ops[n->namespace_limit * 3] = femu_dev_now(n);
     n->thermal_last_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     n->thermal_deadline = n->thermal_last_ns +
                           (int64_t)n->thermal_step_ms * SCALE_MS;

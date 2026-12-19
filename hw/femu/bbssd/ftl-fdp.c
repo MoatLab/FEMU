@@ -256,6 +256,7 @@ static bool fdp_unmap_page(struct ssd *ssd, uint64_t lpn)
 {
     struct ppa ppa = get_maptbl_ent(ssd, lpn);
 
+    rcache_invalidate(ssd, lpn);
     if (!mapped_ppa(&ppa) || !valid_ppa(ssd, &ppa)) {
         return false;
     }
@@ -263,7 +264,6 @@ static bool fdp_unmap_page(struct ssd *ssd, uint64_t lpn)
     set_rmap_ent(ssd, INVALID_LPN, &ppa);
     ppa.ppa = UNMAPPED_PPA;
     set_maptbl_ent(ssd, lpn, &ppa);
-    rcache_invalidate(ssd, lpn);
     return true;
 }
 
@@ -277,6 +277,9 @@ static bool fdp_clear_edge(struct ssd *ssd, uint64_t lpn, uint64_t per,
     uint64_t base = lpn * per;
     uint64_t limit = MIN(base + per, ssd->fdp_written_bits);
 
+    if (first < past) {
+        rcache_invalidate(ssd, lpn);
+    }
     if (ssd->write_buffer_cnt) {
         struct buffer_entry *e = ssd_buffer_lookup(ssd, lpn);
 
@@ -1372,10 +1375,44 @@ static void mark_ru_free(struct ssd *ssd, uint16_t rgid,
 }
 
 /*
+ * Per-group wear floor in reclaim units. When a group's dense pool holds
+ * more than ssd->wear_floor_lines units, keep that floor so a host placing
+ * the whole logical space into one group retains full namespace capacity.
+ * When endgrp->fdp.nrg > 1 and the group cannot hold the whole device's
+ * logical capacity on its own, scale the logical-capacity share by
+ * endgrp->fdp.nrg while keeping the group's handle and collection reserves.
+ */
+static int64_t fdp_rg_wear_floor(struct ssd *ssd, const FemuReclaimGroup *rg)
+{
+    FemuCtrl *n = ssd->n;
+    NvmeEnduranceGroup *endgrp = (n && n->subsys) ? &n->subsys->endgrp : NULL;
+    int64_t dense = (int64_t)rg->tt_nru - (int64_t)ssd->fdp_eol_reserve -
+                    (int64_t)rg->ru_mgmt->slc_tt;
+    int64_t floor = ssd->wear_floor_lines;
+    NvmeNamespace *ns;
+    uint64_t page_bytes, unit_pgs, pages, rg_pages, reserve;
+
+    if (!endgrp || endgrp->fdp.nrg <= 1 || dense > floor) {
+        return floor;
+    }
+    ns = ssd->ns ? ssd->ns : (n->namespaces ? &n->namespaces[0] : NULL);
+    page_bytes = (uint64_t)ssd->sp.secsz * ssd->sp.secs_per_pg;
+    unit_pgs = (uint64_t)(ssd->sp.pgs_per_line / endgrp->fdp.nrg) *
+               ssd->sp.lines_per_ru;
+    if (!ns || !page_bytes || !unit_pgs) {
+        return DIV_ROUND_UP(floor, endgrp->fdp.nrg);
+    }
+    pages = DIV_ROUND_UP(bb_ftl_bytes(n, ns), page_bytes);
+    rg_pages = DIV_ROUND_UP(pages, endgrp->fdp.nrg);
+    reserve = bb_fdp_reserve_units(n, ns, rg->tt_nru);
+    return (int64_t)(DIV_ROUND_UP(rg_pages, unit_pgs) + reserve + 1);
+}
+
+/*
  * After the erase of @ru, deal with each of its blocks that has reached its
  * erase limit (blk_pe_limit), as ssd_wear_out_line() does for a line. The
- * unit holds no data now. It retires only while its group keeps
- * wear_floor_lines units and one free unit besides it, so collection still
+ * unit holds no data now. It retires only while its group keeps its wear
+ * floor units and one free unit besides it, so collection still
  * has a unit to move pages into. Otherwise the worn-out blocks stay in
  * service, overworn, each counted once. With eol_read_only a worn-out
  * block is never written again: the unit always retires, and when that
@@ -1389,6 +1426,7 @@ static bool fdp_wear_out_ru(struct ssd *ssd, FemuReclaimUnit *ru,
     struct ssdparams *spp = &ssd->sp;
     FemuReclaimGroup *rg = &ssd->rg[ru->rgidx];
     struct ru_mgmt *rm = rg->ru_mgmt;
+    int64_t floor = fdp_rg_wear_floor(ssd, rg);
     int64_t usable = (int64_t)rg->tt_nru - (int64_t)rm->retired_ru_cnt -
                      (int64_t)ssd->fdp_eol_reserve;
     bool retire = false;
@@ -1430,10 +1468,10 @@ static bool fdp_wear_out_ru(struct ssd *ssd, FemuReclaimUnit *ru,
             return false;
         }
         if (ssd->eol_ro_mode) {
-            *read_only = usable - 1 < ssd->wear_floor_lines;
+            *read_only = usable - 1 < floor;
             retire = true;
         } else {
-            retire = usable - 1 >= ssd->wear_floor_lines &&
+            retire = usable - 1 >= floor &&
                      rm->free_ru_cnt >= 1;
         }
     }
@@ -1480,8 +1518,9 @@ uint8_t ssd_fdp_wear_spare(struct ssd *ssd)
     uint8_t spare = 100;
 
     for (uint64_t g = 0; ssd->rg && g < ssd->nrg; g++) {
+        int64_t floor = fdp_rg_wear_floor(ssd, &ssd->rg[g]);
         int64_t start = (int64_t)ssd->rg[g].tt_nru -
-                        (int64_t)ssd->fdp_eol_reserve - ssd->wear_floor_lines;
+                        (int64_t)ssd->fdp_eol_reserve - floor;
         int64_t left = start - (int64_t)ssd->rg[g].ru_mgmt->retired_ru_cnt;
 
         if (start > 0) {
@@ -1848,7 +1887,13 @@ static void fdp_do_read_reclaim(struct ssd *ssd)
             return;
         }
     }
-    if (ru->pos || ru->ruh_pos) {
+    if (ru->slc) {
+        if (!ru->close_seq) {
+            return;
+        }
+        QTAILQ_REMOVE(&rm->slc_closed_list, ru, entry);
+        rm->slc_closed_cnt--;
+    } else if (ru->pos || ru->ruh_pos) {
         fdp_victim_dequeue(ssd, ru);
     } else if (ru->vpc == ru->npages) {
         QTAILQ_REMOVE(&rm->full_ru_list, ru, entry);
@@ -2412,6 +2457,7 @@ static uint64_t fdp_buffered_write(struct ssd *ssd, NvmeRequest *req)
         }
 
         e = ssd_buffer_accept(ssd, lpn, e, mask_words);
+        rcache_invalidate(ssd, lpn);
         e->ruhid = ruhid;
         e->rgid = rgid;
         if (ssd->fdp_written) {
@@ -3096,6 +3142,7 @@ static void ssd_reset_maptbl(struct ssd *ssd)
         }
         if (ssd->maptbl[i].ppa) {
             ssd_map_store(ssd, false, i, 0);
+            rcache_invalidate(ssd, i);
         }
         if (ssd->rmap[i]) {
             ssd_map_store(ssd, true, i, 0);
@@ -3297,7 +3344,10 @@ static void ssd_trim_fdp_reset_all(FemuCtrl *n, NvmeRequest *req)
 
     /* the pages the buffer holds go with everything else */
     while (QTAILQ_FIRST(&ssd->write_buffer)) {
-        ssd_buffer_remove(ssd, QTAILQ_FIRST(&ssd->write_buffer));
+        struct buffer_entry *held = QTAILQ_FIRST(&ssd->write_buffer);
+
+        rcache_invalidate(ssd, held->lpn);
+        ssd_buffer_remove(ssd, held);
     }
 
     /* drain victim and full RU queues for all reclaim groups */

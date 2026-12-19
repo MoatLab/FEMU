@@ -410,11 +410,14 @@ Demand reuse promotes a page into a protected queue of up to half the
 unpinned ways. The least recently reused protected page returns to the
 probationary queue on overflow. Reclamation prefers probationary pages
 within the selected region. Ordinary fills and dirty writeback model movement
-between flash and DRAM. Set `cold-hit-ns` for extra service time in the
-probationary tier. A hit there pays the delay before promotion, and the
-`cold-hits` counter records it even when the delay is zero. Protected and
-pinned hits bypass the delay. This is a timing model for blocking accesses.
-Directly mapped accesses and nonblocking DMA keep their existing behavior.
+between flash and DRAM.
+
+Set `cold-hit-ns` for extra service time in the probationary tier. A hit
+there pays the delay before promotion, and the `cold-hits` counter records it
+even when the delay is zero. Protected and pinned hits skip the delay. This
+timing model applies to blocking accesses. Directly mapped accesses and
+nonblocking DMA keep their existing behavior.
+
 Each set tracks upper-region occupancy outside the pinned queue. Eviction
 stops at the first eligible entry in the preferred region. Holds can still
 require a full scan. Live migration preserves the moving average, queue

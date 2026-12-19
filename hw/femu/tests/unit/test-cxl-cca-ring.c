@@ -4,17 +4,15 @@
  * standing in for the register page. The BAR is allocated at its exact
  * size so a sanitizer build catches any access outside it.
  */
+#include "qemu/osdep.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <sched.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
-#include "cca-ring.h"
-#include "cca.h"
+#include "hw/femu/cxlssd/cca-ring.h"
+#include "hw/femu/tools/cca/cca.h"
 
 #define CHECK(cond) do { \
     if (!(cond)) { \
@@ -501,10 +499,19 @@ static void open_path(void)
     unlink(path);
 }
 
+static int tap_step;
+
+static void tap_ok(const char *name)
+{
+    tap_step++;
+    printf("ok %d - %s\n", tap_step, name);
+}
+
 int main(void)
 {
     struct cca_dev *d;
 
+    puts("1..11");
     bar = malloc(CCA_BAR_SIZE);
     CHECK(bar);
     memset(bar, 0, CCA_BAR_SIZE);
@@ -512,13 +519,21 @@ int main(void)
 
     CHECK(cca_open_map(bar, &d) == 0);
     nops(d);
+    tap_ok("nops");
     all_slots(d);
+    tap_ok("all-slots");
     statuses(d);
+    tap_ok("statuses");
     device_reset(d);
+    tap_ok("device-reset");
     reset_race(d);
+    tap_ok("reset-race");
     fatal_ring(d);
+    tap_ok("fatal-ring");
     fatal_slot(d);
+    tap_ok("fatal-slot");
     fatal_response(d);
+    tap_ok("fatal-response");
     CHECK(cca_nop(d) == 0);
     cca_close(d);
 
@@ -535,12 +550,14 @@ int main(void)
     pause_host(0);
     CHECK(cca_nop(d) == 0);
     cca_close(d);
+    tap_ok("reopen-reset");
 
     host_end();
     fuzz();
+    tap_ok("fuzz");
     free(bar);
     open_path();
-    puts("CXL CCA ring: 1M NOPs, all slots, fatal reasons, reset, fuzz, "
-         "open and lock PASS");
+    tap_ok("open-path");
+    CHECK(tap_step == 11);
     return 0;
 }

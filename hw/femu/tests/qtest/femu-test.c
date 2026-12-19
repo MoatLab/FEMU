@@ -9702,6 +9702,8 @@ static void femu_register_nodes(void)
                  femu_test_dma_target_peer_reset, NULL);
     qos_add_test("dma-target-cmb-queues", "femu",
                  femu_test_dma_target_cmb_queues, NULL);
+    qos_add_test("pcie-fabric-uplink", "femu",
+                 femu_test_pcie_fabric_uplink, NULL);
 }
 
 libqos_init(femu_register_nodes);

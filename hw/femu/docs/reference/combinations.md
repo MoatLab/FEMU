@@ -24,6 +24,10 @@ own description allows. A message keeps its format directives (`%s`,
 - ana state must be 1, 2 or 3
 - ana takes <group>:<state>
 - ana-state needs a realized controller with ana=on
+
+## `ana-state`
+
+- ana-state needs a realized controller with ana=on
 - ana-state takes "group:state", a group of an allocated namespace and a state 1 to 4
 - ana-state: group %u is in Persistent Loss
 
@@ -64,6 +68,11 @@ own description allows. A message keeps its format directives (`%s`,
 - femu: spare_lines (%u) must be below blks_per_pl (%d)
 - nand_tiers needs at least two types totaling blks_per_pl (%d)
 
+## `blocks-per-plane`
+
+- NAND geometry leaves too little over-provisioning for garbage collection at any blocks-per-plane; raise gc-threshold-high or use fewer pages per line
+- NAND geometry leaves too little over-provisioning for garbage collection: blocks-per-plane must be at least %u with gc-threshold-high=%u
+
 ## `buffer_adaptive`
 
 - FEMU bbssd: buffer_adaptive needs buffer_low_pcent
@@ -91,6 +100,25 @@ own description allows. A message keeps its format directives (`%s`,
 - FEMU bbssd: buffer_low_pcent needs buffer_size, must be below buffer_thres_pcent, and does not work with shared namespaces or power_loss, got %d
 - FEMU bbssd: buffer_thres_pcent must be between 1 and 100, got %d
 
+## `cache-pages`
+
+- cache-pages must fit the media and be divisible by cache-ways
+- cache-ways must divide cache-pages
+
+## `cache-policy`
+
+- cache-policy must be fifo, lifo, clock, s3-fifo or adaptive
+- cold-hit-ns requires cache-policy=adaptive and a delay of at most one second
+
+## `cache-split-page`
+
+- cache-split-page needs adaptive policy and a page within the device
+
+## `cache-ways`
+
+- cache-pages must fit the media and be divisible by cache-ways
+- cache-ways must divide cache-pages
+
 ## `cache_evict`
 
 - FEMU bbssd: unknown cache_evict "%s"; use clock, random, lru or arc
@@ -99,6 +127,10 @@ own description allows. A message keeps its format directives (`%s`,
 ## `cancel`
 
 - femu: cancel is not supported with %s
+
+## `cca`
+
+- live-migration needs a CXL root port, der=off and cca=off
 
 ## `cell_pages`
 
@@ -119,6 +151,11 @@ own description allows. A message keeps its format directives (`%s`,
 - channel_hot_k needs channel_mw and die_thermal_tau_ms
 - channel_mw requires die_stats and all three NAND energy costs without io_causes or shared_nand_bus
 
+## `channels`
+
+- FEMU bbssd: fdp.nrg (%u) must divide nchs (%d), or be a multiple of nchs that divides the %u dies of nchs x luns_per_ch: a reclaim group is a set of whole channels, or of LUNs of one channel
+- cannot allocate shared NAND channels
+
 ## `cmbloc`
 
 - cmbloc selects base address register %u; the controller registers use 0 and 1 and the MSI-X table 4 and 5, so it must be 2
@@ -131,6 +168,10 @@ own description allows. A message keeps its format directives (`%s`,
 ## `cmd_addr_lat`
 
 - FEMU bbssd: read_prio needs the plain channel model: no cmd_addr_lat, pg_xfer_lat, ch_xfer_lat or status_lat
+
+## `cold-hit-ns`
+
+- cold-hit-ns requires cache-policy=adaptive and a delay of at most one second
 
 ## `controller_iops_limit`
 
@@ -211,6 +252,27 @@ own description allows. A message keeps its format directives (`%s`,
 - mem_limit is not available with cxl_ssd
 - ns_channel_groups needs static bbssd namespaces without namespace_modes, shared_ftl, cxl_ssd or a subsystem
 
+## `cylon-kernel-ack`
+
+- der=cylon requires cylon-kernel-ack=on after reviewing the host dual-mode leaf lifetime fix
+
+## `cylon-revoke-batch`
+
+- cylon-revoke-batch must be 1 to %d
+
+## `der`
+
+- a direct ratio requires der=memslot or der=cylon
+- der must be off, memslot or cylon
+- der=%s cannot run with x-change-vmfd-on-reset=on
+- der=cylon requires cylon-kernel-ack=on after reviewing the host dual-mode leaf lifetime fix
+- der=memslot is not supported with TCG; use KVM, or der=off
+- live-migration needs a CXL root port, der=off and cca=off
+
+## `der-ratio`
+
+- der-ratio requires a realized device
+
 ## `devsz_mb`
 
 - FEMU bbssd: with a read-only end of life, failed_die leaves no spare, so the media would start read-only; lower devsz_mb or raise blks_per_pl
@@ -222,6 +284,11 @@ own description allows. A message keeps its format directives (`%s`,
 - the FTL queues did not drain in 10 s
 - the FTL thread did not take the query; the controller may be paused or disabled
 - the FTL thread did not take x-ftl-hold in 5 s
+
+## `die-slow`
+
+- die-slow needs a realized controller with die_slow=on
+- die-slow takes "<ch>:<lun>:<pct>": a channel below %d, a LUN below %d and a percent 100 to 10000
 
 ## `die_parity`
 
@@ -374,20 +441,34 @@ own description allows. A message keeps its format directives (`%s`,
 
 ## `fdp`
 
-- FEMU %s: fdp.nrg above 1 needs a logical block of whole NAND pages (%
-- FEMU bbssd: fdp.nrg (%u) must divide nchs (%d), or be a multiple of nchs that divides the %u dies of nchs x luns_per_ch: a reclaim group is a set of whole channels, or of LUNs of one channel
-- FEMU bbssd: fdp.runs must be unset or a whole multiple of the group superblock (%
-- fdp.nrg (%u) leaves the placement handle %u bits, too few for fdp.nruh (%u) handles
-- fdp.nrg (%u) must not exceed %u
-- fdp.nrg must be non-zero
-- fdp.nru (%
-- fdp.nruh (%u) must not exceed %u: the size of an FDP configuration descriptor is 16 bits
-- fdp.nruh (%u) must not exceed fdp.nru (%
-- fdp.nruh must be non-zero
-- fdp.runs (%
 - femu-subsys with fdp=on takes a single controller
 - meta: not supported with placement (fdp)
 - namespace_phls needs fdp=on on the subsystem
+
+## `fdp.nrg`
+
+- FEMU %s: fdp.nrg above 1 needs a logical block of whole NAND pages (%
+- FEMU bbssd: fdp.nrg (%u) must divide nchs (%d), or be a multiple of nchs that divides the %u dies of nchs x luns_per_ch: a reclaim group is a set of whole channels, or of LUNs of one channel
+- fdp.nrg (%u) leaves the placement handle %u bits, too few for fdp.nruh (%u) handles
+- fdp.nrg (%u) must not exceed %u
+- fdp.nrg must be non-zero
+
+## `fdp.nru`
+
+- fdp.nru (%
+- fdp.nruh (%u) must not exceed fdp.nru (%
+
+## `fdp.nruh`
+
+- fdp.nrg (%u) leaves the placement handle %u bits, too few for fdp.nruh (%u) handles
+- fdp.nruh (%u) must not exceed %u: the size of an FDP configuration descriptor is 16 bits
+- fdp.nruh (%u) must not exceed fdp.nru (%
+- fdp.nruh must be non-zero
+
+## `fdp.runs`
+
+- FEMU bbssd: fdp.runs must be unset or a whole multiple of the group superblock (%
+- fdp.runs (%
 
 ## `fdp_trim_erase_all`
 
@@ -415,6 +496,17 @@ own description allows. A message keeps its format directives (`%s`,
 
 - flash_type must be 1 (SLC), 2 (MLC), 3 (TLC) or 4 (QLC)
 
+## `ftl`
+
+- cxl_ssd requires the femu-cxl-ssd to have ftl=on
+- ftl-precopy requires live-migration and ftl
+- media-mbps requires ftl=on
+
+## `ftl-precopy`
+
+- ftl-precopy requires an FTL below 4 GiB
+- ftl-precopy requires live-migration and ftl
+
 ## `fused_cw`
 
 - femu: fused_cw is not supported with %s
@@ -435,6 +527,11 @@ own description allows. A message keeps its format directives (`%s`,
 - fw_slots above 1%s does not work with a femu-subsys or a CXL device yet
 - fw_slots must be 0 (auto) to 7
 - ocp needs fw_slots of 3 or more (FWUP-6)
+
+## `gc-threshold-high`
+
+- NAND geometry leaves too little over-provisioning for garbage collection at any blocks-per-plane; raise gc-threshold-high or use fewer pages per line
+- NAND geometry leaves too little over-provisioning for garbage collection: blocks-per-plane must be at least %u with gc-threshold-high=%u
 
 ## `gc_adaptive`
 
@@ -664,6 +761,11 @@ own description allows. A message keeps its format directives (`%s`,
 - ocp needs lba_index 0: the factory sector size is LBA format 0 (DP-CFG-1 B, NSM-3)
 - zoned namespaces need a logical block of 4 KiB or less; lba_index selects %u bytes
 
+## `live-migration`
+
+- ftl-precopy requires live-migration and ftl
+- live-migration needs a CXL root port, der=off and cca=off
+
 ## `lnum_ch`
 
 - FEMU ocssd: lnum_ch must not exceed %d and lnum_ch * lnum_lun must not exceed %d, got %u and %u
@@ -743,6 +845,20 @@ own description allows. A message keeps its format directives (`%s`,
 - femu: %s needs mdts 1 to %d
 - precon_fill_pct: a one-page Write on namespace %u has metadata or exceeds mdts
 
+## `media-borrow`
+
+- media-borrow needs a nonzero media-nvme-pct
+
+## `media-mbps`
+
+- media-mbps requires ftl=on
+- media-nvme-pct needs media-mbps and a share from 1 to 99, or 0 for a common queue
+
+## `media-nvme-pct`
+
+- media-borrow needs a nonzero media-nvme-pct
+- media-nvme-pct needs media-mbps and a share from 1 to 99, or 0 for a common queue
+
 ## `mem_limit`
 
 - mem_limit is not available in %s mode
@@ -763,7 +879,6 @@ own description allows. A message keeps its format directives (`%s`,
 - FDP with more than one namespace needs every namespace in bbssd mode or every one in nossd mode
 - FEMU kvssd: gc_policy=%s is not supported; KV mode always reclaims the emptiest line
 - csd_pause: namespace %d runs a mode other than bbssd or CSD
-- der=cylon requires cylon-kernel-ack=on after reviewing the host dual-mode leaf lifetime fix
 - femu: nvme_mi needs a mode other than OC-SSD
 - mem_limit is not available in %s mode
 - meta: namespace %d runs a mode without metadata support (block or no-SSD only)
@@ -806,7 +921,6 @@ own description allows. A message keeps its format directives (`%s`,
 - a time in ms
 - a window is <ms>+<window>~<seed>, window > 0
 - x-plm-hold-cap takes 1 or more ms with plm=on
-- x-spdm-timeout-ms must be 1 to 60000
 
 ## `multipoller_enabled`
 
@@ -1074,6 +1188,11 @@ own description allows. A message keeps its format directives (`%s`,
 
 - pcie_fabric %u already runs at %u MB/s
 - pcie_fabric needs pcie_bandwidth_mbps and a real-time clock
+- pcie_fabric_mbps needs a nonzero pcie_fabric
+
+## `pcie_fabric_mbps`
+
+- pcie_fabric_mbps needs a nonzero pcie_fabric
 
 ## `pd_edge_tiers`
 
@@ -1256,6 +1375,10 @@ own description allows. A message keeps its format directives (`%s`,
 - plp with ocp=on needs vwc=0
 - plp-health needs plp=on and 0 to 65534
 - plp_fail_mode needs plp=on
+
+## `plp-health`
+
+- plp-health needs plp=on and 0 to 65534
 
 ## `plp_fail_mode`
 
@@ -1476,7 +1599,6 @@ own description allows. A message keeps its format directives (`%s`,
 - sdc needs power_loss=on
 - sdc_ppm and sdc_kind need sdc=on
 - x-sdc needs sdc=on and <nsid>:<kind>:<lba> of a namespace
-- x-sdc: a fault is already waiting
 
 ## `sdc_kind`
 
@@ -1558,8 +1680,11 @@ own description allows. A message keeps its format directives (`%s`,
 - parallel_read_kib needs at least two private channel groups, one per namespace, without plm, power_loss, events_file, streams, fused_cw, power_states or idle GC
 - streams requires NVM namespaces
 - streams requires bbssd or NoSSD with FDP disabled
-- streams.max must be between 1 and 32
 - streams_lru needs streams
+
+## `streams.max`
+
+- streams.max must be between 1 and 32
 
 ## `streams_lru`
 
@@ -1571,20 +1696,7 @@ own description allows. A message keeps its format directives (`%s`,
 
 ## `subsys`
 
-- ana must be the same on every controller of a femu-subsys
-- femu-subsys with fdp=on takes a single controller
-- femu-subsys: memory limit: the FDP reclaim units and handles need %
-- femu: nvme_mi must be the same on every controller of a femu-subsys
-- fw_slots above 1%s does not work with a femu-subsys or a CXL device yet
-- io_causes is not supported with a femu-subsys (FDP), a CXL link or shared_ftl
-- lockdown does not work with a femu-subsys yet
 - ns_mgmt=on does not support subsys; use a standalone controller
-- ocp is not supported with a femu-subsys
-- power_states does not work with a femu-subsys yet
-- reservations must be the same on every controller of a femu-subsys
-- sanitize_ms does not work with a femu-subsys yet
-- shared_ftl is not supported with a femu-subsys (FDP shares its FTL already)
-- x-opal does not work with a femu-subsys or a CXL device yet
 
 ## `telemetry_da4`
 

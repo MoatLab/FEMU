@@ -5,6 +5,14 @@
 # one directory. The root meson.build reaches this with a single subdir() call,
 # placed after qemuutil is declared because these link against it.
 
+femu_cca_guest = static_library(
+  'femu-cca-guest',
+  files('../tools/cca/cca.c'),
+  include_directories: include_directories('../cxlssd'),
+  c_args: ['-U_GNU_SOURCE'],
+  build_by_default: false,
+)
+
 femu_unit_tests = {
   'test-femu-hybrid-oracle': files('unit/test-hybrid-oracle.c'),
   'test-femu-nand-media': files('unit/test-nand-media.c',
@@ -30,15 +38,31 @@ femu_unit_tests = {
   'test-femu-fsched': files('unit/test-fsched.c'),
   'test-femu-ext-ops': files('unit/test-ext-ops.c', '../femu-ext-ops.c',
                              '../bbssd/ftl-ops.c'),
+  'test-femu-cxl-cache': files('unit/test-cxl-cache.c',
+                               '../cxlssd/cache.c'),
+  'test-femu-cxl-spte': files('unit/test-cxl-spte.c'),
+  'test-femu-cxl-cca-ring': files('unit/test-cxl-cca-ring.c',
+                                  '../cxlssd/cca-ring.c'),
+}
+
+femu_unit_inc = include_directories('..', '../cxlssd')
+femu_unit_extra_deps = {
+  'test-femu-cxl-cca-ring': [
+    threads,
+    declare_dependency(link_with: femu_cca_guest),
+  ],
 }
 
 foreach test_name, test_src : femu_unit_tests
-  exe = executable(test_name, test_src, genh, dependencies: [qemuutil])
+  exe = executable(test_name, test_src, genh,
+                   include_directories: femu_unit_inc,
+                   dependencies: [qemuutil] +
+                                 femu_unit_extra_deps.get(test_name, []))
   test(test_name, exe,
        env: test_env,
        args: ['--tap', '-k'],
        protocol: 'tap',
-       timeout: 30,
+       timeout: test_name == 'test-femu-cxl-cache' ? 120 : 30,
        suite: ['unit', 'femu-unit'])
 endforeach
 

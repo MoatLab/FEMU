@@ -683,6 +683,7 @@ static void cca_apply_reset(FemuCxlMedia *s)
             femu_cxl_cache_unpin_all(&s->cache);
             g_clear_pointer(&cca->uncached_map, g_free);
             cca->uncached = 0;
+            femu_cxl_der_unmark(&s->direct);
         }
         femu_cxl_leave(s);
     }

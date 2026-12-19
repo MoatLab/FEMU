@@ -23,6 +23,7 @@ static void csd_check_size(void)
     QEMU_BUILD_BUG_ON(sizeof(NvmeCsdLoadProgramCmd) != 64);
     QEMU_BUILD_BUG_ON(sizeof(NvmeCsdProgramActivationCmd) != 64);
     QEMU_BUILD_BUG_ON(sizeof(NvmeCsdMrsMgmtCmd) != 64);
+    QEMU_BUILD_BUG_ON(CSD_MAX_MRS > UINT16_MAX - 1);
 }
 
 /* callers hold csd->lock, the tables included */
@@ -336,13 +337,13 @@ static FemuCsdGroup *csd_get_group_locked(FemuCsdState *csd, uint32_t id)
     return g_hash_table_lookup(csd->groups, GUINT_TO_POINTER(id));
 }
 
-static FemuCsdMrs *csd_get_mrs_locked(FemuCsdState *csd, uint32_t id)
+static FemuCsdMrs *csd_get_mrs_locked(FemuCsdState *csd, uint16_t id)
 {
-    if (id == 0) {
+    if (id == 0 || id == UINT16_MAX) {
         return NULL;
     }
 
-    return g_hash_table_lookup(csd->mrs, GUINT_TO_POINTER(id));
+    return g_hash_table_lookup(csd->mrs, GUINT_TO_POINTER((uint32_t)id));
 }
 
 static uint16_t csd_check_afdm_range(FemuCsdAfdm *afdm, uint64_t offset,
@@ -699,7 +700,7 @@ static uint16_t csd_mrs_mgmt(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe)
     uint64_t prp2 = le64_to_cpu(manage->prp2);
     NvmeCsdMemoryRange *ranges = NULL;
     FemuCsdMrs *mrs;
-    uint32_t id;
+    uint16_t id;
     uint16_t status = NVME_SUCCESS;
 
     switch (sel) {
@@ -718,31 +719,29 @@ static uint16_t csd_mrs_mgmt(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe)
         }
 
         qemu_mutex_lock(&csd->lock);
+        if (g_hash_table_size(csd->mrs) >= CSD_MAX_MRS) {
+            qemu_mutex_unlock(&csd->lock);
+            g_free(ranges);
+            return NVME_CAP_EXCEEDED | NVME_DNR;
+        }
+        while (csd->next_rsid == 0 || csd->next_rsid == UINT16_MAX ||
+               csd_get_mrs_locked(csd, csd->next_rsid)) {
+            csd->next_rsid++;
+        }
         id = csd->next_rsid++;
-        if (id == 0) {
-            csd->next_rsid = 1;
-            id = csd->next_rsid++;
-        }
-        while (g_hash_table_contains(csd->mrs, GUINT_TO_POINTER(id))) {
-            id = csd->next_rsid++;
-            if (id == 0) {
-                csd->next_rsid = 1;
-                id = csd->next_rsid++;
-            }
-        }
 
         mrs = g_new0(FemuCsdMrs, 1);
         mrs->rsid = id;
         mrs->numr = numr;
         mrs->ranges = ranges;
-        g_hash_table_insert(csd->mrs, GUINT_TO_POINTER(id), mrs);
+        g_hash_table_insert(csd->mrs, GUINT_TO_POINTER((uint32_t)id), mrs);
         qemu_mutex_unlock(&csd->lock);
 
-        cqe->n.result = id;
+        cqe->n.result = cpu_to_le32(id);
         return NVME_SUCCESS;
 
     case 1:
-        if (rsid == 0) {
+        if (rsid == 0 || rsid == UINT16_MAX) {
             return NVME_INVALID_FIELD | NVME_DNR;
         }
 
@@ -769,8 +768,10 @@ static uint16_t csd_build_exec_args_locked(FemuCsdState *csd,
     void **mr_addr = g_new0(void *, numr);
     long long *mr_len = g_new0(long long, numr);
     FemuCsdAfdm **afdms = g_new0(FemuCsdAfdm *, numr);
+    uint64_t bytes = 0;
+    uint32_t i;
 
-    for (uint32_t i = 0; i < numr; i++) {
+    for (i = 0; i < numr; i++) {
         uint32_t nsid = le32_to_cpu(ranges[i].nsid);
         uint32_t len = le32_to_cpu(ranges[i].len);
         uint64_t sb = le64_to_cpu(ranges[i].sb);
@@ -794,11 +795,16 @@ static uint16_t csd_build_exec_args_locked(FemuCsdState *csd,
         mr_addr[i] = afdm->data;
         mr_len[i] = len;
         afdms[i] = afdm;
+        bytes += len;
     }
 
-    for (uint32_t i = 0; i < numr; i++) {
+    for (i = 0; i < numr; i++) {
         afdms[i]->refs++;
     }
+    job->saved_numr = numr;
+    job->saved_mr_addr = mr_addr;
+    job->saved_mr_len = mr_len;
+    job->saved_bytes = bytes;
     job->args.numr = numr;
     job->args.mr_addr = mr_addr;
     job->args.mr_len = mr_len;
@@ -815,7 +821,9 @@ invalid:
 
 static void csd_job_free_locked(FemuCsdJob *job)
 {
-    for (int i = 0; job->afdms && i < job->args.numr; i++) {
+    uint32_t i;
+
+    for (i = 0; job->afdms && i < job->saved_numr; i++) {
         csd_afdm_unref(job->afdms[i]);
     }
     csd_program_unref(job->program);
@@ -823,8 +831,8 @@ static void csd_job_free_locked(FemuCsdJob *job)
     g_free(job->cp_len);
     g_free(job->cp_scratch);
     g_free(job->afdms);
-    g_free(job->args.mr_addr);
-    g_free(job->args.mr_len);
+    g_free(job->saved_mr_addr);
+    g_free(job->saved_mr_len);
     g_free(job->data);
     g_free(job);
 }
@@ -884,6 +892,7 @@ static int64_t csd_hold_cu_locked(FemuCsdState *csd, FemuCsdJob *job,
                                   uint64_t runtime)
 {
     uint64_t start = job->arrival;
+    uint64_t bytes = job->saved_bytes;
     uint64_t floor = 0;
     uint32_t cu = 0;
     uint32_t i;
@@ -894,26 +903,19 @@ static int64_t csd_hold_cu_locked(FemuCsdState *csd, FemuCsdJob *job,
             cu = i;
         }
     }
-    if (csd->params.stage_mbps && job->args.numr) {
-        uint64_t bytes = 0;
+    if (csd->params.stage_mbps && bytes) {
+        uint64_t slices = DIV_ROUND_UP(bytes, 4096);
+        uint64_t xfer = DIV_ROUND_UP(bytes * 1000, csd->params.stage_mbps);
+        uint64_t tail = runtime / slices + !!(runtime % slices);
 
-        for (i = 0; i < job->args.numr; i++) {
-            bytes += job->args.mr_len[i];
-        }
-        if (bytes) {
-            uint64_t slices = DIV_ROUND_UP(bytes, 4096);
-            uint64_t xfer = DIV_ROUND_UP(bytes * 1000, csd->params.stage_mbps);
-            uint64_t tail = runtime / slices + !!(runtime % slices);
-
-            /*
-             * Equal slices: await the first input, then overlap the rest.
-             * Even a fast unit must process the last slice after its DMA.
-             */
-            start = MAX(start, csd->stage_ready);
-            csd->stage_ready = MIN(start, INT64_MAX - xfer) + xfer;
-            start += DIV_ROUND_UP(xfer, slices);
-            floor = csd->stage_ready + tail;
-        }
+        /*
+         * Equal slices: await the first input, then overlap the rest.
+         * Even a fast unit must process the last slice after its DMA.
+         */
+        start = MAX(start, csd->stage_ready);
+        csd->stage_ready = MIN(start, INT64_MAX - xfer) + xfer;
+        start += DIV_ROUND_UP(xfer, slices);
+        floor = csd->stage_ready + tail;
     }
     start = MAX(start, csd->cu_next_avail[cu]);
     csd->cu_next_avail[cu] = MIN(MAX(start + runtime, floor), INT64_MAX);
@@ -1081,7 +1083,9 @@ static void *csd_worker(void *opaque)
             status = csd_cp_job_prepare(csd, job);
         }
         if (!status) {
-            status = csd_run_program(job->program, &job->args, &result);
+            FemuCsdArgs args = job->args;
+
+            status = csd_run_program(job->program, &args, &result);
         }
         host_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - host_ns;
         if (csd->params.pause) {
@@ -1183,13 +1187,10 @@ static void csd_group_charge(FemuCsdGroup *group, FemuCsdJob *job,
                         group->deadline;
     }
     if ((group->qos_flags & 1) && group->bandwidth) {
-        uint64_t bytes = 0;
+        uint64_t bytes = job->saved_bytes;
         int64_t duration;
 
         /* At most 32768 ranges of UINT32_MAX bytes, in decimal MB/s. */
-        for (int i = 0; i < job->args.numr; i++) {
-            bytes += job->args.mr_len[i];
-        }
         duration = DIV_ROUND_UP(bytes * 1000, group->bandwidth);
         group->bandwidth_end = MIN(MAX(arrival, group->bandwidth_end),
                                    INT64_MAX - duration) + duration;

@@ -59,6 +59,7 @@ def search(limits, budget, measure):
         # Later polls spend a partial budget on responsive axes first.
         order = sorted(range(len(keys)), key=lambda i: -priority[i])
         proposals = []
+        local_best = {}
         for i in order:
             low, high = limits[keys[i]]
             x = center[i]
@@ -67,12 +68,14 @@ def search(limits, budget, measure):
             def along(value):
                 return center[:i] + (value,) + center[i+1:]
 
-            for value in (left, right):
-                visit(along(value))
-                if len(tried) == budget:
+            endpoints = along(left), along(right)
+            for point in endpoints:
+                if len(tried) == budget and point not in tried:
                     break
-            if len(tried) == budget:
+                visit(point)
+            if not all(point in tried for point in endpoints):
                 break
+            local_best[i] = min((center, *endpoints), key=score)
             a, b, c = (score(along(v))[0] for v in (left, x, right))
             priority[i] = max(a, b, c) - min(a, b, c)
             if left < x < right:
@@ -83,17 +86,23 @@ def search(limits, budget, measure):
                 if curve > 0:
                     vertex = (left + x - slope / curve) / 2
                     if left < vertex < right:
-                        proposals.append((priority[i], along(round(vertex))))
-        for _, point in sorted(proposals, reverse=True):
+                        proposals.append(
+                            (priority[i], along(round(vertex)), i))
             if len(tried) == budget:
                 break
+        for _, point, i in sorted(proposals, reverse=True):
+            if len(tried) == budget and point not in tried:
+                break
             visit(point)
+            local_best[i] = min((local_best[i], point), key=score)
+            if len(tried) == budget:
+                break
         winner = min(tried, key=score)
         # A small interpolated win should narrow the next bracket too.
         # Otherwise the same distant endpoints can dominate every fit.
         for i, step in enumerate(steps):
-            if winner == center or (winner[i] != center[i] and
-                                    abs(winner[i] - center[i]) <= step // 2):
+            if (i in local_best and
+                    abs(local_best[i][i] - center[i]) <= step // 2):
                 steps[i] = step // 2
         center = winner
     return tried[center]["timings"], list(tried.values())

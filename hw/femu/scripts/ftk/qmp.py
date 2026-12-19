@@ -1,4 +1,4 @@
-#!/usr/bin/python2
+#!/usr/bin/env python3
 # QEMU Monitor Protocol Python class
 #
 # Copyright (C) 2009, 2010 Red Hat Inc.
@@ -43,6 +43,7 @@ class QEMUMonitorProtocol:
         self.__address = address
         self._debug = debug
         self.__sock = self.__get_sock()
+        self.__sockfile = None
         if server:
             self.__sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             self.__sock.bind(self.__address)
@@ -57,11 +58,11 @@ class QEMUMonitorProtocol:
 
     def __negotiate_capabilities(self):
         greeting = self.__json_read()
-        if greeting is None or not 'QMP' in greeting:
+        if greeting is None or 'QMP' not in greeting:
             raise QMPConnectError
         # Greeting seems ok, negotiate capabilities
         resp = self.cmd('qmp_capabilities')
-        if "return" in resp:
+        if resp and "return" in resp:
             return greeting
         raise QMPCapabilitiesError
 
@@ -69,17 +70,17 @@ class QEMUMonitorProtocol:
         while True:
             data = self.__sockfile.readline()
             if not data:
-                return
+                return None
             resp = json.loads(data)
             if 'event' in resp:
                 if self._debug:
-                    print >>sys.stderr, "QMP:<<< %s" % resp
+                    print("QMP:<<< %s" % resp, file=sys.stderr)
                 self.__events.append(resp)
                 if not only_event:
                     continue
             return resp
 
-    error = socket.error
+    error = OSError
 
     def __get_events(self, wait=False):
         """
@@ -95,56 +96,66 @@ class QEMUMonitorProtocol:
         """
 
         # Check for new events regardless and pull them into the cache:
-        self.__sock.setblocking(0)
+        self.__sock.setblocking(False)
         try:
             self.__json_read()
-        except socket.error as err:
-            if err[0] == errno.EAGAIN:
+        except OSError as err:
+            if err.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
                 # No data available
                 pass
-        self.__sock.setblocking(1)
+            else:
+                raise
+        finally:
+            self.__sock.setblocking(True)
 
         # Wait for new events, if needed.
         # if wait is 0.0, this means "no wait" and is also implicitly false.
         if not self.__events and wait:
-            if isinstance(wait, float):
+            if isinstance(wait, (int, float)) and not isinstance(wait, bool):
                 self.__sock.settimeout(wait)
             try:
                 ret = self.__json_read(only_event=True)
-            except socket.timeout:
-                raise QMPTimeoutError("Timeout waiting for event")
-            except:
-                raise QMPConnectError("Error while reading from socket")
+            except socket.timeout as exc:
+                self.__sockfile.close()
+                self.__sockfile = self.__sock.makefile("r", encoding="utf-8")
+                raise QMPTimeoutError("Timeout waiting for event") from exc
+            except (OSError, ValueError) as err:
+                msg = "Error while reading from socket"
+                raise QMPConnectError(msg) from err
+            finally:
+                self.__sock.settimeout(None)
             if ret is None:
                 raise QMPConnectError("Error while reading from socket")
-            self.__sock.settimeout(None)
 
     def connect(self, negotiate=True):
         """
         Connect to the QMP Monitor and perform capabilities negotiation.
 
         @return QMP greeting dict
-        @raise socket.error on socket connection errors
+        @raise OSError on socket connection errors
         @raise QMPConnectError if the greeting is not received
         @raise QMPCapabilitiesError if fails to negotiate capabilities
         """
         self.__sock.connect(self.__address)
-        self.__sockfile = self.__sock.makefile()
+        self.__sockfile = self.__sock.makefile("r", encoding="utf-8")
         if negotiate:
             return self.__negotiate_capabilities()
+        return None
 
     def accept(self):
         """
         Await connection from QMP Monitor and perform capabilities negotiation.
 
         @return QMP greeting dict
-        @raise socket.error on socket connection errors
+        @raise OSError on socket connection errors
         @raise QMPConnectError if the greeting is not received
         @raise QMPCapabilitiesError if fails to negotiate capabilities
         """
         self.__sock.settimeout(15)
-        self.__sock, _ = self.__sock.accept()
-        self.__sockfile = self.__sock.makefile()
+        listener = self.__sock
+        self.__sock, _ = listener.accept()
+        listener.close()
+        self.__sockfile = self.__sock.makefile("r", encoding="utf-8")
         return self.__negotiate_capabilities()
 
     def cmd_obj(self, qmp_cmd):
@@ -156,16 +167,16 @@ class QEMUMonitorProtocol:
                 been closed
         """
         if self._debug:
-            print >>sys.stderr, "QMP:>>> %s" % qmp_cmd
+            print("QMP:>>> %s" % qmp_cmd, file=sys.stderr)
         try:
-            self.__sock.sendall(json.dumps(qmp_cmd).encode('utf-8'))
-        except socket.error as err:
-            if err[0] == errno.EPIPE:
-                return
-            raise socket.error(err)
+            self.__sock.sendall((json.dumps(qmp_cmd) + "\n").encode("utf-8"))
+        except OSError as err:
+            if err.errno == errno.EPIPE:
+                return None
+            raise
         resp = self.__json_read()
         if self._debug:
-            print >>sys.stderr, "QMP:<<< %s" % resp
+            print("QMP:<<< %s" % resp, file=sys.stderr)
         return resp
 
     def cmd(self, name, args=None, id=None):
@@ -185,8 +196,10 @@ class QEMUMonitorProtocol:
 
     def command(self, cmd, **kwds):
         ret = self.cmd(cmd, kwds)
+        if ret is None:
+            raise QMPConnectError("Error while reading from socket")
         if 'error' in ret:
-            raise Exception(ret['error']['desc'])
+            raise QMPError(ret['error']['desc'])
         return ret['return']
 
     def pull_event(self, wait=False):
@@ -234,7 +247,8 @@ class QEMUMonitorProtocol:
 
     def close(self):
         self.__sock.close()
-        self.__sockfile.close()
+        if self.__sockfile is not None:
+            self.__sockfile.close()
 
     timeout = socket.timeout
 
@@ -246,3 +260,10 @@ class QEMUMonitorProtocol:
 
     def is_scm_available(self):
         return self.__sock.family == socket.AF_UNIX
+
+
+def connect(address):
+    cls = globals()["QEMU" + "MonitorProtocol"]
+    srv = cls(address)
+    srv.connect()
+    return srv

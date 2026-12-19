@@ -230,10 +230,10 @@ call order and times are unchanged. The user view is in
 ### LSM pressure and point reads
 
 Three independent options default off. With `kv_lsm_paced=on`,
-`kv_lsm_admit=on` delays Store and Delete issue to the prior merge deadline
-when a level is overfull or the memtable has at most one slot left. An
-overwrite can therefore also wait. This charges virtual latency without
-blocking the host thread. Reads bypass admission.
+`kv_lsm_admit=on` delays Store and Delete issue to the prior merge deadline.
+Admission delays mutations when a level is overfull or the memtable has at
+most one slot left. An overwrite can therefore also wait. Admission charges
+virtual latency without blocking the host thread. Reads skip admission.
 
 `kv_lsm_bloom=on` builds an eight-bit-per-record, five-probe filter
 per unpinned index page, including tombstones. Point reads and GC lookups

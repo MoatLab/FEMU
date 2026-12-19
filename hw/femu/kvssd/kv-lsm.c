@@ -298,7 +298,8 @@ static void kv_lsm_reindex(KvLsm *l, int level, const KvLsmRun *old,
                 uint64_t tag = j ? saved[i].candidate : saved[i].resident;
                 uint32_t p = tag;
 
-                if ((tag >> 32) != (unsigned)level || (p >= start && p < after)) {
+                if ((tag >> 32) != (unsigned)level ||
+                    (p >= start && p < after)) {
                     continue;
                 }
                 if (p >= after) {

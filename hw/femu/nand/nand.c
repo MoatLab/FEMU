@@ -9,6 +9,12 @@ int qlc_tbl[MAX_SUPPORTED_PAGES_PER_BLOCK];
 
 uint8_t get_page_type(int flash_type, int pg)
 {
+    if (pg < 0) {
+        pg = 0;
+    } else if (pg >= MAX_SUPPORTED_PAGES_PER_BLOCK) {
+        pg %= MAX_SUPPORTED_PAGES_PER_BLOCK;
+    }
+
     switch (flash_type) {
     case SLC:
         return slc_tbl[pg];
@@ -119,25 +125,34 @@ static void init_qlc_page_pairing(FemuCtrl *n)
     int i, j;
     int rows = (MAX_SUPPORTED_PAGES_PER_BLOCK + 7) / 8;
     int lpflag = QLC_LOWER_PAGE;
-    int page_per_row=8;
+    int page_per_row = 8;
 
     int lowp[] = {0, 1, 2, 3, 4, 5, 8, 9};
-    int centerlp[] = {6, 7, 10, 11};
-    int centerup[] = {12, 13};
+    int centerlp[] = {6, 7, 10, 11, 496, 497, 502, 503};
+    int centerup[] = {12, 13, 498, 499, 504, 505, 508, 509};
+    int uppp[] = {500, 501, 506, 507, 510, 511};
 
-    for (i = 0; i < sizeof(lowp)/sizeof(lowp[0]); i++)
+    for (i = 0; i < (int)(sizeof(lowp) / sizeof(lowp[0])); i++) {
         qlc_tbl[lowp[i]] = QLC_LOWER_PAGE;
+    }
 
-    for (i = 0; i < sizeof(centerlp)/sizeof(centerlp[0]); i++)
+    for (i = 0; i < (int)(sizeof(centerlp) / sizeof(centerlp[0])); i++) {
         qlc_tbl[centerlp[i]] = QLC_LOWER_CENTER_PAGE;
+    }
 
-    for (i = 0; i < sizeof(centerup)/sizeof(centerup[0]); i++)
+    for (i = 0; i < (int)(sizeof(centerup) / sizeof(centerup[0])); i++) {
         qlc_tbl[centerup[i]] = QLC_UPPER_CENTER_PAGE;
+    }
+
+    for (i = 0; i < (int)(sizeof(uppp) / sizeof(uppp[0])); i++) {
+        qlc_tbl[uppp[i]] = QLC_UPPER_PAGE;
+    }
 
     for (i = 0; i < rows - 3; i++) {
         for (j = 0; j < page_per_row; j += 2) {
             int idx = 8 + (i * page_per_row) + j;
-            qlc_tbl[idx] = qlc_tbl[idx+1] = lpflag;
+            qlc_tbl[idx] = lpflag;
+            qlc_tbl[idx + 1] = lpflag;
             lpflag = (lpflag == QLC_UPPER_PAGE) ? QLC_LOWER_PAGE : lpflag + 1;
         }
     }

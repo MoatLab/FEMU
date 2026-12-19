@@ -3140,7 +3140,7 @@ void femu_test_ftl_fail_sweep(void *obj, void *data,
         /*
          * FDP, 2 groups of 80 units and 4 handles. After the NAND tree of
          * 12 arrays and the 4 of the maps and lines: the group and unit
-         * arrays (2), per group the units, a manager and 2 heaps (8), the
+         * arrays (2), per group the units, a manager and a heap (6), the
          * block ids and group lines (2), a write pointer and line list per
          * unit (320), the handles and the written bitmap (2), and per
          * handle its active and collection unit arrays (8). The handles
@@ -3151,7 +3151,7 @@ void femu_test_ftl_fail_sweep(void *obj, void *data,
         { "femu_mode=1,devsz_mb=1,secsz=512,secs_per_pg=8,pgs_per_blk=4,"
           "pls_per_lun=1,luns_per_ch=2,nchs=2,blks_per_pl=80,lba_index=3,"
           "subsys=failsub",
-          12 + 4 + 2 + 8 + 2 + 320 + 2 + 8 + 12, false,
+          12 + 4 + 2 + 6 + 2 + 320 + 2 + 8 + 12, false,
           "-device femu-subsys,id=failsub,nqn=failsub,fdp=on,fdp.nruh=4,"
           "fdp.nrg=2" },
     };
@@ -4165,7 +4165,8 @@ void femu_test_rotational_refused(void *obj, void *data,
     } tc[] = {
         { "'femu_mode':3", "rotsub", "rotsub-off", "znssd" },
         { "'femu_mode':5", "rotsub", "rotsub-off", "kvssd" },
-        { "'femu_mode':0", "rotsub", "rotsub-off", "ocssd" },
+        { "'femu_mode':0,'lpgs_per_blk':64", "rotsub", "rotsub-off",
+          "ocssd" },
         { "'femu_mode':1,'namespaces':2,'namespace_modes':'bbssd,,znssd,',"
           "'secsz':512,'secs_per_pg':8,'pgs_per_blk':64,'blks_per_pl':80,"
           "'pls_per_lun':1,'luns_per_ch':2,'nchs':2", "rotsub", "rotsub-off",
@@ -4334,7 +4335,8 @@ void femu_test_ocp_refused(void *obj, void *data,
     QFemu *femu = obj;
     QTestState *qts = femu->dev.bus->qts;
     static const char *cases[] = {
-        "'femu_mode':2", "'femu_mode':3", "'femu_mode':5", "'femu_mode':0",
+        "'femu_mode':2", "'femu_mode':3", "'femu_mode':5",
+        "'femu_mode':0,'lpgs_per_blk':64",
         "'femu_mode':0,'lver':1",
         "'femu_mode':1,'subsys':'ocpsub'",
         "'femu_mode':1,'ns_mgmt':true",

@@ -958,7 +958,8 @@ static const FemuPropDesc femu_ctrl_descs[] = {
       "retry depth, at most 10000000 ns" },
     { "rber_age_temp_k",
       "With rber_age_double_sec, kelvin above 300 K per doubling of "
-      "aging rate over the last 64 temperature changes, capped at 10 doublings" },
+      "aging rate over the last 64 temperature changes, "
+      "capped at 10 doublings" },
     { "rber_age_pe",
       "With rber_age_double_sec, erases per additional unit of age "
       "acceleration from block wear" },

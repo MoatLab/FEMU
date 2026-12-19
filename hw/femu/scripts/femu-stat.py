@@ -56,9 +56,13 @@ FAULT = ""
 
 NBUCKETS = 40
 COUNTER_ORDER = ("host-write-pages", "nand-write-pages", "gc-write-pages",
-                 "pad-write-pages", "block-erases")
+                 "pad-write-pages", "map-write-pages",
+                 "parity-write-pages", "block-erases")
 # counters that the reply leaves out while they are zero
 ZERO_WHEN_ABSENT = ("pad-write-pages",)
+WAF_MEDIA_COUNTERS = ("nand-write-pages", "gc-write-pages",
+                      "pad-write-pages", "map-write-pages",
+                      "parity-write-pages")
 SHORT = {"host-write-pages": "host", "nand-write-pages": "nand",
          "gc-write-pages": "gc", "pad-write-pages": "pad",
          "block-erases": "erases"}
@@ -172,12 +176,28 @@ def find_devices(qmp: QmpClient) -> List[str]:
     return paths
 
 
+def is_per_ns_fallback_error(desc: str) -> bool:
+    """True when a whole-device query-femu error reports an unsupported
+    namespace mode, so other attached namespaces may still be readable."""
+    low = desc.lower()
+    return ("does not support" in low or "not supported" in low
+            or "unsupported" in low)
+
+
+def is_controller_abort_error(desc: str) -> bool:
+    """True when a query-femu error shows the whole controller is gone or
+    unresponsive, so probing more nsids cannot succeed."""
+    return ("is not attached" not in desc
+            and "not enabled" not in desc.lower()
+            and not is_per_ns_fallback_error(desc))
+
+
 class Sampler:
     """Reads one sample of every device. A device whose whole query fails
-    (a nossd namespace, a namespace on a CXL medium, a bbssd namespace of a
-    controller not yet enabled) is read namespace by namespace. The nsids
-    are the ones --ns gives, else the attached ones, found again every
-    REPROBE samples and after one goes away."""
+    for an unsupported namespace mode (or a mixed-mode device whose FTL is
+    not yet enabled) is read namespace by namespace; controller-wide errors
+    stop at once. The nsids are the ones --ns gives, else the attached ones,
+    found again every REPROBE samples and after one goes away."""
 
     REPROBE = 10
 
@@ -206,6 +226,8 @@ class Sampler:
             except QmpError as e:
                 if "is not attached" in e.desc:
                     continue
+                if is_controller_abort_error(e.desc):
+                    break
             found.append(nsid)
         return found
 
@@ -219,9 +241,26 @@ class Sampler:
         self.age[path] = age + 1
         return self.known[path]
 
+    def _mixed_mode_nsids(self, path: str) -> List[int]:
+        if not isinstance(self.qmp, QmpClient):
+            return []
+        try:
+            raw = self.qmp.execute("qom-get",
+                                   {"path": path,
+                                    "property": "namespace_modes"})
+        except QmpError:
+            return []
+        if not isinstance(raw, str) or not raw:
+            return []
+        modes = [m.strip() for m in raw.split(",") if m.strip()]
+        if any(m != "bbssd" for m in modes):
+            return list(range(1, len(modes) + 1))
+        return []
+
     def _device(self, path: str) -> Dict[str, Any]:
         dev: Dict[str, Any] = {"path": path, "namespaces": []}
         first_error = None
+        fallback_nsids: Optional[List[int]] = None
         if not self.nsids:
             try:
                 reply = self._query(path)
@@ -235,7 +274,15 @@ class Sampler:
                 if FAULT == "skip-fallback":
                     dev["error"] = first_error
                     return dev
-        for nsid in self._nsids(path):
+                if not is_per_ns_fallback_error(first_error):
+                    if "not enabled" in first_error.lower():
+                        fallback_nsids = self._mixed_mode_nsids(path)
+                    if not fallback_nsids:
+                        dev["error"] = first_error
+                        return dev
+        nsids = (fallback_nsids if fallback_nsids is not None
+                 else self._nsids(path))
+        for nsid in nsids:
             try:
                 r = self._query(path, nsid)
                 dev.setdefault("mode", r.get("mode"))
@@ -246,6 +293,8 @@ class Sampler:
                     if not self.nsids:
                         continue
                 dev["namespaces"].append({"nsid": nsid, "error": e.desc})
+                if is_controller_abort_error(e.desc):
+                    break
         if not dev["namespaces"] and first_error:
             dev["error"] = first_error
         return dev
@@ -468,8 +517,10 @@ def counter_values(counters: Dict[str, Any]) -> Dict[str, int]:
     return out
 
 
-def waf_of(host: int, nand: int, gc: int, pad: int) -> Optional[float]:
-    return (nand + gc + pad) / host if host > 0 else None
+def waf_of(host: int, nand: int, gc: int, pad: int,
+           map_pages: int = 0, parity: int = 0) -> Optional[float]:
+    media = nand + gc + pad + map_pages + parity
+    return media / host if host > 0 else None
 
 
 def namespace_report(ns: Dict[str, Any], prev: Optional[Dict[str, Any]],
@@ -485,7 +536,8 @@ def namespace_report(ns: Dict[str, Any], prev: Optional[Dict[str, Any]],
         old = counter_values(prev["counters"]) \
             if prev and isinstance(prev.get("counters"), dict) else None
         baseline = "ok" if old is not None else "new"
-        if old is not None and any(cur[k] < old.get(k, 0) for k in cur):
+        if old is not None and any(cur.get(k, 0) < old.get(k, 0)
+                                   for k in set(cur) | set(old)):
             baseline, old = "reset", None
         if FAULT == "no-interval" and old is not None:
             old = {k: 0 for k in cur}
@@ -503,9 +555,7 @@ def namespace_report(ns: Dict[str, Any], prev: Optional[Dict[str, Any]],
             return (counters.get(k) or {}).get(which) or 0
         out["interval-waf"] = None if old is None else waf_of(
             get("host-write-pages", "interval"),
-            get("nand-write-pages", "interval"),
-            get("gc-write-pages", "interval"),
-            get("pad-write-pages", "interval"))
+            *(get(k, "interval") for k in WAF_MEDIA_COUNTERS))
     for key in ("geometry", "line-counts", "zone-counts", "end-of-life"):
         if isinstance(ns.get(key), dict):
             out[key] = ns[key]

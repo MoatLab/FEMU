@@ -1366,9 +1366,13 @@ uint16_t csd_cp_job_prepare(FemuCsdState *csd, FemuCsdJob *job)
         }
     }
     job->cp_total = total;
+    job->saved_numr = job->cp_numr;
+    job->saved_mr_addr = g_new0(void *, job->cp_numr);
+    job->saved_mr_len = g_new0(long long, job->cp_numr);
+    job->saved_bytes = total;
     job->args.numr = job->cp_numr;
-    job->args.mr_addr = g_new0(void *, job->cp_numr);
-    job->args.mr_len = g_new0(long long, job->cp_numr);
+    job->args.mr_addr = job->saved_mr_addr;
+    job->args.mr_len = job->saved_mr_len;
 
     qemu_mutex_lock(&csd->slm_lock);
     for (i = 0; i < job->cp_numr; i++) {
@@ -1377,8 +1381,8 @@ uint16_t csd_cp_job_prepare(FemuCsdState *csd, FemuCsdJob *job)
             memcpy(job->cp_scratch + o, csd->slm + job->cp_sb[i],
                    job->cp_len[i]);
         }
-        job->args.mr_addr[i] = job->cp_scratch + o;
-        job->args.mr_len[i] = job->cp_len[i];
+        job->saved_mr_addr[i] = job->cp_scratch + o;
+        job->saved_mr_len[i] = job->cp_len[i];
         o += job->cp_len[i];
     }
     qemu_mutex_unlock(&csd->slm_lock);

@@ -168,6 +168,7 @@ typedef struct FemuCancelOp {
     uint16_t cid;
     uint32_t nsid;
     NvmeRequest *target;        /* single: the request found by CID */
+    bool target_live;           /* single: target can still be aborted */
     bool find;                  /* look only: set target, change nothing */
     uint32_t cmda;
     uint32_t ceda;
@@ -188,21 +189,29 @@ static bool femu_cancel_match(FemuCancelOp *op, NvmeRequest *t)
            le32_to_cpu(t->cmd.nsid) == op->nsid;
 }
 
+static bool femu_cancel_can_abort(NvmeRequest *t, bool held)
+{
+    return t->status == NVME_SUCCESS && !t->cancel &&
+           (held || t->cmd_opcode != NVME_CMD_CANCEL);
+}
+
 /*
  * @t matches. In find mode record it; otherwise say whether to abort it:
- * a command that already failed keeps its status, and a Cancel that ran
- * keeps its effects.
+ * a command that already failed or took a deferred abort keeps its state,
+ * and a Cancel that ran keeps its effects.
  */
 static bool femu_cancel_take(FemuCancelOp *op, NvmeRequest *t, bool held)
 {
+    bool live = femu_cancel_can_abort(t, held);
+
     if (op->find) {
-        if (!op->target) {
+        if (!op->target || (!op->target_live && live)) {
             op->target = t;
+            op->target_live = live;
         }
         return false;
     }
-    return t->status == NVME_SUCCESS &&
-           (held || t->cmd_opcode != NVME_CMD_CANCEL);
+    return live;
 }
 
 static void femu_cancel_abort(FemuCtrl *n, FemuCancelOp *op, NvmeRequest *t)
@@ -228,20 +237,28 @@ static void femu_cancel_abort(FemuCtrl *n, FemuCancelOp *op, NvmeRequest *t)
  */
 static void femu_cancel_walk(FemuCtrl *n, FemuCancelOp *op)
 {
-    struct rte_ring *done = n->use_ftl_thread ? n->to_poller[op->p] : NULL;
-    struct rte_ring *ftl = n->to_ftl[op->p];
-    union cq_req_list *backlog = &op->c->sq->backlog->pending;
-    pqueue_t *pq = n->pq[op->p];
-    NvmeRequest **kept;
+    struct rte_ring *done;
+    struct rte_ring *ftl;
+    union cq_req_list *backlog;
+    pqueue_t *pq;
     NvmeRequest *t;
     NvmeRequest *next;
     size_t count;
-    size_t nkept;
     size_t i;
 
-    QTAILQ_FOREACH(t, backlog, entry) {
-        if (femu_cancel_match(op, t) && femu_cancel_take(op, t, false)) {
-            femu_cancel_abort(n, op, t);
+    if (op->p < 1 || op->p > n->nr_pollers) {
+        return;
+    }
+    done = (n->use_ftl_thread && n->to_poller) ? n->to_poller[op->p] : NULL;
+    ftl = n->to_ftl ? n->to_ftl[op->p] : NULL;
+    backlog = op->c->sq->backlog ? &op->c->sq->backlog->pending : NULL;
+    pq = n->pq ? n->pq[op->p] : NULL;
+
+    if (backlog) {
+        QTAILQ_FOREACH(t, backlog, entry) {
+            if (femu_cancel_match(op, t) && femu_cancel_take(op, t, false)) {
+                femu_cancel_abort(n, op, t);
+            }
         }
     }
     /* past the FTL: abort now and complete through the backlog */
@@ -264,21 +281,29 @@ static void femu_cancel_walk(FemuCtrl *n, FemuCancelOp *op)
         }
     }
     count = pq ? pqueue_size(pq) : 0;
-    kept = g_new(NvmeRequest *, count + 1);
-    nkept = 0;
-    while (pq && (t = pqueue_pop(pq))) {
-        if (femu_cancel_match(op, t) && femu_cancel_take(op, t, false)) {
-            femu_cancel_abort(n, op, t);
-            nvme_req_release_ranges(t);
-            nvme_backlog_push(t);
-        } else {
-            kept[nkept++] = t;
+    if (count) {
+        NvmeRequest **kept = g_new(NvmeRequest *, count);
+        size_t nkept = 0;
+
+        for (;;) {
+            t = pqueue_pop(pq);
+            if (!t) {
+                break;
+            }
+            if (femu_cancel_match(op, t) && femu_cancel_take(op, t, false)) {
+                femu_cancel_abort(n, op, t);
+                nvme_req_release_ranges(t);
+                nvme_backlog_push(t);
+            } else {
+                assert(nkept < count);
+                kept[nkept++] = t;
+            }
         }
+        for (i = 0; i < nkept; i++) {
+            pqueue_insert(pq, kept[i]);
+        }
+        g_free(kept);
     }
-    for (i = 0; i < nkept; i++) {
-        pqueue_insert(pq, kept[i]);
-    }
-    g_free(kept);
     /* a held Cancel has done nothing yet: it never runs */
     QTAILQ_FOREACH_SAFE(t, op->batch, entry, next) {
         if (femu_cancel_match(op, t) && femu_cancel_take(op, t, true)) {
@@ -288,7 +313,7 @@ static void femu_cancel_walk(FemuCtrl *n, FemuCancelOp *op)
         }
     }
     /* before the FTL step: the step runs, then the status changes */
-    count = femu_ring_count(ftl);
+    count = ftl ? femu_ring_count(ftl) : 0;
     for (i = 0; i < count; i++) {
         int rc = femu_ring_dequeue(ftl, (void **)&t, 1);
 
@@ -310,13 +335,18 @@ static void femu_cancel_run(FemuCtrl *n, NvmeRequest *c,
     FemuCancelOp op = {
         .c = c,
         .batch = batch,
-        .p = nvme_sq_poller(n, c->sq),
+        .p = c->sq ? nvme_sq_poller(n, c->sq) : 0,
         .single = !(le32_to_cpu(c->cmd.cdw11) & 0x3),
         .cid = dw10 >> 16,
         .nsid = le32_to_cpu(c->cmd.nsid),
     };
     NvmeNamespace *ns;
 
+    c->cqe.res64 = 0;
+    if (!c->sq) {
+        c->status = NVME_INVALID_FIELD | NVME_DNR;
+        return;
+    }
     /* a sanitize or an ANA change may have come since the fetch */
     if (nvme_sanitize_busy(n)) {
         c->status = NVME_SANITIZE_IN_PROGRESS;
@@ -339,7 +369,6 @@ static void femu_cancel_run(FemuCtrl *n, NvmeRequest *c,
         femu_cancel_walk(n, &op);
         op.find = false;
         if (!op.target) {
-            c->cqe.res64 = 0;
             return;
         }
         if (op.nsid != NVME_NSID_BROADCAST &&
@@ -349,7 +378,6 @@ static void femu_cancel_run(FemuCtrl *n, NvmeRequest *c,
         }
     }
     femu_cancel_walk(n, &op);
-    c->cqe.res64 = 0;
     c->cqe.n.result = cpu_to_le32(MIN(op.ceda, 0xffff) << 16 |
                                   MIN(op.cmda, 0xffff));
 }
@@ -442,11 +470,15 @@ uint32_t femu_cancel_cpl_count(FemuCtrl *n)
     bool resume = nvme_pause_pollers(n);
     uint32_t sum = 0;
 
-    for (int p = 1; n->pq && p <= n->nr_pollers; p++) {
-        sum += n->pq[p] ? pqueue_size(n->pq[p]) : 0;
-        if (n->use_ftl_thread && n->to_poller) {
-            sum += femu_ring_count(n->to_poller[p]);
-        } else if (n->to_ftl) {
+    for (int p = 1; p <= n->nr_pollers; p++) {
+        if (n->pq && n->pq[p]) {
+            sum += pqueue_size(n->pq[p]);
+        }
+        if (n->use_ftl_thread) {
+            if (n->to_poller && n->to_poller[p]) {
+                sum += femu_ring_count(n->to_poller[p]);
+            }
+        } else if (n->to_ftl && n->to_ftl[p]) {
             sum += femu_ring_count(n->to_ftl[p]);
         }
     }

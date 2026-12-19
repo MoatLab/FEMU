@@ -132,9 +132,10 @@ def capture(path, mode):
             raise ValueError(f"empty trace in {path}")
         metrics = quantiles(histogram_rows(bins, database), counts)
     if mode != "cxl":
-        if last <= first:
+        if last < first:
             raise ValueError(f"no elapsed time in {path}")
-        metrics["iops"] = sum(counts.values()) * 1e9 / (last - first)
+        elapsed = max(last - first, 1)
+        metrics["iops"] = sum(counts.values()) * 1e9 / elapsed
     return dict(sorted(counts.items())), metrics
 
 

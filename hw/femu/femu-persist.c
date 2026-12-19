@@ -1448,6 +1448,15 @@ bool femu_persist_init(FemuCtrl *n, Error **errp)
         }
         ok = femu_checkpoint_open(&cp, fd, limit, errp) &&
              persist_load(n, &cp, errp);
+        if (ok && n->persist_incremental && !n->persist_load_only) {
+            SsdDramBackend *b = n->mbe;
+            size_t count = DIV_ROUND_UP(b->size, FEMU_DIRTY_UNIT);
+
+            g_clear_pointer(&b->dirty, g_free);
+            if (fstat(fd, &b->checkpoint) == 0) {
+                b->dirty = g_try_malloc0(count);
+            }
+        }
         g_free(cp.map);
         if (!n->persist_lock_on_file) {
             close(fd);

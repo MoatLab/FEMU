@@ -51,14 +51,16 @@ REJECT_MSG_RE="Property|invalid parameter|short-form|Parameter"
 
 check_args() {
     local out rc args
+    local -a argv=()
     # Shrink the capacity for the check. What is being tested is whether FEMU
     # accepts the properties, not whether this host can hold the device, and a
     # config sized for real use would have the check allocating gigabytes.
-    args=$1
-    if [[ $args =~ devsz_mb=([0-9]+) ]] &&
+    args="$1"
+    if [[ "$args" =~ devsz_mb=([0-9]+) ]] &&
        (( 10#${BASH_REMATCH[1]} > 512 )); then
-        args=${args/"${BASH_REMATCH[0]}"/devsz_mb=512}
+        args="${args/${BASH_REMATCH[0]}/devsz_mb=512}"
     fi
+    IFS=$' \t\n' read -r -d '' -a argv <<<"$args" || true
     local commands='{"execute":"qmp_capabilities"}
 {"execute":"query-status","id":"realized"}
 {"execute":"quit"}'
@@ -66,7 +68,8 @@ check_args() {
     # arguments; everything else a sanitizer prints does. The caller can still
     # add options, and a caller that wants leak checking can turn it back on.
     out="$(ASAN_OPTIONS="detect_leaks=0${ASAN_OPTIONS:+,$ASAN_OPTIONS}" \
-           timeout 15 "$FEMU" -machine q35 $args -S -no-user-config -nodefaults \
+           timeout 15 "$FEMU" -machine q35 "${argv[@]}" -S \
+           -no-user-config -nodefaults \
            -display none -qmp stdio <<<"$commands" 2>&1)"
     rc=$?
     # A shell reports a signal death as 128+n, so an abort is 134. Sanitizers
@@ -163,8 +166,45 @@ out="$("$CFG" "$HERE/configs/bbssd.conf" --device-only 2>/dev/null)"
 [[ "$out" != -device* ]] && ok "--device-only drops the -device word" \
     || bad "--device-only drops the -device word: $out"
 
-echo "== rejects bad input =="
 t="$(mktemp)"; trap 'rm -f "$t" "$crasher"' EXIT
+cat > "$t" <<'EOF'
+[device]
+id = ssd0
+bus = pcie.0
+mode = bbssd
+devsz_mb = 512
+[subsys]
+id = subsys-ssd0
+EOF
+if out="$("$CFG" "$t" 2>/dev/null)" &&
+   grep -q -- "-device femu-subsys,id=subsys-ssd0," <<<"$out" &&
+   grep -q -- "id=ssd0" <<<"$out" &&
+   grep -q -- "bus=pcie.0" <<<"$out" &&
+   grep -q -- "subsys=subsys-ssd0" <<<"$out" &&
+   ! grep -q -- "id=nvme0" <<<"$out" &&
+   [[ "$(verdict "$(check_args "$out")")" == ok ]]; then
+    ok "[device] id/bus and [subsys] custom id expand and realize"
+else
+    msg="[device] id/bus and [subsys] custom id expand and realize"
+    bad "$msg: ${out:-expansion failed}"
+fi
+cat > "$t" <<'EOF'
+[device]
+id = ssd0
+mode = bbssd
+devsz_mb = 512
+[subsys]
+id = subsys0,a
+EOF
+if out="$("$CFG" "$t" 2>/dev/null)" &&
+   grep -q -- "-device femu-subsys,id=subsys0,,a," <<<"$out" &&
+   grep -q -- "subsys=subsys0,,a" <<<"$out"; then
+    ok "[subsys] custom id escapes commas"
+else
+    bad "[subsys] custom id escapes commas: ${out:-expansion failed}"
+fi
+
+echo "== rejects bad input =="
 printf 'mode = bbssd\nnot_a_real_property = 1\n' > "$t"
 "$CFG" "$t" --check >/dev/null 2>&1 && bad "unknown property rejected" || ok "unknown property rejected"
 printf 'mode = bbssd\nfdp.nruh = 4\n' > "$t"
@@ -219,4 +259,4 @@ fi
 
 echo
 echo "SSD_CONFIG_TEST pass=$pass fail=$fail"
-[[ $fail -eq 0 ]]
+[[ "$fail" -eq 0 ]]

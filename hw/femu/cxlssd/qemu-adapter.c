@@ -52,6 +52,7 @@ struct FemuCxlSsd {
     MemoryRegion written_ram;
     MemoryRegion ftl_ram;
     NotifierWithReturn ftl_setup;
+    QEMUTimerCB *bg_cb;
     /* The bridge above the device, set while it is in adapter_live. */
     PCIDevice *port;
     /* The thread that realized the device: the main loop's. */
@@ -977,11 +978,49 @@ static void adapter_post_command(void *opaque, uint8_t set, uint8_t cmd)
     femu_cxl_unlock();
 }
 
+static void adapter_bg_timer(void *opaque)
+{
+    CXLCCI *cci = opaque;
+    CXLType3Dev *dev = CXL_TYPE3(cci->d);
+    FemuCxlMedia *s = &FEMU_CXL_SSD(dev)->media;
+    uint16_t opcode;
+    bool running;
+    FEMU_CXL_LOCK_GUARD();
+
+    opcode = cci->bg.opcode;
+    running = cci->bg.runtime != 0;
+    if (running && (opcode == 0x4400 || opcode == 0x4402)) {
+        cxl_invalidate(dev);
+    }
+    FEMU_CXL_SSD(dev)->bg_cb(cci);
+    if (running && !cci->bg.runtime && !cci->bg.aborted &&
+        (opcode == 0x4400 || opcode == 0x4402)) {
+        cxl_invalidate(dev);
+        if (opcode == 0x4400) {
+            s->stream = (FemuCxlReadStream) { 0 };
+            if (s->started && !s->closing && !s->busy && !s->accesses &&
+                (!s->pages || !g_hash_table_size(s->pages))) {
+                femu_cxl_cache_clear(&s->cache, NULL, NULL);
+                femu_cxl_cache_clean_pinned(&s->cache, NULL, NULL);
+                s->cache_entries = g_hash_table_size(s->cache.entries);
+            }
+        }
+        if (s->migration_ram) {
+            memory_region_set_dirty(s->migration_ram, 0, s->backend.size);
+        }
+    }
+}
+
 static void adapter_cci_hook(CXLCCI *cci, CXLType3Dev *dev)
 {
     cci->pre_command = adapter_pre_command;
     cci->post_command = adapter_post_command;
     cci->pre_command_opaque = cci;
+    if (cci->initialized && cci->bg.timer &&
+        cci->bg.timer->cb != adapter_bg_timer) {
+        FEMU_CXL_SSD(dev)->bg_cb = cci->bg.timer->cb;
+        cci->bg.timer->cb = adapter_bg_timer;
+    }
 }
 
 /* The upstream parent destroys only the primary mutex on exit. */
@@ -1012,11 +1051,18 @@ static void adapter_reset_hold(Object *obj, ResetType type)
     femu_cylon_reset(&FEMU_CXL_SSD(dev)->media.direct);
     /* A reboot loses the library state behind pins and uncached ranges. */
     femu_cxl_cca_reset(&FEMU_CXL_SSD(dev)->media, CCA_RESET_ALL);
-    adapter_cci_dispose(&dev->cci, false);
+    if (!dev->cci.initialized) {
+        qemu_mutex_destroy(&dev->cci.bg.lock);
+    } else {
+        adapter_cci_dispose(&dev->cci, false);
+    }
     adapter_cci_dispose(&dev->vdm_fm_owned_ld_mctp_cci, false);
     adapter_cci_dispose(&dev->ld0_cci, false);
     if (parent_reset.hold) {
         parent_reset.hold(obj, type);
+    }
+    if (!dev->cci.initialized) {
+        qemu_mutex_init(&dev->cci.bg.lock);
     }
     adapter_cci_hook(&dev->cci, dev);
     adapter_cci_hook(&dev->vdm_fm_owned_ld_mctp_cci, dev);
@@ -1875,6 +1921,24 @@ static int cxl_ftl_setup(NotifierWithReturn *notify, MigrationEvent *event,
     return 0;
 }
 
+static void cxl_unregister_failed_ram(PCIDevice *dev, bool ftl_ram_reg,
+                                      bool label_ram_reg)
+{
+    FemuCxlSsd *cxl = FEMU_CXL_SSD(dev);
+    FemuCxlMedia *s = &cxl->media;
+
+    if (s->migration_map) {
+        vmstate_unregister_ram(s->migration_map, DEVICE(dev));
+        s->migration_map = NULL;
+    }
+    if (label_ram_reg) {
+        vmstate_unregister_ram(&cxl->label_ram, DEVICE(dev));
+    }
+    if (ftl_ram_reg) {
+        vmstate_unregister_ram(&cxl->ftl_ram, DEVICE(dev));
+    }
+}
+
 static void cxl_realize(PCIDevice *dev, Error **errp)
 {
     FemuCxlMedia *s = &FEMU_CXL_SSD(dev)->media;
@@ -1884,6 +1948,8 @@ static void cxl_realize(PCIDevice *dev, Error **errp)
     MemoryRegion *mr;
     Error *local_err = NULL;
     uint64_t size;
+    bool ftl_ram_reg = false;
+    bool label_ram_reg = false;
 
     if (s->der && strcmp(s->der, "off") && strcmp(s->der, "memslot") &&
         strcmp(s->der, "cylon")) {
@@ -2030,15 +2096,18 @@ static void cxl_realize(PCIDevice *dev, Error **errp)
             femu_cxl_free_ftl(s);
             return;
         }
+        ftl_ram_reg = true;
     }
     if (s->live_migration && s->lsa_control) {
         MemoryRegion *labels = &FEMU_CXL_SSD(dev)->label_ram;
 
         if (!memory_region_init_ram(labels, OBJECT(dev), "femu-cxl-labels",
                                     FEMU_CXL_LSA_SIZE, errp)) {
+            cxl_unregister_failed_ram(dev, ftl_ram_reg, label_ram_reg);
             femu_cxl_free_ftl(s);
             return;
         }
+        label_ram_reg = true;
         s->labels = memory_region_get_ram_ptr(labels);
     }
     if (s->live_migration && s->ftl && !HOST_BIG_ENDIAN) {
@@ -2046,6 +2115,7 @@ static void cxl_realize(PCIDevice *dev, Error **errp)
 
         if (!memory_region_init_ram(map, OBJECT(dev), "femu-cxl-written",
                                     size / 4096, errp)) {
+            cxl_unregister_failed_ram(dev, ftl_ram_reg, label_ram_reg);
             femu_cxl_free_ftl(s);
             return;
         }
@@ -2056,6 +2126,7 @@ static void cxl_realize(PCIDevice *dev, Error **errp)
 
         s->unlinked_written = g_try_new0(unsigned long, BITS_TO_LONGS(sectors));
         if (!s->unlinked_written) {
+            cxl_unregister_failed_ram(dev, ftl_ram_reg, label_ram_reg);
             femu_cxl_free_ftl(s);
             if (s->cca_enabled) {
                 object_unparent(OBJECT(&s->cca.shm));
@@ -2067,6 +2138,7 @@ static void cxl_realize(PCIDevice *dev, Error **errp)
     if (s->checkpoint_in) {
         image = cxl_checkpoint_open(s, size, errp);
         if (!image) {
+            cxl_unregister_failed_ram(dev, ftl_ram_reg, label_ram_reg);
             femu_cxl_free_ftl(s);
             if (s->cca_enabled) {
                 object_unparent(OBJECT(&s->cca.shm));
@@ -2091,6 +2163,7 @@ static void cxl_realize(PCIDevice *dev, Error **errp)
     if (local_err) {
         migrate_del_blocker(&s->migration_blocker);
         /* PCI runs no exit for a refused realize */
+        cxl_unregister_failed_ram(dev, ftl_ram_reg, label_ram_reg);
         femu_cxl_free_ftl(s);
         if (s->cca_enabled) {
             object_unparent(OBJECT(&s->cca.shm));
@@ -2135,6 +2208,9 @@ static void cxl_realize(PCIDevice *dev, Error **errp)
     FEMU_CXL_SSD(dev)->component_overlay.disable_reentrancy_guard = true;
     memory_region_add_subregion_overlap(&ct3d->cxl_cstate.crb.cache_mem, 0,
                            &FEMU_CXL_SSD(dev)->component_overlay, 1);
+    if (!ct3d->cci.initialized) {
+        qemu_mutex_init(&ct3d->cci.bg.lock);
+    }
     adapter_cci_hook(&ct3d->cci, ct3d);
     FEMU_CXL_SSD(dev)->machine_done.notify = adapter_machine_done;
     qemu_add_machine_init_done_notifier(&FEMU_CXL_SSD(dev)->machine_done);
@@ -2202,9 +2278,14 @@ static void cxl_exit(PCIDevice *dev)
     adapter_cci_dispose(&CXL_TYPE3(dev)->cci, true);
     adapter_cci_dispose(&CXL_TYPE3(dev)->vdm_fm_owned_ld_mctp_cci, false);
     adapter_cci_dispose(&CXL_TYPE3(dev)->ld0_cci, false);
-    /* The parent destroys this lock even if no reset initialized it. */
-    if (!CXL_TYPE3(dev)->cci.initialized) {
-        qemu_mutex_init(&CXL_TYPE3(dev)->cci.bg.lock);
+    if (s->ftl_precopy) {
+        vmstate_unregister_ram(&FEMU_CXL_SSD(dev)->ftl_ram, DEVICE(dev));
+    }
+    if (s->live_migration && s->lsa_control) {
+        vmstate_unregister_ram(&FEMU_CXL_SSD(dev)->label_ram, DEVICE(dev));
+    }
+    if (s->migration_map) {
+        vmstate_unregister_ram(s->migration_map, DEVICE(dev));
     }
     if (s->migration_ram) {
         vmstate_unregister_ram(s->migration_ram, DEVICE(dev));
@@ -3187,9 +3268,12 @@ static bool cxl_media_load(QEMUFile *f, void *pv, size_t size,
     }
     ways = qemu_get_be32(f);
     if (s->cache.policy == FEMU_CXL_ADAPTIVE) {
-        if (qemu_get_be64(f) != s->cache.split ||
-            qemu_get_be32(f) != s->cold_hit_ns ||
-            (share = qemu_get_be32(f)) > 65536) {
+        uint64_t split = qemu_get_be64(f);
+        uint32_t cold_ns = qemu_get_be32(f);
+
+        share = qemu_get_be32(f);
+        if (split != s->cache.split || cold_ns != s->cold_hit_ns ||
+            share > 65536) {
             error_setg(errp, "invalid adaptive cache configuration or demand");
             return false;
         }

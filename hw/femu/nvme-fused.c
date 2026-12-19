@@ -66,6 +66,8 @@ bool femu_fused_check(FemuCtrl *n, Error **errp)
         why = "reservations";
     } else if (n->power_loss) {
         why = "power_loss";
+    } else if (n->bb_params.buffer_adaptive) {
+        why = "buffer_adaptive";
     } else if (n->cxl_dev) {
         why = "cxl_ssd";
     } else if (n->streams) {

@@ -1,7 +1,8 @@
 #include "./oc20.h"
 #include "./oc-timing.h"
 
-static int64_t oc20_chip_op(FemuCtrl *n, int ch, int lun, uint8_t page_type,
+static int64_t oc20_chip_op(FemuCtrl *n, NvmeNamespace *ns, uint64_t lba,
+                            uint8_t page_type, uint32_t pe_cycles,
                             uint32_t sectors, int64_t now, int opcode);
 
 static uint16_t oc20_dma_read(FemuCtrl *n, uint8_t *ptr, uint32_t len,
@@ -126,7 +127,9 @@ static void oc20_advance_status(FemuCtrl *n, NvmeRequest *req,
     for (uint32_t i = 0; i < req->nlb; ) {
         uint64_t lba = lbas[i];
         uint64_t chunk = lba & ~addrf->sec_mask;
-        uint64_t page = pages ? OC20_LBA_GET_SECTR(addrf, lba) / span : 0;
+        uint64_t page = OC20_LBA_GET_SECTR(addrf, lba) / span;
+        Oc20CS *cs = oc20_chunk_get_state(n, req->ns, lba);
+        uint32_t pe = cs ? cs->wear_index : 0;
         uint32_t first = i++;
         uint8_t type = 0;
         int64_t end;
@@ -139,8 +142,7 @@ static void oc20_advance_status(FemuCtrl *n, NvmeRequest *req,
             type = get_page_type(n->flash_type,
                                  MIN(page, MAX_SUPPORTED_PAGES_PER_BLOCK - 1));
         }
-        end = oc20_chip_op(n, OC20_LBA_GET_GROUP(addrf, lba),
-                           OC20_LBA_GET_PUNIT(addrf, lba), type, i - first,
+        end = oc20_chip_op(n, req->ns, lba, type, pe, i - first,
                            req->stime, req->cmd_opcode);
         done = MAX(done, end);
     }
@@ -646,12 +648,10 @@ static uint16_t oc20_identify(FemuCtrl *n, NvmeCmd *cmd)
  * one unit queue up behind each other and resets on other units overlap.
  */
 static void oc20_charge_reset(FemuCtrl *n, NvmeNamespace *ns,
-                              NvmeRequest *req, uint64_t lba)
+                              NvmeRequest *req, uint64_t lba,
+                              uint32_t pe_cycles)
 {
-    Oc20Namespace *lns = ns->state;
-    int ch = OC20_LBA_GET_GROUP(&lns->lbaf, lba);
-    int lun = OC20_LBA_GET_PUNIT(&lns->lbaf, lba);
-    int64_t ts = oc20_chip_op(n, ch, lun, 0, 0, req->stime,
+    int64_t ts = oc20_chip_op(n, ns, lba, 0, pe_cycles, 0, req->stime,
                               OC20_CMD_VECT_ERASE);
 
     if (ts > req->expire_time) {
@@ -675,6 +675,7 @@ static uint16_t oc20_erase(FemuCtrl *n, NvmeCmd *cmd, NvmeRequest *req,
 
     for (uint32_t i = 0; i < req->nlb; i++) {
         Oc20CS *cs = oc20_chunk_get_state(n, req->ns, lbas[i]);
+        uint32_t pe = cs ? cs->wear_index : 0;
         bool erased = false;
         uint16_t err;
 
@@ -694,7 +695,7 @@ static uint16_t oc20_erase(FemuCtrl *n, NvmeCmd *cmd, NvmeRequest *req,
                 memset(lns->metadata[first], 0,
                        lns->secs_per_chk * OC20_META_BYTES);
             }
-            oc20_charge_reset(n, req->ns, req, lbas[i]);
+            oc20_charge_reset(n, req->ns, req, lbas[i], pe);
         }
 
         if (mptr) {
@@ -1374,15 +1375,24 @@ void oc20_refresh_timing(FemuCtrl *n)
     }
 }
 
-/* when an op on parallel unit @ch/@lun issued at @now completes */
-static int64_t oc20_chip_op(FemuCtrl *n, int ch, int lun, uint8_t page_type,
+/* when an op at @lba in @ns issued at @now completes */
+static int64_t oc20_chip_op(FemuCtrl *n, NvmeNamespace *ns, uint64_t lba,
+                            uint8_t page_type, uint32_t pe_cycles,
                             uint32_t sectors, int64_t now, int opcode)
 {
     Oc20Ctrl *ln = n->ext_ops.state;
+    Oc20Namespace *lns = ns->state;
+    const Oc20AddrF *addrf = &lns->lbaf;
+    uint64_t sec = OC20_LBA_GET_SECTR(addrf, lba);
+    uint32_t spp = n->oc_params.secs_per_pg;
+    uint32_t npl = n->oc_params.num_pln;
     NandLoc loc = {
-        .ch = ch, .lun = lun,
+        .ch = OC20_LBA_GET_GROUP(addrf, lba),
+        .lun = OC20_LBA_GET_PUNIT(addrf, lba),
+        .blk = OC20_LBA_GET_CHUNK(addrf, lba),
         .flash_type = n->oc_params.page_types ? n->flash_type : 0,
         .page_type = page_type,
+        .pe_cycles = pe_cycles,
         .xfer_secs = sectors,
     };
     NandMediaOp op;
@@ -1401,6 +1411,10 @@ static int64_t oc20_chip_op(FemuCtrl *n, int ch, int lun, uint8_t page_type,
         break;
     default:
         g_assert_not_reached();
+    }
+    if (op != NAND_MEDIA_ERASE) {
+        loc.pl = (sec / spp) % npl;
+        loc.pg = sec / ((uint64_t)spp * npl);
     }
     return nand_media_op(&ln->media, &loc, op, now).done_ns;
 }

@@ -213,8 +213,10 @@ def compare(matrix_path, drive_dir, femu_dir, lockbox=False, draws=2000,
                    "metric": metric, "tol_pct": tol_pct,
                    "required": tol_pct is not None}
             results.append(rec)
+            trace_status = str((c.get("trace") or {}).get("status", ""))
             d, f = drive.get(c["id"]), femu.get(c["id"])
-            if any(x and x["pending"] for x in (d, f)):
+            if (trace_status.startswith("pending") or
+                    any(x and x["pending"] for x in (d, f))):
                 rec["verdict"] = "PENDING"
                 continue
             # WAF comes from the writes: a write cap holds it back too

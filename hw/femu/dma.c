@@ -459,9 +459,13 @@ static uint16_t nvme_map_prp_buf(QEMUSGList *qsg, QEMUIOVector *iov,
              * The first list may start part way into its page, and the last
              * entry before the end of that page is what points at the next
              * list (Base 2.3, Figure 110), so the page holds fewer entries
-             * than a whole one.
+             * than a whole one. Read only the entries the buffer uses unless
+             * the list has to chain from the final slot of the page.
              */
             nents = (n->page_size - (prp2 & (n->page_size - 1))) >> 3;
+            if (buf_left < ((uint64_t)nents << n->page_bits)) {
+                nents = DIV_ROUND_UP(buf_left, n->page_size);
+            }
             prp_trans = nents * sizeof(uint64_t);
             if (nvme_read_list(n, prp2, prp_list, prp_trans)) {
                 g_free(prp_list);
@@ -557,130 +561,152 @@ uint16_t nvme_map_prp(QEMUSGList *qsg, QEMUIOVector *iov, uint64_t prp1,
  *
  * @exact: @len is the whole transfer of the command, so a data block after
  * it makes the SGL longer than the data. The controller does not report
- * NVME_CTRL_SGLS_EXCESS_LENGTH, and refuses such a list.
+ * NVME_CTRL_SGLS_EXCESS_LENGTH, and refuses such a list. When @exact is
+ * false, descriptors providing more than @len bytes are clamped to @len.
  */
 uint16_t nvme_map_sgl(QEMUSGList *qsg, QEMUIOVector *iov,
                       NvmeSglDescriptor sgl, uint32_t len, bool exact,
                       FemuCtrl *n)
 {
     const int max_descrs = 4096; /* guard against a runaway/looping SGL */
+    uint8_t type = NVME_SGL_TYPE(sgl.type);
     int nsegs = 0;
-    bool inited = false;
     uint16_t status = NVME_SGL_DESCR_TYPE_INVALID;
+
+    if (NVME_SGL_SUBTYPE(sgl.type)) {
+        return NVME_SGL_DESCR_TYPE_INVALID | NVME_DNR;
+    }
+    if (type == NVME_SGL_DESCR_TYPE_DATA_BLOCK) {
+        uint32_t dlen = le32_to_cpu(sgl.len);
+
+        if (dlen < len || (exact && dlen != len)) {
+            return NVME_DATA_SGL_LEN_INVALID | NVME_DNR;
+        }
+        if (!len) {
+            memset(qsg, 0, sizeof(*qsg));
+            if (iov) {
+                qemu_iovec_init(iov, 0);
+            }
+            return NVME_SUCCESS;
+        }
+        pci_dma_sglist_init(qsg, &n->parent_obj, 1);
+        qemu_sglist_add(qsg, le64_to_cpu(sgl.addr), len);
+        return NVME_SUCCESS;
+    }
+    if (type != NVME_SGL_DESCR_TYPE_SEGMENT &&
+        type != NVME_SGL_DESCR_TYPE_LAST_SEGMENT) {
+        return NVME_SGL_DESCR_TYPE_INVALID | NVME_DNR;
+    }
+    if (!len) {
+        uint32_t seg_bytes = le32_to_cpu(sgl.len);
+
+        if (!seg_bytes || seg_bytes % sizeof(NvmeSglDescriptor)) {
+            return NVME_INVALID_SGL_SEG_DESCR | NVME_DNR;
+        }
+        if (seg_bytes / sizeof(NvmeSglDescriptor) > max_descrs) {
+            return NVME_INVALID_NUM_SGL_DESCRS | NVME_DNR;
+        }
+        memset(qsg, 0, sizeof(*qsg));
+        if (iov) {
+            qemu_iovec_init(iov, 0);
+        }
+        return NVME_SUCCESS;
+    }
 
     /* worst case one descriptor per controller page; grow lazily */
     pci_dma_sglist_init(qsg, &n->parent_obj, (len >> n->page_bits) + 1);
-    inited = true;
 
-    while (len) {
-        uint8_t type = NVME_SGL_TYPE(sgl.type);
+    for (;;) {
+        uint32_t seg_bytes = le32_to_cpu(sgl.len);
+        uint64_t seg_addr = le64_to_cpu(sgl.addr);
+        int ndesc = seg_bytes / sizeof(NvmeSglDescriptor);
+        NvmeSglDescriptor *descs;
+        bool chained = false;
+        int i;
 
+        type = NVME_SGL_TYPE(sgl.type);
         if (NVME_SGL_SUBTYPE(sgl.type)) {
             status = NVME_SGL_DESCR_TYPE_INVALID;
             goto inval;
         }
-        if (type == NVME_SGL_DESCR_TYPE_DATA_BLOCK) {
-            uint32_t dlen = le32_to_cpu(sgl.len);
+        if (!ndesc || seg_bytes % sizeof(NvmeSglDescriptor)) {
+            status = NVME_INVALID_SGL_SEG_DESCR;
+            goto inval;
+        }
+        if (ndesc > max_descrs) {
+            status = NVME_INVALID_NUM_SGL_DESCRS;
+            goto inval;
+        }
+        descs = g_malloc(seg_bytes);
+        if (nvme_read_list(n, seg_addr, descs, seg_bytes)) {
+            g_free(descs);
+            status = NVME_DATA_TRAS_ERROR;
+            goto inval;
+        }
+        for (i = 0; i < ndesc; i++) {
+            uint8_t dt = NVME_SGL_TYPE(descs[i].type);
+            uint32_t dl = le32_to_cpu(descs[i].len);
 
-            /* a bare data block must describe the whole transfer */
-            if (dlen != len) {
-                status = NVME_DATA_SGL_LEN_INVALID;
-                goto inval;
-            }
-            qemu_sglist_add(qsg, le64_to_cpu(sgl.addr), dlen);
-            len = 0;
-            break;
-        } else if (type == NVME_SGL_DESCR_TYPE_SEGMENT ||
-                   type == NVME_SGL_DESCR_TYPE_LAST_SEGMENT) {
-            /* the descriptor points at an array of descriptors in guest mem */
-            uint32_t seg_bytes = le32_to_cpu(sgl.len);
-            uint64_t seg_addr = le64_to_cpu(sgl.addr);
-            int ndesc = seg_bytes / sizeof(NvmeSglDescriptor);
-            NvmeSglDescriptor *descs;
-            int i;
-            bool chained = false;
-
-            if (!ndesc || seg_bytes % sizeof(NvmeSglDescriptor)) {
-                status = NVME_INVALID_SGL_SEG_DESCR;
-                goto inval;
-            }
-            if (ndesc > max_descrs) {
-                status = NVME_INVALID_NUM_SGL_DESCRS;
-                goto inval;
-            }
-            descs = g_malloc(seg_bytes);
-            if (nvme_read_list(n, seg_addr, descs, seg_bytes)) {
+            if (NVME_SGL_SUBTYPE(descs[i].type)) {
+                status = NVME_SGL_DESCR_TYPE_INVALID;
                 g_free(descs);
-                status = NVME_DATA_TRAS_ERROR;
                 goto inval;
             }
-            for (i = 0; i < ndesc && len; i++) {
-                uint8_t dt = NVME_SGL_TYPE(descs[i].type);
-                uint32_t dl = le32_to_cpu(descs[i].len);
+            if (dt == NVME_SGL_DESCR_TYPE_DATA_BLOCK) {
+                if (len) {
+                    uint32_t chunk;
 
-                if (NVME_SGL_SUBTYPE(descs[i].type)) {
-                    status = NVME_SGL_DESCR_TYPE_INVALID;
-                    g_free(descs);
-                    goto inval;
-                }
-                /* only the final entry of a non-last segment may chain */
-                if (dt == NVME_SGL_DESCR_TYPE_DATA_BLOCK) {
-                    if (!dl || dl > len) {
+                    if (!dl || (exact && dl > len)) {
                         status = NVME_DATA_SGL_LEN_INVALID;
                         g_free(descs);
                         goto inval;
                     }
-                    qemu_sglist_add(qsg, le64_to_cpu(descs[i].addr), dl);
-                    len -= dl;
-                    if (++nsegs > max_descrs) {
+                    chunk = MIN(dl, len);
+                    qemu_sglist_add(qsg, le64_to_cpu(descs[i].addr), chunk);
+                    len -= chunk;
+                    nsegs++;
+                    if (nsegs > max_descrs) {
                         status = NVME_INVALID_NUM_SGL_DESCRS;
                         g_free(descs);
                         goto inval;
                     }
-                } else if ((dt == NVME_SGL_DESCR_TYPE_SEGMENT ||
-                            dt == NVME_SGL_DESCR_TYPE_LAST_SEGMENT) &&
-                           i == ndesc - 1) {
-                    /* chain: continue the outer loop with this descriptor.
-                     * Count the follow so a cyclic segment list cannot spin
-                     * the poller forever. */
-                    if (++nsegs > max_descrs) {
-                        status = NVME_INVALID_NUM_SGL_DESCRS;
-                        g_free(descs);
-                        goto inval;
-                    }
-                    sgl = descs[i];
-                    chained = true;
-                    break;
-                } else {
-                    /* a segment anywhere but last, or an unsupported type */
-                    status = (dt == NVME_SGL_DESCR_TYPE_SEGMENT ||
-                              dt == NVME_SGL_DESCR_TYPE_LAST_SEGMENT) ?
-                             NVME_INVALID_SGL_SEG_DESCR :
-                             NVME_SGL_DESCR_TYPE_INVALID;
-                    g_free(descs);
-                    goto inval;
-                }
-            }
-            for (; exact && !len && i < ndesc; i++) {
-                if (NVME_SGL_TYPE(descs[i].type) ==
-                    NVME_SGL_DESCR_TYPE_DATA_BLOCK &&
-                    le32_to_cpu(descs[i].len)) {
+                } else if (exact && dl) {
                     status = NVME_DATA_SGL_LEN_INVALID;
                     g_free(descs);
                     goto inval;
                 }
-            }
-            g_free(descs);
-            if (type == NVME_SGL_DESCR_TYPE_LAST_SEGMENT) {
-                break;
-            }
-            if (!chained) {
-                /* a non-last segment must chain from its end */
-                status = NVME_INVALID_SGL_SEG_DESCR;
+            } else if ((dt == NVME_SGL_DESCR_TYPE_SEGMENT ||
+                        dt == NVME_SGL_DESCR_TYPE_LAST_SEGMENT) &&
+                       type != NVME_SGL_DESCR_TYPE_LAST_SEGMENT &&
+                       i == ndesc - 1) {
+                /*
+                 * Only the final entry of a non-last segment may chain.
+                 * Count the follow so a cyclic list cannot spin forever.
+                 */
+                nsegs++;
+                if (nsegs > max_descrs) {
+                    status = NVME_INVALID_NUM_SGL_DESCRS;
+                    g_free(descs);
+                    goto inval;
+                }
+                sgl = descs[i];
+                chained = true;
+            } else {
+                status = (dt == NVME_SGL_DESCR_TYPE_SEGMENT ||
+                          dt == NVME_SGL_DESCR_TYPE_LAST_SEGMENT) ?
+                         NVME_INVALID_SGL_SEG_DESCR :
+                         NVME_SGL_DESCR_TYPE_INVALID;
+                g_free(descs);
                 goto inval;
             }
-        } else {
-            status = NVME_SGL_DESCR_TYPE_INVALID; /* bit-bucket, keyed, ... */
+        }
+        g_free(descs);
+        if (type == NVME_SGL_DESCR_TYPE_LAST_SEGMENT) {
+            break;
+        }
+        if (!chained) {
+            /* a non-last segment must chain from its end */
+            status = NVME_INVALID_SGL_SEG_DESCR;
             goto inval;
         }
     }
@@ -689,13 +715,10 @@ uint16_t nvme_map_sgl(QEMUSGList *qsg, QEMUIOVector *iov,
         status = NVME_DATA_SGL_LEN_INVALID; /* under-described transfer */
         goto inval;
     }
-    (void)iov;
     return NVME_SUCCESS;
 
 inval:
-    if (inited) {
-        qemu_sglist_destroy(qsg);
-    }
+    qemu_sglist_destroy(qsg);
     return status | NVME_DNR;
 }
 
@@ -728,9 +751,12 @@ static uint16_t dma_copy(FemuCtrl *n, QEMUSGList *qsg, QEMUIOVector *iov,
         status = dma_copy_sg(n, qsg, ptr, len, to_host);
         qemu_sglist_destroy(qsg);
     } else {
-        size_t done = to_host ? qemu_iovec_from_buf(iov, 0, ptr, len) :
-                                qemu_iovec_to_buf(iov, 0, ptr, len);
+        size_t done = 0;
 
+        if (len) {
+            done = to_host ? qemu_iovec_from_buf(iov, 0, ptr, len) :
+                             qemu_iovec_to_buf(iov, 0, ptr, len);
+        }
         if (done != len) {
             status = NVME_INVALID_FIELD | NVME_DNR;
         }

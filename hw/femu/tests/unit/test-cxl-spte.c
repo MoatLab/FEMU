@@ -1,13 +1,18 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
+#include "qemu/osdep.h"
 #include <assert.h>
-#include <stdint.h>
-#include <stdio.h>
-#include "../cxlssd/spte.h"
-#include "../cxlssd/spt.h"
-#include <stdlib.h>
-#include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include "hw/femu/cxlssd/spte.h"
+#include "hw/femu/cxlssd/spt.h"
+
+static int tap_step;
+
+static void tap_ok(const char *name)
+{
+    tap_step++;
+    printf("ok %d - %s\n", tap_step, name);
+}
 
 static void test_spt_areas(void)
 {
@@ -328,7 +333,7 @@ static void test_pfn_current(void)
         assert(cylon_pfn_current(fd, huge, ram, HUGE, offset, &checked));
     }
     per_huge = seconds() - t0;
-    printf("CXL frame check over %u pages: %.0f ns/page read per page, "
+    printf("# CXL frame check over %u pages: %.0f ns/page read per page, "
            "%.1f ns/page read per huge page\n", HUGE_PAGES * HUGE / 4096,
            per_page * 1e9 / (HUGE_PAGES * HUGE / 4096),
            per_huge * 1e9 / (HUGE_PAGES * HUGE / 4096));
@@ -344,11 +349,17 @@ int main(void)
     uint64_t generation;
     uint64_t covered = 0;
 
+    puts("1..6");
     test_spt_areas();
+    tap_ok("spt-areas");
     test_spte_transitions();
+    tap_ok("spte-transitions");
     test_spte_take_dirty();
+    tap_ok("spte-take-dirty");
     test_revoke_batch();
+    tap_ok("revoke-batch");
     test_pfn_current();
+    tap_ok("pfn-current");
 
     /* spte.h: RWX, WB, IPAT, MMU-present, host/MMU writable; A, D clear. */
     assert(cylon_direct_spte(0x12345000) == UINT64_C(0x600000012345877));
@@ -392,6 +403,7 @@ int main(void)
     assert(!cylon_spt_chunk(1, 2, 8192, &covered));
     assert(cylon_spt_chunk(1, 1, 8192, &covered) && covered == 8192);
     assert(!cylon_spt_chunk(2, 1, 8192, &covered));
-    puts("CXL SPTE encoders, generation, huge-page addresses and bounds: PASS");
+    tap_ok("encoders-and-bounds");
+    assert(tap_step == 6);
     return 0;
 }

@@ -689,7 +689,7 @@ bool ssd_init(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
     ssd->rated_pe_cycles = n->pe_cycles_rated ? n->pe_cycles_rated :
                            get_rated_pe_cycles(n->nand_cell_type);
     ssd->tier_pe_total = 0;
-    ssd->mixed_nand = n->bb_params.nand_tiers != NULL;
+    ssd->mixed_nand = n->bb_params.nand_tiers && *n->bb_params.nand_tiers;
     if (ssd->mixed_nand) {
         uint64_t planes = spp->tt_blks / spp->blks_per_pl;
 

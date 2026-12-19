@@ -82,6 +82,54 @@ void ssd_free_line_append(struct line_mgmt *lm, struct line *line)
     lm->last[ft] = line;
 }
 
+static void ssd_free_line_prepend(struct line_mgmt *lm, struct line *line)
+{
+    int ft = line->cell;
+
+    if (likely(!ft)) {
+        QTAILQ_INSERT_HEAD(&lm->free_line_list, line, entry);
+        lm->free_line_cnt++;
+        return;
+    }
+    if (lm->first[ft]) {
+        QTAILQ_INSERT_BEFORE(lm->first[ft], line, entry);
+    } else {
+        int prev = ft - 1;
+
+        while (prev && !lm->last[prev]) {
+            prev--;
+        }
+        if (prev) {
+            QTAILQ_INSERT_AFTER(&lm->free_line_list, lm->last[prev],
+                                line, entry);
+        } else {
+            QTAILQ_INSERT_HEAD(&lm->free_line_list, line, entry);
+        }
+        lm->last[ft] = line;
+    }
+    lm->first[ft] = line;
+    lm->free_line_cnt++;
+}
+
+static void ssd_free_line_remove(struct line_mgmt *lm, struct line *line)
+{
+    int ft = line->cell;
+
+    if (unlikely(ft)) {
+        struct line *prev = QTAILQ_PREV(line, entry);
+        struct line *next = QTAILQ_NEXT(line, entry);
+
+        if (lm->first[ft] == line) {
+            lm->first[ft] = (next && next->cell == ft) ? next : NULL;
+        }
+        if (lm->last[ft] == line) {
+            lm->last[ft] = (prev && prev->cell == ft) ? prev : NULL;
+        }
+    }
+    QTAILQ_REMOVE(&lm->free_line_list, line, entry);
+    lm->free_line_cnt--;
+}
+
 static struct line *ssd_take_line(struct ssd *ssd, struct write_pointer *wp);
 
 bool ssd_init_lines(struct ssd *ssd)
@@ -395,6 +443,7 @@ uint64_t ssd_pad_line(struct ssd *ssd, struct line *line, uint64_t stime)
     };
     struct ppa ppa = { .ppa = 0 };
     uint64_t pads = 0;
+    int pg_lim = line->my_ru ? line->my_ru->blk_pgs : sp->pgs_per_blk;
     int ch0, ch1, lun0, lun1;
 
     /* a reclaim group's line pads only the dies of its group */
@@ -408,7 +457,7 @@ uint64_t ssd_pad_line(struct ssd *ssd, struct line *line, uint64_t stime)
                 ppa.g.pl = pl;
                 struct nand_block *blk = get_blk(ssd, &ppa);
 
-                for (int pg = 0; pg < sp->pgs_per_blk; pg++) {
+                for (int pg = 0; pg < pg_lim; pg++) {
                     ppa.g.pg = pg;
                     if (get_pg(ssd, &ppa)->status != PG_FREE) {
                         continue;
@@ -1901,15 +1950,30 @@ static bool gc_write_page(struct ssd *ssd, struct ppa *old_ppa,
     return true;
 }
 
+static int ssd_rain_cur_data_pgs(const struct ssdparams *spp)
+{
+    return spp->pls_per_lun * spp->pgs_per_blk *
+           (ssd_rain_members(spp, spp->rain_nfail) - 1);
+}
+
 /*
  * Whether a background pass may collect @line: ssd_bg_line_ok(), an eighth
- * of its data pages invalid or the share gc_bg_invalid_pcent sets. A forced
- * pass takes any line. Every victim policy applies this test to the line it
- * chose.
+ * of its data pages invalid or the share gc_bg_invalid_pcent sets, and fewer
+ * valid pages than a current RAIN epoch line holds. A forced pass takes any
+ * line. Every victim policy applies this test to the line it chose.
  */
 static bool gc_line_worth(struct ssd *ssd, struct line *line, bool force)
 {
-    return force || ssd_bg_line_ok(ssd, line);
+    const struct ssdparams *spp = &ssd->sp;
+
+    if (force) {
+        return true;
+    }
+    if (spp->rain_parity && spp->rain_nfail > 0 &&
+        line->vpc >= ssd_rain_cur_data_pgs(spp)) {
+        return false;
+    }
+    return ssd_bg_line_ok(ssd, line);
 }
 
 static struct line *select_victim_line(struct ssd *ssd, bool force)
@@ -3148,21 +3212,19 @@ int do_wear_level(struct ssd *ssd)
     }
 
     ssd->wl_credit -= cost;
-    QTAILQ_REMOVE(&lm->free_line_list, worn, entry);
+    ssd_free_line_remove(lm, worn);
     if (src->kind == LINE_TP) {
         /* the pointer may hold no line: then nothing goes back for it */
         young = tw->curline;
-        lm->free_line_cnt--;
         if (young) {
             young->kind = LINE_DATA;
-            QTAILQ_INSERT_HEAD(&lm->free_line_list, young, entry);
-            lm->free_line_cnt++;
+            ssd_free_line_prepend(lm, young);
         }
         worn->kind = LINE_TP;
         ssd_wp_reset(tw, worn);
     } else {
         young = ssd->wp.curline;
-        QTAILQ_INSERT_HEAD(&lm->free_line_list, young, entry);
+        ssd_free_line_prepend(lm, young);
         ssd_wp_reset(&ssd->wp, worn);
     }
 

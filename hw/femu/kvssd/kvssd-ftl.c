@@ -104,6 +104,12 @@ static void kv_line_live(FemuKvssdState *s, struct ppa *ppa, int64_t bytes)
     s->line_live[ppa->g.blk] += bytes;
 }
 
+/* dead packed bytes of the line that holds @ppa */
+static void kv_line_dead(FemuKvssdState *s, struct ppa *ppa, uint64_t bytes)
+{
+    s->line_dead[ppa->g.blk] += bytes;
+}
+
 static bool kv_page_owned(FemuKvssdState *s, struct ppa *ppa, uint64_t owner)
 {
     return ppa->ppa != UNMAPPED_PPA && ppa->ppa != KV_PPA_OPEN &&
@@ -169,6 +175,7 @@ static bool kv_pack_kill(FemuKvssdState *s, KvPackPage *pg, int i)
         return false;           /* the open page: dropped if it stays empty */
     }
     kv_line_live(s, &ppa, -(int64_t)bytes);
+    kv_line_dead(s, &ppa, bytes);
     if (pg->live) {
         return false;
     }
@@ -445,6 +452,7 @@ static uint64_t kv_reclaim_empty_lines(FemuKvssdState *s, int64_t stime)
             }
         }
         mark_line_free(ssd, &ppa);
+        s->line_dead[line->id] = 0;
     }
     return lat;
 }
@@ -765,8 +773,11 @@ static void kv_mem_sync(FemuKvssdState *s)
         (s->free_slots ? (uint64_t)s->free_cap * sizeof(uint32_t) : 0) +
         /* the LSM memtable; the levels a flush builds later are not counted */
         (s->lsm ? (uint64_t)s->lsm->mem_cap * sizeof(KvLsmRec) : 0);
-    now[FEMU_MEM_MEDIA] = s->line_live && s->ssd ?
-        (uint64_t)s->ssd->lm.tt_lines * sizeof(uint64_t) : 0;
+    now[FEMU_MEM_MEDIA] =
+        (s->line_live && s->ssd ?
+         (uint64_t)s->ssd->lm.tt_lines * sizeof(uint64_t) : 0) +
+        (s->line_dead && s->ssd ?
+         (uint64_t)s->ssd->lm.tt_lines * sizeof(uint64_t) : 0);
     for (int c = 0; c < FEMU_MEM__MAX; c++) {
         femu_mem_resize(&s->ns->mem, c, s->mem_charged[c], now[c]);
         s->mem_charged[c] = now[c];
@@ -1125,6 +1136,9 @@ static uint16_t kv_pack_program(FemuKvssdState *s, int64_t stime,
     s->pack_persist = MAX(s->pack_persist, stime + (int64_t)t);
     pg->id = ppa.ppa;
     kv_line_live(s, &ppa, pg->live_bytes);
+    if (pg->fill > pg->live_bytes) {
+        kv_line_dead(s, &ppa, pg->fill - pg->live_bytes);
+    }
     for (uint32_t i = 0; i < pg->nr; i++) {
         KvPackItem *it = &pg->item[i];
 
@@ -1390,13 +1404,14 @@ static bool kv_line_full(FemuKvssdState *s, struct line *line)
 
 /*
  * kv_pack: the closed line with the fewest live bytes. A full line of
- * packed pages can hold dead values, so the full lines count too; a line
- * with no dead byte does not.
+ * packed pages can hold dead values, so the full lines count too; a full
+ * line with no dead packed byte only has tail padding and does not.
  */
 static struct line *kv_gc_least_live(FemuKvssdState *s, KvGcFull *f)
 {
     struct line_mgmt *lm = &s->ssd->lm;
-    uint64_t cap = (uint64_t)s->ssd->sp.pgs_per_line * s->pgsz;
+    int pgs_per_line = s->ssd->sp.pgs_per_line;
+    uint64_t cap = (uint64_t)pgs_per_line * s->pgsz;
     struct line *best = NULL;
 
     for (int i = 0; i < lm->tt_lines; i++) {
@@ -1404,6 +1419,10 @@ static struct line *kv_gc_least_live(FemuKvssdState *s, KvGcFull *f)
 
         if (!f->cand[i] || (!line->pos && !kv_line_full(s, line)) ||
             s->line_live[i] >= cap) {
+            continue;
+        }
+        if (line->vpc == pgs_per_line && line->ipc == 0 &&
+            !s->line_dead[i]) {
             continue;
         }
         if (!best || s->line_live[i] < s->line_live[best->id]) {
@@ -1927,6 +1946,7 @@ static bool kv_gc_line(FemuKvssdState *s, int64_t t0, KvGcFull *f,
     }
     victim->reclaiming = false;
     mark_line_free(ssd, &ppa);
+    s->line_dead[victim->id] = 0;
     s->gc_lines++;
     return true;
 
@@ -2857,6 +2877,7 @@ static void kv_pack_reset(FemuKvssdState *s)
             set_rmap_ent(s->ssd, KV_OWNER_NONE, &ppa);
             mark_page_invalid(s->ssd, &ppa);
             kv_line_live(s, &ppa, -(int64_t)pg->live_bytes);
+            kv_line_dead(s, &ppa, pg->live_bytes);
         }
         g_hash_table_iter_remove(&it);
         kv_pack_free(pg);
@@ -3161,13 +3182,14 @@ FemuKvssdState *kvssd_ftl_alloc(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
     s->packed = g_hash_table_new(g_int64_hash, g_int64_equal);
     /* each take matches a part that kv_mem_sync() charges */
     if (!femu_mem_take(&n->budget,
-                       (uint64_t)s->ssd->lm.tt_lines * sizeof(uint64_t),
+                       2ULL * s->ssd->lm.tt_lines * sizeof(uint64_t),
                        "KV line byte counts") ||
         !femu_mem_take(&n->budget, s->value_capacity, "KV value arena")) {
         femu_mem_budget_error(&n->budget, errp);
         goto fail;
     }
     s->line_live = g_try_new0(uint64_t, s->ssd->lm.tt_lines);
+    s->line_dead = g_try_new0(uint64_t, s->ssd->lm.tt_lines);
 
     s->values = g_try_malloc0(s->value_capacity);
     s->values_bytes = s->value_capacity;
@@ -3204,7 +3226,7 @@ FemuKvssdState *kvssd_ftl_alloc(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
         s->index = &kv_index_lsm;
         kv_tree_reset(s);
     }
-    if (!s->values || !s->line_live) {
+    if (!s->values || !s->line_live || !s->line_dead) {
         error_setg(errp, "KVSSD DRAM allocation failed");
         goto fail;
     }
@@ -3236,9 +3258,11 @@ fail:
     kv_tree_free(s);
     g_hash_table_destroy(s->packed);
     g_free(s->line_live);
+    g_free(s->line_dead);
     g_free(s->values);
     g_free(s->table);
     s->line_live = NULL;
+    s->line_dead = NULL;
     s->values = NULL;
     s->table = NULL;
     kv_mem_sync(s);
@@ -3612,6 +3636,8 @@ bool kvssd_ftl_selftest(FemuKvssdState *s, Error **errp)
         if (s->ssd) {
             memset(s->line_live, 0,
                    s->ssd->lm.tt_lines * sizeof(*s->line_live));
+            memset(s->line_dead, 0,
+                   s->ssd->lm.tt_lines * sizeof(*s->line_dead));
         }
     }
 
@@ -3778,6 +3804,7 @@ static void kv_check(FemuKvssdState *s)
         struct line *line = &ssd->lm.lines[blk];
         uint64_t vpc = 0;
         uint64_t bytes = 0;
+        uint64_t dead = 0;
         struct ppa ppa = { .ppa = 0 };
 
         ppa.g.blk = blk;
@@ -3802,6 +3829,7 @@ static void kv_check(FemuKvssdState *s)
 
                             held = pk && kv_check_pack(s, pk, &ppa);
                             bytes += held ? pk->live_bytes : 0;
+                            dead += held ? pk->fill - pk->live_bytes : 0;
                             npack++;
                         } else if (owner == KV_OWNER_META) {
                             held = s->lsm && kv_lsm_relocate(s->lsm, ppa.ppa,
@@ -3829,6 +3857,10 @@ static void kv_check(FemuKvssdState *s)
         }
         if (bytes != s->line_live[blk]) {
             kv_check_fail("line live bytes", bytes, s->line_live[blk]);
+        }
+        if (s->line_dead[blk] < dead ||
+            (!line->ipc && s->line_dead[blk] != dead)) {
+            kv_check_fail("line dead bytes", dead, s->line_dead[blk]);
         }
     }
     if (npack != g_hash_table_size(s->packed)) {
@@ -3991,9 +4023,11 @@ void kvssd_ftl_free(FemuKvssdState *s)
     kv_tree_free(s);
     g_hash_table_destroy(s->packed);
     g_free(s->line_live);
+    g_free(s->line_dead);
     g_free(s->values);
     g_free(s->table);
     s->line_live = NULL;
+    s->line_dead = NULL;
     s->values = NULL;
     s->table = NULL;
     kv_mem_sync(s);

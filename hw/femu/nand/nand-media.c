@@ -507,7 +507,7 @@ typedef enum BusBooking {
 /*
  * Move the shorter side one slot. For a wrapped move, save the element
  * crossing the boundary after moving its destination out of the way.
- * A prepend only changes head. Appends bypass this helper altogether.
+ * A prepend only changes head. Appends skip this helper altogether.
  */
 static void bus_open_gap(NandBusResList *l, int i)
 {
@@ -885,10 +885,17 @@ static uint64_t power_start(NandMedia *m, const NandLoc *loc, uint64_t start,
     ch = &m->die_stat[loc->ch * cfg->luns_per_ch];
     start = mx(start, ch->channel_ready);
     charge = (uint64_t)cfg->die_energy_nj[op] * planes * 1000;
-    if (cfg->channel_hot_k &&
-        cfg->die_ambient_k + nand_die_rise_uk(&ch[loc->lun], start,
-            cfg->die_tau_ns) / 1000000 >= cfg->channel_hot_k) {
-        charge *= 2;
+    if (cfg->channel_hot_k) {
+        uint16_t ambient_k = cfg->temperature_k ?
+                             __atomic_load_n(cfg->temperature_k,
+                                             __ATOMIC_RELAXED) :
+                             cfg->die_ambient_k;
+        uint64_t rise_k = nand_die_rise_uk(&ch[loc->lun], start,
+                                           cfg->die_tau_ns) / 1000000;
+
+        if (ambient_k + rise_k >= cfg->channel_hot_k) {
+            charge *= 2;
+        }
     }
     ch->channel_ready = start + (charge + cfg->channel_mw - 1) /
                                 cfg->channel_mw;

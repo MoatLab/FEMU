@@ -57,7 +57,9 @@ static uint32_t rcache_random_evict(struct ssd *ssd)
 /*
  * LRU uses the protected ring alone. The 2Q variant inserts cold pages
  * into the other ring and promotes on a hit. Each head is the oldest
- * slot and its predecessor is the most recent one.
+ * slot and its predecessor is the most recent one. Under policy 3
+ * (2Q/ARC), CLOCK is unused so rcache.hand counts resident protected
+ * slots in oldest[1].
  */
 static void rcache_unlink(struct ssd *ssd, int32_t slot)
 {
@@ -65,6 +67,10 @@ static void rcache_unlink(struct ssd *ssd, int32_t slot)
     struct rcache_slot *v = &slots[slot];
     int32_t *head = &ssd->rcache.oldest[v->ref];
 
+    if (ssd->rcache.evict_policy == 3 && v->ref) {
+        assert(ssd->rcache.hand > 0);
+        ssd->rcache.hand--;
+    }
     if (v->next == slot) {
         *head = -1;
         return;
@@ -82,6 +88,9 @@ static void rcache_append(struct ssd *ssd, int32_t slot)
     struct rcache_slot *v = &slots[slot];
     int32_t *head = &ssd->rcache.oldest[v->ref];
 
+    if (ssd->rcache.evict_policy == 3 && v->ref) {
+        ssd->rcache.hand++;
+    }
     if (*head < 0) {
         *head = v->prev = v->next = slot;
         return;
@@ -120,6 +129,30 @@ static uint32_t rcache_limit(struct ssd *ssd)
     return ssd->rcache.capacity;
 }
 
+static uint32_t rcache_protected_cap(struct ssd *ssd)
+{
+    uint32_t limit = rcache_limit(ssd);
+    uint32_t reserve = MAX(1U, limit / 4);
+
+    if (limit <= reserve) {
+        return 1;
+    }
+    return MAX(1U, limit - reserve);
+}
+
+static void rcache_demote_protected(struct ssd *ssd)
+{
+    uint32_t cap = rcache_protected_cap(ssd);
+
+    while (ssd->rcache.hand >= cap && ssd->rcache.oldest[1] >= 0) {
+        int32_t tail = ssd->rcache.oldest[1];
+
+        rcache_unlink(ssd, tail);
+        ssd->rcache.slots[tail].ref = false;
+        rcache_append(ssd, tail);
+    }
+}
+
 void rcache_reserve_write(struct ssd *ssd, uint64_t lpn)
 {
     rcache_invalidate(ssd, lpn);
@@ -155,9 +188,15 @@ uint64_t rcache_touch(struct ssd *ssd, uint64_t lpn)
         struct rcache_slot *v = &ssd->rcache.slots[slot];
 
         if (ssd->rcache.evict_policy >= 2) {
-            if (!v->ref || v->next != ssd->rcache.oldest[1]) {
+            if (!v->ref) {
                 rcache_unlink(ssd, slot);
+                if (ssd->rcache.evict_policy == 3) {
+                    rcache_demote_protected(ssd);
+                }
                 v->ref = true;
+                rcache_append(ssd, slot);
+            } else if (v->next != ssd->rcache.oldest[1]) {
+                rcache_unlink(ssd, slot);
                 rcache_append(ssd, slot);
             }
         } else {
@@ -231,6 +270,7 @@ bool rcache_init(struct ssd *ssd, uint32_t read_cache_mb,
                  uint32_t evict_policy)
 {
     ssd->rcache.capacity = 0;
+    ssd->rcache.hand = 0;
     if (read_cache_mb == 0) {
         return true;
     }
@@ -291,4 +331,10 @@ void rcache_destroy(struct ssd *ssd)
     ssd->rcache.slots = NULL;
     ssd->rcache.hash = NULL;
     ssd->rcache.capacity = 0;
+    ssd->rcache.used = 0;
+    ssd->rcache.resident = 0;
+    ssd->rcache.hand = 0;
+    ssd->rcache.free_head = -1;
+    ssd->rcache.oldest[0] = -1;
+    ssd->rcache.oldest[1] = -1;
 }

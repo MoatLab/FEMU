@@ -74,7 +74,7 @@ bool ssd_buffer_enabled(struct ssd *ssd)
 }
 
 static uint64_t buffer_destage(struct ssd *ssd, int budget, uint64_t stime,
-                               bool bg);
+                               bool bg, bool allow_reuse);
 
 /* the idle write-back has pages to write: the buffer is above its low mark */
 bool ssd_buffer_bg_wants(struct ssd *ssd)
@@ -126,7 +126,8 @@ uint64_t ssd_buffer_bg_step(struct ssd *ssd, uint64_t now)
         ssd_media_last_end(ssd) > now) {
         return 0;
     }
-    lat = buffer_destage(ssd, buffer_bg_budget(ssd, before - low), now, true);
+    lat = buffer_destage(ssd, buffer_bg_budget(ssd, before - low), now, true,
+                         true);
     if (ssd->sp.buffer_adaptive && before > ssd->write_buffer_cnt) {
         ssd->buffer_bg_left = MAX(0, ssd->write_buffer_cnt - low);
     }
@@ -718,7 +719,7 @@ static bool bbssd_cut_keep(struct ssd *ssd, struct FemuFsCut *cut)
         QTAILQ_INSERT_HEAD(&ssd->write_buffer, kept[i], b_entry);
     }
     if (nk) {
-        ssd_buffer_destage(ssd, nk, femu_dev_now(ssd->n));
+        buffer_destage(ssd, nk, femu_dev_now(ssd->n), false, false);
     }
     /* a kept page has left the buffer, unless its write-back failed */
     for (uint32_t i = 0; i < nr; i++) {
@@ -1521,7 +1522,7 @@ static uint64_t ssd_gc_until_clear(struct ssd *ssd)
  * host write that found the buffer full, a flush, or teardown of the cache.
  */
 static uint64_t buffer_destage(struct ssd *ssd, int budget, uint64_t stime,
-                               bool bg)
+                               bool bg, bool allow_reuse)
 {
     struct buffer_entry *victim;
     uint64_t maxlat = 0, curlat;
@@ -1584,7 +1585,7 @@ static uint64_t buffer_destage(struct ssd *ssd, int budget, uint64_t stime,
             break;
         }
         /* Keep hot pages available for coalescing. Full flushes stay FIFO. */
-        if (budget > 0 && ssd->n->bb_params.buffer_reuse) {
+        if (allow_reuse && budget > 0 && ssd->n->bb_params.buffer_reuse) {
             for (int i = 0; i < 16 && victim->reused &&
                  QTAILQ_NEXT(victim, b_entry); i++) {
                 victim->reused = false;
@@ -1666,7 +1667,7 @@ static uint64_t buffer_destage(struct ssd *ssd, int budget, uint64_t stime,
 
 uint64_t ssd_buffer_destage(struct ssd *ssd, int budget, uint64_t stime)
 {
-    return buffer_destage(ssd, budget, stime, false);
+    return buffer_destage(ssd, budget, stime, false, budget > 0);
 }
 
 /**
@@ -1944,6 +1945,51 @@ static void ssd_host_pages_back(struct ssd *ssd, uint64_t lpn, uint64_t pages)
     }
 }
 
+/*
+ * Under pe_suspend without working PLP, a durable direct write (FUA,
+ * power_loss, a configured write buffer skipped or disabled, or VWC
+ * turned off) seals its programmed LUNs so no read moves the program
+ * completion into the future after the host received completion.
+ */
+static bool ssd_write_needs_seal(struct ssd *ssd, bool fua)
+{
+    if (!ssd->sp.pe_suspend || !ssd->n || femu_plp_ok(ssd->n)) {
+        return false;
+    }
+    return fua || ssd->sp.buffer_size > 0 || ssd->n->power_loss ||
+           (ssd->n->vwc && !ssd->n->features.volatile_wc);
+}
+
+static uint64_t ssd_write_seal_range(struct ssd *ssd, uint64_t first,
+                                     uint64_t last, bool all_luns)
+{
+    struct ssdparams *spp = &ssd->sp;
+    uint64_t end = 0;
+
+    if (all_luns) {
+        struct ppa ppa = { .ppa = 0 };
+        int ch;
+        int lun;
+
+        for (ch = 0; ch < spp->nchs; ch++) {
+            for (lun = 0; lun < spp->luns_per_ch; lun++) {
+                ppa.g.ch = ch;
+                ppa.g.lun = lun;
+                end = MAX(end, ssd_media_seal(ssd, &ppa));
+            }
+        }
+        return end;
+    }
+    for (uint64_t lpn = first; lpn <= last; lpn++) {
+        struct ppa ppa = ssd->mapping->translate(ssd, lpn);
+
+        if (mapped_ppa(&ppa) && valid_ppa(ssd, &ppa)) {
+            end = MAX(end, ssd_media_seal(ssd, &ppa));
+        }
+    }
+    return end;
+}
+
 uint64_t ssd_write(struct ssd *ssd, NvmeRequest *req)
 {
     struct ssdparams *spp = &ssd->sp;
@@ -1967,6 +2013,7 @@ uint64_t ssd_write(struct ssd *ssd, NvmeRequest *req)
     uint64_t wait;
     bool placed;
     bool drain;
+    bool drained = false;
     bool txn;
     bool snap_all;
     uint8_t **txn_undo = NULL;
@@ -2051,7 +2098,7 @@ uint64_t ssd_write(struct ssd *ssd, NvmeRequest *req)
                 int before = ssd->write_buffer_cnt;
 
                 buffer_full = true;
-                curlat = ssd_buffer_destage(ssd, batch, req->stime);
+                curlat = buffer_destage(ssd, batch, req->stime, false, true);
                 /* a write-back that sets the latency is the one cause */
                 buf.ns[FEMU_WAIT_BUFFER] = curlat;
                 wc_max(ssd, &maxlat, &best, curlat, &buf);
@@ -2195,7 +2242,8 @@ uint64_t ssd_write(struct ssd *ssd, NvmeRequest *req)
             }
             break;
         }
-        held = ssd->write_buffer_cnt ? ssd_buffer_lookup(ssd, lpn) : NULL;
+        held = (!snap_all && ssd->write_buffer_cnt) ?
+               ssd_buffer_lookup(ssd, lpn) : NULL;
         if (snap) {
             ssd_durable_slot_used(ssd, ssd->last_prog_done);
             ssd_durable_direct(ssd, req->ns, lpn, held, &snap, &snap_state);
@@ -2225,13 +2273,24 @@ uint64_t ssd_write(struct ssd *ssd, NvmeRequest *req)
     if (snap_all) {
         /*
          * A page found no room: the write fails whole, so the pages it
-         * changed get their bytes and LBA states back. Buffered copies it
-         * dropped on the way stay as the restored bytes hold them.
+         * changed get their bytes and LBA states back, and buffered copies
+         * stay in the buffer with their undo records intact. Once every
+         * page is placed, any superseded buffered entries leave the buffer.
          */
         for (uint64_t i = 0; i <= end_lpn - start_lpn; i++) {
-            if (lpn <= end_lpn && start_lpn + i <= lpn) {
-                ssd_page_restore(ssd, req->ns, start_lpn + i, txn_undo[i],
-                                 txn_state[i]);
+            if (lpn <= end_lpn) {
+                if (start_lpn + i <= lpn) {
+                    ssd_page_restore(ssd, req->ns, start_lpn + i,
+                                     txn_undo[i], txn_state[i]);
+                }
+            } else if (ssd->write_buffer_cnt) {
+                struct buffer_entry *held =
+                    ssd_buffer_lookup(ssd, start_lpn + i);
+
+                if (held) {
+                    ssd_buffer_remove(ssd, held);
+                    ssd->buffer_unsealed = true;
+                }
             }
             g_free(txn_undo[i]);
             g_free(txn_state[i]);
@@ -2243,7 +2302,10 @@ uint64_t ssd_write(struct ssd *ssd, NvmeRequest *req)
     wc_max(ssd, &maxlat, &best, curlat, NULL);
     /* a disabled write cache must not keep pages back at all */
     if (drain && ssd->write_buffer_cnt) {
+        int before = ssd->write_buffer_cnt;
+
         curlat = ssd_buffer_destage(ssd, 0, req->stime);
+        drained = ssd->write_buffer_cnt < before;
         buf.ns[FEMU_WAIT_BUFFER] = curlat;
         wc_max(ssd, &maxlat, &best, curlat, &buf);
     }
@@ -2266,6 +2328,28 @@ uint64_t ssd_write(struct ssd *ssd, NvmeRequest *req)
         memset(&gc, 0, sizeof(gc));
         gc.ns[FEMU_WAIT_GC] = curlat;
         wc_max(ssd, &maxlat, &best, curlat, &gc);
+    }
+    if (ssd_write_needs_seal(ssd, fua)) {
+        uint64_t base = req->stime ? req->stime : ssd_now(ssd);
+        uint64_t end = 0;
+
+        if (drained) {
+            end = ssd_write_seal_range(ssd, 0, 0, true);
+        } else if (!snap_all || lpn > end_lpn) {
+            if (unlikely(spp->iu_pages > 1)) {
+                uint64_t iu = spp->iu_pages;
+                uint64_t last_iu = MIN((end_lpn / iu + 1) * iu,
+                                       (uint64_t)spp->tt_pgs) - 1;
+
+                end = ssd_write_seal_range(ssd, start_lpn / iu * iu,
+                                           last_iu, false);
+            } else if (lpn > start_lpn) {
+                end = ssd_write_seal_range(ssd, start_lpn, lpn - 1, false);
+            }
+        }
+        if (end > base) {
+            wc_max(ssd, &maxlat, &best, end - base, NULL);
+        }
     }
 
     if (ssd->wc_on) {
@@ -2426,6 +2510,8 @@ uint64_t ssd_write_zeroes(struct ssd *ssd, NvmeRequest *req)
     if (!(le16_to_cpu(rw->control) & NVME_WZ_DEAC)) {
         uint64_t lpn, curlat, maxlat = 0;
         uint64_t passes = ssd->gc_stall_passes;
+        bool fua = (le16_to_cpu(rw->control) & NVME_RW_FUA) &&
+                   likely(req->fs_lie != FEMU_FS_ACT_FUA_LIE);
         bool wl_done;
         bool opened;
         bool placed;
@@ -2503,6 +2589,15 @@ uint64_t ssd_write_zeroes(struct ssd *ssd, NvmeRequest *req)
         }
         curlat = ssd_mp_flush(ssd, NAND_WRITE);
         maxlat = (curlat > maxlat) ? curlat : maxlat;
+        if (lpn > start_lpn && ssd_write_needs_seal(ssd, fua)) {
+            uint64_t base = req->stime ? req->stime : ssd_now(ssd);
+            uint64_t end = ssd_write_seal_range(ssd, start_lpn, lpn - 1,
+                                                false);
+
+            if (end > base && end - base > maxlat) {
+                maxlat = end - base;
+            }
+        }
         ssd_note_gc_stall(ssd, passes);
         ssd_rain_rebuild_step(ssd);
 

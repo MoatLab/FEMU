@@ -42,10 +42,14 @@ static int bb_check_fdp_groups(FemuCtrl *n, Error **errp)
 {
     const BbCtrlParams *p = &n->bb_params;
     uint32_t nrg = n->subsys->endgrp.fdp.nrg;
-    uint32_t dies = (uint32_t)p->nchs * p->luns_per_ch;
+    uint32_t dies = (p->nchs > 0 && p->luns_per_ch > 0) ?
+                    (uint32_t)p->nchs * p->luns_per_ch : 0;
 
-    if (nrg == 1 || (p->nchs % nrg) == 0 ||
-        ((nrg % p->nchs) == 0 && (p->luns_per_ch % (nrg / p->nchs)) == 0)) {
+    if (nrg == 1 ||
+        (nrg > 1 && p->nchs > 0 &&
+         ((p->nchs % nrg) == 0 ||
+          (p->luns_per_ch > 0 && (nrg % p->nchs) == 0 &&
+           (p->luns_per_ch % (nrg / p->nchs)) == 0)))) {
         return 0;
     }
     error_setg(errp, "FEMU bbssd: fdp.nrg (%u) must divide nchs (%d), or be "
@@ -67,12 +71,17 @@ static int bb_check_fdp_block(FemuCtrl *n, NvmeNamespace *ns,
 {
     const BbCtrlParams *p = &n->bb_params;
     uint32_t nrg = n->subsys->endgrp.fdp.nrg;
-    uint64_t page = (uint64_t)p->secs_per_pg * p->secsz;
+    uint64_t page = (p->secs_per_pg > 0 && p->secsz > 0) ?
+                    (uint64_t)p->secs_per_pg * p->secsz : 0;
     /* a pSLC unit holds fewer pages per block: the smallest unit counts */
     int blk_pgs = bb_fdp_slc_blk_pgs(n) ? bb_fdp_slc_blk_pgs(n) :
                   p->pgs_per_blk;
-    uint64_t unit = (uint64_t)p->nchs * p->luns_per_ch * p->pls_per_lun *
-                    blk_pgs * page / nrg * bb_fdp_lines_per_ru(n);
+    uint64_t geom_pgs = (p->nchs > 0 && p->luns_per_ch > 0 &&
+                         p->pls_per_lun > 0 && blk_pgs > 0) ?
+                        (uint64_t)p->nchs * p->luns_per_ch *
+                        p->pls_per_lun * blk_pgs : 0;
+    uint64_t unit = nrg ? geom_pgs * page / nrg *
+                          bb_fdp_lines_per_ru(n) : 0;
     uint64_t block = 1ULL << ns->lbaf.lbads;
 
     if (block > unit) {
@@ -82,7 +91,7 @@ static int bb_check_fdp_block(FemuCtrl *n, NvmeNamespace *ns,
                    block);
         return -1;
     }
-    if (nrg == 1 || !(block % page)) {
+    if (nrg == 1 || (page && !(block % page))) {
         return 0;
     }
     error_setg(errp, "FEMU %s: fdp.nrg above 1 needs a logical block of whole "
@@ -101,10 +110,13 @@ static int bb_check_fdp_block(FemuCtrl *n, NvmeNamespace *ns,
 int bb_check_capacity(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
 {
     BbCtrlParams *p = &n->bb_params;
-    uint64_t page_bytes = (uint64_t)p->secs_per_pg * p->secsz;
+    uint64_t page_bytes = (p->secs_per_pg > 0 && p->secsz > 0) ?
+                          (uint64_t)p->secs_per_pg * p->secsz : 0;
     /* a line is one block on every plane of every LUN, as the FTL builds it */
-    uint64_t pgs_per_line = (uint64_t)p->nchs * p->luns_per_ch *
-                            p->pls_per_lun * p->pgs_per_blk;
+    uint64_t pgs_per_line = (p->nchs > 0 && p->luns_per_ch > 0 &&
+                             p->pls_per_lun > 0 && p->pgs_per_blk > 0) ?
+                            (uint64_t)p->nchs * p->luns_per_ch *
+                            p->pls_per_lun * p->pgs_per_blk : 0;
     /* the pages of a line that hold data: rain_parity keeps one per row */
     uint64_t data_pgs = bb_line_data_pgs(p);
     /*
@@ -112,9 +124,13 @@ int bb_check_capacity(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
      * the end of life; neither holds data before that.
      */
     uint64_t reserve_eol = bb_eol_reserve_lines(n);
-    uint64_t tt_lines = (uint64_t)p->blks_per_pl -
-                        (n->blk_pe_limit ? n->spare_lines : 0);
+    uint64_t eol_pgs = bb_eol_line_pgs(p);
+    uint64_t spare_lines = n->blk_pe_limit ? n->spare_lines : 0;
+    uint64_t tt_lines = (p->blks_per_pl > 0 &&
+                         (uint64_t)p->blks_per_pl > spare_lines) ?
+                        (uint64_t)p->blks_per_pl - spare_lines : 0;
     uint64_t reserve_lines, usable_pgs, exposed_pgs;
+    uint64_t ftl_bytes;
     uint64_t tier_lines;
     int tp_lines;
     BbGcLevels lv;
@@ -145,10 +161,10 @@ int bb_check_capacity(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
         }
     }
     /* the admission counts pages in 31 bits of one word */
-    if (reserve_eol >= (1ULL << 31) / bb_eol_line_pgs(p)) {
+    if (reserve_eol && (!eol_pgs || reserve_eol >= (1ULL << 31) / eol_pgs)) {
         error_setg(errp, "FEMU bbssd: eol_read_only needs %" PRIu64 " reserve "
                    "lines of %" PRIu64 " pages; lower mdts", reserve_eol,
-                   bb_eol_line_pgs(p));
+                   eol_pgs);
         return -1;
     }
     reserve_lines += reserve_eol;
@@ -185,9 +201,10 @@ int bb_check_capacity(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
         NvmeEnduranceGroup *endgrp = &n->subsys->endgrp;
         uint32_t nrg = endgrp->fdp.nrg;
         uint32_t lines = bb_fdp_lines_per_ru(n);
-        uint64_t pool = tt_lines / lines;
+        uint64_t pool = lines ? tt_lines / lines : 0;
         uint64_t runs = n->subsys->params.fdp.runs;
         uint64_t needed = 2 * (uint64_t)endgrp->fdp.nruh + 1;
+        uint64_t eol_units;
         uint64_t unit_pgs;
         uint64_t reserve;
         const char *eol;
@@ -196,8 +213,8 @@ int bb_check_capacity(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
             bb_check_fdp_block(n, ns, "bbssd", errp)) {
             return -1;
         }
-        unit_pgs = pgs_per_line / nrg;
-        if (unit_pgs > INT_MAX / lines ||
+        unit_pgs = nrg ? pgs_per_line / nrg : 0;
+        if (!lines || unit_pgs > INT_MAX / lines ||
             (runs && runs != unit_pgs * page_bytes * lines)) {
             error_setg(errp, "FEMU bbssd: fdp.runs must be unset or a "
                        "whole multiple of the group superblock (%" PRIu64
@@ -232,10 +249,12 @@ int bb_check_capacity(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
          * eol_read_only holds erased units in every group for the writes in
          * flight at the end of life, and counts their pages in 31 bits.
          */
-        if (bb_fdp_eol_units(n) >= (1ULL << 31) / unit_pgs) {
+        eol_units = bb_fdp_eol_units(n);
+        if (eol_units &&
+            (!unit_pgs || eol_units >= (1ULL << 31) / unit_pgs)) {
             error_setg(errp, "FEMU bbssd: eol_read_only needs %" PRIu64
                        " reserve units of %" PRIu64 " pages; lower mdts",
-                       bb_fdp_eol_units(n), unit_pgs);
+                       eol_units, unit_pgs);
             return -1;
         }
         reserve += bb_fdp_eol_reserve(n);
@@ -243,9 +262,12 @@ int bb_check_capacity(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
         reserve += bb_fdp_slc_units(n);
         eol = bb_fdp_eol_reserve(n) ? " and the eol_read_only reserve (lower "
               "mdts)" : bb_fdp_slc_units(n) ? " and the pSLC units" : "";
-        usable_pgs = pool > reserve ? (pool - reserve) * unit_pgs : 0;
+        usable_pgs = (page_bytes && pool > reserve) ?
+                     (pool - reserve) * unit_pgs : 0;
         /* every namespace of the controller places into this one FTL */
-        exposed_pgs = DIV_ROUND_UP(bb_ftl_bytes(n, ns), page_bytes);
+        ftl_bytes = bb_ftl_bytes(n, ns);
+        exposed_pgs = page_bytes ? DIV_ROUND_UP(ftl_bytes, page_bytes) :
+                      (ftl_bytes ? 1 : 0);
         if (exposed_pgs > usable_pgs && nrg > 1) {
             error_setg(errp, "FEMU bbssd: a reclaim group must hold every "
                        "namespace, since a host may place all of its data "
@@ -312,8 +334,10 @@ int bb_check_capacity(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
         return -1;
     }
 
-    usable_pgs = (tt_lines - reserve_lines) * data_pgs;
-    exposed_pgs = DIV_ROUND_UP(bb_ftl_bytes(n, ns), page_bytes);
+    usable_pgs = page_bytes ? (tt_lines - reserve_lines) * data_pgs : 0;
+    ftl_bytes = bb_ftl_bytes(n, ns);
+    exposed_pgs = page_bytes ? DIV_ROUND_UP(ftl_bytes, page_bytes) :
+                  (ftl_bytes ? 1 : 0);
 
     /*
      * EOL admission (rain_read_only, or blk_pe_limit with eol_read_only)
@@ -535,16 +559,26 @@ void bb_buffer_idle(FemuCtrl *n)
     n->ftl_in_sweep = false;
 }
 
+static void bb_run_gc_idle_step(struct ssd *ssd, uint64_t now)
+{
+    qatomic_set(&ssd->gc_idle_running, true);
+    if (unlikely(ssd->gc_idle_latch_ms)) {
+        g_usleep(ssd->gc_idle_latch_ms * 1000);
+    }
+    ssd_gc_idle_step(ssd, now);
+    qatomic_set(&ssd->gc_idle_running, false);
+}
+
 /*
  * Single namespace, page mapping. Urgent dense collection precedes
  * draining. Otherwise drain buffered host data before optional moves.
- * Alternate eligible folds and normal collections to avoid starvation.
+ * Alternate eligible folds and idle steps so neither starves.
  */
 void bb_coordinated_idle(FemuCtrl *n)
 {
     struct ssd *ssd = n->ssd;
+    bool hold, gc, fold, drain;
     uint64_t now;
-    bool gc, fold, drain;
 
     n->ftl_in_sweep = true;
     smp_mb(); /* Publish the sweep before checking for a pause. */
@@ -555,24 +589,28 @@ void bb_coordinated_idle(FemuCtrl *n)
     if (ssd_durable_on(ssd)) {
         ssd_durable_retire(ssd, now);
     }
-    gc = !ssd->gc_idle_hold && ssd_gc_idle_due(ssd, now) &&
-         ssd->lm.free_line_cnt < ssd->sp.gc_idle_lines;
-    drain = n->buffer_bg && ssd_buffer_bg_wants(ssd);
-    fold = n->tier_idle && ftl_tier_idle_due(ssd, now);
-    if (!(gc || drain || fold) || ssd->buffer_bg_fence > now ||
-        ssd_media_last_end(ssd) > now) {
-        goto out;
+    hold = qatomic_read(&ssd->plm_hold);
+    gc = !hold && !ssd->gc_idle_hold && ssd_gc_idle_due(ssd, now) &&
+         (ssd->maint_idle ||
+          ssd->lm.free_line_cnt < ssd->sp.gc_idle_lines);
+    drain = !hold && n->buffer_bg && ssd_buffer_bg_wants(ssd);
+    fold = !hold && n->tier_idle && ftl_tier_idle_due(ssd, now);
+    if ((gc || drain || fold) && ssd->buffer_bg_fence <= now &&
+        ssd_media_last_end(ssd) <= now) {
+        if (gc && ssd->lm.free_line_cnt <= ssd->sp.gc_thres_lines_high) {
+            bb_run_gc_idle_step(ssd, now);
+        } else if (drain) {
+            ssd_buffer_bg_step(ssd, now);
+        } else if (fold && (!gc || ssd->idle_fold_turn)) {
+            ftl_tier_idle_step(ssd, now);
+            ssd->idle_fold_turn = false;
+        } else if (gc) {
+            bb_run_gc_idle_step(ssd, now);
+            ssd->idle_fold_turn = true;
+        }
     }
-    if (gc && ssd->lm.free_line_cnt <= ssd->sp.gc_thres_lines_high) {
-        ssd_gc_idle_step(ssd, now);
-    } else if (drain) {
-        ssd_buffer_bg_step(ssd, now);
-    } else if (fold && (!gc || ssd->idle_fold_turn)) {
-        ftl_tier_idle_step(ssd, now);
-        ssd->idle_fold_turn = false;
-    } else if (gc) {
-        ssd_gc_idle_step(ssd, now);
-        ssd->idle_fold_turn = true;
+    if (unlikely(n->plm)) {
+        femu_plm_publish(n);
     }
 out:
     n->ftl_in_sweep = false;
@@ -738,7 +776,7 @@ int bb_init_fdp(FemuCtrl *n, NvmeNamespace *ns, const char *mode,
     n->subsys->endgrp.fdp.runs = (uint64_t)p->nchs * p->luns_per_ch *
                                  p->pls_per_lun * p->pgs_per_blk *
                                  p->secs_per_pg * p->secsz /
-                                 n->subsys->endgrp.fdp.nrg *
+                                 MAX(n->subsys->endgrp.fdp.nrg, 1) *
                                  bb_fdp_lines_per_ru(n);
     nvme_ns_refresh_fdp(ns);
     return 0;

@@ -39,6 +39,8 @@ listed one by one.
 - A device that copies into `femu-cxl-ssd` memory from its own MMIO handler or bottom half, such as QEMU's NVMe controller when the guest page cache is on the CXL node, no longer loses doorbell writes. The copy used to release the BQL while that device's re-entrancy guard was engaged, so a vCPU's doorbell write was refused ("Blocked re-entrant IO on MemoryRegion: nvme") and the guest timed out. Such copies, and NIC receive copies, now complete without releasing the BQL and queue their media time instead, without waiting for a garbage collection in progress, and the FTL worker still lets waiting accesses in between them; new counters `dma-accesses`, `dma-media-ops` and `dma-media-time-ns`. Devices that run in an IOThread are not covered. `nand-idle-ns` stays above 0 while these operations are queued.
 - The `femu-cxl-ssd` FTL worker wakes only the access whose request it finished, instead of every waiting access. On a `der=cylon` test with 8 and 16 vCPUs doing random reads that all miss a 256-page cache, throughput rose about 40% (65k to 91k and 70k to 98k accesses/s), because waiters no longer wake for other requests.
 - `der=cylon` also accepts slot tables that the host kernel maps as refcounted pages (`mm` in `/proc/self/smaps`), not only as raw PFNs (`pf`). A Cylon kernel that maps them this way can free the tables of a deleted slot once FEMU unmaps them.
+- `cache-policy=adaptive` on `femu-cxl-ssd` balances cache ways across two address ranges (`cache-split-page`) and protects reused pages. It charges `cold-hit-ns` on probationary hits before tier promotion. `media-mbps`, `media-nvme-pct` and `media-borrow` shape shared CXL and NVMe FTL bandwidth and lend idle peer capacity.
+- `live-migration` migrates `femu-cxl-ssd` RAM and adaptive cache state across hosts. With `ftl-precopy`, migration sends a baseline FTL snapshot during pre-copy and transfers only dirty chunks at switchover.
 
 #### New modes and data placement
 
@@ -58,6 +60,7 @@ listed one by one.
 - With more than one reclaim group, a write without placement goes to the group with the most free units. Each group must hold the whole namespace, since a host may place all of its data in one. A logical block must be whole NAND pages.
 - Under FDP, a buffered write that finds the write buffer full of pages with no room programs its page at once when its own handle has room, instead of failing with Capacity Exceeded. RUH Update writes back only the held pages of the handles it names.
 - query-femu lists the reclaim groups of an FDP namespace (`groups`) with their dies and free units; `femu-stat.py` and `femu-config-check.py` show them.
+- With FDP, `fdp_wear_scan` samples up to 64 free reclaim units in the group and selects the unit with the fewest erases.
 - Computational Storage Drive mode (`femu_mode=4`) with program load and execute commands, routed through the bbssd FTL (eb01bb73b, 50b65ca91).
 - CSD `nr_cu` and `csf_runtime_scale` now take effect (202ab7afb).
 - A CSD runtime shorter than the program's own run on the host cannot be reached, since the completion carries the result; QEMU now warns once when that happens (b8e8d6b45).
@@ -68,6 +71,7 @@ listed one by one.
 - Opt-in LSM-tree key index for KV namespaces (`kv_index=lsm`), after PinK (ATC '20): a DRAM memtable, levels by `kv_lsm_size_ratio`, `kv_lsm_pinned_levels` held in DRAM. Lookups read a meta page per unpinned level, and merges load the NAND in the background. Value GC puts moved keys back in the memtable, and List returns keys in byte order. The default hash index is unchanged. LSM knobs without `kv_index=lsm`, and `kv_index=lsm` with no KV namespace, are refused.
 - `query-femu` reports the LSM-tree key index of a KV namespace with `kv_index=lsm` in an `lsm` member: the memtable, each level, merges and meta page I/O. `femu-stat.py` and `femu-config-check.py` show it.
 - `query-femu` reports KV value packing in a `pack` member: the open page, packed pages, pad bytes, GC moves of values and the host bytes. `femu-stat.py` prints it, and `femu-config-check.py` shows whether packing is on.
+- With `kv_index=lsm`, `kv_lsm_bloom` keeps sliced Bloom filters that skip negative point lookups and reuse clean slices during compaction. `kv_lsm_cache` holds repeatedly probed index pages in DRAM. `kv_lsm_paced` schedules one compaction step per write or idle interval, and `kv_lsm_admit` paces writes under merge pressure.
 
 #### Namespaces
 
@@ -84,6 +88,7 @@ listed one by one.
 - Metadata interleaved with data (extended LBAs, `extended=1` or Format with MSET) (ba36f0f68).
 - Opt-in protection information formats (`pi=on`), with generation and checking on Read, Write, Verify, Compare, Write Zeroes and Copy (bb2f3fb06, d1d8e1593, 617f09c10, 1854c1940, f6dc00f46, 98fcaedea, 8f7382c2a, 9661e5adb).
 - Opt-in Streams directive (`streams`, `streams.max`), with stream writes placed on separate bbssd write frontiers (623637942, 8e7387268, cb459a65b, e3529d48f).
+- With `streams=on`, `streams_lru` keeps recently written stream identifiers open when all stream placement slots are full.
 
 #### NVMe commands, features and log pages
 
@@ -126,6 +131,8 @@ listed one by one.
 - NVMe-MI 2.1 over the in-band tunnel (`nvme_mi`, off by default): NVMe-MI Send (1Dh) and Receive (1Eh) carry Read NVMe-MI Data Structure, the NVM Subsystem and Controller Health Status Polls, Configuration Set and Get for the health change flags, and VPD Read of a 256 byte FRU. Each responder controller keeps its own change flags, and FEMU clears flags only after the reply reaches the host. NVMSR is 01h, OACS bit 6 is set, and logs 05h and 13h list the commands. See [NVMe-MI](features/nvme-mi.md).
 - TCG MEK Multiparty Authorization (`x-opal-mpa=on`, experimental, off by default): 4 AccessConditions with the five MPA methods over HPKE, an ephemeral KEM certificate signed by an identity certificate, and Active and Pending lists on each K_AES_256 row. A range unlocks only while every AC in its list is enabled. See [TCG Opal](features/tcg-opal.md).
 - The controller memory buffer is now RAM, so another FEMU device can read into it or write from it (peer-to-peer DMA). Linux offers it as p2pmem when `cmbsz` sets RDS and WDS and is at least 2 MiB. A queue or doorbell buffer in the CMB is now mapped, not copied once.
+- Multi-poller mode places each poller's sweep state on its own cache line to avoid false sharing. `adaptive_batch` scales submission and completion bursts with queue load and backs off idle pollers. Runtime `grant-bytes` caps payload bytes per submission queue grant.
+- `pcie_fabric` shares a full-duplex PCIe uplink across controllers that use the same fabric ID. `pcie_fabric_mbps` sets the shared uplink rate while `pcie_bandwidth_mbps` models private endpoint contention.
 
 #### ZNS
 
@@ -151,6 +158,7 @@ listed one by one.
 - Optional zone reset by fill (`zns_reset_by_fill`): a zone reset erases only the blocks that hold programmed pages, so its time and the SMART wear follow the zone's fill. Off by default, so a reset of a non-empty zone still erases every block.
 - Opt-in ZNS read timing by page type (`zns_page_types`) and ECC read time by block wear (`zns_ecc_step_ns`). The page types keep the mean read latency of the flash type.
 - ZNS Reset Zone Recommended (`zns_rzr_sec`, `zns_rrl_sec`, off by default). A zone Full for `zns_rzr_sec` seconds of guest time gets RZR at the next check, and Identify reports RRL. With a nonzero RRL, the controller refreshes the zone itself at the first check once RZR has been set for RRL seconds. It clears RZR, and the zone ages again. RRL 0 means no refresh. Both changes enter the Changed Zone List; a host Reset clears RZR with no event.
+- ZNS allocates zone page mappings on demand and reclaims reset ranges. Zone reset and refresh rotate relative plane mappings in constant time.
 
 #### BlackBox SSD (bbssd) and NAND media
 
@@ -222,6 +230,10 @@ listed one by one.
 - `sdc=on` (with `power_loss`) injects media faults that leave wrong data: a flipped bit, a lost write or a misdirected write. With `e2e_check` (on by default) a read of a spoiled block fails with 81h and counts in C0h Detected Errors. With it off, the read returns the wrong data. Not with `awupf_lbas`. See [FTL](design/ftl.md#silent-corruption-faults-sdc).
 - `persist_ftl` now keeps the aging state, so an aged drive goes on after a clean restart. It takes `blk_pe_limit`, `spare_lines`, `wl_spread`, `read_reclaim_limit`, `retention_limit_sec`, `ecc_retention_sec` and `rber_ppb`. The file keeps erase limits, used spares, retired and reserve lines, read-only media, the queued rewrite, levelling and the RBER generator. Data ages do not grow while QEMU is down. Files of the old format still load into a device without an aging model. See [FTL](design/ftl.md#aging-state-across-a-restart-persist_ftl).
 - Opt-in block death beyond the erase limit: an early-life cohort with low erase limits (`blk_early_ppm`, `blk_early_pe`) and erase failures that kill a block (`erase_fail_ppm`). A dead block takes the spare, retirement and read-only paths of a worn-out one; statistics log byte 328 counts erase failures. See [FTL](design/ftl.md#block-death-beyond-the-erase-limit).
+- With `persist_ftl`, `persist_incremental` appends dirty data and FTL mapping chunks to `persist_file` and recovers from the latest committed index. Incremental saves skip clean backend and mapping chunks.
+- `parallel_read_kib` runs adjacent bbssd reads of at least that size in parallel across `ns_channel_groups` and synchronizes each read burst once.
+- `sparse_maps` allocates large bbssd and CSD forward and reverse mapping tables lazily on Linux and reclaims empty 64 KiB leaves.
+- Retention aging integrates exposure across thermal epochs as temperature changes. `channel_mw` paces per-channel NAND energy grants, and `die_thermal_tau_ms` tracks per-LUN temperature and slows hot dies.
 - A deallocate (Dataset Management, Write Zeroes with Deallocate) unmaps only the NAND pages it covers in full. A page that keeps some of its LBAs keeps its mapping, so their reads still cost a NAND read. FDP event 80h no longer counts the deallocated blocks of such a page. See [FTL](design/ftl.md#deallocate-write-zeroes-format-and-sanitize).
 - A DSM range of 0 blocks at LBA 0 no longer hangs an FDP controller. The deallocate walked about 2^52 pages, because the range end wrapped below its start.
 - `rain_read_only=on` (with `rain_parity`): a die failure that leaves no spare or no room for GC is accepted, and the media goes read-only with its data readable, as a real drive does. Off by default; such a failure is refused then. See [FTL](design/ftl.md#read-only-when-the-spare-runs-out-rain_read_only).
@@ -714,6 +726,8 @@ The shared namespace model behind `femu-subsys,ns_mgmt=on` is described in
 - Five FEMU targets for QEMU's coverage-guided generic fuzzer, with a seed generator and a control target that holds a planted bug ([testing](guides/testing.md#generic-fuzzer-targets)). Their qtest-only `x-fuzz` mode runs no poller or FTL thread. Each reset is a controller reset that also zeroes the guest memory the controller used.
 
 - `scripts/calib/` holds a calibration job matrix and three tools. `calib-jobs.py` writes the fio files. `calib-fit.py` fits a NAND profile and a config file to a drive dataset. `calib-compare.py` gives the error of each metric with a bootstrap interval. `calib-dataset.py` holds the input audit that the fit and the comparison share. Each tool has a self-test on synthetic data.
+- `femu_replay.py` replays timed multi-queue I/O traces on a guestless controller under qtest with a deterministic clock. It advances queued commands by modelled event deadlines and branches runs from flat checkpoints.
+- `calib-fit.py` supports joint emulation-only calibration through bounded guestless replay searches. It weights throughput and tail latency errors, refines responsive timing axes by measured interpolation, and reports parameter sensitivity.
 
 ### Removed or legacy
 

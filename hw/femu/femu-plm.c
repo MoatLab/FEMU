@@ -430,7 +430,9 @@ bool femu_plm_init(FemuCtrl *n, Error **errp)
     pl->hold_cap_ms = FEMU_PLM_HOLD_CAP_MS;
     femu_plm_snap(n, false);
     /* the held Set 14h; its deadline is on the clock of femu_dev_now() */
-    pl->hold_timer = timer_new_ns(QEMU_CLOCK_REALTIME, femu_plm_timer_cb, n);
+    pl->hold_timer = timer_new_ns(n->replay_clock ? QEMU_CLOCK_VIRTUAL :
+                                                    QEMU_CLOCK_REALTIME,
+                                  femu_plm_timer_cb, n);
     return true;
 }
 

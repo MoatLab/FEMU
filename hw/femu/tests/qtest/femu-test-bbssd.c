@@ -29241,6 +29241,7 @@ void femu_test_tier_dyn_cap(void *obj, void *data,
         guest_free(alloc, buf);
         femu_queue_free(&c, &c.io);
         femu_disable(&c);
+        qos_invalidate_command_line();
         return;
     }
     g_assert_cmpuint(v[TIER_ALLOWED], ==, 4);
@@ -29269,6 +29270,7 @@ void femu_test_tier_dyn_cap(void *obj, void *data,
     guest_free(alloc, buf);
     femu_queue_free(&c, &c.io);
     femu_disable(&c);
+    qos_invalidate_command_line();
 }
 
 /*
@@ -36530,4 +36532,201 @@ void femu_test_fsched_sdc_span(void *obj, void *data, QGuestAllocator *alloc)
                   "3<0 l2 m1 sched-cmd sdc select selected 8+8; "
                   "4<3 l2 m1 sched-cmd sdc apply done 8+8 flip@13");
     femu_lie_end(qs, dir, d, ARRAY_SIZE(d));
+}
+
+#define FEMU_FABRIC_GEO \
+    "femu_mode=1,devsz_mb=2,secsz=512,secs_per_pg=8,pgs_per_blk=16," \
+    "blks_per_pl=32,pls_per_lun=1,luns_per_ch=2,nchs=2," \
+    "pg_rd_lat=0,pg_wr_lat=0,blk_er_lat=0,io_stages=on"
+
+static void femu_fabric_stage_write(FemuCtrlState *c, uint64_t slba,
+                                    uint32_t pages, uint64_t buf,
+                                    uint64_t list, uint16_t *cid_out)
+{
+    NvmeRwCmd rw = { 0 };
+    uint32_t spg = FEMU_DATA_SIZE / c->lba_size;
+
+    rw.opcode = NVME_CMD_WRITE;
+    rw.nsid = cpu_to_le32(1);
+    rw.dptr.prp1 = cpu_to_le64(buf);
+    rw.dptr.prp2 = cpu_to_le64(pages == 2 ? buf : list);
+    rw.slba = cpu_to_le64(slba);
+    rw.nlb = cpu_to_le16(pages * spg - 1);
+    *cid_out = c->cid;
+    femu_stage_cmd(c, &c->io, (NvmeCmd *)&rw);
+}
+
+static uint64_t femu_fabric_model_ns(QTestState *qts, const char *id,
+                                     uint64_t *count_out)
+{
+    g_autofree char *qmp = g_strdup_printf(
+        "{'execute':'query-femu-stages','arguments':"
+        "{'path':'/machine/peripheral/%s','reset':true}}", id);
+    QDict *rsp = qtest_qmp(qts, "%p", qobject_from_json(qmp, &error_abort));
+    QDict *ret = qdict_get_qdict(rsp, "return");
+    uint64_t total = qdict_get_int(femu_stage(ret, "total"), "sum-ns");
+    uint64_t past_due = qdict_get_int(femu_stage(ret, "past-due"), "sum-ns");
+
+    if (count_out) {
+        *count_out = qdict_get_int(femu_stage(ret, "total"), "count");
+    }
+    qobject_unref(rsp);
+    return total > past_due ? total - past_due : 0;
+}
+
+static void femu_fabric_plug_pair(QFemu *femu, QGuestAllocator *alloc,
+                                  uint32_t bw_mbps, uint32_t fab_mbps,
+                                  QPCIDevice *pdev[2], FemuCtrlState c[2])
+{
+    static const char *const ids[2] = { "fab0", "fab1" };
+    QTestState *qts = femu->dev.bus->qts;
+
+    for (int i = 0; i < 2; i++) {
+        int slot = 5 + i;
+        g_autofree char *out = qtest_hmp(
+            qts, "device_add femu,id=%s,addr=%d,%s,pcie_fabric=7,"
+            "pcie_bandwidth_mbps=%u,pcie_fabric_mbps=%u",
+            ids[i], slot, FEMU_FABRIC_GEO, bw_mbps, fab_mbps);
+
+        g_assert_cmpstr(out, ==, "");
+        pdev[i] = qpci_device_find(femu->dev.bus, QPCI_DEVFN(slot, 0));
+        g_assert_nonnull(pdev[i]);
+        memset(&c[i], 0, sizeof(c[i]));
+        femu_enable(&c[i], pdev[i], alloc);
+        femu_create_io_queues(&c[i]);
+    }
+}
+
+static void femu_fabric_unplug_pair(QTestState *qts, QPCIDevice *pdev[2],
+                                    FemuCtrlState c[2])
+{
+    static const char *const ids[2] = { "fab0", "fab1" };
+
+    for (int i = 0; i < 2; i++) {
+        femu_queue_free(&c[i], &c[i].io);
+        femu_disable(&c[i]);
+        g_free(pdev[i]);
+        qpci_unplug_acpi_device_test(qts, ids[i], 5 + i);
+    }
+}
+
+/*
+ * pcie_fabric_mbps: refused when pcie_fabric is zero, and models a shared
+ * store-and-forward uplink in series with each controller's private
+ * pcie_bandwidth_mbps endpoint link. Two 128 KiB writes across two endpoints
+ * contend on a 1 MB/s uplink behind 2 MB/s endpoints (~327.7 ms), whereas a
+ * 4 MB/s uplink behind 1 MB/s endpoints lets the two endpoints overlap
+ * (~196.6 ms) while still capping two writes on one endpoint (~294.9 ms).
+ */
+void femu_test_pcie_fabric_uplink(void *obj, void *data,
+                                  QGuestAllocator *alloc)
+{
+    QFemu *femu = obj;
+    QTestState *qts = femu->dev.bus->qts;
+    uint64_t buf = guest_alloc(alloc, FEMU_DATA_SIZE);
+    uint64_t list = guest_alloc(alloc, FEMU_DATA_SIZE);
+    QPCIDevice *pdev[2] = { NULL, NULL };
+    FemuCtrlState c[2];
+    g_autofree char *bad = NULL;
+    g_autofree char *mismatch = NULL;
+    uint64_t model[2];
+    uint64_t cnt = 0;
+    uint16_t cid[2];
+    uint16_t got;
+    int64_t shared_us;
+    int64_t single_us;
+    int64_t pair_us;
+    int64_t ring_us;
+    int64_t t0;
+
+    bad = qtest_hmp(qts, "device_add femu,id=fab-bad,addr=5,devsz_mb=1,"
+                    "femu_mode=2,pcie_fabric=0,pcie_fabric_mbps=100");
+    g_assert_nonnull(strstr(bad, "pcie_fabric_mbps needs a nonzero "
+                            "pcie_fabric"));
+
+    qtest_memset(qts, buf, 0x6b, FEMU_DATA_SIZE);
+    for (int i = 0; i < 31; i++) {
+        uint64_t prp = cpu_to_le64(buf);
+
+        qtest_memwrite(qts, list + i * 8, &prp, sizeof(prp));
+    }
+
+    /* Shared uplink bottleneck: pcie_bandwidth_mbps=2, pcie_fabric_mbps=1. */
+    femu_fabric_plug_pair(femu, alloc, 2, 1, pdev, c);
+    mismatch = qtest_hmp(qts, "device_add femu,id=fab-mm,addr=7,%s,"
+                         "pcie_fabric=7,pcie_bandwidth_mbps=2,"
+                         "pcie_fabric_mbps=2", FEMU_FABRIC_GEO);
+    g_assert_nonnull(strstr(mismatch, "pcie_fabric 7 already runs at 1 MB/s"));
+
+    for (int i = 0; i < 2; i++) {
+        femu_fabric_stage_write(&c[i], 0, 32, buf, list, &cid[i]);
+    }
+    t0 = g_get_monotonic_time();
+    for (int i = 0; i < 2; i++) {
+        qpci_io_writel(c[i].pdev, c[i].bar,
+                       femu_sq_doorbell(&c[i], c[i].io.qid), c[i].io.sq_tail);
+    }
+    ring_us = g_get_monotonic_time() - t0;
+    for (int i = 0; i < 2; i++) {
+        g_assert_cmphex(FEMU_SC(femu_complete(&c[i], &c[i].io, &got, NULL)),
+                        ==, NVME_SUCCESS);
+        g_assert_cmpuint(got, ==, cid[i]);
+        model[i] = femu_fabric_model_ns(qts, i ? "fab1" : "fab0", &cnt);
+        g_assert_cmpuint(cnt, ==, 1);
+        g_assert_cmpuint(model[i], >=, 190000000ULL);
+    }
+    shared_us = g_get_monotonic_time() - t0;
+    g_assert_cmpint(shared_us, >=, 310000);
+    if (ring_us < 60000) {
+        g_assert_cmpuint(MAX(model[0], model[1]), >=, 260000000ULL);
+    }
+    femu_fabric_unplug_pair(qts, pdev, c);
+
+    /* Private endpoint cap: pcie_bandwidth_mbps=1, pcie_fabric_mbps=4. */
+    femu_fabric_plug_pair(femu, alloc, 1, 4, pdev, c);
+    femu_fabric_stage_write(&c[0], 0, 32, buf, list, &cid[0]);
+    femu_fabric_stage_write(&c[0], 256, 32, buf, list, &cid[1]);
+    t0 = g_get_monotonic_time();
+    qpci_io_writel(c[0].pdev, c[0].bar,
+                   femu_sq_doorbell(&c[0], c[0].io.qid), c[0].io.sq_tail);
+    for (int i = 0; i < 2; i++) {
+        g_assert_cmphex(FEMU_SC(femu_complete(&c[0], &c[0].io, &got, NULL)),
+                        ==, NVME_SUCCESS);
+    }
+    single_us = g_get_monotonic_time() - t0;
+    model[0] = femu_fabric_model_ns(qts, "fab0", &cnt);
+    g_assert_cmpuint(cnt, ==, 2);
+    g_assert_cmpint(single_us, >=, 280000);
+    g_assert_cmpuint(model[0], >=, 440000000ULL);
+
+    for (int i = 0; i < 2; i++) {
+        femu_fabric_stage_write(&c[i], 512, 32, buf, list, &cid[i]);
+    }
+    t0 = g_get_monotonic_time();
+    for (int i = 0; i < 2; i++) {
+        qpci_io_writel(c[i].pdev, c[i].bar,
+                       femu_sq_doorbell(&c[i], c[i].io.qid), c[i].io.sq_tail);
+    }
+    ring_us = g_get_monotonic_time() - t0;
+    for (int i = 0; i < 2; i++) {
+        g_assert_cmphex(FEMU_SC(femu_complete(&c[i], &c[i].io, &got, NULL)),
+                        ==, NVME_SUCCESS);
+        g_assert_cmpuint(got, ==, cid[i]);
+        model[i] = femu_fabric_model_ns(qts, i ? "fab1" : "fab0", &cnt);
+        g_assert_cmpuint(cnt, ==, 1);
+        g_assert_cmpuint(model[i], >=, 160000000ULL);
+    }
+    pair_us = g_get_monotonic_time() - t0;
+    g_assert_cmpint(pair_us, >=, 155000);
+    if (ring_us < 60000) {
+        g_assert_cmpuint(MAX(model[0], model[1]), <, 240000000ULL);
+    }
+    if (pair_us < 260000) {
+        g_assert_cmpint(pair_us, <, shared_us);
+        g_assert_cmpint(pair_us, <, single_us);
+    }
+    femu_fabric_unplug_pair(qts, pdev, c);
+
+    guest_free(alloc, list);
+    guest_free(alloc, buf);
 }

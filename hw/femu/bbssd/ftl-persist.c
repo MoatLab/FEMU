@@ -1073,6 +1073,26 @@ static void ftlp_commit(struct ssd *ssd, FtlpState *s)
     ssd->reclaim_why = s->aging[FTLP_A_RECLAIM_WHY];
 }
 
+/* Seed the encoded map cache from a committed section on incremental load. */
+static void ftlp_cache_maps(struct ssd *ssd, const uint8_t *maps)
+{
+    uint64_t entries = (uint64_t)ssd->sp.tt_pgs * 2;
+    size_t chunks = DIV_ROUND_UP(entries, SSD_MAP_CHUNK_ENTRIES);
+
+    g_clear_pointer(&ssd->map_dirty, g_free);
+    g_clear_pointer(&ssd->saved_maps, g_free);
+    ssd->saved_maps = g_try_malloc_n(entries, sizeof(uint64_t));
+    if (!ssd->saved_maps) {
+        return;
+    }
+    ssd->map_dirty = g_try_malloc0(chunks);
+    if (!ssd->map_dirty) {
+        g_clear_pointer(&ssd->saved_maps, g_free);
+        return;
+    }
+    memcpy(ssd->saved_maps, maps, entries * sizeof(uint64_t));
+}
+
 /*
  * Check the section @buf against @ssd and, with @commit, replace the fresh
  * FTL's state with it. A check that fails leaves @ssd as it was.
@@ -1087,6 +1107,10 @@ bool ssd_persist_load(struct ssd *ssd, const uint8_t *buf, size_t len,
          ftlp_check(ssd, &s, errp);
     if (ok && commit) {
         ftlp_commit(ssd, &s);
+        if (ssd->n && ssd->n->persist_incremental &&
+            !ssd->n->persist_load_only) {
+            ftlp_cache_maps(ssd, buf + FTLP_HDR);
+        }
         /* realize: no FTL thread runs yet, so this thread may publish */
         ssd_stats_publish(ssd);
     }

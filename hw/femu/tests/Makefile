@@ -13,17 +13,34 @@ CFLAGS_LIB  ?= -O2 -Wall -std=gnu11
 ROOT = ../../..
 TEST_SRC = unit/test-nand-media.c
 # the stub directory first, so qemu/osdep.h resolves here and not in QEMU
-INCLUDES = -I. -I$(ROOT) -I../nand
+INCLUDES = -I. -I$(ROOT) -I.. -I../nand -I../cxlssd
 PKG_CONFIG ?= pkg-config
-# The CXL cache test needs GLib; CI runs this before installing it, then again
-# after, so the test is skipped only in the first pass.
+HOST_ARCH := $(shell uname -m)
+GLIB_INCLUDES = $(INCLUDES) -Iunit \
+                -I$(ROOT)/host/include/$(HOST_ARCH) \
+                -I$(ROOT)/host/include/generic \
+                -I$(ROOT)/include \
+                -Wno-missing-include-dirs \
+                $(shell $(PKG_CONFIG) --cflags glib-2.0) \
+                -include assert.h -include inttypes.h -include math.h \
+                -include glib.h -include qemu/compiler.h \
+                '-DARRAY_SIZE(x)=(sizeof(x) / sizeof((x)[0]))' \
+                '-DROUND_UP(n, d)=(((n) + (d) - 1) & -(0 ? (n) : (d)))'
+GLIB_LIBS = $(shell $(PKG_CONFIG) --libs glib-2.0)
+CFLAGS_GLIB_TEST = $(CFLAGS_TEST) -Wno-unused-parameter -Wno-sign-compare \
+                   -Wno-missing-field-initializers
+# GLib-based tests are skipped only in the first CI pass before GLib install.
 HAVE_GLIB := $(shell $(PKG_CONFIG) --exists glib-2.0 && echo 1)
 UNIT_TESTS = test-femu-nand-media test-femu-hybrid-oracle test-femu-cxl-spte \
              test-femu-cxl-cca-ring test-femu-kv-model test-femu-onfi-timing \
              test-femu-kv-lsm test-femu-kv-pack test-femu-gc-fw \
              test-femu-fsched
 ifeq ($(HAVE_GLIB),1)
-UNIT_TESTS += test-femu-cxl-cache
+UNIT_TESTS += test-femu-cxl-cache test-femu-pqueue test-femu-ftl-index \
+              test-femu-opal test-femu-hpke test-femu-kmip \
+              test-femu-tier-math test-femu-rber-math \
+              test-femu-precon-math test-femu-nand-profile \
+              test-femu-ext-ops
 endif
 
 test-femu-nand-media: $(TEST_SRC) nand-media.o ../nand/nand-media.h
@@ -83,6 +100,55 @@ test-femu-cxl-cca-ring: unit/test-cxl-cca-ring.c ../cxlssd/cca-ring.c \
 	    -o $@ unit/test-cxl-cca-ring.c ../cxlssd/cca-ring.c \
 	    ../tools/cca/cca.c
 
+aes.o: $(ROOT)/crypto/aes.c $(ROOT)/include/crypto/aes.h
+	$(CC) $(CFLAGS_LIB) $(GLIB_INCLUDES) -c -o $@ $(ROOT)/crypto/aes.c
+
+test-femu-pqueue: unit/test-pqueue.c ../lib/pqueue.c ../inc/pqueue.h
+	$(CC) $(CFLAGS_GLIB_TEST) $(GLIB_INCLUDES) -o $@ \
+	    unit/test-pqueue.c ../lib/pqueue.c $(GLIB_LIBS)
+
+test-femu-ftl-index: unit/test-ftl-index.c ../bbssd/ftl-index.h
+	$(CC) $(CFLAGS_GLIB_TEST) $(GLIB_INCLUDES) -o $@ \
+	    unit/test-ftl-index.c $(GLIB_LIBS)
+
+test-femu-tier-math: unit/test-tier-math.c ../bbssd/ftl-tier-math.h
+	$(CC) $(CFLAGS_GLIB_TEST) $(GLIB_INCLUDES) -o $@ \
+	    unit/test-tier-math.c $(GLIB_LIBS)
+
+test-femu-rber-math: unit/test-rber-math.c ../bbssd/ftl-rber-math.h
+	$(CC) $(CFLAGS_GLIB_TEST) $(GLIB_INCLUDES) -o $@ \
+	    unit/test-rber-math.c $(GLIB_LIBS) -lm
+
+test-femu-precon-math: unit/test-precon-math.c ../bbssd/ftl-precon-math.h
+	$(CC) $(CFLAGS_GLIB_TEST) $(GLIB_INCLUDES) -o $@ \
+	    unit/test-precon-math.c $(GLIB_LIBS)
+
+test-femu-nand-profile: unit/test-nand-profile.c ../nand/nand-profile.c \
+                        ../nand/nand-profile.h
+	$(CC) $(CFLAGS_GLIB_TEST) $(GLIB_INCLUDES) -o $@ \
+	    unit/test-nand-profile.c ../nand/nand-profile.c $(GLIB_LIBS)
+
+test-femu-ext-ops: unit/test-ext-ops.c ../femu-ext-ops.c ../femu-ext-ops.h \
+                   ../bbssd/ftl-ops.c ../bbssd/ftl-ops.h
+	$(CC) $(CFLAGS_GLIB_TEST) $(GLIB_INCLUDES) -o $@ \
+	    unit/test-ext-ops.c ../femu-ext-ops.c ../bbssd/ftl-ops.c \
+	    $(GLIB_LIBS)
+
+test-femu-hpke: unit/test-hpke.c ../femu-hpke.c ../femu-hpke.h
+	$(CC) $(CFLAGS_GLIB_TEST) $(GLIB_INCLUDES) -o $@ \
+	    unit/test-hpke.c ../femu-hpke.c $(GLIB_LIBS)
+
+test-femu-kmip: unit/test-kmip.c ../femu-kmip.c ../femu-kmip.h aes.o
+	$(CC) $(CFLAGS_GLIB_TEST) $(GLIB_INCLUDES) -o $@ \
+	    unit/test-kmip.c ../femu-kmip.c aes.o $(GLIB_LIBS)
+
+test-femu-opal: unit/test-opal.c ../femu-opal.c ../femu-opal.h \
+                ../femu-hpke.c ../femu-hpke.h ../femu-kmip.c ../femu-kmip.h \
+                aes.o
+	$(CC) $(CFLAGS_GLIB_TEST) $(GLIB_INCLUDES) -o $@ \
+	    unit/test-opal.c ../femu-opal.c ../femu-hpke.c ../femu-kmip.c \
+	    aes.o $(GLIB_LIBS)
+
 check: $(UNIT_TESTS)
 	@for t in $(UNIT_TESTS); do ./$$t || exit 1; done
 ifneq ($(HAVE_GLIB),1)
@@ -111,10 +177,14 @@ check-tools:
 	python3 ../scripts/femu-config-check.py --self-test --qemu $(QEMU)
 
 clean:
-	rm -f test-femu-nand-media test-femu-hybrid-oracle test-femu-cxl-cache test-femu-cxl-spte \
-	      test-femu-cxl-cca-ring test-femu-kv-model test-femu-onfi-timing \
-	      test-femu-kv-lsm test-femu-kv-pack test-femu-gc-fw \
-	      test-femu-fsched nand-media.o \
-	      onfi.o
+	rm -f test-femu-nand-media test-femu-hybrid-oracle \
+	      test-femu-cxl-cache test-femu-cxl-spte test-femu-cxl-cca-ring \
+	      test-femu-kv-model test-femu-onfi-timing test-femu-kv-lsm \
+	      test-femu-kv-pack test-femu-gc-fw test-femu-fsched \
+	      test-femu-pqueue test-femu-ftl-index test-femu-opal \
+	      test-femu-hpke test-femu-kmip test-femu-tier-math \
+	      test-femu-rber-math test-femu-precon-math \
+	      test-femu-nand-profile test-femu-ext-ops \
+	      nand-media.o onfi.o aes.o
 
 .PHONY: check check-docs check-tools clean

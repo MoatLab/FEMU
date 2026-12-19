@@ -13,8 +13,7 @@ enum {
 
 typedef struct FemuBucket {
     uint64_t credit;
-    uint64_t capacity;
-    uint64_t fill_ns;
+    uint64_t burst_cap;
     uint32_t rate;
 } FemuBucket;
 
@@ -57,37 +56,36 @@ typedef struct FemuRate {
     FemuRateRoot *root;
     FemuBudget first;
     uint64_t start;
-    uint64_t max_bytes;
+    uint64_t page_bytes;
     unsigned nextra;
     FemuBudget *extra[];
 } FemuRate;
 
 /*
  * One MB/s earns one thousandth of a byte per ns. One IOPS earns one
- * billionth of a command per ns. Even the largest uint32_t rate times
- * one ms and the largest accepted byte count times 1000 fit in uint64_t.
+ * billionth of a command per ns. Idle accumulation stops at burst_cap
+ * (one ms of rate, floored at one controller page or one command); a
+ * waiting command larger than burst_cap accrues up to its own cost.
  */
-static void rate_configure(FemuBucket *b, uint32_t rate, uint64_t max_cost)
+static void rate_configure(FemuBucket *b, uint32_t rate, uint64_t min_burst)
 {
     b->rate = rate;
-    b->capacity = MAX((uint64_t)rate * SCALE_MS, max_cost);
-    if (rate) {
-        b->fill_ns = DIV_ROUND_UP(b->capacity, rate);
-    }
+    b->burst_cap = MAX((uint64_t)rate * SCALE_MS, min_burst);
 }
 
-static void rate_init(FemuCtrl *n, FemuBudget *s, uint64_t max_bytes)
+static void rate_init(FemuCtrl *n, FemuBudget *s, uint64_t page_bytes)
 {
     qemu_mutex_init(&s->lock);
     for (int i = 0; i < ARRAY_SIZE(s->wait); i++) {
         QTAILQ_INIT(&s->wait[i].pending);
         QTAILQ_INIT(&s->wait[i].reads);
     }
-    rate_configure(&s->bucket[RATE_BYTES], n->rw_mbps_limit, max_bytes * 1000);
+    rate_configure(&s->bucket[RATE_BYTES], n->rw_mbps_limit,
+                   page_bytes * 1000);
     rate_configure(&s->bucket[RATE_IOPS], n->rw_iops_limit,
                    NANOSECONDS_PER_SECOND);
     rate_configure(&s->bucket[RATE_WRITE_BYTES], n->write_mbps_limit,
-                   max_bytes * 1000);
+                   page_bytes * 1000);
     rate_configure(&s->bucket[RATE_WRITE_IOPS], n->write_iops_limit,
                    NANOSECONDS_PER_SECOND);
 }
@@ -115,7 +113,7 @@ static FemuBudget *rate_for(FemuCtrl *n, uint32_t nsid)
      * fully initialized budget, accruing credit from controller start.
      */
     s = g_new0(FemuBudget, 1);
-    rate_init(n, s, base->max_bytes);
+    rate_init(n, s, base->page_bytes);
     s->last = base->start;
     s->head = base->first.head;
     existing = qatomic_cmpxchg(slot, NULL, s);
@@ -131,29 +129,31 @@ void femu_rate_start(FemuCtrl *n)
 {
     FemuRate *base;
     unsigned extra = n->rate_per_ns ? MAX(1U, n->namespace_limit) - 1 : 0;
-    unsigned shift = 12 + NVME_CAP_MPSMIN(n->bar.cap) + n->mdts;
-    uint64_t max_bytes = n->mdts && shift < 32 ? 1ULL << shift : UINT32_MAX;
+    uint64_t page_bytes = 1ULL << (12 + NVME_CAP_MPSMIN(n->bar.cap));
 
     if (!n->rw_mbps_limit && !n->rw_iops_limit &&
         !n->write_mbps_limit && !n->write_iops_limit &&
         !n->controller_mbps_limit && !n->controller_iops_limit) {
         return;
     }
-    base = n->rate = g_malloc0(sizeof(*base) + extra * sizeof(base->extra[0]));
+    base = g_malloc0(sizeof(*base) + extra * sizeof(base->extra[0]));
+    n->rate = base;
     base->nextra = extra;
-    rate_init(n, &base->first, max_bytes);
+    rate_init(n, &base->first, page_bytes);
     base->first.head = g_new0(FemuRateHead, n->nr_io_queues + 1);
-    base->start = base->first.last = femu_io_now(n);
-    base->max_bytes = max_bytes;
+    base->start = femu_io_now(n);
+    base->first.last = base->start;
+    base->page_bytes = page_bytes;
     if (n->controller_mbps_limit || n->controller_iops_limit) {
-        FemuRateRoot *r = base->root = g_new0(FemuRateRoot, 1);
+        FemuRateRoot *r = g_new0(FemuRateRoot, 1);
 
+        base->root = r;
         qemu_mutex_init(&r->pool.lock);
         QTAILQ_INIT(&r->queue[0]);
         QTAILQ_INIT(&r->queue[1]);
         r->pool.last = base->start;
         rate_configure(&r->pool.bucket[RATE_BYTES], n->controller_mbps_limit,
-                       max_bytes * 1000);
+                       page_bytes * 1000);
         rate_configure(&r->pool.bucket[RATE_IOPS], n->controller_iops_limit,
                        NANOSECONDS_PER_SECOND);
     }
@@ -184,6 +184,89 @@ void femu_rate_stop(FemuCtrl *n)
     g_clear_pointer(&n->rate, g_free);
 }
 
+static uint64_t rate_cost(int i, const FemuRateHead *h)
+{
+    return i == RATE_BYTES || i == RATE_WRITE_BYTES ?
+           (uint64_t)h->bytes * 1000 : NANOSECONDS_PER_SECOND;
+}
+
+static uint64_t rate_head_cap(int i, const FemuRateHead *h)
+{
+    if (!h || (!h->write && i >= RATE_WRITE_BYTES)) {
+        return 0;
+    }
+    return rate_cost(i, h);
+}
+
+static uint64_t rate_bucket_cap(const FemuBudget *s, int i)
+{
+    uint64_t cap = s->bucket[i].burst_cap;
+
+    for (int u = 0; u < ARRAY_SIZE(s->wait); u++) {
+        const FemuWaiters *w = &s->wait[u];
+
+        cap = MAX(cap, rate_head_cap(i, QTAILQ_FIRST(&w->pending)));
+        cap = MAX(cap, rate_head_cap(i, QTAILQ_FIRST(&w->reads)));
+    }
+    return cap;
+}
+
+static uint64_t root_bucket_cap(const FemuRateRoot *r, int i)
+{
+    uint64_t cap = r->pool.bucket[i].burst_cap;
+
+    for (int u = 0; u < ARRAY_SIZE(r->queue); u++) {
+        const FemuBudget *s = QTAILQ_FIRST(&r->queue[u]);
+
+        if (s && s->nominee) {
+            cap = MAX(cap, rate_head_cap(i, &s->head[s->nominee]));
+        }
+    }
+    return cap;
+}
+
+static void rate_refill_one(FemuBucket *b, uint64_t dt, uint64_t cap)
+{
+    uint64_t fill_ns;
+
+    if (!b->rate) {
+        return;
+    }
+    if (b->credit >= cap) {
+        b->credit = cap;
+        return;
+    }
+    if (!dt) {
+        return;
+    }
+    fill_ns = DIV_ROUND_UP(cap - b->credit, b->rate);
+    b->credit = dt >= fill_ns ? cap : b->credit + dt * b->rate;
+}
+
+static void rate_refill(FemuBudget *s, uint64_t now)
+{
+    uint64_t dt = now > s->last ? now - s->last : 0;
+
+    for (int i = 0; i < RATE_COUNT; i++) {
+        rate_refill_one(&s->bucket[i], dt, rate_bucket_cap(s, i));
+    }
+    if (dt) {
+        s->last = now;
+    }
+}
+
+static void root_refill(FemuRateRoot *r, uint64_t now)
+{
+    uint64_t dt = now > r->pool.last ? now - r->pool.last : 0;
+
+    for (int i = 0; i < RATE_WRITE_BYTES; i++) {
+        rate_refill_one(&r->pool.bucket[i], dt, root_bucket_cap(r, i));
+    }
+    if (dt) {
+        r->pool.last = now;
+    }
+}
+
 static void rate_unlink(FemuBudget *s, FemuRateHead *h)
 {
     FemuWaiters *w = &s->wait[h->urgent];
@@ -195,6 +278,7 @@ static void rate_unlink(FemuBudget *s, FemuRateHead *h)
     s->defer_read = false;
     h->nsid = 0;
     h->retry_ns = 0;
+    rate_refill(s, s->last);
 }
 
 static FemuWaiters *rate_active(FemuBudget *s)
@@ -249,6 +333,7 @@ static void root_remove(FemuRateRoot *r, FemuBudget *s)
 
     QTAILQ_REMOVE(&r->queue[urgent], s, ready);
     qatomic_set(&s->nominee, 0);
+    root_refill(r, r->pool.last);
     qatomic_set(&r->turn, root_first(r));
 }
 
@@ -289,29 +374,6 @@ void femu_rate_forget_ns(FemuCtrl *n, NvmeNamespace *ns)
             femu_rate_withdraw(n, i);
         }
     }
-}
-
-static void rate_refill(FemuBudget *s, uint64_t now)
-{
-    if (now <= s->last) {
-        return;
-    }
-    for (int i = 0; i < RATE_COUNT; i++) {
-        FemuBucket *b = &s->bucket[i];
-        uint64_t dt = now - s->last;
-
-        if (b->rate && b->credit < b->capacity) {
-            b->credit = dt >= b->fill_ns ? b->capacity :
-                        MIN(b->capacity, b->credit + dt * b->rate);
-        }
-    }
-    s->last = now;
-}
-
-static uint64_t rate_cost(int i, const FemuRateHead *h)
-{
-    return i == RATE_BYTES || i == RATE_WRITE_BYTES ?
-           (uint64_t)h->bytes * 1000 : NANOSECONDS_PER_SECOND;
 }
 
 /* With no further spending, when can all applicable buckets pay? */
@@ -372,17 +434,22 @@ static bool root_try(FemuRateRoot *r, FemuBudget *s, FemuRateHead *h,
                      uint64_t now)
 {
     uint64_t wait;
+    uint16_t sqid = h - s->head;
     QEMU_LOCK_GUARD(&r->pool.lock);
 
-    if (!s->nominee) {
-        QTAILQ_INSERT_TAIL(&r->queue[h->urgent], s, ready);
-        qatomic_set(&r->turn, root_first(r));
+    if (s->nominee != sqid) {
+        root_refill(r, now);
+        if (!s->nominee) {
+            QTAILQ_INSERT_TAIL(&r->queue[h->urgent], s, ready);
+            qatomic_set(&r->turn, root_first(r));
+        }
+        qatomic_set(&s->nominee, sqid);
+        root_refill(r, r->pool.last);
     }
-    qatomic_set(&s->nominee, h - s->head);
     if (root_first(r) != s) {
         return false;
     }
-    rate_refill(&r->pool, now);
+    root_refill(r, now);
     wait = rate_delay(&r->pool, h);
     if (wait) {
         h->retry_ns = r->pool.last + wait;
@@ -479,13 +546,13 @@ bool femu_rate_admit(FemuCtrl *n, NvmeSQueue *sq, NvmeCmd *cmd, uint64_t now)
     if ((!write && cmd->opcode != NVME_CMD_READ) || cmd->fuse || !ns ||
         !(NS_BBSSD(ns) || NS_NOSSD(ns) || NS_CSD(ns) || NS_ZNSSD(ns)) ||
         (!write && !n->rw_mbps_limit && !n->rw_iops_limit && !n->rate->root)) {
-        goto bypass;
+        goto skip_rate;
     }
     size = le64_to_cpu(ns->id_ns.nsze);
     bytes = nlb << ns->lbaf.lbads;
     if (slba >= size || nlb > size - slba || bytes > UINT32_MAX ||
         nvme_check_mdts(n, bytes)) {
-        goto bypass;
+        goto skip_rate;
     }
 
     /* The SQ owner alone changes its command or its refill deadline. */
@@ -505,6 +572,8 @@ bool femu_rate_admit(FemuCtrl *n, NvmeSQueue *sq, NvmeCmd *cmd, uint64_t now)
     if (!reserved) {
         FemuWaiters *w;
 
+        /* Settle idle credit at burst_cap before queueing a large command. */
+        rate_refill(s, now);
         if (h->nsid) {
             if (s->nominee == sq->sqid) {
                 root_withdraw(n, s);
@@ -531,7 +600,8 @@ bool femu_rate_admit(FemuCtrl *n, NvmeSQueue *sq, NvmeCmd *cmd, uint64_t now)
     rate_unlock(n, s);
     return granted;
 
-bypass:
+skip_rate:
+    /* Invalid or unthrottled commands skip admission and drop any hold. */
     femu_rate_withdraw(n, sq->sqid);
     return true;
 }

@@ -84,13 +84,13 @@ static void femu_plp_check(FemuCtrl *n)
     }
 }
 
-/* the next timed check: C6h minutes from now, none for 0 */
+/* the next timed check: C6h minutes from now, none when disabled or 0 */
 void femu_plp_restart(FemuCtrl *n)
 {
     if (!n->plp_timer) {
         return;
     }
-    if (!PLP_INTERVAL(n) || !femu_plp_ok(n)) {
+    if (!NVME_CC_EN(n->bar.cc) || !PLP_INTERVAL(n) || !femu_plp_ok(n)) {
         timer_del(n->plp_timer);
         return;
     }
@@ -102,6 +102,10 @@ static void femu_plp_timer_cb(void *opaque)
 {
     FemuCtrl *n = opaque;
 
+    if (!NVME_CC_EN(n->bar.cc)) {
+        timer_del(n->plp_timer);
+        return;
+    }
     femu_plp_check(n);
     femu_plp_restart(n);
 }
@@ -131,6 +135,9 @@ void femu_plp_cut(FemuCtrl *n)
 {
     if (!n->plp) {
         return;
+    }
+    if (n->plp_timer) {
+        timer_del(n->plp_timer);
     }
     if (n->plp_starts != UINT64_MAX) {
         n->plp_starts++;

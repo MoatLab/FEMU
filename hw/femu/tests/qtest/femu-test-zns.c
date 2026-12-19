@@ -112,6 +112,7 @@ void femu_test_zone_bad_dptr(void *obj, void *data,
     guest_free(alloc, mem);
     femu_queue_free(&c, &c.io);
     femu_disable(&c);
+    qos_invalidate_command_line();
 }
 
 void femu_test_zrwa_reopen(void *obj, void *data,
@@ -4262,6 +4263,7 @@ void femu_test_zrwa_write_bounds(void *obj, void *data,
     guest_free(alloc, mem);
     femu_queue_free(&c, &c.io);
     femu_disable(&c);
+    qos_invalidate_command_line();
 }
 
 /* A refused flush keeps the descriptors and the data in the active window. */
@@ -4520,6 +4522,7 @@ void femu_test_zrwa_zd_ext(void *obj, void *data,
     guest_free(alloc, mem);
     femu_queue_free(&c, &c.io);
     femu_disable(&c);
+    qos_invalidate_command_line();
 }
 
 /* Report Zones under MDTS 0: the same bound as the reports above */
@@ -4550,6 +4553,7 @@ void femu_test_mdts0_zone_report(void *obj, void *data,
     guest_free(alloc, mem);
     femu_queue_free(&c, &c.io);
     femu_disable(&c);
+    qos_invalidate_command_line();
 }
 
 /*

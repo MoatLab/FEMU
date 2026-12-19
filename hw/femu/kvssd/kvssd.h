@@ -119,12 +119,13 @@ typedef struct FemuKvssdState {
      * them in controller DRAM; packed maps the ppa of each programmed
      * packed page to its header. line_live holds the live bytes of each
      * line: a page for a whole or meta page, the live values of a packed
-     * page.
+     * page. line_dead counts dead packed bytes on each line until erase.
      */
     bool pack;
     struct KvPackPage *open;
     GHashTable *packed;
     uint64_t *line_live;
+    uint64_t *line_dead;
     /*
      * The sizes that are allocated, which the counts above can lag: a
      * table that grew while its free stack could not, an arena the

@@ -106,13 +106,14 @@ uint64_t cmt_touch(struct ssd *ssd, uint64_t lpn, uint64_t stime, bool is_write)
     }
 
     /* miss: model the translation-page access */
+    uint64_t t = stime ? stime : ssd_now(ssd);
     ssd->cmt.misses++;
     uint32_t victim = cmt_clock_evict(ssd);
 
     /*
-     * If a dirty translation page is evicted, write it back on ITS OWN home LUN
-     * (not the incoming TP's), then serialize the new TP read after it so the two
-     * accesses are charged once, in order, rather than both from stime.
+     * If a dirty translation page is evicted, write it back on ITS OWN home
+     * LUN (not the incoming TP's), then serialize the new TP read after it so
+     * the two accesses are charged once, in order, rather than both from t.
      */
     uint64_t wb_lat = 0;
     if (ssd->cmt.slots[victim].valid) {
@@ -122,7 +123,7 @@ uint64_t cmt_touch(struct ssd *ssd, uint64_t lpn, uint64_t stime, bool is_write)
             vppa.g.ch = vhome / spp->luns_per_ch;
             vppa.g.lun = vhome % spp->luns_per_ch;
             struct nand_cmd twr = {.type = MAP_IO, .cmd = NAND_WRITE,
-                                   .stime = stime};
+                                   .stime = t};
             wb_lat = ssd_advance_status(ssd, &vppa, &twr);
         }
     }
@@ -132,7 +133,7 @@ uint64_t cmt_touch(struct ssd *ssd, uint64_t lpn, uint64_t stime, bool is_write)
     tppa.g.ch = home / spp->luns_per_ch;
     tppa.g.lun = home % spp->luns_per_ch;
     struct nand_cmd trd = {.type = MAP_IO, .cmd = NAND_READ,
-                           .stime = stime + wb_lat};
+                           .stime = t + wb_lat};
     lat = wb_lat + ssd_advance_status(ssd, &tppa, &trd);
 
     cmt_install(ssd, victim, tp_id, is_write, 0);

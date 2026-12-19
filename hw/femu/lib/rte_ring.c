@@ -68,9 +68,14 @@
  *
  ***************************************************************************/
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
 #include <sys/types.h>
 #include <unistd.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <stdarg.h>
 #include <string.h>
 #include <stdint.h>
@@ -81,7 +86,7 @@
 #include "../inc/rte_ring.h"
 
 /* true if x is a power of 2 */
-#define POWEROF2(x) ((((x)-1) & (x)) == 0)
+#define POWEROF2(x) ((x) != 0 && (((x) - 1) & (x)) == 0)
 
 /* return the size of memory occupied by a ring */
 ssize_t rte_ring_get_memsize(unsigned count)
@@ -89,29 +94,36 @@ ssize_t rte_ring_get_memsize(unsigned count)
     ssize_t sz;
 
     /* count must be a power of 2 */
-    if ((!POWEROF2(count)) || (count > RTE_RING_SZ_MASK )) {
+    if ((!POWEROF2(count)) || (count > RTE_RING_SZ_MASK)) {
         return -EINVAL;
     }
-    sz = sizeof(struct rte_ring) + count * sizeof(void *);
+    sz = sizeof(struct rte_ring) + (size_t)count * sizeof(void *);
     return sz;
 }
 
 int rte_ring_init(struct rte_ring *r, const char *name, unsigned count,
-        unsigned flags)
+                  unsigned flags)
 {
     int ret;
 
     /* init the ring structure */
     memset(r, 0, sizeof(*r));
     ret = snprintf(r->name, sizeof(r->name), "%s", name);
-    if (ret < 0 || ret >= (int)sizeof(r->name))
+    if (ret < 0 || ret >= (int)sizeof(r->name)) {
         return -ENAMETOOLONG;
+    }
     r->flags = flags;
     r->prod.single = (flags & RING_F_SP_ENQ) ? __IS_SP : __IS_MP;
     r->cons.single = (flags & RING_F_SC_DEQ) ? __IS_SC : __IS_MC;
 
     if (flags & RING_F_EXACT_SZ) {
+        if (count == 0 || count > RTE_RING_SZ_MASK) {
+            return -EINVAL;
+        }
         r->size = rte_align32pow2(count + 1);
+        if (!POWEROF2(r->size) || r->size > RTE_RING_SZ_MASK) {
+            return -EINVAL;
+        }
         r->mask = r->size - 1;
         r->capacity = count;
     } else {
@@ -122,114 +134,129 @@ int rte_ring_init(struct rte_ring *r, const char *name, unsigned count,
         r->mask = count - 1;
         r->capacity = r->mask;
     }
-    r->prod.head = r->cons.head = 0;
-    r->prod.tail = r->cons.tail = 0;
+    qatomic_set(&r->prod.head, 0);
+    qatomic_set(&r->cons.head, 0);
+    qatomic_set(&r->prod.tail, 0);
+    qatomic_set(&r->cons.tail, 0);
 
     return 0;
 }
 
 /* create the ring */
 struct rte_ring *rte_ring_create(const char *name, unsigned count,
-        unsigned flags)
+                                 unsigned flags)
 {
-	char mz_name[RTE_NAMESIZE];
-	struct rte_ring *r;
-	ssize_t ring_size;
-	const unsigned int requested_count = count;
-	int ret;
+    char mz_name[RTE_NAMESIZE];
+    struct rte_ring *r;
+    void *ptr = NULL;
+    ssize_t ring_size;
+    const unsigned int requested_count = count;
+    int ret;
 
-	/* for an exact size ring, round up from count to a power of two */
-	if (flags & RING_F_EXACT_SZ)
-		count = rte_align32pow2(count + 1);
+    /* for an exact size ring, round up from count to a power of two */
+    if (flags & RING_F_EXACT_SZ) {
+        if (count == 0 || count > RTE_RING_SZ_MASK) {
+            return NULL;
+        }
+        count = rte_align32pow2(count + 1);
+    }
 
-	ring_size = rte_ring_get_memsize(count);
-	if (ring_size < 0) {
-		return NULL;
-	}
-
-	ret = snprintf(mz_name, sizeof(mz_name), "%s%s",
-		RTE_RING_MZ_PREFIX, name);
-	if (ret < 0 || ret >= (int)sizeof(mz_name)) {
-		return NULL;
-	}
-
-    r = (struct rte_ring *)valloc(ring_size);
-    if (r == NULL) {
+    ring_size = rte_ring_get_memsize(count);
+    if (ring_size < 0) {
         return NULL;
     }
 
-    rte_ring_init(r, name, requested_count, flags);
+    ret = snprintf(mz_name, sizeof(mz_name), "%s%s",
+                   RTE_RING_MZ_PREFIX, name);
+    if (ret < 0 || ret >= (int)sizeof(mz_name)) {
+        return NULL;
+    }
 
-	return r;
+    if (posix_memalign(&ptr, 64, (size_t)ring_size) != 0) {
+        return NULL;
+    }
+    r = ptr;
+
+    if (rte_ring_init(r, name, requested_count, flags) != 0) {
+        free(r);
+        return NULL;
+    }
+
+    return r;
 }
 
 /* free the ring */
 void rte_ring_free(struct rte_ring *r)
 {
-	if (r == NULL)
-		return;
+    if (r == NULL) {
+        return;
+    }
 
-	free(r);
+    free(r);
 }
 
 /* dump the status of the ring on the console */
 void rte_ring_dump(FILE *f, const struct rte_ring *r)
 {
-	fprintf(f, "ring <%s>@%p\n", r->name, r);
-	fprintf(f, "  flags=%x\n", r->flags);
-	fprintf(f, "  size=%"PRIu32"\n", r->size);
-	fprintf(f, "  capacity=%"PRIu32"\n", r->capacity);
-	fprintf(f, "  ct=%"PRIu32"\n", r->cons.tail);
-	fprintf(f, "  ch=%"PRIu32"\n", r->cons.head);
-	fprintf(f, "  pt=%"PRIu32"\n", r->prod.tail);
-	fprintf(f, "  ph=%"PRIu32"\n", r->prod.head);
-	fprintf(f, "  used=%u\n", rte_ring_count(r));
-	fprintf(f, "  avail=%u\n", rte_ring_free_count(r));
+    fprintf(f, "ring <%s>@%p\n", r->name, r);
+    fprintf(f, "  flags=%x\n", r->flags);
+    fprintf(f, "  size=%" PRIu32 "\n", r->size);
+    fprintf(f, "  capacity=%" PRIu32 "\n", r->capacity);
+    fprintf(f, "  ct=%" PRIu32 "\n", qatomic_read(&r->cons.tail));
+    fprintf(f, "  ch=%" PRIu32 "\n", qatomic_read(&r->cons.head));
+    fprintf(f, "  pt=%" PRIu32 "\n", qatomic_read(&r->prod.tail));
+    fprintf(f, "  ph=%" PRIu32 "\n", qatomic_read(&r->prod.head));
+    fprintf(f, "  used=%u\n", rte_ring_count(r));
+    fprintf(f, "  avail=%u\n", rte_ring_free_count(r));
 }
 
 struct rte_ring *femu_ring_create(enum femu_ring_type type, size_t count)
 {
-	char ring_name[64];
-	static uint32_t ring_num = 0;
-	unsigned flags = 0;
+    char ring_name[64];
+    static uint32_t ring_num;
+    unsigned flags = 0;
 
-	switch (type) {
-	case FEMU_RING_TYPE_SP_SC:
-		flags = RING_F_SP_ENQ | RING_F_SC_DEQ;
-		break;
-	case FEMU_RING_TYPE_MP_SC:
-		flags = RING_F_SC_DEQ;
-		break;
-	case FEMU_RING_TYPE_MP_MC:
-		flags = 0;
-		break;
-	default:
-		return NULL;
-	}
+    if (count > RTE_RING_SZ_MASK) {
+        return NULL;
+    }
 
-	snprintf(ring_name, sizeof(ring_name), "ring_%u_%d",
-		 __sync_fetch_and_add(&ring_num, 1), getpid());
+    switch (type) {
+    case FEMU_RING_TYPE_SP_SC:
+        flags = RING_F_SP_ENQ | RING_F_SC_DEQ;
+        break;
+    case FEMU_RING_TYPE_MP_SC:
+        flags = RING_F_SC_DEQ;
+        break;
+    case FEMU_RING_TYPE_MP_MC:
+        flags = 0;
+        break;
+    default:
+        return NULL;
+    }
 
-	return rte_ring_create(ring_name, count, flags);
+    snprintf(ring_name, sizeof(ring_name), "ring_%u_%d",
+             qatomic_fetch_add(&ring_num, 1), getpid());
+
+    return rte_ring_create(ring_name, (unsigned)count, flags);
 }
 
 void femu_ring_free(struct rte_ring *ring)
 {
-	rte_ring_free((struct rte_ring *)ring);
+    rte_ring_free(ring);
 }
 
 size_t femu_ring_count(struct rte_ring *ring)
 {
-	return rte_ring_count((struct rte_ring *)ring);
+    return rte_ring_count(ring);
 }
 
 size_t femu_ring_enqueue(struct rte_ring *ring, void **objs, size_t count)
 {
-    return rte_ring_enqueue_bulk((struct rte_ring *)ring, objs, count, NULL);
+    return rte_ring_enqueue_bulk(ring, objs, count, NULL);
 }
 
 size_t femu_ring_dequeue(struct rte_ring *ring, void **objs, size_t count)
 {
-	return rte_ring_dequeue_burst((struct rte_ring *)ring, objs, count, NULL);
+    return rte_ring_dequeue_burst(ring, objs, count, NULL);
 }
 

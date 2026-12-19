@@ -485,11 +485,11 @@ static uint16_t kpio_write(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
 }
 
 /*
- * The key tag of Read, Write, Write Zeroes, Compare and Verify (Base
- * 8.1.14). Returns true when the command ends here with *status. A
+ * The key tag of Read, Write, Write Zeroes, Compare, Verify and Copy
+ * (Base 8.1.14). Returns true when the command ends here with *status. A
  * namespace without managed keys takes CETYPE 0 only. With managed keys,
  * each command names a valid tag: Read, Write and Compare then run here,
- * and Verify and Write Zeroes go on to their handlers.
+ * and Verify, Write Zeroes and Copy go on to their handlers.
  */
 bool femu_kpio_io(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
                   NvmeRequest *req, uint16_t *status)
@@ -513,6 +513,7 @@ bool femu_kpio_io(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
     case NVME_CMD_COMPARE:
     case NVME_CMD_VERIFY:
     case NVME_CMD_WRITE_ZEROES:
+    case NVME_CMD_COPY:
         /* an opcode that ONCS turns off stays Invalid Opcode */
         if (!nvme_ns_io_effects(n, ns, cmd->opcode)) {
             return false;
@@ -521,7 +522,7 @@ bool femu_kpio_io(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
     default:
         return false;
     }
-    if (!v->enabled) {
+    if (!v || !v->enabled) {
         if (!cetype) {
             return false;
         }
@@ -539,7 +540,8 @@ bool femu_kpio_io(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
         return true;
     }
     if (cmd->opcode == NVME_CMD_VERIFY ||
-        cmd->opcode == NVME_CMD_WRITE_ZEROES) {
+        cmd->opcode == NVME_CMD_WRITE_ZEROES ||
+        cmd->opcode == NVME_CMD_COPY) {
         req->kpio_kid = kid;
         return false;
     }

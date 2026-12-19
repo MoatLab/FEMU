@@ -91,29 +91,38 @@
 extern "C" {
 #endif
 
-#include <stdio.h>
-#include <stdint.h>
-#include <sys/queue.h>
 #include <errno.h>
-#include <xmmintrin.h>
-#include "rte_atomic_x86.h"
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/queue.h>
+#include <sys/types.h>
+#include "qemu/atomic.h"
+#include "qemu/processor.h"
+#ifndef qemu_build_assert
+#define qemu_build_assert(test) QEMU_BUILD_BUG_ON(!(test))
+#endif
 #include "rte_branch_prediction.h"
-#define  __rte_always_inline inline
+#define __rte_always_inline inline
 
 
 #define RTE_RING_MZ_PREFIX "RG_"
 
 enum rte_ring_queue_behavior {
-	RTE_RING_QUEUE_FIXED = 0, /* Enq/Deq a fixed number of items from a ring */
-	RTE_RING_QUEUE_VARIABLE   /* Enq/Deq as many items as possible from ring */
+    RTE_RING_QUEUE_FIXED = 0, /* Enq/Deq a fixed number of items from a ring */
+    RTE_RING_QUEUE_VARIABLE   /* Enq/Deq as many items as possible from ring */
 };
+
 /* structure to hold a pair of head/tail values and other metadata */
 struct rte_ring_headtail {
-	volatile uint32_t head;  /**< Prod/consumer head. */
-	volatile uint32_t tail;  /**< Prod/consumer tail. */
-	uint32_t single;         /**< True if single prod/cons */
-};
-#define  RTE_NAMESIZE 256
+    uint32_t head;           /**< Prod/consumer head. */
+    uint32_t tail;           /**< Prod/consumer tail. */
+    uint32_t single;         /**< True if single prod/cons */
+} QEMU_ALIGNED(64);
+
+#define RTE_NAMESIZE 256
 /**
  * An RTE ring structure.
  *
@@ -125,23 +134,22 @@ struct rte_ring_headtail {
  * a problem.
  */
 struct rte_ring {
-	/*
-	 * Note: this field kept the RTE_MEMZONE_NAMESIZE size due to ABI
-	 * compatibility requirements, it could be changed to RTE_RING_NAMESIZE
-	 * next time the ABI changes
-	 */
-	char name[RTE_NAMESIZE];
-	int flags;               /**< Flags supplied at creation. */
-			/**< Memzone, if any, containing the rte_ring */
-	uint32_t size;           /**< Size of ring. */
-	uint32_t mask;           /**< Mask (size-1) of ring. */
-	uint32_t capacity;       /**< Usable size of ring */
+    /*
+     * Note: this field kept the RTE_MEMZONE_NAMESIZE size due to ABI
+     * compatibility requirements, it could be changed to RTE_RING_NAMESIZE
+     * next time the ABI changes
+     */
+    char name[RTE_NAMESIZE];
+    int flags;               /**< Flags supplied at creation. */
+    uint32_t size;           /**< Size of ring. */
+    uint32_t mask;           /**< Mask (size-1) of ring. */
+    uint32_t capacity;       /**< Usable size of ring */
 
-	/** Ring producer status. */
-	struct rte_ring_headtail prod;
+    /** Ring producer status on its own cache line. */
+    struct rte_ring_headtail prod QEMU_ALIGNED(64);
 
-	/** Ring consumer status. */
-	struct rte_ring_headtail cons;
+    /** Ring consumer status on its own cache line. */
+    struct rte_ring_headtail cons QEMU_ALIGNED(64);
 };
 
 #define RING_F_SP_ENQ 0x0001 /**< The default enqueue is "single-producer". */
@@ -351,17 +359,19 @@ void rte_ring_dump(FILE *f, const struct rte_ring *r);
 
 static __rte_always_inline void
 update_tail(struct rte_ring_headtail *ht, uint32_t old_val, uint32_t new_val,
-		uint32_t single)
+            uint32_t single)
 {
-	/*
-	 * If there are other enqueues/dequeues in progress that preceded us,
-	 * we need to wait for them to complete
-	 */
-	if (!single)
-		while (unlikely(ht->tail != old_val))
-            _mm_pause();
+    /*
+     * If there are other enqueues/dequeues in progress that preceded us,
+     * we need to wait for them to complete before publishing our tail.
+     */
+    if (!single) {
+        while (unlikely(qatomic_load_acquire(&ht->tail) != old_val)) {
+            cpu_relax();
+        }
+    }
 
-	ht->tail = new_val;
+    qatomic_store_release(&ht->tail, new_val);
 }
 
 /**
@@ -389,50 +399,62 @@ update_tail(struct rte_ring_headtail *ht, uint32_t old_val, uint32_t new_val,
  */
 static __rte_always_inline unsigned int
 __rte_ring_move_prod_head(struct rte_ring *r, int is_sp,
-		unsigned int n, enum rte_ring_queue_behavior behavior,
-		uint32_t *old_head, uint32_t *new_head,
-		uint32_t *free_entries)
+                          unsigned int n,
+                          enum rte_ring_queue_behavior behavior,
+                          uint32_t *old_head, uint32_t *new_head,
+                          uint32_t *free_entries)
 {
-	const uint32_t capacity = r->capacity;
-	unsigned int max = n;
-	int success;
+    const uint32_t capacity = r->capacity;
+    unsigned int max = n;
+    int success;
 
-	do {
-		/* Reset n to the initial burst count */
-		n = max;
+    do {
+        uint32_t cons_tail;
 
-		*old_head = r->prod.head;
-		const uint32_t cons_tail = r->cons.tail;
-		/*
-		 *  The subtraction is done between two unsigned 32bits value
-		 * (the result is always modulo 32 bits even if we have
-		 * *old_head > cons_tail). So 'free_entries' is always between 0
-		 * and capacity (which is < size).
-		 */
-		*free_entries = (capacity + cons_tail - *old_head);
+        /* Reset n to the initial burst count */
+        n = max;
 
-		/* check that we have enough room in ring */
-		if (unlikely(n > *free_entries))
-			n = (behavior == RTE_RING_QUEUE_FIXED) ?
-					0 : *free_entries;
+        /*
+         * Acquire prod.head before cons.tail so cons.tail cannot be
+         * observed from an earlier point in time than old_head on
+         * weakly ordered hosts.
+         */
+        *old_head = qatomic_load_acquire(&r->prod.head);
+        cons_tail = qatomic_load_acquire(&r->cons.tail);
 
-		if (n == 0)
-			return 0;
+        /*
+         * The subtraction is done between two unsigned 32-bit values
+         * (the result is always modulo 32 bits even if *old_head >
+         * cons_tail). So free_entries is always between 0 and capacity.
+         */
+        *free_entries = capacity + cons_tail - *old_head;
 
-		*new_head = *old_head + n;
-		if (is_sp)
-			r->prod.head = *new_head, success = 1;
-		else
-			success = rte_atomic32_cmpset(&r->prod.head,
-					*old_head, *new_head);
-	} while (unlikely(success == 0));
-	return n;
+        /* Check that we have enough room in ring */
+        if (unlikely(n > *free_entries)) {
+            n = (behavior == RTE_RING_QUEUE_FIXED) ? 0 : *free_entries;
+        }
+
+        if (n == 0) {
+            return 0;
+        }
+
+        *new_head = *old_head + n;
+        if (is_sp) {
+            qatomic_set(&r->prod.head, *new_head);
+            success = 1;
+        } else {
+            success = (qatomic_cmpxchg(&r->prod.head, *old_head,
+                                       *new_head) == *old_head);
+        }
+    } while (unlikely(success == 0));
+
+    return n;
 }
 
 /**
  * @internal Enqueue several objects on the ring
  *
-  * @param r
+ * @param r
  *   A pointer to the ring structure.
  * @param obj_table
  *   A pointer to a table of void * pointers (objects).
@@ -451,25 +473,27 @@ __rte_ring_move_prod_head(struct rte_ring *r, int is_sp,
  */
 static __rte_always_inline unsigned int
 __rte_ring_do_enqueue(struct rte_ring *r, void * const *obj_table,
-		 unsigned int n, enum rte_ring_queue_behavior behavior,
-		 int is_sp, unsigned int *free_space)
+                      unsigned int n, enum rte_ring_queue_behavior behavior,
+                      int is_sp, unsigned int *free_space)
 {
-	uint32_t prod_head, prod_next;
-	uint32_t free_entries;
+    uint32_t prod_head, prod_next;
+    uint32_t free_entries;
 
-	n = __rte_ring_move_prod_head(r, is_sp, n, behavior,
-			&prod_head, &prod_next, &free_entries);
-	if (n == 0)
-		goto end;
+    n = __rte_ring_move_prod_head(r, is_sp, n, behavior,
+                                  &prod_head, &prod_next, &free_entries);
+    if (n == 0) {
+        goto end;
+    }
 
-	ENQUEUE_PTRS(r, &r[1], prod_head, obj_table, n, void *);
-	rte_smp_wmb();
+    ENQUEUE_PTRS(r, &r[1], prod_head, obj_table, n, void *);
 
-	update_tail(&r->prod, prod_head, prod_next, is_sp);
+    /* Release store in update_tail orders slot writes before prod.tail */
+    update_tail(&r->prod, prod_head, prod_next, is_sp);
 end:
-	if (free_space != NULL)
-		*free_space = free_entries - n;
-	return n;
+    if (free_space != NULL) {
+        *free_space = free_entries - n;
+    }
+    return n;
 }
 
 /**
@@ -480,7 +504,7 @@ end:
  * @param is_sc
  *   Indicates whether multi-consumer path is needed or not
  * @param n
- *   The number of elements we will want to enqueue, i.e. how far should the
+ *   The number of elements we will want to dequeue, i.e. how far should the
  *   head be moved
  * @param behavior
  *   RTE_RING_QUEUE_FIXED:    Dequeue a fixed number of items from a ring
@@ -497,41 +521,56 @@ end:
  */
 static __rte_always_inline unsigned int
 __rte_ring_move_cons_head(struct rte_ring *r, int is_sc,
-		unsigned int n, enum rte_ring_queue_behavior behavior,
-		uint32_t *old_head, uint32_t *new_head,
-		uint32_t *entries)
+                          unsigned int n,
+                          enum rte_ring_queue_behavior behavior,
+                          uint32_t *old_head, uint32_t *new_head,
+                          uint32_t *entries)
 {
-	unsigned int max = n;
-	int success;
+    unsigned int max = n;
+    int success;
 
-	/* move cons.head atomically */
-	do {
-		/* Restore n as it may change every loop */
-		n = max;
+    /* Move cons.head atomically */
+    do {
+        uint32_t prod_tail;
 
-		*old_head = r->cons.head;
-		const uint32_t prod_tail = r->prod.tail;
-		/* The subtraction is done between two unsigned 32bits value
-		 * (the result is always modulo 32 bits even if we have
-		 * cons_head > prod_tail). So 'entries' is always between 0
-		 * and size(ring)-1. */
-		*entries = (prod_tail - *old_head);
+        /* Restore n as it may change every loop */
+        n = max;
 
-		/* Set the actual entries for dequeue */
-		if (n > *entries)
-			n = (behavior == RTE_RING_QUEUE_FIXED) ? 0 : *entries;
+        /*
+         * Acquire cons.head before prod.tail so prod.tail cannot be
+         * observed from an earlier point in time than old_head on
+         * weakly ordered hosts.
+         */
+        *old_head = qatomic_load_acquire(&r->cons.head);
+        prod_tail = qatomic_load_acquire(&r->prod.tail);
 
-		if (n == 0)
-			return 0;
+        /*
+         * The subtraction is done between two unsigned 32-bit values
+         * (the result is always modulo 32 bits even if cons_head >
+         * prod_tail). So entries is always between 0 and size(ring)-1.
+         */
+        *entries = prod_tail - *old_head;
 
-		*new_head = *old_head + n;
-		if (is_sc)
-			r->cons.head = *new_head, success = 1;
-		else
-			success = rte_atomic32_cmpset(&r->cons.head, *old_head,
-					*new_head);
-	} while (success == 0);
-	return n;
+        /* Set the actual entries for dequeue */
+        if (n > *entries) {
+            n = (behavior == RTE_RING_QUEUE_FIXED) ? 0 : *entries;
+        }
+
+        if (n == 0) {
+            return 0;
+        }
+
+        *new_head = *old_head + n;
+        if (is_sc) {
+            qatomic_set(&r->cons.head, *new_head);
+            success = 1;
+        } else {
+            success = (qatomic_cmpxchg(&r->cons.head, *old_head,
+                                       *new_head) == *old_head);
+        }
+    } while (unlikely(success == 0));
+
+    return n;
 }
 
 /**
@@ -556,26 +595,28 @@ __rte_ring_move_cons_head(struct rte_ring *r, int is_sc,
  */
 static __rte_always_inline unsigned int
 __rte_ring_do_dequeue(struct rte_ring *r, void **obj_table,
-		 unsigned int n, enum rte_ring_queue_behavior behavior,
-		 int is_sc, unsigned int *available)
+                      unsigned int n, enum rte_ring_queue_behavior behavior,
+                      int is_sc, unsigned int *available)
 {
-	uint32_t cons_head, cons_next;
-	uint32_t entries;
+    uint32_t cons_head, cons_next;
+    uint32_t entries;
 
-	n = __rte_ring_move_cons_head(r, is_sc, n, behavior,
-			&cons_head, &cons_next, &entries);
-	if (n == 0)
-		goto end;
+    n = __rte_ring_move_cons_head(r, is_sc, n, behavior,
+                                  &cons_head, &cons_next, &entries);
+    if (n == 0) {
+        goto end;
+    }
 
-	DEQUEUE_PTRS(r, &r[1], cons_head, obj_table, n, void *);
-	rte_smp_rmb();
+    DEQUEUE_PTRS(r, &r[1], cons_head, obj_table, n, void *);
 
-	update_tail(&r->cons, cons_head, cons_next, is_sc);
+    /* Release store in update_tail orders slot reads before cons.tail */
+    update_tail(&r->cons, cons_head, cons_next, is_sc);
 
 end:
-	if (available != NULL)
-		*available = entries - n;
-	return n;
+    if (available != NULL) {
+        *available = entries - n;
+    }
+    return n;
 }
 
 /**
@@ -861,10 +902,11 @@ rte_ring_dequeue(struct rte_ring *r, void **obj_p)
 static inline unsigned
 rte_ring_count(const struct rte_ring *r)
 {
-	uint32_t prod_tail = r->prod.tail;
-	uint32_t cons_tail = r->cons.tail;
-	uint32_t count = (prod_tail - cons_tail) & r->mask;
-	return (count > r->capacity) ? r->capacity : count;
+    uint32_t prod_tail = qatomic_read(&r->prod.tail);
+    uint32_t cons_tail = qatomic_read(&r->cons.tail);
+    uint32_t count = prod_tail - cons_tail;
+
+    return (count > r->capacity) ? 0 : count;
 }
 
 /**
