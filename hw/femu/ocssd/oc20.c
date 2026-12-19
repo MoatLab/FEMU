@@ -1309,14 +1309,14 @@ static uint64_t *oc20_tl_lun_avail(void *opaque, const NandLoc *loc)
 {
     Oc20Ctrl *ln = ((FemuCtrl *)opaque)->ext_ops.state;
 
-    return &ln->lun_avail[loc->ch * ln->num_lun + loc->lun];
+    return &ln->lun_avail[loc->ch * ln->num_lun + loc->lun].avail;
 }
 
 static uint64_t *oc20_tl_ch_avail(void *opaque, uint32_t ch)
 {
     Oc20Ctrl *ln = ((FemuCtrl *)opaque)->ext_ops.state;
 
-    return &ln->ch_avail[ch];
+    return &ln->ch_avail[ch].avail;
 }
 
 static const NandTimelineOps oc20_timeline_ops = {
@@ -1347,6 +1347,15 @@ static bool oc20_media_init(FemuCtrl *n)
     NandMediaConfig cfg = {0};
 
     ln->num_lun = n->oc_params.num_lun;
+    ln->lun_avail = g_try_new0(OcTimelineSlot,
+                               (size_t)n->oc_params.num_ch *
+                               n->oc_params.num_lun);
+    ln->ch_avail = g_try_new0(OcTimelineSlot, n->oc_params.num_ch);
+    if (!ln->lun_avail || !ln->ch_avail) {
+        g_clear_pointer(&ln->lun_avail, g_free);
+        g_clear_pointer(&ln->ch_avail, g_free);
+        return false;
+    }
     cfg.timing.page_xfer_ns = n->oc_chnl_pg_xfer_lat;
     cfg.timing.rd_ns = n->oc_pg_rd_lat[0];
     cfg.timing.wr_ns = n->oc_pg_wr_lat[0];
@@ -1357,8 +1366,13 @@ static bool oc20_media_init(FemuCtrl *n)
         cfg.flash_row = n->flash_type;
     }
     cfg.timeline = &oc20_timeline_ops;
-    return oc_media_init(n, &ln->media, &cfg,
-                         n->oc_params.oc20_channel_timing);
+    if (!oc_media_init(n, &ln->media, &cfg,
+                       n->oc_params.oc20_channel_timing)) {
+        g_clear_pointer(&ln->lun_avail, g_free);
+        g_clear_pointer(&ln->ch_avail, g_free);
+        return false;
+    }
+    return true;
 }
 
 /* Vendor command 0xEE changed the lower-page times this mode charges. */
@@ -1462,6 +1476,8 @@ static void oc20_exit(FemuCtrl *n)
     }
 
     oc_media_exit(n, &((Oc20Ctrl *)n->ext_ops.state)->media);
+    g_clear_pointer(&((Oc20Ctrl *)n->ext_ops.state)->lun_avail, g_free);
+    g_clear_pointer(&((Oc20Ctrl *)n->ext_ops.state)->ch_avail, g_free);
     g_free(n->ext_ops.state);
     n->ext_ops.state = NULL;
 }

@@ -133,11 +133,40 @@ static uint32_t rcache_protected_cap(struct ssd *ssd)
 {
     uint32_t limit = rcache_limit(ssd);
     uint32_t reserve = MAX(1U, limit / 4);
+    uint32_t def;
 
-    if (limit <= reserve) {
+    if (limit <= 1) {
         return 1;
     }
-    return MAX(1U, limit - reserve);
+    def = limit <= reserve ? 1 : MAX(1U, limit - reserve);
+    if (!ssd->rcache.target_prot) {
+        ssd->rcache.target_prot = def;
+    }
+    if (ssd->rcache.target_prot >= limit) {
+        ssd->rcache.target_prot = limit - 1;
+    }
+    return MAX(1U, ssd->rcache.target_prot);
+}
+
+static void rcache_ghost_record(struct ssd *ssd, int list, uint64_t lpn)
+{
+    uint8_t pos = ssd->rcache.ghost_head[list];
+
+    ssd->rcache.ghost[list][pos] = lpn;
+    ssd->rcache.ghost_valid[list][pos] = 1;
+    ssd->rcache.ghost_head[list] = (pos + 1) & 63;
+}
+
+static bool rcache_ghost_take(struct ssd *ssd, int list, uint64_t lpn)
+{
+    for (int i = 0; i < 64; i++) {
+        if (ssd->rcache.ghost_valid[list][i] &&
+            ssd->rcache.ghost[list][i] == lpn) {
+            ssd->rcache.ghost_valid[list][i] = 0;
+            return true;
+        }
+    }
+    return false;
 }
 
 static void rcache_demote_protected(struct ssd *ssd)
@@ -216,11 +245,18 @@ uint64_t rcache_touch(struct ssd *ssd, uint64_t lpn)
     }
 
     ssd->rcache.misses++;
-    if (ssd->rcache.resident >= rcache_limit(ssd)) {
+    uint32_t limit = rcache_limit(ssd);
+    bool promote = ssd->rcache.evict_policy != 3;
+
+    if (ssd->rcache.resident >= limit) {
         if (!ssd->rcache.resident) {
             return 0;
         }
         victim = rcache_evict(ssd);
+        if (ssd->rcache.evict_policy == 3) {
+            rcache_ghost_record(ssd, ssd->rcache.slots[victim].ref ? 1 : 0,
+                                ssd->rcache.slots[victim].lpn);
+        }
         cache_erase(idx, cache_probe(idx, ssd->rcache.slots[victim].lpn));
         bucket = cache_probe(idx, lpn);
         ssd->rcache.resident--;
@@ -231,11 +267,30 @@ uint64_t rcache_touch(struct ssd *ssd, uint64_t lpn)
         assert(ssd->rcache.used < ssd->rcache.capacity);
         victim = ssd->rcache.used++;
     }
+    if (ssd->rcache.evict_policy == 3) {
+        if (rcache_ghost_take(ssd, 0, lpn)) {
+            uint32_t cur = rcache_protected_cap(ssd);
+
+            if (cur > 1) {
+                ssd->rcache.target_prot = cur - 1;
+            }
+            rcache_demote_protected(ssd);
+            promote = true;
+        } else if (rcache_ghost_take(ssd, 1, lpn)) {
+            uint32_t cur = rcache_protected_cap(ssd);
+
+            if (cur + 1 < limit) {
+                ssd->rcache.target_prot = cur + 1;
+            }
+            rcache_demote_protected(ssd);
+            promote = true;
+        }
+    }
     ssd->rcache.resident++;
     ssd->rcache.slots[victim] = (struct rcache_slot) {
         .lpn = lpn,
         .valid = true,
-        .ref = ssd->rcache.evict_policy != 3,
+        .ref = promote,
     };
     if (ssd->rcache.evict_policy >= 2) {
         rcache_append(ssd, victim);
@@ -302,6 +357,9 @@ bool rcache_init(struct ssd *ssd, uint32_t read_cache_mb,
     ssd->rcache.evict_policy = evict_policy; /* 0 = CLOCK, 1 = random, 2 = LRU, 3 = 2Q */
     ssd->rcache.rand_state = 0x9e3779b97f4a7c15ull; /* fixed seed -> reproducible */
     ssd->rcache.oldest[0] = ssd->rcache.oldest[1] = -1;
+    ssd->rcache.target_prot = 0;
+    memset(ssd->rcache.ghost_valid, 0, sizeof(ssd->rcache.ghost_valid));
+    ssd->rcache.ghost_head[0] = ssd->rcache.ghost_head[1] = 0;
     ssd->rcache.hits = 0;
     ssd->rcache.misses = 0;
     /* a hit must return a nonzero latency: rcache_touch() signals a miss with 0 */
@@ -348,6 +406,9 @@ void rcache_drop_all(struct ssd *ssd)
     ssd->rcache.free_head = -1;
     ssd->rcache.oldest[0] = -1;
     ssd->rcache.oldest[1] = -1;
+    ssd->rcache.target_prot = 0;
+    memset(ssd->rcache.ghost_valid, 0, sizeof(ssd->rcache.ghost_valid));
+    ssd->rcache.ghost_head[0] = ssd->rcache.ghost_head[1] = 0;
 }
 
 /* release what rcache_init() took */
@@ -365,4 +426,7 @@ void rcache_destroy(struct ssd *ssd)
     ssd->rcache.free_head = -1;
     ssd->rcache.oldest[0] = -1;
     ssd->rcache.oldest[1] = -1;
+    ssd->rcache.target_prot = 0;
+    memset(ssd->rcache.ghost_valid, 0, sizeof(ssd->rcache.ghost_valid));
+    ssd->rcache.ghost_head[0] = ssd->rcache.ghost_head[1] = 0;
 }

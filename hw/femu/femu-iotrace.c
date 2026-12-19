@@ -226,3 +226,44 @@ void femu_iotrace_abort(FemuCtrl *n)
         unlink(path);
     }
 }
+
+static bool femu_iotrace_active_get(Object *obj, Error **errp)
+{
+    FemuCtrl *n = FEMU(obj);
+
+    return qatomic_read(&n->iotrace_on);
+}
+
+static void femu_iotrace_active_set(Object *obj, bool val, Error **errp)
+{
+    FemuCtrl *n = FEMU(obj);
+
+    if (!n->iotrace_path) {
+        error_setg(errp, "io-trace-active needs io_trace=FILE");
+        return;
+    }
+    qemu_mutex_lock(&n->iotrace_lock);
+    if (n->iotrace_closed || !n->iotrace_f) {
+        qemu_mutex_unlock(&n->iotrace_lock);
+        error_setg(errp, "io_trace '%s' is closed or failed", n->iotrace_path);
+        return;
+    }
+    if (!val) {
+        qatomic_set(&n->iotrace_on, false);
+        if (fflush(n->iotrace_f) != 0) {
+            iotrace_fail(n, "a flush");
+            qemu_mutex_unlock(&n->iotrace_lock);
+            error_setg(errp, "io_trace '%s': flush failed", n->iotrace_path);
+            return;
+        }
+    } else {
+        qatomic_set(&n->iotrace_on, true);
+    }
+    qemu_mutex_unlock(&n->iotrace_lock);
+}
+
+void femu_iotrace_add_props(Object *obj)
+{
+    object_property_add_bool(obj, "io-trace-active", femu_iotrace_active_get,
+                             femu_iotrace_active_set);
+}

@@ -15923,7 +15923,7 @@ void femu_test_ana(void *obj, void *data, QGuestAllocator *alloc)
                     NVME_SUCCESS);
     g_assert_cmphex(qtest_readb(qts, buf + 76) & 8, ==, 8);         /* CMIC */
     g_assert_cmpuint(qtest_readb(qts, buf + 342), ==, 10);          /* ANATT */
-    g_assert_cmphex(qtest_readb(qts, buf + 343), ==, 0x0f);
+    g_assert_cmphex(qtest_readb(qts, buf + 343), ==, 0x1f);
     g_assert_cmpuint(qtest_readl(qts, buf + 344), >=, 1);
     g_assert_cmpuint(qtest_readl(qts, buf + 348), ==,
                      qtest_readl(qts, buf + 344));
@@ -15990,6 +15990,13 @@ void femu_test_ana(void *obj, void *data, QGuestAllocator *alloc)
                     NVME_SUCCESS);
     g_assert_cmpint(cid, ==, want);
     g_assert_cmphex(res & 0xffffff, ==, 0x0c0302);
+    /* ANA Change (0x0fh): transient state returns 303h, then returns to Opt */
+    femu_ana_set(qts, "1:15");
+    g_assert_cmphex(FEMU_SC(femu_rw(&c, NVME_CMD_READ, 0, io)), ==, 0x303);
+    femu_ana_set(qts, "1:1");
+    g_assert_cmphex(FEMU_SC(femu_rw(&c, NVME_CMD_READ, 0, io)), ==,
+                    NVME_SUCCESS);
+
     /* Persistent Loss: 301h, and the state is final */
     femu_ana_set(qts, "1:4");
     g_assert_cmphex(FEMU_SC(femu_rw(&c, NVME_CMD_WRITE, 0, io)), ==, 0x301);

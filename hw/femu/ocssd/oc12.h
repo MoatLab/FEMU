@@ -229,8 +229,8 @@ typedef struct Oc12Ctrl {
     uint8_t     int_meta_size;       /* # of bytes for "internal" metadata */
     /* NAND timing: the shared media layer, busy-until per LUN and channel */
     NandMedia   media;
-    uint64_t    lun_avail[FEMU_MAX_NUM_CHIPS];
-    uint64_t    ch_avail[FEMU_MAX_NUM_CHNLS];
+    OcTimelineSlot *lun_avail;
+    OcTimelineSlot *ch_avail;
     int         num_lun;
 } Oc12Ctrl;
 

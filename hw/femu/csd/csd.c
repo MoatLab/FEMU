@@ -904,7 +904,8 @@ static int64_t csd_hold_cu_locked(FemuCsdState *csd, FemuCsdJob *job,
         }
     }
     if (csd->params.stage_mbps && bytes) {
-        uint64_t slices = DIV_ROUND_UP(bytes, 4096);
+        uint64_t slice_bytes = job->chunk_bytes ? job->chunk_bytes : 4096;
+        uint64_t slices = DIV_ROUND_UP(bytes, slice_bytes);
         uint64_t xfer = DIV_ROUND_UP(bytes * 1000, csd->params.stage_mbps);
         uint64_t tail = runtime / slices + !!(runtime % slices);
 
@@ -1211,6 +1212,7 @@ static uint16_t csd_exec(FemuCtrl *n, NvmeCmd *cmd, NvmeRequest *req)
     uint32_t numr = le32_to_cpu(exec->numr);
     uint32_t dlen = le32_to_cpu(exec->dlen);
     uint32_t group_id = exec->group;
+    uint32_t chunk_nlb = le32_to_cpu(cmd->cdw14) >> 8;
     FemuCsdGroup *group;
     uint64_t runtime = le32_to_cpu(exec->runtime);
     FemuCsdProgram *program;
@@ -1274,6 +1276,8 @@ static uint16_t csd_exec(FemuCtrl *n, NvmeCmd *cmd, NvmeRequest *req)
         goto fail;
     }
     job->arrival = req->expire_time;
+    job->chunk_bytes = chunk_nlb ?
+                       ((uint64_t)chunk_nlb << req->ns->lbaf.lbads) : 4096;
     program->refs++;
     if (group) {
         csd_group_charge(group, job, req->expire_time);

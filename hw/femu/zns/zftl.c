@@ -1,4 +1,5 @@
 #include "zns.h"
+#include "zns-math.h"
 
 
 static inline struct ppa get_maptbl_ent(struct zns_ssd *zns, uint64_t lpn)
@@ -329,15 +330,9 @@ static inline bool mapped_ppa(struct ppa *ppa)
 static void zns_zone_span(struct zns_ssd *zns, uint32_t zone_idx,
                           uint32_t *ch_lo, uint32_t *lun_lo, uint32_t *blk)
 {
-    uint64_t cpz = zns->chnls_per_zone;
-    uint64_t lpz = zns->luns_per_zone;
-    uint64_t ch_groups = zns->num_ch / cpz;
-    uint64_t groups = ch_groups * (zns->num_lun / lpz);
-    uint64_t g = zone_idx % groups;
-
-    *ch_lo = (g % ch_groups) * cpz;
-    *lun_lo = (g / ch_groups) * lpz;
-    *blk = zone_idx / groups;
+    zns_math_zone_span(zone_idx, zns->num_ch, zns->num_lun,
+                       zns->chnls_per_zone, zns->luns_per_zone,
+                       ch_lo, lun_lo, blk);
 }
 
 /*
@@ -359,10 +354,7 @@ static int zns_zone_width(struct zns_ssd *zns, uint32_t zone_idx)
  */
 static uint64_t zns_blk_pages(struct zns_ssd *zns, struct zns_blk *blk)
 {
-    if (blk->nand_type == zns->flash_type) {
-        return zns->num_page;
-    }
-    return zns->num_page / zns->flash_type * blk->nand_type;
+    return zns_math_blk_pages(zns->num_page, zns->flash_type, blk->nand_type);
 }
 
 /*
@@ -397,9 +389,10 @@ bool zns_ftl_zone_slc(struct zns_ssd *zns, uint32_t zone_idx)
 /* write cache entries that fill one stripe of the zone */
 static uint64_t zns_zone_wc_cap(struct zns_ssd *zns, uint32_t zone_idx)
 {
-    return (uint64_t)ZNS_PAGE_SIZE * zns_zone_width(zns, zone_idx) *
-           zns->num_plane * zns->chnls_per_zone * zns->luns_per_zone /
-           LOGICAL_PAGE_SIZE;
+    return zns_math_zone_wc_cap(ZNS_PAGE_SIZE, LOGICAL_PAGE_SIZE,
+                                zns_zone_width(zns, zone_idx),
+                                zns->num_plane, zns->chnls_per_zone,
+                                zns->luns_per_zone);
 }
 
 /*
@@ -411,18 +404,9 @@ static void zns_zone_die(struct zns_ssd *zns, uint32_t zone_idx,
                          uint64_t slot, uint32_t *ch, uint32_t *lun,
                          uint32_t *blk)
 {
-    uint64_t cpz = zns->chnls_per_zone;
-    uint64_t lpz = zns->luns_per_zone;
-    uint32_t ch_lo, lun_lo;
-
-    zns_zone_span(zns, zone_idx, &ch_lo, &lun_lo, blk);
-    if (zns->zone_order_lun) {
-        *lun = lun_lo + slot % lpz;
-        *ch = ch_lo + (slot / lpz) % cpz;
-    } else {
-        *ch = ch_lo + slot % cpz;
-        *lun = lun_lo + (slot / cpz) % lpz;
-    }
+    zns_math_zone_die(zone_idx, slot, zns->num_ch, zns->num_lun,
+                      zns->chnls_per_zone, zns->luns_per_zone,
+                      zns->zone_order_lun, ch, lun, blk);
 }
 
 /*
@@ -745,7 +729,8 @@ static uint64_t zns_wc_flush(struct zns_ssd* zns, int wcidx, int type,uint64_t s
             /* new write */
             ppa = get_new_page(zns, zone_idx);
             ppa.g.pl = zns->plane_base ?
-                (p + zns->plane_base[zone_idx]) % zns->num_plane : p;
+                zns_math_plane_phys(p, zns->plane_base[zone_idx],
+                                    zns->num_plane) : p;
             prog = false;
             for (j = 0; j < flash_type && i < wc->used; j++) {
                 /* a block can end inside a wordline: go on to the next plane */
@@ -771,7 +756,8 @@ static uint64_t zns_wc_flush(struct zns_ssd* zns, int wcidx, int type,uint64_t s
                 }
                 /* Only programmed pages consume padding on eviction. */
                 if (subpage < spp) {
-                    uint64_t pad = (spp - subpage) * LOGICAL_PAGE_SIZE;
+                    uint64_t pad = zns_math_subpage_pad_bytes(
+                        subpage, spp, LOGICAL_PAGE_SIZE);
 
                     qatomic_set(&zns->padding_bytes,
                                 qatomic_read(&zns->padding_bytes) + pad);

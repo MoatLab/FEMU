@@ -899,12 +899,12 @@ static uint64_t *oc12_tl_lun_avail(void *opaque, const NandLoc *loc)
 {
     Oc12Ctrl *ln = ((FemuCtrl *)opaque)->oc12_ctrl;
 
-    return &ln->lun_avail[loc->ch * ln->num_lun + loc->lun];
+    return &ln->lun_avail[loc->ch * ln->num_lun + loc->lun].avail;
 }
 
 static uint64_t *oc12_tl_ch_avail(void *opaque, uint32_t ch)
 {
-    return &((FemuCtrl *)opaque)->oc12_ctrl->ch_avail[ch];
+    return &((FemuCtrl *)opaque)->oc12_ctrl->ch_avail[ch].avail;
 }
 
 static const NandTimelineOps oc12_timeline_ops = {
@@ -941,13 +941,26 @@ static bool oc12_media_init(FemuCtrl *n)
 {
     Oc12Ctrl *ln = n->oc12_ctrl;
     NandMediaConfig cfg = {0};
+    size_t nchips = (size_t)n->oc_params.num_ch * n->oc_params.num_lun;
 
     ln->num_lun = n->oc_params.num_lun;
+    ln->lun_avail = g_try_new0(OcTimelineSlot, nchips);
+    ln->ch_avail = g_try_new0(OcTimelineSlot, n->oc_params.num_ch);
+    if (!ln->lun_avail || !ln->ch_avail) {
+        g_clear_pointer(&ln->lun_avail, g_free);
+        g_clear_pointer(&ln->ch_avail, g_free);
+        return false;
+    }
     oc12_fill_timing(n, &cfg.timing);
     cfg.policy.use_flat_timing = false;
     cfg.flash_row = n->flash_type;
     cfg.timeline = &oc12_timeline_ops;
-    return oc_media_init(n, &ln->media, &cfg, n->oc_params.channel_timing);
+    if (!oc_media_init(n, &ln->media, &cfg, n->oc_params.channel_timing)) {
+        g_clear_pointer(&ln->lun_avail, g_free);
+        g_clear_pointer(&ln->ch_avail, g_free);
+        return false;
+    }
+    return true;
 }
 
 /* Vendor command 0xEE changed the times this mode charges. */
@@ -1221,6 +1234,8 @@ static void oc12_exit(FemuCtrl *n)
         g_free(ln->meta_buf);
         ln->meta_buf = NULL;
         oc_media_exit(n, &ln->media);
+        g_clear_pointer(&ln->lun_avail, g_free);
+        g_clear_pointer(&ln->ch_avail, g_free);
     }
     g_free(n->oc12_ctrl);
     n->oc12_ctrl = NULL;

@@ -37,12 +37,12 @@ bool oc_timing_geometry_ok(FemuCtrl *n, Error **errp)
 /* pollers time commands in parallel: one channel, bus and LUNs, at a time */
 void oc_channel_lock(void *opaque, const NandLoc *loc)
 {
-    pthread_spin_lock(&((FemuCtrl *)opaque)->chnl_locks[loc->ch]);
+    pthread_spin_lock(&((FemuCtrl *)opaque)->chnl_locks[loc->ch].lock);
 }
 
 void oc_channel_unlock(void *opaque, const NandLoc *loc)
 {
-    pthread_spin_unlock(&((FemuCtrl *)opaque)->chnl_locks[loc->ch]);
+    pthread_spin_unlock(&((FemuCtrl *)opaque)->chnl_locks[loc->ch].lock);
 }
 
 void oc_charge_media(void *opaque, uint64_t bytes)
@@ -67,14 +67,20 @@ bool oc_media_init(FemuCtrl *n, NandMedia *m, NandMediaConfig *cfg, bool bus)
     }
     femu_nand_environment(n, m);
     if (bus) {
+        n->chnl_locks = g_try_new0(OcChLock, cfg->nchs);
+        if (!n->chnl_locks) {
+            nand_media_destroy(m);
+            return false;
+        }
         for (uint32_t i = 0; i < cfg->nchs; i++) {
-            int ret = pthread_spin_init(&n->chnl_locks[i],
+            int ret = pthread_spin_init(&n->chnl_locks[i].lock,
                                         PTHREAD_PROCESS_PRIVATE);
 
             if (ret) {
                 while (i) {
-                    pthread_spin_destroy(&n->chnl_locks[--i]);
+                    pthread_spin_destroy(&n->chnl_locks[--i].lock);
                 }
+                g_clear_pointer(&n->chnl_locks, g_free);
                 nand_media_destroy(m);
                 return false;
             }
@@ -87,8 +93,11 @@ bool oc_media_init(FemuCtrl *n, NandMedia *m, NandMediaConfig *cfg, bool bus)
 void oc_media_exit(FemuCtrl *n, NandMedia *m)
 {
     if (m->bus_res) {
-        for (uint32_t i = 0; i < m->cfg.nchs; i++) {
-            pthread_spin_destroy(&n->chnl_locks[i]);
+        if (n->chnl_locks) {
+            for (uint32_t i = 0; i < m->cfg.nchs; i++) {
+                pthread_spin_destroy(&n->chnl_locks[i].lock);
+            }
+            g_clear_pointer(&n->chnl_locks, g_free);
         }
         femu_mem_release(&n->mem, FEMU_MEM_MEDIA, nand_media_bytes(m));
     }

@@ -595,18 +595,34 @@ void bb_coordinated_idle(FemuCtrl *n)
           ssd->lm.free_line_cnt < ssd->sp.gc_idle_lines);
     drain = !hold && n->buffer_bg && ssd_buffer_bg_wants(ssd);
     fold = !hold && n->tier_idle && ftl_tier_idle_due(ssd, now);
-    if ((gc || drain || fold) && ssd->buffer_bg_fence <= now &&
-        ssd_media_last_end(ssd) <= now) {
-        if (gc && ssd->lm.free_line_cnt <= ssd->sp.gc_thres_lines_high) {
-            bb_run_gc_idle_step(ssd, now);
-        } else if (drain) {
-            ssd_buffer_bg_step(ssd, now);
-        } else if (fold && (!gc || ssd->idle_fold_turn)) {
-            ftl_tier_idle_step(ssd, now);
-            ssd->idle_fold_turn = false;
-        } else if (gc) {
-            bb_run_gc_idle_step(ssd, now);
-            ssd->idle_fold_turn = true;
+    if (gc || drain || fold) {
+        bool ready = now >= ssd->idle_next_ns;
+
+        if (ready && ssd->buffer_bg_fence > now) {
+            ssd->idle_next_ns = ssd->buffer_bg_fence;
+            ready = false;
+        }
+        if (ready) {
+            uint64_t end = ssd_media_last_end(ssd);
+
+            if (end > now) {
+                ssd->idle_next_ns = end;
+                ready = false;
+            }
+        }
+        if (ready) {
+            ssd->idle_next_ns = 0;
+            if (gc && ssd->lm.free_line_cnt <= ssd->sp.gc_thres_lines_high) {
+                bb_run_gc_idle_step(ssd, now);
+            } else if (drain) {
+                ssd_buffer_bg_step(ssd, now);
+            } else if (fold && (!gc || ssd->idle_fold_turn)) {
+                ftl_tier_idle_step(ssd, now);
+                ssd->idle_fold_turn = false;
+            } else if (gc) {
+                bb_run_gc_idle_step(ssd, now);
+                ssd->idle_fold_turn = true;
+            }
         }
     }
     if (unlikely(n->plm)) {

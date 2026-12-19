@@ -9102,6 +9102,7 @@ static void femu_instance_init(Object *obj)
     object_property_add_bool(obj, "simulate-power-loss", NULL,
                              femu_simulate_power_loss);
     femu_plp_add_props(obj);
+    femu_iotrace_add_props(obj);
     object_property_add_str(obj, "die-slow", femu_die_slow_get,
                             femu_die_slow_set);
     nvme_ana_add_props(obj);

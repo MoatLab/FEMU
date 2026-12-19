@@ -771,7 +771,9 @@ static uint64_t ssd_advance_one(struct ssd *ssd, struct ppa *ppa,
                  ncmd->type == GC_IO   ? NAND_ORIGIN_GC :
                  ncmd->type == TP_IO   ? NAND_ORIGIN_TP :
                  ncmd->type == MAP_IO  ? NAND_ORIGIN_MAP : NAND_ORIGIN_OTHER;
-    if (ssd->wc_on) {
+    if (unlikely(ssd->precon_fast)) {
+        c = (NandOpCompletion) { .done_ns = stime, .latency_ns = 0 };
+    } else if (ssd->wc_on) {
         NandOpCause w;
 
         c = nand_media_op_cause(&ssd->media, &loc, op, stime, &w);
@@ -1017,6 +1019,9 @@ uint64_t ssd_advance_status_multiplane(struct ssd *ssd, struct ppa *ppas,
     ssd->media_ops[op]++;
     qatomic_set(&ssd->media_plane_ops[op],
                 qatomic_read(&ssd->media_plane_ops[op]) + nppas);
+    if (unlikely(ssd->precon_fast)) {
+        return 0;
+    }
     lat = nand_media_multiplane(&ssd->media, locs, nppas, op,
                                 stime).latency_ns;
     /* the planes of one multi-plane command share one LUN */

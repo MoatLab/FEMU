@@ -905,12 +905,67 @@ static void tap_ok(const char *name)
     printf("ok %d - %s\n", tap_step, name);
 }
 
+static bool rehash_count_evict(void *opaque, FemuCxlEntry *e)
+{
+    uint32_t *evicted = opaque;
+
+    (void)e;
+    (*evicted)++;
+    return true;
+}
+
+static void rehash_preserve(void)
+{
+    FemuCxlCache c;
+    FemuCxlEntry *e;
+    uint32_t evicted = 0;
+
+    /* Adaptive policy: preserve pinned + hot + cold entries on reshape */
+    femu_cxl_cache_init(&c, 8, 2, FEMU_CXL_ADAPTIVE);
+    c.split = 4;
+    for (uint64_t lpn = 0; lpn < 8; lpn++) {
+        e = femu_cxl_cache_insert(&c, lpn, NULL, NULL);
+        g_assert_nonnull(e);
+    }
+    /* Promote lpn 0 and 4 into main (hot), pin lpn 1 */
+    g_assert_nonnull(femu_cxl_cache_find(&c, 0));
+    g_assert_nonnull(femu_cxl_cache_find(&c, 4));
+    e = femu_cxl_cache_find(&c, 1);
+    g_assert_nonnull(e);
+    femu_cxl_cache_pin(&c, e);
+
+    /* Reject invalid geometry and in-flight writeback */
+    g_assert_false(femu_cxl_cache_rehash(&c, 8, 3, NULL, NULL));
+    e->writeback = true;
+    g_assert_false(femu_cxl_cache_rehash(&c, 8, 4, NULL, NULL));
+    e->writeback = false;
+
+    /* Reshape 8 pages / 2 ways -> 8 pages / 4 ways: 0 evictions */
+    g_assert_true(femu_cxl_cache_rehash(&c, 8, 4, rehash_count_evict,
+                                        &evicted));
+    g_assert_cmpuint(evicted, ==, 0);
+    g_assert_cmpuint(g_hash_table_size(c.entries), ==, 8);
+    for (uint64_t lpn = 0; lpn < 8; lpn++) {
+        g_assert_nonnull(femu_cxl_cache_find(&c, lpn));
+    }
+
+    /* Ensure lpn 0 is hot, then shrink to 4 pages / 2 ways: pin + hot stay */
+    g_assert_nonnull(femu_cxl_cache_find(&c, 0));
+    g_assert_true(femu_cxl_cache_rehash(&c, 4, 2, rehash_count_evict,
+                                        &evicted));
+    g_assert_cmpuint(evicted, ==, 4);
+    g_assert_cmpuint(g_hash_table_size(c.entries), ==, 4);
+    g_assert_nonnull(femu_cxl_cache_find(&c, 1));
+    g_assert_nonnull(femu_cxl_cache_find(&c, 0));
+    femu_cxl_cache_destroy(&c);
+}
+
 int main(void)
 {
     FemuCxlPolicy policy;
     unsigned ways;
 
-    puts("1..18");
+    puts("1..19");
     direct_ratios();
     tap_ok("direct-ratios");
     fully_associative();
@@ -963,6 +1018,8 @@ int main(void)
     tap_ok("rebuild");
     fully_associative_pinned();
     tap_ok("fully-associative-pinned");
-    g_assert_cmpint(tap_step, ==, 18);
+    rehash_preserve();
+    tap_ok("rehash-preserve");
+    g_assert_cmpint(tap_step, ==, 19);
     return 0;
 }

@@ -8675,6 +8675,7 @@ static void femu_register_nodes(void)
                  &(QOSGraphTestOptions) {
         .edge.extra_device_opts = "nvme_spec_profile=2.4"
     });
+    qos_add_test("io-trace-live", "femu", femu_test_io_trace_live, NULL);
     qos_add_test("pi-verify-16", "femu", femu_test_pi_verify,
                  &(QOSGraphTestOptions) {
         .arg = GUINT_TO_POINTER(16),

@@ -275,8 +275,10 @@ static bool ssd_precon_ns(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
     tenth = MAX(total / 10, 1);
     /* qtest control: the background collection pass does not run */
     ssd->precon_break = n->test_precon_break != 0;
+    ssd->precon_fast = true;
     while (precon_plan_next(&plan, &lpn)) {
         if (!precon_submit(n, ns, req, NVME_CMD_WRITE, lpn * lbas, lbas)) {
+            ssd->precon_fast = false;
             error_setg(errp, "precon_fill_pct: namespace %u: the write of "
                        "page %" PRIu64 " failed with status 0x%x", ns->id,
                        lpn, req->status);
@@ -289,6 +291,7 @@ static bool ssd_precon_ns(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
          */
         if (plan.done % PRECON_IDLE_EVERY == 0) {
             if (!ssd_precon_idle(ssd, errp)) {
+                ssd->precon_fast = false;
                 return false;
             }
         }
@@ -300,10 +303,12 @@ static bool ssd_precon_ns(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
     /* what the buffer holds goes to the media, as after a host Flush */
     if (ssd->write_buffer_cnt &&
         !precon_submit(n, ns, req, NVME_CMD_FLUSH, 0, 0)) {
+        ssd->precon_fast = false;
         error_setg(errp, "precon_fill_pct: namespace %u: the final Flush "
                    "failed with status 0x%x", ns->id, req->status);
         return false;
     }
+    ssd->precon_fast = false;
     ssd->precon_break = false;
     if (n->test_precon_break) {
         /* the control reads back how many passes it took out */

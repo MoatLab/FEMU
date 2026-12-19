@@ -28,7 +28,7 @@ own description allows. A message keeps its format directives (`%s`,
 ## `ana-state`
 
 - ana-state needs a realized controller with ana=on
-- ana-state takes "group:state", a group of an allocated namespace and a state 1 to 4
+- ana-state takes "group:state", a group of an allocated namespace and a state 1 to 4 or 15
 - ana-state: group %u is in Persistent Loss
 
 ## `atomic_write_lbas`
@@ -635,6 +635,10 @@ own description allows. A message keeps its format directives (`%s`,
 
 - vwc, intc, cqr and extended are single bits
 
+## `io-trace-active`
+
+- io-trace-active needs io_trace=FILE
+
 ## `io_causes`
 
 - FEMU: the host has no memory for the io_causes owner table
@@ -663,6 +667,9 @@ own description allows. A message keeps its format directives (`%s`,
 
 - events_log: '%s' is the events_file, or a persist_file, pel_file, io_trace or events_log of a device
 - femu-save-data: '%s' is a device's io_trace or events_log
+- io-trace-active needs io_trace=FILE
+- io_trace '%s' is closed or failed
+- io_trace '%s': flush failed
 - io_trace must not be empty
 - io_trace: '%s' is a persist_file, pel_file or io_trace of a device
 - io_trace: cannot write '%s'

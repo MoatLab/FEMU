@@ -1170,6 +1170,7 @@ enum NvmeStatusCodes {
     NVME_ANA_GROUP_INVALID      = 0x0124,
     NVME_ANA_PERSISTENT_LOSS    = 0x0301,   /* path related */
     NVME_ANA_INACCESSIBLE       = 0x0302,
+    NVME_ANA_CHANGE             = 0x0303,
     NVME_PROHIBIT_NOT_SUPPORTED = 0x0128,   /* Lockdown: not prohibitable */
     NVME_IOCS_NOT_SUPPORTED     = 0x0129,
     NVME_INVALID_FORMAT         = 0x010a,
@@ -2719,8 +2720,16 @@ typedef struct NvmeParams {
 } NvmeParams;
 
 /* do NOT go beyound 256 (uint8_t) */
-#define FEMU_MAX_NUM_CHNLS (32)
-#define FEMU_MAX_NUM_CHIPS (128)
+#define FEMU_MAX_NUM_CHNLS (256)
+#define FEMU_MAX_NUM_CHIPS (4096)
+
+typedef struct OcTimelineSlot {
+    uint64_t avail;
+} QEMU_ALIGNED(64) OcTimelineSlot;
+
+typedef struct OcChLock {
+    pthread_spinlock_t lock;
+} QEMU_ALIGNED(64) OcChLock;
 
 /*
  * qtest only: the opcode and modelled time of each OC 1.2 command, in the
@@ -3858,7 +3867,7 @@ typedef struct FemuCtrl {
     uint32_t        kv_max_keys;      /* KV: key limit (MNK), 0 = automatic */
 
     Oc12Ctrl  *oc12_ctrl;
-    pthread_spinlock_t chnl_locks[FEMU_MAX_NUM_CHNLS];
+    OcChLock *chnl_locks;
 
     /*
      * Open-Channel NAND times, indexed by page type, copied from the
@@ -4455,6 +4464,7 @@ bool femu_events_installed(FemuCtrl *n);
 struct FemuEventSched;
 struct FemuFsched;
 void femu_iotrace_abort(FemuCtrl *n);
+void femu_iotrace_add_props(Object *obj);
 void femu_persist_exit(FemuCtrl *n);
 void femu_persist_abort(FemuCtrl *n);
 bool femu_persist_checkpoint(FemuCtrl *n, const char *file, bool background,

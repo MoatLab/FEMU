@@ -1761,6 +1761,9 @@ static const FemuPropDesc femu_ctrl_runtime_descs[] = {
       "with plp=on: the hold-up energy now, 0 to 65534 percent; the next "
       "check (at enable and every C6h minutes) fails the protection below "
       "1, and a cut below 1 keeps nothing" },
+    { "io-trace-active",
+      "with io_trace=FILE: true captures completions; setting false pauses "
+      "capture and flushes buffered CSV lines to disk without unplugging" },
     { NULL, NULL }
 };
 

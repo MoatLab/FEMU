@@ -45,6 +45,7 @@ femu_unit_tests = {
                                   '../cxlssd/cca-ring.c'),
   'test-femu-checkpoint-chunks': files('unit/test-checkpoint-chunks.c',
                                        '../femu-checkpoint.c'),
+  'test-femu-zns-ftl-math': files('unit/test-zns-ftl-math.c'),
 }
 
 femu_unit_inc = include_directories('..', '../cxlssd')

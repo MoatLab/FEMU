@@ -138,6 +138,7 @@ typedef struct FemuCsdJob {
     void **saved_mr_addr;
     long long *saved_mr_len;
     uint64_t saved_bytes;
+    uint64_t chunk_bytes;
     FemuCsdArgs args;
     uint8_t *data;
     QTAILQ_ENTRY(FemuCsdJob) entry;

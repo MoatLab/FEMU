@@ -36,6 +36,9 @@ typedef struct ssd_gen {
     uint8_t *undo;
     uint8_t *lba_state;
     int64_t done;
+    uint32_t heap_pos;
+    struct ssd_gen *lpn_prev;       /* older generation of the same LPN */
+    struct ssd_gen *lpn_next;       /* newer generation of the same LPN */
     QTAILQ_ENTRY(ssd_gen) link;     /* all generations, in program order */
 } ssd_gen;
 
@@ -48,6 +51,10 @@ bool ssd_durable_init(struct ssd *ssd)
 {
     QTAILQ_INIT(&ssd->gens);
     ssd->nr_gens = 0;
+    ssd->gen_heap = NULL;
+    ssd->gen_heap_len = 0;
+    ssd->gen_heap_cap = 0;
+    ssd->gen_by_lpn = NULL;
     /* as many programs in flight as the buffer holds pages */
     ssd->gen_cap = MAX(ssd->sp.buffer_size, 1);
     ssd->gen_max = MAX(8 * ssd->gen_cap, 1024);
@@ -69,6 +76,10 @@ void ssd_durable_free(struct ssd *ssd)
     ssd_durable_drop_all(ssd);
     ssd_mem_hold(ssd, &ssd->mem_held.durable, FEMU_MEM_OTHER, 0);
     g_clear_pointer(&ssd->gen_slot, g_free);
+    g_clear_pointer(&ssd->gen_heap, g_free);
+    ssd->gen_heap_len = 0;
+    ssd->gen_heap_cap = 0;
+    g_clear_pointer(&ssd->gen_by_lpn, g_hash_table_destroy);
 }
 
 /*
@@ -117,8 +128,105 @@ void ssd_durable_slot_used(struct ssd *ssd, int64_t done)
     }
 }
 
+static void ssd_gen_heap_sift_up(struct ssd *ssd, uint32_t i)
+{
+    ssd_gen **h = ssd->gen_heap;
+    ssd_gen *g = h[i];
+
+    while (i > 0) {
+        uint32_t p = (i - 1) / 2;
+
+        if (h[p]->done <= g->done) {
+            break;
+        }
+        h[i] = h[p];
+        h[i]->heap_pos = i;
+        i = p;
+    }
+    h[i] = g;
+    g->heap_pos = i;
+}
+
+static void ssd_gen_heap_sift_down(struct ssd *ssd, uint32_t i)
+{
+    ssd_gen **h = ssd->gen_heap;
+    uint32_t n = ssd->gen_heap_len;
+    ssd_gen *g = h[i];
+
+    for (;;) {
+        uint32_t l = 2 * i + 1;
+        uint32_t m = i;
+
+        if (l < n && h[l]->done < g->done) {
+            m = l;
+        }
+        if (l + 1 < n && h[l + 1]->done < (m == i ? g->done : h[m]->done)) {
+            m = l + 1;
+        }
+        if (m == i) {
+            break;
+        }
+        h[i] = h[m];
+        h[i]->heap_pos = i;
+        i = m;
+    }
+    h[i] = g;
+    g->heap_pos = i;
+}
+
+static void ssd_gen_heap_push(struct ssd *ssd, ssd_gen *g)
+{
+    if (ssd->gen_heap_len == ssd->gen_heap_cap) {
+        uint32_t cap = ssd->gen_heap_cap ? ssd->gen_heap_cap * 2 : 64;
+
+        ssd->gen_heap = g_renew(ssd_gen *, ssd->gen_heap, cap);
+        ssd->gen_heap_cap = cap;
+    }
+    ssd->gen_heap[ssd->gen_heap_len] = g;
+    g->heap_pos = ssd->gen_heap_len++;
+    ssd_gen_heap_sift_up(ssd, g->heap_pos);
+    ssd->gen_first = ssd->gen_heap[0]->done;
+}
+
+static void ssd_gen_heap_remove(struct ssd *ssd, ssd_gen *g)
+{
+    uint32_t pos = g->heap_pos;
+    uint32_t last = --ssd->gen_heap_len;
+
+    if (pos != last) {
+        ssd_gen *moved = ssd->gen_heap[last];
+
+        ssd->gen_heap[pos] = moved;
+        moved->heap_pos = pos;
+        if (pos > 0 && moved->done < ssd->gen_heap[(pos - 1) / 2]->done) {
+            ssd_gen_heap_sift_up(ssd, pos);
+        } else {
+            ssd_gen_heap_sift_down(ssd, pos);
+        }
+    }
+    ssd->gen_first = ssd->gen_heap_len ? ssd->gen_heap[0]->done : INT64_MAX;
+}
+
 static void ssd_gen_free(struct ssd *ssd, ssd_gen *g)
 {
+    if (!g->lpn_next) {
+        if (ssd->gen_by_lpn) {
+            g_hash_table_remove(ssd->gen_by_lpn, &g->lpn);
+        }
+        if (g->lpn_prev) {
+            g->lpn_prev->lpn_next = NULL;
+            if (ssd->gen_by_lpn) {
+                g_hash_table_insert(ssd->gen_by_lpn, &g->lpn_prev->lpn,
+                                    g->lpn_prev);
+            }
+        }
+    } else {
+        g->lpn_next->lpn_prev = g->lpn_prev;
+        if (g->lpn_prev) {
+            g->lpn_prev->lpn_next = g->lpn_next;
+        }
+    }
+    ssd_gen_heap_remove(ssd, g);
     QTAILQ_REMOVE(&ssd->gens, g, link);
     g_free(g->undo);
     g_free(g->lba_state);
@@ -138,49 +246,25 @@ void ssd_durable_drop_all(struct ssd *ssd)
 
 /*
  * Drop the generations whose program ended by @now, each with every older
- * generation of its LPN. The list is in program order: the first pass
- * finds, for each LPN, the position of its newest ended generation; the
- * second drops every generation of that LPN up to that position.
+ * generation of its LPN. The min-heap pops ended generations in O(log N)
+ * without temporary allocations, and each popped entry walks its per-LPN
+ * predecessor chain in O(1) per older generation.
  */
 void ssd_durable_retire(struct ssd *ssd, int64_t now)
 {
-    GHashTable *last;
-    uint64_t pos = 0;
-    ssd_gen *g;
-    ssd_gen *next;
-
     /* the idle pass calls this often: nothing to do costs nothing */
-    if (QTAILQ_EMPTY(&ssd->gens) || now < ssd->gen_first) {
+    if (!ssd->gen_heap_len || now < ssd->gen_first) {
         return;
     }
-    last = g_hash_table_new_full(g_int64_hash, g_int64_equal, NULL, g_free);
+    while (ssd->gen_heap_len && ssd->gen_heap[0]->done <= now) {
+        ssd_gen *g = ssd->gen_heap[0];
 
-    QTAILQ_FOREACH(g, &ssd->gens, link) {
-        pos++;
-        if (g->done <= now) {
-            uint64_t *p = g_new(uint64_t, 1);
+        while (g) {
+            ssd_gen *older = g->lpn_prev;
 
-            *p = pos;
-            g_hash_table_replace(last, &g->lpn, p);
-        }
-    }
-    pos = 0;
-    QTAILQ_FOREACH_SAFE(g, &ssd->gens, link, next) {
-        uint64_t *p = g_hash_table_lookup(last, &g->lpn);
-
-        pos++;
-        if (p && pos <= *p) {
-            /* the key points into a generation; drop the entry first */
-            if (pos == *p) {
-                g_hash_table_remove(last, &g->lpn);
-            }
             ssd_gen_free(ssd, g);
+            g = older;
         }
-    }
-    g_hash_table_destroy(last);
-    ssd->gen_first = INT64_MAX;
-    QTAILQ_FOREACH(g, &ssd->gens, link) {
-        ssd->gen_first = MIN(ssd->gen_first, g->done);
     }
 }
 
@@ -219,15 +303,57 @@ void ssd_durable_push(struct ssd *ssd, NvmeNamespace *ns, uint64_t lpn,
                       uint8_t *undo, uint8_t *state, int64_t done)
 {
     ssd_gen *g = g_new0(ssd_gen, 1);
+    ssd_gen *prev;
 
     g->lpn = lpn;
     g->ns = ns;
     g->undo = undo;
     g->lba_state = state;
     g->done = done;
+    if (!ssd->gen_by_lpn) {
+        ssd->gen_by_lpn = g_hash_table_new(g_int64_hash, g_int64_equal);
+    }
+    prev = g_hash_table_lookup(ssd->gen_by_lpn, &g->lpn);
+    if (prev) {
+        prev->lpn_next = g;
+        g->lpn_prev = prev;
+    }
+    g_hash_table_replace(ssd->gen_by_lpn, &g->lpn, g);
     QTAILQ_INSERT_TAIL(&ssd->gens, g, link);
     ssd->nr_gens++;
-    ssd->gen_first = MIN(ssd->gen_first, done);
+    ssd_gen_heap_push(ssd, g);
+}
+
+static void ssd_gen_patch_one(struct ssd *ssd, NvmeNamespace *ns, ssd_gen *g,
+                              uint64_t slba, uint32_t nlb, int how,
+                              uint32_t page_size, uint8_t shift)
+{
+    uint64_t offset = g->lpn * page_size - ssd_ns_byte_base(ssd, ns);
+    uint64_t first = offset >> shift;
+    uint64_t count = page_size >> shift;
+    uint64_t lo = MAX(first, slba);
+    uint64_t hi = MIN(first + count, slba + nlb);
+
+    if (g->ns != ns || lo >= hi) {
+        return;
+    }
+    for (uint64_t lba = lo; lba < hi; lba++) {
+        uint64_t i = lba - first;
+
+        switch (how) {
+        case FEMU_DURABLE_DEALLOC:
+            memset(g->undo + (i << shift), 0, 1u << shift);
+            g->lba_state[i] &= ~1;
+            break;
+        case FEMU_DURABLE_ZEROES_DEAC:
+            memset(g->undo + (i << shift), 0, 1u << shift);
+            g->lba_state[i] = 0;
+            break;
+        case FEMU_DURABLE_UNCOR:
+            g->lba_state[i] |= 3;
+            break;
+        }
+    }
 }
 
 /*
@@ -242,39 +368,30 @@ void bbssd_durable_patch(NvmeNamespace *ns, uint64_t slba, uint32_t nlb,
     struct ssd *ssd = ns->ssd;
     uint32_t page_size;
     uint8_t shift = ns->lbaf.lbads;
+    uint64_t base;
+    uint64_t start_lpn;
+    uint64_t end_lpn;
     ssd_gen *g;
 
-    if (!ssd || !ssd_durable_on(ssd)) {
+    if (!ssd || !ssd_durable_on(ssd) || !ssd->nr_gens || !nlb) {
         return;
     }
     page_size = ssd_page_size(ssd);
-    QTAILQ_FOREACH(g, &ssd->gens, link) {
-        uint64_t offset = g->lpn * page_size - ssd_ns_byte_base(ssd, ns);
-        uint64_t first = offset >> shift;
-        uint64_t count = page_size >> shift;
-        uint64_t lo = MAX(first, slba);
-        uint64_t hi = MIN(first + count, slba + nlb);
-
-        if (g->ns != ns || lo >= hi) {
-            continue;
-        }
-        for (uint64_t lba = lo; lba < hi; lba++) {
-            uint64_t i = lba - first;
-
-            switch (how) {
-            case FEMU_DURABLE_DEALLOC:
-                memset(g->undo + (i << shift), 0, 1u << shift);
-                g->lba_state[i] &= ~1;
-                break;
-            case FEMU_DURABLE_ZEROES_DEAC:
-                memset(g->undo + (i << shift), 0, 1u << shift);
-                g->lba_state[i] = 0;
-                break;
-            case FEMU_DURABLE_UNCOR:
-                g->lba_state[i] |= 3;
-                break;
+    base = ssd_ns_byte_base(ssd, ns);
+    start_lpn = (base + (slba << shift)) / page_size;
+    end_lpn = (base + ((slba + nlb - 1) << shift)) / page_size;
+    if (ssd->gen_by_lpn && end_lpn - start_lpn + 1 < ssd->nr_gens) {
+        for (uint64_t lpn = start_lpn; lpn <= end_lpn; lpn++) {
+            for (g = g_hash_table_lookup(ssd->gen_by_lpn, &lpn); g;
+                 g = g->lpn_prev) {
+                ssd_gen_patch_one(ssd, ns, g, slba, nlb, how,
+                                  page_size, shift);
             }
         }
+        return;
+    }
+    QTAILQ_FOREACH(g, &ssd->gens, link) {
+        ssd_gen_patch_one(ssd, ns, g, slba, nlb, how, page_size, shift);
     }
 }
 
@@ -367,17 +484,13 @@ bool ssd_durable_cut(struct ssd *ssd, int64_t c)
 void ssd_durable_counts(struct ssd *ssd, uint64_t *lpns, uint64_t *gens,
                         uint64_t *ended)
 {
-    GHashTable *seen = g_hash_table_new(g_int64_hash, g_int64_equal);
     int64_t now = ssd_now(ssd);
     ssd_gen *g;
 
-    *gens = 0;
+    *gens = ssd->nr_gens;
     *ended = 0;
     QTAILQ_FOREACH(g, &ssd->gens, link) {
-        g_hash_table_add(seen, &g->lpn);
-        (*gens)++;
         *ended += g->done <= now;
     }
-    *lpns = g_hash_table_size(seen);
-    g_hash_table_destroy(seen);
+    *lpns = ssd->gen_by_lpn ? g_hash_table_size(ssd->gen_by_lpn) : 0;
 }

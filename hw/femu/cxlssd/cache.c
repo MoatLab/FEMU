@@ -825,3 +825,107 @@ bool femu_cxl_cache_rebuild(FemuCxlCache *c, uint32_t pages, uint32_t ways)
     c->generation++;
     return true;
 }
+
+/*
+ * Non-destructive live geometry resize: re-index pinned, hot (main), and cold
+ * (small) entries into a new (@pages, @ways) set layout without flushing the
+ * whole cache. Overflow unpinned entries in a narrower target set are evicted
+ * cold-first via @evict. Returns false without modifying @c if the geometry is
+ * invalid, pins do not fit, or any entry has an in-flight write-back.
+ */
+bool femu_cxl_cache_rehash(FemuCxlCache *c, uint32_t pages, uint32_t ways,
+                           FemuCxlEvict evict, void *opaque)
+{
+    GQueue pins = G_QUEUE_INIT;
+    GQueue hot = G_QUEUE_INIT;
+    GQueue cold = G_QUEUE_INIT;
+    GHashTableIter it;
+    gpointer val;
+    GList *link;
+
+    if (!pages || !ways || ways > pages || pages % ways ||
+        !femu_cxl_cache_pins_fit(c, pages, ways)) {
+        return false;
+    }
+    g_hash_table_iter_init(&it, c->entries);
+    while (g_hash_table_iter_next(&it, NULL, &val)) {
+        FemuCxlEntry *e = val;
+
+        if (e->writeback) {
+            return false;
+        }
+    }
+
+    g_hash_table_remove_all(c->ghosts);
+    for (uint32_t i = 0; i < c->nsets; i++) {
+        FemuCxlSet *old = &c->sets[i];
+
+        g_queue_clear(&old->ghost);
+        while ((link = g_queue_pop_head_link(&old->pinned))) {
+            g_queue_push_tail_link(&pins, link);
+        }
+        while (old->main.head) {
+            FemuCxlEntry *e = old->main.head->data;
+
+            entry_detach(c, old, e);
+            g_queue_push_tail_link(&hot, &e->link);
+        }
+        while (old->small.head) {
+            FemuCxlEntry *e = old->small.head->data;
+
+            entry_detach(c, old, e);
+            g_queue_push_tail_link(&cold, &e->link);
+        }
+    }
+
+    g_free(c->sets);
+    c->ways = ways;
+    c->nsets = pages / ways;
+    c->sets = g_new0(FemuCxlSet, c->nsets);
+
+    while ((link = g_queue_pop_head_link(&pins))) {
+        FemuCxlEntry *e = link->data;
+        FemuCxlSet *set = femu_cxl_cache_set(c, e->lpn);
+
+        e->freq = c->policy == FEMU_CXL_CLOCK;
+        e->der_hits = 0;
+        e->der_displaced = false;
+        e->der_ahead = false;
+        entry_attach(c, set, e, FEMU_CXL_PINNED);
+    }
+
+    for (int pass = 0; pass < 2; pass++) {
+        GQueue *src = pass == 0 ? &hot : &cold;
+
+        while ((link = g_queue_pop_head_link(src))) {
+            FemuCxlEntry *e = link->data;
+            FemuCxlSet *set = femu_cxl_cache_set(c, e->lpn);
+            FemuCxlQueue target = pass == 0 ? FEMU_CXL_MAIN : FEMU_CXL_SMALL;
+            uint32_t occ = set->pinned.length + set->main.length +
+                           set->small.length;
+
+            if (occ >= c->ways) {
+                if (evict) {
+                    evict(opaque, e);
+                }
+                c->evictions++;
+                g_hash_table_remove(c->entries, &e->lpn);
+                continue;
+            }
+            if (target == FEMU_CXL_MAIN && c->policy == FEMU_CXL_ADAPTIVE) {
+                uint32_t unpinned = c->ways - set->pinned.length;
+                uint32_t hot_cap = unpinned == 1 ? 1 : unpinned / 2;
+
+                if (set->main.length >= hot_cap) {
+                    target = FEMU_CXL_SMALL;
+                }
+            }
+            e->der_hits = 0;
+            e->der_displaced = false;
+            e->der_ahead = false;
+            entry_attach(c, set, e, target);
+        }
+    }
+    c->generation++;
+    return true;
+}

@@ -70,16 +70,46 @@ static void cmt_install(struct ssd *ssd, uint32_t victim, uint64_t tp,
     ssd->cmt.recent = victim;
 }
 
-/* Pick a victim slot by CLOCK (second chance) and return its index. */
+/*
+ * Pick a victim slot by clean-preferring CLOCK (CFLRU window): within a
+ * bounded scan window prefer an empty slot or an unreferenced clean TP so
+ * mixed read/write traffic avoids unnecessary TP flash write-backs. If no
+ * clean victim is found in the window, evict the first unreferenced dirty
+ * slot encountered or fall back to standard CLOCK.
+ */
 static uint32_t cmt_clock_evict(struct ssd *ssd)
 {
-    for (;;) {
+    uint32_t cap = ssd->cmt.capacity;
+    uint32_t window = MIN(cap, 16);
+    int64_t first_dirty = -1;
+
+    for (uint32_t scanned = 0; scanned < window; scanned++) {
         uint32_t s = ssd->cmt.hand;
-        ssd->cmt.hand = cache_next(s, ssd->cmt.capacity);
+
+        ssd->cmt.hand = cache_next(s, cap);
         if (!ssd->cmt.slots[s].valid) {
             return s;
         }
         if (!ssd->cmt.slots[s].ref) {
+            if (!ssd->cmt.slots[s].dirty) {
+                return s;
+            }
+            if (first_dirty < 0) {
+                first_dirty = s;
+            }
+        } else {
+            ssd->cmt.slots[s].ref = false;
+        }
+    }
+    if (first_dirty >= 0) {
+        ssd->cmt.hand = cache_next((uint32_t)first_dirty, cap);
+        return (uint32_t)first_dirty;
+    }
+    for (;;) {
+        uint32_t s = ssd->cmt.hand;
+
+        ssd->cmt.hand = cache_next(s, cap);
+        if (!ssd->cmt.slots[s].valid || !ssd->cmt.slots[s].ref) {
             return s;
         }
         ssd->cmt.slots[s].ref = false;

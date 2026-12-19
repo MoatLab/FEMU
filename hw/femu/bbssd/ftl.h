@@ -841,6 +841,10 @@ struct ssd {
         uint32_t evict_policy; /* 0 = CLOCK, 1 = random, 2 = LRU, 3 = 2Q */
         uint64_t rand_state; /* LCG state for reproducible random eviction */
         int32_t oldest[2];   /* probationary and protected ring heads */
+        uint32_t target_prot;/* adaptive protected target for policy 3 */
+        uint64_t ghost[2][64]; /* B1/B2 recently evicted LPNs (policy 3) */
+        uint8_t ghost_valid[2][64];
+        uint8_t ghost_head[2];
         uint64_t hit_lat;    /* DRAM read-hit latency (ns) */
         uint64_t hits;
         uint64_t misses;
@@ -1042,6 +1046,10 @@ struct ssd {
     uint32_t gen_max;
     int64_t *gen_slot;
     int64_t gen_first;
+    struct ssd_gen **gen_heap;
+    uint32_t gen_heap_len;
+    uint32_t gen_heap_cap;
+    GHashTable *gen_by_lpn;
     uint64_t durable_waits;
     int64_t last_prog_done;
     /*
@@ -1161,7 +1169,9 @@ struct ssd {
     struct ssd_precon precon;
     /* qtest control of preconditioning: background collection is off */
     bool precon_break;
-    uint64_t precon_skipped;    /* background passes it took out */
+    bool precon_fast;
+    uint64_t precon_skipped;
+    uint64_t idle_next_ns;    /* background passes it took out */
 
     FemuCtrl *n;
     NvmeNamespace *ns;  /* the namespace whose blocks this FTL maps */

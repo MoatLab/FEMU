@@ -616,6 +616,11 @@
     "kind": "static",
     "type": "uint8"
    },
+   "io-trace-active": {
+    "default": null,
+    "kind": "runtime",
+    "type": "bool"
+   },
    "io_causes": {
     "default": false,
     "kind": "static",
@@ -990,6 +995,11 @@
     "default": false,
     "kind": "static",
     "type": "bool"
+   },
+   "nvme_spec_profile": {
+    "default": null,
+    "kind": "static",
+    "type": "str"
    },
    "oacs": {
     "default": 2,

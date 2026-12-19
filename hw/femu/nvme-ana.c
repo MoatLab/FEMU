@@ -21,6 +21,7 @@
 
 #define ANA_OPTIMIZED       1
 #define ANA_PERSISTENT_LOSS 4
+#define ANA_CHANGE          0x0f
 
 QEMU_BUILD_BUG_ON(offsetof(NvmeIdNs, anagrpid) != 92);
 QEMU_BUILD_BUG_ON(offsetof(NvmeIdCtrl, anatt) != 342);
@@ -52,7 +53,7 @@ void nvme_ana_id(FemuCtrl *n, NvmeIdCtrl *id)
     }
     id->cmic |= 1 << 3;
     id->anatt = 10;
-    id->anacap = 0x0f;          /* Optimized to Persistent Loss */
+    id->anacap = 0x1f;          /* Optimized to Persistent Loss + ANA Change */
     id->anagrpmax = cpu_to_le32(n->namespace_limit);
     id->nanagrpid = cpu_to_le32(n->namespace_limit);
     id->oaes |= cpu_to_le32(NVME_AEC_ANA_CHANGE);
@@ -74,6 +75,8 @@ uint16_t nvme_ana_io_check(FemuCtrl *n, NvmeNamespace *ns)
         return NVME_ANA_INACCESSIBLE;
     case ANA_PERSISTENT_LOSS:
         return NVME_ANA_PERSISTENT_LOSS;
+    case ANA_CHANGE:
+        return NVME_ANA_CHANGE;
     default:
         return NVME_SUCCESS;
     }
@@ -168,10 +171,11 @@ static void nvme_ana_state_set(Object *obj, const char *value, Error **errp)
         return;
     }
     if (sscanf(value, "%u:%u", &g, &s) != 2 || !g ||
-        g > n->namespace_limit || s < ANA_OPTIMIZED ||
-        s > ANA_PERSISTENT_LOSS || !nvme_ns_allocated(n, g)) {
+        g > n->namespace_limit ||
+        ((s < ANA_OPTIMIZED || s > ANA_PERSISTENT_LOSS) && s != ANA_CHANGE) ||
+        !nvme_ns_allocated(n, g)) {
         error_setg(errp, "ana-state takes \"group:state\", a group of an "
-                   "allocated namespace and a state 1 to 4");
+                   "allocated namespace and a state 1 to 4 or 15");
         return;
     }
     if (qatomic_read(&n->ana_state[g - 1]) == s) {

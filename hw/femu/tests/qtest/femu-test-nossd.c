@@ -3954,6 +3954,84 @@ void femu_test_nvme_spec_24(void *obj, void *data, QGuestAllocator *alloc)
     guest_free(alloc, buf);
 }
 
+static int femu_count_lines(const char *path)
+{
+    g_autofree char *text = NULL;
+    int n = 0;
+
+    g_assert_true(g_file_get_contents(path, &text, NULL, NULL));
+    for (const char *p = text; *p; p++) {
+        if (*p == '\n') {
+            n++;
+        }
+    }
+    return n;
+}
+
+/* Live QMP io-trace-active pause/flush/resume without unplugging. */
+void femu_test_io_trace_live(void *obj, void *data, QGuestAllocator *alloc)
+{
+    QFemu *femu = obj;
+    QTestState *qts = femu->dev.bus->qts;
+    FemuCtrlState c = { 0 };
+    uint64_t buf = guest_alloc(alloc, 4096);
+    g_autofree char *dir = g_dir_make_tmp("femu-iotl-XXXXXX", NULL);
+    g_autofree char *path = g_build_filename(dir, "trace.csv", NULL);
+    g_autofree char *cmd = NULL;
+    QPCIDevice *dev;
+    QDict *rsp;
+
+    g_assert_nonnull(dir);
+    cmd = g_strdup_printf("{'execute':'device_add','arguments':{"
+                          "'driver':'femu','id':'iotl','addr':'5',"
+                          "'devsz_mb':4,'femu_mode':2,'io_trace':'%s'}}",
+                          path);
+    rsp = qtest_qmp(qts, "%p", qobject_from_json(cmd, NULL));
+    g_assert_true(qdict_haskey(rsp, "return"));
+    qobject_unref(rsp);
+
+    dev = qpci_device_find(femu->dev.bus, QPCI_DEVFN(5, 0));
+    g_assert_nonnull(dev);
+    femu_enable(&c, dev, alloc);
+    femu_create_io_queues(&c);
+
+    g_assert_cmphex(femu_rw(&c, NVME_CMD_WRITE, 0, buf), ==, NVME_SUCCESS);
+    g_assert_cmphex(femu_rw(&c, NVME_CMD_WRITE, 8, buf), ==, NVME_SUCCESS);
+    /* Pausing flushes buffered lines immediately to disk. */
+    rsp = qtest_qmp(qts, "{'execute':'qom-set','arguments':{"
+                    "'path':'/machine/peripheral/iotl',"
+                    "'property':'io-trace-active','value':false}}");
+    g_assert_true(qdict_haskey(rsp, "return"));
+    qobject_unref(rsp);
+    g_assert_cmpint(femu_count_lines(path), ==, 3);
+
+    /* Commands while paused are not recorded. */
+    g_assert_cmphex(femu_rw(&c, NVME_CMD_WRITE, 16, buf), ==, NVME_SUCCESS);
+    g_assert_cmpint(femu_count_lines(path), ==, 3);
+
+    /* Resuming captures again, and pausing flushes the new line. */
+    rsp = qtest_qmp(qts, "{'execute':'qom-set','arguments':{"
+                    "'path':'/machine/peripheral/iotl',"
+                    "'property':'io-trace-active','value':true}}");
+    g_assert_true(qdict_haskey(rsp, "return"));
+    qobject_unref(rsp);
+    g_assert_cmphex(femu_rw(&c, NVME_CMD_READ, 0, buf), ==, NVME_SUCCESS);
+    rsp = qtest_qmp(qts, "{'execute':'qom-set','arguments':{"
+                    "'path':'/machine/peripheral/iotl',"
+                    "'property':'io-trace-active','value':false}}");
+    g_assert_true(qdict_haskey(rsp, "return"));
+    qobject_unref(rsp);
+    g_assert_cmpint(femu_count_lines(path), ==, 4);
+
+    femu_queue_free(&c, &c.io);
+    femu_disable(&c);
+    g_free(dev);
+    qpci_unplug_acpi_device_test(qts, "iotl", 5);
+    guest_free(alloc, buf);
+    unlink(path);
+    rmdir(dir);
+}
+
 void femu_test_ns_create_pi_validation(void *obj, void *data,
                                                QGuestAllocator *alloc)
 {

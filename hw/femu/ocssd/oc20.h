@@ -213,8 +213,8 @@ typedef struct Oc20Ctrl {
     Oc20Header blk_hdr;
     /* NAND timing: the shared media layer, one busy-until per parallel unit */
     NandMedia media;
-    uint64_t lun_avail[FEMU_MAX_NUM_CHIPS];
-    uint64_t ch_avail[FEMU_MAX_NUM_CHNLS];
+    OcTimelineSlot *lun_avail;
+    OcTimelineSlot *ch_avail;
     int num_lun;
 } Oc20Ctrl;
 

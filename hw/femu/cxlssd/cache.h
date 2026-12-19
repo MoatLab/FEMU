@@ -104,5 +104,7 @@ bool femu_cxl_cache_clean_pinned(FemuCxlCache *c, FemuCxlEvict wb,
                                  void *opaque);
 bool femu_cxl_cache_pins_fit(FemuCxlCache *c, uint32_t pages, uint32_t ways);
 bool femu_cxl_cache_rebuild(FemuCxlCache *c, uint32_t pages, uint32_t ways);
+bool femu_cxl_cache_rehash(FemuCxlCache *c, uint32_t pages, uint32_t ways,
+                           FemuCxlEvict evict, void *opaque);
 
 #endif

@@ -1263,6 +1263,9 @@ static void suspend_note(NandMedia *m, const NandLoc *loc, NandMediaOp op,
     if (op == NAND_MEDIA_READ) {
         st->rd_end = mx(st->rd_end, done);
     } else {
+        if (done >= st->pe_end) {
+            st->pe_is_erase = (op == NAND_MEDIA_ERASE);
+        }
         st->pe_end = mx(st->pe_end, done);
     }
 }
@@ -1499,6 +1502,10 @@ static bool suspend_read_start(NandMedia *m, const NandLoc *loc, uint64_t t,
         if (st->pe_end - t <= m->cfg.suspend_floor_ns) {
             return false;
         }
+        if (m->cfg.timing.min_susp_gap_ns > 0 && st->rd_end > 0 &&
+            t < st->rd_end + (uint64_t)m->cfg.timing.min_susp_gap_ns) {
+            return false;
+        }
         /* a new suspension: within the budget, it costs entry and resume */
         if (t >= st->budget_end) {
             st->nsusp = 0;      /* the suspended work ended: a new budget */
@@ -1508,8 +1515,19 @@ static bool suspend_read_start(NandMedia *m, const NandLoc *loc, uint64_t t,
             return false;
         }
         st->nsusp++;
-        *start = t + m->cfg.timing.tsusp_ns;
-        *shift = alat + m->cfg.timing.tsusp_ns + m->cfg.timing.tresume_ns;
+        {
+            int64_t tsusp = (st->pe_is_erase &&
+                             m->cfg.timing.tsusp_erase_ns > 0) ?
+                            m->cfg.timing.tsusp_erase_ns :
+                            m->cfg.timing.tsusp_ns;
+            int64_t tresume = (st->pe_is_erase &&
+                               m->cfg.timing.tresume_erase_ns > 0) ?
+                              m->cfg.timing.tresume_erase_ns :
+                              m->cfg.timing.tresume_ns;
+
+            *start = t + tsusp;
+            *shift = alat + tsusp + tresume;
+        }
     }
     st->pe_end += *shift;
     st->budget_end = st->pe_end;
@@ -1783,9 +1801,10 @@ static NandOpCompletion sca_op(NandMedia *m, const NandLoc *loc,
     a = hold ? array_contend_start(m, loc, stime) : stime;
     if (op == NAND_MEDIA_READ) {
         uint64_t out;
+        uint64_t s = array_contend_start(m, loc,
+                                         ca_book(m, ch, a, tm->rd_cmd_ns));
 
-        d = array_contend_start(m, loc, ca_book(m, ch, a, tm->rd_cmd_ns)) +
-            alat;
+        d = power_start(m, loc, s, op, 1) + alat;
         if (order) {
             end = ca_book(m, ch, d, tm->status_ns);
             out = end = sca_dout(m, ch, end, tm->dout_pre_ns,
@@ -1796,13 +1815,17 @@ static NandOpCompletion sca_op(NandMedia *m, const NandLoc *loc,
         }
         held = out;
     } else if (op == NAND_MEDIA_PROGRAM) {
-        d = array_contend_start(m, loc, sca_din(m, ch, a,
-                                                bus_xfer_ns(m, loc))) + alat;
+        uint64_t s = array_contend_start(m, loc, sca_din(m, ch, a,
+                                                         bus_xfer_ns(m, loc)));
+
+        d = power_start(m, loc, s, op, 1) + alat;
         end = order ? ca_book(m, ch, d, tm->status_ns) : d;
         held = end;
     } else {
-        d = array_contend_start(m, loc, ca_book(m, ch, a, tm->er_cmd_ns)) +
-            alat;
+        uint64_t s = array_contend_start(m, loc,
+                                         ca_book(m, ch, a, tm->er_cmd_ns));
+
+        d = power_start(m, loc, s, op, 1) + alat;
         end = ca_book(m, ch, d, tm->status_ns);
         held = end;
     }
@@ -1852,6 +1875,7 @@ static NandOpCompletion sca_multiplane(NandMedia *m, const NandLoc *locs,
     for (i = 0; i < nlocs; i++) {
         start = mx(start, array_contend_start(m, &locs[i], start));
     }
+    start = power_start(m, &locs[0], start, op, nlocs);
     alat = multiplane_lat(m, locs, nlocs, op, NULL);
     done = start + alat;
     t = done;
@@ -1924,10 +1948,11 @@ static NandOpCompletion onfi_op(NandMedia *m, const NandLoc *loc,
 
     if (op == NAND_MEDIA_READ) {
         uint64_t out;
+        uint64_t s = array_contend_start(m, loc,
+                                         bus_at(m, loc->ch, stime, pnow, a,
+                                                cmd_phase_ns(m, op)));
 
-        d = array_contend_start(m, loc,
-                                bus_at(m, loc->ch, stime, pnow, a,
-                                       cmd_phase_ns(m, op))) + alat;
+        d = power_start(m, loc, s, op, 1) + alat;
         if (order) {
             end = bus_later(m, loc->ch, pnow, d, tm->status_ns);
             out = end = bus_later(m, loc->ch, pnow, end, dout_ns(m, loc));
@@ -1938,6 +1963,7 @@ static NandOpCompletion onfi_op(NandMedia *m, const NandLoc *loc,
         held = out;
     } else if (op == NAND_MEDIA_PROGRAM) {
         uint64_t in;
+        uint64_t s;
 
         if (hold) {
             in = bus_at(m, loc->ch, stime, pnow, a,
@@ -1946,13 +1972,16 @@ static NandOpCompletion onfi_op(NandMedia *m, const NandLoc *loc,
             in = bus_now(m, loc->ch, pnow, a, cmd_phase_ns(m, op));
             in = bus_now(m, loc->ch, pnow, in, din_ns(m, loc));
         }
-        d = array_contend_start(m, loc, in) + alat;
+        s = array_contend_start(m, loc, in);
+        d = power_start(m, loc, s, op, 1) + alat;
         end = order ? bus_later(m, loc->ch, pnow, d, tm->status_ns) : d;
         held = end;
     } else {
-        d = array_contend_start(m, loc,
-                                bus_at(m, loc->ch, stime, pnow, a,
-                                       cmd_phase_ns(m, op))) + alat;
+        uint64_t s = array_contend_start(m, loc,
+                                         bus_at(m, loc->ch, stime, pnow, a,
+                                                cmd_phase_ns(m, op)));
+
+        d = power_start(m, loc, s, op, 1) + alat;
         end = bus_later(m, loc->ch, pnow, d, tm->status_ns);
         held = end;
     }
@@ -2184,6 +2213,7 @@ NandOpCompletion nand_media_op_cause(NandMedia *m, const NandLoc *loc,
             }
         }
         uint64_t s = array_contend_start(m, loc, t);
+        s = power_start(m, loc, s, op, 1);
         uint64_t done = s + alat;
         array_commit(m, loc, done);
         suspend_note(m, loc, op, done);
@@ -2194,6 +2224,7 @@ NandOpCompletion nand_media_op_cause(NandMedia *m, const NandLoc *loc,
         t = bus_now(m, loc->ch, stime, t, cmd_phase_ns(m, op));
         t = bus_now(m, loc->ch, stime, t, din_ns(m, loc));
         uint64_t s = array_contend_start(m, loc, t);
+        s = power_start(m, loc, s, op, 1);
         uint64_t done = s + alat;
         array_commit(m, loc, done);
         suspend_note(m, loc, op, done);
@@ -2202,6 +2233,7 @@ NandOpCompletion nand_media_op_cause(NandMedia *m, const NandLoc *loc,
     } else { /* erase */
         t = bus_now(m, loc->ch, stime, t, cmd_phase_ns(m, op));
         uint64_t s = array_contend_start(m, loc, t);
+        s = power_start(m, loc, s, op, 1);
         uint64_t done = s + alat;
         array_commit(m, loc, done);
         suspend_note(m, loc, op, done);
@@ -2261,6 +2293,7 @@ static NandOpCompletion onfi_multiplane(NandMedia *m, const NandLoc *locs,
     for (i = 0; i < nlocs; i++) {
         start = mx(start, array_contend_start(m, &locs[i], start));
     }
+    start = power_start(m, &locs[0], start, op, nlocs);
     alat = multiplane_lat(m, locs, nlocs, op, NULL);
     done = start + alat;
 

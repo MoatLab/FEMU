@@ -1971,6 +1971,25 @@ static void test_channel_power(void)
     check("cool interval", nand_media_op(&m, &a, NAND_MEDIA_READ, 0).done_ns,
           70000);
     nand_media_destroy(&m);
+
+    /* Staged channel bus also enforces channel_mw power admission */
+    memset(st, 0, sizeof(st));
+    bb_config(&cfg);
+    cfg.policy.channel_mode = NAND_CH_STAGED;
+    cfg.timing.cmd_addr_ns = 100;
+    cfg.timing.page_xfer_ns = 500;
+    cfg.timing.status_ns = 50;
+    cfg.channel_mw = 100;
+    cfg.die_energy_nj[NAND_MEDIA_READ] = 2000;
+    nand_media_init(&m, &cfg);
+    m.die_stat = st;
+    /* LUN 0: cmd [0,100), array [100,10100), dout+status [10100,10650) */
+    check("staged power first read",
+          nand_media_op(&m, &a, NAND_MEDIA_READ, 0).done_ns, 10650);
+    /* Power window holds channel_ready = 100 + 20000 = 20100; LUN 1 waits */
+    check("staged power second read waits for power budget",
+          nand_media_op(&m, &b, NAND_MEDIA_READ, 0).done_ns, 30650);
+    nand_media_destroy(&m);
 }
 
 static void test_die_stats(void)
@@ -2609,6 +2628,58 @@ static void test_array_environment(void)
     nand_media_destroy(&m);
 }
 
+static void test_pe_suspend_asymmetric(void)
+{
+    NandMediaConfig cfg;
+    NandMedia m;
+    NandLoc l = { .ch = 0, .lun = 0, .pl = 0 };
+    NandLoc rd = { .ch = 0, .lun = 0, .pl = 0, .blk = 7 };
+    NandOpCompletion er, r1, r2, r3, pr, rp;
+
+    bb_config(&cfg);
+    cfg.timing.rd_ns = 40;
+    cfg.timing.wr_ns = 500;
+    cfg.timing.er_ns = 2000;
+    cfg.timing.tsusp_ns = 10;
+    cfg.timing.tresume_ns = 5;
+    cfg.timing.tsusp_erase_ns = 30;
+    cfg.timing.tresume_erase_ns = 20;
+    cfg.timing.min_susp_gap_ns = 50;
+    cfg.policy.pe_suspend = true;
+    nand_media_init(&m, &cfg);
+
+    /* Erase [0, 2000): first read at t=100 pays erase suspend (30) + rd (40) */
+    er = nand_media_op(&m, &l, NAND_MEDIA_ERASE, 0);
+    check("asym erase done", er.done_ns, 2000);
+    r1 = nand_media_op(&m, &rd, NAND_MEDIA_READ, 100);
+    check("asym erase read1 done", r1.done_ns, 170);
+    /* Shift = 40 + 30 + 20 = 90 -> erase ends at 2090 */
+    check("asym erase shifted", nand_media_pe_end(&m), 2090);
+
+    /* Read at t=200 is inside min_susp_gap_ns (170 + 50 = 220): must wait */
+    r2 = nand_media_op(&m, &rd, NAND_MEDIA_READ, 200);
+    check("min_susp_gap blocks read2", r2.done_ns, 2130);
+
+    /* Reset and verify read at t=220 (after gap) suspends normally */
+    reset_timelines();
+    nand_media_idle(&m);
+    nand_media_op(&m, &l, NAND_MEDIA_ERASE, 0);
+    nand_media_op(&m, &rd, NAND_MEDIA_READ, 100);
+    r3 = nand_media_op(&m, &rd, NAND_MEDIA_READ, 220);
+    check("read after min_susp_gap suspends", r3.done_ns, 290);
+
+    /* Program [0, 500): read at t=100 pays program suspend (10) + rd (40) */
+    reset_timelines();
+    nand_media_idle(&m);
+    pr = nand_media_op(&m, &l, NAND_MEDIA_PROGRAM, 0);
+    check("asym prog done", pr.done_ns, 500);
+    rp = nand_media_op(&m, &rd, NAND_MEDIA_READ, 100);
+    check("asym prog read done", rp.done_ns, 150);
+    /* Shift = 40 + 10 + 5 = 55 -> program ends at 555 */
+    check("asym prog shifted", nand_media_pe_end(&m), 555);
+    nand_media_destroy(&m);
+}
+
 int main(void)
 {
     /*
@@ -2629,6 +2700,7 @@ int main(void)
     test_copyback();
     test_pe_suspend();
     test_pe_suspend_limits();
+    test_pe_suspend_asymmetric();
     test_pe_seal();
     test_pe_flush();
     test_gc_order();

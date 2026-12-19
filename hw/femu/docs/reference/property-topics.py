@@ -319,6 +319,13 @@ DEVICES = [
                 ],
             },
             {
+                "title": "I/O trace capture",
+                "kind": "runtime",
+                "props": [
+                    "io-trace-active",
+                ],
+            },
+            {
                 "title": "ANA path state",
                 "kind": "runtime",
                 "props": [

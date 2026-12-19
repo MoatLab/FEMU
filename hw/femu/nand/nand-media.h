@@ -171,6 +171,18 @@ typedef struct NandMediaTiming {
     int64_t tsusp_ns;
     /* added to the suspended program/erase when it resumes; 0 = none */
     int64_t tresume_ns;
+    /*
+     * Optional erase-specific suspend/resume overhead (ns). When non-zero,
+     * these override tsusp_ns/tresume_ns while an erase is in flight; 0
+     * keeps symmetric program/erase suspend times.
+     */
+    int64_t tsusp_erase_ns;
+    int64_t tresume_erase_ns;
+    /*
+     * Minimum uninterrupted P/E progress (ns) required after a suspended read
+     * window ends before another suspension is permitted; 0 = no guard.
+     */
+    int64_t min_susp_gap_ns;
 } NandMediaTiming;
 
 typedef struct NandMediaPolicy {
@@ -347,6 +359,7 @@ typedef struct NandSuspendState {
     /* no read starts before this (nand_media_seal()); 0 = none */
     uint64_t seal;
     uint32_t nsusp;     /* suspensions of the program/erase in flight */
+    bool     pe_is_erase; /* true when the in-flight P/E is an erase */
     uint64_t budget_end; /* the end of the work those suspensions shifted */
     /* read_prio: the queued program/erase windows, sorted by start */
     uint8_t nwin;

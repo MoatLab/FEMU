@@ -192,6 +192,16 @@ uint64_t ssd_rber_read(struct ssd *ssd, struct ppa *ppa, const NandLoc *loc,
     if (limit) {
         qatomic_set(&ssd->rber_ctr[3], ssd->rber_ctr[3] + 1);
     }
+    /*
+     * Proactive ECC-triggered read reclaim: when read_reclaim_limit is
+     * enabled and a read hits soft-decode or maximum read-retry depth, queue
+     * the line for background refresh before hard-read errors accumulate.
+     */
+    if (spp->read_reclaim_limit && !ssd->read_reclaim_line &&
+        (soft_cws > 0 || (spp->rr_steps > 0 && retries >= spp->rr_steps))) {
+        ssd->read_reclaim_line = get_line(ssd, ppa);
+        ssd->reclaim_why = RECLAIM_READS;
+    }
     /* Corrected codewords leave the decoder before the next retry. */
     for (uint32_t k = 0; k <= retries; k++) {
         uint64_t extra = (uint64_t)k * ssd->n->bb_params.rr_depth_ns;
