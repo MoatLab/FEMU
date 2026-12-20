@@ -1806,6 +1806,7 @@ void femu_test_csd_runtime_floor(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_csd_pause(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_csd_copy_media(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_csd_opcodes(void *obj, void *data, QGuestAllocator *alloc);
+void femu_test_csd_preempt(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_csd_no_namespace(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_csd_exec_concurrency(void *obj, void *data,
                                     QGuestAllocator *alloc);

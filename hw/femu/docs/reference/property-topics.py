@@ -293,7 +293,7 @@ DEVICES = [
                     "fdm_size", "nr_cu", "nr_thread", "time_slice",
                     "context_switch_time", "csf_runtime_scale",
                     "csd_program_dir", "csd_slm_size", "csd_cp",
-                    "csd_stage_mbps",
+                    "csd_stage_mbps", "csd_preempt",
                     "csd_legacy_opcodes", "csd_pause", "csd_pause_max_ms",
                 ],
             },

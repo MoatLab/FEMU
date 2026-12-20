@@ -3461,6 +3461,12 @@ static int nvme_init_namespaces(FemuCtrl *n, Error **errp)
                 return 1;
             }
         }
+        if (n->csd_params.preempt && !n->csd_params.time_slice) {
+            error_setg(errp, "csd_preempt requires time_slice > 0");
+            g_free(ns_sizes);
+            g_free(ns_modes);
+            return 1;
+        }
         if (n->csd_params.pause && !n_csd) {
             error_setg(errp, "csd_pause needs a CSD namespace");
             g_free(ns_sizes);
@@ -4896,6 +4902,11 @@ static void femu_warn_ignored_props(FemuCtrl *n)
     for (int i = 0; i < ARRAY_SIZE(femu_ignored_props); i++) {
         const char *name = femu_ignored_props[i].name;
         const char *instead = femu_ignored_props[i].instead;
+        if (n->csd_params.preempt &&
+            (!strcmp(name, "time_slice") ||
+             !strcmp(name, "context_switch_time"))) {
+            continue;
+        }
         ObjectProperty *op = object_property_find(obj, name);
         QObject *val = object_property_get_qobject(obj, name, &error_abort);
         QString *str = qobject_to(QString, val);
@@ -7391,6 +7402,7 @@ static const Property femu_props[] = {
     DEFINE_PROP_BOOL("csd_cp", FemuCtrl, csd_params.cp, false),
     DEFINE_PROP_BOOL("csd_legacy_opcodes", FemuCtrl,
                      csd_params.legacy_opcodes, false),
+    DEFINE_PROP_BOOL("csd_preempt", FemuCtrl, csd_params.preempt, false),
     DEFINE_PROP_UINT32("csd_stage_mbps", FemuCtrl, csd_params.stage_mbps, 0),
     DEFINE_PROP_BOOL("csd_pause", FemuCtrl, csd_params.pause, false),
     DEFINE_PROP_UINT32("csd_pause_max_ms", FemuCtrl, csd_params.pause_max_ms,

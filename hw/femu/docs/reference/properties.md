@@ -22,7 +22,7 @@ Devices:
 
 ## `femu`: NVMe controller
 
-`-device femu` has 404 properties of its own and 6 QOM properties listed in [runtime-properties.md](runtime-properties.md).
+`-device femu` has 405 properties of its own and 6 QOM properties listed in [runtime-properties.md](runtime-properties.md).
 
 ### Mode, capacity and namespaces
 
@@ -474,13 +474,14 @@ Devices:
 | `fdm_size` | `uint64` | `0` | CSD: functional data memory size in MiB; required, greater than 0 |
 | `nr_cu` | `uint8` | `4` | CSD: number of compute units, 1 to 64; programs wait for the first free unit |
 | `nr_thread` | `uint8` | `4` | No effect, kept for CEMU compatibility; CSD still refuses 0. A value other than the default warns at realize |
-| `time_slice` | `uint64` | `200000` | No effect, kept for CEMU compatibility. A value other than the default warns at realize |
-| `context_switch_time` | `uint64` | `200` | No effect, kept for CEMU compatibility. A value other than the default warns at realize |
+| `time_slice` | `uint64` | `200000` | CSD: time-slice quantum in nanoseconds used when csd_preempt=on; without csd_preempt it warns at realize if non-default |
+| `context_switch_time` | `uint64` | `200` | CSD: context-switch overhead in nanoseconds charged on CU preemption when csd_preempt=on; without csd_preempt it warns if non-default |
 | `csf_runtime_scale` | `uint16` | `3` | CSD: non-zero multiplier applied to the host run time of a program that sets neither a runtime nor its own scale |
 | `csd_program_dir` | `str` | unset | CSD: host directory that shared-object and uBPF programs are loaded from, named by a file name with no slash that must resolve inside it; unset allows only the built-in phantom program type |
 | `csd_slm_size` | `uint32` | `0` | CSD: MiB of a memory namespace (NVMe SLM 1.2, CSI 03h) added after the configured namespaces, 1 to 1024; 0 adds none |
 | `csd_cp` | `bool` | `off` | CSD: add a compute namespace (NVMe CP 1.2, CSI 04h) after the memory namespace; needs csd_slm_size |
 | `csd_stage_mbps` | `uint32` | `0` | CSD: shared memory-range staging bandwidth in decimal MB/s. Overlap transfer and compute in page-sized slices. Zero disables |
+| `csd_preempt` | `bool` | `off` | CSD: enable time-sliced compute-unit preemption using time_slice and context_switch_time so short jobs do not block behind long ones |
 | `csd_legacy_opcodes` | `bool` | `off` | CSD: take the old CEMU admin opcodes 21h, 22h, 23h and 25h instead of the vendor specific C5h, C8h, C9h and CDh; needs a CSD namespace |
 | `csd_pause` | `bool` | `off` | CSD: stop the guest, its vCPUs and clocks, while the host runs a program, so the guest sees only the modelled run time; needs KVM on x86 (host Linux 6.0 or later), the guest TSC at the host rate, and only bbssd and CSD namespaces, none shared |
 | `csd_pause_max_ms` | `uint32` | `1000` | CSD with csd_pause: the longest stop, 1 to 60000 ms; past it the guest runs again and sees the rest of the host run |

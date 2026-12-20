@@ -201,6 +201,11 @@
     "kind": "static",
     "type": "uint32"
    },
+   "csd_preempt": {
+    "default": false,
+    "kind": "static",
+    "type": "bool"
+   },
    "csd_program_dir": {
     "default": null,
     "kind": "static",

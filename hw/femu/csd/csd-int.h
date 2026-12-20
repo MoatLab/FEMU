@@ -172,6 +172,7 @@ struct FemuCsdState {
     uint32_t deferred_holds;   /* known runtimes awaiting QoS dispatch */
     uint64_t stage_ready;       /* end of shared input transfer */
     uint64_t *cu_next_avail;    /* when each compute unit is free again */
+    uint64_t *cu_slice_avail;   /* next time-slice boundary per CU */
     QemuThread *workers;        /* one per compute unit */
     QemuCond job_cond;
     uint64_t enqueue_id;

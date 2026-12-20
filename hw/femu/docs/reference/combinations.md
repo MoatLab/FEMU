@@ -220,6 +220,10 @@ own description allows. A message keeps its format directives (`%s`,
 
 - CSD csd_pause_max_ms must be in range [1, 60000]
 
+## `csd_preempt`
+
+- csd_preempt requires time_slice > 0
+
 ## `csd_slm_size`
 
 - CSD: cannot allocate csd_slm_size
@@ -1799,6 +1803,10 @@ own description allows. A message keeps its format directives (`%s`,
 ## `tier_static_mb`
 
 - femu: tier_mode=%s needs tier_static_mb above 0%s
+
+## `time_slice`
+
+- csd_preempt requires time_slice > 0
 
 ## `trcbsy`
 

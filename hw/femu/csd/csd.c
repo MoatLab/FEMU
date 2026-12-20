@@ -221,6 +221,7 @@ static void csd_init(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
     csd->mrs = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL,
                                      csd_mrs_free);
     csd->cu_next_avail = g_new0(uint64_t, csd->params.nr_cu);
+    csd->cu_slice_avail = g_new0(uint64_t, csd->params.nr_cu);
     qemu_mutex_init(&csd->lock);
     csd->n = n;
     qemu_cond_init(&csd->job_cond);
@@ -306,6 +307,7 @@ static void csd_exit(FemuCtrl *n)
     qemu_cond_destroy(&csd->job_cond);
     g_free(csd->workers);
     g_free(csd->cu_next_avail);
+    g_free(csd->cu_slice_avail);
     g_free(csd);
     n->csd_ctrl_state = NULL;
 }
@@ -898,9 +900,25 @@ static int64_t csd_hold_cu_locked(FemuCsdState *csd, FemuCsdJob *job,
     uint32_t i;
 
     runtime = MIN(runtime, INT64_MAX);
-    for (i = 1; i < csd->params.nr_cu; i++) {
-        if (csd->cu_next_avail[i] < csd->cu_next_avail[cu]) {
-            cu = i;
+    if (csd->params.preempt && csd->params.time_slice) {
+        bool idle = false;
+
+        for (i = 0; i < csd->params.nr_cu; i++) {
+            if (csd->cu_next_avail[i] <= start) {
+                if (!idle || csd->cu_next_avail[i] < csd->cu_next_avail[cu]) {
+                    cu = i;
+                    idle = true;
+                }
+            } else if (!idle &&
+                       csd->cu_slice_avail[i] < csd->cu_slice_avail[cu]) {
+                cu = i;
+            }
+        }
+    } else {
+        for (i = 1; i < csd->params.nr_cu; i++) {
+            if (csd->cu_next_avail[i] < csd->cu_next_avail[cu]) {
+                cu = i;
+            }
         }
     }
     if (csd->params.stage_mbps && bytes) {
@@ -917,6 +935,37 @@ static int64_t csd_hold_cu_locked(FemuCsdState *csd, FemuCsdJob *job,
         csd->stage_ready = MIN(start, INT64_MAX - xfer) + xfer;
         start += DIV_ROUND_UP(xfer, slices);
         floor = csd->stage_ready + tail;
+    }
+    if (csd->params.preempt && csd->params.time_slice) {
+        uint64_t q = csd->params.time_slice;
+        uint64_t ctx = csd->params.context_switch_time;
+        uint64_t job_end;
+
+        if (start >= csd->cu_next_avail[cu]) {
+            job_end = MIN(MAX(start + runtime, floor), (uint64_t)INT64_MAX);
+            csd->cu_next_avail[cu] = job_end;
+            csd->cu_slice_avail[cu] = MIN(start + MIN(runtime, q),
+                                          (uint64_t)INT64_MAX);
+        } else {
+            uint64_t slot = MAX(start, csd->cu_slice_avail[cu]);
+            uint64_t rem = csd->cu_next_avail[cu] > slot ?
+                           csd->cu_next_avail[cu] - slot : 0;
+            uint64_t job_slices = DIV_ROUND_UP(runtime, q);
+            uint64_t other_slices = rem / q;
+            uint64_t inter = MIN(job_slices > 0 ? job_slices - 1 : 0,
+                                 other_slices);
+            uint64_t extra = inter * (q + ctx);
+            uint64_t total_ctx = (inter + 1) * 2 * ctx;
+
+            job_end = slot + ctx + runtime + extra;
+            job_end = MIN(MAX(job_end, floor), (uint64_t)INT64_MAX);
+            csd->cu_next_avail[cu] = MIN(csd->cu_next_avail[cu] +
+                                         runtime + total_ctx,
+                                         (uint64_t)INT64_MAX);
+            csd->cu_slice_avail[cu] = MIN(slot + ctx + MIN(runtime, q),
+                                          (uint64_t)INT64_MAX);
+        }
+        return job_end;
     }
     start = MAX(start, csd->cu_next_avail[cu]);
     csd->cu_next_avail[cu] = MIN(MAX(start + runtime, floor), INT64_MAX);

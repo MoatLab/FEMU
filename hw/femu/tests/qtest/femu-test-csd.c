@@ -2694,3 +2694,82 @@ void femu_test_cps_slm_only(void *obj, void *data,
     guest_free(alloc, buf);
     femu_cps_disable(&c);
 }
+
+/*
+ * With csd_preempt=on on a single CU, a short job arriving behind a 120 ms
+ * job preempts at the next time_slice boundary instead of waiting the full
+ * 120 ms.
+ */
+void femu_test_csd_preempt(void *obj, void *data, QGuestAllocator *alloc)
+{
+    QFemu *femu = obj;
+    QTestState *qts = femu->dev.bus->qts;
+    const FemuCsdLayout *on = &femu_csd_layout_new;
+    FemuCtrlState c = { 0 };
+    uint32_t mr[8] = { 0 };
+    uint32_t dw[16];
+    NvmeCmd cmd;
+    uint32_t afdm, rsid;
+    uint64_t buf;
+    uint16_t cid1, cid2;
+    int64_t start, first_us;
+
+    femu_enable(&c, &femu->dev, alloc);
+    femu_create_io_queues(&c);
+    buf = guest_alloc(alloc, 4096);
+
+    for (uint32_t p = 1; p <= 2; p++) {
+        memset(&cmd, 0, sizeof(cmd));
+        cmd.opcode = on->load;
+        cmd.cdw10 = cpu_to_le32(p);
+        g_assert_cmphex(FEMU_SC(femu_admin(&c, &cmd)), ==, NVME_SUCCESS);
+        memset(&cmd, 0, sizeof(cmd));
+        cmd.opcode = on->activate;
+        cmd.cdw10 = cpu_to_le32(p | (1 << 16));
+        g_assert_cmphex(FEMU_SC(femu_admin(&c, &cmd)), ==, NVME_SUCCESS);
+    }
+
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.opcode = FEMU_CSD_ALLOC_FDM;
+    cmd.nsid = cpu_to_le32(1);
+    cmd.cdw10 = cpu_to_le32(4096);
+    afdm = femu_csd_io_result(&c, &cmd, NVME_SUCCESS);
+    mr[2] = cpu_to_le32(afdm);
+    qtest_memwrite(qts, buf, mr, sizeof(mr));
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.opcode = on->mrs;
+    cmd.dptr.prp1 = cpu_to_le64(buf);
+    cmd.cdw11 = cpu_to_le32(1);
+    g_assert_cmphex(FEMU_SC(femu_admin_result(&c, &cmd, &rsid)), ==,
+                    NVME_SUCCESS);
+
+    start = g_get_monotonic_time();
+    /* Long job: 120 ms on program 1 */
+    memset(dw, 0, sizeof(dw));
+    dw[0] = FEMU_CSD_EXEC;
+    dw[1] = cpu_to_le32(1);
+    dw[2] = cpu_to_le32(1 | (rsid << 16));
+    dw[15] = cpu_to_le32(120000000);
+    femu_submit(&c, &c.io, (NvmeCmd *)dw);
+
+    /* Short job: 500 us on program 2 */
+    memset(dw, 0, sizeof(dw));
+    dw[0] = FEMU_CSD_EXEC;
+    dw[1] = cpu_to_le32(1);
+    dw[2] = cpu_to_le32(2 | (rsid << 16));
+    dw[15] = cpu_to_le32(500000);
+    femu_submit(&c, &c.io, (NvmeCmd *)dw);
+
+    g_assert_cmphex(FEMU_SC(femu_complete(&c, &c.io, &cid1, NULL)), ==,
+                    NVME_SUCCESS);
+    first_us = g_get_monotonic_time() - start;
+    g_assert_cmphex(FEMU_SC(femu_complete(&c, &c.io, &cid2, NULL)), ==,
+                    NVME_SUCCESS);
+
+    /* Short job preempts long job and finishes well under 80 ms. */
+    g_assert_cmpint(first_us, <, 80000);
+    g_assert_cmpuint(cid1, !=, cid2);
+
+    guest_free(alloc, buf);
+    femu_disable(&c);
+}

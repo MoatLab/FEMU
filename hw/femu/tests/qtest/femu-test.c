@@ -9302,6 +9302,12 @@ static void femu_register_nodes(void)
             "femu_mode=4,fdm_size=16,csd_legacy_opcodes=on",
         .arg = (void *)1,
     });
+    qos_add_test("csd-preempt", "femu", femu_test_csd_preempt,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts =
+            "femu_mode=4,fdm_size=16,nr_cu=1,csd_preempt=on,"
+            "time_slice=1000000,context_switch_time=1000",
+    });
     qos_add_test("csd-no-namespace", "femu", femu_test_csd_no_namespace,
                  &(QOSGraphTestOptions) {
         .edge.extra_device_opts =

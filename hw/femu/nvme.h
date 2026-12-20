@@ -2954,6 +2954,7 @@ typedef struct CsdCtrlParams {
     uint32_t slm_size_mb;        /* memory namespace size; 0 adds none */
     bool     cp;                 /* add a compute namespace */
     bool     legacy_opcodes;     /* the CEMU opcodes before Base 2.3 */
+    bool     preempt;            /* time-sliced CU preemption */
     bool     pause;              /* stop the guest while a program runs */
     uint32_t pause_max_ms;       /* the longest such stop */
 } CsdCtrlParams;

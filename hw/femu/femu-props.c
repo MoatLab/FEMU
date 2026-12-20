@@ -1661,11 +1661,11 @@ static const FemuPropDesc femu_ctrl_descs[] = {
       "No effect, kept for CEMU compatibility; CSD still refuses 0. A "
       "value other than the default warns at realize" },
     { "time_slice",
-      "No effect, kept for CEMU compatibility. A value other than the "
-      "default warns at realize" },
+      "CSD: time-slice quantum in nanoseconds used when csd_preempt=on; "
+      "without csd_preempt it warns at realize if non-default" },
     { "context_switch_time",
-      "No effect, kept for CEMU compatibility. A value other than the "
-      "default warns at realize" },
+      "CSD: context-switch overhead in nanoseconds charged on CU preemption "
+      "when csd_preempt=on; without csd_preempt it warns if non-default" },
     { "csf_runtime_scale",
       "CSD: non-zero multiplier applied to the host run time of a program "
       "that sets neither a runtime nor its own scale" },
@@ -1682,6 +1682,9 @@ static const FemuPropDesc femu_ctrl_descs[] = {
     { "csd_legacy_opcodes",
       "CSD: take the old CEMU admin opcodes 21h, 22h, 23h and 25h instead "
       "of the vendor specific C5h, C8h, C9h and CDh; needs a CSD namespace" },
+    { "csd_preempt",
+      "CSD: enable time-sliced compute-unit preemption using time_slice and "
+      "context_switch_time so short jobs do not block behind long ones" },
     { "csd_stage_mbps",
       "CSD: shared memory-range staging bandwidth in decimal MB/s. "
       "Overlap transfer and compute in page-sized slices. Zero disables" },
