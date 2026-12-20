@@ -1831,6 +1831,8 @@ void femu_test_cxl_ftl_fail_sweep(void *obj, void *data,
 void femu_test_cxl_bg_unplug(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_cxl_migrate(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_cxl_checkpoint(void *obj, void *data, QGuestAllocator *alloc);
+void femu_test_cxl_rehash_checkpoint(void *obj, void *data,
+                                     QGuestAllocator *alloc);
 void femu_test_cxl_window(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_cxl_local_overlay(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_cxl_overlay_scope(void *obj, void *data, QGuestAllocator *alloc);

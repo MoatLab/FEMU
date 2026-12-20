@@ -1204,7 +1204,8 @@ static void cxl_runtime_get(Object *obj, Visitor *v, const char *name,
     uint32_t value;
 
     WITH_FEMU_CXL_LOCK() {
-        value = !strcmp(name, "cache-ways") ? s->cache_ways :
+        value = (!strcmp(name, "cache-ways") ||
+                 !strcmp(name, "cache-rehash-ways")) ? s->cache_ways :
                 !strcmp(name, "prefetch-degree") ? s->prefetch_degree :
                 s->prefetch_stride;
     }
@@ -1232,7 +1233,9 @@ static void cxl_runtime_set(Object *obj, Visitor *v, const char *name,
     }
     object_ref(obj);
     femu_cxl_enter(s);
-    if (!strcmp(name, "cache-ways")) {
+    if (!strcmp(name, "cache-ways") || !strcmp(name, "cache-rehash-ways")) {
+        bool rehash = !strcmp(name, "cache-rehash-ways");
+
         if (!value || (s->started && s->cache_pages &&
                        (value > s->cache_pages || s->cache_pages % value))) {
             error_setg(errp, "cache-ways must divide cache-pages");
@@ -1246,11 +1249,19 @@ static void cxl_runtime_set(Object *obj, Visitor *v, const char *name,
                 goto out;
             }
             FemuCxlOp op = { .s = s };
+            bool ok;
 
             femu_cxl_der_clear(&s->direct);
-            if (!femu_cxl_cache_clear(&s->cache, femu_cxl_evict, &op) ||
-                !femu_cxl_cache_clean_pinned(&s->cache, femu_cxl_evict, &op) ||
-                !femu_cxl_cache_rebuild(&s->cache, s->cache_pages, value)) {
+            if (rehash) {
+                ok = femu_cxl_cache_rehash(&s->cache, s->cache_pages, value,
+                                           femu_cxl_evict, &op);
+            } else {
+                ok = femu_cxl_cache_clear(&s->cache, femu_cxl_evict, &op) &&
+                     femu_cxl_cache_clean_pinned(&s->cache, femu_cxl_evict,
+                                                 &op) &&
+                     femu_cxl_cache_rebuild(&s->cache, s->cache_pages, value);
+            }
+            if (!ok) {
                 s->cache_entries = g_hash_table_size(s->cache.entries);
                 cxl_ratio_restore(FEMU_CXL_SSD(obj), NULL);
                 if (op.ns) {
@@ -1735,16 +1746,32 @@ static bool adapter_media_enabled(FemuCxlMedia *s)
  * little-endian written-sector map, schema-2 FTL section, SHA-256 trailer.
  * A new device starts with cold caches and new clocks and counters.
  */
+#define CXL_IMG_MAGIC_V1 UINT64_C(0x014c5843554d4546)
+#define CXL_IMG_MAGIC_V2 UINT64_C(0x024c5843554d4546)
+
 typedef struct CxlImageHeader {
     uint64_t magic, size, labels, bitmap, ftl_len;
     uint64_t channels, luns, blocks, pages, gc, high;
     uint64_t read_ns, program_ns, erase_ns, channel_ns;
 } CxlImageHeader;
 
-static CxlImageHeader cxl_header(FemuCxlMedia *s, uint64_t size, uint64_t len)
+typedef struct CxlCacheSectionHdr {
+    uint32_t policy;
+    uint32_t ways;
+    uint32_t upper_share;
+    uint32_t count;
+    uint64_t split;
+    uint64_t cold_hits;
+    uint64_t stream_last_plus_one;
+    uint32_t stream_step;
+    uint32_t stream_depth;
+} CxlCacheSectionHdr;
+
+static CxlImageHeader cxl_header_v(FemuCxlMedia *s, uint64_t size,
+                                   uint64_t len, uint64_t magic)
 {
     return (CxlImageHeader) {
-        .magic = cpu_to_le64(UINT64_C(0x014c5843554d4546)),
+        .magic = cpu_to_le64(magic),
         .size = cpu_to_le64(size),
         .labels = cpu_to_le64(s->lsa_control ? FEMU_CXL_LSA_SIZE : 0),
         .bitmap = cpu_to_le64(s->ftl ? size / 4096 : 0),
@@ -1760,6 +1787,11 @@ static CxlImageHeader cxl_header(FemuCxlMedia *s, uint64_t size, uint64_t len)
         .erase_ns = cpu_to_le64(s->erase_ns),
         .channel_ns = cpu_to_le64(s->channel_ns),
     };
+}
+
+static CxlImageHeader cxl_header(FemuCxlMedia *s, uint64_t size, uint64_t len)
+{
+    return cxl_header_v(s, size, len, CXL_IMG_MAGIC_V1);
 }
 
 static bool cxl_image_write(int fd, GChecksum *sum, const void *buf,
@@ -1786,13 +1818,16 @@ static void cxl_checkpoint_save(Object *obj, const char *path, Error **errp)
     FemuCxlMedia *s = &dev->media;
     g_autoptr(GChecksum) sum = g_checksum_new(G_CHECKSUM_SHA256);
     g_autoptr(GByteArray) ftl = NULL;
+    g_autoptr(GArray) cache = NULL;
     g_autofree unsigned long *map = NULL;
     CxlImageHeader h;
+    CxlCacheSectionHdr ch = { 0 };
     uint8_t digest[32];
     gsize len = sizeof(digest);
     uint64_t size;
     int fd;
     bool ok;
+    bool save_cache = s->checkpoint_cache;
     FEMU_CXL_LOCK_GUARD();
 
     size = s->backend.size;
@@ -1800,7 +1835,7 @@ static void cxl_checkpoint_save(Object *obj, const char *path, Error **errp)
         s->accesses || s->waiters || s->exclusive_waiters || s->nvme ||
         s->cca_enabled || dev->lsa_running || s->fast_load ||
         s->direct.ratio || g_hash_table_size(s->pages) ||
-        g_hash_table_size(s->cache.entries)) {
+        (!save_cache && g_hash_table_size(s->cache.entries))) {
         error_setg(errp, "CXL checkpoint requires a stopped VM, detached "
                    "peer, empty cache, idle device and no CCA, direct "
                    "ratio or fast load");
@@ -1819,7 +1854,22 @@ static void cxl_checkpoint_save(Object *obj, const char *path, Error **errp)
         map = g_malloc(size / 4096);
         bitmap_to_le(map, s->unlinked_written, size >> BDRV_SECTOR_BITS);
     }
-    h = cxl_header(s, size, ftl ? ftl->len : 0);
+    if (save_cache) {
+        cache = femu_cxl_cache_save(&s->cache);
+        ch = (CxlCacheSectionHdr) {
+            .policy = cpu_to_le32(s->cache.policy),
+            .ways = cpu_to_le32(s->cache_ways),
+            .upper_share = cpu_to_le32(s->cache.upper_share),
+            .count = cpu_to_le32(cache->len),
+            .split = cpu_to_le64(s->cache.split),
+            .cold_hits = cpu_to_le64(s->cache.cold_hits),
+            .stream_last_plus_one = cpu_to_le64(s->stream.last_plus_one),
+            .stream_step = cpu_to_le32(s->stream.step),
+            .stream_depth = cpu_to_le32(s->stream.depth),
+        };
+    }
+    h = cxl_header_v(s, size, ftl ? ftl->len : 0,
+                     save_cache ? CXL_IMG_MAGIC_V2 : CXL_IMG_MAGIC_V1);
     fd = qemu_create(path, O_WRONLY | O_EXCL | O_BINARY, 0600, errp);
     if (fd < 0) {
         return;
@@ -1829,6 +1879,14 @@ static void cxl_checkpoint_save(Object *obj, const char *path, Error **errp)
          cxl_image_write(fd, sum, s->labels, le64_to_cpu(h.labels)) &&
          cxl_image_write(fd, sum, map, le64_to_cpu(h.bitmap)) &&
          (!ftl || cxl_image_write(fd, sum, ftl->data, ftl->len));
+    if (ok && save_cache) {
+        ok = cxl_image_write(fd, sum, &ch, sizeof(ch));
+        for (guint i = 0; ok && i < cache->len; i++) {
+            uint64_t w = cpu_to_le64(g_array_index(cache, uint64_t, i));
+
+            ok = cxl_image_write(fd, sum, &w, sizeof(w));
+        }
+    }
     g_checksum_get_digest(sum, digest, &len);
     if (!ok || qemu_write_full(fd, digest, len) != len || fsync(fd) < 0) {
         error_setg_errno(errp, errno, "cannot write CXL checkpoint");
@@ -1842,18 +1900,19 @@ static void cxl_checkpoint_save(Object *obj, const char *path, Error **errp)
 
 /* Validate the complete image before publishing any bytes to the backend. */
 static GMappedFile *cxl_checkpoint_open(FemuCxlMedia *s, uint64_t size,
-                                        Error **errp)
+                                        uint64_t *cache_off_out, Error **errp)
 {
     g_autoptr(GError) err = NULL;
     g_autoptr(GMappedFile) file = NULL;
     g_autoptr(GChecksum) sum = g_checksum_new(G_CHECKSUM_SHA256);
     SsdPersistKey key = { .aging = true };
-    CxlImageHeader h;
+    CxlImageHeader h, disk_h;
     const uint8_t *data;
     uint8_t digest[32];
     gsize len = sizeof(digest);
-    uint64_t total, base, ftl_len;
+    uint64_t total, base, ftl_len, magic, tail_off;
 
+    *cache_off_out = 0;
     file = g_mapped_file_new(s->checkpoint_in, false, &err);
     if (!file) {
         error_setg(errp, "cannot open CXL checkpoint: %s", err->message);
@@ -1867,13 +1926,43 @@ static GMappedFile *cxl_checkpoint_open(FemuCxlMedia *s, uint64_t size,
         error_setg(errp, "invalid CXL checkpoint length");
         return NULL;
     }
-    ftl_len = total - base - (s->ftl ? size / 4096 : 0) - len;
-    h = cxl_header(s, size, ftl_len);
+    memcpy(&disk_h, data, sizeof(disk_h));
+    magic = le64_to_cpu(disk_h.magic);
+    if (magic != CXL_IMG_MAGIC_V1 && magic != CXL_IMG_MAGIC_V2) {
+        error_setg(errp, "CXL checkpoint geometry, format or size mismatch");
+        return NULL;
+    }
+    ftl_len = le64_to_cpu(disk_h.ftl_len);
+    h = cxl_header_v(s, size, ftl_len, magic);
     if (ftl_len > G_MAXUINT || memcmp(data, &h, sizeof(h)) ||
         (s->ftl ? (!ftl_len || ftl_len > ssd_persist_max_len(s->ns.ssd)) :
                   ftl_len != 0)) {
         error_setg(errp, "CXL checkpoint geometry, format or size mismatch");
         return NULL;
+    }
+    tail_off = base + (s->ftl ? size / 4096 : 0) + ftl_len;
+    if (magic == CXL_IMG_MAGIC_V1) {
+        if (tail_off + len != total) {
+            error_setg(errp, "invalid CXL checkpoint length");
+            return NULL;
+        }
+    } else {
+        CxlCacheSectionHdr ch;
+        uint64_t cache_bytes;
+
+        if (tail_off + sizeof(ch) + len > total) {
+            error_setg(errp, "invalid CXL checkpoint length");
+            return NULL;
+        }
+        memcpy(&ch, data + tail_off, sizeof(ch));
+        cache_bytes = sizeof(ch) + (uint64_t)le32_to_cpu(ch.count) * 8;
+        if (tail_off + cache_bytes + len != total ||
+            le32_to_cpu(ch.count) > 2 * s->cache_pages ||
+            le32_to_cpu(ch.upper_share) > 65536) {
+            error_setg(errp, "invalid CXL cache checkpoint section");
+            return NULL;
+        }
+        *cache_off_out = tail_off;
     }
     g_checksum_update(sum, data, total - len);
     g_checksum_get_digest(sum, digest, &len);
@@ -1891,6 +1980,32 @@ static GMappedFile *cxl_checkpoint_open(FemuCxlMedia *s, uint64_t size,
                        size >> BDRV_SECTOR_BITS);
     }
     return g_steal_pointer(&file);
+}
+
+static void cxl_checkpoint_restore_cache(FemuCxlMedia *s, const uint8_t *data,
+                                         uint64_t cache_off)
+{
+    CxlCacheSectionHdr ch;
+    uint32_t count;
+    uint64_t pages = s->backend.size / 4096;
+
+    memcpy(&ch, data + cache_off, sizeof(ch));
+    if (le32_to_cpu(ch.policy) != (uint32_t)s->cache.policy ||
+        le32_to_cpu(ch.ways) != s->cache_ways) {
+        return;
+    }
+    count = le32_to_cpu(ch.count);
+    for (uint32_t i = 0; i < count; i++) {
+        uint64_t w = ldq_le_p(data + cache_off + sizeof(ch) + (size_t)i * 8);
+
+        femu_cxl_cache_restore(&s->cache, pages, w);
+    }
+    s->cache.upper_share = le32_to_cpu(ch.upper_share);
+    s->cache.cold_hits = le64_to_cpu(ch.cold_hits);
+    s->stream.last_plus_one = le64_to_cpu(ch.stream_last_plus_one);
+    s->stream.step = le32_to_cpu(ch.stream_step);
+    s->stream.depth = le32_to_cpu(ch.stream_depth);
+    s->cache_entries = g_hash_table_size(s->cache.entries);
 }
 
 /*
@@ -2167,8 +2282,10 @@ static void cxl_realize(PCIDevice *dev, Error **errp)
             return;
         }
     }
+    uint64_t cache_off = 0;
+
     if (s->checkpoint_in) {
-        image = cxl_checkpoint_open(s, size, errp);
+        image = cxl_checkpoint_open(s, size, &cache_off, errp);
         if (!image) {
             cxl_unregister_failed_ram(dev, ftl_ram_reg, label_ram_reg);
             femu_cxl_free_ftl(s);
@@ -2222,6 +2339,11 @@ static void cxl_realize(PCIDevice *dev, Error **errp)
     }
     WITH_FEMU_CXL_LOCK() {
         femu_cxl_start(s, memory_region_get_ram_ptr(mr), size, policy);
+        if (image && cache_off) {
+            cxl_checkpoint_restore_cache(
+                s, (const uint8_t *)g_mapped_file_get_contents(image),
+                cache_off);
+        }
         femu_cxl_der_init(&s->direct, FEMU_CXL_SSD(dev), s->der, &s->cache);
         s->closing = false;
         s->started = true;
@@ -2930,6 +3052,8 @@ static void cxl_init(Object *obj)
     s->prefetch_stride = 1;
     object_property_add(obj, "cache-ways", "uint32", cxl_runtime_get,
                         cxl_runtime_set, NULL, NULL);
+    object_property_add(obj, "cache-rehash-ways", "uint32", cxl_runtime_get,
+                        cxl_runtime_set, NULL, NULL);
     object_property_add(obj, "prefetch-degree", "uint32", cxl_runtime_get,
                         cxl_runtime_set, NULL, NULL);
     object_property_add(obj, "prefetch-stride", "uint32", cxl_runtime_get,
@@ -3023,6 +3147,8 @@ static const Property cxl_props[] = {
     DEFINE_PROP_BOOL("ftl-precopy", FemuCxlSsd, media.ftl_precopy, false),
     DEFINE_PROP_BOOL("live-migration", FemuCxlSsd, media.live_migration, false),
     DEFINE_PROP_STRING("checkpoint-in", FemuCxlSsd, media.checkpoint_in),
+    DEFINE_PROP_BOOL("checkpoint-cache", FemuCxlSsd, media.checkpoint_cache,
+                     false),
     DEFINE_PROP_UINT32("cache-pages", FemuCxlSsd, media.cache_pages, 1024),
     DEFINE_PROP_BOOL("adaptive-prefetch", FemuCxlSsd,
                      media.adaptive_prefetch, false),

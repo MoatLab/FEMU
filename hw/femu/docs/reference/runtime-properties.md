@@ -57,6 +57,7 @@ or in the HMP monitor with `qom-get` and `qom-set`. Event counters are cleared b
 | Property | Type | Description |
 | --- | --- | --- |
 | `cache-ways` | `uint32` | Entries per cache set, non-zero and dividing cache-pages (1 is direct mapped); default 16, and a qom-set at run time writes back and rebuilds the cache |
+| `cache-rehash-ways` | `uint32` | Non-destructive runtime associativity resize: re-indexes resident pinned, hot, and cold cache entries into the new set geometry without flushing the cache |
 | `prefetch-degree` | `uint32` | Up to this many pages inserted into the cache after each demand miss, at most the media page count, with no NAND read; default 0, changeable with qom-set |
 | `prefetch-stride` | `uint32` | Distance in pages from a missed page to the first prefetched page, at most the media page count; default 1, changeable with qom-set |
 

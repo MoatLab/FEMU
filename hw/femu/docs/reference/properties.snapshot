@@ -2098,6 +2098,11 @@
     "kind": "static",
     "type": "str"
    },
+   "cache-rehash-ways": {
+    "default": null,
+    "kind": "runtime",
+    "type": "uint32"
+   },
    "cache-split-page": {
     "default": 0,
     "kind": "static",
@@ -2167,6 +2172,11 @@
     "default": 4,
     "kind": "static",
     "type": "uint32"
+   },
+   "checkpoint-cache": {
+    "default": false,
+    "kind": "static",
+    "type": "bool"
    },
    "checkpoint-in": {
     "default": null,

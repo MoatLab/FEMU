@@ -539,13 +539,14 @@ QEMU's internal compatibility properties (`x-max-bounce-buffer-size`, `x-pcie-ar
 
 ## `femu-cxl-ssd`: CXL Type-3 SSD
 
-`-device femu-cxl-ssd` has 37 properties of its own, 12 inherited from `cxl-type3` and 87 QOM properties listed in [runtime-properties.md](runtime-properties.md).
+`-device femu-cxl-ssd` has 38 properties of its own, 12 inherited from `cxl-type3` and 88 QOM properties listed in [runtime-properties.md](runtime-properties.md).
 
 ### Cache
 
 | Property | Type | Default | Description |
 | --- | --- | --- | --- |
 | `checkpoint-in` | `str` | unset | Cold CXL media checkpoint to restore before starting the worker |
+| `checkpoint-cache` | `bool` | `off` | Include cache residency, adaptive demand, and read-stream state in cold CXL checkpoints instead of requiring an empty cache |
 | `live-migration` | `bool` | `off` | Enable RAM pre-copy and CXL state migration on a root port with DER and CCA disabled |
 | `ftl-precopy` | `bool` | `off` | With live-migration and ftl, pre-copy a RAM baseline and transfer only changed FTL chunks at switchover |
 | `cache-pages` | `uint32` | `1024` | Number of 4 KiB pages the device cache holds; 0 sends every access to the media, otherwise at most the media page count and divisible by cache-ways |

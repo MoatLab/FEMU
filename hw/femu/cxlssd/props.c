@@ -16,6 +16,9 @@ static const FemuPropDesc cxl_descs[] = {
       "with DER and CCA disabled" },
     { "checkpoint-in",
       "Cold CXL media checkpoint to restore before starting the worker" },
+    { "checkpoint-cache",
+      "Include cache residency, adaptive demand, and read-stream state in "
+      "cold CXL checkpoints instead of requiring an empty cache" },
     /* cache */
     { "cache-pages",
       "Number of 4 KiB pages the device cache holds; 0 sends every access "
@@ -142,6 +145,10 @@ static const FemuPropDesc cxl_runtime_descs[] = {
       "Entries per cache set, non-zero and dividing cache-pages (1 is direct "
       "mapped); default 16, and a qom-set at run time writes back and "
       "rebuilds the cache" },
+    { "cache-rehash-ways",
+      "Non-destructive runtime associativity resize: re-indexes resident "
+      "pinned, hot, and cold cache entries into the new set geometry without "
+      "flushing the cache" },
     { "adaptive-prefetch",
       "Learn forward demand-read strides and grow lookahead up to "
       "prefetch-degree. Overrides prefetch-stride. Off by default" },

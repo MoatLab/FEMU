@@ -2307,6 +2307,61 @@ void femu_test_cxl_ways(void *obj, void *data,
     qtest_quit(qts);
 }
 
+void femu_test_cxl_rehash_checkpoint(void *obj, void *data,
+                                     QGuestAllocator *alloc)
+{
+    g_autofree char *dir = g_dir_make_tmp("femu-cxl-rehash-XXXXXX", NULL);
+    g_autofree char *path = g_build_filename(dir, "image", NULL);
+    const char *args = FEMU_CXL_MACHINE
+        "-device femu-cxl-ssd,id=ssd,bus=rp0,volatile-memdev=mem,"
+        "ftl=on,cache-pages=64,cache-ways=4,prefetch-degree=0,"
+        "checkpoint-cache=on";
+    g_autofree char *restore = g_strdup_printf(
+        FEMU_CXL_MACHINE
+        "-device femu-cxl-ssd,id=ssd,bus=rp0,volatile-memdev=mem,"
+        "ftl=on,cache-pages=64,cache-ways=8,prefetch-degree=0,"
+        "checkpoint-in=%s", path);
+    QTestState *qts = qtest_init(args);
+    uint64_t hits, reads;
+
+    femu_cxl_decode(qts);
+    for (unsigned i = 0; i < 4; i++) {
+        qtest_writeq(qts, FEMU_CXL_WINDOW + (uint64_t)i * 4096,
+                     0xfeed0000ULL + i);
+    }
+    g_assert_cmpuint(femu_cxl_stat(qts, "cache-entries"), ==, 4);
+
+    /* Non-destructive rehash keeps resident entries without flushing. */
+    femu_cxl_number(qts, "cache-rehash-ways", 8, true);
+    g_assert_cmpuint(femu_cxl_stat(qts, "cache-ways"), ==, 8);
+    g_assert_cmpuint(femu_cxl_stat(qts, "cache-entries"), ==, 4);
+    hits = femu_cxl_stat(qts, "read-hits");
+    reads = femu_cxl_stat(qts, "media-reads");
+    g_assert_cmphex(qtest_readq(qts, FEMU_CXL_WINDOW), ==, 0xfeed0000ULL);
+    g_assert_cmpuint(femu_cxl_stat(qts, "read-hits"), ==, hits + 1);
+    g_assert_cmpuint(femu_cxl_stat(qts, "media-reads"), ==, reads);
+
+    /* Save a cold checkpoint without flushing cache (checkpoint-cache=on). */
+    qtest_qmp_assert_success(qts, "{'execute':'stop'}");
+    qtest_qmp_assert_success(qts, "{'execute':'qom-set','arguments':{"
+                             "'path':'/machine/peripheral/ssd',"
+                             "'property':'checkpoint-save','value':%s}}",
+                             path);
+    qtest_quit(qts);
+
+    /* Restore and confirm warm cache residency and data integrity. */
+    qts = qtest_init(restore);
+    femu_cxl_decode(qts);
+    g_assert_cmpuint(femu_cxl_stat(qts, "cache-entries"), ==, 4);
+    g_assert_cmphex(qtest_readq(qts, FEMU_CXL_WINDOW + 4096), ==,
+                    0xfeed0001ULL);
+    g_assert_cmpuint(femu_cxl_stat(qts, "read-hits"), ==, 1);
+    g_assert_cmpuint(femu_cxl_stat(qts, "media-reads"), ==, 0);
+    qtest_quit(qts);
+    unlink(path);
+    rmdir(dir);
+}
+
 void femu_test_cxl_compat(void *obj, void *data,
                                 QGuestAllocator *alloc)
 {

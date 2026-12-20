@@ -405,7 +405,8 @@ DEVICES = [
                 "title": "Cache",
                 "kind": "static",
                 "props": [
-                    "checkpoint-in", "live-migration", "ftl-precopy",
+                    "checkpoint-in", "checkpoint-cache", "live-migration",
+                    "ftl-precopy",
                     "cache-pages", "cache-policy", "adaptive-prefetch",
                     "cold-hit-ns",
                     "cache-split-page",
@@ -444,7 +445,8 @@ DEVICES = [
                 "title": "Cache tunables (also accepted on -device)",
                 "kind": "runtime",
                 "props": [
-                    "cache-ways", "prefetch-degree", "prefetch-stride",
+                    "cache-ways", "cache-rehash-ways",
+                    "prefetch-degree", "prefetch-stride",
                 ],
             },
             {

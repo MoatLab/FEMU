@@ -109,6 +109,7 @@ struct FemuCxlMedia {
     MemoryRegion *migration_map;
     Error *migration_blocker;
     char *checkpoint_in;
+    bool checkpoint_cache;
     /* Under the FTL lock. Lane 0 serves both unless a split is set. */
     uint32_t media_mbps;
     uint32_t media_nvme_pct;

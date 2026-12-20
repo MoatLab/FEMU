@@ -632,6 +632,8 @@ static void femu_register_nodes(void)
                  &(QOSGraphTestOptions) { .arg = (void *)"flat" });
     qos_add_test("cxl-migrate", "femu", femu_test_cxl_migrate, NULL);
     qos_add_test("cxl-checkpoint", "femu", femu_test_cxl_checkpoint, NULL);
+    qos_add_test("cxl-rehash-checkpoint", "femu",
+                 femu_test_cxl_rehash_checkpoint, NULL);
     qos_add_test("cxl-ftl-fail-sweep", "femu", femu_test_cxl_ftl_fail_sweep,
                  NULL);
     qos_add_test("mem-limit", "femu", femu_test_mem_limit, NULL);
