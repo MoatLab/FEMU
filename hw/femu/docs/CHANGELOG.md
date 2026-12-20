@@ -376,11 +376,11 @@ listed one by one.
 - OC 2.0 now sizes chunks from 4096-byte sectors for every `lba_index`.
   Check the geometry before replaying saved physical addresses. A device
   needs at least one chunk per unit, or 256 MiB with the default geometry.
-  A 64 MiB device can use `lpgs_per_blk=64` (d57a9ff3b).
+  A 64 MiB device can use `lpgs_per_blk=64` (f42be2790).
 - Enable `oc20_channel_timing=on` to share the transfer bus across parallel
-  units of a group. The default remains off (5dbd06ffb).
+  units of a group. The default remains off (f42be2790).
 - Zoned and staged block transfers now reject surplus SGL data blocks
-  (310cef943, 8ff3c8945).
+  (f42be2790).
 - Opt-in OC 2.0 page type timing (`oc20_page_types`): reads and programs take the time of their page type, as on OC 1.2, instead of the lower page time.
 - OC 2.0 gets media timings, chunk resets are charged as erases, an unwritten block reads as the predefined pattern, and a host can reset a chunk it has not filled (b652c3d87, 9d176f891, 00daad11c, 90ff859c1).
 
