@@ -4635,7 +4635,7 @@ void femu_test_persist(void *obj, void *data, QGuestAllocator *alloc)
             qobject_unref(rsp);
             rsp = qtest_qmp(qts, "{'execute':'device_add','arguments':{"
                             "'driver':'femu','id':'pe','addr':'6',"
-                            "'devsz_mb':16,'femu_mode':3,"
+                            "'devsz_mb':16,'femu_mode':4,'fdm_size':16,"
                             "'persist_file':%s}}", path);
             g_assert_true(qdict_haskey(rsp, "error"));
             g_assert_nonnull(strstr(qdict_get_str(qdict_get_qdict(rsp,
@@ -4652,6 +4652,89 @@ void femu_test_persist(void *obj, void *data, QGuestAllocator *alloc)
     }
     unlink(lock);
     unlink(path);
+    rmdir(dir);
+}
+
+void femu_test_persist_zns_opal(void *obj, void *data, QGuestAllocator *alloc)
+{
+    g_autofree char *dir = g_dir_make_tmp("femu-persist-zo-XXXXXX", NULL);
+    g_autofree char *zpath = g_build_filename(dir, "zns.img", NULL);
+    g_autofree char *zlock = g_strconcat(zpath, ".lock", NULL);
+    g_autofree char *opath = g_build_filename(dir, "opal.img", NULL);
+    g_autofree char *olock = g_strconcat(opath, ".lock", NULL);
+
+    /* ZNS persistence: zone data, write pointer, and state survive restart. */
+    for (int run = 1; run <= 2; run++) {
+        QOSState *qs = qtest_pc_boot(
+            "-machine pc -nodefaults -device femu,id=pz,addr=5,devsz_mb=16,"
+            "femu_mode=3,persist_file=%s", zpath);
+        QTestState *qts = qs->qts;
+        QPCIDevice *pdev = qpci_device_find(qs->pcibus, QPCI_DEVFN(5, 0));
+        FemuCtrlState c = { 0 };
+        uint64_t buf = guest_alloc(&qs->alloc, 4096);
+
+        femu_enable(&c, pdev, &qs->alloc);
+        femu_create_io_queues(&c);
+        if (run == 1) {
+            femu_ns_page(&c, buf, 1, 0, 0x5c, true);
+        } else {
+            NvmeCmd cmd = { 0 };
+            uint8_t rpt[128] = { 0 };
+
+            femu_ns_page(&c, buf, 1, 0, 0x5c, false);
+            cmd.opcode = NVME_CMD_ZONE_MGMT_RECV;
+            cmd.nsid = cpu_to_le32(1);
+            cmd.dptr.prp1 = cpu_to_le64(buf);
+            cmd.cdw12 = cpu_to_le32((sizeof(rpt) / 4) - 1);
+            cmd.cdw13 = cpu_to_le32(0);
+            g_assert_cmphex(FEMU_SC(femu_io(&c, &cmd)), ==, NVME_SUCCESS);
+            qtest_memread(qts, buf, rpt, sizeof(rpt));
+            /* Zone 0 descriptor starts at byte 64: zs at +1, wp at +24. */
+            g_assert_cmpuint(rpt[64 + 1] >> 4, ==,
+                             NVME_ZONE_STATE_IMPLICITLY_OPEN);
+            g_assert_cmpuint(ldq_le_p(rpt + 64 + 24), ==, 8);
+        }
+        femu_disable(&c);
+        femu_queue_free(&c, &c.io);
+        guest_free(&qs->alloc, buf);
+        g_free(pdev);
+        qtest_qmp_send(qts, "{'execute':'quit'}");
+        qtest_set_expected_status(qts, 0);
+        qtest_wait_qemu(qts);
+        qtest_pc_shutdown(qs);
+    }
+
+    /* Opal persistence: x-opal + persist_file round-trips cleanly. */
+    for (int run = 1; run <= 2; run++) {
+        QOSState *qs = qtest_pc_boot(
+            "-machine pc -nodefaults -device femu,id=po,addr=5,devsz_mb=16,"
+            "femu_mode=2,x-opal=on,serial=opal-p,persist_file=%s", opath);
+        QTestState *qts = qs->qts;
+        QPCIDevice *pdev = qpci_device_find(qs->pcibus, QPCI_DEVFN(5, 0));
+        FemuCtrlState c = { 0 };
+        uint64_t buf = guest_alloc(&qs->alloc, 4096);
+
+        femu_enable(&c, pdev, &qs->alloc);
+        femu_create_io_queues(&c);
+        if (run == 1) {
+            femu_ns_page(&c, buf, 1, 2, 0xa7, true);
+        } else {
+            femu_ns_page(&c, buf, 1, 2, 0xa7, false);
+        }
+        femu_disable(&c);
+        femu_queue_free(&c, &c.io);
+        guest_free(&qs->alloc, buf);
+        g_free(pdev);
+        qtest_qmp_send(qts, "{'execute':'quit'}");
+        qtest_set_expected_status(qts, 0);
+        qtest_wait_qemu(qts);
+        qtest_pc_shutdown(qs);
+    }
+
+    unlink(zpath);
+    unlink(zlock);
+    unlink(opath);
+    unlink(olock);
     rmdir(dir);
 }
 

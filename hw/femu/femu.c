@@ -6018,8 +6018,6 @@ static bool femu_opal_config_check(FemuCtrl *n, Error **errp)
         why = "sanitize_ns";
     } else if (n->ns_wp) {
         why = "ns_wp";
-    } else if (!n->kpio && n->persist_file) {
-        why = "persist_file";
     } else if (n->kpio && n->fused_cw) {
         why = "fused_cw";
     } else if (n->kpio && n->streams) {

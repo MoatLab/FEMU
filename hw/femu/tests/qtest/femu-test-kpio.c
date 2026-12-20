@@ -830,8 +830,6 @@ void femu_test_kpio_refused(void *obj, void *data, QGuestAllocator *alloc)
           "x-opal does not work with namespace_modes" },
         { "'kpio':true,'x-opal-mpa':true", "x-opal-mpa needs x-opal" },
         { "'kpio':true,'ns_wp':true", "ns_wp" },
-        { "'x-opal':true,'persist_file':'/nonexistent/x-opal.img'",
-          "x-opal does not work with persist_file" },
         { "'kpio':true,'pi':true", "metadata or protection information" },
         { "'kpio':true,'meta':8,'mc':2",
           "metadata or protection information" },
@@ -1208,11 +1206,14 @@ void femu_test_kpio_persist(void *obj, void *data, QGuestAllocator *alloc)
     mis = g_strdup_printf(",'kpio':true,'kpio_tags':8,'serial':'kpio-p',"
                           "'persist_file':'%s'", plain);
     kq_ckpt_refused(qts, mis, "has no Key Per I/O state");
-    /* x-opal state is not kept, so no x-opal checkpoint either */
+    /* x-opal checkpoint succeeds and is refused by a plain device */
     femu_ckpt_add(qts, "xopal", 5, ",'x-opal':true");
     xerr = femu_save_data(qts, "xopal", plain);
-    g_assert_nonnull(strstr(xerr ?: "", "x-opal"));
+    g_assert_null(xerr);
     qpci_unplug_acpi_device_test(qts, "xopal", 5);
+    g_free(mis);
+    mis = g_strdup_printf(",'persist_file':'%s'", plain);
+    kq_ckpt_refused(qts, mis, "has Opal state");
 
     g_unlink(f);
     g_unlink(plain);

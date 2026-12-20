@@ -1702,6 +1702,7 @@ void femu_test_zrwa_odd_granule(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_zrwa_zd_ext(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_mdts0_zone_report(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_persist(void *obj, void *data, QGuestAllocator *alloc);
+void femu_test_persist_zns_opal(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_zns_slc_zones(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_compare_verify_zns(void *obj, void *data,
                                   QGuestAllocator *alloc);

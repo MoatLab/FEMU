@@ -6130,6 +6130,60 @@ static void test_kpio_p3_props(void)
     g_free(o);
 }
 
+static void test_opal_save_locking(void)
+{
+    FemuOpalCfg cfg = {
+        .lba_size = 512,
+        .nlbas = 4096,
+        .kpio = false,
+    };
+    FemuOpal *o = g_new0(FemuOpal, 1);
+    FemuOpal *o2 = g_new0(FemuOpal, 1);
+    g_autoptr(GByteArray) blob = g_byte_array_new();
+
+    snprintf(cfg.serial, sizeof(cfg.serial), "OPALSAVE000000000001");
+    femu_opal_init(o, &cfg);
+    o->sp.lsp_life = FEMU_OPAL_LIFE_MANUFACTURED;
+    o->sp.mbr_enable = true;
+    o->sp.mbr_done = true;
+    o->sp.mbr_dor = 1u << FEMU_OPAL_RESET_POWER;
+    o->sp.range[1].start = 64;
+    o->sp.range[1].len = 128;
+    o->sp.range[1].rle = true;
+    o->sp.range[1].wle = true;
+    o->sp.range[1].rl = false;
+    o->sp.range[1].wl = false;
+    o->sp.range[1].lor = 1u << FEMU_OPAL_RESET_POWER;
+    o->sp.range[1].key = 7;
+    o->next_key = 8;
+    o->mbr[0] = g_malloc0(FEMU_OPAL_CHUNK);
+    o->mbr[0][0] = 0xa5;
+    o->ds[0] = g_malloc0(FEMU_OPAL_CHUNK);
+    o->ds[0][1] = 0x5a;
+
+    femu_opal_save(o, blob);
+    femu_opal_init(o2, &cfg);
+    g_assert_null(femu_opal_load(o2, blob->data, blob->len));
+    g_assert_cmpuint(o2->sp.lsp_life, ==, FEMU_OPAL_LIFE_MANUFACTURED);
+    g_assert_true(o2->sp.mbr_enable);
+    g_assert_false(o2->sp.mbr_done);
+    g_assert_cmpuint(o2->sp.range[1].start, ==, 64);
+    g_assert_cmpuint(o2->sp.range[1].len, ==, 128);
+    g_assert_true(o2->sp.range[1].rl);
+    g_assert_true(o2->sp.range[1].wl);
+    g_assert_cmpuint(o2->sp.range[1].key, ==, 7);
+    g_assert_cmpuint(o2->next_key, ==, 8);
+    g_assert_nonnull(o2->mbr[0]);
+    g_assert_cmphex(o2->mbr[0][0], ==, 0xa5);
+    g_assert_nonnull(o2->ds[0]);
+    g_assert_cmphex(o2->ds[0][1], ==, 0x5a);
+
+    femu_opal_cleanup(o2);
+    femu_opal_cleanup(o);
+    g_free(o2);
+    g_free(o);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -6218,5 +6272,6 @@ int main(int argc, char **argv)
     g_test_add_func("/femu/opal/kpio-save-txn", test_kpio_save_txn);
     g_test_add_func("/femu/opal/kpio-save-bad", test_kpio_save_bad);
     g_test_add_func("/femu/opal/kpio-save-total", test_kpio_save_total);
+    g_test_add_func("/femu/opal/save-locking", test_opal_save_locking);
     return g_test_run();
 }

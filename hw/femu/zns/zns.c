@@ -3024,6 +3024,149 @@ static uint16_t zns_get_log(FemuCtrl *n, NvmeCmd *cmd)
     return zns_changed_zone_list(n, ns, cmd, len, off, rae);
 }
 
+#define ZNS_PERSIST_MAGIC "FEMUZNS1"
+
+GByteArray *zns_persist_save(FemuCtrl *n)
+{
+    GByteArray *ba = g_byte_array_new();
+    uint8_t hdr[12];
+
+    memcpy(hdr, ZNS_PERSIST_MAGIC, 8);
+    stl_le_p(hdr + 8, n->num_namespaces);
+    g_byte_array_append(ba, hdr, sizeof(hdr));
+
+    for (uint32_t i = 0; i < n->num_namespaces; i++) {
+        NvmeNamespace *ns = &n->namespaces[i];
+        uint8_t nshdr[24];
+        uint32_t nz = ns->zone_array ? ns->num_zones : 0;
+        uint32_t ext = ns->zd_extensions ? ns->zd_extension_size : 0;
+
+        stl_le_p(nshdr, nz);
+        stq_le_p(nshdr + 4, ns->zone_size);
+        stq_le_p(nshdr + 12, ns->zone_capacity);
+        stl_le_p(nshdr + 20, ext);
+        g_byte_array_append(ba, nshdr, sizeof(nshdr));
+
+        for (uint32_t z = 0; z < nz; z++) {
+            NvmeZone *zone = &ns->zone_array[z];
+            uint8_t rec[24] = { 0 };
+
+            rec[0] = zone->d.zs;
+            rec[1] = zone->d.za;
+            stq_le_p(rec + 8, zone->d.wp);
+            stq_le_p(rec + 16, zone->w_ptr);
+            g_byte_array_append(ba, rec, sizeof(rec));
+        }
+        if (nz && ext) {
+            g_byte_array_append(ba, ns->zd_extensions, (size_t)nz * ext);
+        }
+    }
+    return ba;
+}
+
+bool zns_persist_load(FemuCtrl *n, const uint8_t *buf, size_t len,
+                      Error **errp)
+{
+    size_t pos = 0;
+
+    if (len < 12 || memcmp(buf, ZNS_PERSIST_MAGIC, 8) != 0) {
+        error_setg(errp, "persist_file: invalid ZNS section header");
+        return false;
+    }
+    if (ldl_le_p(buf + 8) != n->num_namespaces) {
+        error_setg(errp, "persist_file: ZNS namespace count mismatch");
+        return false;
+    }
+    pos = 12;
+
+    for (uint32_t i = 0; i < n->num_namespaces; i++) {
+        NvmeNamespace *ns = &n->namespaces[i];
+        uint32_t nz, ext;
+        uint64_t zsz, zcap;
+        size_t need;
+
+        if (pos + 24 > len) {
+            error_setg(errp, "persist_file: truncated ZNS namespace header");
+            return false;
+        }
+        nz = ldl_le_p(buf + pos);
+        zsz = ldq_le_p(buf + pos + 4);
+        zcap = ldq_le_p(buf + pos + 12);
+        ext = ldl_le_p(buf + pos + 20);
+        pos += 24;
+
+        if (nz != (ns->zone_array ? ns->num_zones : 0) ||
+            zsz != ns->zone_size || zcap != ns->zone_capacity ||
+            ext != (ns->zd_extensions ? ns->zd_extension_size : 0)) {
+            error_setg(errp, "persist_file: ZNS geometry mismatch on ns %u",
+                       i + 1);
+            return false;
+        }
+        need = (size_t)nz * 24 + (size_t)nz * ext;
+        if (pos + need > len) {
+            error_setg(errp, "persist_file: truncated ZNS zone table");
+            return false;
+        }
+
+        if (!nz) {
+            continue;
+        }
+        QTAILQ_INIT(&ns->exp_open_zones);
+        QTAILQ_INIT(&ns->imp_open_zones);
+        QTAILQ_INIT(&ns->closed_zones);
+        QTAILQ_INIT(&ns->full_zones);
+        ns->nr_open_zones = 0;
+        ns->nr_active_zones = 0;
+
+        for (uint32_t z = 0; z < nz; z++) {
+            NvmeZone *zone = &ns->zone_array[z];
+            uint8_t zs = buf[pos];
+            uint8_t za = buf[pos + 1];
+            uint64_t wp = ldq_le_p(buf + pos + 8);
+            uint64_t w_ptr = ldq_le_p(buf + pos + 16);
+            NvmeZoneState state = zs >> 4;
+
+            pos += 24;
+            memset(&zone->entry, 0, sizeof(zone->entry));
+            zone->d.zs = zs;
+            zone->d.za = za;
+            zone->d.wp = wp;
+            zone->w_ptr = w_ptr;
+
+            switch (state) {
+            case NVME_ZONE_STATE_EXPLICITLY_OPEN:
+                QTAILQ_INSERT_TAIL(&ns->exp_open_zones, zone, entry);
+                ns->nr_open_zones++;
+                ns->nr_active_zones++;
+                break;
+            case NVME_ZONE_STATE_IMPLICITLY_OPEN:
+                QTAILQ_INSERT_TAIL(&ns->imp_open_zones, zone, entry);
+                ns->nr_open_zones++;
+                ns->nr_active_zones++;
+                break;
+            case NVME_ZONE_STATE_CLOSED:
+                QTAILQ_INSERT_TAIL(&ns->closed_zones, zone, entry);
+                ns->nr_active_zones++;
+                break;
+            case NVME_ZONE_STATE_FULL:
+                QTAILQ_INSERT_TAIL(&ns->full_zones, zone, entry);
+                break;
+            default:
+                break;
+            }
+        }
+        if (ext) {
+            memcpy(ns->zd_extensions, buf + pos, (size_t)nz * ext);
+            pos += (size_t)nz * ext;
+        }
+    }
+    if (pos != len) {
+        error_setg(errp, "persist_file: trailing bytes in ZNS section");
+        return false;
+    }
+    return true;
+}
+
 const FemuExtCtrlOps femu_zns_ext_ops = {
     .name           = "znssd",
     .init_ctrl_name = zns_set_ctrl_str,

@@ -18,6 +18,7 @@
 #define SAVE_MAGIC          "FEMUTCG1"
 #define SAVE_VERSION        1
 #define SAVE_FLAG_KPIO      1u
+#define SAVE_FLAG_OPAL      2u
 #define SAVE_LOR_MASK       ((1u << FEMU_OPAL_RESET_POWER) | \
                              (1u << FEMU_OPAL_RESET_PROG))
 #define SAVE_EXPR_MASK      (EXPR_ANYBODY | EXPR_ADMINS | EXPR_ADMIN(0))
@@ -71,6 +72,24 @@ static void sv_put_allowed(GByteArray *b, uint8_t n, const uint64_t *allowed)
     }
 }
 
+static void sv_put_chunks(GByteArray *b, uint8_t *const *chunks, size_t n)
+{
+    uint32_t cnt = 0;
+
+    for (size_t i = 0; i < n; i++) {
+        if (chunks[i]) {
+            cnt++;
+        }
+    }
+    sv_put32(b, cnt);
+    for (size_t i = 0; i < n; i++) {
+        if (chunks[i]) {
+            sv_put32(b, (uint32_t)i);
+            g_byte_array_append(b, chunks[i], FEMU_OPAL_CHUNK);
+        }
+    }
+}
+
 void femu_opal_save(const FemuOpal *o, GByteArray *b)
 {
     const FemuOpalSp *sp = committed(o);
@@ -79,7 +98,48 @@ void femu_opal_save(const FemuOpal *o, GByteArray *b)
 
     g_byte_array_append(b, (const uint8_t *)SAVE_MAGIC, 8);
     sv_put32(b, SAVE_VERSION);
-    sv_put32(b, o->cfg.kpio ? SAVE_FLAG_KPIO : 0);
+    if (!o->cfg.kpio) {
+        sv_put32(b, SAVE_FLAG_OPAL);
+        g_byte_array_append(b, (const uint8_t *)o->cfg.serial,
+                            sizeof(o->cfg.serial));
+        sv_put32(b, o->cfg.lba_size);
+        sv_put64(b, o->cfg.nlbas);
+
+        for (r = 0; r < FEMU_OPAL_AU_COUNT; r++) {
+            sv_put8(b, sp->au[r].enabled);
+            sv_put_pin(b, &sp->au[r].pin);
+            sv_put32(b, sp->au[r].try_limit);
+            sv_put_pin(b, &sp->au_cn[r]);
+        }
+        sv_put8(b, sp->lsp_life);
+        sv_put8(b, sp->pre);
+        sv_put8(b, sp->mbr_enable);
+        sv_put8(b, sp->mbr_done);
+        sv_put8(b, sp->mbr_dor);
+        sv_put64(b, o->next_key);
+
+        for (r = 0; r <= FEMU_OPAL_RANGES; r++) {
+            const FemuOpalRange *rg = &sp->range[r];
+
+            sv_put64(b, rg->start);
+            sv_put64(b, rg->len);
+            sv_put8(b, rg->rle);
+            sv_put8(b, rg->wle);
+            sv_put8(b, rg->rl);
+            sv_put8(b, rg->wl);
+            sv_put8(b, rg->lor);
+            sv_put64(b, rg->key);
+            sv_put_pin(b, &rg->cn);
+        }
+        for (r = 0; r < FEMU_OPAL_ACE_MAX; r++) {
+            sv_put32(b, sp->ace[r]);
+        }
+        sv_put_chunks(b, o->mbr, ARRAY_SIZE(o->mbr));
+        sv_put_chunks(b, o->ds, ARRAY_SIZE(o->ds));
+        return;
+    }
+
+    sv_put32(b, SAVE_FLAG_KPIO);
     sv_put16(b, o->cfg.kpio_tags);
     sv_put8(b, o->cfg.kpio_rows);
     sv_put32(b, kpio_total(o));
@@ -262,6 +322,116 @@ static uint8_t sv_get_allowed(SaveRd *rd, const FemuOpal *o, bool null_ok,
     return n;
 }
 
+static void sv_get_chunks(SaveRd *rd, uint8_t **chunks, size_t n)
+{
+    uint32_t cnt = sv_get32(rd);
+
+    if (cnt > n) {
+        sv_bad(rd, "too many Opal byte-table chunks");
+        return;
+    }
+    for (uint32_t i = 0; i < cnt && !rd->why; i++) {
+        uint32_t idx = sv_get32(rd);
+        const uint8_t *src = sv_get_n(rd, FEMU_OPAL_CHUNK);
+
+        if (rd->why) {
+            return;
+        }
+        if (idx >= n || chunks[idx]) {
+            sv_bad(rd, "invalid or duplicate Opal byte-table chunk index");
+            return;
+        }
+        chunks[idx] = g_memdup2(src, FEMU_OPAL_CHUNK);
+    }
+}
+
+static const char *femu_opal_load_locking(FemuOpal *o, SaveRd *rd)
+{
+    g_autofree FemuOpalSp *sp = g_new0(FemuOpalSp, 1);
+    uint8_t *mbr[ARRAY_SIZE(o->mbr)] = { 0 };
+    uint8_t *ds[ARRAY_SIZE(o->ds)] = { 0 };
+    const uint8_t *v;
+    uint64_t next_key;
+    int r;
+
+    v = sv_get_n(rd, sizeof(o->cfg.serial));
+    if (!v || memcmp(v, o->cfg.serial, sizeof(o->cfg.serial))) {
+        return rd->why ? rd->why : "the TCG state is of another serial";
+    }
+    if (sv_get32(rd) != o->cfg.lba_size || sv_get64(rd) != o->cfg.nlbas) {
+        return rd->why ? rd->why : "the TCG state is of another namespace";
+    }
+
+    *sp = o->sp;
+    for (r = 0; r < FEMU_OPAL_AU_COUNT; r++) {
+        sp->au[r].enabled = sv_get_bool(rd);
+        sv_get_pin(rd, &sp->au[r].pin);
+        sp->au[r].try_limit = sv_get32(rd);
+        sv_get_pin(rd, &sp->au_cn[r]);
+    }
+    sp->lsp_life = sv_get8(rd);
+    if (sp->lsp_life != FEMU_OPAL_LIFE_INACTIVE &&
+        sp->lsp_life != FEMU_OPAL_LIFE_MANUFACTURED) {
+        sv_bad(rd, "the Locking SP life cycle state is unknown");
+    }
+    sp->pre = sv_get_bool(rd);
+    sp->mbr_enable = sv_get_bool(rd);
+    sp->mbr_done = sv_get_bool(rd);
+    sp->mbr_dor = sv_get_lor(rd);
+    next_key = sv_get64(rd);
+
+    for (r = 0; r <= FEMU_OPAL_RANGES; r++) {
+        FemuOpalRange *rg = &sp->range[r];
+
+        rg->start = sv_get64(rd);
+        rg->len = sv_get64(rd);
+        if (rg->start > o->cfg.nlbas || rg->len > o->cfg.nlbas - rg->start) {
+            sv_bad(rd, "an Opal locking range exceeds the namespace");
+        }
+        rg->rle = sv_get_bool(rd);
+        rg->wle = sv_get_bool(rd);
+        rg->rl = sv_get_bool(rd);
+        rg->wl = sv_get_bool(rd);
+        rg->lor = sv_get_lor(rd);
+        rg->key = sv_get64(rd);
+        sv_get_pin(rd, &rg->cn);
+    }
+    for (r = 0; r < FEMU_OPAL_ACE_MAX; r++) {
+        sp->ace[r] = sv_get32(rd);
+    }
+    sv_get_chunks(rd, mbr, ARRAY_SIZE(mbr));
+    sv_get_chunks(rd, ds, ARRAY_SIZE(ds));
+
+    if (!rd->why && rd->pos != rd->len) {
+        rd->why = "the TCG state has bytes after its end";
+    }
+    if (rd->why) {
+        for (size_t i = 0; i < ARRAY_SIZE(mbr); i++) {
+            g_free(mbr[i]);
+        }
+        for (size_t i = 0; i < ARRAY_SIZE(ds); i++) {
+            g_free(ds[i]);
+        }
+        mpa_wipe(sp, sizeof(*sp));
+        return rd->why;
+    }
+
+    femu_opal_close(o);
+    o->sp = *sp;
+    o->next_key = next_key;
+    for (size_t i = 0; i < ARRAY_SIZE(o->mbr); i++) {
+        g_free(o->mbr[i]);
+        o->mbr[i] = mbr[i];
+    }
+    for (size_t i = 0; i < ARRAY_SIZE(o->ds); i++) {
+        g_free(o->ds[i]);
+        o->ds[i] = ds[i];
+    }
+    mpa_wipe(sp, sizeof(*sp));
+    femu_opal_power_cycle(o);
+    return NULL;
+}
+
 const char *femu_opal_load(FemuOpal *o, const uint8_t *p, size_t len)
 {
     g_autofree FemuOpalSp *sp = g_new0(FemuOpalSp, 1);
@@ -269,12 +439,10 @@ const char *femu_opal_load(FemuOpal *o, const uint8_t *p, size_t len)
     SaveRd rd = { .p = p, .len = len };
     FemuKpioTs *k = &sp->kpio;
     const uint8_t *v;
+    uint32_t flags;
     uint32_t tags = 0;
     int r;
 
-    if (!o->cfg.kpio) {
-        return "only a Key Per I/O TPer keeps its TCG state";
-    }
     v = sv_get_n(&rd, 8);
     if (!v || memcmp(v, SAVE_MAGIC, 8)) {
         return "the TCG state has no FEMUTCG1 magic";
@@ -282,7 +450,14 @@ const char *femu_opal_load(FemuOpal *o, const uint8_t *p, size_t len)
     if (sv_get32(&rd) != SAVE_VERSION) {
         return "the TCG state has another version";
     }
-    if (sv_get32(&rd) != SAVE_FLAG_KPIO) {
+    flags = sv_get32(&rd);
+    if (!o->cfg.kpio) {
+        if (flags == SAVE_FLAG_OPAL) {
+            return femu_opal_load_locking(o, &rd);
+        }
+        return "only a Key Per I/O TPer keeps its KPIO TCG state";
+    }
+    if (flags != SAVE_FLAG_KPIO) {
         return "the TCG state is not of a Key Per I/O TPer";
     }
     if (sv_get16(&rd) != o->cfg.kpio_tags || sv_get8(&rd) != o->cfg.kpio_rows ||

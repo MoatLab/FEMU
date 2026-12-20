@@ -55,8 +55,12 @@
 #define PERSIST_F_LSI     0x2     /* the LBA status section follows */
 #define PERSIST_F_TCG     0x4     /* the Key Per I/O section follows */
 #define PERSIST_F_RESV    0x8     /* PTPL reservation state section follows */
+#define PERSIST_F_OPAL    0x10    /* TCG Opal Locking SP + MBR/DS section */
+#define PERSIST_F_ZNS     0x20    /* ZNS zone descriptor/wp section */
 #define PERSIST_TCG_MAX   (64 * 1024)
 #define PERSIST_RESV_MAX  (256 * 1024)
+#define PERSIST_OPAL_MAX  (32 * 1024 * 1024)
+#define PERSIST_ZNS_MAX   (64 * 1024 * 1024)
 #define PERSIST_HDR_SIZE  64
 #define PERSIST_NS_SIZE   32
 #define PERSIST_DRAIN_MS  10000
@@ -394,12 +398,16 @@ static void persist_tcg_segs(FemuCtrl *n, GArray *segs)
  */
 static GArray *persist_segs(FemuCtrl *n, void **pre, bool in_place)
 {
+    bool has_opal = n->opal && !n->kpio;
+    bool has_zns = n->femu_mode == FEMU_ZNSSD_MODE;
     GByteArray *resv = nvme_resv_save(n);
     uint8_t *meta = persist_meta(n, PERSIST_V_FTL,
                                  PERSIST_F_LSI |
                                  (n->persist_ftl ? PERSIST_F_FTL : 0) |
                                  (n->kpio ? PERSIST_F_TCG : 0) |
-                                 (resv ? PERSIST_F_RESV : 0));
+                                 (resv ? PERSIST_F_RESV : 0) |
+                                 (has_opal ? PERSIST_F_OPAL : 0) |
+                                 (has_zns ? PERSIST_F_ZNS : 0));
     GByteArray *lsi = femu_lsi_save(n);
     GArray *segs = g_array_new(false, false, sizeof(PersistSeg));
     int k = 0;
@@ -435,6 +443,19 @@ static GArray *persist_segs(FemuCtrl *n, void **pre, bool in_place)
     if (resv) {
         persist_seg_len(segs, resv->len);
         persist_seg(segs, resv->data, resv->len, NULL, resv);
+    }
+    if (has_opal) {
+        GByteArray *opal = g_byte_array_new();
+
+        femu_opal_save(n->opal_tper, opal);
+        persist_seg_len(segs, opal->len);
+        persist_seg(segs, opal->data, opal->len, NULL, opal);
+    }
+    if (has_zns) {
+        GByteArray *zns = zns_persist_save(n);
+
+        persist_seg_len(segs, zns->len);
+        persist_seg(segs, zns->data, zns->len, NULL, zns);
     }
     for (uint32_t i = 0; n->persist_ftl && i < n->num_namespaces; i++) {
         NvmeNamespace *ns = &n->namespaces[i];
@@ -751,8 +772,9 @@ static bool persist_check(FemuCtrl *n, Error **errp)
 {
     const char *why = NULL;
 
-    if (n->femu_mode != FEMU_BBSSD_MODE && n->femu_mode != FEMU_NOSSD_MODE) {
-        why = "a mode other than bbssd or NoSSD";
+    if (n->femu_mode != FEMU_BBSSD_MODE && n->femu_mode != FEMU_NOSSD_MODE &&
+        n->femu_mode != FEMU_ZNSSD_MODE) {
+        why = "a mode other than bbssd, NoSSD, or ZNS";
     } else if (n->namespace_modes) {
         why = "namespace_modes";
     } else if (nvme_ns_shared(n) || n->ns_mgmt) {
@@ -763,8 +785,6 @@ static bool persist_check(FemuCtrl *n, Error **errp)
         why = "metadata (ms)";
     } else if (n->sanitize_ms) {
         why = "sanitize_ms (a sanitize in progress is not kept)";
-    } else if (n->opal && !n->kpio) {
-        why = "x-opal (its byte tables and keys are not kept)";
     }
     if (why) {
         error_setg(errp, "persist_file is not supported with %s", why);
@@ -1305,11 +1325,11 @@ static bool persist_load(FemuCtrl *n, FemuCheckpoint *cp, Error **errp)
         version = ldl_le_p(got + 8);
         flags = ldl_le_p(got + 28);
     }
-    /* version 2 has no flags; version 3 has the FTL, LSI and TCG flags */
+    /* version 2 has no flags; version 3 has FTL, LSI, TCG, RESV, OPAL, ZNS */
     if ((version != PERSIST_VERSION || flags) &&
         (version != PERSIST_V_FTL ||
          (flags & ~(PERSIST_F_FTL | PERSIST_F_LSI | PERSIST_F_TCG |
-                    PERSIST_F_RESV)))) {
+                    PERSIST_F_RESV | PERSIST_F_OPAL | PERSIST_F_ZNS)))) {
         version = 0;
     }
     want = persist_meta(n, version, flags);
@@ -1326,6 +1346,20 @@ static bool persist_load(FemuCtrl *n, FemuCheckpoint *cp, Error **errp)
                    "device %s kpio", n->persist_path,
                    (flags & PERSIST_F_TCG) ? "has" : "has no",
                    n->kpio ? "has" : "has no");
+        return false;
+    }
+    if (!!(flags & PERSIST_F_OPAL) != (n->opal && !n->kpio)) {
+        error_setg(errp, "persist_file '%s' %s Opal state, and this "
+                   "device %s x-opal", n->persist_path,
+                   (flags & PERSIST_F_OPAL) ? "has" : "has no",
+                   (n->opal && !n->kpio) ? "has" : "has no");
+        return false;
+    }
+    if (!!(flags & PERSIST_F_ZNS) != (n->femu_mode == FEMU_ZNSSD_MODE)) {
+        error_setg(errp, "persist_file '%s' %s ZNS state, and this "
+                   "device %s ZNS", n->persist_path,
+                   (flags & PERSIST_F_ZNS) ? "has" : "has no",
+                   (n->femu_mode == FEMU_ZNSSD_MODE) ? "is" : "is not");
         return false;
     }
     if (!femu_checkpoint_read(cp, n->mbe->logical_space, n->mbe->size, off)) {
@@ -1371,6 +1405,58 @@ static bool persist_load(FemuCtrl *n, FemuCheckpoint *cp, Error **errp)
         }
         off += (off_t)rlen;
         if (!nvme_resv_load(n, rbuf, rlen, errp)) {
+            return false;
+        }
+    }
+    if (flags & PERSIST_F_OPAL) {
+        uint8_t olen_buf[8];
+        uint64_t olen;
+        g_autofree uint8_t *obuf = NULL;
+        const char *why;
+
+        if (!femu_checkpoint_read(cp, olen_buf, sizeof(olen_buf), off)) {
+            goto short_file;
+        }
+        olen = ldq_le_p(olen_buf);
+        off += sizeof(olen_buf);
+        if (olen > PERSIST_OPAL_MAX || off + (off_t)olen > cp->size) {
+            error_setg(errp, "persist_file '%s' Opal section is "
+                       "truncated or oversized", n->persist_path);
+            return false;
+        }
+        obuf = g_malloc(olen ? olen : 1);
+        if (olen && !femu_checkpoint_read(cp, obuf, olen, off)) {
+            goto short_file;
+        }
+        off += (off_t)olen;
+        why = femu_opal_load(n->opal_tper, obuf, olen);
+        if (why) {
+            error_setg(errp, "persist_file '%s': %s", n->persist_path, why);
+            return false;
+        }
+        femu_opal_publish(n);
+    }
+    if (flags & PERSIST_F_ZNS) {
+        uint8_t zlen_buf[8];
+        uint64_t zlen;
+        g_autofree uint8_t *zbuf = NULL;
+
+        if (!femu_checkpoint_read(cp, zlen_buf, sizeof(zlen_buf), off)) {
+            goto short_file;
+        }
+        zlen = ldq_le_p(zlen_buf);
+        off += sizeof(zlen_buf);
+        if (zlen > PERSIST_ZNS_MAX || off + (off_t)zlen > cp->size) {
+            error_setg(errp, "persist_file '%s' ZNS section is "
+                       "truncated or oversized", n->persist_path);
+            return false;
+        }
+        zbuf = g_malloc(zlen ? zlen : 1);
+        if (zlen && !femu_checkpoint_read(cp, zbuf, zlen, off)) {
+            goto short_file;
+        }
+        off += (off_t)zlen;
+        if (!zns_persist_load(n, zbuf, zlen, errp)) {
             return false;
         }
     }

@@ -4600,6 +4600,9 @@ void nvme_resv_realize(FemuCtrl *n);
 void nvme_resv_exit(FemuCtrl *n);
 GByteArray *nvme_resv_save(FemuCtrl *n);
 bool nvme_resv_load(FemuCtrl *n, const uint8_t *buf, size_t len, Error **errp);
+GByteArray *zns_persist_save(FemuCtrl *n);
+bool zns_persist_load(FemuCtrl *n, const uint8_t *buf, size_t len,
+                      Error **errp);
 bool femu_hctm_supported(FemuCtrl *n);
 void femu_thermal_stop(FemuCtrl *n);
 bool femu_pmeas_check(FemuCtrl *n, Error **errp);

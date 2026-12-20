@@ -3312,6 +3312,7 @@ static void femu_register_nodes(void)
     qos_add_test("pel-file-invalid", "femu", femu_test_pel_file_invalid, NULL);
     qos_add_test("pel-file", "femu", femu_test_pel_file, NULL);
     qos_add_test("persist-bbssd", "femu", femu_test_persist, NULL);
+    qos_add_test("persist-zns-opal", "femu", femu_test_persist_zns_opal, NULL);
     qos_add_test("persist-nand-tiers", "femu", femu_test_persist_ftl,
                  &(QOSGraphTestOptions) {
         .arg = (void *)",nand_tiers=slc:4+mlc:8+tlc:12+qlc:16",

@@ -1278,6 +1278,10 @@ own description allows. A message keeps its format directives (`%s`,
 - femu: rain_loss is not supported with persist_file
 - io_trace: '%s' is a persist_file, pel_file or io_trace of a device
 - persist_file '%s' %s Key Per I/O state, and this device %s kpio
+- persist_file '%s' %s Opal state, and this device %s x-opal
+- persist_file '%s' %s ZNS state, and this device %s ZNS
+- persist_file '%s' Opal section is truncated or oversized
+- persist_file '%s' ZNS section is truncated or oversized
 - persist_file '%s' cannot be read in full
 - persist_file '%s' does not match this device: the mode, the backend size (%
 - persist_file '%s' has a short FTL section
@@ -1306,12 +1310,18 @@ own description allows. A message keeps its format directives (`%s`,
 - persist_file: '%s' ends in .lock, which names a lock file
 - persist_file: '%s' is a link to nothing
 - persist_file: '%s' is an io_trace or events_log of a device
+- persist_file: ZNS geometry mismatch on ns %u
+- persist_file: ZNS namespace count mismatch
 - persist_file: cannot compare old chunk
 - persist_file: cannot read checkpoint root
 - persist_file: expected a regular checkpoint
 - persist_file: incremental checkpoint too large
+- persist_file: invalid ZNS section header
 - persist_file: invalid incremental checkpoint index
 - persist_file: no valid incremental checkpoint root
+- persist_file: trailing bytes in ZNS section
+- persist_file: truncated ZNS namespace header
+- persist_file: truncated ZNS zone table
 - persist_ftl needs persist_file
 - persist_load_only needs an existing persist_file; '%s' does not exist
 - persist_load_only needs persist_file
