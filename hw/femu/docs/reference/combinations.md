@@ -1284,6 +1284,7 @@ own description allows. A message keeps its format directives (`%s`,
 - persist_file '%s' has no FTL state, and an aging model needs the media history
 - persist_file '%s' is in use by a background femu-save-data
 - persist_file '%s' is in use by another device
+- persist_file '%s' reservation section is truncated or oversized
 - persist_file '%s', namespace %u: %s
 - persist_file '%s', namespace %u: the FTL section is longer than this FTL's
 - persist_file '%s': %s
@@ -1291,8 +1292,13 @@ own description allows. A message keeps its format directives (`%s`,
 - persist_file '%s': the Key Per I/O section is too long
 - persist_file '%s': the LBA status section is too long
 - persist_file and pel_file name one file
+- persist_file has PTPL reservation state, and reservations=off
 - persist_file is not supported with %s
 - persist_file must not be empty
+- persist_file reservation entry is invalid
+- persist_file reservation entry is truncated
+- persist_file reservation section header is invalid
+- persist_file reservation section is truncated
 - persist_file: '%s' ends in .lock, which names a lock file
 - persist_file: '%s' is a link to nothing
 - persist_file: '%s' is an io_trace or events_log of a device
@@ -1567,6 +1573,7 @@ own description allows. A message keeps its format directives (`%s`,
 
 ## `reservations`
 
+- persist_file has PTPL reservation state, and reservations=off
 - reservations do not work with Open-Channel
 - reservations must be the same on every controller of a femu-subsys
 

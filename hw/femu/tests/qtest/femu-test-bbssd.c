@@ -15993,6 +15993,8 @@ void femu_test_ana(void *obj, void *data, QGuestAllocator *alloc)
     /* ANA Change (0x0fh): transient state returns 303h, then returns to Opt */
     femu_ana_set(qts, "1:15");
     g_assert_cmphex(FEMU_SC(femu_rw(&c, NVME_CMD_READ, 0, io)), ==, 0x303);
+    /* Figure 622: Format NVM on an ANA Change group also returns 303h */
+    g_assert_cmphex(FEMU_SC(femu_format(&c, 1, 0, 0)), ==, 0x303);
     femu_ana_set(qts, "1:1");
     g_assert_cmphex(FEMU_SC(femu_rw(&c, NVME_CMD_READ, 0, io)), ==,
                     NVME_SUCCESS);

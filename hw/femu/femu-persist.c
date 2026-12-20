@@ -54,7 +54,9 @@
 #define PERSIST_F_FTL     0x1     /* header byte 28: FTL sections follow */
 #define PERSIST_F_LSI     0x2     /* the LBA status section follows */
 #define PERSIST_F_TCG     0x4     /* the Key Per I/O section follows */
+#define PERSIST_F_RESV    0x8     /* PTPL reservation state section follows */
 #define PERSIST_TCG_MAX   (64 * 1024)
+#define PERSIST_RESV_MAX  (256 * 1024)
 #define PERSIST_HDR_SIZE  64
 #define PERSIST_NS_SIZE   32
 #define PERSIST_DRAIN_MS  10000
@@ -392,10 +394,12 @@ static void persist_tcg_segs(FemuCtrl *n, GArray *segs)
  */
 static GArray *persist_segs(FemuCtrl *n, void **pre, bool in_place)
 {
+    GByteArray *resv = nvme_resv_save(n);
     uint8_t *meta = persist_meta(n, PERSIST_V_FTL,
                                  PERSIST_F_LSI |
                                  (n->persist_ftl ? PERSIST_F_FTL : 0) |
-                                 (n->kpio ? PERSIST_F_TCG : 0));
+                                 (n->kpio ? PERSIST_F_TCG : 0) |
+                                 (resv ? PERSIST_F_RESV : 0));
     GByteArray *lsi = femu_lsi_save(n);
     GArray *segs = g_array_new(false, false, sizeof(PersistSeg));
     int k = 0;
@@ -427,6 +431,10 @@ static GArray *persist_segs(FemuCtrl *n, void **pre, bool in_place)
     persist_seg(segs, lsi->data, lsi->len, NULL, lsi);
     if (n->kpio) {
         persist_tcg_segs(n, segs);
+    }
+    if (resv) {
+        persist_seg_len(segs, resv->len);
+        persist_seg(segs, resv->data, resv->len, NULL, resv);
     }
     for (uint32_t i = 0; n->persist_ftl && i < n->num_namespaces; i++) {
         NvmeNamespace *ns = &n->namespaces[i];
@@ -1300,7 +1308,8 @@ static bool persist_load(FemuCtrl *n, FemuCheckpoint *cp, Error **errp)
     /* version 2 has no flags; version 3 has the FTL, LSI and TCG flags */
     if ((version != PERSIST_VERSION || flags) &&
         (version != PERSIST_V_FTL ||
-         (flags & ~(PERSIST_F_FTL | PERSIST_F_LSI | PERSIST_F_TCG)))) {
+         (flags & ~(PERSIST_F_FTL | PERSIST_F_LSI | PERSIST_F_TCG |
+                    PERSIST_F_RESV)))) {
         version = 0;
     }
     want = persist_meta(n, version, flags);
@@ -1340,6 +1349,30 @@ static bool persist_load(FemuCtrl *n, FemuCheckpoint *cp, Error **errp)
     }
     if ((flags & PERSIST_F_TCG) && !persist_load_tcg(n, cp, &off, errp)) {
         return false;
+    }
+    if (flags & PERSIST_F_RESV) {
+        uint8_t rlen_buf[8];
+        uint64_t rlen;
+        g_autofree uint8_t *rbuf = NULL;
+
+        if (!femu_checkpoint_read(cp, rlen_buf, sizeof(rlen_buf), off)) {
+            goto short_file;
+        }
+        rlen = ldq_le_p(rlen_buf);
+        off += sizeof(rlen_buf);
+        if (rlen > PERSIST_RESV_MAX || off + (off_t)rlen > cp->size) {
+            error_setg(errp, "persist_file '%s' reservation section is "
+                       "truncated or oversized", n->persist_path);
+            return false;
+        }
+        rbuf = g_malloc(rlen);
+        if (!femu_checkpoint_read(cp, rbuf, rlen, off)) {
+            goto short_file;
+        }
+        off += (off_t)rlen;
+        if (!nvme_resv_load(n, rbuf, rlen, errp)) {
+            return false;
+        }
     }
     /* kpio is NoSSD only, so no FTL section follows; the file ends here */
     if ((flags & PERSIST_F_TCG) && !(flags & PERSIST_F_FTL)) {

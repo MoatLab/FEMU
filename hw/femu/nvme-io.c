@@ -1433,6 +1433,13 @@ static void nvme_post_cqe(NvmeCQueue *cq, NvmeRequest *req)
     if (n->print_log) {
         femu_debug("%s,req,lba:%lu,lat:%lu\n", n->devname, req->slba, req->reqlat);
     }
+    if (unlikely(n->reservations) && req->ns && nvme_resv_ns(n, req->ns) &&
+        req->status == NVME_SUCCESS && !nvme_resv_opcode(req->cmd_opcode) &&
+        req->resv_gen != qatomic_read(&req->ns->resv->preempt_gen) &&
+        nvme_resv_cmd_check(n, req->ns, req->cmd_opcode) ==
+        NVME_NS_RESV_CONFLICT) {
+        req->status = NVME_CMD_ABORT_REQ;
+    }
     trace_femu_cqe(cq->cqid, req->cqe.cid, req->cmd_opcode, req->slba,
                    req->nlb, req->status, req->reqlat);
     cqe->status = cpu_to_le16((req->status << 1) | phase);
@@ -4081,6 +4088,7 @@ static uint16_t nvme_io_cmd(FemuCtrl *n, NvmeCmd *cmd, NvmeRequest *req)
         if (status) {
             return status;
         }
+        req->resv_gen = qatomic_read(&ns->resv->preempt_gen);
     }
     /* x-opal: the locking ranges and the MBR shadow (SIIS 6.7) */
     if (unlikely(n->opal)) {

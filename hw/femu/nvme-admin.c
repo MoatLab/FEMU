@@ -6285,6 +6285,7 @@ static uint16_t nvme_ns_mgmt(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe)
                 if (nvme_ns_attached(ctrl, slot)) {
                     /* No notice to the controller issuing Delete. */
                     nvme_ns_changed(ctrl, i, ctrl != n);
+                    nvme_ana_ns_change(ctrl, i);
                 }
                 if (nvme_ns_shared(n)) {
                     clear_bit(i - 1, ctrl->attached_ns);
@@ -6483,6 +6484,7 @@ static uint16_t nvme_ns_attachment(FemuCtrl *n, NvmeCmd *cmd)
             ns->attached = !sel;
         }
         nvme_ns_changed(ctrl, ns->id, true);
+        nvme_ana_ns_change(ctrl, ns->id);
     }
     nvme_resume_pollers(n, resume);
     femu_lsi_topology();
@@ -6975,6 +6977,12 @@ static uint16_t nvme_admin_cmd(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe)
     case NVME_ADM_CMD_FORMAT_NVM:
         femu_debug("admin cmd,format_nvm\n");
         if (NVME_OACS_FORMAT & n->oacs) {
+            uint16_t ana = nvme_ana_admin_check(n, cmd->opcode,
+                                                le32_to_cpu(cmd->nsid));
+
+            if (ana) {
+                return ana;
+            }
             return nvme_format(n, cmd);
         }
         return NVME_INVALID_OPCODE | NVME_DNR;
@@ -6983,10 +6991,24 @@ static uint16_t nvme_admin_cmd(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe)
         return nvme_set_db_memory(n, cmd);
     case NVME_ADM_CMD_SANITIZE:
         return nvme_sanitize(n, cmd);
-    case NVME_ADM_CMD_SANITIZE_NS:
+    case NVME_ADM_CMD_SANITIZE_NS: {
+        uint16_t ana = nvme_ana_admin_check(n, cmd->opcode,
+                                            le32_to_cpu(cmd->nsid));
+
+        if (ana) {
+            return ana;
+        }
         return femu_sanns_cmd(n, cmd);
-    case NVME_ADM_CMD_GET_LBA_STATUS:
+    }
+    case NVME_ADM_CMD_GET_LBA_STATUS: {
+        uint16_t ana = nvme_ana_admin_check(n, cmd->opcode,
+                                            le32_to_cpu(cmd->nsid));
+
+        if (ana) {
+            return ana;
+        }
         return nvme_get_lba_status(n, cmd);
+    }
     case NVME_ADM_CMD_DEV_SELF_TEST:
         return nvme_dev_self_test(n, cmd);
     case NVME_ADM_CMD_ASYNC_EV_REQ:

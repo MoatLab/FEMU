@@ -495,9 +495,9 @@ static uint16_t resv_acquire(FemuCtrl *n, NvmeNamespace *ns, NvmeResv *rv,
     }
 
     /*
-     * Preempt, and Preempt and Abort (8.1.24.7). Open gap: Preempt and
-     * Abort neither aborts the preempted hosts' commands nor waits for
-     * them before it completes.
+     * Preempt (racqa=1) and Preempt and Abort (racqa=2, Base 2.3 8.1.24.7).
+     * Preempt and Abort bumps preempt_gen so in-flight commands from
+     * preempted hosts complete with Command Abort Requested before retiring.
      */
     if (!rv->rtype) {
         if (!resv_drop_key(n, ns, rv, me, false, false, prkey)) {
@@ -520,6 +520,9 @@ static uint16_t resv_acquire(FemuCtrl *n, NvmeNamespace *ns, NvmeResv *rv,
         resv_take(n, ns, rv, me, rtype, old);
     } else if (!resv_drop_key(n, ns, rv, me, false, false, prkey)) {
         return NVME_NS_RESV_CONFLICT;
+    }
+    if (racqa == 2) {
+        qatomic_set(&rv->preempt_gen, qatomic_read(&rv->preempt_gen) + 1);
     }
     resv_gen(rv);
     return NVME_SUCCESS;
@@ -1019,4 +1022,163 @@ void nvme_resv_exit(FemuCtrl *n)
             n->namespaces[i].resv = NULL;
         }
     }
+}
+
+#define RESV_PERSIST_VER 1
+
+static void resv_put_u32(GByteArray *out, uint32_t v)
+{
+    uint8_t b[4];
+
+    stl_le_p(b, v);
+    g_byte_array_append(out, b, sizeof(b));
+}
+
+/*
+ * Serialize namespaces with PTPL (Persist Through Power Loss) enabled so
+ * persist_file restores their registrations and active reservation across
+ * QEMU restarts. Returns NULL when no namespace has PTPL enabled.
+ */
+GByteArray *nvme_resv_save(FemuCtrl *n)
+{
+    uint32_t count = 0;
+    GByteArray *out;
+
+    if (!n->reservations || !n->namespaces) {
+        return NULL;
+    }
+    for (uint32_t i = 0; i < n->namespace_limit; i++) {
+        NvmeResv *rv = n->namespaces[i].resv;
+
+        if (rv && rv->ptpl) {
+            count++;
+        }
+    }
+    if (!count) {
+        return NULL;
+    }
+    out = g_byte_array_new();
+    resv_put_u32(out, RESV_PERSIST_VER);
+    resv_put_u32(out, count);
+    for (uint32_t i = 0; i < n->namespace_limit; i++) {
+        NvmeNamespace *ns = &n->namespaces[i];
+        NvmeResv *rv = ns->resv;
+        uint32_t nr_used = 0;
+        int32_t holder = -1;
+        uint8_t hdr[4];
+
+        if (!rv || !rv->ptpl) {
+            continue;
+        }
+        for (int j = 0; j < rv->nr; j++) {
+            if (rv->reg[j].used && !hostid_zero(rv->reg[j].hostid)) {
+                if (j == rv->holder) {
+                    holder = (int32_t)nr_used;
+                }
+                nr_used++;
+            }
+        }
+        resv_put_u32(out, ns->id);
+        hdr[0] = (holder >= 0 || resv_all_registrants(rv->rtype)) ?
+                 rv->rtype : 0;
+        hdr[1] = rv->mask;
+        hdr[2] = 1;
+        hdr[3] = 0;
+        g_byte_array_append(out, hdr, sizeof(hdr));
+        resv_put_u32(out, rv->gen);
+        resv_put_u32(out, (uint32_t)holder);
+        resv_put_u32(out, nr_used);
+        for (int j = 0; j < rv->nr; j++) {
+            uint8_t rec[32] = { 0 };
+
+            if (!rv->reg[j].used || hostid_zero(rv->reg[j].hostid)) {
+                continue;
+            }
+            stq_le_p(rec, rv->reg[j].key);
+            memcpy(rec + 8, rv->reg[j].hostid, 16);
+            rec[24] = rv->reg[j].ext ? 1 : 0;
+            g_byte_array_append(out, rec, sizeof(rec));
+        }
+    }
+    return out;
+}
+
+bool nvme_resv_load(FemuCtrl *n, const uint8_t *buf, size_t len, Error **errp)
+{
+    size_t off = 0;
+    uint32_t ver, count;
+
+    if (!n->reservations) {
+        error_setg(errp, "persist_file has PTPL reservation state, and "
+                   "reservations=off");
+        return false;
+    }
+    if (len < 8) {
+        error_setg(errp, "persist_file reservation section is truncated");
+        return false;
+    }
+    ver = ldl_le_p(buf);
+    count = ldl_le_p(buf + 4);
+    off = 8;
+    if (ver != RESV_PERSIST_VER || count > n->namespace_limit) {
+        error_setg(errp, "persist_file reservation section header is invalid");
+        return false;
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t nsid, gen, nr_used;
+        int32_t holder;
+        uint8_t rtype, mask, ptpl;
+        NvmeNamespace *ns;
+        NvmeResv *rv;
+
+        if (off + 20 > len) {
+            error_setg(errp, "persist_file reservation entry is truncated");
+            return false;
+        }
+        nsid = ldl_le_p(buf + off);
+        rtype = buf[off + 4];
+        mask = buf[off + 5];
+        ptpl = buf[off + 6];
+        gen = ldl_le_p(buf + off + 8);
+        holder = (int32_t)ldl_le_p(buf + off + 12);
+        nr_used = ldl_le_p(buf + off + 16);
+        off += 20;
+        if (!nsid || nsid > n->namespace_limit || rtype > RESV_EAAR ||
+            nr_used > 1024 || off + (size_t)nr_used * 32 > len) {
+            error_setg(errp, "persist_file reservation entry is invalid");
+            return false;
+        }
+        ns = &n->namespaces[nsid - 1];
+        rv = ns->resv;
+        if (!rv) {
+            off += (size_t)nr_used * 32;
+            continue;
+        }
+        qemu_mutex_lock(&rv->lock);
+        resv_clear(rv);
+        if ((int)nr_used > rv->nr) {
+            rv->reg = g_renew(NvmeRegistrant, rv->reg, nr_used);
+            memset(rv->reg + rv->nr, 0,
+                   (nr_used - rv->nr) * sizeof(*rv->reg));
+            rv->nr = (int)nr_used;
+        }
+        for (uint32_t j = 0; j < nr_used; j++) {
+            const uint8_t *rec = buf + off + (size_t)j * 32;
+
+            rv->reg[j].used = true;
+            rv->reg[j].key = ldq_le_p(rec);
+            memcpy(rv->reg[j].hostid, rec + 8, 16);
+            rv->reg[j].ext = rec[24] != 0;
+            rv->reg[j].ctrl = NULL;
+            rv->reg[j].epoch = 0;
+        }
+        rv->gen = gen;
+        rv->mask = mask;
+        rv->ptpl = ptpl != 0;
+        qatomic_set(&rv->rtype, rtype);
+        rv->holder = (holder >= 0 && (uint32_t)holder < nr_used) ? holder : -1;
+        qemu_mutex_unlock(&rv->lock);
+        off += (size_t)nr_used * 32;
+    }
+    return off == len;
 }

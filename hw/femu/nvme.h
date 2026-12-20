@@ -1935,8 +1935,6 @@ static inline void nvme_check_size(void)
     QEMU_BUILD_BUG_ON(sizeof(NvmeFdpEventDescr) != 2);
     QEMU_BUILD_BUG_ON(sizeof(NvmeRuhStatus) != 16);
     QEMU_BUILD_BUG_ON(sizeof(NvmeRuhStatusDescr) != 32);
-
-    /* Coperd: FIXME, check FEMU OC structure size */
 }
 
 /* Async Event Configuration, bits 7:0: which SMART warnings raise an event */
@@ -2237,6 +2235,8 @@ typedef struct NvmeRequest {
     NvmeZoneChanges zone_finishes;
     /* a zoned write: the generation of its zone when it was placed */
     uint32_t        zone_gen;
+    /* reservation preempt-and-abort generation observed at submission */
+    uint32_t        resv_gen;
 
     /*
      * Placement identifiers a Reclaim Unit Handle Update named, in host order,
@@ -2495,6 +2495,7 @@ typedef struct NvmeRegistrant {
 typedef struct NvmeResv {
     QemuMutex       lock;
     uint32_t        gen;
+    uint32_t        preempt_gen;    /* bumped on Preempt and Abort (racqa=2) */
     uint8_t         rtype;          /* 0: no reservation */
     int             holder;         /* registrant index, -1 for none */
     bool            ptpl;
@@ -3133,7 +3134,7 @@ typedef struct FemuCtrl {
     MemoryRegion    ctrl_mem;
     NvmeBar         bar;
 
-    /* Coperd: ZNS FIXME */
+    /* ZNS controller state */
     QemuUUID        uuid;
     uint32_t        zasl_bs;
     uint8_t         zasl;
@@ -3156,7 +3157,7 @@ typedef struct FemuCtrl {
      */
     bool            use_ftl_thread;
 
-    /* Coperd: OC2.0 FIXME */
+    /* Open-Channel 2.0 parameters */
     NvmeParams  params;
     FemuExtCtrlOps ext_ops;
     /*
@@ -4570,6 +4571,8 @@ void femu_lsi_exit(FemuCtrl *n);
 void nvme_ana_id(FemuCtrl *n, NvmeIdCtrl *id);
 void nvme_ana_ns(FemuCtrl *n, NvmeNamespace *ns);
 uint16_t nvme_ana_io_check(FemuCtrl *n, NvmeNamespace *ns);
+uint16_t nvme_ana_admin_check(FemuCtrl *n, uint8_t opcode, uint32_t nsid);
+void nvme_ana_ns_change(FemuCtrl *n, uint32_t nsid);
 uint16_t nvme_ana_log(FemuCtrl *n, NvmeCmd *cmd, uint32_t len, uint64_t off,
                       bool rae);
 void nvme_ana_reset(FemuCtrl *n);
@@ -4594,6 +4597,8 @@ bool nvme_sanitize_busy(FemuCtrl *n);
 void nvme_sanitize_timer_cb(void *opaque);
 void nvme_resv_realize(FemuCtrl *n);
 void nvme_resv_exit(FemuCtrl *n);
+GByteArray *nvme_resv_save(FemuCtrl *n);
+bool nvme_resv_load(FemuCtrl *n, const uint8_t *buf, size_t len, Error **errp);
 bool femu_hctm_supported(FemuCtrl *n);
 void femu_thermal_stop(FemuCtrl *n);
 bool femu_pmeas_check(FemuCtrl *n, Error **errp);

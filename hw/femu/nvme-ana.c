@@ -7,14 +7,14 @@
  * which a multipath study changes at run time:
  *
  *   qom-set <ctrl> ana-state "g:s"     s: 1 Optimized, 2 Non-Optimized,
- *                                         3 Inaccessible, 4 Persistent Loss
+ *                                         3 Inaccessible, 4 Persistent Loss,
+ *                                         15 ANA Change
  *     --> log 0Ch changes (Change Counts move), and the ANA Change notice
  *         goes out if AEC bit 11 is set
- *   I/O to group g: Inaccessible --> 302h, Persistent Loss --> 301h
- *   Persistent Loss is final for the group through this controller
- *
- * Open gaps: admin commands run in every state (Figure 622 restricts some),
- * and attach, detach and delete do not move the Change Counts.
+ *   I/O and namespace media admin commands (Figure 622) to group g:
+ *     Inaccessible --> 302h, Persistent Loss --> 301h, ANA Change --> 303h
+ *   Persistent Loss is final for the group through this controller; attach,
+ *   detach, and delete advance the Change Counts for the affected group.
  */
 
 #include "./nvme.h"
@@ -79,6 +79,47 @@ uint16_t nvme_ana_io_check(FemuCtrl *n, NvmeNamespace *ns)
         return NVME_ANA_CHANGE;
     default:
         return NVME_SUCCESS;
+    }
+}
+
+/*
+ * Figure 622 admin command restrictions: namespace media commands (Format NVM,
+ * Get LBA Status, Sanitize Namespace) fail with the group's ANA status when
+ * the target namespace is Inaccessible, Persistent Loss, or ANA Change.
+ */
+uint16_t nvme_ana_admin_check(FemuCtrl *n, uint8_t opcode, uint32_t nsid)
+{
+    NvmeNamespace *ns;
+
+    if (!n->ana || !nsid || nsid == NVME_NSID_BROADCAST) {
+        return NVME_SUCCESS;
+    }
+    switch (opcode) {
+    case NVME_ADM_CMD_FORMAT_NVM:
+    case NVME_ADM_CMD_GET_LBA_STATUS:
+    case NVME_ADM_CMD_SANITIZE_NS:
+        break;
+    default:
+        return NVME_SUCCESS;
+    }
+    ns = nvme_ns(n, nsid);
+    return ns ? nvme_ana_io_check(n, ns) : NVME_SUCCESS;
+}
+
+/* Namespace attach, detach, or delete updates the group's ANA Change Counts. */
+void nvme_ana_ns_change(FemuCtrl *n, uint32_t nsid)
+{
+    if (!n->ana || !nsid || nsid > n->namespace_limit) {
+        return;
+    }
+    n->ana_pending = true;
+    n->ana_chgc++;
+    if (++n->ana_gchgc[nsid - 1] == 0) {
+        n->ana_gchgc[nsid - 1] = 1;
+    }
+    if (n->features.async_config & NVME_AEC_ANA_CHANGE) {
+        nvme_enqueue_event(n, NVME_AER_TYPE_NOTICE, NVME_AER_INFO_ANA_CHANGE,
+                           NVME_LOG_ANA);
     }
 }
 
