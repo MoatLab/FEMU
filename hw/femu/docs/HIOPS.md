@@ -16,7 +16,7 @@ measured peak random-read throughput:
 | **Single VM, SPDK `bdevperf`** (32 phys cores/socket) | **63.99M IOPS** | **56.57M (231.7 GB/s)** |
 | **2 VMs, local-NUMA kernel `io_uring_cmd`** (40 vCPUs + 20 pollers/socket) | 89.87M IOPS | **75.24M (308.2 GB/s)** |
 | **2 VMs, local-NUMA SPDK `bdevperf`** (32 reactors + 16 pollers/socket) | **141.88M IOPS** | **81.21M (332.6 GB/s)** |
-| **4 VMs, local-NUMA SPDK `bdevperf`** (96 reactors + 32 pollers total) | **237.60M IOPS** | 43.41M (177.8 GB/s) |
+| **4 VMs, local-NUMA SPDK `bdevperf`** (96 reactors + 32 pollers total) | **237.60M IOPS** *(240.95M w/ `mitigations=off`)* | 43.41M (177.8 GB/s) |
 | **Single VM, full BBSSD FTL** (512-LUN ZNAND 3/20 us, 16 ns, 8 FTL workers, 24 pollers, 48 vCPUs, `io_uring_cmd`) | **43.88M IOPS** | **28.88M (118.3 GB/s)** |
 | **2 VMs, local-NUMA full BBSSD FTL** (1,024-LUN ZNAND 3/20 us, 32 vCPUs + 16 pollers + 8 FTL workers/socket, `io_uring_cmd`) | **60.71M IOPS** | **29.27M (119.9 GB/s)** (21.16M / 86.7 GB/s write) |
 
@@ -94,6 +94,16 @@ eliminated on the I/O hot path:
   explicit cacheable AVX-512 loops (231.6 GB/s) and non-temporal
   `_mm512_stream_si512` + `_mm_sfence()` (102.8 GB/s, which evicts the
   L3-resident `--fixedbufs` guest buffer pool and stalls on WC drain).
+
+- **Intel DSA offload (`hiops_dsa=on`):** Verified live on both Emerald Rapids
+  DSA engines (`0000:75:01.0`, `0000:f2:01.0`, 16 WQs × 16 slots via
+  `vfio-pci.disable_denylist=1` and `FEMU_DSA_PCI`), passing `crc32c`
+  write/verify with 0 errors. On 512-LUN ZNAND BBSSD with 24 pollers, 24 CPU
+  cores sustain 27.15M IOPS (111.2 GB/s) @4 KiB vs 21.69M (88.8 GB/s) on 100%
+  DSA and 23.01M (94.3 GB/s) on 50% hybrid; with 4 pollers (freeing 20 host
+  cores), 70% DSA + 30% CPU hybrid reaches 3.00M IOPS (24.6 GB/s) @8 KiB vs
+  2.95M (24.2 GB/s) CPU-only — confirming DSA's crossover starts at >= 8 KiB
+  when poller cores are constrained.
 
 ## Notes
 
