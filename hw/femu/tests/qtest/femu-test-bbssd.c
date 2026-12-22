@@ -37516,3 +37516,370 @@ void femu_test_sparse_persist_and_implicit_seq(void *obj, void *data,
     unlink(f_sp);
     rmdir(dir);
 }
+
+static void femu_get_poll_stats(QTestState *qts, const char *id,
+                                uint64_t v[8])
+{
+    g_autofree char *s = femu_get_ftl_prop_str(qts, id, "x-poll-stats");
+
+    g_assert_cmpint(sscanf(s,
+                           "%" SCNu64 " %" SCNu64 " %" SCNu64 " %" SCNu64
+                           " %" SCNu64 " %" SCNu64 " %" SCNu64 " %" SCNu64,
+                           &v[0], &v[1], &v[2], &v[3],
+                           &v[4], &v[5], &v[6], &v[7]), ==, 8);
+}
+
+/*
+ * Race-verified opt-in adaptive polling (poll_mode=adaptive):
+ *   - Enforces config refusals (invalid poll_mode, idle_backoff, events_file,
+ *     sub-5 us pg_rd_lat, and x-replay-clock).
+ *   - Verifies two-poller queue sharding (SQ 1 and SQ 2) and FTL
+ *     thread park cleanly when idle and wake via BAR0 doorbells (R2, R4, R9)
+ *     with zero stranded or duplicate CQEs.
+ *   - Forces ARMING-window interleaving via x-poll-arm-hold and verifies
+ *     aborted_arms > 0 with zero lost submissions.
+ *   - Verifies DBBUF SQ eventidx echoes sq->tail (not ring_prev) while parked
+ *     (R1), and wakes on BAR0 doorbell after shadow write (R2).
+ *   - Verifies parked query-femu wakeup (R9), adm_freeze/Format NVM wakeup
+ *     (R7), and disable (QUIESCED) -> re-enable round-trip.
+ */
+void femu_test_poll_adaptive_races(void *obj, void *data,
+                                   QGuestAllocator *alloc)
+{
+    QFemu *femu = obj;
+    QTestState *qts = femu->dev.bus->qts;
+    FemuCtrlState c = { 0 };
+    FemuQueue q2 = { 0 };
+    uint64_t wbuf = guest_alloc(alloc, FEMU_DATA_SIZE);
+    uint64_t rbuf = guest_alloc(alloc, FEMU_DATA_SIZE);
+    uint64_t dbs = guest_alloc(alloc, FEMU_DATA_SIZE);
+    uint64_t eis = guest_alloc(alloc, FEMU_DATA_SIZE);
+    uint8_t pg[FEMU_DATA_SIZE];
+    uint64_t st[8] = { 0 };
+    uint64_t st_after[8] = { 0 };
+
+    /* 1. Config refusals (R5, R8). */
+    {
+        static const char *const sgeo =
+            "femu_mode=1,devsz_mb=4,secsz=512,secs_per_pg=8,pgs_per_blk=16,"
+            "blks_per_pl=40,pls_per_lun=1,luns_per_ch=2,nchs=2";
+        g_autofree char *e1 = qtest_hmp(
+            qts, "device_add femu,id=pm-bad1,addr=6,%s,poll_mode=bogus", sgeo);
+        g_autofree char *e2 = qtest_hmp(
+            qts, "device_add femu,id=pm-bad2,addr=6,%s,poll_mode=adaptive,"
+            "idle_backoff=on", sgeo);
+        g_autofree char *e3 = qtest_hmp(
+            qts, "device_add femu,id=pm-bad3,addr=6,%s,poll_mode=adaptive,"
+            "pg_rd_lat=1000", sgeo);
+        g_autofree char *e4 = qtest_hmp(
+            qts, "device_add femu,id=pm-bad4,addr=6,%s,poll_mode=adaptive,"
+            "events_file=/dev/null", sgeo);
+        g_autofree char *e5 = qtest_hmp(
+            qts, "device_add femu,id=pm-bad5,addr=6,%s,poll_mode=adaptive,"
+            "x-replay-clock=true", sgeo);
+
+        g_assert_nonnull(strstr(e1, "busy"));
+        g_assert_nonnull(strstr(e2, "idle_backoff"));
+        g_assert_nonnull(strstr(e3, "5000 ns"));
+        g_assert_nonnull(strstr(e4, "events_file"));
+        g_assert_nonnull(strstr(e5, "x-replay-clock"));
+    }
+
+    femu_enable(&c, &femu->dev, alloc);
+    femu_create_io_queues(&c);
+    /* Create a second I/O queue pair (qid=2) served by poller 2. */
+    {
+        NvmeCreateCq ccq = { 0 };
+        NvmeCreateSq csq = { 0 };
+
+        femu_queue_init(&c, &q2, 2);
+        ccq.opcode = NVME_ADM_CMD_CREATE_CQ;
+        ccq.prp1 = cpu_to_le64(q2.cq_addr);
+        ccq.cqid = cpu_to_le16(2);
+        ccq.qsize = cpu_to_le16(FEMU_QSIZE - 1);
+        ccq.cq_flags = cpu_to_le16(NVME_CQ_PC);
+        g_assert_cmphex(FEMU_SC(femu_admin(&c, (NvmeCmd *)&ccq)), ==,
+                        NVME_SUCCESS);
+
+        csq.opcode = NVME_ADM_CMD_CREATE_SQ;
+        csq.prp1 = cpu_to_le64(q2.sq_addr);
+        csq.sqid = cpu_to_le16(2);
+        csq.cqid = cpu_to_le16(2);
+        csq.qsize = cpu_to_le16(FEMU_QSIZE - 1);
+        csq.sq_flags = cpu_to_le16(NVME_SQ_PC);
+        g_assert_cmphex(FEMU_SC(femu_admin(&c, (NvmeCmd *)&csq)), ==,
+                        NVME_SUCCESS);
+    }
+
+    /* 2. Idle park verification across pollers and FTL thread (R9). */
+    g_usleep(30000);
+    femu_get_poll_stats(qts, "gc-test", st);
+    g_assert_cmpuint(st[0], >, 0); /* poller parks */
+    g_assert_cmpuint(st[3], >, 0); /* ftl parks */
+
+    /* 3. Non-DBBUF BAR0 wakeups on both poller 1 (SQ 1) and poller 2 (SQ 2). */
+    qtest_memset(qts, wbuf, 0x5d, FEMU_DATA_SIZE);
+    g_assert_cmphex(FEMU_SC(femu_rw(&c, NVME_CMD_WRITE, 0, wbuf)), ==,
+                    NVME_SUCCESS);
+    {
+        NvmeRwCmd rw = { 0 };
+        uint16_t got_cid = 0;
+
+        rw.opcode = NVME_CMD_WRITE;
+        rw.nsid = cpu_to_le32(1);
+        rw.dptr.prp1 = cpu_to_le64(wbuf);
+        rw.slba = cpu_to_le64(8);
+        rw.nlb = cpu_to_le16(7);
+        femu_submit(&c, &q2, (NvmeCmd *)&rw);
+        g_assert_cmphex(FEMU_SC(femu_complete(&c, &q2, &got_cid, NULL)), ==,
+                        NVME_SUCCESS);
+    }
+    qtest_memset(qts, rbuf, 0x00, FEMU_DATA_SIZE);
+    g_assert_cmphex(FEMU_SC(femu_rw(&c, NVME_CMD_READ, 8, rbuf)), ==,
+                    NVME_SUCCESS);
+    qtest_memread(qts, rbuf, pg, sizeof(pg));
+    g_assert_cmpuint(pg[0], ==, 0x5d);
+
+    /* 4. Forced ARMING-window race interleaving via x-poll-arm-hold. */
+    {
+        QDict *rsp = qtest_qmp(qts, "{'execute':'qom-set','arguments':{"
+                               "'path':'/machine/peripheral/gc-test',"
+                               "'property':'x-poll-arm-hold','value':true}}");
+
+        g_assert_false(qdict_haskey(rsp, "error"));
+        qobject_unref(rsp);
+
+        /* Wait until poller 1 enters ARMING (state 1). */
+        for (int tries = 0; tries < 200; tries++) {
+            femu_get_poll_stats(qts, "gc-test", st);
+            if (st[6] == 1) {
+                break;
+            }
+            g_usleep(1000);
+        }
+        qtest_memset(qts, wbuf, 0x77, FEMU_DATA_SIZE);
+        {
+            NvmeRwCmd rw = { 0 };
+
+            rw.opcode = NVME_CMD_WRITE;
+            rw.nsid = cpu_to_le32(1);
+            rw.dptr.prp1 = cpu_to_le64(wbuf);
+            rw.slba = cpu_to_le64(16);
+            rw.nlb = cpu_to_le16(7);
+            femu_submit(&c, &c.io, (NvmeCmd *)&rw);
+        }
+        rsp = qtest_qmp(qts, "{'execute':'qom-set','arguments':{"
+                        "'path':'/machine/peripheral/gc-test',"
+                        "'property':'x-poll-arm-hold','value':false}}");
+        g_assert_false(qdict_haskey(rsp, "error"));
+        qobject_unref(rsp);
+
+        g_assert_cmphex(FEMU_SC(femu_complete(&c, &c.io, NULL, NULL)), ==,
+                        NVME_SUCCESS);
+        femu_get_poll_stats(qts, "gc-test", st_after);
+        g_assert_cmpuint(st_after[2], >, 0); /* aborted_arms > 0 */
+    }
+
+    /* 5. DBBUF SQ eventidx echo == sq->tail while parked (R1, R2). */
+    {
+        NvmeCmd dbbuf = { 0 };
+        uint32_t sq1_off = femu_sq_doorbell(&c, 1) - 0x1000;
+        uint32_t ei_val = 0;
+
+        qtest_memset(qts, dbs, 0, FEMU_DATA_SIZE);
+        qtest_memset(qts, eis, 0, FEMU_DATA_SIZE);
+        dbbuf.opcode = NVME_ADM_CMD_DBBUF_CONFIG;
+        dbbuf.dptr.prp1 = cpu_to_le64(dbs);
+        dbbuf.dptr.prp2 = cpu_to_le64(eis);
+        g_assert_cmphex(FEMU_SC(femu_admin(&c, &dbbuf)), ==, NVME_SUCCESS);
+        c.dbs_addr = dbs;
+
+        /* Let poller 1 arm and park; eventidx must echo sq1->tail. */
+        g_usleep(30000);
+        qtest_memread(qts, eis + sq1_off, &ei_val, sizeof(ei_val));
+        g_assert_cmpuint(le32_to_cpu(ei_val), ==, c.io.sq_tail);
+
+        /* Write shadow doorbell + ring BAR0 (R2 wakeup for DBBUF). */
+        qtest_memset(qts, wbuf, 0x99, FEMU_DATA_SIZE);
+        {
+            NvmeRwCmd rw = { 0 };
+
+            rw.opcode = NVME_CMD_WRITE;
+            rw.nsid = cpu_to_le32(1);
+            rw.dptr.prp1 = cpu_to_le64(wbuf);
+            rw.slba = cpu_to_le64(24);
+            rw.nlb = cpu_to_le16(7);
+            femu_submit(&c, &c.io, (NvmeCmd *)&rw);
+            qpci_io_writel(c.pdev, c.bar, femu_sq_doorbell(&c, 1),
+                           c.io.sq_tail);
+            g_assert_cmphex(FEMU_SC(femu_complete(&c, &c.io, NULL, NULL)), ==,
+                            NVME_SUCCESS);
+        }
+        c.dbs_addr = 0;
+    }
+
+    /* 6. Parked query-femu wakeup (R9) & adm_freeze Format NVM (R7). */
+    g_usleep(20000);
+    {
+        QDict *rsp;
+        QDict *ctr = qdict_get_qdict(femu_query_ns(qts, "", &rsp), "counters");
+
+        g_assert_cmpuint(qdict_get_int(ctr, "host-write-pages"), ==, 4);
+        qobject_unref(rsp);
+    }
+    g_assert_cmphex(FEMU_SC(femu_format(&c, 1, 0, 0)), ==, NVME_SUCCESS);
+
+    /* 7. Controller disable (QUIESCED) -> re-enable round-trip (R7). */
+    femu_queue_free(&c, &q2);
+    femu_queue_free(&c, &c.io);
+    femu_disable(&c);
+    g_usleep(20000);
+
+    femu_enable(&c, &femu->dev, alloc);
+    femu_create_io_queues(&c);
+    qtest_memset(qts, wbuf, 0x42, FEMU_DATA_SIZE);
+    g_assert_cmphex(FEMU_SC(femu_rw(&c, NVME_CMD_WRITE, 0, wbuf)), ==,
+                    NVME_SUCCESS);
+    qtest_memset(qts, rbuf, 0x00, FEMU_DATA_SIZE);
+    g_assert_cmphex(FEMU_SC(femu_rw(&c, NVME_CMD_READ, 0, rbuf)), ==,
+                    NVME_SUCCESS);
+    qtest_memread(qts, rbuf, pg, sizeof(pg));
+    g_assert_cmpuint(pg[0], ==, 0x42);
+
+    femu_queue_free(&c, &c.io);
+    femu_disable(&c);
+    guest_free(alloc, eis);
+    guest_free(alloc, dbs);
+    guest_free(alloc, rbuf);
+    guest_free(alloc, wbuf);
+}
+
+static void femu_get_power_broker(QTestState *qts, const char *id,
+                                  uint64_t v[5])
+{
+    g_autofree char *s = femu_get_ftl_prop_str(qts, id, "x-power-broker");
+
+    g_assert_cmpint(sscanf(s, "%" SCNu64 " %" SCNu64 " %" SCNu64 " %" SCNu64
+                           " %" SCNu64,
+                           &v[0], &v[1], &v[2], &v[3], &v[4]), ==, 5);
+}
+
+/*
+ * Phase 5A multi-domain parallel FTL workers (ftl_workers) and device-wide
+ * power budget broker (device_mw):
+ *   - Enforces config refusals (ftl_workers out of range, single namespace,
+ *     shared_ftl, and device_mw without energy_*_nj).
+ *   - Runs identical 4-namespace concurrent bursts on ftl_workers=1 and
+ *     ftl_workers=4 with device_mw=200, verifying byte isolation across all
+ *     4 namespaces, power-broker throttling, and invariant total energy
+ *     accounting regardless of worker count.
+ */
+void femu_test_ftl_workers_and_power_broker(void *obj, void *data,
+                                            QGuestAllocator *alloc)
+{
+    static const char *const geo =
+        "femu_mode=1,devsz_mb=4,namespaces=4,ns_channel_groups=4,"
+        "secsz=512,secs_per_pg=8,pgs_per_blk=16,blks_per_pl=24,"
+        "pls_per_lun=1,luns_per_ch=1,nchs=4,device_mw=200,"
+        "energy_read_nj=50000,energy_prog_nj=100000,energy_erase_nj=500000";
+    QFemu *femu = obj;
+    QTestState *qts = femu->dev.bus->qts;
+    uint64_t pb1[5] = { 0 };
+    uint64_t pb4[5] = { 0 };
+    uint8_t pg[FEMU_DATA_SIZE];
+
+    /* 1. Refusal checks. */
+    {
+        g_autofree char *e1 = qtest_hmp(
+            qts, "device_add femu,id=fw-b1,addr=6,%s,ftl_workers=0", geo);
+        g_autofree char *e2 = qtest_hmp(
+            qts, "device_add femu,id=fw-b2,addr=6,%s,ftl_workers=17", geo);
+        g_autofree char *e3 = qtest_hmp(
+            qts, "device_add femu,id=fw-b3,addr=6,femu_mode=1,devsz_mb=4,"
+            "secsz=512,secs_per_pg=8,pgs_per_blk=16,blks_per_pl=40,"
+            "pls_per_lun=1,luns_per_ch=2,nchs=2,ftl_workers=2");
+        g_autofree char *e4 = qtest_hmp(
+            qts, "device_add femu,id=fw-b4,addr=6,femu_mode=1,devsz_mb=4,"
+            "namespaces=2,shared_ftl=on,secsz=512,secs_per_pg=8,"
+            "pgs_per_blk=16,blks_per_pl=40,pls_per_lun=1,luns_per_ch=2,"
+            "nchs=2,ftl_workers=2");
+        g_autofree char *e5 = qtest_hmp(
+            qts, "device_add femu,id=fw-b5,addr=6,femu_mode=1,devsz_mb=4,"
+            "secsz=512,secs_per_pg=8,pgs_per_blk=16,blks_per_pl=40,"
+            "pls_per_lun=1,luns_per_ch=2,nchs=2,device_mw=200");
+
+        g_assert_nonnull(strstr(e1, "between 1 and 16"));
+        g_assert_nonnull(strstr(e2, "between 1 and 16"));
+        g_assert_nonnull(strstr(e3, "multi-namespace"));
+        g_assert_nonnull(strstr(e4, "independent FTL domains"));
+        g_assert_nonnull(strstr(e5, "energy_read_nj"));
+    }
+
+    /* 2. Run identical 4-namespace concurrent workload with 1 vs 4 workers. */
+    for (int pass = 0; pass < 2; pass++) {
+        uint32_t nw = pass == 0 ? 1 : 4;
+        QOSState *qs = qtest_pc_boot(
+            "-machine pc -nodefaults -device femu,id=mw0,addr=5,%s,"
+            "ftl_workers=%u", geo, nw);
+        QPCIDevice *pdev = qpci_device_find(qs->pcibus, QPCI_DEVFN(5, 0));
+        FemuCtrlState c = { 0 };
+        uint64_t wbuf[4];
+        uint64_t rbuf = guest_alloc(&qs->alloc, FEMU_DATA_SIZE);
+
+        g_assert_nonnull(pdev);
+        femu_enable(&c, pdev, &qs->alloc);
+        femu_create_io_queues(&c);
+        for (int ns = 0; ns < 4; ns++) {
+            wbuf[ns] = guest_alloc(&qs->alloc, FEMU_DATA_SIZE);
+            qtest_memset(qs->qts, wbuf[ns], 0x20 + ns, FEMU_DATA_SIZE);
+        }
+
+        /* Stage 12 writes across NS 1..4 in one doorbell burst. */
+        for (int k = 0; k < 12; k++) {
+            uint32_t nsid = (uint32_t)(k % 4) + 1;
+            uint64_t slba = (uint64_t)(k / 4) * 8;
+            NvmeRwCmd rw = { 0 };
+
+            rw.opcode = NVME_CMD_WRITE;
+            rw.nsid = cpu_to_le32(nsid);
+            rw.dptr.prp1 = cpu_to_le64(wbuf[nsid - 1]);
+            rw.slba = cpu_to_le64(slba);
+            rw.nlb = cpu_to_le16(7);
+            femu_stage_cmd(&c, &c.io, (NvmeCmd *)&rw);
+        }
+        qpci_io_writel(c.pdev, c.bar, femu_sq_doorbell(&c, c.io.qid),
+                       c.io.sq_tail);
+        for (int k = 0; k < 12; k++) {
+            g_assert_cmphex(FEMU_SC(femu_complete(&c, &c.io, NULL, NULL)), ==,
+                            NVME_SUCCESS);
+        }
+
+        /* Verify byte isolation on all 4 namespaces. */
+        for (uint32_t nsid = 1; nsid <= 4; nsid++) {
+            qtest_memset(qs->qts, rbuf, 0x00, FEMU_DATA_SIZE);
+            g_assert_cmphex(FEMU_SC(femu_rw_ns(&c, NVME_CMD_READ, nsid, 0,
+                                               rbuf)), ==, NVME_SUCCESS);
+            qtest_memread(qs->qts, rbuf, pg, sizeof(pg));
+            g_assert_cmpuint(pg[0], ==, 0x20 + (nsid - 1));
+        }
+
+        femu_get_power_broker(qs->qts, "mw0", pass == 0 ? pb1 : pb4);
+        femu_queue_free(&c, &c.io);
+        femu_disable(&c);
+        for (int ns = 0; ns < 4; ns++) {
+            guest_free(&qs->alloc, wbuf[ns]);
+        }
+        guest_free(&qs->alloc, rbuf);
+        g_free(pdev);
+        qtest_pc_shutdown(qs);
+    }
+
+    /* Device-wide power broker total energy and op counts stay invariant. */
+    g_assert_cmpuint(pb1[0], ==, 200);
+    g_assert_cmpuint(pb4[0], ==, 200);
+    g_assert_cmpuint(pb1[1], ==, 16);
+    g_assert_cmpuint(pb4[1], ==, 16);
+    g_assert_cmpuint(pb1[2], >, 0);
+    g_assert_cmpuint(pb4[2], >, 0);
+    g_assert_cmpuint(pb1[4], ==, pb4[4]);
+}

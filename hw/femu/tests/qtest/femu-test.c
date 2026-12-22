@@ -9761,6 +9761,17 @@ static void femu_register_nodes(void)
     });
     qos_add_test("sparse-persist-implicit-seq", "femu",
                  femu_test_sparse_persist_and_implicit_seq, NULL);
+    qos_add_test("poll-adaptive-races", "femu",
+                 femu_test_poll_adaptive_races, &(QOSGraphTestOptions) {
+        .edge.extra_device_opts =
+            "id=gc-test,femu_mode=1,devsz_mb=4,secsz=512,secs_per_pg=8,"
+            "pgs_per_blk=16,blks_per_pl=40,pls_per_lun=1,luns_per_ch=2,"
+            "nchs=2,poll_mode=adaptive,multipoller_enabled=1,poller_ratio=2,"
+            "queues=4,intc=1,intc_thresh=4,pg_rd_lat=50000,pg_wr_lat=200000,"
+            "blk_er_lat=2000000",
+    });
+    qos_add_test("ftl-workers-power-broker", "femu",
+                 femu_test_ftl_workers_and_power_broker, NULL);
 }
 
 libqos_init(femu_register_nodes);

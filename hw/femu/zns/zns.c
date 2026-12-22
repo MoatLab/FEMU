@@ -1366,6 +1366,7 @@ static void zns_rzr_check(NvmeNamespace *ns, NvmeZone *zone, uint64_t now)
 
             zns_queue_finish(zns, ev);
             qatomic_store_release(&ns->ctrl->zns_refresh_pending, 1);
+            femu_wake_ftl(ns->ctrl, false);
         }
         zns_record_changed_zone(ns, zone->d.zslba);
     }

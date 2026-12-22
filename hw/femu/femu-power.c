@@ -58,6 +58,13 @@ bool femu_power_check(FemuCtrl *n, Error **errp)
 {
     n->thermal_pct = 100;
     n->ps_pct = 100;
+    if (n->device_mw &&
+        !(n->energy_read_nj || n->energy_prog_nj || n->energy_erase_nj)) {
+        error_setg(errp, "device_mw requires at least one of energy_read_nj, "
+                   "energy_prog_nj or energy_erase_nj");
+        return false;
+    }
+    femu_power_broker_init(n);
     if (n->power_limit && !n->power_states) {
         error_setg(errp, "power_limit needs power_states");
         return false;
@@ -264,6 +271,61 @@ void femu_power_busy(FemuCtrl *n, int64_t end)
         }
         cur = seen;
     }
+}
+
+void femu_power_broker_init(FemuCtrl *n)
+{
+    qemu_spin_init(&n->power_broker_lock);
+    n->power_window_end_ns = 0;
+    n->power_window_nj_used = 0;
+    n->power_broker_ops = 0;
+    n->power_broker_throttled = 0;
+    n->power_broker_delay_ns = 0;
+    n->power_broker_total_nj = 0;
+}
+
+/*
+ * Charge @op_nj against the controller-wide 1 ms power window (device_mw).
+ * Shared across all FTL domain workers so total device power budget stays
+ * invariant with respect to ftl_workers.
+ */
+uint64_t femu_power_broker_charge(FemuCtrl *n, int64_t finish_ns,
+                                  uint64_t op_nj)
+{
+    uint64_t budget_nj;
+    uint64_t delay_ns = 0;
+
+    if (!n->device_mw || !op_nj) {
+        return 0;
+    }
+    /* 1 mW * 1 ms = 1000 nJ */
+    budget_nj = (uint64_t)n->device_mw * 1000ULL;
+
+    qemu_spin_lock(&n->power_broker_lock);
+    if (!n->power_window_end_ns || finish_ns >= n->power_window_end_ns) {
+        n->power_window_end_ns = finish_ns + SCALE_MS;
+        n->power_window_nj_used = 0;
+    }
+    n->power_broker_ops++;
+    n->power_broker_total_nj += op_nj;
+    if (n->power_window_nj_used + op_nj <= budget_nj) {
+        n->power_window_nj_used += op_nj;
+    } else {
+        uint64_t total = n->power_window_nj_used + op_nj;
+        uint64_t epochs = (total - 1) / budget_nj;
+        int64_t due_ns;
+
+        n->power_window_end_ns += (int64_t)epochs * SCALE_MS;
+        n->power_window_nj_used = total - epochs * budget_nj;
+        due_ns = n->power_window_end_ns - SCALE_MS;
+        if (due_ns > finish_ns) {
+            delay_ns = (uint64_t)(due_ns - finish_ns);
+        }
+        n->power_broker_throttled++;
+        n->power_broker_delay_ns += delay_ns;
+    }
+    qemu_spin_unlock(&n->power_broker_lock);
+    return delay_ns;
 }
 
 /*

@@ -429,6 +429,7 @@ static void coroutine_fn femu_query_run(FemuCtrl *n, FemuQueryReq *req,
         error_setg(errp, "another query-femu is running on this device");
         return;
     }
+    femu_wake_ftl(n, false);
 
     deadline = qemu_clock_get_ns(QEMU_CLOCK_REALTIME) + FEMU_QUERY_TIMEOUT_NS;
     while (!qatomic_load_acquire(&req->done)) {

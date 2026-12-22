@@ -506,6 +506,7 @@ static uint16_t nvme_create_sq(FemuCtrl *n, NvmeCmd *cmd)
         return NVME_INVALID_FIELD | NVME_DNR;
     }
 
+    nvme_wake_all_pollers(n, true);
     return NVME_SUCCESS;
 }
 
@@ -710,6 +711,14 @@ static void nvme_init_poller(FemuCtrl *n)
         n->poller_in_sweep = qemu_memalign(64, bytes);
         memset(n->poller_in_sweep, 0, bytes);
     }
+    if (n->poll_adaptive && !n->poller_sleep) {
+        size_t bytes = sizeof(FemuPollSleep) * (n->nr_pollers + 1);
+
+        n->poller_sleep = qemu_memalign(64, bytes);
+        for (i = 0; i <= n->nr_pollers; i++) {
+            femu_poll_sleep_init(&n->poller_sleep[i]);
+        }
+    }
     if (!n->adm_freeze_ack) {
         n->adm_freeze_ack = g_new0(uint32_t, n->nr_pollers + 1);
     }
@@ -830,6 +839,7 @@ void nvme_start_dataplane(FemuCtrl *n)
         if (n->ftl_thread_running) {
             qemu_event_set(&n->ftl_start);
         }
+        nvme_wake_all_workers(n, true);
     }
 }
 

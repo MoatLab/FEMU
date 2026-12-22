@@ -1,4 +1,131 @@
 #include "./nvme.h"
+#ifdef CONFIG_LINUX
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#include <time.h>
+#endif
+
+void femu_poll_sleep_init(FemuPollSleep *ps)
+{
+    memset(ps, 0, sizeof(*ps));
+    qemu_mutex_init(&ps->lock);
+    qemu_cond_init(&ps->cond);
+    ps->state = FEMU_POLL_ACTIVE;
+}
+
+void femu_poll_sleep_destroy(FemuPollSleep *ps)
+{
+    qemu_cond_destroy(&ps->cond);
+    qemu_mutex_destroy(&ps->lock);
+}
+
+static void femu_poll_wake_slow(FemuPollSleep *ps)
+{
+    qatomic_inc(&ps->wakes);
+#ifdef CONFIG_LINUX
+    syscall(SYS_futex, &ps->wake_gen, FUTEX_WAKE_PRIVATE, INT_MAX,
+            NULL, NULL, 0);
+#else
+    qemu_mutex_lock(&ps->lock);
+    qemu_cond_broadcast(&ps->cond);
+    qemu_mutex_unlock(&ps->lock);
+#endif
+}
+
+void femu_poll_wake(FemuPollSleep *ps, bool bump_topo)
+{
+    if (!ps) {
+        return;
+    }
+    if (bump_topo) {
+        qatomic_inc(&ps->topo_gen);
+    }
+    qatomic_inc(&ps->wake_gen);
+    smp_mb(); /* publish wake_gen before reading sleeper state */
+    if (unlikely(qatomic_read(&ps->state) >= FEMU_POLL_ARMING)) {
+        femu_poll_wake_slow(ps);
+    }
+}
+
+void femu_poll_wait(FemuPollSleep *ps, uint32_t seen_gen, int64_t timeout_ns)
+{
+    qatomic_inc(&ps->parks);
+#ifdef CONFIG_LINUX
+    if (timeout_ns > 0) {
+        struct timespec ts;
+
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        ts.tv_sec += timeout_ns / 1000000000LL;
+        ts.tv_nsec += timeout_ns % 1000000000LL;
+        if (ts.tv_nsec >= 1000000000L) {
+            ts.tv_sec += 1;
+            ts.tv_nsec -= 1000000000L;
+        }
+        syscall(SYS_futex, &ps->wake_gen, FUTEX_WAIT_BITSET_PRIVATE,
+                seen_gen, &ts, NULL, FUTEX_BITSET_MATCH_ANY);
+    } else {
+        syscall(SYS_futex, &ps->wake_gen, FUTEX_WAIT_BITSET_PRIVATE,
+                seen_gen, NULL, NULL, FUTEX_BITSET_MATCH_ANY);
+    }
+#else
+    qemu_mutex_lock(&ps->lock);
+    if (qatomic_load_acquire(&ps->wake_gen) == seen_gen) {
+        if (timeout_ns > 0) {
+            int ms = (int)MAX(1LL, (timeout_ns + 999999LL) / 1000000LL);
+
+            qemu_cond_timedwait(&ps->cond, &ps->lock, ms);
+        } else {
+            qemu_cond_wait(&ps->cond, &ps->lock);
+        }
+    }
+    qemu_mutex_unlock(&ps->lock);
+#endif
+}
+
+void nvme_wake_poller(FemuCtrl *n, int index)
+{
+    if (!n || !n->poll_adaptive || !n->poller_sleep) {
+        return;
+    }
+    if (index >= 1 && index <= (int)n->nr_pollers) {
+        femu_poll_wake(&n->poller_sleep[index], false);
+    }
+}
+
+void nvme_wake_poller_for_sq(FemuCtrl *n, uint32_t qid)
+{
+    int index;
+
+    if (!n || !n->poll_adaptive || !n->poller_sleep || !qid || !n->nr_pollers) {
+        return;
+    }
+    index = (int)(((qid - 1) % n->nr_pollers) + 1);
+    femu_poll_wake(&n->poller_sleep[index], false);
+}
+
+void nvme_wake_all_pollers(FemuCtrl *n, bool bump_topo)
+{
+    if (!n || !n->poll_adaptive || !n->poller_sleep) {
+        return;
+    }
+    for (uint32_t p = 1; p <= n->nr_pollers; p++) {
+        femu_poll_wake(&n->poller_sleep[p], bump_topo);
+    }
+}
+
+void femu_wake_ftl(FemuCtrl *n, bool bump_topo)
+{
+    if (!n || !n->poll_adaptive || !n->ftl_sleep) {
+        return;
+    }
+    femu_poll_wake(n->ftl_sleep, bump_topo);
+}
+
+void nvme_wake_all_workers(FemuCtrl *n, bool bump_topo)
+{
+    nvme_wake_all_pollers(n, bump_topo);
+    femu_wake_ftl(n, bump_topo);
+}
 
 /*
  * Deallocation-state tracking (TRIM / Write Zeroes Deallocate / DULBE).
@@ -297,6 +424,7 @@ static bool nvme_pause_controller(FemuCtrl *n)
 
     n->dataplane_started = false;
     smp_mb();   /* publish the flag before reading anyone's sweep state */
+    nvme_wake_all_workers(n, true);
     nvme_pause_wait(n, 0);
     return was_started;
 }
@@ -311,6 +439,7 @@ static void nvme_resume_controller(FemuCtrl *n, bool was_started)
     qatomic_inc(&n->stats_epoch);
     smp_mb();   /* land every change before a poller can observe the flag */
     n->dataplane_started = true;
+    nvme_wake_all_workers(n, true);
 }
 
 /* Under BQL, a nested pause must not resume its caller's work. */
@@ -346,6 +475,7 @@ bool nvme_pause_by(FemuCtrl *n, int64_t deadline, bool *resume)
     }
     n->dataplane_started = false;
     smp_mb();   /* publish the flag before reading anyone's sweep state */
+    nvme_wake_all_workers(n, true);
     if (!nvme_pause_wait(n, deadline)) {
         nvme_resume_controller(n, true);
         *resume = false;
@@ -365,6 +495,7 @@ uint32_t femu_ftl_hold_put(FemuCtrl *n, uint32_t hold)
 
     qatomic_set(&n->test_ftl_hold, hold);
     qatomic_store_release(&n->test_ftl_hold_req, req);
+    femu_wake_ftl(n, false);
     return req;
 }
 
@@ -416,6 +547,7 @@ bool nvme_freeze_drain(FemuCtrl *n, int64_t deadline, bool *resume,
             seq[i] = ++c[i]->adm_freeze_seq;
         }
         qatomic_store_release(&c[i]->adm_freeze, seq[i]);
+        nvme_wake_all_workers(c[i], true);
     }
     for (i = 0; i < nc; i++) {
         for (int p = 1; seq[i] && p <= (int)c[i]->nr_pollers; p++) {
@@ -455,6 +587,11 @@ bool nvme_freeze_drain(FemuCtrl *n, int64_t deadline, bool *resume,
         }
     }
     smp_mb();   /* publish the flags before reading anyone's sweep state */
+    for (i = 0; i < nc; i++) {
+        if (paused[i]) {
+            nvme_wake_all_workers(c[i], true);
+        }
+    }
     for (i = 0; i < nc; i++) {
         if (paused[i] && !nvme_pause_wait(c[i], deadline)) {
             goto undo;
@@ -498,6 +635,7 @@ void nvme_thaw(FemuCtrl *n)
 {
     if (!nvme_ns_shared(n)) {
         qatomic_store_release(&n->adm_freeze, 0);
+        nvme_wake_all_pollers(n, true);
         return;
     }
     for (uint32_t i = 0; i < NVME_MAX_CONTROLLERS; i++) {
@@ -505,6 +643,7 @@ void nvme_thaw(FemuCtrl *n)
 
         if (c) {
             qatomic_store_release(&c->adm_freeze, 0);
+            nvme_wake_all_pollers(c, true);
         }
     }
 }
@@ -688,6 +827,30 @@ void nvme_update_cq_eventidx(NvmeCQueue *cq)
         return;
     }
     if (cq->eventidx_addr) {
+        nvme_addr_write(cq->ctrl, cq->eventidx_addr, (void *)&ei, sizeof(ei));
+    }
+}
+
+/*
+ * Adaptive-polling R3 arming: echo the current CQ head directly into EventIdx
+ * so the guest rings the CQ head doorbell on its next consumer advance when
+ * the poller is parked with a non-empty completion backlog.
+ */
+void nvme_arm_cq_eventidx(NvmeCQueue *cq)
+{
+    uint32_t head;
+    uint32_t ei;
+
+    if (!cq || !cq->size || (!cq->eventidx_addr_hva && !cq->eventidx_addr)) {
+        return;
+    }
+    head = nvme_cq_read_head(cq);
+    ei = cpu_to_le32(head);
+    if (qatomic_load_acquire(&cq->eventidx_addr_hva)) {
+        qatomic_store_release((uint32_t *)cq->eventidx_addr_hva, ei);
+        return;
+    }
+    if (qatomic_load_acquire(&cq->eventidx_addr)) {
         nvme_addr_write(cq->ctrl, cq->eventidx_addr, (void *)&ei, sizeof(ei));
     }
 }

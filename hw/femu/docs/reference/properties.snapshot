@@ -241,6 +241,11 @@
     "kind": "static",
     "type": "bool"
    },
+   "device_mw": {
+    "default": 0,
+    "kind": "static",
+    "type": "uint32"
+   },
    "devsz_mb": {
     "default": 1024,
     "kind": "static",
@@ -450,6 +455,11 @@
     "default": 2,
     "kind": "static",
     "type": "uint8"
+   },
+   "ftl_workers": {
+    "default": 1,
+    "kind": "static",
+    "type": "uint32"
    },
    "fused_cw": {
     "default": false,
@@ -1325,6 +1335,11 @@
     "default": 1,
     "kind": "static",
     "type": "int32"
+   },
+   "poll_mode": {
+    "default": null,
+    "kind": "static",
+    "type": "str"
    },
    "poller_ratio": {
     "default": 1,

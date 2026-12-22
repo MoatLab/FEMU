@@ -3150,6 +3150,23 @@ typedef struct FemuCtrl {
     QemuEvent       ftl_start;
     bool            ftl_thread_running;
     bool            ftl_stopping;   /* asks the FTL thread to leave its loop */
+    /* Opt-in adaptive polling (poll_mode=adaptive; busy is default). */
+    char            *poll_mode;
+    bool            poll_adaptive;
+    struct FemuPollSleep *poller_sleep; /* 1..nr_pollers */
+    struct FemuPollSleep *ftl_sleep;
+    bool            test_poll_arm_hold; /* qtest: hold sleeper in ARMING */
+    /* Phase 5A: multi-domain parallel FTL workers (1 = default bit-exact). */
+    uint32_t        ftl_workers;
+    /* Controller-wide power budget broker in mW (0 = off). */
+    uint32_t        device_mw;
+    QemuSpin        power_broker_lock;
+    int64_t         power_window_end_ns;
+    uint64_t        power_window_nj_used;
+    uint64_t        power_broker_ops;
+    uint64_t        power_broker_throttled;
+    uint64_t        power_broker_delay_ns;
+    uint64_t        power_broker_total_nj;
     /* times the ring to a poller had no room; 0 on a correct device */
     uint32_t        ftl_ring_full;
     /*
@@ -4511,6 +4528,9 @@ bool femu_power_check(FemuCtrl *n, Error **errp);
 void femu_power_id(FemuCtrl *n, NvmeIdCtrl *id);
 void femu_actuator_set(FemuCtrl *n);
 void femu_power_busy(FemuCtrl *n, int64_t end);
+void femu_power_broker_init(FemuCtrl *n);
+uint64_t femu_power_broker_charge(FemuCtrl *n, int64_t finish_ns,
+                                  uint64_t op_nj);
 int64_t femu_power_io(FemuCtrl *n, int64_t now);
 void femu_power_set(FemuCtrl *n, uint8_t ps);
 uint16_t femu_pl_set(FemuCtrl *n, uint32_t dw13, bool save);
@@ -4760,7 +4780,36 @@ void nvme_timestamp_set(FemuCtrl *n, uint64_t value, uint8_t origin);
 uint32_t nvme_cq_read_head(NvmeCQueue *cq);
 bool nvme_cq_may_be_full(NvmeCQueue *cq);
 void nvme_update_cq_eventidx(NvmeCQueue *cq);
+void nvme_arm_cq_eventidx(NvmeCQueue *cq);
 uint8_t nvme_cq_full(NvmeCQueue *cq);
+
+typedef enum FemuPollSleepState {
+    FEMU_POLL_ACTIVE = 0,
+    FEMU_POLL_ARMING = 1,
+    FEMU_POLL_PARKED = 2,
+    FEMU_POLL_QUIESCED = 3,
+} FemuPollSleepState;
+
+typedef struct FemuPollSleep {
+    QemuMutex lock;
+    QemuCond  cond;
+    uint32_t  state;
+    uint32_t  wake_gen;
+    uint32_t  topo_gen;
+    uint64_t  parks;
+    uint64_t  wakes;
+    uint64_t  aborted_arms;
+} QEMU_ALIGNED(64) FemuPollSleep;
+
+void femu_poll_sleep_init(FemuPollSleep *ps);
+void femu_poll_sleep_destroy(FemuPollSleep *ps);
+void femu_poll_wake(FemuPollSleep *ps, bool bump_topo);
+void femu_poll_wait(FemuPollSleep *ps, uint32_t seen_gen, int64_t timeout_ns);
+void nvme_wake_poller(FemuCtrl *n, int index);
+void nvme_wake_poller_for_sq(FemuCtrl *n, uint32_t qid);
+void nvme_wake_all_pollers(FemuCtrl *n, bool bump_topo);
+void femu_wake_ftl(FemuCtrl *n, bool bump_topo);
+void nvme_wake_all_workers(FemuCtrl *n, bool bump_topo);
 void nvme_start_dataplane(FemuCtrl *n);
 void nvme_wrr_reset(FemuCtrl *n);
 bool nvme_pause_pollers(FemuCtrl *n);

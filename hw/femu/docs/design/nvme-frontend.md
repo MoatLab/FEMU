@@ -567,6 +567,44 @@ writes streaming sparse checkpoints (FTL schema 3 and `PERSIST_F_SPARSE`)
 whose file size and peak restore memory remain proportional to touched
 state rather than logical capacity.
 
+### Adaptive polling (`poll_mode=adaptive`)
+
+By default (`poll_mode=busy`), pollers and the FTL thread spin
+unconditionally for deterministic low-jitter timing. Setting
+`poll_mode=adaptive` enables a race-verified per-worker sleep state
+machine (`ACTIVE -> ARMING -> PARKED -> QUIESCED`) backed by monotonic
+futex/condition waits with `PR_SET_TIMERSLACK=1`:
+
+- Before parking, each poller enters `ARMING`, echoes every owned SQ
+  tail into its shadow `EventIdx` (and every `cpl_backlog` CQ head into
+  its `EventIdx`), issues a full memory barrier, and re-checks shadow
+  doorbells, `to_poller` rings, backlog space, `adm_freeze`, and
+  earliest completion or held interrupt-coalescing deadlines.
+- BAR0 I/O doorbell writes (`nvme_process_db_io()`), FTL and CSD
+  completion enqueues, `query-femu` submissions, ZNS refresh timers,
+  `adm_freeze`, queue teardown, and `csd_pause` resume increment the
+  target worker's `wake_generation` and wake parked sleepers.
+- Timed parks wake 15 us before the earliest modeled completion or held
+  MSI-X coalescing deadline so wakeup latency stays off the critical
+  path. `poll_mode=adaptive` is refused with `events_file`,
+  `idle_backoff`, `x-replay-clock`, or BBSSD `pg_rd_lat` below 5000 ns
+  (other than 0).
+
+### Multi-domain parallel FTL workers (`ftl_workers`) and `device_mw`
+
+By default (`ftl_workers=1`), one `FEMU-FTL-Thread` executes all
+namespaces sequentially. On static multi-namespace BBSSD controllers
+with independent FTL domains (no `shared_ftl`, `shared_nand_bus`,
+`ns_mgmt`, `events_file`, `power_loss`, `fused_cw`, or
+`parallel_read_kib`), setting `ftl_workers=N` (`2` to `16`) spawns
+persistent domain workers (`femu-ftl-w1`, ...) that execute disjoint
+namespace `struct ssd` subsets (`(nsid - 1) % n_workers`) in parallel
+within each burst while the coordinator keeps exclusive ownership of
+the poller rings, `ftl_in_sweep`, `query-femu`, and epoch stats.
+Setting `device_mw` enables a controller-wide 1 ms energy budget broker
+shared across all workers so aggregate device power pacing stays
+invariant with respect to `ftl_workers`.
+
 ### Runtime grant sizing and workload phases
 
 Set the QOM property `grant-bytes` with `femu-stat.py --grant-bytes N`

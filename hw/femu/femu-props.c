@@ -196,6 +196,10 @@ static const FemuPropDesc femu_ctrl_descs[] = {
     { "channel_mw",
       "Per-channel NAND energy admission budget in milliwatts. Needs "
       "die_stats and operation energy costs. Zero disables pacing" },
+    { "device_mw",
+      "Controller-wide NAND power budget broker in milliwatts across all "
+      "namespaces and FTL workers. Requires at least one of energy_read_nj, "
+      "energy_prog_nj or energy_erase_nj. Zero disables device pacing" },
     { "channel_hot_k",
       "With channel_mw and die thermal modeling, halve channel power "
       "for a booking on a die at or above this temperature in kelvin" },
@@ -259,6 +263,16 @@ static const FemuPropDesc femu_ctrl_descs[] = {
     { "idle_backoff",
       "After 256 idle sweeps request progressively longer sleeps up to "
       "32 us. Host scheduling can add further wakeup latency" },
+    { "poll_mode",
+      "Dataplane polling mode: busy (default) spins unconditionally; "
+      "adaptive parks idle pollers and the FTL thread on a monotonic "
+      "futex/event wait with SQ/CQ EventIdx echo and deadline-aware "
+      "wakeups; not with events_file, idle_backoff or x-replay-clock" },
+    { "ftl_workers",
+      "Number of parallel FTL domain workers (1 to 16; default 1 is "
+      "single-threaded). Above 1 partitions static multi-namespace bbssd "
+      "domains across persistent worker threads while keeping ring ownership "
+      "in the coordinator" },
     { "numa_local_memory",
       "Bind the private backend and large anonymous FTL tables to "
       "io_numa_node before first touch. Requires a host NUMA node" },

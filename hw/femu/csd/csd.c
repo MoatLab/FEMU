@@ -1141,6 +1141,7 @@ static void *csd_worker(void *opaque)
         host_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - host_ns;
         if (csd->params.pause) {
             femu_freeze_end();
+            nvme_wake_all_workers(n, false);
         }
 
         qemu_mutex_lock(&csd->lock);
@@ -1165,6 +1166,9 @@ static void *csd_worker(void *opaque)
             qemu_mutex_unlock(&csd->lock);
             g_usleep(100);
             qemu_mutex_lock(&csd->lock);
+        }
+        if (job->req && !csd->stopping) {
+            nvme_wake_poller(n, job->poller);
         }
         QTAILQ_REMOVE(&csd->running, job, entry);
         csd_job_free_locked(job);

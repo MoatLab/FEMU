@@ -1,4 +1,7 @@
 #include "./nvme.h"
+#ifdef CONFIG_LINUX
+#include <sys/prctl.h>
+#endif
 #if defined(__AVX__) || defined(__SSE2__)
 #include <immintrin.h>
 #endif
@@ -704,6 +707,31 @@ static void nvme_update_sq_eventidx(const NvmeSQueue *sq)
     }
 }
 
+/*
+ * Adaptive-polling R1 arming: echo the current SQ tail directly into EventIdx
+ * so the guest's next submission crosses it and rings the BAR0 doorbell.
+ */
+static void nvme_arm_sq_eventidx(const NvmeSQueue *sq)
+{
+    uint32_t ei;
+
+    if (!sq || !sq->size || (!sq->eventidx_addr_hva && !sq->eventidx_addr)) {
+        return;
+    }
+    ei = cpu_to_le32(qatomic_read(&sq->tail));
+    if (qatomic_load_acquire(&sq->eventidx_addr_hva)) {
+        uint32_t *hint = (uint32_t *)sq->eventidx_addr_hva;
+
+        if (qatomic_read(hint) != ei) {
+            qatomic_store_release(hint, ei);
+        }
+        return;
+    }
+    if (qatomic_load_acquire(&sq->eventidx_addr)) {
+        nvme_addr_write(sq->ctrl, sq->eventidx_addr, &ei, sizeof(ei));
+    }
+}
+
 static inline void nvme_copy_cmd(NvmeCmd *dst, NvmeCmd *src)
 {
 #if defined(__AVX__)
@@ -1006,6 +1034,8 @@ static inline void nvme_req_handoff(FemuCtrl *n, NvmeSQueue *sq,
         rc = femu_ring_enqueue(n->to_ftl[index_poller], (void *)&req, 1);
         if (unlikely(rc != 1)) {
             nvme_handoff_failed(n, req, index_poller);
+        } else if (n->use_ftl_thread) {
+            femu_wake_ftl(n, false);
         }
     }
 }
@@ -1966,6 +1996,9 @@ static bool nvme_process_cq_cpl(void *arg, int index_poller,
     if (posted) {
         nvme_batch_notify(n, batch);
     }
+    if (received && n->use_ftl_thread && n->poll_adaptive) {
+        femu_wake_ftl(n, false);
+    }
     return received || posted || pqueue_size(pq) ||
            !QTAILQ_EMPTY(&n->cpl_backlog[index_poller]);
 }
@@ -2217,6 +2250,38 @@ static bool nvme_ic_has_held(FemuCtrl *n, unsigned index)
     return false;
 }
 
+static int64_t nvme_ic_earliest_deadline(FemuCtrl *n, unsigned index)
+{
+    unsigned first;
+    unsigned long *held;
+    int64_t delay;
+    int64_t earliest = INT64_MAX;
+
+    if (!n->ic_held || !n->features.int_coalescing) {
+        return INT64_MAX;
+    }
+    first = index == n->nr_pollers ? 0 : index;
+    held = n->ic_held + first * n->ic_words;
+    delay = (int64_t)NVME_INTC_TIME(n->features.int_coalescing) *
+            100 * SCALE_US;
+    for (unsigned w = 0; w < n->ic_words; w++) {
+        unsigned long bits = qatomic_load_acquire(&held[w]);
+
+        while (bits) {
+            unsigned slot = w * BITS_PER_LONG + ctzl(bits);
+            unsigned i = first + slot * n->nr_pollers;
+            NvmeIcVector *v = &n->features.ic_vec[i];
+            int64_t due = qatomic_read(&v->first_ns) + delay;
+
+            bits &= bits - 1;
+            if (due < earliest) {
+                earliest = due;
+            }
+        }
+    }
+    return earliest;
+}
+
 static bool nvme_to_poller_pending(FemuCtrl *n, int index)
 {
     if (n->to_poller && n->to_poller[index] &&
@@ -2230,20 +2295,132 @@ static bool nvme_to_poller_pending(FemuCtrl *n, int index)
     return false;
 }
 
+/*
+ * Adaptive polling timing bounds (R5): spin briefly for back-to-back QD1
+ * arrivals before arming a futex park, and wake early before modeled
+ * completion or IC deadlines so host wake jitter stays off the critical path.
+ */
+#define FEMU_ADAPTIVE_IDLE_SPIN_NS   (50 * SCALE_US)
+#define FEMU_ADAPTIVE_SPIN_MARGIN_NS (15 * SCALE_US)
+
+static bool nvme_poller_try_park(NvmePollerThreadArgument *owner,
+                                 FemuPollSleep *ps, int index,
+                                 int64_t next_deadline, int64_t now)
+{
+    FemuCtrl *n = owner->n;
+    uint32_t gen = qatomic_load_acquire(&ps->wake_gen);
+    uint32_t topo = qatomic_load_acquire(&ps->topo_gen);
+    uint32_t ids = qatomic_load_acquire(&owner->sq_ids);
+    uint32_t first = (uint16_t)ids;
+    uint32_t last = ids >> 16;
+    int64_t timeout_ns = 0;
+    NvmeCplGroup *bl;
+
+    if (next_deadline != INT64_MAX) {
+        if (next_deadline <= now + FEMU_ADAPTIVE_SPIN_MARGIN_NS) {
+            return false;
+        }
+        timeout_ns = next_deadline - now - FEMU_ADAPTIVE_SPIN_MARGIN_NS;
+    }
+
+    /* Transition ACTIVE -> ARMING and echo SQ/CQ EventIdx (R1, R3). */
+    qatomic_store_release(&ps->state, FEMU_POLL_ARMING);
+    if (ids) {
+        for (uint32_t q = first; q <= last; ) {
+            NvmeSQueue *sq = nvme_active_sq(n, q);
+
+            if (!sq) {
+                q = nvme_sq_after_gap(owner, q, last);
+                continue;
+            }
+            q += n->nr_pollers;
+            nvme_arm_sq_eventidx(sq);
+        }
+    }
+    QTAILQ_FOREACH(bl, &n->cpl_backlog[index], entry) {
+        if (bl->cq && bl->cq->is_active) {
+            nvme_arm_cq_eventidx(bl->cq);
+        }
+    }
+
+    /* qtest hook: hold inside ARMING to force race interleavings. */
+    if (unlikely(qatomic_read(&n->test_poll_arm_hold))) {
+        while (qatomic_read(&n->test_poll_arm_hold) && !n->poller_stopping &&
+               n->dataplane_started) {
+            g_usleep(100);
+        }
+    }
+
+    /* Pair with producers' work-store + wake_gen++ + smp_mb() + state read. */
+    smp_mb();
+
+    /* Final re-check of every work source before parking. */
+    if (qatomic_load_acquire(&ps->wake_gen) != gen ||
+        qatomic_load_acquire(&ps->topo_gen) != topo ||
+        n->poller_stopping || !n->dataplane_started ||
+        qatomic_load_acquire(&n->adm_freeze) ||
+        nvme_to_poller_pending(n, index)) {
+        qatomic_store_release(&ps->state, FEMU_POLL_ACTIVE);
+        qatomic_inc(&ps->aborted_arms);
+        return false;
+    }
+    if (ids) {
+        for (uint32_t q = first; q <= last; ) {
+            NvmeSQueue *sq = nvme_active_sq(n, q);
+
+            if (!sq) {
+                q = nvme_sq_after_gap(owner, q, last);
+                continue;
+            }
+            q += n->nr_pollers;
+            nvme_poll_sq_tail(sq);
+            if (!nvme_sq_empty(sq)) {
+                qatomic_store_release(&ps->state, FEMU_POLL_ACTIVE);
+                qatomic_inc(&ps->aborted_arms);
+                return false;
+            }
+        }
+    }
+    QTAILQ_FOREACH(bl, &n->cpl_backlog[index], entry) {
+        if (bl->cq && bl->cq->is_active && !nvme_cq_full(bl->cq)) {
+            qatomic_store_release(&ps->state, FEMU_POLL_ACTIVE);
+            qatomic_inc(&ps->aborted_arms);
+            return false;
+        }
+    }
+
+    /* End active sweep before blocking so nvme_pause_pollers() never waits. */
+    qatomic_store_release(&ps->state, FEMU_POLL_PARKED);
+    smp_mb(); /* publish PARKED before clearing poller_in_sweep */
+    qatomic_set(&n->poller_in_sweep[index].active, false);
+
+    femu_poll_wait(ps, gen, timeout_ns);
+    qatomic_store_release(&ps->state, FEMU_POLL_ACTIVE);
+    return true;
+}
+
 void *nvme_poller(void *arg)
 {
     NvmePollerThreadArgument *owner = arg;
     FemuCtrl *n = owner->n;
     int index = owner->index;
+    FemuPollSleep *ps = n->poll_adaptive && n->poller_sleep ?
+                        &n->poller_sleep[index] : NULL;
     g_autofree NvmeWrrReady *ready = n->wrr ?
         g_malloc(sizeof(*ready) + n->nr_io_queues * sizeof(*ready->sq)) : NULL;
     NvmeCqBatch batch = { 0 };
     unsigned limit = n->adaptive_batch ? 4 : 16;
     unsigned idle = 0;
+    int64_t idle_since = 0;
     uint32_t burst;
     uint32_t fz;
 
     femu_place_worker(n, index - 1 + n->use_ftl_thread);
+#ifdef CONFIG_LINUX
+    if (ps) {
+        prctl(PR_SET_TIMERSLACK, 1, 0, 0, 0);
+    }
+#endif
     /* the log trace backend reads its file under RCU */
     rcu_register_thread();
     while (!n->poller_stopping) {
@@ -2255,7 +2432,19 @@ void *nvme_poller(void *arg)
 
         if (!n->dataplane_started) {
             qatomic_set(&n->poller_in_sweep[index].active, false);
-            usleep(1000);
+            if (ps) {
+                uint32_t gen = qatomic_load_acquire(&ps->wake_gen);
+
+                qatomic_store_release(&ps->state, FEMU_POLL_QUIESCED);
+                smp_mb(); /* publish QUIESCED before rechecking dataplane */
+                if (!n->dataplane_started && !n->poller_stopping) {
+                    femu_poll_wait(ps, gen, 0);
+                }
+                qatomic_store_release(&ps->state, FEMU_POLL_ACTIVE);
+                idle_since = 0;
+            } else {
+                usleep(1000);
+            }
             continue;
         }
 
@@ -2268,7 +2457,9 @@ void *nvme_poller(void *arg)
         smp_mb(); /* publish before rechecking dataplane_started */
         if (!n->dataplane_started) {
             qatomic_set(&n->poller_in_sweep[index].active, false);
-            usleep(1000);
+            if (!ps) {
+                usleep(1000);
+            }
             continue;
         }
 
@@ -2318,6 +2509,45 @@ void *nvme_poller(void *arg)
             /* this sweep took no SQE: the drain may count on it */
             qatomic_store_release(&n->adm_freeze_ack[index], fz);
         }
+
+        if (ps) {
+            bool can_park = !fetched && !admit_wait && !fz &&
+                            !nvme_to_poller_pending(n, index);
+
+            if (!can_park) {
+                idle_since = 0;
+            } else {
+                int64_t now = femu_io_now(n);
+                int64_t pq_due = INT64_MAX;
+                int64_t ic_due = nvme_ic_earliest_deadline(n, index);
+                NvmeRequest *peek = pqueue_peek(n->pq[index]);
+                int64_t next_due;
+
+                if (peek) {
+                    pq_due = peek->expire_time;
+                }
+                next_due = MIN(pq_due, ic_due);
+                if (busy && next_due == INT64_MAX &&
+                    QTAILQ_EMPTY(&n->cpl_backlog[index])) {
+                    /* Just posted/received work on this sweep; spin fresh. */
+                    idle_since = 0;
+                } else {
+                    if (!idle_since) {
+                        idle_since = now;
+                    }
+                    if (now - idle_since >= FEMU_ADAPTIVE_IDLE_SPIN_NS ||
+                        (next_due != INT64_MAX &&
+                         next_due > now + FEMU_ADAPTIVE_SPIN_MARGIN_NS)) {
+                        if (nvme_poller_try_park(owner, ps, index,
+                                                 next_due, now)) {
+                            idle_since = 0;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
         /* Publish queue and EventIdx writes before ending this sweep. */
         smp_mb();
         qatomic_set(&n->poller_in_sweep[index].active, false);

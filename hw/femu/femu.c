@@ -1,5 +1,8 @@
 #include "qemu/osdep.h"
 #include <math.h>
+#ifdef CONFIG_LINUX
+#include <sys/prctl.h>
+#endif
 #ifdef CONFIG_NUMA
 #include <numa.h>
 #endif
@@ -1690,6 +1693,7 @@ static void nvme_process_db_io(FemuCtrl *n, hwaddr addr, int val)
          */
         if (cq->db_addr) {
             nvme_irq_update(n);
+            nvme_wake_all_pollers(n, false);
             return;
         }
         if (new_val >= cq->size) {
@@ -1703,6 +1707,7 @@ static void nvme_process_db_io(FemuCtrl *n, hwaddr addr, int val)
             nvme_cq_notify_now(n, cq);
         }
         nvme_irq_update(n);
+        nvme_wake_all_pollers(n, false);
     } else {
         qid = (addr - 0x1000) >> (3 + n->db_stride);
         if (nvme_check_sqid(n, qid)) {
@@ -1711,6 +1716,7 @@ static void nvme_process_db_io(FemuCtrl *n, hwaddr addr, int val)
         }
         sq = n->sq[qid];
         if (sq->db_addr) {
+            nvme_wake_poller_for_sq(n, qid);
             return;
         }
         if (new_val >= sq->size) {
@@ -1719,6 +1725,7 @@ static void nvme_process_db_io(FemuCtrl *n, hwaddr addr, int val)
         }
 
         qatomic_set(&sq->tail, new_val);
+        nvme_wake_poller_for_sq(n, qid);
     }
 }
 
@@ -4063,17 +4070,33 @@ static void femu_ftl_return(FemuCtrl *n, int i, void **batch, unsigned count)
         usleep(100);
         rc = femu_ring_enqueue(n->to_poller[i], batch, count);
     }
+    if (likely(rc == count)) {
+        nvme_wake_poller(n, i);
+    }
 }
 
 /* A bounded burst keeps the next poller and admin pause from starving. */
-enum { FEMU_FTL_BURST = 8 };
+enum {
+    FEMU_FTL_BURST = 8,
+    FEMU_FTL_DOMAIN_BURST = 32,
+    FEMU_FTL_WORKERS_MAX = 16,
+};
 
 static NvmeRequest *femu_ftl_execute(FemuCtrl *n, int i, NvmeRequest *req,
                                      bool post)
 {
     NvmeRequest *pair;
     uint64_t lat;
+    uint64_t ops0[3] = { 0, 0, 0 };
+    bool charge_pwr = unlikely(n->device_mw != 0) && req->ns && req->ns->ssd &&
+                      (NS_BBSSD(req->ns) || NS_CSD(req->ns) ||
+                       NS_KVSSD(req->ns));
 
+    if (charge_pwr) {
+        for (int op = 0; op < 3; op++) {
+            ops0[op] = ssd_plane_ops(req->ns->ssd, op);
+        }
+    }
     if (nvme_ns_shared(n)) {
         qemu_mutex_lock(&n->subsys->ns_lock);
         n->subsys->storage->features.volatile_wc =
@@ -4085,6 +4108,21 @@ static NvmeRequest *femu_ftl_execute(FemuCtrl *n, int i, NvmeRequest *req,
         lat = femu_fused_run(n, req, true);
     } else {
         lat = femu_ftl_process_req(n, req);
+    }
+    if (charge_pwr) {
+        const uint32_t price[3] = {
+            n->energy_read_nj, n->energy_prog_nj, n->energy_erase_nj,
+        };
+        uint64_t op_nj = 0;
+
+        for (int op = 0; op < 3; op++) {
+            uint64_t now_ops = ssd_plane_ops(req->ns->ssd, op);
+
+            if (now_ops > ops0[op]) {
+                op_nj += (now_ops - ops0[op]) * price[op];
+            }
+        }
+        lat += femu_power_broker_charge(n, req->stime + (int64_t)lat, op_nj);
     }
     /* log 0Ah's FTL state, and the DTWIN limits (MVEAT) */
     if (unlikely(n->plm)) {
@@ -4225,25 +4263,160 @@ static unsigned femu_read_burst(FemuReadWorker *w, int poller,
 }
 
 /*
+ * Phase 5A multi-domain worker: owns a fixed disjoint subset of namespace
+ * struct ssd instances ((nsid - 1) % n_workers == slot). The coordinator
+ * (slot 0, FEMU-FTL-Thread) retains exclusive ownership of to_ftl/to_poller
+ * rings, query-femu, and ftl_in_sweep.
+ */
+typedef struct FemuDomainWorker {
+    QemuThread thread;
+    QemuSemaphore start;
+    QemuSemaphore done;
+    FemuCtrl *n;
+    NvmeRequest *req[FEMU_FTL_DOMAIN_BURST];
+    unsigned count;
+    int poller;
+    unsigned slot;
+} QEMU_ALIGNED(64) FemuDomainWorker;
+
+static void *femu_domain_worker_fn(void *opaque)
+{
+    FemuDomainWorker *w = opaque;
+
+    rcu_register_thread();
+    femu_place_worker(w->n, w->n->nr_pollers + (int)w->slot);
+    for (;;) {
+        qemu_sem_wait(&w->start);
+        if (!w->count) {
+            break;
+        }
+        for (unsigned i = 0; i < w->count; i++) {
+            femu_ftl_execute(w->n, w->poller, w->req[i], false);
+        }
+        qemu_sem_post(&w->done);
+    }
+    rcu_unregister_thread();
+    return NULL;
+}
+
+static void femu_domain_dispatch(FemuCtrl *n, FemuDomainWorker *workers,
+                                 unsigned n_workers, int poller,
+                                 void **batch, unsigned count)
+{
+    NvmeRequest *local[FEMU_FTL_DOMAIN_BURST];
+    unsigned n_local = 0;
+    uint32_t active_mask = 0;
+
+    for (unsigned s = 1; s < n_workers; s++) {
+        workers[s - 1].count = 0;
+    }
+    for (unsigned j = 0; j < count; j++) {
+        NvmeRequest *r = batch[j];
+        unsigned slot = (r->ns && r->ns->id) ?
+                        ((r->ns->id - 1) % n_workers) : 0;
+
+        if (slot == 0) {
+            local[n_local++] = r;
+        } else {
+            FemuDomainWorker *w = &workers[slot - 1];
+
+            w->req[w->count++] = r;
+            active_mask |= (1U << slot);
+        }
+    }
+    for (unsigned s = 1; s < n_workers; s++) {
+        if (active_mask & (1U << s)) {
+            workers[s - 1].poller = poller;
+            qemu_sem_post(&workers[s - 1].start);
+        }
+    }
+    for (unsigned j = 0; j < n_local; j++) {
+        femu_ftl_execute(n, poller, local[j], false);
+    }
+    for (unsigned s = 1; s < n_workers; s++) {
+        if (active_mask & (1U << s)) {
+            qemu_sem_wait(&workers[s - 1].done);
+        }
+    }
+}
+
+/*
  * The controller's FTL thread. It drains the rings the pollers feed and routes
  * each request to its namespace's backend. There is one of these per controller
  * rather than one per mode, so that a controller whose namespaces do not share a
  * mode still has a single reader per ring.
  */
+static bool femu_ftl_rings_nonempty(FemuCtrl *n)
+{
+    if (!n->to_ftl) {
+        return false;
+    }
+    for (int i = 1; i <= n->nr_pollers; i++) {
+        if (n->to_ftl[i] && femu_ring_count(n->to_ftl[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool femu_ftl_try_park(FemuCtrl *n, FemuPollSleep *ps,
+                              uint32_t hold_req, bool has_bg)
+{
+    uint32_t gen = qatomic_load_acquire(&ps->wake_gen);
+    uint32_t topo = qatomic_load_acquire(&ps->topo_gen);
+    int64_t timeout_ns = has_bg ? SCALE_MS : 0;
+
+    qatomic_store_release(&ps->state, FEMU_POLL_ARMING);
+    if (unlikely(qatomic_read(&n->test_poll_arm_hold))) {
+        while (qatomic_read(&n->test_poll_arm_hold) && !n->ftl_stopping &&
+               n->dataplane_started) {
+            g_usleep(100);
+        }
+    }
+    smp_mb(); /* publish ARMING before rechecking rings and queries */
+    if (qatomic_load_acquire(&ps->wake_gen) != gen ||
+        qatomic_load_acquire(&ps->topo_gen) != topo ||
+        n->ftl_stopping || !n->dataplane_started ||
+        qatomic_read(&n->query_req) ||
+        (n->zns_params.zns_refresh_media &&
+         qatomic_read(&n->zns_refresh_pending)) ||
+        qatomic_read(&n->stats_epoch) != n->stats_epoch_seen ||
+        qatomic_read(&n->test_ftl_hold_req) != hold_req ||
+        femu_ftl_rings_nonempty(n)) {
+        qatomic_store_release(&ps->state, FEMU_POLL_ACTIVE);
+        qatomic_inc(&ps->aborted_arms);
+        return false;
+    }
+
+    qatomic_store_release(&ps->state, FEMU_POLL_PARKED);
+    femu_poll_wait(ps, gen, timeout_ns);
+    qatomic_store_release(&ps->state, FEMU_POLL_ACTIVE);
+    return true;
+}
+
 static void *femu_ftl_thread(void *arg)
 {
     FemuCtrl *n = (FemuCtrl *)arg;
+    FemuPollSleep *ps = n->poll_adaptive ? n->ftl_sleep : NULL;
     FemuReadWorker worker = { .n = n };
-    void *batch[FEMU_FTL_BURST];
+    FemuDomainWorker *dworkers = NULL;
+    unsigned n_dworkers = 1;
+    void *batch[FEMU_FTL_DOMAIN_BURST];
     bool busy;
     bool idle;
     uint32_t hold_req;
     uint32_t hold;
     bool stalled;
     uint32_t idle_spins = 0;
+    int64_t idle_since = 0;
     int i;
 
     femu_place_worker(n, 0);
+#ifdef CONFIG_LINUX
+    if (ps) {
+        prctl(PR_SET_TIMERSLACK, 1, 0, 0, 0);
+    }
+#endif
     /* First enable or shutdown wakes us, even if it preceded this wait. */
     qemu_event_wait(&n->ftl_start);
     if (n->parallel_read_kib) {
@@ -4251,6 +4424,25 @@ static void *femu_ftl_thread(void *arg)
         qemu_sem_init(&worker.done, 0);
         qemu_thread_create(&worker.thread, "femu-read", femu_read_worker,
                            &worker, QEMU_THREAD_JOINABLE);
+    }
+    if (n->ftl_workers > 1) {
+        n_dworkers = MIN(n->ftl_workers, n->num_namespaces);
+        if (n_dworkers > 1) {
+            dworkers = qemu_memalign(64, sizeof(FemuDomainWorker) *
+                                         (n_dworkers - 1));
+            memset(dworkers, 0, sizeof(FemuDomainWorker) * (n_dworkers - 1));
+            for (unsigned s = 1; s < n_dworkers; s++) {
+                FemuDomainWorker *dw = &dworkers[s - 1];
+                g_autofree char *tname = g_strdup_printf("femu-ftl-w%u", s);
+
+                dw->n = n;
+                dw->slot = s;
+                qemu_sem_init(&dw->start, 0);
+                qemu_sem_init(&dw->done, 0);
+                qemu_thread_create(&dw->thread, tname, femu_domain_worker_fn,
+                                   dw, QEMU_THREAD_JOINABLE);
+            }
+        }
     }
 
     /* the log trace backend reads its file under RCU */
@@ -4265,7 +4457,19 @@ static void *femu_ftl_thread(void *arg)
          */
         if (!n->dataplane_started) {
             n->ftl_in_sweep = false;
-            usleep(100);
+            if (ps) {
+                uint32_t gen = qatomic_load_acquire(&ps->wake_gen);
+
+                qatomic_store_release(&ps->state, FEMU_POLL_QUIESCED);
+                smp_mb(); /* publish QUIESCED before rechecking dataplane */
+                if (!n->dataplane_started && !n->ftl_stopping) {
+                    femu_poll_wait(ps, gen, 0);
+                }
+                qatomic_store_release(&ps->state, FEMU_POLL_ACTIVE);
+                idle_since = 0;
+            } else {
+                usleep(100);
+            }
             continue;
         }
 
@@ -4358,7 +4562,9 @@ static void *femu_ftl_thread(void *arg)
              * A fused command needs the next slot for its second completion.
              */
             limit = n->fsched || n->power_loss || n->fused_cw ? 1 :
-                    MIN(room, ARRAY_SIZE(batch));
+                    MIN(room, n_dworkers > 1 ?
+                              (unsigned)FEMU_FTL_DOMAIN_BURST :
+                              (unsigned)FEMU_FTL_BURST);
             count = femu_ring_dequeue(n->to_ftl[i], batch, limit);
             trace_femu_ftl_burst(i, count);
             if (unlikely(!count)) {
@@ -4382,24 +4588,28 @@ static void *femu_ftl_thread(void *arg)
                 }
                 post = st == FEMU_FS_STEP_POST;
             }
-            for (unsigned j = 0; j < count; j++) {
-                NvmeRequest *pair;
+            if (n_dworkers > 1 && count > 1) {
+                femu_domain_dispatch(n, dworkers, n_dworkers, i, batch, count);
+            } else {
+                for (unsigned j = 0; j < count; j++) {
+                    NvmeRequest *pair;
 
-                if (unlikely(n->parallel_read_kib) && j + 1 < count) {
-                    unsigned taken = femu_read_burst(&worker, i, batch + j,
-                                                     count - j);
+                    if (unlikely(n->parallel_read_kib) && j + 1 < count) {
+                        unsigned taken = femu_read_burst(&worker, i, batch + j,
+                                                         count - j);
 
-                    if (taken) {
-                        j += taken - 1;
-                        continue;
+                        if (taken) {
+                            j += taken - 1;
+                            continue;
+                        }
                     }
-                }
-                pair = femu_ftl_execute(n, i, batch[j], post);
+                    pair = femu_ftl_execute(n, i, batch[j], post);
 
-                if (unlikely(pair)) {
-                    assert(count == 1);
-                    batch[count++] = pair;
-                    break;
+                    if (unlikely(pair)) {
+                        assert(count == 1);
+                        batch[count++] = pair;
+                        break;
+                    }
                 }
             }
             femu_ftl_return(n, i, batch, count);
@@ -4470,8 +4680,39 @@ static void *femu_ftl_thread(void *arg)
                 g_usleep(1u << (idle_spins - 256));
             }
         }
+        if (ps) {
+            if (busy || stalled || !n->dataplane_started) {
+                idle_since = 0;
+            } else {
+                int64_t now = femu_io_now(n);
+
+                if (!idle_since) {
+                    idle_since = now;
+                } else if (now - idle_since >= 50 * SCALE_US) {
+                    bool has_bg = n->tier_idle || n->gc_idle ||
+                                  n->buffer_bg || n->tier_upkeep ||
+                                  n->durable_at_done || n->plm;
+
+                    if (femu_ftl_try_park(n, ps, hold_req, has_bg)) {
+                        idle_since = 0;
+                    }
+                }
+            }
+        }
     }
 
+    if (dworkers) {
+        for (unsigned s = 1; s < n_dworkers; s++) {
+            FemuDomainWorker *dw = &dworkers[s - 1];
+
+            dw->count = 0;
+            qemu_sem_post(&dw->start);
+            qemu_thread_join(&dw->thread);
+            qemu_sem_destroy(&dw->done);
+            qemu_sem_destroy(&dw->start);
+        }
+        qemu_vfree(dworkers);
+    }
     if (n->parallel_read_kib) {
         worker.count = 0;
         qemu_sem_post(&worker.start);
@@ -6323,6 +6564,55 @@ static void femu_realize_steps(PCIDevice *pci_dev, Error **errp)
         !femu_mem_limit_check(n, errp)) {
         return;
     }
+    if (n->ftl_workers < 1 || n->ftl_workers > FEMU_FTL_WORKERS_MAX) {
+        error_setg(errp, "ftl_workers must be between 1 and %d",
+                   FEMU_FTL_WORKERS_MAX);
+        return;
+    }
+    if (n->ftl_workers > 1 &&
+        (n->femu_mode != FEMU_BBSSD_MODE || n->namespace_modes ||
+         n->num_namespaces < 2 || n->shared_ftl || n->shared_nand_bus ||
+         n->ns_mgmt || nvme_ns_shared(n) || n->events_file || n->power_loss ||
+         n->fused_cw || n->parallel_read_kib || n->replay_clock ||
+         n->csd_params.pause)) {
+        error_setg(errp, "ftl_workers > 1 requires static multi-namespace "
+                   "bbssd with independent FTL domains (no shared_ftl, "
+                   "shared_nand_bus, ns_mgmt, events_file, power_loss, "
+                   "fused_cw, parallel_read_kib, x-replay-clock or csd_pause)");
+        return;
+    }
+    if (n->poll_mode && *n->poll_mode) {
+        if (!strcmp(n->poll_mode, "adaptive")) {
+            n->poll_adaptive = true;
+        } else if (strcmp(n->poll_mode, "busy")) {
+            error_setg(errp, "poll_mode must be 'busy' or 'adaptive'");
+            return;
+        }
+    }
+    if (n->poll_adaptive) {
+        if (n->events_file) {
+            error_setg(errp, "poll_mode=adaptive is not supported with "
+                       "events_file");
+            return;
+        }
+        if (n->replay_clock) {
+            error_setg(errp, "poll_mode=adaptive is not supported with "
+                       "x-replay-clock");
+            return;
+        }
+        if (n->idle_backoff) {
+            error_setg(errp, "poll_mode=adaptive cannot be combined with "
+                       "idle_backoff");
+            return;
+        }
+        if (n->femu_mode == FEMU_BBSSD_MODE &&
+            n->bb_params.pg_rd_lat > 0 && n->bb_params.pg_rd_lat < 5000) {
+            error_setg(errp, "poll_mode=adaptive requires pg_rd_lat == 0 or "
+                       ">= 5000 ns to avoid wakeup jitter dominating media "
+                       "latency");
+            return;
+        }
+    }
     if (n->replay_queued && !n->replay_clock) {
         error_setg(errp, "x-replay-queued needs x-replay-clock");
         return;
@@ -6988,6 +7278,10 @@ static void femu_realize_steps(PCIDevice *pci_dev, Error **errp)
     n->use_ftl_thread = femu_needs_ftl_thread(n);
     /* x-fuzz: no FEMU thread runs beside the fuzzer's own */
     if (n->use_ftl_thread && !n->test_fuzz) {
+        if (n->poll_adaptive) {
+            n->ftl_sleep = qemu_memalign(64, sizeof(FemuPollSleep));
+            femu_poll_sleep_init(n->ftl_sleep);
+        }
         qemu_event_init(&n->ftl_start, false);
         qemu_thread_create(&n->ftl_thread, "FEMU-FTL-Thread", femu_ftl_thread,
                            n, QEMU_THREAD_JOINABLE);
@@ -7033,8 +7327,14 @@ static void femu_stop_ftl_thread(FemuCtrl *n)
     n->ftl_stopping = true;
     smp_mb();   /* publish the flag before waiting on the thread to see it */
     qemu_event_set(&n->ftl_start);
+    femu_wake_ftl(n, true);
     qemu_thread_join(&n->ftl_thread);
     qemu_event_destroy(&n->ftl_start);
+    if (n->ftl_sleep) {
+        femu_poll_sleep_destroy(n->ftl_sleep);
+        qemu_vfree(n->ftl_sleep);
+        n->ftl_sleep = NULL;
+    }
     n->ftl_thread_running = false;
     /* nothing serves a query posted after the thread's last pass */
     q = qatomic_xchg(&n->query_req, NULL);
@@ -7058,6 +7358,7 @@ static void femu_stop_pollers(FemuCtrl *n)
 
     n->poller_stopping = true;
     smp_mb();   /* publish the flag before waiting on the threads to see it */
+    nvme_wake_all_pollers(n, true);
     for (i = 1; i <= n->nr_pollers; i++) {
         qemu_thread_join(&n->poller[i]);
     }
@@ -7092,6 +7393,13 @@ static void nvme_destroy_poller(FemuCtrl *n)
     g_clear_pointer(&n->fs_fence_ack, g_free);
     qemu_vfree(n->poller_in_sweep);
     n->poller_in_sweep = NULL;
+    if (n->poller_sleep) {
+        for (i = 0; i <= n->nr_pollers; i++) {
+            femu_poll_sleep_destroy(&n->poller_sleep[i]);
+        }
+        qemu_vfree(n->poller_sleep);
+        n->poller_sleep = NULL;
+    }
     g_clear_pointer(&n->adm_freeze_ack, g_free);
     qemu_vfree(n->poller_ctr);   /* allocated with qemu_memalign */
     n->poller_ctr = NULL;
@@ -7311,6 +7619,8 @@ static const Property femu_props[] = {
     DEFINE_PROP_UINT32("entries", FemuCtrl, max_q_ents, 0x7ff),
     DEFINE_PROP_BOOL("adaptive_batch", FemuCtrl, adaptive_batch, false),
     DEFINE_PROP_BOOL("idle_backoff", FemuCtrl, idle_backoff, false),
+    DEFINE_PROP_STRING("poll_mode", FemuCtrl, poll_mode),
+    DEFINE_PROP_UINT32("ftl_workers", FemuCtrl, ftl_workers, 1),
     DEFINE_PROP_BOOL("numa_local_memory", FemuCtrl, numa_local_memory, false),
     DEFINE_PROP_INT32("io_numa_node", FemuCtrl, io_numa_node, -1),
     DEFINE_PROP_UINT8("multipoller_enabled", FemuCtrl, multipoller_enabled, 0),
@@ -7428,6 +7738,7 @@ static const Property femu_props[] = {
     DEFINE_PROP_BOOL("die_slow", FemuCtrl, die_slow, false),
     DEFINE_PROP_UINT32("die_thermal_tau_ms", FemuCtrl, die_thermal_tau_ms, 0),
     DEFINE_PROP_UINT32("channel_mw", FemuCtrl, channel_mw, 0),
+    DEFINE_PROP_UINT32("device_mw", FemuCtrl, device_mw, 0),
     DEFINE_PROP_UINT16("channel_hot_k", FemuCtrl, channel_hot_k, 0),
     DEFINE_PROP_UINT32("die_thermal_r", FemuCtrl, die_thermal_r, 0),
     DEFINE_PROP_BOOL("die_stats", FemuCtrl, die_stats, false),
@@ -8762,6 +9073,60 @@ static void femu_test_cpl_count_get(Object *obj, Visitor *v, const char *name,
     visit_type_uint32(v, name, &value, errp);
 }
 
+static char *femu_test_power_broker_get(Object *obj, Error **errp)
+{
+    FemuCtrl *n = FEMU(obj);
+    uint64_t ops, throttled, delay_ns, total_nj;
+
+    qemu_spin_lock(&n->power_broker_lock);
+    ops = n->power_broker_ops;
+    throttled = n->power_broker_throttled;
+    delay_ns = n->power_broker_delay_ns;
+    total_nj = n->power_broker_total_nj;
+    qemu_spin_unlock(&n->power_broker_lock);
+    return g_strdup_printf("%u %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64,
+                           n->device_mw, ops, throttled, delay_ns, total_nj);
+}
+
+static char *femu_test_poll_stats_get(Object *obj, Error **errp)
+{
+    FemuCtrl *n = FEMU(obj);
+    uint64_t p_parks = 0, p_wakes = 0, p_aborts = 0;
+    uint64_t f_parks = 0, f_wakes = 0, f_aborts = 0;
+    uint32_t p1_state = 0, f_state = 0;
+
+    if (n->poller_sleep) {
+        for (uint32_t i = 1; i <= n->nr_pollers; i++) {
+            p_parks += qatomic_read(&n->poller_sleep[i].parks);
+            p_wakes += qatomic_read(&n->poller_sleep[i].wakes);
+            p_aborts += qatomic_read(&n->poller_sleep[i].aborted_arms);
+        }
+        if (n->nr_pollers >= 1) {
+            p1_state = qatomic_read(&n->poller_sleep[1].state);
+        }
+    }
+    if (n->ftl_sleep) {
+        f_parks = qatomic_read(&n->ftl_sleep->parks);
+        f_wakes = qatomic_read(&n->ftl_sleep->wakes);
+        f_aborts = qatomic_read(&n->ftl_sleep->aborted_arms);
+        f_state = qatomic_read(&n->ftl_sleep->state);
+    }
+    return g_strdup_printf("%" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64
+                           " %" PRIu64 " %" PRIu64 " %u %u",
+                           p_parks, p_wakes, p_aborts,
+                           f_parks, f_wakes, f_aborts, p1_state, f_state);
+}
+
+static bool femu_test_poll_arm_hold_get(Object *obj, Error **errp)
+{
+    return qatomic_read(&FEMU(obj)->test_poll_arm_hold);
+}
+
+static void femu_test_poll_arm_hold_set(Object *obj, bool val, Error **errp)
+{
+    qatomic_set(&FEMU(obj)->test_poll_arm_hold, val);
+}
+
 static void femu_replay_clock_set(Object *obj, bool value, Error **errp)
 {
     if (DEVICE(obj)->realized) {
@@ -9302,6 +9667,13 @@ static void femu_instance_init(Object *obj)
                           &FEMU(obj)->test_place_skip, true);
         femu_test_add_u32(obj, "x-persist-schema",
                           &FEMU(obj)->test_persist_schema, true);
+        object_property_add_str(obj, "x-poll-stats",
+                                femu_test_poll_stats_get, NULL);
+        object_property_add_str(obj, "x-power-broker",
+                                femu_test_power_broker_get, NULL);
+        object_property_add_bool(obj, "x-poll-arm-hold",
+                                 femu_test_poll_arm_hold_get,
+                                 femu_test_poll_arm_hold_set);
         femu_test_add_u32(obj, "x-zone-lock-hold-ms",
                           &FEMU(obj)->test_zone_lock_hold_ms, true);
         femu_test_add_u32(obj, "x-zone-draining",
