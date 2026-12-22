@@ -87,7 +87,7 @@ DEVICES = [
                     "numa_local_memory", "io_numa_node",
                     "multipoller_enabled", "poller_ratio",
                     "hiops_inline", "io_stages",
-                    "stage_ns", "io_causes",
+                    "stage_ns", "io_causes", "io_causes_detail",
                     "wrr",
                     "aerl", "elpe", "mdts", "intc", "intc_thresh", "intc_time",
                 ],

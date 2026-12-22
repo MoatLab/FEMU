@@ -8,6 +8,7 @@
 #include "qemu/osdep.h"
 #include "ftl.h"
 #include "ftl-internal.h"
+#include "ftl-qemu.h"
 #include "ftl-gc-fw-math.h"
 #include "../femu-fsched.h"
 
@@ -48,13 +49,15 @@ int comp_buffer(const void *a, const void *b)
  */
 bool ssd_buffer_enabled(struct ssd *ssd)
 {
+    FemuCtrl *n = ssd_ctrl(ssd);
+
     /*
      * Without a cache the host can see, a power_loss buffer is one that
      * plp protects. A failed protection in WTM mode writes through.
      */
-    if ((ssd->n->power_loss && !ssd->n->vwc && !ssd->n->plp) ||
+    if ((n->power_loss && !n->vwc && !n->plp) ||
         ssd->sp.buffer_size <= 0 || !ssd->wb_tree ||
-        unlikely(qatomic_read(&ssd->n->plp_wt))) {
+        unlikely(qatomic_read(&n->plp_wt))) {
         return false;
     }
 
@@ -66,7 +69,7 @@ bool ssd_buffer_enabled(struct ssd *ssd)
      * controller that advertises no cache has nothing for the host to disable
      * and keeps buffering, which is what buffer_size alone has always meant.
      */
-    if (ssd->n && ssd->n->vwc && !ssd->n->features.volatile_wc) {
+    if (n && n->vwc && !n->features.volatile_wc) {
         return false;
     }
 
@@ -178,7 +181,7 @@ static void buffer_wbf_unmark(struct ssd *ssd, struct buffer_entry *entry,
 
     entry->wbf = 0;
     ssd->wbf_marks--;
-    femu_wbf_unmark(ssd->n, fslot, req, ns->id,
+    femu_wbf_unmark(ssd_ctrl(ssd), fslot, req, ns->id,
                     buffer_page_slba(ssd, ns, entry->lpn));
 }
 
@@ -224,7 +227,7 @@ struct buffer_entry *ssd_buffer_accept(struct ssd *ssd, uint64_t lpn,
     g_tree_insert(ssd->wb_tree, entry, entry);
     QTAILQ_INSERT_TAIL(&ssd->write_buffer, entry, b_entry);
     ssd->write_buffer_cnt++;
-    if (ssd->n->bb_params.shared_data_cache) {
+    if (ssd_ctrl(ssd)->bb_params.shared_data_cache) {
         rcache_reserve_write(ssd, lpn);
     }
 
@@ -350,7 +353,8 @@ static void ssd_page_snapshot(struct ssd *ssd, NvmeNamespace *ns,
     uint64_t offset = lpn * page_size - ssd_ns_byte_base(ssd, ns);
     uint64_t slba = offset >> shift;
     uint32_t count = page_size >> shift;
-    uint8_t *base = (uint8_t *)ssd->n->mbe->logical_space + ns->backend_offset;
+    uint8_t *base = (uint8_t *)ssd_ctrl(ssd)->mbe->logical_space +
+                    ns->backend_offset;
 
     *undo = g_memdup2(base + offset, page_size);
     *state = g_malloc(count);
@@ -429,7 +433,8 @@ static void buffer_write_data(struct ssd *ssd, NvmeRequest *req, uint64_t lpn,
     uint64_t first = MAX(page_start, req->slba << shift);
     uint64_t end = MIN(page_start + page_size,
                        (req->slba + req->nlb) << shift);
-    uint8_t *base = (uint8_t *)ssd->n->mbe->logical_space + ns->backend_offset;
+    uint8_t *base = (uint8_t *)ssd_ctrl(ssd)->mbe->logical_space +
+                    ns->backend_offset;
     uint64_t flip_lba = 0;
     int fault;
 
@@ -437,7 +442,8 @@ static void buffer_write_data(struct ssd *ssd, NvmeRequest *req, uint64_t lpn,
         return;
     }
     /* a read on another poller sees the page before or after, never part */
-    backend_lock_range(ssd->n->mbe, ns->backend_offset + page_start, page_size);
+    backend_lock_range(ssd_ctrl(ssd)->mbe, ns->backend_offset + page_start,
+                       page_size);
     if (entry) {
         uint32_t count = page_size >> shift;
         uint64_t slba = page_start >> shift;
@@ -465,7 +471,7 @@ static void buffer_write_data(struct ssd *ssd, NvmeRequest *req, uint64_t lpn,
         /* the old bytes stay: an older version than the host wrote */
         bitmap_set(ns->sdc, first >> shift, (end - first) >> shift);
     }
-    backend_unlock_range(ssd->n->mbe, ns->backend_offset + page_start,
+    backend_unlock_range(ssd_ctrl(ssd)->mbe, ns->backend_offset + page_start,
                          page_size);
     if (fault == FEMU_SDC_MISDIRECT) {
         buffer_misdirect(ns, req, page_size, first, end);
@@ -487,7 +493,7 @@ static void buffer_wbf_fail(struct ssd *ssd, struct buffer_entry *entry)
     uint32_t lbas = ssd_page_size(ssd) >> shift;
     uint64_t slba = buffer_page_slba(ssd, ns, entry->lpn);
     uint16_t fslot = entry->wbf;
-    bool unc = femu_wbf_mode(ssd->n, fslot) == FEMU_FS_WB_UNC;
+    bool unc = femu_wbf_mode(ssd_ctrl(ssd), fslot) == FEMU_FS_WB_UNC;
     g_autofree uint8_t *now = NULL;
     g_autofree uint8_t *state = NULL;
     uint64_t first = slba;
@@ -497,7 +503,7 @@ static void buffer_wbf_fail(struct ssd *ssd, struct buffer_entry *entry)
     entry->wbf = 0;
     ssd->wbf_marks--;
     /* the command that met it drained the buffer, whatever path it took */
-    ssd->n->wbf_drained = true;
+    ssd_ctrl(ssd)->wbf_drained = true;
     if (entry->undo) {
         ssd_page_snapshot(ssd, ns, entry->lpn, &now, &state);
         ssd_page_restore(ssd, ns, entry->lpn, entry->undo, entry->lba_state);
@@ -519,10 +525,10 @@ static void buffer_wbf_fail(struct ssd *ssd, struct buffer_entry *entry)
     }
     /* a version a lie called durable is gone, as at a cut */
     if (entry->lie && entry->undo) {
-        ssd->n->fault_lie_lost++;
+        ssd_ctrl(ssd)->fault_lie_lost++;
     }
     /* the failure takes the reference the mark held */
-    femu_wbf_fail(ssd->n, fslot, ns, slba, lbas, mask, lost, first);
+    femu_wbf_fail(ssd_ctrl(ssd), fslot, ns, slba, lbas, mask, lost, first);
     ssd_buffer_remove(ssd, entry);
 }
 
@@ -550,12 +556,12 @@ static void buffer_wbf_mark(struct ssd *ssd, NvmeRequest *req,
     }
     /* a page carries one mark: the older one keeps it */
     if (entry->wbf) {
-        femu_wbf_mark(ssd->n, req->fs_wbf, false);
+        femu_wbf_mark(ssd_ctrl(ssd), req->fs_wbf, false);
         return;
     }
     entry->wbf = req->fs_wbf;
     ssd->wbf_marks++;
-    femu_wbf_mark(ssd->n, req->fs_wbf, true);
+    femu_wbf_mark(ssd_ctrl(ssd), req->fs_wbf, true);
 }
 
 /* The caller is the FTL thread or an admin handler with processing paused. */
@@ -633,12 +639,14 @@ static void cut_restore_blocks(struct ssd *ssd, NvmeNamespace *ns,
     uint8_t shift = ns->lbaf.lbads;
     uint64_t offset = entry->lpn * page_size - ssd_ns_byte_base(ssd, ns);
     uint64_t slba = offset >> shift;
-    uint8_t *base = (uint8_t *)ssd->n->mbe->logical_space + ns->backend_offset;
+    uint8_t *base = (uint8_t *)ssd_ctrl(ssd)->mbe->logical_space +
+                    ns->backend_offset;
     const uint8_t *state = entry->lba_state;
     uint64_t added = 0;
     uint64_t gone = 0;
 
-    backend_lock_range(ssd->n->mbe, ns->backend_offset + offset, page_size);
+    backend_lock_range(ssd_ctrl(ssd)->mbe, ns->backend_offset + offset,
+                       page_size);
     for (uint32_t i = 0; i < page_size >> shift; i++) {
         if (keep[i]) {
             continue;
@@ -658,7 +666,8 @@ static void cut_restore_blocks(struct ssd *ssd, NvmeNamespace *ns,
         }
     }
     femu_lsi_changed(ns, added, gone);
-    backend_unlock_range(ssd->n->mbe, ns->backend_offset + offset, page_size);
+    backend_unlock_range(ssd_ctrl(ssd)->mbe, ns->backend_offset + offset,
+                         page_size);
     rcache_invalidate(ssd, entry->lpn);
 }
 
@@ -719,7 +728,7 @@ static bool bbssd_cut_keep(struct ssd *ssd, struct FemuFsCut *cut)
         QTAILQ_INSERT_HEAD(&ssd->write_buffer, kept[i], b_entry);
     }
     if (nk) {
-        buffer_destage(ssd, nk, femu_dev_now(ssd->n), false, false);
+        buffer_destage(ssd, nk, femu_dev_now(ssd_ctrl(ssd)), false, false);
     }
     /* a kept page has left the buffer, unless its write-back failed */
     for (uint32_t i = 0; i < nr; i++) {
@@ -734,7 +743,7 @@ static bool bbssd_cut_keep(struct ssd *ssd, struct FemuFsCut *cut)
          * of those counts its own lie.
          */
         if (done && p->kept < lbas && p->lie) {
-            ssd->n->fault_lie_lost++;
+            ssd_ctrl(ssd)->fault_lie_lost++;
         }
         lost |= !done || p->kept < lbas;
         femu_fs_cut_page(cut, p->ns->id,
@@ -759,7 +768,8 @@ bool bbssd_power_loss(NvmeNamespace *ns, struct FemuFsCut *cut)
     uint32_t page_size = ssd_page_size(ssd);
     uint8_t idx = NVME_ID_NS_FLBAS_INDEX(ns->id_ns.flbas);
     uint8_t shift = ns->id_ns.lbaf[idx].lbads;
-    uint8_t *base = (uint8_t *)ssd->n->mbe->logical_space + ns->backend_offset;
+    uint8_t *base = (uint8_t *)ssd_ctrl(ssd)->mbe->logical_space +
+                    ns->backend_offset;
 
     /* OCP SMART-21 resets on a power cycle */
     qatomic_set(&ssd->unaligned_writes, 0);
@@ -779,9 +789,10 @@ bool bbssd_power_loss(NvmeNamespace *ns, struct FemuFsCut *cut)
         lost = true;
         /* an acknowledged version that a lie kept volatile is gone */
         if (entry->lie) {
-            ssd->n->fault_lie_lost++;
+            ssd_ctrl(ssd)->fault_lie_lost++;
         }
-        backend_mark_dirty(ssd->n->mbe, ns->backend_offset + offset, page_size);
+        backend_mark_dirty(ssd_ctrl(ssd)->mbe, ns->backend_offset + offset,
+                           page_size);
         memcpy(base + offset, entry->undo, page_size);
         for (uint32_t i = 0; i < page_size >> shift; i++) {
             if (entry->lba_state[i] & 1) {
@@ -801,8 +812,8 @@ bool bbssd_power_loss(NvmeNamespace *ns, struct FemuFsCut *cut)
         rcache_invalidate(ssd, entry->lpn);
     }
     /* durable_at_done: programs that had not ended give their pages back */
-    if (ssd_durable_on(ssd) && ssd->ns == ns &&
-        ssd_durable_cut(ssd, ssd->n->durable_cut)) {
+    if (ssd_durable_on(ssd) && ssd_ns(ssd) == ns &&
+        ssd_durable_cut(ssd, ssd_ctrl(ssd)->durable_cut)) {
         lost = true;
         /* the evidence names buffered pages only: it is not whole */
         if (cut) {
@@ -822,8 +833,8 @@ bool bbssd_power_loss(NvmeNamespace *ns, struct FemuFsCut *cut)
 static bool ssd_write_snap_all(struct ssd *ssd, NvmeRequest *req,
                                uint32_t nlb)
 {
-    return ssd->n->awupf_lbas && req->write_data &&
-           nlb <= ssd->n->awupf_lbas;
+    return ssd_ctrl(ssd)->awupf_lbas && req->write_data &&
+           nlb <= ssd_ctrl(ssd)->awupf_lbas;
 }
 
 /* such a write over more than one page is one transaction off the buffer */
@@ -1192,11 +1203,11 @@ static uint64_t ssd_map_lat(struct ssd *ssd, uint64_t lpn, uint64_t stime,
         return dram;
     }
     /* the whole table in the host's memory (HMB): one PCIe round trip */
-    if (ssd->n && qatomic_read(&ssd->n->hmb_active)) {
+    if (ssd_ctrl(ssd) && qatomic_read(&ssd_ctrl(ssd)->hmb_active)) {
         if (ssd->wc_on) {
-            ssd->wc_map.ns[FEMU_WAIT_MAP] = ssd->n->hmb_ns;
+            ssd->wc_map.ns[FEMU_WAIT_MAP] = ssd_ctrl(ssd)->hmb_ns;
         }
-        return dram + ssd->n->hmb_ns;
+        return dram + ssd_ctrl(ssd)->hmb_ns;
     }
     if (!ssd->tp_on) {
         return dram + cmt_touch(ssd, lpn, stime, is_write);
@@ -1344,7 +1355,7 @@ static uint64_t ssd_program_lpn(struct ssd *ssd, uint64_t lpn, uint64_t stime,
     uint64_t lat;
     uint64_t more;
     bool pslc = false;
-    FemuWaitParts mine;
+    FemuWaitParts mine = { 0 };
 
     /* io_causes: a page that finds no place has no media wait */
     if (ssd->wc_on) {
@@ -1363,16 +1374,18 @@ static uint64_t ssd_program_lpn(struct ssd *ssd, uint64_t lpn, uint64_t stime,
      * x-place-fail: qtest makes this page find no place, before any change;
      * x-place-skip lets that many placements pass first.
      */
-    if (unlikely(ssd->n && qatomic_read(&ssd->n->test_place_skip))) {
-        uint32_t *skip = &ssd->n->test_place_skip;
+    if (unlikely(ssd_ctrl(ssd) &&
+                 qatomic_read(&ssd_ctrl(ssd)->test_place_skip))) {
+        uint32_t *skip = &ssd_ctrl(ssd)->test_place_skip;
         uint32_t v = qatomic_read(skip);
 
         /* a qom-set to 0 in between takes none */
         while (v && qatomic_cmpxchg(skip, v, v - 1) != v) {
             v = qatomic_read(skip);
         }
-    } else if (unlikely(ssd->n && qatomic_read(&ssd->n->test_place_fail))) {
-        uint32_t *left = &ssd->n->test_place_fail;
+    } else if (unlikely(ssd_ctrl(ssd) &&
+                        qatomic_read(&ssd_ctrl(ssd)->test_place_fail))) {
+        uint32_t *left = &ssd_ctrl(ssd)->test_place_fail;
         uint32_t v = qatomic_read(left);
 
         /* take one count; a qom-set to 0 in between takes none */
@@ -1395,7 +1408,7 @@ static uint64_t ssd_program_lpn(struct ssd *ssd, uint64_t lpn, uint64_t stime,
     if (stream >= 0) {
         /* Sub-SWS writes share their FTL page and line with its other LBAs. */
         ppa = ssd_stream_page(ssd, stream,
-                              ssd->n->stream_slots[stream].tag);
+                              ssd_ctrl(ssd)->stream_slots[stream].tag);
     } else if (unlikely(ssd->tier) &&
                ftl_tier_host_page(ssd, &ppa, &stime, &base)) {
         /* a pSLC tier page, taken before the mapping changes */
@@ -1538,8 +1551,8 @@ static uint64_t buffer_destage(struct ssd *ssd, int budget, uint64_t stime,
         return fdp_buffer_destage(ssd, budget, stime);
     }
     /* wb-fail: the command of this FTL step drains the buffer */
-    if (unlikely(ssd->n->wbf)) {
-        ssd->n->wbf_drained = true;
+    if (unlikely(ssd_ctrl(ssd)->wbf)) {
+        ssd_ctrl(ssd)->wbf_drained = true;
     }
 
     while (budget <= 0 || done < budget) {
@@ -1585,7 +1598,8 @@ static uint64_t buffer_destage(struct ssd *ssd, int budget, uint64_t stime,
             break;
         }
         /* Keep hot pages available for coalescing. Full flushes stay FIFO. */
-        if (allow_reuse && budget > 0 && ssd->n->bb_params.buffer_reuse) {
+        if (allow_reuse && budget > 0 &&
+            ssd_ctrl(ssd)->bb_params.buffer_reuse) {
             for (int i = 0; i < 16 && victim->reused &&
                  QTAILQ_NEXT(victim, b_entry); i++) {
                 victim->reused = false;
@@ -1953,11 +1967,11 @@ static void ssd_host_pages_back(struct ssd *ssd, uint64_t lpn, uint64_t pages)
  */
 static bool ssd_write_needs_seal(struct ssd *ssd, bool fua)
 {
-    if (!ssd->sp.pe_suspend || !ssd->n || femu_plp_ok(ssd->n)) {
+    if (!ssd->sp.pe_suspend || !ssd_ctrl(ssd) || femu_plp_ok(ssd_ctrl(ssd))) {
         return false;
     }
-    return fua || ssd->sp.buffer_size > 0 || ssd->n->power_loss ||
-           (ssd->n->vwc && !ssd->n->features.volatile_wc);
+    return fua || ssd->sp.buffer_size > 0 || ssd_ctrl(ssd)->power_loss ||
+           (ssd_ctrl(ssd)->vwc && !ssd_ctrl(ssd)->features.volatile_wc);
 }
 
 static uint64_t ssd_write_seal_range(struct ssd *ssd, uint64_t first,
@@ -2000,7 +2014,7 @@ uint64_t ssd_write(struct ssd *ssd, NvmeRequest *req)
     /* events_file fua-lie: the write takes the buffered path */
     bool fua = (le16_to_cpu(rw->control) & NVME_RW_FUA) &&
                likely(req->fs_lie != FEMU_FS_ACT_FUA_LIE);
-    int stream = ssd->n->streams && req->cmd.opcode == NVME_CMD_WRITE ?
+    int stream = ssd_ctrl(ssd)->streams && req->cmd.opcode == NVME_CMD_WRITE ?
                  nvme_streams_open(req->ns, &req->cmd) : -1;
     int r;
     bool wl_done;
@@ -2079,9 +2093,9 @@ uint64_t ssd_write(struct ssd *ssd, NvmeRequest *req)
      */
     /* Program stream writes directly even when a cache is enabled. */
     /* with working plp the buffer is as durable as FUA asks (OCP NVMe-IO-3) */
-    if (ssd_buffer_enabled(ssd) && (!fua || femu_plp_ok(ssd->n)) &&
+    if (ssd_buffer_enabled(ssd) && (!fua || femu_plp_ok(ssd_ctrl(ssd))) &&
         stream < 0 && !txn &&
-        (!ssd->n->power_loss || req->write_data)) {
+        (!ssd_ctrl(ssd)->power_loss || req->write_data)) {
         int watermark, batch;
 
         ssd_buffer_limits(ssd, &watermark, &batch);
@@ -2198,7 +2212,7 @@ uint64_t ssd_write(struct ssd *ssd, NvmeRequest *req)
          */
         if (stream >= 0) {
             target = ssd_stream_page(ssd, stream,
-                                     ssd->n->stream_slots[stream].tag);
+                                     ssd_ctrl(ssd)->stream_slots[stream].tag);
         }
         if (stream >= 0 ? !mapped_ppa(&target) : ssd_host_out_of_lines(ssd)) {
             req->status = NVME_CAP_EXCEEDED | NVME_DNR;
@@ -2652,7 +2666,7 @@ void bbssd_deallocate_all(NvmeNamespace *ns)
     }
     if (ssd->fdp_enabled) {
         ssd_deallocate_fdp_ns(ssd, ns);
-    } else if (ssd->n->shared_ftl) {
+    } else if (ssd_ctrl(ssd)->shared_ftl) {
         /*
          * Only the slice of @ns goes. The other namespaces keep their
          * pages, their buffered entries and the write-back fence their
@@ -2677,7 +2691,7 @@ void bbssd_deallocate_all(NvmeNamespace *ns)
     }
     /* plm: log 0Ah shows the new room at once, not at the next step */
     if (ssd->plm) {
-        femu_plm_publish(ssd->n);
+        femu_plm_publish(ssd_ctrl(ssd));
     }
 }
 

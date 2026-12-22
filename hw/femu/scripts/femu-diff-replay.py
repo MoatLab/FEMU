@@ -1,0 +1,859 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Differential replay oracle between QEMU x-replay-clock and femu-model.
+
+Drives identical deterministic workloads through QEMU (under qtest with
+x-replay-clock=on and io_trace=...) and standalone femu-model across:
+  1. BBSSD with foreground + background GC and victim_digest comparison
+  2. BBSSD post-checkpoint save/load continuation equivalence
+  3. FDP multi-RUH placement isolation and victim_digest comparison
+  4. ZNS sequential write, zone append, read, and zone reset
+
+Usage:
+  femu-diff-replay.py --self-test
+  femu-diff-replay.py --qemu build/qemu-system-x86_64 \
+                      --femu-model build/hw/femu/tests/femu-model \
+                      [--modes bbssd,fdp,znssd] [--check-checkpoint]
+"""
+
+import argparse
+import json
+import os
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+BAR = 0xe0000000
+PAGE = 4096
+
+
+def pack_nvme_cmd(
+    op: int,
+    cid: int,
+    nsid: int,
+    prp1: int,
+    prp2: int,
+    dw10: int = 0,
+    dw11: int = 0,
+    dw12: int = 0,
+    dw13: int = 0,
+) -> bytes:
+    return struct.pack(
+        "<BxHI16xQQIIII8x", op, cid, nsid, prp1, prp2, dw10, dw11, dw12, dw13
+    )
+
+
+class QtestNvme:
+    def __init__(self, sock: socket.socket, qmp_sock: socket.socket):
+        self.sock = sock
+        self.reader = sock.makefile("rb")
+        self.qmp_sock = qmp_sock
+        self.qmp_reader = qmp_sock.makefile("rb")
+        self.next_addr = 0x100000
+
+    def qtest(self, cmds: List[str]) -> List[bytes]:
+        self.sock.sendall(("\n".join(cmds) + "\n").encode("ascii"))
+        out: List[bytes] = []
+        for _ in cmds:
+            line = self.reader.readline().split()
+            if not line or line[0] != b"OK":
+                raise RuntimeError(f"qtest command failed: {line}")
+            if len(line) == 2:
+                out.append(line[1])
+        return out
+
+    def qmp(self, execute: str, **arguments) -> dict:
+        msg = {"execute": execute}
+        if arguments:
+            msg["arguments"] = arguments
+        self.qmp_sock.sendall((json.dumps(msg) + "\n").encode("utf-8"))
+        while True:
+            raw = self.qmp_reader.readline()
+            if not raw:
+                raise RuntimeError(f"EOF waiting for QMP {execute}")
+            resp = json.loads(raw)
+            if "event" in resp:
+                continue
+            if "error" in resp:
+                raise RuntimeError(f"QMP {execute} failed: {resp['error']}")
+            return resp
+
+    def alloc(self, size: int) -> int:
+        addr = self.next_addr
+        self.next_addr += ((size + PAGE - 1) // PAGE) * PAGE
+        return addr
+
+    def init_ctrl_and_ioq(self, qdepth: int = 64) -> Tuple[int, int, int]:
+        asq = self.alloc(PAGE)
+        acq = self.alloc(PAGE)
+        iosq = self.alloc(qdepth * 64)
+        iocq = self.alloc(qdepth * 16)
+        buf = self.alloc(64 * PAGE)
+
+        self.qtest([
+            f"memset {asq} {PAGE} 0",
+            f"memset {acq} {PAGE} 0",
+            f"memset {iosq} {qdepth * 64} 0",
+            f"memset {iocq} {qdepth * 16} 0",
+            "outl 0xcf8 0x80002010",
+            f"outl 0xcfc {BAR}",
+            "outl 0xcf8 0x80002004",
+            "outw 0xcfc 6",
+            f"writel {BAR + 36} 0xf000f",
+            f"writeq {BAR + 40} {asq}",
+            f"writeq {BAR + 48} {acq}",
+            f"writel {BAR + 20} 0x460001",
+        ])
+        deadline = time.monotonic() + 10.0
+        while not (int(self.qtest([f"readl {BAR + 28}"])[0], 0) & 1):
+            if time.monotonic() > deadline:
+                raise RuntimeError("controller CSTS.RDY timeout")
+
+        asq_tail = 0
+        acq_head = 0
+        acq_phase = 1
+        for op, addr, dw11 in ((5, iocq, 1), (1, iosq, (1 << 16) | 1)):
+            sqe = pack_nvme_cmd(
+                op, op, 0, addr, 0, ((qdepth - 1) << 16) | 1, dw11
+            )
+            self.qtest([
+                f"write {asq + asq_tail * 64} 64 0x{sqe.hex()}",
+            ])
+            asq_tail = (asq_tail + 1) % 16
+            self.qtest([f"writel {BAR + 0x1000} {asq_tail}"])
+            t_lim = time.monotonic() + 10.0
+            while True:
+                dw3 = int(
+                    self.qtest([f"readl {acq + acq_head * 16 + 12}"])[0], 0
+                )
+                if ((dw3 >> 16) & 1) == acq_phase:
+                    status = dw3 >> 17
+                    if status != 0:
+                        raise RuntimeError(f"admin op {op} status={status:#x}")
+                    acq_head = (acq_head + 1) % 16
+                    if acq_head == 0:
+                        acq_phase ^= 1
+                    self.qtest([f"writel {BAR + 0x1004} {acq_head}"])
+                    break
+                if time.monotonic() > t_lim:
+                    raise RuntimeError(f"admin op {op} timeout")
+
+        return iosq, iocq, buf
+
+    def run_serial_commands(
+        self,
+        iosq: int,
+        iocq: int,
+        dma_buf: int,
+        cmds: List[dict],
+        block_size: int,
+        qdepth: int = 64,
+    ) -> None:
+        sq_tail = 0
+        cq_head = 0
+        cq_phase = 1
+        prev_arrival = 0
+
+        for idx, c in enumerate(cmds):
+            cid = (idx % 60000) + 1
+            op = c["opcode"]
+            nsid = c.get("nsid", 1)
+            slba = c.get("slba", 0)
+            nlb = c.get("nlb", 0)
+            dspec = c.get("dspec", 0)
+            arrival = c.get("t_submit", 0)
+
+            if arrival > prev_arrival:
+                step_ns = arrival - prev_arrival
+                self.qtest([f"clock_step {step_ns}"])
+                prev_arrival = arrival
+
+            prp1 = dma_buf
+            prp2 = 0
+            xfer = nlb * block_size
+            if xfer > PAGE:
+                if xfer <= 2 * PAGE:
+                    prp2 = dma_buf + PAGE
+                else:
+                    raise ValueError("serial test transfer > 2 pages")
+
+            dw10 = slba & 0xffffffff
+            dw11 = (slba >> 32) & 0xffffffff
+            dw12 = 0
+            dw13 = 0
+            if op in (0x01, 0x02, 0x08, 0x7d):
+                dw12 = (nlb - 1) & 0xffff
+                if dspec > 0 and op == 0x01:
+                    # Data Placement Directive: DTYPE=2 in bits [23:20]
+                    dw12 |= 0x2 << 20
+                    dw13 = (dspec & 0xffff) << 16
+            elif op == 0x09:
+                # DSM Deallocate (AD = bit 2 in CDW11), 1 range in dma_buf
+                dsm_entry = struct.pack("<IIQ", 0, nlb, slba)
+                self.qtest([f"write {dma_buf} 16 0x{dsm_entry.hex()}"])
+                dw10 = 0
+                dw11 = 0x4
+            elif op == 0x79:
+                # Zone Management Send: ZSA = 0x04 (Reset Zone) in CDW13[7:0]
+                dw13 = 0x04
+
+            sqe = pack_nvme_cmd(
+                op, cid, nsid, prp1, prp2, dw10, dw11, dw12, dw13
+            )
+            self.qtest([f"write {iosq + sq_tail * 64} 64 0x{sqe.hex()}"])
+            sq_tail = (sq_tail + 1) % qdepth
+            self.qtest([f"writel {BAR + 0x1008} {sq_tail}"])
+
+            t_lim = time.monotonic() + 15.0
+            while True:
+                dw3 = int(
+                    self.qtest([f"readl {iocq + cq_head * 16 + 12}"])[0], 0
+                )
+                if ((dw3 >> 16) & 1) == cq_phase:
+                    cq_head = (cq_head + 1) % qdepth
+                    if cq_head == 0:
+                        cq_phase ^= 1
+                    self.qtest([f"writel {BAR + 0x100c} {cq_head}"])
+                    break
+                if time.monotonic() > t_lim:
+                    raise RuntimeError(f"I/O cid={cid} op={op:#x} timeout")
+
+
+def parse_csv_rows(path: Path) -> List[Tuple]:
+    lines = path.read_text(encoding="ascii").strip().splitlines()
+    if not lines or not lines[0].startswith("t_submit_ns,"):
+        raise ValueError(f"{path}: missing io_trace CSV header")
+    rows = []
+    for lineno, line in enumerate(lines[1:], 2):
+        cols = line.split(",")
+        if len(cols) != 9:
+            raise ValueError(f"{path}:{lineno}: expected 9 columns")
+        rows.append((
+            int(cols[0]),
+            int(cols[1]),
+            int(cols[2]),
+            int(cols[4]),
+            int(cols[5], 0),
+            int(cols[6]) if cols[6] else -1,
+            int(cols[7]) if cols[7] else -1,
+            int(cols[8], 0),
+        ))
+    return rows
+
+
+def write_input_csv(path: Path, cmds: List[dict]) -> None:
+    out = ["t_submit_ns,t_cqe_ns,sqid,cid,nsid,opcode,slba,nlb,status,dspec"]
+    for idx, c in enumerate(cmds, 1):
+        op = c["opcode"]
+        has_rng = op in (0x01, 0x02, 0x08, 0x09, 0x79, 0x7d)
+        slba_s = str(c.get("slba", 0)) if has_rng else ""
+        nlb_s = str(c.get("nlb", 0)) if has_rng else ""
+        out.append(
+            f"{c.get('t_submit', 0)},0,1,{idx},{c.get('nsid', 1)},"
+            f"0x{op:02x},{slba_s},{nlb_s},0x0000,{c.get('dspec', 0)}"
+        )
+    path.write_text("\n".join(out) + "\n", encoding="ascii")
+
+
+def compare_traces_and_stats(
+    qemu_rows: List[Tuple],
+    model_rows: List[Tuple],
+    qemu_stats: Optional[Dict[str, int]] = None,
+    model_stats: Optional[Dict[str, int]] = None,
+) -> List[str]:
+    errs: List[str] = []
+    if len(qemu_rows) != len(model_rows):
+        errs.append(
+            f"row count mismatch: qemu={len(qemu_rows)} "
+            f"femu-model={len(model_rows)}"
+        )
+        return errs
+
+    for i, (qr, mr) in enumerate(zip(qemu_rows, model_rows)):
+        if qr != mr:
+            errs.append(
+                f"row {i} mismatch: qemu={qr} != femu-model={mr}"
+            )
+            if len(errs) >= 8:
+                break
+
+    if qemu_stats is not None and model_stats is not None:
+        for key in (
+            "host_write_pages",
+            "nand_write_pages",
+            "gc_write_pages",
+            "total_erases",
+            "victim_digest",
+        ):
+            if qemu_stats.get(key) != model_stats.get(key):
+                errs.append(
+                    f"stat '{key}' mismatch: qemu={qemu_stats.get(key)} "
+                    f"!= femu-model={model_stats.get(key)}"
+                )
+    return errs
+
+
+def run_qemu_workload(
+    qemu_bin: Path,
+    extra_devices: List[str],
+    femu_opts: str,
+    cmds: List[dict],
+    block_size: int,
+    tmp_dir: Path,
+    trace_name: str = "qemu.csv",
+    query_ftl_trace: bool = True,
+) -> Tuple[List[Tuple], Optional[Dict[str, int]]]:
+    host, peer = socket.socketpair()
+    qmp_host, qmp_peer = socket.socketpair()
+    trace_path = tmp_dir / trace_name
+    cmd = [
+        str(qemu_bin.resolve()),
+        "-machine", "pc,accel=qtest",
+        "-nodefaults",
+        "-display", "none",
+        "-m", "128M",
+        "-chardev", f"socket,id=io,fd={peer.fileno()}",
+        "-qtest", "chardev:io",
+        "-qtest-log", "/dev/null",
+        "-chardev", f"socket,id=qmp0,fd={qmp_peer.fileno()}",
+        "-qmp", "chardev:qmp0",
+    ]
+    for dev in extra_devices:
+        cmd.extend(["-device", dev])
+    cmd.extend(["-device", f"{femu_opts},id=femu0,io_trace={trace_name}"])
+
+    ftl_stats: Optional[Dict[str, int]] = None
+    with host, peer, qmp_host, qmp_peer:
+        host.settimeout(30.0)
+        qmp_host.settimeout(30.0)
+        with subprocess.Popen(
+            cmd,
+            cwd=tmp_dir,
+            pass_fds=(peer.fileno(), qmp_peer.fileno()),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        ) as proc:
+            peer.close()
+            qmp_peer.close()
+            try:
+                drv = QtestNvme(host, qmp_host)
+                greet = json.loads(drv.qmp_reader.readline())
+                if "QMP" not in greet:
+                    raise RuntimeError(f"missing QMP greeting: {greet}")
+                drv.qmp("qmp_capabilities")
+                iosq, iocq, buf = drv.init_ctrl_and_ioq()
+                drv.run_serial_commands(iosq, iocq, buf, cmds, block_size)
+                if query_ftl_trace:
+                    resp = drv.qmp(
+                        "qom-get",
+                        path="/machine/peripheral/femu0",
+                        property="x-ftl-trace",
+                    )
+                    nums = [int(x) for x in resp["return"].split()]
+                    ftl_stats = {
+                        "host_write_pages": nums[2],
+                        "nand_write_pages": nums[3],
+                        "gc_write_pages": nums[4],
+                        "total_erases": nums[5],
+                        "victim_digest": nums[9],
+                    }
+                drv.qmp("quit")
+                proc.wait(timeout=15.0)
+                if proc.returncode != 0:
+                    err = proc.stderr.read().decode("utf-8", errors="replace")
+                    raise RuntimeError(
+                        f"QEMU exited with {proc.returncode}: {err}"
+                    )
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+
+    return parse_csv_rows(trace_path), ftl_stats
+
+
+def build_bbssd_gc_cmds(steps: int = 1200, t_base: int = 0) -> List[dict]:
+    cmds: List[dict] = []
+    cur_t = t_base
+    rng = 0x9e3779b97f4a7c15
+    for s in range(steps):
+        rng = (
+            rng * 6364136223846793005 + 1442695040888963407
+        ) & 0xffffffffffffffff
+        lpn = (rng >> 32) % 180
+        cur_t += 10000
+        if s > 40 and s % 9 == 0:
+            cmds.append({
+                "t_submit": cur_t,
+                "opcode": 0x02,
+                "slba": ((s * 7) % 180) * 8,
+                "nlb": 8,
+            })
+        elif s > 60 and s % 25 == 0:
+            cmds.append({
+                "t_submit": cur_t,
+                "opcode": 0x09,
+                "slba": lpn * 8,
+                "nlb": 16,
+            })
+        elif s == steps - 1:
+            cmds.append({"t_submit": cur_t, "opcode": 0x00})
+        else:
+            cmds.append({
+                "t_submit": cur_t,
+                "opcode": 0x01,
+                "slba": lpn * 8,
+                "nlb": 8,
+            })
+    return cmds
+
+
+def verify_bbssd(
+    qemu_bin: Path, model_bin: Path, check_ckpt: bool
+) -> Dict[str, object]:
+    with tempfile.TemporaryDirectory(prefix="femu-diff-bb-") as td:
+        tmp = Path(td)
+        cmds = build_bbssd_gc_cmds(1200)
+        in_csv = tmp / "in.csv"
+        out_csv = tmp / "model.csv"
+        write_input_csv(in_csv, cmds)
+
+        femu_opts = (
+            "femu,addr=04.0,femu_mode=1,devsz_mb=1,nchs=2,luns_per_ch=2,"
+            "pls_per_lun=1,pgs_per_blk=16,blks_per_pl=16,"
+            "pg_rd_lat=40000,pg_wr_lat=200000,blk_er_lat=2000000,"
+            "gc_thres_pcent=70,gc_thres_pcent_high=85,x-replay-clock=on"
+        )
+        q_rows, q_stats = run_qemu_workload(
+            qemu_bin, [], femu_opts, cmds, 512, tmp
+        )
+
+        proc = subprocess.run(
+            [
+                str(model_bin),
+                "--mode", "bbssd",
+                "--size-mb", "1",
+                "--block-size", "512",
+                "--nchs", "2",
+                "--luns-per-ch", "2",
+                "--pls-per-lun", "1",
+                "--pgs-per-blk", "16",
+                "--blks-per-pl", "16",
+                "--pg-rd-lat", "40000",
+                "--pg-wr-lat", "200000",
+                "--blk-er-lat", "2000000",
+                "--gc-thres-pcent", "70",
+                "--gc-thres-pcent-high", "85",
+                "--trace", str(in_csv),
+                "--output", str(out_csv),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        m_json = json.loads(proc.stdout)
+        m_stats = {
+            "host_write_pages": m_json["host_write_pages"],
+            "nand_write_pages": m_json["nand_write_pages"],
+            "gc_write_pages": m_json["gc_write_pages"],
+            "total_erases": m_json["total_erases"],
+            "victim_digest": int(m_json["victim_digest"], 16),
+        }
+        m_rows = parse_csv_rows(out_csv)
+
+        if q_stats["total_erases"] == 0:
+            raise RuntimeError("BBSSD workload did not trigger any GC erases")
+        errs = compare_traces_and_stats(q_rows, m_rows, q_stats, m_stats)
+        if errs:
+            raise RuntimeError(
+                "BBSSD differential mismatch:\n" + "\n".join(errs)
+            )
+
+        ckpt_ok = False
+        if check_ckpt:
+            phase_a = build_bbssd_gc_cmds(1100)
+            phase_b = build_bbssd_gc_cmds(400, t_base=0)
+            in_a = tmp / "in_a.csv"
+            in_b = tmp / "in_b.csv"
+            write_input_csv(in_a, phase_a)
+            write_input_csv(in_b, phase_b)
+
+            # Save QEMU flat FTL checkpoint at end of Phase A, load in Phase B
+            run_qemu_workload(
+                qemu_bin,
+                [],
+                femu_opts + ",persist_file=qstate.img,persist_ftl=on",
+                phase_a,
+                512,
+                tmp,
+                trace_name="qa.csv",
+            )
+            qb_rows, qb_stats = run_qemu_workload(
+                qemu_bin,
+                [],
+                femu_opts
+                + ",persist_file=qstate.img,persist_ftl=on,"
+                "persist_load_only=on",
+                phase_b,
+                512,
+                tmp,
+                trace_name="qb.csv",
+            )
+
+            m_ckpt = tmp / "mstate.ckpt"
+            subprocess.run(
+                [
+                    str(model_bin),
+                    "--mode", "bbssd",
+                    "--size-mb", "1",
+                    "--block-size", "512",
+                    "--nchs", "2",
+                    "--luns-per-ch", "2",
+                    "--pls-per-lun", "1",
+                    "--pgs-per-blk", "16",
+                    "--blks-per-pl", "16",
+                    "--pg-rd-lat", "40000",
+                    "--pg-wr-lat", "200000",
+                    "--blk-er-lat", "2000000",
+                    "--gc-thres-pcent", "70",
+                    "--gc-thres-pcent-high", "85",
+                    "--trace", str(in_a),
+                    "--save-checkpoint", str(m_ckpt),
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            mb_out = tmp / "mb.csv"
+            pb = subprocess.run(
+                [
+                    str(model_bin),
+                    "--mode", "bbssd",
+                    "--size-mb", "1",
+                    "--block-size", "512",
+                    "--nchs", "2",
+                    "--luns-per-ch", "2",
+                    "--pls-per-lun", "1",
+                    "--pgs-per-blk", "16",
+                    "--blks-per-pl", "16",
+                    "--pg-rd-lat", "40000",
+                    "--pg-wr-lat", "200000",
+                    "--blk-er-lat", "2000000",
+                    "--gc-thres-pcent", "70",
+                    "--gc-thres-pcent-high", "85",
+                    "--from-checkpoint", str(m_ckpt),
+                    "--trace", str(in_b),
+                    "--output", str(mb_out),
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            mb_json = json.loads(pb.stdout)
+            mb_stats = {
+                "host_write_pages": mb_json["host_write_pages"],
+                "nand_write_pages": mb_json["nand_write_pages"],
+                "gc_write_pages": mb_json["gc_write_pages"],
+                "total_erases": mb_json["total_erases"],
+                "victim_digest": int(mb_json["victim_digest"], 16),
+            }
+            mb_rows = parse_csv_rows(mb_out)
+            cerrs = compare_traces_and_stats(
+                qb_rows, mb_rows, qb_stats, mb_stats
+            )
+            if cerrs:
+                raise RuntimeError(
+                    "BBSSD checkpoint continuation mismatch:\n"
+                    + "\n".join(cerrs)
+                )
+            ckpt_ok = True
+
+        return {
+            "mode": "bbssd",
+            "commands": len(q_rows),
+            "total_erases": q_stats["total_erases"],
+            "gc_write_pages": q_stats["gc_write_pages"],
+            "victim_digest": f"0x{q_stats['victim_digest']:016x}",
+            "checkpoint_continuation_exact": ckpt_ok,
+        }
+
+
+def verify_fdp(qemu_bin: Path, model_bin: Path) -> Dict[str, object]:
+    with tempfile.TemporaryDirectory(prefix="femu-diff-fdp-") as td:
+        tmp = Path(td)
+        cmds: List[dict] = []
+        t = 0
+        # Cold writes on RUH 0 (dspec=0) + hot overwrites on RUH 1 (dspec=1).
+        for i in range(64):
+            t += 10000
+            cmds.append({
+                "t_submit": t,
+                "opcode": 0x01,
+                "slba": i * 8,
+                "nlb": 8,
+                "dspec": 0,
+            })
+        for step in range(960):
+            t += 10000
+            lpn = 100 + (step % 32)
+            if step % 15 == 14:
+                cmds.append({
+                    "t_submit": t,
+                    "opcode": 0x02,
+                    "slba": lpn * 8,
+                    "nlb": 8,
+                })
+            else:
+                cmds.append({
+                    "t_submit": t,
+                    "opcode": 0x01,
+                    "slba": lpn * 8,
+                    "nlb": 8,
+                    "dspec": 1,
+                })
+
+        in_csv = tmp / "fdp_in.csv"
+        out_csv = tmp / "fdp_model.csv"
+        write_input_csv(in_csv, cmds)
+
+        subsys = (
+            "femu-subsys,id=sub0,fdp=on,fdp.nrg=1,fdp.nruh=2,fdp.runs=262144"
+        )
+        femu_opts = (
+            "femu,addr=04.0,subsys=sub0,femu_mode=1,devsz_mb=1,"
+            "nchs=2,luns_per_ch=2,pls_per_lun=1,pgs_per_blk=16,blks_per_pl=16,"
+            "pg_rd_lat=40000,pg_wr_lat=200000,blk_er_lat=2000000,"
+            "gc_thres_pcent=70,gc_thres_pcent_high=85,x-replay-clock=on"
+        )
+        q_rows, q_stats = run_qemu_workload(
+            qemu_bin, [subsys], femu_opts, cmds, 512, tmp
+        )
+
+        proc = subprocess.run(
+            [
+                str(model_bin),
+                "--mode", "fdp",
+                "--size-mb", "1",
+                "--block-size", "512",
+                "--nchs", "2",
+                "--luns-per-ch", "2",
+                "--pls-per-lun", "1",
+                "--pgs-per-blk", "16",
+                "--blks-per-pl", "16",
+                "--pg-rd-lat", "40000",
+                "--pg-wr-lat", "200000",
+                "--blk-er-lat", "2000000",
+                "--gc-thres-pcent", "70",
+                "--gc-thres-pcent-high", "85",
+                "--fdp-nrg", "1",
+                "--fdp-nruhs", "2",
+                "--fdp-lines-per-ru", "1",
+                "--trace", str(in_csv),
+                "--output", str(out_csv),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        m_json = json.loads(proc.stdout)
+        m_stats = {
+            "host_write_pages": m_json["host_write_pages"],
+            "nand_write_pages": m_json["nand_write_pages"],
+            "gc_write_pages": m_json["gc_write_pages"],
+            "total_erases": m_json["total_erases"],
+            "victim_digest": int(m_json["victim_digest"], 16),
+        }
+        m_rows = parse_csv_rows(out_csv)
+
+        if q_stats["total_erases"] == 0:
+            raise RuntimeError("FDP workload did not trigger any RU erases")
+        errs = compare_traces_and_stats(q_rows, m_rows, q_stats, m_stats)
+        if errs:
+            raise RuntimeError("FDP differential mismatch:\n" + "\n".join(errs))
+
+        return {
+            "mode": "fdp",
+            "commands": len(q_rows),
+            "total_erases": q_stats["total_erases"],
+            "gc_write_pages": q_stats["gc_write_pages"],
+            "victim_digest": f"0x{q_stats['victim_digest']:016x}",
+        }
+
+
+def verify_znssd(qemu_bin: Path, model_bin: Path) -> Dict[str, object]:
+    with tempfile.TemporaryDirectory(prefix="femu-diff-zns-") as td:
+        tmp = Path(td)
+        cmds: List[dict] = []
+        t = 0
+        # Write 80 x 8 KB sequential chunks in zone 0 (crosses ZNS stripe cap),
+        # read mapped blocks, reset zone 0, and write again.
+        for i in range(80):
+            t += 5000
+            cmds.append({
+                "t_submit": t,
+                "opcode": 0x7d if (i & 1) else 0x01,
+                "slba": 0 if (i & 1) else i * 2,
+                "nlb": 2,
+            })
+        for r in range(8):
+            t += 5000
+            cmds.append({
+                "t_submit": t,
+                "opcode": 0x02,
+                "slba": r * 16,
+                "nlb": 2,
+            })
+        t += 10000
+        cmds.append({"t_submit": t, "opcode": 0x79, "slba": 0, "nlb": 0})
+        for i in range(8):
+            t += 5000
+            cmds.append({
+                "t_submit": t,
+                "opcode": 0x01,
+                "slba": i * 2,
+                "nlb": 2,
+            })
+
+        in_csv = tmp / "zns_in.csv"
+        out_csv = tmp / "zns_model.csv"
+        write_input_csv(in_csv, cmds)
+
+        femu_opts = (
+            "femu,addr=04.0,femu_mode=3,devsz_mb=64,lba_index=3,"
+            "zns_num_ch=2,zns_num_lun=2,zns_num_plane=2,zns_num_blk=16,"
+            "x-replay-clock=on"
+        )
+        q_rows, _ = run_qemu_workload(
+            qemu_bin,
+            [],
+            femu_opts,
+            cmds,
+            4096,
+            tmp,
+            query_ftl_trace=False,
+        )
+
+        subprocess.run(
+            [
+                str(model_bin),
+                "--mode", "znssd",
+                "--size-mb", "64",
+                "--block-size", "4096",
+                "--zns-num-ch", "2",
+                "--zns-num-lun", "2",
+                "--zns-num-plane", "2",
+                "--zns-num-blk", "16",
+                "--trace", str(in_csv),
+                "--output", str(out_csv),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        m_rows = parse_csv_rows(out_csv)
+
+        errs = compare_traces_and_stats(q_rows, m_rows)
+        if errs:
+            raise RuntimeError("ZNS differential mismatch:\n" + "\n".join(errs))
+
+        return {
+            "mode": "znssd",
+            "commands": len(q_rows),
+        }
+
+
+def run_self_test() -> int:
+    base_rows = [
+        (0, 200000, 1, 1, 1, 0, 8, 0),
+        (200000, 400000, 1, 1, 1, 8, 8, 0),
+        (400000, 440000, 1, 1, 2, 0, 8, 0),
+    ]
+    base_stats = {
+        "host_write_pages": 2,
+        "nand_write_pages": 2,
+        "gc_write_pages": 0,
+        "total_erases": 0,
+        "victim_digest": 0x12345678,
+    }
+
+    # Case 1: exact match passes.
+    if compare_traces_and_stats(
+        base_rows, list(base_rows), base_stats, dict(base_stats)
+    ):
+        print("self-test failed on matching traces", file=sys.stderr)
+        return 1
+
+    # Case 2 (planted fault): 1 ns completion timestamp difference fails.
+    bad_ts = list(base_rows)
+    bad_ts[1] = (200000, 400001, 1, 1, 1, 8, 8, 0)
+    errs = compare_traces_and_stats(base_rows, bad_ts, base_stats, base_stats)
+    if not errs or "row 1 mismatch" not in errs[0]:
+        print("self-test missed planted 1 ns timestamp fault", file=sys.stderr)
+        return 1
+
+    # Case 3 (planted fault): victim_digest difference fails.
+    bad_st = dict(base_stats)
+    bad_st["victim_digest"] ^= 1
+    errs = compare_traces_and_stats(base_rows, base_rows, base_stats, bad_st)
+    if not errs or "victim_digest" not in errs[0]:
+        print("self-test missed planted victim_digest fault", file=sys.stderr)
+        return 1
+
+    # Case 4 (planted fault): truncated row count fails.
+    errs = compare_traces_and_stats(base_rows, base_rows[:-1])
+    if not errs or "row count mismatch" not in errs[0]:
+        print("self-test missed planted row count fault", file=sys.stderr)
+        return 1
+
+    print("femu-diff-replay: self-test ok (4 cases)")
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--qemu", type=Path)
+    ap.add_argument("--femu-model", type=Path)
+    ap.add_argument(
+        "--modes",
+        default="bbssd,fdp,znssd",
+        help="comma-separated modes to verify (bbssd,fdp,znssd)",
+    )
+    ap.add_argument(
+        "--check-checkpoint",
+        action="store_true",
+        help="also verify BBSSD post-checkpoint continuation equivalence",
+    )
+    args = ap.parse_args()
+
+    if args.self_test:
+        return run_self_test()
+
+    if not args.qemu or not args.femu_model:
+        ap.error("--qemu and --femu-model are required unless --self-test")
+
+    modes = [m.strip() for m in args.modes.split(",") if m.strip()]
+    results = []
+    for m in modes:
+        if m == "bbssd":
+            results.append(
+                verify_bbssd(args.qemu, args.femu_model, args.check_checkpoint)
+            )
+        elif m == "fdp":
+            results.append(verify_fdp(args.qemu, args.femu_model))
+        elif m == "znssd":
+            results.append(verify_znssd(args.qemu, args.femu_model))
+        else:
+            ap.error(f"unknown mode '{m}'")
+
+    out = {"differential_replay": "PASS", "results": results}
+    print(json.dumps(out, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

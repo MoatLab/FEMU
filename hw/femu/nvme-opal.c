@@ -17,7 +17,7 @@
 #include "system/reset.h"
 #include "crypto/random.h"
 #include "nvme-opal.h"
-#include "bbssd/ftl.h"
+#include "bbssd/ftl-qemu.h"
 
 #define FEMU_OPAL_DRAIN_US  (10 * G_USEC_PER_SEC)
 

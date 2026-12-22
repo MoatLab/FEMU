@@ -1265,9 +1265,7 @@ static void zns_finish_note(NvmeNamespace *ns, NvmeZone *zone,
     struct zns_ssd *zns = ns->zns;
     uint32_t idx = zns_zone_idx(ns, zone->d.zslba);
     ZnsFinEvent ev = {
-        .ns = req ? req->stime :
-              qemu_clock_get_ns(ns->ctrl->test_oc12_clock ?
-                                QEMU_CLOCK_VIRTUAL : QEMU_CLOCK_REALTIME),
+        .ns = req ? req->stime : (uint64_t)femu_io_now(ns->ctrl),
         .zone = idx,
         .gen = qatomic_read(&zns->zgen[idx]),
     };
@@ -1291,8 +1289,7 @@ static void zns_fill_note(NvmeNamespace *ns, NvmeZone *zone)
     struct zns_ssd *zns = ns->zns;
     uint32_t idx = zns_zone_idx(ns, zone->d.zslba);
     ZnsFinEvent ev = {
-        .ns = qemu_clock_get_ns(ns->ctrl->test_oc12_clock ?
-                                QEMU_CLOCK_VIRTUAL : QEMU_CLOCK_REALTIME),
+        .ns = (uint64_t)femu_io_now(ns->ctrl),
         .zone = idx,
         .gen = qatomic_read(&zns->zgen[idx]),
         .fill = true,
@@ -2359,6 +2356,7 @@ static bool zns_init_params(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
     int i;
 
     id_zns = g_malloc0(sizeof(struct zns_ssd));
+    id_zns->ctrl = n;
     /* Inverted entries make untouched anonymous pages empty mappings. */
     id_zns->l2p_sz = ns->size / LOGICAL_PAGE_SIZE;
     if (id_zns->l2p_sz > SIZE_MAX / sizeof(*id_zns->maptbl)) {

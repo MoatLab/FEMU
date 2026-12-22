@@ -1648,13 +1648,17 @@
 #
 # @count: commands whose largest part is this cause
 #
-# @sum-ns: the waits of this cause, summed over all the commands of
-#     the bucket, also those another cause won
+# @sum-ns: the critical-path waits of this cause, summed over all the
+#     commands of the bucket, also those another cause won
+#
+# @overlap-ns: waits of this cause on parallel branches hidden beneath
+#     the critical path of the bucket's commands
 #
 # Since: 10.1
 ##
 { 'struct': 'FemuIoCauseCount',
-  'data': { 'cause': 'FemuIoCause', 'count': 'uint64', 'sum-ns': 'uint64' } }
+  'data': { 'cause': 'FemuIoCause', 'count': 'uint64',
+            'sum-ns': 'uint64', 'overlap-ns': 'uint64' } }
 
 ##
 # @FemuIoCauseBand:
@@ -1668,13 +1672,51 @@
 # @uncovered: commands with no causes: an error (also a cancel), a
 #     Write Zeroes or a Copy
 #
+# @residual-ns: intrinsic service or unattributed model time of the
+#     covered commands in the bucket
+#
+# @model-ns: total FTL modeled time of the covered commands in the
+#     bucket
+#
 # @causes: the causes with a count or a wait, in @FemuIoCause order
 #
 # Since: 10.1
 ##
 { 'struct': 'FemuIoCauseBand',
   'data': { 'bucket': 'uint8', 'uncovered': 'uint64',
+            'residual-ns': 'uint64', 'model-ns': 'uint64',
             'causes': [ 'FemuIoCauseCount' ] } }
+
+##
+# @FemuIoDependency:
+#
+# One recorded resource-wait edge in the causal dependency ring
+# (io_causes_detail=on).
+#
+# @event-id: monotonic ring sequence number
+#
+# @operation-id: command identifier ((sqid << 16) | cid)
+#
+# @predecessor-id: blocking predecessor identifier, or 0
+#
+# @begin-ns: model time when the wait started
+#
+# @end-ns: model time when the wait ended
+#
+# @resource-id: namespace or domain identifier
+#
+# @cause: the wait category
+#
+# @critical: true when the edge lay on the critical path, false when
+#     hidden on an overlapping parallel branch
+#
+# Since: 11.1
+##
+{ 'struct': 'FemuIoDependency',
+  'data': { 'event-id': 'uint64', 'operation-id': 'uint64',
+            'predecessor-id': 'uint64', 'begin-ns': 'uint64',
+            'end-ns': 'uint64', 'resource-id': 'uint32',
+            'cause': 'FemuIoCause', 'critical': 'bool' } }
 
 ##
 # @FemuIoCauses:
@@ -1744,6 +1786,9 @@
 # @causes: what the Read and Write commands of the controller waited
 #     for (io_causes=on)
 #
+# @dependencies: recent per-command wait edges from the dependency
+#     ring (io_causes_detail=on)
+#
 # Since: 10.1
 ##
 { 'struct': 'FemuIoStages',
@@ -1751,7 +1796,8 @@
             'returned-after-due': 'uint64',
             'bands': [ 'FemuIoStageBand' ], '*nsid': 'uint32',
             '*read': 'FemuIoStageClass', '*write': 'FemuIoStageClass',
-            '*causes': 'FemuIoCauses' } }
+            '*causes': 'FemuIoCauses',
+            '*dependencies': [ 'FemuIoDependency' ] } }
 
 ##
 # @query-femu-stages:

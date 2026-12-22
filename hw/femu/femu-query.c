@@ -21,7 +21,7 @@
 #include "qom/object.h"
 #include "nvme.h"
 #include "nand/nand-profile.h"
-#include "bbssd/ftl.h"
+#include "bbssd/ftl-qemu.h"
 #include "kvssd/kvssd.h"
 #include "femu-query.h"
 #include "femu-writes.h"
@@ -1245,7 +1245,10 @@ static void femu_query_stage_load(FemuStageSet *set, FemuStageSet *out)
             }
             for (int c = 0; c < FEMU_WAIT_NCAT; c++) {
                 o->ns[c][b] = qatomic_read(&t->ns[c][b]);
+                o->overlap_ns[c][b] = qatomic_read(&t->overlap_ns[c][b]);
             }
+            o->residual_ns[b] = qatomic_read(&t->residual_ns[b]);
+            o->model_ns[b] = qatomic_read(&t->model_ns[b]);
             o->uncovered[b] = qatomic_read(&t->uncovered[b]);
         }
     }
@@ -1341,7 +1344,10 @@ static void femu_query_stage_add(FemuStageSet *to, const FemuStageSet *from)
             }
             for (int c = 0; c < FEMU_WAIT_NCAT; c++) {
                 t->ns[c][b] += f->ns[c][b];
+                t->overlap_ns[c][b] += f->overlap_ns[c][b];
             }
+            t->residual_ns[b] += f->residual_ns[b];
+            t->model_ns[b] += f->model_ns[b];
             t->uncovered[b] += f->uncovered[b];
         }
     }
@@ -1365,7 +1371,9 @@ static FemuIoCauseBandList *femu_query_cause_bands(const FemuCauseTab *t)
         bool any = t->uncovered[b] != 0;
 
         for (int c = 0; c <= FEMU_WAIT_NCAT; c++) {
-            any |= t->win[c][b] || (c < FEMU_WAIT_NCAT && t->ns[c][b]);
+            any |= t->win[c][b] ||
+                   (c < FEMU_WAIT_NCAT &&
+                    (t->ns[c][b] || t->overlap_ns[c][b]));
         }
         if (!any) {
             continue;
@@ -1373,18 +1381,22 @@ static FemuIoCauseBandList *femu_query_cause_bands(const FemuCauseTab *t)
         bd = g_new0(FemuIoCauseBand, 1);
         bd->bucket = b;
         bd->uncovered = t->uncovered[b];
+        bd->residual_ns = t->residual_ns[b];
+        bd->model_ns = t->model_ns[b];
         ctail = &bd->causes;
         for (int c = 0; c <= FEMU_WAIT_NCAT; c++) {
             uint64_t ns = c < FEMU_WAIT_NCAT ? t->ns[c][b] : 0;
+            uint64_t ov = c < FEMU_WAIT_NCAT ? t->overlap_ns[c][b] : 0;
             FemuIoCauseCount *cc;
 
-            if (!t->win[c][b] && !ns) {
+            if (!t->win[c][b] && !ns && !ov) {
                 continue;
             }
             cc = g_new0(FemuIoCauseCount, 1);
             cc->cause = c;
             cc->count = t->win[c][b];
             cc->sum_ns = ns;
+            cc->overlap_ns = ov;
             QAPI_LIST_APPEND(ctail, cc);
         }
         QAPI_LIST_APPEND(tail, bd);
@@ -1566,6 +1578,36 @@ FemuIoStages *qmp_query_femu_stages(const char *path, bool has_nsid,
             femu_query_cause_bands(&sum->causes[FEMU_STAGE_WRITE]);
         info->causes->flush =
             femu_query_cause_bands(&sum->causes[FEMU_CAUSE_FLUSH]);
+    }
+    if (n->io_causes_detail && n->dep_ring.entries) {
+        FemuIoDependencyList **dtail = &info->dependencies;
+        g_autofree FemuDependency *snap =
+            g_new0(FemuDependency, n->dep_ring.capacity);
+        size_t ndep;
+
+        qemu_spin_lock(&n->dep_ring_lock);
+        ndep = femu_dep_ring_snapshot(&n->dep_ring, snap,
+                                      n->dep_ring.capacity);
+        if (clear && !has_nsid) {
+            femu_dep_ring_reset(&n->dep_ring);
+        }
+        qemu_spin_unlock(&n->dep_ring_lock);
+
+        info->has_dependencies = true;
+        for (size_t i = 0; i < ndep; i++) {
+            FemuIoDependency *d = g_new0(FemuIoDependency, 1);
+
+            d->event_id = snap[i].event_id;
+            d->operation_id = snap[i].operation_id;
+            d->predecessor_id = snap[i].predecessor_id;
+            d->begin_ns = snap[i].begin_ns;
+            d->end_ns = snap[i].end_ns;
+            d->resource_id = snap[i].resource_id;
+            d->cause = snap[i].reason < FEMU_WAIT_NCAT ?
+                       (FemuIoCause)snap[i].reason : FEMU_IO_CAUSE_NONE;
+            d->critical = (snap[i].flags & FEMU_DEP_F_CRITICAL) != 0;
+            QAPI_LIST_APPEND(dtail, d);
+        }
     }
     if (has_nsid) {
         info->has_nsid = true;

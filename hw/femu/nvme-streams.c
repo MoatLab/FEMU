@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 #include "nvme.h"
-#include "bbssd/ftl.h"
+#include "bbssd/ftl-qemu.h"
 
 /* Callers either hold streams_lock or have stopped the dataplane. */
 static void nvme_stream_close(FemuCtrl *n, unsigned slot)

@@ -33,7 +33,7 @@
 #include "system/stats.h"
 #include "qom/object.h"
 #include "nvme.h"
-#include "bbssd/ftl.h"
+#include "bbssd/ftl-qemu.h"
 #include "femu-query.h"
 #include "femu-writes.h"
 

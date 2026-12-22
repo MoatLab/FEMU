@@ -3,8 +3,10 @@
 #define HW_FEMU_MEM_H
 
 #include "qemu/atomic.h"
+#ifndef FEMU_UNIT_STANDALONE
 #include "qemu/error-report.h"
 #include "qapi/error.h"
+#endif
 
 /*
  * Host memory accounting of a FEMU device.
@@ -90,6 +92,7 @@ static inline bool femu_mem_take(FemuMemBudget *b, uint64_t bytes,
     return true;
 }
 
+#ifndef FEMU_UNIT_STANDALONE
 /* the refusal of @b: what passed the limit, and by how much */
 static inline void femu_mem_budget_error(const FemuMemBudget *b,
                                          Error **errp)
@@ -98,12 +101,13 @@ static inline void femu_mem_budget_error(const FemuMemBudget *b,
                "pass the %" PRIu64 " byte mem_limit, of which %" PRIu64
                " are taken", b->what_bytes, b->what, b->limit, b->taken);
 }
+#endif
 
 /* a taken array went away before realize ended */
 static inline void femu_mem_give(FemuMemBudget *b, uint64_t bytes)
 {
     if (b && b->active) {
-        b->taken -= MIN(bytes, b->taken);
+        b->taken -= bytes < b->taken ? bytes : b->taken;
     }
 }
 

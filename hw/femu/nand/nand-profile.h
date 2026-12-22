@@ -20,10 +20,19 @@ typedef struct NandProfileValue {
     char    source[NAND_PROFILE_SOURCE_MAX];
 } NandProfileValue;
 
+/* provenance class of a profile (version 2 optional key profile_class) */
+typedef enum NandProfileClass {
+    NAND_PROFILE_SYNTHETIC = 0,
+    NAND_PROFILE_LITERATURE = 1,
+    NAND_PROFILE_CALIBRATED = 2,
+    NAND_PROFILE_VALIDATED = 3,
+} NandProfileClass;
+
 typedef struct NandProfile {
     int     version;        /* 1 or 2 */
     char    name[NAND_PROFILE_NAME_MAX];
     int     nand_type;      /* 0 none, else SLC (1) to QLC (4) */
+    int     profile_class;  /* NandProfileClass; default SYNTHETIC (0) */
     int64_t read_ns;
     int64_t program_ns;     /* one page */
     int64_t erase_ns;
@@ -50,5 +59,8 @@ const char *nand_profile_value_key(int i);
 
 /* value @i of @p in canonical form: decimal ns, or the nand_type name */
 char *nand_profile_value_text(const NandProfile *p, int i);
+
+/* canonical lowercase name of a NandProfileClass */
+const char *nand_profile_class_name(int cls);
 
 #endif

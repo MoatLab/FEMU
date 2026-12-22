@@ -25,7 +25,7 @@
 #include "qapi/error.h"
 #include "nvme.h"
 #include "nvme-opal.h"
-#include "bbssd/ftl.h"
+#include "bbssd/ftl-qemu.h"
 
 /**
  * femu_sanns_check - validate sanitize_ns at realize

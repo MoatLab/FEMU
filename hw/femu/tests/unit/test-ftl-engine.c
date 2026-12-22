@@ -1,0 +1,437 @@
+/*
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ *
+ * Dual-build unit tests for decoupled Tier-2 BBSSD, FDP, and ZNS engines.
+ */
+
+#include "qemu/osdep.h"
+#include <unistd.h>
+#include "hw/femu/inc/femu-model.h"
+
+static void test_bbssd_write_read_gc(void)
+{
+    FemuBlockConfig cfg;
+    FemuBlockEngine *e1;
+    FemuBlockEngine *e2;
+    FtlEngineStats s1;
+    FtlEngineStats s2;
+    char *err = NULL;
+
+    femu_block_config_default(&cfg);
+    cfg.devsz_mb = 3;
+    cfg.nchs = 2;
+    cfg.luns_per_ch = 2;
+    cfg.pls_per_lun = 1;
+    cfg.pgs_per_blk = 16;
+    cfg.blks_per_pl = 20;
+    cfg.gc_thres_pcent = 70;
+    cfg.gc_thres_pcent_high = 85;
+    cfg.dep_mode = FEMU_DEP_DETAILED;
+
+    e1 = ftl_engine_create(&cfg, &err);
+    g_assert_null(err);
+    g_assert_nonnull(e1);
+    e2 = ftl_engine_create(&cfg, &err);
+    g_assert_null(err);
+    g_assert_nonnull(e2);
+
+    /* Overwrite logical space pseudo-randomly to force GC page copies. */
+    uint64_t rng = 0x123456789abcdef0ULL;
+    for (uint64_t step = 0; step < 2400; step++) {
+        uint64_t lpn;
+
+        rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+        lpn = (rng >> 32) % 768ULL;
+        FemuIssue issue = {
+            .id = step + 1,
+            .arrival_ns = step * 10000ULL,
+            .sequence = step + 1,
+            .domain_id = 1,
+        };
+        FtlIo wio = {
+            .op = FTL_OP_WRITE,
+            .nsid = 1,
+            .slba = lpn * 8ULL,
+            .nlb = 8,
+        };
+        FtlResult r1 = ftl_submit(e1, &issue, &wio);
+        FtlResult r2 = ftl_submit(e2, &issue, &wio);
+
+        g_assert_cmpuint(r1.status, ==, FEMU_MODEL_OK);
+        g_assert_cmpuint(r1.completion_ns, ==, r2.completion_ns);
+        g_assert_cmpuint(r1.latency_ns, ==, r2.latency_ns);
+        g_assert_true(r1.causes_valid);
+        {
+            uint64_t sum = r1.causes.residual_ns;
+
+            for (int c = 0; c < FEMU_WAIT_NCAT; c++) {
+                sum += r1.causes.ns[c];
+            }
+            g_assert_cmpuint(sum, ==, r1.causes.model_ns);
+        }
+    }
+
+    for (uint64_t i = 0; i < 48; i++) {
+        FemuIssue issue = {
+            .id = 5000 + i,
+            .arrival_ns = 30000000ULL + i * 5000ULL,
+            .sequence = 5000 + i,
+            .domain_id = 1,
+        };
+        FtlIo rio = {
+            .op = FTL_OP_READ,
+            .nsid = 1,
+            .slba = (i * 12ULL) * 8ULL,
+            .nlb = 8,
+        };
+        FtlResult r1 = ftl_submit(e1, &issue, &rio);
+        FtlResult r2 = ftl_submit(e2, &issue, &rio);
+
+        g_assert_cmpuint(r1.status, ==, FEMU_MODEL_OK);
+        g_assert_cmpuint(r1.completion_ns, ==, r2.completion_ns);
+    }
+
+    ftl_engine_stats(e1, &s1);
+    ftl_engine_stats(e2, &s2);
+    g_assert_cmpuint(s1.total_erases, >, 0);
+    g_assert_cmpuint(s1.gc_write_pages, >, 0);
+    g_assert_cmpuint(s1.waf_x1000, >, 1000);
+    g_assert_true(s1.victim_digest != 0);
+    g_assert_true(s1.victim_digest == s2.victim_digest);
+
+    ftl_engine_destroy(e1);
+    ftl_engine_destroy(e2);
+}
+
+static void test_bbssd_payload_buffer_and_power_cut(void)
+{
+    FemuBlockConfig cfg;
+    FemuBlockEngine *meta_eng;
+    FemuBlockEngine *byte_eng;
+    uint8_t buf_a[4096];
+    uint8_t buf_b[4096];
+    uint8_t rd[4096];
+    FemuIssue iss;
+    FtlIo io;
+    FtlResult res;
+
+    memset(buf_a, 0x5a, sizeof(buf_a));
+    memset(buf_b, 0xa5, sizeof(buf_b));
+    memset(rd, 0, sizeof(rd));
+
+    /* Metadata-only mode explicitly refuses Compare. */
+    femu_block_config_default(&cfg);
+    cfg.devsz_mb = 2;
+    cfg.nchs = 2;
+    cfg.luns_per_ch = 2;
+    cfg.pgs_per_blk = 16;
+    cfg.blks_per_pl = 16;
+    cfg.payload_mode = FEMU_PAYLOAD_METADATA_ONLY;
+    meta_eng = ftl_engine_create(&cfg, NULL);
+    g_assert_nonnull(meta_eng);
+
+    memset(&iss, 0, sizeof(iss));
+    iss.id = 1;
+    iss.arrival_ns = 1000;
+    memset(&io, 0, sizeof(io));
+    io.op = FTL_OP_COMPARE;
+    io.nsid = 1;
+    io.slba = 0;
+    io.nlb = 8;
+    io.write_buf = buf_a;
+    res = ftl_submit(meta_eng, &iss, &io);
+    g_assert_cmpuint(res.status, ==, FEMU_MODEL_ERR_UNSUPPORTED);
+    ftl_engine_destroy(meta_eng);
+
+    /* Byte-payload mode with write buffer + Flush + power cut rollback. */
+    cfg.payload_mode = FEMU_PAYLOAD_BYTES;
+    cfg.buffer_size = 16;
+    cfg.dram_hit_ns = 500;
+    byte_eng = ftl_engine_create(&cfg, NULL);
+    g_assert_nonnull(byte_eng);
+
+    /* Write pattern A and Flush to make it durable on media. */
+    iss.id = 10;
+    iss.arrival_ns = 2000;
+    io.op = FTL_OP_WRITE;
+    io.write_buf = buf_a;
+    res = ftl_submit(byte_eng, &iss, &io);
+    g_assert_cmpuint(res.status, ==, FEMU_MODEL_OK);
+    g_assert_cmpuint(res.durable_ns, ==, UINT64_MAX);
+
+    iss.id = 11;
+    iss.arrival_ns = 5000;
+    res = ftl_flush(byte_eng, &iss, 1);
+    g_assert_cmpuint(res.status, ==, FEMU_MODEL_OK);
+    g_assert_cmpuint(res.latency_ns, >=, (uint64_t)cfg.pg_wr_lat);
+
+    /* Overwrite with pattern B into volatile write buffer (no Flush). */
+    iss.id = 12;
+    iss.arrival_ns = 300000;
+    io.op = FTL_OP_WRITE;
+    io.write_buf = buf_b;
+    res = ftl_submit(byte_eng, &iss, &io);
+    g_assert_cmpuint(res.status, ==, FEMU_MODEL_OK);
+
+    /* Before power cut, Compare against B passes and A miscompares. */
+    iss.id = 13;
+    iss.arrival_ns = 301000;
+    io.op = FTL_OP_COMPARE;
+    io.write_buf = buf_b;
+    res = ftl_submit(byte_eng, &iss, &io);
+    g_assert_cmpuint(res.status, ==, FEMU_MODEL_OK);
+    g_assert_cmpuint(res.latency_ns, ==, 500);
+
+    /* Simulate sudden power cut: buffered B rolls back to durable A. */
+    g_assert_true(ftl_power_cut(byte_eng, 302000));
+
+    iss.id = 14;
+    iss.arrival_ns = 303000;
+    io.op = FTL_OP_READ;
+    io.read_buf = rd;
+    io.write_buf = NULL;
+    res = ftl_submit(byte_eng, &iss, &io);
+    g_assert_cmpuint(res.status, ==, FEMU_MODEL_OK);
+    g_assert_cmpmem(rd, sizeof(rd), buf_a, sizeof(buf_a));
+
+    io.op = FTL_OP_COMPARE;
+    io.write_buf = buf_b;
+    res = ftl_submit(byte_eng, &iss, &io);
+    g_assert_cmpuint(res.status, ==, FEMU_MODEL_ERR_COMPARE_MISCOMPARE);
+
+    ftl_engine_destroy(byte_eng);
+}
+
+static void test_bbssd_checkpoint_continuation(void)
+{
+    FemuBlockConfig cfg;
+    FemuBlockEngine *ref;
+    FemuBlockEngine *saved;
+    FemuBlockEngine *loaded;
+    FtlEngineStats s_ref;
+    FtlEngineStats s_load;
+    char tmpl[] = "/tmp/femu-eng-ckpt-XXXXXX";
+    int fd;
+
+    fd = mkstemp(tmpl);
+    g_assert_cmpint(fd, >=, 0);
+    close(fd);
+
+    femu_block_config_default(&cfg);
+    cfg.devsz_mb = 3;
+    cfg.nchs = 2;
+    cfg.luns_per_ch = 2;
+    cfg.pgs_per_blk = 16;
+    cfg.blks_per_pl = 20;
+    cfg.gc_thres_pcent = 70;
+    cfg.gc_thres_pcent_high = 85;
+
+    ref = ftl_engine_create(&cfg, NULL);
+    saved = ftl_engine_create(&cfg, NULL);
+    loaded = ftl_engine_create(&cfg, NULL);
+    g_assert_nonnull(ref);
+    g_assert_nonnull(saved);
+    g_assert_nonnull(loaded);
+
+    for (uint64_t step = 0; step < 1200; step++) {
+        uint64_t lpn = (step * 19ULL + 3ULL) % 768ULL;
+        FemuIssue iss = {
+            .id = step + 1,
+            .arrival_ns = step * 500000ULL,
+            .sequence = step + 1,
+        };
+        FtlIo wio = {
+            .op = FTL_OP_WRITE,
+            .nsid = 1,
+            .slba = lpn * 8ULL,
+            .nlb = 8,
+        };
+
+        g_assert_cmpuint(ftl_submit(ref, &iss, &wio).status, ==,
+                         FEMU_MODEL_OK);
+        g_assert_cmpuint(ftl_submit(saved, &iss, &wio).status, ==,
+                         FEMU_MODEL_OK);
+    }
+
+    g_assert_true(ftl_engine_save(saved, tmpl, NULL));
+    g_assert_true(ftl_engine_load(loaded, tmpl, NULL));
+    unlink(tmpl);
+
+    /* Post-checkpoint continuation after quiet gap matches uninterrupted. */
+    for (uint64_t step = 1200; step < 2000; step++) {
+        uint64_t lpn = (step * 23ULL + 7ULL) % 768ULL;
+        FemuIssue iss = {
+            .id = step + 1,
+            .arrival_ns = 1000000000ULL + step * 500000ULL,
+            .sequence = step + 1,
+        };
+        FtlIo wio = {
+            .op = (step % 5 == 0) ? FTL_OP_READ : FTL_OP_WRITE,
+            .nsid = 1,
+            .slba = lpn * 8ULL,
+            .nlb = 8,
+        };
+        FtlResult r_ref = ftl_submit(ref, &iss, &wio);
+        FtlResult r_load = ftl_submit(loaded, &iss, &wio);
+
+        g_assert_cmpuint(r_ref.status, ==, r_load.status);
+        g_assert_cmpuint(r_ref.completion_ns, ==, r_load.completion_ns);
+    }
+
+    ftl_engine_stats(ref, &s_ref);
+    ftl_engine_stats(loaded, &s_load);
+    g_assert_true(s_ref.victim_digest == s_load.victim_digest);
+    g_assert_cmpuint(s_ref.gc_write_pages, ==, s_load.gc_write_pages);
+    g_assert_cmpuint(s_ref.total_erases, ==, s_load.total_erases);
+
+    ftl_engine_destroy(ref);
+    ftl_engine_destroy(saved);
+    ftl_engine_destroy(loaded);
+}
+
+static void test_fdp_multi_ruh_isolation(void)
+{
+    FemuBlockConfig cfg;
+    FemuBlockEngine *eng;
+    FtlEngineStats st;
+
+    femu_block_config_default(&cfg);
+    cfg.devsz_mb = 3;
+    cfg.nchs = 2;
+    cfg.luns_per_ch = 2;
+    cfg.pgs_per_blk = 16;
+    cfg.blks_per_pl = 24;
+    cfg.gc_thres_pcent = 70;
+    cfg.gc_thres_pcent_high = 85;
+    cfg.fdp_enabled = true;
+    cfg.fdp_nrg = 1;
+    cfg.fdp_nruhs = 2;
+    cfg.fdp_lines_per_ru = 1;
+
+    eng = ftl_engine_create(&cfg, NULL);
+    g_assert_nonnull(eng);
+
+    /* Cold stream on RUH 0 (written once); hot churn on RUH 1 (0% valid). */
+    for (uint64_t i = 0; i < 256; i++) {
+        FemuIssue iss = { .id = i + 1, .arrival_ns = i * 10000ULL };
+        FtlIo io = {
+            .op = FTL_OP_WRITE,
+            .nsid = 1,
+            .slba = i * 8ULL,
+            .nlb = 8,
+            .placement_id = 0,
+        };
+
+        g_assert_cmpuint(ftl_submit(eng, &iss, &io).status, ==, FEMU_MODEL_OK);
+    }
+
+    for (uint64_t step = 0; step < 2048; step++) {
+        uint64_t lpn = 512ULL + (step % 64ULL);
+        FemuIssue iss = {
+            .id = 1000 + step,
+            .arrival_ns = 10000000ULL + step * 10000ULL,
+        };
+        FtlIo io = {
+            .op = FTL_OP_WRITE,
+            .nsid = 1,
+            .slba = lpn * 8ULL,
+            .nlb = 8,
+            .placement_id = 1,
+        };
+
+        g_assert_cmpuint(ftl_submit(eng, &iss, &io).status, ==, FEMU_MODEL_OK);
+    }
+
+    ftl_engine_stats(eng, &st);
+    g_assert_cmpuint(st.total_erases, >, 0);
+    /* Hot RUH 1 blocks invalidate completely before reclaim -> low GC copy. */
+    g_assert_cmpuint(st.waf_x1000, <, 1250);
+
+    ftl_engine_destroy(eng);
+}
+
+static void test_zns_engine(void)
+{
+    FemuZnsConfig zcfg;
+    FemuZnsEngine *zeng;
+    FemuIssue iss;
+    ZftlIo zio;
+    ZftlResult zres;
+
+    femu_zns_config_default(&zcfg);
+    zcfg.devsz_mb = 256;
+    zcfg.lba_bytes = 4096;
+    zeng = zftl_engine_create(&zcfg, NULL);
+    g_assert_nonnull(zeng);
+
+    /* Out-of-order write past zone WP=0 must fail. */
+    memset(&iss, 0, sizeof(iss));
+    iss.id = 1;
+    iss.arrival_ns = 1000;
+    memset(&zio, 0, sizeof(zio));
+    zio.op = ZFTL_OP_WRITE;
+    zio.nsid = 1;
+    zio.slba = 4;
+    zio.nlb = 4;
+    zres = zftl_submit(zeng, &iss, &zio);
+    g_assert_cmpuint(zres.status, ==, FEMU_MODEL_ERR_LBA_RANGE);
+
+    /* Sequential writes and zone appends fill stripe and trigger NAND prog. */
+    for (uint64_t i = 0; i < 64; i++) {
+        iss.id = 10 + i;
+        iss.arrival_ns = 10000ULL + i * 5000ULL;
+        zio.op = (i & 1) ? ZFTL_OP_APPEND : ZFTL_OP_WRITE;
+        zio.slba = (i & 1) ? 0 : i * 8ULL;
+        zio.nlb = 8;
+        zres = zftl_submit(zeng, &iss, &zio);
+        g_assert_cmpuint(zres.status, ==, FEMU_MODEL_OK);
+        g_assert_cmpuint(zres.appended_slba, ==, i * 8ULL);
+    }
+
+    /* Read mapped page pays NAND read latency. */
+    iss.id = 200;
+    iss.arrival_ns = 50000000ULL;
+    zio.op = ZFTL_OP_READ;
+    zio.slba = 0;
+    zio.nlb = 8;
+    zres = zftl_submit(zeng, &iss, &zio);
+    g_assert_cmpuint(zres.status, ==, FEMU_MODEL_OK);
+    g_assert_cmpuint(zres.latency_ns, >=, (uint64_t)zcfg.pg_rd_lat_ns);
+
+    /* Zone reset erases zone 0 and restores WP to 0. */
+    iss.id = 201;
+    iss.arrival_ns = 60000000ULL;
+    zio.op = ZFTL_OP_RESET_ZONE;
+    zio.slba = 0;
+    zio.nlb = 0;
+    zres = zftl_submit(zeng, &iss, &zio);
+    g_assert_cmpuint(zres.status, ==, FEMU_MODEL_OK);
+    g_assert_cmpuint(zres.latency_ns, >=, (uint64_t)zcfg.blk_er_lat_ns);
+
+    /* Write at LBA 0 succeeds again after reset. */
+    iss.id = 202;
+    iss.arrival_ns = 80000000ULL;
+    zio.op = ZFTL_OP_WRITE;
+    zio.slba = 0;
+    zio.nlb = 4;
+    zres = zftl_submit(zeng, &iss, &zio);
+    g_assert_cmpuint(zres.status, ==, FEMU_MODEL_OK);
+
+    zftl_engine_destroy(zeng);
+}
+
+int main(int argc, char **argv)
+{
+    g_test_init(&argc, &argv, NULL);
+    g_test_add_func("/femu/ftl-engine/bbssd-write-read-gc",
+                    test_bbssd_write_read_gc);
+    g_test_add_func("/femu/ftl-engine/payload-buffer-power-cut",
+                    test_bbssd_payload_buffer_and_power_cut);
+    g_test_add_func("/femu/ftl-engine/checkpoint-continuation",
+                    test_bbssd_checkpoint_continuation);
+    g_test_add_func("/femu/ftl-engine/fdp-multi-ruh",
+                    test_fdp_multi_ruh_isolation);
+    g_test_add_func("/femu/ftl-engine/zns-write-append-reset",
+                    test_zns_engine);
+    return g_test_run();
+}

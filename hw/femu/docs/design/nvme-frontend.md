@@ -1836,7 +1836,8 @@ The documentation example above (`frontend-sharded-pollers`) is started by
 - SQEs are 64 bytes and CQEs 16 bytes; other sizes are refused at realize.
 - One controller per PCI function. No SR-IOV, no NVM Subsystem Reset, no
   controller memory for PMR.
-- No interrupt coalescing; the coalescing features only store values.
+- Interrupt coalescing (Features 08h and 09h) applies only to MSI and MSI-X
+  I/O queues. Legacy pin interrupts and the Admin CQ do not coalesce.
 - Arbitration is round robin by default (CAP.AMS 0). Each poller sweeps
   its queues in id order and takes at most 2^AB commands from each, AB
   being the Arbitration Burst of feature 01h; AB 7, the reset value, is

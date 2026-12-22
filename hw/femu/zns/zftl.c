@@ -204,7 +204,9 @@ static uint64_t zns_advance_status(struct zns_ssd *zns, struct ppa *ppa,
                                    struct nand_cmd *ncmd)
 {
     uint64_t stime = (ncmd->stime == 0) ?
-        qemu_clock_get_ns(QEMU_CLOCK_REALTIME) : ncmd->stime;
+        (zns->ctrl ? (uint64_t)femu_dev_now(zns->ctrl) :
+                     (uint64_t)qemu_clock_get_ns(QEMU_CLOCK_REALTIME)) :
+        ncmd->stime;
     struct zns_blk *blk = get_blk(zns, ppa);
     NandMediaOp op;
     NandLoc loc;
@@ -270,7 +272,8 @@ static uint64_t zns_erase_lun(struct zns_ssd *zns, int ch, int lun,
     int pl, n = 0;
 
     if (stime == 0) {
-        stime = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+        stime = zns->ctrl ? (uint64_t)femu_dev_now(zns->ctrl) :
+                            (uint64_t)qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
     }
     for (pl = 0; pl < zns->num_plane; pl++) {
         ppa.ppa = 0;

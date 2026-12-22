@@ -6,6 +6,7 @@
 #include "qemu/osdep.h"
 #include "ftl.h"
 #include "ftl-internal.h"
+#include "ftl-qemu.h"
 
 /*
  * Free lines at or below which collection is forced. A second frontier (hot
@@ -173,14 +174,14 @@ char *ssd_gc_levels_report(struct ssd *ssd)
 
     /* FDP: the units of reclaim group 0 */
     if (ssd->fdp_enabled) {
-        bb_fdp_gc_levels(ssd->n, ssd->ns, ssd->rg[0].tt_nru, &lv);
+        bb_fdp_gc_levels(ssd_ctrl(ssd), ssd_ns(ssd), ssd->rg[0].tt_nru, &lv);
         return g_strdup_printf("%s %" PRIu64 " %" PRIu64 " %" PRId64 " %d",
                                lv.spare ? "spare" : "raw",
                                ssd->rg[0].ru_mgmt->gc_thres_rus_high,
                                ssd->rg[0].ru_mgmt->gc_thres_rus, lv.avail,
                                lv.open);
     }
-    bb_gc_levels(ssd->n, ssd->ns, &lv);
+    bb_gc_levels(ssd_ctrl(ssd), ssd_ns(ssd), &lv);
     return g_strdup_printf("%s %d %d %" PRId64 " %d",
                            lv.spare ? "spare" : "raw",
                            ssd->sp.gc_thres_lines_high,

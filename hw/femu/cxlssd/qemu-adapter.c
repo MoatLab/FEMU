@@ -15,7 +15,7 @@
 #include "migration/blocker.h"
 #include "migration/qemu-file-types.h"
 #include "hw/pci/msix.h"
-#include "../bbssd/ftl.h"
+#include "../bbssd/ftl-qemu.h"
 #include "cache.h"
 #include "qemu-adapter.h"
 #include "../femu-props.h"

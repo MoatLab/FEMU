@@ -1,9 +1,42 @@
 #ifndef __FEMU_FTL_H
 #define __FEMU_FTL_H
 
-#include "../nvme.h"
+#include "qemu/osdep.h"
+#ifdef FEMU_UNIT_STANDALONE
+#ifndef DIV_ROUND_UP
+#define DIV_ROUND_UP(n, d) (((n) + (d) - 1) / (d))
+#endif
+#ifndef qemu_build_assert
+#define qemu_build_assert(x) _Static_assert(x, #x)
+#endif
+#endif
+#include "qemu/bitops.h"
+#include "qemu/queue.h"
+#ifdef FEMU_UNIT_STANDALONE
+#include <pthread.h>
+typedef struct {
+    unsigned sequence;
+} QemuSeqLock;
+typedef pthread_mutex_t QemuMutex;
+typedef pthread_t QemuThread;
+typedef struct Error Error;
+#else
+#include "qemu/seqlock.h"
+#include "qemu/thread.h"
+#endif
+#include "../inc/femu-model.h"
+#include "../inc/pqueue.h"
+#include "../femu-mem.h"
+#include "../nand/nand.h"
 #include "../nand/nand-media.h"
 #include "ftl-ops.h"
+
+#ifndef SCALE_US
+#define SCALE_US 1000
+#endif
+
+struct rte_ring;
+typedef struct NvmeRuHandle NvmeRuHandle;
 
 #define INVALID_PPA     (~(0ULL))
 #define INVALID_LPN     (~(0ULL))
@@ -1173,16 +1206,24 @@ struct ssd {
     uint64_t precon_skipped;
     uint64_t idle_next_ns;    /* background passes it took out */
 
-    FemuCtrl *n;
-    NvmeNamespace *ns;  /* the namespace whose blocks this FTL maps */
+    void *ctrl_opaque;
+    void *ns_opaque;
+    bool explicit_clock;
+    uint64_t model_now_ns;
+    bool sparse_maps;
+    bool shared_data_cache;
+    uint32_t test_cmt_slots;
+    uint8_t lba_shift;
+    uint64_t ns_size_bytes;
+    uint8_t *payload_space;
+    bool payload_owned;
+    FemuPayloadMode payload_mode;
+    FemuDepMode dep_mode;
+    FemuDepRing model_dep_ring;
     /* FDP: 512-byte pieces of the FTL space the FTL holds as written */
     unsigned long *fdp_written;
     uint64_t fdp_written_bits;
 };
-
-int bb_check_geometry(FemuCtrl *n, Error **errp);
-int bb_pd_wl_pages(FemuCtrl *n);
-int bb_gc_forced_lines(FemuCtrl *n);
 
 /*
  * GC levels in free lines (or FDP reclaim units of one group). avail is the
@@ -1200,43 +1241,14 @@ typedef struct BbGcLevels {
 } BbGcLevels;
 
 bool bb_gc_base_valid(const char *base);
-bool bb_gc_base_spare(FemuCtrl *n);
-int bb_gc_open_lines(FemuCtrl *n);
-void bb_gc_levels(FemuCtrl *n, NvmeNamespace *ns, BbGcLevels *lv);
-void bb_warn_gc_levels(FemuCtrl *n, NvmeNamespace *ns);
 /* "base hi bg avail open" of namespace 1 (x-gc-lines) */
 char *ssd_gc_levels_report(struct ssd *ssd);
-uint64_t bb_line_data_pgs(const BbCtrlParams *p);
-uint64_t bb_eol_line_pgs(const BbCtrlParams *p);
 uint8_t bb_rain_spare(int64_t lines, int64_t rows, int dies, int nfail,
                       int64_t need);
-uint64_t bb_eol_reserve_lines(FemuCtrl *n);
-uint32_t bb_fdp_lines_per_ru(FemuCtrl *n);
-uint64_t bb_fdp_eol_units(FemuCtrl *n);
-uint64_t bb_fdp_eol_reserve(FemuCtrl *n);
-bool bb_tp_physical(FemuCtrl *n);
-uint64_t bb_tier_pool_lines(FemuCtrl *n);
-int bb_fdp_slc_blk_pgs(FemuCtrl *n);
-uint64_t bb_fdp_slc_units(FemuCtrl *n);
 void fdp_slc_tick(struct ssd *ssd);
-bool bb_tier_check_props(FemuCtrl *n, Error **errp);
-/* one idle fold step of the pSLC tier, when one is due (tier_idle_ms) */
-void bb_tier_idle(FemuCtrl *n);
-void bb_tier_upkeep(FemuCtrl *n);
 /* the pSLC tier state and its broken rules, for x-tier-check */
 char *ssd_tier_report(struct ssd *ssd);
-int bb_tp_reserve_lines(FemuCtrl *n, NvmeNamespace *ns);
-uint64_t bb_fdp_forced_units(FemuCtrl *n, uint64_t units);
-uint64_t bb_fdp_reserve_units(FemuCtrl *n, NvmeNamespace *ns,
-                              uint64_t units);
-void bb_fdp_gc_levels(FemuCtrl *n, NvmeNamespace *ns, uint64_t units,
-                      BbGcLevels *lv);
-/* the reserve the collector needs; computational storage runs the same FTL */
-int bb_check_capacity(FemuCtrl *n, NvmeNamespace *ns, Error **errp);
-uint64_t bb_ftl_bytes(FemuCtrl *n, NvmeNamespace *ns);
-int bb_check_gc_frontier(FemuCtrl *n, const char *mode, Error **errp);
 int64_t ssd_gc_frontier_lpn(struct ssd *ssd);
-int bb_check_gc_idle(FemuCtrl *n, const char *mode, Error **errp);
 
 typedef enum SsdGcIdleOutcome {
     SSD_GC_IDLE_AT_TARGET,  /* enough free lines: nothing to do */
@@ -1259,7 +1271,6 @@ void ssd_plm_prep_step(struct ssd *ssd);
 bool ssd_plm_pace_due(struct ssd *ssd);
 void ssd_plm_pace_step(struct ssd *ssd);
 void ssd_plm_pace_release(struct ssd *ssd);
-void bb_plm_idle(FemuCtrl *n);
 
 /* plm: NDWIN or its hold, with paced GC in place of the burst */
 static inline bool ssd_plm_paced(struct ssd *ssd)
@@ -1267,20 +1278,14 @@ static inline bool ssd_plm_paced(struct ssd *ssd)
     return ssd->plm_pace_ns && qatomic_read(&ssd->plm_prep);
 }
 /* raw bit error model of host reads (ftl-rber.c) */
-int bb_check_rber(FemuCtrl *n, const char *mode, Error **errp);
 void ftl_rber_init_tables(void);
 uint64_t ssd_rber_read(struct ssd *ssd, struct ppa *ppa, const NandLoc *loc,
                        uint64_t done, uint64_t reads);
 uint64_t ssd_media_read_pass(struct ssd *ssd, struct ppa *ppa,
                              const NandLoc *loc, uint64_t t);
-void bb_gc_idle(FemuCtrl *n);
-void bb_coordinated_idle(FemuCtrl *n);
-void bb_buffer_idle(FemuCtrl *n);
 uint64_t ssd_buffer_bg_step(struct ssd *ssd, uint64_t now);
 bool ssd_buffer_bg_wants(struct ssd *ssd);
 uint64_t ssd_mp_drain_programs(struct ssd *ssd);
-int bb_init_fdp(FemuCtrl *n, NvmeNamespace *ns, const char *mode,
-                Error **errp);
 void ssd_free_write_buffer(struct ssd *ssd);
 void ssd_free(struct ssd *ssd);
 char *ssd_state_digest(struct ssd *ssd);
@@ -1303,13 +1308,8 @@ void ssd_rain_check(struct ssd *ssd, uint64_t *nfail, uint64_t *left,
 uint64_t ssd_durable_start(struct ssd *ssd, uint64_t stime, uint64_t *book);
 void ssd_durable_slot_used(struct ssd *ssd, int64_t done);
 void ssd_durable_free(struct ssd *ssd);
-void ssd_durable_push(struct ssd *ssd, NvmeNamespace *ns, uint64_t lpn,
-                      uint8_t *undo, uint8_t *state, int64_t done);
 int64_t ssd_durable_deadline(struct ssd *ssd);
-void ssd_page_restore(struct ssd *ssd, NvmeNamespace *ns, uint64_t lpn,
-                      const uint8_t *undo, const uint8_t *state);
 bool ssd_durable_cut(struct ssd *ssd, int64_t c);
-void ssd_durable_drop_ns(struct ssd *ssd, NvmeNamespace *ns);
 void ssd_durable_counts(struct ssd *ssd, uint64_t *lpns, uint64_t *gens,
                         uint64_t *ended);
 
@@ -1325,20 +1325,19 @@ char *ssd_flush_report(struct ssd *ssd);
 char *ssd_gc_order_report(struct ssd *ssd);
 char *ssd_gc_clock_report(struct ssd *ssd);
 char *ssd_gc_fw_report(struct ssd *ssd);
-uint64_t ssd_write_zeroes(struct ssd *ssd, NvmeRequest *req);
 void ssd_release_stream(struct ssd *ssd, unsigned slot);
-void ssd_deallocate_fdp_ns(struct ssd *ssd, NvmeNamespace *ns);
-bool ssd_init(FemuCtrl *n, NvmeNamespace *ns, Error **errp);
+
+uint64_t ssd_host_now(const struct ssd *ssd);
 
 /* now on the clock that times the controller's I/O, in ns and in us */
 static inline uint64_t ssd_now(struct ssd *ssd)
 {
-    return femu_dev_now(ssd->n);
+    return ssd->explicit_clock ? ssd->model_now_ns : ssd_host_now(ssd);
 }
 
 static inline uint64_t ssd_now_us(struct ssd *ssd)
 {
-    return femu_dev_now(ssd->n) / SCALE_US;
+    return ssd_now(ssd) / SCALE_US;
 }
 
 /*
@@ -1393,21 +1392,19 @@ void ssd_wait_note(FemuWaitParts *p, const NandOpCause *w);
 /*
  * io_causes: @lat becomes the new maximum when it is strictly larger, as
  * in "max = lat > max ? lat : max"; then @best takes the waits of its
- * branch (@parts, or none for a NULL branch without a media wait).
+ * branch (@parts, or none for a NULL branch without a media wait), and
+ * overtaken or faster parallel branches accumulate into @best->overlap_ns.
  */
 static inline void wc_max(struct ssd *ssd, uint64_t *maxlat,
                           FemuWaitParts *best, uint64_t lat,
                           const FemuWaitParts *parts)
 {
+    if (unlikely(ssd->wc_on)) {
+        femu_wait_parts_branch(maxlat, best, lat, parts);
+        return;
+    }
     if (lat > *maxlat) {
         *maxlat = lat;
-        if (ssd->wc_on) {
-            if (parts) {
-                *best = *parts;
-            } else {
-                memset(best, 0, sizeof(*best));
-            }
-        }
     }
 }
 

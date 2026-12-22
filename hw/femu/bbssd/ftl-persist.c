@@ -29,6 +29,7 @@
 #include "qapi/error.h"
 #include "ftl.h"
 #include "ftl-internal.h"
+#include "ftl-qemu.h"
 
 #define FTLP_MAGIC      "FEMUFTL1"
 #define FTLP_SCHEMA     2
@@ -907,9 +908,10 @@ static bool ftlp_check(struct ssd *ssd, FtlpState *s, Error **errp)
     g_autofree uint8_t *seen = g_new0(uint8_t, lm->tt_lines);
     g_autofree uint8_t *owned = g_new0(uint8_t, tt_pgs);
     uint64_t pgsz = (uint64_t)spp->secsz * spp->secs_per_pg;
-    uint64_t lpn_lo = ssd_ns_byte_base(ssd, ssd->ns) / pgsz;
-    uint64_t lpn_hi = ssd->ns ? lpn_lo + DIV_ROUND_UP(ssd->ns->size, pgsz) :
-                                tt_pgs;
+    uint64_t lpn_lo = ssd_ns_byte_base(ssd, ssd_ns(ssd)) / pgsz;
+    uint64_t lpn_hi = ssd_ns(ssd) ?
+                      lpn_lo + DIV_ROUND_UP(ssd_ns(ssd)->size, pgsz) :
+                      tt_pgs;
     bool media_ro = s->aging[FTLP_A_MEDIA_RO];
     const char *why = NULL;
 
@@ -1288,8 +1290,8 @@ bool ssd_persist_load(struct ssd *ssd, const uint8_t *buf, size_t len,
          ftlp_check(ssd, &s, errp);
     if (ok && commit) {
         ftlp_commit(ssd, &s);
-        if (ssd->n && ssd->n->persist_incremental &&
-            !ssd->n->persist_load_only) {
+        if (ssd_ctrl(ssd) && ssd_ctrl(ssd)->persist_incremental &&
+            !ssd_ctrl(ssd)->persist_load_only) {
             ftlp_cache_maps(ssd, buf + FTLP_HDR);
         }
         /* realize: no FTL thread runs yet, so this thread may publish */

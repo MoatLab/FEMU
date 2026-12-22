@@ -14,7 +14,7 @@ bool ssd_init_maptbl(struct ssd *ssd)
     struct ssdparams *spp = &ssd->sp;
 
 #ifdef CONFIG_LINUX
-    if (ssd->n->sparse_maps && spp->tt_pgs >= SSD_LAZY_MIN / sizeof(uint64_t) &&
+    if (ssd->sparse_maps && spp->tt_pgs >= SSD_LAZY_MIN / sizeof(uint64_t) &&
         SSD_LEAF_BYTES % qemu_real_host_page_size() == 0) {
         ssd->map_leaves = DIV_ROUND_UP(spp->tt_pgs, SSD_LEAF_ENTRIES);
         ssd->map_live = ssd_alloc(ssd, FEMU_MEM_MAPPING, 2 * ssd->map_leaves,

@@ -21,6 +21,7 @@
 #include "qemu/bitmap.h"
 #include "ftl.h"
 #include "ftl-internal.h"
+#include "ftl-qemu.h"
 
 static inline uint64_t tp_now(struct ssd *ssd, uint64_t stime)
 {
@@ -33,7 +34,7 @@ bool tp_init(struct ssd *ssd)
 
     /* indexed by the global TP id: a namespace at an offset needs no base */
     ssd->n_tps = n;
-    ssd->tp_live_max = MIN(n, DIV_ROUND_UP(DIV_ROUND_UP(ssd->ns->size,
+    ssd->tp_live_max = MIN(n, DIV_ROUND_UP(DIV_ROUND_UP(ssd_ns(ssd)->size,
                                                         ssd_page_size(ssd)),
                                            ssd->cmt.lpn_per_tp) + 1);
     ssd->gtd = ssd_try_alloc(ssd, n, sizeof(struct ppa), "GTD");
@@ -280,7 +281,8 @@ void tp_note(struct ssd *ssd, uint64_t lpn)
     int32_t slot;
 
     /* with the table in the Host Memory Buffer, no translation page moves */
-    if (!ssd->tp_on || (ssd->n && qatomic_read(&ssd->n->hmb_active))) {
+    if (!ssd->tp_on ||
+        (ssd_ctrl(ssd) && qatomic_read(&ssd_ctrl(ssd)->hmb_active))) {
         return;
     }
     tp = lpn / ssd->cmt.lpn_per_tp;
@@ -311,11 +313,11 @@ void tp_hmb_reconcile(struct ssd *ssd)
 {
     uint32_t epoch;
 
-    if (!ssd->tp_on || !ssd->n) {
+    if (!ssd->tp_on || !ssd_ctrl(ssd)) {
         return;
     }
-    epoch = qatomic_read(&ssd->n->hmb_epoch);
-    if (epoch == ssd->hmb_seen || qatomic_read(&ssd->n->hmb_active)) {
+    epoch = qatomic_read(&ssd_ctrl(ssd)->hmb_epoch);
+    if (epoch == ssd->hmb_seen || qatomic_read(&ssd_ctrl(ssd)->hmb_active)) {
         return;
     }
     ssd->hmb_seen = epoch;
@@ -364,7 +366,7 @@ uint64_t tp_publish_n(struct ssd *ssd, uint64_t stime, bool timed,
     uint64_t written = 0;
 
     /* a test holds them, as the forced reserve would */
-    if (ssd->n && ssd->n->test_tp_hold) {
+    if (ssd_ctrl(ssd) && ssd_ctrl(ssd)->test_tp_hold) {
         return end;
     }
 

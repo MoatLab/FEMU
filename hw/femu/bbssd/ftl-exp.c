@@ -8,6 +8,7 @@
 #include "qemu/osdep.h"
 #include "ftl.h"
 #include "ftl-internal.h"
+#include "ftl-qemu.h"
 
 /*
  * Deleted-data-remanence experiment instrumentation (debug only; does not change
@@ -52,17 +53,18 @@ void femu_dbg_dump_lpn(struct ssd *ssd, uint64_t lpn)
     uint64_t page_bytes = (uint64_t)spp->secs_per_pg * spp->secsz; /* 4096 */
     uint64_t off = lpn * page_bytes;
     struct ppa ppa = get_maptbl_ent(ssd, lpn);
+    FemuCtrl *n = ssd_ctrl(ssd);
     uint8_t *base;
 
-    if (!ssd->n || !ssd->n->mbe || !ssd->n->mbe->logical_space) {
+    if (!n || !n->mbe || !n->mbe->logical_space) {
         fprintf(stderr, "[DUMP] backend not ready\n");
         return;
     }
-    if (off + page_bytes > (uint64_t)ssd->n->mbe->size) {
+    if (off + page_bytes > (uint64_t)n->mbe->size) {
         fprintf(stderr, "[DUMP] lpn=%lu out of range\n", lpn);
         return;
     }
-    base = (uint8_t *)ssd->n->mbe->logical_space + off;
+    base = (uint8_t *)n->mbe->logical_space + off;
 
     fprintf(stderr, "[DUMP] lpn=%lu off=0x%lx mapped=%d", lpn, off,
             mapped_ppa(&ppa));
@@ -90,14 +92,16 @@ void femu_dbg_scan_secret(struct ssd *ssd, const char *tag)
     uint64_t page_bytes, size;
     uint8_t *buf;
     size_t slen;
+    FemuCtrl *n = ssd_ctrl(ssd);
     int hits = 0;
 
-    if (!sec || !ssd->n || !ssd->n->mbe || !ssd->n->mbe->logical_space)
+    if (!sec || !n || !n->mbe || !n->mbe->logical_space) {
         return;
+    }
 
     page_bytes = (uint64_t)spp->secs_per_pg * spp->secsz;
-    buf = (uint8_t *)ssd->n->mbe->logical_space;
-    size = (uint64_t)ssd->n->mbe->size;
+    buf = (uint8_t *)n->mbe->logical_space;
+    size = (uint64_t)n->mbe->size;
     slen = strlen(sec);
 
     for (uint64_t i = 0; i + slen <= size; i++) {
@@ -141,17 +145,18 @@ bool femu_dbg_lpn_has_secret(struct ssd *ssd, uint64_t lpn)
     struct ssdparams *spp = &ssd->sp;
     uint64_t page_bytes, off;
     uint8_t *base;
+    FemuCtrl *n = ssd_ctrl(ssd);
     size_t slen;
 
-    if (!sec)
+    if (!sec || !n || !n->mbe || !n->mbe->logical_space) {
         return false;
-    if (!ssd->n || !ssd->n->mbe || !ssd->n->mbe->logical_space)
-        return false;
+    }
     page_bytes = (uint64_t)spp->secs_per_pg * spp->secsz;
     off = lpn * page_bytes;
-    if (off + page_bytes > (uint64_t)ssd->n->mbe->size)
+    if (off + page_bytes > (uint64_t)n->mbe->size) {
         return false;
-    base = (uint8_t *)ssd->n->mbe->logical_space + off;
+    }
+    base = (uint8_t *)n->mbe->logical_space + off;
     slen = strlen(sec);
     for (uint64_t i = 0; i + slen <= page_bytes; i++)
         if (base[i] == (uint8_t)sec[0] && memcmp(base + i, sec, slen) == 0)

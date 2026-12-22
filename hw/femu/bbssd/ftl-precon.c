@@ -16,6 +16,7 @@
 #include "qapi/error.h"
 #include "ftl.h"
 #include "ftl-internal.h"
+#include "ftl-qemu.h"
 #include "ftl-precon-math.h"
 #include "../femu-query.h"
 

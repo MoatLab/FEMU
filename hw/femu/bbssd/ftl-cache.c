@@ -122,7 +122,7 @@ static uint32_t rcache_evict(struct ssd *ssd)
 /* The write buffer has priority over clean pages in the shared pool. */
 static uint32_t rcache_limit(struct ssd *ssd)
 {
-    if (ssd->n->bb_params.shared_data_cache) {
+    if (ssd->shared_data_cache) {
         return ssd->rcache.capacity - MIN(ssd->rcache.capacity,
                                           (uint32_t)ssd->write_buffer_cnt);
     }

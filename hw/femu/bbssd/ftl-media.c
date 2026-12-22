@@ -10,6 +10,7 @@
 #include "ftl.h"
 #include "../nand/onfi.h"
 #include "ftl-internal.h"
+#include "ftl-qemu.h"
 
 /*
  * Program disturb ECC tiers for a read of @ppa: an opt-in sensitivity model,
@@ -44,7 +45,7 @@ static uint8_t bb_pd_tiers(struct ssd *ssd, struct ppa *ppa, int cell)
 static NandLoc bb_decode_loc(struct ssd *ssd, struct ppa *ppa, uint64_t stime,
                              bool data)
 {
-    int ct = ssd->n ? ssd->n->nand_cell_type : 0;
+    int ct = ssd_ctrl(ssd) ? ssd_ctrl(ssd)->nand_cell_type : 0;
 
     if (unlikely(ssd->mixed_nand)) {
         ct = get_line(ssd, ppa)->cell;
@@ -179,8 +180,9 @@ bool bb_nand_media_init(struct ssd *ssd)
     struct ssdparams *spp = &ssd->sp;
     NandMediaConfig cfg = {0};
 
-    if (ssd->n && (ssd->n->die_thermal_tau_ms || ssd->n->channel_mw)) {
-        FemuCtrl *n = ssd->n;
+    if (ssd_ctrl(ssd) &&
+        (ssd_ctrl(ssd)->die_thermal_tau_ms || ssd_ctrl(ssd)->channel_mw)) {
+        FemuCtrl *n = ssd_ctrl(ssd);
 
         cfg.die_tau_ns = (uint64_t)n->die_thermal_tau_ms * SCALE_MS;
         cfg.die_r = n->die_thermal_r;
@@ -248,11 +250,11 @@ bool bb_nand_media_init(struct ssd *ssd)
      * plus page pairing) instead of the flat latencies. Default (0) keeps the flat
      * path bit-identical.
      */
-    if (ssd->n && (ssd->n->nand_cell_type || ssd->mixed_nand)) {
-        init_nand_flash(ssd->n);
+    if (ssd_ctrl(ssd) && (ssd_ctrl(ssd)->nand_cell_type || ssd->mixed_nand)) {
+        init_nand_flash(ssd_ctrl(ssd));
         for (int ft = SLC; ft <= QLC; ft++) {
-            if (ssd->n->nand_cell_type != ft &&
-                !ssd->n->bb_params.tier_lines[ft]) {
+            if (ssd_ctrl(ssd)->nand_cell_type != ft &&
+                !ssd_ctrl(ssd)->bb_params.tier_lines[ft]) {
                 continue;
             }
             for (int p = 0; p < NAND_MEDIA_MAX_PGTYPE; p++) {
@@ -267,9 +269,9 @@ bool bb_nand_media_init(struct ssd *ssd)
     }
     if (unlikely(ssd->tier)) {
         ftl_tier_media_cfg(ssd, &cfg);
-    } else if (ssd->n && bb_fdp_slc_blk_pgs(ssd->n)) {
+    } else if (ssd_ctrl(ssd) && bb_fdp_slc_blk_pgs(ssd_ctrl(ssd))) {
         /* FDP pSLC units: the same free SLC row, from the tier times */
-        const BbCtrlParams *p = &ssd->n->bb_params;
+        const BbCtrlParams *p = &ssd_ctrl(ssd)->bb_params;
 
         cfg.timing.rd_table_ns[SLC][SLC_PAGE] = (int64_t)p->tier_pslc_read_ns;
         cfg.timing.wr_table_ns[SLC][SLC_PAGE] = (int64_t)p->tier_pslc_prog_ns;
@@ -360,23 +362,24 @@ bool bb_nand_media_init(struct ssd *ssd)
      * suspend; one plane per LUN keeps the LUN rule (realize refuses the
      * other combinations).
      */
-    if (ssd->n && ssd->n->plane_reads && cfg.planes_per_lun > 1 &&
+    if (ssd_ctrl(ssd) && ssd_ctrl(ssd)->plane_reads && cfg.planes_per_lun > 1 &&
         cfg.policy.channel_mode != NAND_CH_STAGED && !cfg.policy.pe_suspend &&
         !cfg.policy.read_prio &&
-        ssd->ns && (NS_BBSSD(ssd->ns) || NS_CSD(ssd->ns))) {
+        ssd_ns(ssd) && (NS_BBSSD(ssd_ns(ssd)) || NS_CSD(ssd_ns(ssd)))) {
         cfg.policy.array_contend = NAND_CONTEND_LUN_PE_PLANE_READ;
     }
     cfg.timeline = &bb_timeline_ops;
     cfg.timeline_opaque = ssd;
-    cfg.shared_bus = ssd->n ? ssd->n->nand_bus : NULL;
-    if (ssd->n && ssd->n->ns_channel_groups) {
+    cfg.shared_bus = ssd_ctrl(ssd) ? ssd_ctrl(ssd)->nand_bus : NULL;
+    if (ssd_ctrl(ssd) && ssd_ctrl(ssd)->ns_channel_groups) {
         /* NSIDs in a group are consecutive and initialize in order. */
-        unsigned width = ssd->n->num_namespaces / ssd->n->ns_channel_groups;
-        unsigned index = ssd->ns->id - 1;
+        unsigned width = ssd_ctrl(ssd)->num_namespaces /
+                         ssd_ctrl(ssd)->ns_channel_groups;
+        unsigned index = ssd_ns(ssd)->id - 1;
         unsigned first = index - index % width;
 
         if (first != index) {
-            cfg.shared_bus = &ssd->n->namespaces[first].ssd->media;
+            cfg.shared_bus = &ssd_ctrl(ssd)->namespaces[first].ssd->media;
         }
     }
     /* the media layer allocates with malloc(), so ask the hook here */
@@ -393,8 +396,8 @@ bool bb_nand_media_init(struct ssd *ssd)
         ssd->alloc_fail_bytes = 0;
         return false;
     }
-    if (ssd->n) {
-        femu_nand_environment(ssd->n, &ssd->media);
+    if (ssd_ctrl(ssd)) {
+        femu_nand_environment(ssd_ctrl(ssd), &ssd->media);
     }
     /* bb_bus_grow accounts for later changes to the initial allocation. */
     ssd_mem_hold(ssd, &ssd->mem_held.media, FEMU_MEM_MEDIA,
@@ -403,19 +406,20 @@ bool bb_nand_media_init(struct ssd *ssd)
      * The controller's thermal throttle and power state cap stretch this
      * media's array time.
      */
-    if (ssd->n && (ssd->n->throttle || ssd->n->power_states)) {
-        ssd->media.throttle_pct = &ssd->n->throttle_pct_now;
+    if (ssd_ctrl(ssd) &&
+        (ssd_ctrl(ssd)->throttle || ssd_ctrl(ssd)->power_states)) {
+        ssd->media.throttle_pct = &ssd_ctrl(ssd)->throttle_pct_now;
     }
     /* die_slow: the controller's per-LUN factors, for as long as it lives */
-    if (ssd->n && ssd->n->die_slow_pct) {
-        ssd->media.lun_pct = ssd->n->die_slow_pct;
+    if (ssd_ctrl(ssd) && ssd_ctrl(ssd)->die_slow_pct) {
+        ssd->media.lun_pct = ssd_ctrl(ssd)->die_slow_pct;
     }
     /*
      * die_stats counts the plain LUN bookings. Plane reads, suspend, read
      * priority, cache reads and the bus phases choose their starts another
      * way; bb_init() refuses them while the table stays NULL.
      */
-    if (ssd->n && ssd->n->die_stats &&
+    if (ssd_ctrl(ssd) && ssd_ctrl(ssd)->die_stats &&
         cfg.policy.channel_mode != NAND_CH_STAGED &&
         cfg.policy.array_contend != NAND_CONTEND_LUN_PE_PLANE_READ &&
         !cfg.policy.pe_suspend && !cfg.policy.read_prio &&

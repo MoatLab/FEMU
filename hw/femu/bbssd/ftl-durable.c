@@ -29,6 +29,7 @@
 #include "qemu/osdep.h"
 #include "ftl.h"
 #include "ftl-internal.h"
+#include "ftl-qemu.h"
 
 typedef struct ssd_gen {
     uint64_t lpn;
@@ -44,7 +45,7 @@ typedef struct ssd_gen {
 
 bool ssd_durable_on(struct ssd *ssd)
 {
-    return ssd->n && ssd->n->durable_at_done;
+    return ssd_ctrl(ssd) && ssd_ctrl(ssd)->durable_at_done;
 }
 
 bool ssd_durable_init(struct ssd *ssd)
@@ -287,10 +288,10 @@ bool ssd_durable_room(struct ssd *ssd)
         if (ssd->nr_gens < ssd->gen_max) {
             return true;
         }
-        if (qatomic_read(&ssd->n->ftl_stopping)) {
+        if (qatomic_read(&ssd_ctrl(ssd)->ftl_stopping)) {
             return false;
         }
-        if (!qatomic_read(&ssd->n->dataplane_started)) {
+        if (!qatomic_read(&ssd_ctrl(ssd)->dataplane_started)) {
             return true;
         }
         ssd->durable_waits++;
@@ -428,11 +429,13 @@ void ssd_page_restore(struct ssd *ssd, NvmeNamespace *ns, uint64_t lpn,
     uint8_t shift = ns->lbaf.lbads;
     uint64_t offset = lpn * page_size - ssd_ns_byte_base(ssd, ns);
     uint64_t slba = offset >> shift;
-    uint8_t *base = (uint8_t *)ssd->n->mbe->logical_space + ns->backend_offset;
+    uint8_t *base = (uint8_t *)ssd_ctrl(ssd)->mbe->logical_space +
+                    ns->backend_offset;
     uint64_t added = 0;
     uint64_t gone = 0;
 
-    backend_lock_range(ssd->n->mbe, ns->backend_offset + offset, page_size);
+    backend_lock_range(ssd_ctrl(ssd)->mbe, ns->backend_offset + offset,
+                       page_size);
     memcpy(base + offset, undo, page_size);
     for (uint32_t i = 0; i < page_size >> shift; i++) {
         if (state[i] & 1) {
@@ -448,7 +451,8 @@ void ssd_page_restore(struct ssd *ssd, NvmeNamespace *ns, uint64_t lpn,
         }
     }
     femu_lsi_changed(ns, added, gone);
-    backend_unlock_range(ssd->n->mbe, ns->backend_offset + offset, page_size);
+    backend_unlock_range(ssd_ctrl(ssd)->mbe, ns->backend_offset + offset,
+                         page_size);
     rcache_invalidate(ssd, lpn);
 }
 

@@ -46,6 +46,11 @@ femu_unit_tests = {
   'test-femu-checkpoint-chunks': files('unit/test-checkpoint-chunks.c',
                                        '../femu-checkpoint.c'),
   'test-femu-zns-ftl-math': files('unit/test-zns-ftl-math.c'),
+  'test-femu-causal-dag': files('unit/test-causal-dag.c', '../femu-causal.c'),
+  'test-femu-ftl-engine': files('unit/test-ftl-engine.c',
+                                '../nand/nand-media.c', '../lib/pqueue.c',
+                                '../femu-causal.c', '../bbssd/ftl-engine.c',
+                                '../zns/zftl-engine.c'),
 }
 
 femu_unit_inc = include_directories('..', '../cxlssd')
@@ -69,6 +74,17 @@ foreach test_name, test_src : femu_unit_tests
        timeout: test_name == 'test-femu-cxl-cache' ? 120 : 30,
        suite: ['unit', 'femu-unit'])
 endforeach
+
+femu_model_exe = executable(
+  'femu-model',
+  files('../tools/femu-model/femu-model.c',
+        '../nand/nand-media.c', '../nand/onfi.c', '../lib/pqueue.c',
+        '../femu-causal.c', '../bbssd/ftl-engine.c', '../zns/zftl-engine.c'),
+  genh,
+  include_directories: femu_unit_inc,
+  dependencies: [qemuutil],
+  build_by_default: true,
+)
 
 # The property reference is generated from the binary's own help text, so a
 # property without a description, or a reference that no longer matches the

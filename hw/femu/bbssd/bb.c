@@ -1,6 +1,6 @@
 #include "../nvme.h"
 #include "qemu/error-report.h"
-#include "./ftl.h"
+#include "ftl-qemu.h"
 #include "ftl-tier.h"
 
 static void bb_init_ctrl_str(FemuCtrl *n, NvmeNamespace *ns)

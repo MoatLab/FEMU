@@ -260,6 +260,7 @@ static void nvme_cause_add(FemuCauseTab *tab, const NvmeRequest *req,
     }
     for (int c = 0; c < FEMU_WAIT_NCAT; c++) {
         uint64_t v = req->wait.ns[c];
+        uint64_t ov = req->wait.overlap_ns[c];
 
         if (v > top) {
             top = v;
@@ -268,6 +269,17 @@ static void nvme_cause_add(FemuCauseTab *tab, const NvmeRequest *req,
         if (v) {
             qatomic_set(&tab->ns[c][b], tab->ns[c][b] + v);
         }
+        if (ov) {
+            qatomic_set(&tab->overlap_ns[c][b], tab->overlap_ns[c][b] + ov);
+        }
+    }
+    if (req->wait.residual_ns) {
+        qatomic_set(&tab->residual_ns[b],
+                    tab->residual_ns[b] + req->wait.residual_ns);
+    }
+    if (req->wait.model_ns) {
+        qatomic_set(&tab->model_ns[b],
+                    tab->model_ns[b] + req->wait.model_ns);
     }
     qatomic_set(&tab->win[win][b], tab->win[win][b] + 1);
 }

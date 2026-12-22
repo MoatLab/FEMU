@@ -34,14 +34,14 @@ HAVE_GLIB := $(shell $(PKG_CONFIG) --exists glib-2.0 && echo 1)
 UNIT_TESTS = test-femu-nand-media test-femu-hybrid-oracle test-femu-cxl-spte \
              test-femu-cxl-cca-ring test-femu-kv-model test-femu-onfi-timing \
              test-femu-kv-lsm test-femu-kv-pack test-femu-gc-fw \
-             test-femu-fsched
+             test-femu-fsched test-femu-causal-dag
 ifeq ($(HAVE_GLIB),1)
 UNIT_TESTS += test-femu-cxl-cache test-femu-pqueue test-femu-ftl-index \
               test-femu-opal test-femu-hpke test-femu-kmip \
               test-femu-tier-math test-femu-rber-math \
               test-femu-precon-math test-femu-nand-profile \
               test-femu-ext-ops test-femu-checkpoint-chunks \
-              test-femu-zns-ftl-math
+              test-femu-zns-ftl-math test-femu-ftl-engine
 endif
 
 test-femu-nand-media: $(TEST_SRC) nand-media.o ../nand/nand-media.h
@@ -79,6 +79,11 @@ test-femu-kv-pack: unit/test-kv-pack.c ../kvssd/kv-pack.c ../kvssd/kv-pack.h
 test-femu-fsched: unit/test-fsched.c ../femu-fsched.c ../femu-fsched.h \
                   ../femu-frec.c ../femu-frec.h
 	$(CC) $(CFLAGS_TEST) $(INCLUDES) -pthread -o $@ unit/test-fsched.c
+
+test-femu-causal-dag: unit/test-causal-dag.c ../femu-causal.c \
+                      ../inc/femu-model.h
+	$(CC) $(CFLAGS_TEST) $(INCLUDES) -o $@ unit/test-causal-dag.c \
+	    ../femu-causal.c
 
 test-femu-hybrid-oracle: unit/test-hybrid-oracle.c unit/hybrid-oracle.h
 	$(CC) $(CFLAGS_TEST) $(INCLUDES) -o $@ $<
@@ -138,6 +143,22 @@ test-femu-zns-ftl-math: unit/test-zns-ftl-math.c ../zns/zns-math.h
 	$(CC) $(CFLAGS_GLIB_TEST) $(GLIB_INCLUDES) -o $@ \
 	    unit/test-zns-ftl-math.c $(GLIB_LIBS)
 
+MODEL_ENGINE_SRCS = ../nand/nand-media.c ../nand/onfi.c ../lib/pqueue.c \
+                    ../femu-causal.c ../bbssd/ftl-engine.c \
+                    ../zns/zftl-engine.c
+
+test-femu-ftl-engine: unit/test-ftl-engine.c $(MODEL_ENGINE_SRCS) \
+                      ../inc/femu-model.h ../bbssd/ftl.h \
+                      ../bbssd/ftl-internal.h
+	$(CC) $(CFLAGS_GLIB_TEST) $(GLIB_INCLUDES) -DFEMU_UNIT_STANDALONE \
+	    -o $@ unit/test-ftl-engine.c $(MODEL_ENGINE_SRCS) $(GLIB_LIBS)
+
+femu-model: ../tools/femu-model/femu-model.c $(MODEL_ENGINE_SRCS) \
+            ../inc/femu-model.h ../bbssd/ftl.h ../bbssd/ftl-internal.h
+	$(CC) $(CFLAGS_GLIB_TEST) $(GLIB_INCLUDES) -DFEMU_UNIT_STANDALONE \
+	    -o $@ ../tools/femu-model/femu-model.c $(MODEL_ENGINE_SRCS) \
+	    $(GLIB_LIBS)
+
 test-femu-ext-ops: unit/test-ext-ops.c ../femu-ext-ops.c ../femu-ext-ops.h \
                    ../bbssd/ftl-ops.c ../bbssd/ftl-ops.h
 	$(CC) $(CFLAGS_GLIB_TEST) $(GLIB_INCLUDES) -o $@ \
@@ -196,6 +217,7 @@ clean:
 	      test-femu-rber-math test-femu-precon-math \
 	      test-femu-nand-profile test-femu-ext-ops \
 	      test-femu-checkpoint-chunks test-femu-zns-ftl-math \
+	      test-femu-causal-dag test-femu-ftl-engine femu-model \
 	      nand-media.o onfi.o aes.o
 
 .PHONY: check check-docs check-tools clean

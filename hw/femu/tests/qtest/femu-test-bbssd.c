@@ -31840,7 +31840,150 @@ void femu_test_io_causes_refused(void *obj, void *data,
         g_assert_nonnull(strstr(desc, cases[i][1]));
         qobject_unref(rsp);
     }
+    /* io_causes_detail without io_causes fails at realize */
+    rsp = qtest_qmp(qts, "{'execute':'device_add','arguments':{"
+                    "'driver':'femu','id':'wcrd','addr':'5','devsz_mb':16,"
+                    "'femu_mode':1,'io_stages':true,"
+                    "'io_causes_detail':true}}");
+    g_assert_true(qdict_haskey(rsp, "error"));
+    g_assert_nonnull(strstr(qdict_get_str(qdict_get_qdict(rsp, "error"),
+                                          "desc"),
+                            "io_causes_detail needs io_causes=on"));
+    qobject_unref(rsp);
     qos_invalidate_command_line();
+}
+
+/*
+ * io_causes_detail on 2 channels (LUN 0 and LUN 1): a 2-page read where
+ * page 0 waits behind one program on LUN 0 (non-critical branch) and page 1
+ * waits behind two queued programs on LUN 1 (critical branch). Verifies:
+ *  - overlap-ns > 0 and not double-counted into sum-ns,
+ *  - sum-ns + residual-ns == model-ns conservation on the band,
+ *  - dependencies ring contains both critical and non-critical edges, and
+ *    reset=true clears the ring.
+ */
+void femu_test_io_causes_detail(void *obj, void *data, QGuestAllocator *alloc)
+{
+    QFemu *femu = obj;
+    QTestState *qts = femu->dev.bus->qts;
+    FemuCtrlState c = { 0 };
+    uint64_t buf = guest_alloc(alloc, 16384);
+    NvmeRwCmd rw = { 0 };
+    uint64_t nsze;
+    uint32_t lba_size;
+    uint32_t lpp;
+    QDict *rsp = NULL;
+    QDict *ret = NULL;
+    QListEntry *e;
+    QListEntry *f;
+    uint64_t crit_ns = 0;
+    uint64_t over_ns = 0;
+    uint64_t resid_ns = 0;
+    uint64_t model_ns = 0;
+    bool saw_crit_edge = false;
+    bool saw_over_edge = false;
+
+    femu_enable(&c, &femu->dev, alloc);
+    femu_create_io_queues(&c);
+    femu_identify_ns(&c, &nsze, &lba_size);
+    lpp = 4096 / lba_size;
+    qtest_memset(qts, buf, 0x3c, 16384);
+    qobject_unref(qtest_qmp(qts, "{'execute':'query-femu-stages',"
+                            "'arguments':{'reset':true}}"));
+
+    /*
+     * Queue 3 single-page writes and 1 two-page read together:
+     *  - LPN 0 -> ch 0 (1 program = 80 ms)
+     *  - LPN 1 -> ch 1 (program 1 = 80 ms)
+     *  - LPN 3 -> ch 1 (program 2 = 160 ms total on ch 1)
+     *  - Read LPN 0..1 (2 pages): ch 0 waits ~80 ms (overlap), ch 1 waits
+     *    ~160 ms (critical) + 10 ms read array service (residual).
+     */
+    rw.opcode = NVME_CMD_WRITE;
+    rw.nsid = cpu_to_le32(1);
+    rw.dptr.prp1 = cpu_to_le64(buf);
+    rw.nlb = cpu_to_le16(lpp - 1);
+    rw.slba = cpu_to_le64(0 * lpp);
+    femu_submit(&c, &c.io, (NvmeCmd *)&rw);
+    rw.slba = cpu_to_le64(1 * lpp);
+    femu_submit(&c, &c.io, (NvmeCmd *)&rw);
+    rw.slba = cpu_to_le64(3 * lpp);
+    femu_submit(&c, &c.io, (NvmeCmd *)&rw);
+
+    rw.opcode = NVME_CMD_READ;
+    rw.dptr.prp1 = cpu_to_le64(buf + 4096);
+    rw.dptr.prp2 = cpu_to_le64(buf + 8192);
+    rw.slba = cpu_to_le64(0);
+    rw.nlb = cpu_to_le16(2 * lpp - 1);
+    femu_submit(&c, &c.io, (NvmeCmd *)&rw);
+
+    for (int i = 0; i < 4; i++) {
+        g_assert_cmphex(femu_complete(&c, &c.io, NULL, NULL), ==,
+                        NVME_SUCCESS);
+    }
+
+    for (int waited = 0; ; waited++) {
+        qobject_unref(rsp);
+        rsp = qtest_qmp(qts, "{'execute':'query-femu-stages'}");
+        ret = qdict_get_qdict(rsp, "return");
+        if (femu_cause_total(ret, "read") >= 1 &&
+            femu_cause_total(ret, "write") >= 3) {
+            break;
+        }
+        g_assert_cmpint(waited, <, FEMU_POLL_LIMIT_MS);
+        g_usleep(1000);
+    }
+
+    QLIST_FOREACH_ENTRY(qdict_get_qlist(qdict_get_qdict(ret, "causes"),
+                                        "read"), e) {
+        QDict *bd = qobject_to(QDict, qlist_entry_obj(e));
+        uint64_t band_sum = 0;
+
+        resid_ns += qdict_get_int(bd, "residual-ns");
+        model_ns += qdict_get_int(bd, "model-ns");
+        QLIST_FOREACH_ENTRY(qdict_get_qlist(bd, "causes"), f) {
+            QDict *cc = qobject_to(QDict, qlist_entry_obj(f));
+
+            band_sum += qdict_get_int(cc, "sum-ns");
+            if (!strcmp(qdict_get_str(cc, "cause"), "host-program")) {
+                crit_ns += qdict_get_int(cc, "sum-ns");
+                over_ns += qdict_get_int(cc, "overlap-ns");
+            }
+        }
+        g_assert_cmpuint(band_sum + qdict_get_int(bd, "residual-ns"), ==,
+                         qdict_get_int(bd, "model-ns"));
+    }
+    g_assert_cmpuint(crit_ns, >, 80000000);
+    g_assert_cmpuint(over_ns, >, 10000000);
+    g_assert_cmpuint(resid_ns, >=, 10000000);
+    g_assert_cmpuint(crit_ns + resid_ns, ==, model_ns);
+
+    g_assert_true(qdict_haskey(ret, "dependencies"));
+    QLIST_FOREACH_ENTRY(qdict_get_qlist(ret, "dependencies"), e) {
+        QDict *dep = qobject_to(QDict, qlist_entry_obj(e));
+
+        if (qdict_get_bool(dep, "critical")) {
+            saw_crit_edge = true;
+        } else {
+            saw_over_edge = true;
+        }
+    }
+    g_assert_true(saw_crit_edge);
+    g_assert_true(saw_over_edge);
+    qobject_unref(rsp);
+
+    /* reset=true clears the dependency ring as well */
+    qobject_unref(qtest_qmp(qts, "{'execute':'query-femu-stages',"
+                            "'arguments':{'reset':true}}"));
+    rsp = qtest_qmp(qts, "{'execute':'query-femu-stages'}");
+    ret = qdict_get_qdict(rsp, "return");
+    g_assert_true(qdict_haskey(ret, "dependencies"));
+    g_assert_true(qlist_empty(qdict_get_qlist(ret, "dependencies")));
+    qobject_unref(rsp);
+
+    femu_queue_free(&c, &c.io);
+    femu_disable(&c);
+    guest_free(alloc, buf);
 }
 
 /*

@@ -230,6 +230,9 @@ Python 3 and no other package.
 | `femu-stages.py` | Convert `femu_io_stages` log events to per-command CSV. | `[LOG]`, defaults to standard input |
 | `femu-optimize.py` | [Fit NAND timings](../../scripts/calib/emulation.md) by replaying reference FEMU traces on fresh emulated devices. | `--qemu BINARY --fit TRACE --held TRACE --vary KEY=LOW:HIGH [--budget N] [--repeat N] [--weights IOPS P50 P99]` plus replay device options |
 | `femu_replay.py` | [Replay directly against FEMU](../guides/trace-replay.md#replay-directly-against-femu) over qtest and collect a new trace across queues and namespaces. | `--qemu BINARY [--mode MODE] [--size-mb N] [--namespaces N] [--block-size N] [--speed F] [--depth N] [--timing KEY=NS] [--deterministic] [--from-checkpoint FILE] [--save-checkpoint FILE] [--manifest FILE] TRACE OUTPUT` |
+| `femu-diff-replay.py` | Differential replay oracle comparing QEMU `x-replay-clock` against standalone `femu-model` across BBSSD, FDP, ZNS and post-checkpoint continuation. | `--qemu BINARY --femu-model BINARY [--modes bbssd,fdp,znssd] [--check-checkpoint]`; `--self-test` checks planted mismatches |
+| `femu-baseline-verify.py` | Runs `femu_replay.py --deterministic` three times and verifies identical trace and checkpoint SHA-256 digests, plus optional capacity realization probes. | `--qemu BINARY [--runs N] [--write-golden FILE] [--compare-golden FILE] [--rss-probe FILE]`; `--self-test` plants faults |
+| `calib/calib-profile-manifest.py` | Builds and validates `.nprof` calibration provenance manifests (`synthetic`, `literature`, `calibrated`, `validated`) with held-out error gates. | `--profile FILE --out FILE [--fit-p50-pct F --fit-p99-pct F --heldout-p50-pct F --heldout-p99-pct F]`, `--verify FILE` or `--self-test` |
 | `femu-trace2fio.py` | Checks an `io_trace` CSV file line by line, prints a shape report (command mix, request sizes, queues, depth between fetch and CQE, gaps between fetches, bursts, sequential share) and writes an fio version 3 I/O log for `fio --read_iolog`. A wrong line stops it with the line number. It counts each command that it cannot replay. See [trace replay and I/O shapes](../guides/trace-replay.md). | `--block-size BYTES [--nsid N] [--device-size BYTES] [--iolog OUT --filename PATH] [--time-scale F] [--lba-scale F] [--strict] [--buckets N] [--burst-gap NS] TRACE` (`-` is stdin); `--self-test` plants faults and compares the output of a built-in trace. Exit status 1 for a trace that fails a check. |
 | `femu-trace-import.py` | Turns a public trace into an `io_trace` file for `femu-trace2fio.py`: MSR Cambridge and Tencent CBS (SNIA IOTTA), Alibaba block traces 2020, and Meta CacheLib key-value traces through a FIFO flash cache model. It selects one volume, rounds byte ranges to whole blocks, splits ranges above 65536 blocks and folds a large volume onto the device. A bad line stops it with the line number. See [import a public trace](../guides/trace-replay.md#import-a-public-trace). | `--format msr\|alibaba\|tencent\|cachelib --block-size BYTES --device-size BYTES --out OUT [--volume ID] [--fold none\|wrap\|scale] [--volume-size BYTES \| --volume-sizes FILE] [--time-unit U] [--spread] [--rate N] [--duration SEC] [--limit N] [--max-bad N] TRACE` (`--time-unit` is necessary for tencent and for a cachelib `op_time` column) (`-` is stdin, `.gz` is read as gzip); `--list-volumes`; `--self-test` converts the fixtures in `trace-fixtures/`. Exit status 1 for a trace that fails a check. |
 | `femu-prom.py` | Serves the `query-femu` counters of every `femu` device of a running VM at `/metrics` in the Prometheus text format: page and erase counters, WAF and line counts, labelled by device and namespace. Each scrape reads the device again. It loads `femu-stat.py` from its own directory. | `SOCKET`, `--port PORT` (9813), `--bind ADDR` (127.0.0.1), `--once` prints one exposition; `--source query-stats` reads every device with one [`query-stats`](query-stats.md) call instead, which does not wait for the FTL thread; `--self-test` renders canned replies without QEMU. |
@@ -284,6 +287,7 @@ explains each.
 | `release-notes.py` | `TAG`, `--check` or `--self-test`; prints the changelog section of a release tag, or checks the changelog layout (an Unreleased section first, then releases newest first); CI and the release check run it |
 | `check-container.py` | no argument, `--root DIR` or `--self-test`; checks that `hw/femu/container/Containerfile` pins its base image by digest and `UBUNTU_SNAPSHOT` by a fixed default, installs the CI build list plus a fixed set of extras, and that `.devcontainer/devcontainer.json` and `.dockerignore` match it. See [container.md](../getting-started/container.md) |
 | `check-unit-tests.py` | no argument, `--meson-names`, `--listed FILE` or `--self-test`; checks that each `tests/unit/test-*.c` is in `tests/meson.build` or `tests/Makefile`, and that the `femu-unit` suite lists every meson unit test |
+| `check-model-deps.py` | `[--repo DIR] [--audit]` or `--self-test`; enforces the three-tier header and symbol boundary so Tier-1 public model headers stay standard C and Tier-2 storage/media model files never include `nvme.h`, controller structs or BQL calls |
 | `check-doc-examples.py` | `--lint`, `--list`, `--self-test`, `--qemu BINARY`, `--qos-test BINARY`, `--only NAME`, `--timeout SEC`, `[PATH...]`; checks every code block's tag and runs the tagged examples |
 
 ## Teaching labs: `hw/femu/scripts/labs/`
@@ -301,6 +305,19 @@ nvme-cli and Python 3.
 | `lab-dftl.sh` | `LAB_WS` (default `256 768 1024`), `LAB_WARM_MB` (32), `LAB_READ_MB` (128), `LAB_WRITE_MB` (256) | Lab 3: fill, then random reads over each working set, then random writes; prints the translation page reads and programs, the miss ratio and the read latency |
 | `lab-fdp.sh` | `fdp` or `untagged`, then `all`, `prefill` or `run`; `LAB_NG` (default `/dev/ng0n1`) | Lab 4: the two-region job of tutorial 04, with or without placement |
 | `lab-waf-model.py` | `uniform`, `classes`, `dftl` or `--self-test`; runs on the host | The paper models of the labs: the FIFO log with the FEMU GC thresholds, the classes model, and the CMT miss ratio |
+
+## Standalone storage model runner: `hw/femu/tools/femu-model/`
+
+`femu-model` links the decoupled Tier-2 BBSSD, FDP and ZNS storage and NAND
+media engines with `qemuutil` alone (no QEMU system emulation). Both
+`ninja -C build` (`build/hw/femu/tests/femu-model`) and
+`make -C hw/femu/tests femu-model` build it. It replays `io_trace` CSV
+files (`--mode bbssd|fdp|znssd --trace IN.csv --output OUT.csv`), saves and
+restores BBSSD checkpoints (`--save-checkpoint` / `--from-checkpoint`), and
+runs synthetic throughput sweeps (`--bench-ops N`), printing JSON summary
+counters (`host_write_pages`, `nand_write_pages`, `gc_write_pages`,
+`total_erases`, `waf_x1000`, `victim_digest`). See
+[trace replay](../guides/trace-replay.md#standalone-model-replay-and-differential-oracle).
 
 ## CXL caching API tools: `hw/femu/tools/cca/`
 

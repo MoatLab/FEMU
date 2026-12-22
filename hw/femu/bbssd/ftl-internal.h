@@ -369,7 +369,7 @@ static inline bool gc_seek_valid(struct ssd *ssd, struct ppa *ppa, int limit,
  */
 QEMU_BUILD_BUG_ON(UNMAPPED_PPA != ~0ULL || INVALID_LPN != ~0ULL);
 
-#define SSD_LAZY_MIN (1 * MiB)
+#define SSD_LAZY_MIN (1024 * 1024)
 #define SSD_LEAF_BYTES 65536
 #define SSD_MAP_CHUNK_ENTRIES (4096 / sizeof(uint64_t))
 #define SSD_LEAF_ENTRIES (SSD_LEAF_BYTES / sizeof(uint64_t))
@@ -497,7 +497,6 @@ static inline void set_rmap_ent(struct ssd *ssd, uint64_t lpn, struct ppa *ppa)
 }
 
 /* geometry setup (hw/femu/bbssd/ftl-geom.c) */
-void ssd_init_params(struct ssdparams *spp, FemuCtrl *n);
 bool ssd_init_ch(struct ssd *ssd, struct ssd_channel *ch);
 
 /* page mapping table init + mapping-scheme registry (hw/femu/bbssd/ftl-map.c) */
@@ -697,116 +696,6 @@ static inline struct ssd_ns_ctr *ssd_ns_ctr_of(struct ssd *ssd, uint64_t lpn)
            &ssd->ns_ctr[ssd_ns_slice_index(ssd, lpn)] : NULL;
 }
 
-/* byte offset in the FTL of block 0 of @ns */
-static inline uint64_t ssd_ns_byte_base(struct ssd *ssd, NvmeNamespace *ns)
-{
-    /* Partitioned and managed FTLs both start at logical page zero. */
-    if (!ns || ssd->n->ns_channel_groups ||
-        (ssd->n->ns_mgmt &&
-         (le16_to_cpu(ssd->n->id_ctrl.oacs) & NVME_OACS_NS_MGMT))) {
-        return 0;
-    }
-    return ns->backend_offset;
-}
-
-/* Attribute a page outside the slices to the FTL's original owner. */
-static inline NvmeNamespace *ssd_lpn_ns(struct ssd *ssd, uint64_t lpn)
-{
-    NvmeNamespace *ns;
-    uint64_t at, base;
-
-    if (!ssd->nr_ns_slices) {
-        return ssd->ns;
-    }
-    ns = &ssd->n->namespaces[ssd_ns_slice_index(ssd, lpn)];
-    at = lpn * ssd->sp.secsz * ssd->sp.secs_per_pg;
-    base = ssd_ns_byte_base(ssd, ns);
-    if (ns->allocated && ns->ssd == ssd && at >= base && at - base < ns->size) {
-        return ns;
-    }
-    return ssd->ns;
-}
-
-/*
- * Translate blocks [slba, slba + nlb) using the namespace's current format.
- * Fixed namespaces outside a partition retain device-relative numbering.
- */
-/* byte offset of block @slba of the request's namespace in the FTL */
-static inline uint64_t ssd_lba_byte_offset(struct ssd *ssd, NvmeRequest *req,
-                                           uint64_t slba)
-{
-    uint8_t lbads = req->ns ? req->ns->lbaf.lbads : BDRV_SECTOR_BITS;
-
-    return ssd_ns_byte_base(ssd, req->ns) + (slba << lbads);
-}
-
-static inline void ssd_lpn_range(struct ssd *ssd, NvmeRequest *req,
-                                 uint64_t slba, uint64_t nlb,
-                                 uint64_t *start_lpn, uint64_t *end_lpn)
-{
-    uint64_t pg = (uint64_t)ssd->sp.secsz * ssd->sp.secs_per_pg;
-    uint8_t lbads = req->ns ? req->ns->lbaf.lbads : BDRV_SECTOR_BITS;
-    uint64_t off = ssd_lba_byte_offset(ssd, req, slba);
-
-    *start_lpn = off / pg;
-    *end_lpn = (off + (nlb << lbads) - 1) / pg;
-}
-
-/*
- * The NAND pages a range covers in full, for a deallocate: a page that
- * keeps some of its LBAs keeps its mapping, so its data stays readable
- * and stays in the stripe it was written to. Returns false when the range
- * covers no whole page.
- */
-static inline bool ssd_lpn_range_full(struct ssd *ssd, NvmeRequest *req,
-                                      uint64_t slba, uint64_t nlb,
-                                      uint64_t *start_lpn, uint64_t *end_lpn)
-{
-    uint64_t pg = (uint64_t)ssd->sp.secsz * ssd->sp.secs_per_pg;
-    uint8_t lbads = req->ns ? req->ns->lbaf.lbads : BDRV_SECTOR_BITS;
-    uint64_t off = ssd_lba_byte_offset(ssd, req, slba);
-    uint64_t first = DIV_ROUND_UP(off, pg);
-    uint64_t past = (off + (nlb << lbads)) / pg;
-
-    if (past <= first) {
-        return false;
-    }
-    *start_lpn = first;
-    *end_lpn = past - 1;
-    return true;
-}
-
-/*
- * Count the NAND pages a host write covers only in part: its first page when
- * it starts inside one, its last when it ends inside one. A device has to read
- * such a page to program it again; this model does not charge that read, so
- * the count shows how much it leaves out.
- */
-static inline void ssd_count_partial_pages(struct ssd *ssd, NvmeRequest *req,
-                                           uint64_t slba, uint64_t nlb)
-{
-    uint64_t pg = (uint64_t)ssd->sp.secsz * ssd->sp.secs_per_pg;
-    uint8_t lbads = req->ns ? req->ns->lbaf.lbads : BDRV_SECTOR_BITS;
-    uint64_t start = ssd_lba_byte_offset(ssd, req, slba);
-    uint64_t end = start + (nlb << lbads);
-
-    if (!nlb) {
-        return;
-    }
-    /*
-     * OCP SMART-21: a write that starts off a page boundary, saturating.
-     * One FTL thread writes it; C0h reads it from the vCPU thread.
-     */
-    if (start % pg && ssd->unaligned_writes != UINT64_MAX) {
-        qatomic_set(&ssd->unaligned_writes, ssd->unaligned_writes + 1);
-    }
-    if (start / pg == (end - 1) / pg) {
-        ssd->partial_page_writes += start % pg || end % pg;
-        return;
-    }
-    ssd->partial_page_writes += (start % pg != 0) + (end % pg != 0);
-}
-
 /* a host write that ran forced collection before it got room counts once */
 static inline void ssd_note_gc_stall(struct ssd *ssd, uint64_t passes_before)
 {
@@ -826,11 +715,6 @@ void ssd_buffer_remove(struct ssd *ssd, struct buffer_entry *entry);
 struct buffer_entry *ssd_buffer_lookup(struct ssd *ssd, uint64_t lpn);
 void ssd_buffer_discard_range(struct ssd *ssd, uint64_t first, uint64_t last);
 uint64_t ssd_buffer_hit_lat(struct ssd *ssd);
-
-/* non-FDP host datapath (hw/femu/bbssd/ftl-datapath.c) */
-uint64_t ssd_read(struct ssd *ssd, NvmeRequest *req);
-uint64_t ssd_write(struct ssd *ssd, NvmeRequest *req);
-uint64_t ssd_trim(struct ssd *ssd, NvmeRequest *req);
 void ssd_read_check_wear(struct ssd *ssd, struct ppa *ppa, uint64_t stime);
 
 /* optional DRAM read cache (hw/femu/bbssd/ftl-cache.c) */
@@ -842,10 +726,6 @@ void rcache_invalidate(struct ssd *ssd, uint64_t lpn);
 void rcache_drop_all(struct ssd *ssd);
 
 /* Flexible Data Placement (hw/femu/bbssd/ftl-fdp.c) */
-void ssd_init_fdp_params(struct ssdparams *spp, FemuCtrl *n);
-bool femu_fdp_ssd_init_reclaim_group(FemuCtrl *n, struct ssd *ssd);
-bool femu_fdp_ssd_init_ru_handles(FemuCtrl *n, struct ssd *ssd);
-void femu_fdp_ssd_publish(FemuCtrl *n, struct ssd *ssd);
 void femu_fdp_ssd_free(struct ssd *ssd);
 void femu_fdp_ssd_mem_charge(struct ssd *ssd);
 void rcache_destroy(struct ssd *ssd);
@@ -853,14 +733,12 @@ void cmt_destroy(struct ssd *ssd);
 void ssd_free_lines(struct ssd *ssd);
 void ssd_free_ch(struct ssd_channel *ch, struct ssdparams *spp,
                  FemuMemAcct *mem);
-uint64_t ssd_write_fdp(struct ssd *ssd, NvmeRequest *req);
 int do_gc_fdp_style(struct ssd *ssd, uint16_t rgid, uint16_t ruhid, bool force);
-uint64_t ssd_write_zeroes_fdp_style(FemuCtrl *n, NvmeRequest *req);
-void ssd_fdp_count_unprogrammed(FemuCtrl *n, NvmeRequest *req, uint64_t nlb);
-uint64_t fdp_buffer_destage_update(struct ssd *ssd, NvmeRequest *req,
-                                   bool *held);
-void ssd_fdp_update_ruhs(FemuCtrl *n, NvmeRequest *req);
 uint64_t fdp_buffer_destage(struct ssd *ssd, int budget, uint64_t stime);
-uint64_t ssd_trim_fdp_style(FemuCtrl *n, NvmeRequest *req);
+#ifndef FEMU_SSD_HYBRID_STATS_DECL
+#define FEMU_SSD_HYBRID_STATS_DECL
+void ssd_hybrid_stats(struct ssd *ssd, uint64_t *switches,
+                      uint64_t *full, uint64_t *erases);
+#endif
 
 #endif /* __FEMU_BBSSD_FTL_INTERNAL_H */

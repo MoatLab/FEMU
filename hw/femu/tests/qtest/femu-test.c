@@ -8185,6 +8185,14 @@ static void femu_register_nodes(void)
     });
     qos_add_test("io-causes-refused", "femu", femu_test_io_causes_refused,
                  NULL);
+    qos_add_test("io-causes-detail", "femu", femu_test_io_causes_detail,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts =
+            "devsz_mb=16,femu_mode=1,secsz=512,secs_per_pg=8,pgs_per_blk=64,"
+            "blks_per_pl=80,pls_per_lun=1,luns_per_ch=1,nchs=2,"
+            "pg_rd_lat=10000000,pg_wr_lat=80000000,"
+            "io_stages=on,io_causes=on,io_causes_detail=on",
+    });
     qos_add_test("io-causes-flush", "femu", femu_test_io_causes_flush,
                  &(QOSGraphTestOptions) {
         .edge.extra_device_opts =

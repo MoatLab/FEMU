@@ -275,8 +275,8 @@ bool cmt_init(struct ssd *ssd, uint32_t cache_mb)
         cap = 1;
     }
     /* a test may ask for fewer slots than one MiB holds */
-    if (ssd->n && ssd->n->test_cmt_slots) {
-        cap = ssd->n->test_cmt_slots;
+    if (ssd->test_cmt_slots) {
+        cap = ssd->test_cmt_slots;
     }
     ssd->cmt.hash_sz = (uint32_t)cap * 2 + 1;
     ssd->cmt.slots = ssd_try_alloc(ssd, cap, sizeof(*ssd->cmt.slots),

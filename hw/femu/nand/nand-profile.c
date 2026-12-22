@@ -14,7 +14,7 @@ enum {
     /* Version 2 optional keys */
     K_RD_LOWER = K_REQ_NR, K_RD_CENTER, K_RD_UPPER, K_RD_TOP,
     K_PG_LOWER, K_PG_CENTER, K_PG_UPPER, K_PG_TOP,
-    K_ONFI_MODE, K_PE_RATED,
+    K_ONFI_MODE, K_PE_RATED, K_PROFILE_CLASS,
     K_NR,
 };
 
@@ -23,7 +23,7 @@ static const char *const nand_profile_keys[K_NR] = {
     "erase_ns", "cmd_addr_ns", "xfer_ns", "status_ns",
     "read_ns_lower", "read_ns_center", "read_ns_upper", "read_ns_top",
     "program_ns_lower", "program_ns_center", "program_ns_upper",
-    "program_ns_top", "onfi_mode", "pe_cycles_rated",
+    "program_ns_top", "onfi_mode", "pe_cycles_rated", "profile_class",
 };
 
 /* a decimal value from @lo to @hi, nothing after it */
@@ -48,6 +48,28 @@ static bool nand_profile_num(const char *v, int64_t lo, int64_t hi,
 static const char *const nand_profile_types[] = {
     "none", "slc", "mlc", "tlc", "qlc",
 };
+
+static const char *const nand_profile_classes[] = {
+    "synthetic", "literature", "calibrated", "validated",
+};
+
+static int nand_profile_class_parse(const char *v)
+{
+    for (int i = 0; i < ARRAY_SIZE(nand_profile_classes); i++) {
+        if (!strcmp(v, nand_profile_classes[i])) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+const char *nand_profile_class_name(int cls)
+{
+    if (cls < 0 || cls >= (int)ARRAY_SIZE(nand_profile_classes)) {
+        return "synthetic";
+    }
+    return nand_profile_classes[cls];
+}
 
 static int nand_profile_type(const char *v)
 {
@@ -252,6 +274,15 @@ bool nand_profile_parse(const char *path, const char *buf, NandProfile *p,
                 return false;
             }
             p->pe_cycles_rated = num;
+            break;
+        case K_PROFILE_CLASS:
+            p->profile_class = nand_profile_class_parse(val);
+            if (p->profile_class < 0) {
+                *err = g_strdup_printf("%s:%d: profile_class must be "
+                                       "synthetic, literature, calibrated or "
+                                       "validated", path, ln + 1);
+                return false;
+            }
             break;
         default: {
             int64_t lo = (k <= K_ERASE || k >= K_REQ_NR) ? 1 : 0;

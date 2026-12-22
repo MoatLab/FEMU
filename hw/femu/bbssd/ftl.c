@@ -1,5 +1,6 @@
 #include "ftl.h"
 #include "ftl-internal.h"
+#include "ftl-qemu.h"
 #include "../femu-writes.h"
 #include "../csd/csd.h"
 
@@ -155,9 +156,11 @@ int ssd_wear_floor(struct ssd *ssd, int nfail)
         data = (uint64_t)spp->pls_per_lun * spp->pgs_per_blk *
                (ssd_rain_members(spp, nfail) - 1);
     }
-    return DIV_ROUND_UP(DIV_ROUND_UP(bb_ftl_bytes(ssd->n, ssd->ns), page),
-                        data) + spp->gc_thres_lines_high + 2 +
-           (spp->gc_frontier ? 1 : 0) + bb_tp_reserve_lines(ssd->n, ssd->ns);
+    uint64_t bytes = bb_ftl_bytes(ssd_ctrl(ssd), ssd_ns(ssd));
+
+    return DIV_ROUND_UP(DIV_ROUND_UP(bytes, page), data) +
+           spp->gc_thres_lines_high + 2 + (spp->gc_frontier ? 1 : 0) +
+           bb_tp_reserve_lines(ssd_ctrl(ssd), ssd_ns(ssd));
 }
 
 /*
@@ -204,7 +207,7 @@ static bool ssd_init_ns_slices(FemuCtrl *n, struct ssd *ssd)
  */
 bool ssd_alloc_refused(struct ssd *ssd, const char *what, uint64_t bytes)
 {
-    FemuCtrl *n = ssd->n;
+    FemuCtrl *n = ssd_ctrl(ssd);
 
     if (!n || !n->test_ftl_fail_at ||
         ++n->test_ftl_allocs != n->test_ftl_fail_at) {
@@ -222,7 +225,7 @@ bool ssd_alloc_refused(struct ssd *ssd, const char *what, uint64_t bytes)
  */
 bool ssd_take(struct ssd *ssd, uint64_t bytes, const char *what)
 {
-    FemuMemBudget *b = ssd->n ? &ssd->n->budget : NULL;
+    FemuMemBudget *b = ssd_ctrl(ssd) ? &ssd_ctrl(ssd)->budget : NULL;
 
     if (!femu_mem_take(b, bytes, what)) {
         ssd->alloc_fail = what;
@@ -239,9 +242,9 @@ bool ssd_take(struct ssd *ssd, uint64_t bytes, const char *what)
 /* an array that ssd_take() counted went away before realize ended */
 void ssd_give(struct ssd *ssd, uint64_t bytes)
 {
-    if (ssd->n && ssd->n->budget.active) {
+    if (ssd_ctrl(ssd) && ssd_ctrl(ssd)->budget.active) {
         bytes = MIN(bytes, ssd->budget_taken);
-        femu_mem_give(&ssd->n->budget, bytes);
+        femu_mem_give(&ssd_ctrl(ssd)->budget, bytes);
         ssd->budget_taken -= bytes;
     }
 }
@@ -366,8 +369,8 @@ void *ssd_alloc_lazy(struct ssd *ssd, FemuMemCat cat, uint64_t nmemb,
     }
     p = mmap(NULL, bytes, PROT_READ | PROT_WRITE,
              MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-    if (p != MAP_FAILED && ssd->n && ssd->n->numa_local_memory &&
-        !backend_bind_node(p, bytes, ssd->n->io_numa_node)) {
+    if (p != MAP_FAILED && ssd_ctrl(ssd) && ssd_ctrl(ssd)->numa_local_memory &&
+        !backend_bind_node(p, bytes, ssd_ctrl(ssd)->io_numa_node)) {
         munmap(p, bytes);
         p = MAP_FAILED;
     }
@@ -423,10 +426,10 @@ pqueue_t *ssd_pqueue_new(struct ssd *ssd, size_t n, pqueue_cmp_pri_f cmppri,
 static bool ssd_init_fail(struct ssd *ssd, Error **errp)
 {
     if (ssd->alloc_limited) {
-        femu_mem_budget_error(&ssd->n->budget, errp);
+        femu_mem_budget_error(&ssd_ctrl(ssd)->budget, errp);
     } else if (ssd->alloc_injected) {
         error_setg(errp, "FEMU: injected failure of FTL allocation %u (%s)",
-                   ssd->n->test_ftl_allocs, ssd->alloc_fail);
+                   ssd_ctrl(ssd)->test_ftl_allocs, ssd->alloc_fail);
     } else if (ssd->alloc_fail_bytes == UINT64_MAX) {
         error_setg(errp, "FEMU: the FTL %s are too large to address",
                    ssd->alloc_fail);
@@ -527,6 +530,13 @@ static bool ssd_wait_init(struct ssd *ssd, FemuCtrl *n, NvmeNamespace *ns,
     return true;
 }
 
+uint64_t ssd_host_now(const struct ssd *ssd)
+{
+    FemuCtrl *n = ssd ? ssd_ctrl(ssd) : NULL;
+
+    return n ? (uint64_t)femu_dev_now(n) : ssd->model_now_ns;
+}
+
 /*
  * ssd_init - build the FTL of @ns into the zeroed ns->ssd
  *
@@ -540,8 +550,13 @@ bool ssd_init(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
     struct ssdparams *spp = &ssd->sp;
 
     ftl_assert(ssd);
-    ssd->n = n;
-    ssd->ns = ns;
+    ssd_set_ctrl(ssd, n);
+    ssd_set_ns(ssd, ns);
+    ssd->sparse_maps = n->sparse_maps;
+    ssd->shared_data_cache = n->bb_params.shared_data_cache;
+    ssd->test_cmt_slots = n->test_cmt_slots;
+    ssd->lba_shift = ns ? ns->lbaf.lbads : 9;
+    ssd->ns_size_bytes = ns ? ns->size : 0;
     ssd->mem_id = femu_mem_next_id();
 
     /* read the data-remanence experiment env vars once (debug only, off by default) */
@@ -1531,10 +1546,11 @@ uint8_t ssd_rain_spare_at(struct ssd *ssd, int nfail)
     struct ssdparams *spp = &ssd->sp;
     int64_t page = (int64_t)spp->secsz * spp->secs_per_pg;
 
+    uint64_t bytes = bb_ftl_bytes(ssd_ctrl(ssd), ssd_ns(ssd));
+
     return bb_rain_spare(ssd_rain_usable_lines(ssd),
                          (int64_t)spp->pls_per_lun * spp->pgs_per_blk,
-                         spp->tt_luns, nfail,
-                         DIV_ROUND_UP(bb_ftl_bytes(ssd->n, ssd->ns), page));
+                         spp->tt_luns, nfail, DIV_ROUND_UP(bytes, page));
 }
 
 /*
@@ -2000,6 +2016,25 @@ uint64_t bb_ftl_process_req(FemuCtrl *n, NvmeNamespace *ns, NvmeRequest *req)
     /* io_causes: an error has no cause, whatever the media did */
     if (req->status != NVME_SUCCESS) {
         req->wait_covered = false;
+    } else if (ssd->wc_on && req->wait_covered) {
+        FemuDepMode dmode = (n && n->io_causes_detail) ?
+                            FEMU_DEP_DETAILED : FEMU_DEP_AGGREGATE;
+
+        req->issue.id = ((uint64_t)(req->sq ? req->sq->sqid : 0) << 16) |
+                        req->cqe.cid;
+        req->issue.arrival_ns = req->stime;
+        req->issue.sequence = n ? qatomic_fetch_inc(&n->next_issue_seq) + 1 : 0;
+        req->issue.domain_id = ns ? ns->id : 0;
+        req->issue.flags = req->cmd.opcode;
+        if (dmode == FEMU_DEP_DETAILED && n) {
+            qemu_spin_lock(&n->dep_ring_lock);
+            femu_wait_parts_finalize(&req->wait, lat, &req->issue, dmode,
+                                     &n->dep_ring);
+            qemu_spin_unlock(&n->dep_ring_lock);
+        } else {
+            femu_wait_parts_finalize(&req->wait, lat, &req->issue,
+                                     FEMU_DEP_AGGREGATE, NULL);
+        }
     }
 
     if (n->streams) {

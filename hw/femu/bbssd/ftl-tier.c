@@ -37,6 +37,7 @@
 #include "qemu/error-report.h"
 #include "ftl.h"
 #include "ftl-internal.h"
+#include "ftl-qemu.h"
 #include "ftl-tier-math.h"
 
 /* the largest pSLC operation time realize accepts: 10 s */
@@ -376,7 +377,7 @@ bool ftl_tier_init(struct ssd *ssd, FemuCtrl *n)
     int density;
 
     ssd->tier = NULL;
-    if (!ftl_tier_on(p) || !ssd->ns || !NS_BBSSD(ssd->ns)) {
+    if (!ftl_tier_on(p) || !ssd_ns(ssd) || !NS_BBSSD(ssd_ns(ssd))) {
         return true;
     }
     /* FDP keeps its pSLC units in its reclaim groups: no line tier */
@@ -416,7 +417,7 @@ bool ftl_tier_init(struct ssd *ssd, FemuCtrl *n)
         return false;
     }
     /* dftl: the lines its translation pages take, as realize reserves */
-    t->tp_lines = bb_tp_reserve_lines(n, ssd->ns);
+    t->tp_lines = bb_tp_reserve_lines(n, ssd_ns(ssd));
     /* a cap holds whole lines; with none, every line is the bound */
     t->dyn_max = p->tier_max_mb ?
                  tier_cap_lines(p->tier_max_mb,
@@ -431,7 +432,7 @@ bool ftl_tier_init(struct ssd *ssd, FemuCtrl *n)
     t->shrink_pct = p->tier_shrink_pct;
     t->idle_ns = (uint64_t)p->tier_idle_ms * 1000000;
     t->lazy_pct = p->tier_lazy_pct;
-    t->user_pgs = DIV_ROUND_UP(ssd->ns->size,
+    t->user_pgs = DIV_ROUND_UP(ssd_ns(ssd)->size,
                                (uint64_t)p->secs_per_pg * p->secsz);
     QTAILQ_INIT(&t->free_lines);
     QTAILQ_INIT(&t->closed);
@@ -833,7 +834,7 @@ static size_t ftl_tier_blk_index(struct ssdparams *spp, int ch, int lun,
  */
 static bool ftl_tier_test_stop(struct ssd *ssd, uint32_t moved)
 {
-    uint32_t *stop = ssd->n ? &ssd->n->test_tier_fold_stop : NULL;
+    uint32_t *stop = ssd_ctrl(ssd) ? &ssd_ctrl(ssd)->test_tier_fold_stop : NULL;
 
     if (!stop || !qatomic_read(stop) || qatomic_read(stop) != moved) {
         return false;

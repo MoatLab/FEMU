@@ -293,8 +293,20 @@ static void test_v2_schema(void)
         "program_ns_lower = 150000\n"
         "program_ns_upper = 260000\n"
         "onfi_mode = 26\n"
-        "pe_cycles_rated = 3000\n";
+        "pe_cycles_rated = 3000\n"
+        "profile_class = calibrated\n";
     g_autofree char *v1_bad = np_file("", "onfi_mode = 10\n");
+    const char *v2_bad_cls =
+        "femu_nand_profile = 2\n"
+        "name = tlc-v2\n"
+        "nand_type = tlc\n"
+        "read_ns = 40000\n"
+        "program_ns = 200000\n"
+        "erase_ns = 2000000\n"
+        "cmd_addr_ns = 0\n"
+        "xfer_ns = 0\n"
+        "status_ns = 0\n"
+        "profile_class = twin\n";
 
     g_assert_null(np_parse(v2, &p));
     g_assert_cmpint(p.version, ==, 2);
@@ -307,7 +319,11 @@ static void test_v2_schema(void)
     g_assert_cmpint(p.prog_page_ns[2], ==, 260000);
     g_assert_cmpint(p.onfi_mode, ==, 26);
     g_assert_cmpint(p.pe_cycles_rated, ==, 3000);
+    g_assert_cmpint(p.profile_class, ==, NAND_PROFILE_CALIBRATED);
+    g_assert_cmpstr(nand_profile_class_name(p.profile_class), ==,
+                    "calibrated");
     np_refused(v1_bad, "requires femu_nand_profile = 2");
+    np_refused(v2_bad_cls, "profile_class must be synthetic");
 }
 
 int main(int argc, char **argv)

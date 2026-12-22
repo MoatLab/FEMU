@@ -76,7 +76,7 @@
 #include "qapi/error.h"
 #include "qapi/visitor.h"
 #include "nvme.h"
-#include "bbssd/ftl.h"
+#include "bbssd/ftl-qemu.h"
 
 /* bytes of one NVM Set Attributes Entry (Figure 334) */
 #define FEMU_PLM_SET_ENTRY  128

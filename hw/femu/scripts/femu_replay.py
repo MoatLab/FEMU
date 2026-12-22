@@ -366,8 +366,8 @@ def replay(args, plan, timings, output):
                 namespaces=namespaces, devsz_mb=args.size_mb,
                 lba_index=args.block_size.bit_length() - 10)
     if args.deterministic:
-        if args.mode not in ("bbssd", "nossd"):
-            raise ValueError("--deterministic needs bbssd/nossd")
+        if args.mode not in ("bbssd", "nossd", "znssd"):
+            raise ValueError("--deterministic needs bbssd/nossd/znssd")
         opts["x-replay-clock"] = "on"
         if args.depth > 1:
             opts["x-replay-queued"] = "on"

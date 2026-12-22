@@ -167,6 +167,7 @@ typedef struct ZnsFinEvent {
 } ZnsFinEvent;
 
 struct zns_ssd {
+    FemuCtrl *ctrl;
     uint64_t num_ch;
     uint64_t num_lun;
     uint64_t num_plane;

@@ -8,6 +8,7 @@
 #include "qemu/osdep.h"
 #include "ftl.h"
 #include "ftl-internal.h"
+#include "ftl-qemu.h"
 
 /* internal FDP forward declarations (the exported ones live in ftl-internal.h) */
 static void mark_page_valid_fdp(struct ssd *ssd, struct ppa *ppa,
@@ -70,7 +71,7 @@ static inline void victim_ru_set_pos_ruh(void *a, size_t pos)
 static FemuReclaimUnit *fdp_pick_free(struct ssd *ssd, FemuReclaimGroup *rg,
                                       FemuReclaimUnit *head)
 {
-    unsigned limit = ssd->n->fdp_wear_scan;
+    unsigned limit = ssd_ctrl(ssd)->fdp_wear_scan;
     FemuReclaimUnit *best = head;
     uint32_t wear = UINT32_MAX;
 
@@ -418,7 +419,7 @@ static void fdp_report_moves(struct ssd *ssd, struct fdp_moves *mv)
 
     if (mv->unreported &&
         ru->ruh->ruh_type == NVME_RUHT_INITIALLY_ISOLATED) {
-        nvme_fdp_note_media_realloc(ssd->n, mv->ns, ru->rgidx,
+        nvme_fdp_note_media_realloc(ssd_ctrl(ssd), mv->ns, ru->rgidx,
                                     ru->ruh->ruhid, mv->nlb, mv->lbav,
                                     mv->lba);
     }
@@ -437,7 +438,7 @@ static void fdp_note_ruh_modified(struct ssd *ssd, FemuRuHandle *ruh,
                                   uint16_t rgidx, struct fdp_moves *mv)
 {
     fdp_report_moves(ssd, mv);
-    nvme_fdp_note_ruh_modified(ssd->n, mv->ns, rgidx, ruh->ruhid);
+    nvme_fdp_note_ruh_modified(ssd_ctrl(ssd), mv->ns, rgidx, ruh->ruhid);
 }
 
 /*
@@ -1030,7 +1031,7 @@ static const struct ssd_gc_move_ops fdp_gc_move_ops = {
  */
 static uint64_t fdp_ru_room(struct ssd *ssd, FemuReclaimUnit *ru)
 {
-    uint64_t runs = ssd->n->subsys->endgrp.fdp.runs;
+    uint64_t runs = ssd_ctrl(ssd)->subsys->endgrp.fdp.runs;
 
     if (ru->blk_pgs == ssd->sp.pgs_per_blk) {
         return runs;
@@ -1300,8 +1301,8 @@ static void fdp_count_gc_writes(struct ssd *ssd, FemuReclaimUnit *victim_ru,
     struct ssdparams *spp = &ssd->sp;
     uint64_t gc_bytes = (uint64_t)mv->pages * spp->secsz * spp->secs_per_pg;
 
-    nvme_fdp_eg_add(&ssd->n->subsys->endgrp,
-                    ssd->n->subsys->endgrp.fdp.mbmw, gc_bytes);
+    nvme_fdp_eg_add(&ssd_ctrl(ssd)->subsys->endgrp,
+                    ssd_ctrl(ssd)->subsys->endgrp.fdp.mbmw, gc_bytes);
     nvme_fdp_stat_inc(&victim_ru->ruh->mbmw, gc_bytes);
     nvme_fdp_stat_inc(&victim_ru->ruh->ruh->mbmw, gc_bytes);
     fdp_report_moves(ssd, mv);
@@ -1384,7 +1385,7 @@ static void mark_ru_free(struct ssd *ssd, uint16_t rgid,
  */
 static int64_t fdp_rg_wear_floor(struct ssd *ssd, const FemuReclaimGroup *rg)
 {
-    FemuCtrl *n = ssd->n;
+    FemuCtrl *n = ssd_ctrl(ssd);
     NvmeEnduranceGroup *endgrp = (n && n->subsys) ? &n->subsys->endgrp : NULL;
     int64_t dense = (int64_t)rg->tt_nru - (int64_t)ssd->fdp_eol_reserve -
                     (int64_t)rg->ru_mgmt->slc_tt;
@@ -1395,7 +1396,7 @@ static int64_t fdp_rg_wear_floor(struct ssd *ssd, const FemuReclaimGroup *rg)
     if (!endgrp || endgrp->fdp.nrg <= 1 || dense > floor) {
         return floor;
     }
-    ns = ssd->ns ? ssd->ns : (n->namespaces ? &n->namespaces[0] : NULL);
+    ns = ssd_ns(ssd) ? ssd_ns(ssd) : (n->namespaces ? &n->namespaces[0] : NULL);
     page_bytes = (uint64_t)ssd->sp.secsz * ssd->sp.secs_per_pg;
     unit_pgs = (uint64_t)(ssd->sp.pgs_per_line / endgrp->fdp.nrg) *
                ssd->sp.lines_per_ru;
@@ -1650,8 +1651,8 @@ static int fdp_collect_ru_pass(struct ssd *ssd, FemuReclaimUnit *victim_ru,
               "blocks_erased=%d mbmw_delta=%lu mbe_delta=%lu\n",
               victim_ru->ruidx, mv.pages, blk_cnt, gc_bytes, erase_bytes);
     fdp_count_gc_writes(ssd, victim_ru, &mv);
-    nvme_fdp_eg_add(&ssd->n->subsys->endgrp,
-                    ssd->n->subsys->endgrp.fdp.mbe, erase_bytes);
+    nvme_fdp_eg_add(&ssd_ctrl(ssd)->subsys->endgrp,
+                    ssd_ctrl(ssd)->subsys->endgrp.fdp.mbe, erase_bytes);
     nvme_fdp_stat_inc(&victim_ru->ruh->mbe, erase_bytes);
     nvme_fdp_stat_inc(&victim_ru->ruh->ruh->mbe, erase_bytes);
 
@@ -1785,8 +1786,8 @@ static bool fdp_pd_leave_ru(struct ssd *ssd, FemuReclaimUnit *ru, bool pad,
         }
         /* pads are media writes: MBMW counts them, HBMW does not */
         bytes = pads * ssd->sp.secsz * ssd->sp.secs_per_pg;
-        nvme_fdp_eg_add(&ssd->n->subsys->endgrp,
-                        ssd->n->subsys->endgrp.fdp.mbmw, bytes);
+        nvme_fdp_eg_add(&ssd_ctrl(ssd)->subsys->endgrp,
+                        ssd_ctrl(ssd)->subsys->endgrp.fdp.mbmw, bytes);
         nvme_fdp_stat_inc(&ru->ruh->mbmw, bytes);
         nvme_fdp_stat_inc(&ru->ruh->ruh->mbmw, bytes);
     }
@@ -1798,9 +1799,9 @@ static bool fdp_pd_leave_ru(struct ssd *ssd, FemuReclaimUnit *ru, bool pad,
     fdp_set_active(host, rg, fresh);
     /* no data moved, so the event names a namespace that uses the handle */
     if (pad) {
-        nvme_fdp_note_ru_time_limit(ssd->n, NULL, rg, host->ruhid);
+        nvme_fdp_note_ru_time_limit(ssd_ctrl(ssd), NULL, rg, host->ruhid);
     } else {
-        nvme_fdp_note_ruh_modified(ssd->n, NULL, rg, host->ruhid);
+        nvme_fdp_note_ruh_modified(ssd_ctrl(ssd), NULL, rg, host->ruhid);
     }
     return true;
 }
@@ -1981,7 +1982,7 @@ static void fdp_place(struct ssd *ssd, NvmeRequest *req, uint16_t *rgid,
         ph = 0;
         *rgid = fdp_select_rg(ssd);
         if (dtype == NVME_DIRECTIVE_DATA_PLACEMENT) {
-            nvme_fdp_note_invalid_pid(ssd->n, ns, pid, *rgid);
+            nvme_fdp_note_invalid_pid(ssd_ctrl(ssd), ns, pid, *rgid);
         }
     }
 
@@ -2332,8 +2333,8 @@ static uint64_t fdp_buffer_destage_some(struct ssd *ssd, int budget,
         curlat = fdp_program_page(ssd, &ssd->rg[e->rgid], ruh, e->lpn, stime,
                                   NULL, 0, 0, e->written);
         maxlat = MAX(maxlat, curlat);
-        nvme_fdp_eg_add(&ssd->n->subsys->endgrp,
-                        ssd->n->subsys->endgrp.fdp.mbmw, pg);
+        nvme_fdp_eg_add(&ssd_ctrl(ssd)->subsys->endgrp,
+                        ssd_ctrl(ssd)->subsys->endgrp.fdp.mbmw, pg);
         nvme_fdp_stat_inc(&ruh->mbmw, pg);
         nvme_fdp_stat_inc(&ruh->ruh->mbmw, pg);
         ssd_buffer_remove(ssd, e);
@@ -2897,7 +2898,7 @@ bool femu_fdp_ssd_init_reclaim_group(FemuCtrl *n, struct ssd *ssd)
             if (bb_gc_base_spare(n)) {
                 BbGcLevels lv;
 
-                bb_fdp_gc_levels(n, ssd->ns, rg->tt_nru, &lv);
+                bb_fdp_gc_levels(n, ssd_ns(ssd), rg->tt_nru, &lv);
                 if (lv.spare) {
                     rg->ru_mgmt->gc_thres_rus = lv.bg;
                     rg->ru_mgmt->gc_thres_rus_high = lv.hi;
@@ -3796,7 +3797,7 @@ void femu_fdp_ssd_free(struct ssd *ssd)
              */
             for (uint64_t g = 0; ssd->fdp_published && nruh && g < ssd->nrg;
                  g++) {
-                nruh->rus[g] = &ssd->n->subsys->endgrp.fdp.rus[g][i];
+                nruh->rus[g] = &ssd_ctrl(ssd)->subsys->endgrp.fdp.rus[g][i];
             }
 
             for (uint64_t g = 0; rm && g < ssd->nrg; g++) {

@@ -3,6 +3,7 @@
 #include "qemu/error-report.h"
 #include "csd-int.h"
 #include "../bbssd/ftl-internal.h"
+#include "../bbssd/ftl-qemu.h"
 
 static void *csd_worker(void *opaque);
 static void csd_dequeue_locked(FemuCsdState *csd, FemuCsdJob *job);

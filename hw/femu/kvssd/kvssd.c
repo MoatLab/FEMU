@@ -2,7 +2,7 @@
 
 #include "kvssd.h"
 #include "../nvme.h"
-#include "../bbssd/ftl.h"
+#include "../bbssd/ftl-qemu.h"
 
 /*
  * FEMU Key Value SSD mode.

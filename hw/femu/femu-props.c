@@ -293,6 +293,10 @@ static const FemuPropDesc femu_ctrl_descs[] = {
       "media (erase, GC, host program or read, ECC, write buffer, "
       "translation, decode retry); query-femu-stages returns it as causes; bbssd with "
       "the page, dftl, hybrid or fast mapping only; off (default)" },
+    { "io_causes_detail",
+      "with io_causes: record per-command critical-path and overlapping "
+      "dependency edges in a 4096-entry ring returned by "
+      "query-femu-stages as dependencies; off (default)" },
     { "intc",
       "Initial Coalescing Disable bit (0 or 1) of the Interrupt Vector "
       "Configuration feature for every vector" },

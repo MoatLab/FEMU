@@ -1,7 +1,7 @@
 #include "./nvme.h"
 #include "femu-writes.h"
 #include "./femu-fsched.h"
-#include "./bbssd/ftl.h"
+#include "./bbssd/ftl-qemu.h"
 #include "./kvssd/kvssd.h"
 #include "./ocssd/oc-timing.h"
 #include "./nvme-opal.h"
@@ -730,6 +730,13 @@ static void nvme_init_poller(FemuCtrl *n)
     if (n->stage_ns && !n->stage_ns_sets) {
         n->stage_ns_sets = g_new0(FemuStageSet, (n->nr_pollers + 1) *
                                   FEMU_STAGE_NS * FEMU_STAGE_CLASSES);
+    }
+    if (n->io_causes_detail && !n->dep_ring.entries) {
+        qemu_spin_init(&n->dep_ring_lock);
+        if (!femu_dep_ring_init(&n->dep_ring, 4096)) {
+            femu_err("Failed to allocate causal dependency ring\n");
+            abort();
+        }
     }
 
     /* Coperd: we put NvmeRequest into these rings */

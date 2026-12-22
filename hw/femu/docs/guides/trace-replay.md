@@ -70,7 +70,8 @@ Maximum dispatch lag includes the time to publish a batch. Check it
 before interpreting rates, especially for dense bursts where qtest
 and host scheduling can dominate the gaps.
 
-For BBSSD and NoSSD, `--deterministic` advances device time under qtest.
+For BBSSD, single-controller FDP, ZNS and NoSSD, `--deterministic` advances
+device time under qtest.
 Depth one serializes commands across queues. At higher depths the driver
 waits for each command's modeled deadline to become known before admitting
 the next command. Multiple commands can remain outstanding. Completions at
@@ -94,6 +95,29 @@ namespace IDs must be in 1..256. Reduce depth if read buffers exhaust
 the 128 MiB guest RAM. The schedule and resulting trace must fit in host
 memory. Before publishing the CSV the driver verifies the completed
 command counts by queue, namespace, opcode, range and status.
+
+## Standalone model replay and differential oracle
+
+When protocol-level PCIe, PRP/SGL or interrupt emulation is not required,
+`femu-model` executes the same Tier-2 BBSSD, FDP and ZNS media and FTL
+models directly on `io_trace` CSV files without starting QEMU:
+
+```sh
+./build/hw/femu/tests/femu-model --mode bbssd --size-mb 256 \
+    --block-size 512 --trace input.csv --output model.csv
+```
+
+`femu-diff-replay.py` verifies bit-exact completion timestamps, status
+codes, page/erase counters and `victim_digest` between QEMU
+`x-replay-clock=on` and `femu-model` across BBSSD (including checkpoint
+save/load continuation), multi-handle FDP and ZNS:
+
+```sh
+python3 hw/femu/scripts/femu-diff-replay.py \
+    --qemu build/qemu-system-x86_64 \
+    --femu-model build/hw/femu/tests/femu-model \
+    --modes bbssd,fdp,znssd --check-checkpoint
+```
 
 ## Convert the trace
 

@@ -1,0 +1,1949 @@
+/*
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ *
+ * Pure Tier-2 BBSSD and FDP storage model engine (ftl_engine_* / ftl_submit).
+ * Executes the deterministic FTL and NAND media timing model with explicit
+ * FemuIssue timestamps and zero QEMU frontend or BQL dependencies.
+ */
+
+#include "qemu/osdep.h"
+#include "ftl.h"
+#include "ftl-internal.h"
+
+#define FTL_ENG_CKPT_MAGIC 0x46454d5542424350ULL /* "FEMUBBCP" */
+#define FTL_ENG_CKPT_VER   1U
+
+static uint64_t *eng_ch_avail(void *opaque, uint32_t ch)
+{
+    struct ssd *ssd = opaque;
+
+    return &ssd->ch[ch].next_ch_avail_time;
+}
+
+static uint64_t *eng_lun_avail(void *opaque, const NandLoc *loc)
+{
+    struct ssd *ssd = opaque;
+
+    return &ssd->ch[loc->ch].lun[loc->lun].next_lun_avail_time;
+}
+
+static uint64_t *eng_plane_avail(void *opaque, const NandLoc *loc)
+{
+    struct ssd *ssd = opaque;
+
+    return &ssd->ch[loc->ch].lun[loc->lun].pl[loc->pl].next_pl_avail_time;
+}
+
+static const NandTimelineOps eng_timeline_ops = {
+    .ch_avail = eng_ch_avail,
+    .lun_avail = eng_lun_avail,
+    .plane_avail = eng_plane_avail,
+};
+
+static int eng_cmp_pri(pqueue_pri_t next, pqueue_pri_t curr)
+{
+    return next > curr;
+}
+
+static pqueue_pri_t eng_line_get_pri(void *a)
+{
+    return ((struct line *)a)->vpc;
+}
+
+static void eng_line_set_pri(void *a, pqueue_pri_t pri)
+{
+    ((struct line *)a)->vpc = (int)pri;
+}
+
+static pqueue_pri_t eng_line_get_seq(void *a)
+{
+    return ((struct line *)a)->close_seq;
+}
+
+static void eng_line_set_seq(void *a, pqueue_pri_t pri)
+{
+    ((struct line *)a)->close_seq = pri;
+}
+
+static size_t eng_line_get_pos(void *a)
+{
+    return ((struct line *)a)->pos;
+}
+
+static void eng_line_set_pos(void *a, size_t pos)
+{
+    ((struct line *)a)->pos = pos;
+}
+
+static pqueue_pri_t eng_ru_get_pri(void *a)
+{
+    return ((FemuReclaimUnit *)a)->vpc;
+}
+
+static void eng_ru_set_pri(void *a, pqueue_pri_t pri)
+{
+    ((FemuReclaimUnit *)a)->vpc = (int)pri;
+}
+
+static size_t eng_ru_get_pos(void *a)
+{
+    return (size_t)((FemuReclaimUnit *)a)->pos;
+}
+
+static void eng_ru_set_pos(void *a, size_t pos)
+{
+    ((FemuReclaimUnit *)a)->pos = (int)pos;
+}
+
+static uint64_t eng_gc_rand(struct ssd *ssd)
+{
+    uint64_t x = ssd->gc_rng ? ssd->gc_rng : 0x9e3779b97f4a7c15ULL;
+
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    ssd->gc_rng = x;
+    return x * 0x2545f4914f6cdd1dULL;
+}
+
+void femu_block_config_default(FemuBlockConfig *cfg)
+{
+    if (!cfg) {
+        return;
+    }
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->devsz_mb = 64;
+    cfg->lba_bytes = 512;
+    cfg->secsz = 512;
+    cfg->secs_per_pg = 8;
+    cfg->pgs_per_blk = 256;
+    cfg->blks_per_pl = 256;
+    cfg->pls_per_lun = 1;
+    cfg->luns_per_ch = 8;
+    cfg->nchs = 8;
+    cfg->pg_rd_lat = 40000;
+    cfg->pg_wr_lat = 200000;
+    cfg->blk_er_lat = 2000000;
+    cfg->gc_thres_pcent = 75;
+    cfg->gc_thres_pcent_high = 95;
+    cfg->buffer_size = 0;
+    cfg->buffer_thres_pcent = 90;
+    cfg->iu_pages = 1;
+    cfg->enable_gc_delay = true;
+    cfg->gc_erase_order = true;
+    cfg->fdp_nrg = 1;
+    cfg->fdp_nruhs = 4;
+    cfg->fdp_lines_per_ru = 1;
+    snprintf(cfg->gc_policy, sizeof(cfg->gc_policy), "greedy");
+    snprintf(cfg->mapping_scheme, sizeof(cfg->mapping_scheme), "page");
+    cfg->payload_mode = FEMU_PAYLOAD_METADATA_ONLY;
+    cfg->dep_mode = FEMU_DEP_OFF;
+}
+
+static uint64_t eng_media_op(struct ssd *ssd, const struct ppa *ppa,
+                             NandMediaOp op, int io_type, uint64_t stime,
+                             uint64_t *done_out)
+{
+    NandLoc loc;
+    NandOpCompletion c;
+
+    memset(&loc, 0, sizeof(loc));
+    loc.ch = ppa->g.ch;
+    loc.lun = ppa->g.lun;
+    loc.pl = ppa->g.pl;
+    loc.blk = ppa->g.blk;
+    loc.pg = ppa->g.pg;
+    loc.origin = io_type == USER_IO ? NAND_ORIGIN_HOST :
+                 io_type == GC_IO   ? NAND_ORIGIN_GC : NAND_ORIGIN_OTHER;
+
+    ssd->media_ops[op]++;
+    ssd->media_plane_ops[op]++;
+    if (ssd->wc_on) {
+        NandOpCause w;
+        int cat;
+
+        memset(&ssd->wc_last, 0, sizeof(ssd->wc_last));
+        c = nand_media_op_cause(&ssd->media, &loc, op, stime, &w);
+        if (w.wait_ns) {
+            if (NAND_BY_OP(w.by) == NAND_MEDIA_ERASE) {
+                cat = FEMU_WAIT_ERASE;
+            } else if (NAND_BY_ORIGIN(w.by) == NAND_ORIGIN_GC) {
+                cat = FEMU_WAIT_GC;
+            } else if (NAND_BY_ORIGIN(w.by) == NAND_ORIGIN_HOST) {
+                cat = NAND_BY_OP(w.by) == NAND_MEDIA_PROGRAM ?
+                      FEMU_WAIT_HOST_PROG : FEMU_WAIT_HOST_READ;
+            } else {
+                cat = FEMU_WAIT_OTHER;
+            }
+            ssd->wc_last.ns[cat] += w.wait_ns;
+        }
+        ssd->wc_last.ns[FEMU_WAIT_ECC] += w.ecc_ns;
+    } else {
+        c = nand_media_op(&ssd->media, &loc, op, stime);
+    }
+    if (done_out) {
+        *done_out = c.done_ns;
+    }
+    return c.latency_ns;
+}
+
+static struct ppa eng_map_get(struct ssd *ssd, uint64_t lpn)
+{
+    return (struct ppa) { .ppa = ~ssd->maptbl[lpn].ppa };
+}
+
+static void eng_map_set(struct ssd *ssd, uint64_t lpn, struct ppa ppa)
+{
+    ssd->maptbl[lpn].ppa = ~ppa.ppa;
+}
+
+static uint64_t eng_rmap_get(struct ssd *ssd, uint64_t pgidx)
+{
+    return ~ssd->rmap[pgidx];
+}
+
+static void eng_rmap_set(struct ssd *ssd, uint64_t pgidx, uint64_t lpn)
+{
+    ssd->rmap[pgidx] = ~lpn;
+}
+
+static struct line *eng_line_of(struct ssd *ssd, const struct ppa *ppa)
+{
+    if (ssd->fdp_enabled && ssd->nrg > 1) {
+        int die = ppa->g.ch * ssd->sp.luns_per_ch + ppa->g.lun;
+        int g = die / ssd->rg_dies;
+
+        return &ssd->rg_lines[g * ssd->sp.blks_per_pl + ppa->g.blk];
+    }
+    return &ssd->lm.lines[ppa->g.blk];
+}
+
+static void eng_mark_page_valid(struct ssd *ssd, const struct ppa *ppa)
+{
+    struct nand_block *blk = &ssd->ch[ppa->g.ch].lun[ppa->g.lun]
+                                 .pl[ppa->g.pl].blk[ppa->g.blk];
+    struct line *line = eng_line_of(ssd, ppa);
+
+    blk->pg[ppa->g.pg].status = PG_VALID;
+    blk->vpc++;
+    if (blk->wp <= (int)ppa->g.pg) {
+        blk->wp = (int)ppa->g.pg + 1;
+    }
+    line->vpc++;
+    if (line->my_ru) {
+        line->my_ru->vpc++;
+    }
+}
+
+static void eng_mark_page_invalid(struct ssd *ssd, const struct ppa *ppa)
+{
+    struct ssdparams *spp = &ssd->sp;
+    struct nand_block *blk = &ssd->ch[ppa->g.ch].lun[ppa->g.lun]
+                                 .pl[ppa->g.pl].blk[ppa->g.blk];
+    struct line *line = eng_line_of(ssd, ppa);
+    bool was_full_line = (line != ssd->wp.curline &&
+                          line->vpc == spp->pgs_per_line);
+
+    if (blk->pg[ppa->g.pg].status != PG_VALID) {
+        return;
+    }
+    blk->pg[ppa->g.pg].status = PG_INVALID;
+    blk->ipc++;
+    blk->vpc--;
+    line->ipc++;
+
+    if (ssd->fdp_enabled && line->my_ru) {
+        FemuReclaimUnit *ru = line->my_ru;
+        FemuRuHandle *ruh = ru->ruh;
+        struct ru_mgmt *rm = ssd->rg[ru->rgidx].ru_mgmt;
+        bool open_ru = ruh && (ruh->rus[ru->rgidx] == ru ||
+                               ruh->gc_rus[ru->rgidx] == ru);
+        bool was_full_ru = (!open_ru && ru->vpc == ru->npages);
+
+        line->vpc--;
+        ru->ipc++;
+        if (ru->pos > 0) {
+            pqueue_change_priority(rm->victim_ru_pq, ru->vpc - 1, ru);
+        } else {
+            ru->vpc--;
+            if (was_full_ru) {
+                QTAILQ_REMOVE(&rm->full_ru_list, ru, entry);
+                pqueue_insert(rm->victim_ru_pq, ru);
+            }
+        }
+        return;
+    }
+
+    if (line->pos > 0) {
+        if (ssd->policy && ssd->policy->by_close_order) {
+            line->vpc--;
+        } else {
+            pqueue_change_priority(ssd->lm.victim_line_pq, line->vpc - 1,
+                                   line);
+        }
+    } else {
+        line->vpc--;
+    }
+    if (was_full_line) {
+        QTAILQ_REMOVE(&ssd->lm.full_line_list, line, entry);
+        ssd->lm.full_line_cnt--;
+        pqueue_insert(ssd->lm.victim_line_pq, line);
+    }
+}
+
+static void eng_erase_block_state(struct ssd *ssd, int ch, int lun, int blk_id)
+{
+    struct ssdparams *spp = &ssd->sp;
+
+    for (int pl = 0; pl < spp->pls_per_lun; pl++) {
+        struct nand_block *blk = &ssd->ch[ch].lun[lun].pl[pl].blk[blk_id];
+
+        for (int pg = 0; pg < spp->pgs_per_blk; pg++) {
+            blk->pg[pg].status = PG_FREE;
+        }
+        blk->ipc = 0;
+        blk->vpc = 0;
+        blk->wp = 0;
+        blk->erase_cnt++;
+        ssd->total_erases++;
+    }
+}
+
+static struct line *eng_take_free_line(struct ssd *ssd)
+{
+    struct line_mgmt *lm = &ssd->lm;
+    struct line *line = QTAILQ_FIRST(&lm->free_line_list);
+
+    if (!line) {
+        return NULL;
+    }
+    QTAILQ_REMOVE(&lm->free_line_list, line, entry);
+    lm->free_line_cnt--;
+    return line;
+}
+
+static struct ppa eng_cur_ppa(const struct write_pointer *wpp)
+{
+    struct ppa ppa;
+
+    ppa.ppa = 0;
+    ppa.g.ch = wpp->ch;
+    ppa.g.lun = wpp->lun;
+    ppa.g.pl = wpp->pl;
+    ppa.g.blk = wpp->blk;
+    ppa.g.pg = wpp->pg;
+    return ppa;
+}
+
+static void eng_advance_wp(struct ssd *ssd)
+{
+    struct ssdparams *spp = &ssd->sp;
+    struct write_pointer *wpp = &ssd->wp;
+    struct line_mgmt *lm = &ssd->lm;
+
+    if (!ssd_wp_step_raw(spp, wpp, spp->pgs_per_blk)) {
+        return;
+    }
+    wpp->curline->close_time = ssd->model_now_ns;
+    wpp->curline->close_seq = lm->next_close_seq++;
+    if (wpp->curline->vpc == spp->pgs_per_line) {
+        QTAILQ_INSERT_TAIL(&lm->full_line_list, wpp->curline, entry);
+        lm->full_line_cnt++;
+    } else {
+        pqueue_insert(lm->victim_line_pq, wpp->curline);
+    }
+    wpp->curline = eng_take_free_line(ssd);
+    if (wpp->curline) {
+        ssd_wp_reset(wpp, wpp->curline);
+    }
+}
+
+static struct line *eng_select_victim_line(struct ssd *ssd, bool force)
+{
+    pqueue_t *pq = ssd->lm.victim_line_pq;
+    struct line *best = NULL;
+
+    if (!pq || pqueue_size(pq) == 0) {
+        return NULL;
+    }
+    if (!strcmp(ssd->policy->name, "random")) {
+        best = pqueue_randpop(pq, eng_gc_rand(ssd));
+        if (best && !force && !ssd_bg_line_ok(ssd, best)) {
+            pqueue_insert(pq, best);
+            return NULL;
+        }
+        return best;
+    }
+    if (!strcmp(ssd->policy->name, "cost-benefit")) {
+        uint64_t now = ssd->model_now_ns;
+        __uint128_t best_score = 0;
+
+        for (size_t i = 1; i < pq->size; i++) {
+            struct line *ln = pq->d[i];
+            uint64_t age = now > ln->close_time ? now - ln->close_time : 0;
+            __uint128_t score = (__uint128_t)age * ln->ipc;
+
+            if (!force && !ssd_bg_line_ok(ssd, ln)) {
+                continue;
+            }
+            if (ln->vpc && best &&
+                score * best->vpc <= best_score * ln->vpc) {
+                continue;
+            }
+            best = ln;
+            best_score = score;
+        }
+        if (best) {
+            pqueue_remove(pq, best);
+        }
+        return best;
+    }
+    if (!strcmp(ssd->policy->name, "d-choice")) {
+        size_t n = pq->size > 1 ? pq->size - 1 : 0;
+
+        for (int s = 0; s < 4 && n > 0; s++) {
+            struct line *ln = pq->d[1 + eng_gc_rand(ssd) % n];
+
+            if (!best || ln->vpc < best->vpc) {
+                best = ln;
+            }
+        }
+        if (!best || (!force && !ssd_bg_line_ok(ssd, best))) {
+            return NULL;
+        }
+        pqueue_remove(pq, best);
+        return best;
+    }
+    best = pqueue_peek(pq);
+    if (!best || (!force && !ssd_bg_line_ok(ssd, best))) {
+        return NULL;
+    }
+    pqueue_pop(pq);
+    return best;
+}
+
+static int eng_do_gc_line(struct ssd *ssd, bool force)
+{
+    struct ssdparams *spp = &ssd->sp;
+    struct line *victim = eng_select_victim_line(ssd, force);
+    uint64_t pass_ns = ssd->gc_pass_ns ? ssd->gc_pass_ns : ssd->model_now_ns;
+    uint64_t copy_end = pass_ns;
+
+    if (!victim) {
+        return -1;
+    }
+    ftl_note_victim(ssd, (uint64_t)victim->id);
+
+    for (int ch = 0; ch < spp->nchs && victim->vpc > 0; ch++) {
+        for (int lun = 0; lun < spp->luns_per_ch; lun++) {
+            for (int pl = 0; pl < spp->pls_per_lun; pl++) {
+                struct nand_block *blk =
+                    &ssd->ch[ch].lun[lun].pl[pl].blk[victim->id];
+
+                for (int pg = 0; pg < spp->pgs_per_blk; pg++) {
+                    struct ppa old_ppa;
+                    struct ppa new_ppa;
+                    uint64_t pgidx;
+                    uint64_t lpn;
+                    uint64_t rd_done = pass_ns;
+                    uint64_t wr_done = pass_ns;
+
+                    if (blk->pg[pg].status != PG_VALID) {
+                        continue;
+                    }
+                    old_ppa.ppa = 0;
+                    old_ppa.g.ch = ch;
+                    old_ppa.g.lun = lun;
+                    old_ppa.g.pl = pl;
+                    old_ppa.g.blk = victim->id;
+                    old_ppa.g.pg = pg;
+                    pgidx = ppa2pgidx(ssd, &old_ppa);
+                    lpn = eng_rmap_get(ssd, pgidx);
+
+                    if (spp->enable_gc_delay) {
+                        eng_media_op(ssd, &old_ppa, NAND_MEDIA_READ, GC_IO,
+                                     pass_ns, &rd_done);
+                    }
+                    eng_mark_page_invalid(ssd, &old_ppa);
+                    eng_rmap_set(ssd, pgidx, INVALID_LPN);
+
+                    if (!ssd->wp.curline) {
+                        return -1;
+                    }
+                    new_ppa = eng_cur_ppa(&ssd->wp);
+                    eng_map_set(ssd, lpn, new_ppa);
+                    eng_rmap_set(ssd, ppa2pgidx(ssd, &new_ppa), lpn);
+                    eng_mark_page_valid(ssd, &new_ppa);
+                    eng_advance_wp(ssd);
+
+                    if (spp->enable_gc_delay) {
+                        uint64_t pstart = spp->gc_erase_order ? rd_done :
+                                                                pass_ns;
+
+                        eng_media_op(ssd, &new_ppa, NAND_MEDIA_PROGRAM, GC_IO,
+                                     pstart, &wr_done);
+                        if (wr_done > copy_end) {
+                            copy_end = wr_done;
+                        }
+                    }
+                    ssd->gc_write_pages++;
+                }
+            }
+        }
+    }
+
+    for (int ch = 0; ch < spp->nchs; ch++) {
+        for (int lun = 0; lun < spp->luns_per_ch; lun++) {
+            struct ppa eppa;
+
+            eppa.ppa = 0;
+            eppa.g.ch = ch;
+            eppa.g.lun = lun;
+            eppa.g.blk = victim->id;
+            eng_erase_block_state(ssd, ch, lun, victim->id);
+            if (spp->enable_gc_delay) {
+                uint64_t estart = spp->gc_erase_order ? copy_end : pass_ns;
+
+                eng_media_op(ssd, &eppa, NAND_MEDIA_ERASE, GC_IO, estart,
+                             NULL);
+            }
+        }
+    }
+    victim->ipc = 0;
+    victim->vpc = 0;
+    victim->pos = 0;
+    QTAILQ_INSERT_TAIL(&ssd->lm.free_line_list, victim, entry);
+    ssd->lm.free_line_cnt++;
+    return 0;
+}
+
+static FemuReclaimUnit *eng_fdp_take_ru(struct ssd *ssd, uint16_t rgid,
+                                        FemuRuHandle *ruh)
+{
+    struct ru_mgmt *rm = ssd->rg[rgid].ru_mgmt;
+    FemuReclaimUnit *ru = QTAILQ_FIRST(&rm->free_ru_list);
+
+    if (!ru) {
+        return NULL;
+    }
+    QTAILQ_REMOVE(&rm->free_ru_list, ru, entry);
+    rm->free_ru_cnt--;
+    ru->ruh = ruh;
+    ru->write_line = 0;
+    ru->prog_bytes = 0;
+    ssd_wp_reset(ru->ssd_wptr, ru->lines[0]);
+    return ru;
+}
+
+static struct ppa eng_fdp_cur_ppa(struct ssd *ssd, uint16_t rgid,
+                                  uint16_t ruhid, bool for_gc)
+{
+    FemuRuHandle *ruh = &ssd->ruhs[ruhid];
+    FemuReclaimUnit **slot = for_gc ? &ruh->gc_rus[rgid] : &ruh->rus[rgid];
+    FemuReclaimUnit *ru = *slot;
+    struct ppa ppa;
+
+    if (!ru) {
+        ru = eng_fdp_take_ru(ssd, rgid, ruh);
+        *slot = ru;
+        if (!ru) {
+            ppa.ppa = INVALID_PPA;
+            return ppa;
+        }
+    }
+    return eng_cur_ppa(ru->ssd_wptr);
+}
+
+static void eng_fdp_advance_wp(struct ssd *ssd, uint16_t rgid,
+                               uint16_t ruhid, bool for_gc)
+{
+    struct ssdparams *spp = &ssd->sp;
+    FemuRuHandle *ruh = &ssd->ruhs[ruhid];
+    FemuReclaimUnit **slot = for_gc ? &ruh->gc_rus[rgid] : &ruh->rus[rgid];
+    FemuReclaimUnit *ru = *slot;
+
+    if (!ru) {
+        return;
+    }
+    if (ssd_wp_step_raw(spp, ru->ssd_wptr, spp->pgs_per_blk)) {
+        ru->write_line++;
+        if (ru->write_line < ru->n_lines) {
+            ssd_wp_reset(ru->ssd_wptr, ru->lines[ru->write_line]);
+        } else {
+            struct ru_mgmt *rm = ssd->rg[rgid].ru_mgmt;
+
+            ru->close_seq = ++ssd->ru_close_seq;
+            if (ru->vpc == ru->npages) {
+                QTAILQ_INSERT_TAIL(&rm->full_ru_list, ru, entry);
+            } else {
+                pqueue_insert(rm->victim_ru_pq, ru);
+            }
+            *slot = eng_fdp_take_ru(ssd, rgid, ruh);
+        }
+    }
+}
+
+static int eng_do_gc_fdp(struct ssd *ssd, uint16_t rgid, bool force)
+{
+    struct ssdparams *spp = &ssd->sp;
+    FemuReclaimGroup *rg = &ssd->rg[rgid];
+    struct ru_mgmt *rm = rg->ru_mgmt;
+    FemuReclaimUnit *victim = pqueue_peek(rm->victim_ru_pq);
+    uint64_t pass_ns = ssd->gc_pass_ns ? ssd->gc_pass_ns : ssd->model_now_ns;
+    uint64_t copy_end = pass_ns;
+    uint16_t dst_ruhid;
+
+    if (!victim) {
+        return -1;
+    }
+    if (!force && !ssd_bg_share_ok(ssd, victim->ipc, victim->npages)) {
+        return -1;
+    }
+    pqueue_pop(rm->victim_ru_pq);
+    ftl_note_victim(ssd, (uint64_t)victim->ruidx);
+    dst_ruhid = victim->ruh ? victim->ruh->ruhid : (uint16_t)(ssd->nruhs - 1);
+
+    for (int li = 0; li < victim->n_lines && victim->vpc > 0; li++) {
+        int blk_id = victim->lines[li]->id;
+
+        for (int ch = rg->ch0; ch < rg->ch0 + rg->nch; ch++) {
+            for (int lun = rg->lun0; lun < rg->lun0 + rg->nlun; lun++) {
+                for (int pl = 0; pl < spp->pls_per_lun; pl++) {
+                    struct nand_block *blk =
+                        &ssd->ch[ch].lun[lun].pl[pl].blk[blk_id];
+
+                    for (int pg = 0; pg < spp->pgs_per_blk; pg++) {
+                        struct ppa old_ppa;
+                        struct ppa new_ppa;
+                        uint64_t pgidx;
+                        uint64_t lpn;
+                        uint64_t rd_done = pass_ns;
+                        uint64_t wr_done = pass_ns;
+
+                        if (blk->pg[pg].status != PG_VALID) {
+                            continue;
+                        }
+                        old_ppa.ppa = 0;
+                        old_ppa.g.ch = ch;
+                        old_ppa.g.lun = lun;
+                        old_ppa.g.pl = pl;
+                        old_ppa.g.blk = blk_id;
+                        old_ppa.g.pg = pg;
+                        pgidx = ppa2pgidx(ssd, &old_ppa);
+                        lpn = eng_rmap_get(ssd, pgidx);
+
+                        if (spp->enable_gc_delay) {
+                            eng_media_op(ssd, &old_ppa, NAND_MEDIA_READ,
+                                         GC_IO, pass_ns, &rd_done);
+                        }
+                        eng_mark_page_invalid(ssd, &old_ppa);
+                        eng_rmap_set(ssd, pgidx, INVALID_LPN);
+
+                        new_ppa = eng_fdp_cur_ppa(ssd, rgid, dst_ruhid, true);
+                        if (!mapped_ppa(&new_ppa)) {
+                            return -1;
+                        }
+                        eng_map_set(ssd, lpn, new_ppa);
+                        eng_rmap_set(ssd, ppa2pgidx(ssd, &new_ppa), lpn);
+                        eng_mark_page_valid(ssd, &new_ppa);
+                        eng_fdp_advance_wp(ssd, rgid, dst_ruhid, true);
+
+                        if (spp->enable_gc_delay) {
+                            uint64_t ps = spp->gc_erase_order ? rd_done :
+                                                                pass_ns;
+
+                            eng_media_op(ssd, &new_ppa, NAND_MEDIA_PROGRAM,
+                                         GC_IO, ps, &wr_done);
+                            if (wr_done > copy_end) {
+                                copy_end = wr_done;
+                            }
+                        }
+                        ssd->gc_write_pages++;
+                    }
+                }
+            }
+        }
+    }
+
+    for (int li = 0; li < victim->n_lines; li++) {
+        int blk_id = victim->lines[li]->id;
+
+        for (int ch = rg->ch0; ch < rg->ch0 + rg->nch; ch++) {
+            for (int lun = rg->lun0; lun < rg->lun0 + rg->nlun; lun++) {
+                struct ppa eppa;
+
+                eppa.ppa = 0;
+                eppa.g.ch = ch;
+                eppa.g.lun = lun;
+                eppa.g.blk = blk_id;
+                eng_erase_block_state(ssd, ch, lun, blk_id);
+                if (spp->enable_gc_delay) {
+                    uint64_t es = spp->gc_erase_order ? copy_end : pass_ns;
+
+                    eng_media_op(ssd, &eppa, NAND_MEDIA_ERASE, GC_IO, es,
+                                 NULL);
+                }
+            }
+        }
+        victim->lines[li]->ipc = 0;
+        victim->lines[li]->vpc = 0;
+    }
+    victim->ipc = 0;
+    victim->vpc = 0;
+    victim->pos = 0;
+    QTAILQ_INSERT_TAIL(&rm->free_ru_list, victim, entry);
+    rm->free_ru_cnt++;
+    return 0;
+}
+
+static uint64_t eng_program_one_lpn(struct ssd *ssd, uint64_t lpn,
+                                    uint16_t rgid, uint16_t ruhid,
+                                    uint64_t stime, bool *ok)
+{
+    struct ppa old_ppa = eng_map_get(ssd, lpn);
+    struct ppa new_ppa;
+    uint64_t map_lat = (uint64_t)ssd->sp.l2p_dram_ns;
+    uint64_t prog_lat;
+
+    if (ssd->fdp_enabled) {
+        uint64_t guard = 0;
+
+        while (fdp_rg_short(ssd, rgid)) {
+            ssd->gc_pass_ns = stime;
+            if (eng_do_gc_fdp(ssd, rgid, true) != 0) {
+                ssd->gc_pass_ns = 0;
+                break;
+            }
+            ssd->gc_pass_ns = 0;
+            if (++guard > ssd->rg[rgid].ru_mgmt->tt_rus + 2) {
+                break;
+            }
+        }
+    } else {
+        int guard = 0;
+
+        while (should_gc_high(ssd)) {
+            ssd->gc_pass_ns = stime;
+            if (eng_do_gc_line(ssd, true) != 0) {
+                ssd->gc_pass_ns = 0;
+                break;
+            }
+            ssd->gc_pass_ns = 0;
+            if (++guard > ssd->lm.tt_lines + 2) {
+                break;
+            }
+        }
+    }
+
+    if (mapped_ppa(&old_ppa)) {
+        eng_mark_page_invalid(ssd, &old_ppa);
+        eng_rmap_set(ssd, ppa2pgidx(ssd, &old_ppa), INVALID_LPN);
+    }
+
+    if (ssd->fdp_enabled) {
+        new_ppa = eng_fdp_cur_ppa(ssd, rgid, ruhid, false);
+    } else {
+        if (!ssd->wp.curline) {
+            *ok = false;
+            return 0;
+        }
+        new_ppa = eng_cur_ppa(&ssd->wp);
+    }
+    if (!mapped_ppa(&new_ppa)) {
+        *ok = false;
+        return 0;
+    }
+
+    eng_map_set(ssd, lpn, new_ppa);
+    eng_rmap_set(ssd, ppa2pgidx(ssd, &new_ppa), lpn);
+    eng_mark_page_valid(ssd, &new_ppa);
+    if (ssd->fdp_enabled) {
+        eng_fdp_advance_wp(ssd, rgid, ruhid, false);
+    } else {
+        eng_advance_wp(ssd);
+    }
+    ssd->nand_write_pages++;
+    prog_lat = eng_media_op(ssd, &new_ppa, NAND_MEDIA_PROGRAM, USER_IO,
+                            stime, NULL);
+    *ok = true;
+    return prog_lat > map_lat ? prog_lat : map_lat;
+}
+
+static struct buffer_entry *eng_wb_find(struct ssd *ssd, uint64_t lpn)
+{
+    struct buffer_entry *e;
+
+    QTAILQ_FOREACH(e, &ssd->write_buffer, b_entry) {
+        if (e->lpn == lpn) {
+            return e;
+        }
+    }
+    return NULL;
+}
+
+static uint64_t eng_wb_destage(struct ssd *ssd, int budget, uint64_t stime)
+{
+    uint64_t maxlat = 0;
+    int moved = 0;
+
+    while (!QTAILQ_EMPTY(&ssd->write_buffer) &&
+           (budget <= 0 || moved < budget)) {
+        struct buffer_entry *e = QTAILQ_FIRST(&ssd->write_buffer);
+        bool ok = false;
+        uint64_t lat;
+
+        lat = eng_program_one_lpn(ssd, e->lpn, e->rgid, e->ruhid, stime, &ok);
+        if (!ok) {
+            break;
+        }
+        if (lat > maxlat) {
+            maxlat = lat;
+        }
+        QTAILQ_REMOVE(&ssd->write_buffer, e, b_entry);
+        ssd->write_buffer_cnt--;
+        free(e->undo);
+        free(e);
+        moved++;
+    }
+    return maxlat;
+}
+
+static void eng_run_bg_gc(struct ssd *ssd)
+{
+    if (ssd->fdp_enabled) {
+        for (uint16_t g = 0; g < (uint16_t)ssd->nrg; g++) {
+            if (ssd->rg[g].ru_mgmt->free_ru_cnt <=
+                ssd->rg[g].ru_mgmt->gc_thres_rus) {
+                ssd->gc_pass_ns = ssd->model_now_ns;
+                eng_do_gc_fdp(ssd, g, false);
+                ssd->gc_pass_ns = 0;
+            }
+        }
+    } else if (should_gc(ssd)) {
+        ssd->gc_pass_ns = ssd->model_now_ns;
+        eng_do_gc_line(ssd, false);
+        ssd->gc_pass_ns = 0;
+    }
+}
+
+static bool eng_init_fdp(struct ssd *ssd, const FemuBlockConfig *cfg)
+{
+    struct ssdparams *spp = &ssd->sp;
+    uint16_t nrg = cfg->fdp_nrg ? cfg->fdp_nrg : 1;
+    uint16_t nruhs = cfg->fdp_nruhs ? cfg->fdp_nruhs : 4;
+    int lpr = cfg->fdp_lines_per_ru > 0 ? cfg->fdp_lines_per_ru : 1;
+    int dies = spp->nchs * spp->luns_per_ch;
+
+    if (nrg > (uint16_t)dies || (dies % nrg) != 0 ||
+        (spp->blks_per_pl % lpr) != 0) {
+        return false;
+    }
+    ssd->fdp_enabled = true;
+    ssd->nrg = nrg;
+    ssd->nruhs = nruhs;
+    ssd->rg_dies = dies / nrg;
+    spp->lines_per_ru = lpr;
+
+    if (nrg > 1) {
+        ssd->rg_lines = calloc((size_t)nrg * spp->blks_per_pl,
+                               sizeof(struct line));
+        if (!ssd->rg_lines) {
+            return false;
+        }
+    }
+    ssd->rg = calloc(nrg, sizeof(FemuReclaimGroup));
+    ssd->ruhs = calloc(nruhs, sizeof(FemuRuHandle));
+    if (!ssd->rg || !ssd->ruhs) {
+        return false;
+    }
+
+    for (uint16_t g = 0; g < nrg; g++) {
+        FemuReclaimGroup *rg = &ssd->rg[g];
+        struct ru_mgmt *rm = calloc(1, sizeof(*rm));
+        int tt_nru = spp->blks_per_pl / lpr;
+        int d0 = g * ssd->rg_dies;
+
+        if (!rm) {
+            return false;
+        }
+        rg->rgidx = g;
+        rg->ru_mgmt = rm;
+        rg->tt_nru = tt_nru;
+        if (spp->nchs >= nrg && (spp->nchs % nrg) == 0) {
+            rg->ch0 = g * (spp->nchs / nrg);
+            rg->nch = spp->nchs / nrg;
+            rg->lun0 = 0;
+            rg->nlun = spp->luns_per_ch;
+        } else {
+            rg->ch0 = d0 / spp->luns_per_ch;
+            rg->nch = 1;
+            rg->lun0 = d0 % spp->luns_per_ch;
+            rg->nlun = ssd->rg_dies;
+        }
+        QTAILQ_INIT(&rm->free_ru_list);
+        QTAILQ_INIT(&rm->full_ru_list);
+        rm->tt_rus = (uint64_t)tt_nru;
+        rm->free_ru_cnt = 0;
+        rm->gc_thres_pcent = spp->gc_thres_pcent;
+        rm->gc_thres_pcent_high = spp->gc_thres_pcent_high;
+        rm->gc_thres_rus = (uint64_t)((1.0 - spp->gc_thres_pcent) * tt_nru);
+        rm->gc_thres_rus_high =
+            (uint64_t)((1.0 - spp->gc_thres_pcent_high) * tt_nru);
+        if (rm->gc_thres_rus_high < 1) {
+            rm->gc_thres_rus_high = 1;
+        }
+        if (rm->gc_thres_rus <= rm->gc_thres_rus_high) {
+            rm->gc_thres_rus = rm->gc_thres_rus_high + 1;
+        }
+        rm->victim_ru_pq = pqueue_init((size_t)tt_nru + 1, eng_cmp_pri,
+                                       eng_ru_get_pri, eng_ru_set_pri,
+                                       eng_ru_get_pos, eng_ru_set_pos);
+        rg->rus = calloc((size_t)tt_nru, sizeof(FemuReclaimUnit));
+        if (!rm->victim_ru_pq || !rg->rus) {
+            return false;
+        }
+        for (int r = 0; r < tt_nru; r++) {
+            FemuReclaimUnit *ru = &rg->rus[r];
+
+            ru->ruidx = (uint16_t)(g * tt_nru + r);
+            ru->rgidx = g;
+            ru->n_lines = lpr;
+            ru->blk_pgs = spp->pgs_per_blk;
+            ru->npages = lpr * ssd->rg_dies * spp->pls_per_lun *
+                         spp->pgs_per_blk;
+            ru->lines = calloc((size_t)lpr, sizeof(struct line *));
+            ru->ssd_wptr = calloc(1, sizeof(struct write_pointer));
+            if (!ru->lines || !ru->ssd_wptr) {
+                return false;
+            }
+            ru->ssd_wptr->ch0 = rg->ch0;
+            ru->ssd_wptr->nch = rg->nch;
+            ru->ssd_wptr->lun0 = rg->lun0;
+            ru->ssd_wptr->nlun = rg->nlun;
+            for (int li = 0; li < lpr; li++) {
+                int bid = r * lpr + li;
+                struct line *ln = nrg > 1 ?
+                    &ssd->rg_lines[g * spp->blks_per_pl + bid] :
+                    &ssd->lm.lines[bid];
+
+                ln->id = bid;
+                ln->rg = g;
+                ln->my_ru = ru;
+                ru->lines[li] = ln;
+            }
+            QTAILQ_INSERT_TAIL(&rm->free_ru_list, ru, entry);
+            rm->free_ru_cnt++;
+        }
+    }
+
+    for (uint16_t h = 0; h < nruhs; h++) {
+        ssd->ruhs[h].ruhid = h;
+        ssd->ruhs[h].ruh_type = 2; /* NVME_RUHT_PERSISTENTLY_ISOLATED */
+        ssd->ruhs[h].rus = calloc(nrg, sizeof(FemuReclaimUnit *));
+        ssd->ruhs[h].gc_rus = calloc(nrg, sizeof(FemuReclaimUnit *));
+        if (!ssd->ruhs[h].rus || !ssd->ruhs[h].gc_rus) {
+            return false;
+        }
+        for (uint16_t g = 0; g < nrg; g++) {
+            ssd->ruhs[h].rus[g] = eng_fdp_take_ru(ssd, g, &ssd->ruhs[h]);
+            if (!ssd->ruhs[h].rus[g]) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+FemuBlockEngine *ftl_engine_create(const FemuBlockConfig *cfg, char **err_out)
+{
+    static const struct femu_ftl_policy_ops builtin_policies[] = {
+        { .name = "greedy" },
+        { .name = "random" },
+        { .name = "cost-benefit" },
+        { .name = "fifo", .by_close_order = true },
+        { .name = "d-choice" },
+    };
+    FemuBlockConfig def;
+    const FemuBlockConfig *c = cfg;
+    struct ssd *ssd;
+    struct ssdparams *spp;
+    NandMediaConfig mcfg;
+    uint64_t page_bytes;
+
+    if (!c) {
+        femu_block_config_default(&def);
+        c = &def;
+    }
+    if (c->lba_bytes != 512 && c->lba_bytes != 4096) {
+        if (err_out) {
+            *err_out = strdup("lba_bytes must be 512 or 4096");
+        }
+        return NULL;
+    }
+    if (c->nchs <= 0 || c->luns_per_ch <= 0 || c->pls_per_lun <= 0 ||
+        c->pgs_per_blk <= 0 || c->blks_per_pl <= 0 || c->devsz_mb == 0) {
+        if (err_out) {
+            *err_out = strdup("invalid geometry or zero devsz_mb");
+        }
+        return NULL;
+    }
+
+    ssd = calloc(1, sizeof(*ssd));
+    if (!ssd) {
+        return NULL;
+    }
+    ssd->ssdname = strdup("femu-model-bbssd");
+    ssd->explicit_clock = true;
+    ssd->model_now_ns = 0;
+    ssd->sparse_maps = c->sparse_maps;
+    ssd->shared_data_cache = c->shared_data_cache;
+    ssd->lba_shift = c->lba_bytes == 4096 ? 12 : 9;
+    ssd->ns_size_bytes = c->devsz_mb << 20;
+    ssd->payload_mode = c->payload_mode;
+    ssd->dep_mode = c->dep_mode;
+    ssd->wc_on = (c->dep_mode != FEMU_DEP_OFF);
+    ssd->gc_rng = c->gc_seed;
+    if (c->dep_mode == FEMU_DEP_DETAILED &&
+        !femu_dep_ring_init(&ssd->model_dep_ring, 4096)) {
+        ftl_engine_destroy(ssd);
+        return NULL;
+    }
+
+    spp = &ssd->sp;
+    spp->secsz = c->secsz > 0 ? c->secsz : 512;
+    spp->secs_per_pg = c->secs_per_pg > 0 ? c->secs_per_pg : 8;
+    spp->pgs_per_blk = c->pgs_per_blk;
+    spp->blks_per_pl = c->blks_per_pl;
+    spp->pls_per_lun = c->pls_per_lun;
+    spp->luns_per_ch = c->luns_per_ch;
+    spp->nchs = c->nchs;
+    spp->pg_rd_lat = c->pg_rd_lat;
+    spp->pg_wr_lat = c->pg_wr_lat;
+    spp->blk_er_lat = c->blk_er_lat;
+    spp->ch_xfer_lat = c->ch_xfer_lat;
+    spp->cmd_addr_lat = c->cmd_addr_lat;
+    spp->pg_xfer_lat = c->pg_xfer_lat;
+    spp->status_lat = c->status_lat;
+    spp->trim_lat_ns = c->trim_lat_ns;
+    spp->onfi_mode = -1;
+    spp->buffer_size = c->buffer_size;
+    spp->buffer_thres_pcent = c->buffer_thres_pcent / 100.0;
+    spp->iu_pages = c->iu_pages > 1 ? c->iu_pages : 1;
+    spp->l2p_dram_ns = c->l2p_dram_ns;
+    spp->dram_hit_ns = c->dram_hit_ns;
+    spp->fw_gc_page_ns = c->fw_gc_page_ns;
+    spp->enable_gc_delay = c->enable_gc_delay;
+    spp->gc_erase_order = c->gc_erase_order;
+
+    spp->secs_per_blk = spp->secs_per_pg * spp->pgs_per_blk;
+    spp->secs_per_pl = (int64_t)spp->secs_per_blk * spp->blks_per_pl;
+    spp->secs_per_lun = spp->secs_per_pl * spp->pls_per_lun;
+    spp->secs_per_ch = spp->secs_per_lun * spp->luns_per_ch;
+    spp->tt_secs = spp->secs_per_ch * spp->nchs;
+    spp->pgs_per_pl = (int64_t)spp->pgs_per_blk * spp->blks_per_pl;
+    spp->pgs_per_lun = spp->pgs_per_pl * spp->pls_per_lun;
+    spp->pgs_per_ch = spp->pgs_per_lun * spp->luns_per_ch;
+    spp->tt_pgs = spp->pgs_per_ch * spp->nchs;
+    spp->blks_per_lun = spp->blks_per_pl * spp->pls_per_lun;
+    spp->blks_per_ch = spp->blks_per_lun * spp->luns_per_ch;
+    spp->tt_blks = (int64_t)spp->blks_per_ch * spp->nchs;
+    spp->pls_per_ch = spp->pls_per_lun * spp->luns_per_ch;
+    spp->tt_pls = spp->pls_per_ch * spp->nchs;
+    spp->tt_luns = spp->luns_per_ch * spp->nchs;
+    spp->blks_per_line = spp->tt_luns * spp->pls_per_lun;
+    spp->pgs_per_line = spp->blks_per_line * spp->pgs_per_blk;
+    spp->line_data_pgs = spp->pgs_per_line;
+    spp->secs_per_line = spp->pgs_per_line * spp->secs_per_pg;
+    spp->tt_lines = spp->blks_per_pl;
+    spp->gc_thres_pcent = c->gc_thres_pcent / 100.0;
+    spp->gc_thres_lines = (int)((1.0 - spp->gc_thres_pcent) * spp->tt_lines);
+    spp->gc_idle_lines = spp->gc_thres_lines;
+    spp->gc_thres_pcent_high = c->gc_thres_pcent_high / 100.0;
+    spp->gc_thres_lines_high =
+        (int)((1.0 - spp->gc_thres_pcent_high) * spp->tt_lines);
+
+    page_bytes = (uint64_t)spp->secsz * spp->secs_per_pg;
+    if (ssd->ns_size_bytes > (uint64_t)spp->tt_pgs * page_bytes) {
+        if (err_out) {
+            *err_out = strdup("devsz_mb exceeds physical NAND capacity");
+        }
+        ftl_engine_destroy(ssd);
+        return NULL;
+    }
+
+    ssd->policy = &builtin_policies[0];
+    for (size_t i = 0; i < sizeof(builtin_policies) /
+                           sizeof(builtin_policies[0]); i++) {
+        if (c->gc_policy[0] &&
+            !strcmp(c->gc_policy, builtin_policies[i].name)) {
+            ssd->policy = &builtin_policies[i];
+            break;
+        }
+    }
+
+    ssd->ch = calloc((size_t)spp->nchs, sizeof(struct ssd_channel));
+    ssd->pg_states = calloc((size_t)spp->tt_pgs, sizeof(struct nand_page));
+    ssd->maptbl = calloc((size_t)spp->tt_pgs, sizeof(struct ppa));
+    ssd->rmap = calloc((size_t)spp->tt_pgs, sizeof(uint64_t));
+    if (!ssd->ch || !ssd->pg_states || !ssd->maptbl || !ssd->rmap) {
+        if (err_out) {
+            *err_out = strdup("out of memory allocating FTL tables");
+        }
+        ftl_engine_destroy(ssd);
+        return NULL;
+    }
+
+    uint64_t pg_cur = 0;
+    for (int ch = 0; ch < spp->nchs; ch++) {
+        ssd->ch[ch].nluns = spp->luns_per_ch;
+        ssd->ch[ch].lun = calloc((size_t)spp->luns_per_ch,
+                                 sizeof(struct nand_lun));
+        if (!ssd->ch[ch].lun) {
+            ftl_engine_destroy(ssd);
+            return NULL;
+        }
+        for (int lun = 0; lun < spp->luns_per_ch; lun++) {
+            struct nand_lun *l = &ssd->ch[ch].lun[lun];
+
+            l->npls = spp->pls_per_lun;
+            l->pl = calloc((size_t)spp->pls_per_lun,
+                           sizeof(struct nand_plane));
+            if (!l->pl) {
+                ftl_engine_destroy(ssd);
+                return NULL;
+            }
+            for (int pl = 0; pl < spp->pls_per_lun; pl++) {
+                l->pl[pl].nblks = spp->blks_per_pl;
+                l->pl[pl].blk = calloc((size_t)spp->blks_per_pl,
+                                       sizeof(struct nand_block));
+                if (!l->pl[pl].blk) {
+                    ftl_engine_destroy(ssd);
+                    return NULL;
+                }
+                for (int b = 0; b < spp->blks_per_pl; b++) {
+                    l->pl[pl].blk[b].npgs = spp->pgs_per_blk;
+                    l->pl[pl].blk[b].pg = &ssd->pg_states[pg_cur];
+                    pg_cur += (uint64_t)spp->pgs_per_blk;
+                }
+            }
+        }
+    }
+
+    memset(&mcfg, 0, sizeof(mcfg));
+    mcfg.nchs = (uint32_t)spp->nchs;
+    mcfg.luns_per_ch = (uint32_t)spp->luns_per_ch;
+    mcfg.planes_per_lun = (uint32_t)spp->pls_per_lun;
+    mcfg.secs_per_page = (uint32_t)spp->secs_per_pg;
+    mcfg.timing.rd_ns = spp->pg_rd_lat;
+    mcfg.timing.wr_ns = spp->pg_wr_lat;
+    mcfg.timing.er_ns = spp->blk_er_lat;
+    mcfg.timing.cmd_addr_ns = spp->cmd_addr_lat;
+    mcfg.timing.page_xfer_ns = spp->pg_xfer_lat ? spp->pg_xfer_lat :
+                                                  spp->ch_xfer_lat;
+    mcfg.timing.status_ns = spp->status_lat;
+    mcfg.policy.use_flat_timing = true;
+    mcfg.policy.array_contend = NAND_CONTEND_LUN_ONLY;
+    mcfg.policy.channel_mode = (mcfg.timing.cmd_addr_ns ||
+                                mcfg.timing.page_xfer_ns ||
+                                mcfg.timing.status_ns) ?
+                               NAND_CH_STAGED : NAND_CH_OFF;
+    mcfg.timeline = &eng_timeline_ops;
+    mcfg.timeline_opaque = ssd;
+    if (nand_media_try_init(&ssd->media, &mcfg) != 0 ||
+        (ssd->wc_on && nand_media_track(&ssd->media) != 0)) {
+        if (err_out) {
+            *err_out = strdup("failed to initialize NAND media model");
+        }
+        ftl_engine_destroy(ssd);
+        return NULL;
+    }
+
+    ssd->lm.tt_lines = spp->tt_lines;
+    QTAILQ_INIT(&ssd->lm.free_line_list);
+    QTAILQ_INIT(&ssd->lm.full_line_list);
+    ssd->lm.lines = calloc((size_t)spp->tt_lines, sizeof(struct line));
+    ssd->lm.victim_line_pq = pqueue_init(
+        (size_t)spp->tt_lines + 1, eng_cmp_pri,
+        ssd->policy->by_close_order ? eng_line_get_seq : eng_line_get_pri,
+        ssd->policy->by_close_order ? eng_line_set_seq : eng_line_set_pri,
+        eng_line_get_pos, eng_line_set_pos);
+    if (!ssd->lm.lines || !ssd->lm.victim_line_pq) {
+        ftl_engine_destroy(ssd);
+        return NULL;
+    }
+    for (int i = 0; i < spp->tt_lines; i++) {
+        ssd->lm.lines[i].id = i;
+        QTAILQ_INSERT_TAIL(&ssd->lm.free_line_list, &ssd->lm.lines[i], entry);
+        ssd->lm.free_line_cnt++;
+    }
+
+    QTAILQ_INIT(&ssd->write_buffer);
+    if (c->fdp_enabled) {
+        if (!eng_init_fdp(ssd, c)) {
+            if (err_out) {
+                *err_out = strdup("invalid FDP reclaim group geometry");
+            }
+            ftl_engine_destroy(ssd);
+            return NULL;
+        }
+    } else {
+        ssd->wp.curline = eng_take_free_line(ssd);
+        ssd_wp_reset(&ssd->wp, ssd->wp.curline);
+    }
+
+    if (c->payload_mode == FEMU_PAYLOAD_BYTES) {
+        ssd->payload_space = calloc(1, ssd->ns_size_bytes);
+        if (!ssd->payload_space) {
+            if (err_out) {
+                *err_out = strdup("cannot allocate payload byte store");
+            }
+            ftl_engine_destroy(ssd);
+            return NULL;
+        }
+        ssd->payload_owned = true;
+    }
+    return ssd;
+}
+
+void ftl_engine_destroy(FemuBlockEngine *eng)
+{
+    struct ssd *ssd = eng;
+
+    if (!ssd) {
+        return;
+    }
+    while (!QTAILQ_EMPTY(&ssd->write_buffer)) {
+        struct buffer_entry *e = QTAILQ_FIRST(&ssd->write_buffer);
+
+        QTAILQ_REMOVE(&ssd->write_buffer, e, b_entry);
+        free(e->undo);
+        free(e);
+    }
+    if (ssd->fdp_enabled) {
+        for (uint64_t g = 0; ssd->rg && g < ssd->nrg; g++) {
+            FemuReclaimGroup *rg = &ssd->rg[g];
+
+            for (int r = 0; rg->rus && r < rg->tt_nru; r++) {
+                free(rg->rus[r].lines);
+                free(rg->rus[r].ssd_wptr);
+            }
+            free(rg->rus);
+            if (rg->ru_mgmt) {
+                pqueue_free(rg->ru_mgmt->victim_ru_pq);
+                free(rg->ru_mgmt);
+            }
+        }
+        for (uint64_t h = 0; ssd->ruhs && h < ssd->nruhs; h++) {
+            free(ssd->ruhs[h].rus);
+            free(ssd->ruhs[h].gc_rus);
+        }
+        free(ssd->rg);
+        free(ssd->ruhs);
+        free(ssd->rg_lines);
+    }
+    nand_media_destroy(&ssd->media);
+    pqueue_free(ssd->lm.victim_line_pq);
+    free(ssd->lm.lines);
+    if (ssd->ch) {
+        for (int ch = 0; ch < ssd->sp.nchs; ch++) {
+            if (ssd->ch[ch].lun) {
+                for (int lun = 0; lun < ssd->sp.luns_per_ch; lun++) {
+                    if (ssd->ch[ch].lun[lun].pl) {
+                        for (int pl = 0; pl < ssd->sp.pls_per_lun; pl++) {
+                            free(ssd->ch[ch].lun[lun].pl[pl].blk);
+                        }
+                        free(ssd->ch[ch].lun[lun].pl);
+                    }
+                }
+                free(ssd->ch[ch].lun);
+            }
+        }
+        free(ssd->ch);
+    }
+    free(ssd->pg_states);
+    free(ssd->maptbl);
+    free(ssd->rmap);
+    if (ssd->payload_owned) {
+        free(ssd->payload_space);
+    }
+    femu_dep_ring_free(&ssd->model_dep_ring);
+    free(ssd->ssdname);
+    free(ssd);
+}
+
+FtlResult ftl_submit(FemuBlockEngine *eng, const FemuIssue *issue,
+                     const FtlIo *io)
+{
+    struct ssd *ssd = eng;
+    struct ssdparams *spp;
+    FtlResult res;
+    FemuWaitParts best;
+    uint64_t page_bytes;
+    uint64_t byte_off;
+    uint64_t byte_len;
+    uint64_t start_lpn;
+    uint64_t end_lpn;
+    uint64_t maxlat = 0;
+
+    memset(&res, 0, sizeof(res));
+    memset(&best, 0, sizeof(best));
+    if (!ssd || !issue || !io || io->nlb == 0) {
+        res.status = FEMU_MODEL_ERR_INVALID;
+        return res;
+    }
+    ssd->model_now_ns = issue->arrival_ns;
+    spp = &ssd->sp;
+    page_bytes = (uint64_t)spp->secsz * spp->secs_per_pg;
+    byte_off = io->slba << ssd->lba_shift;
+    byte_len = (uint64_t)io->nlb << ssd->lba_shift;
+    if (byte_off > ssd->ns_size_bytes ||
+        byte_len > ssd->ns_size_bytes - byte_off) {
+        res.status = FEMU_MODEL_ERR_LBA_RANGE;
+        res.visible_ns = issue->arrival_ns;
+        res.completion_ns = issue->arrival_ns;
+        res.durable_ns = issue->arrival_ns;
+        return res;
+    }
+    if (io->op == FTL_OP_COMPARE &&
+        ssd->payload_mode == FEMU_PAYLOAD_METADATA_ONLY) {
+        res.status = FEMU_MODEL_ERR_UNSUPPORTED;
+        res.visible_ns = issue->arrival_ns;
+        res.completion_ns = issue->arrival_ns;
+        res.durable_ns = issue->arrival_ns;
+        return res;
+    }
+
+    start_lpn = byte_off / page_bytes;
+    end_lpn = (byte_off + byte_len - 1) / page_bytes;
+
+    if (io->op == FTL_OP_READ || io->op == FTL_OP_COMPARE) {
+        for (uint64_t lpn = start_lpn; lpn <= end_lpn; lpn++) {
+            struct ppa ppa;
+            uint64_t sublat;
+
+            if (ssd->write_buffer_cnt && eng_wb_find(ssd, lpn)) {
+                sublat = spp->dram_hit_ns ? (uint64_t)spp->dram_hit_ns :
+                                            (uint64_t)spp->pg_rd_lat / 16;
+                femu_wait_parts_branch(&maxlat, &best, sublat, NULL);
+                continue;
+            }
+            ppa = eng_map_get(ssd, lpn);
+            if (!mapped_ppa(&ppa)) {
+                if (spp->l2p_dram_ns) {
+                    femu_wait_parts_branch(&maxlat, &best,
+                                           (uint64_t)spp->l2p_dram_ns, NULL);
+                }
+                continue;
+            }
+            sublat = (uint64_t)spp->l2p_dram_ns +
+                     eng_media_op(ssd, &ppa, NAND_MEDIA_READ, USER_IO,
+                                  issue->arrival_ns +
+                                  (uint64_t)spp->l2p_dram_ns, NULL);
+            femu_wait_parts_branch(&maxlat, &best, sublat, &ssd->wc_last);
+        }
+        if (ssd->payload_space) {
+            if (io->op == FTL_OP_READ && io->read_buf) {
+                memcpy(io->read_buf, ssd->payload_space + byte_off,
+                       (size_t)byte_len);
+            } else if (io->op == FTL_OP_COMPARE && io->write_buf) {
+                if (memcmp(ssd->payload_space + byte_off, io->write_buf,
+                           (size_t)byte_len) != 0) {
+                    res.status = FEMU_MODEL_ERR_COMPARE_MISCOMPARE;
+                }
+            }
+        }
+    } else if (io->op == FTL_OP_WRITE || io->op == FTL_OP_WRITE_ZEROES) {
+        bool fua = (io->flags & FTL_IO_F_FUA) != 0;
+        uint16_t rgid = ssd->fdp_enabled ?
+                        (uint16_t)((io->placement_id >> 8) % ssd->nrg) : 0;
+        uint16_t ruhid = ssd->fdp_enabled ?
+                         (uint16_t)((io->placement_id & 0xff) % ssd->nruhs) :
+                         0;
+
+        if (io->op == FTL_OP_WRITE) {
+            ssd->host_write_pages += end_lpn - start_lpn + 1;
+        }
+        if (io->op == FTL_OP_WRITE_ZEROES) {
+            for (uint64_t lpn = start_lpn; lpn <= end_lpn; lpn++) {
+                struct ppa old_ppa = eng_map_get(ssd, lpn);
+                struct buffer_entry *be = eng_wb_find(ssd, lpn);
+
+                if (be) {
+                    QTAILQ_REMOVE(&ssd->write_buffer, be, b_entry);
+                    ssd->write_buffer_cnt--;
+                    free(be->undo);
+                    free(be);
+                }
+                if (mapped_ppa(&old_ppa)) {
+                    eng_mark_page_invalid(ssd, &old_ppa);
+                    eng_map_set(ssd, lpn, (struct ppa) { .ppa = UNMAPPED_PPA });
+                    eng_rmap_set(ssd, ppa2pgidx(ssd, &old_ppa), INVALID_LPN);
+                }
+            }
+            if (ssd->payload_space) {
+                memset(ssd->payload_space + byte_off, 0, (size_t)byte_len);
+            }
+        } else if (spp->buffer_size > 0 && !fua) {
+            int watermark = (int)(spp->buffer_size * spp->buffer_thres_pcent);
+            int batch = spp->buffer_size - watermark;
+            uint64_t hit_lat = spp->dram_hit_ns ?
+                               (uint64_t)spp->dram_hit_ns :
+                               (uint64_t)spp->pg_rd_lat / 16;
+
+            if (watermark < 1) {
+                watermark = 1;
+            }
+            if (batch < 1) {
+                batch = 1;
+            }
+            for (uint64_t lpn = start_lpn; lpn <= end_lpn; lpn++) {
+                struct buffer_entry *be = eng_wb_find(ssd, lpn);
+
+                if (!be && ssd->write_buffer_cnt >= watermark) {
+                    FemuWaitParts bp;
+                    uint64_t dlat = eng_wb_destage(ssd, batch,
+                                                   issue->arrival_ns);
+
+                    memset(&bp, 0, sizeof(bp));
+                    bp.ns[FEMU_WAIT_BUFFER] = dlat;
+                    femu_wait_parts_branch(&maxlat, &best, dlat, &bp);
+                    if (ssd->write_buffer_cnt >= watermark) {
+                        res.status = FEMU_MODEL_ERR_CAP_EXCEEDED;
+                        break;
+                    }
+                }
+                if (!be) {
+                    be = calloc(1, sizeof(*be));
+                    if (!be) {
+                        res.status = FEMU_MODEL_ERR_CAP_EXCEEDED;
+                        break;
+                    }
+                    be->lpn = lpn;
+                    be->rgid = rgid;
+                    be->ruhid = ruhid;
+                    if (ssd->payload_space) {
+                        be->undo = malloc((size_t)page_bytes);
+                        if (be->undo) {
+                            memcpy(be->undo,
+                                   ssd->payload_space + lpn * page_bytes,
+                                   (size_t)page_bytes);
+                        }
+                    }
+                    QTAILQ_INSERT_TAIL(&ssd->write_buffer, be, b_entry);
+                    ssd->write_buffer_cnt++;
+                }
+            }
+            if (res.status == FEMU_MODEL_OK && ssd->payload_space &&
+                io->write_buf) {
+                memcpy(ssd->payload_space + byte_off, io->write_buf,
+                       (size_t)byte_len);
+            }
+            femu_wait_parts_branch(&maxlat, &best, hit_lat, NULL);
+        } else {
+            for (uint64_t lpn = start_lpn; lpn <= end_lpn; lpn++) {
+                struct buffer_entry *be = eng_wb_find(ssd, lpn);
+                bool ok = false;
+                uint64_t sublat;
+
+                if (be) {
+                    QTAILQ_REMOVE(&ssd->write_buffer, be, b_entry);
+                    ssd->write_buffer_cnt--;
+                    free(be->undo);
+                    free(be);
+                }
+                sublat = eng_program_one_lpn(ssd, lpn, rgid, ruhid,
+                                             issue->arrival_ns, &ok);
+                if (!ok) {
+                    res.status = FEMU_MODEL_ERR_CAP_EXCEEDED;
+                    break;
+                }
+                femu_wait_parts_branch(&maxlat, &best, sublat, &ssd->wc_last);
+            }
+            if (res.status == FEMU_MODEL_OK && ssd->payload_space &&
+                io->write_buf) {
+                memcpy(ssd->payload_space + byte_off, io->write_buf,
+                       (size_t)byte_len);
+            }
+        }
+    }
+
+    if (res.status == FEMU_MODEL_OK) {
+        eng_run_bg_gc(ssd);
+    }
+
+    res.latency_ns = maxlat;
+    res.visible_ns = issue->arrival_ns + maxlat;
+    res.completion_ns = issue->arrival_ns + maxlat;
+    res.durable_ns = (io->op == FTL_OP_WRITE && spp->buffer_size > 0 &&
+                      !(io->flags & FTL_IO_F_FUA)) ?
+                     UINT64_MAX : issue->arrival_ns + maxlat;
+    if (ssd->wc_on && res.status == FEMU_MODEL_OK) {
+        femu_wait_parts_finalize(&best, maxlat, issue, ssd->dep_mode,
+                                 ssd->dep_mode == FEMU_DEP_DETAILED ?
+                                 &ssd->model_dep_ring : NULL);
+        res.causes = best;
+        res.causes_valid = true;
+    }
+    return res;
+}
+
+FtlResult ftl_discard(FemuBlockEngine *eng, const FemuIssue *issue,
+                      uint32_t nsid, const FtlDiscardRange *ranges,
+                      uint32_t nr_ranges)
+{
+    struct ssd *ssd = eng;
+    FtlResult res;
+    uint64_t page_bytes;
+    uint64_t lat = 0;
+
+    (void)nsid;
+    memset(&res, 0, sizeof(res));
+    if (!ssd || !issue || (nr_ranges && !ranges)) {
+        res.status = FEMU_MODEL_ERR_INVALID;
+        return res;
+    }
+    ssd->model_now_ns = issue->arrival_ns;
+    page_bytes = (uint64_t)ssd->sp.secsz * ssd->sp.secs_per_pg;
+
+    for (uint32_t i = 0; i < nr_ranges; i++) {
+        uint64_t off = ranges[i].slba << ssd->lba_shift;
+        uint64_t len = (uint64_t)ranges[i].nlb << ssd->lba_shift;
+        uint64_t first;
+        uint64_t past;
+
+        if (!len || off >= ssd->ns_size_bytes) {
+            continue;
+        }
+        if (len > ssd->ns_size_bytes - off) {
+            len = ssd->ns_size_bytes - off;
+        }
+        first = (off + page_bytes - 1) / page_bytes;
+        past = (off + len) / page_bytes;
+        for (uint64_t lpn = first; lpn < past; lpn++) {
+            struct ppa old_ppa = eng_map_get(ssd, lpn);
+            struct buffer_entry *be = eng_wb_find(ssd, lpn);
+
+            if (be) {
+                QTAILQ_REMOVE(&ssd->write_buffer, be, b_entry);
+                ssd->write_buffer_cnt--;
+                free(be->undo);
+                free(be);
+            }
+            if (mapped_ppa(&old_ppa)) {
+                eng_mark_page_invalid(ssd, &old_ppa);
+                eng_map_set(ssd, lpn, (struct ppa) { .ppa = UNMAPPED_PPA });
+                eng_rmap_set(ssd, ppa2pgidx(ssd, &old_ppa), INVALID_LPN);
+            }
+        }
+        if (ssd->payload_space) {
+            memset(ssd->payload_space + off, 0, (size_t)len);
+        }
+        lat += (uint64_t)ssd->sp.trim_lat_ns;
+    }
+
+    eng_run_bg_gc(ssd);
+
+    res.latency_ns = lat;
+    res.visible_ns = issue->arrival_ns + lat;
+    res.completion_ns = issue->arrival_ns + lat;
+    res.durable_ns = issue->arrival_ns + lat;
+    return res;
+}
+
+FtlResult ftl_flush(FemuBlockEngine *eng, const FemuIssue *issue,
+                    uint32_t nsid)
+{
+    struct ssd *ssd = eng;
+    FtlResult res;
+    uint64_t lat;
+
+    (void)nsid;
+    memset(&res, 0, sizeof(res));
+    if (!ssd || !issue) {
+        res.status = FEMU_MODEL_ERR_INVALID;
+        return res;
+    }
+    ssd->model_now_ns = issue->arrival_ns;
+    lat = eng_wb_destage(ssd, 0, issue->arrival_ns);
+    if (ssd->write_buffer_cnt > 0) {
+        res.status = FEMU_MODEL_ERR_CAP_EXCEEDED;
+    }
+    eng_run_bg_gc(ssd);
+
+    res.latency_ns = lat;
+    res.visible_ns = issue->arrival_ns + lat;
+    res.completion_ns = issue->arrival_ns + lat;
+    res.durable_ns = issue->arrival_ns + lat;
+    if (ssd->wc_on && res.status == FEMU_MODEL_OK) {
+        res.causes.ns[FEMU_WAIT_BUFFER] = lat;
+        femu_wait_parts_finalize(&res.causes, lat, issue, ssd->dep_mode,
+                                 ssd->dep_mode == FEMU_DEP_DETAILED ?
+                                 &ssd->model_dep_ring : NULL);
+        res.causes_valid = true;
+    }
+    return res;
+}
+
+void ftl_advance(FemuBlockEngine *eng, uint64_t model_ns)
+{
+    struct ssd *ssd = eng;
+
+    if (!ssd || model_ns < ssd->model_now_ns) {
+        return;
+    }
+    ssd->model_now_ns = model_ns;
+    eng_run_bg_gc(ssd);
+}
+
+bool ftl_power_cut(FemuBlockEngine *eng, uint64_t cut_ns)
+{
+    struct ssd *ssd = eng;
+    uint64_t page_bytes;
+
+    if (!ssd) {
+        return false;
+    }
+    if (cut_ns > ssd->model_now_ns) {
+        ssd->model_now_ns = cut_ns;
+    }
+    page_bytes = (uint64_t)ssd->sp.secsz * ssd->sp.secs_per_pg;
+    while (!QTAILQ_EMPTY(&ssd->write_buffer)) {
+        struct buffer_entry *e = QTAILQ_LAST(&ssd->write_buffer);
+
+        QTAILQ_REMOVE(&ssd->write_buffer, e, b_entry);
+        ssd->write_buffer_cnt--;
+        if (ssd->payload_space && e->undo) {
+            memcpy(ssd->payload_space + e->lpn * page_bytes, e->undo,
+                   (size_t)page_bytes);
+        }
+        free(e->undo);
+        free(e);
+    }
+    return true;
+}
+
+void ftl_engine_stats(FemuBlockEngine *eng, FtlEngineStats *out)
+{
+    struct ssd *ssd = eng;
+
+    if (!ssd || !out) {
+        return;
+    }
+    memset(out, 0, sizeof(*out));
+    out->host_write_pages = ssd->host_write_pages;
+    out->nand_write_pages = ssd->nand_write_pages;
+    out->gc_write_pages = ssd->gc_write_pages;
+    out->total_erases = ssd->total_erases;
+    out->victim_digest = ssd->victim_digest;
+    out->waf_x1000 = ssd->host_write_pages ?
+        (uint32_t)(((ssd->nand_write_pages + ssd->gc_write_pages) * 1000ULL) /
+                   ssd->host_write_pages) : 1000U;
+    out->free_lines = (uint32_t)ssd->lm.free_line_cnt;
+    out->full_lines = (uint32_t)ssd->lm.full_line_cnt;
+    out->victim_lines = ssd->lm.victim_line_pq ?
+                        (uint32_t)pqueue_size(ssd->lm.victim_line_pq) : 0;
+}
+
+typedef struct FtlEngCkptHdr {
+    uint64_t magic;
+    uint32_t version;
+    uint32_t fdp_enabled;
+    uint64_t tt_pgs;
+    uint64_t tt_lines;
+    uint64_t model_now_ns;
+    uint64_t host_write_pages;
+    uint64_t nand_write_pages;
+    uint64_t gc_write_pages;
+    uint64_t total_erases;
+    uint64_t victim_digest;
+    uint64_t gc_rng;
+    uint64_t next_close_seq;
+    int32_t  wp_line_id;
+    int32_t  wp_ch;
+    int32_t  wp_lun;
+    int32_t  wp_pl;
+    int32_t  wp_blk;
+    int32_t  wp_pg;
+} FtlEngCkptHdr;
+
+static bool write_exact(FILE *fp, const void *buf, size_t len)
+{
+    return len == 0 || fwrite(buf, 1, len, fp) == len;
+}
+
+static bool read_exact(FILE *fp, void *buf, size_t len)
+{
+    return len == 0 || fread(buf, 1, len, fp) == len;
+}
+
+bool ftl_engine_save(FemuBlockEngine *eng, const char *path, char **err_out)
+{
+    struct ssd *ssd = eng;
+    FtlEngCkptHdr hdr;
+    FILE *fp;
+
+    if (!ssd || !path || ssd->fdp_enabled) {
+        if (err_out) {
+            *err_out = strdup("invalid engine or unsupported mode for save");
+        }
+        return false;
+    }
+    eng_wb_destage(ssd, 0, ssd->model_now_ns);
+
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.magic = FTL_ENG_CKPT_MAGIC;
+    hdr.version = FTL_ENG_CKPT_VER;
+    hdr.tt_pgs = (uint64_t)ssd->sp.tt_pgs;
+    hdr.tt_lines = (uint64_t)ssd->sp.tt_lines;
+    hdr.model_now_ns = ssd->model_now_ns;
+    hdr.host_write_pages = ssd->host_write_pages;
+    hdr.nand_write_pages = ssd->nand_write_pages;
+    hdr.gc_write_pages = ssd->gc_write_pages;
+    hdr.total_erases = ssd->total_erases;
+    hdr.victim_digest = ssd->victim_digest;
+    hdr.gc_rng = ssd->gc_rng;
+    hdr.next_close_seq = ssd->lm.next_close_seq;
+    hdr.wp_line_id = ssd->wp.curline ? ssd->wp.curline->id : -1;
+    hdr.wp_ch = ssd->wp.ch;
+    hdr.wp_lun = ssd->wp.lun;
+    hdr.wp_pl = ssd->wp.pl;
+    hdr.wp_blk = ssd->wp.blk;
+    hdr.wp_pg = ssd->wp.pg;
+
+    fp = fopen(path, "wb");
+    if (!fp) {
+        if (err_out) {
+            *err_out = strdup("cannot open checkpoint path for write");
+        }
+        return false;
+    }
+    if (!write_exact(fp, &hdr, sizeof(hdr)) ||
+        !write_exact(fp, ssd->maptbl,
+                     (size_t)ssd->sp.tt_pgs * sizeof(struct ppa)) ||
+        !write_exact(fp, ssd->rmap,
+                     (size_t)ssd->sp.tt_pgs * sizeof(uint64_t)) ||
+        !write_exact(fp, ssd->pg_states,
+                     (size_t)ssd->sp.tt_pgs * sizeof(struct nand_page))) {
+        fclose(fp);
+        return false;
+    }
+    for (int i = 0; i < ssd->sp.tt_lines; i++) {
+        const struct line *ln = &ssd->lm.lines[i];
+        int32_t pair[2] = { ln->ipc, ln->vpc };
+        uint64_t times[2] = { ln->close_time, ln->close_seq };
+
+        if (!write_exact(fp, pair, sizeof(pair)) ||
+            !write_exact(fp, times, sizeof(times))) {
+            fclose(fp);
+            return false;
+        }
+    }
+    {
+        uint32_t counts[3] = {
+            (uint32_t)ssd->lm.free_line_cnt,
+            (uint32_t)ssd->lm.full_line_cnt,
+            (uint32_t)pqueue_size(ssd->lm.victim_line_pq),
+        };
+        struct line *ln;
+
+        if (!write_exact(fp, counts, sizeof(counts))) {
+            fclose(fp);
+            return false;
+        }
+        QTAILQ_FOREACH(ln, &ssd->lm.free_line_list, entry) {
+            int32_t id = ln->id;
+
+            if (!write_exact(fp, &id, sizeof(id))) {
+                fclose(fp);
+                return false;
+            }
+        }
+        QTAILQ_FOREACH(ln, &ssd->lm.full_line_list, entry) {
+            int32_t id = ln->id;
+
+            if (!write_exact(fp, &id, sizeof(id))) {
+                fclose(fp);
+                return false;
+            }
+        }
+        for (size_t k = 1; k < ssd->lm.victim_line_pq->size; k++) {
+            const struct line *v = ssd->lm.victim_line_pq->d[k];
+            int32_t id = v->id;
+
+            if (!write_exact(fp, &id, sizeof(id))) {
+                fclose(fp);
+                return false;
+            }
+        }
+    }
+    if (ssd->payload_space &&
+        !write_exact(fp, ssd->payload_space, (size_t)ssd->ns_size_bytes)) {
+        fclose(fp);
+        return false;
+    }
+    fclose(fp);
+    return true;
+}
+
+bool ftl_engine_load(FemuBlockEngine *eng, const char *path, char **err_out)
+{
+    struct ssd *ssd = eng;
+    struct ssdparams *spp;
+    FtlEngCkptHdr hdr;
+    FILE *fp;
+
+    if (!ssd || !path || ssd->fdp_enabled) {
+        return false;
+    }
+    spp = &ssd->sp;
+    fp = fopen(path, "rb");
+    if (!fp) {
+        if (err_out) {
+            *err_out = strdup("cannot open checkpoint path for read");
+        }
+        return false;
+    }
+    if (!read_exact(fp, &hdr, sizeof(hdr)) ||
+        hdr.magic != FTL_ENG_CKPT_MAGIC ||
+        hdr.version != FTL_ENG_CKPT_VER ||
+        hdr.tt_pgs != (uint64_t)spp->tt_pgs ||
+        hdr.tt_lines != (uint64_t)spp->tt_lines) {
+        if (err_out) {
+            *err_out = strdup("checkpoint header mismatch");
+        }
+        fclose(fp);
+        return false;
+    }
+    if (!read_exact(fp, ssd->maptbl,
+                    (size_t)spp->tt_pgs * sizeof(struct ppa)) ||
+        !read_exact(fp, ssd->rmap,
+                    (size_t)spp->tt_pgs * sizeof(uint64_t)) ||
+        !read_exact(fp, ssd->pg_states,
+                    (size_t)spp->tt_pgs * sizeof(struct nand_page))) {
+        fclose(fp);
+        return false;
+    }
+
+    QTAILQ_INIT(&ssd->lm.free_line_list);
+    QTAILQ_INIT(&ssd->lm.full_line_list);
+    ssd->lm.free_line_cnt = 0;
+    ssd->lm.full_line_cnt = 0;
+    while (pqueue_size(ssd->lm.victim_line_pq) > 0) {
+        pqueue_pop(ssd->lm.victim_line_pq);
+    }
+
+    for (int i = 0; i < spp->tt_lines; i++) {
+        struct line *ln = &ssd->lm.lines[i];
+        int32_t pair[2];
+        uint64_t times[2];
+
+        if (!read_exact(fp, pair, sizeof(pair)) ||
+            !read_exact(fp, times, sizeof(times))) {
+            fclose(fp);
+            return false;
+        }
+        ln->ipc = pair[0];
+        ln->vpc = pair[1];
+        ln->close_time = times[0];
+        ln->close_seq = times[1];
+        ln->pos = 0;
+    }
+    {
+        uint32_t counts[3];
+
+        if (!read_exact(fp, counts, sizeof(counts)) ||
+            counts[0] + counts[1] + counts[2] > (uint32_t)spp->tt_lines) {
+            fclose(fp);
+            return false;
+        }
+        for (uint32_t k = 0; k < counts[0]; k++) {
+            int32_t id = -1;
+
+            if (!read_exact(fp, &id, sizeof(id)) ||
+                id < 0 || id >= spp->tt_lines) {
+                fclose(fp);
+                return false;
+            }
+            QTAILQ_INSERT_TAIL(&ssd->lm.free_line_list, &ssd->lm.lines[id],
+                               entry);
+            ssd->lm.free_line_cnt++;
+        }
+        for (uint32_t k = 0; k < counts[1]; k++) {
+            int32_t id = -1;
+
+            if (!read_exact(fp, &id, sizeof(id)) ||
+                id < 0 || id >= spp->tt_lines) {
+                fclose(fp);
+                return false;
+            }
+            QTAILQ_INSERT_TAIL(&ssd->lm.full_line_list, &ssd->lm.lines[id],
+                               entry);
+            ssd->lm.full_line_cnt++;
+        }
+        ssd->lm.victim_line_pq->size = 1 + (size_t)counts[2];
+        for (uint32_t k = 0; k < counts[2]; k++) {
+            int32_t id = -1;
+
+            if (!read_exact(fp, &id, sizeof(id)) ||
+                id < 0 || id >= spp->tt_lines) {
+                ssd->lm.victim_line_pq->size = 1;
+                fclose(fp);
+                return false;
+            }
+            ssd->lm.victim_line_pq->d[k + 1] = &ssd->lm.lines[id];
+            ssd->lm.lines[id].pos = k + 1;
+        }
+    }
+
+    /* Rebuild per-block ipc/vpc/wp and clear transient NAND timelines. */
+    for (int ch = 0; ch < spp->nchs; ch++) {
+        ssd->ch[ch].next_ch_avail_time = 0;
+        for (int lun = 0; lun < spp->luns_per_ch; lun++) {
+            ssd->ch[ch].lun[lun].next_lun_avail_time = 0;
+            for (int pl = 0; pl < spp->pls_per_lun; pl++) {
+                ssd->ch[ch].lun[lun].pl[pl].next_pl_avail_time = 0;
+                for (int b = 0; b < spp->blks_per_pl; b++) {
+                    struct nand_block *blk =
+                        &ssd->ch[ch].lun[lun].pl[pl].blk[b];
+
+                    blk->ipc = 0;
+                    blk->vpc = 0;
+                    blk->wp = 0;
+                    for (int pg = 0; pg < spp->pgs_per_blk; pg++) {
+                        if (blk->pg[pg].status == PG_VALID) {
+                            blk->vpc++;
+                            blk->wp = pg + 1;
+                        } else if (blk->pg[pg].status == PG_INVALID) {
+                            blk->ipc++;
+                            blk->wp = pg + 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (ssd->payload_space &&
+        !read_exact(fp, ssd->payload_space, (size_t)ssd->ns_size_bytes)) {
+        fclose(fp);
+        return false;
+    }
+    fclose(fp);
+
+    ssd->model_now_ns = hdr.model_now_ns;
+    ssd->host_write_pages = hdr.host_write_pages;
+    ssd->nand_write_pages = hdr.nand_write_pages;
+    ssd->gc_write_pages = hdr.gc_write_pages;
+    ssd->total_erases = hdr.total_erases;
+    ssd->victim_digest = hdr.victim_digest;
+    ssd->gc_rng = hdr.gc_rng;
+    ssd->lm.next_close_seq = hdr.next_close_seq;
+    ssd->wp.curline = hdr.wp_line_id >= 0 ?
+                      &ssd->lm.lines[hdr.wp_line_id] : NULL;
+    ssd->wp.ch = hdr.wp_ch;
+    ssd->wp.lun = hdr.wp_lun;
+    ssd->wp.pl = hdr.wp_pl;
+    ssd->wp.blk = hdr.wp_blk;
+    ssd->wp.pg = hdr.wp_pg;
+    return true;
+}

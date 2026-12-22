@@ -651,6 +651,11 @@ own description allows. A message keeps its format directives (`%s`,
 - io_causes is not supported with a femu-subsys (FDP), a CXL link or shared_ftl
 - io_causes needs femu_mode=1 and no namespace_modes
 - io_causes needs io_stages=on
+- io_causes_detail needs io_causes=on
+
+## `io_causes_detail`
+
+- io_causes_detail needs io_causes=on
 
 ## `io_numa_node`
 

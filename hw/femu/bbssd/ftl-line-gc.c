@@ -11,6 +11,7 @@
 #include "qemu/timer.h"
 #include "ftl.h"
 #include "ftl-internal.h"
+#include "ftl-qemu.h"
 #include "ftl-gc-fw-math.h"
 #include "../trace.h"
 
@@ -178,7 +179,7 @@ bool ssd_init_lines(struct ssd *ssd)
         if (ssd->mixed_nand) {
             while (i >= end) {
                 assert(ft <= QLC);
-                end += ssd->n->bb_params.tier_lines[ft++];
+                end += ssd_ctrl(ssd)->bb_params.tier_lines[ft++];
             }
             line->cell = ft - 1;
         }
@@ -554,7 +555,7 @@ bool ssd_rain_init(struct ssd *ssd)
 {
     struct ssdparams *spp = &ssd->sp;
     int dies = spp->tt_luns;
-    int die = ssd->n ? ssd->n->bb_params.failed_die : -1;
+    int die = ssd_ctrl(ssd) ? ssd_ctrl(ssd)->bb_params.failed_die : -1;
 
     ssd_rain_free(ssd);
     if (!spp->rain_parity) {
@@ -611,7 +612,7 @@ static bool ssd_rain_old_data(struct ssd *ssd)
  */
 static void ssd_rain_loss_mark(struct ssd *ssd, uint64_t lpn)
 {
-    NvmeNamespace *ns = ssd->ns;
+    NvmeNamespace *ns = ssd_ns(ssd);
     uint64_t page = (uint64_t)ssd->sp.secsz * ssd->sp.secs_per_pg;
     uint8_t shift = ns->id_ns.lbaf[NVME_ID_NS_FLBAS_INDEX(ns->id_ns.flbas)]
                         .lbads;
@@ -735,7 +736,7 @@ bool ssd_rain_loss_due(struct ssd *ssd, int die)
     struct ssdparams *spp = &ssd->sp;
     int t;
 
-    if (!ssd->n->bb_params.rain_loss || !spp->rain_parity || die < 0 ||
+    if (!ssd_ctrl(ssd)->bb_params.rain_loss || !spp->rain_parity || die < 0 ||
         die >= spp->tt_luns) {
         return false;
     }
@@ -800,10 +801,11 @@ bool ssd_rain_fail_ok(struct ssd *ssd, int die, Error **errp)
      * OCP 0016h set, pending or active: another die would make a second
      * lost member in the stripes the offline die is in.
      */
-    if (ssd->n->ocp_inj_set && ssd->n->bb_params.inject_die != die) {
+    if (ssd_ctrl(ssd)->ocp_inj_set &&
+        ssd_ctrl(ssd)->bb_params.inject_die != die) {
         error_setg(errp, "die %d is offline (OCP event 0016h): a failure "
                    "of another die could lose data",
-                   ssd->n->bb_params.inject_die);
+                   ssd_ctrl(ssd)->bb_params.inject_die);
         return false;
     }
     if (ssd_rain_members(spp, spp->rain_nfail) - 1 < 2) {
@@ -876,7 +878,7 @@ bool ssd_rain_fail(struct ssd *ssd, int die, Error **errp)
     spare = ssd_available_spare(ssd);
     s = ssd_rain_members(spp, spp->rain_nfail);
     loss = ssd_rain_old_data(ssd);
-    if (loss && !ssd->n->bb_params.rain_loss) {
+    if (loss && !ssd_ctrl(ssd)->bb_params.rain_loss) {
         error_setg(errp, "lines from before the last failure still hold "
                    "data: a second failure there could lose it");
         return false;
@@ -892,11 +894,11 @@ bool ssd_rain_fail(struct ssd *ssd, int die, Error **errp)
     victim = DIV_ROUND_UP(s - 1, s - 2);
     open = 1 + (spp->hot_cold_sep ? 1 : 0) + (spp->gc_frontier ? 1 : 0);
     lines = ssd_rain_usable_lines(ssd);
-    need = DIV_ROUND_UP(bb_ftl_bytes(ssd->n, ssd->ns), page);
+    need = DIV_ROUND_UP(bb_ftl_bytes(ssd_ctrl(ssd), ssd_ns(ssd)), page);
     ro = spp->gc_thres_lines_high < victim ||
          ssd->lm.free_line_cnt < victim + open || lines < 1 ||
          (uint64_t)lines * rows * (s - 2) < need;
-    if (ro && !ssd->n->bb_params.rain_read_only) {
+    if (ro && !ssd_ctrl(ssd)->bb_params.rain_read_only) {
         error_setg(errp, "without die %d the lines cannot hold the "
                    "namespace and keep room for GC", die);
         return false;
@@ -923,7 +925,7 @@ bool ssd_rain_fail(struct ssd *ssd, int die, Error **errp)
     /* rain_loss: the caller drained the FTL queues for this */
     if (loss) {
         ssd_rain_loss_scan(ssd);
-        femu_lsi_component(ssd->n, ssd->ns);
+        femu_lsi_component(ssd_ctrl(ssd), ssd_ns(ssd));
     }
     /* the reserve takes the admitted writes; it raises bits 3 and 0 */
     if (ro) {
@@ -939,9 +941,9 @@ bool ssd_rain_fail(struct ssd *ssd, int die, Error **errp)
         bits |= NVME_SMART_SPARE;
     }
     ssd_pel_wear(ssd);
-    qatomic_or(&ssd->n->health_pending, bits);
-    qatomic_or(&ssd->n->tel_req, bits);
-    qemu_bh_schedule(ssd->n->aer_bh);
+    qatomic_or(&ssd_ctrl(ssd)->health_pending, bits);
+    qatomic_or(&ssd_ctrl(ssd)->tel_req, bits);
+    qemu_bh_schedule(ssd_ctrl(ssd)->aer_bh);
     /*
      * plm: the failure closed the open lines and starts a rebuild, which
      * DTWIN cannot keep deterministic: a Deterministic Excursion. The
@@ -949,7 +951,7 @@ bool ssd_rain_fail(struct ssd *ssd, int die, Error **errp)
      * excursion: no GC can run there, and reads stay deterministic.
      */
     if (unlikely(ssd->plm)) {
-        femu_plm_excursion(ssd->n);
+        femu_plm_excursion(ssd_ctrl(ssd));
     }
     return true;
 }
@@ -1075,7 +1077,7 @@ static struct write_pointer *ssd_stream_gc_pointer(struct ssd *ssd,
 {
     unsigned i;
 
-    for (i = 0; i < ssd->n->streams_max; i++) {
+    for (i = 0; i < ssd_ctrl(ssd)->streams_max; i++) {
         if (ssd->stream_tags[i] == tag) {
             return &ssd->stream_wp[i];
         }
@@ -1407,7 +1409,7 @@ bool ssd_gc_pass_begin(struct ssd *ssd)
         ssd->gc_check_ns = ssd_now(ssd);
     }
     if (ssd->gc_pass_ns ||
-        (ssd->n && qatomic_read(&ssd->n->test_gc_pass_off))) {
+        (ssd_ctrl(ssd) && qatomic_read(&ssd_ctrl(ssd)->test_gc_pass_off))) {
         return false;
     }
     ssd->gc_pass_ns = ssd->gc_check_ns;
@@ -1453,8 +1455,10 @@ static uint64_t gc_book(struct ssd *ssd, struct ppa *ppa, int cmd,
  */
 void ssd_gc_test_hold(struct ssd *ssd)
 {
-    if (unlikely(ssd->n && qatomic_read(&ssd->n->test_gc_hold_us))) {
-        g_usleep(qatomic_read(&ssd->n->test_gc_hold_us));
+    FemuCtrl *n = ssd_ctrl(ssd);
+
+    if (unlikely(n && qatomic_read(&n->test_gc_hold_us))) {
+        g_usleep(qatomic_read(&n->test_gc_hold_us));
     }
 }
 
@@ -2240,7 +2244,7 @@ static bool ssd_wear_out_line(struct ssd *ssd, struct line *line,
                 /* sample each block that was alive before this erase */
                 if (ssd->erase_fail_ppm && !blk->failed &&
                     blk->erase_cnt <= blk->pe_limit &&
-                    ftl_ppm_hit(ftl_mix64(ftl_mix64(ssd->n->blk_pe_seed ^
+                    ftl_ppm_hit(ftl_mix64(ftl_mix64(ssd_ctrl(ssd)->blk_pe_seed ^
                                                     0x6572617365666c74ULL ^
                                                     blk->uid) ^
                                           blk->erase_cnt),
@@ -2385,7 +2389,7 @@ void ssd_pel_wear(struct ssd *ssd)
     if (ssd->media_ro) {
         bits |= NVME_SMART_MEDIA_READ_ONLY;
     }
-    femu_pel_wear_warning(ssd->n, bits);
+    femu_pel_wear_warning(ssd_ctrl(ssd), bits);
 }
 
 /*
@@ -2431,9 +2435,9 @@ static void ssd_read_only_done(struct ssd *ssd, uint8_t spare)
         bits |= NVME_SMART_SPARE;
     }
     ssd_pel_wear(ssd);
-    qatomic_or(&ssd->n->health_pending, bits);
-    qatomic_or(&ssd->n->tel_req, bits);
-    qemu_bh_schedule(ssd->n->aer_bh);
+    qatomic_or(&ssd_ctrl(ssd)->health_pending, bits);
+    qatomic_or(&ssd_ctrl(ssd)->tel_req, bits);
+    qemu_bh_schedule(ssd_ctrl(ssd)->aer_bh);
 }
 
 void ssd_enter_read_only(struct ssd *ssd)
@@ -2486,9 +2490,9 @@ void ssd_wear_events(struct ssd *ssd, uint8_t spare, uint64_t overworn)
         bits |= NVME_SMART_RELIABILITY;
     }
     if (bits) {
-        qatomic_or(&ssd->n->health_pending, bits);
-        qatomic_or(&ssd->n->tel_req, bits);
-        qemu_bh_schedule(ssd->n->aer_bh);
+        qatomic_or(&ssd_ctrl(ssd)->health_pending, bits);
+        qatomic_or(&ssd_ctrl(ssd)->tel_req, bits);
+        qemu_bh_schedule(ssd_ctrl(ssd)->aer_bh);
     }
 }
 
@@ -2927,7 +2931,7 @@ static int do_gc_pass(struct ssd *ssd, bool force)
         }
         /* plm: a paced victim open in DTWIN makes this an excursion too */
         if (unlikely(ssd->plm_hold)) {
-            femu_plm_excursion(ssd->n);
+            femu_plm_excursion(ssd_ctrl(ssd));
         }
         if (pace_finish(ssd)) {
             return -1;
@@ -2948,7 +2952,7 @@ static int do_gc_pass(struct ssd *ssd, bool force)
     victim_line = ssd_rain_fit_victim(ssd, victim_line);
     trace_femu_gc_victim(victim_line->id, victim_line->vpc, victim_line->ipc);
 
-    if (ssd->n->streams && victim_line->vpc && !ssd->lm.free_line_cnt) {
+    if (ssd_ctrl(ssd)->streams && victim_line->vpc && !ssd->lm.free_line_cnt) {
         pqueue_insert(ssd->lm.victim_line_pq, victim_line);
         return -1;
     }
@@ -2959,7 +2963,7 @@ static int do_gc_pass(struct ssd *ssd, bool force)
      * no write waits. A pass with no victim does no work, so no exit.
      */
     if (force && unlikely(ssd->plm_hold)) {
-        femu_plm_excursion(ssd->n);
+        femu_plm_excursion(ssd_ctrl(ssd));
     }
 
     ftl_debug("GC-ing line:%d,ipc=%d,victim=%zu,full=%d,free=%d\n",
@@ -2984,7 +2988,7 @@ static int do_gc_pass(struct ssd *ssd, bool force)
     }
 
     /* Distinct retired streams may occupy lines that cannot be combined. */
-    if (ssd->n->streams && ssd->lm.free_line_cnt <= free_lines) {
+    if (ssd_ctrl(ssd)->streams && ssd->lm.free_line_cnt <= free_lines) {
         return -1;
     }
     return 0;

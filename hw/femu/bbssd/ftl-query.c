@@ -12,6 +12,7 @@
 #include "qemu/timer.h"
 #include "ftl.h"
 #include "ftl-internal.h"
+#include "ftl-qemu.h"
 #include "../femu-query.h"
 
 static void ssd_query_mark_wp(uint8_t *state, struct write_pointer *wp)
@@ -246,7 +247,7 @@ static void ssd_query_fdp(struct ssd *ssd, FemuQueryNs *q)
 /* the namespace that built @ssd; FDP namespaces of a controller share it */
 uint32_t ssd_owner_nsid(struct ssd *ssd)
 {
-    return ssd->ns ? ssd->ns->id : 0;
+    return ssd_ns(ssd) ? ssd_ns(ssd)->id : 0;
 }
 
 /* the window of blocks from q->offset, in channel, LUN, plane order */

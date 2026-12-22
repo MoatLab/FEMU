@@ -18,6 +18,7 @@
 #include <math.h>
 #include "ftl.h"
 #include "ftl-internal.h"
+#include "ftl-qemu.h"
 #include "ftl-rber-math.h"
 
 /*
@@ -70,13 +71,13 @@ static double rber_lambda(struct ssd *ssd, struct ppa *ppa, uint64_t now,
         double age = (double)ssd_data_age_ns(ssd, from, now) /
                      NANOSECONDS_PER_SECOND;
 
-        const BbCtrlParams *p = &ssd->n->bb_params;
+        const BbCtrlParams *p = &ssd_ctrl(ssd)->bb_params;
 
         if (p->rber_age_temp_k) {
             uint64_t end = now + ssd->age_off;
 
             if (from && end > from) {
-                age *= femu_retention_factor(ssd->n, now, end - from);
+                age *= femu_retention_factor(ssd_ctrl(ssd), now, end - from);
             }
         }
         if (p->rber_age_pe) {
@@ -123,8 +124,8 @@ uint64_t ssd_rber_read(struct ssd *ssd, struct ppa *ppa, const NandLoc *loc,
     uint64_t decode_ns = 0;
     bool limit = false;
     double att = 1.0;
-    int level = ssd->n->rrl && ssd->rrl_read ?
-                qatomic_read(&ssd->n->rrl_level) : NVME_RRL_DEFAULT;
+    int level = ssd_ctrl(ssd)->rrl && ssd->rrl_read ?
+                qatomic_read(&ssd_ctrl(ssd)->rrl_level) : NVME_RRL_DEFAULT;
     uint32_t steps = level >= NVME_RRL_FAST_FAIL ? 0 : spp->rr_steps;
     bool soft_ok = level <= NVME_RRL_DEFAULT && spp->ecc_soft_bits;
 
@@ -204,7 +205,7 @@ uint64_t ssd_rber_read(struct ssd *ssd, struct ppa *ppa, const NandLoc *loc,
     }
     /* Corrected codewords leave the decoder before the next retry. */
     for (uint32_t k = 0; k <= retries; k++) {
-        uint64_t extra = (uint64_t)k * ssd->n->bb_params.rr_depth_ns;
+        uint64_t extra = (uint64_t)k * ssd_ctrl(ssd)->bb_params.rr_depth_ns;
         uint64_t cost = (uint64_t)cws * (spp->ecc_hard_cw_ns + extra);
 
         if (k) {

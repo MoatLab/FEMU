@@ -22,7 +22,7 @@
 #include "qemu/atomic.h"
 #include "qapi/error.h"
 #include "nvme.h"
-#include "bbssd/ftl.h"
+#include "bbssd/ftl-qemu.h"
 
 #define FEMU_WP_DRAIN_MS    1000
 

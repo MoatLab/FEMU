@@ -18,7 +18,7 @@
 #include "./nvme.h"
 #include "trace.h"
 #include "./kvssd/kvssd.h"
-#include "./bbssd/ftl.h"
+#include "./bbssd/ftl-qemu.h"
 #include "./nand/onfi.h"
 #include "./nand/nand-profile.h"
 #include "./femu-props.h"
@@ -2978,6 +2978,10 @@ static bool femu_shared_ftl_check(FemuCtrl *n, Error **errp)
     }
     if (n->io_causes && !n->io_stages) {
         error_setg(errp, "io_causes needs io_stages=on");
+        return false;
+    }
+    if (n->io_causes_detail && !n->io_causes) {
+        error_setg(errp, "io_causes_detail needs io_causes=on");
         return false;
     }
     /* the FTL that follows the causes is bbssd's; ZNS and NoSSD have none */
@@ -6310,11 +6314,12 @@ static void femu_realize_steps(PCIDevice *pci_dev, Error **errp)
     }
     if (n->replay_clock &&
         (n->multipoller_enabled || n->csd_params.pause || n->events_file ||
-         n->cxl_dev || n->subsys || n->namespace_modes ||
+         n->cxl_dev || nvme_ns_shared(n) || n->namespace_modes ||
          (n->femu_mode != FEMU_BBSSD_MODE &&
-          n->femu_mode != FEMU_NOSSD_MODE))) {
-        error_setg(errp, "x-replay-clock needs standalone single-poller "
-                   "BBSSD or NoSSD without events");
+          n->femu_mode != FEMU_NOSSD_MODE &&
+          n->femu_mode != FEMU_ZNSSD_MODE))) {
+        error_setg(errp, "x-replay-clock needs unshared single-poller "
+                   "BBSSD, FDP, ZNS or NoSSD without events");
         return;
     }
     /*
@@ -7034,6 +7039,7 @@ static void nvme_destroy_poller(FemuCtrl *n)
     n->stage_sets = NULL;
     g_clear_pointer(&n->stage_ns_sets, g_free);
     g_clear_pointer(&n->stage_cleared, g_free);
+    femu_dep_ring_free(&n->dep_ring);
     g_free(n->nand_profile_name);
     n->nand_profile_name = NULL;
     g_clear_pointer(&n->nand_profile_data, g_free);
@@ -7253,6 +7259,7 @@ static const Property femu_props[] = {
     DEFINE_PROP_BOOL("hiops_inline", FemuCtrl, hiops_inline, true),
     DEFINE_PROP_BOOL("io_stages", FemuCtrl, io_stages, false),
     DEFINE_PROP_BOOL("io_causes", FemuCtrl, io_causes, false),
+    DEFINE_PROP_BOOL("io_causes_detail", FemuCtrl, io_causes_detail, false),
     DEFINE_PROP_UINT8("max_cqes", FemuCtrl, max_cqes, 0x4),
     DEFINE_PROP_UINT8("max_sqes", FemuCtrl, max_sqes, 0x6),
     DEFINE_PROP_UINT8("stride", FemuCtrl, db_stride, 0),
@@ -7768,7 +7775,7 @@ static FemuCtrl *nvme_subsys_take_storage(FemuCtrl *n)
         }
         ns->ctrl = storage;
         if (ns->ssd) {
-            ns->ssd->n = storage;
+            ssd_set_ctrl(ns->ssd, storage);
             ns->ssd->ssdname = storage->devname;
             ns->ssd->dataplane_started_ptr = &storage->dataplane_started;
         }

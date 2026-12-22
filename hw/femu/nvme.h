@@ -24,6 +24,7 @@
 #include "backend/dram.h"
 #include "inc/rte_ring.h"
 #include "inc/pqueue.h"
+#include "inc/femu-model.h"
 #include "nand/nand.h"
 #include "femu-ext-ops.h"
 
@@ -234,9 +235,12 @@ typedef struct NvmeFdpEventBuffer {
     unsigned int     next;
 } NvmeFdpEventBuffer;
 
+#ifndef FEMU_NVME_RECLAIM_UNIT_DEFINED
+#define FEMU_NVME_RECLAIM_UNIT_DEFINED
 typedef struct NvmeReclaimUnit {
     uint64_t ruamw;
 } NvmeReclaimUnit;
+#endif
 
 typedef struct NvmeRuHandle {
     uint8_t  ruht;
@@ -2005,25 +2009,9 @@ typedef struct FemuStageBand {
 } FemuStageBand;
 
 /*
- * io_causes: what a command waited for on the media, in ns per cause. The
- * order is the tie order: an earlier cause wins an equal sum.
+ * io_causes: FEMU_WAIT_* categories and FemuWaitParts live in
+ * inc/femu-model.h so core storage models share them without nvme.h.
  */
-enum {
-    FEMU_WAIT_ERASE = 0,
-    FEMU_WAIT_GC,
-    FEMU_WAIT_HOST_PROG,
-    FEMU_WAIT_HOST_READ,
-    FEMU_WAIT_OTHER,
-    FEMU_WAIT_ECC,
-    FEMU_WAIT_BUFFER,
-    FEMU_WAIT_MAP,
-    FEMU_WAIT_RETRY,
-    FEMU_WAIT_NCAT,
-};
-
-typedef struct FemuWaitParts {
-    uint64_t ns[FEMU_WAIT_NCAT];
-} FemuWaitParts;
 
 enum { FEMU_STAGE_READ, FEMU_STAGE_WRITE, FEMU_STAGE_CLASSES };
 /* io_causes also has a Flush class; the stage_ns sets do not */
@@ -2033,12 +2021,17 @@ enum { FEMU_STAGE_READ, FEMU_STAGE_WRITE, FEMU_STAGE_CLASSES };
 /*
  * io_causes: the Read or Write commands of a set by total-time bucket.
  * win counts each covered command once, under its largest cause, or
- * under FEMU_WAIT_NCAT (none); ns sums every cause of every covered
- * command. uncovered counts the commands the FTL gave no causes.
+ * under FEMU_WAIT_NCAT (none); ns sums every critical-path cause of
+ * every covered command; overlap_ns sums non-critical parallel branch
+ * waits; residual_ns and model_ns track intrinsic service conservation.
+ * uncovered counts the commands the FTL gave no causes.
  */
 typedef struct FemuCauseTab {
     uint64_t win[FEMU_WAIT_NCAT + 1][FEMU_STAGE_BUCKETS];
     uint64_t ns[FEMU_WAIT_NCAT][FEMU_STAGE_BUCKETS];
+    uint64_t overlap_ns[FEMU_WAIT_NCAT][FEMU_STAGE_BUCKETS];
+    uint64_t residual_ns[FEMU_STAGE_BUCKETS];
+    uint64_t model_ns[FEMU_STAGE_BUCKETS];
     uint64_t uncovered[FEMU_STAGE_BUCKETS];
 } FemuCauseTab;
 
@@ -2199,6 +2192,7 @@ typedef struct NvmeRequest {
      * io_causes: the waits on the path that set the latency, and whether
      * the FTL filled them for this command
      */
+    FemuIssue               issue;
     FemuWaitParts           wait;
     bool                    wait_covered;
     int64_t                 reqlat;
@@ -3902,6 +3896,10 @@ typedef struct FemuCtrl {
     bool            cq_teardown;   /* a reset frees every CQ: no interrupts */
     bool            io_stages;     /* time each I/O command by stage */
     bool            io_causes;     /* name what slow commands waited for */
+    bool            io_causes_detail; /* record per-op FemuDependency ring */
+    FemuDepRing     dep_ring;
+    QemuSpin        dep_ring_lock;
+    uint64_t        next_issue_seq;
     FemuStageSet    *stage_sets;   /* per-poller stage times (1-based) */
     /*
      * stage_ns=on: for each poller, a set per namespace (NSID 1 to
@@ -5166,8 +5164,11 @@ void ssd_check_mapping(struct ssd *ssd, uint64_t *mapped, uint64_t *lost,
 /* reclaim units not held by exactly one list, heap or frontier; 0 is right */
 uint64_t ssd_fdp_check_units(struct ssd *ssd);
 uint64_t ssd_fdp_ns_mapped(struct ssd *ssd, NvmeNamespace *ns);
+#ifndef FEMU_SSD_HYBRID_STATS_DECL
+#define FEMU_SSD_HYBRID_STATS_DECL
 void ssd_hybrid_stats(struct ssd *ssd, uint64_t *switches,
                       uint64_t *full, uint64_t *erases);
+#endif
 uint64_t ssd_max_block_reads(struct ssd *ssd);
 uint64_t ssd_read_reclaims(struct ssd *ssd);
 uint64_t ssd_overworn_blocks(struct ssd *ssd);

@@ -6,7 +6,7 @@
 #include "kvssd.h"
 #include "kv-pack.h"
 #include "../nvme.h"
-#include "../bbssd/ftl.h"
+#include "../bbssd/ftl-qemu.h"
 #include "../bbssd/ftl-internal.h"
 
 /*
@@ -1057,7 +1057,7 @@ static uint16_t kv_program_ppas(FemuKvssdState *s, NvmeRequest *req,
  */
 static bool kv_pack_hold(FemuKvssdState *s)
 {
-    FemuCtrl *n = s->ssd->n;
+    FemuCtrl *n = ssd_ctrl(s->ssd);
 
     return !(n && n->vwc && !n->features.volatile_wc);
 }
@@ -2165,7 +2165,7 @@ static void *kv_idle_worker(void *opaque)
             continue;
         }
         s->gc_deadline = 0;
-        if (!s->ssd->n->dataplane_started) {
+        if (!ssd_ctrl(s->ssd)->dataplane_started) {
             continue;
         }
         /* Give value GC first use of the reserve under space pressure. */
@@ -2941,8 +2941,8 @@ static void kvssd_free_ssd(FemuKvssdState *s)
         }
     }
     /* a rebuild inside realize takes the FTL again */
-    if (ssd->n) {
-        femu_mem_give(&ssd->n->budget, ssd->budget_taken);
+    if (ssd_ctrl(ssd)) {
+        femu_mem_give(&ssd_ctrl(ssd)->budget, ssd->budget_taken);
     }
     ssd_free(ssd);
     g_free(ssd);
@@ -3377,7 +3377,7 @@ static bool kv_selftest_delete_locked(FemuKvssdState *s, const void *key,
  */
 bool kvssd_ftl_selftest(FemuKvssdState *s, Error **errp)
 {
-    FemuCtrl *n = s->ssd ? s->ssd->n : NULL;
+    FemuCtrl *n = s->ssd ? ssd_ctrl(s->ssd) : NULL;
     NvmeRequest req = {};
     uint64_t saved_cap;
     int fails = 0;

@@ -1,0 +1,325 @@
+/*
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ *
+ * Tier-1 public model types shared by FEMU storage engines and runners.
+ * Standard C headers only: no QEMU or GLib headers may be included here.
+ */
+
+#ifndef FEMU_INC_MODEL_H
+#define FEMU_INC_MODEL_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+/*
+ * Wait categories in tie-break priority order: an earlier cause wins ties
+ * and contested sub-intervals along a critical chain.
+ */
+enum {
+    FEMU_WAIT_ERASE = 0,
+    FEMU_WAIT_GC,
+    FEMU_WAIT_HOST_PROG,
+    FEMU_WAIT_HOST_READ,
+    FEMU_WAIT_OTHER,
+    FEMU_WAIT_ECC,
+    FEMU_WAIT_BUFFER,
+    FEMU_WAIT_MAP,
+    FEMU_WAIT_RETRY,
+    FEMU_WAIT_NCAT,
+};
+
+/*
+ * Explicit operation identity and simulated arrival time passed into core
+ * storage models. Core models never read a host wall clock directly.
+ */
+typedef struct FemuIssue {
+    uint64_t id;
+    uint64_t arrival_ns;
+    uint64_t sequence;
+    uint32_t domain_id;
+    uint32_t flags;
+} FemuIssue;
+
+typedef enum FemuDepMode {
+    FEMU_DEP_OFF = 0,
+    FEMU_DEP_AGGREGATE = 1,
+    FEMU_DEP_DETAILED = 2,
+} FemuDepMode;
+
+enum {
+    FEMU_DEP_F_CRITICAL = 1u << 0,
+    FEMU_DEP_F_OVERLAP  = 1u << 1,
+};
+
+typedef struct FemuDependency {
+    uint64_t event_id;
+    uint64_t operation_id;
+    uint64_t predecessor_id;
+    uint64_t begin_ns;
+    uint64_t end_ns;
+    uint32_t resource_id;
+    uint16_t reason;
+    uint16_t flags;
+} FemuDependency;
+
+/*
+ * Per-operation wait attribution:
+ *  - ns[]: critical-path waits on the branch that determined completion
+ *  - overlap_ns[]: waits on parallel branches hidden under the critical path
+ *  - model_ns: total modeled service + wait latency of the operation
+ *  - residual_ns: intrinsic service or unattributed time
+ *                 (model_ns == sum(ns[]) + residual_ns)
+ */
+typedef struct FemuWaitParts {
+    uint64_t ns[FEMU_WAIT_NCAT];
+    uint64_t overlap_ns[FEMU_WAIT_NCAT];
+    uint64_t model_ns;
+    uint64_t residual_ns;
+} FemuWaitParts;
+
+/*
+ * Directed causal span in an operation's execution graph. parent_idx names
+ * the immediate predecessor span in [0, nspans), or -1 for a root span.
+ * reason < FEMU_WAIT_NCAT marks a resource wait; reason == FEMU_WAIT_NCAT
+ * marks intrinsic array or DRAM service time.
+ */
+typedef struct FemuCausalSpan {
+    int32_t  parent_idx;
+    uint16_t reason;
+    uint16_t pad;
+    uint32_t resource_id;
+    uint64_t predecessor_id;
+    uint64_t begin_ns;
+    uint64_t end_ns;
+} FemuCausalSpan;
+
+typedef struct FemuCausalSummary {
+    uint64_t total_ns;
+    uint64_t critical_ns[FEMU_WAIT_NCAT];
+    uint64_t overlap_ns[FEMU_WAIT_NCAT];
+    uint64_t residual_ns;
+    uint32_t primary_reason;
+    uint32_t critical_edges;
+} FemuCausalSummary;
+
+typedef struct FemuDepRing {
+    FemuDependency *entries;
+    uint32_t capacity;
+    uint32_t head;
+    uint32_t count;
+    uint64_t next_event_id;
+} FemuDepRing;
+
+bool femu_dep_ring_init(FemuDepRing *ring, uint32_t capacity);
+void femu_dep_ring_free(FemuDepRing *ring);
+void femu_dep_ring_reset(FemuDepRing *ring);
+uint64_t femu_dep_ring_push(FemuDepRing *ring, const FemuDependency *dep);
+size_t femu_dep_ring_snapshot(const FemuDepRing *ring, FemuDependency *out,
+                              size_t max_out);
+
+void femu_wait_parts_branch(uint64_t *maxlat, FemuWaitParts *best,
+                            uint64_t lat, const FemuWaitParts *parts);
+void femu_wait_parts_finalize(FemuWaitParts *parts, uint64_t model_ns,
+                              const FemuIssue *issue, FemuDepMode mode,
+                              FemuDepRing *ring);
+
+bool femu_causal_solve(const FemuIssue *issue, uint64_t done_ns,
+                       const FemuCausalSpan *spans, size_t nspans,
+                       uint64_t floor_ns, FemuDepMode mode,
+                       FemuDepRing *ring, FemuCausalSummary *out);
+
+#ifndef FEMU_NVME_RECLAIM_UNIT_DEFINED
+#define FEMU_NVME_RECLAIM_UNIT_DEFINED
+typedef struct NvmeReclaimUnit {
+    uint64_t ruamw;
+} NvmeReclaimUnit;
+#endif
+
+typedef enum FemuPayloadMode {
+    FEMU_PAYLOAD_BYTES = 0,
+    FEMU_PAYLOAD_METADATA_ONLY = 1,
+} FemuPayloadMode;
+
+/*
+ * Immutable configuration snapshot for a standalone or embedded BBSSD / FDP
+ * storage model engine (struct ssd / FemuBlockEngine).
+ */
+typedef struct FemuBlockConfig {
+    uint64_t devsz_mb;
+    uint32_t lba_bytes;
+    int32_t  secsz;
+    int32_t  secs_per_pg;
+    int32_t  pgs_per_blk;
+    int32_t  blks_per_pl;
+    int32_t  pls_per_lun;
+    int32_t  luns_per_ch;
+    int32_t  nchs;
+    int32_t  pg_rd_lat;
+    int32_t  pg_wr_lat;
+    int32_t  blk_er_lat;
+    int32_t  ch_xfer_lat;
+    int32_t  cmd_addr_lat;
+    int32_t  pg_xfer_lat;
+    int32_t  status_lat;
+    int32_t  gc_thres_pcent;
+    int32_t  gc_thres_pcent_high;
+    int32_t  buffer_size;
+    int32_t  buffer_thres_pcent;
+    int32_t  iu_pages;
+    int32_t  l2p_dram_ns;
+    int32_t  dram_hit_ns;
+    int32_t  fw_gc_page_ns;
+    int32_t  trim_lat_ns;
+    uint32_t mapping_cache_mb;
+    uint32_t read_cache_mb;
+    uint32_t op_pcent;
+    uint64_t gc_seed;
+    bool     enable_gc_delay;
+    bool     gc_erase_order;
+    bool     sparse_maps;
+    bool     shared_data_cache;
+    bool     fdp_enabled;
+    uint16_t fdp_nrg;
+    uint16_t fdp_nruhs;
+    int32_t  fdp_lines_per_ru;
+    char     gc_policy[32];
+    char     mapping_scheme[32];
+    FemuPayloadMode payload_mode;
+    FemuDepMode     dep_mode;
+} FemuBlockConfig;
+
+typedef enum FtlOp {
+    FTL_OP_READ = 0,
+    FTL_OP_WRITE = 1,
+    FTL_OP_WRITE_ZEROES = 2,
+    FTL_OP_COMPARE = 3,
+} FtlOp;
+
+enum {
+    FTL_IO_F_FUA = 1u << 0,
+};
+
+typedef struct FtlIo {
+    FtlOp       op;
+    uint32_t    nsid;
+    uint64_t    slba;
+    uint32_t    nlb;
+    uint16_t    placement_id;
+    uint16_t    pad;
+    uint32_t    flags;
+    const void *write_buf;
+    void       *read_buf;
+} FtlIo;
+
+typedef struct FtlDiscardRange {
+    uint64_t slba;
+    uint32_t nlb;
+    uint32_t attr;
+} FtlDiscardRange;
+
+enum {
+    FEMU_MODEL_OK = 0x0000,
+    FEMU_MODEL_ERR_INVALID = 0x0002,
+    FEMU_MODEL_ERR_LBA_RANGE = 0x0080,
+    FEMU_MODEL_ERR_CAP_EXCEEDED = 0x0081,
+    FEMU_MODEL_ERR_COMPARE_MISCOMPARE = 0x0285,
+    FEMU_MODEL_ERR_UNSUPPORTED = 0x000b,
+};
+
+typedef struct FtlResult {
+    uint16_t      status;
+    uint16_t      pad[3];
+    uint64_t      visible_ns;
+    uint64_t      completion_ns;
+    uint64_t      durable_ns;
+    uint64_t      latency_ns;
+    FemuWaitParts causes;
+    bool          causes_valid;
+} FtlResult;
+
+typedef struct FtlEngineStats {
+    uint64_t host_write_pages;
+    uint64_t nand_write_pages;
+    uint64_t gc_write_pages;
+    uint64_t total_erases;
+    uint64_t victim_digest;
+    uint32_t waf_x1000;
+    uint32_t free_lines;
+    uint32_t full_lines;
+    uint32_t victim_lines;
+} FtlEngineStats;
+
+typedef struct ssd FemuBlockEngine;
+
+void femu_block_config_default(FemuBlockConfig *cfg);
+FemuBlockEngine *ftl_engine_create(const FemuBlockConfig *cfg, char **err_out);
+void ftl_engine_destroy(FemuBlockEngine *eng);
+FtlResult ftl_submit(FemuBlockEngine *eng, const FemuIssue *issue,
+                     const FtlIo *io);
+FtlResult ftl_discard(FemuBlockEngine *eng, const FemuIssue *issue,
+                      uint32_t nsid, const FtlDiscardRange *ranges,
+                      uint32_t nr_ranges);
+FtlResult ftl_flush(FemuBlockEngine *eng, const FemuIssue *issue,
+                    uint32_t nsid);
+void ftl_advance(FemuBlockEngine *eng, uint64_t model_ns);
+bool ftl_power_cut(FemuBlockEngine *eng, uint64_t cut_ns);
+void ftl_engine_stats(FemuBlockEngine *eng, FtlEngineStats *out);
+bool ftl_engine_save(FemuBlockEngine *eng, const char *path, char **err_out);
+bool ftl_engine_load(FemuBlockEngine *eng, const char *path, char **err_out);
+
+/*
+ * Typed ZNS storage model engine configuration and entry points.
+ */
+typedef struct FemuZnsConfig {
+    uint64_t devsz_mb;
+    uint32_t lba_bytes;
+    uint64_t zone_size_bytes;
+    uint64_t zone_cap_bytes;
+    uint8_t  num_ch;
+    uint8_t  num_lun;
+    uint8_t  num_plane;
+    uint8_t  num_blk;
+    uint8_t  flash_type;
+    int64_t  pg_rd_lat_ns;
+    int64_t  pg_wr_lat_ns;
+    int64_t  blk_er_lat_ns;
+    int64_t  cmd_addr_lat_ns;
+    int64_t  pg_xfer_lat_ns;
+    int64_t  status_lat_ns;
+    bool     page_types;
+} FemuZnsConfig;
+
+typedef enum ZftlOp {
+    ZFTL_OP_READ = 0,
+    ZFTL_OP_WRITE = 1,
+    ZFTL_OP_APPEND = 2,
+    ZFTL_OP_RESET_ZONE = 3,
+    ZFTL_OP_RESET_ALL = 4,
+} ZftlOp;
+
+typedef struct ZftlIo {
+    ZftlOp   op;
+    uint32_t nsid;
+    uint64_t slba;
+    uint32_t nlb;
+    uint32_t flags;
+} ZftlIo;
+
+typedef struct ZftlResult {
+    uint16_t status;
+    uint16_t pad[3];
+    uint64_t appended_slba;
+    uint64_t completion_ns;
+    uint64_t latency_ns;
+} ZftlResult;
+
+typedef struct FemuZnsEngine FemuZnsEngine;
+
+void femu_zns_config_default(FemuZnsConfig *cfg);
+FemuZnsEngine *zftl_engine_create(const FemuZnsConfig *cfg, char **err_out);
+void zftl_engine_destroy(FemuZnsEngine *eng);
+ZftlResult zftl_submit(FemuZnsEngine *eng, const FemuIssue *issue,
+                       const ZftlIo *io);
+
+#endif /* FEMU_INC_MODEL_H */

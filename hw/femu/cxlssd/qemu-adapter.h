@@ -3,7 +3,7 @@
 #define FEMU_CXL_QEMU_ADAPTER_H
 
 #include "qapi/qapi-types-common.h"
-#include "../bbssd/ftl.h"
+#include "../bbssd/ftl-qemu.h"
 #include "cache.h"
 #include "der.h"
 #include "cca.h"

@@ -1,0 +1,573 @@
+/*
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ *
+ * Pure Tier-2 ZNS storage model engine (zftl_engine_* / zftl_submit).
+ * Shares zns-math.h and nand-media.c with QEMU's ZNS mode with zero QEMU
+ * frontend or BQL dependencies.
+ */
+
+#include "qemu/osdep.h"
+#include "../inc/femu-model.h"
+#include "../nand/nand.h"
+#include "../nand/nand-media.h"
+#include "zns-math.h"
+
+#define ZENG_LOGICAL_PG  4096ULL
+#define ZENG_PHYS_PG     16384ULL
+#define ZENG_SPP         (ZENG_PHYS_PG / ZENG_LOGICAL_PG)
+#define ZENG_NUM_WC      3
+#define ZENG_SRAM_WR_NS  1000ULL
+
+typedef struct ZengPpa {
+    uint32_t ch;
+    uint32_t lun;
+    uint32_t pl;
+    uint32_t blk;
+    uint32_t pg;
+    uint8_t  spg;
+    bool     mapped;
+} ZengPpa;
+
+typedef struct ZengWriteCache {
+    uint64_t  zone_idx;
+    uint64_t  cap;
+    uint64_t  used;
+    uint64_t  top;
+    uint64_t *lpns;
+} ZengWriteCache;
+
+struct FemuZnsEngine {
+    FemuZnsConfig  cfg;
+    NandMedia      media;
+    uint64_t       size_bytes;
+    uint64_t       zone_lbas;
+    uint64_t       zone_cap_lbas;
+    uint32_t       num_zones;
+    uint32_t       num_blk;
+    uint64_t       num_page;
+    uint64_t       l2p_sz;
+    ZengPpa       *maptbl;
+    uint64_t      *ch_avail;
+    uint64_t      *lun_avail;
+    uint64_t      *pl_avail;
+    uint32_t      *blk_wp;
+    uint32_t      *blk_erases;
+    uint64_t      *zone_wp_lba;
+    uint64_t      *zone_wp_slot;
+    uint32_t      *zone_wp_plane;
+    uint64_t      *zone_ftl_lbas;
+    ZengWriteCache wc[ZENG_NUM_WC];
+};
+
+static uint64_t *zeng_ch_avail(void *opaque, uint32_t ch)
+{
+    FemuZnsEngine *e = opaque;
+
+    return &e->ch_avail[ch];
+}
+
+static uint64_t *zeng_lun_avail(void *opaque, const NandLoc *loc)
+{
+    FemuZnsEngine *e = opaque;
+
+    return &e->lun_avail[loc->ch * e->cfg.num_lun + loc->lun];
+}
+
+static uint64_t *zeng_plane_avail(void *opaque, const NandLoc *loc)
+{
+    FemuZnsEngine *e = opaque;
+    size_t idx = ((size_t)loc->ch * e->cfg.num_lun + loc->lun) *
+                 e->cfg.num_plane + loc->pl;
+
+    return &e->pl_avail[idx];
+}
+
+static const NandTimelineOps zeng_timeline_ops = {
+    .ch_avail = zeng_ch_avail,
+    .lun_avail = zeng_lun_avail,
+    .plane_avail = zeng_plane_avail,
+};
+
+static uint32_t *zeng_blk_wp_ptr(FemuZnsEngine *e, uint32_t ch, uint32_t lun,
+                                 uint32_t pl, uint32_t blk)
+{
+    size_t idx = (((size_t)ch * e->cfg.num_lun + lun) * e->cfg.num_plane +
+                  pl) * e->num_blk + blk;
+
+    return &e->blk_wp[idx];
+}
+
+void femu_zns_config_default(FemuZnsConfig *cfg)
+{
+    if (!cfg) {
+        return;
+    }
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->devsz_mb = 256;
+    cfg->lba_bytes = 512;
+    cfg->zone_size_bytes = 0;
+    cfg->zone_cap_bytes = 0;
+    cfg->num_ch = 2;
+    cfg->num_lun = 4;
+    cfg->num_plane = 2;
+    cfg->num_blk = 32;
+    cfg->flash_type = QLC;
+    cfg->pg_rd_lat_ns = 85000;
+    cfg->pg_wr_lat_ns = 12196000;
+    cfg->blk_er_lat_ns = QLC_BLOCK_ERASE_LATENCY_NS;
+}
+
+FemuZnsEngine *zftl_engine_create(const FemuZnsConfig *cfg, char **err_out)
+{
+    FemuZnsConfig def;
+    const FemuZnsConfig *c = cfg;
+    FemuZnsEngine *e;
+    NandMediaConfig mcfg;
+    uint32_t num_blk;
+    uint64_t num_page;
+    uint64_t size_bytes;
+    uint64_t zone_bytes;
+    uint64_t cap_bytes;
+    uint64_t wc_max;
+
+    if (!c) {
+        femu_zns_config_default(&def);
+        c = &def;
+    }
+    if ((c->lba_bytes != 512 && c->lba_bytes != 4096) ||
+        !c->num_ch || !c->num_lun || !c->num_plane || !c->devsz_mb) {
+        if (err_out) {
+            *err_out = strdup("invalid ZNS geometry");
+        }
+        return NULL;
+    }
+    num_blk = c->num_blk ? c->num_blk : 32;
+    size_bytes = c->devsz_mb << 20;
+    num_page = size_bytes / ZENG_PHYS_PG /
+               ((uint64_t)c->num_ch * c->num_lun * num_blk);
+    if (num_page < 1) {
+        if (err_out) {
+            *err_out = strdup("ZNS geometry gives zero pages per block");
+        }
+        return NULL;
+    }
+    zone_bytes = c->zone_size_bytes ? c->zone_size_bytes :
+                 ((uint64_t)c->num_ch * c->num_lun * c->num_plane *
+                  num_page * ZENG_PHYS_PG);
+    cap_bytes = c->zone_cap_bytes ? c->zone_cap_bytes : zone_bytes;
+    if (size_bytes < zone_bytes || cap_bytes > zone_bytes) {
+        if (err_out) {
+            *err_out = strdup("devsz_mb smaller than zone_size_bytes");
+        }
+        return NULL;
+    }
+
+    e = calloc(1, sizeof(*e));
+    if (!e) {
+        return NULL;
+    }
+    e->cfg = *c;
+    e->cfg.num_blk = (uint8_t)num_blk;
+    e->cfg.zone_size_bytes = zone_bytes;
+    e->cfg.zone_cap_bytes = cap_bytes;
+    if (!e->cfg.flash_type) {
+        e->cfg.flash_type = QLC;
+    }
+    if (!e->cfg.pg_rd_lat_ns) {
+        e->cfg.pg_rd_lat_ns = e->cfg.flash_type == SLC ? 4000 :
+                              e->cfg.flash_type == TLC ? 32000 : 85000;
+    }
+    if (!e->cfg.pg_wr_lat_ns) {
+        e->cfg.pg_wr_lat_ns = e->cfg.flash_type == SLC ? 75000 :
+                              e->cfg.flash_type == TLC ? 937500 : 12196000;
+    }
+    if (!e->cfg.blk_er_lat_ns) {
+        e->cfg.blk_er_lat_ns = QLC_BLOCK_ERASE_LATENCY_NS;
+    }
+
+    e->size_bytes = size_bytes;
+    e->zone_lbas = zone_bytes / c->lba_bytes;
+    e->zone_cap_lbas = cap_bytes / c->lba_bytes;
+    e->num_zones = (uint32_t)(e->size_bytes / zone_bytes);
+    e->num_blk = num_blk;
+    e->num_page = num_page;
+    e->l2p_sz = e->size_bytes / ZENG_LOGICAL_PG;
+
+    e->maptbl = calloc((size_t)e->l2p_sz, sizeof(ZengPpa));
+    e->ch_avail = calloc(c->num_ch, sizeof(uint64_t));
+    e->lun_avail = calloc((size_t)c->num_ch * c->num_lun, sizeof(uint64_t));
+    e->pl_avail = calloc((size_t)c->num_ch * c->num_lun * c->num_plane,
+                         sizeof(uint64_t));
+    e->blk_wp = calloc((size_t)c->num_ch * c->num_lun * c->num_plane *
+                       e->num_blk, sizeof(uint32_t));
+    e->blk_erases = calloc((size_t)c->num_ch * c->num_lun * c->num_plane *
+                           e->num_blk, sizeof(uint32_t));
+    e->zone_wp_lba = calloc(e->num_zones, sizeof(uint64_t));
+    e->zone_wp_slot = calloc(e->num_zones, sizeof(uint64_t));
+    e->zone_wp_plane = calloc(e->num_zones, sizeof(uint32_t));
+    e->zone_ftl_lbas = calloc(e->num_zones, sizeof(uint64_t));
+    if (!e->maptbl || !e->ch_avail || !e->lun_avail || !e->pl_avail ||
+        !e->blk_wp || !e->blk_erases || !e->zone_wp_lba ||
+        !e->zone_wp_slot || !e->zone_wp_plane || !e->zone_ftl_lbas) {
+        zftl_engine_destroy(e);
+        return NULL;
+    }
+    for (uint32_t z = 0; z < e->num_zones; z++) {
+        e->zone_wp_lba[z] = (uint64_t)z * e->zone_lbas;
+    }
+
+    wc_max = zns_math_zone_wc_cap(ZENG_PHYS_PG, ZENG_LOGICAL_PG,
+                                  e->cfg.flash_type, c->num_plane, c->num_ch,
+                                  c->num_lun);
+    for (int i = 0; i < ZENG_NUM_WC; i++) {
+        e->wc[i].zone_idx = ~(0ULL);
+        e->wc[i].cap = wc_max;
+        e->wc[i].lpns = calloc((size_t)wc_max, sizeof(uint64_t));
+        if (!e->wc[i].lpns) {
+            zftl_engine_destroy(e);
+            return NULL;
+        }
+    }
+
+    memset(&mcfg, 0, sizeof(mcfg));
+    mcfg.nchs = c->num_ch;
+    mcfg.luns_per_ch = c->num_lun;
+    mcfg.planes_per_lun = c->num_plane;
+    mcfg.flash_row = e->cfg.flash_type;
+    for (int p = 0; p < NAND_MEDIA_MAX_PGTYPE; p++) {
+        mcfg.timing.rd_table_ns[e->cfg.flash_type][p] = e->cfg.pg_rd_lat_ns;
+        mcfg.timing.wr_table_ns[e->cfg.flash_type][p] = e->cfg.pg_wr_lat_ns;
+    }
+    mcfg.timing.er_table_ns[e->cfg.flash_type] = e->cfg.blk_er_lat_ns;
+    mcfg.timing.cmd_addr_ns = e->cfg.cmd_addr_lat_ns;
+    mcfg.timing.page_xfer_ns = e->cfg.pg_xfer_lat_ns;
+    mcfg.timing.status_ns = e->cfg.status_lat_ns;
+    mcfg.policy.use_flat_timing = false;
+    mcfg.policy.array_contend = NAND_CONTEND_PLANE_ONLY;
+    mcfg.policy.channel_mode = (mcfg.timing.cmd_addr_ns ||
+                                mcfg.timing.page_xfer_ns ||
+                                mcfg.timing.status_ns) ?
+                               NAND_CH_STAGED : NAND_CH_OFF;
+    mcfg.timeline = &zeng_timeline_ops;
+    mcfg.timeline_opaque = e;
+    if (nand_media_try_init(&e->media, &mcfg) != 0) {
+        zftl_engine_destroy(e);
+        return NULL;
+    }
+    return e;
+}
+
+void zftl_engine_destroy(FemuZnsEngine *eng)
+{
+    if (!eng) {
+        return;
+    }
+    nand_media_destroy(&eng->media);
+    for (int i = 0; i < ZENG_NUM_WC; i++) {
+        free(eng->wc[i].lpns);
+    }
+    free(eng->maptbl);
+    free(eng->ch_avail);
+    free(eng->lun_avail);
+    free(eng->pl_avail);
+    free(eng->blk_wp);
+    free(eng->blk_erases);
+    free(eng->zone_wp_lba);
+    free(eng->zone_wp_slot);
+    free(eng->zone_wp_plane);
+    free(eng->zone_ftl_lbas);
+    free(eng);
+}
+
+static uint64_t zeng_media_op(FemuZnsEngine *e, uint32_t ch, uint32_t lun,
+                              uint32_t pl, uint32_t blk, uint32_t pg,
+                              NandMediaOp op, uint64_t stime)
+{
+    NandLoc loc;
+
+    memset(&loc, 0, sizeof(loc));
+    loc.ch = ch;
+    loc.lun = lun;
+    loc.pl = pl;
+    loc.blk = blk;
+    loc.pg = pg;
+    loc.flash_type = e->cfg.flash_type;
+    loc.page_type = (e->cfg.page_types && op == NAND_MEDIA_READ) ?
+                    (uint8_t)(pg % e->cfg.flash_type) : 0;
+    return nand_media_op(&e->media, &loc, op, stime).latency_ns;
+}
+
+static uint64_t zeng_wc_flush(FemuZnsEngine *e, int wcidx, uint64_t stime)
+{
+    ZengWriteCache *wc = &e->wc[wcidx];
+    uint32_t zone_idx = (uint32_t)wc->zone_idx;
+    uint32_t start_pl = e->zone_wp_plane[zone_idx];
+    uint64_t dies = (uint64_t)e->cfg.num_ch * e->cfg.num_lun;
+    uint64_t stall = 0;
+    uint64_t maxlat = 0;
+    uint64_t i = 0;
+
+    while (i < wc->used) {
+        uint64_t i0 = i;
+        uint32_t p;
+
+        for (p = start_pl; p < e->cfg.num_plane; p++) {
+            uint32_t ch, lun, blk;
+            uint32_t *wp_ptr;
+            uint32_t last_pg = 0;
+            bool prog = false;
+
+            if (i >= wc->used) {
+                break;
+            }
+            zns_math_zone_die(zone_idx, e->zone_wp_slot[zone_idx],
+                              e->cfg.num_ch, e->cfg.num_lun,
+                              e->cfg.num_ch, e->cfg.num_lun,
+                              false, &ch, &lun, &blk);
+            blk = blk % e->num_blk;
+            wp_ptr = zeng_blk_wp_ptr(e, ch, lun, p, blk);
+            for (uint8_t j = 0; j < e->cfg.flash_type && i < wc->used; j++) {
+                if (*wp_ptr >= e->num_page) {
+                    break;
+                }
+                prog = true;
+                last_pg = *wp_ptr;
+                (*wp_ptr)++;
+                for (uint8_t sp = 0; sp < ZENG_SPP && i + sp < wc->used; sp++) {
+                    uint64_t lpn = wc->lpns[i + sp];
+
+                    if (lpn < e->l2p_sz) {
+                        e->maptbl[lpn] = (ZengPpa) {
+                            .ch = ch, .lun = lun, .pl = p,
+                            .blk = blk, .pg = last_pg, .spg = sp,
+                            .mapped = true,
+                        };
+                    }
+                }
+                i += ZENG_SPP;
+            }
+            if (prog) {
+                uint64_t sub = zeng_media_op(e, ch, lun, p, blk, last_pg,
+                                             NAND_MEDIA_PROGRAM, stime);
+                if (sub > maxlat) {
+                    maxlat = sub;
+                }
+            }
+        }
+        if (p == e->cfg.num_plane) {
+            e->zone_wp_slot[zone_idx]++;
+            start_pl = 0;
+        } else {
+            start_pl = p;
+        }
+        stall = (i == i0) ? stall + 1 : 0;
+        if (stall > dies) {
+            break;
+        }
+    }
+    e->zone_wp_plane[zone_idx] = start_pl;
+    wc->used = 0;
+    return maxlat;
+}
+
+static uint64_t zeng_reset_one_zone(FemuZnsEngine *e, uint32_t zone_idx,
+                                    uint64_t stime)
+{
+    uint64_t secs_per_pg = ZENG_LOGICAL_PG / e->cfg.lba_bytes;
+    uint64_t zslba = (uint64_t)zone_idx * e->zone_lbas;
+    uint64_t start_lpn = zslba / secs_per_pg;
+    uint64_t end_lpn = (zslba + e->zone_lbas - 1) / secs_per_pg;
+    uint32_t ch_lo, lun_lo, blk;
+    uint64_t maxlat = 0;
+
+    for (int i = 0; i < ZENG_NUM_WC; i++) {
+        if (e->wc[i].zone_idx == zone_idx) {
+            e->wc[i].used = 0;
+            e->wc[i].zone_idx = ~(0ULL);
+        }
+    }
+    for (uint64_t lpn = start_lpn; lpn <= end_lpn && lpn < e->l2p_sz; lpn++) {
+        e->maptbl[lpn].mapped = false;
+    }
+
+    zns_math_zone_span(zone_idx, e->cfg.num_ch, e->cfg.num_lun,
+                       e->cfg.num_ch, e->cfg.num_lun, &ch_lo, &lun_lo, &blk);
+    blk = blk % e->num_blk;
+    for (uint32_t ch = ch_lo; ch < ch_lo + e->cfg.num_ch; ch++) {
+        for (uint32_t lun = lun_lo; lun < lun_lo + e->cfg.num_lun; lun++) {
+            for (uint32_t pl = 0; pl < e->cfg.num_plane; pl++) {
+                uint32_t *wp = zeng_blk_wp_ptr(e, ch, lun, pl, blk);
+                uint64_t sub = zeng_media_op(e, ch, lun, pl, blk, 0,
+                                             NAND_MEDIA_ERASE, stime);
+
+                *wp = 0;
+                if (sub > maxlat) {
+                    maxlat = sub;
+                }
+            }
+        }
+    }
+    e->zone_wp_lba[zone_idx] = zslba;
+    e->zone_wp_slot[zone_idx] = 0;
+    e->zone_wp_plane[zone_idx] = 0;
+    e->zone_ftl_lbas[zone_idx] = 0;
+    return maxlat;
+}
+
+ZftlResult zftl_submit(FemuZnsEngine *eng, const FemuIssue *issue,
+                       const ZftlIo *io)
+{
+    ZftlResult res;
+    uint64_t secs_per_pg;
+    uint64_t maxlat = 0;
+
+    memset(&res, 0, sizeof(res));
+    if (!eng || !issue || !io) {
+        res.status = FEMU_MODEL_ERR_INVALID;
+        return res;
+    }
+    secs_per_pg = ZENG_LOGICAL_PG / eng->cfg.lba_bytes;
+
+    if (io->op == ZFTL_OP_RESET_ALL) {
+        for (uint32_t z = 0; z < eng->num_zones; z++) {
+            uint64_t l = zeng_reset_one_zone(eng, z, issue->arrival_ns);
+
+            if (l > maxlat) {
+                maxlat = l;
+            }
+        }
+        res.latency_ns = maxlat;
+        res.completion_ns = issue->arrival_ns + maxlat;
+        return res;
+    }
+
+    uint32_t zone_idx = (uint32_t)(io->slba / eng->zone_lbas);
+    if (zone_idx >= eng->num_zones) {
+        res.status = FEMU_MODEL_ERR_LBA_RANGE;
+        res.completion_ns = issue->arrival_ns;
+        return res;
+    }
+
+    if (io->op == ZFTL_OP_RESET_ZONE) {
+        maxlat = zeng_reset_one_zone(eng, zone_idx, issue->arrival_ns);
+        res.latency_ns = maxlat;
+        res.completion_ns = issue->arrival_ns + maxlat;
+        return res;
+    }
+
+    if (io->nlb == 0) {
+        res.status = FEMU_MODEL_ERR_INVALID;
+        res.completion_ns = issue->arrival_ns;
+        return res;
+    }
+
+    if (io->op == ZFTL_OP_READ) {
+        uint64_t start_lpn = io->slba / secs_per_pg;
+        uint64_t end_lpn = (io->slba + io->nlb - 1) / secs_per_pg;
+
+        for (uint64_t lpn = start_lpn; lpn <= end_lpn && lpn < eng->l2p_sz;
+             lpn++) {
+            ZengPpa p = eng->maptbl[lpn];
+
+            if (!p.mapped) {
+                continue;
+            }
+            uint64_t sub = zeng_media_op(eng, p.ch, p.lun, p.pl, p.blk, p.pg,
+                                         NAND_MEDIA_READ, issue->arrival_ns);
+            if (sub > maxlat) {
+                maxlat = sub;
+            }
+        }
+    } else if (io->op == ZFTL_OP_WRITE || io->op == ZFTL_OP_APPEND) {
+        uint64_t zbase = (uint64_t)zone_idx * eng->zone_lbas;
+        uint64_t slba = io->op == ZFTL_OP_APPEND ?
+                        eng->zone_wp_lba[zone_idx] : io->slba;
+        uint64_t start_lpn;
+        uint64_t end_lpn;
+        uint64_t sublat = 0;
+        int wcidx = -1;
+
+        if (slba != eng->zone_wp_lba[zone_idx] ||
+            (slba - zbase) + io->nlb > eng->zone_cap_lbas) {
+            res.status = FEMU_MODEL_ERR_LBA_RANGE;
+            res.completion_ns = issue->arrival_ns;
+            return res;
+        }
+        res.appended_slba = slba;
+        eng->zone_wp_lba[zone_idx] += io->nlb;
+        start_lpn = slba / secs_per_pg;
+        end_lpn = (slba + io->nlb - 1) / secs_per_pg;
+
+        for (int i = 0; i < ZENG_NUM_WC; i++) {
+            if (eng->wc[i].zone_idx == zone_idx) {
+                wcidx = i;
+                break;
+            }
+        }
+        if (wcidx < 0) {
+            uint64_t t_used = 0;
+
+            for (int i = 0; i < ZENG_NUM_WC; i++) {
+                if (eng->wc[i].used == 0) {
+                    wcidx = i;
+                    t_used = 0;
+                    break;
+                }
+                if (wcidx < 0 || eng->wc[i].used > t_used) {
+                    wcidx = i;
+                    t_used = eng->wc[i].used;
+                }
+            }
+            if (t_used > 0) {
+                maxlat = zeng_wc_flush(eng, wcidx, issue->arrival_ns);
+            }
+            eng->wc[wcidx].zone_idx = zone_idx;
+        }
+
+        for (uint64_t lpn = start_lpn; lpn <= end_lpn; lpn++) {
+            ZengWriteCache *wc = &eng->wc[wcidx];
+            bool dup = false;
+
+            if (wc->used && lpn <= wc->top) {
+                for (uint64_t k = wc->used; k > 0; k--) {
+                    if (wc->lpns[k - 1] == lpn) {
+                        dup = true;
+                        break;
+                    }
+                }
+            }
+            if (dup) {
+                continue;
+            }
+            if (wc->used == wc->cap) {
+                uint64_t fl = zeng_wc_flush(eng, wcidx, issue->arrival_ns);
+
+                if (fl > maxlat) {
+                    maxlat = fl;
+                }
+                sublat = 0;
+            }
+            if (!wc->used || lpn > wc->top) {
+                wc->top = lpn;
+            }
+            wc->lpns[wc->used++] = lpn;
+            sublat += ZENG_SRAM_WR_NS;
+            if (sublat > maxlat) {
+                maxlat = sublat;
+            }
+        }
+        eng->zone_ftl_lbas[zone_idx] += io->nlb;
+        if (eng->zone_ftl_lbas[zone_idx] >= eng->zone_cap_lbas &&
+            eng->wc[wcidx].used > 0) {
+            uint64_t fl = zeng_wc_flush(eng, wcidx, issue->arrival_ns);
+
+            if (fl > maxlat) {
+                maxlat = fl;
+            }
+        }
+    }
+
+    res.latency_ns = maxlat;
+    res.completion_ns = issue->arrival_ns + maxlat;
+    return res;
+}
