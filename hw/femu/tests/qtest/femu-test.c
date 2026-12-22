@@ -9772,6 +9772,14 @@ static void femu_register_nodes(void)
     });
     qos_add_test("ftl-workers-power-broker", "femu",
                  femu_test_ftl_workers_and_power_broker, NULL);
+    qos_add_test("pass2-staging-and-cut", "femu",
+                 femu_test_pass2_staging_and_cut, NULL);
+    qos_add_test("rber-vth-and-ldpc", "femu",
+                 femu_test_rber_vth_and_ldpc, NULL);
+    qos_add_test("fdp-interference", "femu",
+                 femu_test_fdp_interference, NULL);
+    qos_add_test("cxl-dcd-lifecycle", "femu",
+                 femu_test_cxl_dcd_lifecycle, NULL);
 }
 
 libqos_init(femu_register_nodes);

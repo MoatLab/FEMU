@@ -1584,6 +1584,9 @@ static int fdp_collect_ru_pass(struct ssd *ssd, FemuReclaimUnit *victim_ru,
         return -1;
     }
 
+    if (victim_ru->vpc > 0 && victim_ru->ipc > 0) {
+        ssd->fdp_mixed_reclaims++;
+    }
     ftl_note_victim(ssd, (uint64_t)victim_ru->rgidx << 16 | victim_ru->ruidx);
     FDP_TRACE(ssd, "GC_START victim_ru=%u victim_vpc=%d isolation=%s\n",
               victim_ru->ruidx, victim_ru->vpc,
@@ -2092,6 +2095,16 @@ static uint64_t fdp_program_page(struct ssd *ssd, FemuReclaimGroup *rg,
 
     ppa = get_maptbl_ent(ssd, lpn);
     if (mapped_ppa(&ppa)) {
+        struct line *old_line = get_line(ssd, &ppa);
+        FemuReclaimUnit *old_ru = old_line ? old_line->my_ru : NULL;
+
+        if (old_ru && old_ru->ruh) {
+            if (old_ru->ruh->ruhid != ruh->ruhid) {
+                ssd->fdp_cross_ruh_overwrites++;
+            } else {
+                ssd->fdp_same_ruh_overwrites++;
+            }
+        }
         mark_page_invalid_fdp(ssd, &ppa);
         set_rmap_ent(ssd, INVALID_LPN, &ppa);
     }

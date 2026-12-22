@@ -2116,5 +2116,13 @@ void femu_test_g1_mdts_limit(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_g1_mdts0_large(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_g1_ring_capacity(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_g1_cq_backlog(void *obj, void *data, QGuestAllocator *alloc);
+void femu_test_pass2_staging_and_cut(void *obj, void *data,
+                                     QGuestAllocator *alloc);
+void femu_test_rber_vth_and_ldpc(void *obj, void *data,
+                                 QGuestAllocator *alloc);
+void femu_test_fdp_interference(void *obj, void *data,
+                                QGuestAllocator *alloc);
+void femu_test_cxl_dcd_lifecycle(void *obj, void *data,
+                                 QGuestAllocator *alloc);
 
 #endif

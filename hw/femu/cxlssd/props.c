@@ -24,6 +24,10 @@ static const FemuPropDesc cxl_descs[] = {
       "Number of 4 KiB pages the device cache holds; 0 sends every access "
       "to the media, otherwise at most the media page count and divisible "
       "by cache-ways" },
+    { "dcd-regions",
+      "Enable CXL 3.1 Dynamic Capacity Device (DCD) mailbox opcodes "
+      "4800h-4803h with 1 to 8 equal 2 MiB-aligned regions; 0 (default) "
+      "disables DCD" },
     { "cache-split-page",
       "Adaptive cache: first 4 KiB page of the upper demand range. "
       "Zero selects the midpoint" },

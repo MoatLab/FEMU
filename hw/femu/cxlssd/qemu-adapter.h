@@ -7,6 +7,7 @@
 #include "cache.h"
 #include "der.h"
 #include "cca.h"
+#include "dcd.h"
 
 typedef struct FemuCxlWork {
     NvmeRequest req;
@@ -71,6 +72,8 @@ struct FemuCxlMedia {
     SsdDramBackend backend;
     FemuCxlCache cache;
     uint32_t cache_pages;
+    uint32_t dcd_regions;
+    FemuCxlDcd dcd;
     uint32_t cache_ways;
     char *cache_policy;
     uint32_t cold_hit_ns;
@@ -487,4 +490,5 @@ void femu_cxl_nvme_mark(FemuCxlMedia *s, uint64_t dpa, uint64_t len);
 void femu_cxl_nvme_mark_ratio(FemuCxlMedia *s, uint64_t first, uint64_t last);
 void femu_cxl_nvme_flip(FemuCtrl *n, int64_t cdw10);
 
+FemuCxlMedia *femu_cxl_media_from_dev(DeviceState *d);
 #endif

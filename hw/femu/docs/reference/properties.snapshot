@@ -756,6 +756,11 @@
     "kind": "static",
     "type": "uint8"
    },
+   "ldpc_decoders": {
+    "default": 0,
+    "kind": "static",
+    "type": "uint32"
+   },
    "learly_reset": {
     "default": 0,
     "kind": "static",
@@ -1120,6 +1125,11 @@
     "default": 0,
     "kind": "static",
     "type": "int32"
+   },
+   "pass2_stage_pages": {
+    "default": 0,
+    "kind": "static",
+    "type": "uint32"
    },
    "pci_pm": {
     "default": false,
@@ -1841,6 +1851,11 @@
     "kind": "static",
     "type": "uint16"
    },
+   "vth_tracker": {
+    "default": null,
+    "kind": "static",
+    "type": "str"
+   },
    "vwc": {
     "default": 0,
     "kind": "static",
@@ -2285,6 +2300,11 @@
    },
    "cylon-revoke-batch": {
     "default": 64,
+    "kind": "static",
+    "type": "uint32"
+   },
+   "dcd-regions": {
+    "default": 0,
     "kind": "static",
     "type": "uint32"
    },

@@ -279,6 +279,9 @@ struct ssdparams {
     int read_prio;    /* reads go ahead of queued programs/erases; 0 = off */
     int prog_pass2_ns;        /* fine program pass of a wordline; 0 = off */
     uint32_t prog_pass2_lag;  /* wordlines between coarse and fine, 1 or more */
+    uint32_t pass2_stage_pages; /* finite staging capacity; 0 = unbounded */
+    uint8_t vth_tracker_mode; /* 0 = off, 1 = online EMA, 2 = oracle bound */
+    uint32_t ldpc_decoders;   /* finite LDPC decoder pool (0..64); 0 = inf */
     int wl_pages;             /* pages per wordline for the fine pass */
     int die_parity;           /* a parity program per full die stripe */
     int rain_parity;          /* in-line parity pages per stripe (RAIN) */
@@ -1044,6 +1047,21 @@ struct ssd {
     uint64_t pd_pad_pages;          /* pages programmed to close open lines */
     uint64_t pass2_programs;        /* fine program passes (prog_pass2_ns) */
     uint64_t pass2_staged_reads;    /* reads served before the fine pass */
+    uint64_t pass2_staged_live;     /* pages currently held in staging DRAM */
+    uint64_t pass2_stage_stalls;    /* write stalls waiting for fine pass */
+    uint64_t pass2_stage_stall_ns;  /* cumulative staging backpressure ns */
+    uint64_t pass2_earliest_done_ns;
+    uint64_t pass2_cut_corrupted;   /* staged pages lost on power cut */
+    /* Phase 6A: FDP cross-RUH interference research counters (QMP only). */
+    uint64_t fdp_same_ruh_overwrites;
+    uint64_t fdp_cross_ruh_overwrites;
+    uint64_t fdp_mixed_reclaims;
+    /* Phase 6E: Vth tracking & finite LDPC decoder contention state. */
+    uint8_t *vth_blk_step;          /* per-block EMA retry step (online) */
+    uint64_t ldpc_avail_ns[64];
+    uint64_t vth_steps_saved;
+    uint64_t ldpc_contended;
+    uint64_t ldpc_wait_ns;
     uint64_t parity_pages;          /* die parity programs (die_parity) */
     int rain_cursor;                /* next line the rebuild looks at */
     uint64_t rain_rebuild_pages;    /* pages the rebuild moved */

@@ -128,6 +128,15 @@ uint64_t ssd_rber_read(struct ssd *ssd, struct ppa *ppa, const NandLoc *loc,
                 qatomic_read(&ssd_ctrl(ssd)->rrl_level) : NVME_RRL_DEFAULT;
     uint32_t steps = level >= NVME_RRL_FAST_FAIL ? 0 : spp->rr_steps;
     bool soft_ok = level <= NVME_RRL_DEFAULT && spp->ecc_soft_bits;
+    uint64_t bidx = (((uint64_t)ppa->g.ch * spp->luns_per_ch + ppa->g.lun) *
+                     spp->pls_per_lun + ppa->g.pl) * spp->blks_per_pl +
+                    ppa->g.blk;
+    uint32_t start_k = 0;
+
+    if (spp->vth_tracker_mode == 1 && ssd->vth_blk_step &&
+        bidx < (uint64_t)spp->tt_blks) {
+        start_k = MIN((uint32_t)ssd->vth_blk_step[bidx], steps);
+    }
 
     for (uint32_t i = 0; i < cws; i++) {
         uint32_t depth = steps;
@@ -141,6 +150,9 @@ uint64_t ssd_rber_read(struct ssd *ssd, struct ppa *ppa, const NandLoc *loc,
                 hard[k] = rber_cdf(spp->ecc_hard_bits, mean, rber_logj);
                 att /= spp->rr_gain;
                 computed++;
+            }
+            if (k < start_k) {
+                continue;
             }
             if (rber_pass(rber_draw(ssd), hard[k])) {
                 depth = k;
@@ -203,12 +215,26 @@ uint64_t ssd_rber_read(struct ssd *ssd, struct ppa *ppa, const NandLoc *loc,
         ssd->read_reclaim_line = get_line(ssd, ppa);
         ssd->reclaim_why = RECLAIM_READS;
     }
+    /* Update online Vth step estimate and account saved retry senses. */
+    if (spp->vth_tracker_mode == 1 && ssd->vth_blk_step &&
+        bidx < (uint64_t)spp->tt_blks) {
+        if (start_k > 0) {
+            ssd->vth_steps_saved += start_k;
+        }
+        if (retries > start_k) {
+            ssd->vth_blk_step[bidx] = (uint8_t)MIN(retries, steps);
+        }
+    } else if (spp->vth_tracker_mode == 2 && retries > 0) {
+        /* Oracle upper bound jumps directly to the passing step in 1 sense. */
+        ssd->vth_steps_saved += retries;
+        start_k = retries;
+    }
     /* Corrected codewords leave the decoder before the next retry. */
-    for (uint32_t k = 0; k <= retries; k++) {
+    for (uint32_t k = start_k; k <= retries; k++) {
         uint64_t extra = (uint64_t)k * ssd_ctrl(ssd)->bb_params.rr_depth_ns;
         uint64_t cost = (uint64_t)cws * (spp->ecc_hard_cw_ns + extra);
 
-        if (k) {
+        if (k > start_k) {
             done = ssd_media_read_pass(ssd, ppa, loc, done + spp->rr_set_ns);
         }
         done += cost;
@@ -223,6 +249,26 @@ uint64_t ssd_rber_read(struct ssd *ssd, struct ppa *ppa, const NandLoc *loc,
         }
         done += spp->rr_soft_ns + cost;
         decode_ns += cost;
+    }
+    if (unlikely(spp->ldpc_decoders) && decode_ns > 0) {
+        uint32_t best_d = 0;
+        uint64_t avail = ssd->ldpc_avail_ns[0];
+
+        for (uint32_t d = 1; d < spp->ldpc_decoders; d++) {
+            if (ssd->ldpc_avail_ns[d] < avail) {
+                avail = ssd->ldpc_avail_ns[d];
+                best_d = d;
+            }
+        }
+        if (avail > done - decode_ns) {
+            uint64_t qwait = avail - (done - decode_ns);
+
+            done += qwait;
+            decode_ns += qwait;
+            ssd->ldpc_contended++;
+            ssd->ldpc_wait_ns += qwait;
+        }
+        ssd->ldpc_avail_ns[best_d] = done;
     }
     if (ssd->wc_on) {
         ssd->wc_last.ns[FEMU_WAIT_ECC] += decode_ns;

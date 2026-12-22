@@ -505,6 +505,17 @@ static void ssd_pass2_book(struct ssd *ssd, struct ppa *ppa,
         done = nand_media_hold(&ssd->media, loc, w * wlp, wlp, done,
                                ssd->sp.prog_pass2_ns);
         ssd->pass2_programs++;
+        if (ssd->sp.pass2_stage_pages) {
+            uint64_t rel = MIN(ssd->pass2_staged_live, (uint64_t)wlp);
+
+            ssd->pass2_staged_live -= rel;
+            if (!ssd->pass2_staged_live) {
+                ssd->pass2_earliest_done_ns = 0;
+            } else if (!ssd->pass2_earliest_done_ns ||
+                       done < ssd->pass2_earliest_done_ns) {
+                ssd->pass2_earliest_done_ns = done;
+            }
+        }
     }
 }
 
@@ -775,6 +786,24 @@ static uint64_t ssd_advance_one(struct ssd *ssd, struct ppa *ppa,
                  ncmd->type == GC_IO   ? NAND_ORIGIN_GC :
                  ncmd->type == TP_IO   ? NAND_ORIGIN_TP :
                  ncmd->type == MAP_IO  ? NAND_ORIGIN_MAP : NAND_ORIGIN_OTHER;
+    /*
+     * Bounded two-pass staging buffer (pass2_stage_pages): when coarse-pass
+     * pages held pending fine-pass completion reach capacity, stall the next
+     * host/GC program until a fine pass completes and frees staging slots.
+     */
+    if (unlikely(ssd->sp.prog_pass2_ns && ssd->sp.pass2_stage_pages) &&
+        op == NAND_MEDIA_PROGRAM && !bb_io_meta(ncmd->type)) {
+        if (ssd->pass2_staged_live >= ssd->sp.pass2_stage_pages) {
+            uint64_t target = ssd->pass2_earliest_done_ns > stime ?
+                              ssd->pass2_earliest_done_ns :
+                              stime + ssd->sp.prog_pass2_ns;
+
+            ssd->pass2_stage_stalls++;
+            ssd->pass2_stage_stall_ns += target - stime;
+            stime = target;
+        }
+        ssd->pass2_staged_live++;
+    }
     if (unlikely(ssd->precon_fast)) {
         c = (NandOpCompletion) { .done_ns = stime, .latency_ns = 0 };
     } else if (ssd->wc_on) {

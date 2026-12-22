@@ -1206,6 +1206,11 @@ static MemTxResult cxl_access(FemuCxlMedia *s, uint64_t hpa, uint64_t dpa,
         size > s->backend.size - dpa) {
         return MEMTX_ERROR;
     }
+    if (unlikely(s->dcd.num_regions) &&
+        !femu_cxl_dcd_dpa_active(&s->dcd, dpa, size)) {
+        s->dcd.rejected_accesses++;
+        return MEMTX_ERROR;
+    }
     last = (dpa + size - 1) / 4096;
     /*
      * Hold the pages, in ascending order, so accesses to a page stay ordered
@@ -1534,6 +1539,11 @@ MemTxResult femu_cxl_access_nowait(FemuCxlMedia *s, uint64_t dpa,
     assert(femu_cxl_locked() && bql_locked());
     if (!size || size > sizeof(*data) || dpa >= s->backend.size ||
         size > s->backend.size - dpa) {
+        return MEMTX_ERROR;
+    }
+    if (unlikely(s->dcd.num_regions) &&
+        !femu_cxl_dcd_dpa_active(&s->dcd, dpa, size)) {
+        s->dcd.rejected_accesses++;
         return MEMTX_ERROR;
     }
     cont = s->dma_run_section == section && s->dma_run_write == write &&

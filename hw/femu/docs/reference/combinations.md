@@ -272,6 +272,10 @@ own description allows. A message keeps its format directives (`%s`,
 
 - cylon-revoke-batch must be 1 to %d
 
+## `dcd-regions`
+
+- dcd-regions must be 0 to %u and divide media size into 2 MiB-aligned regions
+
 ## `der`
 
 - a direct ratio requires der=memslot or der=cylon
@@ -806,6 +810,10 @@ own description allows. A message keeps its format directives (`%s`,
 - ocp needs lba_index 0: the factory sector size is LBA format 0 (DP-CFG-1 B, NSM-3)
 - zoned namespaces need a logical block of 4 KiB or less; lba_index selects %u bytes
 
+## `ldpc_decoders`
+
+- FEMU bbssd: ldpc_decoders must be 0 to 64 and requires rber_ppb > 0
+
 ## `live-migration`
 
 - ftl-precopy requires live-migration and ftl
@@ -1253,6 +1261,10 @@ own description allows. A message keeps its format directives (`%s`,
 
 - FEMU bbssd: die_parity and rain_parity need two dies at least and mapping=page, and does not work with mp_program, mp_read, onfi_cache_read, gc_copyback, rber_ppb, KV, namespace_modes or FDP; parity_xor_ns (0 or more) and failed_die (-1 to dies - 1) need die_parity
 
+## `pass2_stage_pages`
+
+- FEMU bbssd: pass2_stage_pages requires prog_pass2_ns > 0
+
 ## `pcie_bandwidth_mbps`
 
 - pcie_fabric needs pcie_bandwidth_mbps and a real-time clock
@@ -1564,6 +1576,7 @@ own description allows. A message keeps its format directives (`%s`,
 
 ## `prog_pass2_ns`
 
+- FEMU bbssd: pass2_stage_pages requires prog_pass2_ns > 0
 - FEMU bbssd: prog_pass2_ns must not be negative, prog_pass2_lag is 0 to 16 and needs it, and neither works with mp_program, mp_read, onfi_cache_read, gc_copyback, KV, FDP, the pSLC tier or a mapping other than page or dftl
 - FEMU bbssd: rain_parity is 0 or 1, and does not work with die_parity, prog_pass2_ns, wl_spread, pd_open_close_sec, Streams, durable_at_done, gc_pace or the pSLC tier; with failed_die it needs three dies, and it takes at most 1024 dies
 
@@ -1623,6 +1636,8 @@ own description allows. A message keeps its format directives (`%s`,
 
 - FEMU %s: rber_ppb is not supported with %s
 - FEMU bbssd: die_parity and rain_parity need two dies at least and mapping=page, and does not work with mp_program, mp_read, onfi_cache_read, gc_copyback, rber_ppb, KV, namespace_modes or FDP; parity_xor_ns (0 or more) and failed_die (-1 to dies - 1) need die_parity
+- FEMU bbssd: ldpc_decoders must be 0 to 64 and requires rber_ppb > 0
+- FEMU bbssd: vth_tracker requires rber_ppb > 0
 - FEMU: rber_ppb is not supported with %s
 - femu: rber_timing_only needs rber_ppb
 - rber_age_temp_k and rber_age_pe need rber_ppb and rber_age_double_sec
@@ -1906,6 +1921,11 @@ own description allows. A message keeps its format directives (`%s`,
 ## `tsusp_ns`
 
 - FEMU bbssd: tsusp_ns must not be negative
+
+## `vth_tracker`
+
+- FEMU bbssd: vth_tracker must be off, online or oracle
+- FEMU bbssd: vth_tracker requires rber_ppb > 0
 
 ## `vwc`
 

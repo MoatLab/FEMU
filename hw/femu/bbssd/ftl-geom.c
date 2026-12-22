@@ -583,6 +583,29 @@ int bb_check_geometry(FemuCtrl *n, Error **errp)
      * single-page path of the line allocator: no program or read batches,
      * no copyback, no FDP or KV allocator, no pSLC lines, no log mappings.
      */
+    if (p->pass2_stage_pages && !p->prog_pass2_ns) {
+        error_setg(errp, "FEMU bbssd: pass2_stage_pages requires "
+                   "prog_pass2_ns > 0");
+        return -1;
+    }
+    if (p->ldpc_decoders > 64 || (p->ldpc_decoders && !p->rber_ppb)) {
+        error_setg(errp, "FEMU bbssd: ldpc_decoders must be 0 to 64 and "
+                   "requires rber_ppb > 0");
+        return -1;
+    }
+    if (p->vth_tracker && *p->vth_tracker) {
+        if (strcmp(p->vth_tracker, "off") &&
+            strcmp(p->vth_tracker, "online") &&
+            strcmp(p->vth_tracker, "oracle")) {
+            error_setg(errp, "FEMU bbssd: vth_tracker must be off, online "
+                       "or oracle");
+            return -1;
+        }
+        if (strcmp(p->vth_tracker, "off") && !p->rber_ppb) {
+            error_setg(errp, "FEMU bbssd: vth_tracker requires rber_ppb > 0");
+            return -1;
+        }
+    }
     if (p->prog_pass2_ns < 0 || p->prog_pass2_lag > 16 ||
         (p->prog_pass2_lag && !p->prog_pass2_ns) ||
         (p->prog_pass2_ns &&
@@ -934,6 +957,16 @@ void ssd_init_params(struct ssdparams *spp, FemuCtrl *n)
     spp->read_prio = n->bb_params.read_prio;
     spp->prog_pass2_ns = n->bb_params.prog_pass2_ns;
     spp->prog_pass2_lag = MAX(n->bb_params.prog_pass2_lag, 1);
+    spp->pass2_stage_pages = n->bb_params.pass2_stage_pages;
+    spp->ldpc_decoders = n->bb_params.ldpc_decoders;
+    spp->vth_tracker_mode = 0;
+    if (n->bb_params.vth_tracker && *n->bb_params.vth_tracker) {
+        if (!strcmp(n->bb_params.vth_tracker, "online")) {
+            spp->vth_tracker_mode = 1;
+        } else if (!strcmp(n->bb_params.vth_tracker, "oracle")) {
+            spp->vth_tracker_mode = 2;
+        }
+    }
     spp->wl_pages = bb_pd_wl_pages(n);
     spp->die_parity = n->bb_params.die_parity;
     spp->rain_parity = n->bb_params.rain_parity;

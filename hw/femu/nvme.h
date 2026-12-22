@@ -2857,6 +2857,9 @@ typedef struct BbCtrlParams {
     int failed_die;           /* die read through its stripe; -1 = none */
     int inject_die;           /* die that OCP event 0016h takes offline */
     uint32_t prog_pass2_lag;  /* wordlines between coarse and fine; 0 = 1 */
+    uint32_t pass2_stage_pages; /* finite foggy-fine staging buffer; 0 = inf */
+    char *vth_tracker;        /* RBER Vth tracker: off | online | oracle */
+    uint32_t ldpc_decoders;   /* shared finite LDPC decoder pool; 0 = inf */
     int mp_program;   /* charge same-page programs on several planes as one; 0 = off */
     int mp_read;      /* charge same-page reads on several planes as one; 0 = off */
     int plane_first;  /* write pointers step the plane before the channel; 0 = off */

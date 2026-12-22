@@ -44,7 +44,7 @@ system_ss.add(when: 'CONFIG_FEMU_CSD_UBPF', if_true: femu_csd_ubpf)
 system_ss.add(when: ['CONFIG_FEMU_PCI', 'CONFIG_CXL_MEM_DEVICE'],
               if_true: files('cxlssd/cxlssd.c', 'cxlssd/cache.c',
                              'cxlssd/cca.c', 'cxlssd/cca-ring.c',
-                             'cxlssd/props.c'))
+                             'cxlssd/dcd.c', 'cxlssd/props.c'))
 specific_ss.add(when: 'CONFIG_FEMU_PCI', if_true: files('femu-freeze-kvm.c'))
 specific_ss.add(when: ['CONFIG_FEMU_PCI', 'CONFIG_CXL_MEM_DEVICE'],
                 if_true: files('cxlssd/qemu-adapter.c'))

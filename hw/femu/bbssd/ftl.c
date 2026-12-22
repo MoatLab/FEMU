@@ -751,6 +751,9 @@ bool ssd_init(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
     if (n->bb_params.rber_ppb) {
         ftl_rber_init_tables();
     }
+    if (ssd->sp.vth_tracker_mode == 1) {
+        ssd->vth_blk_step = g_malloc0((size_t)ssd->sp.tt_blks);
+    }
 
     if (!ssd_init_lines(ssd)) {
         return ssd_init_fail(ssd, errp);
@@ -2089,6 +2092,7 @@ void ssd_free(struct ssd *ssd)
         ssd->mapping->exit(ssd);
     }
 
+    g_clear_pointer(&ssd->vth_blk_step, g_free);
     rcache_destroy(ssd);
     tp_free(ssd);
     cmt_destroy(ssd);

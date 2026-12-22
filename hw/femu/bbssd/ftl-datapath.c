@@ -820,6 +820,13 @@ bool bbssd_power_loss(NvmeNamespace *ns, struct FemuFsCut *cut)
             cut->partial = true;
         }
     }
+    /* two-pass program staging: coarse pages without a fine pass are lost */
+    if (ssd->sp.prog_pass2_ns && ssd->pass2_staged_live) {
+        ssd->pass2_cut_corrupted += ssd->pass2_staged_live;
+        ssd->pass2_staged_live = 0;
+        ssd->pass2_earliest_done_ns = 0;
+        lost = true;
+    }
     while ((entry = QTAILQ_FIRST(&ssd->write_buffer))) {
         ssd_buffer_remove(ssd, entry);
     }

@@ -7913,6 +7913,8 @@ static const Property femu_props[] = {
     DEFINE_PROP_UINT32("ecc_soft_cw_ns", FemuCtrl, bb_params.ecc_soft_cw_ns, 0),
     DEFINE_PROP_UINT32("rr_soft_ns", FemuCtrl, bb_params.rr_soft_ns, 20000),
     DEFINE_PROP_UINT32("rber_seed", FemuCtrl, bb_params.rber_seed, 1),
+    DEFINE_PROP_STRING("vth_tracker", FemuCtrl, bb_params.vth_tracker),
+    DEFINE_PROP_UINT32("ldpc_decoders", FemuCtrl, bb_params.ldpc_decoders, 0),
     DEFINE_PROP_INT32("cmd_addr_lat", FemuCtrl, bb_params.cmd_addr_lat, 0),
     DEFINE_PROP_INT32("pg_xfer_lat", FemuCtrl, bb_params.pg_xfer_lat, 0),
     DEFINE_PROP_INT32("status_lat", FemuCtrl, bb_params.status_lat, 0),
@@ -7951,6 +7953,8 @@ static const Property femu_props[] = {
     DEFINE_PROP_INT32("inject_die", FemuCtrl, bb_params.inject_die, 0),
     DEFINE_PROP_UINT32("prog_pass2_lag", FemuCtrl, bb_params.prog_pass2_lag,
                        0),
+    DEFINE_PROP_UINT32("pass2_stage_pages", FemuCtrl,
+                       bb_params.pass2_stage_pages, 0),
     DEFINE_PROP_UINT32("nand_bad_blocks", FemuCtrl, nand_bad_blocks, 0),
     DEFINE_PROP_UINT32("blk_pe_limit", FemuCtrl, blk_pe_limit, 0),
     DEFINE_PROP_UINT32("blk_pe_spread", FemuCtrl, blk_pe_spread, 0),
@@ -9073,6 +9077,50 @@ static void femu_test_cpl_count_get(Object *obj, Visitor *v, const char *name,
     visit_type_uint32(v, name, &value, errp);
 }
 
+static char *femu_test_fdp_interference_get(Object *obj, Error **errp)
+{
+    FemuCtrl *n = FEMU(obj);
+    struct ssd *ssd = n->ssd;
+
+    if (!ssd) {
+        return g_strdup("0 0 0");
+    }
+    return g_strdup_printf("%" PRIu64 " %" PRIu64 " %" PRIu64,
+                           ssd->fdp_same_ruh_overwrites,
+                           ssd->fdp_cross_ruh_overwrites,
+                           ssd->fdp_mixed_reclaims);
+}
+
+static char *femu_test_pass2_stats_get(Object *obj, Error **errp)
+{
+    FemuCtrl *n = FEMU(obj);
+    struct ssd *ssd = n->ssd;
+
+    if (!ssd) {
+        return g_strdup("0 0 0 0 0 0");
+    }
+    return g_strdup_printf("%" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64
+                           " %" PRIu64 " %" PRIu64,
+                           ssd->pass2_staged_live, ssd->pass2_stage_stalls,
+                           ssd->pass2_stage_stall_ns, ssd->pass2_cut_corrupted,
+                           ssd->pass2_programs, ssd->pass2_staged_reads);
+}
+
+static char *femu_test_rber_research_get(Object *obj, Error **errp)
+{
+    FemuCtrl *n = FEMU(obj);
+    struct ssd *ssd = n->ssd;
+
+    if (!ssd) {
+        return g_strdup("0 0 0 0 0");
+    }
+    return g_strdup_printf("%" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64
+                           " %" PRIu64,
+                           ssd->vth_steps_saved, ssd->ldpc_contended,
+                           ssd->ldpc_wait_ns, ssd->rber_ctr[0],
+                           ssd->rber_ctr[1]);
+}
+
 static char *femu_test_power_broker_get(Object *obj, Error **errp)
 {
     FemuCtrl *n = FEMU(obj);
@@ -9671,6 +9719,12 @@ static void femu_instance_init(Object *obj)
                                 femu_test_poll_stats_get, NULL);
         object_property_add_str(obj, "x-power-broker",
                                 femu_test_power_broker_get, NULL);
+        object_property_add_str(obj, "x-fdp-interference",
+                                femu_test_fdp_interference_get, NULL);
+        object_property_add_str(obj, "x-pass2-stats",
+                                femu_test_pass2_stats_get, NULL);
+        object_property_add_str(obj, "x-rber-research",
+                                femu_test_rber_research_get, NULL);
         object_property_add_bool(obj, "x-poll-arm-hold",
                                  femu_test_poll_arm_hold_get,
                                  femu_test_poll_arm_hold_set);

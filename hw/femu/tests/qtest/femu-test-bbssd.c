@@ -37883,3 +37883,166 @@ void femu_test_ftl_workers_and_power_broker(void *obj, void *data,
     g_assert_cmpuint(pb4[2], >, 0);
     g_assert_cmpuint(pb1[4], ==, pb4[4]);
 }
+
+/*
+ * Phase 6D: bounded two-pass program staging buffer backpressure and
+ * coarse-pass loss on power cut.
+ */
+void femu_test_pass2_staging_and_cut(void *obj, void *data,
+                                     QGuestAllocator *alloc)
+{
+    QOSState *qs = qtest_pc_boot(
+        "-device femu,id=power,femu_mode=1,devsz_mb=4,secsz=512,secs_per_pg=8,"
+        "pgs_per_blk=16,blks_per_pl=40,pls_per_lun=1,luns_per_ch=2,nchs=2,"
+        "pg_wr_lat=50000,prog_pass2_ns=40000,prog_pass2_lag=2,"
+        "pass2_stage_pages=4,power_loss=on,buffer_size=4096");
+    QPCIDevice *pdev = qpci_device_find(qs->pcibus, QPCI_DEVFN(4, 0));
+    FemuCtrlState c = { 0 };
+    uint64_t buf = guest_alloc(&qs->alloc, FEMU_DATA_SIZE);
+    uint8_t pg[FEMU_DATA_SIZE];
+    g_autofree char *s1 = NULL;
+    g_autofree char *s2 = NULL;
+    uint64_t live = 0, stalls = 0, stall_ns = 0, cut_corr = 0, p2prog = 0;
+    uint64_t sreads = 0;
+
+    g_assert_nonnull(pdev);
+    femu_enable(&c, pdev, &qs->alloc);
+    femu_create_io_queues(&c);
+    memset(pg, 0x5a, sizeof(pg));
+    qtest_memwrite(qs->qts, buf, pg, sizeof(pg));
+
+    for (uint64_t i = 0; i < 12; i++) {
+        g_assert_cmphex(FEMU_SC(femu_rw(&c, NVME_CMD_WRITE, i * 8, buf)), ==,
+                        NVME_SUCCESS);
+    }
+    s1 = femu_get_ftl_prop_str(qs->qts, "power", "x-pass2-stats");
+    g_assert_cmpint(sscanf(s1, "%" SCNu64 " %" SCNu64 " %" SCNu64 " %" SCNu64
+                           " %" SCNu64 " %" SCNu64, &live, &stalls, &stall_ns,
+                           &cut_corr, &p2prog, &sreads), ==, 6);
+    g_assert_cmpuint(stalls, >, 0);
+    g_assert_cmpuint(stall_ns, >, 0);
+    g_assert_cmpuint(live, >, 0);
+
+    femu_power_cut(&c);
+    s2 = femu_get_ftl_prop_str(qs->qts, "power", "x-pass2-stats");
+    g_assert_cmpint(sscanf(s2, "%" SCNu64 " %" SCNu64 " %" SCNu64 " %" SCNu64
+                           " %" SCNu64 " %" SCNu64, &live, &stalls, &stall_ns,
+                           &cut_corr, &p2prog, &sreads), ==, 6);
+    g_assert_cmpuint(live, ==, 0);
+    g_assert_cmpuint(cut_corr, >, 0);
+
+    femu_queue_free(&c, &c.io);
+    femu_disable(&c);
+    guest_free(&qs->alloc, buf);
+    g_free(pdev);
+    qtest_pc_shutdown(qs);
+}
+
+/*
+ * Phase 6E: Vth read-retry tracker (online vs oracle) and finite shared
+ * LDPC decoder contention.
+ */
+void femu_test_rber_vth_and_ldpc(void *obj, void *data,
+                                 QGuestAllocator *alloc)
+{
+    const char *modes[2] = { "online", "oracle" };
+
+    for (int m = 0; m < 2; m++) {
+        g_autofree char *cmd = g_strdup_printf(
+            "-device femu,id=rb,femu_mode=1,devsz_mb=4,secsz=512,secs_per_pg=8,"
+            "pgs_per_blk=16,blks_per_pl=40,pls_per_lun=1,luns_per_ch=2,nchs=2,"
+            "rber_ppb=3000000,rber_seed=7,rr_steps=4,rr_soft_ns=20000,"
+            "rber_timing_only=on,vth_tracker=%s,ldpc_decoders=2", modes[m]);
+        QOSState *qs = qtest_pc_boot("%s", cmd);
+        QPCIDevice *pdev = qpci_device_find(qs->pcibus, QPCI_DEVFN(4, 0));
+        FemuCtrlState c = { 0 };
+        uint64_t buf = guest_alloc(&qs->alloc, FEMU_DATA_SIZE);
+        uint8_t pg[FEMU_DATA_SIZE];
+        g_autofree char *s = NULL;
+        uint64_t saved = 0, cont = 0, wns = 0, retries = 0, softs = 0;
+
+        g_assert_nonnull(pdev);
+        femu_enable(&c, pdev, &qs->alloc);
+        femu_create_io_queues(&c);
+        memset(pg, 0x33, sizeof(pg));
+        qtest_memwrite(qs->qts, buf, pg, sizeof(pg));
+
+        for (uint64_t i = 0; i < 8; i++) {
+            g_assert_cmphex(FEMU_SC(femu_rw(&c, NVME_CMD_WRITE, i * 8, buf)),
+                            ==, NVME_SUCCESS);
+        }
+        for (uint64_t i = 0; i < 16; i++) {
+            g_assert_cmphex(FEMU_SC(femu_rw(&c, NVME_CMD_READ, (i % 8) * 8,
+                                            buf)), ==, NVME_SUCCESS);
+        }
+        s = femu_get_ftl_prop_str(qs->qts, "rb", "x-rber-research");
+        g_assert_cmpint(sscanf(s, "%" SCNu64 " %" SCNu64 " %" SCNu64 " %"
+                               SCNu64 " %" SCNu64, &saved, &cont, &wns,
+                               &retries, &softs), ==, 5);
+        if (m == 1) {
+            /* Oracle ideal tracker eliminates retry steps completely. */
+            g_assert_cmpuint(retries, ==, 0);
+        }
+        femu_queue_free(&c, &c.io);
+        femu_disable(&c);
+        guest_free(&qs->alloc, buf);
+        g_free(pdev);
+        qtest_pc_shutdown(qs);
+    }
+}
+
+/*
+ * Phase 6A: FDP same-RUH vs cross-RUH overwrite interference counters.
+ */
+void femu_test_fdp_interference(void *obj, void *data,
+                                QGuestAllocator *alloc)
+{
+    QOSState *qs = qtest_pc_boot(
+        "-device femu-subsys,id=sub0,nqn=sub0,fdp=on,fdp.nruh=4,fdp.nrg=1,"
+        "fdp.runs=262144 "
+        "-device femu,id=fdp0,subsys=sub0,femu_mode=1,devsz_mb=4,secsz=512,"
+        "secs_per_pg=8,pgs_per_blk=16,blks_per_pl=40,pls_per_lun=1,"
+        "luns_per_ch=2,nchs=2");
+    QPCIDevice *pdev = qpci_device_find(qs->pcibus, QPCI_DEVFN(4, 0));
+    FemuCtrlState c = { 0 };
+    uint64_t buf = guest_alloc(&qs->alloc, FEMU_DATA_SIZE);
+    uint8_t pg[FEMU_DATA_SIZE];
+    NvmeRwCmd rw;
+    g_autofree char *s = NULL;
+    uint64_t same_ruh = 0, cross_ruh = 0, mixed = 0;
+
+    g_assert_nonnull(pdev);
+    femu_enable(&c, pdev, &qs->alloc);
+    femu_create_io_queues(&c);
+    memset(pg, 0x77, sizeof(pg));
+    qtest_memwrite(qs->qts, buf, pg, sizeof(pg));
+
+    /* Write LBA 0 with placement handle 0, then overwrite with 0, then 1. */
+    for (int step = 0; step < 3; step++) {
+        uint16_t ph = step == 2 ? 1 : 0;
+
+        memset(&rw, 0, sizeof(rw));
+        rw.opcode = NVME_CMD_WRITE;
+        rw.nsid = cpu_to_le32(1);
+        rw.dptr.prp1 = cpu_to_le64(buf);
+        rw.slba = cpu_to_le64(0);
+        rw.nlb = cpu_to_le16(7);
+        rw.control = cpu_to_le16(2 << 4); /* DTYPE = 2 (Placement) */
+        rw.dspec = cpu_to_le16(ph);
+        femu_submit(&c, &c.io, (NvmeCmd *)&rw);
+        g_assert_cmphex(FEMU_SC(femu_complete(&c, &c.io, NULL, NULL)), ==,
+                        NVME_SUCCESS);
+    }
+
+    s = femu_get_ftl_prop_str(qs->qts, "fdp0", "x-fdp-interference");
+    g_assert_cmpint(sscanf(s, "%" SCNu64 " %" SCNu64 " %" SCNu64,
+                           &same_ruh, &cross_ruh, &mixed), ==, 3);
+    g_assert_cmpuint(same_ruh, >=, 1);
+    g_assert_cmpuint(cross_ruh, >=, 1);
+
+    femu_queue_free(&c, &c.io);
+    femu_disable(&c);
+    guest_free(&qs->alloc, buf);
+    g_free(pdev);
+    qtest_pc_shutdown(qs);
+}

@@ -1051,6 +1051,7 @@ static void adapter_reset_hold(Object *obj, ResetType type)
     femu_cylon_reset(&FEMU_CXL_SSD(dev)->media.direct);
     /* A reboot loses the library state behind pins and uncached ranges. */
     femu_cxl_cca_reset(&FEMU_CXL_SSD(dev)->media, CCA_RESET_ALL);
+    femu_cxl_dcd_reset(&FEMU_CXL_SSD(dev)->media);
     if (!dev->cci.initialized) {
         qemu_mutex_destroy(&dev->cci.bg.lock);
     } else {
@@ -1065,6 +1066,7 @@ static void adapter_reset_hold(Object *obj, ResetType type)
         qemu_mutex_init(&dev->cci.bg.lock);
     }
     adapter_cci_hook(&dev->cci, dev);
+    femu_cxl_dcd_init(&FEMU_CXL_SSD(dev)->media, dev);
     adapter_cci_hook(&dev->vdm_fm_owned_ld_mctp_cci, dev);
     adapter_cci_hook(&dev->ld0_cci, dev);
 }
@@ -2144,6 +2146,14 @@ static void cxl_realize(PCIDevice *dev, Error **errp)
                    "at most 120 GiB");
         return;
     }
+    if (s->dcd_regions > FEMU_CXL_DCD_MAX_REGIONS ||
+        (s->dcd_regions &&
+         (size % s->dcd_regions ||
+          (size / s->dcd_regions) % FEMU_CXL_DCD_BLOCK_SIZE))) {
+        error_setg(errp, "dcd-regions must be 0 to %u and divide media size "
+                   "into 2 MiB-aligned regions", FEMU_CXL_DCD_MAX_REGIONS);
+        return;
+    }
     if (s->prefetch_degree > size / 4096 ||
         s->prefetch_stride > size / 4096) {
         error_setg(errp, "prefetch value exceeds media pages");
@@ -2366,6 +2376,7 @@ static void cxl_realize(PCIDevice *dev, Error **errp)
         qemu_mutex_init(&ct3d->cci.bg.lock);
     }
     adapter_cci_hook(&ct3d->cci, ct3d);
+    femu_cxl_dcd_init(s, ct3d);
     FEMU_CXL_SSD(dev)->machine_done.notify = adapter_machine_done;
     qemu_add_machine_init_done_notifier(&FEMU_CXL_SSD(dev)->machine_done);
     if (s->der && strcmp(s->der, "off") && kvm_enabled()) {
@@ -2943,6 +2954,51 @@ static void cxl_add_counter(Object *obj, const char *name, uint64_t *counter)
                         counter);
 }
 
+FemuCxlMedia *femu_cxl_media_from_dev(DeviceState *d)
+{
+    return &FEMU_CXL_SSD(d)->media;
+}
+
+static char *adapter_test_dcd_stats(Object *obj, Error **errp)
+{
+    FemuCxlMedia *s = &FEMU_CXL_SSD(obj)->media;
+    FemuCxlDcd *dcd = &s->dcd;
+    uint32_t active = 0, i;
+    FEMU_CXL_LOCK_GUARD();
+
+    for (i = 0; i < FEMU_CXL_DCD_MAX_EXTENTS; i++) {
+        if (dcd->extents[i].state == FEMU_CXL_DCD_ACTIVE) {
+            active++;
+        }
+    }
+    return g_strdup_printf("%u %u %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64
+                           " %" PRIu64 " %u",
+                           dcd->num_regions, active, dcd->adds, dcd->releases,
+                           dcd->rejected_accesses, dcd->cache_invalidations,
+                           dcd->ftl_trims, dcd->extent_list_gen);
+}
+
+static void adapter_test_dcd_offer(Object *obj, const char *val, Error **errp)
+{
+    FemuCxlMedia *s = &FEMU_CXL_SSD(obj)->media;
+    uint64_t start = 0, len = 0;
+    const char *p = val;
+    const char *end = NULL;
+    FEMU_CXL_LOCK_GUARD();
+
+    if (qemu_strtou64(p, &end, 0, &start) < 0 || !end || *end != ':') {
+        error_setg(errp, "x-dcd-offer expects <start_dpa>:<len>");
+        return;
+    }
+    if (qemu_strtou64(end + 1, NULL, 0, &len) < 0 || !len) {
+        error_setg(errp, "x-dcd-offer invalid length");
+        return;
+    }
+    if (!femu_cxl_dcd_offer(s, start, len)) {
+        error_setg(errp, "x-dcd-offer rejected extent");
+    }
+}
+
 static void cxl_init(Object *obj)
 {
     FemuCxlMedia *s = &FEMU_CXL_SSD(obj)->media;
@@ -3022,6 +3078,10 @@ static void cxl_init(Object *obj)
         object_property_add_bool(obj, "test-lock-mutex",
                                  adapter_test_lock_mutex,
                                  adapter_test_lock_mutex_set);
+        object_property_add_str(obj, "x-dcd-stats",
+                                adapter_test_dcd_stats, NULL);
+        object_property_add_str(obj, "x-dcd-offer",
+                                NULL, adapter_test_dcd_offer);
     }
     FEMU_CXL_SSD(obj)->lsa_limit = CXL_MAILBOX_MAX_PAYLOAD_SIZE;
     s->owner = obj;
@@ -3150,6 +3210,7 @@ static const Property cxl_props[] = {
     DEFINE_PROP_BOOL("checkpoint-cache", FemuCxlSsd, media.checkpoint_cache,
                      false),
     DEFINE_PROP_UINT32("cache-pages", FemuCxlSsd, media.cache_pages, 1024),
+    DEFINE_PROP_UINT32("dcd-regions", FemuCxlSsd, media.dcd_regions, 0),
     DEFINE_PROP_BOOL("adaptive-prefetch", FemuCxlSsd,
                      media.adaptive_prefetch, false),
     DEFINE_PROP_UINT32("cold-hit-ns", FemuCxlSsd, media.cold_hit_ns, 0),

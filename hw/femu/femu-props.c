@@ -894,6 +894,10 @@ static const FemuPropDesc femu_ctrl_descs[] = {
     { "prog_pass2_lag",
       "bbssd, CSD: with prog_pass2_ns, the wordlines programmed after one "
       "before its fine pass, 1 to 16; 0 (default) means 1" },
+    { "pass2_stage_pages",
+      "bbssd, CSD: with prog_pass2_ns, maximum coarse-pass pages held in the "
+      "staging buffer awaiting fine-pass completion before new programs "
+      "stall; 0 (default) leaves staging unbounded" },
     { "die_parity",
       "bbssd, CSD: non-zero books one parity program per full stripe, one "
       "page per die at a plane and page index, on a die that rotates with "
@@ -1041,6 +1045,14 @@ static const FemuPropDesc femu_ctrl_descs[] = {
     { "rber_seed",
       "bbssd with rber_ppb: seed of the decode outcome generator; the "
       "same seed and trace give the same counts" },
+    { "vth_tracker",
+      "bbssd with rber_ppb: threshold-voltage read-retry tracker mode: "
+      "off (default), online (per-block EMA retry step), or oracle "
+      "(lower-bound zero-retry ideal)" },
+    { "ldpc_decoders",
+      "bbssd with rber_ppb: finite shared LDPC decoder count (0 to 64); "
+      "when non-zero, retry and soft decodes queue on the earliest free "
+      "decoder; 0 (default) disables decoder contention" },
     { "pd_edge_wls",
       "bbssd, CSD, KV: program disturb, bottom wordlines of each block whose "
       "reads take pd_edge_tiers more ECC tiers; set with pd_edge_tiers and "

@@ -6539,3 +6539,110 @@ void femu_test_cxl_nvme_barrier(void *obj, void *data,
     femu_cxl_set_u64(l.qts, "test-ftl-delay", 0);
     femu_link_quit(&l);
 }
+
+/*
+ * Phase 6F: Coherent CXL 3.1 Dynamic Capacity (4800h-4803h) lifecycle,
+ * access gating, cache invalidation, and FTL TRIM on release.
+ */
+void femu_test_cxl_dcd_lifecycle(void *obj, void *data,
+                                 QGuestAllocator *alloc)
+{
+    QTestState *qts = qtest_initf(FEMU_CXL_MACHINE
+        "-device femu-cxl-ssd,id=ssd,bus=rp0,volatile-memdev=mem,"
+        "cache-pages=64,cache-ways=4,ftl=on,dcd-regions=2");
+    uint64_t mbox = 0x90010000 + CXL_MAILBOX_REGISTERS_OFFSET;
+    uint64_t payload = mbox + CXL_MAILBOX_REGISTERS_SIZE;
+    QDict *rsp;
+    const char *st;
+    uint32_t nreg = 0, act = 0, gen = 0;
+    uint64_t adds = 0, rels = 0, rej = 0, cinv = 0, trims = 0;
+
+    femu_cxl_decode(qts);
+    femu_cxl_config(qts, 53, 0x18, 0x90010000);
+    femu_cxl_config(qts, 53, 0x1c, 0);
+
+    /* 4800h: Get Dynamic Capacity Configuration */
+    qtest_writel(qts, payload, 2);     /* region_count = 2, start = 0 */
+    qtest_writeq(qts, mbox + A_CXL_DEV_MAILBOX_CMD, (2ULL << 16) | 0x4800);
+    qtest_writel(qts, mbox + A_CXL_DEV_MAILBOX_CTRL, 1);
+    g_assert_cmphex(qtest_readq(qts, mbox + A_CXL_DEV_MAILBOX_STS) >> 32,
+                    ==, 0);
+    g_assert_cmpuint(qtest_readb(qts, payload), ==, 2);
+
+    /* Access to DPA 0 before any extent is active must be rejected. */
+    (void)qtest_readq(qts, FEMU_CXL_WINDOW);
+    rsp = qtest_qmp(qts, "{ 'execute': 'qom-get', 'arguments': "
+                    "{ 'path': '/machine/peripheral/ssd', "
+                    "'property': 'x-dcd-stats' } }");
+    st = qdict_get_str(rsp, "return");
+    g_assert_cmpint(sscanf(st, "%u %u %" SCNu64 " %" SCNu64 " %" SCNu64
+                           " %" SCNu64 " %" SCNu64 " %u", &nreg, &act, &adds,
+                           &rels, &rej, &cinv, &trims, &gen), ==, 8);
+    g_assert_cmpuint(nreg, ==, 2);
+    g_assert_cmpuint(act, ==, 0);
+    g_assert_cmpuint(rej, >=, 1);
+    qobject_unref(rsp);
+
+    /* Offer [0, 2 MiB) via Fabric Manager hook and accept via 4802h. */
+    rsp = qtest_qmp(qts, "{ 'execute': 'qom-set', 'arguments': "
+                    "{ 'path': '/machine/peripheral/ssd', "
+                    "'property': 'x-dcd-offer', 'value': '0:0x200000' } }");
+    g_assert_true(qdict_haskey(rsp, "return"));
+    qobject_unref(rsp);
+
+    qtest_writel(qts, payload, 1);          /* updated_extent_cnt = 1 */
+    qtest_writel(qts, payload + 4, 0);      /* flags/reserved */
+    qtest_writeq(qts, payload + 8, 0);      /* start_dpa = 0 */
+    qtest_writeq(qts, payload + 16, 0x200000); /* len = 2 MiB */
+    qtest_writeq(qts, payload + 24, 0);
+    qtest_writeq(qts, mbox + A_CXL_DEV_MAILBOX_CMD, (32ULL << 16) | 0x4802);
+    qtest_writel(qts, mbox + A_CXL_DEV_MAILBOX_CTRL, 1);
+    g_assert_cmphex(qtest_readq(qts, mbox + A_CXL_DEV_MAILBOX_STS) >> 32,
+                    ==, 0);
+
+    /* 4801h: Get Dynamic Capacity Extent List reports 1 active extent. */
+    qtest_writel(qts, payload, 4);     /* extent_cnt = 4 */
+    qtest_writel(qts, payload + 4, 0); /* start_idx = 0 */
+    qtest_writeq(qts, mbox + A_CXL_DEV_MAILBOX_CMD, (8ULL << 16) | 0x4801);
+    qtest_writel(qts, mbox + A_CXL_DEV_MAILBOX_CTRL, 1);
+    g_assert_cmphex(qtest_readq(qts, mbox + A_CXL_DEV_MAILBOX_STS) >> 32,
+                    ==, 0);
+    g_assert_cmpuint(qtest_readl(qts, payload), ==, 1);
+    g_assert_cmpuint(qtest_readq(qts, payload + 16), ==, 0);
+    g_assert_cmpuint(qtest_readq(qts, payload + 24), ==, 0x200000);
+
+    /* Write and read back inside the active extent. */
+    qtest_writeq(qts, FEMU_CXL_WINDOW, 0xdeadbeefcafebabeULL);
+    g_assert_cmphex(qtest_readq(qts, FEMU_CXL_WINDOW), ==,
+                    0xdeadbeefcafebabeULL);
+
+    /* 4803h: Release Dynamic Capacity invalidates cache and trims FTL. */
+    qtest_writel(qts, payload, 1);
+    qtest_writel(qts, payload + 4, 0);
+    qtest_writeq(qts, payload + 8, 0);
+    qtest_writeq(qts, payload + 16, 0x200000);
+    qtest_writeq(qts, payload + 24, 0);
+    qtest_writeq(qts, mbox + A_CXL_DEV_MAILBOX_CMD, (32ULL << 16) | 0x4803);
+    qtest_writel(qts, mbox + A_CXL_DEV_MAILBOX_CTRL, 1);
+    g_assert_cmphex(qtest_readq(qts, mbox + A_CXL_DEV_MAILBOX_STS) >> 32,
+                    ==, 0);
+
+    /* Access after release must be rejected again. */
+    (void)qtest_readq(qts, FEMU_CXL_WINDOW);
+    rsp = qtest_qmp(qts, "{ 'execute': 'qom-get', 'arguments': "
+                    "{ 'path': '/machine/peripheral/ssd', "
+                    "'property': 'x-dcd-stats' } }");
+    st = qdict_get_str(rsp, "return");
+    g_assert_cmpint(sscanf(st, "%u %u %" SCNu64 " %" SCNu64 " %" SCNu64
+                           " %" SCNu64 " %" SCNu64 " %u", &nreg, &act, &adds,
+                           &rels, &rej, &cinv, &trims, &gen), ==, 8);
+    g_assert_cmpuint(act, ==, 0);
+    g_assert_cmpuint(adds, ==, 1);
+    g_assert_cmpuint(rels, ==, 1);
+    g_assert_cmpuint(cinv, >=, 1);
+    g_assert_cmpuint(trims, ==, 512);
+    g_assert_cmpuint(rej, >=, 2);
+    qobject_unref(rsp);
+
+    qtest_quit(qts);
+}
