@@ -32,7 +32,8 @@ void hiops_rammap_build(FemuCtrl *n)
     if (!n->hiops_rawmap || n->migratable || n->test_fuzz || tcg_enabled() ||
         !n->mbe || !n->mbe->logical_space ||
         n->mbe->mode == FEMU_STORE_HOST_SYNC ||
-        as != &address_space_memory) {
+        pci_device_iommu_address_space(&n->parent_obj) !=
+        &address_space_memory) {
         return;
     }
 
@@ -61,6 +62,17 @@ void hiops_rammap_build(FemuCtrl *n)
             }
             gpa += MIN(len, 16ULL << 20);
         }
+    }
+    /* Put the largest guest-RAM section first for a 1st-iteration hit. */
+    for (int i = 1; i < n->hiops_nram; i++) {
+        struct HiopsRamEnt tmp = n->hiops_ram[i];
+        int j = i - 1;
+
+        while (j >= 0 && n->hiops_ram[j].size < tmp.size) {
+            n->hiops_ram[j + 1] = n->hiops_ram[j];
+            j--;
+        }
+        n->hiops_ram[j + 1] = tmp;
     }
 }
 
