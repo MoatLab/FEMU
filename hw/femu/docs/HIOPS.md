@@ -12,7 +12,7 @@ measured peak random-read throughput:
 | Configuration | 512 B | 4 KiB |
 |---|---|---|
 | **Single VM, kernel `io_uring_cmd`** (104 vCPUs + 18 pollers, true interrupts) | **103.74M IOPS** (49.7 us) | 36.35M (148.9 GB/s) |
-| **Single VM, kernel `io_uring_cmd`** (60 vCPUs + 60 pollers, polled) | 61.17M IOPS | **53.40M (218.7 GB/s)** |
+| **Single VM, kernel `io_uring_cmd`** (60 vCPUs + 30 pollers, true interrupts) | 63.50M IOPS (45.9 us) | **60.48M (247.7 GB/s)** (49.9 us) |
 | **Single VM, SPDK `bdevperf`** (32 phys cores/socket) | **63.99M IOPS** | **56.57M (231.7 GB/s)** |
 | **2 VMs, local-NUMA kernel `io_uring_cmd`** (40 vCPUs + 20 pollers/socket) | 89.87M IOPS | **75.24M (308.2 GB/s)** |
 | **2 VMs, local-NUMA SPDK `bdevperf`** (32 reactors + 16 pollers/socket) | **141.88M IOPS** | **81.21M (332.6 GB/s)** |
@@ -73,6 +73,27 @@ and the measurement (SPDK bdevperf or fio-on-SPDK). See
 `femu-scripts/hiops/README.md` for the host kernel cmdline, the guest-image
 prerequisites (SPDK + fio build), and the run commands. A simpler single-socket
 runner for casual use is `femu-scripts/run-nossd-hiops.sh`.
+
+## PMU, microarchitecture, and hypervisor profile
+
+Hardware PMU telemetry (`perf stat` + `kvm:*` tracepoints) on the 60-vCPU +
+30-poller Emerald Rapids run (63.50M IOPS @512 B / 60.48M IOPS = 247.7 GB/s
+@4 KiB) confirms that QEMU/KVM virtualization overhead is effectively
+eliminated on the I/O hot path:
+
+- **Hypervisor exits:** `kvm:kvm_mmio` = 0–10 exits over 3 s (EventIdx
+  shadow-doorbell suppression eliminates >99.9999% of doorbell VM-exits);
+  `kvm:kvm_inj_virq` = 0 (Intel APICv posted interrupts deliver MSI-X
+  completions without VM-exits).
+- **TLB & branches:** 2 MiB hugepages keep `dTLB-load-misses` (~19k/3 s) and
+  `branch-misses` (0.04%–0.13%) negligible.
+- **Memory & ISA:** At 4 KiB, poller IPC is 0.16 with an 86.9% LLC miss rate —
+  100% bounded by DRAM/UPI payload copy bandwidth. A/B testing on Emerald
+  Rapids confirmed glibc's IFUNC `__memmove_avx512_unaligned_erms` (AVX-512
+  for 512 B, FSRM/ERMS `rep movsb` for >= 2 KiB: **247.7 GB/s**) beats both
+  explicit cacheable AVX-512 loops (231.6 GB/s) and non-temporal
+  `_mm512_stream_si512` + `_mm_sfence()` (102.8 GB/s, which evicts the
+  L3-resident `--fixedbufs` guest buffer pool and stalls on WC drain).
 
 ## Notes
 
