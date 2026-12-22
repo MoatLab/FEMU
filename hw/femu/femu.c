@@ -14,6 +14,7 @@
 #include "system/hostmem.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/pci/pcie_aer.h"
+#include "hw/pci/pcie_sriov.h"
 #include "qom/qom-qobject.h"
 #include "qapi/visitor.h"
 #include "qobject/qobject.h"
@@ -26,6 +27,7 @@
 #include "./nand/onfi.h"
 #include "./nand/nand-profile.h"
 #include "./femu-props.h"
+#include "./femu-sriov.h"
 #include "./femu-fsched.h"
 #include "./femu-query.h"
 #include "./nvme-opal.h"
@@ -3712,6 +3714,9 @@ static void nvme_init_ctrl(FemuCtrl *n)
     id->cmic         = nvme_ns_shared(n) ? 2 : 0;
     id->mdts         = n->mdts;
     id->ver          = cpu_to_le32(nvme_spec_ver(n));
+    if (n->sriov_is_vf) {
+        id->cntlid = cpu_to_le16(pcie_sriov_vf_number(&n->parent_obj) + 1);
+    }
     /* RPMB Boot Partition Write Protection: 00b is only for 2.0 and earlier */
     id->bpcap        = nvme_spec_ver(n) >= 0x00020100 ? 0x1 : 0;
     /* OACS, ONCS, OCFS, LPA and SANICAP: nvme_caps_id_ctrl() at realize */
@@ -3899,13 +3904,32 @@ static bool nvme_init_pci(FemuCtrl *n, Error **errp)
 {
     uint8_t *pci_conf = n->parent_obj.config;
 
-    pci_conf[PCI_INTERRUPT_PIN] = 1;
+    pci_conf[PCI_INTERRUPT_PIN] = n->sriov_is_vf ? 0 : 1;
     /* Coperd: QEMU-OCSSD(0x1d1d,0x1f1f), QEMU-NVMe(0x8086,0x5845) */
     pci_config_set_prog_interface(pci_conf, 0x2);
     pci_config_set_vendor_id(pci_conf, n->vid);
     pci_config_set_device_id(pci_conf, n->did);
     pci_config_set_class(pci_conf, PCI_CLASS_STORAGE_EXPRESS);
     pcie_endpoint_cap_init(&n->parent_obj, 0x80);
+    if (n->sriov_is_vf) {
+        uint32_t tbl_off = 0, pba_off = 0;
+        uint64_t bar_sz = femu_sriov_vf_bar_size(n->sriov_pf, &tbl_off,
+                                                 &pba_off);
+        uint16_t nr_v = n->sriov_pf->sriov_vi_max_per_vf ?
+                        n->sriov_pf->sriov_vi_max_per_vf : 4;
+
+        pcie_cap_flr_init(&n->parent_obj);
+        pcie_ari_init(&n->parent_obj, PCI_CONFIG_SPACE_SIZE);
+        memory_region_init(&n->bar0, OBJECT(n), "nvme-vf-bar0", bar_sz);
+        memory_region_init_io(&n->iomem, OBJECT(n), &nvme_mmio_ops, n, "nvme",
+                              tbl_off);
+        memory_region_add_subregion(&n->bar0, 0, &n->iomem);
+        pci_register_bar(&n->parent_obj, 0, PCI_BASE_ADDRESS_SPACE_MEMORY |
+                         PCI_BASE_ADDRESS_MEM_TYPE_64, &n->bar0);
+        msix_init(&n->parent_obj, nr_v, &n->bar0, 0, tbl_off,
+                  &n->bar0, 0, pba_off, 0, NULL);
+        return true;
+    }
     /*
      * OCP 2.7 PCI-6, PCI-25 and PCI-26: Function Level Reset, the Device
      * Serial Number and Advanced Error Reporting capabilities.
@@ -3947,6 +3971,9 @@ static bool nvme_init_pci(FemuCtrl *n, Error **errp)
     if (!msix_init_exclusive_bar(&n->parent_obj, n->nr_io_queues + 1, 4,
                                  NULL)) {
         msi_init(&n->parent_obj, 0x50, 32, true, false, NULL);
+    }
+    if (n->sriov_max_vfs && !femu_sriov_init_pf_cap(n, errp)) {
+        return false;
     }
 
     return !n->cmbsz || nvme_init_cmb(n, errp);
@@ -5046,6 +5073,8 @@ static bool femu_cxl_link_check(FemuCtrl *n, Error **errp)
  */
 static void femu_realize_undo(FemuCtrl *n)
 {
+    femu_migrate_exit(n);
+    femu_sriov_exit_pf(n);
     femu_fabric_leave(n);
     /* a device that never came up keeps the file it was given */
     femu_persist_abort(n);
@@ -6559,6 +6588,18 @@ static void femu_realize_steps(PCIDevice *pci_dev, Error **errp)
     int64_t bs_size;
     uint64_t nand_cap = 0;
 
+    if (pci_is_vf(pci_dev)) {
+        PCIDevice *pf_dev = pcie_sriov_get_pf(pci_dev);
+
+        if (!pf_dev) {
+            error_setg(errp, "femu: SR-IOV VF missing owning PF");
+            return;
+        }
+        femu_sriov_inherit_vf(n, FEMU(pf_dev));
+    } else if (!femu_sriov_init_pf_state(n, errp)) {
+        return;
+    }
+
     if (!femu_io_cpus_init(n, errp) || !femu_mode_resolve(n, errp) ||
         !femu_partition_nand(n, errp) || !femu_nand_tiers(n, errp) ||
         !femu_mem_limit_check(n, errp)) {
@@ -6902,7 +6943,9 @@ static void femu_realize_steps(PCIDevice *pci_dev, Error **errp)
         }
     }
 
-    if (nvme_ns_shared(n) && n->subsys->storage) {
+    if (n->sriov_is_vf) {
+        /* VF borrows PF-owned DRAM backend and namespaces via shared_storage */
+    } else if (nvme_ns_shared(n) && n->subsys->storage) {
         n->mbe = n->subsys->storage->mbe;
         n->shared_storage = true;
     } else if (n->cxl_dev) {
@@ -6988,7 +7031,9 @@ static void femu_realize_steps(PCIDevice *pci_dev, Error **errp)
     n->sq = g_malloc0(sizeof(*n->sq) * (n->nr_io_queues + 1));
     n->cq = g_malloc0(sizeof(*n->cq) * (n->nr_io_queues + 1));
     n->namespace_limit = n->num_namespaces;
-    n->namespaces = n->shared_storage ? n->subsys->storage->namespaces :
+    n->namespaces = n->shared_storage ?
+                    (n->sriov_pf ? n->sriov_pf->namespaces :
+                     n->subsys->storage->namespaces) :
                     g_new0(NvmeNamespace, NVME_MAX_NUM_NAMESPACES);
     n->elpes = g_malloc0(sizeof(*n->elpes) * (n->elpe + 1));
     qemu_spin_init(&n->elp_lock);
@@ -7019,7 +7064,8 @@ static void femu_realize_steps(PCIDevice *pci_dev, Error **errp)
         qemu_spin_init(&n->features.ic_vec[v].lock);
     }
 
-    if (!nvme_init_pci(n, errp) || !femu_fabric_join(n, errp)) {
+    if (!nvme_init_pci(n, errp) || !femu_fabric_join(n, errp) ||
+        !femu_migrate_init(n, errp)) {
         femu_realize_undo(n);
         return;
     }
@@ -7037,7 +7083,7 @@ static void femu_realize_steps(PCIDevice *pci_dev, Error **errp)
      * namespaces, and it takes the same Error argument, which must not already
      * carry an error.
      */
-    if (n->shared_storage && n->ocp) {
+    if (n->shared_storage && !n->sriov_is_vf && n->ocp) {
         error_setg(errp, "ocp is not supported with a femu-subsys");
         femu_realize_undo(n);
         return;
@@ -7052,12 +7098,14 @@ static void femu_realize_steps(PCIDevice *pci_dev, Error **errp)
         }
     }
     if (n->shared_storage) {
-        /* kpio: the fixed namespaces of the storage, and no notices */
-        n->namespace_limit = n->kpio ? n->subsys->storage->namespace_limit :
-                             NVME_MAX_NUM_NAMESPACES;
-        n->namespace_pool_size = n->subsys->storage->namespace_pool_size;
+        FemuCtrl *owner = n->sriov_pf ? n->sriov_pf : n->subsys->storage;
+
+        /* kpio or SR-IOV VF: fixed namespaces of the storage owner */
+        n->namespace_limit = (n->kpio || n->sriov_is_vf) ?
+                             owner->namespace_limit : NVME_MAX_NUM_NAMESPACES;
+        n->namespace_pool_size = owner->namespace_pool_size;
         n->id_ctrl.nn = cpu_to_le32(n->namespace_limit);
-        if (!n->kpio) {
+        if (!n->kpio && !n->sriov_is_vf) {
             n->id_ctrl.oaes |= cpu_to_le32(NVME_AEC_NS_ATTR);
         }
         nvme_set_ctrl_capacity(n);
@@ -7488,6 +7536,8 @@ static void femu_exit(PCIDevice *pci_dev)
 {
     FemuCtrl *n = FEMU(pci_dev);
 
+    femu_sriov_exit_pf(n);
+    femu_migrate_exit(n);
     pcie_aer_exit(pci_dev);
     pci_dev->exp.aer_log.log = NULL;
 
@@ -7695,6 +7745,11 @@ static const Property femu_props[] = {
     DEFINE_PROP_BOOL("pi", FemuCtrl, pi, false),
     DEFINE_PROP_UINT8("pif", FemuCtrl, pif, 0),
     DEFINE_PROP_BOOL("pci_pm", FemuCtrl, pci_pm, false),
+    DEFINE_PROP_UINT16("sriov_max_vfs", FemuCtrl, sriov_max_vfs, 0),
+    DEFINE_PROP_UINT16("sriov_vq_flexible", FemuCtrl, sriov_vq_flexible, 0),
+    DEFINE_PROP_UINT16("sriov_vi_flexible", FemuCtrl, sriov_vi_flexible, 0),
+    DEFINE_PROP_UINT32("sriov_vf_bw_mbps", FemuCtrl, sriov_vf_bw_mbps, 0),
+    DEFINE_PROP_BOOL("migratable", FemuCtrl, migratable, false),
     DEFINE_PROP_UINT8("dpc", FemuCtrl, dpc, 0),
     DEFINE_PROP_UINT8("dps", FemuCtrl, dps, 0),
     DEFINE_PROP_UINT8("mc", FemuCtrl, mc, 0),
@@ -8162,10 +8217,7 @@ static FemuCtrl *nvme_subsys_take_storage(FemuCtrl *n)
     return storage;
 }
 
-static const VMStateDescription femu_vmstate = {
-    .name = "femu",
-    .unmigratable = 1,
-};
+/* femu_vmstate is defined in femu-migrate.c */
 
 /* Faults and transient queue states cannot be requested by an NVMe host. */
 static void femu_test_namespace(Object *obj, const char *value, Error **errp)
@@ -9077,6 +9129,35 @@ static void femu_test_cpl_count_get(Object *obj, Visitor *v, const char *name,
     visit_type_uint32(v, name, &value, errp);
 }
 
+static char *femu_test_mig_stats_get(Object *obj, Error **errp)
+{
+    FemuCtrl *n = FEMU(obj);
+
+    return g_strdup_printf("%u %" PRIu64 " %" PRIu64 " %" PRIu64 " %u %u",
+                           n->migratable ? 1u : 0u, n->mig_hdr.epoch,
+                           n->mig_saves, n->mig_loads,
+                           n->mig_last_ftl_bytes, n->mig_last_data_bytes);
+}
+
+static char *femu_test_sriov_stats_get(Object *obj, Error **errp)
+{
+    FemuCtrl *n = FEMU(obj);
+    uint32_t online = 0;
+
+    if (n->sriov_sec) {
+        for (uint16_t i = 0; i < n->sriov_max_vfs; i++) {
+            if (n->sriov_sec[i].online) {
+                online++;
+            }
+        }
+    }
+    return g_strdup_printf("%u %u %u %u %u %" PRIu64,
+                           n->sriov_max_vfs,
+                           pcie_sriov_num_vfs(&n->parent_obj), online,
+                           n->sriov_vq_avail, n->sriov_vi_avail,
+                           n->sriov_vf_flr_resets);
+}
+
 static char *femu_test_fdp_interference_get(Object *obj, Error **errp)
 {
     FemuCtrl *n = FEMU(obj);
@@ -9725,6 +9806,10 @@ static void femu_instance_init(Object *obj)
                                 femu_test_pass2_stats_get, NULL);
         object_property_add_str(obj, "x-rber-research",
                                 femu_test_rber_research_get, NULL);
+        object_property_add_str(obj, "x-sriov-stats",
+                                femu_test_sriov_stats_get, NULL);
+        object_property_add_str(obj, "x-mig-stats",
+                                femu_test_mig_stats_get, NULL);
         object_property_add_bool(obj, "x-poll-arm-hold",
                                  femu_test_poll_arm_hold_get,
                                  femu_test_poll_arm_hold_set);
@@ -9804,6 +9889,7 @@ static void femu_pci_write_config(PCIDevice *dev, uint32_t addr,
 
     femu_spdm_write_config(n, addr, val, len);
     pci_default_write_config(dev, addr, val, len);
+    pcie_sriov_config_write(dev, addr, val, len);
     nvme_irqfd_config_written(FEMU(dev), addr, len);
     /* AER keeps its first-error pointer and header log with the status */
     if (pcie_find_capability(dev, PCI_EXT_CAP_ID_ERR)) {
@@ -9834,7 +9920,13 @@ static void femu_pci_reset(DeviceState *dev)
 
     /* a PCI function reset ends the SPDM sessions, whatever ocp is */
     femu_spdm_reset(n);
-    if (!n->ocp && !n->power_limit && !n->test_fuzz) {
+    if (!n->sriov_is_vf && n->sriov_max_vfs) {
+        pcie_sriov_pf_reset(&n->parent_obj);
+    }
+    if (n->sriov_is_vf && n->sriov_pf) {
+        n->sriov_pf->sriov_vf_flr_resets++;
+    }
+    if (!n->ocp && !n->power_limit && !n->test_fuzz && !n->sriov_is_vf) {
         /*
          * The controller keeps its state, but a start under way ends: its
          * queued admin commands would post into memory the host took back.

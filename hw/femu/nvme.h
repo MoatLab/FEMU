@@ -27,6 +27,7 @@
 #include "inc/femu-model.h"
 #include "nand/nand.h"
 #include "femu-ext-ops.h"
+#include "femu-migrate.h"
 
 typedef struct FemuCtrl FemuCtrl;
 typedef struct FemuSaveJob FemuSaveJob;
@@ -850,6 +851,7 @@ enum NvmeAdminCommands {
     NVME_ADM_CMD_NS_ATTACHMENT  = 0x15,
     NVME_ADM_CMD_DIRECTIVE_SEND = 0x19,
     NVME_ADM_CMD_DIRECTIVE_RECV = 0x1a,
+    NVME_ADM_CMD_VIRT_MGMT      = 0x1c,
     NVME_ADM_CMD_MI_SEND        = 0x1d,
     NVME_ADM_CMD_MI_RECV        = 0x1e,
     NVME_ADM_CMD_IDENTIFY       = 0x06,
@@ -1515,6 +1517,8 @@ enum NvmeIdCns {
     NVME_ID_CNS_NS_PRESENT            = 0x11,
     NVME_ID_CNS_NS_CTRL_LIST          = 0x12,
     NVME_ID_CNS_CTRL_LIST             = 0x13,
+    NVME_ID_CNS_PRIMARY_CTRL_CAP      = 0x14,
+    NVME_ID_CNS_SECONDARY_CTRL_LIST   = 0x15,
     NVME_ID_CNS_UUID_LIST             = 0x17,
     NVME_ID_CNS_ENDGRP_LIST           = 0x19,
     NVME_ID_CNS_CS_NS_PRESENT_LIST    = 0x1a,
@@ -1625,6 +1629,7 @@ enum NvmeIdCtrlOacs {
     NVME_OACS_DST           = 1 << 4,
     NVME_OACS_DIRECTIVES    = 1 << 5,
     NVME_OACS_MI            = 1 << 6,
+    NVME_OACS_VIRT_MGMT     = 1 << 7,
     NVME_OACS_DBBUF         = 1 << 8,
     NVME_OACS_GLSS          = 1 << 9,
     NVME_OACS_CFLS          = 1 << 10,
@@ -3136,6 +3141,38 @@ typedef struct FemuPlm {
 typedef struct FemuCtrl {
     PCIDevice       parent_obj;
     MemoryRegion    iomem;
+    MemoryRegion    bar0;
+    uint16_t        sriov_max_vfs;
+    uint16_t        sriov_vq_flexible;
+    uint16_t        sriov_vi_flexible;
+    uint32_t        sriov_vf_bw_mbps;
+    uint32_t        sriov_vq_total;
+    uint32_t        sriov_vq_avail;
+    uint32_t        sriov_vi_total;
+    uint32_t        sriov_vi_avail;
+    uint16_t        sriov_vq_max_per_vf;
+    uint16_t        sriov_vi_max_per_vf;
+    bool            sriov_is_vf;
+    struct FemuCtrl *sriov_pf;
+    struct FemuSriovSecState *sriov_sec;
+    uint64_t        sriov_vf_flr_resets;
+    bool            migratable;
+    Error           *migration_blocker;
+    FemuStateHeader mig_hdr;
+    bool            mig_resume_pollers;
+    bool            mig_was_enabled;
+    uint32_t        mig_n_sq;
+    uint32_t        mig_n_cq;
+    FemuMigQueue    mig_sq[FEMU_MIG_MAX_Q];
+    FemuMigQueue    mig_cq[FEMU_MIG_MAX_Q];
+    uint32_t        mig_ftl_len;
+    uint8_t         *mig_ftl_buf;
+    uint32_t        mig_data_len;
+    uint8_t         *mig_data_buf;
+    uint64_t        mig_saves;
+    uint64_t        mig_loads;
+    uint32_t        mig_last_ftl_bytes;
+    uint32_t        mig_last_data_bytes;
     MemoryRegion    ctrl_mem;
     NvmeBar         bar;
 

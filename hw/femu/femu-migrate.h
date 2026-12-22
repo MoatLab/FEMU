@@ -1,0 +1,44 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/*
+ * QEMU VMState live migration (M0-M2) for FEMU controllers.
+ */
+#ifndef FEMU_MIGRATE_H
+#define FEMU_MIGRATE_H
+
+#include <stdbool.h>
+#include <stdint.h>
+#include "migration/vmstate.h"
+
+#define FEMU_MIG_MAGIC      0x46454d55U /* "FEMU" */
+#define FEMU_MIG_VERSION    1U
+#define FEMU_MIG_MAX_Q      65          /* Admin queue (0) + up to 64 I/O Qs */
+
+typedef struct FemuStateHeader {
+    uint32_t magic;
+    uint32_t version;
+    uint64_t config_digest;
+    uint64_t feature_mask;
+    uint64_t epoch;
+    int64_t  model_now_ns;
+} FemuStateHeader;
+
+typedef struct FemuMigQueue {
+    uint16_t qid;
+    uint16_t size;
+    uint16_t head;
+    uint16_t tail;
+    uint16_t peer_or_vec;   /* cqid for SQ, vector for CQ */
+    uint8_t  phase_or_prio; /* phase for CQ, arb_prio for SQ */
+    uint8_t  flags;         /* bit 0: active, bit 1: irq_enabled */
+    uint64_t dma_addr;
+} FemuMigQueue;
+
+typedef struct FemuCtrl FemuCtrl;
+
+extern const VMStateDescription femu_vmstate;
+
+uint64_t femu_migrate_config_digest(const FemuCtrl *n);
+bool femu_migrate_init(FemuCtrl *n, Error **errp);
+void femu_migrate_exit(FemuCtrl *n);
+
+#endif

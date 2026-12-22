@@ -1,0 +1,318 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/*
+ * PCIe SR-IOV PF/VF capability management and NVMe Base 2.0 Virtualization
+ * Management (Admin opcode 0x1C, Identify CNS 0x14 Primary Controller
+ * Capabilities, Identify CNS 0x15 Secondary Controller List).
+ */
+#include "qemu/osdep.h"
+#include "hw/pci/pcie.h"
+#include "hw/pci/pcie_sriov.h"
+#include "hw/pci/msix.h"
+#include "qapi/error.h"
+#include "nvme.h"
+#include "femu-sriov.h"
+
+/* NVMe Base 2.0 Section 5.17.2.15: Primary Controller Capabilities (CNS 14h) */
+typedef struct QEMU_PACKED FemuPriCtrlCap {
+    uint16_t cntlid;
+    uint16_t portid;
+    uint8_t  crt;
+    uint8_t  rsvd5[27];
+    uint32_t vqfrt;
+    uint32_t vqrfa;
+    uint16_t vqrfap;
+    uint16_t vqprt;
+    uint16_t vqfrsm;
+    uint16_t vqgran;
+    uint8_t  rsvd48[16];
+    uint32_t vifrt;
+    uint32_t virfa;
+    uint16_t virfap;
+    uint16_t viprt;
+    uint16_t vifrsm;
+    uint16_t vigran;
+    uint8_t  rsvd80[4016];
+} FemuPriCtrlCap;
+
+/* NVMe Base 2.0 Section 5.17.2.16: Secondary Controller List (CNS 15h) */
+typedef struct QEMU_PACKED FemuSecCtrlEntry {
+    uint16_t scid;
+    uint16_t pcid;
+    uint8_t  scs;
+    uint8_t  rsvd5[3];
+    uint16_t vfn;
+    uint16_t nvq;
+    uint16_t nvi;
+    uint8_t  rsvd14[18];
+} FemuSecCtrlEntry;
+
+typedef struct QEMU_PACKED FemuSecCtrlList {
+    uint8_t numcntl;
+    uint8_t rsvd1[31];
+    FemuSecCtrlEntry sec[127];
+} FemuSecCtrlList;
+
+enum {
+    FEMU_CRT_VQ = 1 << 0,
+    FEMU_CRT_VI = 1 << 1,
+};
+
+enum {
+    FEMU_VM_ACT_PRM_ALLOC   = 0x01,
+    FEMU_VM_ACT_SEC_OFFLINE = 0x07,
+    FEMU_VM_ACT_SEC_ASSIGN  = 0x08,
+    FEMU_VM_ACT_SEC_ONLINE  = 0x09,
+};
+
+enum {
+    FEMU_VM_RT_VQ = 0x0,
+    FEMU_VM_RT_VI = 0x1,
+};
+
+uint64_t femu_sriov_vf_bar_size(const FemuCtrl *pf, uint32_t *msix_tbl_off,
+                                uint32_t *msix_pba_off)
+{
+    uint32_t nr_q = pf->sriov_vq_max_per_vf ? pf->sriov_vq_max_per_vf : 4;
+    uint32_t nr_v = pf->sriov_vi_max_per_vf ? pf->sriov_vi_max_per_vf : 4;
+    uint32_t reg_sz = MAX(16 * KiB,
+                          (uint32_t)pow2ceil(0x1000 + 2 * (nr_q + 1) *
+                                             (4 << pf->db_stride)));
+    uint32_t tbl_off = reg_sz;
+    uint32_t tbl_sz = QEMU_ALIGN_UP(nr_v * PCI_MSIX_ENTRY_SIZE, 4096);
+    uint32_t pba_off = tbl_off + tbl_sz;
+    uint32_t pba_sz = QEMU_ALIGN_UP(DIV_ROUND_UP(nr_v, 64) * 8, 4096);
+
+    if (msix_tbl_off) {
+        *msix_tbl_off = tbl_off;
+    }
+    if (msix_pba_off) {
+        *msix_pba_off = pba_off;
+    }
+    return pow2ceil((uint64_t)pba_off + pba_sz);
+}
+
+bool femu_sriov_init_pf_state(FemuCtrl *n, Error **errp)
+{
+    uint16_t max_vfs = n->sriov_max_vfs;
+    uint32_t vq_flex, vi_flex;
+
+    if (!max_vfs) {
+        return true;
+    }
+    if (max_vfs > FEMU_SRIOV_MAX_VFS) {
+        error_setg(errp, "femu: sriov_max_vfs must be 0 to %u",
+                   FEMU_SRIOV_MAX_VFS);
+        return false;
+    }
+    if (!pci_is_express(&n->parent_obj)) {
+        error_setg(errp, "femu: sriov_max_vfs requires a PCIe bus/root port");
+        return false;
+    }
+    vq_flex = n->sriov_vq_flexible ? n->sriov_vq_flexible :
+              (uint32_t)max_vfs * 4;
+    vi_flex = n->sriov_vi_flexible ? n->sriov_vi_flexible :
+              (uint32_t)max_vfs * 2;
+    if (vq_flex < max_vfs * 2) {
+        error_setg(errp, "femu: sriov_vq_flexible must be at least %u",
+                   max_vfs * 2);
+        return false;
+    }
+    if (vi_flex < max_vfs) {
+        error_setg(errp, "femu: sriov_vi_flexible must be at least %u",
+                   max_vfs);
+        return false;
+    }
+    n->sriov_vq_total = vq_flex;
+    n->sriov_vq_avail = vq_flex;
+    n->sriov_vi_total = vi_flex;
+    n->sriov_vi_avail = vi_flex;
+    n->sriov_vq_max_per_vf = MIN((uint16_t)n->nr_io_queues,
+                                 (uint16_t)MAX(2u, vq_flex / max_vfs));
+    n->sriov_vi_max_per_vf = MIN((uint16_t)(n->nr_io_queues + 1),
+                                 (uint16_t)MAX(2u, vi_flex / max_vfs));
+
+    n->sriov_sec = g_new0(FemuSriovSecState, max_vfs);
+    for (uint16_t i = 0; i < max_vfs; i++) {
+        n->sriov_sec[i].scid = i + 1;
+        n->sriov_sec[i].vfn = i + 1;
+        n->sriov_sec[i].online = false;
+        n->sriov_sec[i].nvq = 0;
+        n->sriov_sec[i].nvi = 0;
+    }
+    return true;
+}
+
+bool femu_sriov_init_pf_cap(FemuCtrl *n, Error **errp)
+{
+    PCIDevice *pci_dev = &n->parent_obj;
+    uint16_t ari_off, sriov_off;
+    uint64_t vf_bar_sz;
+
+    if (!n->sriov_max_vfs || pci_is_vf(pci_dev)) {
+        return true;
+    }
+    ari_off = pci_get_long(pci_dev->config + PCI_CONFIG_SPACE_SIZE) ?
+              FEMU_SRIOV_ARI_OFFSET : PCI_CONFIG_SPACE_SIZE;
+    sriov_off = ari_off + PCI_EXT_CAP_ARI_SIZEOF;
+    pcie_ari_init(pci_dev, ari_off);
+    if (!pcie_sriov_pf_init(pci_dev, sriov_off, "femu", n->did,
+                            n->sriov_max_vfs, n->sriov_max_vfs, 1, 1, errp)) {
+        return false;
+    }
+    vf_bar_sz = femu_sriov_vf_bar_size(n, NULL, NULL);
+    pcie_sriov_pf_init_vf_bar(pci_dev, 0, PCI_BASE_ADDRESS_SPACE_MEMORY |
+                              PCI_BASE_ADDRESS_MEM_TYPE_64, vf_bar_sz);
+    return true;
+}
+
+void femu_sriov_exit_pf(FemuCtrl *n)
+{
+    if (!n->sriov_is_vf && n->sriov_max_vfs) {
+        pcie_sriov_pf_exit(&n->parent_obj);
+        g_clear_pointer(&n->sriov_sec, g_free);
+    }
+}
+
+void femu_sriov_inherit_vf(FemuCtrl *vf, FemuCtrl *pf)
+{
+    vf->sriov_is_vf = true;
+    vf->sriov_pf = pf;
+    vf->shared_storage = true;
+    vf->femu_mode = pf->femu_mode;
+    vf->memsz = pf->memsz;
+    vf->num_namespaces = pf->num_namespaces;
+    vf->namespace_limit = pf->namespace_limit;
+    vf->nr_io_queues = pf->sriov_vq_max_per_vf ? pf->sriov_vq_max_per_vf : 4;
+    vf->max_q_ents = pf->max_q_ents;
+    vf->db_stride = pf->db_stride;
+    vf->mbe = pf->mbe;
+    vf->ssd = pf->ssd;
+    vf->vid = pf->vid;
+    vf->did = pf->did;
+    vf->sriov_vf_bw_mbps = pf->sriov_vf_bw_mbps;
+}
+
+uint16_t femu_sriov_identify_pri_cap(FemuCtrl *n, NvmeCmd *cmd)
+{
+    FemuPriCtrlCap cap = { 0 };
+    uint64_t prp1 = le64_to_cpu(cmd->dptr.prp1);
+    uint64_t prp2 = le64_to_cpu(cmd->dptr.prp2);
+
+    if (n->sriov_is_vf || !n->sriov_max_vfs) {
+        return NVME_INVALID_FIELD | NVME_DNR;
+    }
+    QEMU_BUILD_BUG_ON(sizeof(cap) != 4096);
+    cap.cntlid = cpu_to_le16(0);
+    cap.portid = cpu_to_le16(0);
+    cap.crt = FEMU_CRT_VQ | FEMU_CRT_VI;
+    cap.vqfrt = cpu_to_le32(n->sriov_vq_total);
+    cap.vqrfa = cpu_to_le32(n->sriov_vq_total - n->sriov_vq_avail);
+    cap.vqrfap = cpu_to_le16(0);
+    cap.vqprt = cpu_to_le16(n->nr_io_queues);
+    cap.vqfrsm = cpu_to_le16(n->sriov_vq_max_per_vf);
+    cap.vqgran = cpu_to_le16(1);
+    cap.vifrt = cpu_to_le32(n->sriov_vi_total);
+    cap.virfa = cpu_to_le32(n->sriov_vi_total - n->sriov_vi_avail);
+    cap.virfap = cpu_to_le16(0);
+    cap.viprt = cpu_to_le16(n->nr_io_queues + 1);
+    cap.vifrsm = cpu_to_le16(n->sriov_vi_max_per_vf);
+    cap.vigran = cpu_to_le16(1);
+
+    return dma_read_prp(n, (uint8_t *)&cap, sizeof(cap), prp1, prp2);
+}
+
+uint16_t femu_sriov_identify_sec_list(FemuCtrl *n, NvmeCmd *cmd)
+{
+    FemuSecCtrlList list = { 0 };
+    uint64_t prp1 = le64_to_cpu(cmd->dptr.prp1);
+    uint64_t prp2 = le64_to_cpu(cmd->dptr.prp2);
+    uint16_t min_scid = (le32_to_cpu(cmd->cdw10) >> 16) & 0xffff;
+    uint8_t out = 0;
+
+    if (n->sriov_is_vf || !n->sriov_max_vfs || !n->sriov_sec) {
+        return NVME_INVALID_FIELD | NVME_DNR;
+    }
+    QEMU_BUILD_BUG_ON(sizeof(list) != 4096);
+    for (uint16_t i = 0; i < n->sriov_max_vfs && out < 127; i++) {
+        FemuSriovSecState *sec = &n->sriov_sec[i];
+
+        if (sec->scid < min_scid) {
+            continue;
+        }
+        list.sec[out].scid = cpu_to_le16(sec->scid);
+        list.sec[out].pcid = cpu_to_le16(0);
+        list.sec[out].scs = sec->online ? 1 : 0;
+        list.sec[out].vfn = cpu_to_le16(sec->vfn);
+        list.sec[out].nvq = cpu_to_le16(sec->nvq);
+        list.sec[out].nvi = cpu_to_le16(sec->nvi);
+        out++;
+    }
+    list.numcntl = out;
+
+    return dma_read_prp(n, (uint8_t *)&list, sizeof(list), prp1, prp2);
+}
+
+uint16_t femu_sriov_virt_mgmt(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe)
+{
+    uint32_t cdw10 = le32_to_cpu(cmd->cdw10);
+    uint32_t cdw11 = le32_to_cpu(cmd->cdw11);
+    uint8_t act = cdw10 & 0x0f;
+    uint8_t rt = (cdw10 >> 8) & 0x07;
+    uint16_t cntlid = (cdw10 >> 16) & 0xffff;
+    uint16_t nr = cdw11 & 0xffff;
+    FemuSriovSecState *sec;
+
+    if (n->sriov_is_vf || !n->sriov_max_vfs || !n->sriov_sec) {
+        return NVME_INVALID_OPCODE | NVME_DNR;
+    }
+    if (act == FEMU_VM_ACT_PRM_ALLOC) {
+        cqe->n.result = cpu_to_le32(nr);
+        return NVME_SUCCESS;
+    }
+    if (!cntlid || cntlid > n->sriov_max_vfs) {
+        return NVME_INVALID_FIELD | NVME_DNR;
+    }
+    sec = &n->sriov_sec[cntlid - 1];
+
+    switch (act) {
+    case FEMU_VM_ACT_SEC_ASSIGN:
+        if (sec->online) {
+            return NVME_INVALID_FIELD | NVME_DNR;
+        }
+        if (rt == FEMU_VM_RT_VQ) {
+            uint32_t pool = n->sriov_vq_avail + sec->nvq;
+
+            if (nr > n->sriov_vq_max_per_vf || nr > pool) {
+                return NVME_INVALID_FIELD | NVME_DNR;
+            }
+            n->sriov_vq_avail = pool - nr;
+            sec->nvq = nr;
+        } else if (rt == FEMU_VM_RT_VI) {
+            uint32_t pool = n->sriov_vi_avail + sec->nvi;
+
+            if (nr > n->sriov_vi_max_per_vf || nr > pool) {
+                return NVME_INVALID_FIELD | NVME_DNR;
+            }
+            n->sriov_vi_avail = pool - nr;
+            sec->nvi = nr;
+        } else {
+            return NVME_INVALID_FIELD | NVME_DNR;
+        }
+        cqe->n.result = cpu_to_le32(nr);
+        return NVME_SUCCESS;
+
+    case FEMU_VM_ACT_SEC_ONLINE:
+        if (sec->nvq < 1 || sec->nvi < 1) {
+            return NVME_INVALID_FIELD | NVME_DNR;
+        }
+        sec->online = true;
+        return NVME_SUCCESS;
+
+    case FEMU_VM_ACT_SEC_OFFLINE:
+        sec->online = false;
+        return NVME_SUCCESS;
+
+    default:
+        return NVME_INVALID_FIELD | NVME_DNR;
+    }
+}

@@ -9780,6 +9780,10 @@ static void femu_register_nodes(void)
                  femu_test_fdp_interference, NULL);
     qos_add_test("cxl-dcd-lifecycle", "femu",
                  femu_test_cxl_dcd_lifecycle, NULL);
+    qos_add_test("sriov-pf-vf-io", "femu",
+                 femu_test_sriov_pf_vf, NULL);
+    qos_add_test("vmstate-live-migrate", "femu",
+                 femu_test_vmstate_live_migrate, NULL);
 }
 
 libqos_init(femu_register_nodes);

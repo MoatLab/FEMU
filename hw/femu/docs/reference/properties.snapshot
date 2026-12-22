@@ -871,6 +871,11 @@
     "kind": "static",
     "type": "uint8"
    },
+   "migratable": {
+    "default": false,
+    "kind": "static",
+    "type": "bool"
+   },
    "mode": {
     "default": null,
     "kind": "static",
@@ -1665,6 +1670,26 @@
     "default": "doe",
     "kind": "static",
     "type": "SpdmTransportType"
+   },
+   "sriov_max_vfs": {
+    "default": 0,
+    "kind": "static",
+    "type": "uint16"
+   },
+   "sriov_vf_bw_mbps": {
+    "default": 0,
+    "kind": "static",
+    "type": "uint32"
+   },
+   "sriov_vi_flexible": {
+    "default": 0,
+    "kind": "static",
+    "type": "uint16"
+   },
+   "sriov_vq_flexible": {
+    "default": 0,
+    "kind": "static",
+    "type": "uint16"
    },
    "stage_ns": {
     "default": false,

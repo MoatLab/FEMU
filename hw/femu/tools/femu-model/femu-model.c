@@ -218,7 +218,8 @@ static bool write_trace_csv(const char *path, const TraceRow *rows, size_t cnt)
 static int run_block_engine(const FemuBlockConfig *cfg, TraceRow *rows,
                             size_t nrows, uint64_t bench_ops, int depth,
                             const char *from_ckpt, const char *save_ckpt,
-                            const char *out_path)
+                            const char *out_path, double compress_ratio,
+                            uint32_t thin_limit_pct)
 {
     char *err = NULL;
     FemuBlockEngine *eng = ftl_engine_create(cfg, &err);
@@ -227,6 +228,12 @@ static int run_block_engine(const FemuBlockConfig *cfg, TraceRow *rows,
     uint64_t t1;
     uint64_t *slot_free = NULL;
     size_t total_ops = nrows ? nrows : (size_t)bench_ops;
+    double pack_accum = 0.0;
+    uint64_t logical_write_pages = 0;
+    uint64_t packed_write_pages = 0;
+    uint64_t thin_alerts = 0;
+    uint64_t max_phys_pgs = (cfg->devsz_mb << 20) /
+                            ((uint64_t)cfg->secsz * cfg->secs_per_pg);
 
     if (!eng) {
         fprintf(stderr, "femu-model: create failed: %s\n",
@@ -294,7 +301,38 @@ static int run_block_engine(const FemuBlockConfig *cfg, TraceRow *rows,
                     res.completion_ns = issue_ns;
                 }
                 if (res.status == 0) {
-                    res = ftl_submit(eng, &iss, &io);
+                    if (io.op == FTL_OP_WRITE && compress_ratio > 1.0) {
+                        uint64_t pg_sz = (uint64_t)cfg->secsz *
+                                         cfg->secs_per_pg;
+                        uint64_t lpgs = MAX(1ULL,
+                            ((uint64_t)io.nlb * cfg->lba_bytes + pg_sz - 1) /
+                            pg_sz);
+
+                        logical_write_pages += lpgs;
+                        pack_accum += (double)lpgs / compress_ratio;
+                        if (pack_accum >= 1.0) {
+                            uint64_t emit = (uint64_t)pack_accum;
+
+                            pack_accum -= (double)emit;
+                            packed_write_pages += emit;
+                            io.nlb = (uint32_t)(emit * (pg_sz /
+                                                        cfg->lba_bytes));
+                            res = ftl_submit(eng, &iss, &io);
+                        } else {
+                            res.completion_ns = issue_ns;
+                        }
+                    } else {
+                        if (io.op == FTL_OP_WRITE) {
+                            logical_write_pages++;
+                            packed_write_pages++;
+                        }
+                        res = ftl_submit(eng, &iss, &io);
+                    }
+                    if (thin_limit_pct && max_phys_pgs &&
+                        (packed_write_pages * 100ULL) / max_phys_pgs >=
+                        thin_limit_pct) {
+                        thin_alerts++;
+                    }
                 }
             }
             r->t_submit = issue_ns;
@@ -362,11 +400,27 @@ static int run_block_engine(const FemuBlockConfig *cfg, TraceRow *rows,
                "  \"gc_write_pages\": %" PRIu64 ",\n"
                "  \"total_erases\": %" PRIu64 ",\n"
                "  \"waf_x1000\": %u,\n"
-               "  \"victim_digest\": \"0x%016" PRIx64 "\"\n"
-               "}\n",
+               "  \"victim_digest\": \"0x%016" PRIx64 "\"",
                cfg->fdp_enabled ? "fdp" : "bbssd", total_ops, dt, ops_sec,
                st.host_write_pages, st.nand_write_pages, st.gc_write_pages,
                st.total_erases, st.waf_x1000, st.victim_digest);
+        if (compress_ratio > 1.0 || thin_limit_pct) {
+            double used_pct = max_phys_pgs ?
+                (double)packed_write_pages * 100.0 / (double)max_phys_pgs :
+                0.0;
+
+            printf(",\n"
+                   "  \"compress_ratio\": %.2f,\n"
+                   "  \"logical_write_pages\": %" PRIu64 ",\n"
+                   "  \"packed_write_pages\": %" PRIu64 ",\n"
+                   "  \"thin_used_pct\": %.2f,\n"
+                   "  \"thin_alerts\": %" PRIu64 "\n"
+                   "}\n",
+                   compress_ratio, logical_write_pages, packed_write_pages,
+                   used_pct, thin_alerts);
+        } else {
+            printf("\n}\n");
+        }
     }
 
     free(slot_free);
@@ -507,6 +561,8 @@ enum {
     OPT_PI,
     OPT_OPAL,
     OPT_PAYLOAD_COMPRESS,
+    OPT_COMPRESS_RATIO,
+    OPT_THIN_LIMIT_PCT,
 };
 
 int main(int argc, char **argv)
@@ -553,6 +609,8 @@ int main(int argc, char **argv)
         { "pi", no_argument, NULL, OPT_PI },
         { "opal", no_argument, NULL, OPT_OPAL },
         { "payload-compress", no_argument, NULL, OPT_PAYLOAD_COMPRESS },
+        { "compress-ratio", required_argument, NULL, OPT_COMPRESS_RATIO },
+        { "thin-limit-pct", required_argument, NULL, OPT_THIN_LIMIT_PCT },
         { NULL, 0, NULL, 0 },
     };
     FemuBlockConfig bcfg;
@@ -568,6 +626,8 @@ int main(int argc, char **argv)
     bool want_pi = false;
     bool want_opal = false;
     bool want_payload_compress = false;
+    double compress_ratio = 1.0;
+    uint32_t thin_limit_pct = 0;
     TraceRow *rows = NULL;
     size_t nrows = 0;
     int rc;
@@ -716,6 +776,22 @@ int main(int argc, char **argv)
         case OPT_PAYLOAD_COMPRESS:
             want_payload_compress = true;
             break;
+        case OPT_COMPRESS_RATIO:
+            compress_ratio = g_ascii_strtod(optarg, NULL);
+            if (compress_ratio < 1.0) {
+                fprintf(stderr,
+                        "femu-model: --compress-ratio must be >= 1.0\n");
+                return 2;
+            }
+            break;
+        case OPT_THIN_LIMIT_PCT:
+            thin_limit_pct = (uint32_t)g_ascii_strtoull(optarg, NULL, 0);
+            if (thin_limit_pct > 100) {
+                fprintf(stderr,
+                        "femu-model: --thin-limit-pct must be 0..100\n");
+                return 2;
+            }
+            break;
         default:
             fprintf(stderr,
                     "usage: femu-model [--mode bbssd|fdp|znssd] "
@@ -760,10 +836,12 @@ int main(int argc, char **argv)
     } else if (!strcmp(mode, "fdp")) {
         bcfg.fdp_enabled = true;
         rc = run_block_engine(&bcfg, rows, nrows, bench_ops, depth,
-                              from_ckpt, save_ckpt, out_path);
+                              from_ckpt, save_ckpt, out_path,
+                              compress_ratio, thin_limit_pct);
     } else if (!strcmp(mode, "bbssd")) {
         rc = run_block_engine(&bcfg, rows, nrows, bench_ops, depth,
-                              from_ckpt, save_ckpt, out_path);
+                              from_ckpt, save_ckpt, out_path,
+                              compress_ratio, thin_limit_pct);
     } else {
         fprintf(stderr, "femu-model: unknown mode '%s'\n", mode);
         rc = 2;

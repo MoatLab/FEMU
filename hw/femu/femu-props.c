@@ -649,6 +649,23 @@ static const FemuPropDesc femu_ctrl_descs[] = {
       "No_Soft_Reset: outside D0 the PCI core turns the BARs off, and "
       "back in D0 the controller keeps its state; off (default) has no "
       "PM capability" },
+    { "sriov_max_vfs",
+      "PCIe SR-IOV maximum Virtual Functions exposed by this PF (0 to 64); "
+      "0 (default) disables SR-IOV. Requires a PCIe root port" },
+    { "sriov_vq_flexible",
+      "SR-IOV flexible I/O queue pool available for Secondary Controller "
+      "assignment; 0 (default) auto-sizes to sriov_max_vfs * 4" },
+    { "sriov_vi_flexible",
+      "SR-IOV flexible MSI-X interrupt vector pool available for Secondary "
+      "Controller assignment; 0 (default) auto-sizes to sriov_max_vfs * 2" },
+    { "sriov_vf_bw_mbps",
+      "SR-IOV optional per-VF bandwidth cap in MB/s; 0 (default) is "
+      "unlimited" },
+    { "migratable",
+      "Allow QEMU VMState live migration and savevm/loadvm of this FEMU "
+      "controller (transfers BAR0, queues, backing store, and BBSSD FTL "
+      "state with config-digest verification); off (default) installs a "
+      "migration blocker" },
     { "pif",
       "with pi: the protection information guard; 0 (default) is the "
       "16-bit CRC with 8-byte tuples, 1 is the 32-bit CRC-32C with 16-byte "

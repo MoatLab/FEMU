@@ -1,4 +1,5 @@
 #include "./nvme.h"
+#include "femu-sriov.h"
 #include "femu-writes.h"
 #include "./femu-fsched.h"
 #include "./bbssd/ftl-qemu.h"
@@ -1869,6 +1870,10 @@ static uint16_t nvme_identify(FemuCtrl *n, NvmeCmd *cmd)
         return nvme_identify_ctrl_list(n, cmd, true);
     case NVME_ID_CNS_CTRL_LIST:
         return nvme_identify_ctrl_list(n, cmd, false);
+    case NVME_ID_CNS_PRIMARY_CTRL_CAP:
+        return femu_sriov_identify_pri_cap(n, cmd);
+    case NVME_ID_CNS_SECONDARY_CTRL_LIST:
+        return femu_sriov_identify_sec_list(n, cmd);
     case NVME_ID_CNS_NS_CS_INDEP:
         return nvme_identify_ns_cs_indep(n, cmd, false);
     case NVME_ID_CNS_NS_CS_INDEP_PRESENT:
@@ -7071,6 +7076,8 @@ static uint16_t nvme_admin_cmd(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe)
             return femu_fw_download(n, cmd);
         }
         return NVME_INVALID_OPCODE | NVME_DNR;
+    case NVME_ADM_CMD_VIRT_MGMT:
+        return femu_sriov_virt_mgmt(n, cmd, cqe);
     case NVME_ADM_CMD_MI_SEND:
     case NVME_ADM_CMD_MI_RECV:
         return femu_mi_admin(n, cmd, cqe);

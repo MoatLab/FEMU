@@ -256,6 +256,7 @@ own description allows. A message keeps its format directives (`%s`,
 - die_stats requires bbssd, with no namespace_modes, subsystem or cxl_ssd
 - femu: backend_reserve=off is not supported with cxl_ssd
 - femu: memdev is not supported with cxl_ssd
+- femu: migratable=on is not supported with SR-IOV VFs, shared storage, or cxl_ssd
 - femu: onfi_mode is not supported with cxl_ssd
 - femu: the pd_* properties are not supported with cxl_ssd
 - hmb_mb is not supported with cxl_ssd
@@ -942,6 +943,10 @@ own description allows. A message keeps its format directives (`%s`,
 - meta: not supported with placement (fdp)
 - meta: protection information (dpc, dps) is not supported
 - pif is 0, 1 or 2; 1 and 2 need pi=on and meta of 16 or more
+
+## `migratable`
+
+- femu: migratable=on is not supported with SR-IOV VFs, shared storage, or cxl_ssd
 
 ## `mode`
 
@@ -1785,6 +1790,19 @@ own description allows. A message keeps its format directives (`%s`,
 ## `spdm_trans`
 
 - spdm_trans supports only doe and nvme
+
+## `sriov_max_vfs`
+
+- femu: sriov_max_vfs must be 0 to %u
+- femu: sriov_max_vfs requires a PCIe bus/root port
+
+## `sriov_vi_flexible`
+
+- femu: sriov_vi_flexible must be at least %u
+
+## `sriov_vq_flexible`
+
+- femu: sriov_vq_flexible must be at least %u
 
 ## `stage_ns`
 

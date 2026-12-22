@@ -194,6 +194,8 @@ uint32_t nvme_admin_effects(FemuCtrl *n, uint8_t opc)
     case NVME_ADM_CMD_MI_SEND:
     case NVME_ADM_CMD_MI_RECV:
         return n->nvme_mi ? NVME_CMD_EFF_CSUPP : 0;
+    case NVME_ADM_CMD_VIRT_MGMT:
+        return (!n->sriov_is_vf && n->sriov_max_vfs) ? NVME_CMD_EFF_CSUPP : 0;
     case NVME_ADM_CMD_SECURITY_SEND:
     case NVME_ADM_CMD_SECURITY_RECV:
         return n->opal || n->kpio || femu_spdm_nvme(n) ?
@@ -493,6 +495,7 @@ void nvme_caps_id_ctrl(FemuCtrl *n, NvmeIdCtrl *id)
         { NVME_ADM_CMD_DEV_SELF_TEST,   NVME_OACS_DST },
         { NVME_ADM_CMD_DIRECTIVE_SEND,  NVME_OACS_DIRECTIVES },
         { NVME_ADM_CMD_MI_SEND,         NVME_OACS_MI },
+        { NVME_ADM_CMD_VIRT_MGMT,       NVME_OACS_VIRT_MGMT },
         { NVME_ADM_CMD_SET_DB_MEMORY,   NVME_OACS_DBBUF },
         { NVME_ADM_CMD_GET_LBA_STATUS,  NVME_OACS_GLSS },
         { NVME_ADM_CMD_LOCKDOWN,        NVME_OACS_CFLS },
