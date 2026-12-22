@@ -1,4 +1,4 @@
-docutils==0.16
+docutils==0.23.1
 Sphinx==2.4.4
 sphinx_rtd_theme
 six
