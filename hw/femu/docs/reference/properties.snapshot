@@ -581,6 +581,11 @@
     "kind": "static",
     "type": "bool"
    },
+   "hiops_rawmap": {
+    "default": true,
+    "kind": "static",
+    "type": "bool"
+   },
    "hmb_mb": {
     "default": 0,
     "kind": "static",

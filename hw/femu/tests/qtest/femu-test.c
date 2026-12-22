@@ -9213,6 +9213,10 @@ static void femu_register_nodes(void)
                  &(QOSGraphTestOptions) {
         .edge.extra_device_opts = "multipoller_enabled=1,poller_ratio=3"
     });
+    qos_add_test("poller-burst-no-rawmap", "femu", femu_test_poller_burst,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts = "hiops_rawmap=off"
+    });
     qos_add_test("config-refused", "femu", femu_test_config_refused, NULL);
     femu_csd_dir = g_strdup_printf("%s/femu-csd-%d", g_get_tmp_dir(),
                                    (int)getpid());

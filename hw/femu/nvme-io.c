@@ -1283,6 +1283,10 @@ static uint32_t nvme_process_sq_io(NvmeSQueue *sq, int index_poller,
      * checked per request below and takes the FTL path.
      */
     bool inline_mode = NOSSD(n) && n->hiops_inline;
+    bool skip_clock = inline_mode && !n->stage_sets && !n->io_trace &&
+                      !n->replay_clock && !n->pcie_enabled &&
+                      !n->fw_enabled && !n->dram_mbps && !n->crypto_mbps &&
+                      !n->rate;
     bool did_isr = false;
 
     /*
@@ -1332,7 +1336,7 @@ static uint32_t nvme_process_sq_io(NvmeSQueue *sq, int index_poller,
             nvme_addr_read(n, addr, (void *)&cmd, sizeof(cmd));
         }
         /* the SQ fetch: the start of the latency a host sees */
-        fetched = femu_io_now(n);
+        fetched = skip_clock ? 0 : femu_io_now(n);
         if (unlikely(n->fused_cw) && cmd.fuse == FEMU_FUSE_FIRST) {
             uint32_t got;
 
@@ -2437,6 +2441,8 @@ void *nvme_poller(void *arg)
     unsigned limit = n->adaptive_batch ? 4 : 16;
     unsigned idle = 0;
     int64_t idle_since = 0;
+    bool in_sweep = false;
+    bool amortize_quiesce = !ps && !n->idle_backoff;
     uint32_t burst;
     uint32_t fz;
 
@@ -2455,8 +2461,15 @@ void *nvme_poller(void *arg)
         bool hold_idle;
         bool busy;
 
-        if (!n->dataplane_started) {
-            qatomic_set(&n->poller_in_sweep[index].active, false);
+        if (!qatomic_read(&n->dataplane_started)) {
+            if (in_sweep) {
+                /* Publish queue and EventIdx writes before dropping active. */
+                smp_mb();
+                qatomic_set(&n->poller_in_sweep[index].active, false);
+                in_sweep = false;
+            } else {
+                qatomic_set(&n->poller_in_sweep[index].active, false);
+            }
             if (ps) {
                 uint32_t gen = qatomic_load_acquire(&ps->wake_gen);
 
@@ -2476,16 +2489,21 @@ void *nvme_poller(void *arg)
         /*
          * Pair with the pause in nvme_clear_ctrl(). Either we see the
          * stop before touching queue memory or the pausing thread sees
-         * this sweep and waits for us before freeing it.
+         * this sweep and waits for us before freeing it. In default busy
+         * mode (amortize_quiesce), hold active true across sweeps and pay
+         * the full barrier only on the pause/resume edge.
          */
-        qatomic_set(&n->poller_in_sweep[index].active, true);
-        smp_mb(); /* publish before rechecking dataplane_started */
-        if (!n->dataplane_started) {
-            qatomic_set(&n->poller_in_sweep[index].active, false);
-            if (!ps) {
-                usleep(1000);
+        if (!in_sweep) {
+            qatomic_set(&n->poller_in_sweep[index].active, true);
+            smp_mb(); /* publish before rechecking dataplane_started */
+            if (!qatomic_read(&n->dataplane_started)) {
+                qatomic_set(&n->poller_in_sweep[index].active, false);
+                if (!ps) {
+                    usleep(1000);
+                }
+                continue;
             }
-            continue;
+            in_sweep = true;
         }
 
         fz = qatomic_load_acquire(&n->adm_freeze);
@@ -2573,9 +2591,12 @@ void *nvme_poller(void *arg)
             }
         }
 
-        /* Publish queue and EventIdx writes before ending this sweep. */
-        smp_mb();
-        qatomic_set(&n->poller_in_sweep[index].active, false);
+        if (!amortize_quiesce) {
+            /* Publish queue and EventIdx writes before ending this sweep. */
+            smp_mb();
+            qatomic_set(&n->poller_in_sweep[index].active, false);
+            in_sweep = false;
+        }
 
         /* Never sleep holding queue references or during an admin drain. */
         if (n->adaptive_batch) {
@@ -2594,10 +2615,71 @@ void *nvme_poller(void *arg)
             }
         }
     }
+    if (in_sweep) {
+        /* Publish final queue/EventIdx writes before exit. */
+        smp_mb();
+    }
     qatomic_set(&n->poller_in_sweep[index].active, false);
 
     rcu_unregister_thread();
     return NULL;
+}
+
+static inline uint8_t *hiops_gpa_hva(const FemuCtrl *n, uint64_t gpa,
+                                     uint64_t len)
+{
+    for (int i = 0; i < n->hiops_nram; i++) {
+        const struct HiopsRamEnt *e = &n->hiops_ram[i];
+
+        if (gpa >= e->gpa_base && len <= e->size &&
+            gpa - e->gpa_base <= e->size - len) {
+            return e->hva_base + (gpa - e->gpa_base);
+        }
+    }
+    return NULL;
+}
+
+static bool nvme_rw_rawmap(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
+                           NvmeRequest *req, uint64_t slba, uint32_t nlb,
+                           uint64_t data_offset, uint32_t data_size)
+{
+    NvmeRwCmd *rw = (NvmeRwCmd *)cmd;
+    uint64_t prp1 = le64_to_cpu(cmd->dptr.prp1);
+    uint64_t prp2 = le64_to_cpu(cmd->dptr.prp2);
+    uint64_t off1 = prp1 & (n->page_size - 1);
+    uint64_t len0 = MIN((uint64_t)data_size, n->page_size - off1);
+    uint64_t rem = data_size - len0;
+    uint8_t *h0, *h1;
+    bool need_lock;
+
+    if ((prp1 & 0x3) || rem > n->page_size ||
+        (rem && (prp2 & (n->page_size - 1)))) {
+        return false;
+    }
+    h0 = hiops_gpa_hva(n, prp1, len0);
+    h1 = rem ? hiops_gpa_hva(n, prp2, rem) : (uint8_t *)1;
+    if (!h0 || !h1) {
+        return false;
+    }
+    need_lock = n->nr_pollers > 1 || n->cxl_dev || n->sriov_max_vfs ||
+                n->sriov_is_vf || nvme_ns_shared(n);
+    if (backend_rw_raw(n->mbe, data_offset, h0, len0, h1, rem,
+                       req->is_write, need_lock)) {
+        return false;
+    }
+    req->slba = slba;
+    req->nlb = nlb;
+    req->status = NVME_SUCCESS;
+    if (req->is_write) {
+        nvme_mark_written(ns, slba, nlb);
+        if (n->subsys && n->subsys->endgrp.fdp.enabled) {
+            req->fdp_dspec = le16_to_cpu(rw->dspec);
+            req->fdp_dtype = (le16_to_cpu(rw->control) >> 4) & 0xF;
+            nvme_fdp_host_write(n, ns, req->fdp_dtype, req->fdp_dspec,
+                                nlb, true);
+        }
+    }
+    return true;
 }
 
 static uint16_t nvme_rw_map(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
@@ -2791,6 +2873,12 @@ uint16_t nvme_rw(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd, NvmeRequest *req)
             req->status = NVME_SUCCESS;
             return NVME_SUCCESS;
         }
+    }
+
+    if (!meta_size && n->hiops_nram && !cmd->psdt &&
+        !qatomic_read(&n->test_copy_hold) &&
+        nvme_rw_rawmap(n, ns, cmd, req, slba, nlb, data_offset, data_size)) {
+        return NVME_SUCCESS;
     }
 
     err = nvme_rw_map(n, ns, cmd, req, &map, data_size);

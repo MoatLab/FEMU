@@ -968,6 +968,7 @@ void nvme_clear_ctrl(FemuCtrl *n, bool shutdown, uint8_t why)
      * added to do.
      */
     resume = nvme_pause_pollers(n);
+    n->hiops_nram = 0;
     femu_rate_stop(n);
     /* the queues go below: a held cache disable cannot complete now */
     femu_vwc_drop(n);
@@ -7817,6 +7818,7 @@ static const Property femu_props[] = {
     DEFINE_PROP_UINT32("poller_ratio", FemuCtrl, poller_ratio, 1),
     DEFINE_PROP_BOOL("wrr", FemuCtrl, wrr, false),
     DEFINE_PROP_BOOL("hiops_inline", FemuCtrl, hiops_inline, true),
+    DEFINE_PROP_BOOL("hiops_rawmap", FemuCtrl, hiops_rawmap, true),
     DEFINE_PROP_BOOL("io_stages", FemuCtrl, io_stages, false),
     DEFINE_PROP_BOOL("io_causes", FemuCtrl, io_causes, false),
     DEFINE_PROP_BOOL("io_causes_detail", FemuCtrl, io_causes_detail, false),

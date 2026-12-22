@@ -22,7 +22,7 @@ Devices:
 
 ## `femu`: NVMe controller
 
-`-device femu` has 419 properties of its own and 6 QOM properties listed in [runtime-properties.md](runtime-properties.md).
+`-device femu` has 420 properties of its own and 6 QOM properties listed in [runtime-properties.md](runtime-properties.md).
 
 ### Mode, capacity and namespaces
 
@@ -73,6 +73,7 @@ Devices:
 | `multipoller_enabled` | `uint8` | `0` | 0 runs one poller thread for all I/O queues; 1 runs ceil(queues / poller_ratio) pollers, each owning a round-robin share of the queues; other values fail realize |
 | `poller_ratio` | `uint32` | `1` | I/O queues per poller thread when multipoller_enabled=1; 0 is treated as 1, one poller per queue |
 | `hiops_inline` | `bool` | `on` | NoSSD only: performance option, on by default; set off only when debugging |
+| `hiops_rawmap` | `bool` | `on` | Cache guest-RAM GPA-to-HVA sections at dataplane start for direct 1-or-2 PRP DMA copies (on by default; automatically bypassed under migratable=on, TCG, vIOMMU, or fuzzing) |
 | `io_stages` | `bool` | `off` | Time each I/O command in five stages (submit, ftl, hold, post-delay, total) for the QMP command query-femu-stages; off by default |
 | `stage_ns` | `bool` | `off` | with io_stages: also time the Read and the write commands of each NVM or zoned namespace, NSID 1 to 8, apart, in ns; query-femu-stages returns them with nsid; not with ns_mgmt; off (default) |
 | `io_causes` | `bool` | `off` | with io_stages: name what each Read or Write waited for on the media (erase, GC, host program or read, ECC, write buffer, translation, decode retry); query-femu-stages returns it as causes; bbssd with the page, dftl, hybrid or fast mapping only; off (default) |

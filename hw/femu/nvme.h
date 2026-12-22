@@ -4006,6 +4006,13 @@ typedef struct FemuCtrl {
     uint32_t        poller_ratio;  /* queues per poller; nr_pollers = ceil(N/ratio) */
     uint32_t        nr_pollers;
     bool            hiops_inline;  /* NoSSD: complete I/O inline in the SQ sweep */
+    bool            hiops_rawmap;  /* cache guest-RAM GPA->HVA for direct copy */
+    int             hiops_nram;
+    struct HiopsRamEnt {
+        uint64_t gpa_base;
+        uint64_t size;
+        uint8_t *hva_base;
+    } hiops_ram[32];               /* guest-RAM sections cached at start */
 
     /*
      * Poller quiesce handshake. A poller sets poller_in_sweep[idx].active (with
@@ -4856,6 +4863,7 @@ void nvme_wake_all_pollers(FemuCtrl *n, bool bump_topo);
 void femu_wake_ftl(FemuCtrl *n, bool bump_topo);
 void nvme_wake_all_workers(FemuCtrl *n, bool bump_topo);
 void nvme_start_dataplane(FemuCtrl *n);
+void hiops_rammap_build(FemuCtrl *n);
 void nvme_wrr_reset(FemuCtrl *n);
 bool nvme_pause_pollers(FemuCtrl *n);
 bool nvme_pause_by(FemuCtrl *n, int64_t deadline, bool *resume);

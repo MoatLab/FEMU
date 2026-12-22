@@ -7,10 +7,62 @@
 #include "./ocssd/oc-timing.h"
 #include "./nvme-opal.h"
 #include "system/qtest.h"
+#include "system/tcg.h"
 #include "qemu/host-utils.h"
 #include "trace.h"
 
 #define NVME_IDENTIFY_DATA_SIZE 4096
+
+/*
+ * Build the flat guest-RAM GPA->HVA table consulted by nvme_rw_rawmap().
+ * Runs once at dataplane start on the vCPU/main thread under the BQL using
+ * address_space_translate() under an RCU read lock (no map/unmap refcount
+ * contention at high vCPU counts). Skipped when live migration, TCG, vIOMMU,
+ * fuzzing, or MAP_SHARED host-sync backends are active so dirty logging, TB
+ * invalidation, IOMMU translation, and fuzzer hooks keep full QEMU DMA.
+ */
+void hiops_rammap_build(FemuCtrl *n)
+{
+    AddressSpace *as = pci_get_address_space(&n->parent_obj);
+    uint64_t gpa = 0;
+    const uint64_t gpa_max = 1ULL << 46;
+    int gaps = 0;
+
+    n->hiops_nram = 0;
+    if (!n->hiops_rawmap || n->migratable || n->test_fuzz || tcg_enabled() ||
+        !n->mbe || !n->mbe->logical_space ||
+        n->mbe->mode == FEMU_STORE_HOST_SYNC ||
+        as != &address_space_memory) {
+        return;
+    }
+
+    RCU_READ_LOCK_GUARD();
+    while (gpa < gpa_max && n->hiops_nram < (int)ARRAY_SIZE(n->hiops_ram)) {
+        hwaddr xlat = 0, len = gpa_max - gpa;
+        MemoryRegion *mr;
+
+        mr = address_space_translate(as, gpa, &xlat, &len, false,
+                                     MEMTXATTRS_UNSPECIFIED);
+        if (!len) {
+            break;
+        }
+        if (memory_region_is_ram(mr) && !memory_region_is_ram_device(mr) &&
+            !memory_region_is_rom(mr)) {
+            n->hiops_ram[n->hiops_nram].gpa_base = gpa;
+            n->hiops_ram[n->hiops_nram].size = len;
+            n->hiops_ram[n->hiops_nram].hva_base =
+                memory_region_get_ram_ptr(mr) + xlat;
+            n->hiops_nram++;
+            gaps = 0;
+            gpa += len;
+        } else {
+            if (++gaps > (4 << 10)) {
+                break;
+            }
+            gpa += MIN(len, 16ULL << 20);
+        }
+    }
+}
 
 /*
  * Which features the controller answers, and what a host may do with each.
@@ -852,6 +904,7 @@ void nvme_start_dataplane(FemuCtrl *n)
         nvme_init_poller(n);
         n->poller_on = true;
     }
+    hiops_rammap_build(n);
     /* the FTL thread publishes the query-stats copies again */
     qatomic_inc(&n->stats_epoch);
     smp_mb();   /* the epoch lands before the flag */

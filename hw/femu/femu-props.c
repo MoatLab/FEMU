@@ -295,6 +295,10 @@ static const FemuPropDesc femu_ctrl_descs[] = {
     { "hiops_inline",
       "NoSSD only: performance option, on by default; set off only when "
       "debugging" },
+    { "hiops_rawmap",
+      "Cache guest-RAM GPA-to-HVA sections at dataplane start for direct "
+      "1-or-2 PRP DMA copies (on by default; automatically bypassed under "
+      "migratable=on, TCG, vIOMMU, or fuzzing)" },
     { "aerl",
       "Asynchronous Event Request Limit (Identify AERL, 0's based): the "
       "controller holds up to aerl + 1 outstanding requests" },

@@ -197,14 +197,44 @@ int init_dram_backend(SsdDramBackend **mbe, int64_t nbytes, int node,
         b->noreserve = !reserve;
         b->zero_trim_ok = true;
     } else {
-        b->logical_space = g_try_malloc0(nbytes);
-        b->mode = FEMU_STORE_HEAP;
+        /*
+         * Prefer explicit 2 MiB hugetlb backing when the host pool allows
+         * (deterministic 2 MiB TLB entries for hot-path copies), falling back
+         * to anonymous heap + MADV_HUGEPAGE (THP).
+         */
+#ifdef MAP_HUGETLB
+        if (nbytes >= (2 * MiB)) {
+            int64_t hlen = QEMU_ALIGN_UP(nbytes, 2 * MiB);
+            void *hp = mmap(NULL, hlen, PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB |
+                            MAP_POPULATE, -1, 0);
+            if (hp != MAP_FAILED) {
+                b->logical_space = hp;
+                b->map_len = hlen;
+                b->is_hugetlb = true;
+                b->mapped = true;
+                b->mode = FEMU_STORE_ANON_MAPPED;
+                b->trim_granule = 2 * MiB;
+            }
+        }
+#endif
+        if (!b->logical_space) {
+            b->logical_space = g_try_malloc0(nbytes);
+            b->mode = FEMU_STORE_HEAP;
+#ifdef MADV_HUGEPAGE
+            if (b->logical_space) {
+                madvise(b->logical_space, nbytes, MADV_HUGEPAGE);
+            }
+#endif
+        }
     }
     if (!b->logical_space || !backend_init_populated(b, false)) {
         error_setg(errp, "femu: cannot allocate the %" PRId64 " MiB "
                    "memory backend; lower devsz_mb", nbytes / MiB);
         if (b->logical_space) {
-            if (b->mapped) {
+            if (b->is_hugetlb) {
+                munmap(b->logical_space, b->map_len);
+            } else if (b->mapped) {
                 munmap(b->logical_space, nbytes);
             } else {
                 g_free(b->logical_space);
@@ -217,16 +247,17 @@ int init_dram_backend(SsdDramBackend **mbe, int64_t nbytes, int node,
     *mbe = b;
 
     /* bind to the requested NUMA node before mlock faults the pages in */
-    if (!b->mapped) {
-        mbe_numa_bind(b->logical_space, nbytes);
+    if (!b->mapped || b->is_hugetlb) {
+        mbe_numa_bind(b->logical_space, b->is_hugetlb ? b->map_len : nbytes);
     }
 
     /*
      * Pinning keeps page faults out of the emulated latency, but a
      * demand-paged reserve=off backend must stay unpinned so untouched
-     * virtual capacity faults zero physical RAM.
+     * virtual capacity faults zero physical RAM. Explicit hugetlb pages
+     * are already pinned by the kernel.
      */
-    if (reserve) {
+    if (reserve && !b->is_hugetlb) {
         if (mlock(b->logical_space, nbytes) == -1) {
             femu_err("cannot pin the %" PRId64 " MiB memory backend (%s); "
                      "latencies may jitter until RLIMIT_MEMLOCK allows it\n",
@@ -388,7 +419,9 @@ void free_dram_backend(SsdDramBackend *b)
         if (b->pinned) {
             munlock(b->logical_space, b->size);
         }
-        if (b->mapped) {
+        if (b->is_hugetlb) {
+            munmap(b->logical_space, b->map_len);
+        } else if (b->mapped) {
             munmap(b->logical_space, b->size);
         } else {
             g_free(b->logical_space);
@@ -710,6 +743,36 @@ static inline void backend_copy_spans(FemuCtrl *n, const FemuDmaSpan **next,
         dst += s->len;
         left -= s->len;
     }
+}
+
+int backend_rw_raw(SsdDramBackend *b, uint64_t off, uint8_t *h0, uint64_t len0,
+                   uint8_t *h1, uint64_t rem, bool is_write, bool need_lock)
+{
+    uint64_t total = len0 + rem;
+    uint8_t *base = b->logical_space;
+
+    if (!backend_covers(b, off, total)) {
+        return -ERANGE;
+    }
+    if (need_lock) {
+        lock_range(b, off, total);
+    }
+    if (is_write) {
+        backend_mark_dirty(b, off, total);
+        memcpy(base + off, h0, len0);
+        if (rem) {
+            memcpy(base + off + len0, h1, rem);
+        }
+    } else {
+        memcpy(h0, base + off, len0);
+        if (rem) {
+            memcpy(h1, base + off + len0, rem);
+        }
+    }
+    if (need_lock) {
+        unlock_range(b, off, total);
+    }
+    return 0;
 }
 
 /*

@@ -39,9 +39,11 @@ typedef struct SsdDramBackend {
     uint64_t pop_chunks;
     struct stat checkpoint; /* last successful synchronous save */
     int64_t size;           /* in bytes */
+    int64_t map_len;        /* hugetlb mapping length (2 MiB rounded) */
     size_t  trim_granule;   /* page size for MADV_DONTNEED discard */
     FemuStoreMode mode;
     bool    mapped;
+    bool    is_hugetlb;     /* explicit MAP_HUGETLB backing */
     bool    pinned;         /* mlock() took the whole backend */
     bool    noreserve;      /* demand-paged without swap reservation */
     bool    zero_trim_ok;   /* MADV_DONTNEED reads back deterministic zeros */
@@ -67,6 +69,8 @@ void free_dram_backend(SsdDramBackend *b);
 int backend_rw_vector(SsdDramBackend *b, QEMUSGList *qsg,
                       const uint64_t *offsets, bool is_write,
                       uint64_t fill_mask, uint8_t fill_byte);
+int backend_rw_raw(SsdDramBackend *b, uint64_t off, uint8_t *h0, uint64_t len0,
+                   uint8_t *h1, uint64_t rem, bool is_write, bool need_lock);
 void backend_init_range_locks(SsdDramBackend *b);
 void backend_free_range_locks(SsdDramBackend *b);
 #define FEMU_DIRTY_UNIT 65536
