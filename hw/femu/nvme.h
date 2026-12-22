@@ -2535,8 +2535,15 @@ typedef struct NvmeNamespace {
     bool            san_busy;
     uint16_t        san_sstat;      /* SOS of its last operation */
     uint32_t        san_cdw10;
+#define NVME_BM_LEAF_SHIFT 19
+#define NVME_BM_LEAF_BITS  (1ULL << NVME_BM_LEAF_SHIFT)
+#define NVME_BM_LEAF_BYTES (NVME_BM_LEAF_BITS / 8)
+
     unsigned long   *util;
     unsigned long   *uncorrectable;
+    unsigned long   *util_pop;      /* 1 bit per 64 KiB leaf of util */
+    uint64_t        util_pop_leaves;
+    uint64_t        bitmap_blks;
     /*
      * kpio: the key id of each LBA's data, 0 when deallocated. It changes
      * with the bytes, under the same backend range lock.
@@ -3928,6 +3935,8 @@ typedef struct FemuCtrl {
     bool            adaptive_batch;
     bool            idle_backoff;
     bool            sparse_maps;
+    bool            backend_reserve;
+    struct HostMemoryBackend *hostmem;
     bool            numa_local_memory;
     int32_t         io_numa_node;
     unsigned        *io_cpus;
@@ -5129,6 +5138,7 @@ typedef struct SsdPersistKey {
 } SsdPersistKey;
 
 uint64_t ssd_persist_max_len(struct ssd *ssd);
+uint64_t ssd_persist_sparse_max_len(struct ssd *ssd);
 GByteArray *ssd_persist_save(struct ssd *ssd, uint64_t digest, int schema,
                              bool incremental);
 bool ssd_persist_save_parts(struct ssd *ssd, uint64_t digest, int schema,

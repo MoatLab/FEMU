@@ -49,8 +49,8 @@ static const char *precon_refused(FemuCtrl *n)
     if (n->cxl_dev) {
         return "cxl_ssd";
     }
-    if (map && *map && strcmp(map, "page")) {
-        return "a mapping other than page";
+    if (map && *map && strcmp(map, "page") && strcmp(map, "coarse-iu")) {
+        return "a mapping other than page or coarse-iu";
     }
     if (p->gc_policy && !strcmp(p->gc_policy, "cost-benefit")) {
         return "gc_policy=cost-benefit";
@@ -234,6 +234,128 @@ static void ssd_precon_zero(struct ssd *ssd)
     }
 }
 
+/*
+ * Fast sequential preconditioning using SSD_LEAF_IMPLICIT_SEQ leaves when
+ * sparse_maps=on, precon_pattern=seq, precon_overwrite_pct=0, and no GC
+ * runs during the sequential fill. Leaves untouched 64 KiB forward and
+ * reverse mapping leaves at ~0 B physical RAM while producing the exact
+ * same line, block, pointer, and mapping digest as page-by-page writes.
+ */
+static bool ssd_precon_can_implicit_seq(FemuCtrl *n, struct ssd *ssd,
+                                        const PreconPlan *plan)
+{
+    const struct ssdparams *spp = &ssd->sp;
+    uint64_t full_lines;
+
+    if (!ssd->map_live || ssd_is_coarse_iu(ssd) || !plan->seq ||
+        plan->overwrite != 0 || plan->fill == 0) {
+        return false;
+    }
+    if (ssd->mixed_nand || spp->rain_parity || spp->die_parity ||
+        spp->wl_spread || n->nand_bad_blocks || n->blk_pe_limit ||
+        n->erase_fail_ppm || n->test_precon_break || spp->hot_cold_sep ||
+        spp->gc_frontier || spp->gc_pace || n->plm ||
+        spp->pd_open_read_limit) {
+        return false;
+    }
+    full_lines = plan->fill / (uint64_t)spp->pgs_per_line;
+    if (full_lines >= (uint64_t)ssd->lm.free_line_cnt) {
+        return false;
+    }
+    return (uint64_t)ssd->lm.free_line_cnt - full_lines >
+           (uint64_t)spp->gc_thres_lines;
+}
+
+static void ssd_precon_apply_implicit_seq(struct ssd *ssd, uint64_t fill)
+{
+    struct ssdparams *spp = &ssd->sp;
+    struct line_mgmt *lm = &ssd->lm;
+    uint64_t full_lines = fill / (uint64_t)spp->pgs_per_line;
+    uint64_t rem = fill % (uint64_t)spp->pgs_per_line;
+    uint64_t now_age = ssd_age_now(ssd);
+    uint64_t fwd_leaves = DIV_ROUND_UP(fill, SSD_LEAF_ENTRIES);
+    struct line *cur = ssd->wp.curline;
+    struct ppa next_ppa;
+
+    ssd->seq_fill_lpns = fill;
+    for (uint64_t l = 0; l < fwd_leaves; l++) {
+        ssd->map_live[l] = SSD_LEAF_IMPLICIT_SEQ;
+    }
+    for (uint64_t l = 0; l < ssd->map_leaves; l++) {
+        ssd->map_live[ssd->map_leaves + l] = SSD_LEAF_IMPLICIT_SEQ;
+    }
+
+    /*
+     * ssd_init_write_pointer() already popped line 0 into ssd->wp.curline.
+     * Close full_lines (0 .. full_lines - 1) onto full_line_list, popping
+     * the next line from free_line_list each time so line full_lines ends
+     * as ssd->wp.curline, matching ssd_advance_write_pointer_common().
+     */
+    for (uint64_t ln = 0; ln < full_lines; ln++) {
+        ftl_assert(cur && (uint64_t)cur->id == ln);
+        cur->vpc = spp->pgs_per_line;
+        cur->ipc = 0;
+        cur->close_time = now_age;
+        cur->close_seq = lm->next_close_seq++;
+        QTAILQ_INSERT_TAIL(&lm->full_line_list, cur, entry);
+        lm->full_line_cnt++;
+
+        cur = QTAILQ_FIRST(&lm->free_line_list);
+        ftl_assert(cur != NULL);
+        QTAILQ_REMOVE(&lm->free_line_list, cur, entry);
+        lm->free_line_cnt--;
+        cur->rain_epoch = spp->rain_nfail;
+    }
+
+    ftl_assert(cur && (uint64_t)cur->id == full_lines);
+    cur->vpc = (int)rem;
+    cur->ipc = 0;
+    next_ppa = ssd_implicit_seq_ppa_raw(ssd, fill);
+    ssd->wp.curline = cur;
+    ssd->wp.blk = cur->id;
+    ssd->wp.ch = next_ppa.g.ch;
+    ssd->wp.lun = next_ppa.g.lun;
+    ssd->wp.pl = next_ppa.g.pl;
+    ssd->wp.pg = next_ppa.g.pg;
+
+    for (int c = 0; c < spp->nchs; c++) {
+        for (int l = 0; l < spp->luns_per_ch; l++) {
+            for (int p = 0; p < spp->pls_per_lun; p++) {
+                uint64_t pos;
+
+                if (spp->plane_first) {
+                    pos = ((uint64_t)l * spp->nchs + c) * spp->pls_per_lun + p;
+                } else {
+                    pos = ((uint64_t)p * spp->luns_per_ch + l) * spp->nchs + c;
+                }
+                for (uint64_t b = 0; b < full_lines; b++) {
+                    struct nand_block *blk = &ssd->ch[c].lun[l].pl[p].blk[b];
+
+                    memset(blk->pg, PG_VALID, (size_t)spp->pgs_per_blk);
+                    blk->vpc = spp->pgs_per_blk;
+                    blk->wp = spp->pgs_per_blk;
+                    blk->ipc = 0;
+                }
+                {
+                    struct nand_block *ablk =
+                        &ssd->ch[c].lun[l].pl[p].blk[full_lines];
+                    uint32_t apgs = (uint32_t)(rem / (uint64_t)spp->tt_pls +
+                        (pos < (rem % (uint64_t)spp->tt_pls) ? 1 : 0));
+
+                    if (apgs) {
+                        memset(ablk->pg, PG_VALID, apgs);
+                    }
+                    ablk->vpc = (int)apgs;
+                    ablk->wp = (int)apgs;
+                    ablk->ipc = 0;
+                }
+            }
+        }
+    }
+    ssd->host_write_pages = fill;
+    ssd->nand_write_pages = fill;
+}
+
 /* the plan on one namespace that owns a bbssd FTL */
 static bool ssd_precon_ns(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
 {
@@ -274,6 +396,10 @@ static bool ssd_precon_ns(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
     }
     total = precon_plan_total(&plan);
     tenth = MAX(total / 10, 1);
+    if (ssd_precon_can_implicit_seq(n, ssd, &plan)) {
+        ssd_precon_apply_implicit_seq(ssd, plan.fill);
+        goto precon_done;
+    }
     /* qtest control: the background collection pass does not run */
     ssd->precon_break = n->test_precon_break != 0;
     ssd->precon_fast = true;
@@ -315,6 +441,7 @@ static bool ssd_precon_ns(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
         /* the control reads back how many passes it took out */
         n->test_precon_break = 1 + MIN(ssd->precon_skipped, UINT32_MAX - 1);
     }
+precon_done:
     for (uint64_t l = 0; l < plan.fill * lbas; l += 1ULL << 30) {
         nvme_mark_written(ns, l, MIN(plan.fill * lbas - l, 1ULL << 30));
     }
@@ -443,7 +570,9 @@ char *ssd_state_digest(struct ssd *ssd)
     struct ppa ppa;
 
     for (uint64_t lpn = 0; lpn < (uint64_t)spp->tt_pgs; lpn++) {
-        h[0] = sd_mix(h[0], ssd->maptbl[lpn].ppa);
+        struct ppa mppa = ssd->mapping->translate(ssd, lpn);
+
+        h[0] = sd_mix(h[0], ~mppa.ppa);
     }
     ppa.ppa = 0;
     for (int c = 0; c < spp->nchs; c++) {
@@ -457,9 +586,26 @@ char *ssd_state_digest(struct ssd *ssd)
                     ppa.g.pl = p;
                     ppa.g.blk = b;
                     for (int pg = 0; pg < spp->pgs_per_blk; pg++) {
+                        uint64_t owner;
+
                         ppa.g.pg = pg;
                         h[1] = sd_mix(h[1], blk->pg[pg].status);
-                        h[1] = sd_mix(h[1], get_rmap_ent(ssd, &ppa));
+                        if (ssd_is_coarse_iu(ssd)) {
+                            struct ppa base = ppa;
+                            uint64_t liu;
+
+                            base.g.pg = pg - (pg % spp->iu_pages);
+                            liu = ssd_coarse_rmap_get(ssd,
+                                      ssd_coarse_ppa_to_piu(ssd, &base));
+                            owner = (blk->pg[pg].status == PG_VALID &&
+                                     liu != INVALID_LPN) ?
+                                    liu * (uint64_t)spp->iu_pages +
+                                    (uint64_t)(pg % spp->iu_pages) :
+                                    INVALID_LPN;
+                        } else {
+                            owner = get_rmap_ent(ssd, &ppa);
+                        }
+                        h[1] = sd_mix(h[1], owner);
                     }
                     h[2] = sd_mix(h[2], blk->erase_cnt);
                     h[2] = sd_mix(h[2], (uint32_t)blk->vpc);

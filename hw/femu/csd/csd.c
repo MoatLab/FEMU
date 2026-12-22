@@ -1619,7 +1619,7 @@ static uint16_t csd_prepare_copy(NvmeNamespace *ns, NvmeCmd *cmd,
     uint64_t limit = MIN(le64_to_cpu(ns->id_ns.nsze),
                          ns->size >> ns->lbaf.lbads);
 
-    if (!ns->ssd || !ns->ssd->maptbl) {
+    if (!ns->ssd || !ssd_has_l2p(ns->ssd)) {
         return NVME_INTERNAL_DEV_ERROR | NVME_DNR;
     }
     if (slba >= limit || nlb > limit - slba) {

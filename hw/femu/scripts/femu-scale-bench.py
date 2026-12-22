@@ -1,0 +1,709 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Benchmark 8/32/100 TB sparse FEMU realization, I/O, TRIM, and checkpoints.
+
+Drives QEMU over QTest + QMP UNIX sockets to measure:
+  1. Realize + NVMe controller enable VmSize / VmRSS / VmHWM
+  2. Spread 32 KiB writes + read-back byte verification across the full LBA span
+  3. NVMe DSM Deallocate (TRIM) deterministic zero verification + post-TRIM RSS
+  4. Schema 3 (PERSIST_F_SPARSE) checkpoint file size and peak restore VmHWM
+
+Usage:
+  femu-scale-bench.py --self-test
+  femu-scale-bench.py --qemu BUILD/qemu-system-x86_64 [--sizes-tb 8,32,100]
+                      [--mappings page,coarse-iu] [--use-memdev] [--out FILE]
+"""
+
+import argparse
+import json
+import math
+import os
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+BAR = 0xE0000000
+PAGE = 4096
+
+
+def parse_proc_status_text(text: str) -> Dict[str, int]:
+    info: Dict[str, int] = {}
+    for line in text.splitlines():
+        for key in ("VmSize", "VmRSS", "VmHWM"):
+            if line.startswith(key + ":"):
+                parts = line.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    info[key] = int(parts[1])
+    return info
+
+
+def read_proc_rss_kib(pid: int) -> Dict[str, int]:
+    return parse_proc_status_text(
+        Path(f"/proc/{pid}/status").read_text(encoding="utf-8")
+    )
+
+
+def scale_geometry(tb: int) -> Dict[str, int]:
+    """Compute a 25%-overprovisioned sparse BBSSD geometry for @tb TiB."""
+    if tb <= 0:
+        raise ValueError("capacity in TiB must be positive")
+    devsz_mb = tb * 1024 * 1024
+    nchs = 16
+    luns_per_ch = 8
+    pls_per_lun = 4
+    pgs_per_blk = 4096
+    line_mb = (nchs * luns_per_ch * pls_per_lun * pgs_per_blk * PAGE) // (
+        1024 * 1024
+    )
+    raw_target_mb = math.ceil(devsz_mb * 1.25)
+    blks_per_pl = max(64, math.ceil(raw_target_mb / line_mb))
+    return {
+        "devsz_mb": devsz_mb,
+        "nchs": nchs,
+        "luns_per_ch": luns_per_ch,
+        "pls_per_lun": pls_per_lun,
+        "pgs_per_blk": pgs_per_blk,
+        "blks_per_pl": blks_per_pl,
+    }
+
+
+def spread_lba_extents(
+    total_lbas: int, count: int, extent_lbas: int
+) -> List[int]:
+    """Spread @count non-overlapping @extent_lbas ranges across [0, total)."""
+    if count <= 0 or extent_lbas <= 0:
+        raise ValueError("count and extent_lbas must be positive")
+    if total_lbas < count * extent_lbas:
+        raise ValueError("namespace too small for requested spread extents")
+    if count == 1:
+        return [0]
+    max_start = total_lbas - extent_lbas
+    align = max(extent_lbas, 64)
+    out: List[int] = []
+    for i in range(count):
+        raw = (max_start * i) // (count - 1)
+        aligned = (raw // align) * align
+        if out and aligned < out[-1] + extent_lbas:
+            aligned = out[-1] + align
+        if aligned + extent_lbas > total_lbas:
+            aligned = total_lbas - extent_lbas
+        out.append(aligned)
+    return out
+
+
+def nvme_sqe(
+    op: int,
+    cid: int,
+    nsid: int,
+    prp1: int,
+    prp2: int,
+    dw10: int,
+    dw11: int = 0,
+    dw12: int = 0,
+) -> bytes:
+    return struct.pack(
+        "<BxHI16xQQIII12x", op, cid, nsid, prp1, prp2, dw10, dw11, dw12
+    )
+
+
+class MiniQtestNvme:
+    """Minimal QTest + QMP client driving BAR0 NVMe admin and I/O queues."""
+
+    def __init__(self, qt_conn: socket.socket, qmp_conn: socket.socket):
+        self.qt = qt_conn
+        self.qt_r = qt_conn.makefile("rb")
+        self.qmp = qmp_conn
+        self.qmp_r = qmp_conn.makefile("rb")
+        self.next_dma = 0x100000
+        self.cid = 1
+        self.asq = self._alloc(16 * 64)
+        self.acq = self._alloc(16 * 16)
+        self.at = 0
+        self.ah = 0
+        self.ap = 1
+        self.isq = self._alloc(16 * 64)
+        self.icq = self._alloc(16 * 16)
+        self.it = 0
+        self.ih = 0
+        self.ip = 1
+        self.wbuf = self._alloc(8 * PAGE)
+        self.rbuf = self._alloc(8 * PAGE)
+        self.prp_w = self._alloc(PAGE)
+        self.prp_r = self._alloc(PAGE)
+        self.dsm_buf = self._alloc(PAGE)
+        self._init_qmp()
+
+    def _alloc(self, size: int) -> int:
+        addr = self.next_dma
+        self.next_dma += ((size + PAGE - 1) // PAGE) * PAGE
+        return addr
+
+    def _init_qmp(self) -> None:
+        banner = self.qmp_r.readline()
+        if not banner:
+            raise RuntimeError("empty QMP greeting")
+        self.qmp_call("qmp_capabilities")
+
+    def qmp_call(
+        self, execute: str, arguments: Optional[Dict[str, object]] = None
+    ) -> Dict[str, object]:
+        req: Dict[str, object] = {"execute": execute}
+        if arguments is not None:
+            req["arguments"] = arguments
+        self.qmp.sendall((json.dumps(req) + "\n").encode("utf-8"))
+        while True:
+            line = self.qmp_r.readline()
+            if not line:
+                raise RuntimeError(f"EOF waiting for QMP {execute}")
+            msg = json.loads(line.decode("utf-8"))
+            if "event" in msg:
+                continue
+            return msg
+
+    def qt_batch(self, cmds: List[str]) -> List[bytes]:
+        self.qt.sendall(("\n".join(cmds) + "\n").encode("ascii"))
+        out: List[bytes] = []
+        for c in cmds:
+            line = self.qt_r.readline().split()
+            if not line or line[0] != b"OK":
+                raise RuntimeError(f"qtest '{c}' failed: {line}")
+            out.append(line[1] if len(line) > 1 else b"")
+        return out
+
+    def qt_write(self, addr: int, data: bytes) -> None:
+        self.qt_batch([f"write {addr} {len(data)} 0x{data.hex()}"])
+
+    def qt_read(self, addr: int, length: int) -> bytes:
+        raw = self.qt_batch([f"read {addr} {length}"])[0]
+        if raw.startswith(b"0x"):
+            raw = raw[2:]
+        return bytes.fromhex(raw.decode("ascii"))
+
+    def enable_and_create_ioq(self) -> None:
+        # PCI slot 4 (devfn 0x20 -> 0x80002000) BAR0 + Bus Master + Memory
+        self.qt_batch(
+            [
+                "outl 0xcf8 0x80002010",
+                f"outl 0xcfc {BAR}",
+                "outl 0xcf8 0x80002004",
+                "outw 0xcfc 6",
+                f"writel {BAR + 0x24} 0x000f000f",
+                f"writeq {BAR + 0x28} {self.asq}",
+                f"writeq {BAR + 0x30} {self.acq}",
+                f"writel {BAR + 0x14} 0x00460001",
+            ]
+        )
+        deadline = time.monotonic() + 20.0
+        while True:
+            csts = int(self.qt_batch([f"readl {BAR + 0x1c}"])[0], 0)
+            if csts & 1:
+                break
+            if time.monotonic() > deadline:
+                raise RuntimeError("timeout waiting for CSTS.RDY=1")
+            time.sleep(0.005)
+
+        # Create I/O CQ 1 and SQ 1 (size 16 -> 0-based 15)
+        self._admin_cmd(nvme_sqe(0x05, self._next_cid(), 0, self.icq, 0,
+                                 (15 << 16) | 1, 1))
+        self._admin_cmd(nvme_sqe(0x01, self._next_cid(), 0, self.isq, 0,
+                                 (15 << 16) | 1, (1 << 16) | 1))
+
+        # Populate PRP lists for 8-page (32 KiB) read/write buffers
+        w_prps = b"".join(
+            struct.pack("<Q", self.wbuf + i * PAGE) for i in range(1, 8)
+        )
+        r_prps = b"".join(
+            struct.pack("<Q", self.rbuf + i * PAGE) for i in range(1, 8)
+        )
+        self.qt_write(self.prp_w, w_prps)
+        self.qt_write(self.prp_r, r_prps)
+
+    def disable_controller(self) -> None:
+        self.qt_batch([f"writel {BAR + 0x14} 0x00460000"])
+        deadline = time.monotonic() + 20.0
+        while True:
+            csts = int(self.qt_batch([f"readl {BAR + 0x1c}"])[0], 0)
+            if (csts & 1) == 0:
+                break
+            if time.monotonic() > deadline:
+                raise RuntimeError("timeout waiting for CSTS.RDY=0")
+            time.sleep(0.005)
+
+    def _next_cid(self) -> int:
+        cid = self.cid
+        self.cid = (self.cid + 1) & 0xFFFF or 1
+        return cid
+
+    def _admin_cmd(self, sqe: bytes) -> int:
+        slot = self.asq + self.at * 64
+        self.at = (self.at + 1) % 16
+        self.qt_batch(
+            [
+                f"write {slot} 64 0x{sqe.hex()}",
+                f"writel {BAR + 0x1000} {self.at}",
+            ]
+        )
+        return self._poll_cq(self.acq, BAR + 0x1004, True)
+
+    def _io_cmd(self, sqe: bytes) -> int:
+        slot = self.isq + self.it * 64
+        self.it = (self.it + 1) % 16
+        self.qt_batch(
+            [
+                f"write {slot} 64 0x{sqe.hex()}",
+                f"writel {BAR + 0x1008} {self.it}",
+            ]
+        )
+        return self._poll_cq(self.icq, BAR + 0x100C, False)
+
+    def _poll_cq(self, cq_base: int, cq_db: int, is_admin: bool) -> int:
+        head = self.ah if is_admin else self.ih
+        phase = self.ap if is_admin else self.ip
+        deadline = time.monotonic() + 30.0
+        while True:
+            cqe = self.qt_read(cq_base + head * 16, 16)
+            status_p = struct.unpack_from("<H", cqe, 14)[0]
+            if (status_p & 1) == phase:
+                head = (head + 1) % 16
+                if head == 0:
+                    phase ^= 1
+                if is_admin:
+                    self.ah, self.ap = head, phase
+                else:
+                    self.ih, self.ip = head, phase
+                self.qt_batch([f"writel {cq_db} {head}"])
+                sc = (status_p >> 1) & 0x7FF
+                if sc != 0:
+                    raise RuntimeError(
+                        f"NVMe command failed with status {sc:#x}"
+                    )
+                return sc
+            if time.monotonic() > deadline:
+                raise RuntimeError("NVMe CQ completion timeout")
+            time.sleep(0.0005)
+
+    def write_32k(self, slba_4k: int, fill_byte: int) -> None:
+        payload = bytes([fill_byte]) * (8 * PAGE)
+        self.qt_write(self.wbuf, payload)
+        sqe = nvme_sqe(
+            0x01,
+            self._next_cid(),
+            1,
+            self.wbuf,
+            self.prp_w,
+            slba_4k & 0xFFFFFFFF,
+            (slba_4k >> 32) & 0xFFFFFFFF,
+            7,
+        )
+        self._io_cmd(sqe)
+
+    def read_32k(self, slba_4k: int) -> bytes:
+        sqe = nvme_sqe(
+            0x02,
+            self._next_cid(),
+            1,
+            self.rbuf,
+            self.prp_r,
+            slba_4k & 0xFFFFFFFF,
+            (slba_4k >> 32) & 0xFFFFFFFF,
+            7,
+        )
+        self._io_cmd(sqe)
+        return self.qt_read(self.rbuf, 8 * PAGE)
+
+    def dealloc_32k(self, slba_4k: int) -> None:
+        rng = struct.pack("<IIQ", 0, 8, slba_4k)
+        self.qt_write(self.dsm_buf, rng)
+        # Opcode 0x09 DSM: NR=0 (1 range), AD=bit 2 (0x4)
+        sqe = nvme_sqe(0x09, self._next_cid(), 1, self.dsm_buf, 0, 0, 0x4, 0)
+        self._io_cmd(sqe)
+
+    def ftl_check(self) -> Tuple[int, int, int]:
+        rsp = self.qmp_call(
+            "qom-get",
+            {
+                "path": "/machine/peripheral/scale0",
+                "property": "x-ftl-check",
+            },
+        )
+        if "return" not in rsp:
+            raise RuntimeError(f"x-ftl-check failed: {rsp}")
+        parts = str(rsp["return"]).split()
+        return int(parts[0]), int(parts[1]), int(parts[2])
+
+
+def launch_qemu_case(
+    qemu: Path,
+    tb: int,
+    mapping: str,
+    use_memdev: bool,
+    ckpt_path: Path,
+    qt_sock_path: Path,
+    qmp_sock_path: Path,
+) -> Tuple[subprocess.Popen, socket.socket, socket.socket]:
+    geo = scale_geometry(tb)
+    qt_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    qmp_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    qt_srv.bind(str(qt_sock_path))
+    qmp_srv.bind(str(qmp_sock_path))
+    qt_srv.listen(1)
+    qmp_srv.listen(1)
+    qt_srv.settimeout(30.0)
+    qmp_srv.settimeout(30.0)
+
+    dev_props = [
+        "femu",
+        "id=scale0",
+        "bus=pci.0",
+        "addr=4",
+        "femu_mode=1",
+        f"devsz_mb={geo['devsz_mb']}",
+        "secsz=512",
+        "secs_per_pg=8",
+        "lba_index=3",
+        f"nchs={geo['nchs']}",
+        f"luns_per_ch={geo['luns_per_ch']}",
+        f"pls_per_lun={geo['pls_per_lun']}",
+        f"pgs_per_blk={geo['pgs_per_blk']}",
+        f"blks_per_pl={geo['blks_per_pl']}",
+        "sparse_maps=on",
+        "oncs=0x1f",
+        "dlfeat=1",
+        "persist_ftl=on",
+        f"persist_file={ckpt_path}",
+    ]
+    if mapping == "coarse-iu":
+        dev_props.extend(["mapping=coarse-iu", "iu_pages=8"])
+    else:
+        dev_props.append("mapping=page")
+
+    cmd = [
+        str(qemu),
+        "-machine",
+        "pc,accel=qtest",
+        "-nodefaults",
+        "-display",
+        "none",
+        "-m",
+        "256M",
+    ]
+    if use_memdev:
+        cmd.extend(
+            [
+                "-object",
+                f"memory-backend-ram,id=mb0,size={geo['devsz_mb']}M,"
+                "reserve=off",
+            ]
+        )
+        dev_props.append("memdev=mb0")
+    else:
+        dev_props.append("backend_reserve=off")
+
+    cmd.extend(
+        [
+            "-device",
+            ",".join(dev_props),
+            "-qtest",
+            f"unix:{qt_sock_path}",
+            "-qtest-log",
+            "/dev/null",
+            "-qmp",
+            f"unix:{qmp_sock_path}",
+        ]
+    )
+
+    proc = subprocess.Popen(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+    )
+    try:
+        qt_conn, _ = qt_srv.accept()
+        qmp_conn, _ = qmp_srv.accept()
+        qt_conn.settimeout(30.0)
+        qmp_conn.settimeout(30.0)
+        return proc, qt_conn, qmp_conn
+    except Exception:
+        if proc.poll() is None:
+            proc.kill()
+        _, err = proc.communicate()
+        raise RuntimeError(
+            f"QEMU failed to start ({tb}TB {mapping}): {err.strip()}"
+        )
+    finally:
+        qt_srv.close()
+        qmp_srv.close()
+
+
+def run_single_benchmark(
+    qemu: Path,
+    tb: int,
+    mapping: str,
+    use_memdev: bool,
+    extents_count: int,
+) -> Dict[str, object]:
+    geo = scale_geometry(tb)
+    total_lbas_4k = (geo["devsz_mb"] * 1024 * 1024) // PAGE
+    extents = spread_lba_extents(total_lbas_4k, extents_count, 8)
+    half = len(extents) // 2
+
+    with tempfile.TemporaryDirectory(prefix="femu-scale-") as tmpdir:
+        tmp = Path(tmpdir)
+        ckpt = tmp / "ckpt.img"
+
+        # Phase A: Realize, populate spread 32 KiB extents, TRIM half, save.
+        t0 = time.monotonic()
+        proc, qt_conn, qmp_conn = launch_qemu_case(
+            qemu,
+            tb,
+            mapping,
+            use_memdev,
+            ckpt,
+            tmp / "qt1.sock",
+            tmp / "qmp1.sock",
+        )
+        try:
+            drv = MiniQtestNvme(qt_conn, qmp_conn)
+            drv.enable_and_create_ioq()
+            realize_elapsed_s = round(time.monotonic() - t0, 3)
+            rss_realize = read_proc_rss_kib(proc.pid)
+
+            for idx, slba in enumerate(extents):
+                fill = (0x5A ^ (idx & 0xFF)) or 0xA5
+                drv.write_32k(slba, fill)
+
+            for idx, slba in enumerate(extents):
+                fill = (0x5A ^ (idx & 0xFF)) or 0xA5
+                got = drv.read_32k(slba)
+                if got != bytes([fill]) * (8 * PAGE):
+                    raise RuntimeError(
+                        f"read mismatch at slba {slba} before TRIM"
+                    )
+
+            mapped_pop, lost_pop, orph_pop = drv.ftl_check()
+            if lost_pop != 0 or orph_pop != 0:
+                raise RuntimeError(
+                    f"x-ftl-check populated error: {lost_pop}/{orph_pop}"
+                )
+            rss_populated = read_proc_rss_kib(proc.pid)
+
+            # Deallocate first half of extents across the multi-TB LBA span.
+            for slba in extents[:half]:
+                drv.dealloc_32k(slba)
+
+            zero_32k = b"\x00" * (8 * PAGE)
+            for idx, slba in enumerate(extents):
+                got = drv.read_32k(slba)
+                if idx < half:
+                    if got != zero_32k:
+                        raise RuntimeError(
+                            f"trimmed slba {slba} did not return zeroes"
+                        )
+                else:
+                    fill = (0x5A ^ (idx & 0xFF)) or 0xA5
+                    if got != bytes([fill]) * (8 * PAGE):
+                        raise RuntimeError(
+                            f"surviving slba {slba} corrupted by TRIM"
+                        )
+
+            mapped_trim, lost_trim, orph_trim = drv.ftl_check()
+            if lost_trim != 0 or orph_trim != 0:
+                raise RuntimeError(
+                    f"x-ftl-check post-TRIM error: {lost_trim}/{orph_trim}"
+                )
+            rss_post_trim = read_proc_rss_kib(proc.pid)
+
+            drv.disable_controller()
+            drv.qmp_call("quit")
+            qt_conn.close()
+            qmp_conn.close()
+            rc = proc.wait(timeout=30.0)
+            if rc != 0:
+                _, err = proc.communicate()
+                raise RuntimeError(f"QEMU save exited rc={rc}: {err}")
+        except Exception as exc:
+            err_tail = ""
+            if proc.poll() is not None and proc.stderr is not None:
+                err_tail = proc.stderr.read().strip()
+            raise RuntimeError(
+                f"{tb}TB {mapping} (memdev={use_memdev}) failed: {exc}"
+                + (f" [stderr: {err_tail}]" if err_tail else "")
+            ) from exc
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+        ckpt_bytes = ckpt.stat().st_size
+
+        # Phase B: Restore from Schema 3 sparse checkpoint & measure VmHWM.
+        t_rest = time.monotonic()
+        proc2, qt_conn2, qmp_conn2 = launch_qemu_case(
+            qemu,
+            tb,
+            mapping,
+            use_memdev,
+            ckpt,
+            tmp / "qt2.sock",
+            tmp / "qmp2.sock",
+        )
+        try:
+            drv2 = MiniQtestNvme(qt_conn2, qmp_conn2)
+            mapped_rst, lost_rst, orph_rst = drv2.ftl_check()
+            if (
+                mapped_rst != mapped_trim
+                or lost_rst != 0
+                or orph_rst != 0
+            ):
+                raise RuntimeError(
+                    f"restored FTL check mismatch: {mapped_rst} vs "
+                    f"{mapped_trim} (lost={lost_rst}, orphans={orph_rst})"
+                )
+            drv2.enable_and_create_ioq()
+            restore_elapsed_s = round(time.monotonic() - t_rest, 3)
+            rss_restore = read_proc_rss_kib(proc2.pid)
+
+            zero_32k = b"\x00" * (8 * PAGE)
+            for idx, slba in enumerate(extents):
+                got = drv2.read_32k(slba)
+                if idx < half:
+                    if got != zero_32k:
+                        raise RuntimeError(
+                            f"restored trimmed slba {slba} non-zero"
+                        )
+                else:
+                    fill = (0x5A ^ (idx & 0xFF)) or 0xA5
+                    if got != bytes([fill]) * (8 * PAGE):
+                        raise RuntimeError(
+                            f"restored surviving slba {slba} mismatch"
+                        )
+
+            drv2.disable_controller()
+            drv2.qmp_call("quit")
+            qt_conn2.close()
+            qmp_conn2.close()
+            rc2 = proc2.wait(timeout=30.0)
+            if rc2 != 0:
+                _, err2 = proc2.communicate()
+                raise RuntimeError(f"QEMU restore exited rc={rc2}: {err2}")
+        finally:
+            if proc2.poll() is None:
+                proc2.kill()
+                proc2.wait()
+
+    return {
+        "capacity_tb": tb,
+        "mapping": mapping,
+        "store": "memdev" if use_memdev else "backend_reserve_off",
+        "geometry": geo,
+        "extents_written": len(extents),
+        "extents_trimmed": half,
+        "max_slba_4k": extents[-1],
+        "realize_elapsed_s": realize_elapsed_s,
+        "restore_elapsed_s": restore_elapsed_s,
+        "rss_realize_kib": rss_realize,
+        "rss_populated_kib": rss_populated,
+        "rss_post_trim_kib": rss_post_trim,
+        "rss_restore_kib": rss_restore,
+        "mapped_populated_pages": mapped_pop,
+        "mapped_post_trim_pages": mapped_trim,
+        "checkpoint_bytes": ckpt_bytes,
+    }
+
+
+def run_self_test() -> int:
+    # 1. Geometry calculation for 8/32/100 TiB
+    g100 = scale_geometry(100)
+    if g100["devsz_mb"] != 104_857_600 or g100["blks_per_pl"] != 16000:
+        print(f"unexpected 100 TiB geometry: {g100}", file=sys.stderr)
+        return 1
+
+    # 2. LBA spread covers 0 up to the tail of 100 TiB without overlap
+    total_4k = (g100["devsz_mb"] * 1024 * 1024) // PAGE
+    spans = spread_lba_extents(total_4k, 64, 8)
+    if spans[0] != 0 or spans[-1] + 8 > total_4k:
+        print("bad 100 TiB LBA spread endpoints", file=sys.stderr)
+        return 1
+    for a, b in zip(spans, spans[1:]):
+        if a + 8 > b:
+            print("overlapping LBA spread extents", file=sys.stderr)
+            return 1
+
+    # 3. /proc/pid/status parser
+    parsed = parse_proc_status_text(
+        "Name:\tqemu\nVmSize:\t1099511627776 kB\nVmHWM:\t524288 kB\n"
+        "VmRSS:\t491520 kB\n"
+    )
+    if (
+        parsed.get("VmSize") != 1099511627776
+        or parsed.get("VmHWM") != 524288
+        or parsed.get("VmRSS") != 491520
+    ):
+        print(f"bad proc status parse: {parsed}", file=sys.stderr)
+        return 1
+
+    print("femu-scale-bench.py: self-test PASS")
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--qemu", type=Path, help="path to qemu-system-x86_64")
+    ap.add_argument(
+        "--sizes-tb",
+        default="8,32,100",
+        help="comma-separated TiB capacities (default: 8,32,100)",
+    )
+    ap.add_argument(
+        "--mappings",
+        default="page,coarse-iu",
+        help="comma-separated mappings (page,coarse-iu)",
+    )
+    ap.add_argument(
+        "--use-memdev",
+        action="store_true",
+        help="also test memory-backend-ram,reserve=off via memdev=",
+    )
+    ap.add_argument(
+        "--extents",
+        type=int,
+        default=128,
+        help="number of spread 32 KiB extents per run (default: 128)",
+    )
+    ap.add_argument("--out", type=Path, help="optional JSON output file")
+    args = ap.parse_args()
+
+    if args.self_test:
+        return run_self_test()
+
+    if not args.qemu or not args.qemu.is_file():
+        print("--qemu must point to qemu-system-x86_64", file=sys.stderr)
+        return 2
+
+    sizes = [int(x) for x in args.sizes_tb.split(",") if x.strip()]
+    mappings = [x.strip() for x in args.mappings.split(",") if x.strip()]
+    stores = [False, True] if args.use_memdev else [False]
+
+    runs: List[Dict[str, object]] = []
+    for tb in sizes:
+        for mapping in mappings:
+            for memdev_flag in stores:
+                res = run_single_benchmark(
+                    args.qemu, tb, mapping, memdev_flag, args.extents
+                )
+                runs.append(res)
+
+    summary = {"format": "femu-scale-bench-v1", "runs": runs}
+    text = json.dumps(summary, indent=2, sort_keys=True)
+    if args.out:
+        args.out.write_text(text + "\n", encoding="utf-8")
+    print(text)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

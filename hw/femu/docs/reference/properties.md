@@ -22,7 +22,7 @@ Devices:
 
 ## `femu`: NVMe controller
 
-`-device femu` has 406 properties of its own and 6 QOM properties listed in [runtime-properties.md](runtime-properties.md).
+`-device femu` has 408 properties of its own and 6 QOM properties listed in [runtime-properties.md](runtime-properties.md).
 
 ### Mode, capacity and namespaces
 
@@ -31,6 +31,8 @@ Devices:
 | `femu_mode` | `uint8` | `2` | Emulated SSD type: 0 OCSSD (Open-Channel), 1 bbssd (black-box FTL), 2 NoSSD (no media timing), 3 ZNS, 4 CSD (computational), 5 KV; other values fail realize |
 | `mode` | `str` | unset | the emulated SSD type by name: ocssd, bbssd, nossd, zns (or znssd), csd or kv (or kvssd); it sets femu_mode, and a femu_mode other than 2 must name the same type; unset (default) leaves femu_mode |
 | `devsz_mb` | `uint32` | `1024` | Size of the host memory backend in MiB, split across namespaces unless namespace_sizes is set; bbssd with op_pcent sizes from the NAND geometry instead |
+| `memdev` | `link<memory-backend>` | unset | Optional QEMU HostMemoryBackend (memory-backend-ram, memory-backend-memfd or memory-backend-file) supplying the logical byte store of at least devsz_mb MiB (or NAND capacity with op_pcent); shared backends (share=on) are refused with power_loss, durable_at_done or persist_file; not with backend_reserve=off, numa_local_memory, cxl_ssd or pure KV namespaces; unset (default) allocates an internal DRAM backend |
+| `backend_reserve` | `bool` | `on` | Reserve and pin the internal DRAM backing store at realize (on, default); off maps the internal backing store demand-paged with MAP_NORESERVE without mlock and reclaims full deallocated host pages via MADV_DONTNEED; not with memdev or cxl_ssd |
 | `mem_limit` | `size` | `0` | Startup memory limit in bytes (QEMU size syntax): realize refuses the device before an allocation that passes it; counts the retained bytes query-femu-memory reports, not memory that I/O adds later; a lazy FTL table counts in full, which is what is resident under -overcommit mem-lock=on; not with ZNS, ocssd or cxl_ssd; 0 (default) sets no limit |
 | `namespaces` | `uint32` | `1` | Number of namespaces created at boot, 1 to 256; OCSSD supports only 1, and FDP more than 1 only when all are bbssd or all nossd |
 | `namespace_sizes` | `str` | unset | Comma-separated size in bytes of each namespace (QEMU size syntax such as 4G,2G), one non-empty entry per namespace, summing to at most the backend; unset splits the backend evenly |
@@ -337,7 +339,7 @@ Devices:
 | `precon_seed` | `uint64` | `0` | bbssd with precon_fill_pct: seed of the rand order (splitmix64); the same seed gives the same pages |
 | `gc_copyback` | `bool` | `off` | bbssd, CSD, FDP: collection moves a page on its die (copyback) when the destination is on the same channel, LUN and plane; collection takes victim pages in the order of the destination dies. A copyback skips ECC: the data never reaches the controller, so a real SSD does not correct its bit errors, and they can add up over repeated copybacks. FEMU models no bit errors, so here only the timing changes. For that reason a page whose read has extra ECC time, and every read reclaim or retention refresh, moves off-chip. Not for KV. Refused with gc_pace, pe_suspend, read_prio, cxl_ssd, namespace_modes, ns_mgmt, shared namespaces and the hybrid and fast mappings; off (default) |
 | `gc_erase_order` | `bool` | `on` | bbssd, CSD, FDP: collection and hybrid or fast merges program a copy when its read ends and erase a victim line after the latest copy program of its pages ends, as a real SSD must; with pe_suspend or read_prio the LUN of each copy is sealed before its read and after its program, so a read does not move either past the erase. KV books this order always. on (default); off restores the old timing of each path: each collection read, program and erase starts at the time collection runs, and a DFTL translation page copy still programs after its read |
-| `mapping` | `str` | unset | bbssd, CSD: logical-to-physical mapping scheme, one of page, dftl, hybrid or fast; unset is page, and FDP takes page or dftl |
+| `mapping` | `str` | unset | bbssd, CSD: logical-to-physical mapping scheme, one of page, dftl, hybrid, fast or coarse-iu; unset is page, and FDP takes page or dftl; coarse-iu maps power-of-two iu_pages (2 to 64) per L2P and reverse-map entry with write-buffer sub-IU coalescing |
 | `sparse_maps` | `bool` | `off` | BBSSD and CSD reclaim empty 64 KiB leaves of large forward and reverse mapping tables on Linux |
 | `mapping_cache_mb` | `uint32` | `0` | BBSSD and CSD cached mapping table in MiB. Zero selects 4 MiB with dftl or disables demand caching with hybrid |
 | `read_cache_mb` | `uint32` | `0` | bbssd, CSD: size of the DRAM read cache in MiB; 0 disables it |
@@ -353,7 +355,7 @@ Devices:
 | `l2p_dram_ns` | `int32` | `0` | bbssd, CSD: controller DRAM time in ns of each logical-to-physical lookup, added to the mapping cost of every host page read and written, 0 or more; not with onfi_cache_read or FDP; 0 (default) charges none |
 | `dram_hit_ns` | `int32` | `0` | bbssd, CSD: controller DRAM time in ns of one page that the write buffer or the read cache answers, 0 or more; a read takes the most of its pages, and a buffered write pays it once; 0 (default) is pg_rd_lat / 16 (1 ns at least), or 1000 ns when pg_rd_lat is 0 |
 | `fw_gc_page_ns` | `int32` | `0` | bbssd, CSD, KV: controller firmware time in ns of each page that garbage collection, read reclaim, refresh, wear levelling, a hybrid or FAST merge, a pSLC tier fold or KV collection moves, on one GC firmware line per FTL; the program of a move starts after its read and its slot; 0 or more; needs gc_erase_order; not with pe_suspend, cxl_ssd, shared namespaces, or read_prio in KV mode; 0 (default) charges none |
-| `iu_pages` | `int32` | `0` | bbssd, CSD: the indirection unit in pages, 0 to 64; above 1, a write that covers part of a unit reads the unit's other mapped pages and programs them again (read-modify-write) on the write path, not for Write Zeroes; not with buffer_size, streams, mp_program, end-of-life read-only or FDP; 0 or 1 (default) maps each page |
+| `iu_pages` | `int32` | `0` | bbssd, CSD: the indirection unit in pages, 0 to 64; above 1, a write that covers part of a unit reads the unit's other mapped pages and programs them again (read-modify-write) on the write path, and with mapping=coarse-iu allocates L2P/rmap per IU and coalesces buffered sub-IU writes; not with buffer_size (unless mapping=coarse-iu), streams, mp_program, end-of-life read-only or FDP; 0 or 1 (default) maps each page |
 | `shared_data_cache` | `bool` | `off` | Use read_cache_mb as the combined data budget for read cache and buffered writes. Requires LRU or ARC and a nonzero buffer |
 | `buffer_reuse` | `bool` | `off` | Give rewritten pages a second chance during bounded write-back to model workload-dependent write coalescing |
 | `buffer_adaptive` | `bool` | `off` | bbssd, CSD: scale idle write-back batches with buffer occupancy and net refill since the previous batch. Requires buffer_low_pcent. Off by default |

@@ -65,7 +65,8 @@ DEVICES = [
                 "title": "Mode, capacity and namespaces",
                 "kind": "static",
                 "props": [
-                    "femu_mode", "mode", "devsz_mb", "mem_limit",
+                    "femu_mode", "mode", "devsz_mb", "memdev",
+                    "backend_reserve", "mem_limit",
                     "namespaces",
                     "namespace_sizes",
                     "namespace_modes", "namespace_phls", "op_pcent", "subsys",

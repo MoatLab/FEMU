@@ -13,6 +13,9 @@ bool ssd_init_maptbl(struct ssd *ssd)
 {
     struct ssdparams *spp = &ssd->sp;
 
+    if (ssd_is_coarse_iu(ssd)) {
+        return true;
+    }
 #ifdef CONFIG_LINUX
     if (ssd->sparse_maps && spp->tt_pgs >= SSD_LAZY_MIN / sizeof(uint64_t) &&
         SSD_LEAF_BYTES % qemu_real_host_page_size() == 0) {
@@ -33,9 +36,61 @@ bool ssd_init_rmap(struct ssd *ssd)
 {
     struct ssdparams *spp = &ssd->sp;
 
+    if (ssd_is_coarse_iu(ssd)) {
+        return true;
+    }
     ssd->rmap = ssd_alloc_lazy(ssd, FEMU_MEM_MAPPING, spp->tt_pgs,
                                sizeof(uint64_t), "reverse map");
     return ssd->rmap != NULL;
+}
+
+static struct ppa map_pgidx_to_ppa(const struct ssd *ssd, uint64_t idx)
+{
+    const struct ssdparams *spp = &ssd->sp;
+    struct ppa ppa = { .ppa = 0 };
+
+    ppa.g.pg = idx % (uint64_t)spp->pgs_per_blk;
+    ppa.g.blk = (idx / (uint64_t)spp->pgs_per_blk) % (uint64_t)spp->blks_per_pl;
+    ppa.g.pl = (idx / (uint64_t)spp->pgs_per_pl) % (uint64_t)spp->pls_per_lun;
+    ppa.g.lun = (idx / (uint64_t)spp->pgs_per_lun) % (uint64_t)spp->luns_per_ch;
+    ppa.g.ch = idx / (uint64_t)spp->pgs_per_ch;
+    return ppa;
+}
+
+void ssd_materialize_leaf(struct ssd *ssd, bool reverse, uint64_t leaf)
+{
+    uint64_t first = leaf * SSD_LEAF_ENTRIES;
+    uint64_t end = MIN(first + SSD_LEAF_ENTRIES, (uint64_t)ssd->sp.tt_pgs);
+    uint16_t *live = ssd->map_live + (reverse ? ssd->map_leaves : 0);
+    uint16_t count = 0;
+
+    if (!ssd->map_live || leaf >= ssd->map_leaves ||
+        live[leaf] != SSD_LEAF_IMPLICIT_SEQ) {
+        return;
+    }
+    for (uint64_t k = first; k < end; k++) {
+        uint64_t raw;
+
+        if (!reverse) {
+            struct ppa ppa = ssd_implicit_seq_ppa(ssd, k);
+
+            raw = ~ppa.ppa;
+            if (raw) {
+                ssd->maptbl[k].ppa = raw;
+                count++;
+            }
+        } else {
+            struct ppa ppa = map_pgidx_to_ppa(ssd, k);
+            uint64_t lpn = ssd_implicit_seq_lpn(ssd, &ppa);
+
+            raw = ~lpn;
+            if (raw) {
+                ssd->rmap[k] = raw;
+                count++;
+            }
+        }
+    }
+    live[leaf] = count;
 }
 
 /*
@@ -171,6 +226,7 @@ static const struct femu_mapping_ops * const femu_mapping_list[] = {
     &femu_mapping_dftl_ops,
     &femu_mapping_hybrid_ops,
     &femu_mapping_fast_ops,
+    &femu_mapping_coarse_iu_ops,
 };
 
 static const struct femu_mapping_ops *femu_mapping_find(const char *name)

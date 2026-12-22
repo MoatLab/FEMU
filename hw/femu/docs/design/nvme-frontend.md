@@ -540,15 +540,32 @@ initialization. Shared namespace storage and linked CXL media have no
 private backend and reject the option. Small heap allocations keep the
 host policy. CPU placement alone retains the previous memory behavior.
 
-### Sparse page maps
+### Sparse page maps and 100 TiB+ scale stores
 
 On Linux, `sparse_maps=on` adds a directory of live entry counts above
 each BBSSD or CSD forward and reverse mapping table of at least 1 MiB.
 Each 64 KiB leaf costs two bytes in the directory. The FTL discards
 empty leaves after the final invalidation. Full FDP trims skip leaves
-that are empty in both directories. Direct indexing and the configured
-virtual memory budget are unchanged. Locked memory may stay resident.
-Workloads that repeatedly empty and refill a leaf pay extra page faults.
+that are empty in both directories. Sequential preconditioning
+(`precon_pattern=seq`) encodes full 64 KiB leaves with a closed-form
+implicit-sequential sentinel (`0xffff`), avoiding page faults at realize
+and materializing individual leaves on first overwrite or deallocate.
+
+For multi-terabyte capacities up to 100 TiB+ on 5-level paging (LA57)
+hosts, combine `sparse_maps=on` with either `backend_reserve=off`
+(internal demand-paged `MAP_NORESERVE` backing store) or `memdev=`
+pointing to a QEMU `HostMemoryBackend` (such as
+`memory-backend-ram,reserve=off`). A two-level swap-safe population
+bitmap tracks touched 256 KiB granules and reclaims full deallocated
+host pages via `MADV_DONTNEED` while preserving `DLFEAT` deterministic
+zeroes (`001b`). Setting `mapping=coarse-iu` with a power-of-two
+`iu_pages` (`2` to `64`) further divides forward and reverse mapping
+entries by the indirection unit while tracking sub-page validity bits
+and coalescing buffered sub-IU writes during write-buffer destaging.
+When `persist_ftl=on` is enabled on a sparse or coarse-IU device, FEMU
+writes streaming sparse checkpoints (FTL schema 3 and `PERSIST_F_SPARSE`)
+whose file size and peak restore memory remain proportional to touched
+state rather than logical capacity.
 
 ### Runtime grant sizing and workload phases
 

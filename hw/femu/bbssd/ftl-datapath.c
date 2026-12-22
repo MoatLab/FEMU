@@ -1614,6 +1614,37 @@ static uint64_t buffer_destage(struct ssd *ssd, int budget, uint64_t stime,
             done++;
             continue;
         }
+
+        if (ssd_is_coarse_iu(ssd) && !ssd_durable_on(ssd)) {
+            uint32_t iu_pgs = (uint32_t)ssd->sp.iu_pages;
+            uint32_t iu_sh = (uint32_t)ctz32(iu_pgs);
+            uint64_t liu = victim->lpn >> iu_sh;
+            uint64_t base_lpn = liu << iu_sh;
+            struct buffer_entry *sibs[64];
+            uint64_t dirty_mask = 0;
+            uint32_t nsibs = 0;
+
+            for (uint32_t s = 0; s < iu_pgs; s++) {
+                struct buffer_entry *e = ssd_buffer_lookup(ssd, base_lpn + s);
+
+                if (e && !e->wbf) {
+                    sibs[nsibs++] = e;
+                    dirty_mask |= (1ULL << s);
+                }
+            }
+            curlat = ssd_coarse_program_iu(ssd, liu, dirty_mask, stime,
+                                           &placed);
+            maxlat = (curlat > maxlat) ? curlat : maxlat;
+            if (!placed) {
+                break;
+            }
+            for (uint32_t i = 0; i < nsibs; i++) {
+                ssd_buffer_remove(ssd, sibs[i]);
+                done++;
+            }
+            continue;
+        }
+
         /*
          * durable_at_done: no program without room for its generation,
          * and none before a journal slot is free.
@@ -1628,9 +1659,19 @@ static uint64_t buffer_destage(struct ssd *ssd, int budget, uint64_t stime,
             wait = ssd_durable_start(ssd, stime, &book);
         }
 
-        /* with dftl, the translation goes with the program */
-        curlat = wait + ssd_map_and_program(ssd, victim->lpn, book, -1,
-                                            &placed);
+        if (ssd_is_coarse_iu(ssd)) {
+            uint32_t iu_sh = (uint32_t)ctz32((uint32_t)ssd->sp.iu_pages);
+            uint64_t liu = victim->lpn >> iu_sh;
+            uint32_t sub = (uint32_t)(victim->lpn &
+                                      ((uint32_t)ssd->sp.iu_pages - 1));
+
+            curlat = wait + ssd_coarse_program_iu(ssd, liu, 1ULL << sub, book,
+                                                  &placed);
+        } else {
+            /* with dftl, the translation goes with the program */
+            curlat = wait + ssd_map_and_program(ssd, victim->lpn, book, -1,
+                                                &placed);
+        }
         maxlat = (curlat > maxlat) ? curlat : maxlat;
         /*
          * The entry leaves only once its page is placed. One with nowhere
@@ -2004,6 +2045,66 @@ static uint64_t ssd_write_seal_range(struct ssd *ssd, uint64_t first,
     return end;
 }
 
+static uint64_t ssd_write_direct_coarse(struct ssd *ssd, NvmeRequest *req,
+                                        uint64_t start_lpn, uint64_t end_lpn,
+                                        bool snap_all, bool *wl_done,
+                                        uint64_t *maxlat, FemuWaitParts *best)
+{
+    struct ssdparams *spp = &ssd->sp;
+    uint32_t iu_pgs = (uint32_t)spp->iu_pages;
+    uint32_t iu_sh = (uint32_t)ctz32(iu_pgs);
+    uint64_t lpn = start_lpn;
+    FemuWaitParts stall = { 0 };
+    uint64_t curlat;
+    bool placed;
+
+    while (lpn <= end_lpn) {
+        uint64_t liu = lpn >> iu_sh;
+        uint64_t iu_base = liu << iu_sh;
+        uint64_t iu_end = MIN(end_lpn, iu_base + iu_pgs - 1);
+        uint64_t wmask = 0;
+
+        curlat = ssd_gc_until_clear(ssd);
+        stall.ns[FEMU_WAIT_GC] = curlat;
+        wc_max(ssd, maxlat, best, curlat, &stall);
+        if (ssd_host_out_of_lines(ssd)) {
+            req->status = NVME_CAP_EXCEEDED | NVME_DNR;
+            ssd_host_pages_back(ssd, lpn, end_lpn - lpn + 1);
+            break;
+        }
+        for (uint64_t p = lpn; p <= iu_end; p++) {
+            wmask |= (1ULL << (p - iu_base));
+            buffer_write_data(ssd, req, p, NULL);
+        }
+        curlat = ssd_coarse_program_iu(ssd, liu, wmask, req->stime, &placed);
+        wc_max(ssd, maxlat, best, curlat, &ssd->wc_last);
+        if (!placed) {
+            req->status = NVME_CAP_EXCEEDED | NVME_DNR;
+            ssd_host_pages_back(ssd, lpn, end_lpn - lpn + 1);
+            break;
+        }
+        if (!snap_all && ssd->write_buffer_cnt) {
+            for (uint64_t p = lpn; p <= iu_end; p++) {
+                struct buffer_entry *held = ssd_buffer_lookup(ssd, p);
+
+                if (held) {
+                    ssd_buffer_remove(ssd, held);
+                    ssd->buffer_unsealed = true;
+                }
+            }
+        }
+        if (spp->wl_spread) {
+            ssd->wl_credit = MIN(ssd->wl_credit + (iu_end - lpn + 1),
+                                 4ull * spp->pgs_per_line);
+            if (!*wl_done) {
+                *wl_done = do_wear_level(ssd) == 0;
+            }
+        }
+        lpn = iu_end + 1;
+    }
+    return lpn;
+}
+
 uint64_t ssd_write(struct ssd *ssd, NvmeRequest *req)
 {
     struct ssdparams *spp = &ssd->sp;
@@ -2178,7 +2279,7 @@ uint64_t ssd_write(struct ssd *ssd, NvmeRequest *req)
     }
 
     /* a partial indirection unit: read and rewrite the rest of it */
-    if (unlikely(spp->iu_pages > 1)) {
+    if (unlikely(spp->iu_pages > 1 && !ssd_is_coarse_iu(ssd))) {
         curlat = ssd_iu_rmw(ssd, start_lpn, end_lpn, req->stime, stream);
         wc_max(ssd, &maxlat, &best, curlat, NULL);
     }
@@ -2191,96 +2292,81 @@ uint64_t ssd_write(struct ssd *ssd, NvmeRequest *req)
                               &txn_state[lpn - start_lpn]);
         }
     }
-    for (lpn = start_lpn; lpn <= end_lpn; lpn++) {
-        struct ppa target = { .ppa = INVALID_PPA };
-        struct buffer_entry *held;
+    if (ssd_is_coarse_iu(ssd) && !ssd_durable_on(ssd)) {
+        lpn = ssd_write_direct_coarse(ssd, req, start_lpn, end_lpn, snap_all,
+                                      &wl_done, &maxlat, &best);
+    } else {
+        for (lpn = start_lpn; lpn <= end_lpn; lpn++) {
+            struct ppa target = { .ppa = INVALID_PPA };
+            struct buffer_entry *held;
 
-        /*
-         * Collect per page, as write-back does: one command can span more
-         * lines than the watermark keeps free, and a collection that starts
-         * after the last line is gone has nowhere to move pages to.
-         */
-        curlat = ssd_gc_until_clear(ssd);
-        /* a foreground collection that sets the latency is the one cause */
-        stall.ns[FEMU_WAIT_GC] = curlat;
-        wc_max(ssd, &maxlat, &best, curlat, &stall);
+            curlat = ssd_gc_until_clear(ssd);
+            stall.ns[FEMU_WAIT_GC] = curlat;
+            wc_max(ssd, &maxlat, &best, curlat, &stall);
 
-        /*
-         * Garbage collection could not free a line, so there is nowhere to
-         * put this page. Tell the host instead of programming through a write
-         * pointer that no longer addresses anything.
-         */
-        if (stream >= 0) {
-            target = ssd_stream_page(ssd, stream,
-                                     ssd_ctrl(ssd)->stream_slots[stream].tag);
-        }
-        if (stream >= 0 ? !mapped_ppa(&target) : ssd_host_out_of_lines(ssd)) {
-            req->status = NVME_CAP_EXCEEDED | NVME_DNR;
-            ssd_host_pages_back(ssd, lpn, end_lpn - lpn + 1);
-            break;
-        }
+            if (stream >= 0) {
+                uint64_t stag = ssd_ctrl(ssd)->stream_slots[stream].tag;
 
-        /*
-         * durable_at_done: the page as it is now, before this write, so a
-         * failed placement can put it back; no write without room for its
-         * generation.
-         */
-        book = req->stime;
-        wait = 0;
-        if (ssd_durable_on(ssd) && req->write_data) {
-            if (!ssd_durable_room(ssd)) {
+                target = ssd_stream_page(ssd, stream, stag);
+            }
+            if (stream >= 0 ? !mapped_ppa(&target) :
+                              ssd_host_out_of_lines(ssd)) {
                 req->status = NVME_CAP_EXCEEDED | NVME_DNR;
                 ssd_host_pages_back(ssd, lpn, end_lpn - lpn + 1);
                 break;
             }
-            ssd_page_snapshot(ssd, req->ns, lpn, &snap, &snap_state);
-            /* the program waits for a journal slot; the host sees the wait */
-            wait = ssd_durable_start(ssd, req->stime, &book);
-        }
-        /*
-         * Under power_loss a buffered copy keeps its undo record until this
-         * page is placed: a cut after a failed placement restores it.
-         */
-        buffer_write_data(ssd, req, lpn, NULL);
-        /* with dftl, the translation goes with the program */
-        curlat = wait + ssd_map_and_program(ssd, lpn, book, stream, &placed);
-        wc_max(ssd, &maxlat, &best, curlat, &ssd->wc_last);
-        if (!placed) {
-            req->status = NVME_CAP_EXCEEDED | NVME_DNR;
-            ssd_host_pages_back(ssd, lpn, end_lpn - lpn + 1);
-            /* the write did not happen: the page is as it was */
-            if (snap) {
-                ssd_page_restore(ssd, req->ns, lpn, snap, snap_state);
-                g_clear_pointer(&snap, g_free);
-                g_clear_pointer(&snap_state, g_free);
-            }
-            break;
-        }
-        held = (!snap_all && ssd->write_buffer_cnt) ?
-               ssd_buffer_lookup(ssd, lpn) : NULL;
-        if (snap) {
-            ssd_durable_slot_used(ssd, ssd->last_prog_done);
-            ssd_durable_direct(ssd, req->ns, lpn, held, &snap, &snap_state);
-        }
-        /*
-         * pe_suspend: the program holds the bytes of a buffered write the
-         * host saw complete, so the next Flush must seal it.
-         */
-        if (held) {
-            ssd_buffer_remove(ssd, held);
-            ssd->buffer_unsealed = true;
-        }
 
-        /*
-         * Wear levelling needs the data pointer on a fresh line, and a long
-         * write can cross that point at the same offset every time, so look
-         * again here, once per command.
-         */
-        if (spp->wl_spread) {
-            ssd->wl_credit = MIN(ssd->wl_credit + 1,
-                                 4ull * spp->pgs_per_line);
-            if (!wl_done) {
-                wl_done = do_wear_level(ssd) == 0;
+            book = req->stime;
+            wait = 0;
+            if (ssd_durable_on(ssd) && req->write_data) {
+                if (!ssd_durable_room(ssd)) {
+                    req->status = NVME_CAP_EXCEEDED | NVME_DNR;
+                    ssd_host_pages_back(ssd, lpn, end_lpn - lpn + 1);
+                    break;
+                }
+                ssd_page_snapshot(ssd, req->ns, lpn, &snap, &snap_state);
+                wait = ssd_durable_start(ssd, req->stime, &book);
+            }
+            buffer_write_data(ssd, req, lpn, NULL);
+            if (ssd_is_coarse_iu(ssd)) {
+                uint32_t iu_sh = (uint32_t)ctz32((uint32_t)spp->iu_pages);
+                uint64_t liu = lpn >> iu_sh;
+                uint32_t sub = (uint32_t)(lpn & ((uint32_t)spp->iu_pages - 1));
+
+                curlat = wait + ssd_coarse_program_iu(ssd, liu, 1ULL << sub,
+                                                      book, &placed);
+            } else {
+                curlat = wait + ssd_map_and_program(ssd, lpn, book, stream,
+                                                    &placed);
+            }
+            wc_max(ssd, &maxlat, &best, curlat, &ssd->wc_last);
+            if (!placed) {
+                req->status = NVME_CAP_EXCEEDED | NVME_DNR;
+                ssd_host_pages_back(ssd, lpn, end_lpn - lpn + 1);
+                if (snap) {
+                    ssd_page_restore(ssd, req->ns, lpn, snap, snap_state);
+                    g_clear_pointer(&snap, g_free);
+                    g_clear_pointer(&snap_state, g_free);
+                }
+                break;
+            }
+            held = (!snap_all && ssd->write_buffer_cnt) ?
+                   ssd_buffer_lookup(ssd, lpn) : NULL;
+            if (snap) {
+                ssd_durable_slot_used(ssd, ssd->last_prog_done);
+                ssd_durable_direct(ssd, req->ns, lpn, held, &snap,
+                                   &snap_state);
+            }
+            if (held) {
+                ssd_buffer_remove(ssd, held);
+                ssd->buffer_unsealed = true;
+            }
+            if (spp->wl_spread) {
+                ssd->wl_credit = MIN(ssd->wl_credit + 1,
+                                     4ull * spp->pgs_per_line);
+                if (!wl_done) {
+                    wl_done = do_wear_level(ssd) == 0;
+                }
             }
         }
     }
@@ -2387,7 +2473,28 @@ static void ssd_deallocate_lpns(struct ssd *ssd, uint64_t start_lpn,
 
     ssd_buffer_discard_range(ssd, start_lpn, end_lpn);
     for (lpn = start_lpn; lpn <= end_lpn; lpn++) {
-        struct ppa ppa = get_maptbl_ent(ssd, lpn);
+        struct ppa ppa;
+        uint64_t skip_to;
+
+        if (ssd_is_coarse_iu(ssd)) {
+            if (ssd_coarse_leaf_empty(ssd, lpn, &skip_to)) {
+                if (skip_to > end_lpn) {
+                    break;
+                }
+                lpn = skip_to - 1;
+                continue;
+            }
+        } else if (unlikely(ssd->map_live) &&
+                   !ssd->map_live[lpn / SSD_LEAF_ENTRIES]) {
+            skip_to = (lpn / SSD_LEAF_ENTRIES + 1) * SSD_LEAF_ENTRIES;
+            if (skip_to > end_lpn) {
+                break;
+            }
+            lpn = skip_to - 1;
+            continue;
+        }
+
+        ppa = ssd->mapping->translate(ssd, lpn);
 
         if (!mapped_ppa(&ppa) || !valid_ppa(ssd, &ppa)) {
             continue;
@@ -2567,37 +2674,77 @@ uint64_t ssd_write_zeroes(struct ssd *ssd, NvmeRequest *req)
         ssd_count_partial_pages(ssd, req, le64_to_cpu(rw->slba),
                                 le16_to_cpu(rw->nlb) + 1);
 
-        for (lpn = start_lpn; lpn <= end_lpn; lpn++) {
-            /* per page, for the reason ssd_write() gives */
-            curlat = ssd_gc_until_clear(ssd);
-            maxlat = (curlat > maxlat) ? curlat : maxlat;
-            if (ssd_host_out_of_lines(ssd)) {
-                req->status = NVME_CAP_EXCEEDED | NVME_DNR;
-                ssd_host_pages_back(ssd, lpn, end_lpn - lpn + 1);
-                break;
+        if (ssd_is_coarse_iu(ssd)) {
+            uint32_t iu_pgs = (uint32_t)spp->iu_pages;
+            uint32_t iu_sh = (uint32_t)ctz32(iu_pgs);
+
+            lpn = start_lpn;
+            while (lpn <= end_lpn) {
+                uint64_t liu = lpn >> iu_sh;
+                uint64_t iu_base = liu << iu_sh;
+                uint64_t iu_end = MIN(end_lpn, iu_base + iu_pgs - 1);
+                uint64_t wmask = 0;
+
+                curlat = ssd_gc_until_clear(ssd);
+                maxlat = (curlat > maxlat) ? curlat : maxlat;
+                if (ssd_host_out_of_lines(ssd)) {
+                    req->status = NVME_CAP_EXCEEDED | NVME_DNR;
+                    ssd_host_pages_back(ssd, lpn, end_lpn - lpn + 1);
+                    break;
+                }
+                for (uint64_t p = lpn; p <= iu_end; p++) {
+                    wmask |= (1ULL << (p - iu_base));
+                }
+                curlat = ssd_coarse_program_iu(ssd, liu, wmask, req->stime,
+                                               &placed);
+                maxlat = (curlat > maxlat) ? curlat : maxlat;
+                if (!placed) {
+                    req->status = NVME_CAP_EXCEEDED | NVME_DNR;
+                    ssd_host_pages_back(ssd, lpn, end_lpn - lpn + 1);
+                    break;
+                }
+                for (uint64_t p = lpn; p <= iu_end; p++) {
+                    if (ssd->write_buffer_cnt && ssd_buffer_discard(ssd, p)) {
+                        ssd->buffer_unsealed = true;
+                    }
+                }
+                if (spp->wl_spread) {
+                    ssd->wl_credit = MIN(ssd->wl_credit + (iu_end - lpn + 1),
+                                         4ull * spp->pgs_per_line);
+                    if (!wl_done) {
+                        wl_done = do_wear_level(ssd) == 0;
+                    }
+                }
+                lpn = iu_end + 1;
             }
-            /* with dftl, the translation goes with the program */
-            curlat = ssd_map_and_program(ssd, lpn, req->stime, -1, &placed);
-            maxlat = (curlat > maxlat) ? curlat : maxlat;
-            if (!placed) {
-                req->status = NVME_CAP_EXCEEDED | NVME_DNR;
-                ssd_host_pages_back(ssd, lpn, end_lpn - lpn + 1);
-                break;
-            }
-            /*
-             * This goes straight to the media, so a buffered copy of the page
-             * goes once the page is placed, as on the direct write path:
-             * left there, it programs the superseded version afterwards.
-             */
-            if (ssd->write_buffer_cnt && ssd_buffer_discard(ssd, lpn)) {
-                ssd->buffer_unsealed = true;
-            }
-            /* the pages are programmed, so wear levelling sees them too */
-            if (spp->wl_spread) {
-                ssd->wl_credit = MIN(ssd->wl_credit + 1,
-                                     4ull * spp->pgs_per_line);
-                if (!wl_done) {
-                    wl_done = do_wear_level(ssd) == 0;
+        } else {
+            for (lpn = start_lpn; lpn <= end_lpn; lpn++) {
+                /* per page, for the reason ssd_write() gives */
+                curlat = ssd_gc_until_clear(ssd);
+                maxlat = (curlat > maxlat) ? curlat : maxlat;
+                if (ssd_host_out_of_lines(ssd)) {
+                    req->status = NVME_CAP_EXCEEDED | NVME_DNR;
+                    ssd_host_pages_back(ssd, lpn, end_lpn - lpn + 1);
+                    break;
+                }
+                /* with dftl, the translation goes with the program */
+                curlat = ssd_map_and_program(ssd, lpn, req->stime, -1,
+                                             &placed);
+                maxlat = (curlat > maxlat) ? curlat : maxlat;
+                if (!placed) {
+                    req->status = NVME_CAP_EXCEEDED | NVME_DNR;
+                    ssd_host_pages_back(ssd, lpn, end_lpn - lpn + 1);
+                    break;
+                }
+                if (ssd->write_buffer_cnt && ssd_buffer_discard(ssd, lpn)) {
+                    ssd->buffer_unsealed = true;
+                }
+                if (spp->wl_spread) {
+                    ssd->wl_credit = MIN(ssd->wl_credit + 1,
+                                         4ull * spp->pgs_per_line);
+                    if (!wl_done) {
+                        wl_done = do_wear_level(ssd) == 0;
+                    }
                 }
             }
         }

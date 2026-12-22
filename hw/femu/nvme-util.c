@@ -24,8 +24,16 @@
 void nvme_mark_written(NvmeNamespace *ns, uint64_t slba, uint32_t nlb)
 {
     nvme_note_ns_write(ns);
-    if (ns->util) {
+    if (ns->util && nlb) {
         bitmap_set_atomic(ns->util, slba, nlb);
+        if (ns->util_pop) {
+            uint64_t l0 = slba >> NVME_BM_LEAF_SHIFT;
+            uint64_t l1 = (slba + nlb - 1) >> NVME_BM_LEAF_SHIFT;
+
+            if (!(l0 == l1 && test_bit(l0, ns->util_pop))) {
+                bitmap_set_atomic(ns->util_pop, l0, l1 - l0 + 1);
+            }
+        }
     }
     femu_lsi_clear(ns, slba, nlb);
     femu_sdc_clear(ns, slba, nlb);
@@ -72,8 +80,14 @@ void nvme_mark_uncorrectable(NvmeNamespace *ns, uint64_t slba, uint32_t nlb)
     if (store) {
         backend_lock_range(n->mbe, off, len);
     }
-    if (ns->util) {
+    if (ns->util && nlb) {
         bitmap_set_atomic(ns->util, slba, nlb);
+        if (ns->util_pop) {
+            uint64_t l0 = slba >> NVME_BM_LEAF_SHIFT;
+            uint64_t l1 = (slba + nlb - 1) >> NVME_BM_LEAF_SHIFT;
+
+            bitmap_set_atomic(ns->util_pop, l0, l1 - l0 + 1);
+        }
     }
     femu_lost_clear(ns, slba, nlb);
     femu_lsi_mark(ns, slba, nlb);
@@ -161,11 +175,13 @@ void nvme_zero_range_kid(FemuCtrl *n, NvmeNamespace *ns, uint64_t slba,
     if (store) {
         uint8_t lba_index = NVME_ID_NS_FLBAS_INDEX(ns->id_ns.flbas);
         uint8_t data_shift = ns->id_ns.lbaf[lba_index].lbads;
+        bool trim_discard = !(flags & FEMU_ZERO_WRITTEN) && !n->opal &&
+                            !n->kpio && (ns->id_ns.dlfeat & 0x7) == 0x1;
 
         off = ns->backend_offset + (slba << data_shift);
         len = (uint64_t)nlb << data_shift;
-        backend_lock_range(n->mbe, off, len);
-        memset((uint8_t *)n->mbe->logical_space + off, 0, len);
+        backend_lock_zero_range(n->mbe, off, len);
+        backend_zero_range(n->mbe, off, len, trim_discard);
     }
     if (flags & FEMU_ZERO_WRITTEN) {
         nvme_mark_written(ns, slba, nlb);

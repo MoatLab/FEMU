@@ -9736,6 +9736,31 @@ static void femu_register_nodes(void)
                  femu_test_dma_target_cmb_queues, NULL);
     qos_add_test("pcie-fabric-uplink", "femu",
                  femu_test_pcie_fabric_uplink, NULL);
+    qos_add_test("memdev-and-reserve", "femu",
+                 femu_test_memdev_and_reserve, &(QOSGraphTestOptions) {
+        .edge.extra_device_opts =
+            "id=gc-test,femu_mode=1,devsz_mb=4,secsz=512,secs_per_pg=8,"
+            "pgs_per_blk=16,blks_per_pl=40,pls_per_lun=1,luns_per_ch=2,"
+            "nchs=2,backend_reserve=off,oncs=0x1f,dlfeat=1",
+    });
+    qos_add_test("coarse-iu-ops", "femu",
+                 femu_test_coarse_iu_ops, &(QOSGraphTestOptions) {
+        .edge.extra_device_opts =
+            "id=gc-test,femu_mode=1,devsz_mb=2,secsz=512,secs_per_pg=8,"
+            "pgs_per_blk=16,blks_per_pl=24,pls_per_lun=1,luns_per_ch=2,"
+            "nchs=2,mapping=coarse-iu,iu_pages=4,buffer_size=16,"
+            "oncs=0x19f,perf_hints=on",
+    });
+    qos_add_test("pi-rw-coarse-iu", "femu", femu_test_pi_rw,
+                 &(QOSGraphTestOptions) {
+        .arg = GUINT_TO_POINTER(8),
+        .edge.extra_device_opts =
+            "femu_mode=1,devsz_mb=4,secsz=512,secs_per_pg=8,pgs_per_blk=16,"
+            "blks_per_pl=32,pls_per_lun=1,luns_per_ch=2,nchs=2,"
+            "mapping=coarse-iu,iu_pages=4,pi=on,meta=8,mc=3,oncs=0x19f,mdts=1",
+    });
+    qos_add_test("sparse-persist-implicit-seq", "femu",
+                 femu_test_sparse_persist_and_implicit_seq, NULL);
 }
 
 libqos_init(femu_register_nodes);

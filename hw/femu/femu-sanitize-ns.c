@@ -77,16 +77,18 @@ bool femu_sanns_busy(FemuCtrl *n)
 static void femu_sanns_erase(FemuCtrl *n, NvmeNamespace *ns)
 {
     if (n->mbe && n->mbe->logical_space) {
-        backend_lock_range(n->mbe, ns->backend_offset, ns->extent_size);
-        memset((uint8_t *)n->mbe->logical_space + ns->backend_offset, 0,
-               ns->extent_size);
+        backend_lock_zero_range(n->mbe, ns->backend_offset, ns->extent_size);
+        backend_zero_range(n->mbe, ns->backend_offset, ns->extent_size, true);
         backend_unlock_range(n->mbe, ns->backend_offset, ns->extent_size);
     }
-    bitmap_zero(ns->util, ns->ns_blks);
-    if (ns->lost) {
-        bitmap_zero(ns->lost, ns->ns_blks);
+    nvme_bitmap_zero(ns->util, ns->bitmap_blks);
+    if (ns->util_pop) {
+        nvme_bitmap_zero(ns->util_pop, ns->util_pop_leaves);
     }
-    bitmap_zero(ns->uncorrectable, ns->ns_blks);
+    if (ns->lost) {
+        nvme_bitmap_zero(ns->lost, ns->bitmap_blks);
+    }
+    nvme_bitmap_zero(ns->uncorrectable, ns->bitmap_blks);
     femu_lsi_zeroed(ns);
     if (ns->mdata) {
         memset(ns->mdata, 0, ns->mdata_len);

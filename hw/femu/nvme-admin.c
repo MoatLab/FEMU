@@ -4853,8 +4853,8 @@ static void nvme_sanitize_apply(FemuCtrl *n, uint32_t dw10, uint32_t dw11)
     uint32_t pat = sanact == 0x3 ? dw11 : 0x5a3c96e1;
     if (!keep && n->ns_mgmt && n->mbe && n->mbe->logical_space) {
         /* The pool includes deleted extents, but excludes spare capacity. */
-        backend_mark_dirty(n->mbe, 0, n->namespace_pool_size);
-        memset(n->mbe->logical_space, 0, n->namespace_pool_size);
+        backend_mark_ckpt_dirty(n->mbe, 0, n->namespace_pool_size);
+        backend_zero_range(n->mbe, 0, n->namespace_pool_size, true);
     }
     for (int i = 0; i < n->namespace_limit; i++) {
         NvmeNamespace *ns = &n->namespaces[i];
@@ -4864,7 +4864,12 @@ static void nvme_sanitize_apply(FemuCtrl *n, uint32_t dw10, uint32_t dw11)
             continue;
         }
         if (n->mbe && n->mbe->logical_space) {
-            backend_mark_dirty(n->mbe, ns->backend_offset, ns->extent_size);
+            if (keep) {
+                backend_mark_dirty(n->mbe, ns->backend_offset, ns->extent_size);
+            } else {
+                backend_mark_ckpt_dirty(n->mbe, ns->backend_offset,
+                                        ns->extent_size);
+            }
             data = (uint8_t *)n->mbe->logical_space + ns->backend_offset;
         }
         if (keep) {
@@ -4872,9 +4877,9 @@ static void nvme_sanitize_apply(FemuCtrl *n, uint32_t dw10, uint32_t dw11)
                 stl_le_p(data + b, pat);
             }
             if (ns->lost) {
-                bitmap_zero(ns->lost, ns->ns_blks);
+                nvme_bitmap_zero(ns->lost, ns->bitmap_blks);
             }
-            bitmap_zero(ns->uncorrectable, ns->ns_blks);
+            nvme_bitmap_zero(ns->uncorrectable, ns->bitmap_blks);
             femu_lsi_zeroed(ns);
             if (ns->mdata) {
                 memset(ns->mdata, 0, ns->mdata_len);
@@ -4882,13 +4887,17 @@ static void nvme_sanitize_apply(FemuCtrl *n, uint32_t dw10, uint32_t dw11)
             continue;
         }
         if (!n->ns_mgmt && data) {
-            memset(data, 0, ns->extent_size);
+            backend_zero_range(n->mbe, ns->backend_offset, ns->extent_size,
+                               true);
         }
-        bitmap_zero(ns->util, ns->ns_blks);
+        nvme_bitmap_zero(ns->util, ns->bitmap_blks);
+        if (ns->util_pop) {
+            nvme_bitmap_zero(ns->util_pop, ns->util_pop_leaves);
+        }
         if (ns->lost) {
-            bitmap_zero(ns->lost, ns->ns_blks);
+            nvme_bitmap_zero(ns->lost, ns->bitmap_blks);
         }
-        bitmap_zero(ns->uncorrectable, ns->ns_blks);
+        nvme_bitmap_zero(ns->uncorrectable, ns->bitmap_blks);
         femu_lsi_zeroed(ns);
         if (ns->mdata) {
             memset(ns->mdata, 0, ns->mdata_len);
@@ -5599,43 +5608,52 @@ static uint16_t nvme_format_resize(NvmeNamespace *ns, uint64_t blks,
     bool loss = ns->ctrl->bb_params.rain_loss;
     unsigned long *util, *uncorrectable, *lost;
     unsigned long *sdc = NULL;
+    unsigned long *util_pop = NULL;
+    uint64_t pop_leaves = DIV_ROUND_UP(blks, NVME_BM_LEAF_BITS);
     uint64_t *kid = NULL;
 
     /* fallible, so Format and Create refuse rather than abort on no memory */
-    util = prep ? prep[0] : bitmap_try_new(blks);
-    uncorrectable = prep ? prep[1] : bitmap_try_new(blks);
-    lost = prep ? prep[2] : (loss ? bitmap_try_new(blks) : NULL);
+    util = prep ? prep[0] : nvme_bitmap_try_new(blks);
+    uncorrectable = prep ? prep[1] : nvme_bitmap_try_new(blks);
+    lost = prep ? prep[2] : (loss ? nvme_bitmap_try_new(blks) : NULL);
+    util_pop = nvme_bitmap_try_new(pop_leaves);
     if (prep) {
         prep[0] = prep[1] = prep[2] = NULL;
     }
     /* a new format holds no spoiled block (sdc) */
     if (ns->ctrl->sdc) {
-        sdc = bitmap_try_new(blks);
+        sdc = nvme_bitmap_try_new(blks);
     }
     /* a format leaves every LBA deallocated: key id 0 */
     if (ns->kpio_kid) {
         kid = g_try_new0(uint64_t, blks);
     }
-    if (!util || !uncorrectable || (loss && blks && !lost) ||
+    if (!util || !uncorrectable || (pop_leaves && !util_pop) ||
+        (loss && blks && !lost) ||
         (ns->ctrl->sdc && blks && !sdc) || (ns->kpio_kid && blks && !kid)) {
-        g_free(util);
-        g_free(uncorrectable);
-        g_free(lost);
-        g_free(sdc);
+        nvme_bitmap_free(util, blks);
+        nvme_bitmap_free(uncorrectable, blks);
+        nvme_bitmap_free(util_pop, pop_leaves);
+        nvme_bitmap_free(lost, blks);
+        nvme_bitmap_free(sdc, blks);
         g_free(kid);
         return NVME_INTERNAL_DEV_ERROR | NVME_DNR;
     }
     g_free(ns->kpio_kid);
     ns->kpio_kid = kid;
 
-    g_free(ns->util);
-    g_free(ns->uncorrectable);
-    g_free(ns->lost);
-    g_free(ns->sdc);
+    nvme_bitmap_free(ns->util, ns->bitmap_blks);
+    nvme_bitmap_free(ns->uncorrectable, ns->bitmap_blks);
+    nvme_bitmap_free(ns->util_pop, ns->util_pop_leaves);
+    nvme_bitmap_free(ns->lost, ns->bitmap_blks);
+    nvme_bitmap_free(ns->sdc, ns->bitmap_blks);
     ns->util = util;
     ns->uncorrectable = uncorrectable;
+    ns->util_pop = util_pop;
+    ns->util_pop_leaves = pop_leaves;
     ns->lost = lost;
     ns->sdc = sdc;
+    ns->bitmap_blks = blks;
     femu_lsi_zeroed(ns);
 
     return NVME_SUCCESS;
@@ -5861,9 +5879,8 @@ static uint16_t nvme_format_namespace(NvmeNamespace *ns, uint8_t lba_idx,
      * deallocated-block error disabled reads zeros rather than stale data.
      */
     if (n->mbe && n->mbe->logical_space) {
-        backend_mark_dirty(n->mbe, ns->backend_offset, ns->size);
-        memset((uint8_t *)n->mbe->logical_space + ns->backend_offset, 0,
-               ns->size);
+        backend_mark_ckpt_dirty(n->mbe, ns->backend_offset, ns->size);
+        backend_zero_range(n->mbe, ns->backend_offset, ns->size, true);
     }
     nvme_streams_release(ns, false);
 
@@ -5882,6 +5899,23 @@ static uint16_t nvme_format_namespace(NvmeNamespace *ns, uint8_t lba_idx,
  * Set 1.2, 5.2.5), so under FDP a broadcast Format either changes them all
  * or none.
  */
+static void nvme_format_prep_free(FemuCtrl *n, uint8_t lba_idx,
+                                  unsigned long **prep)
+{
+    if (!prep) {
+        return;
+    }
+    for (uint32_t i = 0; i < n->namespace_limit; i++) {
+        NvmeNamespace *ns = nvme_ns(n, i + 1);
+        uint64_t blks = ns ? (ns->size >> ns->id_ns.lbaf[lba_idx].lbads) : 0;
+
+        for (uint32_t m = 0; m < NVME_FMT_MAPS; m++) {
+            nvme_bitmap_free(prep[NVME_FMT_MAPS * i + m], blks);
+        }
+    }
+    g_free(prep);
+}
+
 static unsigned long **nvme_format_prepare(FemuCtrl *n, uint8_t lba_idx)
 {
     unsigned long **prep = g_new0(unsigned long *,
@@ -5897,28 +5931,17 @@ static unsigned long **nvme_format_prepare(FemuCtrl *n, uint8_t lba_idx)
         blks = ns->size >> ns->id_ns.lbaf[lba_idx].lbads;
         unsigned long **p = prep + NVME_FMT_MAPS * i;
 
-        p[0] = bitmap_try_new(blks);
-        p[1] = bitmap_try_new(blks);
+        p[0] = nvme_bitmap_try_new(blks);
+        p[1] = nvme_bitmap_try_new(blks);
         if (n->bb_params.rain_loss) {
-            p[2] = bitmap_try_new(blks);
+            p[2] = nvme_bitmap_try_new(blks);
         }
         if (!p[0] || !p[1] || (n->bb_params.rain_loss && blks && !p[2])) {
-            for (uint32_t j = 0; j < NVME_FMT_MAPS * (i + 1); j++) {
-                g_free(prep[j]);
-            }
-            g_free(prep);
+            nvme_format_prep_free(n, lba_idx, prep);
             return NULL;
         }
     }
     return prep;
-}
-
-static void nvme_format_prep_free(FemuCtrl *n, unsigned long **prep)
-{
-    for (uint32_t i = 0; prep && i < NVME_FMT_MAPS * n->namespace_limit; i++) {
-        g_free(prep[i]);
-    }
-    g_free(prep);
 }
 
 /* an end-of-life admitted write the FTL has not finished, on any namespace */
@@ -6040,7 +6063,7 @@ static uint16_t nvme_format(FemuCtrl *n, NvmeCmd *cmd)
      */
     if (n->opal_tper) {
         if (!femu_opal_quiet(n, &resume)) {
-            nvme_format_prep_free(n, prep);
+            nvme_format_prep_free(n, lba_idx, prep);
             return NVME_CMD_SEQ_ERROR | NVME_DNR;
         }
     } else {
@@ -6066,7 +6089,7 @@ static uint16_t nvme_format(FemuCtrl *n, NvmeCmd *cmd)
         } else {
             nvme_resume_pollers(n, resume);
         }
-        nvme_format_prep_free(n, prep);
+        nvme_format_prep_free(n, lba_idx, prep);
         return NVME_CMD_SEQ_ERROR | NVME_DNR;
     }
 
@@ -6135,7 +6158,7 @@ static uint16_t nvme_format(FemuCtrl *n, NvmeCmd *cmd)
     }
 
     /* what a namespace that failed first did not take */
-    nvme_format_prep_free(n, prep);
+    nvme_format_prep_free(n, lba_idx, prep);
 
     return status;
 }

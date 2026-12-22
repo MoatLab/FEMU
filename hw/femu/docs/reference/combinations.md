@@ -39,6 +39,11 @@ own description allows. A message keeps its format directives (`%s`,
 
 - awupf_lbas: %s
 
+## `backend_reserve`
+
+- femu: backend_reserve=off is not supported with cxl_ssd
+- femu: memdev and backend_reserve=off cannot be combined; set reserve=off on the memory-backend
+
 ## `bbssd_ns_limit`
 
 - bbssd_ns_limit must be between 1 and %u and cover the boot namespaces
@@ -90,7 +95,7 @@ own description allows. A message keeps its format directives (`%s`,
 
 - FEMU bbssd: buffer_low_pcent needs buffer_size, must be below buffer_thres_pcent, and does not work with shared namespaces or power_loss, got %d
 - FEMU bbssd: buffer_size must not be negative
-- FEMU bbssd: iu_pages is 0 to 64, and above 1 not with buffer_size, streams, mp_program, end-of-life read-only or FDP
+- FEMU bbssd: iu_pages is 0 to 64, and above 1 not with buffer_size (unless mapping=coarse-iu), streams, mp_program, end-of-life read-only or FDP
 - buffer_reuse and shared_data_cache require standalone BBSSD with buffer_size
 - power_loss requires bbssd, buffer_size > 0, and no metadata, namespace management or subsystem
 - shared_data_cache needs cache_evict=lru or arc and read_cache_mb covering buffer_size
@@ -248,6 +253,8 @@ own description allows. A message keeps its format directives (`%s`,
 - cxl_ssd requires the femu-cxl-ssd to have ftl=on
 - die_slow requires bbssd or CSD with one namespace, and no ns_mgmt, namespace_modes, subsystem or cxl_ssd
 - die_stats requires bbssd, with no namespace_modes, subsystem or cxl_ssd
+- femu: backend_reserve=off is not supported with cxl_ssd
+- femu: memdev is not supported with cxl_ssd
 - femu: onfi_mode is not supported with cxl_ssd
 - femu: the pd_* properties are not supported with cxl_ssd
 - hmb_mb is not supported with cxl_ssd
@@ -343,6 +350,7 @@ own description allows. A message keeps its format directives (`%s`,
 - FEMU bbssd: rain_parity is 0 or 1, and does not work with die_parity, prog_pass2_ns, wl_spread, pd_open_close_sec, Streams, durable_at_done, gc_pace or the pSLC tier; with failed_die it needs three dies, and it takes at most 1024 dies
 - durable_at_done is not supported with %s
 - durable_at_done needs power_loss=on
+- femu: shared memdev (share=on) is not supported with power_loss, durable_at_done or persist_file
 
 ## `ecc_retention_sec`
 
@@ -688,7 +696,8 @@ own description allows. A message keeps its format directives (`%s`,
 
 ## `iu_pages`
 
-- FEMU bbssd: iu_pages is 0 to 64, and above 1 not with buffer_size, streams, mp_program, end-of-life read-only or FDP
+- FEMU bbssd: iu_pages is 0 to 64, and above 1 not with buffer_size (unless mapping=coarse-iu), streams, mp_program, end-of-life read-only or FDP
+- FEMU bbssd: mapping=coarse-iu requires iu_pages to be a power of two from 2 to 64 that divides pgs_per_blk
 
 ## `kpio`
 
@@ -835,13 +844,16 @@ own description allows. A message keeps its format directives (`%s`,
 - FEMU %s: mapping=%s is not supported under FDP: the log-block mappings write and merge through lines that are not FDP-aware; use page or dftl
 - FEMU bbssd: die_parity and rain_parity need two dies at least and mapping=page, and does not work with mp_program, mp_read, onfi_cache_read, gc_copyback, rber_ppb, KV, namespace_modes or FDP; parity_xor_ns (0 or more) and failed_die (-1 to dies - 1) need die_parity
 - FEMU bbssd: hmb_mb is at most 65536 and needs mapping=dftl without FDP, KV or shared namespaces; hmb_ns must not be negative
+- FEMU bbssd: iu_pages is 0 to 64, and above 1 not with buffer_size (unless mapping=coarse-iu), streams, mp_program, end-of-life read-only or FDP
+- FEMU bbssd: mapping=coarse-iu is not supported with KV or tier_mode
+- FEMU bbssd: mapping=coarse-iu requires iu_pages to be a power of two from 2 to 64 that divides pgs_per_blk
 - FEMU bbssd: prog_pass2_ns must not be negative, prog_pass2_lag is 0 to 16 and needs it, and neither works with mp_program, mp_read, onfi_cache_read, gc_copyback, KV, FDP, the pSLC tier or a mapping other than page or dftl
 - FEMU bbssd: unknown mapping "%s"
 - Streams requires page or dftl mapping
 - femu: pd_open_read_limit and pd_open_close_sec are not supported with mapping=%s
 - hmb_mb %u MiB is smaller than the mapping table of this device (8 bytes per page)
 - hot_window_lines needs hot_cold_sep with page or dftl mapping and no Streams or cxl_ssd
-- persist_ftl needs mapping=page
+- persist_ftl needs mapping=page or mapping=coarse-iu
 - the FTL section comes from other FTL properties (geometry, mapping, GC, NAND timing or aging)
 
 ## `max_cqes`
@@ -880,6 +892,20 @@ own description allows. A message keeps its format directives (`%s`,
 - mem_limit is not available in %s mode
 - mem_limit is not available with cxl_ssd
 
+## `memdev`
+
+- femu: cannot allocate memdev population bitmap
+- femu: memdev '%s' has %
+- femu: memdev '%s' is already in use
+- femu: memdev and backend_reserve=off cannot be combined; set reserve=off on the memory-backend
+- femu: memdev does not provide direct host RAM
+- femu: memdev is not supported with cxl_ssd
+- femu: memdev is not used by pure KV namespaces
+- femu: memdev manages its own NUMA policy; do not combine with numa_local_memory
+- femu: missing memdev backend
+- femu: secondary controller on shared namespaces cannot attach its own memdev
+- femu: shared memdev (share=on) is not supported with power_loss, durable_at_done or persist_file
+
 ## `meta`
 
 - meta/extended need a matching metadata capability (mc)
@@ -910,12 +936,13 @@ own description allows. A message keeps its format directives (`%s`,
 - shared namespace mode and capabilities must match
 - shared_ftl needs every namespace in bbssd mode; namespace %d is not
 - test-storm is threads,pages,iters,mode,seed with at most one thread per vCPU
+- the FTL section has incompatible IU or sparse mode
 - zns_slc_zones: zone %u holds no logical block in SLC mode
 
 ## `mp_program`
 
 - FEMU bbssd: die_parity and rain_parity need two dies at least and mapping=page, and does not work with mp_program, mp_read, onfi_cache_read, gc_copyback, rber_ppb, KV, namespace_modes or FDP; parity_xor_ns (0 or more) and failed_die (-1 to dies - 1) need die_parity
-- FEMU bbssd: iu_pages is 0 to 64, and above 1 not with buffer_size, streams, mp_program, end-of-life read-only or FDP
+- FEMU bbssd: iu_pages is 0 to 64, and above 1 not with buffer_size (unless mapping=coarse-iu), streams, mp_program, end-of-life read-only or FDP
 - FEMU bbssd: prog_pass2_ns must not be negative, prog_pass2_lag is 0 to 16 and needs it, and neither works with mp_program, mp_read, onfi_cache_read, gc_copyback, KV, FDP, the pSLC tier or a mapping other than page or dftl
 
 ## `mp_read`
@@ -991,9 +1018,11 @@ own description allows. A message keeps its format directives (`%s`,
 - bbssd_ns_limit must be between 1 and %u and cover the boot namespaces
 - csd_pause cannot be used with shared namespaces: two clocks would time one FTL
 - csd_slm_size and csd_cp need room for %u more namespaces
+- femu: memdev is not used by pure KV namespaces
 - femu: onfi_mode is not supported with ns_mgmt or shared namespaces
 - femu: onfi_mode needs bbssd, CSD or KV namespaces; namespace %u is not one
 - femu: pd_open_read_limit and pd_open_close_sec need bbssd or CSD namespaces; namespace %u is KV
+- femu: secondary controller on shared namespaces cannot attach its own memdev
 - femu: the pd_* program disturb properties need bbssd, CSD or KV namespaces; namespace %u is not one
 - femu: the pd_* properties are not supported with ns_mgmt or shared namespaces
 - femu: throttle works with bbssd or CSD namespaces only
@@ -1110,6 +1139,7 @@ own description allows. A message keeps its format directives (`%s`,
 
 ## `numa_local_memory`
 
+- femu: memdev manages its own NUMA policy; do not combine with numa_local_memory
 - numa_local_memory requires a private backend
 - numa_local_memory requires io_numa_node
 
@@ -1281,6 +1311,7 @@ own description allows. A message keeps its format directives (`%s`,
 - events_log: '%s' is the events_file, or a persist_file, pel_file, io_trace or events_log of a device
 - femu-save-data: background=true cannot write this device's own persist_file '%s'
 - femu: rain_loss is not supported with persist_file
+- femu: shared memdev (share=on) is not supported with power_loss, durable_at_done or persist_file
 - io_trace: '%s' is a persist_file, pel_file or io_trace of a device
 - persist_file '%s' %s Key Per I/O state, and this device %s kpio
 - persist_file '%s' %s Opal state, and this device %s x-opal
@@ -1338,7 +1369,7 @@ own description allows. A message keeps its format directives (`%s`,
 - persist_ftl is not supported with %s
 - persist_ftl is not supported with FDP
 - persist_ftl needs femu_mode=1 (bbssd)
-- persist_ftl needs mapping=page
+- persist_ftl needs mapping=page or mapping=coarse-iu
 - persist_ftl needs persist_file
 - persist_ftl: a fetched request left without reaching the FTL (a queue deleted or a reset under I/O, or a drain that timed out); nothing saved
 - persist_ftl: fetched requests stayed on the FTL queue; nothing saved
@@ -1363,6 +1394,7 @@ own description allows. A message keeps its format directives (`%s`,
 
 ## `pgs_per_blk`
 
+- FEMU bbssd: mapping=coarse-iu requires iu_pages to be a power of two from 2 to 64 that divides pgs_per_blk
 - FEMU bbssd: nand_cell_type supports at most %d pgs_per_blk
 - femu: tier_mode=%s needs pgs_per_blk of at least %d at nand_cell_type %u
 
@@ -1443,6 +1475,7 @@ own description allows. A message keeps its format directives (`%s`,
 - action power-loss needs power_loss=on
 - csd_slm_size and csd_cp cannot be used with ns_mgmt, power_loss or a CXL link
 - durable_at_done needs power_loss=on
+- femu: shared memdev (share=on) is not supported with power_loss, durable_at_done or persist_file
 - parallel_read_kib needs at least two private channel groups, one per namespace, without plm, power_loss, events_file, streams, fused_cw, power_states or idle GC
 - plp needs power_loss=on
 - power_loss requires bbssd, buffer_size > 0, and no metadata, namespace management or subsystem
@@ -1714,7 +1747,7 @@ own description allows. A message keeps its format directives (`%s`,
 
 ## `streams`
 
-- FEMU bbssd: iu_pages is 0 to 64, and above 1 not with buffer_size, streams, mp_program, end-of-life read-only or FDP
+- FEMU bbssd: iu_pages is 0 to 64, and above 1 not with buffer_size (unless mapping=coarse-iu), streams, mp_program, end-of-life read-only or FDP
 - parallel_read_kib needs at least two private channel groups, one per namespace, without plm, power_loss, events_file, streams, fused_cw, power_states or idle GC
 - streams requires NVM namespaces
 - streams requires bbssd or NoSSD with FDP disabled
@@ -1791,6 +1824,7 @@ own description allows. A message keeps its format directives (`%s`,
 
 ## `tier_mode`
 
+- FEMU bbssd: mapping=coarse-iu is not supported with KV or tier_mode
 - femu: tier_adaptive requires tier_mode=dynamic
 - femu: tier_mode must be off, static or dynamic, got %s
 - femu: tier_mode=%s is not supported with %s

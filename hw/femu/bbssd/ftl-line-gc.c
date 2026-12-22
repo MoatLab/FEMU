@@ -1152,6 +1152,21 @@ int64_t ssd_gc_frontier_lpn(struct ssd *ssd)
         return -1;
     }
     ppa.g.blk = line->id;
+    if (ssd_is_coarse_iu(ssd)) {
+        uint64_t liu = ssd_coarse_rmap_get(ssd,
+                           ssd_coarse_ppa_to_piu(ssd, &ppa));
+        uint64_t mask;
+
+        if (liu == INVALID_LPN) {
+            return -1;
+        }
+        mask = ssd_coarse_sub_valid(ssd, liu);
+        if (!mask) {
+            return -1;
+        }
+        lpn = liu * (uint64_t)ssd->sp.iu_pages + (uint64_t)ctz64(mask);
+        return valid_lpn(ssd, lpn) ? (int64_t)lpn : -1;
+    }
     lpn = get_rmap_ent(ssd, &ppa);
     return valid_lpn(ssd, lpn) ? (int64_t)lpn : -1;
 }
@@ -2522,6 +2537,10 @@ static bool clean_one_block(struct ssd *ssd, struct ppa *ppa)
     struct nand_block *blk = get_blk(ssd, ppa);
     int limit = spp->pgs_per_blk;
     int pg = 0;
+
+    if (ssd_is_coarse_iu(ssd)) {
+        return ssd_coarse_clean_one_block(ssd, ppa);
+    }
 
 #if defined(FEMU_DEBUG_FTL) || defined(FEMU_FTL_ASSERT)
     /* Closed blocks are fully written except for parity and failed dies. */

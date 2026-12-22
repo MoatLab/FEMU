@@ -730,6 +730,7 @@ struct ssd {
      */
     uint16_t *map_live; /* live entries per 64 KiB leaf, forward then reverse */
     uint64_t map_leaves;
+    uint64_t seq_fill_lpns; /* sequential preconditioning implicit bound */
     /* Encoded checkpoint maps and one dirty byte per 4 KiB of entries. */
     uint8_t *saved_maps;
     uint8_t *map_dirty;
@@ -1462,10 +1463,20 @@ static inline int ssd_offline_die(struct ssd *ssd)
     return qatomic_read(&ssd->fail_die) - 1;
 }
 
-/* true when @lpn has a page; maptbl stores UNMAPPED_PPA as 0 */
+/* true when @ssd has an initialized logical-to-physical mapping table */
+static inline bool ssd_has_l2p(const struct ssd *ssd)
+{
+    return ssd && (ssd->maptbl != NULL || ssd->map_priv != NULL);
+}
+
+/* true when @lpn has a page; works across flat, implicit-seq, and coarse-iu */
 static inline bool ssd_lpn_mapped(const struct ssd *ssd, uint64_t lpn)
 {
-    return ssd->maptbl[lpn].ppa != 0;
+    if (ssd->mapping && ssd->mapping->translate) {
+        return ssd->mapping->translate((struct ssd *)ssd, lpn).ppa !=
+               UNMAPPED_PPA;
+    }
+    return ssd->maptbl && ssd->maptbl[lpn].ppa != 0;
 }
 
 #endif

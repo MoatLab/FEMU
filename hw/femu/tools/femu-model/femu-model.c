@@ -502,6 +502,11 @@ enum {
     OPT_SAVE_CKPT,
     OPT_BENCH_OPS,
     OPT_DEP_MODE,
+    OPT_PAYLOAD_MODE,
+    OPT_SPARSE_MAPS,
+    OPT_PI,
+    OPT_OPAL,
+    OPT_PAYLOAD_COMPRESS,
 };
 
 int main(int argc, char **argv)
@@ -543,6 +548,11 @@ int main(int argc, char **argv)
         { "save-checkpoint", required_argument, NULL, OPT_SAVE_CKPT },
         { "bench-ops", required_argument, NULL, OPT_BENCH_OPS },
         { "dep-mode", required_argument, NULL, OPT_DEP_MODE },
+        { "payload-mode", required_argument, NULL, OPT_PAYLOAD_MODE },
+        { "sparse-maps", no_argument, NULL, OPT_SPARSE_MAPS },
+        { "pi", no_argument, NULL, OPT_PI },
+        { "opal", no_argument, NULL, OPT_OPAL },
+        { "payload-compress", no_argument, NULL, OPT_PAYLOAD_COMPRESS },
         { NULL, 0, NULL, 0 },
     };
     FemuBlockConfig bcfg;
@@ -555,6 +565,9 @@ int main(int argc, char **argv)
     uint64_t bench_ops = 0;
     int depth = 1;
     int opt;
+    bool want_pi = false;
+    bool want_opal = false;
+    bool want_payload_compress = false;
     TraceRow *rows = NULL;
     size_t nrows = 0;
     int rc;
@@ -680,12 +693,44 @@ int main(int argc, char **argv)
                 bcfg.dep_mode = FEMU_DEP_OFF;
             }
             break;
+        case OPT_PAYLOAD_MODE:
+            if (!strcmp(optarg, "metadata-only")) {
+                bcfg.payload_mode = FEMU_PAYLOAD_METADATA_ONLY;
+            } else if (!strcmp(optarg, "bytes")) {
+                bcfg.payload_mode = FEMU_PAYLOAD_BYTES;
+            } else {
+                fprintf(stderr, "femu-model: unknown --payload-mode '%s' "
+                        "(want metadata-only|bytes)\n", optarg);
+                return 2;
+            }
+            break;
+        case OPT_SPARSE_MAPS:
+            bcfg.sparse_maps = true;
+            break;
+        case OPT_PI:
+            want_pi = true;
+            break;
+        case OPT_OPAL:
+            want_opal = true;
+            break;
+        case OPT_PAYLOAD_COMPRESS:
+            want_payload_compress = true;
+            break;
         default:
             fprintf(stderr,
                     "usage: femu-model [--mode bbssd|fdp|znssd] "
+                    "[--payload-mode metadata-only|bytes] "
                     "[--trace IN.csv] [--output OUT.csv] [--bench-ops N]\n");
             return 2;
         }
+    }
+
+    if (bcfg.payload_mode == FEMU_PAYLOAD_METADATA_ONLY &&
+        (want_pi || want_opal || want_payload_compress ||
+         !strcmp(mode, "csd"))) {
+        fprintf(stderr, "femu-model: payload-mode=metadata-only refuses PI, "
+                "Opal/KPIO, CSD, Compare, and payload-dependent compression\n");
+        return 2;
     }
 
     if (!trace_path && !bench_ops) {
@@ -696,6 +741,17 @@ int main(int argc, char **argv)
         rows = load_trace_csv(trace_path, &nrows);
         if (!rows) {
             return 1;
+        }
+        if (bcfg.payload_mode == FEMU_PAYLOAD_METADATA_ONLY) {
+            for (size_t i = 0; i < nrows; i++) {
+                if (rows[i].opcode == 0x05) {
+                    fprintf(stderr, "femu-model: payload-mode=metadata-only "
+                            "refuses Compare (opcode 0x05 at row %zu)\n",
+                            i + 1);
+                    free(rows);
+                    return 2;
+                }
+            }
         }
     }
 

@@ -44,19 +44,23 @@
 #include "qemu/main-loop.h"
 #include "qemu/thread.h"
 #include "qapi/qapi-events-femu.h"
+#include "qemu/cutils.h"
 #include "nvme.h"
 #include "femu-checkpoint.h"
 #include "nvme-opal.h"
+#include "bbssd/ftl-internal.h"
 
-#define PERSIST_MAGIC     "FEMUDATA"
-#define PERSIST_VERSION   2
-#define PERSIST_V_FTL     3       /* adds the FTL sections */
-#define PERSIST_F_FTL     0x1     /* header byte 28: FTL sections follow */
-#define PERSIST_F_LSI     0x2     /* the LBA status section follows */
-#define PERSIST_F_TCG     0x4     /* the Key Per I/O section follows */
-#define PERSIST_F_RESV    0x8     /* PTPL reservation state section follows */
-#define PERSIST_F_OPAL    0x10    /* TCG Opal Locking SP + MBR/DS section */
-#define PERSIST_F_ZNS     0x20    /* ZNS zone descriptor/wp section */
+#define PERSIST_MAGIC       "FEMUDATA"
+#define PERSIST_VERSION     2
+#define PERSIST_V_FTL       3       /* adds the FTL sections */
+#define PERSIST_F_FTL       0x1     /* header byte 28: FTL sections follow */
+#define PERSIST_F_LSI       0x2     /* the LBA status section follows */
+#define PERSIST_F_TCG       0x4     /* the Key Per I/O section follows */
+#define PERSIST_F_RESV      0x8     /* PTPL reservation state section follows */
+#define PERSIST_F_OPAL      0x10    /* TCG Opal Locking SP + MBR/DS section */
+#define PERSIST_F_ZNS       0x20    /* ZNS zone descriptor/wp section */
+#define PERSIST_F_SPARSE    0x40    /* sparse backend/bitmap extents + FTL v3 */
+#define PERSIST_SPARSE_GRAN 4096
 #define PERSIST_TCG_MAX   (64 * 1024)
 #define PERSIST_RESV_MAX  (256 * 1024)
 #define PERSIST_OPAL_MAX  (32 * 1024 * 1024)
@@ -208,6 +212,11 @@ static uint64_t persist_digest(FemuCtrl *n, bool aging)
     if (n->ns_channel_groups) {
         h = (h ^ n->ns_channel_groups) * 0x100000001b3ULL;
     }
+    if ((aging || (n->bb_params.mapping_scheme &&
+                   !strcmp(n->bb_params.mapping_scheme, "coarse-iu"))) &&
+        n->bb_params.iu_pages > 1) {
+        h = (h ^ (uint64_t)n->bb_params.iu_pages) * 0x100000001b3ULL;
+    }
     return h;
 }
 
@@ -272,13 +281,14 @@ static bool persist_aging(FemuCtrl *n)
 static bool persist_ftl_check(FemuCtrl *n, Error **errp)
 {
     const char *map = n->bb_params.mapping_scheme;
+    bool is_coarse = map && !strcmp(map, "coarse-iu");
 
     if (n->femu_mode != FEMU_BBSSD_MODE) {
         error_setg(errp, "persist_ftl needs femu_mode=1 (bbssd)");
         return false;
     }
-    if (map && *map && strcmp(map, "page")) {
-        error_setg(errp, "persist_ftl needs mapping=page");
+    if (map && *map && strcmp(map, "page") && !is_coarse) {
+        error_setg(errp, "persist_ftl needs mapping=page or mapping=coarse-iu");
         return false;
     }
     if (n->subsys && n->subsys->params.fdp.enabled) {
@@ -286,6 +296,9 @@ static bool persist_ftl_check(FemuCtrl *n, Error **errp)
         return false;
     }
     for (size_t i = 0; i < ARRAY_SIZE(persist_ftl_refused); i++) {
+        if (is_coarse && !strcmp(persist_ftl_refused[i], "iu_pages")) {
+            continue;
+        }
         if (persist_prop_set(n, persist_ftl_refused[i])) {
             error_setg(errp, "persist_ftl is not supported with %s",
                        persist_ftl_refused[i]);
@@ -293,6 +306,26 @@ static bool persist_ftl_check(FemuCtrl *n, Error **errp)
         }
     }
     return true;
+}
+
+static bool persist_use_sparse(FemuCtrl *n)
+{
+    if (n->test_persist_schema == 1 || n->test_persist_schema == 2) {
+        return false;
+    }
+    if (n->test_persist_schema == 3 || n->sparse_maps) {
+        return true;
+    }
+    if (n->mbe && n->mbe->noreserve) {
+        return true;
+    }
+    for (uint32_t i = 0; i < n->num_namespaces; i++) {
+        if (n->namespaces[i].ssd &&
+            ssd_is_coarse_iu(n->namespaces[i].ssd)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 /* the rings of fetched requests are empty: no request is on its way in */
@@ -391,18 +424,141 @@ static void persist_tcg_segs(FemuCtrl *n, GArray *segs)
     }
 }
 
-/*
- * The file as a list of pieces; the workers are paused. With @copy, the
- * backend and the bitmaps go to the buffers in @pre (backend, then util
- * and uncorrectable of each namespace), so the list holds no live state.
- */
-static GArray *persist_segs(FemuCtrl *n, void **pre, bool in_place)
+static void persist_seg_extent(GArray *segs, uint64_t off, const void *src,
+                               uint64_t len, bool copy)
 {
+    uint8_t *hdr = g_malloc(16);
+
+    stq_le_p(hdr, off);
+    stq_le_p(hdr + 8, len);
+    persist_seg(segs, hdr, 16, hdr, NULL);
+    if (len) {
+        if (copy) {
+            void *dup = g_memdup2(src, (size_t)len);
+
+            persist_seg(segs, dup, (size_t)len, dup, NULL);
+        } else {
+            persist_seg(segs, src, (size_t)len, NULL, NULL);
+        }
+    }
+}
+
+static void persist_sparse_backend_segs(FemuCtrl *n, GArray *segs, bool copy)
+{
+    SsdDramBackend *b = n->mbe;
+    const uint8_t *base = b ? b->logical_space : NULL;
+    uint64_t size = b ? (uint64_t)b->size : 0;
+    uint64_t l1_bits = b ? BITS_TO_LONGS(b->pop_chunks) : 0;
+    uint64_t run_off = 0;
+    uint64_t run_len = 0;
+
+    if (base && b->populated && b->pop_l1) {
+        uint64_t w = find_next_bit(b->pop_l1, l1_bits, 0);
+
+        while (w < l1_bits) {
+            uint64_t c_base = w * BITS_PER_LONG;
+            uint64_t c_end = MIN(c_base + BITS_PER_LONG, b->pop_chunks);
+            uint64_t c = find_next_bit(b->populated, c_end, c_base);
+
+            while (c < c_end) {
+                uint64_t off0 = c << FEMU_POP_SHIFT;
+                uint64_t off1 = MIN(off0 + FEMU_POP_CHUNK, size);
+
+                for (uint64_t p = off0; p < off1; p += PERSIST_SPARSE_GRAN) {
+                    uint64_t step = MIN((uint64_t)PERSIST_SPARSE_GRAN,
+                                        off1 - p);
+
+                    if (buffer_is_zero(base + p, (size_t)step)) {
+                        if (run_len) {
+                            persist_seg_extent(segs, run_off, base + run_off,
+                                               run_len, copy);
+                            run_len = 0;
+                        }
+                        continue;
+                    }
+                    if (!run_len) {
+                        run_off = p;
+                        run_len = step;
+                    } else if (run_off + run_len == p) {
+                        run_len += step;
+                    } else {
+                        persist_seg_extent(segs, run_off, base + run_off,
+                                           run_len, copy);
+                        run_off = p;
+                        run_len = step;
+                    }
+                }
+                c = find_next_bit(b->populated, c_end, c + 1);
+            }
+            w = find_next_bit(b->pop_l1, l1_bits, w + 1);
+        }
+    } else if (base && size) {
+        for (uint64_t p = 0; p < size; p += PERSIST_SPARSE_GRAN) {
+            uint64_t step = MIN((uint64_t)PERSIST_SPARSE_GRAN, size - p);
+
+            if (!buffer_is_zero(base + p, (size_t)step)) {
+                persist_seg_extent(segs, p, base + p, step, copy);
+            }
+        }
+    }
+    if (run_len) {
+        persist_seg_extent(segs, run_off, base + run_off, run_len, copy);
+    }
+    persist_seg_extent(segs, UINT64_MAX, NULL, 0, false);
+}
+
+static void persist_sparse_one_bm(const uint8_t *bm, size_t blen,
+                                  const unsigned long *leaf_pop,
+                                  uint64_t pop_leaves, bool may_have_bits,
+                                  GArray *segs, bool copy)
+{
+    if (bm && blen && may_have_bits) {
+        if (leaf_pop && pop_leaves) {
+            uint64_t lf = find_next_bit(leaf_pop, pop_leaves, 0);
+
+            while (lf < pop_leaves) {
+                uint64_t off = lf * NVME_BM_LEAF_BYTES;
+
+                if (off < blen) {
+                    uint64_t take = MIN((uint64_t)NVME_BM_LEAF_BYTES,
+                                        (uint64_t)blen - off);
+
+                    if (!buffer_is_zero(bm + off, (size_t)take)) {
+                        persist_seg_extent(segs, off, bm + off, take, copy);
+                    }
+                }
+                lf = find_next_bit(leaf_pop, pop_leaves, lf + 1);
+            }
+        } else {
+            for (uint64_t off = 0; off < blen; off += NVME_BM_LEAF_BYTES) {
+                uint64_t take = MIN((uint64_t)NVME_BM_LEAF_BYTES,
+                                    (uint64_t)blen - off);
+
+                if (!buffer_is_zero(bm + off, (size_t)take)) {
+                    persist_seg_extent(segs, off, bm + off, take, copy);
+                }
+            }
+        }
+    }
+    persist_seg_extent(segs, UINT64_MAX, NULL, 0, false);
+}
+
+/*
+ * The file as a list of pieces; the workers are paused. With @pre, the
+ * dense backend and bitmaps go to the buffers in @pre (backend, then util
+ * and uncorrectable of each namespace); with @copy_sparse, sparse extents
+ * duplicate their slices so the list holds no live state.
+ */
+static GArray *persist_segs(FemuCtrl *n, void **pre, bool in_place,
+                            bool copy_sparse)
+{
+    bool sparse = persist_use_sparse(n);
     bool has_opal = n->opal && !n->kpio;
     bool has_zns = n->femu_mode == FEMU_ZNSSD_MODE;
     GByteArray *resv = nvme_resv_save(n);
     uint8_t *meta = persist_meta(n, PERSIST_V_FTL,
                                  PERSIST_F_LSI |
+                                 (sparse ? PERSIST_F_SPARSE : 0) |
                                  (n->persist_ftl ? PERSIST_F_FTL : 0) |
                                  (n->kpio ? PERSIST_F_TCG : 0) |
                                  (resv ? PERSIST_F_RESV : 0) |
@@ -413,25 +569,41 @@ static GArray *persist_segs(FemuCtrl *n, void **pre, bool in_place)
     int k = 0;
 
     persist_seg(segs, meta, persist_meta_len(n), meta, NULL);
-    if (pre) {
-        memcpy(pre[k], n->mbe->logical_space, n->mbe->size);
-        persist_seg(segs, pre[k], n->mbe->size, pre[k], NULL);
-        k++;
-    } else {
-        persist_seg(segs, n->mbe->logical_space, n->mbe->size, NULL, NULL);
-    }
-    for (uint32_t i = 0; i < n->num_namespaces; i++) {
-        NvmeNamespace *ns = &n->namespaces[i];
-        size_t len = persist_bitmap_len(ns);
-        const void *bm[2] = { ns->util, ns->uncorrectable };
+    if (sparse) {
+        persist_sparse_backend_segs(n, segs, copy_sparse);
+        for (uint32_t i = 0; i < n->num_namespaces; i++) {
+            NvmeNamespace *ns = &n->namespaces[i];
+            size_t len = persist_bitmap_len(ns);
 
-        for (int b = 0; b < 2; b++) {
-            if (pre) {
-                memcpy(pre[k], bm[b], len);
-                persist_seg(segs, pre[k], len, pre[k], NULL);
-                k++;
-            } else {
-                persist_seg(segs, bm[b], len, NULL, NULL);
+            persist_sparse_one_bm((const uint8_t *)ns->util, len,
+                                  ns->util_pop, ns->util_pop_leaves, true,
+                                  segs, copy_sparse);
+            persist_sparse_one_bm((const uint8_t *)ns->uncorrectable, len,
+                                  NULL, 0,
+                                  qatomic_read(&ns->lsi_nr_unc) > 0,
+                                  segs, copy_sparse);
+        }
+    } else {
+        if (pre) {
+            memcpy(pre[k], n->mbe->logical_space, n->mbe->size);
+            persist_seg(segs, pre[k], n->mbe->size, pre[k], NULL);
+            k++;
+        } else {
+            persist_seg(segs, n->mbe->logical_space, n->mbe->size, NULL, NULL);
+        }
+        for (uint32_t i = 0; i < n->num_namespaces; i++) {
+            NvmeNamespace *ns = &n->namespaces[i];
+            size_t len = persist_bitmap_len(ns);
+            const void *bm[2] = { ns->util, ns->uncorrectable };
+
+            for (int b = 0; b < 2; b++) {
+                if (pre) {
+                    memcpy(pre[k], bm[b], len);
+                    persist_seg(segs, pre[k], len, pre[k], NULL);
+                    k++;
+                } else {
+                    persist_seg(segs, bm[b], len, NULL, NULL);
+                }
             }
         }
     }
@@ -459,14 +631,14 @@ static GArray *persist_segs(FemuCtrl *n, void **pre, bool in_place)
     }
     for (uint32_t i = 0; n->persist_ftl && i < n->num_namespaces; i++) {
         NvmeNamespace *ns = &n->namespaces[i];
-        int schema = n->test_persist_schema == 1 ? 1 : 2;
-        uint64_t digest = persist_digest(n, schema == 2);
+        int schema = sparse ? 3 : (n->test_persist_schema == 1 ? 1 : 2);
+        uint64_t digest = persist_digest(n, schema > 1);
         GByteArray *sec;
 
         if (!persist_ftl_ns(ns)) {
             continue;
         }
-        if (in_place) {
+        if (in_place && !sparse) {
             GByteArray *hdr = NULL;
             GByteArray *tail = NULL;
             const uint8_t *maps = NULL;
@@ -490,7 +662,7 @@ static GArray *persist_segs(FemuCtrl *n, void **pre, bool in_place)
             }
         }
         sec = ssd_persist_save(ns->ssd, digest, schema,
-                               n->persist_incremental);
+                               !sparse && n->persist_incremental);
         persist_seg_len(segs, sec->len);
         persist_seg(segs, sec->data, sec->len, NULL, sec);
     }
@@ -579,14 +751,14 @@ static bool persist_save_to(FemuCtrl *n, const char *path, Error **errp)
 {
     GArray *segs;
     bool ok;
-
-    bool in_place = n->persist_incremental && !strcmp(n->persist_path, path);
+    bool sparse = persist_use_sparse(n);
+    bool indexed = n->persist_incremental && !strcmp(n->persist_path, path);
 
     if (!persist_torn_check(n, errp)) {
         return false;
     }
-    segs = persist_segs(n, NULL, in_place);
-    if (in_place) {
+    segs = persist_segs(n, NULL, indexed && !sparse, false);
+    if (indexed && !sparse) {
         SsdDramBackend *b = n->mbe;
         PersistSeg *media = &g_array_index(segs, PersistSeg, 1);
         size_t count = DIV_ROUND_UP(b->size, FEMU_DIRTY_UNIT);
@@ -620,7 +792,7 @@ static bool persist_save_to(FemuCtrl *n, const char *path, Error **errp)
             }
         }
     } else {
-        ok = persist_write_file(path, segs, false, errp);
+        ok = persist_write_file(path, segs, indexed, errp);
     }
     persist_segs_free(segs);
     return ok;
@@ -1128,7 +1300,7 @@ static bool persist_probe_dir(FemuCtrl *n, Error **errp)
  * before any FTL changes, so a bad section leaves every FTL fresh.
  */
 static bool persist_load_ftl(FemuCtrl *n, FemuCheckpoint *cp,
-                             off_t off, Error **errp)
+                             off_t off, bool sparse_file, Error **errp)
 {
     SsdPersistKey key = {
         .digest = persist_digest(n, true),
@@ -1143,6 +1315,7 @@ static bool persist_load_ftl(FemuCtrl *n, FemuCheckpoint *cp,
         GByteArray *sec;
         uint8_t lb[8];
         uint64_t len;
+        uint64_t max_len;
 
         if (!persist_ftl_ns(&n->namespaces[i])) {
             continue;
@@ -1152,7 +1325,10 @@ static bool persist_load_ftl(FemuCtrl *n, FemuCheckpoint *cp,
         }
         len = ldq_le_p(lb);
         off += 8;
-        if (len > ssd_persist_max_len(n->namespaces[i].ssd)) {
+        max_len = sparse_file ?
+                  ssd_persist_sparse_max_len(n->namespaces[i].ssd) :
+                  ssd_persist_max_len(n->namespaces[i].ssd);
+        if (len > max_len || len > G_MAXUINT) {
             error_setg(errp, "persist_file '%s', namespace %u: the FTL "
                        "section is longer than this FTL's", n->persist_path,
                        i + 1);
@@ -1313,6 +1489,55 @@ short_file:
     return false;
 }
 
+static bool persist_load_sparse_extents(FemuCheckpoint *cp, off_t *off,
+                                        uint8_t *dst, uint64_t max_bytes,
+                                        SsdDramBackend *mark_mbe,
+                                        NvmeNamespace *mark_util_ns)
+{
+    uint64_t prev_end = 0;
+    bool have_prev = false;
+
+    for (;;) {
+        uint8_t hdr[16];
+        uint64_t e_off;
+        uint64_t e_len;
+
+        if (*off > cp->size || 16 > (uint64_t)(cp->size - *off) ||
+            !femu_checkpoint_read(cp, hdr, 16, *off)) {
+            return false;
+        }
+        *off += 16;
+        e_off = ldq_le_p(hdr);
+        e_len = ldq_le_p(hdr + 8);
+        if (e_off == UINT64_MAX && e_len == 0) {
+            return true;
+        }
+        if (!e_len || e_off >= max_bytes || e_len > max_bytes - e_off ||
+            (have_prev && e_off < prev_end)) {
+            return false;
+        }
+        if (e_len > (uint64_t)(cp->size - *off) ||
+            !femu_checkpoint_read(cp, dst + e_off, (size_t)e_len, *off)) {
+            return false;
+        }
+        *off += (off_t)e_len;
+        prev_end = e_off + e_len;
+        have_prev = true;
+        if (mark_mbe) {
+            backend_mark_dirty(mark_mbe, e_off, e_len);
+        }
+        if (mark_util_ns && mark_util_ns->util_pop) {
+            uint64_t l0 = e_off / NVME_BM_LEAF_BYTES;
+            uint64_t l1 = (e_off + e_len - 1) / NVME_BM_LEAF_BYTES;
+
+            if (l0 < mark_util_ns->util_pop_leaves) {
+                l1 = MIN(l1, mark_util_ns->util_pop_leaves - 1);
+                bitmap_set_atomic(mark_util_ns->util_pop, l0, l1 - l0 + 1);
+            }
+        }
+    }
+}
+
 static bool persist_load(FemuCtrl *n, FemuCheckpoint *cp, Error **errp)
 {
     size_t len = persist_meta_len(n);
@@ -1329,7 +1554,8 @@ static bool persist_load(FemuCtrl *n, FemuCheckpoint *cp, Error **errp)
     if ((version != PERSIST_VERSION || flags) &&
         (version != PERSIST_V_FTL ||
          (flags & ~(PERSIST_F_FTL | PERSIST_F_LSI | PERSIST_F_TCG |
-                    PERSIST_F_RESV | PERSIST_F_OPAL | PERSIST_F_ZNS)))) {
+                    PERSIST_F_RESV | PERSIST_F_OPAL | PERSIST_F_ZNS |
+                    PERSIST_F_SPARSE)))) {
         version = 0;
     }
     want = persist_meta(n, version, flags);
@@ -1362,21 +1588,56 @@ static bool persist_load(FemuCtrl *n, FemuCheckpoint *cp, Error **errp)
                    (n->femu_mode == FEMU_ZNSSD_MODE) ? "is" : "is not");
         return false;
     }
-    if (!femu_checkpoint_read(cp, n->mbe->logical_space, n->mbe->size, off)) {
-        goto short_file;
-    }
-    n->persist_file_loaded = true;
-    off += n->mbe->size;
-    for (uint32_t i = 0; i < n->num_namespaces; i++) {
-        NvmeNamespace *ns = &n->namespaces[i];
-        size_t blen = persist_bitmap_len(ns);
-
-        if (!femu_checkpoint_read(cp, ns->util, blen, off) ||
-            !femu_checkpoint_read(cp, ns->uncorrectable, blen, off + blen)) {
+    if (flags & PERSIST_F_SPARSE) {
+        if (!persist_load_sparse_extents(cp, &off,
+                                         (uint8_t *)n->mbe->logical_space,
+                                         (uint64_t)n->mbe->size, n->mbe,
+                                         NULL)) {
             goto short_file;
         }
-        femu_lsi_loaded(ns);
-        off += 2 * blen;
+        n->persist_file_loaded = true;
+        for (uint32_t i = 0; i < n->num_namespaces; i++) {
+            NvmeNamespace *ns = &n->namespaces[i];
+            size_t blen = persist_bitmap_len(ns);
+
+            if (!persist_load_sparse_extents(cp, &off, (uint8_t *)ns->util,
+                                             blen, NULL, ns) ||
+                !persist_load_sparse_extents(cp, &off,
+                                             (uint8_t *)ns->uncorrectable,
+                                             blen, NULL, NULL)) {
+                goto short_file;
+            }
+            femu_lsi_loaded(ns);
+        }
+    } else {
+        if (!femu_checkpoint_read(cp, n->mbe->logical_space, n->mbe->size,
+                                  off)) {
+            goto short_file;
+        }
+        n->persist_file_loaded = true;
+        off += n->mbe->size;
+        for (uint32_t i = 0; i < n->num_namespaces; i++) {
+            NvmeNamespace *ns = &n->namespaces[i];
+            size_t blen = persist_bitmap_len(ns);
+
+            if (ns->util_pop && ns->util_pop_leaves) {
+                bitmap_fill(ns->util_pop, (long)ns->util_pop_leaves);
+            }
+            if (!femu_checkpoint_read(cp, ns->util, blen, off) ||
+                !femu_checkpoint_read(cp, ns->uncorrectable, blen,
+                                      off + blen)) {
+                goto short_file;
+            }
+            femu_lsi_loaded(ns);
+            off += 2 * blen;
+        }
+        if (n->mbe && n->mbe->populated) {
+            bitmap_fill(n->mbe->populated, (long)n->mbe->pop_chunks);
+            if (n->mbe->pop_l1) {
+                bitmap_fill(n->mbe->pop_l1,
+                            (long)BITS_TO_LONGS(n->mbe->pop_chunks));
+            }
+        }
     }
     if ((flags & PERSIST_F_LSI) && !persist_load_lsi(n, cp, &off, errp)) {
         return false;
@@ -1479,7 +1740,8 @@ static bool persist_load(FemuCtrl *n, FemuCheckpoint *cp, Error **errp)
         return false;
     }
     if (n->persist_ftl && (flags & PERSIST_F_FTL)) {
-        if (!persist_load_ftl(n, cp, off, errp)) {
+        if (!persist_load_ftl(n, cp, off, (flags & PERSIST_F_SPARSE) != 0,
+                              errp)) {
             return false;
         }
         n->persist_ftl_loaded = true;
@@ -1527,7 +1789,8 @@ bool femu_persist_init(FemuCtrl *n, Error **errp)
     if (!persist_check(n, errp)) {
         return false;
     }
-    for (uint32_t i = 0; n->persist_ftl && i < n->num_namespaces; i++) {
+    for (uint32_t i = 0; !persist_use_sparse(n) && n->persist_ftl &&
+                         i < n->num_namespaces; i++) {
         NvmeNamespace *ns = &n->namespaces[i];
 
         if (persist_ftl_ns(ns) && ssd_persist_max_len(ns->ssd) > G_MAXUINT) {
@@ -1594,20 +1857,25 @@ bool femu_persist_init(FemuCtrl *n, Error **errp)
         uint64_t limit = 0;
 
         if (n->persist_incremental) {
-            limit = persist_meta_len(n) + n->mbe->size + 8 +
-                    femu_lsi_save_max(n);
-            for (uint32_t i = 0; i < n->num_namespaces; i++) {
-                NvmeNamespace *ns = &n->namespaces[i];
+            if (persist_use_sparse(n)) {
+                limit = INT64_MAX;
+            } else {
+                limit = persist_meta_len(n) + n->mbe->size + 8 +
+                        femu_lsi_save_max(n);
+                for (uint32_t i = 0; i < n->num_namespaces; i++) {
+                    NvmeNamespace *ns = &n->namespaces[i];
 
-                limit += 2 * persist_bitmap_len(ns);
-                if (persist_ftl_ns(ns)) {
-                    limit += 8 + ssd_persist_max_len(ns->ssd);
+                    limit += 2 * persist_bitmap_len(ns);
+                    if (persist_ftl_ns(ns)) {
+                        limit += 8 + ssd_persist_max_len(ns->ssd);
+                    }
                 }
             }
         }
         ok = femu_checkpoint_open(&cp, fd, limit, errp) &&
              persist_load(n, &cp, errp);
-        if (ok && n->persist_incremental && !n->persist_load_only) {
+        if (ok && n->persist_incremental && !n->persist_load_only &&
+            !persist_use_sparse(n)) {
             SsdDramBackend *b = n->mbe;
             size_t count = DIV_ROUND_UP(b->size, FEMU_DIRTY_UNIT);
 
@@ -1690,21 +1958,25 @@ void femu_persist_exit(FemuCtrl *n)
 static bool persist_job_start(FemuCtrl *n, char *path, int lock_fd,
                               Error **errp)
 {
-    g_autofree void **pre = g_new0(void *, 1 + 2 * n->num_namespaces);
+    bool sparse = persist_use_sparse(n);
+    g_autofree void **pre = sparse ? NULL :
+                            g_new0(void *, 1 + 2 * n->num_namespaces);
     FemuSaveJob *job;
     bool resume;
     int k = 0;
 
-    pre[k++] = g_try_malloc(n->mbe->size);
-    for (uint32_t i = 0; i < n->num_namespaces; i++) {
-        pre[k++] = g_try_malloc(persist_bitmap_len(&n->namespaces[i]));
-        pre[k++] = g_try_malloc(persist_bitmap_len(&n->namespaces[i]));
-    }
-    for (int i = 0; i < k; i++) {
-        if (!pre[i]) {
-            error_setg(errp, "femu-save-data: cannot allocate the %" PRIu64
-                       " byte copy of the device", (uint64_t)n->mbe->size);
-            goto fail;
+    if (!sparse) {
+        pre[k++] = g_try_malloc(n->mbe->size);
+        for (uint32_t i = 0; i < n->num_namespaces; i++) {
+            pre[k++] = g_try_malloc(persist_bitmap_len(&n->namespaces[i]));
+            pre[k++] = g_try_malloc(persist_bitmap_len(&n->namespaces[i]));
+        }
+        for (int i = 0; i < k; i++) {
+            if (!pre[i]) {
+                error_setg(errp, "femu-save-data: cannot allocate the %" PRIu64
+                           " byte copy of the device", (uint64_t)n->mbe->size);
+                goto fail;
+            }
         }
     }
     if (n->persist_ftl) {
@@ -1720,7 +1992,7 @@ static bool persist_job_start(FemuCtrl *n, char *path, int lock_fd,
     }
     job = g_new0(FemuSaveJob, 1);
     /* the list owns the buffers now */
-    job->segs = persist_segs(n, pre, false);
+    job->segs = persist_segs(n, pre, false, sparse);
     nvme_resume_pollers(n, resume);
     job->n = n;
     job->path = path;

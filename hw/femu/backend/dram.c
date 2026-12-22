@@ -1,6 +1,79 @@
 #include <sys/syscall.h>
 #include "../dma.h"
 #include "qapi/error.h"
+#include "system/hostmem.h"
+#include "system/ramblock.h"
+
+void *femu_mmap_anon(size_t bytes, bool noreserve)
+{
+    int flags = MAP_PRIVATE | MAP_ANONYMOUS | (noreserve ? MAP_NORESERVE : 0);
+    void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, flags, -1, 0);
+
+#if defined(CONFIG_LINUX) && UINTPTR_MAX == UINT64_MAX
+    /*
+     * On 64-bit Linux with 5-level paging (LA57), unhinted mmap(NULL, ...)
+     * stays below the 47-bit DEFAULT_MAP_WINDOW (128 TiB), which under PIE
+     * ASLR can lack a contiguous 100 TiB window. An unpinned hint above
+     * 128 TiB lets the VMA allocator place large sparse mappings in 57-bit
+     * virtual space.
+     */
+    if (p == MAP_FAILED && noreserve && bytes >= (1ULL << 40)) {
+        p = mmap((void *)(1ULL << 48), bytes, PROT_READ | PROT_WRITE, flags,
+                 -1, 0);
+    }
+#endif
+    return p;
+}
+
+unsigned long *nvme_bitmap_try_new(uint64_t nbits)
+{
+    uint64_t nelem = BITS_TO_LONGS(nbits);
+    size_t bytes;
+    void *p;
+
+    if (nelem > SIZE_MAX / sizeof(unsigned long)) {
+        return NULL;
+    }
+    bytes = (size_t)nelem * sizeof(unsigned long);
+    if (bytes < FEMU_LAZY_BM_MIN) {
+        return g_try_new0(unsigned long, nelem);
+    }
+    p = femu_mmap_anon(bytes, true);
+    return p == MAP_FAILED ? NULL : p;
+}
+
+void nvme_bitmap_free(unsigned long *bm, uint64_t nbits)
+{
+    size_t bytes = (size_t)BITS_TO_LONGS(nbits) * sizeof(unsigned long);
+
+    if (!bm) {
+        return;
+    }
+    if (bytes < FEMU_LAZY_BM_MIN) {
+        g_free(bm);
+        return;
+    }
+    munmap(bm, bytes);
+}
+
+void nvme_bitmap_zero(unsigned long *bm, uint64_t nbits)
+{
+    size_t bytes = (size_t)BITS_TO_LONGS(nbits) * sizeof(unsigned long);
+
+    if (!bm || !nbits) {
+        return;
+    }
+    if (bytes < FEMU_LAZY_BM_MIN) {
+        bitmap_zero(bm, (long)nbits);
+        return;
+    }
+#ifdef CONFIG_LINUX
+    if (madvise(bm, bytes, MADV_DONTNEED) == 0) {
+        return;
+    }
+#endif
+    memset(bm, 0, bytes);
+}
 
 /* Dedicated mappings only. Never change the policy of adjacent allocations. */
 bool backend_bind_node(void *p, size_t len, int node)
@@ -63,23 +136,55 @@ static void mbe_numa_bind(void *addr, int64_t len)
     }
 }
 
+static bool backend_init_populated(SsdDramBackend *b, bool prefilled)
+{
+    uint64_t l1_bits;
+
+    if (b->size <= 0) {
+        return true;
+    }
+    b->pop_chunks = DIV_ROUND_UP((uint64_t)b->size, FEMU_POP_CHUNK);
+    l1_bits = BITS_TO_LONGS(b->pop_chunks);
+    b->populated = nvme_bitmap_try_new(b->pop_chunks);
+    b->pop_l1 = nvme_bitmap_try_new(l1_bits);
+    if (!b->populated || !b->pop_l1) {
+        nvme_bitmap_free(b->populated, b->pop_chunks);
+        nvme_bitmap_free(b->pop_l1, l1_bits);
+        b->populated = NULL;
+        b->pop_l1 = NULL;
+        b->pop_chunks = 0;
+        return false;
+    }
+    if (prefilled) {
+        bitmap_fill(b->populated, (long)b->pop_chunks);
+        bitmap_fill(b->pop_l1, (long)l1_bits);
+    }
+    return true;
+}
+
 /*
  * Returns -1, with *mbe NULL, when the host cannot give the backend its
  * memory, so realize can refuse the device instead of aborting QEMU.
  */
 int init_dram_backend(SsdDramBackend **mbe, int64_t nbytes, int node,
-                      Error **errp)
+                      bool reserve, Error **errp)
 {
     SsdDramBackend *b = g_malloc0(sizeof(SsdDramBackend));
 
     b->size = nbytes;
-    if (node >= 0) {
-        b->logical_space = mmap(NULL, nbytes, PROT_READ | PROT_WRITE,
-                                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    b->trim_granule = qemu_real_host_page_size();
+    if (!reserve || node >= 0) {
+        b->logical_space = femu_mmap_anon((size_t)nbytes, !reserve);
         if (b->logical_space == MAP_FAILED ||
-            !backend_bind_node(b->logical_space, nbytes, node)) {
-            error_setg_errno(errp, errno, "cannot map backend on node %d",
-                             node);
+            (node >= 0 && !backend_bind_node(b->logical_space, nbytes,
+                                             node))) {
+            if (node >= 0) {
+                error_setg_errno(errp, errno, "cannot map backend on node %d",
+                                 node);
+            } else {
+                error_setg_errno(errp, errno, "femu: cannot map %" PRId64
+                                 " MiB sparse memory backend", nbytes / MiB);
+            }
             if (b->logical_space != MAP_FAILED) {
                 munmap(b->logical_space, nbytes);
             }
@@ -88,12 +193,23 @@ int init_dram_backend(SsdDramBackend **mbe, int64_t nbytes, int node,
             return -1;
         }
         b->mapped = true;
+        b->mode = FEMU_STORE_ANON_MAPPED;
+        b->noreserve = !reserve;
+        b->zero_trim_ok = true;
     } else {
         b->logical_space = g_try_malloc0(nbytes);
+        b->mode = FEMU_STORE_HEAP;
     }
-    if (!b->logical_space) {
+    if (!b->logical_space || !backend_init_populated(b, false)) {
         error_setg(errp, "femu: cannot allocate the %" PRId64 " MiB "
                    "memory backend; lower devsz_mb", nbytes / MiB);
+        if (b->logical_space) {
+            if (b->mapped) {
+                munmap(b->logical_space, nbytes);
+            } else {
+                g_free(b->logical_space);
+            }
+        }
         g_free(b);
         *mbe = NULL;
         return -1;
@@ -106,21 +222,91 @@ int init_dram_backend(SsdDramBackend **mbe, int64_t nbytes, int node,
     }
 
     /*
-     * Pinning keeps page faults out of the emulated latency, but it needs
-     * RLIMIT_MEMLOCK to cover the backend, which an unprivileged run rarely
-     * has. Say what that costs and carry on rather than refuse to start: the
-     * device works either way, only its timing is then subject to faults.
+     * Pinning keeps page faults out of the emulated latency, but a
+     * demand-paged reserve=off backend must stay unpinned so untouched
+     * virtual capacity faults zero physical RAM.
      */
-    if (mlock(b->logical_space, nbytes) == -1) {
-        femu_err("cannot pin the %" PRId64 " MiB memory backend (%s); "
-                 "latencies may jitter until RLIMIT_MEMLOCK allows it\n",
-                 nbytes / MiB, strerror(errno));
-    } else {
-        b->pinned = true;
+    if (reserve) {
+        if (mlock(b->logical_space, nbytes) == -1) {
+            femu_err("cannot pin the %" PRId64 " MiB memory backend (%s); "
+                     "latencies may jitter until RLIMIT_MEMLOCK allows it\n",
+                     nbytes / MiB, strerror(errno));
+        } else {
+            b->pinned = true;
+            b->zero_trim_ok = false;
+        }
     }
 
     backend_init_range_locks(b);
 
+    return 0;
+}
+
+int init_dram_backend_memdev(SsdDramBackend **mbe,
+                             struct HostMemoryBackend *hostmem,
+                             int64_t nbytes, Error **errp)
+{
+    MemoryRegion *mr;
+    RAMBlock *rb;
+    SsdDramBackend *b;
+    uint64_t mr_size;
+    bool shared;
+    bool named_file;
+    int fd;
+
+    *mbe = NULL;
+    if (!hostmem) {
+        error_setg(errp, "femu: missing memdev backend");
+        return -1;
+    }
+    if (host_memory_backend_is_mapped(hostmem)) {
+        g_autofree char *name = host_memory_backend_get_name(hostmem);
+
+        error_setg(errp, "femu: memdev '%s' is already in use", name);
+        return -1;
+    }
+    mr = host_memory_backend_get_memory(hostmem);
+    rb = mr ? mr->ram_block : NULL;
+    if (!mr || !rb || !memory_region_get_ram_ptr(mr)) {
+        error_setg(errp, "femu: memdev does not provide direct host RAM");
+        return -1;
+    }
+    mr_size = memory_region_size(mr);
+    if (mr_size < (uint64_t)nbytes) {
+        g_autofree char *name = host_memory_backend_get_name(hostmem);
+
+        error_setg(errp, "femu: memdev '%s' has %" PRIu64 " bytes, need at "
+                   "least %" PRId64 " bytes", name, mr_size, nbytes);
+        return -1;
+    }
+
+    shared = qemu_ram_is_shared(rb);
+    fd = qemu_ram_get_fd(rb);
+    named_file = qemu_ram_is_named_file(rb);
+
+    b = g_malloc0(sizeof(*b));
+    b->logical_space = memory_region_get_ram_ptr(mr);
+    b->size = nbytes;
+    b->mode = shared ? FEMU_STORE_HOST_SYNC : FEMU_STORE_MEMDEV_RAM;
+    b->noreserve = qemu_ram_is_noreserve(rb);
+    /*
+     * MADV_DONTNEED repopulates deterministic zeros only on private anonymous
+     * mappings. File-backed private mappings revert to the underlying file,
+     * and shared mappings keep file/memfd page cache intact.
+     */
+    b->zero_trim_ok = (!shared && fd < 0);
+    b->trim_granule = MAX((size_t)qemu_real_host_page_size(),
+                          qemu_ram_pagesize(rb));
+    if (!backend_init_populated(b, named_file)) {
+        error_setg(errp, "femu: cannot allocate memdev population bitmap");
+        g_free(b);
+        return -1;
+    }
+    object_ref(OBJECT(hostmem));
+    host_memory_backend_set_mapped(hostmem, true);
+    b->hostmem = hostmem;
+    backend_init_range_locks(b);
+    *mbe = b;
     return 0;
 }
 
@@ -153,8 +339,15 @@ void free_dram_backend(SsdDramBackend *b)
     if (!b) {
         return;
     }
-    if (b->logical_space) {
-        munlock(b->logical_space, b->size);
+    if (b->hostmem) {
+        host_memory_backend_set_mapped(b->hostmem, false);
+        object_unref(OBJECT(b->hostmem));
+        b->hostmem = NULL;
+        b->logical_space = NULL;
+    } else if (b->logical_space) {
+        if (b->pinned) {
+            munlock(b->logical_space, b->size);
+        }
         if (b->mapped) {
             munmap(b->logical_space, b->size);
         } else {
@@ -162,6 +355,10 @@ void free_dram_backend(SsdDramBackend *b)
         }
     }
     backend_free_range_locks(b);
+    if (b->populated) {
+        nvme_bitmap_free(b->pop_l1, BITS_TO_LONGS(b->pop_chunks));
+        nvme_bitmap_free(b->populated, b->pop_chunks);
+    }
     g_free(b->dirty);
     g_free(b);
 }
@@ -195,15 +392,150 @@ static int backend_range_runs(uint64_t off, uint64_t len, int run[2][2])
     return 2;
 }
 
-void backend_mark_dirty(SsdDramBackend *b, uint64_t off, uint64_t len)
+void backend_mark_ckpt_dirty(SsdDramBackend *b, uint64_t off, uint64_t len)
 {
-    if (unlikely(b->dirty) && len && off < b->size) {
-        uint64_t end = off + MIN(len, b->size - off);
+    uint64_t end;
 
+    if (!b || !len || off >= (uint64_t)b->size) {
+        return;
+    }
+    if (unlikely(b->dirty)) {
+        end = off + MIN(len, (uint64_t)b->size - off);
         for (uint64_t i = off / FEMU_DIRTY_UNIT;
              i <= (end - 1) / FEMU_DIRTY_UNIT; i++) {
             qatomic_set(&b->dirty[i], 1);
         }
+    }
+}
+
+void backend_mark_dirty(SsdDramBackend *b, uint64_t off, uint64_t len)
+{
+    uint64_t end;
+
+    if (!b || !len || off >= (uint64_t)b->size) {
+        return;
+    }
+    end = off + MIN(len, (uint64_t)b->size - off);
+    backend_mark_ckpt_dirty(b, off, len);
+    if (b->populated) {
+        uint64_t c0 = off >> FEMU_POP_SHIFT;
+        uint64_t c1 = (end - 1) >> FEMU_POP_SHIFT;
+
+        if (c0 == c1 && test_bit(c0, b->populated)) {
+            return;
+        }
+        bitmap_set_atomic(b->populated, c0, c1 - c0 + 1);
+        if (b->pop_l1) {
+            uint64_t w0 = c0 / BITS_PER_LONG;
+            uint64_t w1 = c1 / BITS_PER_LONG;
+
+            bitmap_set_atomic(b->pop_l1, w0, w1 - w0 + 1);
+        }
+    }
+}
+
+bool backend_chunk_populated(const SsdDramBackend *b, uint64_t off,
+                             uint64_t len)
+{
+    uint64_t end;
+    uint64_t c0;
+    uint64_t c1;
+
+    if (!b || !len || off >= (uint64_t)b->size) {
+        return false;
+    }
+    if (!b->populated) {
+        return true;
+    }
+    end = off + MIN(len, (uint64_t)b->size - off);
+    c0 = off >> FEMU_POP_SHIFT;
+    c1 = (end - 1) >> FEMU_POP_SHIFT;
+    return find_next_bit(b->populated, c1 + 1, c0) <= c1;
+}
+
+static void backend_clear_populated_aligned(SsdDramBackend *b, uint64_t p0,
+                                            uint64_t p1)
+{
+    uint64_t c0;
+    uint64_t c1;
+
+    if (!b || !b->populated || p0 >= p1) {
+        return;
+    }
+    c0 = ROUND_UP(p0, FEMU_POP_CHUNK) >> FEMU_POP_SHIFT;
+    c1 = p1 >> FEMU_POP_SHIFT;
+    if (c0 >= c1) {
+        return;
+    }
+    bitmap_test_and_clear_atomic(b->populated, c0, c1 - c0);
+    if (b->pop_l1) {
+        uint64_t w0 = c0 / BITS_PER_LONG;
+        uint64_t w1 = (c1 - 1) / BITS_PER_LONG;
+
+        for (uint64_t w = w0; w <= w1; w++) {
+            if (!qatomic_read(&b->populated[w])) {
+                clear_bit_atomic(w, b->pop_l1);
+            }
+        }
+    }
+}
+
+void backend_zero_range(SsdDramBackend *b, uint64_t off, uint64_t len,
+                        bool trim_discard)
+{
+    uint64_t end;
+    uint8_t *base;
+
+    if (!b || !b->logical_space || !len || off >= (uint64_t)b->size) {
+        return;
+    }
+    len = MIN(len, (uint64_t)b->size - off);
+    end = off + len;
+    base = (uint8_t *)b->logical_space;
+
+#ifdef CONFIG_LINUX
+    if (trim_discard && b->zero_trim_ok) {
+        uint64_t gran = b->trim_granule ? b->trim_granule :
+                        (uint64_t)qemu_real_host_page_size();
+        uint64_t p0 = ROUND_UP(off, gran);
+        uint64_t p1 = ROUND_DOWN(end, gran);
+
+        if (p0 < p1) {
+            if (p0 > off &&
+                (!b->noreserve || backend_chunk_populated(b, off, p0 - off))) {
+                memset(base + off, 0, p0 - off);
+            }
+            if (madvise(base + p0, p1 - p0, MADV_DONTNEED) < 0) {
+                memset(base + p0, 0, p1 - p0);
+            } else {
+                backend_clear_populated_aligned(b, p0, p1);
+            }
+            if (end > p1 &&
+                (!b->noreserve || backend_chunk_populated(b, p1, end - p1))) {
+                memset(base + p1, 0, end - p1);
+            }
+            return;
+        }
+        if (b->noreserve && !backend_chunk_populated(b, off, len)) {
+            return;
+        }
+    }
+#endif
+    memset(base + off, 0, len);
+}
+
+void backend_sync_range(SsdDramBackend *b, uint64_t off, uint64_t len)
+{
+    MemoryRegion *mr;
+
+    if (!b || !b->hostmem || b->mode != FEMU_STORE_HOST_SYNC ||
+        !len || off >= (uint64_t)b->size) {
+        return;
+    }
+    mr = host_memory_backend_get_memory(b->hostmem);
+    if (mr && mr->ram_block) {
+        len = MIN(len, (uint64_t)b->size - off);
+        qemu_ram_msync(mr->ram_block, off, len);
     }
 }
 
@@ -235,6 +567,14 @@ void backend_lock_range(SsdDramBackend *b, uint64_t off, uint64_t len)
 {
     if (b) {
         backend_mark_dirty(b, off, len);
+    }
+    lock_range(b, off, len);
+}
+
+void backend_lock_zero_range(SsdDramBackend *b, uint64_t off, uint64_t len)
+{
+    if (b) {
+        backend_mark_ckpt_dirty(b, off, len);
     }
     lock_range(b, off, len);
 }

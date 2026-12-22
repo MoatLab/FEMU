@@ -90,12 +90,12 @@ bool femu_sdc_init(FemuCtrl *n, Error **errp)
 /* a namespace's marks, all clear; false when there is no memory */
 bool femu_sdc_ns_alloc(NvmeNamespace *ns, uint64_t blks)
 {
-    g_free(ns->sdc);
+    nvme_bitmap_free(ns->sdc, ns->bitmap_blks);
     ns->sdc = NULL;
     if (!ns->ctrl->sdc) {
         return true;
     }
-    ns->sdc = bitmap_try_new(blks);
+    ns->sdc = nvme_bitmap_try_new(blks);
     return ns->sdc || !blks;
 }
 

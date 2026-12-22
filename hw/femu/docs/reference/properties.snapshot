@@ -41,6 +41,11 @@
     "kind": "static",
     "type": "uint32"
    },
+   "backend_reserve": {
+    "default": true,
+    "kind": "static",
+    "type": "bool"
+   },
    "bbssd_ns_limit": {
     "default": 4,
     "kind": "static",
@@ -840,6 +845,11 @@
     "default": 0,
     "kind": "static",
     "type": "size"
+   },
+   "memdev": {
+    "default": null,
+    "kind": "static",
+    "type": "link<memory-backend>"
    },
    "meta": {
     "default": 0,

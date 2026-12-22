@@ -55,6 +55,7 @@ TIER2_ENFORCED_GLOBS = (
     "hw/femu/bbssd/ftl-engine.c",
     "hw/femu/bbssd/ftl-map.c",
     "hw/femu/bbssd/ftl-map-cmt.c",
+    "hw/femu/bbssd/ftl-map-coarse.c",
     "hw/femu/bbssd/ftl-map-fast.c",
     "hw/femu/bbssd/ftl-map-hybrid.c",
     "hw/femu/bbssd/ftl-ops.c",

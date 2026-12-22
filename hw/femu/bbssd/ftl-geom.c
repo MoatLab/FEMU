@@ -770,18 +770,41 @@ int bb_check_geometry(FemuCtrl *n, Error **errp)
         return -1;
     }
     /*
-     * A write smaller than the indirection unit rewrites the rest of it on
-     * the direct path; the buffer and FDP take whole pages, so not with them.
+     * mapping=coarse-iu maps power-of-two Indirection Units (2..64 pages)
+     * that divide pgs_per_blk, and supports finite write-buffer sub-IU
+     * coalescing. Under page/dftl/hybrid/fast, iu_pages > 1 runs direct-path
+     * RMW only and refuses buffer_size.
      */
-    if (p->iu_pages < 0 || p->iu_pages > 64 ||
-        (p->iu_pages > 1 && (p->buffer_size > 0 || n->streams ||
-                             p->mp_program ||
-                             (n->blk_pe_limit && n->eol_read_only) ||
-                             (n->subsys && n->subsys->params.fdp.enabled)))) {
-        error_setg(errp, "FEMU bbssd: iu_pages is 0 to 64, and above 1 not "
-                   "with buffer_size, streams, mp_program, end-of-life "
-                   "read-only or FDP");
-        return -1;
+    {
+        bool is_coarse = p->mapping_scheme &&
+                         !strcmp(p->mapping_scheme, "coarse-iu");
+
+        if (is_coarse) {
+            if (p->iu_pages < 2 || p->iu_pages > 64 ||
+                !is_power_of_2((uint64_t)p->iu_pages) ||
+                (p->pgs_per_blk % p->iu_pages) != 0) {
+                error_setg(errp, "FEMU bbssd: mapping=coarse-iu requires "
+                           "iu_pages to be a power of two from 2 to 64 that "
+                           "divides pgs_per_blk");
+                return -1;
+            }
+            if (KVSSD(n) || (p->tier_mode && strcmp(p->tier_mode, "off"))) {
+                error_setg(errp, "FEMU bbssd: mapping=coarse-iu is not "
+                           "supported with KV or tier_mode");
+                return -1;
+            }
+        }
+        if (p->iu_pages < 0 || p->iu_pages > 64 ||
+            (p->iu_pages > 1 && ((!is_coarse && p->buffer_size > 0) ||
+                                 n->streams || p->mp_program ||
+                                 (n->blk_pe_limit && n->eol_read_only) ||
+                                 (n->subsys &&
+                                  n->subsys->params.fdp.enabled)))) {
+            error_setg(errp, "FEMU bbssd: iu_pages is 0 to 64, and above 1 "
+                       "not with buffer_size (unless mapping=coarse-iu), "
+                       "streams, mp_program, end-of-life read-only or FDP");
+            return -1;
+        }
     }
     /*
      * Idle write-back runs down to a level below the foreground one. It

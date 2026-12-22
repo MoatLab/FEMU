@@ -86,6 +86,19 @@ static const FemuPropDesc femu_ctrl_descs[] = {
       "Size of the host memory backend in MiB, split across namespaces "
       "unless namespace_sizes is set; bbssd with op_pcent sizes from the "
       "NAND geometry instead" },
+    { "memdev",
+      "Optional QEMU HostMemoryBackend (memory-backend-ram, "
+      "memory-backend-memfd or memory-backend-file) supplying the logical "
+      "byte store of at least devsz_mb MiB (or NAND capacity with op_pcent); "
+      "shared backends (share=on) are refused with power_loss, "
+      "durable_at_done or persist_file; not with backend_reserve=off, "
+      "numa_local_memory, cxl_ssd or pure KV namespaces; unset (default) "
+      "allocates an internal DRAM backend" },
+    { "backend_reserve",
+      "Reserve and pin the internal DRAM backing store at realize (on, "
+      "default); off maps the internal backing store demand-paged with "
+      "MAP_NORESERVE without mlock and reclaims full deallocated host pages "
+      "via MADV_DONTNEED; not with memdev or cxl_ssd" },
     { "mem_limit",
       "Startup memory limit in bytes (QEMU size syntax): realize refuses "
       "the device before an allocation that passes it; counts the retained "
@@ -1268,7 +1281,9 @@ static const FemuPropDesc femu_ctrl_descs[] = {
       "and reverse mapping tables on Linux" },
     { "mapping",
       "bbssd, CSD: logical-to-physical mapping scheme, one of page, dftl, "
-      "hybrid or fast; unset is page, and FDP takes page or dftl" },
+      "hybrid, fast or coarse-iu; unset is page, and FDP takes page or "
+      "dftl; coarse-iu maps power-of-two iu_pages (2 to 64) per L2P and "
+      "reverse-map entry with write-buffer sub-IU coalescing" },
     { "mapping_cache_mb",
       "BBSSD and CSD cached mapping table in MiB. Zero selects 4 MiB "
       "with dftl or disables demand caching with hybrid" },
@@ -1333,9 +1348,11 @@ static const FemuPropDesc femu_ctrl_descs[] = {
     { "iu_pages",
       "bbssd, CSD: the indirection unit in pages, 0 to 64; above 1, a write "
       "that covers part of a unit reads the unit's other mapped pages and "
-      "programs them again (read-modify-write) on the write path, not for "
-      "Write Zeroes; not with buffer_size, streams, mp_program, "
-      "end-of-life read-only or FDP; 0 or 1 (default) maps each page" },
+      "programs them again (read-modify-write) on the write path, and with "
+      "mapping=coarse-iu allocates L2P/rmap per IU and coalesces buffered "
+      "sub-IU writes; not with buffer_size (unless mapping=coarse-iu), "
+      "streams, mp_program, end-of-life read-only or FDP; 0 or 1 (default) "
+      "maps each page" },
     { "buffer_reuse",
       "Give rewritten pages a second chance during bounded write-back "
       "to model workload-dependent write coalescing" },

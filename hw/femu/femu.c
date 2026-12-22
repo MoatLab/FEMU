@@ -8,6 +8,7 @@
 #include "qemu/error-report.h"
 #include "system/qtest.h"
 #include "system/system.h"
+#include "system/hostmem.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/pci/pcie_aer.h"
 #include "qom/qom-qobject.h"
@@ -2181,18 +2182,20 @@ void nvme_ns_refresh_hints(FemuCtrl *n, NvmeNamespace *ns)
     NvmeIdNs *id = &ns->id_ns;
     const BbCtrlParams *p = &n->bb_params;
     uint64_t page_b = (uint64_t)p->secs_per_pg * p->secsz;
+    uint64_t iu = p->iu_pages > 1 ? (uint64_t)p->iu_pages : 1;
+    uint64_t unit_b = page_b * iu;
     uint8_t lbads = id->lbaf[NVME_ID_NS_FLBAS_INDEX(id->flbas)].lbads;
     uint64_t lba_b = 1ULL << lbads;
     uint64_t pg;
     uint64_t cap;
 
     id->npwg = id->npwa = id->npdg = id->npda = id->nows = 0;
-    if (!n->perf_hints || !(NS_BBSSD(ns) || NS_CSD(ns)) || !page_b ||
-        lba_b > page_b || page_b % lba_b || ns->backend_offset % page_b) {
+    if (!n->perf_hints || !(NS_BBSSD(ns) || NS_CSD(ns)) || !unit_b ||
+        lba_b > unit_b || unit_b % lba_b || ns->backend_offset % unit_b) {
         return;
     }
-    pg = page_b / lba_b;
-    cap = page_b * p->nchs * p->luns_per_ch * p->pls_per_lun / lba_b;
+    pg = unit_b / lba_b;
+    cap = unit_b * p->nchs * p->luns_per_ch * p->pls_per_lun / lba_b;
     if (n->mdts && 12 + n->mpsmin + n->mdts < 48) {
         cap = MIN(cap, (1ULL << (12 + n->mpsmin + n->mdts)) / lba_b);
     }
@@ -2318,10 +2321,15 @@ static void nvme_ns_release(FemuCtrl *n, NvmeNamespace *ns)
     if (ns->ext_ops.ns_exit) {
         ns->ext_ops.ns_exit(n, ns);
     }
-    g_free(ns->util);
-    g_free(ns->uncorrectable);
-    g_free(ns->lost);
-    g_clear_pointer(&ns->sdc, g_free);
+    nvme_bitmap_free(ns->util, ns->bitmap_blks);
+    nvme_bitmap_free(ns->uncorrectable, ns->bitmap_blks);
+    nvme_bitmap_free(ns->util_pop, ns->util_pop_leaves);
+    nvme_bitmap_free(ns->lost, ns->bitmap_blks);
+    nvme_bitmap_free(ns->sdc, ns->bitmap_blks);
+    ns->sdc = NULL;
+    ns->util_pop = NULL;
+    ns->util_pop_leaves = 0;
+    ns->bitmap_blks = 0;
     g_clear_pointer(&ns->kpio_kid, g_free);
     g_free(ns->mdata);
     ns->util = ns->uncorrectable = ns->lost = NULL;
@@ -2413,20 +2421,27 @@ static int nvme_init_namespace(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
         femu_mem_budget_error(&n->budget, errp);
         return -1;
     }
-    ns->util = g_try_new0(unsigned long, BITS_TO_LONGS(num_blks));
-    ns->uncorrectable = g_try_new0(unsigned long, BITS_TO_LONGS(num_blks));
+    ns->bitmap_blks = num_blks;
+    ns->util_pop_leaves = DIV_ROUND_UP(num_blks, NVME_BM_LEAF_BITS);
+    ns->util = nvme_bitmap_try_new(num_blks);
+    ns->uncorrectable = nvme_bitmap_try_new(num_blks);
+    ns->util_pop = nvme_bitmap_try_new(ns->util_pop_leaves);
     if (n->bb_params.rain_loss) {
-        ns->lost = g_try_new0(unsigned long, BITS_TO_LONGS(num_blks));
+        ns->lost = nvme_bitmap_try_new(num_blks);
     }
     if (n->kpio) {
         ns->kpio_kid = g_try_new0(uint64_t, num_blks);
     }
-    if ((num_blks && (!ns->util || !ns->uncorrectable ||
-                      (n->bb_params.rain_loss && !ns->lost) ||
-                      (n->kpio && !ns->kpio_kid))) ||
-        !femu_sdc_ns_alloc(ns, num_blks)) {
-        error_setg(errp, "cannot allocate namespace bitmaps");
-        return -1;
+    {
+        bool bm_bad = num_blks &&
+                      (!ns->util || !ns->uncorrectable || !ns->util_pop ||
+                       (n->bb_params.rain_loss && !ns->lost) ||
+                       (n->kpio && !ns->kpio_kid));
+
+        if (bm_bad || !femu_sdc_ns_alloc(ns, num_blks)) {
+            error_setg(errp, "cannot allocate namespace bitmaps");
+            return -1;
+        }
     }
     if (n->meta) {
         qemu_mutex_init(&ns->mdata_lock);
@@ -4725,8 +4740,8 @@ int nvme_ns_create(FemuCtrl *n, uint32_t nsid, uint64_t nsze, uint8_t flbas,
         error_setg(errp, "injected namespace initialization failure");
         goto fail;
     }
-    backend_mark_dirty(n->mbe, offset, length);
-    memset((uint8_t *)n->mbe->logical_space + offset, 0, length);
+    backend_mark_ckpt_dirty(n->mbe, offset, length);
+    backend_zero_range(n->mbe, offset, length, true);
     if (nvme_ns_mgmt_supported(n)) {
         stq_le_p(ns->id_ns.nvmcap, length);
     }
@@ -6575,10 +6590,37 @@ static void femu_realize_steps(PCIDevice *pci_dev, Error **errp)
         bs_size = nand_cap;
     }
 
+    if (n->hostmem) {
+        if (!n->backend_reserve) {
+            error_setg(errp, "femu: memdev and backend_reserve=off cannot be "
+                       "combined; set reserve=off on the memory-backend");
+            return;
+        }
+        if (n->numa_local_memory) {
+            error_setg(errp, "femu: memdev manages its own NUMA policy; do "
+                       "not combine with numa_local_memory");
+            return;
+        }
+        if (n->cxl_dev) {
+            error_setg(errp, "femu: memdev is not supported with cxl_ssd");
+            return;
+        }
+        if (nvme_ns_shared(n) && n->subsys->storage) {
+            error_setg(errp, "femu: secondary controller on shared namespaces "
+                       "cannot attach its own memdev");
+            return;
+        }
+    }
+
     if (nvme_ns_shared(n) && n->subsys->storage) {
         n->mbe = n->subsys->storage->mbe;
         n->shared_storage = true;
     } else if (n->cxl_dev) {
+        if (!n->backend_reserve) {
+            error_setg(errp, "femu: backend_reserve=off is not supported with "
+                       "cxl_ssd");
+            return;
+        }
         /* prepare() lent the medium's backend; the pollers bring its locks */
         backend_init_range_locks(n->mbe);
     } else {
@@ -6588,13 +6630,31 @@ static void femu_realize_steps(PCIDevice *pci_dev, Error **errp)
             return;
         }
         if (all_kv) {
+            if (n->hostmem) {
+                error_setg(errp, "femu: memdev is not used by pure KV "
+                           "namespaces");
+                return;
+            }
             n->mbe = NULL;
         } else if (!femu_mem_take(&n->budget, bs_size, "memory backend")) {
             femu_mem_budget_error(&n->budget, errp);
             return;
+        } else if (n->hostmem) {
+            if (init_dram_backend_memdev(&n->mbe, n->hostmem, bs_size, errp)) {
+                return;
+            }
+            if (n->mbe->mode == FEMU_STORE_HOST_SYNC &&
+                (n->power_loss || n->durable_at_done || n->persist_file)) {
+                error_setg(errp, "femu: shared memdev (share=on) is not "
+                           "supported with power_loss, durable_at_done or "
+                           "persist_file");
+                free_dram_backend(n->mbe);
+                n->mbe = NULL;
+                return;
+            }
         } else if (init_dram_backend(&n->mbe, bs_size,
                                      n->numa_local_memory ? n->io_numa_node :
-                                     -1, errp)) {
+                                     -1, n->backend_reserve, errp)) {
             return;
         }
     }
@@ -7505,6 +7565,7 @@ static const Property femu_props[] = {
     DEFINE_PROP_UINT32("read_cache_mb", FemuCtrl, read_cache_mb, 0),
     DEFINE_PROP_STRING("cache_evict", FemuCtrl, bb_params.cache_evict),
     DEFINE_PROP_BOOL("sparse_maps", FemuCtrl, sparse_maps, false),
+    DEFINE_PROP_BOOL("backend_reserve", FemuCtrl, backend_reserve, true),
     DEFINE_PROP_STRING("mapping", FemuCtrl, bb_params.mapping_scheme),
     DEFINE_PROP_UINT32("mapping_cache_mb", FemuCtrl, mapping_cache_mb, 0),
     DEFINE_PROP_STRING("nand_tiers", FemuCtrl, bb_params.nand_tiers),
@@ -7663,6 +7724,8 @@ static const Property femu_props[] = {
                       bb_params.fdp_trim_erase_all, 0),
     DEFINE_PROP_LINK("cxl_ssd", FemuCtrl, cxl_dev, TYPE_FEMU_CXL_SSD,
                      DeviceState *),
+    DEFINE_PROP_LINK("memdev", FemuCtrl, hostmem, TYPE_MEMORY_BACKEND,
+                     HostMemoryBackend *),
     DEFINE_PROP_LINK("subsys", FemuCtrl, subsys, TYPE_NVME_SUBSYS,
                      NvmeSubsystem *),
     DEFINE_PROP_UINT32("hot_window_lines", FemuCtrl,

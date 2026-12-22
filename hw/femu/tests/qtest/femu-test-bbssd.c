@@ -36884,3 +36884,635 @@ void femu_test_pcie_fabric_uplink(void *obj, void *data,
     guest_free(alloc, list);
     guest_free(alloc, buf);
 }
+
+/*
+ * backend_reserve=off and memdev= HostMemoryBackend integration:
+ *   - Demand-paged backend_reserve=off supports Read, Write, Compare,
+ *     DSM Deallocate (deterministic 001b zeros via MADV_DONTNEED + DULBE),
+ *     and Format NVM.
+ *   - memdev= attaches an external memory-backend-ram (reserve=off), rejects
+ *     duplicate attach, undersized backends, combination with
+ *     backend_reserve=off, and shared (MAP_SHARED) backends combined with
+ *     power_loss, durable_at_done, or persist_file, and releases its mapped
+ *     claim on device unplug so another controller can reuse it.
+ */
+void femu_test_memdev_and_reserve(void *obj, void *data,
+                                  QGuestAllocator *alloc)
+{
+    QFemu *femu = obj;
+    QTestState *qts = femu->dev.bus->qts;
+    FemuCtrlState c = { 0 };
+    uint64_t wbuf_a = guest_alloc(alloc, 4 * FEMU_DATA_SIZE);
+    uint64_t wbuf_b = guest_alloc(alloc, 4 * FEMU_DATA_SIZE);
+    uint64_t rbuf = guest_alloc(alloc, 4 * FEMU_DATA_SIZE);
+    uint64_t list = guest_alloc(alloc, FEMU_DATA_SIZE);
+    uint64_t mapped, lost, orphans;
+    uint8_t expect_a[FEMU_DATA_SIZE];
+    uint8_t expect_b[FEMU_DATA_SIZE];
+    uint8_t expect_z[FEMU_DATA_SIZE];
+    uint8_t got_page[FEMU_DATA_SIZE];
+    g_autofree char *dir = NULL;
+    g_autofree char *sh_path = NULL;
+    g_autofree char *pf_path = NULL;
+    QOSState *qs;
+
+    memset(expect_a, 0x5a, sizeof(expect_a));
+    memset(expect_b, 0xa5, sizeof(expect_b));
+    memset(expect_z, 0x00, sizeof(expect_z));
+    qtest_memset(qts, wbuf_a, 0x5a, 4 * FEMU_DATA_SIZE);
+    qtest_memset(qts, wbuf_b, 0xa5, 4 * FEMU_DATA_SIZE);
+
+    femu_enable(&c, &femu->dev, alloc);
+    femu_create_io_queues(&c);
+
+    g_assert_cmphex(FEMU_SC(femu_write_pages(&c, 0, 4, wbuf_a, list)), ==,
+                    NVME_SUCCESS);
+    g_assert_cmphex(FEMU_SC(femu_write_pages(&c, 16, 4, wbuf_b, list)), ==,
+                    NVME_SUCCESS);
+    g_assert_cmphex(FEMU_SC(femu_rw(&c, NVME_CMD_COMPARE, 0, wbuf_a)), ==,
+                    NVME_SUCCESS);
+    g_assert_cmphex(FEMU_SC(femu_rw(&c, NVME_CMD_COMPARE, 0, wbuf_b)), ==,
+                    NVME_CMP_FAILURE);
+
+    /* Deallocate pages 0..3: DULB when enabled, deterministic zeros after. */
+    g_assert_cmphex(FEMU_SC(femu_dealloc_pages(&c, 0, 4, list)), ==,
+                    NVME_SUCCESS);
+    g_assert_cmphex(FEMU_SC(femu_set_feature(&c, NVME_ERROR_RECOVERY, false, 1,
+                                             1U << 16, NULL)), ==,
+                    NVME_SUCCESS);
+    g_assert_cmphex(FEMU_SC(femu_rw(&c, NVME_CMD_READ, 0, rbuf)), ==,
+                    NVME_DULB);
+    g_assert_cmphex(FEMU_SC(femu_set_feature(&c, NVME_ERROR_RECOVERY, false, 1,
+                                             0, NULL)), ==, NVME_SUCCESS);
+
+    qtest_memset(qts, rbuf, 0xff, 4 * FEMU_DATA_SIZE);
+    g_assert_cmphex(FEMU_SC(femu_read_pages(&c, 0, 4, rbuf, list)), ==,
+                    NVME_SUCCESS);
+    qtest_memread(qts, rbuf, got_page, sizeof(got_page));
+    g_assert_cmpmem(got_page, sizeof(got_page), expect_z, sizeof(expect_z));
+
+    /* Untrimmed pages 16..19 keep their written bytes. */
+    qtest_memset(qts, rbuf, 0x00, 4 * FEMU_DATA_SIZE);
+    g_assert_cmphex(FEMU_SC(femu_read_pages(&c, 16, 4, rbuf, list)), ==,
+                    NVME_SUCCESS);
+    qtest_memread(qts, rbuf, got_page, sizeof(got_page));
+    g_assert_cmpmem(got_page, sizeof(got_page), expect_b, sizeof(expect_b));
+
+    /* Format NVM clears remaining pages and mappings cleanly. */
+    g_assert_cmphex(FEMU_SC(femu_format(&c, 1, 0, 0)), ==, NVME_SUCCESS);
+    qtest_memset(qts, rbuf, 0xff, FEMU_DATA_SIZE);
+    g_assert_cmphex(FEMU_SC(femu_rw(&c, NVME_CMD_READ, 16 * 8, rbuf)), ==,
+                    NVME_SUCCESS);
+    qtest_memread(qts, rbuf, got_page, sizeof(got_page));
+    g_assert_cmpmem(got_page, sizeof(got_page), expect_z, sizeof(expect_z));
+
+    femu_ftl_check(qts, &mapped, &lost, &orphans);
+    g_assert_cmpuint(mapped, ==, 0);
+    g_assert_cmpuint(lost, ==, 0);
+    g_assert_cmpuint(orphans, ==, 0);
+
+    femu_queue_free(&c, &c.io);
+    femu_disable(&c);
+    guest_free(alloc, list);
+    guest_free(alloc, rbuf);
+    guest_free(alloc, wbuf_b);
+    guest_free(alloc, wbuf_a);
+
+    /* External HostMemoryBackend lifecycle & durability invariant gates. */
+    dir = g_dir_make_tmp("femu-memdev-XXXXXX", NULL);
+    sh_path = g_build_filename(dir, "shared.img", NULL);
+    pf_path = g_build_filename(dir, "persist.img", NULL);
+    {
+        g_autofree char *zeros = g_malloc0(12 * MiB);
+
+        g_assert_true(g_file_set_contents(sh_path, zeros, 12 * MiB, NULL));
+    }
+
+    qs = qtest_pc_boot(
+        "-machine pc -nodefaults "
+        "-object memory-backend-ram,id=mb0,size=4M "
+        "-object memory-backend-ram,id=mb_small,size=1M "
+        "-object memory-backend-file,id=mb_sh,size=12M,mem-path=%s,share=on",
+        sh_path);
+
+    {
+        g_autofree char *out = qtest_hmp(
+            qs->qts, "device_add femu,id=md0,addr=5,femu_mode=2,devsz_mb=4,"
+            "memdev=mb0");
+        QPCIDevice *pdev;
+        FemuCtrlState mc = { 0 };
+        uint64_t mbuf = guest_alloc(&qs->alloc, FEMU_DATA_SIZE);
+
+        g_assert_cmpstr(out, ==, "");
+        pdev = qpci_device_find(qs->pcibus, QPCI_DEVFN(5, 0));
+        g_assert_nonnull(pdev);
+        femu_enable(&mc, pdev, &qs->alloc);
+        femu_create_io_queues(&mc);
+        qtest_memset(qs->qts, mbuf, 0x33, FEMU_DATA_SIZE);
+        g_assert_cmphex(FEMU_SC(femu_rw(&mc, NVME_CMD_WRITE, 0, mbuf)), ==,
+                        NVME_SUCCESS);
+        qtest_memset(qs->qts, mbuf, 0x00, FEMU_DATA_SIZE);
+        g_assert_cmphex(FEMU_SC(femu_rw(&mc, NVME_CMD_READ, 0, mbuf)), ==,
+                        NVME_SUCCESS);
+        qtest_memread(qs->qts, mbuf, got_page, sizeof(got_page));
+        g_assert_cmpuint(got_page[0], ==, 0x33);
+
+        /* Duplicate attach while md0 owns mb0 must be refused. */
+        {
+            g_autofree char *dup_err = qtest_hmp(
+                qs->qts, "device_add femu,id=md_dup,addr=6,femu_mode=2,"
+                "devsz_mb=4,memdev=mb0");
+
+            g_assert_nonnull(strstr(dup_err, "already in use"));
+        }
+
+        /* Undersized memdev and memdev+backend_reserve=off refusals. */
+        {
+            g_autofree char *sz_err = qtest_hmp(
+                qs->qts, "device_add femu,id=md_sz,addr=6,femu_mode=2,"
+                "devsz_mb=4,memdev=mb_small");
+            g_autofree char *br_err = qtest_hmp(
+                qs->qts, "device_add femu,id=md_br,addr=6,femu_mode=2,"
+                "devsz_mb=4,memdev=mb0,backend_reserve=off");
+
+            g_assert_nonnull(strstr(sz_err, "need at least"));
+            g_assert_nonnull(strstr(br_err, "backend_reserve=off"));
+        }
+
+        /* Shared (MAP_SHARED) memdev refused with volatile/persist modes. */
+        {
+            static const char *const sgeo =
+                "secsz=512,secs_per_pg=8,pgs_per_blk=16,blks_per_pl=40,"
+                "pls_per_lun=1,luns_per_ch=2,nchs=2";
+            g_autofree char *pl_err = qtest_hmp(
+                qs->qts, "device_add femu,id=md_pl,addr=6,femu_mode=1,"
+                "devsz_mb=4,%s,buffer_size=16,memdev=mb_sh,power_loss=on",
+                sgeo);
+            g_autofree char *dd_err = qtest_hmp(
+                qs->qts, "device_add femu,id=md_dd,addr=6,femu_mode=1,"
+                "devsz_mb=4,%s,buffer_size=16,power_loss=on,"
+                "memdev=mb_sh,durable_at_done=on", sgeo);
+            g_autofree char *pf_err = qtest_hmp(
+                qs->qts, "device_add femu,id=md_pf,addr=6,femu_mode=2,"
+                "devsz_mb=4,memdev=mb_sh,persist_file=%s", pf_path);
+
+            g_assert_nonnull(strstr(pl_err, "shared memdev"));
+            g_assert_nonnull(strstr(dd_err, "shared memdev"));
+            g_assert_nonnull(strstr(pf_err, "shared memdev"));
+        }
+
+        femu_queue_free(&mc, &mc.io);
+        femu_disable(&mc);
+        guest_free(&qs->alloc, mbuf);
+        g_free(pdev);
+        qpci_unplug_acpi_device_test(qs->qts, "md0", 5);
+    }
+
+    /* After unplugging md0, mb0 is unmapped and reusable; mb_sh works plain. */
+    {
+        g_autofree char *out1 = qtest_hmp(
+            qs->qts, "device_add femu,id=md1,addr=5,femu_mode=2,devsz_mb=4,"
+            "memdev=mb0");
+        g_autofree char *out2 = qtest_hmp(
+            qs->qts, "device_add femu,id=md2,addr=6,femu_mode=2,devsz_mb=4,"
+            "memdev=mb_sh");
+
+        g_assert_cmpstr(out1, ==, "");
+        g_assert_cmpstr(out2, ==, "");
+        qpci_unplug_acpi_device_test(qs->qts, "md2", 6);
+        qpci_unplug_acpi_device_test(qs->qts, "md1", 5);
+    }
+
+    qtest_pc_shutdown(qs);
+    unlink(pf_path);
+    unlink(sh_path);
+    rmdir(dir);
+}
+
+/*
+ * mapping=coarse-iu,iu_pages=4 with buffer_size=16 and perf_hints=on:
+ *   - Rejects non-power-of-two iu_pages or iu_pages < 2.
+ *   - Scales Identify Namespace NPWG/NPWA/NPDG/NPDA/NOWS to IU granularity.
+ *   - Coalesces 4 buffered 4 KiB sub-IU writes into 1 Physical IU write
+ *     (4 NAND pages, zero RMW inflation) on Flush.
+ *   - Performs partial-IU RMW on FUA sub-IU overwrite (1 host page -> 4 NAND
+ *     pages), preserving sibling sub-pages.
+ *   - Supports Compare, Write Zeroes, Copy, partial/full-IU DSM Deallocate,
+ *     and GC Physical IU relocation with 0 lost and 0 orphan pages.
+ */
+void femu_test_coarse_iu_ops(void *obj, void *data, QGuestAllocator *alloc)
+{
+    QFemu *femu = obj;
+    QTestState *qts = femu->dev.bus->qts;
+    FemuCtrlState c = { 0 };
+    uint64_t buf_a = guest_alloc(alloc, 4 * FEMU_DATA_SIZE);
+    uint64_t buf_b = guest_alloc(alloc, 4 * FEMU_DATA_SIZE);
+    uint64_t rbuf = guest_alloc(alloc, 4 * FEMU_DATA_SIZE);
+    uint64_t idbuf = guest_alloc(alloc, FEMU_DATA_SIZE);
+    uint64_t list = guest_alloc(alloc, FEMU_DATA_SIZE);
+    uint64_t mapped, lost, orphans;
+    uint8_t id_ns[128];
+    uint8_t pg[FEMU_DATA_SIZE];
+    QDict *rsp;
+    QDict *ctr;
+    uint32_t seed = 0x13572468U;
+
+    {
+        g_autofree char *e1 = qtest_hmp(
+            qts, "device_add femu,id=ciu-bad1,addr=6,femu_mode=1,devsz_mb=2,"
+            "mapping=coarse-iu,iu_pages=3");
+        g_autofree char *e2 = qtest_hmp(
+            qts, "device_add femu,id=ciu-bad2,addr=6,femu_mode=1,devsz_mb=2,"
+            "mapping=coarse-iu,iu_pages=1");
+
+        g_assert_nonnull(strstr(e1, "power of two"));
+        g_assert_nonnull(strstr(e2, "power of two"));
+    }
+
+    femu_enable(&c, &femu->dev, alloc);
+    femu_create_io_queues(&c);
+
+    /* 512 B LBAs * 8/page * 4 pages/IU = 32 LBAs -> 0-based hint = 31. */
+    g_assert_cmphex(FEMU_SC(femu_identify(&c, 1, NVME_ID_CNS_NS, 0, idbuf)),
+                    ==, NVME_SUCCESS);
+    qtest_memread(qts, idbuf, id_ns, sizeof(id_ns));
+    g_assert_cmpuint(lduw_le_p(id_ns + 64), ==, 31);
+    g_assert_cmpuint(lduw_le_p(id_ns + 66), ==, 31);
+    g_assert_cmpuint(lduw_le_p(id_ns + 68), ==, 31);
+    g_assert_cmpuint(lduw_le_p(id_ns + 70), ==, 31);
+    g_assert_cmpuint(lduw_le_p(id_ns + 72), >=, 31);
+
+    qtest_memset(qts, buf_a, 0x41, 4 * FEMU_DATA_SIZE);
+    qtest_memset(qts, buf_b, 0x7e, 4 * FEMU_DATA_SIZE);
+
+    /* Write 4 individual 4 KiB sub-pages of IU 0 into the write buffer. */
+    for (uint32_t sub = 0; sub < 4; sub++) {
+        g_assert_cmphex(FEMU_SC(femu_fdp_wb_write(&c, sub, 1, buf_a, list,
+                                                  -1, false)), ==,
+                        NVME_SUCCESS);
+    }
+    g_assert_cmphex(FEMU_SC(femu_fdp_wb_flush(&c)), ==, NVME_SUCCESS);
+
+    ctr = qdict_get_qdict(femu_query_ns(qts, "", &rsp), "counters");
+    g_assert_cmpuint(qdict_get_int(ctr, "host-write-pages"), ==, 4);
+    g_assert_cmpuint(qdict_get_int(ctr, "nand-write-pages"), ==, 4);
+    qobject_unref(rsp);
+
+    /* FUA 1-page overwrite of sub-page 1 triggers 4-page Physical IU RMW. */
+    g_assert_cmphex(FEMU_SC(femu_fdp_wb_write(&c, 1, 1, buf_b, list,
+                                              -1, true)), ==, NVME_SUCCESS);
+    ctr = qdict_get_qdict(femu_query_ns(qts, "", &rsp), "counters");
+    g_assert_cmpuint(qdict_get_int(ctr, "host-write-pages"), ==, 5);
+    g_assert_cmpuint(qdict_get_int(ctr, "nand-write-pages"), ==, 8);
+    qobject_unref(rsp);
+
+    for (uint32_t sub = 0; sub < 4; sub++) {
+        uint8_t want = (sub == 1) ? 0x7e : 0x41;
+
+        qtest_memset(qts, rbuf, 0x00, FEMU_DATA_SIZE);
+        g_assert_cmphex(FEMU_SC(femu_rw(&c, NVME_CMD_READ, sub * 8, rbuf)),
+                        ==, NVME_SUCCESS);
+        qtest_memread(qts, rbuf, pg, sizeof(pg));
+        g_assert_cmpuint(pg[0], ==, want);
+        g_assert_cmpuint(pg[FEMU_DATA_SIZE - 1], ==, want);
+    }
+
+    /* Compare, Write Zeroes on sub-page 2, Copy to IU 2, partial/full TRIM. */
+    g_assert_cmphex(FEMU_SC(femu_rw(&c, NVME_CMD_COMPARE, 8, buf_b)), ==,
+                    NVME_SUCCESS);
+    g_assert_cmphex(FEMU_SC(femu_write_zeroes(&c, 2 * 8, 8)), ==,
+                    NVME_SUCCESS);
+    g_assert_cmphex(FEMU_SC(femu_fdp_wb_flush(&c)), ==, NVME_SUCCESS);
+    qtest_memset(qts, rbuf, 0xff, FEMU_DATA_SIZE);
+    g_assert_cmphex(FEMU_SC(femu_rw(&c, NVME_CMD_READ, 2 * 8, rbuf)), ==,
+                    NVME_SUCCESS);
+    qtest_memread(qts, rbuf, pg, sizeof(pg));
+    g_assert_cmpuint(pg[0], ==, 0x00);
+
+    {
+        uint64_t src_slba = 8;
+        uint16_t src_nlb = 8;
+
+        g_assert_cmphex(FEMU_SC(femu_copy(&c, list, 8 * 8, &src_slba,
+                                          &src_nlb, 1, 1, 0)), ==,
+                        NVME_SUCCESS);
+    }
+    qtest_memset(qts, rbuf, 0x00, FEMU_DATA_SIZE);
+    g_assert_cmphex(FEMU_SC(femu_rw(&c, NVME_CMD_READ, 8 * 8, rbuf)), ==,
+                    NVME_SUCCESS);
+    qtest_memread(qts, rbuf, pg, sizeof(pg));
+    g_assert_cmpuint(pg[0], ==, 0x7e);
+
+    /* Partial trim of sub-page 3 keeps sub-page 1 mapped; full trim frees. */
+    g_assert_cmphex(FEMU_SC(femu_dealloc_pages(&c, 3, 1, list)), ==,
+                    NVME_SUCCESS);
+    femu_ftl_check(qts, &mapped, &lost, &orphans);
+    g_assert_cmpuint(lost, ==, 0);
+    g_assert_cmpuint(orphans, ==, 0);
+    g_assert_cmphex(FEMU_SC(femu_dealloc_pages(&c, 0, 4, list)), ==,
+                    NVME_SUCCESS);
+
+    /* Churn across the 512-page logical space to force GC IU cleaning. */
+    for (int i = 0; i < 640; i++) {
+        uint32_t npg = (i % 3 == 0) ? 4 : 1;
+        uint32_t base;
+
+        seed = seed * 1103515245U + 12345U;
+        base = ((seed >> 8) % (512 - npg));
+        if (npg == 4) {
+            base &= ~3U;
+        }
+        g_assert_cmphex(FEMU_SC(femu_write_pages(&c, base, npg,
+                                                 (i & 1) ? buf_b : buf_a,
+                                                 list)), ==, NVME_SUCCESS);
+    }
+    g_assert_cmphex(FEMU_SC(femu_fdp_wb_flush(&c)), ==, NVME_SUCCESS);
+
+    ctr = qdict_get_qdict(femu_query_ns(qts, "", &rsp), "counters");
+    g_assert_cmpuint(qdict_get_int(ctr, "gc-write-pages"), >, 0);
+    qobject_unref(rsp);
+
+    femu_ftl_check(qts, &mapped, &lost, &orphans);
+    g_assert_cmpuint(lost, ==, 0);
+    g_assert_cmpuint(orphans, ==, 0);
+
+    femu_queue_free(&c, &c.io);
+    femu_disable(&c);
+    guest_free(alloc, list);
+    guest_free(alloc, idbuf);
+    guest_free(alloc, rbuf);
+    guest_free(alloc, buf_b);
+    guest_free(alloc, buf_a);
+}
+
+static char *femu_get_ftl_prop_str(QTestState *qts, const char *id,
+                                   const char *prop)
+{
+    g_autofree char *path = g_strdup_printf("/machine/peripheral/%s", id);
+    QDict *rsp = qtest_qmp(qts, "{'execute':'qom-get','arguments':{"
+                           "'path':%s,'property':%s}}", path, prop);
+    char *val;
+
+    g_assert_true(qdict_haskey(rsp, "return"));
+    val = g_strdup(qdict_get_str(rsp, "return"));
+    qobject_unref(rsp);
+    return val;
+}
+
+static uint32_t femu_persist_ftl_schema_on_disk(const char *path,
+                                                uint32_t *outer_flags,
+                                                gsize *file_len)
+{
+    g_autofree char *raw = NULL;
+    gsize len = 0;
+
+    g_assert_true(g_file_get_contents(path, &raw, &len, NULL));
+    g_assert_cmpuint(len, >=, 64);
+    g_assert_cmpmem(raw, 8, "FEMUDATA", 8);
+    if (outer_flags) {
+        *outer_flags = ldl_le_p(raw + 28);
+    }
+    if (file_len) {
+        *file_len = len;
+    }
+    for (gsize i = 0; i + 16 <= len; i++) {
+        if (!memcmp(raw + i, "FEMUFTL1", 8)) {
+            return ldl_le_p(raw + i + 8);
+        }
+    }
+    g_assert_not_reached();
+}
+
+/*
+ * IMPLICIT_SEQ leaf sentinel + Schema 3 (PERSIST_F_SPARSE) checkpointing:
+ *   - On a 512 MiB namespace (1 MiB L2P >= SSD_LAZY_MIN, 16 leaves of 64 KiB),
+ *     precon_fill_pct=50,precon_pattern=seq produces bit-identical x-ftl-state
+ *     with sparse_maps=on (8 IMPLICIT_SEQ leaves) and sparse_maps=off.
+ *   - Overwriting and trimming pages inside an IMPLICIT_SEQ leaf materializes
+ *     only that leaf while preserving 0 lost and 0 orphan pages.
+ *   - Schema 3 + PERSIST_F_SPARSE (0x40) saves the 512 MiB preconditioned
+ *     drive in < 512 KiB on disk and round-trips both sparse_maps=on
+ *     (IMPLICIT_SEQ + mutations) and mapping=coarse-iu,iu_pages=4 checkpoints
+ *     with exact x-ftl-state, x-ftl-check, and byte payloads, while rejecting
+ *     mismatched iu_pages on restore.
+ */
+void femu_test_sparse_persist_and_implicit_seq(void *obj, void *data,
+                                               QGuestAllocator *alloc)
+{
+    static const char *const big_geo =
+        "devsz_mb=512,backend_reserve=off,femu_mode=1,secsz=512,"
+        "secs_per_pg=8,pgs_per_blk=256,blks_per_pl=160,pls_per_lun=1,"
+        "luns_per_ch=2,nchs=2";
+    static const char *const ciu_geo =
+        "devsz_mb=4,backend_reserve=off,femu_mode=1,secsz=512,"
+        "secs_per_pg=8,pgs_per_blk=16,blks_per_pl=40,pls_per_lun=2,"
+        "luns_per_ch=2,nchs=2";
+    g_autofree char *dir = g_dir_make_tmp("femu-spersist-XXXXXX", NULL);
+    g_autofree char *f_sp = g_build_filename(dir, "sparse.img", NULL);
+    g_autofree char *f_ciu = g_build_filename(dir, "coarse.img", NULL);
+    g_autofree char *st_dense = NULL;
+    g_autofree char *st_sparse = NULL;
+    g_autofree char *st_saved = NULL;
+    uint8_t pg[FEMU_DATA_SIZE];
+    uint32_t flags = 0;
+    gsize ckpt_len = 0;
+
+    /* 1. IMPLICIT_SEQ vs dense sequential preconditioning state equivalence. */
+    {
+        QOSState *qs = qtest_pc_boot(
+            "-machine pc -nodefaults "
+            "-device femu,id=dense,addr=5,%s,precon_fill_pct=50,"
+            "precon_pattern=seq,sparse_maps=off "
+            "-device femu,id=sp,addr=6,%s,precon_fill_pct=50,"
+            "precon_pattern=seq,sparse_maps=on,persist_ftl=on,"
+            "persist_file=%s", big_geo, big_geo, f_sp);
+        QPCIDevice *pdev = qpci_device_find(qs->pcibus, QPCI_DEVFN(6, 0));
+        FemuCtrlState c = { 0 };
+        uint64_t buf = guest_alloc(&qs->alloc, FEMU_DATA_SIZE);
+        uint64_t list = guest_alloc(&qs->alloc, FEMU_DATA_SIZE);
+        g_autofree char *chk = NULL;
+        uint64_t mapped, lost, orphans;
+
+        st_dense = femu_get_ftl_prop_str(qs->qts, "dense", "x-ftl-state");
+        st_sparse = femu_get_ftl_prop_str(qs->qts, "sp", "x-ftl-state");
+        g_assert_cmpstr(st_sparse, ==, st_dense);
+
+        /* Mutate leaf 0 & leaf 1 while keeping leaves 2..7 IMPLICIT_SEQ. */
+        femu_enable(&c, pdev, &qs->alloc);
+        femu_create_io_queues(&c);
+        qtest_memset(qs->qts, buf, 0x6d, FEMU_DATA_SIZE);
+        g_assert_cmphex(FEMU_SC(femu_rw(&c, NVME_CMD_WRITE, 0, buf)), ==,
+                        NVME_SUCCESS);
+        qtest_memset(qs->qts, buf, 0x92, FEMU_DATA_SIZE);
+        g_assert_cmphex(FEMU_SC(femu_rw(&c, NVME_CMD_WRITE, 9000 * 8, buf)),
+                        ==, NVME_SUCCESS);
+        g_assert_cmphex(FEMU_SC(femu_dealloc_pages(&c, 10, 1, list)), ==,
+                        NVME_SUCCESS);
+
+        chk = femu_get_ftl_prop_str(qs->qts, "sp", "x-ftl-check");
+        g_assert_cmpint(sscanf(chk, "%" SCNu64 " %" SCNu64 " %" SCNu64,
+                               &mapped, &lost, &orphans), ==, 3);
+        g_assert_cmpuint(mapped, ==, 65535);
+        g_assert_cmpuint(lost, ==, 0);
+        g_assert_cmpuint(orphans, ==, 0);
+        st_saved = femu_get_ftl_prop_str(qs->qts, "sp", "x-ftl-state");
+
+        femu_disable(&c);
+        femu_queue_free(&c, &c.io);
+        qtest_qmp_send(qs->qts, "{'execute':'quit'}");
+        qtest_set_expected_status(qs->qts, 0);
+        qtest_wait_qemu(qs->qts);
+        guest_free(&qs->alloc, list);
+        guest_free(&qs->alloc, buf);
+        g_free(pdev);
+        qtest_pc_shutdown(qs);
+    }
+
+    g_assert_cmpuint(femu_persist_ftl_schema_on_disk(f_sp, &flags, &ckpt_len),
+                     ==, 3);
+    g_assert_cmphex(flags & 0x40U, ==, 0x40U);
+    g_assert_cmpuint(ckpt_len, <, 512 * KiB);
+
+    /* Restore Schema 3 sparse checkpoint and verify exact FTL + byte state. */
+    {
+        QOSState *qs = qtest_pc_boot(
+            "-machine pc -nodefaults -device femu,id=sp2,addr=5,%s,"
+            "sparse_maps=on,persist_ftl=on,persist_file=%s", big_geo, f_sp);
+        QPCIDevice *pdev = qpci_device_find(qs->pcibus, QPCI_DEVFN(5, 0));
+        FemuCtrlState c = { 0 };
+        uint64_t rbuf = guest_alloc(&qs->alloc, FEMU_DATA_SIZE);
+        g_autofree char *st_restored =
+            femu_get_ftl_prop_str(qs->qts, "sp2", "x-ftl-state");
+        g_autofree char *chk =
+            femu_get_ftl_prop_str(qs->qts, "sp2", "x-ftl-check");
+        uint64_t mapped, lost, orphans;
+
+        g_assert_cmpstr(st_restored, ==, st_saved);
+        g_assert_cmpint(sscanf(chk, "%" SCNu64 " %" SCNu64 " %" SCNu64,
+                               &mapped, &lost, &orphans), ==, 3);
+        g_assert_cmpuint(mapped, ==, 65535);
+        g_assert_cmpuint(lost, ==, 0);
+        g_assert_cmpuint(orphans, ==, 0);
+
+        femu_enable(&c, pdev, &qs->alloc);
+        femu_create_io_queues(&c);
+        g_assert_cmphex(FEMU_SC(femu_rw(&c, NVME_CMD_READ, 0, rbuf)), ==,
+                        NVME_SUCCESS);
+        qtest_memread(qs->qts, rbuf, pg, sizeof(pg));
+        g_assert_cmpuint(pg[0], ==, 0x6d);
+
+        g_assert_cmphex(FEMU_SC(femu_rw(&c, NVME_CMD_READ, 9000 * 8, rbuf)),
+                        ==, NVME_SUCCESS);
+        qtest_memread(qs->qts, rbuf, pg, sizeof(pg));
+        g_assert_cmpuint(pg[0], ==, 0x92);
+
+        qtest_memset(qs->qts, rbuf, 0xff, FEMU_DATA_SIZE);
+        g_assert_cmphex(FEMU_SC(femu_rw(&c, NVME_CMD_READ, 10 * 8, rbuf)), ==,
+                        NVME_SUCCESS);
+        qtest_memread(qs->qts, rbuf, pg, sizeof(pg));
+        g_assert_cmpuint(pg[0], ==, 0x00);
+
+        femu_disable(&c);
+        femu_queue_free(&c, &c.io);
+        guest_free(&qs->alloc, rbuf);
+        g_free(pdev);
+        qtest_pc_shutdown(qs);
+    }
+
+    /* 2. Schema 3 save & restore for mapping=coarse-iu,iu_pages=4. */
+    {
+        QOSState *qs = qtest_pc_boot(
+            "-machine pc -nodefaults -device femu,id=ciu1,addr=5,%s,"
+            "mapping=coarse-iu,iu_pages=4,sparse_maps=on,persist_ftl=on,"
+            "persist_file=%s", ciu_geo, f_ciu);
+        QPCIDevice *pdev = qpci_device_find(qs->pcibus, QPCI_DEVFN(5, 0));
+        FemuCtrlState c = { 0 };
+        uint64_t wbuf = guest_alloc(&qs->alloc, 4 * FEMU_DATA_SIZE);
+        uint64_t list = guest_alloc(&qs->alloc, FEMU_DATA_SIZE);
+
+        femu_enable(&c, pdev, &qs->alloc);
+        femu_create_io_queues(&c);
+        qtest_memset(qs->qts, wbuf, 0xc3, 4 * FEMU_DATA_SIZE);
+        g_assert_cmphex(FEMU_SC(femu_write_pages(&c, 0, 4, wbuf, list)), ==,
+                        NVME_SUCCESS);
+        qtest_memset(qs->qts, wbuf, 0x3c, FEMU_DATA_SIZE);
+        g_assert_cmphex(FEMU_SC(femu_write_pages(&c, 5, 1, wbuf, list)), ==,
+                        NVME_SUCCESS);
+        g_assert_cmphex(FEMU_SC(femu_dealloc_pages(&c, 2, 1, list)), ==,
+                        NVME_SUCCESS);
+
+        femu_disable(&c);
+        femu_queue_free(&c, &c.io);
+        qtest_qmp_send(qs->qts, "{'execute':'quit'}");
+        qtest_set_expected_status(qs->qts, 0);
+        qtest_wait_qemu(qs->qts);
+        guest_free(&qs->alloc, list);
+        guest_free(&qs->alloc, wbuf);
+        g_free(pdev);
+        qtest_pc_shutdown(qs);
+    }
+
+    g_assert_cmpuint(femu_persist_ftl_schema_on_disk(f_ciu, &flags, NULL),
+                     ==, 3);
+    g_assert_cmphex(flags & 0x40U, ==, 0x40U);
+
+    {
+        QOSState *qs = qtest_pc_boot("-machine pc -nodefaults");
+        g_autofree char *bad = qtest_hmp(
+            qs->qts, "device_add femu,id=ciu_bad,addr=5,%s,mapping=coarse-iu,"
+            "iu_pages=8,sparse_maps=on,persist_ftl=on,persist_file=%s",
+            ciu_geo, f_ciu);
+        g_autofree char *ok = NULL;
+        QPCIDevice *pdev;
+        FemuCtrlState c = { 0 };
+        uint64_t rbuf = guest_alloc(&qs->alloc, FEMU_DATA_SIZE);
+        g_autofree char *chk = NULL;
+        uint64_t mapped, lost, orphans;
+
+        g_assert_nonnull(strstr(bad, "other FTL properties"));
+
+        ok = qtest_hmp(
+            qs->qts, "device_add femu,id=ciu2,addr=5,%s,mapping=coarse-iu,"
+            "iu_pages=4,sparse_maps=on,persist_ftl=on,persist_file=%s",
+            ciu_geo, f_ciu);
+        g_assert_cmpstr(ok, ==, "");
+
+        chk = femu_get_ftl_prop_str(qs->qts, "ciu2", "x-ftl-check");
+        g_assert_cmpint(sscanf(chk, "%" SCNu64 " %" SCNu64 " %" SCNu64,
+                               &mapped, &lost, &orphans), ==, 3);
+        g_assert_cmpuint(mapped, ==, 4);
+        g_assert_cmpuint(lost, ==, 0);
+        g_assert_cmpuint(orphans, ==, 0);
+
+        pdev = qpci_device_find(qs->pcibus, QPCI_DEVFN(5, 0));
+        g_assert_nonnull(pdev);
+        femu_enable(&c, pdev, &qs->alloc);
+        femu_create_io_queues(&c);
+
+        g_assert_cmphex(FEMU_SC(femu_rw(&c, NVME_CMD_READ, 0, rbuf)), ==,
+                        NVME_SUCCESS);
+        qtest_memread(qs->qts, rbuf, pg, sizeof(pg));
+        g_assert_cmpuint(pg[0], ==, 0xc3);
+
+        qtest_memset(qs->qts, rbuf, 0xff, FEMU_DATA_SIZE);
+        g_assert_cmphex(FEMU_SC(femu_rw(&c, NVME_CMD_READ, 2 * 8, rbuf)), ==,
+                        NVME_SUCCESS);
+        qtest_memread(qs->qts, rbuf, pg, sizeof(pg));
+        g_assert_cmpuint(pg[0], ==, 0x00);
+
+        g_assert_cmphex(FEMU_SC(femu_rw(&c, NVME_CMD_READ, 5 * 8, rbuf)), ==,
+                        NVME_SUCCESS);
+        qtest_memread(qs->qts, rbuf, pg, sizeof(pg));
+        g_assert_cmpuint(pg[0], ==, 0x3c);
+
+        femu_disable(&c);
+        femu_queue_free(&c, &c.io);
+        guest_free(&qs->alloc, rbuf);
+        g_free(pdev);
+        qtest_pc_shutdown(qs);
+    }
+
+    unlink(f_ciu);
+    unlink(f_sp);
+    rmdir(dir);
+}

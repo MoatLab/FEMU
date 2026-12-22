@@ -367,8 +367,7 @@ void *ssd_alloc_lazy(struct ssd *ssd, FemuMemCat cat, uint64_t nmemb,
     if (ssd_alloc_refused(ssd, what, bytes) || !ssd_take(ssd, bytes, what)) {
         return NULL;
     }
-    p = mmap(NULL, bytes, PROT_READ | PROT_WRITE,
-             MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    p = femu_mmap_anon(bytes, true);
     if (p != MAP_FAILED && ssd_ctrl(ssd) && ssd_ctrl(ssd)->numa_local_memory &&
         !backend_bind_node(p, bytes, ssd_ctrl(ssd)->io_numa_node)) {
         munmap(p, bytes);
@@ -498,7 +497,7 @@ static const char *ssd_wait_unsupported(struct ssd *ssd, FemuCtrl *n,
     if (ssd->tier) {
         return "tier_mode";
     }
-    if (spp->iu_pages > 1) {
+    if (spp->iu_pages > 1 && !ssd_is_coarse_iu(ssd)) {
         return "iu_pages";
     }
     return NULL;
@@ -732,6 +731,7 @@ bool ssd_init(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
         return false;
     }
 
+    ssd->mapping = femu_mapping_scheme_lookup(n->bb_params.mapping_scheme);
     /*
      * A key-value namespace maps keys to values itself and never reads the
      * block L2P: 8 bytes per physical page it would not use.
@@ -759,7 +759,6 @@ bool ssd_init(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
         ftl_tier_take_lines(ssd);
     }
 
-    ssd->mapping = femu_mapping_scheme_lookup(n->bb_params.mapping_scheme);
     /* schemes that keep private state allocate it here; page/dftl keep it NULL */
     ssd->map_priv = NULL;
     if (ssd->mapping->init && !ssd->mapping->init(ssd)) {
@@ -851,6 +850,9 @@ bool ssd_init(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
     } else {
         /* non-FDP: use single write pointer */
         ssd_init_write_pointer(ssd);
+        if (ssd_is_coarse_iu(ssd)) {
+            ssd_coarse_init_wp(ssd);
+        }
     }
     /* no FTL thread runs this FTL yet: the first copy is the empty one */
     ssd_stats_publish(ssd);
@@ -1038,7 +1040,7 @@ char *ssd_probe_lpn(struct ssd *ssd, uint64_t lpn)
     if (lpn >= ssd->sp.tt_pgs) {
         return g_strdup("range");
     }
-    ppa = get_maptbl_ent(ssd, lpn);
+    ppa = ssd->mapping->translate(ssd, lpn);
     if (!mapped_ppa(&ppa)) {
         return g_strdup("unmapped");
     }
@@ -1062,8 +1064,19 @@ void ssd_check_mapping(struct ssd *ssd, uint64_t *mapped, uint64_t *lost,
     uint64_t lpn;
     struct ppa ppa;
 
+    if (ssd_is_coarse_iu(ssd)) {
+        ssd_coarse_check_mapping(ssd, mapped, lost, orphans, tp_pages,
+                                 tp_bad);
+        return;
+    }
+
     *mapped = *lost = *orphans = 0;
     for (lpn = 0; lpn < spp->tt_pgs; lpn++) {
+        if (ssd->map_live && (lpn % SSD_LEAF_ENTRIES) == 0 &&
+            !ssd->map_live[lpn / SSD_LEAF_ENTRIES]) {
+            lpn += SSD_LEAF_ENTRIES - 1;
+            continue;
+        }
         ppa = get_maptbl_ent(ssd, lpn);
         if (!mapped_ppa(&ppa)) {
             continue;
@@ -1086,7 +1099,13 @@ void ssd_check_mapping(struct ssd *ssd, uint64_t *mapped, uint64_t *lost,
             for (int pl = 0; pl < spp->pls_per_lun; pl++) {
                 ppa.g.pl = pl;
                 for (int blk = 0; blk < spp->blks_per_pl; blk++) {
+                    struct nand_block *bptr;
+
                     ppa.g.blk = blk;
+                    bptr = get_blk(ssd, &ppa);
+                    if (!bptr->vpc && !bptr->wp) {
+                        continue;
+                    }
                     for (int pg = 0; pg < spp->pgs_per_blk; pg++) {
                         ppa.g.pg = pg;
                         if (get_pg(ssd, &ppa)->status != PG_VALID) {

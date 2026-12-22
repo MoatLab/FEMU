@@ -537,7 +537,13 @@ uint64_t tp_check(struct ssd *ssd, uint64_t *tp_pages)
             for (int pl = 0; pl < spp->pls_per_lun; pl++) {
                 ppa.g.pl = pl;
                 for (int blk = 0; blk < spp->blks_per_pl; blk++) {
+                    struct nand_block *bptr;
+
                     ppa.g.blk = blk;
+                    bptr = get_blk(ssd, &ppa);
+                    if (!bptr->vpc && !bptr->wp) {
+                        continue;
+                    }
                     for (int pg = 0; pg < spp->pgs_per_blk; pg++) {
                         uint64_t owner;
                         bool tp_line;

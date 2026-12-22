@@ -7,11 +7,60 @@
  */
 
 #include "qemu/osdep.h"
+#if defined(CONFIG_LINUX) || defined(FEMU_UNIT_STANDALONE)
+#include <sys/mman.h>
+#endif
 #include "ftl.h"
 #include "ftl-internal.h"
 
 #define FTL_ENG_CKPT_MAGIC 0x46454d5542424350ULL /* "FEMUBBCP" */
 #define FTL_ENG_CKPT_VER   1U
+
+static void *eng_alloc_lazy(uint64_t nmemb, size_t size)
+{
+    uint64_t bytes;
+
+    if (size && nmemb > SIZE_MAX / size) {
+        return NULL;
+    }
+    bytes = nmemb * size;
+    if (bytes < SSD_LAZY_MIN) {
+        return calloc((size_t)(bytes ? nmemb : 1), size ? size : 1);
+    }
+#if defined(CONFIG_LINUX) || defined(FEMU_UNIT_STANDALONE)
+    {
+        int flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE;
+        void *p = mmap(NULL, (size_t)bytes, PROT_READ | PROT_WRITE, flags,
+                       -1, 0);
+
+#if UINTPTR_MAX == UINT64_MAX
+        if (p == MAP_FAILED && bytes >= (1ULL << 40)) {
+            p = mmap((void *)(1ULL << 48), (size_t)bytes,
+                     PROT_READ | PROT_WRITE, flags, -1, 0);
+        }
+#endif
+        return p == MAP_FAILED ? NULL : p;
+    }
+#else
+    return calloc((size_t)nmemb, size);
+#endif
+}
+
+static void eng_free_lazy(void *p, uint64_t nmemb, size_t size)
+{
+    uint64_t bytes = nmemb * size;
+
+    if (!p) {
+        return;
+    }
+#if defined(CONFIG_LINUX) || defined(FEMU_UNIT_STANDALONE)
+    if (bytes >= SSD_LAZY_MIN) {
+        munmap(p, (size_t)bytes);
+        return;
+    }
+#endif
+    free(p);
+}
 
 static uint64_t *eng_ch_avail(void *opaque, uint32_t ch)
 {
@@ -1082,9 +1131,10 @@ FemuBlockEngine *ftl_engine_create(const FemuBlockConfig *cfg, char **err_out)
     }
 
     ssd->ch = calloc((size_t)spp->nchs, sizeof(struct ssd_channel));
-    ssd->pg_states = calloc((size_t)spp->tt_pgs, sizeof(struct nand_page));
-    ssd->maptbl = calloc((size_t)spp->tt_pgs, sizeof(struct ppa));
-    ssd->rmap = calloc((size_t)spp->tt_pgs, sizeof(uint64_t));
+    ssd->pg_states = eng_alloc_lazy((uint64_t)spp->tt_pgs,
+                                    sizeof(struct nand_page));
+    ssd->maptbl = eng_alloc_lazy((uint64_t)spp->tt_pgs, sizeof(struct ppa));
+    ssd->rmap = eng_alloc_lazy((uint64_t)spp->tt_pgs, sizeof(uint64_t));
     if (!ssd->ch || !ssd->pg_states || !ssd->maptbl || !ssd->rmap) {
         if (err_out) {
             *err_out = strdup("out of memory allocating FTL tables");
@@ -1192,7 +1242,7 @@ FemuBlockEngine *ftl_engine_create(const FemuBlockConfig *cfg, char **err_out)
     }
 
     if (c->payload_mode == FEMU_PAYLOAD_BYTES) {
-        ssd->payload_space = calloc(1, ssd->ns_size_bytes);
+        ssd->payload_space = eng_alloc_lazy(ssd->ns_size_bytes, 1);
         if (!ssd->payload_space) {
             if (err_out) {
                 *err_out = strdup("cannot allocate payload byte store");
@@ -1260,11 +1310,12 @@ void ftl_engine_destroy(FemuBlockEngine *eng)
         }
         free(ssd->ch);
     }
-    free(ssd->pg_states);
-    free(ssd->maptbl);
-    free(ssd->rmap);
+    eng_free_lazy(ssd->pg_states, (uint64_t)ssd->sp.tt_pgs,
+                  sizeof(struct nand_page));
+    eng_free_lazy(ssd->maptbl, (uint64_t)ssd->sp.tt_pgs, sizeof(struct ppa));
+    eng_free_lazy(ssd->rmap, (uint64_t)ssd->sp.tt_pgs, sizeof(uint64_t));
     if (ssd->payload_owned) {
-        free(ssd->payload_space);
+        eng_free_lazy(ssd->payload_space, ssd->ns_size_bytes, 1);
     }
     femu_dep_ring_free(&ssd->model_dep_ring);
     free(ssd->ssdname);

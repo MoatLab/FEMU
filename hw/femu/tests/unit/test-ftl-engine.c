@@ -420,6 +420,80 @@ static void test_zns_engine(void)
     zftl_engine_destroy(zeng);
 }
 
+static void test_bbssd_large_sparse_metadata_only(void)
+{
+#if UINTPTR_MAX > 0xffffffffU
+    FemuBlockConfig cfg;
+    FemuBlockEngine *eng;
+    FtlEngineStats st;
+    static const uint64_t probe_lpns[] = {
+        0ULL,
+        4095ULL,
+        (1ULL << 20),
+        (1ULL << 26) + 137ULL,
+        (268435456ULL - 1ULL),
+    };
+
+    femu_block_config_default(&cfg);
+    /* 1 TiB logical capacity, 1.25 TiB raw NAND: lazy MAP_NORESERVE tables. */
+    cfg.devsz_mb = 1048576ULL;
+    cfg.nchs = 8;
+    cfg.luns_per_ch = 8;
+    cfg.pls_per_lun = 2;
+    cfg.pgs_per_blk = 4096;
+    cfg.blks_per_pl = 640;
+    cfg.payload_mode = FEMU_PAYLOAD_METADATA_ONLY;
+    cfg.sparse_maps = true;
+
+    eng = ftl_engine_create(&cfg, NULL);
+    g_assert_nonnull(eng);
+
+    for (size_t i = 0; i < G_N_ELEMENTS(probe_lpns); i++) {
+        FemuIssue iss = {
+            .id = i + 1,
+            .arrival_ns = (i + 1) * 100000ULL,
+            .sequence = i + 1,
+        };
+        FtlIo wio = {
+            .op = FTL_OP_WRITE,
+            .nsid = 1,
+            .slba = probe_lpns[i] * 8ULL,
+            .nlb = 8,
+        };
+        FtlIo rio = {
+            .op = FTL_OP_READ,
+            .nsid = 1,
+            .slba = probe_lpns[i] * 8ULL,
+            .nlb = 8,
+        };
+        FtlResult wr = ftl_submit(eng, &iss, &wio);
+        FtlResult rr;
+
+        g_assert_cmpuint(wr.status, ==, FEMU_MODEL_OK);
+        iss.id += 100;
+        iss.arrival_ns += 500000ULL;
+        rr = ftl_submit(eng, &iss, &rio);
+        g_assert_cmpuint(rr.status, ==, FEMU_MODEL_OK);
+        g_assert_cmpuint(rr.latency_ns, >=, (uint64_t)cfg.pg_rd_lat);
+    }
+
+    {
+        FemuIssue iss = { .id = 500, .arrival_ns = 10000000ULL };
+        FtlDiscardRange dr = {
+            .slba = probe_lpns[2] * 8ULL,
+            .nlb = 8,
+        };
+
+        g_assert_cmpuint(ftl_discard(eng, &iss, 1, &dr, 1).status, ==,
+                         FEMU_MODEL_OK);
+    }
+
+    ftl_engine_stats(eng, &st);
+    g_assert_cmpuint(st.host_write_pages, ==, G_N_ELEMENTS(probe_lpns));
+    ftl_engine_destroy(eng);
+#endif
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -433,5 +507,7 @@ int main(int argc, char **argv)
                     test_fdp_multi_ruh_isolation);
     g_test_add_func("/femu/ftl-engine/zns-write-append-reset",
                     test_zns_engine);
+    g_test_add_func("/femu/ftl-engine/large-sparse-metadata-only",
+                    test_bbssd_large_sparse_metadata_only);
     return g_test_run();
 }

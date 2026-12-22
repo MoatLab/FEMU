@@ -1742,6 +1742,11 @@ void femu_test_oc_generic_refused(void *obj, void *data,
                                   QGuestAllocator *alloc);
 void femu_test_pcie_fabric_uplink(void *obj, void *data,
                                   QGuestAllocator *alloc);
+void femu_test_memdev_and_reserve(void *obj, void *data,
+                                  QGuestAllocator *alloc);
+void femu_test_coarse_iu_ops(void *obj, void *data, QGuestAllocator *alloc);
+void femu_test_sparse_persist_and_implicit_seq(void *obj, void *data,
+                                               QGuestAllocator *alloc);
 
 /* femu-test-kv.c */
 void femu_test_kv_namespaces_are_separate(void *obj, void *data,

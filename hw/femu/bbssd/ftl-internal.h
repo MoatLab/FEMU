@@ -373,7 +373,63 @@ QEMU_BUILD_BUG_ON(UNMAPPED_PPA != ~0ULL || INVALID_LPN != ~0ULL);
 #define SSD_LEAF_BYTES 65536
 #define SSD_MAP_CHUNK_ENTRIES (4096 / sizeof(uint64_t))
 #define SSD_LEAF_ENTRIES (SSD_LEAF_BYTES / sizeof(uint64_t))
+#define SSD_LEAF_IMPLICIT_SEQ 0xffffU
 QEMU_BUILD_BUG_ON(sizeof(struct ppa) != sizeof(uint64_t));
+QEMU_BUILD_BUG_ON(SSD_LEAF_ENTRIES >= SSD_LEAF_IMPLICIT_SEQ);
+
+static inline struct ppa ssd_implicit_seq_ppa_raw(const struct ssd *ssd,
+                                                  uint64_t lpn)
+{
+    const struct ssdparams *spp = &ssd->sp;
+    struct ppa ppa = { .ppa = 0 };
+    uint64_t blk = lpn / (uint64_t)spp->pgs_per_line;
+    uint64_t rem = lpn % (uint64_t)spp->pgs_per_line;
+
+    ppa.g.blk = blk;
+    if (spp->plane_first) {
+        uint64_t pl_ch = (uint64_t)spp->pls_per_lun * spp->nchs;
+
+        ppa.g.pl = rem % (uint64_t)spp->pls_per_lun;
+        ppa.g.ch = (rem / (uint64_t)spp->pls_per_lun) % (uint64_t)spp->nchs;
+        ppa.g.lun = (rem / pl_ch) % (uint64_t)spp->luns_per_ch;
+        ppa.g.pg = rem / (uint64_t)spp->tt_pls;
+    } else {
+        ppa.g.ch = rem % (uint64_t)spp->nchs;
+        ppa.g.lun = (rem / (uint64_t)spp->nchs) % (uint64_t)spp->luns_per_ch;
+        ppa.g.pl = (rem / (uint64_t)spp->tt_luns) % (uint64_t)spp->pls_per_lun;
+        ppa.g.pg = rem / (uint64_t)spp->tt_pls;
+    }
+    return ppa;
+}
+
+static inline struct ppa ssd_implicit_seq_ppa(const struct ssd *ssd,
+                                              uint64_t lpn)
+{
+    if (lpn >= ssd->seq_fill_lpns) {
+        return (struct ppa) { .ppa = UNMAPPED_PPA };
+    }
+    return ssd_implicit_seq_ppa_raw(ssd, lpn);
+}
+
+static inline uint64_t ssd_implicit_seq_lpn(const struct ssd *ssd,
+                                            const struct ppa *ppa)
+{
+    const struct ssdparams *spp = &ssd->sp;
+    uint64_t rem;
+    uint64_t lpn;
+
+    if (spp->plane_first) {
+        rem = (((uint64_t)ppa->g.pg * spp->luns_per_ch + ppa->g.lun) *
+               spp->nchs + ppa->g.ch) * spp->pls_per_lun + ppa->g.pl;
+    } else {
+        rem = (((uint64_t)ppa->g.pg * spp->pls_per_lun + ppa->g.pl) *
+               spp->luns_per_ch + ppa->g.lun) * spp->nchs + ppa->g.ch;
+    }
+    lpn = (uint64_t)ppa->g.blk * spp->pgs_per_line + rem;
+    return lpn < ssd->seq_fill_lpns ? lpn : INVALID_LPN;
+}
+
+void ssd_materialize_leaf(struct ssd *ssd, bool reverse, uint64_t leaf);
 
 /* The FTL owns both directories. Empty entries are represented by zero. */
 static inline void ssd_map_store(struct ssd *ssd, bool reverse, uint64_t idx,
@@ -390,6 +446,9 @@ static inline void ssd_map_store(struct ssd *ssd, bool reverse, uint64_t idx,
         uint64_t leaf = idx / SSD_LEAF_ENTRIES;
         uint16_t *live = ssd->map_live + (reverse ? ssd->map_leaves : 0);
 
+        if (unlikely(live[leaf] == SSD_LEAF_IMPLICIT_SEQ)) {
+            ssd_materialize_leaf(ssd, reverse, leaf);
+        }
         if (!*slot && !value) {
             return;
         }
@@ -414,9 +473,17 @@ static inline void ssd_map_store(struct ssd *ssd, bool reverse, uint64_t idx,
 
 static inline struct ppa get_maptbl_ent(struct ssd *ssd, uint64_t lpn)
 {
-    struct ppa ppa = { .ppa = ~ssd->maptbl[lpn].ppa };
+    if (unlikely(ssd->map_live)) {
+        uint16_t st = ssd->map_live[lpn / SSD_LEAF_ENTRIES];
 
-    return ppa;
+        if (!st) {
+            return (struct ppa) { .ppa = UNMAPPED_PPA };
+        }
+        if (unlikely(st == SSD_LEAF_IMPLICIT_SEQ)) {
+            return ssd_implicit_seq_ppa(ssd, lpn);
+        }
+    }
+    return (struct ppa) { .ppa = ~ssd->maptbl[lpn].ppa };
 }
 
 static inline void set_maptbl_ent(struct ssd *ssd, uint64_t lpn, struct ppa *ppa)
@@ -485,6 +552,17 @@ static inline uint64_t get_rmap_ent(struct ssd *ssd, struct ppa *ppa)
 {
     uint64_t pgidx = ppa2pgidx(ssd, ppa);
 
+    if (unlikely(ssd->map_live)) {
+        uint16_t st = ssd->map_live[ssd->map_leaves +
+                                    pgidx / SSD_LEAF_ENTRIES];
+
+        if (!st) {
+            return INVALID_LPN;
+        }
+        if (unlikely(st == SSD_LEAF_IMPLICIT_SEQ)) {
+            return ssd_implicit_seq_lpn(ssd, ppa);
+        }
+    }
     return ~ssd->rmap[pgidx];
 }
 
@@ -667,9 +745,35 @@ void ssd_pace_tick(struct ssd *ssd);
 const struct femu_ftl_policy_ops *femu_ftl_policy_lookup(const char *name);
 uint64_t ftl_gc_rand(struct ssd *ssd);
 
-/* log-block mapping schemes (hw/femu/bbssd/ftl-map-hybrid.c) */
+/* log-block & coarse-IU mapping schemes */
 extern const struct femu_mapping_ops femu_mapping_hybrid_ops;
 extern const struct femu_mapping_ops femu_mapping_fast_ops;
+extern const struct femu_mapping_ops femu_mapping_coarse_iu_ops;
+
+static inline bool ssd_is_coarse_iu(const struct ssd *ssd)
+{
+    return ssd && ssd->mapping == &femu_mapping_coarse_iu_ops;
+}
+
+/* coarse-IU mapping helpers (hw/femu/bbssd/ftl-map-coarse.c) */
+uint64_t ssd_coarse_tt_ius(const struct ssd *ssd);
+struct ppa ssd_coarse_base_ppa(const struct ssd *ssd, uint64_t liu);
+uint64_t ssd_coarse_sub_valid(const struct ssd *ssd, uint64_t liu);
+uint64_t ssd_coarse_rmap_get(const struct ssd *ssd, uint64_t piu);
+uint64_t ssd_coarse_ppa_to_piu(const struct ssd *ssd, const struct ppa *base);
+struct ppa ssd_coarse_piu_to_ppa(const struct ssd *ssd, uint64_t piu);
+bool ssd_coarse_leaf_empty(const struct ssd *ssd, uint64_t lpn,
+                           uint64_t *next_lpn);
+void ssd_coarse_restore_iu(struct ssd *ssd, uint64_t liu,
+                           const struct ppa *base_ppa, uint64_t sub_valid);
+uint64_t ssd_coarse_program_iu(struct ssd *ssd, uint64_t liu,
+                               uint64_t write_mask, uint64_t stime,
+                               bool *placed);
+bool ssd_coarse_clean_one_block(struct ssd *ssd, struct ppa *ppa);
+void ssd_coarse_check_mapping(struct ssd *ssd, uint64_t *mapped,
+                              uint64_t *lost, uint64_t *orphans,
+                              uint64_t *tp_pages, uint64_t *tp_bad);
+void ssd_coarse_init_wp(struct ssd *ssd);
 
 /* Shared FTL slices are packed in namespace order. */
 static inline uint32_t ssd_ns_slice_index(struct ssd *ssd, uint64_t lpn)
