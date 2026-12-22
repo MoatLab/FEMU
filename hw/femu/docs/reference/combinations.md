@@ -219,7 +219,7 @@ own description allows. A message keeps its format directives (`%s`,
 - csd_pause supports KVM only on x86
 - csd_pause: namespace %d runs a mode other than bbssd or CSD
 - events_file does not work with csd_pause
-- ftl_workers > 1 requires static multi-namespace bbssd with independent FTL domains (no shared_ftl, shared_nand_bus, ns_mgmt, events_file, power_loss, fused_cw, parallel_read_kib, x-replay-clock or csd_pause)
+- ftl_workers > 1 requires static multi-namespace bbssd with independent FTL domains (no shared_ftl, shared_nand_bus, ns_mgmt, subsys/FDP, events_file, power_loss, fused_cw, parallel_read_kib, x-replay-clock, csd_pause, gc_idle, plm, opal or kpio)
 - shared_nand_bus needs static independent FTLs without ns_channel_groups, csd_pause or precon_fill_pct
 
 ## `csd_pause_max_ms`
@@ -256,7 +256,7 @@ own description allows. A message keeps its format directives (`%s`,
 - die_stats requires bbssd, with no namespace_modes, subsystem or cxl_ssd
 - femu: backend_reserve=off is not supported with cxl_ssd
 - femu: memdev is not supported with cxl_ssd
-- femu: migratable=on is not supported with SR-IOV VFs, shared storage, or cxl_ssd
+- femu: migratable=on is not supported with SR-IOV, shared storage, femu-subsys, or cxl_ssd
 - femu: onfi_mode is not supported with cxl_ssd
 - femu: the pd_* properties are not supported with cxl_ssd
 - hmb_mb is not supported with cxl_ssd
@@ -414,7 +414,8 @@ own description allows. A message keeps its format directives (`%s`,
 - events_log needs events_file
 - events_log: '%s' is the events_file, or a persist_file, pel_file, io_trace or events_log of a device
 - events_start=qmp needs events_file
-- ftl_workers > 1 requires static multi-namespace bbssd with independent FTL domains (no shared_ftl, shared_nand_bus, ns_mgmt, events_file, power_loss, fused_cw, parallel_read_kib, x-replay-clock or csd_pause)
+- femu: migratable=on currently requires a single namespace without metadata/PI, CMB, or events_file
+- ftl_workers > 1 requires static multi-namespace bbssd with independent FTL domains (no shared_ftl, shared_nand_bus, ns_mgmt, subsys/FDP, events_file, power_loss, fused_cw, parallel_read_kib, x-replay-clock, csd_pause, gc_idle, plm, opal or kpio)
 - parallel_read_kib needs at least two private channel groups, one per namespace, without plm, power_loss, events_file, streams, fused_cw, power_states or idle GC
 - poll_mode=adaptive is not supported with events_file
 - test clock does not work with events_file
@@ -536,14 +537,14 @@ own description allows. A message keeps its format directives (`%s`,
 
 ## `ftl_workers`
 
-- ftl_workers > 1 requires static multi-namespace bbssd with independent FTL domains (no shared_ftl, shared_nand_bus, ns_mgmt, events_file, power_loss, fused_cw, parallel_read_kib, x-replay-clock or csd_pause)
+- ftl_workers > 1 requires static multi-namespace bbssd with independent FTL domains (no shared_ftl, shared_nand_bus, ns_mgmt, subsys/FDP, events_file, power_loss, fused_cw, parallel_read_kib, x-replay-clock, csd_pause, gc_idle, plm, opal or kpio)
 - ftl_workers must be between 1 and %d
 
 ## `fused_cw`
 
 - femu: fused_cw is not supported with %s
 - femu: fused_cw needs MDTS to hold one block of the largest LBA format
-- ftl_workers > 1 requires static multi-namespace bbssd with independent FTL domains (no shared_ftl, shared_nand_bus, ns_mgmt, events_file, power_loss, fused_cw, parallel_read_kib, x-replay-clock or csd_pause)
+- ftl_workers > 1 requires static multi-namespace bbssd with independent FTL domains (no shared_ftl, shared_nand_bus, ns_mgmt, subsys/FDP, events_file, power_loss, fused_cw, parallel_read_kib, x-replay-clock, csd_pause, gc_idle, plm, opal or kpio)
 - parallel_read_kib needs at least two private channel groups, one per namespace, without plm, power_loss, events_file, streams, fused_cw, power_states or idle GC
 
 ## `fw_cores`
@@ -726,6 +727,7 @@ own description allows. A message keeps its format directives (`%s`,
 
 ## `kpio`
 
+- ftl_workers > 1 requires static multi-namespace bbssd with independent FTL domains (no shared_ftl, shared_nand_bus, ns_mgmt, subsys/FDP, events_file, power_loss, fused_cw, parallel_read_kib, x-replay-clock, csd_pause, gc_idle, plm, opal or kpio)
 - kpio and kpio_tags must match the other controllers of the shared namespaces
 - kpio does not work with FDP
 - kpio does not work with cxl_ssd: CXL.mem loads and stores skip the key checks
@@ -946,7 +948,12 @@ own description allows. A message keeps its format directives (`%s`,
 
 ## `migratable`
 
-- femu: migratable=on is not supported with SR-IOV VFs, shared storage, or cxl_ssd
+- femu: cannot allocate migratable population bitmap
+- femu: migratable=on currently requires a single namespace without metadata/PI, CMB, or events_file
+- femu: migratable=on is not supported with SR-IOV, shared storage, femu-subsys, or cxl_ssd
+- femu: migratable=on is not supported with volatile write cache or power_loss
+- femu: migratable=on requires bbssd mode
+- femu: migratable=on supports at most %u I/O queues
 
 ## `mode`
 
@@ -954,6 +961,7 @@ own description allows. A message keeps its format directives (`%s`,
 - FDP with more than one namespace needs every namespace in bbssd mode or every one in nossd mode
 - FEMU kvssd: gc_policy=%s is not supported; KV mode always reclaims the emptiest line
 - csd_pause: namespace %d runs a mode other than bbssd or CSD
+- femu: migratable=on requires bbssd mode
 - femu: nvme_mi needs a mode other than OC-SSD
 - mem_limit is not available in %s mode
 - meta: namespace %d runs a mode without metadata support (block or no-SSD only)
@@ -1162,7 +1170,7 @@ own description allows. A message keeps its format directives (`%s`,
 - die_slow requires bbssd or CSD with one namespace, and no ns_mgmt, namespace_modes, subsystem or cxl_ssd
 - femu: onfi_mode is not supported with ns_mgmt or shared namespaces
 - femu: the pd_* properties are not supported with ns_mgmt or shared namespaces
-- ftl_workers > 1 requires static multi-namespace bbssd with independent FTL domains (no shared_ftl, shared_nand_bus, ns_mgmt, events_file, power_loss, fused_cw, parallel_read_kib, x-replay-clock or csd_pause)
+- ftl_workers > 1 requires static multi-namespace bbssd with independent FTL domains (no shared_ftl, shared_nand_bus, ns_mgmt, subsys/FDP, events_file, power_loss, fused_cw, parallel_read_kib, x-replay-clock, csd_pause, gc_idle, plm, opal or kpio)
 - ns_mgmt=on does not support subsys; use a standalone controller
 - ocp is not supported with ns_mgmt
 - stage_ns is not supported with ns_mgmt
@@ -1259,7 +1267,7 @@ own description allows. A message keeps its format directives (`%s`,
 
 ## `parallel_read_kib`
 
-- ftl_workers > 1 requires static multi-namespace bbssd with independent FTL domains (no shared_ftl, shared_nand_bus, ns_mgmt, events_file, power_loss, fused_cw, parallel_read_kib, x-replay-clock or csd_pause)
+- ftl_workers > 1 requires static multi-namespace bbssd with independent FTL domains (no shared_ftl, shared_nand_bus, ns_mgmt, subsys/FDP, events_file, power_loss, fused_cw, parallel_read_kib, x-replay-clock, csd_pause, gc_idle, plm, opal or kpio)
 - parallel_read_kib needs at least two private channel groups, one per namespace, without plm, power_loss, events_file, streams, fused_cw, power_states or idle GC
 
 ## `parity_xor_ns`
@@ -1461,6 +1469,7 @@ own description allows. A message keeps its format directives (`%s`,
 - femu: %s needs plm=on
 - femu: plm is not supported with %s
 - femu: plm needs %s
+- ftl_workers > 1 requires static multi-namespace bbssd with independent FTL domains (no shared_ftl, shared_nand_bus, ns_mgmt, subsys/FDP, events_file, power_loss, fused_cw, parallel_read_kib, x-replay-clock, csd_pause, gc_idle, plm, opal or kpio)
 - parallel_read_kib needs at least two private channel groups, one per namespace, without plm, power_loss, events_file, streams, fused_cw, power_states or idle GC
 - x-plm-after-copy takes ETYP bits 0 to 2, 14 and 15 with plm=on
 - x-plm-dtwwt takes 1 or more with plm=on
@@ -1526,8 +1535,9 @@ own description allows. A message keeps its format directives (`%s`,
 - action power-loss needs power_loss=on
 - csd_slm_size and csd_cp cannot be used with ns_mgmt, power_loss or a CXL link
 - durable_at_done needs power_loss=on
+- femu: migratable=on is not supported with volatile write cache or power_loss
 - femu: shared memdev (share=on) is not supported with power_loss, durable_at_done or persist_file
-- ftl_workers > 1 requires static multi-namespace bbssd with independent FTL domains (no shared_ftl, shared_nand_bus, ns_mgmt, events_file, power_loss, fused_cw, parallel_read_kib, x-replay-clock or csd_pause)
+- ftl_workers > 1 requires static multi-namespace bbssd with independent FTL domains (no shared_ftl, shared_nand_bus, ns_mgmt, subsys/FDP, events_file, power_loss, fused_cw, parallel_read_kib, x-replay-clock, csd_pause, gc_idle, plm, opal or kpio)
 - parallel_read_kib needs at least two private channel groups, one per namespace, without plm, power_loss, events_file, streams, fused_cw, power_states or idle GC
 - plp needs power_loss=on
 - power_loss requires bbssd, buffer_size > 0, and no metadata, namespace management or subsystem
@@ -1591,6 +1601,7 @@ own description allows. A message keeps its format directives (`%s`,
 
 ## `queues`
 
+- femu: migratable=on supports at most %u I/O queues
 - multipoller_enabled must be 0 (one poller for all queues) or 1 (each poller owns poller_ratio queues)
 - queues must be in [1, %d]
 - the FTL queues did not drain in 10 s
@@ -1751,7 +1762,7 @@ own description allows. A message keeps its format directives (`%s`,
 
 ## `shared_ftl`
 
-- ftl_workers > 1 requires static multi-namespace bbssd with independent FTL domains (no shared_ftl, shared_nand_bus, ns_mgmt, events_file, power_loss, fused_cw, parallel_read_kib, x-replay-clock or csd_pause)
+- ftl_workers > 1 requires static multi-namespace bbssd with independent FTL domains (no shared_ftl, shared_nand_bus, ns_mgmt, subsys/FDP, events_file, power_loss, fused_cw, parallel_read_kib, x-replay-clock, csd_pause, gc_idle, plm, opal or kpio)
 - io_causes is not supported with a femu-subsys (FDP), a CXL link or shared_ftl
 - ns_channel_groups needs static bbssd namespaces without namespace_modes, shared_ftl, cxl_ssd or a subsystem
 - shared_ftl is not supported with %s
@@ -1762,7 +1773,7 @@ own description allows. A message keeps its format directives (`%s`,
 ## `shared_nand_bus`
 
 - channel_mw requires die_stats and all three NAND energy costs without io_causes or shared_nand_bus
-- ftl_workers > 1 requires static multi-namespace bbssd with independent FTL domains (no shared_ftl, shared_nand_bus, ns_mgmt, events_file, power_loss, fused_cw, parallel_read_kib, x-replay-clock or csd_pause)
+- ftl_workers > 1 requires static multi-namespace bbssd with independent FTL domains (no shared_ftl, shared_nand_bus, ns_mgmt, subsys/FDP, events_file, power_loss, fused_cw, parallel_read_kib, x-replay-clock, csd_pause, gc_idle, plm, opal or kpio)
 - shared_nand_bus has invalid channel count
 - shared_nand_bus needs NAND bus timing such as pg_xfer_lat
 - shared_nand_bus needs ZNS bus timing such as zns_pg_xfer_lat
@@ -1837,6 +1848,7 @@ own description allows. A message keeps its format directives (`%s`,
 
 ## `subsys`
 
+- ftl_workers > 1 requires static multi-namespace bbssd with independent FTL domains (no shared_ftl, shared_nand_bus, ns_mgmt, subsys/FDP, events_file, power_loss, fused_cw, parallel_read_kib, x-replay-clock, csd_pause, gc_idle, plm, opal or kpio)
 - ns_mgmt=on does not support subsys; use a standalone controller
 
 ## `telemetry_da4`
