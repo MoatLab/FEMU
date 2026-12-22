@@ -5,6 +5,7 @@
 #include <stdint.h>
 
 struct HostMemoryBackend;
+struct MemoryRegion;
 
 /*
  * Pollers copy data in parallel, so an access holds the locks of the 4 KiB
@@ -45,6 +46,7 @@ typedef struct SsdDramBackend {
     bool    noreserve;      /* demand-paged without swap reservation */
     bool    zero_trim_ok;   /* MADV_DONTNEED reads back deterministic zeros */
     struct HostMemoryBackend *hostmem;
+    struct MemoryRegion *mig_mr; /* QEMU migratable RAMBlock (migratable=on) */
     QemuMutex *range_locks; /* NULL: accesses take no lock */
     uint64_t range_waits;   /* lock takes that found the lock held */
 } SsdDramBackend;
@@ -58,6 +60,8 @@ int init_dram_backend(SsdDramBackend **mbe, int64_t nbytes, int node,
 int init_dram_backend_memdev(SsdDramBackend **mbe,
                              struct HostMemoryBackend *hostmem,
                              int64_t nbytes, Error **errp);
+int init_dram_backend_migratable(SsdDramBackend **mbe, Object *owner,
+                                 int64_t nbytes, Error **errp);
 void free_dram_backend(SsdDramBackend *b);
 
 int backend_rw_vector(SsdDramBackend *b, QEMUSGList *qsg,
@@ -67,6 +71,7 @@ void backend_init_range_locks(SsdDramBackend *b);
 void backend_free_range_locks(SsdDramBackend *b);
 #define FEMU_DIRTY_UNIT 65536
 void backend_mark_dirty(SsdDramBackend *b, uint64_t off, uint64_t len);
+void backend_mark_mig_dirty(SsdDramBackend *b, uint64_t off, uint64_t len);
 void backend_mark_ckpt_dirty(SsdDramBackend *b, uint64_t off, uint64_t len);
 bool backend_chunk_populated(const SsdDramBackend *b, uint64_t off,
                              uint64_t len);

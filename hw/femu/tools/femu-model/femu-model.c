@@ -215,6 +215,105 @@ static bool write_trace_csv(const char *path, const TraceRow *rows, size_t cnt)
     return true;
 }
 
+typedef struct FemuCompState {
+    double compress_ratio;
+    uint32_t thin_limit_pct;
+    uint64_t pg_sz;
+    uint64_t lbas_per_pg;
+    uint64_t max_phys_pgs;
+    uint32_t *lpn_bytes;     /* live compressed bytes per logical page */
+    uint64_t phys_used_bytes;
+    uint64_t container_fill; /* buffered compressed bytes awaiting page flush */
+    uint64_t logical_write_pages;
+    uint64_t packed_write_pages;
+    uint64_t thin_alerts;
+    bool     thin_above;     /* edge-trigger state for thin_limit_pct */
+} FemuCompState;
+
+static void comp_update_thin(FemuCompState *cs)
+{
+    uint64_t cap_bytes;
+    bool above;
+
+    if (!cs->thin_limit_pct || !cs->max_phys_pgs) {
+        return;
+    }
+    cap_bytes = cs->max_phys_pgs * cs->pg_sz;
+    above = (cs->phys_used_bytes * 100ULL) >=
+            (cap_bytes * (uint64_t)cs->thin_limit_pct);
+    if (above && !cs->thin_above) {
+        cs->thin_alerts++;
+    }
+    cs->thin_above = above;
+}
+
+static FtlResult comp_submit_io(FemuBlockEngine *eng, const FemuIssue *iss,
+                                FtlIo *io, FemuCompState *cs)
+{
+    FtlResult res = { .completion_ns = iss->arrival_ns };
+
+    if (io->op == FTL_OP_WRITE && cs->lpn_bytes &&
+        (cs->compress_ratio > 1.0 || cs->thin_limit_pct)) {
+        uint64_t start_lpn = io->slba / cs->lbas_per_pg;
+        uint64_t lpgs = MAX(1ULL,
+                            ((uint64_t)io->nlb + cs->lbas_per_pg - 1) /
+                            cs->lbas_per_pg);
+        uint32_t cbytes = cs->compress_ratio > 1.0 ?
+                          (uint32_t)MAX(1.0, (double)cs->pg_sz /
+                                             cs->compress_ratio) :
+                          (uint32_t)cs->pg_sz;
+        uint64_t emit_pgs = 0;
+
+        cs->logical_write_pages += lpgs;
+        for (uint64_t k = 0; k < lpgs; k++) {
+            uint64_t lpn = start_lpn + k;
+
+            if (lpn < cs->max_phys_pgs) {
+                cs->phys_used_bytes -= cs->lpn_bytes[lpn];
+                cs->lpn_bytes[lpn] = cbytes;
+                cs->phys_used_bytes += cbytes;
+            }
+            cs->container_fill += cbytes;
+            while (cs->container_fill >= cs->pg_sz) {
+                cs->container_fill -= cs->pg_sz;
+                emit_pgs++;
+            }
+        }
+        comp_update_thin(cs);
+        if (cs->compress_ratio > 1.0) {
+            if (emit_pgs > 0) {
+                FtlIo packed = *io;
+
+                cs->packed_write_pages += emit_pgs;
+                packed.nlb = (uint32_t)(emit_pgs * cs->lbas_per_pg);
+                res = ftl_submit(eng, iss, &packed);
+            }
+            return res;
+        }
+        cs->packed_write_pages += lpgs;
+    }
+    return ftl_submit(eng, iss, io);
+}
+
+static void comp_note_discard(FemuCompState *cs, uint64_t slba, uint32_t nlb)
+{
+    uint64_t start_lpn;
+    uint64_t lpgs;
+
+    if (!cs->lpn_bytes || !nlb) {
+        return;
+    }
+    start_lpn = slba / cs->lbas_per_pg;
+    lpgs = ((uint64_t)nlb + cs->lbas_per_pg - 1) / cs->lbas_per_pg;
+    for (uint64_t k = 0; k < lpgs && start_lpn + k < cs->max_phys_pgs; k++) {
+        uint64_t lpn = start_lpn + k;
+
+        cs->phys_used_bytes -= cs->lpn_bytes[lpn];
+        cs->lpn_bytes[lpn] = 0;
+    }
+    comp_update_thin(cs);
+}
+
 static int run_block_engine(const FemuBlockConfig *cfg, TraceRow *rows,
                             size_t nrows, uint64_t bench_ops, int depth,
                             const char *from_ckpt, const char *save_ckpt,
@@ -228,12 +327,15 @@ static int run_block_engine(const FemuBlockConfig *cfg, TraceRow *rows,
     uint64_t t1;
     uint64_t *slot_free = NULL;
     size_t total_ops = nrows ? nrows : (size_t)bench_ops;
-    double pack_accum = 0.0;
-    uint64_t logical_write_pages = 0;
-    uint64_t packed_write_pages = 0;
-    uint64_t thin_alerts = 0;
-    uint64_t max_phys_pgs = (cfg->devsz_mb << 20) /
-                            ((uint64_t)cfg->secsz * cfg->secs_per_pg);
+    FemuCompState cs = {
+        .compress_ratio = compress_ratio,
+        .thin_limit_pct = thin_limit_pct,
+        .pg_sz = (uint64_t)cfg->secsz * cfg->secs_per_pg,
+        .lbas_per_pg = ((uint64_t)cfg->secsz * cfg->secs_per_pg) /
+                       cfg->lba_bytes,
+        .max_phys_pgs = (cfg->devsz_mb << 20) /
+                        ((uint64_t)cfg->secsz * cfg->secs_per_pg),
+    };
 
     if (!eng) {
         fprintf(stderr, "femu-model: create failed: %s\n",
@@ -241,10 +343,18 @@ static int run_block_engine(const FemuBlockConfig *cfg, TraceRow *rows,
         free(err);
         return 1;
     }
+    if ((compress_ratio > 1.0 || thin_limit_pct) && cs.max_phys_pgs) {
+        cs.lpn_bytes = calloc(cs.max_phys_pgs, sizeof(uint32_t));
+        if (!cs.lpn_bytes) {
+            ftl_engine_destroy(eng);
+            return 1;
+        }
+    }
     if (from_ckpt && !ftl_engine_load(eng, from_ckpt, &err)) {
         fprintf(stderr, "femu-model: load checkpoint failed: %s\n",
                 err ? err : "unknown");
         free(err);
+        free(cs.lpn_bytes);
         ftl_engine_destroy(eng);
         return 1;
     }
@@ -253,6 +363,7 @@ static int run_block_engine(const FemuBlockConfig *cfg, TraceRow *rows,
     }
     slot_free = calloc((size_t)depth, sizeof(uint64_t));
     if (!slot_free) {
+        free(cs.lpn_bytes);
         ftl_engine_destroy(eng);
         return 1;
     }
@@ -279,6 +390,7 @@ static int run_block_engine(const FemuBlockConfig *cfg, TraceRow *rows,
             } else if (r->opcode == 0x09) {
                 FtlDiscardRange dr = { .slba = r->slba, .nlb = r->nlb };
 
+                comp_note_discard(&cs, r->slba, r->nlb);
                 res = ftl_discard(eng, &iss, r->nsid, &dr, 1);
             } else {
                 FtlIo io;
@@ -301,38 +413,7 @@ static int run_block_engine(const FemuBlockConfig *cfg, TraceRow *rows,
                     res.completion_ns = issue_ns;
                 }
                 if (res.status == 0) {
-                    if (io.op == FTL_OP_WRITE && compress_ratio > 1.0) {
-                        uint64_t pg_sz = (uint64_t)cfg->secsz *
-                                         cfg->secs_per_pg;
-                        uint64_t lpgs = MAX(1ULL,
-                            ((uint64_t)io.nlb * cfg->lba_bytes + pg_sz - 1) /
-                            pg_sz);
-
-                        logical_write_pages += lpgs;
-                        pack_accum += (double)lpgs / compress_ratio;
-                        if (pack_accum >= 1.0) {
-                            uint64_t emit = (uint64_t)pack_accum;
-
-                            pack_accum -= (double)emit;
-                            packed_write_pages += emit;
-                            io.nlb = (uint32_t)(emit * (pg_sz /
-                                                        cfg->lba_bytes));
-                            res = ftl_submit(eng, &iss, &io);
-                        } else {
-                            res.completion_ns = issue_ns;
-                        }
-                    } else {
-                        if (io.op == FTL_OP_WRITE) {
-                            logical_write_pages++;
-                            packed_write_pages++;
-                        }
-                        res = ftl_submit(eng, &iss, &io);
-                    }
-                    if (thin_limit_pct && max_phys_pgs &&
-                        (packed_write_pages * 100ULL) / max_phys_pgs >=
-                        thin_limit_pct) {
-                        thin_alerts++;
-                    }
+                    res = comp_submit_io(eng, &iss, &io, &cs);
                 }
             }
             r->t_submit = issue_ns;
@@ -363,7 +444,7 @@ static int run_block_engine(const FemuBlockConfig *cfg, TraceRow *rows,
                 .placement_id = cfg->fdp_enabled ?
                                 (uint16_t)(i % cfg->fdp_nruhs) : 0,
             };
-            FtlResult res = ftl_submit(eng, &iss, &io);
+            FtlResult res = comp_submit_io(eng, &iss, &io, &cs);
 
             cur_ns = iss.arrival_ns + 1000ULL;
             (void)res;
@@ -375,11 +456,13 @@ static int run_block_engine(const FemuBlockConfig *cfg, TraceRow *rows,
         fprintf(stderr, "femu-model: save checkpoint failed: %s\n",
                 err ? err : "unknown");
         free(err);
+        free(cs.lpn_bytes);
         free(slot_free);
         ftl_engine_destroy(eng);
         return 1;
     }
     if (out_path && nrows > 0 && !write_trace_csv(out_path, rows, nrows)) {
+        free(cs.lpn_bytes);
         free(slot_free);
         ftl_engine_destroy(eng);
         return 1;
@@ -405,24 +488,28 @@ static int run_block_engine(const FemuBlockConfig *cfg, TraceRow *rows,
                st.host_write_pages, st.nand_write_pages, st.gc_write_pages,
                st.total_erases, st.waf_x1000, st.victim_digest);
         if (compress_ratio > 1.0 || thin_limit_pct) {
-            double used_pct = max_phys_pgs ?
-                (double)packed_write_pages * 100.0 / (double)max_phys_pgs :
+            uint64_t cap_bytes = cs.max_phys_pgs * cs.pg_sz;
+            double used_pct = cap_bytes ?
+                (double)cs.phys_used_bytes * 100.0 / (double)cap_bytes :
                 0.0;
 
             printf(",\n"
                    "  \"compress_ratio\": %.2f,\n"
                    "  \"logical_write_pages\": %" PRIu64 ",\n"
                    "  \"packed_write_pages\": %" PRIu64 ",\n"
+                   "  \"live_phys_bytes\": %" PRIu64 ",\n"
                    "  \"thin_used_pct\": %.2f,\n"
                    "  \"thin_alerts\": %" PRIu64 "\n"
                    "}\n",
-                   compress_ratio, logical_write_pages, packed_write_pages,
-                   used_pct, thin_alerts);
+                   compress_ratio, cs.logical_write_pages,
+                   cs.packed_write_pages, cs.phys_used_bytes,
+                   used_pct, cs.thin_alerts);
         } else {
             printf("\n}\n");
         }
     }
 
+    free(cs.lpn_bytes);
     free(slot_free);
     ftl_engine_destroy(eng);
     return 0;

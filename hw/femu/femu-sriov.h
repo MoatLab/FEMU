@@ -19,6 +19,7 @@ typedef struct FemuSriovSecState {
     uint16_t nvq;
     uint16_t nvi;
     bool online;
+    struct FemuCtrl *vf;
 } FemuSriovSecState;
 
 typedef struct FemuCtrl FemuCtrl;
@@ -31,6 +32,8 @@ bool femu_sriov_init_pf_state(FemuCtrl *n, Error **errp);
 bool femu_sriov_init_pf_cap(FemuCtrl *n, Error **errp);
 void femu_sriov_exit_pf(FemuCtrl *n);
 void femu_sriov_inherit_vf(FemuCtrl *vf, FemuCtrl *pf);
+void femu_sriov_detach_vf(FemuCtrl *vf);
+FemuSriovSecState *femu_sriov_vf_sec(FemuCtrl *vf);
 uint16_t femu_sriov_identify_pri_cap(FemuCtrl *n, NvmeCmd *cmd);
 uint16_t femu_sriov_identify_sec_list(FemuCtrl *n, NvmeCmd *cmd);
 uint16_t femu_sriov_virt_mgmt(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe);

@@ -177,6 +177,7 @@ def probe_sparse_rss(qemu: Path, sizes_tb: List[int]) -> Dict[str, object]:
     results: Dict[str, object] = {}
     for tb in sizes_tb:
         devsz_mb = tb * 1024 * 1024
+        blks_per_pl = tb * 160
         cmd = [
             str(qemu),
             "-machine",
@@ -188,7 +189,9 @@ def probe_sparse_rss(qemu: Path, sizes_tb: List[int]) -> Dict[str, object]:
             "128M",
             "-device",
             f"femu,femu_mode=1,devsz_mb={devsz_mb},sparse_maps=on,"
-            "nchs=8,luns_per_ch=4,pgs_per_blk=512,blks_per_pl=4096",
+            "backend_reserve=off,"
+            f"nchs=16,luns_per_ch=8,pls_per_lun=4,pgs_per_blk=4096,"
+            f"blks_per_pl={blks_per_pl}",
             "-qtest",
             "stdio",
             "-qtest-log",
@@ -209,8 +212,7 @@ def probe_sparse_rss(qemu: Path, sizes_tb: List[int]) -> Dict[str, object]:
             line = proc.stdout.readline().strip()
             if line.startswith("OK"):
                 rss = read_proc_rss_kib(proc.pid)
-                proc.stdin.write("quit\n")
-                proc.stdin.flush()
+                proc.terminate()
                 proc.wait(timeout=15)
                 results[f"{tb}TB"] = {
                     "status": "ok",
@@ -307,6 +309,14 @@ def main() -> int:
             [str(report["trace_sha256"]), str(report["trace_sha256"])],
             golden_digest=str(golden["trace_sha256"]),
         )
+        if "checkpoint_sha256" in golden:
+            verify_run_digests(
+                [
+                    str(report["checkpoint_sha256"]),
+                    str(report["checkpoint_sha256"]),
+                ],
+                golden_digest=str(golden["checkpoint_sha256"]),
+            )
     if args.rss_probe:
         report["rss_probe"] = probe_sparse_rss(qemu, [8, 32, 100])
     if args.save_golden:

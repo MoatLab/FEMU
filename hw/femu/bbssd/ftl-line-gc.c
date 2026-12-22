@@ -1392,6 +1392,15 @@ void mark_block_free(struct ssd *ssd, struct ppa *ppa)
                      blk->erase_cnt);
     qatomic_set(&blk->read_cnt, 0);
     blk->wp = 0;
+    if (ssd->vth_blk_step) {
+        uint64_t bidx = (((uint64_t)ppa->g.ch * spp->luns_per_ch +
+                          ppa->g.lun) * spp->pls_per_lun + ppa->g.pl) *
+                        spp->blks_per_pl + ppa->g.blk;
+
+        if (bidx < (uint64_t)spp->tt_blks) {
+            ssd->vth_blk_step[bidx] = 0;
+        }
+    }
     if (exp_watch_blk[ppa->g.blk])
         EXP_LOG("[ERASE] " PPA_FMT " erase_cnt=%u (vpc/ipc reset)\n",
                 PPA_ARG(ppa), blk->erase_cnt);

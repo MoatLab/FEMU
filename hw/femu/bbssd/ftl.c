@@ -2149,3 +2149,40 @@ void ssd_free(struct ssd *ssd)
     ssd->pg_states = NULL;
     femu_mem_check_empty(&ssd->mem, "an FTL");
 }
+
+static uint64_t femu_rebase_ts(uint64_t ts, int64_t shift_ns)
+{
+    if (!ts) {
+        return 0;
+    }
+    if (shift_ns < 0 && (uint64_t)(-shift_ns) >= ts) {
+        return 0;
+    }
+    return (uint64_t)((int64_t)ts + shift_ns);
+}
+
+void ssd_rebase_timestamps(struct ssd *ssd, int64_t shift_ns)
+{
+    struct ssdparams *spp;
+
+    if (!ssd || !ssd->ch || !shift_ns) {
+        return;
+    }
+    spp = &ssd->sp;
+    for (int i = 0; i < spp->nchs; i++) {
+        struct ssd_channel *ch = &ssd->ch[i];
+
+        ch->next_ch_avail_time = femu_rebase_ts(ch->next_ch_avail_time,
+                                                shift_ns);
+        for (int j = 0; j < spp->luns_per_ch; j++) {
+            struct nand_lun *lun = &ch->lun[j];
+
+            lun->next_lun_avail_time = femu_rebase_ts(lun->next_lun_avail_time,
+                                                      shift_ns);
+            for (int p = 0; p < spp->pls_per_lun; p++) {
+                lun->pl[p].next_pl_avail_time =
+                    femu_rebase_ts(lun->pl[p].next_pl_avail_time, shift_ns);
+            }
+        }
+    }
+}

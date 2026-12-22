@@ -26,6 +26,13 @@ def simulate_p2p_path(io_bytes, qd, fabric_mbps, media_lat_us,
 
     host_iops = (qd / (host_lat_us * 1e-6)) if host_lat_us > 0 else 0.0
     p2p_iops = (qd / (p2p_lat_us * 1e-6)) if p2p_lat_us > 0 else 0.0
+    host_mbps = (host_iops * io_bytes) / 1e6
+    p2p_mbps = (p2p_iops * io_bytes) / 1e6
+    if fabric_mbps > 0:
+        host_mbps = min(host_mbps, fabric_mbps / 2.0)
+        p2p_mbps = min(p2p_mbps, float(fabric_mbps))
+        host_iops = (host_mbps * 1e6) / io_bytes
+        p2p_iops = (p2p_mbps * 1e6) / io_bytes
     return {
         "io_bytes": io_bytes,
         "qd": qd,
@@ -33,12 +40,12 @@ def simulate_p2p_path(io_bytes, qd, fabric_mbps, media_lat_us,
         "host_path": {
             "lat_us": round(host_lat_us, 3),
             "iops": round(host_iops, 1),
-            "mbps": round((host_iops * io_bytes) / 1e6, 2),
+            "mbps": round(host_mbps, 2),
         },
         "p2p_cmb_path": {
             "lat_us": round(p2p_lat_us, 3),
             "iops": round(p2p_iops, 1),
-            "mbps": round((p2p_iops * io_bytes) / 1e6, 2),
+            "mbps": round(p2p_mbps, 2),
         },
         "latency_reduction_pct": round(
             (host_lat_us - p2p_lat_us) / host_lat_us * 100.0, 2

@@ -310,6 +310,41 @@ int init_dram_backend_memdev(SsdDramBackend **mbe,
     return 0;
 }
 
+int init_dram_backend_migratable(SsdDramBackend **mbe, Object *owner,
+                                 int64_t nbytes, Error **errp)
+{
+    SsdDramBackend *b = g_malloc0(sizeof(*b));
+    MemoryRegion *mr = g_new0(MemoryRegion, 1);
+
+    *mbe = NULL;
+    if (!memory_region_init_ram(mr, owner, "femu.backend",
+                                (uint64_t)nbytes, errp)) {
+        g_free(mr);
+        g_free(b);
+        return -1;
+    }
+    b->mig_mr = mr;
+    b->logical_space = memory_region_get_ram_ptr(mr);
+    b->size = nbytes;
+    b->mode = FEMU_STORE_MEMDEV_RAM;
+    b->trim_granule = qemu_real_host_page_size();
+    b->zero_trim_ok = false;
+    /*
+     * Mark all chunks populated so destination reads after RAM migration
+     * always observe the migrated RAMBlock contents.
+     */
+    if (!backend_init_populated(b, true)) {
+        error_setg(errp, "femu: cannot allocate migratable population bitmap");
+        object_unparent(OBJECT(mr));
+        g_free(mr);
+        g_free(b);
+        return -1;
+    }
+    backend_init_range_locks(b);
+    *mbe = b;
+    return 0;
+}
+
 /* A backend another device lends takes its locks from the borrower. */
 void backend_init_range_locks(SsdDramBackend *b)
 {
@@ -339,7 +374,12 @@ void free_dram_backend(SsdDramBackend *b)
     if (!b) {
         return;
     }
-    if (b->hostmem) {
+    if (b->mig_mr) {
+        object_unparent(OBJECT(b->mig_mr));
+        g_free(b->mig_mr);
+        b->mig_mr = NULL;
+        b->logical_space = NULL;
+    } else if (b->hostmem) {
         host_memory_backend_set_mapped(b->hostmem, false);
         object_unref(OBJECT(b->hostmem));
         b->hostmem = NULL;
@@ -406,6 +446,17 @@ void backend_mark_ckpt_dirty(SsdDramBackend *b, uint64_t off, uint64_t len)
             qatomic_set(&b->dirty[i], 1);
         }
     }
+}
+
+void backend_mark_mig_dirty(SsdDramBackend *b, uint64_t off, uint64_t len)
+{
+    uint64_t end;
+
+    if (!b || !b->mig_mr || !len || off >= (uint64_t)b->size) {
+        return;
+    }
+    end = off + MIN(len, (uint64_t)b->size - off);
+    memory_region_set_dirty(b->mig_mr, off, end - off);
 }
 
 void backend_mark_dirty(SsdDramBackend *b, uint64_t off, uint64_t len)
@@ -475,6 +526,11 @@ static void backend_clear_populated_aligned(SsdDramBackend *b, uint64_t p0,
         for (uint64_t w = w0; w <= w1; w++) {
             if (!qatomic_read(&b->populated[w])) {
                 clear_bit_atomic(w, b->pop_l1);
+                /* Pair with writer's L2 set + L1 set so L1 is never stale. */
+                smp_mb();
+                if (qatomic_read(&b->populated[w])) {
+                    set_bit_atomic(w, b->pop_l1);
+                }
             }
         }
     }
@@ -522,6 +578,9 @@ void backend_zero_range(SsdDramBackend *b, uint64_t off, uint64_t len,
     }
 #endif
     memset(base + off, 0, len);
+    if (b->mig_mr) {
+        memory_region_set_dirty(b->mig_mr, off, len);
+    }
 }
 
 void backend_sync_range(SsdDramBackend *b, uint64_t off, uint64_t len)
@@ -579,7 +638,7 @@ void backend_lock_zero_range(SsdDramBackend *b, uint64_t off, uint64_t len)
     lock_range(b, off, len);
 }
 
-void backend_unlock_range(SsdDramBackend *b, uint64_t off, uint64_t len)
+static void unlock_range(SsdDramBackend *b, uint64_t off, uint64_t len)
 {
     int run[2][2];
     int nr, r, i;
@@ -593,6 +652,13 @@ void backend_unlock_range(SsdDramBackend *b, uint64_t off, uint64_t len)
             qemu_mutex_unlock(&b->range_locks[i]);
         }
     }
+}
+
+void backend_unlock_range(SsdDramBackend *b, uint64_t off, uint64_t len)
+{
+    /* Publish migration dirtiness AFTER the mutation, before unlocking. */
+    backend_mark_mig_dirty(b, off, len);
+    unlock_range(b, off, len);
 }
 
 /*
@@ -674,11 +740,12 @@ int backend_rw(FemuCtrl *n, NvmeRequest *req, FemuBlockMap *map, uint64_t off)
 
             backend_mark_dirty(b, off, sg->size);
             backend_copy_spans(n, &next, base + off, sg->size, &hold);
+            backend_mark_mig_dirty(b, off, sg->size);
             nvme_mark_written(req->ns, req->slba, req->nlb);
         } else {
             femu_dma_store_blocks(n, list.v, list.nr, base + off, 0);
         }
-        backend_unlock_range(b, off, sg->size);
+        unlock_range(b, off, sg->size);
     }
     femu_dma_list_release(&list);
     femu_unmap_blocks(map);
@@ -720,9 +787,11 @@ int backend_rw_vector(SsdDramBackend *b, QEMUSGList *qsg,
         uint64_t len = qsg->sg[i].len;
 
         if (is_write) {
-            backend_lock_range(b, off, len);
+            lock_range(b, off, len);
+            backend_mark_dirty(b, off, len);
             backend_copy_spans(n, &next, base + off, len, &hold);
-            backend_unlock_range(b, off, len);
+            backend_mark_mig_dirty(b, off, len);
+            unlock_range(b, off, len);
         } else {
             const FemuDmaSpan *first = next;
             uint64_t left = len;
@@ -734,9 +803,9 @@ int backend_rw_vector(SsdDramBackend *b, QEMUSGList *qsg,
             if (fill_mask & 1) {
                 femu_dma_store_blocks(n, first, next - first, NULL, fill_byte);
             } else {
-                backend_lock_range(b, off, len);
+                lock_range(b, off, len);
                 femu_dma_store_blocks(n, first, next - first, base + off, 0);
-                backend_unlock_range(b, off, len);
+                unlock_range(b, off, len);
             }
             fill_mask >>= 1;
         }

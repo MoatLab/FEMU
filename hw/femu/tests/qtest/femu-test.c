@@ -9784,6 +9784,14 @@ static void femu_register_nodes(void)
                  femu_test_sriov_pf_vf, NULL);
     qos_add_test("vmstate-live-migrate", "femu",
                  femu_test_vmstate_live_migrate, NULL);
+    qos_add_test("milestone-a-safety", "femu",
+                 femu_test_milestone_a_safety, NULL);
+    qos_add_test("vmstate-migrate-128mb", "femu",
+                 femu_test_vmstate_migrate_128mb, NULL);
+    qos_add_test("vmstate-migrate-dirty-precopy", "femu",
+                 femu_test_vmstate_migrate_dirty_precopy, NULL);
+    qos_add_test("vmstate-migrate-cq-backlog", "femu",
+                 femu_test_vmstate_migrate_cq_backlog, NULL);
 }
 
 libqos_init(femu_register_nodes);

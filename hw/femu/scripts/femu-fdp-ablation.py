@@ -33,7 +33,7 @@ def generate_trace_csv(path, n_ops=1024, hot_lpns=64, cold_lpns=256, seed=42):
         else:
             lpn = hot_lpns + rng.randrange(0, cold_lpns)
             dspec = 1
-        lines.append(f"{t_ns},0,1,{idx},1,0x01,{lpn * 8},7,0x0000,{dspec}")
+        lines.append(f"{t_ns},0,1,{idx},1,0x01,{lpn * 8},8,0x0000,{dspec}")
     with open(path, "w", encoding="ascii") as fh:
         fh.write("\n".join(lines) + "\n")
 

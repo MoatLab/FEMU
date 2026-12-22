@@ -6561,13 +6561,17 @@ void femu_test_cxl_dcd_lifecycle(void *obj, void *data,
     femu_cxl_config(qts, 53, 0x18, 0x90010000);
     femu_cxl_config(qts, 53, 0x1c, 0);
 
-    /* 4800h: Get Dynamic Capacity Configuration */
-    qtest_writel(qts, payload, 2);     /* region_count = 2, start = 0 */
+    /* 4800h: Get Dynamic Capacity Configuration (CXL r3.1 Table 8-169) */
+    qtest_writel(qts, payload, (1u << 8) | 1u); /* count = 1, start = 1 */
     qtest_writeq(qts, mbox + A_CXL_DEV_MAILBOX_CMD, (2ULL << 16) | 0x4800);
     qtest_writel(qts, mbox + A_CXL_DEV_MAILBOX_CTRL, 1);
     g_assert_cmphex(qtest_readq(qts, mbox + A_CXL_DEV_MAILBOX_STS) >> 32,
                     ==, 0);
-    g_assert_cmpuint(qtest_readb(qts, payload), ==, 2);
+    g_assert_cmpuint(qtest_readb(qts, payload), ==, 2);     /* avail_regions */
+    g_assert_cmpuint(qtest_readb(qts, payload + 1), ==, 1); /* returned */
+    /* Trailing counters immediately after 1 region (offset 8 + 40 = 48). */
+    g_assert_cmpuint(qtest_readl(qts, payload + 48), ==, 64);
+    g_assert_cmpuint(qtest_readl(qts, payload + 52), ==, 64);
 
     /* Access to DPA 0 before any extent is active must be rejected. */
     (void)qtest_readq(qts, FEMU_CXL_WINDOW);
@@ -6583,24 +6587,24 @@ void femu_test_cxl_dcd_lifecycle(void *obj, void *data,
     g_assert_cmpuint(rej, >=, 1);
     qobject_unref(rsp);
 
-    /* Offer [0, 2 MiB) via Fabric Manager hook and accept via 4802h. */
+    /* Offer [0, 4 MiB) via Fabric Manager hook and accept via 4802h. */
     rsp = qtest_qmp(qts, "{ 'execute': 'qom-set', 'arguments': "
                     "{ 'path': '/machine/peripheral/ssd', "
-                    "'property': 'x-dcd-offer', 'value': '0:0x200000' } }");
+                    "'property': 'x-dcd-offer', 'value': '0:0x400000' } }");
     g_assert_true(qdict_haskey(rsp, "return"));
     qobject_unref(rsp);
 
-    qtest_writel(qts, payload, 1);          /* updated_extent_cnt = 1 */
-    qtest_writel(qts, payload + 4, 0);      /* flags/reserved */
-    qtest_writeq(qts, payload + 8, 0);      /* start_dpa = 0 */
-    qtest_writeq(qts, payload + 16, 0x200000); /* len = 2 MiB */
+    qtest_writel(qts, payload, 1);             /* updated_extent_cnt = 1 */
+    qtest_writel(qts, payload + 4, 0);         /* flags/reserved */
+    qtest_writeq(qts, payload + 8, 0);         /* start_dpa = 0 */
+    qtest_writeq(qts, payload + 16, 0x400000); /* len = 4 MiB */
     qtest_writeq(qts, payload + 24, 0);
     qtest_writeq(qts, mbox + A_CXL_DEV_MAILBOX_CMD, (32ULL << 16) | 0x4802);
     qtest_writel(qts, mbox + A_CXL_DEV_MAILBOX_CTRL, 1);
     g_assert_cmphex(qtest_readq(qts, mbox + A_CXL_DEV_MAILBOX_STS) >> 32,
                     ==, 0);
 
-    /* 4801h: Get Dynamic Capacity Extent List reports 1 active extent. */
+    /* 4801h: Get Dynamic Capacity Extent List reports 1 active 4 MiB extent. */
     qtest_writel(qts, payload, 4);     /* extent_cnt = 4 */
     qtest_writel(qts, payload + 4, 0); /* start_idx = 0 */
     qtest_writeq(qts, mbox + A_CXL_DEV_MAILBOX_CMD, (8ULL << 16) | 0x4801);
@@ -6609,14 +6613,17 @@ void femu_test_cxl_dcd_lifecycle(void *obj, void *data,
                     ==, 0);
     g_assert_cmpuint(qtest_readl(qts, payload), ==, 1);
     g_assert_cmpuint(qtest_readq(qts, payload + 16), ==, 0);
-    g_assert_cmpuint(qtest_readq(qts, payload + 24), ==, 0x200000);
+    g_assert_cmpuint(qtest_readq(qts, payload + 24), ==, 0x400000);
 
-    /* Write and read back inside the active extent. */
+    /* Write distinct patterns at DPA 0 and DPA 2 MiB in the active extent. */
     qtest_writeq(qts, FEMU_CXL_WINDOW, 0xdeadbeefcafebabeULL);
+    qtest_writeq(qts, FEMU_CXL_WINDOW + 0x200000, 0x1122334455667788ULL);
     g_assert_cmphex(qtest_readq(qts, FEMU_CXL_WINDOW), ==,
                     0xdeadbeefcafebabeULL);
+    g_assert_cmphex(qtest_readq(qts, FEMU_CXL_WINDOW + 0x200000), ==,
+                    0x1122334455667788ULL);
 
-    /* 4803h: Release Dynamic Capacity invalidates cache and trims FTL. */
+    /* 4803h: Partial-release [0, 2 MiB); [2 MiB, 4 MiB) must stay active. */
     qtest_writel(qts, payload, 1);
     qtest_writel(qts, payload + 4, 0);
     qtest_writeq(qts, payload + 8, 0);
@@ -6627,8 +6634,29 @@ void femu_test_cxl_dcd_lifecycle(void *obj, void *data,
     g_assert_cmphex(qtest_readq(qts, mbox + A_CXL_DEV_MAILBOX_STS) >> 32,
                     ==, 0);
 
-    /* Access after release must be rejected again. */
+    /* Surviving [2 MiB, 4 MiB) still reads back intact; DPA 0 is rejected. */
+    g_assert_cmphex(qtest_readq(qts, FEMU_CXL_WINDOW + 0x200000), ==,
+                    0x1122334455667788ULL);
     (void)qtest_readq(qts, FEMU_CXL_WINDOW);
+
+    /* Re-offer and re-accept [0, 2 MiB): security zeroing must read back 0. */
+    rsp = qtest_qmp(qts, "{ 'execute': 'qom-set', 'arguments': "
+                    "{ 'path': '/machine/peripheral/ssd', "
+                    "'property': 'x-dcd-offer', 'value': '0:0x200000' } }");
+    g_assert_true(qdict_haskey(rsp, "return"));
+    qobject_unref(rsp);
+
+    qtest_writel(qts, payload, 1);
+    qtest_writel(qts, payload + 4, 0);
+    qtest_writeq(qts, payload + 8, 0);
+    qtest_writeq(qts, payload + 16, 0x200000);
+    qtest_writeq(qts, payload + 24, 0);
+    qtest_writeq(qts, mbox + A_CXL_DEV_MAILBOX_CMD, (32ULL << 16) | 0x4802);
+    qtest_writel(qts, mbox + A_CXL_DEV_MAILBOX_CTRL, 1);
+    g_assert_cmphex(qtest_readq(qts, mbox + A_CXL_DEV_MAILBOX_STS) >> 32,
+                    ==, 0);
+    g_assert_cmphex(qtest_readq(qts, FEMU_CXL_WINDOW), ==, 0ULL);
+
     rsp = qtest_qmp(qts, "{ 'execute': 'qom-get', 'arguments': "
                     "{ 'path': '/machine/peripheral/ssd', "
                     "'property': 'x-dcd-stats' } }");
@@ -6636,8 +6664,8 @@ void femu_test_cxl_dcd_lifecycle(void *obj, void *data,
     g_assert_cmpint(sscanf(st, "%u %u %" SCNu64 " %" SCNu64 " %" SCNu64
                            " %" SCNu64 " %" SCNu64 " %u", &nreg, &act, &adds,
                            &rels, &rej, &cinv, &trims, &gen), ==, 8);
-    g_assert_cmpuint(act, ==, 0);
-    g_assert_cmpuint(adds, ==, 1);
+    g_assert_cmpuint(act, ==, 2);
+    g_assert_cmpuint(adds, ==, 2);
     g_assert_cmpuint(rels, ==, 1);
     g_assert_cmpuint(cinv, >=, 1);
     g_assert_cmpuint(trims, ==, 512);

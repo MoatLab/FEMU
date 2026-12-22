@@ -483,6 +483,13 @@ static uint16_t nvme_create_sq(FemuCtrl *n, NvmeCmd *cmd)
     if (!sqid || sqid > n->nr_io_queues || !nvme_check_sqid(n, sqid)) {
         return NVME_INVALID_QID | NVME_DNR;
     }
+    if (n->sriov_is_vf) {
+        FemuSriovSecState *sec = femu_sriov_vf_sec(n);
+
+        if (!sec || sec->nvq < 2 || sqid >= sec->nvq) {
+            return NVME_INVALID_QID | NVME_DNR;
+        }
+    }
     /* also before the host has set the entry size (Base 2.3, Figure 510) */
     if (!qsize || qsize > NVME_CAP_MQES(n->bar.cap) ||
         !NVME_CC_IOSQES(n->bar.cc)) {
@@ -530,6 +537,16 @@ static uint16_t nvme_create_cq(FemuCtrl *n, NvmeCmd *cmd)
     if (!cqid || cqid > n->nr_io_queues || !nvme_check_cqid(n, cqid)) {
         return NVME_INVALID_QID | NVME_DNR;
     }
+    if (n->sriov_is_vf) {
+        FemuSriovSecState *sec = femu_sriov_vf_sec(n);
+
+        if (!sec || sec->nvq < 2 || cqid >= sec->nvq) {
+            return NVME_INVALID_QID | NVME_DNR;
+        }
+        if (vector >= sec->nvi) {
+            return NVME_INVALID_IRQ_VECTOR | NVME_DNR;
+        }
+    }
     if (!qsize || qsize > NVME_CAP_MQES(n->bar.cap) ||
         !NVME_CC_IOCQES(n->bar.cc)) {
         return NVME_MAX_QSIZE_EXCEEDED | NVME_DNR;
@@ -551,6 +568,10 @@ static uint16_t nvme_create_cq(FemuCtrl *n, NvmeCmd *cmd)
      */
     if (msi_enabled(&n->parent_obj) &&
         vector >= msi_nr_vectors_allocated(&n->parent_obj)) {
+        return NVME_INVALID_IRQ_VECTOR | NVME_DNR;
+    }
+    if (msix_enabled(&n->parent_obj) &&
+        vector >= msix_nr_vectors_allocated(&n->parent_obj)) {
         return NVME_INVALID_IRQ_VECTOR | NVME_DNR;
     }
     if (!(NVME_CQ_FLAGS_PC(qflags)) && NVME_CAP_CQR(n->bar.cap)) {

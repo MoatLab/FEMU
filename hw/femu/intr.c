@@ -278,6 +278,10 @@ void nvme_irq_update(FemuCtrl *n)
     }
 
     n->irq_status = pending ? 1 : 0;
+    /* SR-IOV VFs have no legacy INTx pin (PCI_INTERRUPT_PIN == 0). */
+    if (!n->parent_obj.config[PCI_INTERRUPT_PIN]) {
+        return;
+    }
     if (~n->bar.intms & n->irq_status) {
         pci_irq_assert(&n->parent_obj);
     } else {

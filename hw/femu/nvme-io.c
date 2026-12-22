@@ -1599,6 +1599,7 @@ static void nvme_cq_notify(FemuCtrl *n, NvmeCQueue *cq)
     uint32_t thr;
     int64_t time_ns;
     bool fire = false;
+    bool armed = false;
 
     if (!cq->cqid || !n->features.int_coalescing) {
         nvme_isr_notify_io(cq);
@@ -1621,10 +1622,17 @@ static void nvme_cq_notify(FemuCtrl *n, NvmeCQueue *cq)
         /* Other pollers may arm different vectors in this same word. */
         v->held = true;
         qatomic_or(&n->ic_held[v->held_word], BIT_MASK(v->held_bit));
+        armed = true;
     }
     qemu_spin_unlock(&v->lock);
     if (fire) {
         nvme_isr_notify_io(cq);
+    } else if (armed && n->nr_pollers > 0) {
+        unsigned rem = cq->vector % n->nr_pollers;
+        int owner_idx = rem ? (int)rem : n->nr_pollers;
+
+        /* Wake the poller that owns this IC vector so it arms its deadline. */
+        nvme_wake_poller(n, owner_idx);
     }
 }
 
@@ -2386,6 +2394,23 @@ static bool nvme_poller_try_park(NvmePollerThreadArgument *owner,
             qatomic_store_release(&ps->state, FEMU_POLL_ACTIVE);
             qatomic_inc(&ps->aborted_arms);
             return false;
+        }
+    }
+    {
+        int64_t ic_dl = nvme_ic_earliest_deadline(n, index);
+
+        if (ic_dl < next_deadline) {
+            next_deadline = ic_dl;
+        }
+        if (next_deadline != INT64_MAX) {
+            int64_t cur = femu_dev_now(n);
+
+            if (next_deadline <= cur + FEMU_ADAPTIVE_SPIN_MARGIN_NS) {
+                qatomic_store_release(&ps->state, FEMU_POLL_ACTIVE);
+                qatomic_inc(&ps->aborted_arms);
+                return false;
+            }
+            timeout_ns = next_deadline - cur - FEMU_ADAPTIVE_SPIN_MARGIN_NS;
         }
     }
 

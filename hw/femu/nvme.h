@@ -3156,8 +3156,13 @@ typedef struct FemuCtrl {
     struct FemuCtrl *sriov_pf;
     struct FemuSriovSecState *sriov_sec;
     uint64_t        sriov_vf_flr_resets;
+    QemuMutex       sriov_ftl_lock;
+    bool            sriov_ftl_lock_init;
+    int64_t         sriov_bw_next_ns;
     bool            migratable;
     Error           *migration_blocker;
+    VMChangeStateEntry *mig_vmstate_cb;
+    bool            mig_vm_stopped;
     FemuStateHeader mig_hdr;
     bool            mig_resume_pollers;
     bool            mig_was_enabled;
@@ -4894,6 +4899,7 @@ static inline void nvme_ic_clear(FemuCtrl *n, NvmeIcVector *v)
 
 void nvme_ic_flush(FemuCtrl *n);
 void nvme_resume_pollers(FemuCtrl *n, bool was_started);
+void nvme_clear_ctrl(FemuCtrl *n, bool shutdown, uint8_t why);
 bool nvme_take_abort(NvmeSQueue *sq, uint16_t cid);
 uint32_t nvme_take_mark(NvmeSQueue *sq, uint16_t cid);
 void nvme_mark_ns_queued(FemuCtrl *n, uint32_t nsid);

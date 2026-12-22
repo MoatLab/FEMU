@@ -2127,5 +2127,13 @@ void femu_test_cxl_dcd_lifecycle(void *obj, void *data,
 void femu_test_sriov_pf_vf(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_vmstate_live_migrate(void *obj, void *data,
                                     QGuestAllocator *alloc);
+void femu_test_milestone_a_safety(void *obj, void *data,
+                                  QGuestAllocator *alloc);
+void femu_test_vmstate_migrate_128mb(void *obj, void *data,
+                                     QGuestAllocator *alloc);
+void femu_test_vmstate_migrate_dirty_precopy(void *obj, void *data,
+                                             QGuestAllocator *alloc);
+void femu_test_vmstate_migrate_cq_backlog(void *obj, void *data,
+                                          QGuestAllocator *alloc);
 
 #endif

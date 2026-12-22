@@ -950,7 +950,7 @@ static void nvme_reset_features(FemuCtrl *n)
  * @why names the path for the records of the commands that an
  * events_file hang, cfs or power-loss holds: a FEMU_FS_WHY_* reason.
  */
-static void nvme_clear_ctrl(FemuCtrl *n, bool shutdown, uint8_t why)
+void nvme_clear_ctrl(FemuCtrl *n, bool shutdown, uint8_t why)
 {
     NvmeAsyncEvent *event;
     int i;
@@ -1049,7 +1049,9 @@ static void nvme_clear_ctrl(FemuCtrl *n, bool shutdown, uint8_t why)
     }
     n->cq_teardown = false;
     n->irq_status = 0;
-    pci_irq_deassert(&n->parent_obj);
+    if (n->parent_obj.config[PCI_INTERRUPT_PIN]) {
+        pci_irq_deassert(&n->parent_obj);
+    }
 
     if (n->streams) {
         for (i = 0; i < n->namespace_limit; i++) {
@@ -1135,6 +1137,26 @@ static int nvme_start_ctrl(FemuCtrl *n)
 {
     uint32_t page_bits = NVME_CC_MPS(n->bar.cc) + 12;
     uint32_t page_size = 1 << page_bits;
+
+    if (n->sriov_is_vf) {
+        FemuSriovSecState *sec = femu_sriov_vf_sec(n);
+
+        if (!sec || !sec->online || !n->sriov_pf) {
+            return -1;
+        }
+        n->mbe = n->sriov_pf->mbe;
+        n->ssd = n->sriov_pf->ssd;
+        n->namespaces = n->sriov_pf->namespaces;
+        /*
+         * Controllers of one NVM subsystem report its serial and model
+         * number; the PF named them after the VF was realized.
+         */
+        memcpy(n->id_ctrl.sn, n->sriov_pf->id_ctrl.sn, sizeof(n->id_ctrl.sn));
+        memcpy(n->id_ctrl.mn, n->sriov_pf->id_ctrl.mn, sizeof(n->id_ctrl.mn));
+        memcpy(n->id_ctrl.fr, n->sriov_pf->id_ctrl.fr, sizeof(n->id_ctrl.fr));
+        memcpy(n->id_ctrl.subnqn, n->sriov_pf->id_ctrl.subnqn,
+               sizeof(n->id_ctrl.subnqn));
+    }
 
     if (n->cq[0] || n->sq[0] || !n->bar.asq || !n->bar.acq ||
         n->bar.asq & (page_size - 1) || n->bar.acq & (page_size - 1) ||
@@ -2249,7 +2271,12 @@ static void nvme_ns_init_identify(FemuCtrl *n, NvmeIdNs *id_ns)
     }
     id_ns->flbas         = (n->meta ? n->nlbaf + n->lba_index : n->lba_index) |
                            (n->extended << 4);
-    id_ns->nmic          = nvme_ns_shared(n) ? 1 : 0;
+    /*
+     * Namespaces an SR-IOV PF shares with its VFs are reached through more
+     * than one controller of the subsystem (NVMe Base 2.0, Figure 280).
+     */
+    id_ns->nmic          = (nvme_ns_shared(n) || n->sriov_max_vfs ||
+                            n->sriov_is_vf) ? 1 : 0;
     /* a subsystem has one endurance group, which holds every namespace */
     id_ns->endgid        = cpu_to_le16(n->subsys ? 1 : 0);
     id_ns->nvmsetid      = cpu_to_le16(n->plm ? FEMU_PLM_NVMSETID : 0);
@@ -3711,7 +3738,15 @@ static void nvme_init_ctrl(FemuCtrl *n)
     id->ieee[0]      = 0x00;
     id->ieee[1]      = 0x02;
     id->ieee[2]      = 0xb3;
-    id->cmic         = nvme_ns_shared(n) ? 2 : 0;
+    /*
+     * CMIC bit 1: the subsystem may hold more than one controller, as one
+     * with SR-IOV does; bit 2: this controller is an SR-IOV VF.
+     */
+    id->cmic         = (nvme_ns_shared(n) || n->sriov_max_vfs ||
+                        n->sriov_is_vf) ? 2 : 0;
+    if (n->sriov_is_vf) {
+        id->cmic    |= 1 << 2;
+    }
     id->mdts         = n->mdts;
     id->ver          = cpu_to_le32(nvme_spec_ver(n));
     if (n->sriov_is_vf) {
@@ -3926,8 +3961,10 @@ static bool nvme_init_pci(FemuCtrl *n, Error **errp)
         memory_region_add_subregion(&n->bar0, 0, &n->iomem);
         pci_register_bar(&n->parent_obj, 0, PCI_BASE_ADDRESS_SPACE_MEMORY |
                          PCI_BASE_ADDRESS_MEM_TYPE_64, &n->bar0);
-        msix_init(&n->parent_obj, nr_v, &n->bar0, 0, tbl_off,
-                  &n->bar0, 0, pba_off, 0, NULL);
+        if (msix_init(&n->parent_obj, nr_v, &n->bar0, 0, tbl_off,
+                      &n->bar0, 0, pba_off, 0, errp) < 0) {
+            return false;
+        }
         return true;
     }
     /*
@@ -4113,6 +4150,8 @@ static NvmeRequest *femu_ftl_execute(FemuCtrl *n, int i, NvmeRequest *req,
                                      bool post)
 {
     NvmeRequest *pair;
+    FemuCtrl *sriov_pf = n->sriov_is_vf ? n->sriov_pf :
+                         (n->sriov_max_vfs ? n : NULL);
     uint64_t lat;
     uint64_t ops0[3] = { 0, 0, 0 };
     bool charge_pwr = unlikely(n->device_mw != 0) && req->ns && req->ns->ssd &&
@@ -4129,12 +4168,28 @@ static NvmeRequest *femu_ftl_execute(FemuCtrl *n, int i, NvmeRequest *req,
         n->subsys->storage->features.volatile_wc =
             n->features.volatile_wc;
     }
+    if (sriov_pf && sriov_pf->sriov_ftl_lock_init) {
+        qemu_mutex_lock(&sriov_pf->sriov_ftl_lock);
+    }
     pair = NULL;
     if (unlikely(req->fused)) {
         pair = req->fused;
         lat = femu_fused_run(n, req, true);
     } else {
         lat = femu_ftl_process_req(n, req);
+    }
+    if (n->sriov_is_vf && n->sriov_vf_bw_mbps && req->nlb && req->ns &&
+        (req->cmd.opcode == NVME_CMD_READ ||
+         req->cmd.opcode == NVME_CMD_WRITE)) {
+        uint64_t bytes = (uint64_t)req->nlb << NVME_ID_NS_LBADS(req->ns);
+        uint64_t tx_ns = (bytes * 1000ULL) / n->sriov_vf_bw_mbps;
+        int64_t start = MAX(req->stime + (int64_t)lat, n->sriov_bw_next_ns);
+
+        n->sriov_bw_next_ns = start + (int64_t)tx_ns;
+        lat = (uint64_t)(n->sriov_bw_next_ns - req->stime);
+    }
+    if (sriov_pf && sriov_pf->sriov_ftl_lock_init) {
+        qemu_mutex_unlock(&sriov_pf->sriov_ftl_lock);
     }
     if (charge_pwr) {
         const uint32_t price[3] = {
@@ -4334,6 +4389,21 @@ static void femu_domain_dispatch(FemuCtrl *n, FemuDomainWorker *workers,
     unsigned n_local = 0;
     uint32_t active_mask = 0;
 
+    for (unsigned j = 0; j < count; j++) {
+        NvmeRequest *r = batch[j];
+
+        /*
+         * NVMe Copy (including cross-namespace format 2h) may read a source
+         * namespace owned by another worker; run such batches sequentially on
+         * the coordinator so two workers never touch the same struct ssd.
+         */
+        if (unlikely(r->cmd.opcode == NVME_CMD_COPY)) {
+            for (unsigned k = 0; k < count; k++) {
+                femu_ftl_execute(n, poller, batch[k], false);
+            }
+            return;
+        }
+    }
     for (unsigned s = 1; s < n_workers; s++) {
         workers[s - 1].count = 0;
     }
@@ -4425,6 +4495,13 @@ static void *femu_ftl_thread(void *arg)
 {
     FemuCtrl *n = (FemuCtrl *)arg;
     FemuPollSleep *ps = n->poll_adaptive ? n->ftl_sleep : NULL;
+    /*
+     * The FTL of an SR-IOV PF is shared with its VFs; every FTL thread of
+     * the family serializes on the PF's lock (femu_ftl_execute()).
+     */
+    FemuCtrl *ftl_owner = n->sriov_is_vf ? n->sriov_pf : n;
+    QemuMutex *ftl_lock = ftl_owner && ftl_owner->sriov_ftl_lock_init ?
+                          &ftl_owner->sriov_ftl_lock : NULL;
     FemuReadWorker worker = { .n = n };
     FemuDomainWorker *dworkers = NULL;
     unsigned n_dworkers = 1;
@@ -4453,7 +4530,25 @@ static void *femu_ftl_thread(void *arg)
                            &worker, QEMU_THREAD_JOINABLE);
     }
     if (n->ftl_workers > 1) {
-        n_dworkers = MIN(n->ftl_workers, n->num_namespaces);
+        bool disjoint = true;
+
+        for (uint32_t a = 0; a < n->num_namespaces && disjoint; a++) {
+            struct ssd *sa = n->namespaces ? n->namespaces[a].ssd : NULL;
+
+            if (!sa) {
+                disjoint = false;
+                break;
+            }
+            for (uint32_t b = a + 1; b < n->num_namespaces; b++) {
+                if (n->namespaces[b].ssd == sa) {
+                    disjoint = false;
+                    break;
+                }
+            }
+        }
+        if (disjoint) {
+            n_dworkers = MIN(n->ftl_workers, n->num_namespaces);
+        }
         if (n_dworkers > 1) {
             dworkers = qemu_memalign(64, sizeof(FemuDomainWorker) *
                                          (n_dworkers - 1));
@@ -4671,6 +4766,9 @@ static void *femu_ftl_thread(void *arg)
             idle = false;
         }
         if (idle) {
+            if (ftl_lock) {
+                qemu_mutex_lock(ftl_lock);
+            }
             if (n->tier_upkeep) {
                 bb_tier_upkeep(n);
             }
@@ -4692,12 +4790,21 @@ static void *femu_ftl_thread(void *arg)
                 !(n->bb_params.coordinated_idle && n->gc_idle)) {
                 bb_buffer_idle(n);
             }
+            if (ftl_lock) {
+                qemu_mutex_unlock(ftl_lock);
+            }
         }
 
         /* the query-stats copies of the counters this pass changed */
         if (busy || idle || n->stats_dirty ||
             qatomic_read(&n->stats_epoch) != n->stats_epoch_seen) {
+            if (ftl_lock) {
+                qemu_mutex_lock(ftl_lock);
+            }
             femu_stats_tick(n, busy, idle);
+            if (ftl_lock) {
+                qemu_mutex_unlock(ftl_lock);
+            }
         }
         if (n->idle_backoff) {
             if (busy || stalled || n->fsched || !n->dataplane_started) {
@@ -4756,6 +4863,18 @@ static bool femu_needs_ftl_thread(FemuCtrl *n)
 {
     int i;
 
+    /*
+     * A VF is realized inside its PF's realize, before the PF's namespaces
+     * are allocated, so the namespace walk below finds none. The VF runs on
+     * the PF's medium; decide from the mode it took from the PF. Without an
+     * FTL thread its pollers drain the FTL ring themselves, and every VF
+     * command completes with no media time at all.
+     */
+    if (n->sriov_is_vf) {
+        return n->femu_mode == FEMU_BBSSD_MODE ||
+               n->femu_mode == FEMU_ZNSSD_MODE ||
+               n->femu_mode == FEMU_CSD_MODE;
+    }
     if (nvme_ns_shared(n) && BBSSD(n)) {
         return true;
     }
@@ -5075,6 +5194,9 @@ static void femu_realize_undo(FemuCtrl *n)
 {
     femu_migrate_exit(n);
     femu_sriov_exit_pf(n);
+    if (n->sriov_is_vf) {
+        femu_sriov_detach_vf(n);
+    }
     femu_fabric_leave(n);
     /* a device that never came up keeps the file it was given */
     femu_persist_abort(n);
@@ -5163,7 +5285,11 @@ static void femu_realize_undo(FemuCtrl *n)
      * not only the tables.
      */
     if (msix_present(&n->parent_obj)) {
-        msix_uninit_exclusive_bar(&n->parent_obj);
+        if (n->sriov_is_vf) {
+            msix_uninit(&n->parent_obj, &n->bar0, &n->bar0);
+        } else {
+            msix_uninit_exclusive_bar(&n->parent_obj);
+        }
     }
 }
 
@@ -6613,13 +6739,15 @@ static void femu_realize_steps(PCIDevice *pci_dev, Error **errp)
     if (n->ftl_workers > 1 &&
         (n->femu_mode != FEMU_BBSSD_MODE || n->namespace_modes ||
          n->num_namespaces < 2 || n->shared_ftl || n->shared_nand_bus ||
-         n->ns_mgmt || nvme_ns_shared(n) || n->events_file || n->power_loss ||
-         n->fused_cw || n->parallel_read_kib || n->replay_clock ||
-         n->csd_params.pause)) {
+         n->ns_mgmt || nvme_ns_shared(n) || n->subsys || n->events_file ||
+         n->power_loss || n->fused_cw || n->parallel_read_kib ||
+         n->replay_clock || n->csd_params.pause ||
+         n->bb_params.gc_idle_ms || n->plm || n->opal || n->kpio)) {
         error_setg(errp, "ftl_workers > 1 requires static multi-namespace "
                    "bbssd with independent FTL domains (no shared_ftl, "
-                   "shared_nand_bus, ns_mgmt, events_file, power_loss, "
-                   "fused_cw, parallel_read_kib, x-replay-clock or csd_pause)");
+                   "shared_nand_bus, ns_mgmt, subsys/FDP, events_file, "
+                   "power_loss, fused_cw, parallel_read_kib, x-replay-clock, "
+                   "csd_pause, gc_idle, plm, opal or kpio)");
         return;
     }
     if (n->poll_mode && *n->poll_mode) {
@@ -6983,6 +7111,11 @@ static void femu_realize_steps(PCIDevice *pci_dev, Error **errp)
                            "persist_file");
                 free_dram_backend(n->mbe);
                 n->mbe = NULL;
+                return;
+            }
+        } else if (n->migratable) {
+            if (init_dram_backend_migratable(&n->mbe, OBJECT(n), bs_size,
+                                             errp)) {
                 return;
             }
         } else if (init_dram_backend(&n->mbe, bs_size,
@@ -7537,6 +7670,9 @@ static void femu_exit(PCIDevice *pci_dev)
     FemuCtrl *n = FEMU(pci_dev);
 
     femu_sriov_exit_pf(n);
+    if (n->sriov_is_vf) {
+        femu_sriov_detach_vf(n);
+    }
     femu_migrate_exit(n);
     pcie_aer_exit(pci_dev);
     pci_dev->exp.aer_log.log = NULL;
@@ -7650,7 +7786,11 @@ static void femu_exit(PCIDevice *pci_dev)
      * device from inside its own teardown loop, freeing this object while it
      * was still walking regions embedded in it.
      */
-    msix_uninit_exclusive_bar(pci_dev);
+    if (n->sriov_is_vf) {
+        msix_uninit(pci_dev, &n->bar0, &n->bar0);
+    } else {
+        msix_uninit_exclusive_bar(pci_dev);
+    }
 }
 
 static const Property femu_props[] = {
@@ -9889,7 +10029,6 @@ static void femu_pci_write_config(PCIDevice *dev, uint32_t addr,
 
     femu_spdm_write_config(n, addr, val, len);
     pci_default_write_config(dev, addr, val, len);
-    pcie_sriov_config_write(dev, addr, val, len);
     nvme_irqfd_config_written(FEMU(dev), addr, len);
     /* AER keeps its first-error pointer and header log with the status */
     if (pcie_find_capability(dev, PCI_EXT_CAP_ID_ERR)) {

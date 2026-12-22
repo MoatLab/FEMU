@@ -23,7 +23,7 @@ def generate_kv_trace_csv(path, sessions=8, turns=4, block_kb=4,
     """Emit a deterministic LLM KV-cache prefill/decode trace in CSV format."""
     rng = random.Random(seed)
     nlb_cnt = (block_kb * 1024) // 512
-    nlb_field = nlb_cnt - 1
+    nlb_field = nlb_cnt
     t_ns = 0
     rows = []
 

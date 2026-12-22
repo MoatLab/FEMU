@@ -1497,4 +1497,7 @@ static inline bool ssd_lpn_mapped(const struct ssd *ssd, uint64_t lpn)
     return ssd->maptbl && ssd->maptbl[lpn].ppa != 0;
 }
 
+/* Rebase channel/LUN/plane availability timestamps after live migration. */
+void ssd_rebase_timestamps(struct ssd *ssd, int64_t shift_ns);
+
 #endif

@@ -10,7 +10,7 @@
 #include "migration/vmstate.h"
 
 #define FEMU_MIG_MAGIC      0x46454d55U /* "FEMU" */
-#define FEMU_MIG_VERSION    1U
+#define FEMU_MIG_VERSION    2U
 #define FEMU_MIG_MAX_Q      65          /* Admin queue (0) + up to 64 I/O Qs */
 
 typedef struct FemuStateHeader {

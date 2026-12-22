@@ -38060,12 +38060,14 @@ void femu_test_sriov_pf_vf(void *obj, void *data, QGuestAllocator *alloc)
         "-device femu,id=pf0,addr=04.0,femu_mode=1,devsz_mb=4,secsz=512,"
         "secs_per_pg=8,pgs_per_blk=16,blks_per_pl=40,pls_per_lun=1,"
         "luns_per_ch=2,nchs=2,sriov_max_vfs=2,sriov_vq_flexible=8,"
-        "sriov_vi_flexible=4,sriov_vf_bw_mbps=500");
+        "sriov_vi_flexible=4,sriov_vf_bw_mbps=500,mdts=7,"
+        "poll_mode=adaptive");
     QPCIDevice *pdev = qpci_device_find(qs->pcibus, QPCI_DEVFN(4, 0));
     FemuCtrlState c = { 0 };
     uint64_t buf = guest_alloc(&qs->alloc, 4096);
     uint64_t cfg = 0xb0000000ULL + (4ULL << 15);
     uint8_t page[4096];
+    uint8_t pf_id[4096];
     NvmeCmd cmd;
     g_autofree char *s = NULL;
     uint32_t max_v = 0, num_v = 0, on_v = 0, vq_a = 0, vi_a = 0;
@@ -38102,17 +38104,36 @@ void femu_test_sriov_pf_vf(void *obj, void *data, QGuestAllocator *alloc)
     g_assert_cmpuint(ldl_le_p(page + 32), ==, 8); /* VQFRT = 8 */
     g_assert_cmpuint(ldl_le_p(page + 64), ==, 4); /* VIFRT = 4 */
 
-    /* Virtualization Management (1Ch): Assign 2 VQ + 2 VI to SC 1, Online. */
+    /* Virt Mgmt (1Ch): PRM_ALLOC rejected; Secondary Online needs nvq >= 2. */
     memset(&cmd, 0, sizeof(cmd));
     cmd.opcode = NVME_ADM_CMD_VIRT_MNGMT;
-    cmd.cdw10 = cpu_to_le32((1u << 16) | (0u << 8) | 0x8); /* Assign VQ */
+    cmd.cdw10 = cpu_to_le32((0u << 8) | 0x1);             /* PRM_ALLOC */
+    cmd.cdw11 = cpu_to_le32(1);
+    femu_submit(&c, &c.admin, &cmd);
+    g_assert_cmphex(FEMU_SC(femu_complete(&c, &c.admin, NULL, NULL)), ==,
+                    NVME_INVALID_FIELD);
+
+    cmd.cdw10 = cpu_to_le32((1u << 16) | (0u << 8) | 0x8); /* Assign 1 VQ */
+    cmd.cdw11 = cpu_to_le32(1);
+    femu_submit(&c, &c.admin, &cmd);
+    g_assert_cmphex(FEMU_SC(femu_complete(&c, &c.admin, NULL, NULL)), ==,
+                    NVME_SUCCESS);
+
+    cmd.cdw10 = cpu_to_le32((1u << 16) | (1u << 8) | 0x8); /* Assign 2 VI */
     cmd.cdw11 = cpu_to_le32(2);
     femu_submit(&c, &c.admin, &cmd);
     g_assert_cmphex(FEMU_SC(femu_complete(&c, &c.admin, NULL, NULL)), ==,
                     NVME_SUCCESS);
 
-    cmd.cdw10 = cpu_to_le32((1u << 16) | (1u << 8) | 0x8); /* Assign VI */
-    cmd.cdw11 = cpu_to_le32(2);
+    cmd.cdw10 = cpu_to_le32((1u << 16) | 0x9);             /* Online SC 1 */
+    cmd.cdw11 = 0;
+    femu_submit(&c, &c.admin, &cmd);
+    g_assert_cmphex(FEMU_SC(femu_complete(&c, &c.admin, NULL, NULL)), ==,
+                    NVME_INVALID_FIELD);
+
+    /* Assign 3 VQ (Admin + 2 I/O queues) to SC 1 and Online. */
+    cmd.cdw10 = cpu_to_le32((1u << 16) | (0u << 8) | 0x8);
+    cmd.cdw11 = cpu_to_le32(3);
     femu_submit(&c, &c.admin, &cmd);
     g_assert_cmphex(FEMU_SC(femu_complete(&c, &c.admin, NULL, NULL)), ==,
                     NVME_SUCCESS);
@@ -38123,7 +38144,7 @@ void femu_test_sriov_pf_vf(void *obj, void *data, QGuestAllocator *alloc)
     g_assert_cmphex(FEMU_SC(femu_complete(&c, &c.admin, NULL, NULL)), ==,
                     NVME_SUCCESS);
 
-    /* Identify Secondary Controller List (CNS 15h): SC 1 online, 2 VQ, 2 VI. */
+    /* Identify Secondary Controller List (CNS 15h): SC 1 online, 3 VQ, 2 VI. */
     memset(&cmd, 0, sizeof(cmd));
     cmd.opcode = NVME_ADM_CMD_IDENTIFY;
     cmd.dptr.prp1 = cpu_to_le64(buf);
@@ -38135,10 +38156,12 @@ void femu_test_sriov_pf_vf(void *obj, void *data, QGuestAllocator *alloc)
     g_assert_cmpuint(page[0], ==, 2);
     g_assert_cmpuint(lduw_le_p(page + 32), ==, 1);     /* SCID 1 */
     g_assert_cmpuint(page[32 + 4], ==, 1);             /* SCS online */
-    g_assert_cmpuint(lduw_le_p(page + 32 + 10), ==, 2);/* NVQ = 2 */
+    g_assert_cmpuint(lduw_le_p(page + 32 + 10), ==, 3);/* NVQ = 3 */
     g_assert_cmpuint(lduw_le_p(page + 32 + 12), ==, 2);/* NVI = 2 */
 
-    /* Enable 2 VFs via PCIe SR-IOV Extended Capability (Q35 ECAM). */
+    /* Program SR-IOV VF BAR0 and enable 2 VFs via Q35 ECAM. */
+    qtest_writel(qs->qts, cfg + 0x108 + 0x24, 0xe0100000);
+    qtest_writel(qs->qts, cfg + 0x108 + 0x28, 0);
     qtest_writew(qs->qts, cfg + 0x108 + 0x10, 2);
     qtest_writew(qs->qts, cfg + 0x108 + 0x08, 0x0009);
 
@@ -38148,29 +38171,151 @@ void femu_test_sriov_pf_vf(void *obj, void *data, QGuestAllocator *alloc)
     g_assert_cmpuint(max_v, ==, 2);
     g_assert_cmpuint(num_v, ==, 2);
     g_assert_cmpuint(on_v, ==, 1);
-    g_assert_cmpuint(vq_a, ==, 6);
+    g_assert_cmpuint(vq_a, ==, 5);
     g_assert_cmpuint(vi_a, ==, 2);
 
-    /* PF I/O remains clean while VFs are active. */
+    /* PF writes LBA 0 with 0x99. */
     memset(page, 0x99, sizeof(page));
     qtest_memwrite(qs->qts, buf, page, sizeof(page));
     g_assert_cmphex(FEMU_SC(femu_rw(&c, NVME_CMD_WRITE, 0, buf)), ==,
                     NVME_SUCCESS);
-    memset(page, 0, sizeof(page));
-    qtest_memwrite(qs->qts, buf, page, sizeof(page));
-    g_assert_cmphex(FEMU_SC(femu_rw(&c, NVME_CMD_READ, 0, buf)), ==,
-                    NVME_SUCCESS);
-    qtest_memread(qs->qts, buf, page, sizeof(page));
-    g_assert_cmpuint(page[0], ==, 0x99);
 
-    /* Disable VFs and bring SC 1 offline cleanly. */
+    /*
+     * Real VF 0 (SCID 1, ONLINE) & VF 1 (SCID 2, OFFLINE) end-to-end test:
+     * VF 0 is at devfn (4, 1) with BAR0 at 0xe0100000; VF 1 is at (4, 2)
+     * with BAR0 at 0xe0100000 + vf_bar_sz (32 KiB for nr_q=4, nr_v=2).
+     */
+    {
+        QPCIDevice vf0_dev = { .bus = qs->pcibus, .devfn = QPCI_DEVFN(4, 1) };
+        QPCIDevice vf1_dev = { .bus = qs->pcibus, .devfn = QPCI_DEVFN(4, 2) };
+        QPCIDevice *vf0 = &vf0_dev;
+        QPCIDevice *vf1 = &vf1_dev;
+        FemuCtrlState vc = { 0 };
+        QPCIBar vf1_bar = { .addr = 0xe0100000 + 32768 };
+        uint64_t vf_asq = guest_alloc(&qs->alloc, 4096);
+        uint64_t vf_acq = guest_alloc(&qs->alloc, 4096);
+        NvmeCreateCq ccq = { 0 };
+        uint32_t csts;
+
+        qpci_config_writew(vf0, PCI_COMMAND,
+                           PCI_COMMAND_MASTER | PCI_COMMAND_MEMORY);
+        qpci_config_writew(vf1, PCI_COMMAND,
+                           PCI_COMMAND_MASTER | PCI_COMMAND_MEMORY);
+
+        /* Offline VF 1 must fail CC.EN with CSTS.CFS set. */
+        qpci_io_writel(vf1, vf1_bar, 0x24, (15u << 16) | 15u);
+        qpci_io_writeq(vf1, vf1_bar, 0x28, vf_asq);
+        qpci_io_writeq(vf1, vf1_bar, 0x30, vf_acq);
+        qpci_io_writel(vf1, vf1_bar, 0x14, (6u << 16) | (4u << 20) | 1u);
+        csts = qpci_io_readl(vf1, vf1_bar, 0x1c);
+        g_assert_cmpuint(csts & NVME_CSTS_READY, ==, 0);
+        g_assert_cmpuint(csts & NVME_CSTS_FAILED, !=, 0);
+        guest_free(&qs->alloc, vf_asq);
+        guest_free(&qs->alloc, vf_acq);
+
+        /* Online VF 0: bring up Admin + I/O queues on its real BAR0. */
+        vc.pdev = vf0;
+        vc.alloc = &qs->alloc;
+        vc.bar.addr = 0xe0100000;
+        vc.lba_size = c.lba_size;
+        femu_queue_init(&vc, &vc.admin, 0);
+        qpci_io_writel(vf0, vc.bar, 0x24,
+                       ((FEMU_QSIZE - 1) << 16) | (FEMU_QSIZE - 1));
+        qpci_io_writeq(vf0, vc.bar, 0x28, vc.admin.sq_addr);
+        qpci_io_writeq(vf0, vc.bar, 0x30, vc.admin.cq_addr);
+        qpci_io_writel(vf0, vc.bar, 0x14, (6u << 16) | (4u << 20) | 1u);
+        g_assert_cmpuint(qpci_io_readl(vf0, vc.bar, 0x1c) & NVME_CSTS_READY,
+                         !=, 0);
+
+        /* VF 0 Identify Controller reports cntlid == 1. */
+        memset(&cmd, 0, sizeof(cmd));
+        cmd.opcode = NVME_ADM_CMD_IDENTIFY;
+        cmd.dptr.prp1 = cpu_to_le64(buf);
+        cmd.cdw10 = cpu_to_le32(NVME_ID_CNS_CTRL);
+        femu_submit(&c, &c.admin, &cmd);
+        g_assert_cmphex(FEMU_SC(femu_complete(&c, &c.admin, NULL, NULL)), ==,
+                        NVME_SUCCESS);
+        qtest_memread(qs->qts, buf, pf_id, sizeof(pf_id));
+        femu_submit(&vc, &vc.admin, &cmd);
+        g_assert_cmphex(FEMU_SC(femu_complete(&vc, &vc.admin, NULL, NULL)), ==,
+                        NVME_SUCCESS);
+        qtest_memread(qs->qts, buf, page, sizeof(page));
+        g_assert_cmpuint(lduw_le_p(page + 78), ==, 1);
+        /* SN, MN and FR name the subsystem: the same on PF and VF */
+        g_assert_cmpuint(page[4], !=, 0);
+        g_assert_cmpmem(page + 4, 60, pf_id + 4, 60);
+        g_assert_cmpmem(page + 64, 8, pf_id + 64, 8);
+        /* CMIC: multi-controller subsystem; the VF is an SR-IOV VF */
+        g_assert_cmphex(pf_id[76] & 0x6, ==, 0x2);
+        g_assert_cmphex(page[76] & 0x6, ==, 0x6);
+        /* the VF takes the PF's MDTS, not the property default */
+        g_assert_cmpuint(pf_id[77], ==, 7);
+        g_assert_cmpuint(page[77], ==, 7);
+
+        /* NMIC: namespace 1 is shared by the PF and VF controllers */
+        cmd.cdw10 = cpu_to_le32(NVME_ID_CNS_NS);
+        cmd.nsid = cpu_to_le32(1);
+        femu_submit(&vc, &vc.admin, &cmd);
+        g_assert_cmphex(FEMU_SC(femu_complete(&vc, &vc.admin, NULL, NULL)), ==,
+                        NVME_SUCCESS);
+        qtest_memread(qs->qts, buf, page, sizeof(page));
+        g_assert_cmphex(page[30] & 0x1, ==, 0x1);
+        cmd.nsid = 0;
+
+        /* VF 0 must reject CQ creation beyond assigned nvq (2) or nvi (2). */
+        ccq.opcode = NVME_ADM_CMD_CREATE_CQ;
+        ccq.prp1 = cpu_to_le64(buf);
+        ccq.cqid = cpu_to_le16(3);
+        ccq.qsize = cpu_to_le16(FEMU_QSIZE - 1);
+        ccq.cq_flags = cpu_to_le16(NVME_CQ_PC);
+        femu_submit(&vc, &vc.admin, (NvmeCmd *)&ccq);
+        g_assert_cmphex(FEMU_SC(femu_complete(&vc, &vc.admin, NULL, NULL)), ==,
+                        NVME_INVALID_QID);
+
+        ccq.cqid = cpu_to_le16(1);
+        ccq.irq_vector = cpu_to_le16(2);
+        femu_submit(&vc, &vc.admin, (NvmeCmd *)&ccq);
+        g_assert_cmphex(FEMU_SC(femu_complete(&vc, &vc.admin, NULL, NULL)), ==,
+                        NVME_INVALID_IRQ_VECTOR);
+
+        /* Create VF 0 I/O queue 1 and verify PF <-> VF shared-media I/O. */
+        femu_create_io_queues(&vc);
+        memset(page, 0, sizeof(page));
+        qtest_memwrite(qs->qts, buf, page, sizeof(page));
+        g_assert_cmphex(FEMU_SC(femu_rw(&vc, NVME_CMD_READ, 0, buf)), ==,
+                        NVME_SUCCESS);
+        qtest_memread(qs->qts, buf, page, sizeof(page));
+        g_assert_cmpuint(page[0], ==, 0x99);
+
+        memset(page, 0x77, sizeof(page));
+        qtest_memwrite(qs->qts, buf, page, sizeof(page));
+        g_assert_cmphex(FEMU_SC(femu_rw(&vc, NVME_CMD_WRITE, 8, buf)), ==,
+                        NVME_SUCCESS);
+
+        /* PF reads back what VF 0 wrote to LBA 8. */
+        memset(page, 0, sizeof(page));
+        qtest_memwrite(qs->qts, buf, page, sizeof(page));
+        g_assert_cmphex(FEMU_SC(femu_rw(&c, NVME_CMD_READ, 8, buf)), ==,
+                        NVME_SUCCESS);
+        qtest_memread(qs->qts, buf, page, sizeof(page));
+        g_assert_cmpuint(page[0], ==, 0x77);
+
+        /* Bring SC 1 offline via PF: VF 0 must reset (CSTS.RDY == 0). */
+        cmd.opcode = NVME_ADM_CMD_VIRT_MNGMT;
+        cmd.cdw10 = cpu_to_le32((1u << 16) | 0x7);
+        cmd.cdw11 = 0;
+        femu_submit(&c, &c.admin, &cmd);
+        g_assert_cmphex(FEMU_SC(femu_complete(&c, &c.admin, NULL, NULL)), ==,
+                        NVME_SUCCESS);
+        g_assert_cmpuint(qpci_io_readl(vf0, vc.bar, 0x1c) & NVME_CSTS_READY,
+                         ==, 0);
+
+        femu_queue_free(&vc, &vc.io);
+        femu_queue_free(&vc, &vc.admin);
+    }
+
+    /* Disable VFs cleanly. */
     qtest_writew(qs->qts, cfg + 0x108 + 0x08, 0);
-    cmd.opcode = NVME_ADM_CMD_VIRT_MNGMT;
-    cmd.cdw10 = cpu_to_le32((1u << 16) | 0x7); /* Offline SC 1 */
-    cmd.cdw11 = 0;
-    femu_submit(&c, &c.admin, &cmd);
-    g_assert_cmphex(FEMU_SC(femu_complete(&c, &c.admin, NULL, NULL)), ==,
-                    NVME_SUCCESS);
 
     femu_queue_free(&c, &c.io);
     femu_disable(&c);
@@ -38291,6 +38436,667 @@ void femu_test_vmstate_live_migrate(void *obj, void *data,
 
     femu_queue_free(&sc, &sc.io);
     femu_disable(&sc);
+    guest_free(&src->alloc, sbuf);
+    g_free(spdev);
+    qtest_pc_shutdown(src);
+    unlink(sock);
+    rmdir(dir);
+}
+
+/*
+ * Milestone A safety regressions:
+ *  - P0-1/P0-6: Refuse unsupported migratable=on and ftl_workers>1 configs.
+ *  - P0-4: PF teardown (device_del) while SR-IOV VFs are active must uninit
+ *          VF MSI-X inside bar0 without crashing or leaking.
+ *  - P0-7: Cross-poller IC wakeup under poll_mode=adaptive when SQ 1 (poller 1)
+ *          posts to a CQ whose vector is owned by parked poller 2.
+ */
+void femu_test_milestone_a_safety(void *obj, void *data,
+                                  QGuestAllocator *alloc)
+{
+    QFemu *femu = obj;
+    QTestState *qts = femu->dev.bus->qts;
+
+    /* 1. Config refusals (P0-1 containment, P0-6). */
+    {
+        static const char *const sgeo =
+            "femu_mode=1,devsz_mb=4,secsz=512,secs_per_pg=8,pgs_per_blk=16,"
+            "blks_per_pl=40,pls_per_lun=1,luns_per_ch=2,nchs=2";
+        g_autofree char *e1 = qtest_hmp(
+            qts,
+            "device_add femu,id=ma-m1,addr=6,femu_mode=2,devsz_mb=4,"
+            "migratable=on");
+        g_autofree char *e2 = qtest_hmp(
+            qts,
+            "device_add femu,id=ma-m2,addr=6,%s,migratable=on,vwc=1", sgeo);
+        g_autofree char *e3 = qtest_hmp(
+            qts,
+            "device_add femu,id=ma-w1,addr=6,%s,namespaces=2,"
+            "ftl_workers=2,gc_idle_ms=100", sgeo);
+        g_autofree char *e4 = qtest_hmp(
+            qts,
+            "device_add femu,id=ma-w2,addr=6,%s,namespaces=2,"
+            "ftl_workers=2,plm=on", sgeo);
+        g_autofree char *e5 = qtest_hmp(
+            qts,
+            "device_add femu,id=ma-w3,addr=6,%s,namespaces=2,"
+            "ftl_workers=2,x-opal=on", sgeo);
+        g_autofree char *e6 = qtest_hmp(
+            qts,
+            "device_add femu,id=ma-m3,addr=6,%s,namespaces=2,migratable=on",
+            sgeo);
+        g_autofree char *e7 = qtest_hmp(
+            qts,
+            "device_add femu,id=ma-m4,addr=6,%s,meta=8,mc=3,migratable=on",
+            sgeo);
+
+        g_assert_nonnull(strstr(e1, "bbssd mode"));
+        g_assert_nonnull(strstr(e2, "volatile write cache"));
+        g_assert_nonnull(strstr(e3, "ftl_workers > 1"));
+        g_assert_nonnull(strstr(e4, "ftl_workers > 1"));
+        g_assert_nonnull(strstr(e5, "ftl_workers > 1"));
+        g_assert_nonnull(strstr(e6, "single namespace"));
+        g_assert_nonnull(strstr(e7, "single namespace"));
+    }
+
+    /* 2. SR-IOV PF teardown with active VFs (P0-4). */
+    {
+        QOSState *qs = qtest_pc_boot(
+            "-machine q35 "
+            "-device femu,id=ma-pf,addr=04.0,femu_mode=1,devsz_mb=4,"
+            "secsz=512,secs_per_pg=8,pgs_per_blk=16,blks_per_pl=40,"
+            "pls_per_lun=1,luns_per_ch=2,nchs=2,sriov_max_vfs=2,"
+            "sriov_vq_flexible=8,sriov_vi_flexible=4");
+        uint64_t cfg = 0xb0000000ULL + (4ULL << 15);
+
+        qtest_outl(qs->qts, 0xcf8, 0x80000000 | 0x60);
+        qtest_outl(qs->qts, 0xcfc, 0xb0000001);
+        qtest_writew(qs->qts, cfg + 0x108 + 0x10, 2);
+        qtest_writew(qs->qts, cfg + 0x108 + 0x08, 0x0009);
+        /* Shut down while VFs are active: exercises VF msix_uninit(bar0). */
+        qtest_pc_shutdown(qs);
+    }
+
+    /* 2. Cross-poller IC wakeup under poll_mode=adaptive (P0-7). */
+    {
+        QOSState *qs = qtest_pc_boot(
+            "-device femu,id=ma-ic,addr=04.0,femu_mode=1,devsz_mb=4,"
+            "secsz=512,secs_per_pg=8,pgs_per_blk=16,blks_per_pl=40,"
+            "pls_per_lun=1,luns_per_ch=2,nchs=2,poll_mode=adaptive,"
+            "multipoller_enabled=1,poller_ratio=2,queues=4,"
+            "pg_rd_lat=50000,pg_wr_lat=200000,blk_er_lat=2000000");
+        QPCIDevice *pdev = qpci_device_find(qs->pcibus, QPCI_DEVFN(4, 0));
+        FemuCtrlState c = { 0 };
+        FemuQueue q1 = { 0 };
+        NvmeCreateCq ccq = { 0 };
+        NvmeCreateSq csq = { 0 };
+        NvmeCmd sf = { 0 };
+        uint64_t buf = guest_alloc(&qs->alloc, FEMU_DATA_SIZE);
+        NvmeRwCmd rw = { 0 };
+        uint16_t got_cid = 0;
+
+        g_assert_nonnull(pdev);
+        femu_enable(&c, pdev, &qs->alloc);
+        qpci_msix_enable(pdev);
+
+        /* Enable Interrupt Coalescing: thr=8 (cdw11[7:0]=7), time=1 (100us). */
+        sf.opcode = NVME_ADM_CMD_SET_FEATURES;
+        sf.cdw10 = cpu_to_le32(NVME_INTERRUPT_COALESCING);
+        sf.cdw11 = cpu_to_le32((1u << 8) | 7u);
+        g_assert_cmphex(FEMU_SC(femu_admin(&c, &sf)), ==, NVME_SUCCESS);
+
+        /*
+         * Create CQ 1 with IRQ enabled on vector=2 (owned by poller 2) and
+         * SQ 1 (poller 1) targeting CQ 1. Let poller 2 park first.
+         */
+        femu_queue_init(&c, &q1, 1);
+        ccq.opcode = NVME_ADM_CMD_CREATE_CQ;
+        ccq.prp1 = cpu_to_le64(q1.cq_addr);
+        ccq.cqid = cpu_to_le16(1);
+        ccq.qsize = cpu_to_le16(FEMU_QSIZE - 1);
+        ccq.cq_flags = cpu_to_le16(NVME_CQ_PC | NVME_CQ_IEN);
+        ccq.irq_vector = cpu_to_le16(2);
+        g_assert_cmphex(FEMU_SC(femu_admin(&c, (NvmeCmd *)&ccq)), ==,
+                        NVME_SUCCESS);
+
+        csq.opcode = NVME_ADM_CMD_CREATE_SQ;
+        csq.prp1 = cpu_to_le64(q1.sq_addr);
+        csq.sqid = cpu_to_le16(1);
+        csq.cqid = cpu_to_le16(1);
+        csq.qsize = cpu_to_le16(FEMU_QSIZE - 1);
+        csq.sq_flags = cpu_to_le16(NVME_SQ_PC);
+        g_assert_cmphex(FEMU_SC(femu_admin(&c, (NvmeCmd *)&csq)), ==,
+                        NVME_SUCCESS);
+
+        /* Let both pollers park. */
+        g_usleep(30000);
+
+        /* Submit a single write on SQ 1 (below thr=8 -> held on vector 2). */
+        qtest_memset(qs->qts, buf, 0x3c, FEMU_DATA_SIZE);
+        rw.opcode = NVME_CMD_WRITE;
+        rw.nsid = cpu_to_le32(1);
+        rw.dptr.prp1 = cpu_to_le64(buf);
+        rw.slba = cpu_to_le64(0);
+        rw.nlb = cpu_to_le16(7);
+        femu_submit(&c, &q1, (NvmeCmd *)&rw);
+        g_assert_cmphex(FEMU_SC(femu_complete(&c, &q1, &got_cid, NULL)), ==,
+                        NVME_SUCCESS);
+
+        /* Poller 2 must wake up and fire the coalesced MSI-X vector 2. */
+        {
+            int64_t dl = g_get_monotonic_time() + 2 * G_USEC_PER_SEC;
+            bool fired = false;
+
+            while (g_get_monotonic_time() < dl) {
+                if (qpci_msix_pending(pdev, 2)) {
+                    fired = true;
+                    break;
+                }
+                g_usleep(1000);
+            }
+            g_assert_true(fired);
+        }
+
+        femu_queue_free(&c, &q1);
+        femu_disable(&c);
+        guest_free(&qs->alloc, buf);
+        g_free(pdev);
+        qtest_pc_shutdown(qs);
+    }
+}
+
+/*
+ * Milestone B: Production-grade VMState live migration of a 128 MiB BBSSD
+ * via QEMU dirty-tracked RAMBlock, preserving MSI-X, NVMe features, and
+ * data beyond the old 64 MiB cap.
+ */
+void femu_test_vmstate_migrate_128mb(void *obj, void *data,
+                                     QGuestAllocator *alloc)
+{
+    g_autofree char *dir = g_dir_make_tmp("femu-vmstate-128m-XXXXXX", NULL);
+    g_autofree char *sock = g_build_filename(dir, "mig.sock", NULL);
+    g_autofree char *uri = g_strdup_printf("unix:%s", sock);
+    const char *dev =
+        "-device femu,id=mig128,addr=04.0,femu_mode=1,devsz_mb=128,"
+        "secsz=512,secs_per_pg=8,pgs_per_blk=64,blks_per_pl=160,"
+        "pls_per_lun=1,luns_per_ch=2,nchs=2,migratable=on";
+    QOSState *src = qtest_pc_boot("%s", dev);
+    QOSState *dst = qtest_pc_boot("%s -incoming %s", dev, uri);
+    QPCIDevice *spdev = qpci_device_find(src->pcibus, QPCI_DEVFN(4, 0));
+    QPCIDevice *dpdev = qpci_device_find(dst->pcibus, QPCI_DEVFN(4, 0));
+    FemuCtrlState sc = { 0 };
+    FemuCtrlState dc = { 0 };
+    uint64_t sbuf = guest_alloc(&src->alloc, FEMU_DATA_SIZE);
+    uint8_t pg[FEMU_DATA_SIZE];
+    NvmeCmd sf = { 0 };
+    NvmeCmd gf = { 0 };
+    uint32_t res = 0;
+    int64_t deadline;
+
+    g_assert_nonnull(spdev);
+    g_assert_nonnull(dpdev);
+    femu_enable(&sc, spdev, &src->alloc);
+    qpci_msix_enable(spdev);
+    femu_create_io_queues(&sc);
+
+    /* Configure Interrupt Coalescing feature on source. */
+    sf.opcode = NVME_ADM_CMD_SET_FEATURES;
+    sf.cdw10 = cpu_to_le32(NVME_INTERRUPT_COALESCING);
+    sf.cdw11 = cpu_to_le32((2u << 8) | 3u);
+    g_assert_cmphex(FEMU_SC(femu_admin(&sc, &sf)), ==, NVME_SUCCESS);
+
+    /* Write at LBA 0 and at 72 MiB offset (LBA 147456 > 64 MiB). */
+    memset(pg, 0x42, sizeof(pg));
+    qtest_memwrite(src->qts, sbuf, pg, sizeof(pg));
+    g_assert_cmphex(FEMU_SC(femu_rw(&sc, NVME_CMD_WRITE, 0, sbuf)), ==,
+                    NVME_SUCCESS);
+    memset(pg, 0x9e, sizeof(pg));
+    qtest_memwrite(src->qts, sbuf, pg, sizeof(pg));
+    g_assert_cmphex(FEMU_SC(femu_rw(&sc, NVME_CMD_WRITE, 147456, sbuf)), ==,
+                    NVME_SUCCESS);
+
+    /* Live migrate from src to dst over UNIX socket. */
+    qtest_qmp_assert_success(src->qts,
+                             "{'execute':'migrate','arguments':{'uri':%s}}",
+                             uri);
+    deadline = g_get_monotonic_time() + 60 * G_USEC_PER_SEC;
+    for (;;) {
+        QDict *rsp = qtest_qmp(src->qts, "{'execute':'query-migrate'}");
+        QDict *ret = qdict_get_qdict(rsp, "return");
+        const char *status = qdict_get_str(ret, "status");
+        bool done = !strcmp(status, "completed");
+
+        g_assert_cmpstr(status, !=, "failed");
+        qobject_unref(rsp);
+        if (done) {
+            break;
+        }
+        g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+        g_usleep(10 * 1000);
+    }
+
+    /* Resume destination and verify features + 72 MiB data + new write. */
+    qtest_qmp_assert_success(dst->qts, "{'execute':'cont'}");
+    dc = sc;
+    dc.pdev = dpdev;
+    dc.alloc = &dst->alloc;
+    dc.bar = qpci_iomap(dpdev, 0, NULL);
+    qpci_device_enable(dpdev);
+
+    gf.opcode = NVME_ADM_CMD_GET_FEATURES;
+    gf.cdw10 = cpu_to_le32(NVME_INTERRUPT_COALESCING);
+    femu_submit(&dc, &dc.admin, &gf);
+    g_assert_cmphex(FEMU_SC(femu_complete(&dc, &dc.admin, NULL, &res)), ==,
+                    NVME_SUCCESS);
+    g_assert_cmphex(res, ==, (2u << 8) | 3u);
+
+    memset(pg, 0, sizeof(pg));
+    qtest_memwrite(dst->qts, sbuf, pg, sizeof(pg));
+    g_assert_cmphex(FEMU_SC(femu_rw(&dc, NVME_CMD_READ, 0, sbuf)), ==,
+                    NVME_SUCCESS);
+    qtest_memread(dst->qts, sbuf, pg, sizeof(pg));
+    g_assert_cmpuint(pg[0], ==, 0x42);
+
+    memset(pg, 0, sizeof(pg));
+    qtest_memwrite(dst->qts, sbuf, pg, sizeof(pg));
+    g_assert_cmphex(FEMU_SC(femu_rw(&dc, NVME_CMD_READ, 147456, sbuf)), ==,
+                    NVME_SUCCESS);
+    qtest_memread(dst->qts, sbuf, pg, sizeof(pg));
+    g_assert_cmpuint(pg[0], ==, 0x9e);
+
+    qpci_iounmap(dpdev, dc.bar);
+    g_free(dpdev);
+    qtest_pc_shutdown(dst);
+
+    femu_queue_free(&sc, &sc.io);
+    femu_disable(&sc);
+    guest_free(&src->alloc, sbuf);
+    g_free(spdev);
+    qtest_pc_shutdown(src);
+    unlink(sock);
+    rmdir(dir);
+}
+
+
+/* The migration status of @qts and, when asked, its bitmap sync count. */
+static char *femu_mig_query(QTestState *qts, int64_t *syncs)
+{
+    QDict *rsp = qtest_qmp(qts, "{'execute':'query-migrate'}");
+    QDict *ret = qdict_get_qdict(rsp, "return");
+    char *status = g_strdup(qdict_haskey(ret, "status") ?
+                            qdict_get_str(ret, "status") : "none");
+
+    if (syncs) {
+        QDict *ram = qdict_haskey(ret, "ram") ?
+                     qdict_get_qdict(ret, "ram") : NULL;
+
+        *syncs = ram && qdict_haskey(ram, "dirty-sync-count") ?
+                 qdict_get_int(ram, "dirty-sync-count") : 0;
+    }
+    qobject_unref(rsp);
+    return status;
+}
+
+static void femu_mig_wait(QTestState *qts, const char *want, int sec)
+{
+    int64_t deadline = g_get_monotonic_time() + sec * G_USEC_PER_SEC;
+
+    for (;;) {
+        g_autofree char *st = femu_mig_query(qts, NULL);
+
+        if (!strcmp(st, want)) {
+            return;
+        }
+        if (strcmp(want, "failed")) {
+            g_assert_cmpstr(st, !=, "failed");
+        }
+        g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+        g_usleep(10 * 1000);
+    }
+}
+
+/* A page that names its generation, so a torn or stale copy shows. */
+static void femu_mig_pattern(uint8_t *pg, uint32_t gen)
+{
+    for (int k = 0; k < FEMU_DATA_SIZE; k++) {
+        pg[k] = (gen * 31 + k) & 0xff;
+    }
+    stl_le_p(pg, gen);
+    stl_le_p(pg + FEMU_DATA_SIZE - 4, gen);
+}
+
+static uint64_t femu_mig_prop(QTestState *qts, const char *id,
+                              const char *prop)
+{
+    g_autofree char *path = g_strdup_printf("/machine/peripheral/%s", id);
+    QDict *rsp = qtest_qmp(qts, "{'execute':'qom-get','arguments':{"
+                           "'path':%s,'property':%s}}", path, prop);
+    uint64_t v = qdict_get_int(rsp, "return");
+
+    qobject_unref(rsp);
+    return v;
+}
+
+static void femu_mig_hold(QTestState *qts, const char *id, uint32_t on)
+{
+    g_autofree char *path = g_strdup_printf("/machine/peripheral/%s", id);
+
+    qtest_qmp_assert_success(qts, "{'execute':'qom-set','arguments':{"
+                             "'path':%s,'property':'x-copy-hold',"
+                             "'value':%u}}", path, on);
+}
+
+/*
+ * Round-2 R2-P0-1: a write that overlaps precopy must reach the destination.
+ *
+ * Phase 1 overwrites a set of slots with increasing generations while
+ * precopy iterates. Phase 2 makes the race certain: x-copy-hold stops one
+ * write halfway through its copy, and at least two dirty-bitmap syncs pass
+ * before it is let go. 4 MiB of scratch guest RAM is rewritten on every
+ * loop pass, with a zero downtime limit and 4 MB/s of bandwidth, so the
+ * pending set never empties and precopy cannot switch over (and stop the
+ * VM) while the write is held. A
+ * migration dirty mark published before the copy is consumed by those
+ * syncs, the torn page is sent, and nothing sends it again. Each slot on
+ * the destination must hold the last acknowledged generation, whole.
+ */
+void femu_test_vmstate_migrate_dirty_precopy(void *obj, void *data,
+                                             QGuestAllocator *alloc)
+{
+    enum { SLOTS = 16, HELD_SLOT = 3, SCRATCH = 4 * 1024 * 1024 };
+    g_autofree char *dir = g_dir_make_tmp("femu-mig-dirty-XXXXXX", NULL);
+    g_autofree char *sock = g_build_filename(dir, "mig.sock", NULL);
+    g_autofree char *uri = g_strdup_printf("unix:%s", sock);
+    const char *dev =
+        "-m 32M -device femu,id=migd,addr=04.0,femu_mode=1,devsz_mb=16,"
+        "secsz=512,secs_per_pg=8,pgs_per_blk=64,blks_per_pl=20,"
+        "pls_per_lun=1,luns_per_ch=2,nchs=2,migratable=on";
+    QOSState *src = qtest_pc_boot("%s", dev);
+    QOSState *dst = qtest_pc_boot("%s -incoming %s", dev, uri);
+    QPCIDevice *spdev = qpci_device_find(src->pcibus, QPCI_DEVFN(4, 0));
+    QPCIDevice *dpdev = qpci_device_find(dst->pcibus, QPCI_DEVFN(4, 0));
+    FemuCtrlState sc = { 0 };
+    FemuCtrlState dc;
+    uint64_t sbuf = guest_alloc(&src->alloc, FEMU_DATA_SIZE);
+    uint64_t scratch = guest_alloc(&src->alloc, SCRATCH);
+    uint8_t pg[FEMU_DATA_SIZE];
+    uint8_t want[FEMU_DATA_SIZE];
+    uint32_t gen[SLOTS];
+    uint32_t g = 1;
+    int64_t syncs = 0;
+    int64_t syncs0;
+    unsigned writes = 0;
+    int64_t deadline = g_get_monotonic_time() + 90 * G_USEC_PER_SEC;
+    NvmeRwCmd rw = { 0 };
+    uint16_t want_cid;
+    uint16_t got = 0;
+
+    g_assert_nonnull(spdev);
+    g_assert_nonnull(dpdev);
+    femu_enable(&sc, spdev, &src->alloc);
+    femu_create_io_queues(&sc);
+
+    for (unsigned s = 0; s < SLOTS; s++) {
+        gen[s] = g;
+        femu_mig_pattern(pg, g++);
+        qtest_memwrite(src->qts, sbuf, pg, sizeof(pg));
+        g_assert_cmphex(FEMU_SC(femu_rw(&sc, NVME_CMD_WRITE, s * 8, sbuf)),
+                        ==, NVME_SUCCESS);
+    }
+
+    /*
+     * Slow precopy, and a zero downtime limit: precopy only switches over
+     * once nothing is left to send, and the loops below keep pages dirty.
+     */
+    qtest_qmp_assert_success(src->qts,
+                             "{'execute':'migrate-set-parameters','arguments':"
+                             "{'max-bandwidth':4194304,'downtime-limit':0}}");
+    qtest_qmp_assert_success(src->qts,
+                             "{'execute':'migrate','arguments':{'uri':%s}}",
+                             uri);
+
+    /* Phase 1: overwrite while precopy iterates, through three syncs. */
+    for (;;) {
+        g_autofree char *st = femu_mig_query(src->qts, &syncs);
+        unsigned s;
+
+        g_assert_cmpstr(st, !=, "failed");
+        g_assert_cmpstr(st, !=, "completed");
+        if (syncs >= 3) {
+            break;
+        }
+        g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+        qtest_memset(src->qts, scratch, writes & 0xff, SCRATCH);
+        s = g % SLOTS;
+        femu_mig_pattern(pg, g);
+        qtest_memwrite(src->qts, sbuf, pg, sizeof(pg));
+        g_assert_cmphex(FEMU_SC(femu_rw(&sc, NVME_CMD_WRITE, s * 8, sbuf)),
+                        ==, NVME_SUCCESS);
+        gen[s] = g++;
+        writes++;
+    }
+    g_assert_cmpuint(writes, >, 0);
+
+    /* Phase 2: hold one write halfway through its copy across two syncs. */
+    femu_mig_hold(src->qts, "migd", 1);
+    femu_mig_pattern(pg, g);
+    qtest_memwrite(src->qts, sbuf, pg, sizeof(pg));
+    rw.opcode = NVME_CMD_WRITE;
+    rw.nsid = cpu_to_le32(1);
+    rw.dptr.prp1 = cpu_to_le64(sbuf);
+    rw.slba = cpu_to_le64(HELD_SLOT * 8);
+    rw.nlb = cpu_to_le16(FEMU_DATA_SIZE / sc.lba_size - 1);
+    want_cid = sc.cid;
+    femu_submit(&sc, &sc.io, (NvmeCmd *)&rw);
+    while (!femu_mig_prop(src->qts, "migd", "x-copy-held")) {
+        g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+        g_usleep(1000);
+    }
+    g_free(femu_mig_query(src->qts, &syncs0));
+    for (unsigned i = 0; ; i++) {
+        g_autofree char *st = femu_mig_query(src->qts, &syncs);
+
+        g_assert_cmpstr(st, ==, "active");
+        if (syncs >= syncs0 + 2) {
+            break;
+        }
+        g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+        qtest_memset(src->qts, scratch, i & 0xff, SCRATCH);
+        g_usleep(1000);
+    }
+    femu_mig_hold(src->qts, "migd", 0);
+    g_assert_cmphex(FEMU_SC(femu_complete(&sc, &sc.io, &got, NULL)), ==,
+                    NVME_SUCCESS);
+    g_assert_cmpuint(got, ==, want_cid);
+    gen[HELD_SLOT] = g++;
+
+    /* The source itself must hold the held write whole before switchover. */
+    memset(pg, 0, sizeof(pg));
+    qtest_memwrite(src->qts, sbuf, pg, sizeof(pg));
+    g_assert_cmphex(FEMU_SC(femu_rw(&sc, NVME_CMD_READ, HELD_SLOT * 8, sbuf)),
+                    ==, NVME_SUCCESS);
+    qtest_memread(src->qts, sbuf, pg, sizeof(pg));
+    femu_mig_pattern(want, gen[HELD_SLOT]);
+    if (memcmp(pg, want, sizeof(pg))) {
+        g_test_message("source slot %u: want gen %u, got head %u tail %u",
+                       HELD_SLOT, gen[HELD_SLOT], ldl_le_p(pg),
+                       ldl_le_p(pg + FEMU_DATA_SIZE - 4));
+    }
+    g_assert_true(memcmp(pg, want, sizeof(pg)) == 0);
+
+    /* Phase 3: let precopy converge and switch over. */
+    qtest_qmp_assert_success(src->qts,
+                             "{'execute':'migrate-set-parameters','arguments':"
+                             "{'max-bandwidth':17179869184,"
+                             "'downtime-limit':500}}");
+    femu_mig_wait(src->qts, "completed", 60);
+
+    qtest_qmp_assert_success(dst->qts, "{'execute':'cont'}");
+    dc = sc;
+    dc.pdev = dpdev;
+    dc.alloc = &dst->alloc;
+    dc.bar = qpci_iomap(dpdev, 0, NULL);
+    qpci_device_enable(dpdev);
+    for (unsigned s = 0; s < SLOTS; s++) {
+        memset(pg, 0, sizeof(pg));
+        qtest_memwrite(dst->qts, sbuf, pg, sizeof(pg));
+        g_assert_cmphex(FEMU_SC(femu_rw(&dc, NVME_CMD_READ, s * 8, sbuf)),
+                        ==, NVME_SUCCESS);
+        qtest_memread(dst->qts, sbuf, pg, sizeof(pg));
+        femu_mig_pattern(want, gen[s]);
+        if (memcmp(pg, want, sizeof(pg))) {
+            g_test_message("slot %u: want gen %u, got head %u tail %u", s,
+                           gen[s], ldl_le_p(pg),
+                           ldl_le_p(pg + FEMU_DATA_SIZE - 4));
+        }
+        g_assert_true(memcmp(pg, want, sizeof(pg)) == 0);
+    }
+    g_test_message("dirty-precopy: %u overlapping writes, %" PRId64
+                   " bitmap syncs", writes + 1, syncs);
+
+    qpci_iounmap(dpdev, dc.bar);
+    g_free(dpdev);
+    qtest_pc_shutdown(dst);
+    femu_queue_free(&sc, &sc.io);
+    femu_disable(&sc);
+    guest_free(&src->alloc, scratch);
+    guest_free(&src->alloc, sbuf);
+    g_free(spdev);
+    qtest_pc_shutdown(src);
+    unlink(sock);
+    rmdir(dir);
+}
+
+/*
+ * Round-2 R2-P0-2: completions parked for CQ space at the stop.
+ *
+ * Two SQs share one 16-entry CQ, and 30 writes are queued with no CQ entry
+ * consumed, so at most 15 completions fit and the rest wait in the
+ * controller. The guest stops for migration and cannot free a slot. The
+ * migration must either fail and leave the source running with every
+ * command still to be completed, or complete with the destination
+ * delivering every command. Each command must complete exactly once.
+ */
+void femu_test_vmstate_migrate_cq_backlog(void *obj, void *data,
+                                          QGuestAllocator *alloc)
+{
+    enum { PER_SQ = FEMU_QSIZE - 1, TOTAL = 2 * PER_SQ };
+    g_autofree char *dir = g_dir_make_tmp("femu-mig-cqbl-XXXXXX", NULL);
+    g_autofree char *sock = g_build_filename(dir, "mig.sock", NULL);
+    g_autofree char *uri = g_strdup_printf("unix:%s", sock);
+    const char *dev =
+        "-device femu,id=migb,addr=04.0,femu_mode=1,devsz_mb=4,secsz=512,"
+        "secs_per_pg=8,pgs_per_blk=16,blks_per_pl=40,pls_per_lun=1,"
+        "luns_per_ch=2,nchs=2,migratable=on";
+    QOSState *src = qtest_pc_boot("%s", dev);
+    QOSState *dst = qtest_pc_boot("%s -incoming %s", dev, uri);
+    QPCIDevice *spdev = qpci_device_find(src->pcibus, QPCI_DEVFN(4, 0));
+    QPCIDevice *dpdev = qpci_device_find(dst->pcibus, QPCI_DEVFN(4, 0));
+    FemuCtrlState sc = { 0 };
+    FemuCtrlState dc;
+    FemuCtrlState *done_on;
+    FemuQueue sq2 = { 0 };
+    uint64_t sbuf = guest_alloc(&src->alloc, FEMU_DATA_SIZE);
+    uint16_t first_cid;
+    uint8_t seen[TOTAL] = { 0 };
+    int64_t deadline;
+    bool completed;
+    NvmeCqe cqe;
+
+    g_assert_nonnull(spdev);
+    g_assert_nonnull(dpdev);
+    femu_enable(&sc, spdev, &src->alloc);
+    femu_create_io_queues(&sc);
+    femu_share_cq(&sc, &sq2);
+    qtest_memset(src->qts, sbuf, 0x5a, FEMU_DATA_SIZE);
+
+    first_cid = sc.cid;
+    for (unsigned i = 0; i < TOTAL; i++) {
+        NvmeRwCmd rw = { 0 };
+
+        rw.opcode = NVME_CMD_WRITE;
+        rw.nsid = cpu_to_le32(1);
+        rw.dptr.prp1 = cpu_to_le64(sbuf);
+        rw.slba = cpu_to_le64(i * 8);
+        rw.nlb = cpu_to_le16(FEMU_DATA_SIZE / sc.lba_size - 1);
+        femu_submit(&sc, i < PER_SQ ? &sc.io : &sq2, (NvmeCmd *)&rw);
+    }
+
+    /* Wait until the CQ is full: its 15th slot carries the phase. */
+    deadline = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+    for (;;) {
+        qtest_memread(src->qts, sc.io.cq_addr + (PER_SQ - 1) * sizeof(cqe),
+                      &cqe, sizeof(cqe));
+        if ((le16_to_cpu(cqe.status) & 1) == sc.io.phase) {
+            break;
+        }
+        g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+        g_usleep(1000);
+    }
+    g_usleep(100 * 1000);
+
+    qtest_qmp_assert_success(src->qts,
+                             "{'execute':'migrate','arguments':{'uri':%s}}",
+                             uri);
+    deadline = g_get_monotonic_time() + 60 * G_USEC_PER_SEC;
+    for (;;) {
+        g_autofree char *st = femu_mig_query(src->qts, NULL);
+
+        if (!strcmp(st, "completed") || !strcmp(st, "failed")) {
+            completed = !strcmp(st, "completed");
+            break;
+        }
+        g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+        g_usleep(10 * 1000);
+    }
+    g_test_message("cq-backlog: migration %s",
+                   completed ? "completed" : "failed (refused)");
+
+    if (completed) {
+        qtest_qmp_assert_success(dst->qts, "{'execute':'cont'}");
+        dc = sc;
+        dc.pdev = dpdev;
+        dc.alloc = &dst->alloc;
+        dc.bar = qpci_iomap(dpdev, 0, NULL);
+        qpci_device_enable(dpdev);
+        done_on = &dc;
+    } else {
+        /* the source runs on, with every command still owed */
+        QDict *rsp = qtest_qmp(src->qts, "{'execute':'query-status'}");
+
+        g_assert_true(qdict_get_bool(qdict_get_qdict(rsp, "return"),
+                                     "running"));
+        qobject_unref(rsp);
+        qtest_set_expected_status(dst->qts, 1);
+        done_on = &sc;
+    }
+
+    for (unsigned i = 0; i < TOTAL; i++) {
+        uint16_t got = 0;
+        unsigned idx;
+
+        g_assert_cmphex(FEMU_SC(femu_complete(done_on, &done_on->io, &got,
+                                              NULL)), ==, NVME_SUCCESS);
+        idx = (uint16_t)(got - first_cid);
+        g_assert_cmpuint(idx, <, TOTAL);
+        g_assert_cmpuint(seen[idx], ==, 0);
+        seen[idx] = 1;
+    }
+
+    /* and the controller still serves new commands */
+    g_assert_cmphex(FEMU_SC(femu_rw(done_on, NVME_CMD_READ, 0, sbuf)), ==,
+                    NVME_SUCCESS);
+
+    if (completed) {
+        qpci_iounmap(dpdev, dc.bar);
+    }
+    g_free(dpdev);
+    qtest_pc_shutdown(dst);
+    femu_queue_free(&sc, &sq2);
+    femu_queue_free(&sc, &sc.io);
+    if (!completed) {
+        femu_disable(&sc);
+    }
     guest_free(&src->alloc, sbuf);
     g_free(spdev);
     qtest_pc_shutdown(src);

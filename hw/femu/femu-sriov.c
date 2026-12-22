@@ -10,6 +10,7 @@
 #include "hw/pci/msix.h"
 #include "qapi/error.h"
 #include "nvme.h"
+#include "femu-fsched.h"
 #include "femu-sriov.h"
 
 /* NVMe Base 2.0 Section 5.17.2.15: Primary Controller Capabilities (CNS 14h) */
@@ -138,7 +139,10 @@ bool femu_sriov_init_pf_state(FemuCtrl *n, Error **errp)
         n->sriov_sec[i].online = false;
         n->sriov_sec[i].nvq = 0;
         n->sriov_sec[i].nvi = 0;
+        n->sriov_sec[i].vf = NULL;
     }
+    qemu_mutex_init(&n->sriov_ftl_lock);
+    n->sriov_ftl_lock_init = true;
     return true;
 }
 
@@ -168,15 +172,38 @@ bool femu_sriov_init_pf_cap(FemuCtrl *n, Error **errp)
 void femu_sriov_exit_pf(FemuCtrl *n)
 {
     if (!n->sriov_is_vf && n->sriov_max_vfs) {
-        pcie_sriov_pf_exit(&n->parent_obj);
+        if (n->parent_obj.exp.sriov_cap) {
+            pcie_sriov_pf_exit(&n->parent_obj);
+        }
         g_clear_pointer(&n->sriov_sec, g_free);
+        if (n->sriov_ftl_lock_init) {
+            qemu_mutex_destroy(&n->sriov_ftl_lock);
+            n->sriov_ftl_lock_init = false;
+        }
     }
+}
+
+FemuSriovSecState *femu_sriov_vf_sec(FemuCtrl *vf)
+{
+    uint16_t vfn;
+
+    if (!vf || !vf->sriov_is_vf || !vf->sriov_pf || !vf->sriov_pf->sriov_sec) {
+        return NULL;
+    }
+    vfn = pcie_sriov_vf_number(&vf->parent_obj);
+    if (vfn >= vf->sriov_pf->sriov_max_vfs) {
+        return NULL;
+    }
+    return &vf->sriov_pf->sriov_sec[vfn];
 }
 
 void femu_sriov_inherit_vf(FemuCtrl *vf, FemuCtrl *pf)
 {
+    uint16_t vfn = pcie_sriov_vf_number(&vf->parent_obj);
+
     vf->sriov_is_vf = true;
     vf->sriov_pf = pf;
+    vf->cntlid = vfn + 1;
     vf->shared_storage = true;
     vf->femu_mode = pf->femu_mode;
     vf->memsz = pf->memsz;
@@ -190,6 +217,30 @@ void femu_sriov_inherit_vf(FemuCtrl *vf, FemuCtrl *pf)
     vf->vid = pf->vid;
     vf->did = pf->did;
     vf->sriov_vf_bw_mbps = pf->sriov_vf_bw_mbps;
+    /*
+     * QEMU creates a VF with the property defaults; nothing on the command
+     * line reaches it. Take the PF's transfer limit, so a VF accepts no
+     * larger command than the PF, and its polling and placement policy, so
+     * an idle VF parks its threads as the PF does.
+     */
+    vf->mdts = pf->mdts;
+    g_free(vf->poll_mode);
+    vf->poll_mode = g_strdup(pf->poll_mode);
+    vf->idle_backoff = pf->idle_backoff;
+    vf->adaptive_batch = pf->adaptive_batch;
+    vf->io_numa_node = pf->io_numa_node;
+    if (pf->sriov_sec && vfn < pf->sriov_max_vfs) {
+        pf->sriov_sec[vfn].vf = vf;
+    }
+}
+
+void femu_sriov_detach_vf(FemuCtrl *vf)
+{
+    FemuSriovSecState *sec = femu_sriov_vf_sec(vf);
+
+    if (sec && sec->vf == vf) {
+        sec->vf = NULL;
+    }
 }
 
 uint16_t femu_sriov_identify_pri_cap(FemuCtrl *n, NvmeCmd *cmd)
@@ -202,7 +253,7 @@ uint16_t femu_sriov_identify_pri_cap(FemuCtrl *n, NvmeCmd *cmd)
         return NVME_INVALID_FIELD | NVME_DNR;
     }
     QEMU_BUILD_BUG_ON(sizeof(cap) != 4096);
-    cap.cntlid = cpu_to_le16(0);
+    cap.cntlid = cpu_to_le16(n->cntlid);
     cap.portid = cpu_to_le16(0);
     cap.crt = FEMU_CRT_VQ | FEMU_CRT_VI;
     cap.vqfrt = cpu_to_le32(n->sriov_vq_total);
@@ -240,7 +291,7 @@ uint16_t femu_sriov_identify_sec_list(FemuCtrl *n, NvmeCmd *cmd)
             continue;
         }
         list.sec[out].scid = cpu_to_le16(sec->scid);
-        list.sec[out].pcid = cpu_to_le16(0);
+        list.sec[out].pcid = cpu_to_le16(n->cntlid);
         list.sec[out].scs = sec->online ? 1 : 0;
         list.sec[out].vfn = cpu_to_le16(sec->vfn);
         list.sec[out].nvq = cpu_to_le16(sec->nvq);
@@ -266,8 +317,8 @@ uint16_t femu_sriov_virt_mgmt(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe)
         return NVME_INVALID_OPCODE | NVME_DNR;
     }
     if (act == FEMU_VM_ACT_PRM_ALLOC) {
-        cqe->n.result = cpu_to_le32(nr);
-        return NVME_SUCCESS;
+        /* Primary flexible allocation ledger is not yet implemented. */
+        return NVME_INVALID_FIELD | NVME_DNR;
     }
     if (!cntlid || cntlid > n->sriov_max_vfs) {
         return NVME_INVALID_FIELD | NVME_DNR;
@@ -302,7 +353,8 @@ uint16_t femu_sriov_virt_mgmt(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe)
         return NVME_SUCCESS;
 
     case FEMU_VM_ACT_SEC_ONLINE:
-        if (sec->nvq < 1 || sec->nvi < 1) {
+        /* NVMe Base 2.0 Section 8.26: nvq includes Admin queue (min 2 VQ). */
+        if (sec->nvq < 2 || sec->nvi < 1) {
             return NVME_INVALID_FIELD | NVME_DNR;
         }
         sec->online = true;
@@ -310,6 +362,11 @@ uint16_t femu_sriov_virt_mgmt(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe)
 
     case FEMU_VM_ACT_SEC_OFFLINE:
         sec->online = false;
+        if (sec->vf) {
+            nvme_clear_ctrl(sec->vf, false, FEMU_FS_WHY_RESET);
+            sec->vf->bar.cc &= ~1u;
+            sec->vf->bar.csts &= ~(NVME_CSTS_READY | NVME_CSTS_FAILED);
+        }
         return NVME_SUCCESS;
 
     default:

@@ -107,6 +107,43 @@ static double rber_lambda(struct ssd *ssd, struct ppa *ppa, uint64_t now,
  * rber_failed. rber_timing_only keeps the old rule, which charges the
  * time and lets the read pass.
  */
+/* Book one LDPC decode pass onto the earliest-available decoder lane. */
+static void rber_book_ldpc(struct ssd *ssd, uint64_t *done,
+                           uint64_t *decode_ns, uint64_t cost)
+{
+    struct ssdparams *spp = &ssd->sp;
+    uint32_t best_d = 0;
+    uint64_t start = *done;
+    uint64_t avail;
+
+    if (!cost) {
+        return;
+    }
+    if (!spp->ldpc_decoders) {
+        *done += cost;
+        *decode_ns += cost;
+        return;
+    }
+    avail = ssd->ldpc_avail_ns[0];
+    for (uint32_t d = 1; d < spp->ldpc_decoders; d++) {
+        if (ssd->ldpc_avail_ns[d] < avail) {
+            avail = ssd->ldpc_avail_ns[d];
+            best_d = d;
+        }
+    }
+    if (avail > start) {
+        uint64_t qwait = avail - start;
+
+        start = avail;
+        *decode_ns += qwait;
+        ssd->ldpc_contended++;
+        ssd->ldpc_wait_ns += qwait;
+    }
+    *done = start + cost;
+    *decode_ns += cost;
+    ssd->ldpc_avail_ns[best_d] = *done;
+}
+
 uint64_t ssd_rber_read(struct ssd *ssd, struct ppa *ppa, const NandLoc *loc,
                        uint64_t done, uint64_t reads)
 {
@@ -192,9 +229,13 @@ uint64_t ssd_rber_read(struct ssd *ssd, struct ppa *ppa, const NandLoc *loc,
         }
     }
 
-    if (retries) {
-        qatomic_set(&ssd->rber_ctr[0], ssd->rber_ctr[0] + 1);
-        qatomic_set(&ssd->rber_ctr[1], ssd->rber_ctr[1] + retries);
+    {
+        uint32_t actual_retries = retries > start_k ? retries - start_k : 0;
+
+        if (actual_retries) {
+            qatomic_set(&ssd->rber_ctr[0], ssd->rber_ctr[0] + 1);
+            qatomic_set(&ssd->rber_ctr[1], ssd->rber_ctr[1] + actual_retries);
+        }
     }
     if (soft_cws) {
         qatomic_set(&ssd->rber_ctr[2], ssd->rber_ctr[2] + 1);
@@ -229,6 +270,10 @@ uint64_t ssd_rber_read(struct ssd *ssd, struct ppa *ppa, const NandLoc *loc,
         ssd->vth_steps_saved += retries;
         start_k = retries;
     }
+    /* Charge Vth register setup once when starting at a non-default step. */
+    if (start_k > 0) {
+        done += spp->rr_set_ns;
+    }
     /* Corrected codewords leave the decoder before the next retry. */
     for (uint32_t k = start_k; k <= retries; k++) {
         uint64_t extra = (uint64_t)k * ssd_ctrl(ssd)->bb_params.rr_depth_ns;
@@ -237,8 +282,7 @@ uint64_t ssd_rber_read(struct ssd *ssd, struct ppa *ppa, const NandLoc *loc,
         if (k > start_k) {
             done = ssd_media_read_pass(ssd, ppa, loc, done + spp->rr_set_ns);
         }
-        done += cost;
-        decode_ns += cost;
+        rber_book_ldpc(ssd, &done, &decode_ns, cost);
         cws -= finished[k];
     }
     if (soft_cws) {
@@ -247,28 +291,8 @@ uint64_t ssd_rber_read(struct ssd *ssd, struct ppa *ppa, const NandLoc *loc,
         for (uint32_t s = 0; s < spp->rr_soft_senses; s++) {
             done = ssd_media_read_pass(ssd, ppa, loc, done);
         }
-        done += spp->rr_soft_ns + cost;
-        decode_ns += cost;
-    }
-    if (unlikely(spp->ldpc_decoders) && decode_ns > 0) {
-        uint32_t best_d = 0;
-        uint64_t avail = ssd->ldpc_avail_ns[0];
-
-        for (uint32_t d = 1; d < spp->ldpc_decoders; d++) {
-            if (ssd->ldpc_avail_ns[d] < avail) {
-                avail = ssd->ldpc_avail_ns[d];
-                best_d = d;
-            }
-        }
-        if (avail > done - decode_ns) {
-            uint64_t qwait = avail - (done - decode_ns);
-
-            done += qwait;
-            decode_ns += qwait;
-            ssd->ldpc_contended++;
-            ssd->ldpc_wait_ns += qwait;
-        }
-        ssd->ldpc_avail_ns[best_d] = done;
+        done += spp->rr_soft_ns;
+        rber_book_ldpc(ssd, &done, &decode_ns, cost);
     }
     if (ssd->wc_on) {
         ssd->wc_last.ns[FEMU_WAIT_ECC] += decode_ns;
