@@ -1046,6 +1046,7 @@ static uint16_t nvme_set_db_memory(FemuCtrl *n, const NvmeCmd *cmd)
             smp_wmb();  /* seed the shadow before a poller can find it */
             sq->eventidx_addr = eis_addr + sq_off;
             sq->eventidx_addr_hva = eventidx_hva;
+            sq->last_eventidx = UINT32_MAX;
             sq->db_addr = dbs_addr + sq_off;
             sq->db_addr_hva = db_hva;
             femu_debug("DBBUF,sq[%d]:db=%" PRIu64 ",ei=%" PRIu64 "\n", i,
@@ -1062,6 +1063,7 @@ static uint16_t nvme_set_db_memory(FemuCtrl *n, const NvmeCmd *cmd)
             smp_wmb();  /* seed the shadow before a poller can find it */
             cq->eventidx_addr = eis_addr + cq_off;
             cq->eventidx_addr_hva = eventidx_hva;
+            cq->last_eventidx = UINT32_MAX;
             cq->db_addr = dbs_addr + cq_off;
             cq->db_addr_hva = db_hva;
             femu_debug("DBBUF,cq[%d]:db=%" PRIu64 ",ei=%" PRIu64 "\n", i,

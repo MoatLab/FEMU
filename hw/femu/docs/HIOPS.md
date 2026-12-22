@@ -16,7 +16,9 @@ measured peak random-read throughput:
 | **Single VM, SPDK `bdevperf`** (32 phys cores/socket) | **63.99M IOPS** | **56.57M (231.7 GB/s)** |
 | **2 VMs, local-NUMA kernel `io_uring_cmd`** (40 vCPUs + 20 pollers/socket) | 89.87M IOPS | **75.24M (308.2 GB/s)** |
 | **2 VMs, local-NUMA SPDK `bdevperf`** (32 reactors + 16 pollers/socket) | **141.88M IOPS** | **81.21M (332.6 GB/s)** |
+| **4 VMs, local-NUMA SPDK `bdevperf`** (96 reactors + 32 pollers total) | **237.60M IOPS** | 43.41M (177.8 GB/s) |
 | **Single VM, full BBSSD FTL** (512-LUN ZNAND 3/20 us, 16 ns, 8 FTL workers, 24 pollers, 48 vCPUs, `io_uring_cmd`) | **43.88M IOPS** | **28.88M (118.3 GB/s)** |
+| **2 VMs, local-NUMA full BBSSD FTL** (1,024-LUN ZNAND 3/20 us, 32 vCPUs + 16 pollers + 8 FTL workers/socket, `io_uring_cmd`) | **60.71M IOPS** | **29.27M (119.9 GB/s)** (21.16M / 86.7 GB/s write) |
 
 All write/verify runs pass (`crc32c`, 0 miscompares). 4 KiB throughput is
 bounded by host DDR5 memory copy bandwidth (~218–232 GB/s cross-socket,
@@ -30,12 +32,12 @@ no effect on bbssd/zns/ocssd/csd.
 
 | Area | Change |
 |---|---|
-| Shadow doorbell | Publish the dbbuf eventidx one slot behind the ring position so the guest actually suppresses its SQ-tail / CQ-head doorbell MMIO (each a VM-exit). FEMU busy-polls, so it never needs the notification. |
+| Shadow doorbell | Publish the dbbuf eventidx one slot behind the ring position so the guest actually suppresses its SQ-tail / CQ-head doorbell MMIO (each a VM-exit), and cache `last_eventidx` per queue so idle/unchanged sweeps avoid touching the guest cache line. |
 | Scaling | Shard the per-I/O accounting into cacheline-isolated per-poller counters (removes a shared-line ping-pong across pollers/sockets). |
 | Scaling | Decouple poller threads from queues: `poller_ratio` lets M pollers each sweep a round-robin shard of N≥M queues (default 1 = one poller per queue). |
 | NoSSD fast path | Complete zero-latency NoSSD I/O inline in the SQ sweep (`hiops_inline`, default on) via `nvme_nossd_inline_burst()`: batch SQ head, CQ tail/phase, poller counters, and interrupt-coalescing updates across each burst without per-I/O `NvmeRequest` allocation or CQ head polling, and skip `nvme_process_cq_cpl()` when no ring/heap/backlog/IC work is pending. |
 | Direct DMA copy | Cache guest-RAM GPA-to-HVA sections at dataplane start (`hiops_rawmap`, default on) for direct 1-or-2 PRP copies in both NoSSD and BBSSD (automatically bypassed under `migratable=on`, TCG, vIOMMU, or fuzzing). |
-| BBSSD ring & FTL scaling | Lock-free per-domain `to_ftl_w[slot]` rings (`ftl_workers`), batched SQ->FTL submission enqueues (`NvmeFtlBatch`), coalesced same-poller FTL->poller returns (`femu_ftl_run_domain_batch`), inline `femu_ring_count()`, and an already-due completion fast path bypassing `pqueue` for ultra-low-latency NAND. |
+| BBSSD ring & FTL scaling | Lock-free per-domain `to_ftl_w[slot]` rings (`ftl_workers`), batched SQ->FTL submission enqueues (`NvmeFtlBatch`), coalesced same-poller FTL->poller returns (`femu_ftl_run_domain_batch`), inline `femu_ring_count()`/`enqueue()`/`dequeue()`, and an already-due completion fast path bypassing `pqueue` for ultra-low-latency NAND. |
 | Poller quiesce | Amortize the poller quiesce handshake in busy-poll mode, removing two per-sweep full memory barriers (`smp_mb()`) from every mode's poller loop. |
 | Backend TLB | Prefer explicit 2 MiB hugetlb backing (falling back to anonymous heap + `MADV_HUGEPAGE`) for the internal DRAM backend. |
 | Block data mapping | NoSSD, BBSSD and ZNS use stack storage for direct PRP pairs without a CMB and for single data-block SGLs. |

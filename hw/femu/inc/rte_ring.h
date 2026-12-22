@@ -1206,7 +1206,11 @@ static inline size_t femu_ring_count(struct rte_ring *ring)
  *
  * \return the number of objects enqueued.
  */
-size_t femu_ring_enqueue(struct rte_ring *ring, void **objs, size_t count);
+static inline size_t femu_ring_enqueue(struct rte_ring *ring, void **objs,
+                                       size_t count)
+{
+    return rte_ring_enqueue_bulk(ring, objs, count, NULL);
+}
 
 /**
  * Dequeue count objects from the ring into the array objs.
@@ -1217,7 +1221,11 @@ size_t femu_ring_enqueue(struct rte_ring *ring, void **objs, size_t count);
  *
  * \return the number of objects dequeued which is less than 'count'.
  */
-size_t femu_ring_dequeue(struct rte_ring *ring, void **objs, size_t count);
+static inline size_t femu_ring_dequeue(struct rte_ring *ring, void **objs,
+                                       size_t count)
+{
+    return rte_ring_dequeue_burst(ring, objs, count, NULL);
+}
 
 
 

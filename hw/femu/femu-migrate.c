@@ -428,12 +428,14 @@ static bool femu_mig_remap_dbbuf(FemuCtrl *n)
             n->sq[i]->db_addr_hva = n->dbs_addr_hva + sq_off;
             n->sq[i]->eventidx_addr = eis_addr + sq_off;
             n->sq[i]->eventidx_addr_hva = n->eis_addr_hva + sq_off;
+            n->sq[i]->last_eventidx = UINT32_MAX;
         }
         if (n->cq && n->cq[i]) {
             n->cq[i]->db_addr = dbs_addr + cq_off;
             n->cq[i]->db_addr_hva = n->dbs_addr_hva + cq_off;
             n->cq[i]->eventidx_addr = eis_addr + cq_off;
             n->cq[i]->eventidx_addr_hva = n->eis_addr_hva + cq_off;
+            n->cq[i]->last_eventidx = UINT32_MAX;
         }
     }
     return true;

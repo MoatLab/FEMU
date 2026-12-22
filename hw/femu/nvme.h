@@ -2365,6 +2365,7 @@ typedef struct NvmeSQueue {
     uint64_t    db_addr_hva;
     uint64_t    eventidx_addr;
     uint64_t    eventidx_addr_hva;
+    uint32_t    last_eventidx;
     /*
      * Commands an Abort found still queued, by slot: the CID as it appears
      * in the entry, with NVME_ABORT_MARKED set. Kept here because only the
@@ -2423,6 +2424,7 @@ typedef struct NvmeCQueue {
     uint64_t    db_addr_hva;
     uint64_t    eventidx_addr;
     uint64_t    eventidx_addr_hva;
+    uint32_t    last_eventidx;
     QemuSpin    post_lock;      /* held to post when pollers share the queue */
     bool        is_active;
 } NvmeCQueue;

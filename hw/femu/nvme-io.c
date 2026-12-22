@@ -668,7 +668,7 @@ static inline void nvme_poll_sq_tail(NvmeSQueue *sq)
     }
 }
 
-static void nvme_update_sq_eventidx(const NvmeSQueue *sq)
+static void nvme_update_sq_eventidx(NvmeSQueue *sq)
 {
     uint32_t ei;
 
@@ -700,11 +700,11 @@ static void nvme_update_sq_eventidx(const NvmeSQueue *sq)
     ei = cpu_to_le32(nvme_ring_prev(qatomic_read(&sq->tail), sq->size));
 
     if (qatomic_load_acquire(&sq->eventidx_addr_hva)) {
-        uint32_t *hint = (uint32_t *)sq->eventidx_addr_hva;
+        if (sq->last_eventidx != ei) {
+            uint32_t *hint = (uint32_t *)sq->eventidx_addr_hva;
 
-        /* Idle sweeps should not keep taking ownership of the guest line. */
-        if (qatomic_read(hint) != ei) {
             qatomic_store_release(hint, ei);
+            sq->last_eventidx = ei;
         }
         return;
     }
@@ -718,7 +718,7 @@ static void nvme_update_sq_eventidx(const NvmeSQueue *sq)
  * Adaptive-polling R1 arming: echo the current SQ tail directly into EventIdx
  * so the guest's next submission crosses it and rings the BAR0 doorbell.
  */
-static void nvme_arm_sq_eventidx(const NvmeSQueue *sq)
+static void nvme_arm_sq_eventidx(NvmeSQueue *sq)
 {
     uint32_t ei;
 
@@ -732,6 +732,7 @@ static void nvme_arm_sq_eventidx(const NvmeSQueue *sq)
         if (qatomic_read(hint) != ei) {
             qatomic_store_release(hint, ei);
         }
+        sq->last_eventidx = UINT32_MAX;
         return;
     }
     if (qatomic_load_acquire(&sq->eventidx_addr)) {
@@ -1382,6 +1383,10 @@ static uint32_t nvme_nossd_inline_burst(FemuCtrl *n, NvmeSQueue *sq,
     uint64_t page_mask = n->page_size - 1;
     uint64_t mbe_size = (uint64_t)n->mbe->size;
     uint8_t *mbe_base = (uint8_t *)n->mbe->logical_space;
+    const struct HiopsRamEnt ram0 = n->hiops_ram[0];
+    unsigned mdts_shift = 12 + NVME_CAP_MPSMIN(n->bar.cap) + n->mdts;
+    uint64_t mdts_max = (n->mdts && mdts_shift < 64) ?
+                        (UINT64_C(1) << mdts_shift) : UINT64_MAX;
     uint64_t rd_cmds = 0, rd_bytes = 0;
     uint64_t wr_cmds = 0, wr_bytes = 0;
     uint32_t done = 0;
@@ -1444,7 +1449,7 @@ static uint32_t nvme_nossd_inline_burst(FemuCtrl *n, NvmeSQueue *sq,
         slba = le64_to_cpu(rw->slba);
         data_size = nlb << cached_shift;
         if (unlikely(slba > cached_nsze || nlb > cached_nsze - slba ||
-                     nvme_check_mdts(n, data_size))) {
+                     data_size > mdts_max)) {
             break;
         }
         data_offset = cached_be_off + (slba << cached_shift);
@@ -1461,8 +1466,20 @@ static uint32_t nvme_nossd_inline_burst(FemuCtrl *n, NvmeSQueue *sq,
                      (rem && (!prp2 || (prp2 & page_mask))))) {
             break;
         }
-        h0 = hiops_gpa_hva(n, prp1, len0);
-        h1 = rem ? hiops_gpa_hva(n, prp2, rem) : (uint8_t *)1;
+        if (likely(prp1 >= ram0.gpa_base && len0 <= ram0.size &&
+                   prp1 - ram0.gpa_base <= ram0.size - len0)) {
+            h0 = ram0.hva_base + (prp1 - ram0.gpa_base);
+        } else {
+            h0 = hiops_gpa_hva(n, prp1, len0);
+        }
+        if (!rem) {
+            h1 = (uint8_t *)1;
+        } else if (likely(prp2 >= ram0.gpa_base && rem <= ram0.size &&
+                          prp2 - ram0.gpa_base <= ram0.size - rem)) {
+            h1 = ram0.hva_base + (prp2 - ram0.gpa_base);
+        } else {
+            h1 = hiops_gpa_hva(n, prp2, rem);
+        }
         if (unlikely(!h0 || !h1)) {
             break;
         }

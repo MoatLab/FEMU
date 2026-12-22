@@ -863,7 +863,10 @@ void nvme_update_cq_eventidx(NvmeCQueue *cq)
     }
     ei = cpu_to_le32(ei);
     if (cq->eventidx_addr_hva) {
-        qatomic_set((uint32_t *)cq->eventidx_addr_hva, ei);
+        if (cq->last_eventidx != ei) {
+            qatomic_set((uint32_t *)cq->eventidx_addr_hva, ei);
+            cq->last_eventidx = ei;
+        }
         return;
     }
     if (cq->eventidx_addr) {
@@ -888,6 +891,7 @@ void nvme_arm_cq_eventidx(NvmeCQueue *cq)
     ei = cpu_to_le32(head);
     if (qatomic_load_acquire(&cq->eventidx_addr_hva)) {
         qatomic_store_release((uint32_t *)cq->eventidx_addr_hva, ei);
+        cq->last_eventidx = UINT32_MAX;
         return;
     }
     if (qatomic_load_acquire(&cq->eventidx_addr)) {
@@ -1554,6 +1558,7 @@ uint16_t nvme_init_sq(NvmeSQueue *sq, FemuCtrl *n, uint64_t dma_addr, uint16_t
     /* the admin queue is rebuilt in place, so drop any buffer it had before */
     sq->db_addr = sq->db_addr_hva = 0;
     sq->eventidx_addr = sq->eventidx_addr_hva = 0;
+    sq->last_eventidx = UINT32_MAX;
     if (sqid && n->dbs_addr && n->eis_addr) {
         sq->db_addr = n->dbs_addr + 2 * sqid * dbbuf_entry_sz;
         sq->db_addr_hva = n->dbs_addr_hva + 2 * sqid * dbbuf_entry_sz;
@@ -1628,6 +1633,7 @@ uint16_t nvme_init_cq(NvmeCQueue *cq, FemuCtrl *n, uint64_t dma_addr, uint16_t
     QTAILQ_INIT(&cq->sq_list);
     cq->db_addr = cq->db_addr_hva = 0;
     cq->eventidx_addr = cq->eventidx_addr_hva = 0;
+    cq->last_eventidx = UINT32_MAX;
     if (cqid && n->dbs_addr && n->eis_addr) {
         cq->db_addr = n->dbs_addr + (2 * cqid + 1) * dbbuf_entry_sz;
         cq->db_addr_hva = n->dbs_addr_hva + (2 * cqid + 1) * dbbuf_entry_sz;
