@@ -39103,3 +39103,38 @@ void femu_test_vmstate_migrate_cq_backlog(void *obj, void *data,
     unlink(sock);
     rmdir(dir);
 }
+
+/*
+ * hiops_dsa=on with dsa_min_copy=4096: when no Intel DSA work queue is
+ * present (the default in CI/qtest), the controller falls back cleanly to
+ * CPU memcpy and serves 4 KiB writes and reads with full data integrity.
+ */
+void femu_test_dsa_fallback(void *obj, void *data, QGuestAllocator *alloc)
+{
+    QFemu *femu = obj;
+    FemuCtrlState c = { 0 };
+    uint64_t wbuf, rbuf;
+    uint8_t wr[4096], rd[4096];
+
+    femu_enable(&c, &femu->dev, alloc);
+    femu_create_io_queues(&c);
+
+    wbuf = guest_alloc(alloc, sizeof(wr));
+    rbuf = guest_alloc(alloc, sizeof(rd));
+    memset(wr, 0x5a, sizeof(wr));
+    memset(rd, 0x00, sizeof(rd));
+    qtest_memwrite(femu->dev.bus->qts, wbuf, wr, sizeof(wr));
+    qtest_memwrite(femu->dev.bus->qts, rbuf, rd, sizeof(rd));
+
+    g_assert_cmphex(FEMU_SC(femu_rw(&c, NVME_CMD_WRITE, 0, wbuf)), ==,
+                    NVME_SUCCESS);
+    g_assert_cmphex(FEMU_SC(femu_rw(&c, NVME_CMD_READ, 0, rbuf)), ==,
+                    NVME_SUCCESS);
+    qtest_memread(femu->dev.bus->qts, rbuf, rd, sizeof(rd));
+    g_assert_cmpint(memcmp(wr, rd, sizeof(wr)), ==, 0);
+
+    guest_free(alloc, rbuf);
+    guest_free(alloc, wbuf);
+    femu_queue_free(&c, &c.io);
+    femu_disable(&c);
+}

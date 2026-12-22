@@ -1,5 +1,6 @@
-#ifndef __FEMU_DSA_COPY_H
-#define __FEMU_DSA_COPY_H
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+#ifndef FEMU_DSA_COPY_H
+#define FEMU_DSA_COPY_H
 
 /*
  * Batched asynchronous Intel DSA memcpy offload for the NoSSD inline path.

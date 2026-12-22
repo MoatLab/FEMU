@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 #include "qemu/osdep.h"
 #include "system/dma.h"
 #include "system/ramblock.h"
@@ -8,7 +9,8 @@
 #include <dirent.h>
 #include <sys/mman.h>
 
-#if defined(__x86_64__) && defined(__linux__) && __has_include(<linux/idxd.h>)
+#if defined(HOST_X86_64) && defined(CONFIG_LINUX) && \
+    __has_include("linux/idxd.h")
 #include <linux/idxd.h>
 #define FEMU_HAVE_DSA 1
 #endif
@@ -30,7 +32,7 @@
 typedef struct DsaWqPortal {
     char name[32];
     int fd;
-    volatile void *portal;
+    volatile void *portal;  /* MMIO portal */
     int wq_size;
     int max_batch;
     bool bof;               /* WQ has block-on-fault enabled */
@@ -40,9 +42,11 @@ static DsaWqPortal dsa_portals[DSA_MAX_PORTALS];
 static int dsa_nportals = -1;   /* -1: not scanned yet */
 static pthread_mutex_t dsa_portal_mutex = PTHREAD_MUTEX_INITIALIZER;
 
-/* One in-flight unit: a BATCH descriptor (or a direct MEMMOVE when the
+/*
+ * One in-flight unit: a BATCH descriptor (or a direct MEMMOVE when the
  * batch holds a single copy) plus its level-2 array and completion records,
- * all pre-allocated and pre-programmed at open. */
+ * all pre-allocated and pre-programmed at open.
+ */
 typedef struct DsaBatch {
     struct dsa_hw_desc lv1 QEMU_ALIGNED(64);
     struct dsa_hw_desc *descs;              /* lv2 array, 64B aligned */
@@ -74,6 +78,7 @@ struct DsaCopyCtx {
     uint64_t st_logged;     /* ios_offloaded at the last stats print */
 };
 
+/* MOVDIR64B writes a 64B descriptor atomically to the MMIO portal. */
 static inline void movdir64b(volatile void *portal, const void *desc)
 {
     /*
@@ -125,9 +130,9 @@ static inline void movdir64b(volatile void *portal, const void *desc)
 typedef struct DsaVfioDev {
     int group_fd;
     int dev_fd;
-    volatile uint8_t *bar0;
+    volatile uint8_t *bar0; /* MMIO BAR0 */
     uint64_t bar0_len;
-    volatile uint8_t *bar2;
+    volatile uint8_t *bar2; /* MMIO BAR2 */
     uint64_t bar2_len;
 } DsaVfioDev;
 
@@ -192,29 +197,32 @@ static bool dsa_chunk_mapped(uintptr_t base, uintptr_t end, uintptr_t hva)
     return false;
 }
 
+/* MMIO BAR0 register accessors */
 static inline uint32_t vr32(volatile uint8_t *bar, uint32_t off)
 {
-    return *(volatile uint32_t *)(bar + off);
+    return *(volatile uint32_t *)(bar + off); /* MMIO */
 }
 
 static inline uint64_t vr64(volatile uint8_t *bar, uint32_t off)
 {
-    return *(volatile uint64_t *)(bar + off);
+    return *(volatile uint64_t *)(bar + off); /* MMIO */
 }
 
 static inline void vw32(volatile uint8_t *bar, uint32_t off, uint32_t v)
 {
-    *(volatile uint32_t *)(bar + off) = v;
+    *(volatile uint32_t *)(bar + off) = v; /* MMIO */
 }
 
 static inline void vw64(volatile uint8_t *bar, uint32_t off, uint64_t v)
 {
-    *(volatile uint64_t *)(bar + off) = v;
+    *(volatile uint64_t *)(bar + off) = v; /* MMIO */
 }
 
-/* Issue a device command and wait for completion; returns the 8-bit error
- * code (0 = success), or -1 on timeout. */
-static int dsa_vfio_cmd(volatile uint8_t *bar0, uint32_t cmd)
+/*
+ * Issue a device command and wait for completion; returns the 8-bit error
+ * code (0 = success), or -1 on timeout.
+ */
+static int dsa_vfio_cmd(volatile uint8_t *bar0, uint32_t cmd) /* MMIO */
 {
     vw32(bar0, DSA_REG_CMD, cmd);
     for (int i = 0; i < 200000; i++) {
@@ -229,8 +237,10 @@ static int dsa_vfio_cmd(volatile uint8_t *bar0, uint32_t cmd)
 
 bool dsa_copy_map_region(void *va, uint64_t len)
 {
-    /* MAP_DMA requires page-aligned vaddr/iova/size; widen to page bounds
-     * (the partial first/last heap page just gets pinned along) */
+    /*
+     * MAP_DMA requires page-aligned vaddr/iova/size; widen to page bounds
+     * (the partial first/last heap page just gets pinned along).
+     */
     uint64_t lo = (uint64_t)va & ~4095ull;
     uint64_t hi = QEMU_ALIGN_UP((uint64_t)va + len, 4096);
     struct vfio_iommu_type1_dma_map m = {
@@ -253,8 +263,10 @@ bool dsa_copy_map_region(void *va, uint64_t len)
     return false;
 }
 
-/* Bring up one vfio-bound DSA function and append its WQ portals to the
- * registry. Register sequence validated on EMR DSA v1.0. */
+/*
+ * Bring up one vfio-bound DSA function and append its WQ portals to the
+ * registry. Register sequence validated on EMR DSA v1.0.
+ */
 static void dsa_vfio_open_device(const char *bdf)
 {
     char path[256], buf[256];
@@ -465,8 +477,10 @@ static int dsa_sysfs_read_int(const char *wq, const char *attr)
     return atoi(buf);
 }
 
-/* Scan /dev/dsa once and open every usable WQ (user + dedicated only:
- * MOVDIR64B writes to a shared WQ are silently discarded). */
+/*
+ * Scan /dev/dsa once and open every usable WQ (user + dedicated only:
+ * MOVDIR64B writes to a shared WQ are silently discarded).
+ */
 static void dsa_scan_portals(void)
 {
     DIR *d;
@@ -574,8 +588,10 @@ DsaCopyCtx *dsa_copy_open(int index, int nr_pollers)
     } else {
         pw = &dsa_portals[(index - 1) % dsa_nportals];
 
-        /* static lock-free split of the WQ's slots among the pollers mapped
-         * to it: poller i -> portal (i-1) % nportals */
+        /*
+         * Static lock-free split of the WQ's slots among the pollers mapped
+         * to it: poller i -> portal (i-1) % nportals.
+         */
         sharers = nr_pollers / dsa_nportals +
                   ((index - 1) % dsa_nportals < nr_pollers % dsa_nportals);
     }
@@ -596,17 +612,21 @@ DsaCopyCtx *dsa_copy_open(int index, int nr_pollers)
     c->nb = budget;
     c->batch_cap = MIN(DSA_BATCH_MAX, pw->max_batch);
 
-    /* one slab: per batch, DSA_BATCH_MAX lv2 descs (64B each) + lv2
+    /*
+     * One slab: per batch, DSA_BATCH_MAX lv2 descs (64B each) + lv2
      * completion records (32B) + one lv1 completion record (32B), padded so
      * every batch's lv2 array stays 64B-aligned (DSA requires the batch
      * descriptor-list address to be 64B-aligned). mlock'd: the device
      * DMA-reads lv2 arrays and writes completion records — the lv1 batch
-     * descriptor has no BOF, so a fault on either fails the whole batch. */
+     * descriptor has no BOF, so a fault on either fails the whole batch.
+     */
     size_t per = QEMU_ALIGN_UP(DSA_BATCH_MAX * 64 + DSA_BATCH_MAX * 32 + 32,
                                64);
-    /* whole pages: VFIO_IOMMU_MAP_DMA requires page-multiple size, and the
+    /*
+     * Whole pages: VFIO_IOMMU_MAP_DMA requires page-multiple size, and the
      * slab must not share its tail page with other heap data (the map pins
-     * the full page) */
+     * the full page).
+     */
     size_t slab_len = QEMU_ALIGN_UP(c->nb * per, 4096);
     c->slab = qemu_memalign(4096, slab_len);
     memset(c->slab, 0, slab_len);
@@ -634,12 +654,13 @@ DsaCopyCtx *dsa_copy_open(int index, int nr_pollers)
          * RCR policy (measured +5-8% at 4-16 KiB batches): in a BATCH, only the
          * lv1 batch descriptor needs a completion record (we poll lv1 alone to
          * learn the batch finished); the lv2 sub-descriptors' individual
-         * completion records are never read, so requesting them just makes the
-         * engine DMA-write N extra 32 B records. Drop RCR from descs[1..]. descs[0]
-         * keeps RCR because the single-copy fast path (n_descs==1) submits descs[0]
-         * directly and polls its completion (repointed to bt->comp); for that path
-         * the descriptor IS the only completion signal. CRAV stays set on all (the
-         * completion address must be valid even when no record is written).
+         * completion records are never read, so requesting them just makes
+         * the engine DMA-write N extra 32 B records. Drop RCR from descs[1..].
+         * descs[0] keeps RCR because the single-copy fast path (n_descs==1)
+         * submits descs[0] directly and polls its completion (repointed to
+         * bt->comp); for that path the descriptor IS the only completion
+         * signal. CRAV stays set on all (the completion address must be valid
+         * even when no record is written).
          */
         for (int i = 0; i < DSA_BATCH_MAX; i++) {
             bt->descs[i].opcode = DSA_OPCODE_MEMMOVE;
@@ -742,10 +763,12 @@ void *dsa_copy_gpa_hva(DsaCopyCtx *c, void *as_, uint64_t gpa, uint32_t len)
 static void dsa_submit(DsaCopyCtx *c, DsaBatch *bt)
 {
     if (bt->n_descs == 1) {
-        /* single copy: submit the MEMMOVE desc directly (no NOOP pad);
+        /*
+         * Single copy: submit the MEMMOVE desc directly (no NOOP pad);
          * MOVDIR64B carries the 64B descriptor by value, so repointing its
          * completion to the polled lv1 record and restoring afterwards is
-         * race-free */
+         * race-free.
+         */
         bt->descs[0].completion_addr = (uintptr_t)bt->comp;
         c->st.singles++;
         movdir64b(c->pw->portal, &bt->descs[0]);
@@ -855,7 +878,7 @@ int dsa_copy_reap(DsaCopyCtx *c, void **reqs, int max)
 
     while (c->n_busy && k + DSA_BATCH_MAX <= max) {
         DsaBatch *bt = &c->batch[c->head];
-        uint8_t st = *(volatile uint8_t *)&bt->comp->status;
+        uint8_t st = qatomic_read(&bt->comp->status);
 
         if (st == 0) {
             break;              /* oldest still running; later ones wait */
@@ -894,7 +917,7 @@ void dsa_copy_abandon(DsaCopyCtx *c)
     c->open = NULL;
     while (c->n_busy) {
         DsaBatch *bt = &c->batch[c->head];
-        if (*(volatile uint8_t *)&bt->comp->status == 0) {
+        if (qatomic_read(&bt->comp->status) == 0) {
             if (++spin > 10000) {   /* ~10ms; assume the WQ is wedged */
                 break;
             }

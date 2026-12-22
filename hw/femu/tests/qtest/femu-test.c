@@ -9796,6 +9796,13 @@ static void femu_register_nodes(void)
                  femu_test_vmstate_migrate_dirty_precopy, NULL);
     qos_add_test("vmstate-migrate-cq-backlog", "femu",
                  femu_test_vmstate_migrate_cq_backlog, NULL);
+    qos_add_test("dsa-fallback", "femu",
+                 femu_test_dsa_fallback, &(QOSGraphTestOptions) {
+        .edge.extra_device_opts =
+            "femu_mode=1,devsz_mb=4,secsz=512,secs_per_pg=8,pgs_per_blk=16,"
+            "blks_per_pl=40,pls_per_lun=1,luns_per_ch=2,nchs=2,"
+            "hiops_dsa=on,dsa_min_copy=4096",
+    });
 }
 
 libqos_init(femu_register_nodes);

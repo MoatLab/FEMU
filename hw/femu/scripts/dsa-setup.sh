@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Configure Intel DSA devices for FEMU's hiops_dsa copy offload (dsa-copy.c).
 #
 # Layout per device: all 4 engines in group 0; 8 dedicated user WQs of size
@@ -25,7 +26,9 @@ w() {
 teardown_dev() {
     local dev=$1 name=$(basename $1)
     for wq in $dev/wq*; do
-        [ "$(cat $wq/state)" = enabled ] && echo $(basename $wq) > $DRV/user/unbind
+        if [ "$(cat $wq/state)" = enabled ]; then
+            echo $(basename $wq) > $DRV/user/unbind
+        fi
     done
     [ "$(cat $dev/state)" = enabled ] && echo $name > $DRV/idxd/unbind
     return 0
@@ -43,7 +46,7 @@ for dev in $DEVS; do
 
     # WQ sizing: a DSA WQ needs >=32 entries for near-max engine throughput
     # (Intel DSA user guide; measured on flex16: size-16 WQs cap lower than
-    # size-64). The per-device WQ-size budget is max_work_queues_size (128 here),
+    # size-64). The per-device WQ-size budget is max_work_queues_size (128),
     # so configure NWQ WQs of size (budget/NWQ) with size>=32 rather than 8x16.
     # NWQ=4 -> 4x32 keeps a WQ per engine while hitting the >=32 sweet spot.
     budget=$(cat $dev/max_work_queues_size 2>/dev/null); budget=${budget:-128}
@@ -73,8 +76,11 @@ for dev in $DEVS; do
         continue
     fi
     for wq in $dev/wq*; do
-        echo $(basename $wq) > $DRV/user/bind 2>/dev/null || \
-            { echo "bind $(basename $wq) failed: cmd_status=$(cat $dev/cmd_status)" >&2; RC=1; }
+        if ! echo $(basename $wq) > $DRV/user/bind 2>/dev/null; then
+            sts=$(cat $dev/cmd_status)
+            echo "bind $(basename $wq) failed: cmd_status=$sts" >&2
+            RC=1
+        fi
     done
     echo "$name: $(cat $dev/state)"
 done
