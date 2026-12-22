@@ -833,6 +833,21 @@ static void nvme_init_poller(FemuCtrl *n)
         }
         assert(rte_ring_empty(n->to_ftl[i]));
     }
+    if (n->n_ftl_workers > 1) {
+        uint64_t total_reqs = (uint64_t)n->nr_io_queues *
+                              ((uint64_t)n->max_q_ents + 1);
+        uint32_t wslots = MAX(slots, (uint32_t)pow2ceil(total_reqs + 1));
+
+        n->to_ftl_w = g_malloc0(sizeof(struct rte_ring *) * n->n_ftl_workers);
+        for (uint32_t s = 0; s < n->n_ftl_workers; s++) {
+            n->to_ftl_w[s] = femu_ring_create(FEMU_RING_TYPE_MP_SC, wslots);
+            if (!n->to_ftl_w[s]) {
+                femu_err("Failed to create ring (n->to_ftl_w) ...\n");
+                abort();
+            }
+            assert(rte_ring_empty(n->to_ftl_w[s]));
+        }
+    }
 
     n->to_poller = g_malloc0(sizeof(struct rte_ring *) * (n->nr_pollers + 1));
     for (i = 1; i <= n->nr_pollers; i++) {

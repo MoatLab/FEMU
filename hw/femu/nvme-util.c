@@ -113,12 +113,35 @@ void nvme_wake_all_pollers(FemuCtrl *n, bool bump_topo)
     }
 }
 
-void femu_wake_ftl(FemuCtrl *n, bool bump_topo)
+void femu_wake_ftl_slot(FemuCtrl *n, unsigned slot, bool bump_topo)
 {
-    if (!n || !n->poll_adaptive || !n->ftl_sleep) {
+    if (!n || !n->poll_adaptive) {
         return;
     }
-    femu_poll_wake(n->ftl_sleep, bump_topo);
+    if (slot == 0) {
+        if (n->ftl_sleep) {
+            femu_poll_wake(n->ftl_sleep, bump_topo);
+        }
+        return;
+    }
+    if (n->ftl_w_sleep && slot < n->n_ftl_workers) {
+        femu_poll_wake(&n->ftl_w_sleep[slot], bump_topo);
+    }
+}
+
+void femu_wake_ftl(FemuCtrl *n, bool bump_topo)
+{
+    if (!n || !n->poll_adaptive) {
+        return;
+    }
+    if (n->ftl_sleep) {
+        femu_poll_wake(n->ftl_sleep, bump_topo);
+    }
+    if (n->ftl_w_sleep) {
+        for (uint32_t s = 1; s < n->n_ftl_workers; s++) {
+            femu_poll_wake(&n->ftl_w_sleep[s], bump_topo);
+        }
+    }
 }
 
 void nvme_wake_all_workers(FemuCtrl *n, bool bump_topo)
@@ -404,6 +427,14 @@ static bool nvme_pause_wait(FemuCtrl *n, int64_t deadline)
         if (n->ftl_thread_running && n->ftl_in_sweep) {
             busy = true;
         }
+        if (!busy && n->ftl_thread_running && n->ftl_w_in_sweep) {
+            for (uint32_t s = 1; s < n->n_ftl_workers; s++) {
+                if (qatomic_read(&n->ftl_w_in_sweep[s].active)) {
+                    busy = true;
+                    break;
+                }
+            }
+        }
         if (busy) {
             if (deadline && g_get_monotonic_time() > deadline) {
                 return false;
@@ -571,6 +602,15 @@ bool nvme_freeze_drain(FemuCtrl *n, int64_t deadline, bool *resume,
         for (int p = 1; seq[i] && p <= (int)c[i]->nr_pollers; p++) {
             while (c[i]->to_ftl && c[i]->to_ftl[p] &&
                    femu_ring_count(c[i]->to_ftl[p])) {
+                if (g_get_monotonic_time() > deadline) {
+                    goto undo;
+                }
+                usleep(100);
+            }
+        }
+        for (uint32_t s = 0; seq[i] && c[i]->to_ftl_w &&
+             s < c[i]->n_ftl_workers; s++) {
+            while (c[i]->to_ftl_w[s] && femu_ring_count(c[i]->to_ftl_w[s])) {
                 if (g_get_monotonic_time() > deadline) {
                     goto undo;
                 }

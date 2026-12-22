@@ -1031,11 +1031,25 @@ static inline void nvme_req_handoff(FemuCtrl *n, NvmeSQueue *sq,
         if (n->stage_sets) {
             req->t_handoff = femu_io_now(n);
         }
-        rc = femu_ring_enqueue(n->to_ftl[index_poller], (void *)&req, 1);
-        if (unlikely(rc != 1)) {
-            nvme_handoff_failed(n, req, index_poller);
-        } else if (n->use_ftl_thread) {
-            femu_wake_ftl(n, false);
+        if (n->n_ftl_workers > 1 && n->to_ftl_w &&
+            req->cmd_opcode != NVME_CMD_COPY) {
+            unsigned slot = (req->ns && req->ns->id) ?
+                            ((req->ns->id - 1) % n->n_ftl_workers) : 0;
+
+            req->poller_idx = (uint16_t)index_poller;
+            rc = femu_ring_enqueue(n->to_ftl_w[slot], (void *)&req, 1);
+            if (unlikely(rc != 1)) {
+                nvme_handoff_failed(n, req, index_poller);
+            } else if (n->use_ftl_thread) {
+                femu_wake_ftl_slot(n, slot, false);
+            }
+        } else {
+            rc = femu_ring_enqueue(n->to_ftl[index_poller], (void *)&req, 1);
+            if (unlikely(rc != 1)) {
+                nvme_handoff_failed(n, req, index_poller);
+            } else if (n->use_ftl_thread) {
+                femu_wake_ftl(n, false);
+            }
         }
     }
 }
@@ -1287,6 +1301,9 @@ static uint32_t nvme_process_sq_io(NvmeSQueue *sq, int index_poller,
                       !n->replay_clock && !n->pcie_enabled &&
                       !n->fw_enabled && !n->dram_mbps && !n->crypto_mbps &&
                       !n->rate;
+    bool batch_clock = !skip_clock && !n->stage_sets && !n->io_trace &&
+                       !n->replay_clock && !n->rate;
+    int64_t sweep_now = batch_clock ? femu_io_now(n) : 0;
     bool did_isr = false;
 
     /*
@@ -1336,7 +1353,8 @@ static uint32_t nvme_process_sq_io(NvmeSQueue *sq, int index_poller,
             nvme_addr_read(n, addr, (void *)&cmd, sizeof(cmd));
         }
         /* the SQ fetch: the start of the latency a host sees */
-        fetched = skip_clock ? 0 : femu_io_now(n);
+        fetched = skip_clock ? 0 :
+                  (batch_clock ? sweep_now : femu_io_now(n));
         if (unlikely(n->fused_cw) && cmd.fuse == FEMU_FUSE_FIRST) {
             uint32_t got;
 
@@ -1928,12 +1946,15 @@ static bool nvme_process_cq_cpl(void *arg, int index_poller,
         posted = nvme_post_backlog(n, index_poller, batch);
     }
 
+    now = !hold && !n->replay_clock && pqueue_peek(pq) ? femu_io_now(n) : 0;
     while (!hold && (req = pqueue_peek(pq))) {
         /* a fence set during this pass: at most the CQE in hand posted */
         if (fs && qatomic_read(&n->fs_fence)) {
             break;
         }
-        now = femu_io_now(n);
+        if (unlikely(n->replay_clock)) {
+            now = femu_io_now(n);
+        }
         if (now < req->expire_time) {
             if (likely(!n->replay_clock) || n->replay_queued) {
                 break;

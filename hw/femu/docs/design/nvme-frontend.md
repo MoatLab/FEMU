@@ -597,34 +597,32 @@ namespaces sequentially. On static multi-namespace BBSSD controllers
 with independent FTL domains (no `shared_ftl`, `shared_nand_bus`,
 `ns_mgmt`, `events_file`, `power_loss`, `fused_cw`, or
 `parallel_read_kib`), setting `ftl_workers=N` (`2` to `16`) spawns
-persistent domain workers (`femu-ftl-w1`, ...) that execute disjoint
-namespace `struct ssd` subsets (`(nsid - 1) % n_workers`) in parallel
-within each burst while the coordinator keeps exclusive ownership of
-the poller rings, `ftl_in_sweep`, `query-femu`, and epoch stats.
-Setting `device_mw` enables a controller-wide 1 ms energy budget broker
-shared across all workers so aggregate device power pacing stays
-invariant with respect to `ftl_workers`.
+independent domain worker threads (`femu-ftl-w1`, ...) that each drain
+their own lock-free `to_ftl_w[slot]` ring for disjoint namespace
+`struct ssd` subsets (`(nsid - 1) % n_workers`) and return completions
+directly to each poller's `to_poller[p]` ring. Setting `device_mw`
+enables a controller-wide 1 ms energy budget broker shared across all
+workers so aggregate device power pacing stays invariant with respect
+to `ftl_workers`.
 
-Only bursts of more than one request are split across workers; a
-single-request burst runs on the coordinator. `ftl_workers` therefore
-helps only when the `FEMU-FTL-Thread` itself is saturated, which needs
-both a media array fast enough and pollers that feed it fast enough.
-On a 2026-12 measurement (Linux 6.8 KVM guest, 8 vCPUs, 4 namespaces,
-fio 4 KiB QD32 x 4 jobs) it did not raise throughput:
+`ftl_workers` helps once the single `FEMU-FTL-Thread` saturates (for
+example, high-LUN ultra-low-latency NAND with `multipoller_enabled=1`).
+On a 2026-12 measurement (Linux 6.8 KVM guest, node 0, 4 namespaces,
+4 KiB fio):
 
-| Geometry, pollers | Workload | `ftl_workers=1` | `ftl_workers=4` |
-|-------------------|----------|-----------------|-----------------|
-| 16 LUNs, 1 poller | randwrite | 77.7k IOPS | 78.1k IOPS |
-| 16 LUNs, 1 poller | randread | 382k IOPS | 379k IOPS |
-| 128 LUNs, 1 poller | randread | 1.00M IOPS | 0.91M IOPS |
-| 128 LUNs, 8 pollers | randwrite | 577k IOPS | 571k IOPS |
-| 128 LUNs, 8 pollers | randread | 1.27M IOPS | 1.20M IOPS |
+| Geometry, pollers, vCPUs | Workload | `ftl_workers=1` | `ftl_workers=4` |
+|--------------------------|----------|-----------------|-----------------|
+| 16 LUNs (40/200 us), 1 poller, 8 vCPUs | randwrite | 77.7k IOPS | 78.1k IOPS |
+| 16 LUNs (40/200 us), 1 poller, 8 vCPUs | randread | 382k IOPS | 379k IOPS |
+| 128 LUNs (40/200 us), 8 pollers, 8 vCPUs | randwrite | 577k IOPS | 571k IOPS |
+| 256 LUNs (3/20 us ZNAND), 8 pollers (`poller_ratio=2`), 16 vCPUs | randread | 6.00M IOPS | 8.05M IOPS |
+| 256 LUNs (3/20 us ZNAND), 8 pollers (`poller_ratio=2`), 16 vCPUs | randwrite | 3.03M IOPS | 6.33M IOPS |
 
-With 16 LUNs both workloads sit at the media limit. With 128 LUNs and
-one poller, the poller thread is at 1.00 core and the FTL thread at
-0.52. With `multipoller_enabled=1`, the FTL thread reaches 0.85 to
-0.96 core without saturating. To raise throughput, enable
-`multipoller_enabled` first.
+With 16–128 slow LUNs, the media or a single poller is the limit, so
+enable `multipoller_enabled` first. On 256 ultra-low-latency LUNs (3 us
+read / 20 us write), a single FTL thread saturates at 6.0M read / 3.0M
+write IOPS; `ftl_workers=4` lifts throughput to 8.05M read (33.0 GB/s)
+and 6.33M write (25.9 GB/s) when host cores are not oversubscribed.
 
 ### Runtime grant sizing and workload phases
 

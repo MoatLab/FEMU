@@ -2303,6 +2303,7 @@ typedef struct NvmeRequest {
     uint16_t        fs_line;
     uint64_t        fs_match;
     uint64_t        fs_cause;
+    uint16_t        poller_idx; /* poller that submitted this request */
 } NvmeRequest;
 
 /*
@@ -3203,6 +3204,11 @@ typedef struct FemuCtrl {
     bool            test_poll_arm_hold; /* qtest: hold sleeper in ARMING */
     /* Phase 5A: multi-domain parallel FTL workers (1 = default bit-exact). */
     uint32_t        ftl_workers;
+    uint32_t        n_ftl_workers;
+    struct rte_ring **to_ftl_w;
+    FemuSweep       *ftl_w_in_sweep;
+    struct FemuPollSleep *ftl_w_sleep;
+    bool            ftl_copy_pause;
     /* Controller-wide power budget broker in mW (0 = off). */
     uint32_t        device_mw;
     QemuSpin        power_broker_lock;
@@ -4006,7 +4012,7 @@ typedef struct FemuCtrl {
     uint32_t        poller_ratio;  /* queues per poller; nr_pollers = ceil(N/ratio) */
     uint32_t        nr_pollers;
     bool            hiops_inline;  /* NoSSD: complete I/O inline in the SQ sweep */
-    bool            hiops_rawmap;  /* cache guest-RAM GPA->HVA for direct copy */
+    bool            hiops_rawmap;  /* cache guest-RAM GPA->HVA for copy */
     int             hiops_nram;
     struct HiopsRamEnt {
         uint64_t gpa_base;
@@ -4861,6 +4867,7 @@ void nvme_wake_poller(FemuCtrl *n, int index);
 void nvme_wake_poller_for_sq(FemuCtrl *n, uint32_t qid);
 void nvme_wake_all_pollers(FemuCtrl *n, bool bump_topo);
 void femu_wake_ftl(FemuCtrl *n, bool bump_topo);
+void femu_wake_ftl_slot(FemuCtrl *n, unsigned slot, bool bump_topo);
 void nvme_wake_all_workers(FemuCtrl *n, bool bump_topo);
 void nvme_start_dataplane(FemuCtrl *n);
 void hiops_rammap_build(FemuCtrl *n);
