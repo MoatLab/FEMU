@@ -14,3 +14,6 @@ debugging and host-placement aids, not device configuration, so they have no
 | `FEMU_DUMP_LPN` | bbssd FTL (`hw/femu/bbssd/ftl-exp.c`) | A logical page number (decimal or 0x hex) whose backend page is hex-dumped to stderr on every read not served from the write buffer, independent of `FEMU_EXP_LOG`. |
 | `FEMU_KV_SELFTEST` | KV FTL (`hw/femu/kvssd/kvssd-ftl.c`) | Any value runs the KV FTL self-test once at realize and logs the result. |
 | `FEMU_KV_CHECK` | KV FTL (`hw/femu/kvssd/kvssd-ftl.c`) | Any value checks the owner of every NAND page after each value GC and every 64 commands, and stops QEMU on a broken invariant. The qtests set it. It is slow on a large device. |
+| `FEMU_DSA_NUMA` | Intel DSA copy engine (`hw/femu/dsa-copy.c`) | Non-zero value restricts `/dev/dsa/wq*` selection to DSA work queues on the poller's local NUMA node when `hiops_dsa=on`. |
+| `FEMU_DSA_PCI` | Intel DSA copy engine (`hw/femu/dsa-copy.c`) | Comma-separated list of DSA PCI BDFs (for example `0000:75:01.0,0000:f2:01.0`) bound to `vfio-pci` to use when `/dev/dsa/wq*` SVA is unavailable and `hiops_dsa=on`. |
+| `FEMU_DSA_RATIO` | NVMe I/O poller (`hw/femu/nvme-io.c`) | Percentage (`0` to `100`, default `100`) of qualifying BBSSD reads offloaded to Intel DSA when `hiops_dsa=on`; the remainder run on the CPU copy path for hybrid CPU+DSA throughput. |

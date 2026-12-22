@@ -21,6 +21,7 @@
 #include "qobject/qstring.h"
 
 #include "./nvme.h"
+#include "./dsa-copy.h"
 #include "trace.h"
 #include "./kvssd/kvssd.h"
 #include "./bbssd/ftl-qemu.h"
@@ -7736,6 +7737,16 @@ static void nvme_destroy_poller(FemuCtrl *n)
         n->poller_sleep = NULL;
     }
     g_clear_pointer(&n->adm_freeze_ack, g_free);
+    if (n->dsa_ctx) {
+        for (i = 1; i <= n->nr_pollers; i++) {
+            if (n->dsa_ctx[i]) {
+                dsa_copy_close(n->dsa_ctx[i]);
+                n->dsa_ctx[i] = NULL;
+            }
+        }
+        g_free(n->dsa_ctx);
+        n->dsa_ctx = NULL;
+    }
     qemu_vfree(n->poller_ctr);   /* allocated with qemu_memalign */
     n->poller_ctr = NULL;
     g_free(n->stage_sets);
@@ -7972,6 +7983,8 @@ static const Property femu_props[] = {
     DEFINE_PROP_BOOL("wrr", FemuCtrl, wrr, false),
     DEFINE_PROP_BOOL("hiops_inline", FemuCtrl, hiops_inline, true),
     DEFINE_PROP_BOOL("hiops_rawmap", FemuCtrl, hiops_rawmap, true),
+    DEFINE_PROP_BOOL("hiops_dsa", FemuCtrl, hiops_dsa, false),
+    DEFINE_PROP_UINT32("dsa_min_copy", FemuCtrl, dsa_min_copy, 4096),
     DEFINE_PROP_BOOL("io_stages", FemuCtrl, io_stages, false),
     DEFINE_PROP_BOOL("io_causes", FemuCtrl, io_causes, false),
     DEFINE_PROP_BOOL("io_causes_detail", FemuCtrl, io_causes_detail, false),

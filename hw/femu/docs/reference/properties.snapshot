@@ -311,6 +311,11 @@
     "kind": "static",
     "type": "uint32"
    },
+   "dsa_min_copy": {
+    "default": 4096,
+    "kind": "static",
+    "type": "uint32"
+   },
    "durable_at_done": {
     "default": false,
     "kind": "static",
@@ -575,6 +580,11 @@
     "default": null,
     "kind": "runtime",
     "type": "uint32"
+   },
+   "hiops_dsa": {
+    "default": false,
+    "kind": "static",
+    "type": "bool"
    },
    "hiops_inline": {
     "default": true,

@@ -818,6 +818,9 @@ static void nvme_init_poller(FemuCtrl *n)
         size_t ctr_sz = sizeof(FemuPollerCtr) * (n->nr_pollers + 1);
         n->poller_ctr = qemu_memalign(64, ctr_sz);
         memset(n->poller_ctr, 0, ctr_sz);
+        if (n->hiops_dsa && !n->dsa_ctx) {
+            n->dsa_ctx = g_new0(struct DsaCopyCtx *, n->nr_pollers + 1);
+        }
     }
     if (n->io_stages && !n->stage_sets) {
         n->stage_sets = g_new0(FemuStageSet, n->nr_pollers + 1);

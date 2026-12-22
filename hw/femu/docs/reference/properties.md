@@ -22,7 +22,7 @@ Devices:
 
 ## `femu`: NVMe controller
 
-`-device femu` has 420 properties of its own and 6 QOM properties listed in [runtime-properties.md](runtime-properties.md).
+`-device femu` has 422 properties of its own and 6 QOM properties listed in [runtime-properties.md](runtime-properties.md).
 
 ### Mode, capacity and namespaces
 
@@ -74,6 +74,8 @@ Devices:
 | `poller_ratio` | `uint32` | `1` | I/O queues per poller thread when multipoller_enabled=1; 0 is treated as 1, one poller per queue |
 | `hiops_inline` | `bool` | `on` | NoSSD only: performance option, on by default; set off only when debugging |
 | `hiops_rawmap` | `bool` | `on` | Cache guest-RAM GPA-to-HVA sections at dataplane start for direct 1-or-2 PRP DMA copies (on by default; automatically bypassed under migratable=on, TCG, vIOMMU, or fuzzing) |
+| `hiops_dsa` | `bool` | `off` | Offload qualifying BBSSD read payload copies asynchronously to Intel DSA (/dev/dsa/wq* or FEMU_DSA_PCI vfio); falls back cleanly to CPU memcpy when unavailable (off by default) |
+| `dsa_min_copy` | `uint32` | `4096` | Minimum read transfer size in bytes eligible for Intel DSA offload when hiops_dsa=on (default 4096; 0 offloads all sizes) |
 | `io_stages` | `bool` | `off` | Time each I/O command in five stages (submit, ftl, hold, post-delay, total) for the QMP command query-femu-stages; off by default |
 | `stage_ns` | `bool` | `off` | with io_stages: also time the Read and the write commands of each NVM or zoned namespace, NSID 1 to 8, apart, in ns; query-femu-stages returns them with nsid; not with ns_mgmt; off (default) |
 | `io_causes` | `bool` | `off` | with io_stages: name what each Read or Write waited for on the media (erase, GC, host program or read, ECC, write buffer, translation, decode retry); query-femu-stages returns it as causes; bbssd with the page, dftl, hybrid or fast mapping only; off (default) |
@@ -664,3 +666,6 @@ debugging and host-placement aids, not device configuration, so they have no
 | `FEMU_DUMP_LPN` | bbssd FTL (`hw/femu/bbssd/ftl-exp.c`) | A logical page number (decimal or 0x hex) whose backend page is hex-dumped to stderr on every read not served from the write buffer, independent of `FEMU_EXP_LOG`. |
 | `FEMU_KV_SELFTEST` | KV FTL (`hw/femu/kvssd/kvssd-ftl.c`) | Any value runs the KV FTL self-test once at realize and logs the result. |
 | `FEMU_KV_CHECK` | KV FTL (`hw/femu/kvssd/kvssd-ftl.c`) | Any value checks the owner of every NAND page after each value GC and every 64 commands, and stops QEMU on a broken invariant. The qtests set it. It is slow on a large device. |
+| `FEMU_DSA_NUMA` | Intel DSA copy engine (`hw/femu/dsa-copy.c`) | Non-zero value restricts `/dev/dsa/wq*` selection to DSA work queues on the poller's local NUMA node when `hiops_dsa=on`. |
+| `FEMU_DSA_PCI` | Intel DSA copy engine (`hw/femu/dsa-copy.c`) | Comma-separated list of DSA PCI BDFs (for example `0000:75:01.0,0000:f2:01.0`) bound to `vfio-pci` to use when `/dev/dsa/wq*` SVA is unavailable and `hiops_dsa=on`. |
+| `FEMU_DSA_RATIO` | NVMe I/O poller (`hw/femu/nvme-io.c`) | Percentage (`0` to `100`, default `100`) of qualifying BBSSD reads offloaded to Intel DSA when `hiops_dsa=on`; the remainder run on the CPU copy path for hybrid CPU+DSA throughput. |

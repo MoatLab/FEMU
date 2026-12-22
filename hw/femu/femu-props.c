@@ -299,6 +299,13 @@ static const FemuPropDesc femu_ctrl_descs[] = {
       "Cache guest-RAM GPA-to-HVA sections at dataplane start for direct "
       "1-or-2 PRP DMA copies (on by default; automatically bypassed under "
       "migratable=on, TCG, vIOMMU, or fuzzing)" },
+    { "hiops_dsa",
+      "Offload qualifying BBSSD read payload copies asynchronously to Intel "
+      "DSA (/dev/dsa/wq* or FEMU_DSA_PCI vfio); falls back cleanly to CPU "
+      "memcpy when unavailable (off by default)" },
+    { "dsa_min_copy",
+      "Minimum read transfer size in bytes eligible for Intel DSA offload "
+      "when hiops_dsa=on (default 4096; 0 offloads all sizes)" },
     { "aerl",
       "Asynchronous Event Request Limit (Identify AERL, 0's based): the "
       "controller holds up to aerl + 1 outstanding requests" },

@@ -2304,6 +2304,7 @@ typedef struct NvmeRequest {
     uint64_t        fs_match;
     uint64_t        fs_cause;
     uint16_t        poller_idx; /* poller that submitted this request */
+    bool            dsa_pending; /* async Intel DSA copy still in flight */
 } NvmeRequest;
 
 /*
@@ -4016,6 +4017,9 @@ typedef struct FemuCtrl {
     uint32_t        nr_pollers;
     bool            hiops_inline;  /* NoSSD: complete I/O inline in the SQ sweep */
     bool            hiops_rawmap;  /* cache guest-RAM GPA->HVA for copy */
+    bool            hiops_dsa;     /* async Intel DSA read-copy offload */
+    uint32_t        dsa_min_copy;  /* min read bytes for DSA offload (0=all) */
+    struct DsaCopyCtx **dsa_ctx;   /* [1..nr_pollers] per-poller DSA contexts */
     int             hiops_nram;
     struct HiopsRamEnt {
         uint64_t gpa_base;

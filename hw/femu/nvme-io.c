@@ -1,4 +1,5 @@
 #include "./nvme.h"
+#include "./dsa-copy.h"
 #ifdef CONFIG_LINUX
 #include <sys/prctl.h>
 #endif
@@ -10,6 +11,53 @@
 #include "csd/csd.h"
 #include "kvssd/kvssd.h"
 #include "trace.h"
+
+/*
+ * Hybrid DSA/CPU copy split (Copier-style additive capacity).
+ * FEMU_DSA_RATIO = percent of qualifying reads offloaded to Intel DSA
+ * (default 100); the remainder use the CPU copy path so CPU cores and
+ * DSA engines execute in parallel.
+ */
+static int hiops_dsa_ratio = -1;
+static int hiops_dsa_acc[NVME_MAX_QS + 1];
+
+static inline bool hiops_dsa_take(int index_poller)
+{
+    int *acc;
+
+    if (unlikely(hiops_dsa_ratio < 0)) {
+        const char *e = getenv("FEMU_DSA_RATIO");
+        int r = e ? atoi(e) : 100;
+
+        hiops_dsa_ratio = (r < 0) ? 0 : (r > 100) ? 100 : r;
+    }
+    if (hiops_dsa_ratio == 100) {
+        return true;
+    }
+    if (hiops_dsa_ratio == 0 || index_poller <= 0 ||
+        index_poller > NVME_MAX_QS) {
+        return false;
+    }
+    acc = &hiops_dsa_acc[index_poller];
+    *acc += hiops_dsa_ratio;
+    if (*acc >= 100) {
+        *acc -= 100;
+        return true;
+    }
+    return false;
+}
+
+static void nvme_dsa_reap(DsaCopyCtx *dc)
+{
+    void *done[DSA_BATCH_RING * DSA_BATCH_MAX];
+    int k = dsa_copy_reap(dc, done, ARRAY_SIZE(done));
+
+    for (int i = 0; i < k; i++) {
+        NvmeRequest *req = done[i];
+
+        qatomic_store_release(&req->dsa_pending, false);
+    }
+}
 
 static uint16_t nvme_io_cmd(FemuCtrl *n, NvmeCmd *cmd, NvmeRequest *req);
 
@@ -974,6 +1022,7 @@ static inline void nvme_req_start(FemuCtrl *n, NvmeRequest *req,
     req->fused_log = false;
     req->fused_eloc = 0;
     req->fused_bytes = 0;
+    qatomic_set(&req->dsa_pending, false);
 }
 
 /* Batch consecutive FTL ring enqueues from one SQ burst. */
@@ -1360,6 +1409,72 @@ static inline uint8_t *hiops_gpa_hva(const FemuCtrl *n, uint64_t gpa,
     return NULL;
 }
 
+/*
+ * Cross-I/O software-pipelined read tile for nvme_nossd_inline_burst().
+ * Random 512 B / 4 KiB reads miss L3 on the DRAM backend; decoding up to
+ * 16 consecutive reads and issuing NTA source + write-intent destination
+ * prefetches across all of them overlaps independent DRAM misses (MLP)
+ * before running memcpy. Any write flushes pending reads first so intra-SQ
+ * ordering is strictly preserved.
+ */
+#define NVME_FAST_RD_TILE 4
+
+typedef struct NvmeFastRd {
+    uint8_t *h0;
+    uint8_t *h1;
+    const uint8_t *mb;
+    uint32_t len0;
+    uint32_t rem;
+    uint16_t cid;
+    uint16_t next_head;
+} NvmeFastRd;
+
+static inline void nvme_fast_rd_flush(NvmeFastRd *tile, uint32_t *nt_p,
+                                      NvmeCqe *cqes, uint32_t *cq_tail_p,
+                                      uint32_t cq_size, uint8_t *cq_phase_p,
+                                      uint16_t sqid_le)
+{
+    uint32_t nt = *nt_p;
+    uint32_t cq_tail = *cq_tail_p;
+    uint8_t cq_phase = *cq_phase_p;
+
+    for (uint32_t k = 0; k < nt; k++) {
+        const NvmeFastRd *r = &tile[k];
+        NvmeCqe *dst;
+
+        if (k + 2 < nt) {
+            const NvmeFastRd *p = &tile[k + 2];
+
+            if (p->len0 >= 512) {
+                __builtin_prefetch(p->mb + 128, 0, 0);
+                __builtin_prefetch(p->mb + 192, 0, 0);
+                __builtin_prefetch(p->mb + 320, 0, 0);
+                __builtin_prefetch(p->mb + 384, 0, 0);
+                __builtin_prefetch(p->mb + 448, 0, 0);
+            }
+        }
+        memcpy(r->h0, r->mb, r->len0);
+        if (unlikely(r->rem)) {
+            memcpy(r->h1, r->mb + r->len0, r->rem);
+        }
+        dst = &cqes[cq_tail];
+        dst->res64 = 0;
+        dst->sq_head = cpu_to_le16(r->next_head);
+        dst->sq_id = sqid_le;
+        dst->cid = r->cid;
+        /* Publish payload and CQE fields before flipping the phase tag. */
+        smp_wmb();
+        qatomic_set(&dst->status, cpu_to_le16(cq_phase));
+        if (++cq_tail == cq_size) {
+            cq_tail = 0;
+            cq_phase = !cq_phase;
+        }
+    }
+    *cq_tail_p = cq_tail;
+    *cq_phase_p = cq_phase;
+    *nt_p = 0;
+}
+
 static uint32_t nvme_nossd_inline_burst(FemuCtrl *n, NvmeSQueue *sq,
                                         NvmeCQueue *cq, int index_poller,
                                         uint32_t burst)
@@ -1391,6 +1506,8 @@ static uint32_t nvme_nossd_inline_burst(FemuCtrl *n, NvmeSQueue *sq,
     uint64_t wr_cmds = 0, wr_bytes = 0;
     uint32_t done = 0;
     uint16_t sqid_le = cpu_to_le16(sq->sqid);
+    NvmeFastRd tile[NVME_FAST_RD_TILE];
+    uint32_t nt = 0;
 
     if (cq->db_addr || cq->db_addr_hva) {
         qatomic_set(&cq->head, cq_head);
@@ -1485,7 +1602,13 @@ static uint32_t nvme_nossd_inline_burst(FemuCtrl *n, NvmeSQueue *sq,
         }
 
         mb = mbe_base + data_offset;
+        sq_head = next_head;
+        done++;
         if (is_write) {
+            if (nt) {
+                nvme_fast_rd_flush(tile, &nt, cqes, &cq_tail, cq_size,
+                                   &cq_phase, sqid_le);
+            }
             backend_mark_dirty(n->mbe, data_offset, data_size);
             memcpy(mb, h0, len0);
             if (rem) {
@@ -1494,29 +1617,66 @@ static uint32_t nvme_nossd_inline_burst(FemuCtrl *n, NvmeSQueue *sq,
             nvme_mark_written(cached_ns, slba, nlb);
             wr_cmds++;
             wr_bytes += data_size;
+            dst = &cqes[cq_tail];
+            dst->res64 = 0;
+            dst->sq_head = cpu_to_le16(sq_head);
+            dst->sq_id = sqid_le;
+            dst->cid = cmd->cid;
+            /* Publish payload and CQE fields before flipping the phase tag. */
+            smp_wmb();
+            qatomic_set(&dst->status, cpu_to_le16(cq_phase));
+            if (++cq_tail == cq_size) {
+                cq_tail = 0;
+                cq_phase = !cq_phase;
+            }
+        } else if (len0 <= 512) {
+            __builtin_prefetch(mb, 0, 0);
+            if (len0 > 64) {
+                __builtin_prefetch(mb + 64, 0, 0);
+            }
+            if (len0 > 256) {
+                __builtin_prefetch(mb + 256, 0, 0);
+            }
+            __builtin_prefetch(h0, 1, 3);
+            tile[nt++] = (NvmeFastRd) {
+                .h0 = h0, .h1 = h1, .mb = mb,
+                .len0 = (uint32_t)len0, .rem = (uint32_t)rem,
+                .cid = cmd->cid, .next_head = (uint16_t)sq_head,
+            };
+            rd_cmds++;
+            rd_bytes += data_size;
+            if (nt == NVME_FAST_RD_TILE) {
+                nvme_fast_rd_flush(tile, &nt, cqes, &cq_tail, cq_size,
+                                   &cq_phase, sqid_le);
+            }
         } else {
+            if (nt) {
+                nvme_fast_rd_flush(tile, &nt, cqes, &cq_tail, cq_size,
+                                   &cq_phase, sqid_le);
+            }
             memcpy(h0, mb, len0);
             if (rem) {
                 memcpy(h1, mb + len0, rem);
             }
             rd_cmds++;
             rd_bytes += data_size;
+            dst = &cqes[cq_tail];
+            dst->res64 = 0;
+            dst->sq_head = cpu_to_le16(sq_head);
+            dst->sq_id = sqid_le;
+            dst->cid = cmd->cid;
+            /* Publish payload and CQE fields before flipping the phase tag. */
+            smp_wmb();
+            qatomic_set(&dst->status, cpu_to_le16(cq_phase));
+            if (++cq_tail == cq_size) {
+                cq_tail = 0;
+                cq_phase = !cq_phase;
+            }
         }
-
-        sq_head = next_head;
-        dst = &cqes[cq_tail];
-        dst->res64 = 0;
-        dst->sq_head = cpu_to_le16(sq_head);
-        dst->sq_id = sqid_le;
-        dst->cid = cmd->cid;
-        /* Publish payload and CQE fields before flipping the phase tag. */
-        smp_wmb();
-        qatomic_set(&dst->status, cpu_to_le16(cq_phase));
-        if (++cq_tail == cq_size) {
-            cq_tail = 0;
-            cq_phase = !cq_phase;
-        }
-        done++;
+    }
+    if (nt) {
+        nvme_fast_rd_flush(tile, &nt, cqes, &cq_tail, cq_size, &cq_phase,
+                           sqid_le);
     }
 
     if (done) {
@@ -2241,7 +2401,8 @@ static bool nvme_process_cq_cpl(void *arg, int index_poller,
          * without bouncing through pqueue_insert + pqueue_pop.
          */
         if (!hold && !fs && !n->replay_clock && !n->replay_queued &&
-            !req->cxl_seq && !pqueue_size(pq) &&
+            !req->cxl_seq && !qatomic_load_acquire(&req->dsa_pending) &&
+            !pqueue_size(pq) &&
             QTAILQ_EMPTY(&n->cpl_backlog[index_poller])) {
             if (!now_valid) {
                 now = femu_io_now(n);
@@ -2319,6 +2480,9 @@ static bool nvme_process_cq_cpl(void *arg, int index_poller,
             }
         }
 
+        if (unlikely(qatomic_load_acquire(&req->dsa_pending))) {
+            break;
+        }
         pqueue_pop(pq);
         /*
          * A submission queue names the completion queue it reports to, and the
@@ -2827,6 +2991,9 @@ void *nvme_poller(void *arg)
         bool busy;
 
         if (!qatomic_read(&n->dataplane_started)) {
+            if (n->dsa_ctx && n->dsa_ctx[index]) {
+                dsa_copy_abandon(n->dsa_ctx[index]);
+            }
             if (in_sweep) {
                 /* Publish queue and EventIdx writes before dropping active. */
                 smp_mb();
@@ -2869,6 +3036,22 @@ void *nvme_poller(void *arg)
                 continue;
             }
             in_sweep = true;
+            if (n->hiops_dsa && n->dsa_ctx && !n->dsa_ctx[index]) {
+                n->dsa_ctx[index] = dsa_copy_open(index, n->nr_pollers);
+                if (n->dsa_ctx[index]) {
+                    bool ok = dsa_copy_map_region(n->mbe->logical_space,
+                                                  (uint64_t)n->mbe->size);
+
+                    for (int r = 0; ok && r < n->hiops_nram; r++) {
+                        ok = dsa_copy_map_region(n->hiops_ram[r].hva_base,
+                                                 n->hiops_ram[r].size);
+                    }
+                    if (!ok) {
+                        dsa_copy_close(n->dsa_ctx[index]);
+                        n->dsa_ctx[index] = NULL;
+                    }
+                }
+            }
         }
 
         fz = qatomic_load_acquire(&n->adm_freeze);
@@ -2905,6 +3088,10 @@ void *nvme_poller(void *arg)
                 }
                 fetched += nvme_process_sq_io(sq, index, burst, &admit_wait);
             }
+        }
+        if (n->dsa_ctx && n->dsa_ctx[index]) {
+            dsa_copy_flush(n->dsa_ctx[index]);
+            nvme_dsa_reap(n->dsa_ctx[index]);
         }
         if (NOSSD(n) && n->hiops_inline && !n->use_ftl_thread &&
             !n->features.int_coalescing && !n->fsched &&
@@ -3027,6 +3214,29 @@ static bool nvme_rw_rawmap(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
                   !n->fused_cw && !n->migratable) &&
                 (n->nr_pollers > 1 || n->cxl_dev || n->sriov_max_vfs ||
                  n->sriov_is_vf || nvme_ns_shared(n));
+    if (unlikely(n->hiops_dsa) && !req->is_write && BBSSD(n) && n->dsa_ctx &&
+        !need_lock &&
+        (!n->dsa_min_copy || data_size >= n->dsa_min_copy)) {
+        int pidx = (req->sq->sqid - 1) % n->nr_pollers + 1;
+        DsaCopyCtx *dc = n->dsa_ctx[pidx];
+        int nseg = rem ? 2 : 1;
+
+        if (dc && dsa_copy_avail(dc) && hiops_dsa_take(pidx) &&
+            dsa_copy_begin(dc, nseg)) {
+            uint8_t *mb = (uint8_t *)n->mbe->logical_space + data_offset;
+
+            qatomic_set(&req->dsa_pending, true);
+            dsa_copy_add(dc, h0, mb, (uint32_t)len0);
+            if (rem) {
+                dsa_copy_add(dc, h1, mb + len0, (uint32_t)rem);
+            }
+            dsa_copy_attach_req(dc, req);
+            req->slba = slba;
+            req->nlb = nlb;
+            req->status = NVME_SUCCESS;
+            return true;
+        }
+    }
     if (backend_rw_raw(n->mbe, data_offset, h0, len0, h1, rem,
                        req->is_write, need_lock)) {
         return false;
