@@ -6,17 +6,21 @@ high IOPS for a single VM, the configuration that achieves it, and a complete
 reproduction harness.
 
 On a 2-socket Intel Xeon Gold 6548Y+ host (Emerald Rapids, 64 physical / 128
-logical cores), a **single FEMU VM** sustains, for 512 B random reads:
+logical cores, `mitigations=on`, 2 MiB hugepages), FEMU sustains the following
+measured peak random-read throughput:
 
-| Workload driver | 512 B | 4 KiB |
+| Configuration | 512 B | 4 KiB |
 |---|---|---|
-| **SPDK** (bdevperf) | **80.0M IOPS** | 37.1M (145 GB/s) |
-| **fio** (SPDK plugin) | **63.5M IOPS** | 34.3M (141 GB/s) |
-| fio (kernel io_uring) | 3.2M | 3.0M |
+| **Single VM, kernel `io_uring_cmd`** (104 vCPUs + 18 pollers, true interrupts) | **103.74M IOPS** (49.7 us) | 36.35M (148.9 GB/s) |
+| **Single VM, kernel `io_uring_cmd`** (60 vCPUs + 60 pollers, polled) | 61.17M IOPS | **53.40M (218.7 GB/s)** |
+| **Single VM, SPDK `bdevperf`** (32 phys cores/socket) | **63.99M IOPS** | **56.57M (231.7 GB/s)** |
+| **2 VMs, local-NUMA kernel `io_uring_cmd`** (40 vCPUs + 20 pollers/socket) | 89.87M IOPS | **75.24M (308.2 GB/s)** |
+| **2 VMs, local-NUMA SPDK `bdevperf`** (32 reactors + 16 pollers/socket) | **141.88M IOPS** | **81.21M (332.6 GB/s)** |
+| **Single VM, full BBSSD FTL** (512-LUN ZNAND 3/20 us, 16 ns, 8 FTL workers, 24 pollers, 48 vCPUs, `io_uring_cmd`) | **43.88M IOPS** | **28.88M (118.3 GB/s)** |
 
-All write/verify runs pass (`crc32c`, 0 miscompares). 4 KiB is bounded by the
-host's cross-socket memory bandwidth (~141–145 GB/s); the 512 B figure is the
-protocol-path headline.
+All write/verify runs pass (`crc32c`, 0 miscompares). 4 KiB throughput is
+bounded by host DDR5 memory copy bandwidth (~218–232 GB/s cross-socket,
+~308–333 GB/s local-NUMA across two sockets).
 
 ## What's included
 
@@ -29,8 +33,9 @@ no effect on bbssd/zns/ocssd/csd.
 | Shadow doorbell | Publish the dbbuf eventidx one slot behind the ring position so the guest actually suppresses its SQ-tail / CQ-head doorbell MMIO (each a VM-exit). FEMU busy-polls, so it never needs the notification. |
 | Scaling | Shard the per-I/O accounting into cacheline-isolated per-poller counters (removes a shared-line ping-pong across pollers/sockets). |
 | Scaling | Decouple poller threads from queues: `poller_ratio` lets M pollers each sweep a round-robin shard of N≥M queues (default 1 = one poller per queue). |
-| NoSSD fast path | Complete zero-latency NoSSD I/O inline in the SQ sweep (`hiops_inline`, default on) instead of bouncing it through the FTL ring + priority queue, and skip the per-command clock read when timing/tracing features are off. |
+| NoSSD fast path | Complete zero-latency NoSSD I/O inline in the SQ sweep (`hiops_inline`, default on) via `nvme_nossd_inline_burst()`: batch SQ head, CQ tail/phase, poller counters, and interrupt-coalescing updates across each burst without per-I/O `NvmeRequest` allocation or CQ head polling, and skip `nvme_process_cq_cpl()` when no ring/heap/backlog/IC work is pending. |
 | Direct DMA copy | Cache guest-RAM GPA-to-HVA sections at dataplane start (`hiops_rawmap`, default on) for direct 1-or-2 PRP copies in both NoSSD and BBSSD (automatically bypassed under `migratable=on`, TCG, vIOMMU, or fuzzing). |
+| BBSSD ring & FTL scaling | Lock-free per-domain `to_ftl_w[slot]` rings (`ftl_workers`), batched SQ->FTL submission enqueues (`NvmeFtlBatch`), coalesced same-poller FTL->poller returns (`femu_ftl_run_domain_batch`), inline `femu_ring_count()`, and an already-due completion fast path bypassing `pqueue` for ultra-low-latency NAND. |
 | Poller quiesce | Amortize the poller quiesce handshake in busy-poll mode, removing two per-sweep full memory barriers (`smp_mb()`) from every mode's poller loop. |
 | Backend TLB | Prefer explicit 2 MiB hugetlb backing (falling back to anonymous heap + `MADV_HUGEPAGE`) for the internal DRAM backend. |
 | Block data mapping | NoSSD, BBSSD and ZNS use stack storage for direct PRP pairs without a CMB and for single data-block SGLs. |

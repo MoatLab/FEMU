@@ -1192,7 +1192,10 @@ void femu_ring_free(struct rte_ring *ring);
  *
  * \return the number of objects in the ring.
  */
-size_t femu_ring_count(struct rte_ring *ring);
+static inline size_t femu_ring_count(struct rte_ring *ring)
+{
+    return rte_ring_count(ring);
+}
 
 /**
  * Queue the array of objects (with length count) on the ring.

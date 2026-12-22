@@ -618,6 +618,13 @@ On a 2026-12 measurement (Linux 6.8 KVM guest, node 0, 4 namespaces,
 | 256 LUNs (3/20 us ZNAND), 8 pollers (`poller_ratio=2`), 16 vCPUs | randread | 6.00M IOPS | 8.05M IOPS |
 | 256 LUNs (3/20 us ZNAND), 8 pollers (`poller_ratio=2`), 16 vCPUs | randwrite | 3.03M IOPS | 6.33M IOPS |
 
+Scaling further on the same 2-socket Emerald Rapids host to 512 LUNs
+(16 namespaces x 32 LUNs, 3 us read / 20 us write) with `ftl_workers=8`,
+24 pollers (`poller_ratio=2`), and 48 vCPUs (`io_uring_cmd` with
+`--fixedbufs=1 --registerfiles=1` and `intc_thresh=31,intc_time=1`)
+sustains **28.88M IOPS (118.3 GB/s)** 4 KiB mapped randread, **13.05M IOPS
+(53.5 GB/s)** 4 KiB randwrite, and **43.88M IOPS** 512 B mapped randread.
+
 With 16–128 slow LUNs, the media or a single poller is the limit, so
 enable `multipoller_enabled` first. On 256 ultra-low-latency LUNs (3 us
 read / 20 us write), a single FTL thread saturates at 6.0M read / 3.0M

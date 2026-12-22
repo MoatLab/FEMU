@@ -245,11 +245,6 @@ void femu_ring_free(struct rte_ring *ring)
     rte_ring_free(ring);
 }
 
-size_t femu_ring_count(struct rte_ring *ring)
-{
-    return rte_ring_count(ring);
-}
-
 size_t femu_ring_enqueue(struct rte_ring *ring, void **objs, size_t count)
 {
     return rte_ring_enqueue_bulk(ring, objs, count, NULL);

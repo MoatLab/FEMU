@@ -3209,6 +3209,7 @@ typedef struct FemuCtrl {
     FemuSweep       *ftl_w_in_sweep;
     struct FemuPollSleep *ftl_w_sleep;
     bool            ftl_copy_pause;
+    uint32_t        ftl_copy_pending;
     /* Controller-wide power budget broker in mW (0 = off). */
     uint32_t        device_mw;
     QemuSpin        power_broker_lock;

@@ -129,13 +129,16 @@ bool femu_lba_bad(NvmeNamespace *ns, uint64_t slba, uint64_t elba,
                   uint64_t *bad)
 {
     FemuCtrl *n = ns->ctrl;
-    uint64_t b = find_next_bit(ns->uncorrectable, elba, slba);
+    uint64_t b;
     uint32_t c0;
 
-    if (b < elba) {
-        *bad = b;
-        femu_lost_read(ns, slba, elba);
-        return true;
+    if (unlikely(qatomic_read(&ns->lsi_nr_unc))) {
+        b = find_next_bit(ns->uncorrectable, elba, slba);
+        if (b < elba) {
+            *bad = b;
+            femu_lost_read(ns, slba, elba);
+            return true;
+        }
     }
     if (!ns->sdc || !n->e2e_check) {
         return false;

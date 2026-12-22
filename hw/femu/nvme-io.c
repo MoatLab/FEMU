@@ -510,8 +510,13 @@ static NvmePostResult nvme_try_post_cqe(FemuCtrl *n, NvmeCQueue *cq,
                                         NvmeRequest *req)
 {
     NvmePostResult result = NVME_POST_OK;
+    bool need_lock = n->nr_pollers > 1 &&
+                     !(QTAILQ_FIRST(&cq->sq_list) == req->sq &&
+                       !QTAILQ_NEXT(req->sq, entry));
 
-    nvme_cq_lock(n, cq);
+    if (need_lock) {
+        qemu_spin_lock(&cq->post_lock);
+    }
     if (nvme_cq_full(cq)) {
         result = NVME_POST_FULL;
     } else if (unlikely(n->fsched)) {
@@ -524,7 +529,9 @@ static NvmePostResult nvme_try_post_cqe(FemuCtrl *n, NvmeCQueue *cq,
     if (result == NVME_POST_OK) {
         nvme_post_cqe(cq, req);
     }
-    nvme_cq_unlock(n, cq);
+    if (need_lock) {
+        qemu_spin_unlock(&cq->post_lock);
+    }
 
     return result;
 }
@@ -968,6 +975,53 @@ static inline void nvme_req_start(FemuCtrl *n, NvmeRequest *req,
     req->fused_bytes = 0;
 }
 
+/* Batch consecutive FTL ring enqueues from one SQ burst. */
+typedef struct NvmeFtlBatch {
+    struct rte_ring *ring;
+    unsigned slot;
+    bool is_domain;
+    unsigned count;
+    void *reqs[32];
+} NvmeFtlBatch;
+
+static void nvme_ftl_batch_flush(FemuCtrl *n, NvmeFtlBatch *fb,
+                                 int index_poller)
+{
+    unsigned done;
+
+    if (!fb->count) {
+        return;
+    }
+    done = femu_ring_enqueue(fb->ring, fb->reqs, fb->count);
+    if (unlikely(done < fb->count)) {
+        for (unsigned i = done; i < fb->count; i++) {
+            nvme_handoff_failed(n, fb->reqs[i], index_poller);
+        }
+    }
+    if (done && n->use_ftl_thread) {
+        if (fb->is_domain) {
+            femu_wake_ftl_slot(n, fb->slot, false);
+        } else {
+            femu_wake_ftl(n, false);
+        }
+    }
+    fb->count = 0;
+}
+
+static inline void nvme_ftl_batch_push(FemuCtrl *n, NvmeFtlBatch *fb,
+                                       struct rte_ring *ring, unsigned slot,
+                                       bool is_domain, NvmeRequest *req,
+                                       int index_poller)
+{
+    if (fb->count && (fb->ring != ring || fb->count == ARRAY_SIZE(fb->reqs))) {
+        nvme_ftl_batch_flush(n, fb, index_poller);
+    }
+    fb->ring = ring;
+    fb->slot = slot;
+    fb->is_domain = is_domain;
+    fb->reqs[fb->count++] = req;
+}
+
 /*
  * Pass @req, which nvme_io_cmd() or the fused path has run, on to its
  * completion: inline on NoSSD, a mode's own route, or the ring to the FTL.
@@ -975,7 +1029,8 @@ static inline void nvme_req_start(FemuCtrl *n, NvmeRequest *req,
  */
 static inline void nvme_req_handoff(FemuCtrl *n, NvmeSQueue *sq,
                                     NvmeRequest *req, int index_poller,
-                                    bool inline_mode, bool *did_isr)
+                                    bool inline_mode, bool *did_isr,
+                                    NvmeFtlBatch *fb)
 {
     if (req->status != NVME_SUCCESS) {
         /* Clean up DSM ranges on error */
@@ -1026,29 +1081,50 @@ static inline void nvme_req_handoff(FemuCtrl *n, NvmeSQueue *sq,
          * completed back to the guest, eventually causing the NVMe
          * driver to timeout and crash.
          */
-        int rc;
+        struct rte_ring *ring;
+        unsigned slot = 0;
+        bool is_domain = false;
 
         if (n->stage_sets) {
             req->t_handoff = femu_io_now(n);
         }
         if (n->n_ftl_workers > 1 && n->to_ftl_w &&
             req->cmd_opcode != NVME_CMD_COPY) {
-            unsigned slot = (req->ns && req->ns->id) ?
-                            ((req->ns->id - 1) % n->n_ftl_workers) : 0;
-
+            slot = (req->ns && req->ns->id) ?
+                   ((req->ns->id - 1) % n->n_ftl_workers) : 0;
             req->poller_idx = (uint16_t)index_poller;
-            rc = femu_ring_enqueue(n->to_ftl_w[slot], (void *)&req, 1);
-            if (unlikely(rc != 1)) {
-                nvme_handoff_failed(n, req, index_poller);
-            } else if (n->use_ftl_thread) {
-                femu_wake_ftl_slot(n, slot, false);
-            }
+            ring = n->to_ftl_w[slot];
+            is_domain = true;
         } else {
-            rc = femu_ring_enqueue(n->to_ftl[index_poller], (void *)&req, 1);
+            ring = n->to_ftl[index_poller];
+            if (unlikely(n->n_ftl_workers > 1 && n->to_ftl_w)) {
+                if (fb) {
+                    nvme_ftl_batch_flush(n, fb, index_poller);
+                }
+                qatomic_inc(&n->ftl_copy_pending);
+                if (unlikely(femu_ring_enqueue(ring, (void *)&req, 1) != 1)) {
+                    qatomic_dec(&n->ftl_copy_pending);
+                    nvme_handoff_failed(n, req, index_poller);
+                } else if (n->use_ftl_thread) {
+                    femu_wake_ftl(n, false);
+                }
+                return;
+            }
+        }
+        if (fb) {
+            nvme_ftl_batch_push(n, fb, ring, slot, is_domain, req,
+                                index_poller);
+        } else {
+            int rc = femu_ring_enqueue(ring, (void *)&req, 1);
+
             if (unlikely(rc != 1)) {
                 nvme_handoff_failed(n, req, index_poller);
             } else if (n->use_ftl_thread) {
-                femu_wake_ftl(n, false);
+                if (is_domain) {
+                    femu_wake_ftl_slot(n, slot, false);
+                } else {
+                    femu_wake_ftl(n, false);
+                }
             }
         }
     }
@@ -1219,13 +1295,13 @@ static uint32_t nvme_fused_take(FemuCtrl *n, NvmeSQueue *sq, NvmeCmd *first,
                 femu_fused_run(n, c, false);
                 femu_fused_account(n, index_poller, w);
                 nvme_req_handoff(n, sq, c, index_poller, inline_mode,
-                                 did_isr);
+                                 did_isr, NULL);
                 nvme_req_handoff(n, sq, w, index_poller, inline_mode,
-                                 did_isr);
+                                 did_isr, NULL);
             } else {
                 /* the Write rides on the Compare to the FTL thread */
                 nvme_req_handoff(n, sq, c, index_poller, inline_mode,
-                                 did_isr);
+                                 did_isr, NULL);
             }
             return 2;
         }
@@ -1236,8 +1312,8 @@ static uint32_t nvme_fused_take(FemuCtrl *n, NvmeSQueue *sq, NvmeCmd *first,
     c->status = sc;
     femu_fused_log(n, c);
     femu_fused_log(n, w);
-    nvme_req_handoff(n, sq, c, index_poller, inline_mode, did_isr);
-    nvme_req_handoff(n, sq, w, index_poller, inline_mode, did_isr);
+    nvme_req_handoff(n, sq, c, index_poller, inline_mode, did_isr, NULL);
+    nvme_req_handoff(n, sq, w, index_poller, inline_mode, did_isr, NULL);
     return 2;
 
 alone:
@@ -1251,7 +1327,7 @@ alone:
     c->ns = nvme_ns(n, le32_to_cpu(first->nsid));
     c->fused = NULL;
     c->status = sc ? sc : NVME_CMD_ABORT_MISSING_FUSE | NVME_DNR;
-    nvme_req_handoff(n, sq, c, index_poller, inline_mode, did_isr);
+    nvme_req_handoff(n, sq, c, index_poller, inline_mode, did_isr, NULL);
     return 1;
 }
 
@@ -1354,7 +1430,7 @@ static uint32_t nvme_nossd_inline_burst(FemuCtrl *n, NvmeSQueue *sq,
             cached_shift = ns->id_ns.lbaf[lba_idx].lbads;
             cached_nsze = le64_to_cpu(ns->id_ns.nsze);
             cached_be_off = ns->backend_offset;
-            cached_rd_ok = !ns->uncorrectable &&
+            cached_rd_ok = !qatomic_read(&ns->lsi_nr_unc) &&
                            !NVME_ERR_REC_DULBE(ns->err_rec);
         }
         if (is_write) {
@@ -1481,11 +1557,14 @@ static uint32_t nvme_process_sq_io(NvmeSQueue *sq, int index_poller,
                        !n->power_states && !n->subsys && !n->cxl_dev &&
                        !n->meta && !n->print_log && !n->persist_file &&
                        !n->sriov_max_vfs && !n->sriov_is_vf && !n->ocp &&
-                       !n->fsched && !qatomic_read(&n->iotrace_on) &&
+                       !n->fsched && !n->sdc && !n->err_read_unc_ppm &&
+                       !n->err_write_fail_ppm &&
+                       !qatomic_read(&n->iotrace_on) &&
                        !qatomic_read(&n->test_copy_hold) &&
                        !sq->nr_aborts && !left;
     int64_t sweep_now = batch_clock ? femu_io_now(n) : 0;
     bool did_isr = false;
+    NvmeFtlBatch ftl_batch = { 0 };
 
     if (fast_inline && sq->phys_contig &&
         !nvme_cq_waiting(n, index_poller, sq)) {
@@ -1667,8 +1746,10 @@ static uint32_t nvme_process_sq_io(NvmeSQueue *sq, int index_poller,
                 left -= bytes;
             }
         }
-        nvme_req_handoff(n, sq, req, index_poller, inline_mode, &did_isr);
+        nvme_req_handoff(n, sq, req, index_poller, inline_mode, &did_isr,
+                         &ftl_batch);
     }
+    nvme_ftl_batch_flush(n, &ftl_batch, index_poller);
 
     /*
      * Inline mode batches the interrupt: one fire per sweep for this SQ's CQ,
@@ -2005,7 +2086,8 @@ static bool nvme_process_cq_cpl(void *arg, int index_poller,
     uint32_t hold = qatomic_read(&n->test_cpl_hold);
     bool fs = unlikely(n->fsched != NULL);
     bool posted = false;
-    uint64_t now;
+    uint64_t now = 0;
+    bool now_valid = false;
     void *returned[32];
     bool received = false;
     size_t next = 0;
@@ -2136,6 +2218,44 @@ static bool nvme_process_cq_cpl(void *arg, int index_poller,
             femu_fsched_hang(n, index_poller, req);
             continue;
         }
+        /*
+         * Fast path for ultra-low-latency requests (e.g. ZNAND) that arrive
+         * back already due with an empty heap and empty backlog: post directly
+         * without bouncing through pqueue_insert + pqueue_pop.
+         */
+        if (!hold && !fs && !n->replay_clock && !n->replay_queued &&
+            !req->cxl_seq && !pqueue_size(pq) &&
+            QTAILQ_EMPTY(&n->cpl_backlog[index_poller])) {
+            if (!now_valid) {
+                now = femu_io_now(n);
+                now_valid = true;
+            }
+            if ((int64_t)now >= req->expire_time) {
+                cq = n->cq[req->sq->cqid];
+                nvme_req_release_ranges(req);
+                if (!cq->is_active) {
+                    if (req->csd_use) {
+                        femu_csd_req_done(n, req);
+                    }
+                    if (unlikely(req->wbf_tok)) {
+                        femu_wbf_dropped(n, req);
+                    }
+                    QTAILQ_INSERT_TAIL(&req->sq->req_list, req, entry);
+                    continue;
+                }
+                if (!nvme_post_ready(n, index_poller, cq, req)) {
+                    continue;
+                }
+                nvme_account_post(n, index_poller, req);
+                QTAILQ_INSERT_TAIL(&req->sq->req_list, req, entry);
+                if (now - req->expire_time >= 20000) {
+                    n->poller_ctr[index_poller].nr_tt_late_ios++;
+                }
+                nvme_batch_add(batch, cq);
+                posted = true;
+                continue;
+            }
+        }
         pqueue_insert(pq, req);
         if (unlikely(n->replay_queued)) {
             qatomic_set(&n->replay_deadline, req->expire_time);
@@ -2147,7 +2267,13 @@ static bool nvme_process_cq_cpl(void *arg, int index_poller,
         posted = nvme_post_backlog(n, index_poller, batch);
     }
 
-    now = !hold && !n->replay_clock && pqueue_peek(pq) ? femu_io_now(n) : 0;
+    if (!hold && !n->replay_clock && pqueue_peek(pq)) {
+        if (!now_valid) {
+            now = femu_io_now(n);
+        }
+    } else {
+        now = 0;
+    }
     while (!hold && (req = pqueue_peek(pq))) {
         /* a fence set during this pass: at most the CQE in hand posted */
         if (fs && qatomic_read(&n->fs_fence)) {
@@ -2660,7 +2786,7 @@ void *nvme_poller(void *arg)
     g_autofree NvmeWrrReady *ready = n->wrr ?
         g_malloc(sizeof(*ready) + n->nr_io_queues * sizeof(*ready->sq)) : NULL;
     NvmeCqBatch batch = { 0 };
-    unsigned limit = n->adaptive_batch ? 4 : 16;
+    unsigned limit = n->adaptive_batch ? 4 : 32;
     unsigned idle = 0;
     int64_t idle_since = 0;
     bool in_sweep = false;
@@ -2878,9 +3004,10 @@ static bool nvme_rw_rawmap(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
     if (!h0 || !h1) {
         return false;
     }
-    need_lock = !(NOSSD(n) && n->hiops_inline && !n->cxl_dev &&
+    need_lock = !((NOSSD(n) || BBSSD(n)) && !n->cxl_dev &&
                   !n->sriov_max_vfs && !n->sriov_is_vf &&
-                  !nvme_ns_shared(n) && !n->persist_file) &&
+                  !nvme_ns_shared(n) && !n->persist_file &&
+                  !n->fused_cw && !n->migratable) &&
                 (n->nr_pollers > 1 || n->cxl_dev || n->sriov_max_vfs ||
                  n->sriov_is_vf || nvme_ns_shared(n));
     if (backend_rw_raw(n->mbe, data_offset, h0, len0, h1, rem,

@@ -4143,7 +4143,7 @@ static void femu_ftl_return(FemuCtrl *n, int i, void **batch, unsigned count)
 /* A bounded burst keeps the next poller and admin pause from starving. */
 enum {
     FEMU_FTL_BURST = 8,
-    FEMU_FTL_DOMAIN_BURST = 32,
+    FEMU_FTL_DOMAIN_BURST = 64,
     FEMU_FTL_WORKERS_MAX = 16,
 };
 
@@ -4390,6 +4390,35 @@ static void femu_domain_resume_others(FemuCtrl *n)
     femu_wake_ftl(n, false);
 }
 
+/*
+ * Execute a batch of domain-partitioned requests and coalesce consecutive
+ * returns destined for the same poller into one ring enqueue.
+ */
+static void femu_ftl_run_domain_batch(FemuCtrl *n, void **batch,
+                                      unsigned count)
+{
+    unsigned run_start = 0;
+    int run_poller = -1;
+
+    for (unsigned j = 0; j < count; j++) {
+        NvmeRequest *req = batch[j];
+        int p = req->poller_idx;
+
+        femu_ftl_execute(n, p, req, false);
+        if (run_poller < 0) {
+            run_poller = p;
+            run_start = j;
+        } else if (p != run_poller) {
+            femu_ftl_return(n, run_poller, &batch[run_start], j - run_start);
+            run_poller = p;
+            run_start = j;
+        }
+    }
+    if (run_poller >= 0 && run_start < count) {
+        femu_ftl_return(n, run_poller, &batch[run_start], count - run_start);
+    }
+}
+
 static void *femu_domain_worker_fn(void *opaque)
 {
     FemuDomainWorker *w = opaque;
@@ -4493,13 +4522,7 @@ static void *femu_domain_worker_fn(void *opaque)
         }
 
         count = femu_ring_dequeue(ring, batch, FEMU_FTL_DOMAIN_BURST);
-        for (unsigned j = 0; j < count; j++) {
-            NvmeRequest *req = batch[j];
-            int p = req->poller_idx;
-
-            femu_ftl_execute(n, p, req, false);
-            femu_ftl_return(n, p, &batch[j], 1);
-        }
+        femu_ftl_run_domain_batch(n, batch, count);
         if (!amortize) {
             smp_mb(); /* publish work before clearing active */
             qatomic_set(&n->ftl_w_in_sweep[s].active, false);
@@ -4685,7 +4708,9 @@ static void *femu_ftl_thread(void *arg)
 
         busy = false;
         stalled = false;
-        for (i = 1; i <= n->nr_pollers; i++) {
+        for (i = 1; i <= n->nr_pollers &&
+             (n_dworkers <= 1 ||
+              unlikely(qatomic_load_acquire(&n->ftl_copy_pending))); i++) {
             unsigned room, limit, count;
             bool post = false;
 
@@ -4789,6 +4814,9 @@ static void *femu_ftl_thread(void *arg)
                 } else {
                     pair = femu_ftl_execute(n, i, req, post);
                 }
+                if (unlikely(n_dworkers > 1)) {
+                    qatomic_dec(&n->ftl_copy_pending);
+                }
 
                 if (unlikely(pair)) {
                     assert(count == 1);
@@ -4811,13 +4839,7 @@ static void *femu_ftl_thread(void *arg)
                 qatomic_read(&n->test_ftl_hold_req) == hold_req) {
                 count = femu_ring_dequeue(n->to_ftl_w[0], batch,
                                           FEMU_FTL_DOMAIN_BURST);
-                for (unsigned j = 0; j < count; j++) {
-                    NvmeRequest *req = batch[j];
-                    int p = req->poller_idx;
-
-                    femu_ftl_execute(n, p, req, false);
-                    femu_ftl_return(n, p, &batch[j], 1);
-                }
+                femu_ftl_run_domain_batch(n, batch, count);
             }
             n->ftl_in_sweep = false;
         }
