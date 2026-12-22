@@ -1003,6 +1003,7 @@ Keep new QEMU or KVM dependencies in `qemu-adapter.c`, so `cache.c`,
 | `hw/femu/cxlssd/spte.h`, `spt.h` | Cylon EPT SPTE encodings and SPT chunk limits |
 | `hw/femu/cxlssd/cca.c`, `cca.h` | Caching API device side: BAR5, thread, commands |
 | `hw/femu/cxlssd/cca-ring.c`, `cca-ring.h`, `cca-abi.h` | Ring consumer and the shared ABI |
+| `hw/femu/cxlssd/dcd.c`, `dcd.h` | CXL 3.1 Dynamic Capacity Device mailbox commands (4800h–4803h) and extent lifecycle (`dcd-regions`) |
 | `hw/femu/cxlssd/props.c` | Property help text used by the generated reference |
 | `hw/femu/tools/cca/` | Guest library, `ccactl`, `cca-test`, `run-guest-tests.sh` |
 | `hw/femu/scripts/run-cxlssd.sh` | One-device launcher |

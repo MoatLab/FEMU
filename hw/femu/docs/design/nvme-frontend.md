@@ -605,6 +605,27 @@ Setting `device_mw` enables a controller-wide 1 ms energy budget broker
 shared across all workers so aggregate device power pacing stays
 invariant with respect to `ftl_workers`.
 
+Only bursts of more than one request are split across workers; a
+single-request burst runs on the coordinator. `ftl_workers` therefore
+helps only when the `FEMU-FTL-Thread` itself is saturated, which needs
+both a media array fast enough and pollers that feed it fast enough.
+On a 2026-12 measurement (Linux 6.8 KVM guest, 8 vCPUs, 4 namespaces,
+fio 4 KiB QD32 x 4 jobs) it did not raise throughput:
+
+| Geometry, pollers | Workload | `ftl_workers=1` | `ftl_workers=4` |
+|-------------------|----------|-----------------|-----------------|
+| 16 LUNs, 1 poller | randwrite | 77.7k IOPS | 78.1k IOPS |
+| 16 LUNs, 1 poller | randread | 382k IOPS | 379k IOPS |
+| 128 LUNs, 1 poller | randread | 1.00M IOPS | 0.91M IOPS |
+| 128 LUNs, 8 pollers | randwrite | 577k IOPS | 571k IOPS |
+| 128 LUNs, 8 pollers | randread | 1.27M IOPS | 1.20M IOPS |
+
+With 16 LUNs both workloads sit at the media limit. With 128 LUNs and
+one poller, the poller thread is at 1.00 core and the FTL thread at
+0.52. With `multipoller_enabled=1`, the FTL thread reaches 0.85 to
+0.96 core without saturating. To raise throughput, enable
+`multipoller_enabled` first.
+
 ### Runtime grant sizing and workload phases
 
 Set the QOM property `grant-bytes` with `femu-stat.py --grant-bytes N`
@@ -1889,8 +1910,9 @@ The documentation example above (`frontend-sharded-pollers`) is started by
 - At most 2047 I/O queue pairs (the MSI-X table size), at most 65535 entries
   per queue.
 - SQEs are 64 bytes and CQEs 16 bytes; other sizes are refused at realize.
-- One controller per PCI function. No SR-IOV, no NVM Subsystem Reset, no
-  controller memory for PMR.
+- No NVM Subsystem Reset and no controller memory for PMR. PCIe SR-IOV
+  (one PF and up to 64 VFs sharing the PF's media) is opt-in via
+  `sriov_max_vfs`; see [SR-IOV](../features/sr-iov.md).
 - Interrupt coalescing (Features 08h and 09h) applies only to MSI and MSI-X
   I/O queues. Legacy pin interrupts and the Admin CQ do not coalesce.
 - Arbitration is round robin by default (CAP.AMS 0). Each poller sweeps

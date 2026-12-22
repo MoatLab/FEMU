@@ -1,0 +1,78 @@
+# Live migration (`migratable=on`)
+
+By default, a `femu` NVMe controller installs a QEMU migration blocker.
+Setting `migratable=on` removes that blocker and enables QEMU VMState live
+migration (`migrate`, `savevm`/`loadvm`) for single-namespace BlackBox SSD
+controllers.
+
+## How it works
+
+1. **Dirty-tracked backing store.** When `migratable=on`, the controller's
+   DRAM backing store is allocated as a QEMU RAMBlock
+   (`memory_region_init_ram`), so guest data migrates iteratively during
+   pre-copy alongside guest RAM.
+2. **Switchover quiesce.** When the VM stops for switchover,
+   `femu_mig_quiesce()` freezes SQ admission, drains `to_ftl`, `to_poller` and
+   `pq[]` to zero (up to a 10 s deadline), pauses pollers and the FTL thread,
+   flushes held coalesced interrupts, and marks host-mapped guest CQ, EventIdx
+   and shadow-doorbell pages dirty (`femu_mig_dirty_queues()`) so the final
+   RAM pass transmits them.
+3. **Full-CQ refusal.** If any completion is parked in `cpl_backlog` because
+   its CQ is full, only the guest can free a slot and the guest is stopped.
+   `femu_mig_quiesce()` refuses the stop (`-EBUSY`) rather than dropping the
+   completion.
+4. **VMState transfer and validation.** PCI config space, MSI-X tables, BAR0
+   registers, NVMe features, shadow-doorbell GPAs, Admin and I/O queue
+   descriptors, and serialized BBSSD FTL state travel in `femu_vmstate`. On
+   the destination, `femu_vmstate_post_load()` verifies the magic, version,
+   configuration digest and FTL payload before mutating live state, then
+   rebases NAND media timestamps to the destination clock and reconstructs
+   the queues and dataplane.
+
+## Launch
+
+Both source and destination must use the same device geometry and options
+(verified by `femu_migrate_config_digest()`):
+
+<!-- femu-example: migratable-bbssd -->
+```
+-device femu,id=ssd0,femu_mode=1,devsz_mb=64,migratable=on
+```
+
+Start the destination with `-incoming` and identical device parameters, then
+trigger migration over QMP:
+
+<!-- femu-untested: live migration requires a paired source and destination QEMU -->
+```sh
+# Destination: add -incoming unix:/tmp/femu-mig.sock to the same QEMU command
+# Source QMP:
+{"execute": "migrate", "arguments": {"uri": "unix:/tmp/femu-mig.sock"}}
+```
+
+## Supported configurations and limits
+
+Realize refuses `migratable=on` in the following cases:
+
+- Mode other than BlackBox SSD (`femu_mode=1`).
+- More than 64 I/O queues (`FEMU_MIG_MAX_Q` is Admin queue plus 64 I/O queues).
+- Multiple namespaces (`namespaces > 1`), metadata/PI (`meta > 0`), Controller
+  Memory Buffer (`cmbsz > 0`), or `events_file`.
+- Volatile write cache (`vwc=on`) or `power_loss=on`.
+- SR-IOV (`sriov_max_vfs > 0`), shared storage, `femu-subsys`, or `cxl_ssd`.
+
+Additional limits:
+
+- **FTL blob size:** BBSSD FTL state is currently serialized into a single
+  in-memory buffer (`uint32_t mig_ftl_len`) at switchover. Very large dense
+  FTLs (roughly above ~1 TiB with 4 KiB pages) can exceed the 32-bit buffer
+  limit or add noticeable switchover time; streaming/sparse FTL migration is
+  not yet implemented.
+- **CXL SSD:** `femu-cxl-ssd` has its own live migration support
+  (`live-migration=on`, `ftl-precopy=on`); see
+  [CXL SSD design](../design/cxl-ssd.md#pre-copy-the-ftl).
+
+## Related pages
+
+- [Architecture](../concepts/architecture.md)
+- [SR-IOV](sr-iov.md)
+- [BlackBox FTL design](../design/ftl.md)

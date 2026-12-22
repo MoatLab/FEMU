@@ -42,6 +42,11 @@ listed one by one.
 - `cache-policy=adaptive` on `femu-cxl-ssd` balances cache ways across two address ranges (`cache-split-page`) and protects reused pages. It charges `cold-hit-ns` on probationary hits before tier promotion. `media-mbps`, `media-nvme-pct` and `media-borrow` shape shared CXL and NVMe FTL bandwidth and lend idle peer capacity.
 - `live-migration` migrates `femu-cxl-ssd` RAM and adaptive cache state across hosts. With `ftl-precopy`, migration sends a baseline FTL snapshot during pre-copy and transfers only dirty chunks at switchover.
 - `femu-cxl-ssd` adds O(1) per-range victim sub-queues (`range_q`), dirty FTL chunk streaming into `ftl_ram` during live migration pre-copy, and non-destructive live cache re-indexing (`femu_cxl_cache_rehash`).
+- `femu-cxl-ssd` adds CXL 3.1 Dynamic Capacity Device (DCD) mailbox commands (`4800h`–`4803h`) and extent lifecycle management (`dcd-regions`).
+- Opt-in PCIe SR-IOV (`sriov_max_vfs`, `sriov_vq_flexible`, `sriov_vi_flexible`, `sriov_vf_bw_mbps`) exposes a PF and up to 64 VFs sharing the PF's media and FTL, with NVMe Virtualization Management admin commands, per-VF poller and FTL threads serialized on `sriov_ftl_lock`, and PF identity, `mdts` and polling-policy inheritance ([SR-IOV](features/sr-iov.md)).
+- Opt-in QEMU VMState live migration (`migratable=on`) for single-namespace BlackBox controllers migrates backing-store DRAM via dirty-tracked QEMU RAM pre-copy, quiesces and drains in-flight rings at switchover, marks host-mapped CQ/EventIdx pages dirty, refuses switchover while a CQ backlog is non-empty, and validates configuration digest and FTL state with timestamp rebase on load ([live migration](features/live-migration.md)).
+- Opt-in adaptive dataplane polling (`poll_mode=adaptive`) parks idle pollers and the FTL thread on a monotonic futex/event wait with SQ/CQ EventIdx echo and deadline-aware wakeups.
+- Multi-domain parallel FTL workers (`ftl_workers`) partition disjoint static multi-namespace BBSSD controllers across worker threads, paired with a controller-wide NAND power broker (`device_mw`) and NUMA thread/memory placement (`io_numa_node`, `numa_local_memory`).
 - NVMe core adds 32-bit CRC-32C Guard Protection Information (`pif=1`, `CTRATT.ELBAS`, `CNS 05h`), OCP 2.7 log pages (`C2h`, `C5h`, `C7h`, `C9h`), unified namespace atomic geometry (`nawupf`/`nacwu`), opt-in NVMe Base 2.4 version profile (`nvme_spec_profile=2.4`), ANA Change (`0x0fh` / `0x0303`) transition state, and runtime QOM `io-trace-active` pause/flush/resume.
 - BBSSD, NAND, ZNS, OCSSD, and CSD add zero-copy segmented FTL checkpoints with per-chunk GF(2) CRC-32C combining, ARC ghost-directory read cache (policy 3), min-heap durable retirement with O(1) LPN lookup, CFLRU clean-preferring CMT eviction, timing-free fast preconditioning, idle scheduler deadline caching, version 2 `.nprof` profiles, >512-page 3D NAND wordline pairing, Arrhenius RBER math, parity-split ONFI copyback cursors, asymmetric erase suspend physics with inter-suspend progress guard, staged/ONFI/SCA channel power admission, proactive ECC-retry read-reclaim, dynamic cacheline-aligned OCSSD timelines up to 4,096 dies, CSD per-command `chunk_nlb` staging slices, `ssd-config.sh` `include =` directive, and Perfetto Chrome Trace JSON export in `femu-phases.py`.
 
@@ -165,6 +170,8 @@ listed one by one.
 
 #### BlackBox SSD (bbssd) and NAND media
 
+- High-capacity scale support: demand-paged internal DRAM backing store (`backend_reserve=off`), sparse 64 KiB leaf reclamation for large mapping tables (`sparse_maps`), coarse Indirection-Unit mapping (`mapping=coarse-iu`, `iu_pages` 2 to 64) with write-buffer sub-IU coalescing, and streaming FTL persistence.
+- Research model additions: bounded two-pass wordline staging (`pass2_stage_pages`), threshold-voltage read-retry tracking (`vth_tracker`: `off`, `online`, `oracle`), finite shared LDPC decoder contention (`ldpc_decoders`), and critical-path wait attribution with a 4096-entry dependency ring (`io_causes`, `io_causes_detail`) exported via `query-femu-stages`.
 - NAND operation timing moved into a shared media layer used by bbssd and ZNS (46cb582c9, 711d537bc).
 - Pluggable GC victim selection (`gc_policy`: greedy, random, cost-benefit, fifo, d-choice) (7222d6744).
 - Opt-in DRAM read cache (`read_cache_mb`, `cache_evict`) (3b21542de, fc5d3ded0).
@@ -675,6 +682,7 @@ The shared namespace model behind `femu-subsys,ns_mgmt=on` is described in
 
 ### Documentation and tooling
 
+- Three-tier model/engine decoupling (`inc/femu-model.h`, `bbssd/ftl-engine.c`, `zns/zftl-engine.c`) enforced by `check-model-deps.py`, the standalone `femu-model` CLI runner (including inline physical packing and thin-provisioning options), differential replay verification (`femu-diff-replay.py`), deterministic replay clock (`x-replay-clock`, `x-replay-queued`), and profile manifest, FDP ablation, P2P and scale benchmark scripts.
 - `femu-get-image.sh` downloads the prebuilt Ubuntu 26.04 guest image, checks it and adds your SSH key in one command. It replaces the request form for the old Ubuntu 20.04 image.
 - `AGENTS.md` gives AI agents the steps to build FEMU, boot a guest in the background, run commands in it and stop it.
 - `make-guest-image.sh --release 26.04` builds an Ubuntu 26.04 guest with Linux 7.0. `--shareable` builds an image to give to others, with no key, password, SSH host keys or machine ID. `--personalize` adds a user's key to such an image in one boot.

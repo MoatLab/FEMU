@@ -73,10 +73,10 @@ goes straight to the memory backend.
 
 | Layer | Main source files | Threads |
 | --- | --- | --- |
-| 1. Guest-visible interface | `hw/femu/femu.c`, `hw/femu/femu-props.c`, `hw/femu/intr.c`, `hw/femu/cxlssd/qemu-adapter.c` | vCPU threads, QEMU main loop |
+| 1. Guest-visible interface | `hw/femu/femu.c`, `hw/femu/femu-props.c`, `hw/femu/femu-sriov.c`, `hw/femu/femu-migrate.c`, `hw/femu/intr.c`, `hw/femu/cxlssd/qemu-adapter.c`, `hw/femu/cxlssd/dcd.c` | vCPU threads, QEMU main loop |
 | 2. Frontend | `hw/femu/nvme-io.c`, `hw/femu/nvme-admin.c`, `hw/femu/dma.c`, `hw/femu/lib/`, `hw/femu/cxlssd/cxlssd.c`, `hw/femu/cxlssd/cache.c` | `femu-poller`, vCPU threads |
 | 3. Mode backends | `hw/femu/nossd/`, `hw/femu/bbssd/bb.c`, `hw/femu/zns/zns.c`, `hw/femu/ocssd/`, `hw/femu/kvssd/`, `hw/femu/csd/` | `femu-poller` |
-| 4. FTL | `hw/femu/bbssd/`, `hw/femu/zns/zftl.c`, `hw/femu/kvssd/kvssd-ftl.c` | `FEMU-FTL-Thread`, `femu-poller` (KV), `femu-cxl-ftl` |
+| 4. FTL | `hw/femu/bbssd/` (`ftl-engine.c`, `ftl-map-coarse.c`), `hw/femu/zns/` (`zftl.c`, `zftl-engine.c`), `hw/femu/kvssd/kvssd-ftl.c`, `hw/femu/femu-causal.c` | `FEMU-FTL-Thread`, `femu-ftl-wN`, `femu-read`, `femu-poller` (KV), `femu-cxl-ftl` |
 | 5. NAND media timing | `hw/femu/nand/`, `hw/femu/ocssd/oc-timing.c` | the caller's thread |
 | 6. Memory backend | `hw/femu/backend/dram.c`; for CXL, a QEMU memory backend object | the thread that copies the data |
 
@@ -95,7 +95,11 @@ Namespaces are not separate devices. There is no FEMU namespace device to put
 on the command line; the controller builds its namespaces at realize from
 `namespaces`, `namespace_sizes` and `namespace_modes`, and Namespace
 Management can add more at run time when `ns_mgmt=on`. Migration and
-snapshots are blocked for this device.
+snapshots are blocked by default; opt-in live migration for single-namespace
+BlackBox controllers is enabled with `migratable=on`
+([live migration](../features/live-migration.md)). PCIe SR-IOV (one PF and up
+to 64 VFs sharing the PF's media) is opt-in with `sriov_max_vfs`
+([SR-IOV](../features/sr-iov.md)).
 
 **`-device femu-subsys`** is an NVMe subsystem. It is not on any bus. A
 controller joins it with `subsys=<id>`, and the subsystem must appear first on
@@ -108,7 +112,8 @@ of QEMU's `cxl-type3`. Its data lives in the memory backend named by
 every CXL fixed memory window that can reach the device, so guest loads and
 stores to the device's address range reach FEMU. Optional extras are a cache
 control interface on BAR5 (`cca=on`) and an experiment control channel through
-the label storage area (`lsa-control=on`). A `femu` controller can serve the
+the label storage area (`lsa-control=on`), and CXL 3.1 Dynamic Capacity Device
+extents (`dcd-regions`). A `femu` controller can serve the
 same medium as an NVMe namespace with `cxl_ssd=<id>`.
 
 Where it lives:
@@ -371,11 +376,38 @@ backend instead of allocating its own.
 | Thread name | Created by | How many | Runs |
 | --- | --- | --- | --- |
 | vCPU threads and the QEMU main loop | QEMU | one per vCPU, plus one main loop | MMIO: controller registers, doorbells, admin commands; CXL accesses and their media wait; QMP and monitor commands |
-| `femu-poller` | `nvme_start_dataplane()` when the host enables the controller | 1, or ceil(`queues` / `poller_ratio`) | I/O command fetch and execution, data copy, completion and interrupts |
-| `FEMU-FTL-Thread` | `femu_realize()` | 0 or 1 per controller | BBSSD, CSD and ZNS FTL and NAND timing |
+| `femu-poller` | `nvme_start_dataplane()` when the host enables the controller | 1, or ceil(`queues` / `poller_ratio`), per controller (including each SR-IOV VF) | I/O command fetch and execution, data copy, completion and interrupts |
+| `FEMU-FTL-Thread` | `femu_realize()` | 0 or 1 per controller (including each SR-IOV VF) | BBSSD, CSD and ZNS FTL and NAND timing |
+| `femu-ftl-w1`..`N` | `femu_ftl_thread()` when `ftl_workers` > 1 | `min(ftl_workers, namespaces) - 1` | parallel BBSSD domain execution for disjoint static namespaces |
+| `femu-read` | `femu_ftl_thread()` when `parallel_read_kib` > 0 | 1 | parallel read timing across channel groups |
 | `femu-cxl-ftl` | `femu_cxl_start()` | 1 per `femu-cxl-ssd` with `ftl=on` | FTL and NAND timing for cache misses and write-backs |
 | `femu-cxl-cca` | `femu_cxl_cca_start()` | 1 per `femu-cxl-ssd` with `cca=on` | cache control commands from BAR5 |
 | `femu-csd-cu` | `csd_init()` | `nr_cu` per controller with a CSD namespace | CSD programs (Execute) and their compute-unit time |
+
+By default (`poll_mode=busy`), `femu-poller` and `FEMU-FTL-Thread` busy-spin.
+With `poll_mode=adaptive`, idle pollers and the FTL thread park on a futex/event
+wait with SQ/CQ EventIdx echo and deadline-aware wakeups. `io_numa_node`
+pins the FTL and poller threads across CPUs of a host NUMA node.
+
+## Model/engine split, SR-IOV and live migration
+
+- **Three-tier model split.** Public model types (`hw/femu/inc/femu-model.h`,
+  Tier 1) and the core BBSSD/ZNS/NAND/KV/causal engines (`bbssd/ftl-engine.c`,
+  `zns/zftl-engine.c`, `femu-causal.c`, Tier 2) are decoupled from QEMU device
+  headers and frontend types (`FemuCtrl`, `NvmeRequest`, BQL), enforced by
+  `hw/femu/scripts/check-model-deps.py`. This lets the standalone
+  `femu-model` runner replay traces without QEMU and lets
+  `femu-diff-replay.py` cross-check QEMU against the standalone engine.
+- **SR-IOV (`sriov_max_vfs`).** The PF owns the DRAM backend, namespaces and
+  FTL (`struct ssd`), and handles Virtualization Management admin commands.
+  Each VF is a `FemuCtrl` with its own queues, pollers and `FEMU-FTL-Thread`,
+  serialized with the PF on `sriov_ftl_lock`. See [SR-IOV](../features/sr-iov.md).
+- **Live migration (`migratable=on`).** Backing-store DRAM is allocated as a
+  dirty-tracked QEMU RAMBlock and migrates iteratively during pre-copy. At
+  switchover, pollers and the FTL thread quiesce and drain in-flight rings,
+  guest-RAM CQ/EventIdx pages are marked dirty, and controller registers,
+  queues and BBSSD FTL state (with timestamp rebase) travel via VMState. See
+  [live migration](../features/live-migration.md).
 
 ## Where latency is charged and enforced
 
@@ -475,5 +507,7 @@ Cylon host kernel or the hugetlbfs backend is missing. The [CXL SSD design note]
 
 - [Choosing a mode](choosing-a-mode.md)
 - [Timing model](timing-model.md)
+- [SR-IOV](../features/sr-iov.md)
+- [Live migration](../features/live-migration.md)
 - [CXL SSD design note](../cxlssd.md)
 - [Device property reference](../reference/properties.md)

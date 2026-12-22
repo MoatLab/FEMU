@@ -453,6 +453,7 @@ with a small slot a merge write can report less time than with no slot.
 | `dftl` | a page map on NAND with a cache of translation pages | translation page read on a miss, program on a dirty eviction, publication of the changes collection and deallocate make | TP (without FDP) | C0h bytes 280 and 288 |
 | `hybrid` | BAST log blocks | switch and full merges per log | LOG | C0h bytes 88 to 111 |
 | `fast` | FAST log blocks | bounded random merges, sequential switch merges | LOG | none exported |
+| `coarse-iu` | coarse Indirection Units (`iu_pages` 2..64) | sub-IU read-modify-write on unbuffered partial writes; write-buffer sub-IU coalescing | none | none |
 
 Streams and FDP need `page` or `dftl`.
 
@@ -2348,6 +2349,10 @@ never changes in a mode means the mode is not reached.
 | `hw/femu/bbssd/ftl-map-tp.c` | DFTL translation pages on flash: GTD, TP pointer, publication, TP moves, checks |
 | `hw/femu/bbssd/ftl-map-hybrid.c` | BAST log-block scheme and its C0h counters |
 | `hw/femu/bbssd/ftl-map-fast.c` | FAST log-block scheme |
+| `hw/femu/bbssd/ftl-map-coarse.c` | coarse Indirection-Unit (`mapping=coarse-iu`) scheme for high-capacity SSDs |
+| `hw/femu/bbssd/ftl-engine.c` | Tier-2 standalone BBSSD/FDP engine (decoupled from QEMU headers and `FemuCtrl`) |
+| `hw/femu/bbssd/ftl-qemu.h` | QEMU-side adapter macros bridging `FemuCtrl` to the Tier-2 FTL |
+| `hw/femu/inc/femu-model.h` | Tier-1 public model types, causal attribution and engine config/result structs |
 | `hw/femu/bbssd/ftl-cache.c` | read cache and its eviction policies |
 | `hw/femu/bbssd/ftl-media.c` | bridge to the NAND media layer, block read counts |
 | `hw/femu/bbssd/ftl-fdp.c` | FDP reclaim units, handles and their GC |
