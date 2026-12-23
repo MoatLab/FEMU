@@ -69,12 +69,6 @@ void pqueue_free(pqueue_t *q)
     free(q);
 }
 
-size_t pqueue_size(pqueue_t *q)
-{
-    /* queue element 0 exists but doesn't count since it isn't used. */
-    return (q->size - 1);
-}
-
 static inline void bubble_up(pqueue_t *q, size_t i, bool positioned)
 {
     size_t start = i;
@@ -231,16 +225,6 @@ void *pqueue_pop(pqueue_t *q)
     q->setpos(head, 0);
 
     return head;
-}
-
-void *pqueue_peek(pqueue_t *q)
-{
-    void *d;
-
-    if (!q || q->size == 1)
-        return NULL;
-    d = q->d[1];
-    return d;
 }
 
 void *pqueue_randpop(pqueue_t *q, uint64_t r)

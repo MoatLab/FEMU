@@ -101,7 +101,11 @@ void pqueue_free(pqueue_t *q);
  * return the size of the queue.
  * @param q the queue
  */
-size_t pqueue_size(pqueue_t *q);
+static inline size_t pqueue_size(const pqueue_t *q)
+{
+    /* queue element 0 exists but doesn't count since it isn't used. */
+    return q->size - 1;
+}
 
 /* Drop matching entries, clearing their positions. A NULL match drops all. */
 void pqueue_remove_if(pqueue_t *q, int (*match)(void *, void *), void *arg);
@@ -149,7 +153,13 @@ int pqueue_remove(pqueue_t *q, void *d);
  * @param q the queue
  * @return NULL on error, otherwise the entry
  */
-void *pqueue_peek(pqueue_t *q);
+static inline void *pqueue_peek(const pqueue_t *q)
+{
+    if (!q || q->size == 1) {
+        return NULL;
+    }
+    return q->d[1];
+}
 
 /**
  * pop an item chosen by a random number from the queue; its position

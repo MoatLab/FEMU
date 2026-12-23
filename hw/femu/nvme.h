@@ -2358,6 +2358,7 @@ typedef struct NvmeSQueue {
     uint8_t     qprio;          /* QPRIO of Create I/O SQ: 0 urgent to 3 low */
     uint16_t    sqid;
     uint16_t    cqid;
+    uint8_t     hiops_ram_hint;
     uint32_t    head;
     uint32_t    tail;
     uint32_t    size;
@@ -4029,7 +4030,13 @@ typedef struct FemuCtrl {
     bool            hiops_dsa;     /* async Intel DSA read-copy offload */
     uint32_t        dsa_min_copy;  /* min read bytes for DSA offload (0=all) */
     struct DsaCopyCtx **dsa_ctx;   /* [1..nr_pollers] per-poller DSA contexts */
+    bool            fast_skip_clock_cfg;
+    bool            fast_batch_clock_cfg;
+    bool            fast_nossd_cfg;
+    bool            fast_bbssd_cfg;
+    bool            fast_cpl_cfg;
     int             hiops_nram;
+    uint64_t        mdts_max_bytes;
     struct HiopsRamEnt {
         uint64_t gpa_base;
         uint64_t size;

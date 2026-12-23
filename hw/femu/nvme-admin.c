@@ -24,56 +24,90 @@
 void hiops_rammap_build(FemuCtrl *n)
 {
     AddressSpace *as = pci_get_address_space(&n->parent_obj);
+    unsigned mdts_shift = 12 + NVME_CAP_MPSMIN(n->bar.cap) + n->mdts;
     uint64_t gpa = 0;
     const uint64_t gpa_max = 1ULL << 46;
     int gaps = 0;
 
     n->hiops_nram = 0;
-    if (!n->hiops_rawmap || n->migratable || n->test_fuzz || tcg_enabled() ||
-        !n->mbe || !n->mbe->logical_space ||
-        n->mbe->mode == FEMU_STORE_HOST_SYNC ||
-        pci_device_iommu_address_space(&n->parent_obj) !=
+    if (n->hiops_rawmap && !n->migratable && !n->test_fuzz && !tcg_enabled() &&
+        n->mbe && n->mbe->logical_space &&
+        n->mbe->mode != FEMU_STORE_HOST_SYNC &&
+        pci_device_iommu_address_space(&n->parent_obj) ==
         &address_space_memory) {
-        return;
-    }
+        RCU_READ_LOCK_GUARD();
+        while (gpa < gpa_max &&
+               n->hiops_nram < (int)ARRAY_SIZE(n->hiops_ram)) {
+            hwaddr xlat = 0, len = gpa_max - gpa;
+            MemoryRegion *mr;
 
-    RCU_READ_LOCK_GUARD();
-    while (gpa < gpa_max && n->hiops_nram < (int)ARRAY_SIZE(n->hiops_ram)) {
-        hwaddr xlat = 0, len = gpa_max - gpa;
-        MemoryRegion *mr;
-
-        mr = address_space_translate(as, gpa, &xlat, &len, false,
-                                     MEMTXATTRS_UNSPECIFIED);
-        if (!len) {
-            break;
-        }
-        if (memory_region_is_ram(mr) && !memory_region_is_ram_device(mr) &&
-            !memory_region_is_rom(mr)) {
-            n->hiops_ram[n->hiops_nram].gpa_base = gpa;
-            n->hiops_ram[n->hiops_nram].size = len;
-            n->hiops_ram[n->hiops_nram].hva_base =
-                memory_region_get_ram_ptr(mr) + xlat;
-            n->hiops_nram++;
-            gaps = 0;
-            gpa += len;
-        } else {
-            if (++gaps > (4 << 10)) {
+            mr = address_space_translate(as, gpa, &xlat, &len, false,
+                                         MEMTXATTRS_UNSPECIFIED);
+            if (!len) {
                 break;
             }
-            gpa += MIN(len, 16ULL << 20);
+            if (memory_region_is_ram(mr) && !memory_region_is_ram_device(mr) &&
+                !memory_region_is_rom(mr)) {
+                n->hiops_ram[n->hiops_nram].gpa_base = gpa;
+                n->hiops_ram[n->hiops_nram].size = len;
+                n->hiops_ram[n->hiops_nram].hva_base =
+                    memory_region_get_ram_ptr(mr) + xlat;
+                n->hiops_nram++;
+                gaps = 0;
+                gpa += len;
+            } else {
+                if (++gaps > (4 << 10)) {
+                    break;
+                }
+                gpa += MIN(len, 16ULL << 20);
+            }
         }
-    }
-    /* Put the largest guest-RAM section first for a 1st-iteration hit. */
-    for (int i = 1; i < n->hiops_nram; i++) {
-        struct HiopsRamEnt tmp = n->hiops_ram[i];
-        int j = i - 1;
+        /* Put the largest guest-RAM section first for a 1st-iteration hit. */
+        for (int i = 1; i < n->hiops_nram; i++) {
+            struct HiopsRamEnt tmp = n->hiops_ram[i];
+            int j = i - 1;
 
-        while (j >= 0 && n->hiops_ram[j].size < tmp.size) {
-            n->hiops_ram[j + 1] = n->hiops_ram[j];
-            j--;
+            while (j >= 0 && n->hiops_ram[j].size < tmp.size) {
+                n->hiops_ram[j + 1] = n->hiops_ram[j];
+                j--;
+            }
+            n->hiops_ram[j + 1] = tmp;
         }
-        n->hiops_ram[j + 1] = tmp;
     }
+
+    n->mdts_max_bytes = (n->mdts && mdts_shift < 64) ?
+                        (UINT64_C(1) << mdts_shift) : UINT64_MAX;
+    n->fast_skip_clock_cfg = NOSSD(n) && n->hiops_inline && !n->stage_sets &&
+                             !n->io_trace && !n->pcie_enabled &&
+                             !n->fw_enabled && !n->dram_mbps &&
+                             !n->crypto_mbps && !n->rate;
+    n->fast_batch_clock_cfg = !n->stage_sets && !n->io_trace && !n->rate;
+    n->fast_nossd_cfg = n->fast_skip_clock_cfg && n->hiops_nram > 0 &&
+                        !n->power_loss && !n->fused_cw && !n->eol_admit &&
+                        !n->reservations && !n->opal && !n->kpio &&
+                        !n->cancel && !n->ns_wp && !n->power_states &&
+                        !n->subsys && !n->cxl_dev && !n->meta &&
+                        !n->persist_file && !n->sriov_max_vfs &&
+                        !n->sriov_is_vf && !n->ocp && !n->fsched &&
+                        !n->sdc && !n->err_read_unc_ppm &&
+                        !n->err_write_fail_ppm;
+    n->fast_bbssd_cfg = BBSSD(n) && n->fast_batch_clock_cfg &&
+                        n->hiops_nram > 0 && !n->hiops_dsa &&
+                        !n->pcie_enabled && !n->fw_enabled &&
+                        !n->dram_mbps && !n->crypto_mbps && !n->power_loss &&
+                        !n->fused_cw && !n->eol_admit && !n->reservations &&
+                        !n->opal && !n->kpio && !n->cancel && !n->ns_wp &&
+                        !n->power_states && !n->subsys && !n->cxl_dev &&
+                        !n->meta && !n->persist_file && !n->sriov_max_vfs &&
+                        !n->sriov_is_vf && !n->ocp && !n->fsched && !n->sdc &&
+                        !n->io_causes && !n->streams && !n->plp &&
+                        !n->err_read_unc_ppm && !n->err_write_fail_ppm &&
+                        !nvme_ns_shared(n);
+    n->fast_cpl_cfg = !n->stage_sets && !n->fused_cw && !n->pcie_enabled &&
+                      !n->dram_mbps && !n->crypto_mbps && !n->fw_enabled &&
+                      !n->cancel && !n->cxl_dev && !n->hiops_dsa &&
+                      !n->reservations && !n->ocp &&
+                      n->cqe_size == sizeof(NvmeCqe);
 }
 
 /*
@@ -1046,10 +1080,10 @@ static uint16_t nvme_set_db_memory(FemuCtrl *n, const NvmeCmd *cmd)
              */
             stl_le_p((void *)db_hva, sq->tail);
             stl_le_p((void *)eventidx_hva, sq->tail);
+            qatomic_set(&sq->last_eventidx, UINT32_MAX);
             smp_wmb();  /* seed the shadow before a poller can find it */
-            sq->eventidx_addr = eis_addr + sq_off;
-            sq->eventidx_addr_hva = eventidx_hva;
-            sq->last_eventidx = UINT32_MAX;
+            qatomic_store_release(&sq->eventidx_addr, eis_addr + sq_off);
+            qatomic_store_release(&sq->eventidx_addr_hva, eventidx_hva);
             sq->db_addr = dbs_addr + sq_off;
             sq->db_addr_hva = db_hva;
             femu_debug("DBBUF,sq[%d]:db=%" PRIu64 ",ei=%" PRIu64 "\n", i,
@@ -1063,10 +1097,10 @@ static uint16_t nvme_set_db_memory(FemuCtrl *n, const NvmeCmd *cmd)
             eventidx_hva = n->eis_addr_hva + cq_off;
             stl_le_p((void *)db_hva, cq->head);
             stl_le_p((void *)eventidx_hva, cq->head);
+            qatomic_set(&cq->last_eventidx, UINT32_MAX);
             smp_wmb();  /* seed the shadow before a poller can find it */
-            cq->eventidx_addr = eis_addr + cq_off;
-            cq->eventidx_addr_hva = eventidx_hva;
-            cq->last_eventidx = UINT32_MAX;
+            qatomic_store_release(&cq->eventidx_addr, eis_addr + cq_off);
+            qatomic_store_release(&cq->eventidx_addr_hva, eventidx_hva);
             cq->db_addr = dbs_addr + cq_off;
             cq->db_addr_hva = db_hva;
             femu_debug("DBBUF,cq[%d]:db=%" PRIu64 ",ei=%" PRIu64 "\n", i,
