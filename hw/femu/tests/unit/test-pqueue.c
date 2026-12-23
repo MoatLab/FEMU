@@ -340,11 +340,91 @@ static void test_remove_if(void)
     pqueue_free(q);
 }
 
+static int compare_max_priority(pqueue_pri_t next, pqueue_pri_t current)
+{
+    return next < current;
+}
+
+static void test_key_decreased(void)
+{
+    TestNode nodes[64];
+    pqueue_t *q = pqueue_init(64, compare_priority, get_priority, set_priority,
+                              get_position, set_position);
+    uint64_t rng = 0x123456789abcdef0ULL;
+    pqueue_pri_t prev = 0;
+
+    g_assert_nonnull(q);
+    g_assert_true(q->min_heap);
+    for (size_t i = 0; i < G_N_ELEMENTS(nodes); i++) {
+        nodes[i].priority = 128 + (i % 17);
+        nodes[i].position = 0;
+        g_assert_cmpint(pqueue_insert(q, &nodes[i]), ==, 0);
+    }
+
+    for (int step = 0; step < 2000; step++) {
+        size_t idx;
+
+        rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+        idx = (rng >> 33) % G_N_ELEMENTS(nodes);
+        if (nodes[idx].priority > 0) {
+            nodes[idx].priority--;
+            pqueue_key_decreased(q, nodes[idx].position, nodes[idx].priority);
+        }
+        if ((step & 31) == 0) {
+            g_assert_true(pqueue_is_valid(q));
+        }
+    }
+    g_assert_true(pqueue_is_valid(q));
+
+    while (pqueue_size(q) > 0) {
+        TestNode *n = pqueue_pop(q);
+
+        g_assert_nonnull(n);
+        g_assert_cmpuint(n->priority, >=, prev);
+        prev = n->priority;
+    }
+    pqueue_free(q);
+}
+
+static void test_max_heap_custom_cmp(void)
+{
+    const pqueue_pri_t priorities[] = { 10, 40, 20, 50, 30, 15 };
+    TestNode nodes[G_N_ELEMENTS(priorities)];
+    pqueue_t *q = pqueue_init(8, compare_max_priority, get_priority,
+                              set_priority, get_position, set_position);
+
+    g_assert_nonnull(q);
+    g_assert_false(q->min_heap);
+    for (size_t i = 0; i < G_N_ELEMENTS(priorities); i++) {
+        nodes[i].priority = priorities[i];
+        nodes[i].position = 0;
+        g_assert_cmpint(pqueue_insert(q, &nodes[i]), ==, 0);
+    }
+    g_assert_true(pqueue_is_valid(q));
+    pqueue_change_priority(q, 60, &nodes[0]);
+    g_assert_true(pqueue_is_valid(q));
+    g_assert_true(pqueue_peek(q) == &nodes[0]);
+    pqueue_remove(q, &nodes[2]);
+    g_assert_true(pqueue_is_valid(q));
+
+    pqueue_pri_t prev = UINT64_MAX;
+    while (pqueue_size(q) > 0) {
+        TestNode *n = pqueue_pop(q);
+
+        g_assert_cmpuint(n->priority, <=, prev);
+        prev = n->priority;
+    }
+    pqueue_free(q);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
 
     g_test_add_func("/femu/pqueue/remove-if", test_remove_if);
+    g_test_add_func("/femu/pqueue/key-decreased", test_key_decreased);
+    g_test_add_func("/femu/pqueue/max-heap-custom-cmp",
+                    test_max_heap_custom_cmp);
     g_test_add_func("/femu/pqueue/pop-order", test_pop_order);
     g_test_add_func("/femu/pqueue/change-preupdated-priority",
                     test_change_preupdated_priority);

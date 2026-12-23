@@ -2760,7 +2760,8 @@ static bool nvme_process_cq_cpl(void *arg, int index_poller,
     NvmeCQueue *cq = NULL;
     NvmeRequest *req = NULL;
     struct rte_ring *rp = n->to_ftl[index_poller];
-    pqueue_t *pq = n->pq[index_poller];
+    FemuCplQueue *pq = n->pq[index_poller];
+    int64_t exp = 0;
     uint32_t hold = qatomic_read(&n->test_cpl_hold);
     bool fs = unlikely(n->fsched != NULL);
     bool posted = false;
@@ -2775,6 +2776,7 @@ static bool nvme_process_cq_cpl(void *arg, int index_poller,
     NvmeCQueue *ic_cq = NULL;
     uint32_t ic_cnt = 0;
     bool ic_urgent = false;
+    bool exact_clk = femu_io_exact_clock(n);
     bool fast_cpl;
 
     if (n->use_ftl_thread) {
@@ -2830,7 +2832,7 @@ static bool nvme_process_cq_cpl(void *arg, int index_poller,
         }
         assert(req);
         if (likely(fast_cpl)) {
-            if (!pqueue_size(pq) &&
+            if (!femu_cplq_size(pq) &&
                 QTAILQ_EMPTY(&n->cpl_backlog[index_poller])) {
                 if (!now_valid) {
                     now = femu_io_now(n);
@@ -2843,7 +2845,7 @@ static bool nvme_process_cq_cpl(void *arg, int index_poller,
                     continue;
                 }
             }
-            pqueue_insert(pq, req);
+            femu_cplq_insert_mode(pq, req, req->expire_time, exact_clk);
             continue;
         }
         if (n->stage_sets) {
@@ -2936,7 +2938,7 @@ static bool nvme_process_cq_cpl(void *arg, int index_poller,
          */
         if (!hold && !fs && !n->replay_clock && !n->replay_queued &&
             !req->cxl_seq && !qatomic_load_acquire(&req->dsa_pending) &&
-            !pqueue_size(pq) &&
+            !femu_cplq_size(pq) &&
             QTAILQ_EMPTY(&n->cpl_backlog[index_poller])) {
             if (!now_valid) {
                 now = femu_io_now(n);
@@ -2968,7 +2970,7 @@ static bool nvme_process_cq_cpl(void *arg, int index_poller,
                 continue;
             }
         }
-        pqueue_insert(pq, req);
+        femu_cplq_insert_mode(pq, req, req->expire_time, exact_clk);
         if (unlikely(n->replay_queued)) {
             qatomic_set(&n->replay_deadline, req->expire_time);
             qatomic_store_release(&n->replay_booked, n->replay_booked + 1);
@@ -2979,14 +2981,14 @@ static bool nvme_process_cq_cpl(void *arg, int index_poller,
         posted = nvme_post_backlog(n, index_poller, batch);
     }
 
-    if (!hold && !n->replay_clock && pqueue_peek(pq)) {
+    if (!hold && !n->replay_clock && femu_cplq_size(pq)) {
         if (!now_valid) {
             now = femu_io_now(n);
         }
     } else {
         now = 0;
     }
-    while (!hold && (req = pqueue_peek(pq))) {
+    while (!hold && femu_cplq_peek_expire(pq, &exp)) {
         /* a fence set during this pass: at most the CQE in hand posted */
         if (fs && qatomic_read(&n->fs_fence)) {
             break;
@@ -2994,14 +2996,15 @@ static bool nvme_process_cq_cpl(void *arg, int index_poller,
         if (unlikely(n->replay_clock)) {
             now = femu_io_now(n);
         }
-        if (now < req->expire_time) {
+        if ((int64_t)now < exp) {
             if (likely(!n->replay_clock) || n->replay_queued) {
                 break;
             }
             /* Single poller, qtest serial replay. Advance to this deadline. */
-            now = req->expire_time;
+            now = exp;
             qatomic_set(&n->replay_done, now);
         }
+        req = femu_cplq_peek(pq);
         /*
          * A linked CXL medium still caches what this command replaced. Hold
          * it, and what is due after it, until the main loop has dropped that.
@@ -3030,7 +3033,7 @@ static bool nvme_process_cq_cpl(void *arg, int index_poller,
                         (QTAILQ_FIRST(&fcq->sq_list) == sq &&
                          !QTAILQ_NEXT(sq, entry))) &&
                        !nvme_cq_full(fcq))) {
-                pqueue_pop(pq);
+                femu_cplq_pop(pq);
                 (void)nvme_fast_cpl_try(n, index_poller, req, now, batch,
                                         &last_cq, &ic_cq, &ic_cnt,
                                         &ic_urgent);
@@ -3038,7 +3041,7 @@ static bool nvme_process_cq_cpl(void *arg, int index_poller,
                 continue;
             }
         }
-        pqueue_pop(pq);
+        femu_cplq_pop(pq);
         /*
          * A submission queue names the completion queue it reports to, and the
          * two need not share a number. Indexing by the submission queue's own
@@ -3069,7 +3072,8 @@ static bool nvme_process_cq_cpl(void *arg, int index_poller,
             n->poller_ctr[index_poller].nr_tt_late_ios++;
             if (n->print_log) {
                 femu_debug("%s,diff,pq.count=%lu,%" PRId64 ", %ld/%ld\n",
-                           n->devname, pqueue_size(pq), now - req->expire_time,
+                           n->devname, femu_cplq_size(pq),
+                           now - req->expire_time,
                            n->poller_ctr[index_poller].nr_tt_late_ios,
                            n->poller_ctr[index_poller].nr_tt_ios);
             }
@@ -3096,7 +3100,7 @@ static bool nvme_process_cq_cpl(void *arg, int index_poller,
     if (received && n->use_ftl_thread && n->poll_adaptive) {
         femu_wake_ftl(n, false);
     }
-    return received || posted || pqueue_size(pq) ||
+    return received || posted || femu_cplq_size(pq) ||
            !QTAILQ_EMPTY(&n->cpl_backlog[index_poller]);
 }
 
@@ -3662,7 +3666,7 @@ void *nvme_poller(void *arg)
             !n->features.int_coalescing && !n->fsched &&
             !qatomic_read(&n->test_cpl_hold) &&
             !femu_ring_count(n->to_ftl[index]) &&
-            !pqueue_size(n->pq[index]) &&
+            !femu_cplq_size(n->pq[index]) &&
             QTAILQ_EMPTY(&n->cpl_backlog[index])) {
             busy = false;
         } else {
@@ -3689,12 +3693,9 @@ void *nvme_poller(void *arg)
                 int64_t now = femu_io_now(n);
                 int64_t pq_due = INT64_MAX;
                 int64_t ic_due = nvme_ic_earliest_deadline(n, index);
-                NvmeRequest *peek = pqueue_peek(n->pq[index]);
                 int64_t next_due;
 
-                if (peek) {
-                    pq_due = peek->expire_time;
-                }
+                (void)femu_cplq_peek_expire(n->pq[index], &pq_due);
                 next_due = MIN(pq_due, ic_due);
                 if (busy && next_due == INT64_MAX &&
                     QTAILQ_EMPTY(&n->cpl_backlog[index])) {

@@ -405,7 +405,8 @@ pqueue_t *ssd_pqueue_new(struct ssd *ssd, size_t n, pqueue_cmp_pri_f cmppri,
                          pqueue_get_pos_f getpos, pqueue_set_pos_f setpos,
                          const char *what)
 {
-    uint64_t bytes = (uint64_t)(n + 1) * sizeof(void *);
+    uint64_t bytes = (uint64_t)(n + 1) *
+                     (sizeof(void *) + sizeof(pqueue_pri_t));
     pqueue_t *q;
 
     /* the charge of a heap, pqueue_bytes(), counts its header too */

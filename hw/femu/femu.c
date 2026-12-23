@@ -7714,7 +7714,7 @@ static void nvme_destroy_poller(FemuCtrl *n)
     femu_debug("Destroying NVMe poller !!\n");
 
     for (i = 1; i <= n->nr_pollers; i++) {
-        pqueue_free(n->pq[i]);
+        femu_cplq_free(n->pq[i]);
         femu_ring_free(n->to_poller[i]);
         femu_ring_free(n->to_ftl[i]);
     }

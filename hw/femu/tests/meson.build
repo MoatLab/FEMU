@@ -24,6 +24,7 @@ femu_unit_tests = {
   'test-femu-onfi-timing': files('unit/test-onfi-timing.c',
                                  '../nand/nand-media.c', '../nand/onfi.c'),
   'test-femu-pqueue': files('unit/test-pqueue.c', '../lib/pqueue.c'),
+  'test-femu-cpl-queue': files('unit/test-cpl-queue.c', '../lib/pqueue.c'),
   'test-femu-ftl-index': files('unit/test-ftl-index.c'),
   'test-femu-opal': files('unit/test-opal.c', '../femu-opal.c',
                           '../femu-hpke.c', '../femu-kmip.c'),

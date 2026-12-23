@@ -71,7 +71,7 @@ static bool femu_mig_rings_empty(FemuCtrl *n)
             femu_ring_count(n->to_poller[p])) {
             return false;
         }
-        if (n->pq && n->pq[p] && pqueue_size(n->pq[p])) {
+        if (n->pq && n->pq[p] && femu_cplq_size(n->pq[p])) {
             return false;
         }
     }

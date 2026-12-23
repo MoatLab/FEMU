@@ -169,10 +169,12 @@ Each poller owns three structures, all indexed by poller number:
 
 - `to_ftl[i]`: a ring of requests waiting for timing.
 - `to_poller[i]`: a ring of timed requests coming back from the FTL thread.
-- `pq[i]`: a priority queue of timed requests, ordered by completion time.
+- `pq[i]`: a completion deadline queue of timed requests, ordered by completion
+  time.
 
-The rings are in `hw/femu/lib/rte_ring.c` and the priority queue in
-`hw/femu/lib/pqueue.c`.
+The rings are in `hw/femu/lib/rte_ring.c` and the completion deadline queue in
+`hw/femu/inc/cpl-queue.h` (while `hw/femu/lib/pqueue.c` backs FTL garbage
+collection victim heaps).
 
 ### I/O dispatch
 

@@ -311,27 +311,19 @@ static void eng_mark_page_invalid(struct ssd *ssd, const struct ppa *ppa)
 
         line->vpc--;
         ru->ipc++;
+        ru->vpc--;
         if (ru->pos > 0) {
-            pqueue_change_priority(rm->victim_ru_pq, ru->vpc - 1, ru);
-        } else {
-            ru->vpc--;
-            if (was_full_ru) {
-                QTAILQ_REMOVE(&rm->full_ru_list, ru, entry);
-                pqueue_insert(rm->victim_ru_pq, ru);
-            }
+            pqueue_key_decreased(rm->victim_ru_pq, ru->pos, ru->vpc);
+        } else if (was_full_ru) {
+            QTAILQ_REMOVE(&rm->full_ru_list, ru, entry);
+            pqueue_insert(rm->victim_ru_pq, ru);
         }
         return;
     }
 
-    if (line->pos > 0) {
-        if (ssd->policy && ssd->policy->by_close_order) {
-            line->vpc--;
-        } else {
-            pqueue_change_priority(ssd->lm.victim_line_pq, line->vpc - 1,
-                                   line);
-        }
-    } else {
-        line->vpc--;
+    line->vpc--;
+    if (line->pos > 0 && !(ssd->policy && ssd->policy->by_close_order)) {
+        pqueue_key_decreased(ssd->lm.victim_line_pq, line->pos, line->vpc);
     }
     if (was_full_line) {
         QTAILQ_REMOVE(&ssd->lm.full_line_list, line, entry);
@@ -1945,6 +1937,8 @@ bool ftl_engine_load(FemuBlockEngine *eng, const char *path, char **err_out)
                 return false;
             }
             ssd->lm.victim_line_pq->d[k + 1] = &ssd->lm.lines[id];
+            ssd->lm.victim_line_pq->pri[k + 1] =
+                ssd->lm.victim_line_pq->getpri(&ssd->lm.lines[id]);
             ssd->lm.lines[id].pos = k + 1;
         }
     }

@@ -36,9 +36,9 @@ UNIT_TESTS = test-femu-nand-media test-femu-hybrid-oracle test-femu-cxl-spte \
              test-femu-kv-lsm test-femu-kv-pack test-femu-gc-fw \
              test-femu-fsched test-femu-causal-dag
 ifeq ($(HAVE_GLIB),1)
-UNIT_TESTS += test-femu-cxl-cache test-femu-pqueue test-femu-ftl-index \
-              test-femu-opal test-femu-hpke test-femu-kmip \
-              test-femu-tier-math test-femu-rber-math \
+UNIT_TESTS += test-femu-cxl-cache test-femu-pqueue test-femu-cpl-queue \
+              test-femu-ftl-index test-femu-opal test-femu-hpke \
+              test-femu-kmip test-femu-tier-math test-femu-rber-math \
               test-femu-precon-math test-femu-nand-profile \
               test-femu-ext-ops test-femu-checkpoint-chunks \
               test-femu-zns-ftl-math test-femu-ftl-engine
@@ -112,6 +112,11 @@ aes.o: $(ROOT)/crypto/aes.c $(ROOT)/include/crypto/aes.h
 test-femu-pqueue: unit/test-pqueue.c ../lib/pqueue.c ../inc/pqueue.h
 	$(CC) $(CFLAGS_GLIB_TEST) $(GLIB_INCLUDES) -o $@ \
 	    unit/test-pqueue.c ../lib/pqueue.c $(GLIB_LIBS)
+
+test-femu-cpl-queue: unit/test-cpl-queue.c ../lib/pqueue.c \
+                     ../inc/cpl-queue.h ../inc/pqueue.h
+	$(CC) $(CFLAGS_GLIB_TEST) $(GLIB_INCLUDES) -o $@ \
+	    unit/test-cpl-queue.c ../lib/pqueue.c $(GLIB_LIBS)
 
 test-femu-ftl-index: unit/test-ftl-index.c ../bbssd/ftl-index.h
 	$(CC) $(CFLAGS_GLIB_TEST) $(GLIB_INCLUDES) -o $@ \
@@ -212,7 +217,8 @@ clean:
 	      test-femu-cxl-cache test-femu-cxl-spte test-femu-cxl-cca-ring \
 	      test-femu-kv-model test-femu-onfi-timing test-femu-kv-lsm \
 	      test-femu-kv-pack test-femu-gc-fw test-femu-fsched \
-	      test-femu-pqueue test-femu-ftl-index test-femu-opal \
+	      test-femu-pqueue test-femu-cpl-queue test-femu-ftl-index \
+	      test-femu-opal \
 	      test-femu-hpke test-femu-kmip test-femu-tier-math \
 	      test-femu-rber-math test-femu-precon-math \
 	      test-femu-nand-profile test-femu-ext-ops \

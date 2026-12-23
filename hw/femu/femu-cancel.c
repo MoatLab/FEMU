@@ -240,7 +240,7 @@ static void femu_cancel_walk(FemuCtrl *n, FemuCancelOp *op)
     struct rte_ring *done;
     struct rte_ring *ftl;
     union cq_req_list *backlog;
-    pqueue_t *pq;
+    FemuCplQueue *pq;
     NvmeRequest *t;
     NvmeRequest *next;
     size_t count;
@@ -280,13 +280,13 @@ static void femu_cancel_walk(FemuCtrl *n, FemuCancelOp *op)
             assert(rc == 1);
         }
     }
-    count = pq ? pqueue_size(pq) : 0;
+    count = pq ? femu_cplq_size(pq) : 0;
     if (count) {
         NvmeRequest **kept = g_new(NvmeRequest *, count);
         size_t nkept = 0;
 
         for (;;) {
-            t = pqueue_pop(pq);
+            t = femu_cplq_pop(pq);
             if (!t) {
                 break;
             }
@@ -300,7 +300,8 @@ static void femu_cancel_walk(FemuCtrl *n, FemuCancelOp *op)
             }
         }
         for (i = 0; i < nkept; i++) {
-            pqueue_insert(pq, kept[i]);
+            femu_cplq_insert_mode(pq, kept[i], kept[i]->expire_time,
+                                  femu_io_exact_clock(n));
         }
         g_free(kept);
     }
@@ -472,7 +473,7 @@ uint32_t femu_cancel_cpl_count(FemuCtrl *n)
 
     for (int p = 1; p <= n->nr_pollers; p++) {
         if (n->pq && n->pq[p]) {
-            sum += pqueue_size(n->pq[p]);
+            sum += femu_cplq_size(n->pq[p]);
         }
         if (n->use_ftl_thread) {
             if (n->to_poller && n->to_poller[p]) {

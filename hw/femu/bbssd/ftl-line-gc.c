@@ -1270,7 +1270,7 @@ void mark_page_invalid(struct ssd *ssd, struct ppa *ppa)
     line->vpc--;
     /* FIFO ranks by close order. Other policies rank fewer live pages first. */
     if (line->pos && !ssd->policy->by_close_order) {
-        pqueue_priority_improved(lm->victim_line_pq, line->pos);
+        pqueue_key_decreased(lm->victim_line_pq, line->pos, line->vpc);
     }
 
     if (was_full_line && !line->reclaiming) {

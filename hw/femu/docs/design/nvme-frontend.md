@@ -376,7 +376,8 @@ controller. Their number depends on two properties:
                 to_poller[i] ring, FTL thread -> poller i
                   each ring holds 65535 requests, or more when
                   ceil(queues / N) x (entries + 1) is larger
-                pq[i]        min-heap on expire_time, starts at 65536, grows
+                pq[i]        completion deadline queue (2.048 us O(1) wheel +
+                             4-ary overflow heap) on expire_time
                 cpl_backlog[i]  completions waiting for CQ space
                 poller_in_sweep[i], poller_ctr[i]
 ```
@@ -755,11 +756,16 @@ Things to note:
 | firmware CPU | in `nvme_process_cq_cpl()`; one next-free time per firmware core (`nvme_fw_cost()` picks the time per opcode) | `fw_cpu_ns`, `fw_read_ns`, `fw_write_ns`, `fw_other_ns`, `fw_cores` |
 | GC firmware | on the FTL thread, or on the poller for KV; one next-free time per FTL, one slot per GC page move, merge copy, tier fold page or KV GC page, between its read and its program; not a host cost | `fw_gc_page_ns` |
 
-The heap `pq[i]` is a binary heap (`hw/femu/lib/pqueue.c`) keyed on
-`expire_time`. Each sweep pops every request that is due and stops at the
-first that is not. Nothing sleeps: a request simply stays in the heap until a
-sweep finds it due. The guest therefore sees at least the charged time, plus
-however long the poller takes to come round.
+The completion queue `pq[i]` (`hw/femu/inc/cpl-queue.h`) is a 2-level
+bitmap-indexed timing wheel at 2.048 us resolution (4,096 slots covering
+8.388 ms in `O(1)`, rounding deadlines up to the end of their tick so
+completions never fire early) backed by a 64-byte-aligned 4-ary overflow
+min-heap for multi-ms outliers and synthetic/frozen clocks (`x-replay-clock`,
+`x-oc12-clock`, `csd_pause`). Each sweep
+pops every request that is due and stops at the first that is not. Nothing
+sleeps: a request simply stays in `pq[i]` until a sweep finds it due. The
+guest therefore sees at least the charged time, plus however long the poller
+takes to come round.
 
 The clock is `QEMU_CLOCK_REALTIME`. Only the qtest-only property
 `x-oc12-clock` switches it to the virtual clock, for deterministic tests.
@@ -1982,7 +1988,7 @@ The documentation example above (`frontend-sharded-pollers`) is started by
 | `hw/femu/nvme-util.c` | `nvme_pause_pollers()`, `nvme_resume_pollers()`, `nvme_cq_read_head()`, `nvme_update_cq_eventidx()`, `nvme_init_sq()`, `nvme_init_cq()` |
 | `hw/femu/intr.c` | `nvme_isr_notify_io()`, `nvme_isr_notify_admin()`, `nvme_irq_update()`, `nvme_irq_mask_changed()`, `nvme_setup_virq()`, vector notifiers |
 | `hw/femu/dma.c` | PRP and SGL mapping, `femu_dma_rw` |
-| `hw/femu/lib/rte_ring.c`, `hw/femu/lib/pqueue.c` | the rings and the completion heap |
+| `hw/femu/lib/rte_ring.c`, `hw/femu/inc/cpl-queue.h` | the rings and the poller completion deadline queue |
 | `hw/femu/nvme.h` | `nvme_update_sq_tail()`, `NvmeSQueue`, `NvmeCQueue`, `NvmeRequest`, `FemuCtrl`, `FemuPollerCtr`, register layout |
 | `hw/femu/femu-plm.c` | `femu_plm_check()`, `femu_plm_nvmset_list()` (CNS 04h), features 13h and 14h, logs 0Ah and 0Bh, the FTL snapshot, the NDWIN target in `femu_plm_init()`, the DTWIN amounts, limits and warnings in `femu_plm_count()` and `femu_plm_step()`, the AEN in `femu_plm_event()`, the NDWIN of Format and Sanitize in `femu_plm_format()`, the held Set 14h and its drop paths in `femu_plm_hold_post()`, `femu_plm_abort()` and `femu_plm_drop()` |
 | `hw/femu/bbssd/ftl-line-gc.c`, `hw/femu/bbssd/bb.c` | `ssd_plm_prep_due()`, `ssd_plm_prep_step()`, `bb_plm_idle()`: the NDWIN preparation GC; `ssd_plm_pace_step()`, `ssd_plm_pace_release()`: paced GC; the DEAT check in `do_gc_pass()` |

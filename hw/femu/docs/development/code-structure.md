@@ -37,7 +37,7 @@ is in [architecture](../concepts/architecture.md).
 | [`cxlssd/`](../../cxlssd) | `femu-cxl-ssd`: QOM glue, the page cache, the DER modes, the caching API, CXL 3.1 DCD (`dcd.c`) |
 | [`nand/`](../../nand) | NAND media layer: per-cell-type timing tables and the timing of each operation |
 | [`backend/`](../../backend) | The DRAM backend that holds the emulated medium |
-| [`lib/`](../../lib), [`inc/`](../../inc) | Lock-free rings, priority queue, and public Tier-1 model types (`inc/femu-model.h`) |
+| [`lib/`](../../lib), [`inc/`](../../inc) | Lock-free rings, FTL victim priority queue, `O(1)` poller completion deadline queue (`inc/cpl-queue.h`), and public Tier-1 model types (`inc/femu-model.h`) |
 | [`scripts/`](../../scripts) | Build and launch scripts, configs, guest tools, model-tier and documentation checks ([scripts reference](../reference/scripts.md)) |
 | [`tools/`](../../tools) | Guest tools for the CXL caching API (`tools/cca/`) and the standalone `femu-model` runner (`tools/femu-model/`) |
 | [`container/`](../../container) | The Containerfile for the build image and the devcontainer ([container](../getting-started/container.md)) |

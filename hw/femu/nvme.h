@@ -24,6 +24,7 @@
 #include "backend/dram.h"
 #include "inc/rte_ring.h"
 #include "inc/pqueue.h"
+#include "inc/cpl-queue.h"
 #include "inc/femu-model.h"
 #include "nand/nand.h"
 #include "femu-ext-ops.h"
@@ -3972,7 +3973,7 @@ typedef struct FemuCtrl {
     char            devname[64];
     struct rte_ring **to_ftl;
     struct rte_ring **to_poller;
-    pqueue_t        **pq;
+    FemuCplQueue    **pq;
     /* pin level in bit 0, or MSI vectors held back by INTMS */
     uint32_t        irq_status;
     /* per poller: completions waiting for space in their completion queue */
@@ -4458,6 +4459,12 @@ static inline int64_t femu_dev_now(FemuCtrl *n)
         return femu_freeze_now();
     }
     return qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+}
+
+static inline bool femu_io_exact_clock(const FemuCtrl *n)
+{
+    return unlikely(n->replay_clock || n->test_oc12_clock ||
+                    n->csd_params.pause);
 }
 
 static inline int64_t femu_io_now(FemuCtrl *n)

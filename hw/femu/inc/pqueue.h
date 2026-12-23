@@ -35,7 +35,16 @@
 #ifndef PQUEUE_H
 #define PQUEUE_H
 
+#include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
+
+#ifndef unlikely
+#define unlikely(x) __builtin_expect(!!(x), 0)
+#endif
+#ifndef likely
+#define likely(x)   __builtin_expect(!!(x), 1)
+#endif
 
 /** priority data type */
 typedef unsigned long long pqueue_pri_t;
@@ -64,12 +73,15 @@ typedef struct pqueue_t
     pqueue_get_pos_f getpos;    /**< callback to get position of a node */
     pqueue_set_pos_f setpos;    /**< callback to set position of a node */
     void **d;                   /**< The actualy queue in binary heap form */
+    pqueue_pri_t *pri;          /**< Contiguous cached priorities for d[] */
+    bool min_heap;              /**< True when cmppri orders smaller keys 1st */
 } pqueue_t;
 
-/* the bytes the queue holds: the struct and its heap array */
+/* the bytes the queue holds: the struct, its heap array, and cached keys */
 static inline size_t pqueue_bytes(const pqueue_t *q)
 {
-    return q ? sizeof(*q) + q->avail * sizeof(void *) : 0;
+    return q ? sizeof(*q) +
+               q->avail * (sizeof(void *) + sizeof(pqueue_pri_t)) : 0;
 }
 
 
@@ -132,6 +144,20 @@ pqueue_change_priority(pqueue_t *q, pqueue_pri_t new_pri, void *d);
  * The caller supplies its current nonzero position in this heap.
  */
 void pqueue_priority_improved(pqueue_t *q, size_t pos);
+
+/*
+ * O(1) inline fast path when a min-heap entry's key decreases in place
+ * (e.g. FTL line/RU vpc-- on every host overwrite): updates the contiguous
+ * key cache and skips out-of-line sift-up whenever parent <= new_pri (>95%).
+ */
+static inline void pqueue_key_decreased(pqueue_t *q, size_t pos,
+                                        pqueue_pri_t new_pri)
+{
+    q->pri[pos] = new_pri;
+    if (unlikely(!q->min_heap || (pos > 1 && q->pri[pos >> 1] > new_pri))) {
+        pqueue_priority_improved(q, pos);
+    }
+}
 
 /**
  * pop the highest-ranking item from the queue; its position becomes 0.

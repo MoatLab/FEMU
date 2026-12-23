@@ -727,31 +727,6 @@ static uint16_t nvme_del_cq(FemuCtrl *n, NvmeCmd *cmd)
     return NVME_SUCCESS;
 }
 
-static int cmp_pri(pqueue_pri_t next, pqueue_pri_t curr)
-{
-    return (next > curr);
-}
-
-static pqueue_pri_t get_pri(void *a)
-{
-    return ((NvmeRequest *)a)->expire_time;
-}
-
-static void set_pri(void *a, pqueue_pri_t pri)
-{
-    ((NvmeRequest *)a)->expire_time = pri;
-}
-
-static size_t get_pos(void *a)
-{
-    return ((NvmeRequest *)a)->pos;
-}
-
-static void set_pos(void *a, size_t pos)
-{
-    ((NvmeRequest *)a)->pos = pos;
-}
-
 /*
  * The slots of each request ring of a poller. A request is one of the
  * objects of a submission queue, and it is in one place at a time, so a
@@ -908,12 +883,11 @@ static void nvme_init_poller(FemuCtrl *n)
         assert(rte_ring_empty(n->to_poller[i]));
     }
 
-    n->pq = g_malloc0(sizeof(pqueue_t *) * (n->nr_pollers + 1));
+    n->pq = g_malloc0(sizeof(FemuCplQueue *) * (n->nr_pollers + 1));
     for (i = 1; i <= n->nr_pollers; i++) {
-        n->pq[i] = pqueue_init(FEMU_MAX_INF_REQS, cmp_pri, get_pri, set_pri,
-                               get_pos, set_pos);
+        n->pq[i] = femu_cplq_init(slots);
         if (!n->pq[i]) {
-            femu_err("Failed to create pqueue (n->pq) ...\n");
+            femu_err("Failed to create completion queue (n->pq) ...\n");
             abort();
         }
     }
@@ -6361,7 +6335,8 @@ static void nvme_qtest_seed_ns_requests(FemuCtrl *n)
                               (void **)&req, 1);
             break;
         case 2:
-            pqueue_insert(n->pq[p], req);
+            femu_cplq_insert_mode(n->pq[p], req, req->expire_time,
+                                  femu_io_exact_clock(n));
             break;
         case 3:
             nvme_backlog_push(req);

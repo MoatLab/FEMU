@@ -688,12 +688,12 @@ static void mark_page_invalid_fdp(struct ssd *ssd, struct ppa *ppa)
     }
     /* Both heaps rank fewer live pages first, with independent positions. */
     if (ru->pos) {
-        pqueue_priority_improved(rm->victim_ru_pq, ru->pos);
+        pqueue_key_decreased(rm->victim_ru_pq, ru->pos, ru->vpc);
     }
     if (ru->ruh_pos) {
         struct ru_mgmt *hm = &ru->ruh->ru_mgmt[ru->rgidx];
 
-        pqueue_priority_improved(hm->victim_ru_pq, ru->ruh_pos);
+        pqueue_key_decreased(hm->victim_ru_pq, ru->ruh_pos, ru->vpc);
     }
     /*
      * A unit a refresh or fold is moving is on no list until the move

@@ -1188,7 +1188,7 @@ void nvme_drain_sq(FemuCtrl *n, NvmeSQueue *sq)
             nvme_drain_backlog(&n->cpl_backlog[p], sq);
         }
         if (n->pq && n->pq[p]) {
-            pqueue_remove_if(n->pq[p], sq ? nvme_req_on_sq : NULL, sq);
+            femu_cplq_remove_if(n->pq[p], sq ? nvme_req_on_sq : NULL, sq);
         }
     }
 }
@@ -1357,10 +1357,10 @@ void nvme_retire_ns_requests_status(FemuCtrl *n, NvmeNamespace *ns,
         if (!n->pq || !n->pq[p]) {
             continue;
         }
-        count = pqueue_size(n->pq[p]);
+        count = femu_cplq_size(n->pq[p]);
         kept = g_new(NvmeRequest *, count);
         nkept = 0;
-        while ((req = pqueue_pop(n->pq[p]))) {
+        while ((req = femu_cplq_pop(n->pq[p]))) {
             if (nvme_retiring(req, ns)) {
                 nvme_retire_ns_request(req, req->status != NVME_SUCCESS ||
                                         req->fused_ran ||
@@ -1372,7 +1372,8 @@ void nvme_retire_ns_requests_status(FemuCtrl *n, NvmeNamespace *ns,
             }
         }
         for (i = 0; i < nkept; i++) {
-            pqueue_insert(n->pq[p], kept[i]);
+            femu_cplq_insert_mode(n->pq[p], kept[i], kept[i]->expire_time,
+                                  femu_io_exact_clock(n));
         }
         g_free(kept);
     }
