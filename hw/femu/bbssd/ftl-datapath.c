@@ -1321,14 +1321,18 @@ static uint64_t ssd_map_and_program(struct ssd *ssd, uint64_t lpn,
     uint64_t map = ssd_map_lat(ssd, lpn, stime, true);
     uint64_t t = stime ? stime : ssd_now(ssd);
     /* the program helpers overwrite wc_map with their own lookups */
-    FemuWaitParts mp = ssd->wc_map;
+    FemuWaitParts mp;
+
+    if (unlikely(ssd->wc_on)) {
+        mp = ssd->wc_map;
+    }
 
     /* a translation program is not the data page: @placed is the program's */
     if (ssd->tp_on && ssd->sp.hot_cold_sep && map) {
         uint64_t p = ssd_program_lpn(ssd, lpn, t + map, t, stream, placed);
 
         /* serial: the program waits for the translation */
-        if (ssd->wc_on) {
+        if (unlikely(ssd->wc_on)) {
             for (int c = 0; c < FEMU_WAIT_NCAT; c++) {
                 ssd->wc_last.ns[c] += mp.ns[c];
             }
@@ -1339,7 +1343,7 @@ static uint64_t ssd_map_and_program(struct ssd *ssd, uint64_t lpn,
         uint64_t p = ssd_program_lpn(ssd, lpn, stime, stime, stream, placed);
 
         /* parallel: the later one ends the page; the lookup wins a tie */
-        if (ssd->wc_on && p <= map) {
+        if (unlikely(ssd->wc_on) && p <= map) {
             ssd->wc_last = mp;
         }
         return MAX(map, p);
@@ -1362,10 +1366,11 @@ static uint64_t ssd_program_lpn(struct ssd *ssd, uint64_t lpn, uint64_t stime,
     uint64_t lat;
     uint64_t more;
     bool pslc = false;
-    FemuWaitParts mine = { 0 };
+    FemuWaitParts mine;
 
     /* io_causes: a page that finds no place has no media wait */
-    if (ssd->wc_on) {
+    if (unlikely(ssd->wc_on)) {
+        memset(&mine, 0, sizeof(mine));
         memset(&ssd->wc_last, 0, sizeof(ssd->wc_last));
     }
 
@@ -1468,13 +1473,17 @@ static uint64_t ssd_program_lpn(struct ssd *ssd, uint64_t lpn, uint64_t stime,
 
     if (ssd->sp.mp_program) {
         lat = ssd_mp_add(ssd, &ppa, stime, base, NAND_WRITE);
-        memset(&mine, 0, sizeof(mine));
+        if (unlikely(ssd->wc_on)) {
+            memset(&mine, 0, sizeof(mine));
+        }
     } else {
         swr.type = USER_IO;
         swr.cmd = NAND_WRITE;
         swr.stime = stime;
         lat = ssd_advance_status(ssd, &ppa, &swr) + (stime - base);
-        mine = ssd->wc_last;
+        if (unlikely(ssd->wc_on)) {
+            mine = ssd->wc_last;
+        }
     }
     /* held programs a fold for this page charged belong to this request */
     if (unlikely(ssd->tier)) {
@@ -1847,7 +1856,11 @@ uint64_t ssd_read(struct ssd *ssd, NvmeRequest *req)
     int lost_die = ssd_parity_on(spp) ? -1 : ssd_offline_die(ssd);
     bool lost = false;
     bool failed;
-    FemuWaitParts best = { 0 };
+    FemuWaitParts best;
+
+    if (unlikely(ssd->wc_on)) {
+        memset(&best, 0, sizeof(best));
+    }
 
     /* the Read Recovery Level bounds host Read commands only */
     ssd->rber_failed = false;
@@ -2140,9 +2153,15 @@ uint64_t ssd_write(struct ssd *ssd, NvmeRequest *req)
     bool snap_all;
     uint8_t **txn_undo = NULL;
     uint8_t **txn_state = NULL;
-    FemuWaitParts best = { 0 };
-    FemuWaitParts buf = { 0 };
-    FemuWaitParts stall = { 0 };
+    FemuWaitParts best;
+    FemuWaitParts buf;
+    FemuWaitParts stall;
+
+    if (unlikely(ssd->wc_on)) {
+        memset(&best, 0, sizeof(best));
+        memset(&buf, 0, sizeof(buf));
+        memset(&stall, 0, sizeof(stall));
+    }
 
     ssd_lpn_range(ssd, req, req->slba, req->nlb, &start_lpn, &end_lpn);
     /*
@@ -2308,7 +2327,9 @@ uint64_t ssd_write(struct ssd *ssd, NvmeRequest *req)
             struct buffer_entry *held;
 
             curlat = ssd_gc_until_clear(ssd);
-            stall.ns[FEMU_WAIT_GC] = curlat;
+            if (unlikely(ssd->wc_on)) {
+                stall.ns[FEMU_WAIT_GC] = curlat;
+            }
             wc_max(ssd, &maxlat, &best, curlat, &stall);
 
             if (stream >= 0) {

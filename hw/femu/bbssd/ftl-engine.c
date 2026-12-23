@@ -1084,6 +1084,9 @@ FemuBlockEngine *ftl_engine_create(const FemuBlockConfig *cfg, char **err_out)
     spp->enable_gc_delay = c->enable_gc_delay;
     spp->gc_erase_order = c->gc_erase_order;
 
+    spp->pg_bytes = (uint64_t)spp->secsz * spp->secs_per_pg;
+    spp->pg_shift = (spp->pg_bytes && !(spp->pg_bytes & (spp->pg_bytes - 1))) ?
+                    (uint8_t)__builtin_ctzll(spp->pg_bytes) : 0;
     spp->secs_per_blk = spp->secs_per_pg * spp->pgs_per_blk;
     spp->secs_per_pl = (int64_t)spp->secs_per_blk * spp->blks_per_pl;
     spp->secs_per_lun = spp->secs_per_pl * spp->pls_per_lun;

@@ -11,11 +11,12 @@ measured peak random-read throughput:
 
 | Configuration | 512 B | 4 KiB |
 |---|---|---|
-| **Single VM, dual-vNUMA SPDK `bdevperf`** (4 ctrls, 96 reactors + 32 pollers, `mitigations=off`) | **235.33M IOPS** | 42.54M (174.2 GB/s) |
-| **Single VM, dual-vNUMA SPDK `bdevperf`** (2 ctrls, 64 reactors + 32 dedicated pollers, `mitigations=off`) | **181.12M IOPS** *(91.32M/ctrl)* | **43.09M (176.5 GB/s)** *(~353 GB/s raw R+W DRAM)* |
-| **Single VM, dual-vNUMA kernel `io_uring_cmd`** (2 ctrls, 112 vCPUs + 16 pollers, true interrupts, `mitigations=off`) | **114.70M IOPS** (47.5 us / p99 87.6 us; *111.83M @ p99 63.7 us w/ `poll_queues`*) | 41.48M (169.9 GB/s) |
+| **Single VM, dual-vNUMA SPDK `bdevperf` / `spdk_nvme_perf`** (4 ctrls, 96 reactors + 32 pollers, `io_numa_node=0/1`, `mitigations=off`) | **240.35M IOPS** (`bdevperf`) | **61.08M (250.2 GB/s)** read / **30.59M (125.3 GB/s)** write (`spdk_nvme_perf`; `43.12M / 176.6 GB/s` `bdevperf`) |
+| **Single VM, dual-vNUMA SPDK `bdevperf`** (2 ctrls, 64 reactors + 32 dedicated pollers, `mitigations=off`) | **181.12M IOPS** *(91.32M/ctrl)* | 43.09M (176.5 GB/s) |
+| **Single VM, dual-vNUMA kernel `io_uring_cmd`** (2 ctrls, 112 vCPUs + 16 pollers, true interrupts, `mitigations=off`) | **115.05M IOPS** (47.4 us / p99 85.5 us; *111.83M @ p99 63.7 us w/ `poll_queues`*) | 41.48M (169.9 GB/s) |
 | **Single VM, dual-vNUMA kernel `io_uring_cmd`** (2 ctrls, 64 vCPUs + 32 dedicated pollers, true interrupts, `mitigations=off`) | 70.42M IOPS (44.1 us / p99 69.1 us) | **68.06M (278.8 GB/s)** (45.7 us / p99 72.2 us) |
-| **Single VM, dual-vNUMA full BBSSD FTL** (1,024-LUN ZNAND 3/20 us, 16 ns, 2 ctrls × 8 ns, 64 vCPUs + 22 pollers + 16 FTL workers, `io_uring_cmd`) | **63.20M IOPS** (49.4 us / p99 79.4 us) | **46.66M (191.1 GB/s)** read / **22.01M (90.1 GB/s)** write |
+| **Single VM, dual-vNUMA full BBSSD FTL, SPDK `spdk_nvme_perf`** (2,048-LUN ZNAND 3/20 us, 4 ctrls × 8 ns, 32 reactors + 32 dedicated pollers + 32 FTL workers, `io_numa_node=0/1`, `mitigations=off`) | **131.18M IOPS** *(120.28M on 1,024-LUN 2-ctrl)* | **61.52M (252.0 GB/s)** read / **31.89M (130.6 GB/s)** write |
+| **Single VM, dual-vNUMA full BBSSD FTL, kernel `io_uring_cmd`** (1,024-LUN ZNAND 3/20 us, 2 ctrls × 8 ns, 64 vCPUs + 22 pollers + 16 FTL workers, `mitigations=off`) | **64.32M IOPS** (48.4 us / p99 80.4 us) | **49.92M (204.5 GB/s)** read / **22.73M (93.1 GB/s)** write |
 | **Single VM, single-vNUMA kernel `io_uring_cmd`** (104 vCPUs + 18 pollers, true interrupts) | **103.74M IOPS** *(105.33M w/ `mitigations=off`)* | 36.35M (148.9 GB/s) |
 | **Single VM, single-vNUMA kernel `io_uring_cmd`** (60 vCPUs + 30 pollers, true interrupts) | 63.50M IOPS (45.9 us) | **60.48M (247.7 GB/s)** (49.9 us) |
 | **Single VM, single-vNUMA full BBSSD FTL** (512-LUN ZNAND 3/20 us, 16 ns, 8 FTL workers, 24 pollers, 48 vCPUs, `io_uring_cmd`) | **43.88M IOPS** | **28.88M (118.3 GB/s)** |
@@ -26,7 +27,7 @@ measured peak random-read throughput:
 
 All write/verify runs pass (`crc32c`, 0 miscompares). 4 KiB throughput is
 bounded by host DDR5 memory copy bandwidth (~218–232 GB/s cross-socket,
-~308–333 GB/s local-NUMA across two sockets).
+~250–333 GB/s local-NUMA across two sockets).
 
 ## What's included
 
@@ -36,12 +37,12 @@ no effect on bbssd/zns/ocssd/csd.
 
 | Area | Change |
 |---|---|
-| Shadow doorbell | Publish the dbbuf eventidx one slot behind the ring position so the guest actually suppresses its SQ-tail / CQ-head doorbell MMIO (each a VM-exit), including for polling CQs (`cq->irq_enabled == false`, e.g., SPDK under `vfio-pci` without MSI-X, which otherwise took 1.04M/s BQL-serialized MMIO exits and capped 4-controller single-VM SPDK at 51.7M instead of 235.33M IOPS), and cache `last_eventidx` per queue so idle/unchanged sweeps avoid touching the guest cache line. |
+| Shadow doorbell | Publish the dbbuf eventidx one slot behind the ring position so the guest actually suppresses its SQ-tail / CQ-head doorbell MMIO (each a VM-exit), including for polling CQs (`cq->irq_enabled == false`, e.g., SPDK under `vfio-pci` without MSI-X, which otherwise took 1.04M/s BQL-serialized MMIO exits and capped 4-controller single-VM SPDK at 51.7M instead of 240.35M IOPS), and cache `last_eventidx` per queue so idle/unchanged sweeps avoid touching the guest cache line. |
 | Scaling | Shard the per-I/O accounting into cacheline-isolated per-poller counters (removes a shared-line ping-pong across pollers/sockets). |
 | Scaling | Decouple poller threads from queues: `poller_ratio` lets M pollers each sweep a round-robin shard of N≥M queues (default 1 = one poller per queue). |
 | NoSSD fast path | Complete zero-latency NoSSD I/O inline in the SQ sweep (`hiops_inline`, default on) via `nvme_nossd_inline_burst()`: batch SQ head, CQ tail/phase, poller counters, and interrupt-coalescing updates across each burst without per-I/O `NvmeRequest` allocation or CQ head polling, pipeline 4-way cross-I/O prefetches for <= 512 B reads (-42% L1D load misses), and skip `nvme_process_cq_cpl()` when no ring/heap/backlog/IC work is pending. |
-| Direct DMA copy & Intel DSA | Cache guest-RAM GPA-to-HVA sections at dataplane start (`hiops_rawmap`, default on) for direct 1-or-2 PRP copies in both NoSSD and BBSSD. Optional `hiops_dsa=on` (with `dsa_min_copy` and `FEMU_DSA_RATIO` hybrid CPU+DSA split, configured via `scripts/dsa-setup.sh` or `FEMU_DSA_PCI`) offloads qualifying BBSSD reads asynchronously to Intel DSA during the FTL+NAND latency window, falling back cleanly to CPU copy when unavailable. |
-| BBSSD ring & FTL scaling | Lock-free per-domain `to_ftl_w[slot]` rings (`ftl_workers`), burst BBSSD SQ submission (`nvme_bbssd_submit_burst()`), 2-cache-line `NvmeRequest` packing + 4-ahead completion prefetching + LIFO `sq->req_list` recycling, lazy `cq->head` caching in `nvme_cq_full()`, direct register stores in `nvme_write_cqe()`, coalesced same-poller FTL->poller returns (`femu_ftl_run_domain_batch`), inline `femu_ring_count()`/`enqueue()`/`dequeue()`, and an already-due completion fast path bypassing `pqueue` for ultra-low-latency NAND. |
+| Direct DMA copy & Intel DSA | Cache guest-RAM GPA-to-HVA sections at dataplane start (`hiops_rawmap`, default on; out-of-line `hiops_gpa_hva_from1()` fallback for multi-vNUMA sections) for direct 1-or-2 PRP copies in both NoSSD and BBSSD. Optional `hiops_dsa=on` (with `dsa_min_copy` and `FEMU_DSA_RATIO` hybrid CPU+DSA split, configured via `scripts/dsa-setup.sh` or `FEMU_DSA_PCI`) offloads qualifying BBSSD reads asynchronously to Intel DSA during the FTL+NAND latency window, falling back cleanly to CPU copy when unavailable. |
+| BBSSD ring & FTL scaling | Lock-free per-domain `to_ftl_w[slot]` rings (`ftl_workers`), burst BBSSD SQ submission (`nvme_bbssd_submit_burst()`) with 4-way <= 512 B read prefetch tiling and per-domain multi-bucket SQ coalescing, 2-cache-line `NvmeRequest` packing + 4-ahead FTL/completion prefetching + LIFO `sq->req_list` recycling, per-poller multi-bucket return coalescing (`femu_ftl_run_domain_batch`), power-of-two `pg_shift` LPN/partial-page bit-shift math, skipped `FemuWaitParts` stack zeroing when `io_causes` is off, lazy `cq->head` caching in `nvme_cq_full()`, direct register stores in `nvme_write_cqe()`, hoisted `fast_cpl` + coalesced IC vector locking (`nvme_ic_flush_run`) in `nvme_process_cq_cpl()`, and inline `femu_ring_count()`/`enqueue()`/`dequeue()`. |
 | Poller quiesce | Amortize the poller quiesce handshake in busy-poll mode, removing two per-sweep full memory barriers (`smp_mb()`) from every mode's poller loop. |
 | Backend TLB | Prefer explicit 2 MiB hugetlb backing (falling back to anonymous heap + `MADV_HUGEPAGE`) for the internal DRAM backend. |
 | Block data mapping | NoSSD, BBSSD and ZNS use stack storage for direct PRP pairs without a CMB and for single data-block SGLs. |

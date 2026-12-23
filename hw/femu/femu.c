@@ -4392,31 +4392,44 @@ static void femu_domain_resume_others(FemuCtrl *n)
 }
 
 /*
- * Execute a batch of domain-partitioned requests and coalesce consecutive
- * returns destined for the same poller into one ring enqueue.
+ * Execute a batch of domain-partitioned requests and bucket returns per poller
+ * so each destination poller ring takes at most one MP enqueue per batch.
  */
+#define FEMU_FTL_RET_POLLERS_MAX 32
+
 static void femu_ftl_run_domain_batch(FemuCtrl *n, void **batch,
                                       unsigned count)
 {
-    unsigned run_start = 0;
-    int run_poller = -1;
+    void *p_reqs[FEMU_FTL_RET_POLLERS_MAX + 1][FEMU_FTL_DOMAIN_BURST];
+    uint8_t p_cnt[FEMU_FTL_RET_POLLERS_MAX + 1] = { 0 };
+    uint8_t active_p[FEMU_FTL_RET_POLLERS_MAX];
+    unsigned n_active = 0;
 
     for (unsigned j = 0; j < count; j++) {
         NvmeRequest *req = batch[j];
-        int p = req->poller_idx;
+        int p;
 
+        if (j + 3 < count) {
+            const char *pf = (const char *)batch[j + 3];
+
+            __builtin_prefetch(pf, 1, 3);
+            __builtin_prefetch(pf + 128, 0, 3);
+        }
+        p = req->poller_idx;
         femu_ftl_execute(n, p, req, false);
-        if (run_poller < 0) {
-            run_poller = p;
-            run_start = j;
-        } else if (p != run_poller) {
-            femu_ftl_return(n, run_poller, &batch[run_start], j - run_start);
-            run_poller = p;
-            run_start = j;
+        if (likely(p > 0 && p <= FEMU_FTL_RET_POLLERS_MAX)) {
+            if (!p_cnt[p]) {
+                active_p[n_active++] = (uint8_t)p;
+            }
+            p_reqs[p][p_cnt[p]++] = req;
+        } else {
+            femu_ftl_return(n, p, (void **)&req, 1);
         }
     }
-    if (run_poller >= 0 && run_start < count) {
-        femu_ftl_return(n, run_poller, &batch[run_start], count - run_start);
+    for (unsigned k = 0; k < n_active; k++) {
+        int p = active_p[k];
+
+        femu_ftl_return(n, p, p_reqs[p], p_cnt[p]);
     }
 }
 

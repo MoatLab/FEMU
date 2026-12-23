@@ -1400,6 +1400,9 @@ uint64_t ssd_retired_lines(struct ssd *ssd)
 /* Bytes in one NAND page, for counters the host wants in bytes. */
 uint32_t ssd_page_size(struct ssd *ssd)
 {
+    if (likely(ssd->sp.pg_bytes)) {
+        return (uint32_t)ssd->sp.pg_bytes;
+    }
     return (uint32_t)ssd->sp.secs_per_pg * (uint32_t)ssd->sp.secsz;
 }
 

@@ -310,6 +310,8 @@ struct ssdparams {
     bool enable_gc_delay;
 
     /* below are all calculated values */
+    uint64_t pg_bytes; /* bytes per NAND page (secsz * secs_per_pg) */
+    uint8_t pg_shift;  /* log2(pg_bytes) when power of two, else 0 */
     int secs_per_blk; /* # of sectors per block */
     /* device-wide counts are 64-bit: a device can pass 2^31 pages */
     int64_t secs_per_pl;  /* # of sectors per plane */

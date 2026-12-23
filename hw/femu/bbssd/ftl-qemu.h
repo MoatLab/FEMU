@@ -117,7 +117,8 @@ static inline NvmeNamespace *ssd_lpn_ns(struct ssd *ssd, uint64_t lpn)
         }
     }
     ns = &n->namespaces[lo];
-    at = lpn * ssd->sp.secsz * ssd->sp.secs_per_pg;
+    at = lpn * (ssd->sp.pg_bytes ? ssd->sp.pg_bytes :
+                (uint64_t)ssd->sp.secsz * ssd->sp.secs_per_pg);
     base = ssd_ns_byte_base(ssd, ns);
     if (ns->allocated && ns->ssd == ssd && at >= base &&
         at - base < ns->size) {
@@ -138,23 +139,37 @@ static inline void ssd_lpn_range(struct ssd *ssd, NvmeRequest *req,
                                  uint64_t slba, uint64_t nlb,
                                  uint64_t *start_lpn, uint64_t *end_lpn)
 {
-    uint64_t pg = (uint64_t)ssd->sp.secsz * ssd->sp.secs_per_pg;
     uint8_t lbads = req->ns ? req->ns->lbaf.lbads : BDRV_SECTOR_BITS;
     uint64_t off = ssd_lba_byte_offset(ssd, req, slba);
+    uint64_t last = off + (nlb << lbads) - 1;
+    uint8_t sh = ssd->sp.pg_shift;
 
-    *start_lpn = off / pg;
-    *end_lpn = (off + (nlb << lbads) - 1) / pg;
+    if (likely(sh)) {
+        *start_lpn = off >> sh;
+        *end_lpn = last >> sh;
+        return;
+    }
+    {
+        uint64_t pg = ssd->sp.pg_bytes ? ssd->sp.pg_bytes :
+                      (uint64_t)ssd->sp.secsz * ssd->sp.secs_per_pg;
+
+        *start_lpn = off / pg;
+        *end_lpn = last / pg;
+    }
 }
 
 static inline bool ssd_lpn_range_full(struct ssd *ssd, NvmeRequest *req,
                                       uint64_t slba, uint64_t nlb,
                                       uint64_t *start_lpn, uint64_t *end_lpn)
 {
-    uint64_t pg = (uint64_t)ssd->sp.secsz * ssd->sp.secs_per_pg;
+    uint64_t pg = ssd->sp.pg_bytes ? ssd->sp.pg_bytes :
+                  (uint64_t)ssd->sp.secsz * ssd->sp.secs_per_pg;
     uint8_t lbads = req->ns ? req->ns->lbaf.lbads : BDRV_SECTOR_BITS;
     uint64_t off = ssd_lba_byte_offset(ssd, req, slba);
-    uint64_t first = DIV_ROUND_UP(off, pg);
-    uint64_t past = (off + (nlb << lbads)) / pg;
+    uint8_t sh = ssd->sp.pg_shift;
+    uint64_t first = sh ? ((off + pg - 1) >> sh) : DIV_ROUND_UP(off, pg);
+    uint64_t past = sh ? ((off + (nlb << lbads)) >> sh) :
+                    ((off + (nlb << lbads)) / pg);
 
     if (past <= first) {
         return false;
@@ -167,22 +182,42 @@ static inline bool ssd_lpn_range_full(struct ssd *ssd, NvmeRequest *req,
 static inline void ssd_count_partial_pages(struct ssd *ssd, NvmeRequest *req,
                                            uint64_t slba, uint64_t nlb)
 {
-    uint64_t pg = (uint64_t)ssd->sp.secsz * ssd->sp.secs_per_pg;
     uint8_t lbads = req->ns ? req->ns->lbaf.lbads : BDRV_SECTOR_BITS;
     uint64_t start = ssd_lba_byte_offset(ssd, req, slba);
     uint64_t end = start + (nlb << lbads);
+    uint8_t sh = ssd->sp.pg_shift;
 
     if (!nlb) {
         return;
     }
-    if (start % pg && ssd->unaligned_writes != UINT64_MAX) {
-        qatomic_set(&ssd->unaligned_writes, ssd->unaligned_writes + 1);
-    }
-    if (start / pg == (end - 1) / pg) {
-        ssd->partial_page_writes += start % pg || end % pg;
+    if (likely(sh)) {
+        uint64_t mask = ssd->sp.pg_bytes - 1;
+        uint64_t s_rem = start & mask;
+        uint64_t e_rem = end & mask;
+
+        if (s_rem && ssd->unaligned_writes != UINT64_MAX) {
+            qatomic_set(&ssd->unaligned_writes, ssd->unaligned_writes + 1);
+        }
+        if ((start >> sh) == ((end - 1) >> sh)) {
+            ssd->partial_page_writes += (s_rem || e_rem);
+            return;
+        }
+        ssd->partial_page_writes += (s_rem != 0) + (e_rem != 0);
         return;
     }
-    ssd->partial_page_writes += (start % pg != 0) + (end % pg != 0);
+    {
+        uint64_t pg = ssd->sp.pg_bytes ? ssd->sp.pg_bytes :
+                      (uint64_t)ssd->sp.secsz * ssd->sp.secs_per_pg;
+
+        if (start % pg && ssd->unaligned_writes != UINT64_MAX) {
+            qatomic_set(&ssd->unaligned_writes, ssd->unaligned_writes + 1);
+        }
+        if (start / pg == (end - 1) / pg) {
+            ssd->partial_page_writes += start % pg || end % pg;
+            return;
+        }
+        ssd->partial_page_writes += (start % pg != 0) + (end % pg != 0);
+    }
 }
 
 uint64_t ssd_read(struct ssd *ssd, NvmeRequest *req);
