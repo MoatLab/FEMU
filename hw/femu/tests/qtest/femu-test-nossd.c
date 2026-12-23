@@ -13111,11 +13111,10 @@ static uint16_t femu_dpt_qio(FemuDpt *t, FemuQueue *q, NvmeCmd *cmd,
 
 /*
  * FEMU polls the queues, so its SQ EventIdx is one behind the tail and the
- * host never has to write the register; each sweep publishes it. With no
- * MSI or MSI-X, as here, the CQ EventIdx is the head that the controller
- * sampled after posting the last entry. The host may already have
- * advanced the shadow head by then. With one outstanding command the
- * controller can observe only the previous head or the current one.
+ * host never has to write the register; each sweep publishes it. For a
+ * polling CQ (irq_enabled == false), CQ EventIdx is likewise one behind the
+ * head that the controller sampled after posting the last entry (which may
+ * be the previous head or the newly advanced shadow head).
  */
 static void femu_dpt_ei_is(FemuDpt *t, FemuDptEi *e, FemuQueue *q)
 {
@@ -13123,13 +13122,15 @@ static void femu_dpt_ei_is(FemuDpt *t, FemuDptEi *e, FemuQueue *q)
     uint64_t cq_ei = e->eis + femu_cq_doorbell(&t->a, q->qid) - 0x1000;
     uint32_t want_sq = (q->sq_tail + FEMU_QSIZE - 1) % FEMU_QSIZE;
     uint32_t want_cq = (q->cq_head + FEMU_QSIZE - 1) % FEMU_QSIZE;
+    uint32_t prev_cq = (q->cq_head + FEMU_QSIZE - 2) % FEMU_QSIZE;
     int waited = 0;
 
     for (;;) {
         uint32_t sq = qtest_readl(t->qts, sq_ei);
         uint32_t cq = qtest_readl(t->qts, cq_ei);
 
-        if (sq == want_sq && (cq == want_cq || cq == q->cq_head)) {
+        if (sq == want_sq &&
+            (cq == want_cq || cq == prev_cq || cq == q->cq_head)) {
             return;
         }
         g_assert_cmpint(waited, <, FEMU_POLL_LIMIT_MS);

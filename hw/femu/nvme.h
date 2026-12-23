@@ -2134,9 +2134,48 @@ typedef struct NvmeZoneChanges {
 } NvmeZoneChanges;
 
 typedef struct NvmeRequest {
+    /*
+     * Cache line 0 (64 B): hot submission, FTL timing, and CQE fields
+     * shared between the poller and FTL worker threads on every I/O.
+     */
     struct NvmeSQueue       *sq;
-    struct NvmeCQueue       *cq;
     struct NvmeNamespace    *ns;
+    uint64_t                slba;
+    int64_t                 stime;
+    int64_t                 expire_time;
+    int64_t                 reqlat;
+    NvmeCqe                 cqe;
+    /*
+     * Cache line 1 (64 B): hot command flags, poller free-list / pqueue
+     * linkage, and timestamps.
+     */
+    uint32_t                nlb;
+    uint16_t                status;
+    uint16_t                is_write;
+    uint16_t                ctrl;
+    uint16_t                poller_idx; /* poller that submitted this request */
+    uint8_t                 cmd_opcode;
+    /* a Write Zeroes that only deallocates programs no data */
+    bool                    wz_deac;
+    /* a Cancel found it before its FTL step (cancel=on, femu-cancel.c) */
+    bool                    cancel;
+    bool                    dsa_pending; /* async Intel DSA copy in flight */
+    QTAILQ_ENTRY(NvmeRequest) entry;
+    /* position in the priority queue for delay emulation */
+    size_t                  pos;
+    /* the submit time; stime moves past it when a write books the link */
+    int64_t                 t_submit;
+    /* when the CQE was written: one sample for every latency it feeds */
+    int64_t                 t_cqe;
+    /*
+     * Bytes this command really moved, for the modes whose transfer size is not
+     * a block count. Zero everywhere else; the block arithmetic applies there.
+     */
+    uint64_t                xfer_bytes;
+    /* Cache line 2 (64 B): 64-byte NVMe command copy. */
+    NvmeCmd                 cmd;
+
+    struct NvmeCQueue       *cq;
     uint8_t                 *write_data; /* power-loss model, FTL owned */
     /*
      * fused_cw: a Compare carries the Write of its pair here until the pair
@@ -2153,36 +2192,13 @@ typedef struct NvmeRequest {
     uint16_t                fused_eloc;
     /* the bytes of the pair, fixed at staging */
     uint32_t                fused_bytes;
-    uint16_t                status;
-    uint64_t                slba;
-    uint16_t                is_write;
-    uint32_t                nlb;
-    /* a Write Zeroes that only deallocates programs no data */
-    bool                    wz_deac;
-    /* a Cancel found it before its FTL step (cancel=on, femu-cancel.c) */
-    bool                    cancel;
-    /*
-     * Bytes this command really moved, for the modes whose transfer size is not
-     * a block count. Zero everywhere else; the block arithmetic applies there.
-     */
-    uint64_t                xfer_bytes;
-    uint16_t                ctrl;
     uint64_t                meta_size;
     uint64_t                mptr;
     void                    *meta_buf;
     uint64_t                oc12_slba;
     uint64_t                *oc12_ppa_list;
-    NvmeCmd                 cmd;
-    NvmeCqe                 cqe;
-    uint8_t                 cmd_opcode;
     QEMUSGList              qsg;
     QEMUIOVector            iov;
-    QTAILQ_ENTRY(NvmeRequest)entry;
-    int64_t                 stime;
-    /* the submit time; stime moves past it when a write books the link */
-    int64_t                 t_submit;
-    /* when the CQE was written: one sample for every latency it feeds */
-    int64_t                 t_cqe;
     int64_t                 wake_ns;    /* PS3 exit latency first */
     /* the write paid its host-link transfer before the media */
     bool                    link_early;
@@ -2200,15 +2216,10 @@ typedef struct NvmeRequest {
     FemuIssue               issue;
     FemuWaitParts           wait;
     bool                    wait_covered;
-    int64_t                 reqlat;
     int64_t                 gcrt;
-    int64_t                 expire_time;
 
     /* ZNS */
     void                    *opaque;
-
-    /* position in the priority queue for delay emulation */
-    size_t                  pos;
 
     /*
      * The invalidation batch a linked CXL medium must apply before this
@@ -2303,8 +2314,6 @@ typedef struct NvmeRequest {
     uint16_t        fs_line;
     uint64_t        fs_match;
     uint64_t        fs_cause;
-    uint16_t        poller_idx; /* poller that submitted this request */
-    bool            dsa_pending; /* async Intel DSA copy still in flight */
 } NvmeRequest;
 
 /*

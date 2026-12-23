@@ -758,27 +758,36 @@ void nvme_timestamp_set(FemuCtrl *n, uint64_t value, uint8_t origin)
 void nvme_write_cqe(FemuCtrl *n, NvmeCQueue *cq, const NvmeCqe *cqe)
 {
     const size_t body = offsetof(NvmeCqe, cid);     /* dwords 0 to 2 */
-    uint32_t dw3;
+    uint16_t status_le = le16_to_cpu(cqe->status);
+    uint32_t dw3 = (uint32_t)cqe->cid | ((uint32_t)cqe->status << 16);
     hwaddr addr;
-
-    memcpy(&dw3, &cqe->cid, sizeof(dw3));
 
     /*
      * Every completion is written here, so this is where a media error is
      * seen for the Persistent Event log: Status Code Type 2, other than 86h
      * (Access Denied) and 87h (Deallocated or Unwritten Logical Block).
      */
-    if (unlikely(((le16_to_cpu(cqe->status) >> 9) & 0x7) == 0x2)) {
-        uint8_t sc = (le16_to_cpu(cqe->status) >> 1) & 0xff;
+    if (unlikely(((status_le >> 9) & 0x7) == 0x2)) {
+        uint8_t sc = (status_le >> 1) & 0xff;
 
         if (sc != 0x86 && sc != 0x87) {
             femu_pel_media_error(n, cqe);
         }
     }
 
-    if (cq->phys_contig && cq->dma_addr_hva) {
+    if (likely(cq->phys_contig && cq->dma_addr_hva)) {
         uint8_t *slot = (uint8_t *)cq->dma_addr_hva + cq->tail * n->cqe_size;
 
+        if (likely(n->cqe_size == sizeof(NvmeCqe))) {
+            NvmeCqe *dst = (NvmeCqe *)slot;
+
+            dst->res64 = cqe->res64;
+            dst->sq_head = cqe->sq_head;
+            dst->sq_id = cqe->sq_id;
+            smp_wmb();      /* dwords 0-2 visible before the phase flips */
+            qatomic_set((uint32_t *)&dst->cid, dw3);
+            return;
+        }
         memcpy(slot, cqe, body);
         smp_wmb();      /* dwords 0-2 visible before the phase flips */
         qatomic_set((uint32_t *)(slot + body), dw3);
@@ -909,13 +918,27 @@ bool nvme_cq_may_be_full(NvmeCQueue *cq)
 
 uint8_t nvme_cq_full(NvmeCQueue *cq)
 {
-    uint32_t head = nvme_cq_read_head(cq);
+    uint32_t next = nvme_ring_next(cq->tail, cq->size);
+    uint32_t head;
+
+    /*
+     * Guest CQ head advances monotonically mod cq->size. If the cached head
+     * already leaves room, skip reading the cross-core shadow doorbell line.
+     */
+    if (likely(cq->cqid && !cq->ctrl->migratable &&
+               (cq->db_addr_hva || cq->db_addr))) {
+        head = qatomic_read(&cq->head);
+        if (likely(next != head)) {
+            return 0;
+        }
+    }
+    head = nvme_cq_read_head(cq);
 
     /* Only the serialized producer caches shadow updates. */
     if (cq->db_addr || cq->db_addr_hva) {
         qatomic_set(&cq->head, head);
     }
-    return nvme_ring_next(cq->tail, cq->size) == head;
+    return next == head;
 }
 
 uint64_t *nvme_setup_discontig(FemuCtrl *n, uint64_t prp_addr, uint16_t

@@ -672,7 +672,7 @@ static bool nvme_post_backlog(FemuCtrl *n, int index_poller,
                 femu_io_now(n) - req->expire_time >= 20000) {
                 n->poller_ctr[index_poller].nr_tt_late_ios++;
             }
-            QTAILQ_INSERT_TAIL(&req->sq->req_list, req, entry);
+            QTAILQ_INSERT_HEAD(&req->sq->req_list, req, entry);
             if (!notified) {
                 nvme_batch_add(batch, cq);
                 posted = notified = true;
@@ -1119,7 +1119,7 @@ static inline void nvme_req_handoff(FemuCtrl *n, NvmeSQueue *sq,
             *did_isr = true;
             nvme_account_post(n, index_poller, req);
         }
-        QTAILQ_INSERT_TAIL(&sq->req_list, req, entry);
+        QTAILQ_INSERT_HEAD(&sq->req_list, req, entry);
     } else if (req->defer) {
         req->defer(n, req, index_poller);
     } else {
@@ -1475,9 +1475,9 @@ static inline void nvme_fast_rd_flush(NvmeFastRd *tile, uint32_t *nt_p,
     *nt_p = 0;
 }
 
-static uint32_t nvme_nossd_inline_burst(FemuCtrl *n, NvmeSQueue *sq,
-                                        NvmeCQueue *cq, int index_poller,
-                                        uint32_t burst)
+static inline uint32_t
+nvme_nossd_inline_burst(FemuCtrl *n, NvmeSQueue *sq, NvmeCQueue *cq,
+                        int index_poller, uint32_t burst)
 {
     const NvmeCmd *sqes = (const NvmeCmd *)sq->dma_addr_hva;
     NvmeCqe *cqes = (NvmeCqe *)cq->dma_addr_hva;
@@ -1694,6 +1694,208 @@ static uint32_t nvme_nossd_inline_burst(FemuCtrl *n, NvmeSQueue *sq,
     return done;
 }
 
+static uint32_t __attribute__((noinline))
+nvme_bbssd_submit_burst(FemuCtrl *n, NvmeSQueue *sq, int index_poller,
+                        uint32_t burst, int64_t sweep_now, NvmeFtlBatch *fb)
+{
+    const NvmeCmd *sqes = (const NvmeCmd *)sq->dma_addr_hva;
+    uint32_t sq_head = sq->head;
+    uint32_t sq_tail = qatomic_read(&sq->tail);
+    uint32_t sq_size = sq->size;
+    uint32_t sq_avail = sq_tail >= sq_head ? sq_tail - sq_head :
+                        sq_size - sq_head + sq_tail;
+    uint32_t limit = MIN(burst, sq_avail);
+    uint32_t cached_nsid = 0;
+    NvmeNamespace *cached_ns = NULL;
+    uint64_t cached_nsze = 0;
+    uint64_t cached_be_off = 0;
+    uint8_t cached_shift = 0;
+    bool cached_rd_ok = false;
+    struct rte_ring *cached_ring = NULL;
+    unsigned cached_slot = 0;
+    bool cached_is_domain = false;
+    uint64_t page_mask = n->page_size - 1;
+    uint64_t mbe_size = (uint64_t)n->mbe->size;
+    uint8_t *mbe_base = (uint8_t *)n->mbe->logical_space;
+    const struct HiopsRamEnt ram0 = n->hiops_ram[0];
+    unsigned mdts_shift = 12 + NVME_CAP_MPSMIN(n->bar.cap) + n->mdts;
+    uint64_t mdts_max = (n->mdts && mdts_shift < 64) ?
+                        (UINT64_C(1) << mdts_shift) : UINT64_MAX;
+    uint64_t rd_cmds = 0, rd_bytes = 0;
+    uint64_t wr_cmds = 0, wr_bytes = 0;
+    uint32_t done = 0;
+
+    for (uint32_t i = 0; i < limit; i++) {
+        NvmeRequest *req = QTAILQ_FIRST(&sq->req_list);
+        const NvmeCmd *cmd;
+        const NvmeRwCmd *rw;
+        uint32_t next_head;
+        bool is_write;
+        uint32_t nsid, nlb, data_size;
+        uint16_t ctrl;
+        uint64_t slba, data_offset, prp1, prp2, off1, len0, rem;
+        uint8_t *h0, *h1, *mb;
+
+        if (unlikely(!req)) {
+            break;
+        }
+        cmd = &sqes[sq_head];
+        rw = (const NvmeRwCmd *)cmd;
+        next_head = sq_head + 1 == sq_size ? 0 : sq_head + 1;
+        __builtin_prefetch(&sqes[next_head], 0, 3);
+        if (QTAILQ_NEXT(req, entry)) {
+            __builtin_prefetch(QTAILQ_NEXT(req, entry), 1, 3);
+        }
+
+        is_write = (cmd->opcode == NVME_CMD_WRITE);
+        if ((cmd->opcode != NVME_CMD_READ && !is_write) || cmd->psdt) {
+            break;
+        }
+        nsid = le32_to_cpu(cmd->nsid);
+        if (unlikely(nsid != cached_nsid)) {
+            NvmeNamespace *ns = nvme_ns(n, nsid);
+            uint8_t lba_idx;
+
+            if (!ns || !NS_BBSSD(ns) || ns->id_ns.nsze == 0) {
+                break;
+            }
+            lba_idx = NVME_ID_NS_FLBAS_INDEX(ns->id_ns.flbas);
+            if (ns->id_ns.lbaf[lba_idx].ms) {
+                break;
+            }
+            cached_nsid = nsid;
+            cached_ns = ns;
+            cached_shift = ns->id_ns.lbaf[lba_idx].lbads;
+            cached_nsze = le64_to_cpu(ns->id_ns.nsze);
+            cached_be_off = ns->backend_offset;
+            cached_rd_ok = !qatomic_read(&ns->lsi_nr_unc) &&
+                           !NVME_ERR_REC_DULBE(ns->err_rec);
+            if (n->n_ftl_workers > 1 && n->to_ftl_w) {
+                cached_slot = ns->id ? ((ns->id - 1) % n->n_ftl_workers) : 0;
+                cached_ring = n->to_ftl_w[cached_slot];
+                cached_is_domain = true;
+            } else {
+                cached_slot = 0;
+                cached_ring = n->to_ftl[index_poller];
+                cached_is_domain = false;
+            }
+        }
+        ctrl = le16_to_cpu(rw->control);
+        if (is_write) {
+            if (unlikely(ctrl >> 4)) {
+                break;
+            }
+        } else if (unlikely(!cached_rd_ok)) {
+            break;
+        }
+        nlb = le16_to_cpu(rw->nlb) + 1;
+        slba = le64_to_cpu(rw->slba);
+        data_size = nlb << cached_shift;
+        if (unlikely(slba > cached_nsze || nlb > cached_nsze - slba ||
+                     data_size > mdts_max)) {
+            break;
+        }
+        data_offset = cached_be_off + (slba << cached_shift);
+        if (unlikely(data_offset > mbe_size ||
+                     data_size > mbe_size - data_offset)) {
+            break;
+        }
+        prp1 = le64_to_cpu(cmd->dptr.prp1);
+        prp2 = le64_to_cpu(cmd->dptr.prp2);
+        off1 = prp1 & page_mask;
+        len0 = MIN((uint64_t)data_size, n->page_size - off1);
+        rem = data_size - len0;
+        if (unlikely(!prp1 || (prp1 & 0x3) || rem > n->page_size ||
+                     (rem && (!prp2 || (prp2 & page_mask))))) {
+            break;
+        }
+        if (likely(prp1 >= ram0.gpa_base && len0 <= ram0.size &&
+                   prp1 - ram0.gpa_base <= ram0.size - len0)) {
+            h0 = ram0.hva_base + (prp1 - ram0.gpa_base);
+        } else {
+            h0 = hiops_gpa_hva(n, prp1, len0);
+        }
+        if (!rem) {
+            h1 = (uint8_t *)1;
+        } else if (likely(prp2 >= ram0.gpa_base && rem <= ram0.size &&
+                          prp2 - ram0.gpa_base <= ram0.size - rem)) {
+            h1 = ram0.hva_base + (prp2 - ram0.gpa_base);
+        } else {
+            h1 = hiops_gpa_hva(n, prp2, rem);
+        }
+        if (unlikely(!h0 || !h1)) {
+            break;
+        }
+
+        mb = mbe_base + data_offset;
+        if (is_write) {
+            backend_mark_dirty(n->mbe, data_offset, data_size);
+            memcpy(mb, h0, len0);
+            if (rem) {
+                memcpy(mb + len0, h1, rem);
+            }
+            nvme_mark_written(cached_ns, slba, nlb);
+            wr_cmds++;
+            wr_bytes += data_size;
+        } else {
+            memcpy(h0, mb, len0);
+            if (rem) {
+                memcpy(h1, mb + len0, rem);
+            }
+            rd_cmds++;
+            rd_bytes += data_size;
+        }
+
+        QTAILQ_REMOVE(&sq->req_list, req, entry);
+        sq_head = next_head;
+        done++;
+
+        req->ns = cached_ns;
+        req->slba = slba;
+        req->stime = sweep_now;
+        req->expire_time = sweep_now;
+        req->reqlat = 0;
+        req->cqe.res64 = 0;
+        req->cqe.cid = cmd->cid;
+        req->nlb = nlb;
+        req->status = NVME_SUCCESS;
+        req->is_write = is_write;
+        req->ctrl = ctrl;
+        req->poller_idx = (uint16_t)index_poller;
+        req->cmd_opcode = cmd->opcode;
+        req->wz_deac = false;
+        req->cancel = false;
+        req->t_submit = sweep_now;
+        req->xfer_bytes = 0;
+        req->cmd.opcode = cmd->opcode;
+        req->cmd.cid = cmd->cid;
+        req->cmd.cdw12 = cmd->cdw12;
+        req->cmd.cdw13 = cmd->cdw13;
+
+        nvme_ftl_batch_push(n, fb, cached_ring, cached_slot,
+                            cached_is_domain, req, index_poller);
+    }
+
+    if (done) {
+        FemuPollerCtr *ctr = &n->poller_ctr[index_poller];
+
+        sq->head = sq_head;
+        if (rd_cmds) {
+            qatomic_set(&ctr->nr_host_rd_cmds,
+                        ctr->nr_host_rd_cmds + rd_cmds);
+            qatomic_set(&ctr->nr_host_rd_bytes,
+                        ctr->nr_host_rd_bytes + rd_bytes);
+        }
+        if (wr_cmds) {
+            qatomic_set(&ctr->nr_host_wr_cmds,
+                        ctr->nr_host_wr_cmds + wr_cmds);
+            qatomic_set(&ctr->nr_host_wr_bytes,
+                        ctr->nr_host_wr_bytes + wr_bytes);
+        }
+    }
+    return done;
+}
+
 static uint32_t nvme_process_sq_io(NvmeSQueue *sq, int index_poller,
                                    uint32_t burst, bool *admit_wait)
 {
@@ -1770,6 +1972,21 @@ static uint32_t nvme_process_sq_io(NvmeSQueue *sq, int index_poller,
                 }
             }
         }
+    } else if (BBSSD(n) && batch_clock && n->hiops_nram && !n->hiops_dsa &&
+               !n->pcie_enabled && !n->fw_enabled && !n->dram_mbps &&
+               !n->crypto_mbps && !n->power_loss && !n->fused_cw &&
+               !n->eol_admit && !n->reservations && !n->opal && !n->kpio &&
+               !n->cancel && !n->ns_wp && !n->power_states && !n->subsys &&
+               !n->cxl_dev && !n->meta && !n->print_log && !n->persist_file &&
+               !n->sriov_max_vfs && !n->sriov_is_vf && !n->ocp && !n->fsched &&
+               !n->sdc && !n->io_causes && !n->streams && !n->plp &&
+               !n->err_read_unc_ppm && !n->err_write_fail_ppm &&
+               !nvme_ns_shared(n) &&
+               !qatomic_read(&n->iotrace_on) &&
+               !qatomic_read(&n->test_copy_hold) &&
+               !sq->nr_aborts && !left && sq->phys_contig) {
+        taken = nvme_bbssd_submit_burst(n, sq, index_poller, burst,
+                                        sweep_now, &ftl_batch);
     }
 
     /*
@@ -2311,6 +2528,12 @@ static bool nvme_process_cq_cpl(void *arg, int index_poller,
             next = 0;
         }
         req = returned[next++];
+        if (next + 3 < count) {
+            NvmeRequest *pf = returned[next + 3];
+
+            __builtin_prefetch(pf, 0, 3);
+            __builtin_prefetch((const char *)pf + 64, 0, 3);
+        }
         assert(req);
         if (n->stage_sets) {
             req->t_return = femu_io_now(n);
@@ -2418,14 +2641,14 @@ static bool nvme_process_cq_cpl(void *arg, int index_poller,
                     if (unlikely(req->wbf_tok)) {
                         femu_wbf_dropped(n, req);
                     }
-                    QTAILQ_INSERT_TAIL(&req->sq->req_list, req, entry);
+                    QTAILQ_INSERT_HEAD(&req->sq->req_list, req, entry);
                     continue;
                 }
                 if (!nvme_post_ready(n, index_poller, cq, req)) {
                     continue;
                 }
                 nvme_account_post(n, index_poller, req);
-                QTAILQ_INSERT_TAIL(&req->sq->req_list, req, entry);
+                QTAILQ_INSERT_HEAD(&req->sq->req_list, req, entry);
                 if (now - req->expire_time >= 20000) {
                     n->poller_ctr[index_poller].nr_tt_late_ios++;
                 }
@@ -2502,7 +2725,7 @@ static bool nvme_process_cq_cpl(void *arg, int index_poller,
             if (unlikely(req->wbf_tok)) {
                 femu_wbf_dropped(n, req);
             }
-            QTAILQ_INSERT_TAIL(&req->sq->req_list, req, entry);
+            QTAILQ_INSERT_HEAD(&req->sq->req_list, req, entry);
             continue;
         }
         if (!nvme_post_ready(n, index_poller, cq, req)) {
