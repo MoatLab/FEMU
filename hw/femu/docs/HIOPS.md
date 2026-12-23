@@ -11,13 +11,17 @@ measured peak random-read throughput:
 
 | Configuration | 512 B | 4 KiB |
 |---|---|---|
-| **Single VM, kernel `io_uring_cmd`** (104 vCPUs + 18 pollers, true interrupts) | **103.74M IOPS** (49.7 us) | 36.35M (148.9 GB/s) |
-| **Single VM, kernel `io_uring_cmd`** (60 vCPUs + 30 pollers, true interrupts) | 63.50M IOPS (45.9 us) | **60.48M (247.7 GB/s)** (49.9 us) |
-| **Single VM, SPDK `bdevperf`** (32 phys cores/socket) | **63.99M IOPS** | **56.57M (231.7 GB/s)** |
+| **Single VM, dual-vNUMA SPDK `bdevperf`** (4 ctrls, 96 reactors + 32 pollers, `mitigations=off`) | **235.33M IOPS** | 42.54M (174.2 GB/s) |
+| **Single VM, dual-vNUMA SPDK `bdevperf`** (2 ctrls, 64 reactors + 32 dedicated pollers, `mitigations=off`) | **181.12M IOPS** *(91.32M/ctrl)* | **43.09M (176.5 GB/s)** *(~353 GB/s raw R+W DRAM)* |
+| **Single VM, dual-vNUMA kernel `io_uring_cmd`** (2 ctrls, 112 vCPUs + 16 pollers, true interrupts, `mitigations=off`) | **114.70M IOPS** (47.5 us / p99 87.6 us) | 41.48M (169.9 GB/s) |
+| **Single VM, dual-vNUMA kernel `io_uring_cmd`** (2 ctrls, 64 vCPUs + 32 dedicated pollers, true interrupts, `mitigations=off`) | 69.40M IOPS (44.8 us / p99 70.1 us) | **68.06M (278.8 GB/s)** (45.7 us / p99 72.2 us) |
+| **Single VM, dual-vNUMA full BBSSD FTL** (1,024-LUN ZNAND 3/20 us, 16 ns, 2 ctrls × 8 ns, 64 vCPUs + 22 pollers + 16 FTL workers, `io_uring_cmd`) | **58.77M IOPS** (55.7 us) | **39.28M (160.9 GB/s)** read / **19.53M (80.0 GB/s)** write |
+| **Single VM, single-vNUMA kernel `io_uring_cmd`** (104 vCPUs + 18 pollers, true interrupts) | **103.74M IOPS** *(105.33M w/ `mitigations=off`)* | 36.35M (148.9 GB/s) |
+| **Single VM, single-vNUMA kernel `io_uring_cmd`** (60 vCPUs + 30 pollers, true interrupts) | 63.50M IOPS (45.9 us) | **60.48M (247.7 GB/s)** (49.9 us) |
+| **Single VM, single-vNUMA full BBSSD FTL** (512-LUN ZNAND 3/20 us, 16 ns, 8 FTL workers, 24 pollers, 48 vCPUs, `io_uring_cmd`) | **43.88M IOPS** | **28.88M (118.3 GB/s)** |
 | **2 VMs, local-NUMA kernel `io_uring_cmd`** (40 vCPUs + 20 pollers/socket) | 89.87M IOPS | **75.24M (308.2 GB/s)** |
 | **2 VMs, local-NUMA SPDK `bdevperf`** (32 reactors + 16 pollers/socket) | **141.88M IOPS** | **81.21M (332.6 GB/s)** |
 | **4 VMs, local-NUMA SPDK `bdevperf`** (96 reactors + 32 pollers total) | **237.60M IOPS** *(240.95M w/ `mitigations=off`)* | 43.41M (177.8 GB/s) |
-| **Single VM, full BBSSD FTL** (512-LUN ZNAND 3/20 us, 16 ns, 8 FTL workers, 24 pollers, 48 vCPUs, `io_uring_cmd`) | **43.88M IOPS** | **28.88M (118.3 GB/s)** |
 | **2 VMs, local-NUMA full BBSSD FTL** (1,024-LUN ZNAND 3/20 us, 32 vCPUs + 16 pollers + 8 FTL workers/socket, `io_uring_cmd`) | **60.71M IOPS** | **29.27M (119.9 GB/s)** (21.16M / 86.7 GB/s write) |
 
 All write/verify runs pass (`crc32c`, 0 miscompares). 4 KiB throughput is
@@ -32,7 +36,7 @@ no effect on bbssd/zns/ocssd/csd.
 
 | Area | Change |
 |---|---|
-| Shadow doorbell | Publish the dbbuf eventidx one slot behind the ring position so the guest actually suppresses its SQ-tail / CQ-head doorbell MMIO (each a VM-exit), and cache `last_eventidx` per queue so idle/unchanged sweeps avoid touching the guest cache line. |
+| Shadow doorbell | Publish the dbbuf eventidx one slot behind the ring position so the guest actually suppresses its SQ-tail / CQ-head doorbell MMIO (each a VM-exit), including for polling CQs (`cq->irq_enabled == false`, e.g., SPDK under `vfio-pci` without MSI-X, which otherwise took 1.04M/s BQL-serialized MMIO exits and capped 4-controller single-VM SPDK at 51.7M instead of 235.33M IOPS), and cache `last_eventidx` per queue so idle/unchanged sweeps avoid touching the guest cache line. |
 | Scaling | Shard the per-I/O accounting into cacheline-isolated per-poller counters (removes a shared-line ping-pong across pollers/sockets). |
 | Scaling | Decouple poller threads from queues: `poller_ratio` lets M pollers each sweep a round-robin shard of N≥M queues (default 1 = one poller per queue). |
 | NoSSD fast path | Complete zero-latency NoSSD I/O inline in the SQ sweep (`hiops_inline`, default on) via `nvme_nossd_inline_burst()`: batch SQ head, CQ tail/phase, poller counters, and interrupt-coalescing updates across each burst without per-I/O `NvmeRequest` allocation or CQ head polling, pipeline 4-way cross-I/O prefetches for <= 512 B reads (-42% L1D load misses), and skip `nvme_process_cq_cpl()` when no ring/heap/backlog/IC work is pending. |

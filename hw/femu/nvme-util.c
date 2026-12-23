@@ -858,7 +858,7 @@ void nvme_update_cq_eventidx(NvmeCQueue *cq)
      * up, the line storms, and the host disables it. On the pin, publish the
      * head itself so the host rings after every batch.
      */
-    if (!msix_enabled(pci) && !msi_enabled(pci)) {
+    if (cq->irq_enabled && !msix_enabled(pci) && !msi_enabled(pci)) {
         ei = head;
     }
     ei = cpu_to_le32(ei);
