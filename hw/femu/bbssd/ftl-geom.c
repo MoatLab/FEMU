@@ -935,6 +935,7 @@ void ssd_init_params(struct ssdparams *spp, FemuCtrl *n)
     spp->onfi_spare_bytes = n->bb_params.onfi_spare_bytes;
     spp->onfi_col_cycles = 2;
     spp->onfi_row_cycles = 3;
+    spp->onfi_luns_per_target = 1;
     spp->onfi_cb_parity = false;
     if (n->bb_params.onfi_page_loaded) {
         if (spp->onfi_mode < 0) {
@@ -943,6 +944,7 @@ void ssd_init_params(struct ssdparams *spp, FemuCtrl *n)
         spp->onfi_spare_bytes = n->bb_params.onfi_page_spare;
         spp->onfi_col_cycles = n->bb_params.onfi_page_col;
         spp->onfi_row_cycles = n->bb_params.onfi_page_row;
+        spp->onfi_luns_per_target = MAX(n->bb_params.onfi_page_luns, 1);
         spp->onfi_cb_parity = n->bb_params.onfi_page_parity;
     }
     spp->onfi_mts = n->bb_params.onfi_mts;
@@ -950,11 +952,36 @@ void ssd_init_params(struct ssdparams *spp, FemuCtrl *n)
     spp->onfi_sca = n->bb_params.onfi_sca != 0;
     spp->onfi_cache_read = n->bb_params.onfi_cache_read != 0 &&
                            spp->onfi_mode >= 0;
+    spp->onfi_bus_guards = n->bb_params.onfi_bus_guards &&
+                           spp->onfi_mode >= 0;
     spp->trcbsy = n->bb_params.trcbsy;
     spp->pe_suspend = n->bb_params.pe_suspend;
     spp->tsusp_ns = n->bb_params.tsusp_ns;
     spp->pe_suspend_max = n->bb_params.pe_suspend_max;
+    spp->suspend_max_shift_ns = n->bb_params.suspend_max_shift_ns;
     spp->read_prio = n->bb_params.read_prio;
+    spp->read_bypass_max = n->bb_params.read_bypass_max;
+    spp->preempt_policy = NAND_PREEMPT_LEGACY;
+    if (n->bb_params.nand_preempt_policy &&
+        *n->bb_params.nand_preempt_policy) {
+        if (!strcmp(n->bb_params.nand_preempt_policy, "host")) {
+            spp->preempt_policy = NAND_PREEMPT_HOST;
+        } else if (!strcmp(n->bb_params.nand_preempt_policy, "sq-priority")) {
+            spp->preempt_policy = NAND_PREEMPT_SQ_PRIO;
+        }
+    }
+    spp->prog_mode = n->bb_params.prog_pass2_ns > 0 ?
+                     FEMU_PROG_TWO_PASS : FEMU_PROG_PAGE;
+    if (n->bb_params.prog_mode && *n->bb_params.prog_mode) {
+        if (!strcmp(n->bb_params.prog_mode, "two-pass")) {
+            spp->prog_mode = FEMU_PROG_TWO_PASS;
+        } else if (!strcmp(n->bb_params.prog_mode, "oneshot-buffered")) {
+            spp->prog_mode = FEMU_PROG_ONESHOT_BUF;
+        }
+    }
+    spp->prog_oneshot = spp->prog_mode >= FEMU_PROG_ONESHOT_BUF;
+    spp->oneshot_prog_ns = n->bb_params.oneshot_prog_ns;
+    spp->oneshot_flush_ms = n->bb_params.oneshot_flush_ms;
     spp->prog_pass2_ns = n->bb_params.prog_pass2_ns;
     spp->prog_pass2_lag = MAX(n->bb_params.prog_pass2_lag, 1);
     spp->pass2_stage_pages = n->bb_params.pass2_stage_pages;

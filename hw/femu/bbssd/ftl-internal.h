@@ -633,6 +633,17 @@ bool femu_dbg_lpn_has_secret(struct ssd *ssd, uint64_t lpn);
 
 bool ssd_out_of_lines(struct ssd *ssd);
 bool ssd_pass2_staged(struct ssd *ssd, struct ppa *ppa);
+bool ssd_oneshot_init(struct ssd *ssd);
+void ssd_oneshot_free(struct ssd *ssd);
+bool ssd_oneshot_staged(struct ssd *ssd, const struct ppa *ppa);
+uint64_t ssd_oneshot_seal_line(struct ssd *ssd, struct line *line,
+                               uint64_t stime);
+uint64_t ssd_oneshot_seal_range(struct ssd *ssd, uint64_t start_lpn,
+                                uint64_t end_lpn, uint64_t stime);
+uint64_t ssd_oneshot_seal_all(struct ssd *ssd, uint64_t stime);
+uint64_t ssd_oneshot_seal_for_victim(struct ssd *ssd, int victim_line_id,
+                                     uint64_t stime);
+void ssd_wp_skip_nonfree(struct ssd *ssd, struct line *line);
 bool ssd_host_out_of_lines(struct ssd *ssd);
 
 /*

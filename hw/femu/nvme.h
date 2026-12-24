@@ -2890,19 +2890,27 @@ typedef struct BbCtrlParams {
     char *onfi_param_page; /* parameter page image file; NULL = none */
     int onfi_sca;           /* SCA protocol: CA bus for commands; 0 = off */
     int onfi_cache_read;    /* read cache sequences per command; 0 = off */
+    bool onfi_bus_guards;   /* target selection & decoupled SCA guards */
     /* from a good onfi_param_page, set at realize; unused unless loaded */
     bool onfi_page_loaded;
     int onfi_page_mode;     /* the highest mode the page lists */
     int onfi_page_spare;    /* spare bytes per page */
     int onfi_page_col;      /* column address cycles */
     int onfi_page_row;      /* row address cycles */
+    uint8_t onfi_page_luns; /* LUNs per target */
     bool onfi_page_parity;  /* copyback keeps the page parity */
     int trim_lat_ns;  /* modeled cost per processed DSM/TRIM range, ns; 0 = off */
     int pe_suspend;   /* reads preempt an in-flight program/erase on the LUN; 0 = off */
     int tsusp_ns;     /* suspend overhead per preempting read (ns) */
     uint32_t pe_suspend_max;  /* suspensions one program/erase allows */
+    uint64_t suspend_max_shift_ns; /* cumulative shift cap per P/E; 0 = inf */
     int tresume_ns;   /* resume cost of a suspended program/erase (ns) */
     int read_prio;    /* reads go ahead of queued programs/erases; 0 = off */
+    uint32_t read_bypass_max; /* consecutive queued bypass cap; 0 = inf */
+    char *nand_preempt_policy; /* legacy | host | sq-priority */
+    char *prog_mode;          /* page | two-pass | oneshot-buffered */
+    uint64_t oneshot_prog_ns; /* one-shot group array tPROG (ns); 0 = table */
+    uint32_t oneshot_flush_ms; /* idle wordline seal deadline (ms); 0 = off */
     int prog_pass2_ns;        /* fine program pass of a wordline; 0 = off */
     int die_parity;           /* a parity program per full die stripe */
     int rain_parity;          /* in-line parity pages per stripe (RAIN) */
@@ -4192,6 +4200,7 @@ typedef struct FemuCtrl {
     bool            tier_upkeep;    /* the FTL thread runs owed pool folds */
     bool            gc_idle;        /* the FTL thread collects when idle */
     bool            buffer_bg;      /* the FTL thread writes back when idle */
+    bool            oneshot_idle;   /* the FTL thread seals aged wordlines */
     /* qtest only: the next pSLC fold stops after this many pages, once */
     uint32_t        test_tier_fold_stop;
     uint32_t        test_place_fail;    /* qtest: the next N placements fail */

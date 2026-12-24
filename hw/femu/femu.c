@@ -3079,6 +3079,9 @@ static bool femu_durable_check(FemuCtrl *n, Error **errp)
         why = "read_prio";
     } else if (bp->prog_pass2_ns > 0) {
         why = "prog_pass2_ns";
+    } else if (bp->prog_mode && *bp->prog_mode &&
+               strcmp(bp->prog_mode, "page")) {
+        why = "prog_mode";
     } else if (bp->die_parity > 0) {
         why = "die_parity";
     } else if (bp->rain_parity > 0) {
@@ -5026,7 +5029,8 @@ static void *femu_ftl_thread(void *arg)
          * collection and the plm preparation may run, in the idle time.
          */
         idle = unlikely(n->tier_idle || n->gc_idle || n->buffer_bg ||
-                        n->tier_upkeep || n->durable_at_done || n->plm) &&
+                        n->oneshot_idle || n->tier_upkeep ||
+                        n->durable_at_done || n->plm) &&
                !busy;
         /* a parked cfs or power-loss command freezes the media too */
         if (unlikely(idle && n->fsched) &&
@@ -5054,7 +5058,7 @@ static void *femu_ftl_thread(void *arg)
             if (n->plm) {
                 bb_plm_idle(n);
             }
-            if ((n->buffer_bg || n->durable_at_done) &&
+            if ((n->buffer_bg || n->durable_at_done || n->oneshot_idle) &&
                 !(n->bb_params.coordinated_idle && n->gc_idle)) {
                 bb_buffer_idle(n);
             }
@@ -5092,7 +5096,8 @@ static void *femu_ftl_thread(void *arg)
                     idle_since = now;
                 } else if (now - idle_since >= 50 * SCALE_US) {
                     bool has_bg = n->tier_idle || n->gc_idle ||
-                                  n->buffer_bg || n->tier_upkeep ||
+                                  n->buffer_bg || n->oneshot_idle ||
+                                  n->tier_upkeep ||
                                   n->durable_at_done || n->plm;
 
                     if (femu_ftl_try_park(n, ps, hold_req, has_bg)) {
@@ -6021,6 +6026,7 @@ static bool femu_load_onfi_page(FemuCtrl *n, Error **errp)
     bp->onfi_page_spare = page.spare_bytes;
     bp->onfi_page_col = page.col_cycles;
     bp->onfi_page_row = page.row_cycles;
+    bp->onfi_page_luns = page.luns;
     bp->onfi_page_parity = !(page.features & ONFI_FEAT_ODD_EVEN_CB);
     bp->onfi_page_loaded = true;
     return true;
@@ -6069,6 +6075,11 @@ static bool femu_check_onfi_props(FemuCtrl *n, Error **errp)
                     "set with the ONFI profile");
     }
     if (!femu_onfi_on(n)) {
+        if (bp->onfi_bus_guards) {
+            error_setg(errp, "femu: onfi_bus_guards needs onfi_mode or "
+                       "onfi_param_page");
+            return false;
+        }
         if (bp->onfi_mts || bp->onfi_spare_bytes || bp->onfi_tccs_ns ||
             bp->onfi_sca || bp->onfi_cache_read) {
             warn_report("femu: onfi_mts, onfi_spare_bytes, onfi_tccs_ns, "
@@ -7270,6 +7281,94 @@ static void femu_realize_steps(PCIDevice *pci_dev, Error **errp)
     }
     if (!femu_check_onfi_props(n, errp)) {
         return;
+    }
+    {
+        const BbCtrlParams *bp = &n->bb_params;
+        const char *pm = (bp->prog_mode && *bp->prog_mode) ?
+                         bp->prog_mode : NULL;
+        const char *pp = (bp->nand_preempt_policy &&
+                          *bp->nand_preempt_policy) ?
+                         bp->nand_preempt_policy : NULL;
+        bool is_bb_csd = BBSSD(n) || CSD(n);
+        bool is_bb_csd_kv = is_bb_csd || KVSSD(n);
+        bool is_oneshot = false;
+
+        if (pm) {
+            if (!is_bb_csd || n->cxl_dev) {
+                error_setg(errp, "femu: prog_mode is supported on bbssd and "
+                           "CSD namespaces only");
+                return;
+            }
+            if (strcmp(pm, "page") && strcmp(pm, "two-pass") &&
+                strcmp(pm, "oneshot-buffered")) {
+                error_setg(errp, "femu: prog_mode must be page, two-pass or "
+                           "oneshot-buffered");
+                return;
+            }
+            if (!strcmp(pm, "two-pass") && bp->prog_pass2_ns <= 0) {
+                error_setg(errp, "femu: prog_mode=two-pass requires "
+                           "prog_pass2_ns > 0");
+                return;
+            }
+            is_oneshot = !strcmp(pm, "oneshot-buffered");
+        }
+        if (!is_oneshot && (bp->oneshot_prog_ns || bp->oneshot_flush_ms)) {
+            error_setg(errp, "femu: oneshot_prog_ns and oneshot_flush_ms "
+                       "require prog_mode=oneshot-buffered");
+            return;
+        }
+        if (is_oneshot) {
+            const char *map = bp->mapping_scheme;
+            const char *why = NULL;
+
+            if (bp->prog_pass2_ns) {
+                why = "prog_pass2_ns";
+            } else if (bp->gc_copyback) {
+                why = "gc_copyback";
+            } else if (bp->die_parity || bp->rain_parity) {
+                why = "die_parity or rain_parity";
+            } else if (n->subsys && n->subsys->params.fdp.enabled) {
+                why = "FDP";
+            } else if (bp->tier_mode && *bp->tier_mode &&
+                       strcmp(bp->tier_mode, "off")) {
+                why = "tier_mode";
+            } else if (map && *map && strcmp(map, "page") &&
+                       strcmp(map, "dftl")) {
+                why = "a mapping other than page or dftl";
+            }
+            if (why) {
+                error_setg(errp, "femu: prog_mode=oneshot-buffered is not "
+                           "supported with %s", why);
+                return;
+            }
+        }
+        if (pp) {
+            if (!is_bb_csd_kv || n->cxl_dev) {
+                error_setg(errp, "femu: nand_preempt_policy requires bbssd, "
+                           "CSD or KV mode");
+                return;
+            }
+            if (strcmp(pp, "legacy") && strcmp(pp, "host") &&
+                strcmp(pp, "sq-priority")) {
+                error_setg(errp, "femu: nand_preempt_policy must be legacy, "
+                           "host or sq-priority");
+                return;
+            }
+            if (strcmp(pp, "legacy") && !bp->pe_suspend && !bp->read_prio) {
+                error_setg(errp, "femu: nand_preempt_policy=%s requires "
+                           "pe_suspend or read_prio", pp);
+                return;
+            }
+        }
+        if (bp->suspend_max_shift_ns && (!is_bb_csd_kv || !bp->pe_suspend)) {
+            error_setg(errp, "femu: suspend_max_shift_ns requires "
+                       "pe_suspend");
+            return;
+        }
+        if (bp->read_bypass_max && (!is_bb_csd_kv || !bp->read_prio)) {
+            error_setg(errp, "femu: read_bypass_max requires read_prio");
+            return;
+        }
     }
 
     if (n->numa_local_memory && (nvme_ns_shared(n) || n->cxl_dev)) {
@@ -8482,6 +8581,8 @@ static const Property femu_props[] = {
     DEFINE_PROP_INT32("onfi_sca", FemuCtrl, bb_params.onfi_sca, 0),
     DEFINE_PROP_INT32("onfi_cache_read", FemuCtrl, bb_params.onfi_cache_read,
                       0),
+    DEFINE_PROP_BOOL("onfi_bus_guards", FemuCtrl, bb_params.onfi_bus_guards,
+                     false),
     DEFINE_PROP_INT32("mp_program", FemuCtrl, bb_params.mp_program, 0),
     DEFINE_PROP_INT32("plane_first", FemuCtrl, bb_params.plane_first, 0),
     DEFINE_PROP_INT32("mp_read", FemuCtrl, bb_params.mp_read, 0),
@@ -8490,8 +8591,19 @@ static const Property femu_props[] = {
     DEFINE_PROP_INT32("tsusp_ns", FemuCtrl, bb_params.tsusp_ns, 0),
     DEFINE_PROP_UINT32("pe_suspend_max", FemuCtrl, bb_params.pe_suspend_max,
                        0),
+    DEFINE_PROP_UINT64("suspend_max_shift_ns", FemuCtrl,
+                       bb_params.suspend_max_shift_ns, 0),
     DEFINE_PROP_INT32("tresume_ns", FemuCtrl, bb_params.tresume_ns, 0),
     DEFINE_PROP_INT32("read_prio", FemuCtrl, bb_params.read_prio, 0),
+    DEFINE_PROP_UINT32("read_bypass_max", FemuCtrl,
+                       bb_params.read_bypass_max, 0),
+    DEFINE_PROP_STRING("nand_preempt_policy", FemuCtrl,
+                       bb_params.nand_preempt_policy),
+    DEFINE_PROP_STRING("prog_mode", FemuCtrl, bb_params.prog_mode),
+    DEFINE_PROP_UINT64("oneshot_prog_ns", FemuCtrl,
+                       bb_params.oneshot_prog_ns, 0),
+    DEFINE_PROP_UINT32("oneshot_flush_ms", FemuCtrl,
+                       bb_params.oneshot_flush_ms, 0),
     DEFINE_PROP_INT32("prog_pass2_ns", FemuCtrl, bb_params.prog_pass2_ns, 0),
     DEFINE_PROP_INT32("die_parity", FemuCtrl, bb_params.die_parity, 0),
     DEFINE_PROP_INT32("rain_parity", FemuCtrl, bb_params.rain_parity, 0),

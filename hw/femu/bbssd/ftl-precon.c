@@ -228,6 +228,7 @@ static void ssd_precon_zero(struct ssd *ssd)
 {
     ssd->host_write_pages = 0;
     ssd->nand_write_pages = 0;
+    ssd->bus_write_pages = 0;
     ssd->gc_write_pages = 0;
     ssd->map_write_pages = 0;
     ssd->map_read_pages = 0;
@@ -481,6 +482,11 @@ static bool ssd_precon_ns(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
         n->test_precon_break = 1 + MIN(ssd->precon_skipped, UINT32_MAX - 1);
     }
 precon_done:
+    if (unlikely(ssd->sp.prog_oneshot && ssd->prog_open_slots)) {
+        ssd->precon_fast = true;
+        ssd_oneshot_seal_all(ssd, 0);
+        ssd->precon_fast = false;
+    }
     if (plan.fill_mode == PRECON_FILL_SEQ) {
         for (uint64_t l = 0; l < plan.fill * lbas; l += 1ULL << 30) {
             nvme_mark_written(ns, l, MIN(plan.fill * lbas - l, 1ULL << 30));

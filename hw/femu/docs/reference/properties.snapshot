@@ -1036,6 +1036,11 @@
     "kind": "static",
     "type": "uint32"
    },
+   "nand_preempt_policy": {
+    "default": null,
+    "kind": "static",
+    "type": "str"
+   },
    "nand_profile": {
     "default": null,
     "kind": "static",
@@ -1160,6 +1165,21 @@
     "default": 413,
     "kind": "static",
     "type": "uint16"
+   },
+   "oneshot_flush_ms": {
+    "default": 0,
+    "kind": "static",
+    "type": "uint32"
+   },
+   "oneshot_prog_ns": {
+    "default": 0,
+    "kind": "static",
+    "type": "uint64"
+   },
+   "onfi_bus_guards": {
+    "default": false,
+    "kind": "static",
+    "type": "bool"
    },
    "onfi_cache_read": {
     "default": 0,
@@ -1496,6 +1516,11 @@
     "kind": "static",
     "type": "uint64"
    },
+   "prog_mode": {
+    "default": null,
+    "kind": "static",
+    "type": "str"
+   },
    "prog_pass2_lag": {
     "default": 0,
     "kind": "static",
@@ -1580,6 +1605,11 @@
     "default": false,
     "kind": "static",
     "type": "bool"
+   },
+   "read_bypass_max": {
+    "default": 0,
+    "kind": "static",
+    "type": "uint32"
    },
    "read_cache_mb": {
     "default": 0,
@@ -1825,6 +1855,11 @@
     "default": 0,
     "kind": "static",
     "type": "uint32"
+   },
+   "suspend_max_shift_ns": {
+    "default": 0,
+    "kind": "static",
+    "type": "uint64"
    },
    "telemetry_da4": {
     "default": false,

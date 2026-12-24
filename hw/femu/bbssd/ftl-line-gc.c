@@ -176,6 +176,7 @@ bool ssd_init_lines(struct ssd *ssd)
     for (int i = 0; i < lm->tt_lines; i++) {
         line = &lm->lines[i];
         line->id = i;
+        line->prog_fid = -1;
         if (ssd->mixed_nand) {
             while (i >= end) {
                 assert(ft <= QLC);
@@ -293,6 +294,18 @@ static void ssd_line_filled(struct ssd *ssd, struct line *line)
     }
 }
 
+static bool ssd_wp_slot_free(struct ssd *ssd, const struct write_pointer *wpp)
+{
+    struct ppa p = { .ppa = 0 };
+
+    p.g.ch = wpp->ch;
+    p.g.lun = wpp->lun;
+    p.g.pl = wpp->pl;
+    p.g.blk = wpp->blk;
+    p.g.pg = wpp->pg;
+    return get_pg(ssd, &p)->status == PG_FREE;
+}
+
 /*
  * Step the TP pointer. A full TP line closes and the pointer takes no new
  * line until the next TP program asks for one (see tp_wp_ready()).
@@ -300,40 +313,49 @@ static void ssd_line_filled(struct ssd *ssd, struct line *line)
 void ssd_advance_tp_pointer(struct ssd *ssd)
 {
     struct write_pointer *wpp = &ssd->tp_wp;
+    struct line *closing;
 
-    if (!ssd_wp_step(&ssd->sp, wpp)) {
-        return;
-    }
-    ssd_line_filled(ssd, wpp->curline);
-    wpp->curline = NULL;
+    do {
+        if (ssd_wp_step(&ssd->sp, wpp)) {
+            closing = wpp->curline;
+            wpp->curline = NULL;
+            if (unlikely(ssd->sp.prog_oneshot) && closing->prog_fid >= 0) {
+                ssd_oneshot_seal_line(ssd, closing, ssd_now(ssd));
+            }
+            ssd_line_filled(ssd, closing);
+            return;
+        }
+    } while (unlikely(ssd->sp.prog_oneshot) && !ssd_wp_slot_free(ssd, wpp));
 }
 
 static void ssd_advance_write_pointer_common(struct ssd *ssd,
                                              struct write_pointer *wpp)
 {
     struct ssdparams *spp = &ssd->sp;
+    struct line *closing;
 
-    if (!ssd_wp_step(spp, wpp)) {
-        return;
-    }
-    ssd_line_filled(ssd, wpp->curline);
-    /* current line is used up, pick another empty line */
-    check_addr(wpp->blk, spp->blks_per_pl);
-    wpp->curline = ssd_take_line(ssd, wpp);
-    if (!wpp->curline) {
-        /*
-         * Nothing left to program into, and get_next_free_line() has said so.
-         * Leave the pointer without a line rather than taking the process down
-         * under a running guest: the write paths test for that and refuse the
-         * command.
-         */
-        return;
-    }
-    wpp->blk = wpp->curline->id;
-    check_addr(wpp->blk, spp->blks_per_pl);
-    /* make sure we are starting from page 0 in the super block */
-    ftl_assert(wpp->pg == 0 && wpp->lun == 0 && wpp->ch == 0 && wpp->pl == 0);
-    ssd_wp_first(spp, wpp);
+    do {
+        if (ssd_wp_step(spp, wpp)) {
+            closing = wpp->curline;
+            wpp->curline = NULL;
+            if (unlikely(spp->prog_oneshot) && closing->prog_fid >= 0) {
+                ssd_oneshot_seal_line(ssd, closing, ssd_now(ssd));
+            }
+            ssd_line_filled(ssd, closing);
+            /* current line is used up, pick another empty line */
+            check_addr(wpp->blk, spp->blks_per_pl);
+            wpp->curline = ssd_take_line(ssd, wpp);
+            if (!wpp->curline) {
+                return;
+            }
+            wpp->blk = wpp->curline->id;
+            check_addr(wpp->blk, spp->blks_per_pl);
+            ftl_assert(wpp->pg == 0 && wpp->lun == 0 &&
+                       wpp->ch == 0 && wpp->pl == 0);
+            ssd_wp_first(spp, wpp);
+            return;
+        }
+    } while (unlikely(spp->prog_oneshot) && !ssd_wp_slot_free(ssd, wpp));
 }
 
 static struct ppa ssd_stream_pointer_page(struct ssd *ssd,
@@ -382,6 +404,10 @@ static void ssd_stream_close_pointer(struct ssd *ssd, struct write_pointer *wp)
 
     if (!line) {
         return;
+    }
+    if (unlikely(sp->prog_oneshot) && line->prog_fid >= 0) {
+        wp->curline = NULL;
+        ssd_oneshot_seal_line(ssd, line, ssd_now(ssd));
     }
     if (!line->vpc && !line->ipc) {
         line->stream_tag = 0;
@@ -448,6 +474,9 @@ uint64_t ssd_pad_line(struct ssd *ssd, struct line *line, uint64_t stime)
     int ch0, ch1, lun0, lun1;
 
     /* a reclaim group's line pads only the dies of its group */
+    if (unlikely(sp->prog_oneshot) && line->prog_fid >= 0) {
+        ssd_oneshot_seal_line(ssd, line, stime);
+    }
     ssd_line_dies(ssd, line, &ch0, &ch1, &lun0, &lun1);
     ppa.g.blk = line->id;
     for (int ch = ch0; ch < ch1; ch++) {
@@ -508,6 +537,20 @@ static struct write_pointer *ssd_line_pointer(struct ssd *ssd,
         }
     }
     return NULL;
+}
+
+void ssd_wp_skip_nonfree(struct ssd *ssd, struct line *line)
+{
+    struct write_pointer *wpp = ssd_line_pointer(ssd, line);
+
+    if (!wpp || ssd_wp_slot_free(ssd, wpp)) {
+        return;
+    }
+    if (wpp == &ssd->tp_wp) {
+        ssd_advance_tp_pointer(ssd);
+    } else {
+        ssd_advance_write_pointer_common(ssd, wpp);
+    }
 }
 
 /*
@@ -1698,6 +1741,9 @@ uint64_t ssd_gc_erase_start(struct ssd *ssd, struct line *victim,
 {
     uint64_t now;
 
+    if (unlikely(ssd->sp.prog_oneshot && ssd->prog_open_slots)) {
+        ssd_oneshot_seal_for_victim(ssd, victim->id, gc_clock(ssd));
+    }
     *fence = victim->gc_fence;
     victim->gc_fence = 0;
     if (!*fence) {
@@ -1798,13 +1844,18 @@ void ssd_gc_charge_move(struct ssd *ssd, struct ppa *old_ppa,
     if (ssd->sp.enable_gc_delay) {
         uint64_t start = MAX(ready, gc_clock(ssd));
         uint64_t lat;
+        uint64_t done;
 
         if (ssd->sp.fw_gc_page_ns) {
             start = ssd_gc_fw_slot(ssd, ready);
             ssd_gc_fw_take(ssd, start);
         }
-        ssd_gc_fence(ssd, old_ppa, new_ppa,
-                     gc_book(ssd, new_ppa, NAND_WRITE, start, &lat));
+        ssd->cur_gc_src_line = get_line(ssd, old_ppa)->id;
+        done = gc_book(ssd, new_ppa, NAND_WRITE, start, &lat);
+        ssd->cur_gc_src_line = -1;
+        if (!ssd->sp.prog_oneshot || !ssd_oneshot_staged(ssd, new_ppa)) {
+            ssd_gc_fence(ssd, old_ppa, new_ppa, done);
+        }
     }
     lun->gc_endtime = nand_lun_end(lun);
 }
@@ -1844,13 +1895,17 @@ uint64_t ssd_merge_copy(struct ssd *ssd, struct ppa *old_ppa,
     if (fw) {
         start = ssd_gc_fw_slot(ssd, ready);
     }
+    ssd->cur_gc_src_line = get_line(ssd, old_ppa)->id;
     done = gc_book(ssd, new_ppa, NAND_WRITE, start, &plat);
+    ssd->cur_gc_src_line = -1;
     if (fw) {
         ssd_gc_fw_take(ssd, start);
         ssd_gc_fw_check(ssd, ready, start, done - plat, done);
     }
     ssd_gc_copy_seen(ssd, get_line(ssd, old_ppa), new_ppa);
-    ssd_gc_fence(ssd, old_ppa, new_ppa, done);
+    if (!ssd->sp.prog_oneshot || !ssd_oneshot_staged(ssd, new_ppa)) {
+        ssd_gc_fence(ssd, old_ppa, new_ppa, done);
+    }
     if (fw) {
         ssd->merge_end = MAX(ssd->merge_end, done);
         return 0;

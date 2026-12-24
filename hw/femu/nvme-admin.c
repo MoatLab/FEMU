@@ -119,7 +119,8 @@ void hiops_rammap_build(FemuCtrl *n)
                         !n->power_states && !n->eol_admit &&
                         !n->sriov_max_vfs && !n->sriov_is_vf &&
                         !n->tier_idle && !n->gc_idle && !n->buffer_bg &&
-                        !n->tier_upkeep && !n->durable_at_done && !n->plm;
+                        !n->oneshot_idle && !n->tier_upkeep &&
+                        !n->durable_at_done && !n->plm;
 }
 
 /*

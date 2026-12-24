@@ -30,6 +30,7 @@ enum {
     ONFI_TWPRE2_PS = 25000,    /* write preamble */
     ONFI_TWPST2_PS = 6500,     /* write postamble */
     ONFI_TWPSTH2_PS = 25000,   /* write postamble hold */
+    ONFI_TCS_PS     = 20000,   /* CE# setup at target selection boundary */
     ONFI_TPLBSY_PS = 500000,   /* multi-plane short busy, typical (Table 4-30) */
     ONFI_TRCBSY_PS = 3000000,  /* read cache busy, typical (Table 4-30) */
 };
@@ -47,9 +48,13 @@ enum {
     SCA_TSCR_PS     = 50000,   /* SCE to RE_n low */
     SCA_TRPRE2_PS   = 30000,   /* read preamble with SCA */
     SCA_TDQSRE_PS   = 25000,   /* RE_n to DQS, maximum (Table 5-9) */
-    SCA_TSCD_PS     = 50000,   /* SCE to DQS low */
+    SCA_TSCD_PS     = 50000,   /* SCE to DQS low (min) */
+    SCA_TSCD_MAX_PS = 1000000, /* SCE to DQS low (max, Table 5-9) */
     SCA_TWPRE2_PS   = 25000,   /* write preamble */
     SCA_THOLD_PS    = 50000,   /* tRPSTH_CA, tWPSTH_CA: hold after SCT */
+    SCA_TCLKLCE_PS  = 15000,   /* CA_CLK low to CA_CE# high */
+    SCA_TCEH2_PS    = 30000,   /* CA_CE# high pulse width */
+    SCA_TCELCLK_PS  = 20000,   /* CA_CE# low to CA_CLK setup */
 };
 
 int onfi_tdsc_ps(int mode)
@@ -113,6 +118,11 @@ static void onfi_derive_sca(const OnfiInput *in, uint64_t tdsc,
                                  SCA_THOLD_PS);
     out->sca_packet_ns = ps_to_ns(p);
     out->sca_tail_ns = ps_to_ns(tail);
+    out->ca_turn_ns = ps_to_ns(SCA_TCLKLCE_PS + SCA_TCEH2_PS + SCA_TCELCLK_PS);
+    out->sca_tcdl_ns = ps_to_ns(SCA_TCDL_PS);
+    out->sca_tscd_min_ns = ps_to_ns(SCA_TSCD_PS);
+    out->sca_tscd_max_ns = ps_to_ns(SCA_TSCD_MAX_PS);
+    out->sca_twpre2_ns = ps_to_ns(SCA_TWPRE2_PS);
 }
 
 int onfi_derive(const OnfiInput *in, OnfiTiming *out)
@@ -175,6 +185,7 @@ int onfi_derive(const OnfiInput *in, OnfiTiming *out)
     out->dout_mp_pre_ns = ps_to_ns((2 + addr) * c + tccs + ONFI_TRPRE2_PS);
     out->dout_post_ns = ps_to_ns(ONFI_TRPSTH_PS + ONFI_TRHW_PS);
     out->plbusy_ns = ps_to_ns(ONFI_TPLBSY_PS);
+    out->tcs_ns = ps_to_ns(ONFI_TCS_PS);
     out->rc_step_ns = ps_to_ns(c + ONFI_TWB_PS);
     if (in->sca) {
         onfi_derive_sca(in, tdsc, out);

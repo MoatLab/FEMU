@@ -2145,5 +2145,7 @@ void femu_test_causal_fw_fabric(void *obj, void *data,
                                 QGuestAllocator *alloc);
 void femu_test_zns_async_reset_and_wl(void *obj, void *data,
                                       QGuestAllocator *alloc);
+void femu_test_oneshot_and_preempt(void *obj, void *data,
+                                   QGuestAllocator *alloc);
 
 #endif

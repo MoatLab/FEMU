@@ -99,6 +99,7 @@ typedef struct FemuQueryNs {
     uint64_t ns_nand_pages;
     uint64_t ns_gc_pages;
     uint64_t pad_pages;
+    uint64_t bus_pages;
     bool parity_on;             /* die_parity */
     uint64_t parity_pages;
     uint64_t degraded_reads;

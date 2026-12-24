@@ -630,6 +630,11 @@ uint16_t bbssd_drain_namespace(NvmeNamespace *ns, uint64_t stime, int64_t *lat)
         return NVME_SUCCESS;
     }
     elapsed = ssd_buffer_destage(ns->ssd, 0, stime);
+    if (unlikely(ns->ssd->sp.prog_oneshot)) {
+        uint64_t os_lat = ssd_oneshot_seal_all(ns->ssd, stime);
+
+        elapsed = MAX(elapsed, (int64_t)os_lat);
+    }
     if (lat) {
         *lat = MAX(*lat, elapsed);
     }
@@ -659,10 +664,13 @@ uint16_t bbssd_flush_all(FemuCtrl *n)
          * shared namespace has the buffer of the controller that made it.
          */
         if (ns->allocated && ns->ssd && (NS_BBSSD(ns) || NS_CSD(ns)) &&
-            ns->ssd->sp.buffer_size > 0) {
+            (ns->ssd->sp.buffer_size > 0 || ns->ssd->sp.prog_oneshot)) {
             struct ssd *ssd = ns->ssd;
             uint64_t lat = ssd_buffer_destage(ssd, 0, now);
 
+            if (unlikely(ssd->sp.prog_oneshot)) {
+                lat = MAX(lat, ssd_oneshot_seal_all(ssd, now));
+            }
             /* no command waits for these programs; a later Flush does */
             ssd->buffer_bg_fence = MAX(ssd->buffer_bg_fence, now + lat);
             if (ssd->write_buffer_cnt && !status) {
@@ -1978,6 +1986,12 @@ uint64_t ssd_read(struct ssd *ssd, NvmeRequest *req)
         if (!mapped_ppa(&ppa) || !valid_ppa(ssd, &ppa)) {
             continue;
         }
+        if (unlikely(spp->prog_oneshot) && ssd_oneshot_staged(ssd, &ppa)) {
+            ssd->oneshot_staged_reads++;
+            sublat = MAX(wait, ssd_buffer_hit_lat(ssd));
+            wc_max(ssd, &maxlat, &best, sublat, NULL);
+            continue;
+        }
 
         /*
          * Optional DRAM read cache: a hit returns at DRAM latency and skips the
@@ -2516,6 +2530,22 @@ uint64_t ssd_write(struct ssd *ssd, NvmeRequest *req)
         memset(&gc, 0, sizeof(gc));
         gc.ns[FEMU_WAIT_GC] = curlat;
         wc_max(ssd, &maxlat, &best, curlat, &gc);
+    }
+    if (unlikely(spp->prog_oneshot) &&
+        ((fua && !femu_plp_ok(ssd_ctrl(ssd))) ||
+         (ssd_ctrl(ssd)->vwc && !ssd_ctrl(ssd)->features.volatile_wc))) {
+        uint64_t base = req->stime ? req->stime : ssd_now(ssd);
+        uint64_t os_lat = 0;
+
+        if (drained ||
+            (ssd_ctrl(ssd)->vwc && !ssd_ctrl(ssd)->features.volatile_wc)) {
+            os_lat = ssd_oneshot_seal_all(ssd, base);
+        } else if (!snap_all || lpn > end_lpn) {
+            if (lpn > start_lpn) {
+                os_lat = ssd_oneshot_seal_range(ssd, start_lpn, lpn - 1, base);
+            }
+        }
+        wc_max(ssd, &maxlat, &best, os_lat, NULL);
     }
     if (ssd_write_needs_seal(ssd, fua)) {
         uint64_t base = req->stime ? req->stime : ssd_now(ssd);

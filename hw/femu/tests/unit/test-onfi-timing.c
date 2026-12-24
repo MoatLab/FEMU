@@ -1945,6 +1945,228 @@ static void test_legacy_hash(void)
     check("legacy hash matches master", h, LEGACY_HASH);
 }
 
+static void guard_sca_config(NandMediaConfig *cfg, const OnfiTiming *t,
+                             uint32_t planes, bool multi_lun)
+{
+    sca_config(cfg, t, planes, multi_lun);
+    cfg->timing.tcs_ns = t->tcs_ns;
+    cfg->timing.ca_turn_ns = t->ca_turn_ns;
+    cfg->timing.sca_tcdl_ns = t->sca_tcdl_ns;
+    cfg->timing.sca_tscd_min_ns = t->sca_tscd_min_ns;
+    cfg->timing.sca_tscd_max_ns = t->sca_tscd_max_ns;
+    cfg->timing.sca_twpre2_ns = t->sca_twpre2_ns;
+    cfg->policy.bus_guards = true;
+}
+
+static void test_bus_guards_and_decoupled_sca(void)
+{
+    NandMediaConfig cfg;
+    NandMedia m;
+    OnfiTiming tc, ts;
+    NandLoc l0 = { .ch = 0, .lun = 0 };
+    NandLoc l1 = { .ch = 0, .lun = 1 };
+    NandLoc l2 = { .ch = 0, .lun = 2 };
+    uint64_t d_off, d_on;
+    int rc;
+
+    printf("# bus_guards: tCS, bi-directional CA_CE#, decoupled SCA\n");
+    tc = derive(26, 0, 16384, true, 0, &rc);
+    ts = derive_sca(26, 16384, true, 0);
+    check("conv tCS = 20 ns", tc.tcs_ns, 20);
+    check("SCA CA_CE# turnaround = 65 ns", ts.ca_turn_ns, 65);
+    check("SCA tCDL = 400 ns", ts.sca_tcdl_ns, 400);
+    check("SCA tSCD min = 50 ns", ts.sca_tscd_min_ns, 50);
+    check("SCA tSCD max = 1000 ns", ts.sca_tscd_max_ns, 1000);
+    check("SCA tWPRE2 = 25 ns", ts.sca_twpre2_ns, 25);
+
+    /*
+     * 1. Conventional ONFI tCS (20 ns) across target switches vs same target
+     *    when luns_per_target = 2.
+     */
+    order_config(&cfg, &tc, 1, true);
+    nand_media_init(&m, &cfg);
+    nand_media_op(&m, &l0, NAND_MEDIA_ERASE, 0);
+    d_off = nand_media_op(&m, &l1, NAND_MEDIA_ERASE, 0).done_ns;
+    nand_media_destroy(&m);
+
+    order_config(&cfg, &tc, 1, true);
+    cfg.timing.tcs_ns = tc.tcs_ns;
+    cfg.policy.bus_guards = true;
+    nand_media_init(&m, &cfg);
+    nand_media_op(&m, &l0, NAND_MEDIA_ERASE, 0);
+    d_on = nand_media_op(&m, &l1, NAND_MEDIA_ERASE, 0).done_ns;
+    check("conv tCS: different target adds 20 ns on command + status",
+          d_on >= d_off + 20, 1);
+    nand_media_destroy(&m);
+
+    order_config(&cfg, &tc, 1, true);
+    cfg.timing.tcs_ns = tc.tcs_ns;
+    cfg.policy.bus_guards = true;
+    cfg.policy.luns_per_target = 2;
+    nand_media_init(&m, &cfg);
+    nand_media_op(&m, &l0, NAND_MEDIA_ERASE, 0);
+    check("conv tCS: LUNs sharing one CE# target pay 0 ns guard",
+          nand_media_op(&m, &l1, NAND_MEDIA_ERASE, 0).done_ns, d_off);
+    nand_media_destroy(&m);
+
+    /*
+     * 2. SCA bi-directional CA_CE# (65 ns) out-of-order gap insertion:
+     *    LUN 0 read command holds CA [0, 184), LUN 2 read command holds CA
+     *    [370, 554) (both finish before 50 us, leaving CA idle at 2 ms).
+     *    Gap [184, 370) is 186 ns wide. An older LUN 1 erase (er_cmd 160 ns)
+     *    fits without guards (184..344 <= 370), but with 65 ns pred+succ
+     *    guards needs 65 + 160 + 65 = 290 ns and is pushed to 554 + 65 = 619.
+     *    Widening LUN 2 to [480, 664) gives a 296 ns gap so LUN 1 fits at
+     *    [249, 409) clearing both predecessor (65 ns) and successor (71 ns).
+     */
+    sca_config(&cfg, &ts, 1, true);
+    nand_media_init(&m, &cfg);
+    nand_media_op(&m, &l0, NAND_MEDIA_READ, 0);
+    nand_media_op(&m, &l2, NAND_MEDIA_READ, 370);
+    d_off = nand_media_op(&m, &l1, NAND_MEDIA_ERASE, 184).done_ns;
+    check("SCA without guards: LUN 1 fits in 186 ns gap at 184",
+          d_off, 184 + 160 + 2000000 + 277);
+    nand_media_destroy(&m);
+
+    guard_sca_config(&cfg, &ts, 1, true);
+    nand_media_init(&m, &cfg);
+    nand_media_op(&m, &l0, NAND_MEDIA_READ, 0);
+    nand_media_op(&m, &l2, NAND_MEDIA_READ, 370);
+    d_on = nand_media_op(&m, &l1, NAND_MEDIA_ERASE, 184).done_ns;
+    check("SCA with guards: 186 ns gap rejected, placed at 554 + 65 = 619",
+          d_on, 619 + 160 + 2000000 + 277);
+    nand_media_destroy(&m);
+
+    guard_sca_config(&cfg, &ts, 1, true);
+    nand_media_init(&m, &cfg);
+    nand_media_op(&m, &l0, NAND_MEDIA_READ, 0);
+    nand_media_op(&m, &l2, NAND_MEDIA_READ, 480);
+    d_on = nand_media_op(&m, &l1, NAND_MEDIA_ERASE, 184).done_ns;
+    check("SCA with guards: 296 ns gap fits at 184 + 65 = 249",
+          d_on, 249 + 160 + 2000000 + 277);
+    nand_media_destroy(&m);
+
+    /*
+     * 3. NAND_RES_MERGED fallback: when a window carries NAND_RES_MERGED,
+     *    even the same target pays the conservative fresh-selection guard.
+     */
+    guard_sca_config(&cfg, &ts, 1, true);
+    cfg.policy.luns_per_target = 2;
+    nand_media_init(&m, &cfg);
+    nand_media_op(&m, &l0, NAND_MEDIA_READ, 0);
+    nand_bus_window(&m.ca_res[0], 0)->flags |= NAND_RES_MERGED;
+    d_on = nand_media_op(&m, &l1, NAND_MEDIA_ERASE, 184).done_ns;
+    check("SCA merged reservation forces conservative 65 ns guard",
+          d_on, 184 + 65 + 160 + 2000000 + 277);
+    nand_media_destroy(&m);
+
+    /*
+     * 4. Decoupled SCA program (12h / SCE / DQ / SCT / 10h):
+     *    - On an idle bus, program latency matches coupled SCA identically
+     *      (84 + 313 + 149 + 3417 + 112 + 200000 + 241 = 204316 ns).
+     *    - When LUN 1 occupies CA during [390, 550) (blocking the coupled
+     *      SCE slot at 397), decoupled SCA sends SCE early inside [84, 325)
+     *      within tSCD_max (1000 ns) and starts DQ right on time at 459 ns!
+     */
+    ts = derive_sca(26, 16384, false, 0);
+    guard_sca_config(&cfg, &ts, 1, false);
+    nand_media_init(&m, &cfg);
+    check("decoupled SCA idle program matches coupled latency",
+          nand_media_op(&m, &l0, NAND_MEDIA_PROGRAM, 0).latency_ns,
+          84 + 313 + 149 + 3417 + 112 + 200000 + 241);
+    nand_media_destroy(&m);
+
+    ts = derive_sca(26, 16384, true, 0);
+    sca_config(&cfg, &ts, 1, true);
+    nand_media_init(&m, &cfg);
+    nand_media_op(&m, &l1, NAND_MEDIA_ERASE, 390);
+    d_off = nand_media_op(&m, &l0, NAND_MEDIA_PROGRAM, 0).done_ns;
+    nand_media_destroy(&m);
+
+    guard_sca_config(&cfg, &ts, 1, true);
+    nand_media_init(&m, &cfg);
+    nand_media_op(&m, &l1, NAND_MEDIA_ERASE, 390);
+    d_on = nand_media_op(&m, &l0, NAND_MEDIA_PROGRAM, 0).done_ns;
+    check("decoupled SCA avoids CA stall via flexible tSCD",
+          d_on < d_off, 1);
+    check("decoupled SCA keeps idle DQ start despite CA contention at 397",
+          d_on, 84 + 313 + 149 + 3417 + 112 + 200000 + 277);
+    nand_media_destroy(&m);
+
+    /*
+     * 5. Out-of-order mixed stress with bus_guards=true: zero overlaps on
+     *    both DQ and CA buses.
+     */
+    {
+        uint64_t bad = 0;
+
+        for (int sca = 0; sca < 2; sca++) {
+            OnfiTiming tv = sca ? derive_sca(20, 16384, true, 40) :
+                                  derive(20, 0, 16384, true, 40, &rc);
+            uint64_t now = 0;
+
+            if (sca) {
+                guard_sca_config(&cfg, &tv, 2, true);
+                cfg.timeline = &sca_timeline;
+            } else {
+                order_config(&cfg, &tv, 2, true);
+                cfg.timing.tcs_ns = tv.tcs_ns;
+                cfg.policy.bus_guards = true;
+                cfg.timeline = &logged_timeline;
+            }
+            nand_media_init(&m, &cfg);
+            m.bus_res[0].hist_cap = 12;
+            if (m.ca_res) {
+                m.ca_res[0].hist_cap = 12;
+            }
+            rng_state = 12345 + sca;
+            for (int i = 0; i < 800; i++) {
+                NandLoc l = { .ch = rng() % T_CHS, .lun = rng() % T_LUNS,
+                              .pl = rng() % 2 };
+                NandLoc g[2] = { l, l };
+                uint64_t back = rng() % 250000;
+                uint64_t st = now > back ? now - back : 0;
+                uint32_t k = rng() % 6;
+
+                g[0].pl = 0;
+                g[1].pl = 1;
+                now += rng() % 20000;
+                if (k < 2) {
+                    nand_media_op(&m, &l, NAND_MEDIA_READ, st);
+                } else if (k < 4) {
+                    nand_media_op(&m, &l, NAND_MEDIA_PROGRAM, st);
+                } else if (k == 4) {
+                    nand_media_op(&m, &l, NAND_MEDIA_ERASE, st);
+                } else {
+                    nand_media_multiplane(&m, g, 2,
+                                          (NandMediaOp)(rng() % 3), st);
+                }
+            }
+            if (sca) {
+                for (int ch = 0; ch < T_CHS; ch++) {
+                    PhaseLog *c = &ca_log[ch];
+                    uint64_t end = 0;
+
+                    if (c->n > 1) {
+                        qsort(c->r, c->n, sizeof(*c->r), cmp_start);
+                    }
+                    for (size_t i = 0; i < c->n; i++) {
+                        if (i && c->r[i].start < end) {
+                            bad++;
+                        }
+                        end = c->r[i].end > end ? c->r[i].end : end;
+                    }
+                    free(c->r);
+                    memset(c, 0, sizeof(*c));
+                }
+            }
+            bad += phase_overlaps();
+            nand_media_destroy(&m);
+        }
+        check("bus_guards stress: zero overlaps on DQ and CA", bad, 0);
+    }
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -1959,6 +2181,7 @@ int main(void)
     test_sca();
     test_cache_read();
     test_cache_fallback();
+    test_bus_guards_and_decoupled_sca();
     test_legacy_hash();
     printf("1..%d\n", ntests);
     return failures ? 1 : 0;

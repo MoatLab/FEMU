@@ -860,6 +860,12 @@ static const FemuPropDesc femu_ctrl_descs[] = {
       "(31h, 00h-addr-31h, 3Fh; ONFI 6.0 Section 6.15), or as plain reads "
       "when the sequence would end later on an idle LUN. Refused with "
       "mp_read, mapping=dftl and read_cache_mb; 0 (default) is off" },
+    { "onfi_bus_guards",
+      "bbssd, CSD, KV: with the ONFI profile, enforce reservation-aware "
+      "target selection turnaround guards (conventional tCS 20 ns, SCA "
+      "bi-directional CA_CE# 65 ns across predecessor and successor windows) "
+      "and decoupled SCA 12h/SCE/DQ/SCT/10h program scheduling with flexible "
+      "tSCD; off (default)" },
     { "onfi_param_page",
       "bbssd, CSD, KV: path of an ONFI 6.0 parameter page image (256 bytes "
       "per copy, CRC checked, redundant copies tried). It turns the ONFI "
@@ -911,6 +917,10 @@ static const FemuPropDesc femu_ctrl_descs[] = {
     { "pe_suspend_max",
       "bbssd, CSD, KV: with pe_suspend, the suspensions one program or "
       "erase allows; a read past them waits for it; 0 (default) allows any" },
+    { "suspend_max_shift_ns",
+      "bbssd, CSD, KV: with pe_suspend, maximum cumulative shift in ns one "
+      "in-flight program or erase budget may absorb before further "
+      "preempting reads wait; 0 (default) sets no shift cap" },
     { "tresume_ns",
       "bbssd, CSD, KV: with pe_suspend, ns added to a suspended program or "
       "erase each time it resumes, 0 or more (default 0)" },
@@ -918,6 +928,33 @@ static const FemuPropDesc femu_ctrl_descs[] = {
       "bbssd, CSD, KV: non-zero lets a read go ahead of the programs and "
       "erases queued on its LUN; it waits only for the one that runs. "
       "Plain channel model only (no bus phases or ONFI)" },
+    { "read_bypass_max",
+      "bbssd, CSD, KV: with read_prio, maximum consecutive reads that may "
+      "overtake queued programs or erases on a LUN before yielding to the "
+      "head queued operation; 0 (default) allows any" },
+    { "nand_preempt_policy",
+      "bbssd, CSD, KV: pairwise preemption rule for pe_suspend and "
+      "read_prio: legacy (default) lets any read suspend or bypass; host "
+      "lets host reads suspend non-host P/E and bypass queued P/E while "
+      "blocking non-host reads from preempting host P/E; sq-priority "
+      "requires strict NVMe SQ priority > for active suspend and >= for "
+      "queued bypass" },
+    { "prog_mode",
+      "bbssd, CSD: NAND wordline program discipline: page (default) "
+      "programs one page per booking (or two-pass when prog_pass2_ns > 0); "
+      "two-pass requires prog_pass2_ns > 0; oneshot-buffered assembles "
+      "multi-bit wordline pages per frontier in controller SRAM before "
+      "booking full-wordline data-in and one group program, sealing partial "
+      "wordlines via allocator-aware padding on FUA, Flush, VWC disable, "
+      "line close, GC victim durability, and idle deadlines" },
+    { "oneshot_prog_ns",
+      "bbssd, CSD: with prog_mode=oneshot-buffered, explicit array program "
+      "time in ns for a one-shot wordline group; 0 (default) uses pg_wr_lat "
+      "or the cell table's full-sequence upper-page program latency" },
+    { "oneshot_flush_ms",
+      "bbssd, CSD: with prog_mode=oneshot-buffered, quiet age in ms after "
+      "which an open partial wordline is automatically sealed; 0 (default) "
+      "leaves open wordlines until filled or explicitly flushed/closed" },
     { "prog_pass2_ns",
       "bbssd, CSD: time in ns of the fine program pass of a wordline; the "
       "program time is the coarse pass. The fine pass runs on the die when "

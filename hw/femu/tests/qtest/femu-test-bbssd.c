@@ -39364,3 +39364,277 @@ void femu_test_causal_fw_fabric(void *obj, void *data,
     g_free(dev0);
     qtest_pc_shutdown(qs);
 }
+
+/*
+ * Phase 2 WS-2b + WS-4b: explicit one-shot program frontiers (prog_mode,
+ * oneshot_prog_ns, oneshot_flush_ms), staged SRAM read interception,
+ * empty-WB NVMe Flush & FUA allocator-aware sealing, truncated terminal WL,
+ * GC victim-erase durability fence, WAF_data / WAF_capacity / WAF_bus
+ * reporting, pairwise preemption policies & bounds (nand_preempt_policy,
+ * suspend_max_shift_ns, read_bypass_max), ONFI target turnaround / decoupled
+ * SCA (onfi_bus_guards), and clean persist_ftl save/reload parity.
+ */
+void femu_test_oneshot_and_preempt(void *obj, void *data,
+                                   QGuestAllocator *alloc)
+{
+    QOSState *qs = qtest_pc_boot(
+        "-machine pc -nodefaults "
+        "-device femu,id=f0,addr=5,femu_mode=1,devsz_mb=4,secsz=512,"
+        "secs_per_pg=8,pgs_per_blk=10,blks_per_pl=20,pls_per_lun=2,"
+        "luns_per_ch=2,nchs=2,nand_cell_type=3,mp_program=1,vwc=0,"
+        "prog_mode=oneshot-buffered,oneshot_prog_ns=90000,"
+        "oneshot_flush_ms=5000,gc_frontier=on "
+        "-device femu,id=f1,addr=6,femu_mode=1,devsz_mb=4,secsz=512,"
+        "secs_per_pg=8,pgs_per_blk=16,blks_per_pl=40,pls_per_lun=1,"
+        "luns_per_ch=2,nchs=2,wrr=on,pe_suspend=1,read_prio=1,"
+        "nand_preempt_policy=sq-priority,suspend_max_shift_ns=500000,"
+        "read_bypass_max=4 "
+        "-device femu,id=f2,addr=7,femu_mode=1,devsz_mb=2,secsz=512,"
+        "secs_per_pg=8,pgs_per_blk=16,blks_per_pl=40,pls_per_lun=1,"
+        "luns_per_ch=2,nchs=1,onfi_mode=26,onfi_sca=1,onfi_bus_guards=on");
+    QTestState *qts = qs->qts;
+    QPCIDevice *dev0 = qpci_device_find(qs->pcibus, QPCI_DEVFN(5, 0));
+    QPCIDevice *dev1 = qpci_device_find(qs->pcibus, QPCI_DEVFN(6, 0));
+    QPCIDevice *dev2 = qpci_device_find(qs->pcibus, QPCI_DEVFN(7, 0));
+    FemuCtrlState c0 = { 0 };
+    FemuCtrlState c1 = { 0 };
+    FemuCtrlState c2 = { 0 };
+    uint64_t wbuf = guest_alloc(&qs->alloc, 4096);
+    uint64_t rbuf = guest_alloc(&qs->alloc, 4096);
+    uint64_t mapped = 0, lost = 0, orphans = 0;
+    QDict *rsp, *ns, *ctr;
+
+    /* Refusal matrix for all 7 Phase 2 properties */
+    femu_fw_fab_refuse(qts, "'femu_mode':1,'prog_mode':'bogus'",
+                       "page, two-pass or oneshot-buffered");
+    femu_fw_fab_refuse(qts, "'femu_mode':1,'prog_mode':'two-pass'",
+                       "prog_pass2_ns > 0");
+    femu_fw_fab_refuse(qts, "'femu_mode':1,'oneshot_prog_ns':50000",
+                       "prog_mode=oneshot-buffered");
+    femu_fw_fab_refuse(qts, "'femu_mode':1,'oneshot_flush_ms':10",
+                       "prog_mode=oneshot-buffered");
+    femu_fw_fab_refuse(qts,
+                       "'femu_mode':1,'prog_mode':'oneshot-buffered',"
+                       "'gc_copyback':true",
+                       "gc_copyback");
+    femu_fw_fab_refuse(qts, "'femu_mode':1,'nand_preempt_policy':'bogus'",
+                       "legacy, host or sq-priority");
+    femu_fw_fab_refuse(qts, "'femu_mode':1,'nand_preempt_policy':'host'",
+                       "pe_suspend or read_prio");
+    femu_fw_fab_refuse(qts, "'femu_mode':1,'suspend_max_shift_ns':10000",
+                       "pe_suspend");
+    femu_fw_fab_refuse(qts, "'femu_mode':1,'read_bypass_max':2",
+                       "read_prio");
+    femu_fw_fab_refuse(qts, "'femu_mode':1,'onfi_bus_guards':true",
+                       "onfi_mode or onfi_param_page");
+
+    femu_enable(&c0, dev0, &qs->alloc);
+    femu_create_io_queues(&c0);
+    c1.pdev = dev1;
+    c1.alloc = &qs->alloc;
+    femu_queue_init(&c1, &c1.admin, 0);
+    femu_enable_cc(&c1, dev1, &qs->alloc, FEMU_CC_ENABLE | (1u << 11));
+    femu_create_io_queues(&c1);
+    femu_enable(&c2, dev2, &qs->alloc);
+    femu_create_io_queues(&c2);
+
+    /*
+     * 1. Write 8 pages across the 2x2x2 stripe (1 component of K=3 on each
+     *    of the 8 blocks). All 8 sit staged in controller SRAM (0 NAND
+     *    programs), must read back bit-exact from SRAM, and must seal on an
+     *    empty-WB NVMe Flush (vwc=0) with 16 pad pages and 8 bus pages:
+     *    waf-data = 1.0, waf-capacity = 3.0, waf-bus = 1.0.
+     */
+    for (int i = 0; i < 8; i++) {
+        qtest_memset(qts, wbuf, 0x30 + i, 4096);
+        g_assert_cmphex(FEMU_SC(femu_rw(&c0, NVME_CMD_WRITE, i * 8, wbuf)),
+                        ==, NVME_SUCCESS);
+    }
+    ns = femu_query_ns(qts, "'path':'/machine/peripheral/f0'", &rsp);
+    ctr = qdict_get_qdict(ns, "counters");
+    g_assert_cmpint(qdict_get_int(ctr, "host-write-pages"), ==, 8);
+    g_assert_cmpint(qdict_get_int(ctr, "bus-write-pages"), ==, 0);
+    g_assert_false(qdict_haskey(ctr, "pad-write-pages"));
+    g_assert_cmpfloat(qdict_get_double(ctr, "waf-bus"), ==, 0.0);
+    qobject_unref(rsp);
+
+    for (int i = 0; i < 8; i++) {
+        qtest_memset(qts, rbuf, 0, 4096);
+        g_assert_cmphex(FEMU_SC(femu_rw(&c0, NVME_CMD_READ, i * 8, rbuf)),
+                        ==, NVME_SUCCESS);
+        g_assert_cmpuint(qtest_readb(qts, rbuf), ==, 0x30 + i);
+    }
+
+    g_assert_cmphex(FEMU_SC(femu_rw(&c0, NVME_CMD_FLUSH, 0, wbuf)), ==,
+                    NVME_SUCCESS);
+    ns = femu_query_ns(qts, "'path':'/machine/peripheral/f0'", &rsp);
+    ctr = qdict_get_qdict(ns, "counters");
+    g_assert_cmpint(qdict_get_int(ctr, "host-write-pages"), ==, 8);
+    g_assert_cmpint(qdict_get_int(ctr, "nand-write-pages"), ==, 8);
+    g_assert_cmpint(qdict_get_int(ctr, "pad-write-pages"), ==, 16);
+    g_assert_cmpint(qdict_get_int(ctr, "bus-write-pages"), ==, 8);
+    g_assert_cmpfloat(qdict_get_double(ctr, "waf-data"), ==, 1.0);
+    g_assert_cmpfloat(qdict_get_double(ctr, "waf-capacity"), ==, 3.0);
+    g_assert_cmpfloat(qdict_get_double(ctr, "waf-bus"), ==, 1.0);
+    qobject_unref(rsp);
+
+    /*
+     * 2. FUA write (1 page) seals its wordline immediately (+1 nand page,
+     *    +2 pad pages, +1 bus page).
+     */
+    {
+        NvmeRwCmd rw = {
+            .opcode = NVME_CMD_WRITE,
+            .nsid = cpu_to_le32(1),
+            .dptr.prp1 = cpu_to_le64(wbuf),
+            .slba = cpu_to_le64(8 * 8),
+            .nlb = cpu_to_le16(7),
+            .control = cpu_to_le16(NVME_RW_FUA),
+        };
+
+        qtest_memset(qts, wbuf, 0xa5, 4096);
+        g_assert_cmphex(FEMU_SC(femu_io(&c0, (NvmeCmd *)&rw)), ==,
+                        NVME_SUCCESS);
+    }
+    ns = femu_query_ns(qts, "'path':'/machine/peripheral/f0'", &rsp);
+    ctr = qdict_get_qdict(ns, "counters");
+    g_assert_cmpint(qdict_get_int(ctr, "nand-write-pages"), ==, 9);
+    g_assert_cmpint(qdict_get_int(ctr, "pad-write-pages"), ==, 18);
+    g_assert_cmpint(qdict_get_int(ctr, "bus-write-pages"), ==, 9);
+    qobject_unref(rsp);
+
+    /*
+     * 3. Fill & overwrite across truncated terminal wordlines (pgs_per_blk=10,
+     *    10 % 3 == 1) to force GC and exercise ssd_oneshot_seal_for_victim().
+     */
+    for (int i = 0; i < 1600; i++) {
+        uint64_t lpn = i < 960 ? (uint64_t)i :
+                       (uint64_t)((i - 960) * 37) % 960;
+
+        qtest_memset(qts, wbuf, (lpn ^ 0x5c) & 0xff, 4096);
+        g_assert_cmphex(FEMU_SC(femu_rw(&c0, NVME_CMD_WRITE, lpn * 8, wbuf)),
+                        ==, NVME_SUCCESS);
+    }
+    g_assert_cmphex(FEMU_SC(femu_rw(&c0, NVME_CMD_FLUSH, 0, wbuf)), ==,
+                    NVME_SUCCESS);
+    ns = femu_query_ns(qts, "'path':'/machine/peripheral/f0'", &rsp);
+    ctr = qdict_get_qdict(ns, "counters");
+    g_assert_cmpint(qdict_get_int(ctr, "block-erases"), >, 0);
+    g_assert_cmpint(qdict_get_int(ctr, "gc-write-pages"), >, 0);
+    qobject_unref(rsp);
+    for (int i = 0; i < 960; i += 53) {
+        qtest_memset(qts, rbuf, 0, 4096);
+        g_assert_cmphex(FEMU_SC(femu_rw(&c0, NVME_CMD_READ, i * 8, rbuf)),
+                        ==, NVME_SUCCESS);
+        g_assert_cmpuint(qtest_readb(qts, rbuf), ==, (i ^ 0x5c) & 0xff);
+    }
+
+    /*
+     * 4. Exercise WRR sq-priority preemption (f1) and onfi_bus_guards +
+     *    decoupled SCA (f2).
+     */
+    for (int i = 0; i < 16; i++) {
+        qtest_memset(qts, wbuf, 0x10 + i, 4096);
+        g_assert_cmphex(FEMU_SC(femu_rw(&c1, NVME_CMD_WRITE, i * 8, wbuf)),
+                        ==, NVME_SUCCESS);
+        g_assert_cmphex(FEMU_SC(femu_rw(&c2, NVME_CMD_WRITE, i * 8, wbuf)),
+                        ==, NVME_SUCCESS);
+    }
+    for (int i = 0; i < 16; i++) {
+        qtest_memset(qts, rbuf, 0, 4096);
+        g_assert_cmphex(FEMU_SC(femu_rw(&c1, NVME_CMD_READ, i * 8, rbuf)),
+                        ==, NVME_SUCCESS);
+        g_assert_cmpuint(qtest_readb(qts, rbuf), ==, 0x10 + i);
+        qtest_memset(qts, rbuf, 0, 4096);
+        g_assert_cmphex(FEMU_SC(femu_rw(&c2, NVME_CMD_READ, i * 8, rbuf)),
+                        ==, NVME_SUCCESS);
+        g_assert_cmpuint(qtest_readb(qts, rbuf), ==, 0x10 + i);
+    }
+
+    guest_free(&qs->alloc, rbuf);
+    guest_free(&qs->alloc, wbuf);
+    femu_queue_free(&c2, &c2.io);
+    femu_disable(&c2);
+    femu_queue_free(&c1, &c1.io);
+    femu_disable(&c1);
+    femu_queue_free(&c0, &c0.io);
+    femu_disable(&c0);
+    g_free(dev2);
+    g_free(dev1);
+    g_free(dev0);
+    qtest_pc_shutdown(qs);
+
+    /*
+     * 5. Clean persist_ftl save/reload parity when shutting down with an
+     *    open partial one-shot wordline staged in SRAM.
+     */
+    {
+        g_autofree char *dir = g_dir_make_tmp("femu-os-pftl-XXXXXX", NULL);
+        g_autofree char *path = g_build_filename(dir, "data", NULL);
+        g_autofree char *lock = g_strconcat(path, ".lock", NULL);
+
+        for (int run = 1; run <= 2; run++) {
+            QOSState *pqs = qtest_pc_boot(
+                "-machine pc -nodefaults -device femu,id=gc-test,addr=5,"
+                "femu_mode=1,devsz_mb=2,secsz=512,secs_per_pg=8,"
+                "pgs_per_blk=12,blks_per_pl=24,pls_per_lun=1,"
+                "luns_per_ch=1,nchs=2,nand_cell_type=3,vwc=0,"
+                "prog_mode=oneshot-buffered,persist_ftl=on,"
+                "persist_file=%s", path);
+            QTestState *pqts = pqs->qts;
+            QPCIDevice *pdev = qpci_device_find(pqs->pcibus,
+                                                QPCI_DEVFN(5, 0));
+            FemuCtrlState pc = { 0 };
+            uint64_t pbuf = guest_alloc(&pqs->alloc, 4096);
+
+            femu_enable(&pc, pdev, &pqs->alloc);
+            femu_create_io_queues(&pc);
+            if (run == 1) {
+                /* 5 pages across 2 TLC blocks leaves partial open WLs */
+                for (int i = 0; i < 5; i++) {
+                    qtest_memset(pqts, pbuf, 0x80 + i, 4096);
+                    g_assert_cmphex(FEMU_SC(femu_rw(&pc, NVME_CMD_WRITE,
+                                                    i * 8, pbuf)),
+                                    ==, NVME_SUCCESS);
+                }
+                femu_disable(&pc);
+                femu_queue_free(&pc, &pc.io);
+                qtest_qmp_send(pqts, "{'execute':'quit'}");
+                qtest_set_expected_status(pqts, 0);
+                qtest_wait_qemu(pqts);
+            } else {
+                femu_ftl_check(pqts, &mapped, &lost, &orphans);
+                g_assert_cmpuint(mapped, ==, 5);
+                g_assert_cmpuint(lost, ==, 0);
+                g_assert_cmpuint(orphans, ==, 0);
+                for (int i = 0; i < 5; i++) {
+                    qtest_memset(pqts, pbuf, 0, 4096);
+                    g_assert_cmphex(FEMU_SC(femu_rw(&pc, NVME_CMD_READ,
+                                                    i * 8, pbuf)),
+                                    ==, NVME_SUCCESS);
+                    g_assert_cmpuint(qtest_readb(pqts, pbuf), ==, 0x80 + i);
+                }
+                for (int i = 5; i < 11; i++) {
+                    qtest_memset(pqts, pbuf, 0x80 + i, 4096);
+                    g_assert_cmphex(FEMU_SC(femu_rw(&pc, NVME_CMD_WRITE,
+                                                    i * 8, pbuf)),
+                                    ==, NVME_SUCCESS);
+                }
+                g_assert_cmphex(FEMU_SC(femu_rw(&pc, NVME_CMD_FLUSH, 0,
+                                                pbuf)), ==, NVME_SUCCESS);
+                femu_ftl_check(pqts, &mapped, &lost, &orphans);
+                g_assert_cmpuint(mapped, ==, 11);
+                g_assert_cmpuint(lost, ==, 0);
+                g_assert_cmpuint(orphans, ==, 0);
+                femu_queue_free(&pc, &pc.io);
+                femu_disable(&pc);
+            }
+            guest_free(&pqs->alloc, pbuf);
+            g_free(pdev);
+            qtest_pc_shutdown(pqs);
+        }
+        unlink(lock);
+        unlink(path);
+        rmdir(dir);
+    }
+}

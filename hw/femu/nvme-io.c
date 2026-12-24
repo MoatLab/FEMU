@@ -5923,7 +5923,9 @@ static uint16_t nvme_io_cmd(FemuCtrl *n, NvmeCmd *cmd, NvmeRequest *req)
 
     switch (cmd->opcode) {
     case NVME_CMD_FLUSH:
-        if (!n->vwc || !n->features.volatile_wc) {
+        if ((!n->vwc || !n->features.volatile_wc) &&
+            !(n->bb_params.prog_mode &&
+              !strncmp(n->bb_params.prog_mode, "oneshot-", 8))) {
             return NVME_SUCCESS;
         }
         return nvme_flush(n, ns, cmd, req);

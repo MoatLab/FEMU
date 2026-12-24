@@ -83,6 +83,8 @@ typedef struct NandLoc {
     uint8_t  page_type;
     /* NAND_ORIGIN_*: who books the op, for wait causes (io_causes) */
     uint8_t  origin;
+    /* Normalized SQ priority rank: 0 background/unset, 1 low .. 4 urgent */
+    uint8_t  prio;
     uint32_t pe_cycles;
     uint32_t age_sec;   /* seconds since the data was programmed; 0 = untracked */
     /*
@@ -90,12 +92,22 @@ typedef struct NandLoc {
      * under the same cap; 0 for every mode that does not set it.
      */
     uint8_t  extra_tiers;
+    /* Pages covered by a grouped program window (0 = 1 page) */
+    uint8_t  prog_npg;
+    /* Non-zero when programming a full-sequence one-shot wordline group */
+    uint8_t  oneshot;
     /*
      * Sectors the data phase moves, when the controller transfers part of a
      * page (OC 1.2); 0 = the whole page. Needs cfg.secs_per_page.
      */
     uint32_t xfer_secs;
 } NandLoc;
+
+typedef enum NandPreemptPolicy {
+    NAND_PREEMPT_LEGACY = 0,  /* any read may suspend or bypass P/E */
+    NAND_PREEMPT_HOST,        /* host reads suspend non-host P/E, bypass all */
+    NAND_PREEMPT_SQ_PRIO,     /* strict prio > for suspend, >= for bypass */
+} NandPreemptPolicy;
 
 /*
  * ECC read time wear model shared by the modes: a read pays ecc_step_ns
@@ -183,6 +195,15 @@ typedef struct NandMediaTiming {
      * window ends before another suspension is permitted; 0 = no guard.
      */
     int64_t min_susp_gap_ns;
+    /* Full-sequence one-shot group program override (ns); 0 = table/wr_ns */
+    int64_t oneshot_wr_ns;
+    /* Target selection & decoupled SCA turnaround guards (policy.bus_guards) */
+    int64_t tcs_ns;
+    int64_t ca_turn_ns;
+    int64_t sca_tcdl_ns;
+    int64_t sca_tscd_min_ns;
+    int64_t sca_tscd_max_ns;
+    int64_t sca_twpre2_ns;
 } NandMediaTiming;
 
 typedef struct NandMediaPolicy {
@@ -228,6 +249,15 @@ typedef struct NandMediaPolicy {
      * times the reads of one LUN as one cache sequence.
      */
     bool            cache_read;
+    /* Pairwise origin/SQ-priority preemption rule and queued bypass cap */
+    NandPreemptPolicy preempt_policy;
+    uint32_t        read_bypass_max;
+    /*
+     * Reservation-aware ONFI target selection guards (Conv. tCS, SCA
+     * bi-directional CA turnaround) and decoupled SCA SCE/DQ/SCT phases.
+     */
+    bool            bus_guards;
+    uint32_t        luns_per_target;
 } NandMediaPolicy;
 
 /*
@@ -274,6 +304,7 @@ typedef struct NandMediaConfig {
     uint32_t temp_ppm_per_k;
     uint32_t block_ppm;
     uint32_t suspend_floor_ns;
+    uint64_t suspend_max_shift_ns;
     uint32_t jitter_ppm;
     uint32_t tail_ppm;
     uint32_t tail_pct;
@@ -311,10 +342,14 @@ typedef struct NandMediaConfig {
  * newest window that went (NandBusResList.low).
  */
 #define NAND_BUS_HISTORY_MAX 1024
+#define NAND_RES_NO_TARGET   0xffffu
+#define NAND_RES_MERGED      0x01u
 
 typedef struct NandBusRes {
     uint64_t start;
     uint64_t end;
+    uint16_t target;
+    uint8_t  flags;
 } NandBusRes;
 
 typedef struct NandBusResList {
@@ -333,6 +368,8 @@ typedef struct NandBusResList {
     uint64_t high;
     uint64_t low;
     uint32_t hist_cap;
+    uint16_t pruned_target;
+    uint8_t  pruned_flags;
     bool growable; /* a separate allocation for this channel's windows */
 } NandBusResList;
 
@@ -356,6 +393,7 @@ static inline NandBusRes *nand_bus_window(const NandBusResList *l, uint32_t i)
 typedef struct NandSuspendState {
     uint64_t pe_end;
     uint64_t rd_end;
+    uint64_t prio_rd_end;
     /* no read starts before this (nand_media_seal()); 0 = none */
     uint64_t seal;
     uint32_t nsusp;     /* suspensions of the program/erase in flight */
@@ -371,6 +409,13 @@ typedef struct NandSuspendState {
     uint32_t win_pg[NAND_PRIO_WINDOWS];
     uint32_t win_npg[NAND_PRIO_WINDOWS];
     uint32_t win_planes[NAND_PRIO_WINDOWS];
+    uint8_t  win_origin[NAND_PRIO_WINDOWS];
+    uint8_t  win_prio[NAND_PRIO_WINDOWS];
+    uint8_t  win_op[NAND_PRIO_WINDOWS];
+    uint64_t shift_acc_ns;
+    uint32_t bypass_cnt;
+    uint8_t  pe_origin;
+    uint8_t  pe_prio;
 } NandSuspendState;
 
 /*
@@ -413,6 +458,15 @@ typedef struct NandMedia {
     NandDieStat *die_stat;
     /* reads that a seal made start after their request time */
     uint64_t seal_waits;
+    /* Preemption and bypass rejection counters */
+    uint64_t susp_rej_raw;
+    uint64_t susp_rej_floor;
+    uint64_t susp_rej_gap;
+    uint64_t susp_rej_max;
+    uint64_t susp_rej_shift;
+    uint64_t susp_rej_policy;
+    uint64_t prio_rej_policy;
+    uint64_t prio_rej_bypass;
     /*
      * Wait causes: per LUN, the owner of the LUN word, then of each plane
      * word (NAND_BY()); 0 is no owner. NULL unless nand_media_track().

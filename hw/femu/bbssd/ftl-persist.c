@@ -626,11 +626,79 @@ static bool ftlp_load_sparse(struct ssd *ssd, const uint8_t *buf, size_t len,
  * The caller holds the workers paused with no request between fetch and the
  * FTL, so no list is in motion.
  */
+static uint64_t ftlp_key(struct ssdparams *spp, int c, int l, int p);
+
+static void ftlp_seal_oneshot_for_save(struct ssd *ssd)
+{
+    struct ssdparams *spp = &ssd->sp;
+    struct line *line;
+    uint64_t pk = 0;
+    bool front = true;
+
+    if (!spp->prog_oneshot) {
+        return;
+    }
+    ssd_oneshot_seal_all(ssd, ssd_now(ssd));
+    line = ssd->wp.curline;
+    if (!line) {
+        return;
+    }
+    pk = ftlp_key(spp, ssd->wp.ch, ssd->wp.lun, ssd->wp.pl);
+    for (int c = 0; c < spp->nchs && front; c++) {
+        for (int l = 0; l < spp->luns_per_ch && front; l++) {
+            for (int p = 0; p < spp->pls_per_lun && front; p++) {
+                struct nand_block *bk =
+                    &ssd->ch[c].lun[l].pl[p].blk[line->id];
+                uint32_t want = (uint32_t)ssd->wp.pg +
+                                (ftlp_key(spp, c, l, p) < pk ? 1u : 0u);
+
+                if ((uint32_t)bk->wp != want) {
+                    front = false;
+                }
+            }
+        }
+    }
+    if (!front) {
+        /* Close the uneven sealed open line cleanly into victim_line_pq. */
+        struct ppa ppa = { .ppa = 0 };
+
+        ppa.g.blk = line->id;
+        for (int c = 0; c < spp->nchs; c++) {
+            ppa.g.ch = c;
+            for (int l = 0; l < spp->luns_per_ch; l++) {
+                ppa.g.lun = l;
+                for (int p = 0; p < spp->pls_per_lun; p++) {
+                    struct nand_block *bk;
+
+                    ppa.g.pl = p;
+                    bk = get_blk(ssd, &ppa);
+                    for (int pg = 0; pg < spp->pgs_per_blk; pg++) {
+                        ppa.g.pg = pg;
+                        if (get_pg(ssd, &ppa)->status == PG_FREE) {
+                            get_pg(ssd, &ppa)->status = PG_INVALID;
+                            bk->ipc++;
+                            bk->wp++;
+                            line->ipc++;
+                            ssd->pd_pad_pages++;
+                        }
+                    }
+                }
+            }
+        }
+        line->close_time = ssd_age_now(ssd);
+        line->close_seq = ssd->lm.next_close_seq++;
+        pqueue_insert(ssd->lm.victim_line_pq, line);
+        memset(&ssd->wp, 0, sizeof(ssd->wp));
+        ssd_out_of_lines(ssd);
+    }
+}
+
 GByteArray *ssd_persist_save(struct ssd *ssd, uint64_t digest, int schema,
                              bool incremental)
 {
     GByteArray *g;
 
+    ftlp_seal_oneshot_for_save(ssd);
     if (schema == FTLP_SCHEMA_SPARSE) {
         return ftlp_save_sparse(ssd, digest);
     }

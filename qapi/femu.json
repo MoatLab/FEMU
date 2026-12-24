@@ -280,9 +280,28 @@
 #     when buffer_low_pcent is 0.  C0h has no field for it.  Present
 #     only with buffer_size.
 #
+# @bus-write-pages: pages actually transferred across the NAND
+#     channel data bus during program operations (excluding on-die
+#     copyback, unprogrammed staged one-shot components, and
+#     register-cleared one-shot seal padding).  Present when
+#     @host-write-pages > 0 or @bus-write-pages > 0.
+#
 # @waf: write amplification factor, (@nand-write-pages +
 #     @gc-write-pages + @map-write-pages + @pad-write-pages +
 #     @parity-write-pages) / @host-write-pages.  Absent until the host
+#     has written a page.
+#
+# @waf-data: logical and relocated valid data write amplification,
+#     (@nand-write-pages + @gc-write-pages) / @host-write-pages.
+#     Absent until the host has written a page.
+#
+# @waf-capacity: physical flash page-slot consumption factor
+#     (including wordline seal padding, translation pages, and
+#     parity), equal to @waf.  Absent until the host has written a
+#     page.
+#
+# @waf-bus: NAND channel data-bus write amplification,
+#     @bus-write-pages / @host-write-pages.  Absent until the host
 #     has written a page.
 #
 # Since: 10.1
@@ -298,7 +317,9 @@
             '*idle-reclaims': 'uint64',
             '*idle-refreshes': 'uint64', '*gc-fw-pages': 'uint64',
             '*gc-fw-ns': 'uint64', '*idle-write-back-pages': 'uint64',
-            '*waf': 'number' } }
+            '*bus-write-pages': 'uint64', '*waf': 'number',
+            '*waf-data': 'number', '*waf-capacity': 'number',
+            '*waf-bus': 'number' } }
 
 ##
 # @FemuLineCounts:

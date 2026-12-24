@@ -889,11 +889,21 @@ static FemuNamespaceInfo *femu_query_ns_info(FemuQueryNs *q, bool lines)
         ctr->has_lost_blocks = true;
         ctr->lost_blocks = q->rain_lost_blocks;
     }
+    if (q->host_pages || q->bus_pages) {
+        ctr->has_bus_write_pages = true;
+        ctr->bus_write_pages = q->bus_pages;
+    }
     if (q->host_pages) {
         ctr->has_waf = true;
         ctr->waf = (double)femu_media_pages(q->nand_pages, q->gc_pages,
                                             q->map_pages, q->pad_pages,
                                             q->parity_pages) / q->host_pages;
+        ctr->has_waf_data = true;
+        ctr->waf_data = (double)(q->nand_pages + q->gc_pages) / q->host_pages;
+        ctr->has_waf_capacity = true;
+        ctr->waf_capacity = ctr->waf;
+        ctr->has_waf_bus = true;
+        ctr->waf_bus = (double)q->bus_pages / q->host_pages;
     }
     info->counters = ctr;
     if (q->shared_nsid) {
@@ -1185,9 +1195,23 @@ static FemuProvenance *femu_query_provenance(FemuCtrl *n)
                   n->fw_read_ns, n->fw_write_ns, n->fw_other_ns,
                   n->fw_submit_ns, n->fw_complete_ns, n->fw_page_ns,
                   n->fw_desc_ns, n->fw_range_ns);
-    femu_prov_add(phys, "cell=%u susp_floor=%u jit=%u tail_ppm=%u "
+    femu_prov_add(phys, "cell=%u susp_floor=%u susp_shift=%" PRIu64
+                  " bypass_max=%u preempt=%s bus_guards=%d "
+                  "prog=%s:%" PRIu64 ":%u jit=%u tail_ppm=%u "
                   "tail_pct=%u tseed=%u gc_seed=%" PRIu64 " rber=%u:%u",
-                  n->nand_cell_type, n->suspend_floor_ns, n->nand_jitter_ppm,
+                  n->nand_cell_type, n->suspend_floor_ns,
+                  n->bb_params.suspend_max_shift_ns,
+                  n->bb_params.read_bypass_max,
+                  (n->bb_params.nand_preempt_policy &&
+                   *n->bb_params.nand_preempt_policy) ?
+                  n->bb_params.nand_preempt_policy : "legacy",
+                  n->bb_params.onfi_bus_guards ? 1 : 0,
+                  (n->bb_params.prog_mode && *n->bb_params.prog_mode) ?
+                  n->bb_params.prog_mode :
+                  (n->bb_params.prog_pass2_ns ? "two-pass" : "page"),
+                  n->bb_params.oneshot_prog_ns,
+                  n->bb_params.oneshot_flush_ms,
+                  n->nand_jitter_ppm,
                   n->nand_tail_ppm, n->nand_tail_pct, n->nand_timing_seed,
                   n->gc_seed, n->bb_params.rber_ppb,
                   (n->bb_params.rber_ppb || n->blk_pe_limit) ?

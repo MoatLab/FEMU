@@ -810,6 +810,9 @@ bool ssd_init(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
     if (!rcache_init(ssd, n->read_cache_mb, rc_evict)) {
         return ssd_init_fail(ssd, errp);
     }
+    if (!ssd_oneshot_init(ssd)) {
+        return ssd_init_fail(ssd, errp);
+    }
 
     /* FDP vs non-FDP init path */
     ssd->fdp_enabled = (n->subsys != NULL &&
@@ -866,6 +869,9 @@ bool ssd_init(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
     /* bbssd and CSD both build here; either may write back while idle */
     if (n->bb_params.buffer_low_pcent) {
         n->buffer_bg = true;
+    }
+    if (ssd->sp.prog_oneshot && ssd->sp.oneshot_flush_ms) {
+        n->oneshot_idle = true;
     }
     return true;
 }
@@ -1768,6 +1774,8 @@ uint64_t bb_ftl_process_req(FemuCtrl *n, NvmeNamespace *ns, NvmeRequest *req)
     }
     status0 = req->status;
     ssd->pace_gen++;
+    ssd->cur_host_prio = (NVME_CC_AMS(n->bar.cc) == 1 && req->sq) ?
+                         (uint8_t)(4 - MIN(req->sq->qprio, 3)) : 2;
 
     if (n->streams) {
         qemu_mutex_lock(&n->streams_lock);
@@ -1779,6 +1787,10 @@ uint64_t bb_ftl_process_req(FemuCtrl *n, NvmeNamespace *ns, NvmeRequest *req)
         } else {
             ssd_pd_close_aged(ssd, req->stime);
         }
+    }
+    if (unlikely(ssd->sp.prog_oneshot && ssd->sp.oneshot_flush_ms &&
+                 ssd->prog_open_slots)) {
+        ssd_oneshot_flush_idle(ssd, req->stime ? req->stime : ssd_now(ssd));
     }
     switch (req->cmd.opcode) {
     case NVME_CMD_FLUSH:
@@ -1826,6 +1838,12 @@ uint64_t bb_ftl_process_req(FemuCtrl *n, NvmeNamespace *ns, NvmeRequest *req)
             break;
         }
         lat = ssd_buffer_destage(ssd, 0, req->stime);
+        if (unlikely(ssd->sp.prog_oneshot)) {
+            uint64_t os_lat = ssd_oneshot_seal_all(
+                ssd, req->stime ? req->stime : ssd_now(ssd));
+
+            lat = MAX(lat, os_lat);
+        }
         /*
          * Pages the idle write-back or a cache disable took out may still be
          * programming. A suspend can move such a program past its booked end,
@@ -1952,6 +1970,7 @@ uint64_t bb_ftl_process_req(FemuCtrl *n, NvmeNamespace *ns, NvmeRequest *req)
     default:
         ;
     }
+    ssd->cur_host_prio = 0;
 
     /* background GC */
     if (ssd->fdp_enabled) {
@@ -2098,6 +2117,7 @@ void ssd_free(struct ssd *ssd)
 
     g_clear_pointer(&ssd->vth_blk_step, g_free);
     rcache_destroy(ssd);
+    ssd_oneshot_free(ssd);
     tp_free(ssd);
     cmt_destroy(ssd);
     ftl_tier_free(ssd);

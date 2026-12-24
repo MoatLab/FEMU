@@ -577,6 +577,9 @@ void bb_buffer_idle(FemuCtrl *n)
             if (n->buffer_bg) {
                 ssd_buffer_bg_step(ns->ssd, ssd_now(ns->ssd));
             }
+            if (n->oneshot_idle) {
+                ssd_oneshot_flush_idle(ns->ssd, ssd_now(ns->ssd));
+            }
         }
     }
     /* still inside the sweep: no main-loop writer of the snapshot runs */

@@ -2742,6 +2742,222 @@ static void test_pe_suspend_active_floor_and_deps(void)
     nand_media_destroy(&m);
 }
 
+static void test_preempt_policies_and_bounds(void)
+{
+    NandMediaConfig cfg;
+    NandMedia m;
+    const uint64_t t0 = 1000000000ULL;
+    uint64_t lat, done;
+
+    printf("# pairwise preemption policies, bounds, and one-shot RAW\n");
+
+    /*
+     * 1. NAND_PREEMPT_HOST:
+     *    - Host read suspends active GC erase, but does NOT suspend active
+     *      Host program (susp_rej_policy++), while still bypassing a queued
+     *      GC program behind it.
+     *    - GC read does NOT suspend active GC program and does NOT bypass a
+     *      queued Host program (prio_rej_policy++), but CAN bypass a queued
+     *      GC program.
+     */
+    bb_config(&cfg);
+    cfg.policy.pe_suspend = true;
+    cfg.policy.read_prio = true;
+    cfg.policy.page_deps = true;
+    cfg.policy.preempt_policy = NAND_PREEMPT_HOST;
+    cfg.timing.tsusp_ns = 5000;
+    nand_media_init(&m, &cfg);
+    {
+        NandLoc gc_er = { .blk = 1, .origin = NAND_ORIGIN_GC };
+        NandLoc host_p = { .blk = 2, .pg = 0, .origin = NAND_ORIGIN_HOST };
+        NandLoc gc_p = { .blk = 3, .pg = 0, .origin = NAND_ORIGIN_GC };
+        NandLoc host_r = { .blk = 7, .pg = 0, .origin = NAND_ORIGIN_HOST };
+        NandLoc gc_r = { .blk = 8, .pg = 0, .origin = NAND_ORIGIN_GC };
+
+        nand_media_op(&m, &gc_er, NAND_MEDIA_ERASE, t0);
+        lat = nand_media_op(&m, &host_r, NAND_MEDIA_READ,
+                            t0 + 10000).latency_ns;
+        check("host policy: host read suspends active GC erase", lat,
+              5000 + 10000);
+
+        reset_timelines();
+        nand_media_idle(&m);
+        nand_media_op(&m, &host_p, NAND_MEDIA_PROGRAM, t0);
+        nand_media_op(&m, &gc_p, NAND_MEDIA_PROGRAM, t0);
+        lat = nand_media_op(&m, &host_r, NAND_MEDIA_READ,
+                            t0 + 5000).latency_ns;
+        check("host policy: host read waits on host P0, bypasses GC P1",
+              lat, (40000 - 5000) + 10000);
+        check("host policy: susp_rej_policy counted", m.susp_rej_policy, 1);
+
+        reset_timelines();
+        nand_media_idle(&m);
+        nand_media_op(&m, &gc_p, NAND_MEDIA_PROGRAM, t0);
+        nand_media_op(&m, &host_p, NAND_MEDIA_PROGRAM, t0);
+        lat = nand_media_op(&m, &gc_r, NAND_MEDIA_READ,
+                            t0 + 5000).latency_ns;
+        check("host policy: GC read waits on GC P0 and queued host P1",
+              lat, (80000 - 5000) + 10000);
+        check("host policy: GC read suspend rejected", m.susp_rej_policy, 1);
+        check("host policy: GC read bypass of host P1 rejected",
+              m.prio_rej_policy, 1);
+    }
+    nand_media_destroy(&m);
+
+    /*
+     * 2. NAND_PREEMPT_SQ_PRIO:
+     *    - Active prio=2 Host P0 + queued prio=2 Host P1:
+     *      * prio=2 read cannot suspend (> required), CAN bypass (>= allowed)
+     *      * prio=3 read suspends active prio=2 P0
+     *      * prio=1 read neither suspends nor bypasses prio=2
+     */
+    bb_config(&cfg);
+    cfg.policy.pe_suspend = true;
+    cfg.policy.read_prio = true;
+    cfg.policy.page_deps = true;
+    cfg.policy.preempt_policy = NAND_PREEMPT_SQ_PRIO;
+    cfg.timing.tsusp_ns = 5000;
+    nand_media_init(&m, &cfg);
+    {
+        NandLoc p_med0 = { .blk = 1, .pg = 0, .origin = NAND_ORIGIN_HOST,
+                           .prio = 2 };
+        NandLoc p_med1 = { .blk = 1, .pg = 1, .origin = NAND_ORIGIN_HOST,
+                           .prio = 2 };
+        NandLoc r_med = { .blk = 7, .pg = 0, .origin = NAND_ORIGIN_HOST,
+                          .prio = 2 };
+        NandLoc r_hi = { .blk = 7, .pg = 1, .origin = NAND_ORIGIN_HOST,
+                         .prio = 3 };
+        NandLoc r_lo = { .blk = 7, .pg = 2, .origin = NAND_ORIGIN_HOST,
+                         .prio = 1 };
+
+        nand_media_op(&m, &p_med0, NAND_MEDIA_PROGRAM, t0);
+        nand_media_op(&m, &p_med1, NAND_MEDIA_PROGRAM, t0);
+        lat = nand_media_op(&m, &r_med, NAND_MEDIA_READ,
+                            t0 + 5000).latency_ns;
+        check("sq-prio: equal prio waits on P0, bypasses queued P1", lat,
+              (40000 - 5000) + 10000);
+        check("sq-prio: equal prio suspend rejected", m.susp_rej_policy, 1);
+
+        lat = nand_media_op(&m, &r_hi, NAND_MEDIA_READ,
+                            t0 + 10000).latency_ns;
+        check("sq-prio: higher prio suspends active P0", lat, 5000 + 10000);
+
+        reset_timelines();
+        nand_media_idle(&m);
+        nand_media_op(&m, &p_med0, NAND_MEDIA_PROGRAM, t0);
+        nand_media_op(&m, &p_med1, NAND_MEDIA_PROGRAM, t0);
+        lat = nand_media_op(&m, &r_lo, NAND_MEDIA_READ,
+                            t0 + 5000).latency_ns;
+        check("sq-prio: lower prio waits behind both P0 and P1", lat,
+              (80000 - 5000) + 10000);
+        check("sq-prio: lower prio bypass rejected", m.prio_rej_policy, 1);
+    }
+    nand_media_destroy(&m);
+
+    /*
+     * 3. suspend_max_shift_ns:
+     *    wr_ns=200us, rd_ns=10us, tsusp=5us, tresume=3us (18us per new
+     *    suspend; +10us to join active read window). Cap = 30us.
+     */
+    bb_config(&cfg);
+    cfg.timing.wr_ns = 200000;
+    cfg.timing.rd_ns = 10000;
+    cfg.timing.tsusp_ns = 5000;
+    cfg.timing.tresume_ns = 3000;
+    cfg.policy.pe_suspend = true;
+    cfg.suspend_max_shift_ns = 30000;
+    nand_media_init(&m, &cfg);
+    {
+        NandLoc p = { .blk = 1, .pg = 0 };
+        NandLoc r = { .blk = 7, .pg = 0 };
+
+        nand_media_op(&m, &p, NAND_MEDIA_PROGRAM, 0);
+        /* Read 1 at 10us: shift 18us <= 30us -> done at 25us */
+        done = nand_media_op(&m, &r, NAND_MEDIA_READ, 10000).done_ns;
+        check("shift cap: read 1 suspends (18us)", done, 25000);
+        /* Read 2 at 12us joins read window: 18us + 10us = 28us <= 30us */
+        done = nand_media_op(&m, &r, NAND_MEDIA_READ, 12000).done_ns;
+        check("shift cap: read 2 joins window (28us)", done, 35000);
+        /* Read 3 at 14us: 28us + 10us = 38us > 30us -> rejected! */
+        done = nand_media_op(&m, &r, NAND_MEDIA_READ, 14000).done_ns;
+        check("shift cap: read 3 join rejected, waits for P0", done,
+              228000 + 10000);
+        check("shift cap: susp_rej_shift == 1", m.susp_rej_shift, 1);
+        /* Read 4 at 50us: 28us + 18us = 46us > 30us -> rejected! */
+        done = nand_media_op(&m, &r, NAND_MEDIA_READ, 50000).done_ns;
+        check("shift cap: read 4 new suspend rejected", done,
+              238000 + 10000);
+        check("shift cap: susp_rej_shift == 2", m.susp_rej_shift, 2);
+        /* Next program after P0 gets a fresh shift budget */
+        nand_media_op(&m, &p, NAND_MEDIA_PROGRAM, 300000);
+        done = nand_media_op(&m, &r, NAND_MEDIA_READ, 310000).done_ns;
+        check("shift cap: next program gets fresh budget", done, 325000);
+    }
+    nand_media_destroy(&m);
+
+    /*
+     * 4. read_bypass_max:
+     *    P0 [t0, t0+40us), P1 [t0+40us, t0+80us), read_bypass_max = 2.
+     *    Reads 1 and 2 overtake P1; Read 3 yields to P1.
+     */
+    bb_config(&cfg);
+    cfg.policy.read_prio = true;
+    cfg.policy.read_bypass_max = 2;
+    nand_media_init(&m, &cfg);
+    {
+        NandLoc p0 = { .blk = 1, .pg = 0 };
+        NandLoc p1 = { .blk = 1, .pg = 1 };
+        NandLoc r = { .blk = 7, .pg = 0 };
+
+        nand_media_op(&m, &p0, NAND_MEDIA_PROGRAM, t0);
+        nand_media_op(&m, &p1, NAND_MEDIA_PROGRAM, t0);
+        done = nand_media_op(&m, &r, NAND_MEDIA_READ, t0 + 1000).done_ns;
+        check("bypass cap: read 1 bypasses P1", done, t0 + 50000);
+        done = nand_media_op(&m, &r, NAND_MEDIA_READ, t0 + 2000).done_ns;
+        check("bypass cap: read 2 bypasses P1", done, t0 + 60000);
+        done = nand_media_op(&m, &r, NAND_MEDIA_READ, t0 + 3000).done_ns;
+        check("bypass cap: read 3 yields to P1 (t0+60us..100us)", done,
+              t0 + 110000);
+        check("bypass cap: prio_rej_bypass == 1", m.prio_rej_bypass, 1);
+    }
+    nand_media_destroy(&m);
+
+    /*
+     * 5. Multi-page one-shot wordline group (prog_npg=3, oneshot=1) +
+     *    oneshot_wr_ns=90us RAW protection across all 3 component pages.
+     */
+    bb_config(&cfg);
+    cfg.timing.oneshot_wr_ns = 90000;
+    cfg.timing.tsusp_ns = 5000;
+    cfg.policy.pe_suspend = true;
+    cfg.policy.page_deps = true;
+    nand_media_init(&m, &cfg);
+    {
+        NandLoc grp = { .blk = 2, .pg = 6, .prog_npg = 3, .oneshot = 1 };
+        NandLoc r = { .blk = 2, .pg = 6 };
+
+        done = nand_media_op(&m, &grp, NAND_MEDIA_PROGRAM, t0).done_ns;
+        check("oneshot group: uses oneshot_wr_ns (90us)", done - t0, 90000);
+        for (uint32_t k = 0; k < 3; k++) {
+            r.pg = 6 + k;
+            done = nand_media_op(&m, &r, NAND_MEDIA_READ,
+                                 t0 + 5000 + k * 1000).done_ns;
+            check("oneshot group: component read waits for group RAW",
+                  done >= t0 + 100000, 1);
+        }
+        check("oneshot group: 3 RAW rejections counted", m.susp_rej_raw, 3);
+        r.pg = 9;
+        reset_timelines();
+        nand_media_idle(&m);
+        check("oneshot group: idle resets counters", m.susp_rej_raw, 0);
+        nand_media_op(&m, &grp, NAND_MEDIA_PROGRAM, t0);
+        lat = nand_media_op(&m, &r, NAND_MEDIA_READ, t0 + 5000).latency_ns;
+        check("oneshot group: non-member page 9 suspends", lat,
+              5000 + 10000);
+    }
+    nand_media_destroy(&m);
+}
+
 int main(void)
 {
     /*
@@ -2764,6 +2980,7 @@ int main(void)
     test_pe_suspend_limits();
     test_pe_suspend_asymmetric();
     test_pe_suspend_active_floor_and_deps();
+    test_preempt_policies_and_bounds();
     test_pe_seal();
     test_pe_flush();
     test_gc_order();

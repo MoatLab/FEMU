@@ -9815,6 +9815,8 @@ static void femu_register_nodes(void)
                  femu_test_causal_fw_fabric, NULL);
     qos_add_test("zns-async-reset-wl", "femu",
                  femu_test_zns_async_reset_and_wl, NULL);
+    qos_add_test("oneshot-and-preempt", "femu",
+                 femu_test_oneshot_and_preempt, NULL);
 }
 
 libqos_init(femu_register_nodes);

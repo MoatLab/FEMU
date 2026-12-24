@@ -22,7 +22,7 @@ Devices:
 
 ## `femu`: NVMe controller
 
-`-device femu` has 441 properties of its own and 6 QOM properties listed in [runtime-properties.md](runtime-properties.md).
+`-device femu` has 448 properties of its own and 6 QOM properties listed in [runtime-properties.md](runtime-properties.md).
 
 ### Mode, capacity and namespaces
 
@@ -227,6 +227,7 @@ Devices:
 | `onfi_param_page` | `str` | unset | bbssd, CSD, KV: path of an ONFI 6.0 parameter page image (256 bytes per copy, CRC checked, redundant copies tried). It turns the ONFI profile on, gives the mode when onfi_mode is -1, and sets the spare bytes and address cycles. Realize refuses a page whose geometry, features or modes do not match the device; unset (default) uses none |
 | `onfi_sca` | `int32` | `0` | bbssd, CSD, KV: with the ONFI profile, non-zero selects the SCA protocol (ONFI 6.0 Section 5): commands, addresses and status use a separate CA bus, and the channel bus carries only the data bursts; 0 (default) is the conventional protocol |
 | `onfi_cache_read` | `int32` | `0` | bbssd, CSD: with the ONFI profile, non-zero reads the pages of one read command that land on one LUN as a read cache sequence (31h, 00h-addr-31h, 3Fh; ONFI 6.0 Section 6.15), or as plain reads when the sequence would end later on an idle LUN. Refused with mp_read, mapping=dftl and read_cache_mb; 0 (default) is off |
+| `onfi_bus_guards` | `bool` | `off` | bbssd, CSD, KV: with the ONFI profile, enforce reservation-aware target selection turnaround guards (conventional tCS 20 ns, SCA bi-directional CA_CE# 65 ns across predecessor and successor windows) and decoupled SCA 12h/SCE/DQ/SCT/10h program scheduling with flexible tSCD; off (default) |
 | `tplpbsy` | `int32` | `0` | bbssd, CSD: busy time in ns between the planes of a multi-plane program; only with mp_program, and a value without it warns at realize. Negative is refused |
 | `tplrbsy` | `int32` | `0` | bbssd, CSD: busy time in ns between the planes of a multi-plane read; only with mp_read, and a value without it warns at realize. Negative is refused |
 | `tplebsy` | `int32` | `0` | bbssd, CSD, KV: busy time in ns between the planes of a multi-plane erase, which garbage collection issues when pls_per_lun > 1 |
@@ -238,8 +239,14 @@ Devices:
 | `pe_suspend` | `int32` | `0` | bbssd, CSD, KV: non-zero lets a read suspend a program or erase on its LUN instead of waiting for it to finish; with a tier_mode a read waits for the fold work of the pSLC tier; with buffer_size a Flush waits for the moved programs, and a read waits for the work booked before a Flush |
 | `tsusp_ns` | `int32` | `0` | bbssd, CSD, KV: overhead in ns added to a read that suspends a program or erase, 0 or more |
 | `pe_suspend_max` | `uint32` | `0` | bbssd, CSD, KV: with pe_suspend, the suspensions one program or erase allows; a read past them waits for it; 0 (default) allows any |
+| `suspend_max_shift_ns` | `uint64` | `0` | bbssd, CSD, KV: with pe_suspend, maximum cumulative shift in ns one in-flight program or erase budget may absorb before further preempting reads wait; 0 (default) sets no shift cap |
 | `tresume_ns` | `int32` | `0` | bbssd, CSD, KV: with pe_suspend, ns added to a suspended program or erase each time it resumes, 0 or more (default 0) |
 | `read_prio` | `int32` | `0` | bbssd, CSD, KV: non-zero lets a read go ahead of the programs and erases queued on its LUN; it waits only for the one that runs. Plain channel model only (no bus phases or ONFI) |
+| `read_bypass_max` | `uint32` | `0` | bbssd, CSD, KV: with read_prio, maximum consecutive reads that may overtake queued programs or erases on a LUN before yielding to the head queued operation; 0 (default) allows any |
+| `nand_preempt_policy` | `str` | unset | bbssd, CSD, KV: pairwise preemption rule for pe_suspend and read_prio: legacy (default) lets any read suspend or bypass; host lets host reads suspend non-host P/E and bypass queued P/E while blocking non-host reads from preempting host P/E; sq-priority requires strict NVMe SQ priority > for active suspend and >= for queued bypass |
+| `prog_mode` | `str` | unset | bbssd, CSD: NAND wordline program discipline: page (default) programs one page per booking (or two-pass when prog_pass2_ns > 0); two-pass requires prog_pass2_ns > 0; oneshot-buffered assembles multi-bit wordline pages per frontier in controller SRAM before booking full-wordline data-in and one group program, sealing partial wordlines via allocator-aware padding on FUA, Flush, VWC disable, line close, GC victim durability, and idle deadlines |
+| `oneshot_prog_ns` | `uint64` | `0` | bbssd, CSD: with prog_mode=oneshot-buffered, explicit array program time in ns for a one-shot wordline group; 0 (default) uses pg_wr_lat or the cell table's full-sequence upper-page program latency |
+| `oneshot_flush_ms` | `uint32` | `0` | bbssd, CSD: with prog_mode=oneshot-buffered, quiet age in ms after which an open partial wordline is automatically sealed; 0 (default) leaves open wordlines until filled or explicitly flushed/closed |
 | `prog_pass2_ns` | `int32` | `0` | bbssd, CSD: time in ns of the fine program pass of a wordline; the program time is the coarse pass. The fine pass runs on the die when prog_pass2_lag later wordlines of the block are programmed, or when the block fills; until then a read of the wordline comes from the controller buffer. 0 (default) is one pass |
 | `prog_pass2_lag` | `uint32` | `0` | bbssd, CSD: with prog_pass2_ns, the wordlines programmed after one before its fine pass, 1 to 16; 0 (default) means 1 |
 | `pass2_stage_pages` | `uint32` | `0` | bbssd, CSD: with prog_pass2_ns, maximum coarse-pass pages held in the staging buffer awaiting fine-pass completion before new programs stall; 0 (default) leaves staging unbounded |

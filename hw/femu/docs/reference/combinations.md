@@ -1001,6 +1001,7 @@ own description allows. A message keeps its format directives (`%s`,
 - FEMU kvssd: gc_policy=%s is not supported; KV mode always reclaims the emptiest line
 - csd_pause: namespace %d runs a mode other than bbssd or CSD
 - femu: migratable=on requires bbssd mode
+- femu: nand_preempt_policy requires bbssd, CSD or KV mode
 - femu: nvme_mi needs a mode other than OC-SSD
 - mem_limit is not available in %s mode
 - meta: namespace %d runs a mode without metadata support (block or no-SSD only)
@@ -1102,6 +1103,7 @@ own description allows. A message keeps its format directives (`%s`,
 - femu: onfi_mode is not supported with ns_mgmt or shared namespaces
 - femu: onfi_mode needs bbssd, CSD or KV namespaces; namespace %u is not one
 - femu: pd_open_read_limit and pd_open_close_sec need bbssd or CSD namespaces; namespace %u is KV
+- femu: prog_mode is supported on bbssd and CSD namespaces only
 - femu: secondary controller on shared namespaces cannot attach its own memdev
 - femu: the pd_* program disturb properties need bbssd, CSD or KV namespaces; namespace %u is not one
 - femu: the pd_* properties are not supported with ns_mgmt or shared namespaces
@@ -1150,6 +1152,12 @@ own description allows. A message keeps its format directives (`%s`,
 ## `nand_jitter_ppm`
 
 - femu: nand_jitter_ppm and nand_tail_ppm must be at most 1000000 and nand_tail_pct at most 1000
+
+## `nand_preempt_policy`
+
+- femu: nand_preempt_policy must be legacy, host or sq-priority
+- femu: nand_preempt_policy requires bbssd, CSD or KV mode
+- femu: nand_preempt_policy=%s requires pe_suspend or read_prio
 
 ## `nand_profile`
 
@@ -1267,6 +1275,18 @@ own description allows. A message keeps its format directives (`%s`,
 
 - oncs may only set Compare, Write Uncorrectable, DSM, Write Zeroes, Save/Select Feature Support, Verify and Copy
 
+## `oneshot_flush_ms`
+
+- femu: oneshot_prog_ns and oneshot_flush_ms require prog_mode=oneshot-buffered
+
+## `oneshot_prog_ns`
+
+- femu: oneshot_prog_ns and oneshot_flush_ms require prog_mode=oneshot-buffered
+
+## `onfi_bus_guards`
+
+- femu: onfi_bus_guards needs onfi_mode or onfi_param_page
+
 ## `onfi_cache_read`
 
 - FEMU bbssd: die_parity and rain_parity need two dies at least and mapping=page, and does not work with mp_program, mp_read, onfi_cache_read, gc_copyback, rber_ppb, KV, namespace_modes or FDP; parity_xor_ns (0 or more) and failed_die (-1 to dies - 1) need die_parity
@@ -1278,6 +1298,7 @@ own description allows. A message keeps its format directives (`%s`,
 ## `onfi_mode`
 
 - femu: %s is refused with onfi_mode, which sets the channel bus phases
+- femu: onfi_bus_guards needs onfi_mode or onfi_param_page
 - femu: onfi_mode is not supported with cxl_ssd
 - femu: onfi_mode is not supported with ns_mgmt or shared namespaces
 - femu: onfi_mode must be -1 (off) or 0 to %d
@@ -1292,6 +1313,7 @@ own description allows. A message keeps its format directives (`%s`,
 
 ## `onfi_param_page`
 
+- femu: onfi_bus_guards needs onfi_mode or onfi_param_page
 - femu: onfi_param_page %s: %s
 - femu: onfi_param_page: %s
 
@@ -1377,7 +1399,9 @@ own description allows. A message keeps its format directives (`%s`,
 
 - FEMU bbssd: pe_suspend_max and tresume_ns need pe_suspend
 - die_stats does not count plane_reads, pe_suspend, read priority, cache reads or bus timing yet
+- femu: nand_preempt_policy=%s requires pe_suspend or read_prio
 - femu: pe_suspend is refused with onfi_mode
+- femu: suspend_max_shift_ns requires pe_suspend
 - plane_reads needs the plain channel model: no ONFI profile, onfi_cache_read, bus phases, pe_suspend or read_prio
 
 ## `pe_suspend_max`
@@ -1651,6 +1675,14 @@ own description allows. A message keeps its format directives (`%s`,
 - precon_overwrite_pct, precon_pattern, precon_fill_pattern, precon_hot_pct and precon_hot_write_pct need precon_fill_pct
 - precon_pattern must be rand or seq, or hotcold
 
+## `prog_mode`
+
+- femu: oneshot_prog_ns and oneshot_flush_ms require prog_mode=oneshot-buffered
+- femu: prog_mode is supported on bbssd and CSD namespaces only
+- femu: prog_mode must be page, two-pass or oneshot-buffered
+- femu: prog_mode=oneshot-buffered is not supported with %s
+- femu: prog_mode=two-pass requires prog_pass2_ns > 0
+
 ## `prog_pass2_lag`
 
 - FEMU bbssd: prog_pass2_ns must not be negative, prog_pass2_lag is 0 to 16 and needs it, and neither works with mp_program, mp_read, onfi_cache_read, gc_copyback, KV, FDP, the pSLC tier or a mapping other than page or dftl
@@ -1660,6 +1692,7 @@ own description allows. A message keeps its format directives (`%s`,
 - FEMU bbssd: pass2_stage_pages requires prog_pass2_ns > 0
 - FEMU bbssd: prog_pass2_ns must not be negative, prog_pass2_lag is 0 to 16 and needs it, and neither works with mp_program, mp_read, onfi_cache_read, gc_copyback, KV, FDP, the pSLC tier or a mapping other than page or dftl
 - FEMU bbssd: rain_parity is 0 or 1, and does not work with die_parity, prog_pass2_ns, wl_spread, pd_open_close_sec, Streams, durable_at_done, gc_pace or the pSLC tier; with failed_die it needs three dies, and it takes at most 1024 dies
+- femu: prog_mode=two-pass requires prog_pass2_ns > 0
 
 ## `ps_max_watts`
 
@@ -1730,6 +1763,10 @@ own description allows. A message keeps its format directives (`%s`,
 
 - femu: rber_timing_only needs rber_ppb
 
+## `read_bypass_max`
+
+- femu: read_bypass_max requires read_prio
+
 ## `read_cache_mb`
 
 - shared_data_cache needs cache_evict=lru or arc and read_cache_mb covering buffer_size
@@ -1737,6 +1774,8 @@ own description allows. A message keeps its format directives (`%s`,
 ## `read_prio`
 
 - FEMU bbssd: read_prio needs the plain channel model: no cmd_addr_lat, pg_xfer_lat, ch_xfer_lat or status_lat
+- femu: nand_preempt_policy=%s requires pe_suspend or read_prio
+- femu: read_bypass_max requires read_prio
 - femu: read_prio is refused with onfi_mode
 - plane_reads needs the plain channel model: no ONFI profile, onfi_cache_read, bus phases, pe_suspend or read_prio
 
@@ -1916,6 +1955,10 @@ own description allows. A message keeps its format directives (`%s`,
 
 - ftl_workers > 1 requires static multi-namespace bbssd with independent FTL domains (no shared_ftl, shared_nand_bus, ns_mgmt, subsys/FDP, events_file, power_loss, fused_cw, parallel_read_kib, x-replay-clock, csd_pause, gc_idle, plm, opal or kpio)
 - ns_mgmt=on does not support subsys; use a standalone controller
+
+## `suspend_max_shift_ns`
+
+- femu: suspend_max_shift_ns requires pe_suspend
 
 ## `telemetry_da4`
 

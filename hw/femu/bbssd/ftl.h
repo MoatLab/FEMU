@@ -271,12 +271,21 @@ struct ssdparams {
     bool onfi_cb_parity; /* copyback only between pages of one parity */
     bool onfi_sca;       /* SCA protocol: commands on a CA bus */
     bool onfi_cache_read; /* reads of one command and LUN form a sequence */
+    bool onfi_bus_guards; /* selection turnaround & decoupled SCA guards */
+    uint8_t onfi_luns_per_target; /* LUNs sharing one CE# target */
     int trcbsy;          /* tRCBSY (ns); 0 = the typical value */
     int trim_lat_ns;  /* modeled cost per processed DSM/TRIM range, ns; 0 = off */
     int pe_suspend;   /* reads preempt an in-flight program/erase on the LUN; 0 = off */
     int tsusp_ns;     /* suspend overhead per preempting read (ns) */
     uint32_t pe_suspend_max;
+    uint64_t suspend_max_shift_ns;
     int read_prio;    /* reads go ahead of queued programs/erases; 0 = off */
+    uint32_t read_bypass_max;
+    uint8_t preempt_policy;   /* NAND_PREEMPT_* */
+    uint8_t prog_mode;        /* FEMU_PROG_* */
+    bool prog_oneshot;        /* prog_mode >= FEMU_PROG_ONESHOT_BUF */
+    uint64_t oneshot_prog_ns;
+    uint32_t oneshot_flush_ms;
     int prog_pass2_ns;        /* fine program pass of a wordline; 0 = off */
     uint32_t prog_pass2_lag;  /* wordlines between coarse and fine, 1 or more */
     uint32_t pass2_stage_pages; /* finite staging capacity; 0 = unbounded */
@@ -422,6 +431,7 @@ typedef struct line {
     uint64_t stream_tag;
     uint16_t rain_epoch;      /* rain_parity: failures when it opened */
     uint8_t cell; /* native NAND type in a mixed physical layout */
+    int16_t prog_fid; /* active one-shot frontier slot, or -1 */
     /* set while the line is being rewritten, so it stays out of the lists */
     bool reclaiming;
     /* taken out of service for good: worn-out blocks and no room to spare */
@@ -509,9 +519,37 @@ typedef struct buffer_entry {
 /* Keep the fixed cost of a buffered page independent of FDP geometry. */
 QEMU_BUILD_BUG_ON(sizeof(void *) == 8 && sizeof(buffer_entry) != 56);
 
+enum {
+    FEMU_PROG_PAGE = 0,
+    FEMU_PROG_TWO_PASS = 1,
+    FEMU_PROG_ONESHOT_BUF = 2,
+    FEMU_PROG_ONESHOT_LATCH = 3,
+};
+
+typedef struct FemuProgSlot {
+    int32_t  blk;
+    uint32_t wl_start;
+    uint8_t  wl_slots;
+    uint8_t  present_mask;
+    uint8_t  origin;
+    uint8_t  prio;
+    uint64_t open_ns;
+    uint64_t ready_ns;
+    uint64_t gen;
+    int32_t  gc_src_line[NAND_MEDIA_MAX_PGTYPE];
+} FemuProgSlot;
+
+typedef struct FemuProgFrontier {
+    int32_t      line_id;
+    uint32_t     open_slots;
+    uint64_t     touch_gen;
+    FemuProgSlot *slots; /* tt_pls entries indexed by (ch*luns+lun)*pls+pl */
+} FemuProgFrontier;
+
 struct nand_cmd {
     int type;
     int cmd;
+    uint8_t prio;
     int64_t stime; /* Coperd: request arrival time */
     uint64_t at;   /* set by ssd_advance_status(): the start it used */
 };
@@ -722,7 +760,7 @@ struct ssd {
     /* the bytes each optional part holds in @mem, set by ssd_mem_hold() */
     struct {
         uint64_t cmt, tp, map_priv, rcache, tier, durable, rain, die_stat;
-        uint64_t media, ns_slices;
+        uint64_t media, ns_slices, oneshot;
     } mem_held;
     /* the allocation that stopped ssd_init(), and its size in bytes */
     const char *alloc_fail;
@@ -1083,6 +1121,21 @@ struct ssd {
     uint64_t host_write_pages;  /* pages the host wrote (WAF denominator) */
     uint64_t nand_write_pages;  /* user pages programmed into NAND */
     uint64_t gc_write_pages;    /* data pages the device relocated itself */
+    uint64_t bus_write_pages;   /* pages transferred across NAND channel DQ */
+    /* Explicit one-shot program frontier state (prog_mode=oneshot-*) */
+    FemuProgFrontier *prog_frontiers;
+    FemuProgSlot     *prog_slots_mem;
+    int16_t          *prog_free_fids;
+    int               prog_nfrontiers;
+    int               prog_nfree_fids;
+    uint64_t          prog_open_slots;
+    uint64_t          prog_gen;
+    int32_t           cur_gc_src_line;
+    uint8_t           cur_host_prio;
+    uint64_t          oneshot_groups;
+    uint64_t          oneshot_seals;
+    uint64_t          oneshot_pad_pages;
+    uint64_t          oneshot_staged_reads;
     /*
      * Namespaces that share this FTL (shared_ftl, or FDP): the first LPN of
      * each slice, in namespace order, and its write counters. A page counts
@@ -1505,5 +1558,6 @@ static inline bool ssd_lpn_mapped(const struct ssd *ssd, uint64_t lpn)
 
 /* Rebase channel/LUN/plane availability timestamps after live migration. */
 void ssd_rebase_timestamps(struct ssd *ssd, int64_t shift_ns);
+uint64_t ssd_oneshot_flush_idle(struct ssd *ssd, uint64_t now);
 
 #endif

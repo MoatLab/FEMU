@@ -62,6 +62,7 @@ static NandBusResList *bus_lists_new(uint32_t nchs, bool growable)
     for (uint32_t ch = 0; ch < nchs; ch++) {
         l[ch].cap = NAND_BUS_RES_MAX;
         l[ch].growable = growable;
+        l[ch].pruned_target = NAND_RES_NO_TARGET;
         if (growable) {
             l[ch].hist_cap = NAND_BUS_HISTORY_MAX;
             l[ch].base = media_calloc(NAND_BUS_RES_MAX, sizeof(NandBusRes));
@@ -155,6 +156,14 @@ static int media_init(NandMedia *m, const NandMediaConfig *cfg, bool strict)
     m->die_stat = NULL;
     m->owner = NULL;
     m->seal_waits = 0;
+    m->susp_rej_raw = 0;
+    m->susp_rej_floor = 0;
+    m->susp_rej_gap = 0;
+    m->susp_rej_max = 0;
+    m->susp_rej_shift = 0;
+    m->susp_rej_policy = 0;
+    m->prio_rej_policy = 0;
+    m->prio_rej_bypass = 0;
     if (cfg->shared_bus) {
         m->bus_res = cfg->shared_bus->bus_res;
         m->ca_res = cfg->shared_bus->ca_res;
@@ -238,6 +247,8 @@ static void bus_lists_idle(NandBusResList *l, uint32_t nchs)
         l[ch].n = 0;
         l[ch].high = 0;
         l[ch].low = 0;
+        l[ch].pruned_target = NAND_RES_NO_TARGET;
+        l[ch].pruned_flags = 0;
     }
 }
 
@@ -265,6 +276,15 @@ void nand_media_idle(NandMedia *m)
     if (m->owner) {
         memset(m->owner, 0, luns * (1 + cfg->planes_per_lun));
     }
+    m->seal_waits = 0;
+    m->susp_rej_raw = 0;
+    m->susp_rej_floor = 0;
+    m->susp_rej_gap = 0;
+    m->susp_rej_max = 0;
+    m->susp_rej_shift = 0;
+    m->susp_rej_policy = 0;
+    m->prio_rej_policy = 0;
+    m->prio_rej_bypass = 0;
 }
 
 static uint64_t bus_lists_bytes(const NandBusResList *l, uint32_t nchs)
@@ -449,6 +469,7 @@ static int bus_first_after(const NandBusResList *l, uint64_t t)
 /* Drop the expired prefix and return the last end removed, or zero. */
 static uint64_t bus_prune(NandBusResList *l, uint64_t now)
 {
+    const NandBusRes *last_cut;
     uint64_t end;
     int cut;
 
@@ -465,9 +486,34 @@ static uint64_t bus_prune(NandBusResList *l, uint64_t now)
         cut = bus_first_after(l, now);
         end = nand_bus_window(l, cut - 1)->end;
     }
+    last_cut = nand_bus_window(l, cut - 1);
+    l->pruned_target = last_cut->target;
+    l->pruned_flags = last_cut->flags;
     l->n -= cut;
     l->head = (l->head + cut) & (l->cap - 1);
     return end;
+}
+
+static inline uint16_t loc_target(const NandMedia *m, const NandLoc *loc)
+{
+    uint32_t lpt = m->cfg.policy.luns_per_target;
+
+    return (uint16_t)(lpt > 1 ? loc->lun / lpt : loc->lun);
+}
+
+static inline uint64_t bus_turn_guard(uint16_t prev_tgt, uint8_t prev_flags,
+                                      uint16_t next_tgt, uint64_t turn_ns)
+{
+    if (!turn_ns) {
+        return 0;
+    }
+    if (prev_flags & NAND_RES_MERGED) {
+        return turn_ns;
+    }
+    if (prev_tgt == NAND_RES_NO_TARGET || next_tgt == NAND_RES_NO_TARGET) {
+        return 0;
+    }
+    return prev_tgt != next_tgt ? turn_ns : 0;
 }
 
 /* Retain the gap index across a possible reallocation in bus_book(). */
@@ -486,6 +532,47 @@ static BusGap bus_fit(const NandBusResList *l, uint64_t start, uint64_t len)
             break;
         }
         start = nand_bus_window(l, i)->end;
+    }
+    return (BusGap) { .start = start, .index = i };
+}
+
+/*
+ * Reservation-local bi-directional target selection fit: [s, s + len) must
+ * clear both predecessor turnaround guard(P, target) and successor
+ * turnaround guard(target, S).
+ */
+static BusGap bus_fit_target(const NandBusResList *l, uint64_t start,
+                             uint64_t len, uint16_t target, uint64_t turn_ns)
+{
+    int i;
+
+    if (!turn_ns) {
+        return bus_fit(l, mx(start, l->low), len);
+    }
+    if (l->low > 0) {
+        uint64_t g0 = bus_turn_guard(l->pruned_target, l->pruned_flags,
+                                     target, turn_ns);
+
+        start = mx(start, l->low + g0);
+    }
+    i = bus_first_after(l, start > turn_ns ? start - turn_ns : 0);
+    if (i > 0) {
+        const NandBusRes *prev = nand_bus_window(l, i - 1);
+        uint64_t gp = bus_turn_guard(prev->target, prev->flags,
+                                     target, turn_ns);
+
+        start = mx(start, prev->end + gp);
+    }
+    for (; i < l->n; i++) {
+        const NandBusRes *cur = nand_bus_window(l, i);
+        uint64_t gs = bus_turn_guard(target, 0, cur->target, turn_ns);
+        uint64_t gp;
+
+        if (start + len + gs <= cur->start) {
+            break;
+        }
+        gp = bus_turn_guard(cur->target, cur->flags, target, turn_ns);
+        start = mx(start, cur->end + gp);
     }
     return (BusGap) { .start = start, .index = i };
 }
@@ -544,8 +631,8 @@ static void bus_open_gap(NandBusResList *l, int i)
     }
 }
 
-static BusBooking bus_book(NandMedia *m, NandBusResList *l, BusGap gap,
-                           uint64_t len)
+static BusBooking bus_book_target(NandMedia *m, NandBusResList *l, BusGap gap,
+                                  uint64_t len, uint16_t target)
 {
     NandBusRes *r;
     int i = gap.index;
@@ -566,9 +653,14 @@ static BusBooking bus_book(NandMedia *m, NandBusResList *l, BusGap gap,
              * At the front the low watermark plays the same role.
              */
             if (i) {
-                nand_bus_window(l, i - 1)->end = gap.start + len;
+                NandBusRes *prev = nand_bus_window(l, i - 1);
+
+                prev->end = gap.start + len;
+                prev->flags |= NAND_RES_MERGED;
             } else {
                 l->low = gap.start + len;
+                l->pruned_target = target;
+                l->pruned_flags |= NAND_RES_MERGED;
             }
             return BUS_MERGED;
         }
@@ -591,8 +683,16 @@ static BusBooking bus_book(NandMedia *m, NandBusResList *l, BusGap gap,
     r = nand_bus_window(l, i);
     r->start = gap.start;
     r->end = gap.start + len;
+    r->target = target;
+    r->flags = 0;
     l->n++;
     return BUS_INSERTED;
+}
+
+static BusBooking bus_book(NandMedia *m, NandBusResList *l, BusGap gap,
+                           uint64_t len)
+{
+    return bus_book_target(m, l, gap, len, NAND_RES_NO_TARGET);
 }
 
 /*
@@ -689,6 +789,8 @@ static bool bus_reserve(NandMedia *m, NandBusResList *l, uint64_t now,
         l->head = (l->head + 1) & (l->cap - 1);
         tail->start = *start;
         tail->end = *start + len;
+        tail->target = NAND_RES_NO_TARGET;
+        tail->flags = 0;
         return true;
     }
     gap = bus_start(l, now, *start, len);
@@ -943,6 +1045,23 @@ static uint64_t array_lat(NandMedia *m, const NandLoc *loc, NandMediaOp op)
         return throttled(m, loc, lat) + ecc_extra_ns(m, loc);
     }
     /* program */
+    if (loc->oneshot) {
+        if (t->oneshot_wr_ns > 0) {
+            lat = (uint64_t)t->oneshot_wr_ns;
+        } else if (!m->cfg.policy.use_flat_timing) {
+            int64_t best = 0;
+
+            for (int p = 0; p < NAND_MEDIA_MAX_PGTYPE; p++) {
+                if (t->wr_table_ns[loc->flash_type][p] > best) {
+                    best = t->wr_table_ns[loc->flash_type][p];
+                }
+            }
+            lat = best > 0 ? (uint64_t)best : (uint64_t)t->wr_ns;
+        } else {
+            lat = (uint64_t)t->wr_ns;
+        }
+        return throttled(m, loc, lat);
+    }
     lat = m->cfg.policy.use_flat_timing ?
           t->wr_ns : t->wr_table_ns[loc->flash_type][loc->page_type];
     if (m->cfg.policy.use_flat_timing && t->pgtype_lat) {
@@ -1265,8 +1384,55 @@ static void suspend_note(NandMedia *m, const NandLoc *loc, NandMediaOp op,
     } else {
         if (done >= st->pe_end) {
             st->pe_is_erase = (op == NAND_MEDIA_ERASE);
+            st->pe_origin = loc->origin;
+            st->pe_prio = loc->prio;
+        }
+        if (done > mx(st->rd_end, st->prio_rd_end)) {
+            st->bypass_cnt = 0;
         }
         st->pe_end = mx(st->pe_end, done);
+    }
+}
+
+static uint8_t eff_sq_prio(uint8_t origin, uint8_t prio)
+{
+    if (origin != NAND_ORIGIN_HOST) {
+        return 0;
+    }
+    return prio ? prio : 2;
+}
+
+static bool preempt_allow_suspend(const NandMedia *m, const NandLoc *rd,
+                                  uint8_t pe_origin, uint8_t pe_prio)
+{
+    switch (m->cfg.policy.preempt_policy) {
+    case NAND_PREEMPT_LEGACY:
+        return true;
+    case NAND_PREEMPT_HOST:
+        return rd->origin == NAND_ORIGIN_HOST &&
+               pe_origin != NAND_ORIGIN_HOST;
+    case NAND_PREEMPT_SQ_PRIO:
+        return eff_sq_prio(rd->origin, rd->prio) >
+               eff_sq_prio(pe_origin, pe_prio);
+    default:
+        return true;
+    }
+}
+
+static bool preempt_allow_bypass(const NandMedia *m, const NandLoc *rd,
+                                 uint8_t win_origin, uint8_t win_prio)
+{
+    switch (m->cfg.policy.preempt_policy) {
+    case NAND_PREEMPT_LEGACY:
+        return true;
+    case NAND_PREEMPT_HOST:
+        return rd->origin == NAND_ORIGIN_HOST ||
+               win_origin != NAND_ORIGIN_HOST;
+    case NAND_PREEMPT_SQ_PRIO:
+        return eff_sq_prio(rd->origin, rd->prio) >=
+               eff_sq_prio(win_origin, win_prio);
+    default:
+        return true;
     }
 }
 
@@ -1297,8 +1463,8 @@ static void prio_slide(NandSuspendState *st, uint64_t from, uint64_t by)
  * full list drops its first window; a read then waits at least for its
  * end, so a dropped window can only make a read later, never overlap it.
  */
-static void prio_note(NandMedia *m, const NandLoc *loc, uint32_t pg,
-                      uint32_t npg, uint64_t start, uint64_t end)
+static void prio_note(NandMedia *m, const NandLoc *loc, NandMediaOp op,
+                      uint32_t pg, uint32_t npg, uint64_t start, uint64_t end)
 {
     NandSuspendState *st;
     uint32_t pl = loc->pl < 32 ? 1u << loc->pl : ~0u;
@@ -1318,6 +1484,9 @@ static void prio_note(NandMedia *m, const NandLoc *loc, uint32_t pg,
             st->win_blk[i] == loc->blk && st->win_pg[i] == pg &&
             st->win_npg[i] == npg) {
             st->win_planes[i] |= pl;
+            if (loc->prio > st->win_prio[i]) {
+                st->win_prio[i] = loc->prio;
+            }
             return;
         }
     }
@@ -1335,6 +1504,12 @@ static void prio_note(NandMedia *m, const NandLoc *loc, uint32_t pg,
                 (NAND_PRIO_WINDOWS - 1) * sizeof(st->win_npg[0]));
         memmove(st->win_planes, st->win_planes + 1,
                 (NAND_PRIO_WINDOWS - 1) * sizeof(st->win_planes[0]));
+        memmove(st->win_origin, st->win_origin + 1,
+                (NAND_PRIO_WINDOWS - 1) * sizeof(st->win_origin[0]));
+        memmove(st->win_prio, st->win_prio + 1,
+                (NAND_PRIO_WINDOWS - 1) * sizeof(st->win_prio[0]));
+        memmove(st->win_op, st->win_op + 1,
+                (NAND_PRIO_WINDOWS - 1) * sizeof(st->win_op[0]));
         st->nwin--;
     }
     for (i = st->nwin; i > 0 && st->win_start[i - 1] > start; i--) {
@@ -1344,6 +1519,9 @@ static void prio_note(NandMedia *m, const NandLoc *loc, uint32_t pg,
         st->win_pg[i] = st->win_pg[i - 1];
         st->win_npg[i] = st->win_npg[i - 1];
         st->win_planes[i] = st->win_planes[i - 1];
+        st->win_origin[i] = st->win_origin[i - 1];
+        st->win_prio[i] = st->win_prio[i - 1];
+        st->win_op[i] = st->win_op[i - 1];
     }
     st->win_start[i] = start;
     st->win_end[i] = end;
@@ -1351,6 +1529,9 @@ static void prio_note(NandMedia *m, const NandLoc *loc, uint32_t pg,
     st->win_pg[i] = pg;
     st->win_npg[i] = npg;
     st->win_planes[i] = pl;
+    st->win_origin[i] = loc->origin;
+    st->win_prio[i] = loc->prio;
+    st->win_op[i] = (uint8_t)op;
     st->nwin++;
 }
 
@@ -1403,6 +1584,7 @@ static bool prio_read_start(NandMedia *m, const NandLoc *loc, uint64_t t,
     NandSuspendState *st = suspend_state(m, loc);
     uint64_t rs, cur, carry = 0;
     bool queued = false;
+    bool policy_blocked = false;
     int i, k;
 
     if (!m->cfg.policy.read_prio || !st || t >= busy_until) {
@@ -1415,7 +1597,10 @@ static bool prio_read_start(NandMedia *m, const NandLoc *loc, uint64_t t,
             st->win_blk[k] = st->win_blk[i];
             st->win_pg[k] = st->win_pg[i];
             st->win_npg[k] = st->win_npg[i];
-            st->win_planes[k++] = st->win_planes[i];
+            st->win_planes[k] = st->win_planes[i];
+            st->win_origin[k] = st->win_origin[i];
+            st->win_prio[k] = st->win_prio[i];
+            st->win_op[k++] = st->win_op[i];
         }
     }
     st->nwin = k;
@@ -1425,9 +1610,15 @@ static bool prio_read_start(NandMedia *m, const NandLoc *loc, uint64_t t,
      * The read never goes ahead of a window that writes its page: it would
      * return data the die does not hold yet.
      */
-    rs = mx(mx(t, st->rd_end), st->win_floor);
+    rs = mx(mx(t, mx(st->rd_end, st->prio_rd_end)), st->win_floor);
     for (i = 0; i < st->nwin; i++) {
         if (prio_writes(st, i, loc)) {
+            rs = mx(rs, st->win_end[i]);
+        } else if (!preempt_allow_bypass(m, loc, st->win_origin[i],
+                                         st->win_prio[i])) {
+            if (st->win_start[i] > t && st->win_start[i] >= rs) {
+                policy_blocked = true;
+            }
             rs = mx(rs, st->win_end[i]);
         }
     }
@@ -1440,8 +1631,18 @@ static bool prio_read_start(NandMedia *m, const NandLoc *loc, uint64_t t,
         }
     }
     if (!queued || rs >= busy_until) {
+        if (policy_blocked) {
+            m->prio_rej_policy++;
+        }
         return false;
     }
+    if (m->cfg.policy.read_bypass_max &&
+        st->bypass_cnt >= m->cfg.policy.read_bypass_max) {
+        m->prio_rej_bypass++;
+        st->bypass_cnt = 0;
+        return false;
+    }
+    st->bypass_cnt++;
     /*
      * Push each queued window only as far as the work before it now ends:
      * a gap absorbs the delay, so a window far in the future stays put.
@@ -1462,7 +1663,7 @@ static bool prio_read_start(NandMedia *m, const NandLoc *loc, uint64_t t,
     if (st->budget_end > rs) {
         st->budget_end += carry;
     }
-    st->rd_end = rs + alat;
+    st->prio_rd_end = rs + alat;
     *start = rs;
     *slide = carry;
 
@@ -1499,18 +1700,46 @@ static bool suspend_read_start(NandMedia *m, const NandLoc *loc, uint64_t t,
          */
         if (st && t >= st->pe_end) {
             st->nsusp = 0;
+            st->shift_acc_ns = 0;
         }
         return false;
     }
     if (st->rd_end > t) {
+        uint8_t act_orig = st->pe_origin;
+        uint8_t act_prio = st->pe_prio;
+
+        for (int i = 0; i < st->nwin; i++) {
+            if (st->win_start[i] <= t && t < st->win_end[i]) {
+                act_orig = st->win_origin[i];
+                act_prio = st->win_prio[i];
+                break;
+            }
+        }
+        if (!preempt_allow_suspend(m, loc, act_orig, act_prio)) {
+            m->susp_rej_policy++;
+            return false;
+        }
+        if (m->cfg.suspend_max_shift_ns &&
+            st->shift_acc_ns + alat > m->cfg.suspend_max_shift_ns) {
+            m->susp_rej_shift++;
+            return false;
+        }
         *start = st->rd_end;
         *shift = alat;
     } else {
         uint64_t active_end = st->pe_end;
+        uint8_t act_orig = st->pe_origin;
+        uint8_t act_prio = st->pe_prio;
+        bool act_erase = st->pe_is_erase;
+        int64_t tsusp, tresume;
+        uint64_t cand_shift;
 
         for (int i = 0; i < st->nwin; i++) {
             if (st->win_start[i] <= t && t < st->win_end[i]) {
                 active_end = st->win_end[i];
+                act_orig = st->win_origin[i];
+                act_prio = st->win_prio[i];
+                act_erase = (st->win_op[i] == NAND_MEDIA_ERASE);
                 break;
             }
             if (st->win_start[i] > t) {
@@ -1518,40 +1747,51 @@ static bool suspend_read_start(NandMedia *m, const NandLoc *loc, uint64_t t,
                 break;
             }
         }
+        if (!preempt_allow_suspend(m, loc, act_orig, act_prio)) {
+            m->susp_rej_policy++;
+            return false;
+        }
         /* Joining an existing read window pays no new entry cost. */
         if (active_end - t <= m->cfg.suspend_floor_ns) {
+            m->susp_rej_floor++;
             return false;
         }
         if (m->cfg.timing.min_susp_gap_ns > 0 && st->rd_end > 0 &&
             t < st->rd_end + (uint64_t)m->cfg.timing.min_susp_gap_ns) {
+            m->susp_rej_gap++;
             return false;
         }
         /* a new suspension: within the budget, it costs entry and resume */
         if (t >= st->budget_end) {
             st->nsusp = 0;      /* the suspended work ended: a new budget */
+            st->shift_acc_ns = 0;
         }
         if (m->cfg.policy.max_suspends &&
             st->nsusp >= m->cfg.policy.max_suspends) {
+            m->susp_rej_max++;
+            return false;
+        }
+        tsusp = (act_erase && m->cfg.timing.tsusp_erase_ns > 0) ?
+                m->cfg.timing.tsusp_erase_ns : m->cfg.timing.tsusp_ns;
+        tresume = (act_erase && m->cfg.timing.tresume_erase_ns > 0) ?
+                  m->cfg.timing.tresume_erase_ns : m->cfg.timing.tresume_ns;
+        cand_shift = alat + (uint64_t)tsusp + (uint64_t)tresume;
+        if (m->cfg.suspend_max_shift_ns &&
+            st->shift_acc_ns + cand_shift > m->cfg.suspend_max_shift_ns) {
+            m->susp_rej_shift++;
             return false;
         }
         st->nsusp++;
-        {
-            int64_t tsusp = (st->pe_is_erase &&
-                             m->cfg.timing.tsusp_erase_ns > 0) ?
-                            m->cfg.timing.tsusp_erase_ns :
-                            m->cfg.timing.tsusp_ns;
-            int64_t tresume = (st->pe_is_erase &&
-                               m->cfg.timing.tresume_erase_ns > 0) ?
-                              m->cfg.timing.tresume_erase_ns :
-                              m->cfg.timing.tresume_ns;
-
-            *start = t + tsusp;
-            *shift = alat + tsusp + tresume;
-        }
+        *start = t + (uint64_t)tsusp;
+        *shift = cand_shift;
     }
+    st->shift_acc_ns += *shift;
     st->pe_end += *shift;
     st->budget_end = st->pe_end;
     st->rd_end = *start + alat;
+    if (st->prio_rd_end > *start) {
+        st->prio_rd_end += *shift;
+    }
     prio_slide(st, t, *shift);
 
     return true;
@@ -1712,19 +1952,27 @@ static void ca_note(NandMedia *m, uint32_t ch, uint64_t start, uint64_t end)
 }
 
 /* a CA phase of @len at or after @earliest; returns its end */
-static uint64_t ca_book(NandMedia *m, uint32_t ch, uint64_t earliest,
-                        uint64_t len)
+static uint64_t ca_book_target(NandMedia *m, uint32_t ch, uint64_t earliest,
+                               uint64_t len, uint16_t target)
 {
     NandBusResList *l = &m->ca_res[ch];
+    uint64_t turn = m->cfg.policy.bus_guards ?
+                    (uint64_t)m->cfg.timing.ca_turn_ns : 0;
     BusGap gap;
 
     if (!len) {
         return earliest;
     }
-    gap = bus_fit(l, mx(earliest, l->low), len);
-    bus_book(m, l, gap, len);
+    gap = bus_fit_target(l, mx(earliest, l->low), len, target, turn);
+    bus_book_target(m, l, gap, len, target);
     ca_note(m, ch, gap.start, gap.start + len);
     return gap.start + len;
+}
+
+static uint64_t ca_book(NandMedia *m, uint32_t ch, uint64_t earliest,
+                        uint64_t len)
+{
+    return ca_book_target(m, ch, earliest, len, NAND_RES_NO_TARGET);
 }
 
 /*
@@ -1733,13 +1981,15 @@ static uint64_t ca_book(NandMedia *m, uint32_t ch, uint64_t earliest,
  * both packets. Each step jumps past the end of a booked window, so the
  * loop ends. Returns the end of the burst.
  */
-static uint64_t sca_burst(NandMedia *m, uint32_t ch, uint64_t earliest,
-                          uint64_t len)
+static uint64_t sca_burst_target(NandMedia *m, uint32_t ch, uint64_t earliest,
+                                 uint64_t len, uint16_t target)
 {
     NandBusResList *dq = &m->bus_res[ch];
     NandBusResList *ca = &m->ca_res[ch];
     uint64_t pkt = m->cfg.timing.sca_packet_ns;
     uint64_t off = len - m->cfg.timing.sca_tail_ns;
+    uint64_t turn = m->cfg.policy.bus_guards ?
+                    (uint64_t)m->cfg.timing.ca_turn_ns : 0;
     uint64_t *cha = bus_avail(m, ch);
     uint64_t t = mx(mx(earliest, *cha), mx(dq->low, ca->low));
     BusGap data, first, last;
@@ -1750,52 +2000,130 @@ static uint64_t sca_burst(NandMedia *m, uint32_t ch, uint64_t earliest,
         if (!pkt) {
             break;
         }
-        first = bus_fit(ca, t, pkt);
+        first = bus_fit_target(ca, t, pkt, target, turn);
         if (first.start != t) {
             t = first.start;
             continue;
         }
-        last = bus_fit(ca, t + off, pkt);
+        last = bus_fit_target(ca, t + off, pkt, target, turn);
         if (last.start != t + off) {
             t = last.start - off;
             continue;
         }
         break;
     }
-    bus_book(m, dq, data, len);
+    bus_book_target(m, dq, data, len, target);
     bus_note(m, ch, t, t + len);
     if (pkt) {
         /* A merged first packet leaves the second gap in place. */
-        if (bus_book(m, ca, first, pkt) == BUS_INSERTED) {
+        if (bus_book_target(m, ca, first, pkt, target) == BUS_INSERTED) {
             last.index++;
         }
         ca_note(m, ch, t, t + pkt);
-        bus_book(m, ca, last, pkt);
+        bus_book_target(m, ca, last, pkt, target);
         ca_note(m, ch, t + off, t + off + pkt);
     }
     return t + len;
 }
 
+/*
+ * Decoupled SCA program burst (policy.bus_guards): books 12h command on CA,
+ * finds a flexible SCE slot within [tSCD_min, tSCD_max] before DQ preamble,
+ * and enforces payload start >= max(T_12h_end + tCDL, T_SCE_end + tSCD_min
+ * + tWPRE2) without double-charging wlead.
+ */
+static uint64_t sca_din_decoupled(NandMedia *m, uint32_t ch, uint64_t earliest,
+                                  uint64_t page, uint16_t target)
+{
+    const NandMediaTiming *tm = &m->cfg.timing;
+    NandBusResList *dq = &m->bus_res[ch];
+    NandBusResList *ca = &m->ca_res[ch];
+    uint64_t pkt = tm->sca_packet_ns;
+    uint64_t tail = tm->sca_tail_ns;
+    uint64_t turn = (uint64_t)tm->ca_turn_ns;
+    uint64_t tscd_min = tm->sca_tscd_min_ns ? (uint64_t)tm->sca_tscd_min_ns :
+                                              50;
+    uint64_t tscd_max = tm->sca_tscd_max_ns ? (uint64_t)tm->sca_tscd_max_ns :
+                                              1000;
+    uint64_t twpre2 = tm->sca_twpre2_ns ? (uint64_t)tm->sca_twpre2_ns : 25;
+    uint64_t tcdl = tm->sca_tcdl_ns ? (uint64_t)tm->sca_tcdl_ns :
+                    ((uint64_t)tm->din_gap_ns + pkt + tscd_min + twpre2);
+    uint64_t dq_len = twpre2 + page + tail;
+    uint64_t sct_off = twpre2 + page;
+    uint64_t *cha = bus_avail(m, ch);
+    uint64_t c_end = ca_book_target(m, ch, earliest, tm->wr_cmd_ns, target);
+    uint64_t t_dq = mx(mx(c_end + (tcdl > twpre2 ? tcdl - twpre2 : 0), *cha),
+                       dq->low);
+    BusGap data, first, last;
+
+    for (;;) {
+        uint64_t sce_lo, sce_hi;
+
+        data = bus_fit(dq, t_dq, dq_len);
+        t_dq = data.start;
+        if (!pkt) {
+            break;
+        }
+        sce_hi = t_dq > tscd_min + pkt ? t_dq - tscd_min - pkt : 0;
+        sce_lo = t_dq > tscd_max + pkt ? t_dq - tscd_max - pkt : 0;
+        sce_lo = mx(mx(sce_lo, c_end), ca->low);
+        first = bus_fit_target(ca, sce_lo, pkt, target, turn);
+        if (first.start > sce_hi) {
+            t_dq = first.start + pkt + tscd_min;
+            continue;
+        }
+        last = bus_fit_target(ca, t_dq + sct_off, pkt, target, turn);
+        if (last.start != t_dq + sct_off) {
+            t_dq = last.start - sct_off;
+            continue;
+        }
+        break;
+    }
+    bus_book_target(m, dq, data, dq_len, target);
+    bus_note(m, ch, t_dq, t_dq + dq_len);
+    if (pkt) {
+        if (bus_book_target(m, ca, first, pkt, target) == BUS_INSERTED &&
+            first.index <= last.index) {
+            last.index++;
+        }
+        ca_note(m, ch, first.start, first.start + pkt);
+        bus_book_target(m, ca, last, pkt, target);
+        ca_note(m, ch, t_dq + sct_off, t_dq + sct_off + pkt);
+    }
+    return ca_book_target(m, ch, t_dq + dq_len, tm->wr_post_ns, target);
+}
+
 /* the read data out of SCA: column select, tCCS, then the burst */
+static uint64_t sca_dout_target(NandMedia *m, uint32_t ch, uint64_t earliest,
+                                uint64_t sel, uint64_t page, uint16_t target)
+{
+    const NandMediaTiming *tm = &m->cfg.timing;
+    uint64_t s = ca_book_target(m, ch, earliest, sel, target);
+
+    return sca_burst_target(m, ch, s + tm->ccs_ns, tm->dout_edge_ns + page,
+                            target);
+}
+
 static uint64_t sca_dout(NandMedia *m, uint32_t ch, uint64_t earliest,
                          uint64_t sel, uint64_t page)
 {
-    const NandMediaTiming *tm = &m->cfg.timing;
-    uint64_t s = ca_book(m, ch, earliest, sel);
-
-    return sca_burst(m, ch, s + tm->ccs_ns, tm->dout_edge_ns + page);
+    return sca_dout_target(m, ch, earliest, sel, page, NAND_RES_NO_TARGET);
 }
 
 /* the program data in of SCA: command, tCDL, burst, then 10h or 11h */
-static uint64_t sca_din(NandMedia *m, uint32_t ch, uint64_t earliest,
-                        uint64_t page)
+static uint64_t sca_din_target(NandMedia *m, uint32_t ch, uint64_t earliest,
+                               uint64_t page, uint16_t target)
 {
     const NandMediaTiming *tm = &m->cfg.timing;
-    uint64_t c = ca_book(m, ch, earliest, tm->wr_cmd_ns);
-    uint64_t z = sca_burst(m, ch, c + tm->din_gap_ns,
-                           tm->din_burst_ns + page);
+    uint64_t c, z;
 
-    return ca_book(m, ch, z, tm->wr_post_ns);
+    if (m->cfg.policy.bus_guards) {
+        return sca_din_decoupled(m, ch, earliest, page, target);
+    }
+    c = ca_book_target(m, ch, earliest, tm->wr_cmd_ns, target);
+    z = sca_burst_target(m, ch, c + tm->din_gap_ns,
+                         tm->din_burst_ns + page, target);
+    return ca_book_target(m, ch, z, tm->wr_post_ns, target);
 }
 
 /* prune both buses at the start of an SCA op */
@@ -1813,6 +2141,7 @@ static NandOpCompletion sca_op(NandMedia *m, const NandLoc *loc,
     bool hold = m->cfg.policy.page_reg_hold;
     bool order = m->cfg.policy.onfi_order;
     uint32_t ch = loc->ch;
+    uint16_t tgt = loc_target(m, loc);
     uint64_t alat = array_lat(m, loc, op);
     uint64_t a, d, end, held;
     NandOpCompletion c;
@@ -1822,31 +2151,36 @@ static NandOpCompletion sca_op(NandMedia *m, const NandLoc *loc,
     if (op == NAND_MEDIA_READ) {
         uint64_t out;
         uint64_t s = array_contend_start(m, loc,
-                                         ca_book(m, ch, a, tm->rd_cmd_ns));
+                                         ca_book_target(m, ch, a,
+                                                        tm->rd_cmd_ns, tgt));
 
         d = power_start(m, loc, s, op, 1) + alat;
         if (order) {
-            end = ca_book(m, ch, d, tm->status_ns);
-            out = end = sca_dout(m, ch, end, tm->dout_pre_ns,
-                                 bus_xfer_ns(m, loc));
+            end = ca_book_target(m, ch, d, tm->status_ns, tgt);
+            out = end = sca_dout_target(m, ch, end, tm->dout_pre_ns,
+                                        bus_xfer_ns(m, loc), tgt);
         } else {
-            out = sca_dout(m, ch, d, tm->dout_pre_ns, bus_xfer_ns(m, loc));
-            end = ca_book(m, ch, out, tm->status_ns);
+            out = sca_dout_target(m, ch, d, tm->dout_pre_ns,
+                                  bus_xfer_ns(m, loc), tgt);
+            end = ca_book_target(m, ch, out, tm->status_ns, tgt);
         }
         held = out;
     } else if (op == NAND_MEDIA_PROGRAM) {
-        uint64_t s = array_contend_start(m, loc, sca_din(m, ch, a,
-                                                         bus_xfer_ns(m, loc)));
+        uint64_t s = array_contend_start(m, loc,
+                                         sca_din_target(m, ch, a,
+                                                        bus_xfer_ns(m, loc),
+                                                        tgt));
 
         d = power_start(m, loc, s, op, 1) + alat;
-        end = order ? ca_book(m, ch, d, tm->status_ns) : d;
+        end = order ? ca_book_target(m, ch, d, tm->status_ns, tgt) : d;
         held = end;
     } else {
         uint64_t s = array_contend_start(m, loc,
-                                         ca_book(m, ch, a, tm->er_cmd_ns));
+                                         ca_book_target(m, ch, a,
+                                                        tm->er_cmd_ns, tgt));
 
         d = power_start(m, loc, s, op, 1) + alat;
-        end = ca_book(m, ch, d, tm->status_ns);
+        end = ca_book_target(m, ch, d, tm->status_ns, tgt);
         held = end;
     }
     held = hold ? held : d;
@@ -1868,6 +2202,7 @@ static NandOpCompletion sca_multiplane(NandMedia *m, const NandLoc *locs,
 {
     const NandMediaTiming *tm = &m->cfg.timing;
     uint32_t ch = locs[0].ch;
+    uint16_t tgt = loc_target(m, &locs[0]);
     uint64_t plbusy = op == NAND_MEDIA_PROGRAM ? tm->tplpbsy_ns :
                       op == NAND_MEDIA_ERASE ? tm->tplebsy_ns :
                                                tm->tplrbsy_ns;
@@ -1888,8 +2223,12 @@ static NandOpCompletion sca_multiplane(NandMedia *m, const NandLoc *locs,
         if (i) {
             t += plbusy;
         }
-        t = op == NAND_MEDIA_PROGRAM ? sca_din(m, ch, t, tm->page_xfer_ns) :
-                                       ca_book(m, ch, t, cmd);
+        t = op == NAND_MEDIA_PROGRAM ?
+            sca_din_target(m, ch, t,
+                           (uint64_t)tm->page_xfer_ns *
+                           (locs[i].oneshot && locs[i].prog_npg > 1 ?
+                            locs[i].prog_npg : 1), tgt) :
+            ca_book_target(m, ch, t, cmd, tgt);
     }
     start = t;
     for (i = 0; i < nlocs; i++) {
@@ -1900,15 +2239,16 @@ static NandOpCompletion sca_multiplane(NandMedia *m, const NandLoc *locs,
     done = start + alat;
     t = done;
     if (op == NAND_MEDIA_READ) {
-        t = ca_book(m, ch, t, tm->status_ns);
+        t = ca_book_target(m, ch, t, tm->status_ns, tgt);
         for (i = 0; i < nlocs; i++) {
-            t = sca_dout(m, ch, t, tm->dout_mp_pre_ns, tm->page_xfer_ns);
+            t = sca_dout_target(m, ch, t, tm->dout_mp_pre_ns,
+                                tm->page_xfer_ns, tgt);
         }
     } else {
         int nst = m->cfg.policy.mp_status_per_plane ? nlocs : 1;
 
         for (i = 0; i < nst; i++) {
-            t = ca_book(m, ch, t, tm->status_ns);
+            t = ca_book_target(m, ch, t, tm->status_ns, tgt);
         }
     }
     held = m->cfg.policy.page_reg_hold ? t : done;
@@ -1928,17 +2268,22 @@ static NandOpCompletion sca_copyback(NandMedia *m, const NandLoc *src,
     const NandMediaTiming *tm = &m->cfg.timing;
     bool hold = m->cfg.policy.page_reg_hold;
     uint32_t ch = src->ch;
+    uint16_t stgt = loc_target(m, src);
+    uint16_t dtgt = loc_target(m, dst);
     uint64_t a = hold ? array_contend_start(m, src, stime) : stime;
     uint64_t r, p, end;
     NandOpCompletion c;
 
     sca_prune(m, ch, stime);
-    r = array_contend_start(m, src, ca_book(m, ch, a, tm->cb_rd_cmd_ns)) +
+    r = array_contend_start(m, src,
+                            ca_book_target(m, ch, a, tm->cb_rd_cmd_ns, stgt)) +
         array_lat(m, src, NAND_MEDIA_READ) - ecc_extra_ns(m, src);
-    p = array_contend_start(m, dst, ca_book(m, ch, r, tm->status_ns +
-                                            tm->cb_wr_cmd_ns)) +
+    p = array_contend_start(m, dst,
+                            ca_book_target(m, ch, r, tm->status_ns +
+                                           tm->cb_wr_cmd_ns, dtgt)) +
         array_lat(m, dst, NAND_MEDIA_PROGRAM);
-    end = m->cfg.policy.onfi_order ? ca_book(m, ch, p, tm->status_ns) : p;
+    end = m->cfg.policy.onfi_order ?
+          ca_book_target(m, ch, p, tm->status_ns, dtgt) : p;
     array_commit(m, src, hold ? end : r);
     suspend_note(m, src, NAND_MEDIA_PROGRAM, hold ? end : r);
     array_commit(m, dst, hold ? end : p);
@@ -1946,6 +2291,44 @@ static NandOpCompletion sca_copyback(NandMedia *m, const NandLoc *src,
     c.done_ns = end;
     c.latency_ns = end - stime;
     return c;
+}
+
+/*
+ * Conventional ONFI phase booking with optional target-selection boundary
+ * tCS guard (policy.bus_guards). When bus_guards is false, falls back directly
+ * to bus_at / bus_later / bus_now so existing schedules are bit-identical.
+ */
+static uint64_t onfi_bus_phase(NandMedia *m, uint32_t ch, uint64_t stime,
+                               uint64_t pnow, uint64_t earliest, uint64_t len,
+                               uint16_t target, bool is_later)
+{
+    NandBusResList *l;
+    uint64_t *cha;
+    uint64_t turn;
+    uint64_t start;
+    BusGap gap;
+
+    if (!m->cfg.policy.bus_guards || !m->bus_res) {
+        if (is_later) {
+            return bus_later(m, ch, pnow, earliest, len);
+        }
+        return bus_at(m, ch, stime, pnow, earliest, len);
+    }
+    if (!len) {
+        return earliest;
+    }
+    l = &m->bus_res[ch];
+    cha = bus_avail(m, ch);
+    turn = (uint64_t)m->cfg.timing.tcs_ns;
+    l->low = mx(l->low, bus_prune(l, pnow));
+    start = mx(mx(earliest, *cha), l->low);
+    gap = bus_fit_target(l, start, len, target, turn);
+    if (bus_book_target(m, l, gap, len, target) == BUS_FULL ||
+        (!is_later && earliest <= stime)) {
+        *cha = mx(*cha, gap.start + len);
+    }
+    bus_note(m, ch, gap.start, gap.start + len);
+    return gap.start + len;
 }
 
 /*
@@ -1959,6 +2342,7 @@ static NandOpCompletion onfi_op(NandMedia *m, const NandLoc *loc,
     const NandMediaTiming *tm = &m->cfg.timing;
     bool hold = m->cfg.policy.page_reg_hold;
     bool order = m->cfg.policy.onfi_order;
+    uint16_t tgt = loc_target(m, loc);
     uint64_t alat = array_lat(m, loc, op);
     uint64_t pnow = onfi_prune_now(m, loc->ch, stime);
     uint64_t a = onfi_earliest(m, loc->ch, hold ?
@@ -1968,17 +2352,21 @@ static NandOpCompletion onfi_op(NandMedia *m, const NandLoc *loc,
 
     if (op == NAND_MEDIA_READ) {
         uint64_t out;
-        uint64_t s = array_contend_start(m, loc,
-                                         bus_at(m, loc->ch, stime, pnow, a,
-                                                cmd_phase_ns(m, op)));
+        uint64_t s = array_contend_start(
+            m, loc, onfi_bus_phase(m, loc->ch, stime, pnow, a,
+                                   cmd_phase_ns(m, op), tgt, false));
 
         d = power_start(m, loc, s, op, 1) + alat;
         if (order) {
-            end = bus_later(m, loc->ch, pnow, d, tm->status_ns);
-            out = end = bus_later(m, loc->ch, pnow, end, dout_ns(m, loc));
+            end = onfi_bus_phase(m, loc->ch, stime, pnow, d, tm->status_ns,
+                                 tgt, true);
+            out = end = onfi_bus_phase(m, loc->ch, stime, pnow, end,
+                                       dout_ns(m, loc), tgt, true);
         } else {
-            out = bus_later(m, loc->ch, pnow, d, dout_ns(m, loc));
-            end = bus_later(m, loc->ch, pnow, out, tm->status_ns);
+            out = onfi_bus_phase(m, loc->ch, stime, pnow, d, dout_ns(m, loc),
+                                 tgt, true);
+            end = onfi_bus_phase(m, loc->ch, stime, pnow, out, tm->status_ns,
+                                 tgt, true);
         }
         held = out;
     } else if (op == NAND_MEDIA_PROGRAM) {
@@ -1986,23 +2374,30 @@ static NandOpCompletion onfi_op(NandMedia *m, const NandLoc *loc,
         uint64_t s;
 
         if (hold) {
-            in = bus_at(m, loc->ch, stime, pnow, a,
-                        cmd_phase_ns(m, op) + din_ns(m, loc));
+            in = onfi_bus_phase(m, loc->ch, stime, pnow, a,
+                                cmd_phase_ns(m, op) + din_ns(m, loc), tgt,
+                                false);
+        } else if (m->cfg.policy.bus_guards) {
+            in = onfi_bus_phase(m, loc->ch, stime, pnow, a,
+                                cmd_phase_ns(m, op) + din_ns(m, loc), tgt,
+                                false);
         } else {
             in = bus_now(m, loc->ch, pnow, a, cmd_phase_ns(m, op));
             in = bus_now(m, loc->ch, pnow, in, din_ns(m, loc));
         }
         s = array_contend_start(m, loc, in);
         d = power_start(m, loc, s, op, 1) + alat;
-        end = order ? bus_later(m, loc->ch, pnow, d, tm->status_ns) : d;
+        end = order ? onfi_bus_phase(m, loc->ch, stime, pnow, d,
+                                     tm->status_ns, tgt, true) : d;
         held = end;
     } else {
-        uint64_t s = array_contend_start(m, loc,
-                                         bus_at(m, loc->ch, stime, pnow, a,
-                                                cmd_phase_ns(m, op)));
+        uint64_t s = array_contend_start(
+            m, loc, onfi_bus_phase(m, loc->ch, stime, pnow, a,
+                                   cmd_phase_ns(m, op), tgt, false));
 
         d = power_start(m, loc, s, op, 1) + alat;
-        end = bus_later(m, loc->ch, pnow, d, tm->status_ns);
+        end = onfi_bus_phase(m, loc->ch, stime, pnow, d, tm->status_ns, tgt,
+                             true);
         held = end;
     }
     held = hold ? held : d;
@@ -2049,7 +2444,7 @@ uint64_t nand_media_hold(NandMedia *m, const NandLoc *loc, uint32_t pg,
     array_commit_op(m, loc, done, NAND_MEDIA_PROGRAM);
     suspend_note(m, loc, NAND_MEDIA_PROGRAM, done);
     /* no read of the wordline goes ahead of its pass */
-    prio_note(m, loc, pg, npg, s, done);
+    prio_note(m, loc, NAND_MEDIA_PROGRAM, pg, npg, s, done);
     if (m->cfg.timeline->unlock_lun) {
         m->cfg.timeline->unlock_lun(m->cfg.timeline_opaque, loc);
     }
@@ -2127,14 +2522,20 @@ NandOpCompletion nand_media_op_cause(NandMedia *m, const NandLoc *loc,
         {
             uint64_t s;
             uint64_t rs, shift;
+            bool raw_dep = false;
 
             if (op == NAND_MEDIA_READ) {
                 t = seal_read_time(m, loc, t);
+                raw_dep = prio_depends(m, loc, t);
+                if (raw_dep && m->cfg.policy.pe_suspend &&
+                    t < array_contend_op(m, loc, t, op)) {
+                    m->susp_rej_raw++;
+                }
             }
             s = array_contend_op(m, loc, t, op);
             s = power_start(m, loc, s, op, 1);
             /* a read never suspends the work that writes its page */
-            if (op == NAND_MEDIA_READ && !prio_depends(m, loc, t) &&
+            if (op == NAND_MEDIA_READ && !raw_dep &&
                 suspend_read_start(m, loc, t, s, alat, &rs, &shift)) {
                 /*
                  * The read goes ahead of the program or erase, and every guarded
@@ -2166,9 +2567,13 @@ NandOpCompletion nand_media_op_cause(NandMedia *m, const NandLoc *loc,
                 array_commit_op(m, loc, done, op);
                 suspend_note(m, loc, op, done);
                 if (op != NAND_MEDIA_READ) {
-                    prio_note(m, loc, op == NAND_MEDIA_ERASE ? 0 : loc->pg,
-                              op == NAND_MEDIA_ERASE ? NAND_PRIO_ALL_PAGES :
-                              1, s, done);
+                    uint32_t npg = op == NAND_MEDIA_ERASE ?
+                                   NAND_PRIO_ALL_PAGES :
+                                   (loc->prog_npg ? loc->prog_npg : 1);
+
+                    prio_note(m, loc, op,
+                              op == NAND_MEDIA_ERASE ? 0 : loc->pg,
+                              npg, s, done);
                 }
             }
         }
@@ -2216,8 +2621,12 @@ NandOpCompletion nand_media_op_cause(NandMedia *m, const NandLoc *loc,
         {
             uint64_t busy = array_contend_start(m, loc, t);
             uint64_t rs, shift;
+            bool raw_dep = prio_depends(m, loc, t);
 
-            if (!prio_depends(m, loc, t) &&
+            if (raw_dep && m->cfg.policy.pe_suspend && t < busy) {
+                m->susp_rej_raw++;
+            }
+            if (!raw_dep &&
                 suspend_read_start(m, loc, t, busy, alat, &rs, &shift)) {
                 uint64_t done = rs + alat;
 
@@ -2248,7 +2657,8 @@ NandOpCompletion nand_media_op_cause(NandMedia *m, const NandLoc *loc,
         uint64_t done = s + alat;
         array_commit(m, loc, done);
         suspend_note(m, loc, op, done);
-        prio_note(m, loc, loc->pg, 1, s, done);
+        prio_note(m, loc, op, loc->pg, loc->prog_npg ? loc->prog_npg : 1,
+                  s, done);
         c.done_ns = done;
     } else { /* erase */
         t = bus_now(m, loc->ch, stime, t, cmd_phase_ns(m, op));
@@ -2257,7 +2667,7 @@ NandOpCompletion nand_media_op_cause(NandMedia *m, const NandLoc *loc,
         uint64_t done = s + alat;
         array_commit(m, loc, done);
         suspend_note(m, loc, op, done);
-        prio_note(m, loc, 0, NAND_PRIO_ALL_PAGES, s, done);
+        prio_note(m, loc, op, 0, NAND_PRIO_ALL_PAGES, s, done);
         t = bus_later(m, loc->ch, stime, done, m->cfg.timing.status_ns);
         c.done_ns = t;
     }
@@ -2297,15 +2707,25 @@ static NandOpCompletion onfi_multiplane(NandMedia *m, const NandLoc *locs,
         }
     }
     if (op == NAND_MEDIA_PROGRAM) {
-        uint64_t plane = cmd_phase_ns(m, op) + tm->din_burst_ns +
-                         tm->page_xfer_ns + tm->wr_post_ns;
+        uint16_t tgt = loc_target(m, &locs[0]);
+        uint64_t total_bus = (uint64_t)(nlocs - 1) * plbusy;
 
-        t = bus_at(m, ch, stime, pnow, a,
-                   nlocs * plane + (nlocs - 1) * plbusy);
+        for (i = 0; i < nlocs; i++) {
+            uint64_t npg = (locs[i].oneshot && locs[i].prog_npg > 1) ?
+                           locs[i].prog_npg : 1;
+
+            total_bus += cmd_phase_ns(m, op) + tm->din_burst_ns +
+                         npg * (uint64_t)tm->page_xfer_ns + tm->wr_post_ns;
+        }
+        t = onfi_bus_phase(m, ch, stime, pnow, a, total_bus, tgt, false);
     } else {
-        t = bus_at(m, ch, stime, pnow, a, cmd_phase_ns(m, op));
+        uint16_t tgt = loc_target(m, &locs[0]);
+
+        t = onfi_bus_phase(m, ch, stime, pnow, a, cmd_phase_ns(m, op), tgt,
+                           false);
         for (i = 1; i < nlocs; i++) {
-            t = bus_later(m, ch, pnow, t + plbusy, cmd_phase_ns(m, op));
+            t = onfi_bus_phase(m, ch, stime, pnow, t + plbusy,
+                               cmd_phase_ns(m, op), tgt, true);
         }
     }
 
@@ -2319,23 +2739,27 @@ static NandOpCompletion onfi_multiplane(NandMedia *m, const NandLoc *locs,
 
     t = done;
     if (op == NAND_MEDIA_READ) {
+        uint16_t tgt = loc_target(m, &locs[0]);
         uint64_t sel = tm->dout_mp_pre_ns ? (uint64_t)tm->dout_mp_pre_ns :
                        (uint64_t)tm->cmd_addr_ns;
 
-        t = bus_later(m, ch, pnow, t, tm->status_ns);
+        t = onfi_bus_phase(m, ch, stime, pnow, t, tm->status_ns, tgt, true);
         /*
          * A plane's column select and its page form one window: traffic of
          * another LUN between them would change the selected output.
          */
         for (i = 0; i < nlocs; i++) {
-            t = bus_later(m, ch, pnow, t, sel + tm->page_xfer_ns +
-                          tm->dout_post_ns);
+            t = onfi_bus_phase(m, ch, stime, pnow, t,
+                               sel + tm->page_xfer_ns +
+                               tm->dout_post_ns, tgt, true);
         }
     } else {
+        uint16_t tgt = loc_target(m, &locs[0]);
         int nst = m->cfg.policy.mp_status_per_plane ? nlocs : 1;
 
         for (i = 0; i < nst; i++) {
-            t = bus_later(m, ch, pnow, t, tm->status_ns);
+            t = onfi_bus_phase(m, ch, stime, pnow, t, tm->status_ns, tgt,
+                               true);
         }
     }
     held = hold ? t : done;
@@ -2383,8 +2807,12 @@ NandOpCompletion nand_media_multiplane_cause(NandMedia *m, const NandLoc *locs,
     for (i = 0; i < nlocs; i++) {
         t = bus_now(m, ch, stime, t, cmd_phase_ns(m, op));
         if (op == NAND_MEDIA_PROGRAM) {
+            uint64_t npg = (locs[i].oneshot && locs[i].prog_npg > 1) ?
+                           locs[i].prog_npg : 1;
+
             t = bus_now(m, ch, stime, t, m->cfg.timing.din_burst_ns +
-                        m->cfg.timing.page_xfer_ns + m->cfg.timing.wr_post_ns);
+                        npg * (uint64_t)m->cfg.timing.page_xfer_ns +
+                        m->cfg.timing.wr_post_ns);
         }
         if (i < nlocs - 1) {
             t += plbusy;
@@ -2428,9 +2856,13 @@ NandOpCompletion nand_media_multiplane_cause(NandMedia *m, const NandLoc *locs,
         array_commit_op(m, &locs[i], done, op);
         suspend_note(m, &locs[i], op, done);
         if (op != NAND_MEDIA_READ) {
-            prio_note(m, &locs[i], op == NAND_MEDIA_ERASE ? 0 : locs[i].pg,
-                      op == NAND_MEDIA_ERASE ? NAND_PRIO_ALL_PAGES : 1,
-                      start, done);
+            uint32_t npg = op == NAND_MEDIA_ERASE ?
+                           NAND_PRIO_ALL_PAGES :
+                           (locs[i].prog_npg ? locs[i].prog_npg : 1);
+
+            prio_note(m, &locs[i], op,
+                      op == NAND_MEDIA_ERASE ? 0 : locs[i].pg,
+                      npg, start, done);
         }
     }
 

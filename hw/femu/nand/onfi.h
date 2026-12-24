@@ -63,6 +63,16 @@ typedef struct OnfiTiming {
     int64_t rc_step_ns;
     int64_t rc_sel_ns;
     int64_t trcbsy_ns;
+    /*
+     * Selection-boundary turnaround and decoupled SCA burst parameters
+     * (Table 4-34 tCS; Section 5.7 & Table 5-9 CA_CE# and tCDL/tSCD).
+     */
+    int64_t tcs_ns;
+    int64_t ca_turn_ns;
+    int64_t sca_tcdl_ns;
+    int64_t sca_tscd_min_ns;
+    int64_t sca_tscd_max_ns;
+    int64_t sca_twpre2_ns;
 } OnfiTiming;
 
 /* tDSC of @mode in ps (Table 4-36), or -1 for a mode outside 0 to 26 */
