@@ -1304,8 +1304,12 @@ static void prio_note(NandMedia *m, const NandLoc *loc, uint32_t pg,
     uint32_t pl = loc->pl < 32 ? 1u << loc->pl : ~0u;
     int i;
 
-    if (!(m->cfg.policy.read_prio || m->cfg.policy.page_deps) ||
-        !(st = suspend_state(m, loc))) {
+    if (!(m->cfg.policy.read_prio || m->cfg.policy.page_deps ||
+          m->cfg.policy.pe_suspend)) {
+        return;
+    }
+    st = suspend_state(m, loc);
+    if (!st) {
         return;
     }
     /* a multi-plane booking under the LUN rule notes one window per plane */
@@ -1366,8 +1370,12 @@ static bool prio_writes(const NandSuspendState *st, int i, const NandLoc *loc)
  */
 static bool prio_depends(NandMedia *m, const NandLoc *loc, uint64_t t)
 {
-    NandSuspendState *st = suspend_state(m, loc);
+    NandSuspendState *st;
 
+    if (!(m->cfg.policy.read_prio || m->cfg.policy.page_deps)) {
+        return false;
+    }
+    st = suspend_state(m, loc);
     if (st && st->win_floor > t) {
         return true;
     }
@@ -1498,8 +1506,20 @@ static bool suspend_read_start(NandMedia *m, const NandLoc *loc, uint64_t t,
         *start = st->rd_end;
         *shift = alat;
     } else {
+        uint64_t active_end = st->pe_end;
+
+        for (int i = 0; i < st->nwin; i++) {
+            if (st->win_start[i] <= t && t < st->win_end[i]) {
+                active_end = st->win_end[i];
+                break;
+            }
+            if (st->win_start[i] > t) {
+                active_end = st->win_start[i];
+                break;
+            }
+        }
         /* Joining an existing read window pays no new entry cost. */
-        if (st->pe_end - t <= m->cfg.suspend_floor_ns) {
+        if (active_end - t <= m->cfg.suspend_floor_ns) {
             return false;
         }
         if (m->cfg.timing.min_susp_gap_ns > 0 && st->rd_end > 0 &&

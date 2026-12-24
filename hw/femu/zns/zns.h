@@ -93,6 +93,7 @@ struct write_pointer {
 struct nand_cmd {
     int cmd;
     int type;
+    uint32_t xfer_pages;
     uint64_t stime;
 };
 
@@ -314,6 +315,7 @@ struct zns_ssd {
     unsigned long *ftl_fin;
     uint64_t *ftl_fin_ns;
     uint64_t *fin_done;
+    uint64_t *erase_ready_ns;
     uint64_t *ftl_lbas;
     uint32_t *ftl_lbas_gen;
     /*

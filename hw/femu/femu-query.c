@@ -1169,14 +1169,22 @@ static FemuProvenance *femu_query_provenance(FemuCtrl *n)
                   n->femu_mode, n->num_namespaces, n->shared_ftl ? 1 : 0,
                   n->ns_channel_groups);
     femu_prov_add(phys, "link_mbps=%u link_delay=%u wr_first=%d fab_mbps=%u "
-                  "dram_mbps=%u",
+                  "mtu=%u hdr=%u cmd_frm=%d dpu=%u:%" PRIu64 " dram_mbps=%u",
                   n->pcie_bandwidth_mbps, n->pcie_prop_delay_ns,
                   n->pcie_write_first ? 1 : 0,
-                  n->fabric ? n->pcie_fabric_mbps : 0, n->dram_mbps);
-    femu_prov_add(phys, "fw_en=%d fw_cores=%u fw_cpu=%" PRIu64
-                  " fw_rd=%" PRIu64 " fw_wr=%" PRIu64 " fw_oth=%" PRIu64,
-                  n->fw_enabled ? 1 : 0, n->fw_cores, n->fw_cpu_ns,
-                  n->fw_read_ns, n->fw_write_ns, n->fw_other_ns);
+                  n->fabric ? n->pcie_fabric_mbps : 0,
+                  n->fabric_mtu_bytes, n->fabric_hdr_bytes,
+                  n->fabric_cmd_framing ? 1 : 0,
+                  n->fabric_dpu_cores, n->fabric_dpu_page_ns, n->dram_mbps);
+    femu_prov_add(phys, "fw_en=%d fw_cores=%u fw_stage=%u fw_gc=%d "
+                  "fw_cpu=%" PRIu64 " fw_rd=%" PRIu64 " fw_wr=%" PRIu64
+                  " fw_oth=%" PRIu64 " fw_sub=%" PRIu64 " fw_cpl=%" PRIu64
+                  " fw_pg=%" PRIu64 " fw_dsc=%" PRIu64 " fw_rng=%" PRIu64,
+                  n->fw_enabled ? 1 : 0, n->fw_cores, n->fw_stage_mode,
+                  n->fw_gc_shared ? 1 : 0, n->fw_cpu_ns,
+                  n->fw_read_ns, n->fw_write_ns, n->fw_other_ns,
+                  n->fw_submit_ns, n->fw_complete_ns, n->fw_page_ns,
+                  n->fw_desc_ns, n->fw_range_ns);
     femu_prov_add(phys, "cell=%u susp_floor=%u jit=%u tail_ppm=%u "
                   "tail_pct=%u tseed=%u gc_seed=%" PRIu64 " rber=%u:%u",
                   n->nand_cell_type, n->suspend_floor_ns, n->nand_jitter_ppm,
@@ -1239,10 +1247,14 @@ static FemuProvenance *femu_query_provenance(FemuCtrl *n)
         } else if (NS_ZNSSD(ns)) {
             const ZNSCtrlParams *zp = &n->zns_params;
 
-            femu_prov_add(phys, "zns=%u:%u:%u:%u:%d:%u:%" PRIu64 ":%" PRIu64,
+            femu_prov_add(phys, "zns=%u:%u:%u:%u:%d:%u:%" PRIu64 ":%" PRIu64
+                          ":%d:%d:%" PRIu64,
                           zp->zns_num_ch, zp->zns_num_lun, zp->zns_num_plane,
                           zp->zns_num_blk, zp->zns_flash_type, ns->num_zones,
-                          ns->zone_size, ns->zone_capacity);
+                          ns->zone_size, ns->zone_capacity,
+                          zp->zns_wl_align ? 1 : 0,
+                          zp->zns_async_reset ? 1 : 0,
+                          zp->zns_reset_cmd_ns);
         }
     }
 

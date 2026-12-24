@@ -1523,7 +1523,13 @@ uint64_t gc_read_page(struct ssd *ssd, struct ppa *ppa)
  */
 uint64_t ssd_gc_fw_slot(struct ssd *ssd, uint64_t ready)
 {
-    return gc_fw_slot_end(ready, gc_clock(ssd), ssd->gc_fw_free,
+    FemuCtrl *n = ssd_ctrl(ssd);
+    uint64_t now = gc_clock(ssd);
+
+    if (unlikely(n && n->fw_gc_shared)) {
+        return nvme_fw_gc_slot(n, ready, now, ssd->sp.fw_gc_page_ns);
+    }
+    return gc_fw_slot_end(ready, now, ssd->gc_fw_free,
                           ssd->sp.fw_gc_page_ns);
 }
 
@@ -1539,6 +1545,11 @@ uint64_t ssd_gc_fw_slot(struct ssd *ssd, uint64_t ready)
  */
 uint64_t ssd_gc_fw_slot_after(struct ssd *ssd, uint64_t ready)
 {
+    FemuCtrl *n = ssd_ctrl(ssd);
+
+    if (unlikely(n && n->fw_gc_shared)) {
+        return nvme_fw_gc_slot(n, ready, ready, ssd->sp.fw_gc_page_ns);
+    }
     return gc_fw_slot_end(ready, ready, ssd->gc_fw_free,
                           ssd->sp.fw_gc_page_ns);
 }
@@ -1553,6 +1564,11 @@ uint64_t ssd_gc_fw_slot_after(struct ssd *ssd, uint64_t ready)
  */
 void ssd_gc_fw_take(struct ssd *ssd, uint64_t end)
 {
+    FemuCtrl *n = ssd_ctrl(ssd);
+
+    if (unlikely(n && n->fw_gc_shared)) {
+        nvme_fw_gc_take(n, end, ssd->sp.fw_gc_page_ns);
+    }
     ssd->gc_fw_free = end;
     qatomic_set(&ssd->gc_fw_pages, ssd->gc_fw_pages + 1);
     qatomic_set(&ssd->gc_fw_ns, ssd->gc_fw_ns + ssd->sp.fw_gc_page_ns);

@@ -1561,8 +1561,39 @@ static bool femu_fabric_join(FemuCtrl *n, Error **errp)
     FemuFabric *f;
     uint32_t rate = n->pcie_fabric_mbps ?: n->pcie_bandwidth_mbps;
 
+    if (n->fabric_mtu_bytes && n->fabric_mtu_bytes < 64) {
+        error_setg(errp, "fabric_mtu_bytes must be 0 (off) or at least 64");
+        return false;
+    }
+    if (n->fabric_hdr_bytes && !n->fabric_mtu_bytes) {
+        error_setg(errp, "fabric_hdr_bytes needs a nonzero fabric_mtu_bytes");
+        return false;
+    }
+    if (n->fabric_hdr_bytes > 256) {
+        error_setg(errp, "fabric_hdr_bytes must be at most 256");
+        return false;
+    }
+    if (n->fabric_cmd_framing &&
+        !n->pcie_bandwidth_mbps && !n->pcie_prop_delay_ns) {
+        error_setg(errp, "fabric_cmd_framing needs pcie_bandwidth_mbps or "
+                   "pcie_prop_delay_ns");
+        return false;
+    }
+    if (n->fabric_dpu_cores > 64) {
+        error_setg(errp, "fabric_dpu_cores must be 0 (off) to 64");
+        return false;
+    }
+    if (n->fabric_dpu_page_ns && !n->fabric_dpu_cores) {
+        error_setg(errp, "fabric_dpu_page_ns needs a nonzero "
+                   "fabric_dpu_cores");
+        return false;
+    }
     if (!n->pcie_fabric && n->pcie_fabric_mbps) {
         error_setg(errp, "pcie_fabric_mbps needs a nonzero pcie_fabric");
+        return false;
+    }
+    if (!n->pcie_fabric && n->fabric_dpu_cores) {
+        error_setg(errp, "fabric_dpu_cores needs a nonzero pcie_fabric");
         return false;
     }
     if (!n->pcie_fabric) {
@@ -1580,6 +1611,14 @@ static bool femu_fabric_join(FemuCtrl *n, Error **errp)
                            f->id, f->mbps);
                 return false;
             }
+            if (f->mtu_bytes != n->fabric_mtu_bytes ||
+                f->hdr_bytes != n->fabric_hdr_bytes ||
+                f->dpu_cores != n->fabric_dpu_cores ||
+                f->dpu_page_ns != n->fabric_dpu_page_ns) {
+                error_setg(errp, "pcie_fabric %u framing or DPU settings do "
+                           "not match existing attached controllers", f->id);
+                return false;
+            }
             f->users++;
             n->fabric = f;
             return true;
@@ -1588,6 +1627,13 @@ static bool femu_fabric_join(FemuCtrl *n, Error **errp)
     f = g_new0(FemuFabric, 1);
     f->id = n->pcie_fabric;
     f->mbps = rate;
+    f->mtu_bytes = n->fabric_mtu_bytes;
+    f->hdr_bytes = n->fabric_hdr_bytes;
+    f->dpu_cores = n->fabric_dpu_cores;
+    f->dpu_page_ns = n->fabric_dpu_page_ns;
+    if (f->dpu_cores) {
+        f->dpu_avail = g_new0(uint64_t, f->dpu_cores);
+    }
     f->users = 1;
     qemu_spin_init(&f->lock);
     QLIST_INSERT_HEAD(&femu_fabrics, f, entry);
@@ -1602,6 +1648,7 @@ static void femu_fabric_leave(FemuCtrl *n)
     if (f && !--f->users) {
         QLIST_REMOVE(f, entry);
         qemu_spin_destroy(&f->lock);
+        g_free(f->dpu_avail);
         g_free(f);
     }
     n->fabric = NULL;
@@ -1804,6 +1851,44 @@ static bool nvme_check_constraints(FemuCtrl *n, Error **errp)
     /* each core keeps its own busy-until time */
     if (n->fw_cores < 1 || n->fw_cores > 64) {
         error_setg(errp, "fw_cores must be 1 to 64, got %u", n->fw_cores);
+        return false;
+    }
+    if (!n->fw_stage || !*n->fw_stage || !strcmp(n->fw_stage, "complete")) {
+        n->fw_stage_mode = FEMU_FW_STAGE_COMPLETE;
+    } else if (!strcmp(n->fw_stage, "submit")) {
+        n->fw_stage_mode = FEMU_FW_STAGE_SUBMIT;
+    } else if (!strcmp(n->fw_stage, "split")) {
+        n->fw_stage_mode = FEMU_FW_STAGE_SPLIT;
+    } else {
+        error_setg(errp, "fw_stage must be complete, submit or split");
+        return false;
+    }
+    if (n->fw_stage_mode == FEMU_FW_STAGE_COMPLETE && n->fw_submit_ns) {
+        error_setg(errp, "fw_submit_ns needs fw_stage=submit or split");
+        return false;
+    }
+    if (!n->fw_gc_mode || !*n->fw_gc_mode ||
+        !strcmp(n->fw_gc_mode, "dedicated")) {
+        n->fw_gc_shared = false;
+    } else if (!strcmp(n->fw_gc_mode, "shared")) {
+        if (!n->bb_params.fw_gc_page_ns) {
+            error_setg(errp, "fw_gc_mode=shared needs a nonzero "
+                       "fw_gc_page_ns");
+            return false;
+        }
+        n->fw_gc_shared = true;
+    } else {
+        error_setg(errp, "fw_gc_mode must be dedicated or shared");
+        return false;
+    }
+    if (n->zns_params.zns_reset_cmd_ns && !n->zns_params.zns_async_reset) {
+        error_setg(errp, "zns_reset_cmd_ns needs zns_async_reset=on");
+        return false;
+    }
+    if ((n->zns_params.zns_wl_align || n->zns_params.zns_async_reset) &&
+        n->femu_mode != FEMU_ZNSSD_MODE && !n->namespace_modes) {
+        error_setg(errp, "zns_wl_align and zns_async_reset need a ZNS "
+                   "namespace");
         return false;
     }
     /* any other version registered no Open-Channel handlers */
@@ -7306,11 +7391,14 @@ static void femu_realize_steps(PCIDevice *pci_dev, Error **errp)
     }
 
     /* the host-link model is armed only when a knob asks for it */
-    n->pcie_enabled = (n->pcie_bandwidth_mbps || n->pcie_prop_delay_ns);
+    n->pcie_enabled = (n->pcie_bandwidth_mbps || n->pcie_prop_delay_ns ||
+                       n->fabric_dpu_cores);
     n->pcie_tx_next_avail_time = 0;
     n->pcie_rx_next_avail_time = 0;
     n->fw_enabled = n->fw_cpu_ns || n->fw_read_ns || n->fw_write_ns ||
-                    n->fw_other_ns;
+                    n->fw_other_ns || n->fw_submit_ns || n->fw_complete_ns ||
+                    n->fw_page_ns || n->fw_desc_ns || n->fw_range_ns ||
+                    n->fw_gc_shared;
     if (n->fw_enabled) {
         n->fw_core_avail = g_new0(uint64_t, n->fw_cores);
     }
@@ -8304,6 +8392,12 @@ static const Property femu_props[] = {
     /* max Zone Append transfer; 0 follows MDTS. 128 KiB was the fixed value */
     DEFINE_PROP_UINT32("zns_zasl_bs", FemuCtrl, zns_params.zns_zasl_bs,
                        128 * 1024),
+    DEFINE_PROP_BOOL("zns_wl_align", FemuCtrl, zns_params.zns_wl_align,
+                     false),
+    DEFINE_PROP_BOOL("zns_async_reset", FemuCtrl, zns_params.zns_async_reset,
+                     false),
+    DEFINE_PROP_UINT64("zns_reset_cmd_ns", FemuCtrl,
+                       zns_params.zns_reset_cmd_ns, 0),
     DEFINE_PROP_INT32("secsz", FemuCtrl, bb_params.secsz, 512),
     DEFINE_PROP_INT32("secs_per_pg", FemuCtrl, bb_params.secs_per_pg, 8),
     DEFINE_PROP_INT32("pgs_per_blk", FemuCtrl, bb_params.pgs_per_blk, 256),
@@ -8489,6 +8583,19 @@ static const Property femu_props[] = {
     DEFINE_PROP_UINT32("write_mbps_limit", FemuCtrl, write_mbps_limit, 0),
     DEFINE_PROP_UINT32("write_iops_limit", FemuCtrl, write_iops_limit, 0),
     DEFINE_PROP_UINT32("fw_cores", FemuCtrl, fw_cores, 1),
+    DEFINE_PROP_STRING("fw_stage", FemuCtrl, fw_stage),
+    DEFINE_PROP_UINT64("fw_submit_ns", FemuCtrl, fw_submit_ns, 0),
+    DEFINE_PROP_UINT64("fw_complete_ns", FemuCtrl, fw_complete_ns, 0),
+    DEFINE_PROP_UINT64("fw_page_ns", FemuCtrl, fw_page_ns, 0),
+    DEFINE_PROP_UINT64("fw_desc_ns", FemuCtrl, fw_desc_ns, 0),
+    DEFINE_PROP_UINT64("fw_range_ns", FemuCtrl, fw_range_ns, 0),
+    DEFINE_PROP_STRING("fw_gc_mode", FemuCtrl, fw_gc_mode),
+    DEFINE_PROP_UINT32("fabric_mtu_bytes", FemuCtrl, fabric_mtu_bytes, 0),
+    DEFINE_PROP_UINT32("fabric_hdr_bytes", FemuCtrl, fabric_hdr_bytes, 0),
+    DEFINE_PROP_BOOL("fabric_cmd_framing", FemuCtrl, fabric_cmd_framing,
+                     false),
+    DEFINE_PROP_UINT32("fabric_dpu_cores", FemuCtrl, fabric_dpu_cores, 0),
+    DEFINE_PROP_UINT64("fabric_dpu_page_ns", FemuCtrl, fabric_dpu_page_ns, 0),
     DEFINE_PROP_STRING("namespace_sizes", FemuCtrl, namespace_sizes),
     DEFINE_PROP_STRING("namespace_modes", FemuCtrl, namespace_modes),
     DEFINE_PROP_STRING("namespace_phls", FemuCtrl, namespace_phls),

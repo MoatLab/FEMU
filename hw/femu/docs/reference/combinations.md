@@ -456,6 +456,30 @@ own description allows. A message keeps its format directives (`%s`,
 - meta/extended need a matching metadata capability (mc)
 - vwc, intc, cqr and extended are single bits
 
+## `fabric_cmd_framing`
+
+- fabric_cmd_framing needs pcie_bandwidth_mbps or pcie_prop_delay_ns
+
+## `fabric_dpu_cores`
+
+- fabric_dpu_cores must be 0 (off) to 64
+- fabric_dpu_cores needs a nonzero pcie_fabric
+- fabric_dpu_page_ns needs a nonzero fabric_dpu_cores
+
+## `fabric_dpu_page_ns`
+
+- fabric_dpu_page_ns needs a nonzero fabric_dpu_cores
+
+## `fabric_hdr_bytes`
+
+- fabric_hdr_bytes must be at most 256
+- fabric_hdr_bytes needs a nonzero fabric_mtu_bytes
+
+## `fabric_mtu_bytes`
+
+- fabric_hdr_bytes needs a nonzero fabric_mtu_bytes
+- fabric_mtu_bytes must be 0 (off) or at least 64
+
 ## `failed_die`
 
 - FEMU bbssd: die_parity and rain_parity need two dies at least and mapping=page, and does not work with mp_program, mp_read, onfi_cache_read, gc_copyback, rber_ppb, KV, namespace_modes or FDP; parity_xor_ns (0 or more) and failed_die (-1 to dies - 1) need die_parity
@@ -551,16 +575,31 @@ own description allows. A message keeps its format directives (`%s`,
 
 - fw_cores must be 1 to 64, got %u
 
+## `fw_gc_mode`
+
+- fw_gc_mode must be dedicated or shared
+- fw_gc_mode=shared needs a nonzero fw_gc_page_ns
+
 ## `fw_gc_page_ns`
 
 - femu: fw_gc_page_ns is not supported with %s
 - femu: fw_gc_page_ns must not be negative
+- fw_gc_mode=shared needs a nonzero fw_gc_page_ns
 
 ## `fw_slots`
 
 - fw_slots above 1%s does not work with a femu-subsys or a CXL device yet
 - fw_slots must be 0 (auto) to 7
 - ocp needs fw_slots of 3 or more (FWUP-6)
+
+## `fw_stage`
+
+- fw_stage must be complete, submit or split
+- fw_submit_ns needs fw_stage=submit or split
+
+## `fw_submit_ns`
+
+- fw_submit_ns needs fw_stage=submit or split
 
 ## `gc-threshold-high`
 
@@ -1280,17 +1319,24 @@ own description allows. A message keeps its format directives (`%s`,
 
 ## `pcie_bandwidth_mbps`
 
+- fabric_cmd_framing needs pcie_bandwidth_mbps or pcie_prop_delay_ns
 - pcie_fabric needs pcie_bandwidth_mbps and a real-time clock
 
 ## `pcie_fabric`
 
+- fabric_dpu_cores needs a nonzero pcie_fabric
 - pcie_fabric %u already runs at %u MB/s
+- pcie_fabric %u framing or DPU settings do not match existing attached controllers
 - pcie_fabric needs pcie_bandwidth_mbps and a real-time clock
 - pcie_fabric_mbps needs a nonzero pcie_fabric
 
 ## `pcie_fabric_mbps`
 
 - pcie_fabric_mbps needs a nonzero pcie_fabric
+
+## `pcie_prop_delay_ns`
+
+- fabric_cmd_framing needs pcie_bandwidth_mbps or pcie_prop_delay_ns
 
 ## `pd_edge_tiers`
 
@@ -1992,6 +2038,11 @@ own description allows. A message keeps its format directives (`%s`,
 
 - wrr needs one poller: multipoller_enabled=0, or poller_ratio of at least queues
 
+## `zns_async_reset`
+
+- zns_reset_cmd_ns needs zns_async_reset=on
+- zns_wl_align and zns_async_reset need a ZNS namespace
+
 ## `zns_blk_er_lat`
 
 - zns_flash_type %d has no built-in timing; set zns_pg_rd_lat, zns_pg_wr_lat and zns_blk_er_lat
@@ -2077,6 +2128,10 @@ own description allows. A message keeps its format directives (`%s`,
 
 - zns_refresh_media needs zns_rrl_sec
 
+## `zns_reset_cmd_ns`
+
+- zns_reset_cmd_ns needs zns_async_reset=on
+
 ## `zns_rotate_planes`
 
 - zns_rotate_planes needs at least two planes
@@ -2097,6 +2152,10 @@ own description allows. A message keeps its format directives (`%s`,
 - zns_slc_zones needs zns_flash_type above 1: the blocks are SLC already
 - zns_slc_zones: the SLC zone capacity of %
 - zns_slc_zones: zone %u holds no logical block in SLC mode
+
+## `zns_wl_align`
+
+- zns_wl_align and zns_async_reset need a ZNS namespace
 
 ## `zns_zasl_bs`
 

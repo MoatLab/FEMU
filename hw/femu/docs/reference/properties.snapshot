@@ -431,6 +431,31 @@
     "kind": "static",
     "type": "uint8"
    },
+   "fabric_cmd_framing": {
+    "default": false,
+    "kind": "static",
+    "type": "bool"
+   },
+   "fabric_dpu_cores": {
+    "default": 0,
+    "kind": "static",
+    "type": "uint32"
+   },
+   "fabric_dpu_page_ns": {
+    "default": 0,
+    "kind": "static",
+    "type": "uint64"
+   },
+   "fabric_hdr_bytes": {
+    "default": 0,
+    "kind": "static",
+    "type": "uint32"
+   },
+   "fabric_mtu_bytes": {
+    "default": 0,
+    "kind": "static",
+    "type": "uint32"
+   },
    "failed_die": {
     "default": -1,
     "kind": "static",
@@ -476,6 +501,11 @@
     "kind": "static",
     "type": "bool"
    },
+   "fw_complete_ns": {
+    "default": 0,
+    "kind": "static",
+    "type": "uint64"
+   },
    "fw_cores": {
     "default": 1,
     "kind": "static",
@@ -486,12 +516,32 @@
     "kind": "static",
     "type": "uint64"
    },
+   "fw_desc_ns": {
+    "default": 0,
+    "kind": "static",
+    "type": "uint64"
+   },
+   "fw_gc_mode": {
+    "default": null,
+    "kind": "static",
+    "type": "str"
+   },
    "fw_gc_page_ns": {
     "default": 0,
     "kind": "static",
     "type": "int32"
    },
    "fw_other_ns": {
+    "default": 0,
+    "kind": "static",
+    "type": "uint64"
+   },
+   "fw_page_ns": {
+    "default": 0,
+    "kind": "static",
+    "type": "uint64"
+   },
+   "fw_range_ns": {
     "default": 0,
     "kind": "static",
     "type": "uint64"
@@ -505,6 +555,16 @@
     "default": 0,
     "kind": "static",
     "type": "uint8"
+   },
+   "fw_stage": {
+    "default": null,
+    "kind": "static",
+    "type": "str"
+   },
+   "fw_submit_ns": {
+    "default": 0,
+    "kind": "static",
+    "type": "uint64"
    },
    "fw_write_ns": {
     "default": 0,
@@ -1956,6 +2016,11 @@
     "kind": "static",
     "type": "uint32"
    },
+   "zns_async_reset": {
+    "default": false,
+    "kind": "static",
+    "type": "bool"
+   },
    "zns_blk_er_lat": {
     "default": 0,
     "kind": "static",
@@ -2096,6 +2161,11 @@
     "kind": "static",
     "type": "int32"
    },
+   "zns_reset_cmd_ns": {
+    "default": 0,
+    "kind": "static",
+    "type": "uint64"
+   },
    "zns_rotate_planes": {
     "default": false,
     "kind": "static",
@@ -2125,6 +2195,11 @@
     "default": 0,
     "kind": "static",
     "type": "int64"
+   },
+   "zns_wl_align": {
+    "default": false,
+    "kind": "static",
+    "type": "bool"
    },
    "zns_zasl_bs": {
     "default": 131072,

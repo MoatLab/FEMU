@@ -2339,13 +2339,19 @@ static uint64_t fdp_buffer_destage_some(struct ssd *ssd, int budget,
             blocked[e->rgid] = true;
             continue;
         }
-        if (ssd->cmt.capacity) {
-            curlat = cmt_touch(ssd, e->lpn, stime, true);
+        {
+            uint64_t book = MAX(stime, e->data_ready_ns);
+            uint64_t wait = book - stime;
+
+            if (ssd->cmt.capacity) {
+                curlat = wait + cmt_touch(ssd, e->lpn, book, true);
+                maxlat = MAX(maxlat, curlat);
+            }
+            curlat = wait + fdp_program_page(ssd, &ssd->rg[e->rgid], ruh,
+                                             e->lpn, book, NULL, 0, 0,
+                                             e->written);
             maxlat = MAX(maxlat, curlat);
         }
-        curlat = fdp_program_page(ssd, &ssd->rg[e->rgid], ruh, e->lpn, stime,
-                                  NULL, 0, 0, e->written);
-        maxlat = MAX(maxlat, curlat);
         nvme_fdp_eg_add(&ssd_ctrl(ssd)->subsys->endgrp,
                         ssd_ctrl(ssd)->subsys->endgrp.fdp.mbmw, pg);
         nvme_fdp_stat_inc(&ruh->mbmw, pg);
@@ -2470,7 +2476,7 @@ static uint64_t fdp_buffered_write(struct ssd *ssd, NvmeRequest *req)
             continue;
         }
 
-        e = ssd_buffer_accept(ssd, lpn, e, mask_words);
+        e = ssd_buffer_accept(ssd, lpn, e, mask_words, req->stime);
         rcache_invalidate(ssd, lpn);
         e->ruhid = ruhid;
         e->rgid = rgid;

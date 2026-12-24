@@ -814,7 +814,7 @@ bool ssd_buffer_enabled(struct ssd *ssd);
 void ssd_buffer_limits(struct ssd *ssd, int *watermark, int *batch);
 struct buffer_entry *ssd_buffer_accept(struct ssd *ssd, uint64_t lpn,
                                        struct buffer_entry *entry,
-                                       size_t mask_words);
+                                       size_t mask_words, uint64_t ready_ns);
 void ssd_buffer_remove(struct ssd *ssd, struct buffer_entry *entry);
 struct buffer_entry *ssd_buffer_lookup(struct ssd *ssd, uint64_t lpn);
 void ssd_buffer_discard_range(struct ssd *ssd, uint64_t first, uint64_t last);

@@ -278,11 +278,12 @@ void ssd_buffer_remove(struct ssd *ssd, struct buffer_entry *entry)
  */
 struct buffer_entry *ssd_buffer_accept(struct ssd *ssd, uint64_t lpn,
                                        struct buffer_entry *entry,
-                                       size_t mask_words)
+                                       size_t mask_words, uint64_t ready_ns)
 {
     if (entry) {
         ssd->sp.write_hit_cnt++;
         entry->reused = true;
+        entry->data_ready_ns = MAX(entry->data_ready_ns, ready_ns);
         if (QTAILQ_NEXT(entry, b_entry)) {
             QTAILQ_REMOVE(&ssd->write_buffer, entry, b_entry);
             QTAILQ_INSERT_TAIL(&ssd->write_buffer, entry, b_entry);
@@ -292,6 +293,7 @@ struct buffer_entry *ssd_buffer_accept(struct ssd *ssd, uint64_t lpn,
 
     entry = g_malloc0(sizeof(*entry) + mask_words * sizeof(*entry->written));
     entry->lpn = lpn;
+    entry->data_ready_ns = ready_ns;
     if (2 * ((uint64_t)ssd->write_buffer_cnt + 1) >
         (uint64_t)ssd->wb_mask + 1) {
         wb_index_grow(ssd);
@@ -1693,6 +1695,7 @@ static uint64_t buffer_destage(struct ssd *ssd, int budget, uint64_t stime,
             uint64_t base_lpn = liu << iu_sh;
             struct buffer_entry *sibs[64];
             uint64_t dirty_mask = 0;
+            uint64_t iu_book = stime;
             uint32_t nsibs = 0;
 
             for (uint32_t s = 0; s < iu_pgs; s++) {
@@ -1701,9 +1704,11 @@ static uint64_t buffer_destage(struct ssd *ssd, int budget, uint64_t stime,
                 if (e && !e->wbf) {
                     sibs[nsibs++] = e;
                     dirty_mask |= (1ULL << s);
+                    iu_book = MAX(iu_book, e->data_ready_ns);
                 }
             }
-            curlat = ssd_coarse_program_iu(ssd, liu, dirty_mask, stime,
+            curlat = (iu_book - stime) +
+                     ssd_coarse_program_iu(ssd, liu, dirty_mask, iu_book,
                                            &placed);
             maxlat = (curlat > maxlat) ? curlat : maxlat;
             if (!placed) {
@@ -1721,13 +1726,13 @@ static uint64_t buffer_destage(struct ssd *ssd, int budget, uint64_t stime,
          * and none before a journal slot is free.
          */
         protect = ssd_durable_on(ssd) && victim->undo;
-        book = stime;
-        wait = 0;
+        book = MAX(stime, victim->data_ready_ns);
+        wait = book - stime;
         if (protect) {
             if (!ssd_durable_room(ssd)) {
                 break;
             }
-            wait = ssd_durable_start(ssd, stime, &book);
+            wait += ssd_durable_start(ssd, book, &book);
         }
 
         if (ssd_is_coarse_iu(ssd)) {
@@ -2313,7 +2318,7 @@ uint64_t ssd_write(struct ssd *ssd, NvmeRequest *req)
                 }
             }
 
-            entry = ssd_buffer_accept(ssd, lpn, entry, 0);
+            entry = ssd_buffer_accept(ssd, lpn, entry, 0, req->stime);
             buffer_write_data(ssd, req, lpn, entry);
             if (unlikely(ssd->wbf_marks || req->fs_wbf)) {
                 buffer_wbf_mark(ssd, req, entry);

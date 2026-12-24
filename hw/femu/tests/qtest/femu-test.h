@@ -2141,5 +2141,9 @@ void femu_test_vmstate_migrate_dirty_precopy(void *obj, void *data,
 void femu_test_vmstate_migrate_cq_backlog(void *obj, void *data,
                                           QGuestAllocator *alloc);
 void femu_test_dsa_fallback(void *obj, void *data, QGuestAllocator *alloc);
+void femu_test_causal_fw_fabric(void *obj, void *data,
+                                QGuestAllocator *alloc);
+void femu_test_zns_async_reset_and_wl(void *obj, void *data,
+                                      QGuestAllocator *alloc);
 
 #endif

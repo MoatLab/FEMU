@@ -163,6 +163,7 @@ bool zns_nand_media_init(struct zns_ssd *zns, NandMedia *bus)
     cfg.nchs = zns->num_ch;
     cfg.luns_per_ch = zns->num_lun;
     cfg.planes_per_lun = zns->num_plane;
+    cfg.secs_per_page = ZNS_PAGE_SIZE / LOGICAL_PAGE_SIZE;
 
     zns_base_timing(zns, &cfg);
     /* the same wear tiers as bbssd; inert while ecc_step_ns is 0 */
@@ -185,6 +186,7 @@ bool zns_nand_media_init(struct zns_ssd *zns, NandMedia *bus)
      * bit-identical to before. The plane rule is unchanged either way.
      */
     cfg.policy.pe_suspend = zns->timing.pe_suspend;
+    cfg.policy.page_deps = (zns->timing.pe_suspend != 0);
     cfg.timing.tsusp_ns = zns->timing.tsusp_ns;
     cfg.policy.channel_mode = (cfg.timing.cmd_addr_ns || cfg.timing.page_xfer_ns ||
                                cfg.timing.status_ns) ? NAND_CH_STAGED : NAND_CH_OFF;
@@ -229,6 +231,8 @@ static uint64_t zns_advance_status(struct zns_ssd *zns, struct ppa *ppa,
         .page_type = zns->timing.page_types && ncmd->cmd == NAND_READ ?
                      ppa->g.pg % blk->nand_type : 0,
         .pe_cycles = blk->erase_cnt,
+        .xfer_secs = ncmd->xfer_pages > 1 ?
+                     ncmd->xfer_pages * zns->media.cfg.secs_per_page : 0,
     };
 
     if (op == NAND_MEDIA_READ && zns->timing.ecc_retention_sec) {
@@ -715,12 +719,19 @@ static uint64_t zns_wc_flush(struct zns_ssd* zns, int wcidx, int type,uint64_t s
      * blocks stay empty.
      */
     int start_pl = zns->zone_wp_plane ? zns->zone_wp_plane[zone_idx] : 0;
+    uint64_t ready_ns = (zns->erase_ready_ns &&
+                         zns->erase_ready_ns[zone_idx] > stime) ?
+                        zns->erase_ready_ns[zone_idx] : stime;
+    uint64_t wait_ns = ready_ns - stime;
+    bool wl_align = zns->ctrl && zns->ctrl->zns_params.zns_wl_align;
 
     i = 0;
     while (i < wc->used) {
         int i0 = i;
 
         for (p = start_pl; p < zns->num_plane; p++) {
+            int npg_prog = 0;
+
             /*
              * A partial cache (evicted before its stripe filled) programs
              * only the pages that hold data; the untouched planes and
@@ -742,6 +753,7 @@ static uint64_t zns_wc_flush(struct zns_ssd* zns, int wcidx, int type,uint64_t s
                     break;
                 }
                 prog = true;
+                npg_prog++;
                 ppa.g.pg = get_blk(zns,&ppa)->page_wp;
                 if (!ppa.g.pg && zns->timing.ecc_retention_sec) {
                     get_blk(zns, &ppa)->programmed_ns =
@@ -767,13 +779,32 @@ static uint64_t zns_wc_flush(struct zns_ssd* zns, int wcidx, int type,uint64_t s
                 }
                 i += spp;
             }
+            if (wl_align && prog && npg_prog < flash_type) {
+                struct zns_blk *ablk = get_blk(zns, &ppa);
+                uint64_t lim = zns_blk_pages(zns, ablk);
+                int pad_pgs = 0;
+
+                while (npg_prog + pad_pgs < flash_type &&
+                       ablk->page_wp < lim) {
+                    ablk->page_wp++;
+                    pad_pgs++;
+                }
+                if (pad_pgs) {
+                    qatomic_set(&zns->padding_bytes,
+                                qatomic_read(&zns->padding_bytes) +
+                                (uint64_t)pad_pgs * ZNS_PAGE_SIZE);
+                    npg_prog += pad_pgs;
+                }
+            }
             if (prog && ppa.g.V) {
-                struct nand_cmd swr;
-                swr.type = type;
-                swr.cmd = NAND_WRITE;
-                swr.stime = stime;
+                struct nand_cmd swr = {
+                    .type = type,
+                    .cmd = NAND_WRITE,
+                    .xfer_pages = (uint32_t)npg_prog,
+                    .stime = ready_ns,
+                };
                 /* get latency statistics */
-                sublat = zns_advance_status(zns, &ppa, &swr);
+                sublat = wait_ns + zns_advance_status(zns, &ppa, &swr);
                 maxlat = (sublat > maxlat) ? sublat : maxlat;
             }
         }
@@ -995,6 +1026,9 @@ static uint64_t zns_zone_reset_gen(NvmeNamespace *ns, struct zns_ssd *zns,
     uint64_t lat;
 
     lat = zns_zone_reset(zns, zone_idx, ns->zone_size, zns->lbasz, stime);
+    if (zns->erase_ready_ns) {
+        zns->erase_ready_ns[zone_idx] = stime + lat;
+    }
     zns->ftl_gen[zone_idx] = gen;
     zns->ftl_wait_new = true;
     clear_bit(zone_idx, zns->ftl_fin);
@@ -1028,6 +1062,9 @@ static uint64_t zns_zone_reset_deferred(NvmeNamespace *ns, struct zns_ssd *zns,
         maxlat = MAX(maxlat, lat);
     }
 
+    if (ns->ctrl->zns_params.zns_async_reset) {
+        return ns->ctrl->zns_params.zns_reset_cmd_ns;
+    }
     return maxlat;
 }
 

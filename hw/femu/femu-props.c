@@ -1561,6 +1561,51 @@ static const FemuPropDesc femu_ctrl_descs[] = {
     { "fw_cores",
       "Controller firmware cores, 1 (default) to 64; each command takes the "
       "core that is free soonest" },
+    { "fw_stage",
+      "When controller firmware CPU time is booked: complete (after media "
+      "and link, default), submit (upstream of FTL and media booking), or "
+      "split (fw_submit_ns plus per-unit work at submit, fw_complete_ns at "
+      "completion)" },
+    { "fw_submit_ns",
+      "Base controller firmware time in ns booked at SQ fetch when "
+      "fw_stage is submit or split; 0 uses the per-opcode cost in submit "
+      "mode or charges only per-unit work in split mode" },
+    { "fw_complete_ns",
+      "Base controller firmware time in ns booked before CQE posting; 0 "
+      "uses the per-opcode cost in complete or split mode and charges none "
+      "in submit mode" },
+    { "fw_page_ns",
+      "Additional controller firmware time in ns per touched 4 KiB logical "
+      "mapping unit of a data command; 0 (default) charges none" },
+    { "fw_desc_ns",
+      "Additional controller firmware time in ns per host PRP page or "
+      "descriptor table crossed by a command; 0 (default) charges none" },
+    { "fw_range_ns",
+      "Additional controller firmware time in ns per range entry of a "
+      "Dataset Management or Copy command; 0 (default) charges none" },
+    { "fw_gc_mode",
+      "Controller firmware pool used by fw_gc_page_ns moves: dedicated "
+      "(separate GC firmware line, default) or shared (contends for the "
+      "controller's fw_cores pool with host I/O)" },
+    { "fabric_mtu_bytes",
+      "Maximum payload bytes per packet for analytical host-link and "
+      "pcie_fabric wire framing (at least 64, e.g. 256 for PCIe TLP MPS or "
+      "4096 for RoCEv2); 0 (default) transfers unframed payload bytes" },
+    { "fabric_hdr_bytes",
+      "Per-packet protocol header bytes (0 to 256) added to each "
+      "fabric_mtu_bytes frame on the host link and pcie_fabric; 0 (default) "
+      "adds none" },
+    { "fabric_cmd_framing",
+      "Book 64-byte SQE plus DSM/Copy descriptor ingress at submission and "
+      "16-byte CQE egress at completion on the host link and pcie_fabric "
+      "with ceiling-rounded service time (default off)" },
+    { "fabric_dpu_cores",
+      "Shared DPU or storage-target CPU cores (1 to 64) attached to a "
+      "pcie_fabric ID and shared across its controllers; 0 (default) disables "
+      "fabric DPU processing" },
+    { "fabric_dpu_page_ns",
+      "Service time in ns per touched 4 KiB unit on the shared "
+      "fabric_dpu_cores pool of pcie_fabric; 0 (default) charges none" },
 
     /* ZNS */
     { "zns_num_ch",
@@ -1601,6 +1646,17 @@ static const FemuPropDesc femu_ctrl_descs[] = {
     { "zns_reset_by_fill",
       "ZNS: non-zero makes a zone reset erase only the blocks that hold "
       "programmed pages, so its time and wear follow the zone's fill" },
+    { "zns_wl_align",
+      "ZNS: pad partial write-cache flushes to the next flash_type wordline "
+      "boundary on each programmed plane and account the padded bytes in "
+      "query-femu padding-bytes (default off)" },
+    { "zns_async_reset",
+      "ZNS: complete Zone Reset after zns_reset_cmd_ns while the zone's "
+      "block erases continue asynchronously on the NAND media timelines and "
+      "gate subsequent writes to that zone (default off)" },
+    { "zns_reset_cmd_ns",
+      "ZNS with zns_async_reset: controller command latency in ns charged "
+      "to a Zone Reset CQE before background block erases finish (default 0)" },
     { "zns_fzr_sec",
       "ZNS: seconds a zone may stay written but not finished before the "
       "controller sets Finish Zone Recommended and reports the zone as "

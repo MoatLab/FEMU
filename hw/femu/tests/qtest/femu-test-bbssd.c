@@ -39248,3 +39248,119 @@ void femu_test_dsa_fallback(void *obj, void *data, QGuestAllocator *alloc)
     femu_queue_free(&c, &c.io);
     femu_disable(&c);
 }
+
+static void femu_fw_fab_refuse(QTestState *qts, const char *args,
+                               const char *want)
+{
+    g_autofree char *json = g_strdup_printf(
+        "{'driver':'femu','id':'fwb','addr':'8','devsz_mb':16,%s}", args);
+    QObject *obj = qobject_from_json(json, &error_abort);
+    QDict *rsp = qtest_qmp(qts, "{'execute':'device_add','arguments':%p}",
+                           obj);
+    const char *desc;
+
+    g_assert_true(qdict_haskey(rsp, "error"));
+    desc = qdict_get_str(qdict_get_qdict(rsp, "error"), "desc");
+    g_test_message("fw/fabric refused {%s}: %s", args, desc);
+    g_assert_nonnull(strstr(desc, want));
+    qobject_unref(rsp);
+}
+
+/*
+ * Phase 1 WS-1: causal submission/split firmware CPU model (fw_stage,
+ * fw_submit_ns, fw_complete_ns, fw_page_ns, fw_desc_ns, fw_range_ns,
+ * fw_gc_mode=shared) and packetized/DPU FemuFabric (fabric_mtu_bytes,
+ * fabric_hdr_bytes, fabric_cmd_framing, fabric_dpu_cores,
+ * fabric_dpu_page_ns).
+ */
+void femu_test_causal_fw_fabric(void *obj, void *data,
+                                QGuestAllocator *alloc)
+{
+    QOSState *qs = qtest_pc_boot(
+        "-machine pc -nodefaults "
+        "-device femu,id=f0,addr=5,femu_mode=1,devsz_mb=4,secsz=512,"
+        "secs_per_pg=8,pgs_per_blk=16,blks_per_pl=40,pls_per_lun=1,"
+        "luns_per_ch=2,nchs=2,buffer_size=8,vwc=1,"
+        "fw_stage=split,fw_submit_ns=2000000,fw_complete_ns=1000000,"
+        "fw_page_ns=3000000,fw_desc_ns=500000,fw_range_ns=1000000,"
+        "fw_gc_page_ns=1000,fw_gc_mode=shared,fw_cores=1,"
+        "pcie_fabric=9,pcie_bandwidth_mbps=100,pcie_fabric_mbps=100,"
+        "fabric_mtu_bytes=256,fabric_hdr_bytes=32,fabric_cmd_framing=on,"
+        "fabric_dpu_cores=1,fabric_dpu_page_ns=2000000 "
+        "-device femu,id=f1,addr=6,femu_mode=2,devsz_mb=4,"
+        "fw_stage=submit,fw_submit_ns=2000000,fw_cores=1,"
+        "pcie_fabric=9,pcie_bandwidth_mbps=100,pcie_fabric_mbps=100,"
+        "fabric_mtu_bytes=256,fabric_hdr_bytes=32,fabric_cmd_framing=on,"
+        "fabric_dpu_cores=1,fabric_dpu_page_ns=2000000");
+    QTestState *qts = qs->qts;
+    QPCIDevice *dev0 = qpci_device_find(qs->pcibus, QPCI_DEVFN(5, 0));
+    QPCIDevice *dev1 = qpci_device_find(qs->pcibus, QPCI_DEVFN(6, 0));
+    FemuCtrlState c0 = { 0 };
+    FemuCtrlState c1 = { 0 };
+    uint64_t buf = guest_alloc(&qs->alloc, 4 * 4096);
+    uint64_t list = guest_alloc(&qs->alloc, 4096);
+    gint64 t0, elapsed_us;
+
+    femu_fw_fab_refuse(qts, "'femu_mode':1,'fw_stage':'bogus'",
+                       "complete, submit or split");
+    femu_fw_fab_refuse(qts, "'femu_mode':1,'fw_submit_ns':1000",
+                       "fw_stage=submit or split");
+    femu_fw_fab_refuse(qts, "'femu_mode':1,'fw_gc_mode':'shared'",
+                       "fw_gc_page_ns");
+    femu_fw_fab_refuse(qts, "'femu_mode':1,'fw_gc_mode':'bogus'",
+                       "dedicated or shared");
+    femu_fw_fab_refuse(qts, "'femu_mode':2,'fabric_mtu_bytes':32",
+                       "at least 64");
+    femu_fw_fab_refuse(qts, "'femu_mode':2,'fabric_hdr_bytes':16",
+                       "nonzero fabric_mtu_bytes");
+    femu_fw_fab_refuse(qts, "'femu_mode':2,'fabric_cmd_framing':true",
+                       "pcie_bandwidth_mbps");
+    femu_fw_fab_refuse(qts, "'femu_mode':2,'fabric_dpu_page_ns':1000",
+                       "nonzero fabric_dpu_cores");
+    femu_fw_fab_refuse(qts, "'femu_mode':2,'fabric_dpu_cores':2",
+                       "nonzero pcie_fabric");
+    femu_fw_fab_refuse(qts,
+                       "'femu_mode':2,'pcie_fabric':9,"
+                       "'pcie_bandwidth_mbps':100,'pcie_fabric_mbps':100,"
+                       "'fabric_mtu_bytes':512",
+                       "do not match");
+
+    femu_enable(&c0, dev0, &qs->alloc);
+    femu_create_io_queues(&c0);
+    femu_enable(&c1, dev1, &qs->alloc);
+    femu_create_io_queues(&c1);
+    qtest_memset(qts, buf, 0x7e, 4 * 4096);
+
+    /*
+     * A 4-page (16 KiB) write on c0 pays:
+     *   submit_fw = 2 ms + 4 * 3 ms (fw_page_ns) + 4 * 0.5 ms (fw_desc_ns)
+     *             = 16 ms
+     *   shared DPU = 4 * 2 ms = 8 ms
+     *   complete_fw = 1 ms
+     * Total >= 25 ms of modelled firmware + DPU time.
+     */
+    t0 = g_get_monotonic_time();
+    g_assert_cmphex(FEMU_SC(femu_write_pages(&c0, 0, 4, buf, list)), ==,
+                    NVME_SUCCESS);
+    elapsed_us = g_get_monotonic_time() - t0;
+    g_test_message("4-page split-fw + DPU write took %" PRId64 " us",
+                   elapsed_us);
+    g_assert_cmpint(elapsed_us, >=, 20000);
+
+    /* Flush buffered pages (exercising buffer_entry->data_ready_ns) & DSM. */
+    g_assert_cmphex(FEMU_SC(femu_rw(&c0, NVME_CMD_FLUSH, 0, buf)), ==,
+                    NVME_SUCCESS);
+    g_assert_cmphex(femu_dealloc_pages(&c0, 0, 2, list), ==, NVME_SUCCESS);
+    g_assert_cmphex(FEMU_SC(femu_rw(&c1, NVME_CMD_READ, 0, buf)), ==,
+                    NVME_SUCCESS);
+
+    guest_free(&qs->alloc, list);
+    guest_free(&qs->alloc, buf);
+    femu_queue_free(&c1, &c1.io);
+    femu_disable(&c1);
+    femu_queue_free(&c0, &c0.io);
+    femu_disable(&c0);
+    g_free(dev1);
+    g_free(dev0);
+    qtest_pc_shutdown(qs);
+}

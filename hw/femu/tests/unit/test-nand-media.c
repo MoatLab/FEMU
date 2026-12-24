@@ -2680,6 +2680,68 @@ static void test_pe_suspend_asymmetric(void)
     nand_media_destroy(&m);
 }
 
+static void test_pe_suspend_active_floor_and_deps(void)
+{
+    NandMediaConfig cfg;
+    NandMedia m;
+    NandLoc p0 = { 0 };
+    NandLoc p1 = { .blk = 0, .pg = 1 };
+    NandLoc rd_other = { .blk = 7, .pg = 0 };
+    NandLoc rd_same = { .blk = 0, .pg = 0 };
+    const uint64_t t0 = 1000000000ULL;
+    uint64_t lat;
+
+    printf("# active-window suspend_floor_ns and page_deps\n");
+
+    /*
+     * Two queued 40 us programs: P0 [t0, t0+40us), P1 [t0+40us, t0+80us).
+     * A read at t0+37us sees only 3 us left on the active P0 window (<= 5 us
+     * floor) even though st->pe_end - t is 43 us, so P0 must not be suspended.
+     * With read_prio also enabled, the read finishes P0's remaining 3 us and
+     * overtakes queued P1 (13 us total instead of 53 us).
+     */
+    bb_config(&cfg);
+    cfg.policy.pe_suspend = true;
+    cfg.policy.read_prio = true;
+    cfg.policy.page_deps = true;
+    cfg.timing.tsusp_ns = 5000;
+    cfg.timing.tresume_ns = 2000;
+    cfg.suspend_floor_ns = 5000;
+    nand_media_init(&m, &cfg);
+    nand_media_op(&m, &p0, NAND_MEDIA_PROGRAM, t0);
+    nand_media_op(&m, &p1, NAND_MEDIA_PROGRAM, t0);
+    lat = nand_media_op(&m, &rd_other, NAND_MEDIA_READ,
+                        t0 + 37000).latency_ns;
+    check("active floor: no suspend of P0, overtakes queued P1", lat,
+          3000 + 10000);
+    check("active floor: nsusp stays 0", m.susp[0].nsusp, 0);
+    nand_media_destroy(&m);
+
+    /*
+     * With page_deps=true and pe_suspend=true, a read of the page P0 is
+     * currently programming waits for P0 to finish, while a read of pg=1
+     * suspends P0.
+     */
+    bb_config(&cfg);
+    cfg.policy.pe_suspend = true;
+    cfg.policy.page_deps = true;
+    cfg.timing.tsusp_ns = 5000;
+    nand_media_init(&m, &cfg);
+    nand_media_op(&m, &p0, NAND_MEDIA_PROGRAM, t0);
+    lat = nand_media_op(&m, &rd_same, NAND_MEDIA_READ,
+                        t0 + 5000).latency_ns;
+    check("page_deps + pe_suspend: RAW read waits for P0", lat,
+          (40000 - 5000) + 10000);
+    check("page_deps + pe_suspend: RAW read did not suspend",
+          m.susp[0].nsusp, 0);
+    nand_media_op(&m, &p0, NAND_MEDIA_PROGRAM, t0 + 100000);
+    lat = nand_media_op(&m, &p1, NAND_MEDIA_READ,
+                        t0 + 105000).latency_ns;
+    check("page_deps + pe_suspend: non-RAW read suspends", lat,
+          5000 + 10000);
+    nand_media_destroy(&m);
+}
+
 int main(void)
 {
     /*
@@ -2701,6 +2763,7 @@ int main(void)
     test_pe_suspend();
     test_pe_suspend_limits();
     test_pe_suspend_asymmetric();
+    test_pe_suspend_active_floor_and_deps();
     test_pe_seal();
     test_pe_flush();
     test_gc_order();

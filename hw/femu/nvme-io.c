@@ -186,23 +186,23 @@ static bool nvme_link_write_first(FemuCtrl *n, const NvmeRequest *req)
     if (NS_NOSSD(ns)) {
         return true;
     }
-    return (NS_BBSSD(ns) || NS_CSD(ns)) && n->bb_params.buffer_size == 0;
+    return NS_BBSSD(ns) || NS_CSD(ns);
 }
 
 /*
- * Only pollers book controller resources. Reset clears their timelines
- * after pausing the dataplane, so a sole poller has exclusive access.
+ * Only pollers book controller resources unless GC shares firmware cores.
+ * Reset clears their timelines after pausing the dataplane.
  */
 static inline void nvme_resource_lock(FemuCtrl *n, pthread_spinlock_t *lock)
 {
-    if (n->nr_pollers > 1) {
+    if (n->nr_pollers > 1 || unlikely(n->fw_gc_shared)) {
         pthread_spin_lock(lock);
     }
 }
 
 static inline void nvme_resource_unlock(FemuCtrl *n, pthread_spinlock_t *lock)
 {
-    if (n->nr_pollers > 1) {
+    if (n->nr_pollers > 1 || unlikely(n->fw_gc_shared)) {
         pthread_spin_unlock(lock);
     }
 }
@@ -227,6 +227,30 @@ static void nvme_dram_book(FemuCtrl *n, NvmeRequest *req, uint64_t bytes)
     nvme_resource_unlock(n, &n->dram_lock);
 }
 
+static inline uint64_t nvme_link_time_ns(const FemuCtrl *n, uint64_t bytes,
+                                         uint32_t mbps)
+{
+    uint32_t mtu;
+    uint32_t hdr;
+    uint64_t wire = bytes;
+
+    if (!mbps || !bytes) {
+        return 0;
+    }
+    mtu = n->fabric ? n->fabric->mtu_bytes : n->fabric_mtu_bytes;
+    hdr = n->fabric ? n->fabric->hdr_bytes : n->fabric_hdr_bytes;
+    if (mtu) {
+        uint64_t pkts = DIV_ROUND_UP(bytes, mtu);
+
+        wire = bytes + pkts * hdr;
+        return DIV_ROUND_UP(wire * 1000, mbps);
+    }
+    if (n->fabric_cmd_framing) {
+        return DIV_ROUND_UP(wire * 1000, mbps);
+    }
+    return wire * 1000 / mbps;
+}
+
 /*
  * Book @bytes on the link in one direction, no earlier than @ready, and
  * return when the data arrives. The link is one physical resource, so
@@ -236,15 +260,14 @@ static void nvme_dram_book(FemuCtrl *n, NvmeRequest *req, uint64_t bytes)
 static int64_t nvme_link_book(FemuCtrl *n, bool to_device, uint64_t bytes,
                               int64_t ready)
 {
-    uint64_t trans_ns = n->pcie_bandwidth_mbps ?
-                        bytes * 1000 / n->pcie_bandwidth_mbps : 0;
+    uint64_t trans_ns = nvme_link_time_ns(n, bytes, n->pcie_bandwidth_mbps);
     uint64_t *next;
     uint64_t start;
 
     if (unlikely(n->fabric)) {
         FemuFabric *f = n->fabric;
         uint64_t shared_ns = n->pcie_fabric_mbps ?
-                             bytes * 1000 / f->mbps : trans_ns;
+                             nvme_link_time_ns(n, bytes, f->mbps) : trans_ns;
         uint64_t endpoint_ns = n->pcie_fabric_mbps ? trans_ns : 0;
 
         /*
@@ -1027,7 +1050,19 @@ static inline void nvme_req_start(FemuCtrl *n, NvmeRequest *req,
     req->fused_eloc = 0;
     req->fused_bytes = 0;
     qatomic_set(&req->dsa_pending, false);
+    if (unlikely(req->sq && req->sq->req_timing)) {
+        FemuReqTiming *rt = nvme_req_timing(req);
+
+        memset(rt, 0, sizeof(*rt));
+        rt->arrival_ns = fetched;
+        rt->media_ready_ns = req->stime;
+    }
 }
+
+static void nvme_submit_resources_book(FemuCtrl *n, NvmeRequest *req,
+                                       const NvmeCmd *cmd);
+static void nvme_complete_resources_book(FemuCtrl *n, int index_poller,
+                                         NvmeRequest *req);
 
 /*
  * ftl_inline: run the FTL step of a domain read on this poller and
@@ -1047,6 +1082,7 @@ static inline bool nvme_ftl_inline(FemuCtrl *n, NvmeRequest *req,
     }
     if (unlikely(femu_ring_enqueue(n->to_poller[index_poller],
                                    (void *)&req, 1) != 1)) {
+        nvme_complete_resources_book(n, index_poller, req);
         femu_cplq_insert_mode(n->pq[index_poller], req, req->expire_time,
                               femu_io_exact_clock(n));
     }
@@ -2235,15 +2271,20 @@ nvme_process_sq_io_general(FemuCtrl *n, NvmeSQueue *sq, int index_poller,
              */
             status = mark == NVME_SANNS_MARKED ?
                      NVME_SANITIZE_NS_IN_PROGRESS : NVME_CMD_ABORT_REQ;
-        } else if (n->power_loss && req->ns) {
-            status = NVME_SUCCESS;
         } else {
-            if (nvme_ns_shared(n)) {
-                qemu_mutex_lock(&n->subsys->ns_lock);
+            if (unlikely(n->fw_enabled || n->pcie_enabled)) {
+                nvme_submit_resources_book(n, req, &cmd);
             }
-            status = nvme_io_cmd(n, &cmd, req);
-            if (nvme_ns_shared(n)) {
-                qemu_mutex_unlock(&n->subsys->ns_lock);
+            if (n->power_loss && req->ns) {
+                status = NVME_SUCCESS;
+            } else {
+                if (nvme_ns_shared(n)) {
+                    qemu_mutex_lock(&n->subsys->ns_lock);
+                }
+                status = nvme_io_cmd(n, &cmd, req);
+                if (nvme_ns_shared(n)) {
+                    qemu_mutex_unlock(&n->subsys->ns_lock);
+                }
             }
         }
         req->status = status;
@@ -2265,12 +2306,18 @@ nvme_process_sq_io_general(FemuCtrl *n, NvmeSQueue *sq, int index_poller,
          */
         if (unlikely(n->pcie_enabled) && n->pcie_write_first &&
             status == NVME_SUCCESS && nvme_link_write_first(n, req)) {
+            FemuReqTiming *rt = nvme_req_timing(req);
             int64_t shift = nvme_link_book(n, true, nvme_payload_bytes(req),
                                            req->stime) - req->stime;
 
             req->stime += shift;
             req->expire_time += shift;
             req->link_early = true;
+            if (rt) {
+                rt->ingress_done_ns = req->stime;
+                rt->media_ready_ns = req->stime;
+                rt->booked_mask |= FEMU_TIM_BOOKED_PAYLOAD_IN;
+            }
         }
 
         /*
@@ -2650,21 +2697,16 @@ static uint64_t nvme_fw_cost(FemuCtrl *n, uint8_t opcode)
     }
 }
 
-/*
- * Firmware cores are interchangeable. For more than four cores keep the
- * earliest available time at the root. Only that time increases, so one
- * sift down restores the heap. The caller serializes poller bookings.
- */
-static uint64_t nvme_fw_book(FemuCtrl *n, uint64_t ready, uint64_t cost)
+static uint64_t nvme_core_pool_book(uint64_t *times, uint32_t ncores,
+                                    uint64_t ready, uint64_t cost)
 {
-    uint64_t *times = n->fw_core_avail;
     uint64_t done;
     uint32_t pos = 0;
 
-    if (n->fw_cores <= 4) {
+    if (ncores <= 4) {
         uint64_t *core = times;
 
-        for (uint32_t i = 1; i < n->fw_cores; i++) {
+        for (uint32_t i = 1; i < ncores; i++) {
             if (times[i] < *core) {
                 core = &times[i];
             }
@@ -2674,10 +2716,10 @@ static uint64_t nvme_fw_book(FemuCtrl *n, uint64_t ready, uint64_t cost)
     }
 
     done = MAX(times[0], ready) + cost;
-    while (pos < n->fw_cores / 2) {
+    while (pos < ncores / 2) {
         uint32_t child = 2 * pos + 1;
 
-        if (child + 1 < n->fw_cores && times[child + 1] < times[child]) {
+        if (child + 1 < ncores && times[child + 1] < times[child]) {
             child++;
         }
         if (times[child] >= done) {
@@ -2688,6 +2730,188 @@ static uint64_t nvme_fw_book(FemuCtrl *n, uint64_t ready, uint64_t cost)
     }
     times[pos] = done;
     return done;
+}
+
+static uint64_t nvme_core_pool_peek(const uint64_t *times, uint32_t ncores,
+                                    uint64_t ready, uint64_t cost)
+{
+    uint64_t best = times[0];
+
+    if (ncores <= 4) {
+        for (uint32_t i = 1; i < ncores; i++) {
+            if (times[i] < best) {
+                best = times[i];
+            }
+        }
+    }
+    return MAX(best, ready) + cost;
+}
+
+uint64_t nvme_fw_gc_slot(FemuCtrl *n, uint64_t ready, uint64_t now,
+                         uint64_t cost)
+{
+    uint64_t end;
+
+    if (!cost || !n->fw_core_avail) {
+        return MAX(ready, now);
+    }
+    nvme_resource_lock(n, &n->fw_cpu_lock);
+    end = nvme_core_pool_peek(n->fw_core_avail, n->fw_cores,
+                              MAX(ready, now), cost);
+    nvme_resource_unlock(n, &n->fw_cpu_lock);
+    return end;
+}
+
+void nvme_fw_gc_take(FemuCtrl *n, uint64_t slot_end, uint64_t cost)
+{
+    uint64_t ready;
+
+    if (!cost || !n->fw_core_avail) {
+        return;
+    }
+    ready = slot_end > cost ? slot_end - cost : 0;
+    nvme_resource_lock(n, &n->fw_cpu_lock);
+    (void)nvme_core_pool_book(n->fw_core_avail, n->fw_cores, ready, cost);
+    nvme_resource_unlock(n, &n->fw_cpu_lock);
+}
+
+static void nvme_cmd_work_counts(FemuCtrl *n, const NvmeCmd *cmd,
+                                 uint64_t *n_map_out, uint64_t *n_desc_out,
+                                 uint64_t *n_ranges_out,
+                                 uint64_t *cmd_in_bytes_out)
+{
+    uint64_t n_map = 0;
+    uint64_t n_desc = 0;
+    uint64_t n_ranges = 0;
+    uint64_t cmd_in = sizeof(NvmeCmd);
+    NvmeNamespace *ns = nvme_ns(n, le32_to_cpu(cmd->nsid));
+    uint8_t lbads = ns ? ns->lbaf.lbads : 9;
+
+    switch (cmd->opcode) {
+    case NVME_CMD_READ:
+    case NVME_CMD_WRITE:
+    case NVME_CMD_ZONE_APPEND:
+    case NVME_CMD_COMPARE:
+    case NVME_CMD_VERIFY:
+    case NVME_CMD_WRITE_ZEROES: {
+        const NvmeRwCmd *rw = (const NvmeRwCmd *)cmd;
+        uint64_t slba = le64_to_cpu(rw->slba);
+        uint64_t nlb = (uint64_t)le16_to_cpu(rw->nlb) + 1;
+        bool deac = (cmd->opcode == NVME_CMD_WRITE_ZEROES) &&
+                    ((le16_to_cpu(rw->control) << 16) & NVME_WZ_DEAC);
+        uint64_t off = slba << lbads;
+        uint64_t len = deac ? 0 : (nlb << lbads);
+
+        if (len) {
+            uint64_t page_sz = MAX((uint64_t)n->page_size, 4096ULL);
+            uint64_t p_off = le64_to_cpu(cmd->dptr.prp1) & (page_sz - 1);
+
+            n_map = ((off + len - 1) >> 12) - (off >> 12) + 1;
+            if (cmd->opcode != NVME_CMD_VERIFY &&
+                cmd->opcode != NVME_CMD_WRITE_ZEROES) {
+                n_desc = (p_off + len + page_sz - 1) / page_sz;
+            }
+        }
+        break;
+    }
+    case NVME_CMD_DSM:
+        n_ranges = (le32_to_cpu(cmd->cdw10) & 0xff) + 1;
+        n_desc = 1;
+        cmd_in += n_ranges * 16;
+        break;
+    case NVME_CMD_COPY:
+        n_ranges = (le32_to_cpu(cmd->cdw12) & 0xff) + 1;
+        n_desc = 1;
+        cmd_in += n_ranges * 32;
+        break;
+    default:
+        break;
+    }
+    *n_map_out = n_map;
+    *n_desc_out = n_desc;
+    *n_ranges_out = n_ranges;
+    *cmd_in_bytes_out = cmd_in;
+}
+
+static uint64_t nvme_fw_extra_cost(FemuCtrl *n, const NvmeCmd *cmd)
+{
+    uint64_t n_map, n_desc, n_ranges, cmd_in;
+
+    if (!n->fw_page_ns && !n->fw_desc_ns && !n->fw_range_ns) {
+        return 0;
+    }
+    nvme_cmd_work_counts(n, cmd, &n_map, &n_desc, &n_ranges, &cmd_in);
+    return n_map * n->fw_page_ns + n_desc * n->fw_desc_ns +
+           n_ranges * n->fw_range_ns;
+}
+
+static void nvme_submit_resources_book(FemuCtrl *n, NvmeRequest *req,
+                                       const NvmeCmd *cmd)
+{
+    FemuReqTiming *rt = nvme_req_timing(req);
+    int64_t t = req->stime;
+    uint64_t n_map = 0, n_desc = 0, n_ranges = 0, cmd_in = sizeof(NvmeCmd);
+    bool have_counts = false;
+
+    if (unlikely(n->pcie_enabled && n->fabric_cmd_framing)) {
+        if (!rt || !(rt->booked_mask & FEMU_TIM_BOOKED_CMD_IN)) {
+            nvme_cmd_work_counts(n, cmd, &n_map, &n_desc, &n_ranges, &cmd_in);
+            have_counts = true;
+            t = nvme_link_book(n, true, cmd_in, t);
+            if (rt) {
+                rt->ingress_done_ns = t;
+                rt->booked_mask |= FEMU_TIM_BOOKED_CMD_IN;
+            }
+        }
+    }
+    if (unlikely(n->fw_enabled &&
+                 n->fw_stage_mode != FEMU_FW_STAGE_COMPLETE)) {
+        if (!rt || !(rt->booked_mask & FEMU_TIM_BOOKED_FW_SUBMIT)) {
+            uint64_t base = (n->fw_stage_mode == FEMU_FW_STAGE_SUBMIT) ?
+                (n->fw_submit_ns ? n->fw_submit_ns :
+                                   nvme_fw_cost(n, cmd->opcode)) :
+                n->fw_submit_ns;
+            uint64_t cost = base + nvme_fw_extra_cost(n, cmd);
+
+            if (cost) {
+                nvme_resource_lock(n, &n->fw_cpu_lock);
+                t = (int64_t)nvme_core_pool_book(n->fw_core_avail,
+                                                 n->fw_cores,
+                                                 (uint64_t)t, cost);
+                nvme_resource_unlock(n, &n->fw_cpu_lock);
+            }
+            if (rt) {
+                rt->submit_fw_done_ns = t;
+                rt->booked_mask |= FEMU_TIM_BOOKED_FW_SUBMIT;
+            }
+        }
+    }
+    if (unlikely(n->fabric && n->fabric->dpu_cores &&
+                 n->fabric->dpu_page_ns)) {
+        if (!rt || !(rt->booked_mask & FEMU_TIM_BOOKED_DPU)) {
+            uint64_t units;
+            FemuFabric *f = n->fabric;
+
+            if (!have_counts) {
+                nvme_cmd_work_counts(n, cmd, &n_map, &n_desc, &n_ranges,
+                                     &cmd_in);
+            }
+            units = MAX(n_map, 1ULL);
+            qemu_spin_lock(&f->lock);
+            t = (int64_t)nvme_core_pool_book(f->dpu_avail, f->dpu_cores,
+                                             (uint64_t)t,
+                                             units * f->dpu_page_ns);
+            qemu_spin_unlock(&f->lock);
+            if (rt) {
+                rt->booked_mask |= FEMU_TIM_BOOKED_DPU;
+            }
+        }
+    }
+    req->stime = t;
+    req->expire_time = t;
+    if (rt) {
+        rt->media_ready_ns = t;
+    }
 }
 
 static inline void nvme_ic_flush_run(FemuCtrl *n, NvmeCQueue **ic_cq,
@@ -2788,6 +3012,115 @@ static inline bool nvme_fast_cpl_try(FemuCtrl *n, int index_poller,
         *last_cq = cq;
     }
     return true;
+}
+
+static void nvme_complete_resources_book(FemuCtrl *n, int index_poller,
+                                         NvmeRequest *req)
+{
+    FemuReqTiming *rt = nvme_req_timing(req);
+
+    if (n->stage_sets) {
+        req->t_return = femu_io_now(n);
+    }
+    if (rt) {
+        rt->media_done_ns = req->expire_time;
+    }
+    /* a bbssd fused Write ran on the FTL thread: settle it here */
+    if (unlikely(n->fused_cw) && n->use_ftl_thread &&
+        req->cmd.fuse == FEMU_FUSE_SECOND) {
+        femu_fused_account(n, index_poller, req);
+    }
+
+    /*
+     * Optional host-link model: a read's data crosses the link after the
+     * media, before the completion is posted. A write booked its
+     * transfer at submit, unless pcie_write_first=off keeps the old
+     * order.
+     */
+    if (unlikely(n->pcie_enabled) && !req->link_early &&
+        nvme_link_applies(req)) {
+        uint32_t bit = req->is_write ? FEMU_TIM_BOOKED_PAYLOAD_IN :
+                                       FEMU_TIM_BOOKED_PAYLOAD_OUT;
+
+        if (!rt || !(rt->booked_mask & bit)) {
+            req->expire_time = nvme_link_book(n, req->is_write,
+                                              nvme_payload_bytes(req),
+                                              req->expire_time);
+            if (rt) {
+                rt->egress_done_ns = req->expire_time;
+                rt->booked_mask |= bit;
+            }
+        }
+    }
+
+    /* Book each shared resource once, after media and link timing. */
+    if (unlikely(n->dram_mbps || n->crypto_mbps)) {
+        if (!rt || !(rt->booked_mask & FEMU_TIM_BOOKED_DRAM_CRYPTO)) {
+            uint64_t bytes = nvme_media_payload(req);
+
+            if (n->dram_mbps && bytes) {
+                nvme_dram_book(n, req, bytes);
+            }
+            if (n->crypto_mbps && bytes) {
+                uint64_t ns = bytes * 1000 / n->crypto_mbps;
+                uint64_t start;
+
+                nvme_resource_lock(n, &n->crypto_lock);
+                start = MAX(n->crypto_next_avail_time,
+                            (uint64_t)req->expire_time);
+                n->crypto_next_avail_time = start + ns;
+                req->expire_time = (int64_t)n->crypto_next_avail_time;
+                nvme_resource_unlock(n, &n->crypto_lock);
+            }
+            if (rt) {
+                rt->booked_mask |= FEMU_TIM_BOOKED_DRAM_CRYPTO;
+            }
+        }
+    }
+
+    /*
+     * Optional controller-CPU model: charge completion firmware time on the
+     * core that is free soonest.
+     */
+    if (unlikely(n->fw_enabled)) {
+        if (!rt || !(rt->booked_mask & FEMU_TIM_BOOKED_FW_COMPLETE)) {
+            uint64_t cost = 0;
+
+            if (n->fw_stage_mode == FEMU_FW_STAGE_COMPLETE) {
+                cost = (n->fw_complete_ns ? n->fw_complete_ns :
+                        nvme_fw_cost(n, req->cmd_opcode)) +
+                       nvme_fw_extra_cost(n, &req->cmd);
+            } else if (n->fw_stage_mode == FEMU_FW_STAGE_SUBMIT) {
+                cost = n->fw_complete_ns;
+            } else {
+                cost = n->fw_complete_ns ? n->fw_complete_ns :
+                       nvme_fw_cost(n, req->cmd_opcode);
+            }
+            if (cost) {
+                nvme_resource_lock(n, &n->fw_cpu_lock);
+                req->expire_time = (int64_t)nvme_core_pool_book(
+                    n->fw_core_avail, n->fw_cores,
+                    (uint64_t)req->expire_time, cost);
+                nvme_resource_unlock(n, &n->fw_cpu_lock);
+            }
+            if (rt) {
+                rt->complete_fw_done_ns = req->expire_time;
+                rt->booked_mask |= FEMU_TIM_BOOKED_FW_COMPLETE;
+            }
+        }
+    }
+
+    /* Optional 16 B CQE egress framing across the host link / fabric. */
+    if (unlikely(n->pcie_enabled && n->fabric_cmd_framing)) {
+        if (!rt || !(rt->booked_mask & FEMU_TIM_BOOKED_CMD_OUT)) {
+            req->expire_time = nvme_link_book(n, false, sizeof(NvmeCqe),
+                                              req->expire_time);
+            if (rt) {
+                rt->egress_done_ns = req->expire_time;
+                rt->booked_mask |= FEMU_TIM_BOOKED_CMD_OUT;
+            }
+        }
+    }
 }
 
 static bool nvme_process_cq_cpl(void *arg, int index_poller,
@@ -2891,64 +3224,7 @@ static bool nvme_process_cq_cpl(void *arg, int index_poller,
             femu_cplq_insert_mode(pq, req, req->expire_time, exact_clk);
             continue;
         }
-        if (n->stage_sets) {
-            req->t_return = femu_io_now(n);
-        }
-        /* a bbssd fused Write ran on the FTL thread: settle it here */
-        if (unlikely(n->fused_cw) && n->use_ftl_thread &&
-            req->cmd.fuse == FEMU_FUSE_SECOND) {
-            femu_fused_account(n, index_poller, req);
-        }
-
-        /*
-         * Optional host-link model: a read's data crosses the link after the
-         * media, before the completion is posted. A write booked its
-         * transfer at submit, unless pcie_write_first=off keeps the old
-         * order.
-         */
-        if (unlikely(n->pcie_enabled) && !req->link_early &&
-            nvme_link_applies(req)) {
-            req->expire_time = nvme_link_book(n, req->is_write,
-                                              nvme_payload_bytes(req),
-                                              req->expire_time);
-        }
-
-        /* Book each shared resource once, after media and link timing. */
-        if (unlikely(n->dram_mbps || n->crypto_mbps)) {
-            uint64_t bytes = nvme_media_payload(req);
-
-            if (n->dram_mbps && bytes) {
-                nvme_dram_book(n, req, bytes);
-            }
-            if (n->crypto_mbps && bytes) {
-                uint64_t ns = bytes * 1000 / n->crypto_mbps;
-                uint64_t start;
-
-                nvme_resource_lock(n, &n->crypto_lock);
-                start = MAX(n->crypto_next_avail_time,
-                            (uint64_t)req->expire_time);
-                n->crypto_next_avail_time = start + ns;
-                req->expire_time = (int64_t)n->crypto_next_avail_time;
-                nvme_resource_unlock(n, &n->crypto_lock);
-            }
-        }
-
-        /*
-         * Optional controller-CPU model: charge each command its firmware
-         * time on the core that is free soonest. At high rates this caps
-         * throughput at about fw_cores commands per firmware time, the way a
-         * real controller's CPUs do. It is a separate resource from the
-         * link, so it takes its own lock.
-         */
-        if (unlikely(n->fw_enabled)) {
-            uint64_t cost = nvme_fw_cost(n, req->cmd_opcode);
-
-            if (cost) {
-                nvme_resource_lock(n, &n->fw_cpu_lock);
-                req->expire_time = nvme_fw_book(n, req->expire_time, cost);
-                nvme_resource_unlock(n, &n->fw_cpu_lock);
-            }
-        }
+        nvme_complete_resources_book(n, index_poller, req);
 
         /*
          * events_file delay: after the shared bookings above, so only this

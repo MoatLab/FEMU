@@ -479,6 +479,7 @@ struct line_mgmt {
 
 typedef struct buffer_entry {
     uint64_t lpn;
+    uint64_t data_ready_ns; /* earliest model time payload is in DRAM */
     uint8_t *undo;
     uint8_t *lba_state;
     /*
@@ -506,7 +507,7 @@ typedef struct buffer_entry {
 } buffer_entry;
 
 /* Keep the fixed cost of a buffered page independent of FDP geometry. */
-QEMU_BUILD_BUG_ON(sizeof(void *) == 8 && sizeof(buffer_entry) != 48);
+QEMU_BUILD_BUG_ON(sizeof(void *) == 8 && sizeof(buffer_entry) != 56);
 
 struct nand_cmd {
     int type;

@@ -22,7 +22,7 @@ Devices:
 
 ## `femu`: NVMe controller
 
-`-device femu` has 426 properties of its own and 6 QOM properties listed in [runtime-properties.md](runtime-properties.md).
+`-device femu` has 441 properties of its own and 6 QOM properties listed in [runtime-properties.md](runtime-properties.md).
 
 ### Mode, capacity and namespaces
 
@@ -405,6 +405,11 @@ Devices:
 | --- | --- | --- | --- |
 | `pcie_fabric` | `uint32` | `0` | Nonzero ID shares a full-duplex link with controllers of the same ID and shared rate. Zero keeps a private link |
 | `pcie_fabric_mbps` | `uint32` | `0` | Shared uplink MB/s after enabling pcie_fabric. Nonzero adds a separate private endpoint stage at pcie_bandwidth_mbps |
+| `fabric_mtu_bytes` | `uint32` | `0` | Maximum payload bytes per packet for analytical host-link and pcie_fabric wire framing (at least 64, e.g. 256 for PCIe TLP MPS or 4096 for RoCEv2); 0 (default) transfers unframed payload bytes |
+| `fabric_hdr_bytes` | `uint32` | `0` | Per-packet protocol header bytes (0 to 256) added to each fabric_mtu_bytes frame on the host link and pcie_fabric; 0 (default) adds none |
+| `fabric_cmd_framing` | `bool` | `off` | Book 64-byte SQE plus DSM/Copy descriptor ingress at submission and 16-byte CQE egress at completion on the host link and pcie_fabric with ceiling-rounded service time (default off) |
+| `fabric_dpu_cores` | `uint32` | `0` | Shared DPU or storage-target CPU cores (1 to 64) attached to a pcie_fabric ID and shared across its controllers; 0 (default) disables fabric DPU processing |
+| `fabric_dpu_page_ns` | `uint64` | `0` | Service time in ns per touched 4 KiB unit on the shared fabric_dpu_cores pool of pcie_fabric; 0 (default) charges none |
 | `pcie_bandwidth_mbps` | `uint32` | `0` | Host link bandwidth in MB/s (10^6 bytes); each Read, Write, Open-Channel vector transfer or Zone Append is charged its transfer time on a per-direction link queue; 0 disables the bandwidth charge |
 | `pcie_prop_delay_ns` | `uint32` | `0` | Host link propagation delay in ns added to each Read, Write, Open-Channel vector transfer or Zone Append after its link transfer; 0 disables it |
 | `pcie_write_first` | `bool` | `on` | with the host link model: on (default) books a write's transfer before its media, as on a real drive; off charges it after the programs, the order before this option |
@@ -421,6 +426,13 @@ Devices:
 | `fw_write_ns` | `uint64` | `0` | Controller firmware time in ns for Write, vector write and Zone Append. 0 (default) takes fw_cpu_ns |
 | `fw_other_ns` | `uint64` | `0` | Controller firmware time in ns for each I/O command other than Read, Write, vector read or write and Zone Append. 0 charges none |
 | `fw_cores` | `uint32` | `1` | Controller firmware cores, 1 (default) to 64; each command takes the core that is free soonest |
+| `fw_stage` | `str` | unset | When controller firmware CPU time is booked: complete (after media and link, default), submit (upstream of FTL and media booking), or split (fw_submit_ns plus per-unit work at submit, fw_complete_ns at completion) |
+| `fw_submit_ns` | `uint64` | `0` | Base controller firmware time in ns booked at SQ fetch when fw_stage is submit or split; 0 uses the per-opcode cost in submit mode or charges only per-unit work in split mode |
+| `fw_complete_ns` | `uint64` | `0` | Base controller firmware time in ns booked before CQE posting; 0 uses the per-opcode cost in complete or split mode and charges none in submit mode |
+| `fw_page_ns` | `uint64` | `0` | Additional controller firmware time in ns per touched 4 KiB logical mapping unit of a data command; 0 (default) charges none |
+| `fw_desc_ns` | `uint64` | `0` | Additional controller firmware time in ns per host PRP page or descriptor table crossed by a command; 0 (default) charges none |
+| `fw_range_ns` | `uint64` | `0` | Additional controller firmware time in ns per range entry of a Dataset Management or Copy command; 0 (default) charges none |
+| `fw_gc_mode` | `str` | unset | Controller firmware pool used by fw_gc_page_ns moves: dedicated (separate GC firmware line, default) or shared (contends for the controller's fw_cores pool with host I/O) |
 
 ### ZNS
 
@@ -440,6 +452,9 @@ Devices:
 | `zns_pe_suspend` | `int32` | `0` | ZNS: non-zero lets a read suspend a program or erase on its plane |
 | `zns_lun_contention` | `int32` | `0` | ZNS: non-zero makes the planes of one LUN share the die, so their operations run one at a time; a zone reset erases each LUN's planes in one multi-plane operation |
 | `zns_reset_by_fill` | `int32` | `0` | ZNS: non-zero makes a zone reset erase only the blocks that hold programmed pages, so its time and wear follow the zone's fill |
+| `zns_wl_align` | `bool` | `off` | ZNS: pad partial write-cache flushes to the next flash_type wordline boundary on each programmed plane and account the padded bytes in query-femu padding-bytes (default off) |
+| `zns_async_reset` | `bool` | `off` | ZNS: complete Zone Reset after zns_reset_cmd_ns while the zone's block erases continue asynchronously on the NAND media timelines and gate subsequent writes to that zone (default off) |
+| `zns_reset_cmd_ns` | `uint64` | `0` | ZNS with zns_async_reset: controller command latency in ns charged to a Zone Reset CQE before background block erases finish (default 0) |
 | `zns_fzr_sec` | `uint32` | `0` | ZNS: seconds a zone may stay written but not finished before the controller sets Finish Zone Recommended and reports the zone as changed; 0 disables |
 | `zns_frl_sec` | `uint32` | `0` | ZNS: Finish Recommended Limit in seconds: after it, the controller finishes a zone with Finish Zone Recommended itself (a Zone Active Excursion); 0 means no excursion; needs zns_fzr_sec |
 | `zns_rzr_sec` | `uint32` | `0` | ZNS: seconds a zone may stay Full before the controller sets Reset Zone Recommended and reports the zone as changed; 0 disables |

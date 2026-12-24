@@ -4901,3 +4901,108 @@ void femu_test_compare_verify_zns(void *obj, void *data,
     g_assert_cmpint(ms, >=, ZNS_LUN_OP_MS);
     femu_disable(&c);
 }
+
+/*
+ * Phase 1 WS-2a & WS-3a: ZNS grouped bus-transfer charging, partial-flush
+ * wordline alignment (zns_wl_align), and asynchronous Zone Reset
+ * (zns_async_reset, zns_reset_cmd_ns).
+ */
+void femu_test_zns_async_reset_and_wl(void *obj, void *data,
+                                      QGuestAllocator *alloc)
+{
+    QOSState *qs = qtest_pc_boot(
+        "-machine pc -nodefaults "
+        "-device femu,id=za,addr=5,femu_mode=3,devsz_mb=16,secsz=512,"
+        "zns_num_ch=2,zns_num_lun=1,zns_num_plane=1,zns_num_blk=4,"
+        "zns_chnls_per_zone=1,zns_luns_per_zone=1,zns_flash_type=3,"
+        "zns_num_wc=1,zns_wl_align=on,zns_pg_xfer_lat=2000000,"
+        "zns_blk_er_lat=80000000,zns_async_reset=on,zns_reset_cmd_ns=1000");
+    QTestState *qts = qs->qts;
+    QPCIDevice *pdev = qpci_device_find(qs->pcibus, QPCI_DEVFN(5, 0));
+    FemuCtrlState c = { 0 };
+    uint64_t buf = guest_alloc(&qs->alloc, 4 * 4096);
+    uint8_t report[192] = { 0 };
+    uint64_t z1_slba;
+    gint64 t0, reset_us, z0_write_us;
+    QDict *rsp;
+    QDict *ns;
+
+    /* Refusal checks for zns_reset_cmd_ns and non-ZNS mode. */
+    rsp = qtest_qmp(qts, "{'execute':'device_add','arguments':{"
+                    "'driver':'femu','id':'zb1','addr':'7','devsz_mb':16,"
+                    "'femu_mode':3,'zns_reset_cmd_ns':1000}}");
+    g_assert_true(qdict_haskey(rsp, "error"));
+    g_assert_nonnull(strstr(qdict_get_str(qdict_get_qdict(rsp, "error"),
+                                          "desc"),
+                            "zns_async_reset=on"));
+    qobject_unref(rsp);
+
+    rsp = qtest_qmp(qts, "{'execute':'device_add','arguments':{"
+                    "'driver':'femu','id':'zb2','addr':'7','devsz_mb':16,"
+                    "'femu_mode':1,'zns_wl_align':true}}");
+    g_assert_true(qdict_haskey(rsp, "error"));
+    g_assert_nonnull(strstr(qdict_get_str(qdict_get_qdict(rsp, "error"),
+                                          "desc"),
+                            "ZNS namespace"));
+    qobject_unref(rsp);
+
+    femu_enable(&c, pdev, &qs->alloc);
+    femu_create_io_queues(&c);
+    qtest_memset(qts, buf, 0x42, 4 * 4096);
+
+    /* Find Zone 1 start LBA from Report Zones. */
+    femu_zone_report(&c, buf, report);
+    g_assert_cmpuint(ldq_le_p(report), >=, 2);
+    z1_slba = ldq_le_p(report + 128 + 16);
+    g_assert_cmpuint(z1_slba, >, 0);
+
+    /*
+     * Write 16 KiB (one 16 KiB NAND page = 1/3 of a TLC wordline) to Zone 0,
+     * then write 16 KiB to Zone 1. Because zns_num_wc=1, writing Zone 1
+     * evicts Zone 0's partial cache. With zns_wl_align=on, Zone 0 pads the
+     * remaining 2 pages of the 3-page TLC wordline (32768 B) and charges all
+     * 3 pages of zns_pg_xfer_lat (3 * 2 ms = 6 ms).
+     */
+    for (int i = 0; i < 4; i++) {
+        g_assert_cmphex(FEMU_SC(femu_rw(&c, NVME_CMD_WRITE, i * 8, buf)), ==,
+                        NVME_SUCCESS);
+    }
+    t0 = g_get_monotonic_time();
+    g_assert_cmphex(FEMU_SC(femu_rw(&c, NVME_CMD_WRITE, z1_slba, buf)), ==,
+                    NVME_SUCCESS);
+    g_assert_cmpint(g_get_monotonic_time() - t0, >=, 5000);
+
+    ns = femu_query_ns(qts, "'path':'/machine/peripheral/za'", &rsp);
+    g_assert_cmpuint(qdict_get_int(ns, "padding-bytes"), ==, 2 * 16384);
+    qobject_unref(rsp);
+
+    /*
+     * Async Zone Reset on Zone 0: zns_blk_er_lat is 80 ms, but
+     * zns_async_reset=on returns the Reset CQE after zns_reset_cmd_ns (1 us).
+     * An immediate follow-up write to Zone 0 (plus cache eviction) must still
+     * wait for Zone 0's background 80 ms erase to finish.
+     */
+    t0 = g_get_monotonic_time();
+    g_assert_cmpint(femu_zone_action(&c, 0, FEMU_ZONE_ACTION_RESET), ==,
+                    NVME_SUCCESS);
+    reset_us = g_get_monotonic_time() - t0;
+    g_test_message("async Zone Reset completed in %" PRId64 " us", reset_us);
+    g_assert_cmpint(reset_us, <, 40000);
+
+    /* Write Zone 0 then evict via Zone 1 so Zone 0 touches its erasing die. */
+    t0 = g_get_monotonic_time();
+    g_assert_cmphex(FEMU_SC(femu_rw(&c, NVME_CMD_WRITE, 0, buf)), ==,
+                    NVME_SUCCESS);
+    g_assert_cmphex(FEMU_SC(femu_rw(&c, NVME_CMD_WRITE, z1_slba + 8, buf)),
+                    ==, NVME_SUCCESS);
+    z0_write_us = g_get_monotonic_time() - t0;
+    g_test_message("follow-up Zone 0 flush after async reset took %" PRId64
+                   " us", z0_write_us);
+    g_assert_cmpint(z0_write_us + reset_us, >=, 75000);
+
+    guest_free(&qs->alloc, buf);
+    femu_queue_free(&c, &c.io);
+    femu_disable(&c);
+    g_free(pdev);
+    qtest_pc_shutdown(qs);
+}

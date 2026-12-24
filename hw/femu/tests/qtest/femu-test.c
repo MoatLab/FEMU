@@ -9811,6 +9811,10 @@ static void femu_register_nodes(void)
             "blks_per_pl=40,pls_per_lun=1,luns_per_ch=2,nchs=2,"
             "hiops_dsa=on,dsa_min_copy=4096",
     });
+    qos_add_test("causal-fw-fabric", "femu",
+                 femu_test_causal_fw_fabric, NULL);
+    qos_add_test("zns-async-reset-wl", "femu",
+                 femu_test_zns_async_reset_and_wl, NULL);
 }
 
 libqos_init(femu_register_nodes);

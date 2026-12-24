@@ -1510,6 +1510,7 @@ void nvme_free_sq(NvmeSQueue *sq, FemuCtrl *n)
         }
     }
     g_free(sq->io_req);
+    g_clear_pointer(&sq->req_timing, g_free);
     g_free(sq->abort_cid);
     sq->abort_cid = NULL;
     sq->nr_aborts = 0;
@@ -1598,6 +1599,8 @@ uint16_t nvme_init_sq(NvmeSQueue *sq, FemuCtrl *n, uint64_t dma_addr, uint16_t
     }
 
     sq->io_req = g_malloc0(sq->size * sizeof(*sq->io_req));
+    sq->req_timing = (n->fw_enabled || n->pcie_enabled || n->io_stages) ?
+                     g_new0(FemuReqTiming, sq->size) : NULL;
     sq->abort_cid = g_new0(uint32_t, sq->size);
     QTAILQ_INIT(&sq->req_list);
     QTAILQ_INIT(&sq->out_req_list);

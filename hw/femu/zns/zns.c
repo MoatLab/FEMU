@@ -229,6 +229,9 @@ static void zns_init_zoned_state(NvmeNamespace *ns)
     ns->zns->ftl_fin_ns = g_new0(uint64_t, ns->num_zones);
     g_free(ns->zns->fin_done);
     ns->zns->fin_done = g_new0(uint64_t, ns->num_zones);
+    g_free(ns->zns->erase_ready_ns);
+    ns->zns->erase_ready_ns = ns->ctrl->zns_params.zns_async_reset ?
+        g_new0(uint64_t, ns->num_zones) : NULL;
     g_free(ns->zns->ftl_lbas);
     ns->zns->ftl_lbas = g_new0(uint64_t, ns->num_zones);
     g_free(ns->zns->ftl_lbas_gen);
@@ -451,6 +454,7 @@ static void zns_free_params(NvmeNamespace *ns)
     g_free(zns->ftl_fin);
     g_free(zns->ftl_fin_ns);
     g_free(zns->fin_done);
+    g_free(zns->erase_ready_ns);
     g_free(zns->ftl_lbas);
     g_free(zns->ftl_lbas_gen);
     if (zns->fin_ev) {
@@ -2732,7 +2736,9 @@ static void zns_mem_charge(NvmeNamespace *ns)
          (zns->plane_base ? sizeof(*zns->plane_base) : 0) +
          sizeof(*zns->zone_wp_plane) + sizeof(*zns->zgen) +
          sizeof(*zns->ftl_gen) + sizeof(*zns->ftl_fin_ns) +
-         sizeof(*zns->fin_done) + sizeof(*zns->ftl_lbas) +
+         sizeof(*zns->fin_done) +
+         (zns->erase_ready_ns ? sizeof(*zns->erase_ready_ns) : 0) +
+         sizeof(*zns->ftl_lbas) +
          sizeof(*zns->ftl_lbas_gen)) +
         BITS_TO_LONGS(ns->num_zones) * sizeof(unsigned long);
     if (ns->zd_extensions) {

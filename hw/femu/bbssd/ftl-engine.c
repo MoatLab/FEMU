@@ -830,15 +830,17 @@ static uint64_t eng_wb_destage(struct ssd *ssd, int budget, uint64_t stime)
     while (!QTAILQ_EMPTY(&ssd->write_buffer) &&
            (budget <= 0 || moved < budget)) {
         struct buffer_entry *e = QTAILQ_FIRST(&ssd->write_buffer);
+        uint64_t eff_stime = MAX(stime, e->data_ready_ns);
         bool ok = false;
         uint64_t lat;
 
-        lat = eng_program_one_lpn(ssd, e->lpn, e->rgid, e->ruhid, stime, &ok);
+        lat = eng_program_one_lpn(ssd, e->lpn, e->rgid, e->ruhid, eff_stime,
+                                  &ok);
         if (!ok) {
             break;
         }
-        if (lat > maxlat) {
-            maxlat = lat;
+        if (eff_stime + lat > stime + maxlat) {
+            maxlat = (eff_stime + lat) - stime;
         }
         QTAILQ_REMOVE(&ssd->write_buffer, e, b_entry);
         ssd->write_buffer_cnt--;

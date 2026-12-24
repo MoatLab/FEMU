@@ -2353,6 +2353,34 @@ enum {
     FEMU_SHUT_PROGRESS, /* shutdown_ms: SHST 01b until the timer */
 };
 
+enum {
+    FEMU_TIM_BOOKED_CMD_IN      = 1u << 0,
+    FEMU_TIM_BOOKED_FW_SUBMIT   = 1u << 1,
+    FEMU_TIM_BOOKED_DPU         = 1u << 2,
+    FEMU_TIM_BOOKED_PAYLOAD_IN  = 1u << 3,
+    FEMU_TIM_BOOKED_PAYLOAD_OUT = 1u << 4,
+    FEMU_TIM_BOOKED_DRAM_CRYPTO = 1u << 5,
+    FEMU_TIM_BOOKED_FW_COMPLETE = 1u << 6,
+    FEMU_TIM_BOOKED_CMD_OUT     = 1u << 7,
+};
+
+enum {
+    FEMU_FW_STAGE_COMPLETE = 0,
+    FEMU_FW_STAGE_SUBMIT   = 1,
+    FEMU_FW_STAGE_SPLIT    = 2,
+};
+
+typedef struct FemuReqTiming {
+    int64_t  arrival_ns;
+    int64_t  submit_fw_done_ns;
+    int64_t  ingress_done_ns;
+    int64_t  media_ready_ns;
+    int64_t  media_done_ns;
+    int64_t  egress_done_ns;
+    int64_t  complete_fw_done_ns;
+    uint32_t booked_mask;
+} FemuReqTiming;
+
 typedef struct NvmeSQueue {
     struct FemuCtrl *ctrl;
     uint8_t     phys_contig;
@@ -2368,6 +2396,7 @@ typedef struct NvmeSQueue {
     uint64_t    dma_map_len;    /* bytes mapped at dma_addr_hva */
     uint64_t    *prp_list;
     NvmeRequest *io_req;
+    FemuReqTiming *req_timing;  /* sidecar when timing models are on */
     struct NvmeCplGroup *backlog;
     QTAILQ_HEAD(sq_req_list, NvmeRequest) req_list;
     QTAILQ_HEAD(out_req_list, NvmeRequest) out_req_list;
@@ -2386,6 +2415,13 @@ typedef struct NvmeSQueue {
     uint32_t    *abort_cid;
     uint32_t    nr_aborts;
 } NvmeSQueue;
+
+static inline FemuReqTiming *nvme_req_timing(const NvmeRequest *req)
+{
+    NvmeSQueue *sq = req->sq;
+
+    return (sq && sq->req_timing) ? &sq->req_timing[req - sq->io_req] : NULL;
+}
 
 /* Queue depths need not be powers of two. Positions are already in range. */
 static inline uint32_t nvme_ring_next(uint32_t pos, uint32_t size)
@@ -2964,6 +3000,9 @@ typedef struct ZNSCtrlParams {
     uint32_t zns_zrwa_num;       /* how many zones may hold a ZRWA at once */
     bool zns_cross_zone_read;    /* allow a read to span zone boundaries */
     uint32_t zns_zasl_bs;        /* max Zone Append bytes; 0 = follow MDTS */
+    bool zns_wl_align;           /* pad partial write-cache flushes to WL */
+    bool zns_async_reset;        /* complete Zone Reset asynchronously */
+    uint64_t zns_reset_cmd_ns;   /* command latency of async Zone Reset */
 } ZNSCtrlParams;
 
 typedef struct CsdCtrlParams {
@@ -3013,6 +3052,11 @@ typedef struct FemuFabric {
     QLIST_ENTRY(FemuFabric) entry;
     uint32_t id;
     uint32_t mbps;
+    uint32_t mtu_bytes;
+    uint32_t hdr_bytes;
+    uint32_t dpu_cores;
+    uint64_t dpu_page_ns;
+    uint64_t *dpu_avail;
     unsigned users;
     QemuSpin lock;
     uint64_t next[2];
@@ -3926,6 +3970,11 @@ typedef struct FemuCtrl {
     uint32_t        pcie_bandwidth_mbps;
     uint32_t        pcie_fabric;
     uint32_t        pcie_fabric_mbps;
+    uint32_t        fabric_mtu_bytes;
+    uint32_t        fabric_hdr_bytes;
+    bool            fabric_cmd_framing;
+    uint32_t        fabric_dpu_cores;
+    uint64_t        fabric_dpu_page_ns;
     FemuFabric      *fabric;
     uint32_t        pcie_prop_delay_ns;
     bool            pcie_write_first;   /* a write books the link before media */
@@ -3937,6 +3986,15 @@ typedef struct FemuCtrl {
     uint64_t        fw_read_ns;
     uint64_t        fw_write_ns;
     uint64_t        fw_other_ns;
+    char            *fw_stage;
+    uint8_t         fw_stage_mode;
+    uint64_t        fw_submit_ns;
+    uint64_t        fw_complete_ns;
+    uint64_t        fw_page_ns;
+    uint64_t        fw_desc_ns;
+    uint64_t        fw_range_ns;
+    char            *fw_gc_mode;
+    bool            fw_gc_shared;
     uint32_t        fw_cores;       /* firmware cores, each serial */
     bool            fw_enabled;     /* any firmware time is charged */
     uint64_t        *fw_core_avail; /* min-heap above four cores */
@@ -5453,6 +5511,10 @@ static inline uint16_t nvme_check_mdts(FemuCtrl *n, uint64_t len)
 
     return NVME_SUCCESS;
 }
+
+uint64_t nvme_fw_gc_slot(FemuCtrl *n, uint64_t ready, uint64_t now,
+                         uint64_t cost);
+void nvme_fw_gc_take(FemuCtrl *n, uint64_t slot_end, uint64_t cost);
 
 #define MN_MAX_LEN (64)
 
