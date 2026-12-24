@@ -506,6 +506,18 @@ static void fdp_victim_dequeue(struct ssd *ssd, FemuReclaimUnit *ru)
     }
 }
 
+static bool fdp_wp_slot_free(struct ssd *ssd, const struct write_pointer *wpp)
+{
+    struct ppa p = { .ppa = 0 };
+
+    p.g.ch = wpp->ch;
+    p.g.lun = wpp->lun;
+    p.g.pl = wpp->pl;
+    p.g.blk = wpp->blk;
+    p.g.pg = wpp->pg;
+    return get_pg(ssd, &p)->status == PG_FREE;
+}
+
 /*
  * fdp_retire_ru - file a unit that takes no more writes: on the full list if
  * every page it holds is valid, otherwise as a collection victim. Returns
@@ -519,6 +531,15 @@ static bool fdp_retire_ru(struct ssd *ssd, FemuReclaimUnit *ru)
 
     ru->vpc = 0;
     ru->close_seq = ++ssd->ru_close_seq;
+    if (unlikely(ssd->sp.prog_oneshot && ssd->prog_open_slots)) {
+        uint64_t seal_t = ssd_now(ssd);
+
+        for (int i = 0; i < ru->n_lines; i++) {
+            if (ru->lines[i]->prog_fid >= 0) {
+                ssd_oneshot_seal_line(ssd, ru->lines[i], seal_t);
+            }
+        }
+    }
     for (int i = 0; i < ru->n_lines; i++) {
         /* the data age of ecc_retention_sec counts from here */
         ru->lines[i]->close_time = now;
@@ -563,15 +584,25 @@ static FemuReclaimUnit *fdp_advance_ru_pointer(struct ssd *ssd,
     FemuReclaimUnit *new_ru = NULL;
     bool is_full;
 
-    /* mid-RU: the same RU keeps taking pages */
-    if (!ssd_wp_step_lim(spp, wpp, ru->blk_pgs)) {
-        return ru;
-    }
-    if (ru->write_line + 1 < ru->n_lines) {
-        ru->write_line++;
-        ssd_wp_reset(wpp, ru->lines[ru->write_line]);
-        return ru;
-    }
+    /* mid-RU: the same RU keeps taking pages; skip any sealed pad slots */
+    do {
+        if (ssd_wp_step_lim(spp, wpp, ru->blk_pgs)) {
+            if (ru->write_line + 1 < ru->n_lines) {
+                if (unlikely(spp->prog_oneshot) &&
+                    ru->lines[ru->write_line]->prog_fid >= 0) {
+                    ssd_oneshot_seal_line(ssd, ru->lines[ru->write_line],
+                                          ssd_now(ssd));
+                }
+                ru->write_line++;
+                ssd_wp_reset(wpp, ru->lines[ru->write_line]);
+                return ru;
+            }
+            goto retire;
+        }
+    } while (unlikely(spp->prog_oneshot) && !fdp_wp_slot_free(ssd, wpp));
+    return ru;
+
+retire:
     is_full = fdp_retire_ru(ssd, ru);
 
     /* the unit is full: take a free one of its group for the handle */
@@ -706,6 +737,11 @@ static void mark_page_invalid_fdp(struct ssd *ssd, struct ppa *ppa)
     if (ru->ruh->ruh_live_pages_cnt > 0)
         ru->ruh->ruh_live_pages_cnt -=1 ;
 
+}
+
+void ssd_fdp_invalidate_page(struct ssd *ssd, struct ppa *ppa)
+{
+    mark_page_invalid_fdp(ssd, ppa);
 }
 
 /*
@@ -1073,6 +1109,61 @@ static void fdp_ru_programmed(struct ssd *ssd, FemuReclaimUnit *ru,
 }
 
 /*
+ * Account @pads one-shot wordline seal padding pages on @line's reclaim unit
+ * so ru->ipc, ru->prog_bytes, RUAMW, MBMW, and any active RU write pointer
+ * pointing at a padded slot stay consistent.
+ */
+void ssd_fdp_note_pad_pages(struct ssd *ssd, struct line *line, uint64_t pads)
+{
+    FemuReclaimUnit *ru = line ? line->my_ru : NULL;
+    FemuCtrl *n = ssd_ctrl(ssd);
+    uint64_t bytes;
+
+    if (!ru || !pads) {
+        return;
+    }
+    ru->ipc += (int)pads;
+    fdp_ru_programmed(ssd, ru, pads);
+    bytes = pads * ssd->sp.secsz * ssd->sp.secs_per_pg;
+    if (n && n->subsys && ru->ruh) {
+        nvme_fdp_eg_add(&n->subsys->endgrp, n->subsys->endgrp.fdp.mbmw, bytes);
+        nvme_fdp_stat_inc(&ru->ruh->mbmw, bytes);
+        if (ru->ruh->ruh) {
+            nvme_fdp_stat_inc(&ru->ruh->ruh->mbmw, bytes);
+        }
+    }
+    /*
+     * If @ru is still an open frontier (close_seq == 0) and its write pointer
+     * was sitting on a slot that padding just marked PG_INVALID, step past it.
+     */
+    if (!ru->close_seq && ru->ssd_wptr && ru->ssd_wptr->curline == line &&
+        !fdp_wp_slot_free(ssd, ru->ssd_wptr) && ru->ruh) {
+        uint16_t rg = ru->rgidx;
+        FemuRuHandle *ruh = ru->ruh;
+
+        if (ruh->rus && ruh->rus[rg] == ru) {
+            FemuReclaimUnit *ret = fdp_advance_ru_pointer(
+                ssd, &ssd->rg[rg], ruh, ru, true);
+
+            if (ret && ret != ru) {
+                fdp_set_active(ruh, rg, ret);
+            } else if (!ret) {
+                fdp_drop_active_ru(ruh, rg);
+            }
+        } else if (ruh->gc_rus && ruh->gc_rus[rg] == ru) {
+            FemuReclaimUnit *ret = fdp_advance_ru_pointer(
+                ssd, &ssd->rg[rg], ruh, ru, false);
+
+            if (ret && ret != ru) {
+                ruh->gc_rus[rg] = ret;
+            } else if (!ret) {
+                ruh->gc_rus[rg] = NULL;
+            }
+        }
+    }
+}
+
+/*
  * The page collection writes next for @dest_ruh, or INVALID_PPA with
  * *@dest_ru NULL when no unit can take it.
  */
@@ -1146,7 +1237,9 @@ static void fdp_gc_move_to(struct ssd *ssd, struct ppa *old_ppa,
     if (copyback) {
         ssd_gc_charge_copyback(ssd, old_ppa, new_ppa);
     } else {
+        ssd->cur_gc_src_line = old_ppa->g.blk;
         ssd_gc_charge_move(ssd, old_ppa, new_ppa, ready);
+        ssd->cur_gc_src_line = -1;
     }
 }
 
@@ -2292,6 +2385,21 @@ static uint64_t ssd_stream_write_lpns(struct ssd *ssd, NvmeRequest *req,
     }
 
     fdp_account_write(ssd, req, ruh, slba, nlb, written, written);
+    if (unlikely(spp->prog_oneshot) && written &&
+        (((le16_to_cpu(((const NvmeRwCmd *)&req->cmd)->control) &
+           NVME_RW_FUA) && !femu_plp_ok(ssd_ctrl(ssd))) ||
+         (ssd_ctrl(ssd)->vwc && !ssd_ctrl(ssd)->features.volatile_wc))) {
+        uint64_t base = req->stime ? req->stime : ssd_now(ssd);
+        uint64_t os_lat;
+
+        if (ssd_ctrl(ssd)->vwc && !ssd_ctrl(ssd)->features.volatile_wc) {
+            os_lat = ssd_oneshot_seal_all(ssd, base);
+        } else {
+            os_lat = ssd_oneshot_seal_range(ssd, start_lpn,
+                                            start_lpn + written - 1, base);
+        }
+        maxlat = MAX(maxlat, os_lat);
+    }
     ssd_note_gc_stall(ssd, passes);
     return maxlat;
 }
@@ -2494,7 +2602,13 @@ static uint64_t fdp_buffered_write(struct ssd *ssd, NvmeRequest *req)
     ssd->buffer_full_destages += full;
 
     /* accepting into DRAM is not free, even though it is not a program */
-    maxlat = MAX(maxlat, ssd_buffer_hit_lat(ssd));
+    if (unlikely(ssd->dram_access != NULL) && accepted) {
+        for (uint64_t p = start_lpn; p < start_lpn + accepted; p++) {
+            maxlat = MAX(maxlat, ssd_buffer_dram_lat(ssd, p, req->stime));
+        }
+    } else {
+        maxlat = MAX(maxlat, ssd_buffer_hit_lat(ssd));
+    }
     ssd_note_gc_stall(ssd, passes);
     return maxlat;
 }
@@ -2881,6 +2995,7 @@ bool femu_fdp_ssd_init_reclaim_group(FemuCtrl *n, struct ssd *ssd)
             for (int b = 0; b < spp->blks_per_pl; b++) {
                 ssd->rg_lines[g * spp->blks_per_pl + b].id = b;
                 ssd->rg_lines[g * spp->blks_per_pl + b].rg = g;
+                ssd->rg_lines[g * spp->blks_per_pl + b].prog_fid = -1;
             }
         }
     }
@@ -3363,6 +3478,9 @@ static void ssd_trim_fdp_reset_all(FemuCtrl *n, NvmeRequest *req)
     }
 
     /* the pages the buffer holds go with everything else */
+    if (unlikely(spp->prog_oneshot)) {
+        ssd_oneshot_drop_all(ssd);
+    }
     while (QTAILQ_FIRST(&ssd->write_buffer)) {
         struct buffer_entry *held = QTAILQ_FIRST(&ssd->write_buffer);
 

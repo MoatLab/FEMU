@@ -80,7 +80,7 @@ void hiops_rammap_build(FemuCtrl *n)
     n->fast_skip_clock_cfg = NOSSD(n) && n->hiops_inline && !n->stage_sets &&
                              !n->io_trace && !n->pcie_enabled &&
                              !n->fw_enabled && !n->dram_mbps &&
-                             !n->crypto_mbps && !n->rate;
+                             !n->dram_banks && !n->crypto_mbps && !n->rate;
     n->fast_batch_clock_cfg = !n->stage_sets && !n->io_trace && !n->rate;
     n->fast_nossd_cfg = n->fast_skip_clock_cfg && n->hiops_nram > 0 &&
                         !n->power_loss && !n->fused_cw && !n->eol_admit &&
@@ -94,7 +94,8 @@ void hiops_rammap_build(FemuCtrl *n)
     n->fast_bbssd_cfg = BBSSD(n) && n->fast_batch_clock_cfg &&
                         n->hiops_nram > 0 && !n->hiops_dsa &&
                         !n->pcie_enabled && !n->fw_enabled &&
-                        !n->dram_mbps && !n->crypto_mbps && !n->power_loss &&
+                        !n->dram_mbps && !n->dram_banks &&
+                        !n->crypto_mbps && !n->power_loss &&
                         !n->fused_cw && !n->eol_admit && !n->reservations &&
                         !n->opal && !n->kpio && !n->cancel && !n->ns_wp &&
                         !n->power_states && !n->subsys && !n->cxl_dev &&
@@ -104,7 +105,8 @@ void hiops_rammap_build(FemuCtrl *n)
                         !n->err_read_unc_ppm && !n->err_write_fail_ppm &&
                         !nvme_ns_shared(n);
     n->fast_cpl_cfg = !n->stage_sets && !n->fused_cw && !n->pcie_enabled &&
-                      !n->dram_mbps && !n->crypto_mbps && !n->fw_enabled &&
+                      !n->dram_mbps && !n->dram_banks &&
+                      !n->crypto_mbps && !n->fw_enabled &&
                       !n->cancel && !n->cxl_dev && !n->hiops_dsa &&
                       !n->reservations && !n->ocp &&
                       n->cqe_size == sizeof(NvmeCqe);

@@ -207,6 +207,18 @@ static inline void nvme_resource_unlock(FemuCtrl *n, pthread_spinlock_t *lock)
     }
 }
 
+uint64_t femu_ctrl_dram_access(FemuCtrl *n, uint64_t addr, uint64_t bytes,
+                               uint64_t stime)
+{
+    uint64_t done;
+
+    pthread_spin_lock(&n->dram_lock);
+    done = femu_dram_access(&n->dram_model, addr, bytes, stime);
+    n->dram_next_avail_time = n->dram_model.bus_avail_ns;
+    pthread_spin_unlock(&n->dram_lock);
+    return done;
+}
+
 /*
  * One shared buffer port for both directions. Count the media side and
  * the host side as one reservation. Internal Copy already includes both
@@ -218,6 +230,15 @@ static void nvme_dram_book(FemuCtrl *n, NvmeRequest *req, uint64_t bytes)
 
     if (nvme_link_applies(req) || req->cmd_opcode == NVME_CMD_COMPARE) {
         bytes *= 2;
+    }
+    if (unlikely(n->dram_banks > 0)) {
+        uint8_t shift = req->ns ? req->ns->lbaf.lbads : 9;
+        uint64_t addr = FEMU_DRAM_TAG_STAGE |
+                        ((req->slba << shift) & ((1ULL << 56) - 1ULL));
+
+        req->expire_time = (int64_t)femu_ctrl_dram_access(
+            n, addr, bytes, (uint64_t)req->expire_time);
+        return;
     }
     duration = DIV_ROUND_UP(bytes * 1000, n->dram_mbps);
     nvme_resource_lock(n, &n->dram_lock);
@@ -1157,8 +1178,8 @@ static inline void nvme_req_handoff(FemuCtrl *n, NvmeSQueue *sq,
      * cannot complete inline. Queued replay also needs the booking event.
      */
     if (inline_mode && !n->replay_queued && !n->pcie_enabled &&
-        !n->fw_enabled && !n->dram_mbps && !n->crypto_mbps &&
-        req->ns && NS_NOSSD(req->ns)) {
+        !n->fw_enabled && !n->dram_mbps && !n->dram_banks &&
+        !n->crypto_mbps && req->ns && NS_NOSSD(req->ns)) {
         /*
          * Inline completion: NoSSD has zero latency, so the request is
          * ready now. Post the CQE directly here instead of bouncing it
@@ -3054,11 +3075,11 @@ static void nvme_complete_resources_book(FemuCtrl *n, int index_poller,
     }
 
     /* Book each shared resource once, after media and link timing. */
-    if (unlikely(n->dram_mbps || n->crypto_mbps)) {
+    if (unlikely(n->dram_mbps || n->dram_banks || n->crypto_mbps)) {
         if (!rt || !(rt->booked_mask & FEMU_TIM_BOOKED_DRAM_CRYPTO)) {
             uint64_t bytes = nvme_media_payload(req);
 
-            if (n->dram_mbps && bytes) {
+            if ((n->dram_mbps || n->dram_banks) && bytes) {
                 nvme_dram_book(n, req, bytes);
             }
             if (n->crypto_mbps && bytes) {

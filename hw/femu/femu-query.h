@@ -100,6 +100,7 @@ typedef struct FemuQueryNs {
     uint64_t ns_gc_pages;
     uint64_t pad_pages;
     uint64_t bus_pages;
+    uint64_t oneshot_cut_lost;
     bool parity_on;             /* die_parity */
     uint64_t parity_pages;
     uint64_t degraded_reads;
@@ -233,6 +234,11 @@ typedef struct FemuQueryZoned {
     uint32_t counts[FEMU_ZONE_STATE__MAX];
     uint64_t page_overruns;
     uint64_t padding_bytes;
+    uint64_t total_erases;
+    bool wear_level;
+    bool wear_pools_ok;
+    uint32_t erase_min;
+    uint32_t erase_max;
     uint64_t cap_raw_bytes;
     uint64_t cap_host_bytes;
     uint64_t cap_reserved_bytes;

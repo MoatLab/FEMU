@@ -2147,5 +2147,9 @@ void femu_test_zns_async_reset_and_wl(void *obj, void *data,
                                       QGuestAllocator *alloc);
 void femu_test_oneshot_and_preempt(void *obj, void *data,
                                    QGuestAllocator *alloc);
+void femu_test_oneshot_tier_fdp_cut_dram(void *obj, void *data,
+                                         QGuestAllocator *alloc);
+void femu_test_zns_gen_and_wear_pool(void *obj, void *data,
+                                     QGuestAllocator *alloc);
 
 #endif

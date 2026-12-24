@@ -147,11 +147,26 @@ typedef struct SSDNandFlashTiming {
 
 struct zns_write_cache{
     uint64_t sblk; /* idx of corresponding superblock */
+    uint32_t gen;  /* zone reset generation this cache belongs to */
     uint64_t used;
     uint64_t cap;
     uint64_t top;   /* the largest LPN in lpns, while used is not 0 */
     uint64_t* lpns; /* identify the cached data */
 };
+
+typedef struct ZnsPhysUnit {
+    uint64_t ready_ns;
+    uint32_t wear;
+    uint32_t blk_id;
+} ZnsPhysUnit;
+
+typedef struct ZnsWearGroup {
+    uint32_t cap;
+    uint32_t ready_len;
+    uint32_t erasing_len;
+    ZnsPhysUnit *ready;
+    ZnsPhysUnit *erasing;
+} ZnsWearGroup;
 
 struct zns_sram{
     int num_wc;
@@ -289,6 +304,11 @@ struct zns_ssd {
      */
     uint8_t *zone_wp_plane;
     uint8_t *plane_base; /* first physical plane per zone */
+    uint8_t *zone_density; /* immutable NAND mode per zone (SLC..PLC) */
+    bool wear_level;
+    uint32_t num_wear_groups;
+    ZnsWearGroup *wear_groups;
+    int32_t *bound_blk; /* bound physical blk_id per zone, or -1 */
     /*
      * Finished zones whose write caches the FTL thread programs. Each
      * reset starts a new generation of the zone. Under zone_lock, zgen
@@ -316,6 +336,7 @@ struct zns_ssd {
     uint64_t *ftl_fin_ns;
     uint64_t *fin_done;
     uint64_t *erase_ready_ns;
+    uint64_t *last_reset_end;
     uint64_t *ftl_lbas;
     uint32_t *ftl_lbas_gen;
     /*

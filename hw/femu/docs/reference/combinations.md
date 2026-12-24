@@ -351,9 +351,31 @@ own description allows. A message keeps its format directives (`%s`,
 - dps needs 8 bytes of metadata and a matching dpc
 - meta: protection information (dpc, dps) is not supported
 
+## `dram_banks`
+
+- femu: dram_banks must be 0 or a power of two up to %u, and dram_row_bytes a power of two from 512 to 65536
+- femu: dram_row_bytes, dram_trp_ns, dram_trcd_ns and dram_tcl_ns require dram_banks > 0
+
 ## `dram_hit_ns`
 
 - FEMU bbssd: dram_hit_ns must not be negative
+
+## `dram_row_bytes`
+
+- femu: dram_banks must be 0 or a power of two up to %u, and dram_row_bytes a power of two from 512 to 65536
+- femu: dram_row_bytes, dram_trp_ns, dram_trcd_ns and dram_tcl_ns require dram_banks > 0
+
+## `dram_tcl_ns`
+
+- femu: dram_row_bytes, dram_trp_ns, dram_trcd_ns and dram_tcl_ns require dram_banks > 0
+
+## `dram_trcd_ns`
+
+- femu: dram_row_bytes, dram_trp_ns, dram_trcd_ns and dram_tcl_ns require dram_banks > 0
+
+## `dram_trp_ns`
+
+- femu: dram_row_bytes, dram_trp_ns, dram_trcd_ns and dram_tcl_ns require dram_banks > 0
 
 ## `durable_at_done`
 
@@ -1277,11 +1299,15 @@ own description allows. A message keeps its format directives (`%s`,
 
 ## `oneshot_flush_ms`
 
-- femu: oneshot_prog_ns and oneshot_flush_ms require prog_mode=oneshot-buffered
+- femu: oneshot_prog_ns and oneshot_flush_ms require prog_mode=oneshot-buffered or oneshot-latched
+
+## `oneshot_latch_ns`
+
+- femu: oneshot_latch_ns requires prog_mode=oneshot-latched
 
 ## `oneshot_prog_ns`
 
-- femu: oneshot_prog_ns and oneshot_flush_ms require prog_mode=oneshot-buffered
+- femu: oneshot_prog_ns and oneshot_flush_ms require prog_mode=oneshot-buffered or oneshot-latched
 
 ## `onfi_bus_guards`
 
@@ -1463,17 +1489,23 @@ own description allows. A message keeps its format directives (`%s`,
 - persist_file: '%s' ends in .lock, which names a lock file
 - persist_file: '%s' is a link to nothing
 - persist_file: '%s' is an io_trace or events_log of a device
+- persist_file: ZNS LPN out of range
 - persist_file: ZNS geometry mismatch on ns %u
 - persist_file: ZNS namespace count mismatch
+- persist_file: ZNS wear-leveling schema mismatch
 - persist_file: cannot compare old chunk
 - persist_file: cannot read checkpoint root
 - persist_file: expected a regular checkpoint
+- persist_file: inconsistent ZNS wear pools
 - persist_file: incremental checkpoint too large
+- persist_file: invalid ZNS mapped L2P count
 - persist_file: invalid ZNS section header
 - persist_file: invalid incremental checkpoint index
 - persist_file: no valid incremental checkpoint root
 - persist_file: trailing bytes in ZNS section
 - persist_file: truncated ZNS namespace header
+- persist_file: truncated ZNS physical state
+- persist_file: truncated ZNS wear header
 - persist_file: truncated ZNS zone table
 - persist_ftl needs persist_file
 - persist_load_only needs an existing persist_file; '%s' does not exist
@@ -1677,10 +1709,11 @@ own description allows. A message keeps its format directives (`%s`,
 
 ## `prog_mode`
 
-- femu: oneshot_prog_ns and oneshot_flush_ms require prog_mode=oneshot-buffered
+- femu: oneshot_latch_ns requires prog_mode=oneshot-latched
+- femu: oneshot_prog_ns and oneshot_flush_ms require prog_mode=oneshot-buffered or oneshot-latched
 - femu: prog_mode is supported on bbssd and CSD namespaces only
-- femu: prog_mode must be page, two-pass or oneshot-buffered
-- femu: prog_mode=oneshot-buffered is not supported with %s
+- femu: prog_mode must be page, two-pass, oneshot-buffered or oneshot-latched
+- femu: prog_mode=%s is not supported with %s
 - femu: prog_mode=two-pass requires prog_pass2_ns > 0
 
 ## `prog_pass2_lag`
@@ -2084,7 +2117,7 @@ own description allows. A message keeps its format directives (`%s`,
 ## `zns_async_reset`
 
 - zns_reset_cmd_ns needs zns_async_reset=on
-- zns_wl_align and zns_async_reset need a ZNS namespace
+- zns_wl_align, zns_async_reset and zns_wear_level need a ZNS namespace
 
 ## `zns_blk_er_lat`
 
@@ -2196,9 +2229,13 @@ own description allows. A message keeps its format directives (`%s`,
 - zns_slc_zones: the SLC zone capacity of %
 - zns_slc_zones: zone %u holds no logical block in SLC mode
 
+## `zns_wear_level`
+
+- zns_wl_align, zns_async_reset and zns_wear_level need a ZNS namespace
+
 ## `zns_wl_align`
 
-- zns_wl_align and zns_async_reset need a ZNS namespace
+- zns_wl_align, zns_async_reset and zns_wear_level need a ZNS namespace
 
 ## `zns_zasl_bs`
 

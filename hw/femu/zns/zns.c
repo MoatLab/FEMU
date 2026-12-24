@@ -197,6 +197,20 @@ static int zns_init_zone_geometry(NvmeNamespace *ns, Error **errp)
 
 static void zns_zrwa_release(NvmeNamespace *ns, NvmeZone *zone);
 
+static void zns_free_wear_groups(struct zns_ssd *zns)
+{
+    if (!zns->wear_groups) {
+        return;
+    }
+    for (uint32_t g = 0; g < zns->num_wear_groups; g++) {
+        g_free(zns->wear_groups[g].ready);
+        g_free(zns->wear_groups[g].erasing);
+    }
+    g_free(zns->wear_groups);
+    zns->wear_groups = NULL;
+    zns->num_wear_groups = 0;
+}
+
 static void zns_init_zoned_state(NvmeNamespace *ns)
 {
     uint64_t start = 0, zone_size = ns->zone_size;
@@ -219,6 +233,11 @@ static void zns_init_zoned_state(NvmeNamespace *ns)
         g_new0(uint8_t, ns->num_zones) : NULL;
     g_free(ns->zns->zone_wp_plane);
     ns->zns->zone_wp_plane = g_new0(uint8_t, ns->num_zones);
+    g_free(ns->zns->zone_density);
+    ns->zns->zone_density = g_new0(uint8_t, ns->num_zones);
+    for (i = 0; i < (int)ns->num_zones; i++) {
+        ns->zns->zone_density[i] = (uint8_t)ns->zns->flash_type;
+    }
     g_free(ns->zns->zgen);
     ns->zns->zgen = g_new0(uint32_t, ns->num_zones);
     g_free(ns->zns->ftl_gen);
@@ -230,12 +249,40 @@ static void zns_init_zoned_state(NvmeNamespace *ns)
     g_free(ns->zns->fin_done);
     ns->zns->fin_done = g_new0(uint64_t, ns->num_zones);
     g_free(ns->zns->erase_ready_ns);
-    ns->zns->erase_ready_ns = ns->ctrl->zns_params.zns_async_reset ?
+    ns->zns->erase_ready_ns = (ns->ctrl->zns_params.zns_async_reset ||
+                               ns->ctrl->zns_params.zns_wear_level) ?
         g_new0(uint64_t, ns->num_zones) : NULL;
+    g_free(ns->zns->last_reset_end);
+    ns->zns->last_reset_end = g_new0(uint64_t, ns->num_zones);
     g_free(ns->zns->ftl_lbas);
     ns->zns->ftl_lbas = g_new0(uint64_t, ns->num_zones);
     g_free(ns->zns->ftl_lbas_gen);
     ns->zns->ftl_lbas_gen = g_new0(uint32_t, ns->num_zones);
+    zns_free_wear_groups(ns->zns);
+    g_free(ns->zns->bound_blk);
+    ns->zns->bound_blk = NULL;
+    ns->zns->wear_level = ns->ctrl->zns_params.zns_wear_level;
+    if (ns->zns->wear_level) {
+        uint64_t ch_groups = ns->zns->num_ch / ns->zns->chnls_per_zone;
+        uint64_t groups = ch_groups *
+                          (ns->zns->num_lun / ns->zns->luns_per_zone);
+        uint32_t G = (uint32_t)(groups ? groups : 1);
+
+        ns->zns->num_wear_groups = G;
+        ns->zns->bound_blk = g_new(int32_t, ns->num_zones);
+        for (i = 0; i < (int)ns->num_zones; i++) {
+            ns->zns->bound_blk[i] = -1;
+        }
+        ns->zns->wear_groups = g_new0(ZnsWearGroup, G);
+        for (uint32_t g = 0; g < G; g++) {
+            ns->zns->wear_groups[g].cap = (uint32_t)ns->zns->num_blk;
+            ns->zns->wear_groups[g].ready =
+                g_new0(ZnsPhysUnit, ns->zns->num_blk);
+            ns->zns->wear_groups[g].erasing =
+                g_new0(ZnsPhysUnit, ns->zns->num_blk);
+        }
+        zns_ftl_rebuild_wear_pools(ns->zns, ns->num_zones);
+    }
     if (!ns->zns->fin_ev) {
         qemu_mutex_init(&ns->zns->fin_lock);
         ns->zns->fin_ev = g_array_new(false, false, sizeof(ZnsFinEvent));
@@ -449,14 +496,18 @@ static void zns_free_params(NvmeNamespace *ns)
     g_free(zns->zone_wp_slot);
     g_free(zns->plane_base);
     g_free(zns->zone_wp_plane);
+    g_free(zns->zone_density);
     g_free(zns->zgen);
     g_free(zns->ftl_gen);
     g_free(zns->ftl_fin);
     g_free(zns->ftl_fin_ns);
     g_free(zns->fin_done);
     g_free(zns->erase_ready_ns);
+    g_free(zns->last_reset_end);
     g_free(zns->ftl_lbas);
     g_free(zns->ftl_lbas_gen);
+    zns_free_wear_groups(zns);
+    g_free(zns->bound_blk);
     if (zns->fin_ev) {
         g_array_free(zns->fin_ev, true);
         g_array_free(zns->fin_wait, true);
@@ -2734,13 +2785,19 @@ static void zns_mem_charge(NvmeNamespace *ns)
     now[FEMU_MEM_MEDIA] += ns->num_zones *
         (sizeof(NvmeZone) + sizeof(*zns->zone_wp_slot) +
          (zns->plane_base ? sizeof(*zns->plane_base) : 0) +
-         sizeof(*zns->zone_wp_plane) + sizeof(*zns->zgen) +
-         sizeof(*zns->ftl_gen) + sizeof(*zns->ftl_fin_ns) +
-         sizeof(*zns->fin_done) +
+         sizeof(*zns->zone_wp_plane) + sizeof(*zns->zone_density) +
+         sizeof(*zns->zgen) + sizeof(*zns->ftl_gen) +
+         sizeof(*zns->ftl_fin_ns) + sizeof(*zns->fin_done) +
          (zns->erase_ready_ns ? sizeof(*zns->erase_ready_ns) : 0) +
+         sizeof(*zns->last_reset_end) +
+         (zns->bound_blk ? sizeof(*zns->bound_blk) : 0) +
          sizeof(*zns->ftl_lbas) +
          sizeof(*zns->ftl_lbas_gen)) +
         BITS_TO_LONGS(ns->num_zones) * sizeof(unsigned long);
+    if (zns->wear_groups) {
+        now[FEMU_MEM_MEDIA] += (uint64_t)zns->num_wear_groups *
+            (sizeof(ZnsWearGroup) + 2ULL * zns->num_blk * sizeof(ZnsPhysUnit));
+    }
     if (ns->zd_extensions) {
         now[FEMU_MEM_MEDIA] += (size_t)ns->zd_extension_size * ns->num_zones;
     }
@@ -3029,14 +3086,16 @@ static uint16_t zns_get_log(FemuCtrl *n, NvmeCmd *cmd)
     return zns_changed_zone_list(n, ns, cmd, len, off, rae);
 }
 
-#define ZNS_PERSIST_MAGIC "FEMUZNS1"
+#define ZNS_PERSIST_MAGIC  "FEMUZNS1"
+#define ZNS_PERSIST_MAGIC2 "FEMUZNS2"
 
 GByteArray *zns_persist_save(FemuCtrl *n)
 {
     GByteArray *ba = g_byte_array_new();
+    bool v2 = n->zns_params.zns_wear_level;
     uint8_t hdr[12];
 
-    memcpy(hdr, ZNS_PERSIST_MAGIC, 8);
+    memcpy(hdr, v2 ? ZNS_PERSIST_MAGIC2 : ZNS_PERSIST_MAGIC, 8);
     stl_le_p(hdr + 8, n->num_namespaces);
     g_byte_array_append(ba, hdr, sizeof(hdr));
 
@@ -3045,6 +3104,10 @@ GByteArray *zns_persist_save(FemuCtrl *n)
         uint8_t nshdr[24];
         uint32_t nz = ns->zone_array ? ns->num_zones : 0;
         uint32_t ext = ns->zd_extensions ? ns->zd_extension_size : 0;
+
+        if (v2 && ns->zns) {
+            zns_ftl_flush_all_caches(ns->zns, (uint64_t)femu_dev_now(n));
+        }
 
         stl_le_p(nshdr, nz);
         stq_le_p(nshdr + 4, ns->zone_size);
@@ -3065,6 +3128,59 @@ GByteArray *zns_persist_save(FemuCtrl *n)
         if (nz && ext) {
             g_byte_array_append(ba, ns->zd_extensions, (size_t)nz * ext);
         }
+        if (v2 && nz && ns->zns) {
+            struct zns_ssd *zns = ns->zns;
+            uint8_t wear_hdr[24];
+            uint64_t mapped_cnt = 0;
+
+            stq_le_p(wear_hdr, qatomic_read(&zns->total_erases));
+            stq_le_p(wear_hdr + 8, qatomic_read(&zns->slc_erases));
+            for (uint64_t lpn = 0; lpn < zns->l2p_sz; lpn++) {
+                if (zns->maptbl[lpn] != 0) {
+                    mapped_cnt++;
+                }
+            }
+            stq_le_p(wear_hdr + 16, mapped_cnt);
+            g_byte_array_append(ba, wear_hdr, sizeof(wear_hdr));
+
+            for (uint32_t z = 0; z < nz; z++) {
+                uint8_t zmeta[16];
+
+                stq_le_p(zmeta, zns->zone_wp_slot[z]);
+                stl_le_p(zmeta + 8, (uint32_t)zns->bound_blk[z]);
+                zmeta[12] = zns->zone_wp_plane[z];
+                zmeta[13] = zns->plane_base ? zns->plane_base[z] : 0;
+                zmeta[14] = zns->zone_density ? zns->zone_density[z] :
+                            (uint8_t)zns->flash_type;
+                zmeta[15] = 0;
+                g_byte_array_append(ba, zmeta, sizeof(zmeta));
+            }
+            for (uint64_t ch = 0; ch < zns->num_ch; ch++) {
+                for (uint64_t lun = 0; lun < zns->num_lun; lun++) {
+                    for (uint64_t pl = 0; pl < zns->num_plane; pl++) {
+                        for (uint64_t b = 0; b < zns->num_blk; b++) {
+                            const struct zns_blk *blk =
+                                &zns->ch[ch].fc[lun].plane[pl].blk[b];
+                            uint8_t brec[16];
+
+                            stq_le_p(brec, blk->page_wp);
+                            stl_le_p(brec + 8, blk->erase_cnt);
+                            stl_le_p(brec + 12, (uint32_t)blk->nand_type);
+                            g_byte_array_append(ba, brec, sizeof(brec));
+                        }
+                    }
+                }
+            }
+            for (uint64_t lpn = 0; lpn < zns->l2p_sz; lpn++) {
+                if (zns->maptbl[lpn] != 0) {
+                    uint8_t mrec[16];
+
+                    stq_le_p(mrec, lpn);
+                    stq_le_p(mrec + 8, zns->maptbl[lpn]);
+                    g_byte_array_append(ba, mrec, sizeof(mrec));
+                }
+            }
+        }
     }
     return ba;
 }
@@ -3073,9 +3189,20 @@ bool zns_persist_load(FemuCtrl *n, const uint8_t *buf, size_t len,
                       Error **errp)
 {
     size_t pos = 0;
+    bool v2 = false;
 
-    if (len < 12 || memcmp(buf, ZNS_PERSIST_MAGIC, 8) != 0) {
+    if (len < 12) {
         error_setg(errp, "persist_file: invalid ZNS section header");
+        return false;
+    }
+    if (memcmp(buf, ZNS_PERSIST_MAGIC2, 8) == 0) {
+        v2 = true;
+    } else if (memcmp(buf, ZNS_PERSIST_MAGIC, 8) != 0) {
+        error_setg(errp, "persist_file: invalid ZNS section header");
+        return false;
+    }
+    if (v2 != n->zns_params.zns_wear_level) {
+        error_setg(errp, "persist_file: ZNS wear-leveling schema mismatch");
         return false;
     }
     if (ldl_le_p(buf + 8) != n->num_namespaces) {
@@ -3163,6 +3290,76 @@ bool zns_persist_load(FemuCtrl *n, const uint8_t *buf, size_t len,
         if (ext) {
             memcpy(ns->zd_extensions, buf + pos, (size_t)nz * ext);
             pos += (size_t)nz * ext;
+        }
+        if (v2 && ns->zns) {
+            struct zns_ssd *zns = ns->zns;
+            uint64_t nblks = zns->num_ch * zns->num_lun * zns->num_plane *
+                             zns->num_blk;
+            uint64_t mapped_cnt;
+            size_t phys_bytes;
+
+            if (pos + 24 > len) {
+                error_setg(errp, "persist_file: truncated ZNS wear header");
+                return false;
+            }
+            zns->total_erases = ldq_le_p(buf + pos);
+            zns->slc_erases = ldq_le_p(buf + pos + 8);
+            mapped_cnt = ldq_le_p(buf + pos + 16);
+            pos += 24;
+            if (mapped_cnt > zns->l2p_sz) {
+                error_setg(errp, "persist_file: invalid ZNS mapped L2P count");
+                return false;
+            }
+            phys_bytes = (size_t)nz * 16 + (size_t)nblks * 16 +
+                         (size_t)mapped_cnt * 16;
+            if (pos + phys_bytes > len) {
+                error_setg(errp, "persist_file: truncated ZNS physical state");
+                return false;
+            }
+            for (uint32_t z = 0; z < nz; z++) {
+                zns->zone_wp_slot[z] = ldq_le_p(buf + pos);
+                zns->bound_blk[z] = (int32_t)ldl_le_p(buf + pos + 8);
+                zns->zone_wp_plane[z] = buf[pos + 12];
+                if (zns->plane_base) {
+                    zns->plane_base[z] = buf[pos + 13] % zns->num_plane;
+                }
+                if (zns->zone_density) {
+                    zns->zone_density[z] = buf[pos + 14];
+                }
+                pos += 16;
+            }
+            for (uint64_t ch = 0; ch < zns->num_ch; ch++) {
+                for (uint64_t lun = 0; lun < zns->num_lun; lun++) {
+                    for (uint64_t pl = 0; pl < zns->num_plane; pl++) {
+                        for (uint64_t b = 0; b < zns->num_blk; b++) {
+                            struct zns_blk *blk =
+                                &zns->ch[ch].fc[lun].plane[pl].blk[b];
+
+                            blk->page_wp = ldq_le_p(buf + pos);
+                            blk->erase_cnt = ldl_le_p(buf + pos + 8);
+                            blk->nand_type = (int)ldl_le_p(buf + pos + 12);
+                            pos += 16;
+                        }
+                    }
+                }
+            }
+            memset(zns->maptbl, 0, zns->l2p_sz * sizeof(*zns->maptbl));
+            for (uint64_t m = 0; m < mapped_cnt; m++) {
+                uint64_t lpn = ldq_le_p(buf + pos);
+                uint64_t val = ldq_le_p(buf + pos + 8);
+
+                pos += 16;
+                if (lpn >= zns->l2p_sz) {
+                    error_setg(errp, "persist_file: ZNS LPN out of range");
+                    return false;
+                }
+                zns->maptbl[lpn] = val;
+            }
+            zns_ftl_rebuild_wear_pools(zns, nz);
+            if (!zns_ftl_check_wear_pools(zns, nz)) {
+                error_setg(errp, "persist_file: inconsistent ZNS wear pools");
+                return false;
+            }
         }
     }
     if (pos != len) {

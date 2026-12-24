@@ -15,6 +15,9 @@ uint64_t zns_zone_reset(struct zns_ssd *zns, uint32_t zone_idx,
                         uint64_t zone_size_lbas, uint64_t lbasz, uint64_t stime);
 uint64_t zns_ftl_set_slc(struct zns_ssd *zns, uint32_t zone_idx);
 bool zns_ftl_zone_slc(struct zns_ssd *zns, uint32_t zone_idx);
+void zns_ftl_rebuild_wear_pools(struct zns_ssd *zns, uint32_t num_zones);
+void zns_ftl_flush_all_caches(struct zns_ssd *zns, uint64_t stime);
+bool zns_ftl_check_wear_pools(struct zns_ssd *zns, uint32_t num_zones);
 
 #ifdef FEMU_DEBUG_ZFTL
 #define ftl_debug(fmt, ...) \

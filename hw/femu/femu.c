@@ -1016,6 +1016,7 @@ void nvme_clear_ctrl(FemuCtrl *n, bool shutdown, uint8_t why)
     /* Discard outstanding controller buffer transfers. */
     pthread_spin_lock(&n->dram_lock);
     n->dram_next_avail_time = 0;
+    femu_dram_reset(&n->dram_model);
     pthread_spin_unlock(&n->dram_lock);
     /* nor the encryption engine */
     pthread_spin_lock(&n->crypto_lock);
@@ -1885,10 +1886,11 @@ static bool nvme_check_constraints(FemuCtrl *n, Error **errp)
         error_setg(errp, "zns_reset_cmd_ns needs zns_async_reset=on");
         return false;
     }
-    if ((n->zns_params.zns_wl_align || n->zns_params.zns_async_reset) &&
+    if ((n->zns_params.zns_wl_align || n->zns_params.zns_async_reset ||
+         n->zns_params.zns_wear_level) &&
         n->femu_mode != FEMU_ZNSSD_MODE && !n->namespace_modes) {
-        error_setg(errp, "zns_wl_align and zns_async_reset need a ZNS "
-                   "namespace");
+        error_setg(errp, "zns_wl_align, zns_async_reset and zns_wear_level "
+                   "need a ZNS namespace");
         return false;
     }
     /* any other version registered no Open-Channel handlers */
@@ -7292,6 +7294,7 @@ static void femu_realize_steps(PCIDevice *pci_dev, Error **errp)
         bool is_bb_csd = BBSSD(n) || CSD(n);
         bool is_bb_csd_kv = is_bb_csd || KVSSD(n);
         bool is_oneshot = false;
+        bool is_latched = false;
 
         if (pm) {
             if (!is_bb_csd || n->cxl_dev) {
@@ -7300,9 +7303,10 @@ static void femu_realize_steps(PCIDevice *pci_dev, Error **errp)
                 return;
             }
             if (strcmp(pm, "page") && strcmp(pm, "two-pass") &&
-                strcmp(pm, "oneshot-buffered")) {
-                error_setg(errp, "femu: prog_mode must be page, two-pass or "
-                           "oneshot-buffered");
+                strcmp(pm, "oneshot-buffered") &&
+                strcmp(pm, "oneshot-latched")) {
+                error_setg(errp, "femu: prog_mode must be page, two-pass, "
+                           "oneshot-buffered or oneshot-latched");
                 return;
             }
             if (!strcmp(pm, "two-pass") && bp->prog_pass2_ns <= 0) {
@@ -7310,11 +7314,18 @@ static void femu_realize_steps(PCIDevice *pci_dev, Error **errp)
                            "prog_pass2_ns > 0");
                 return;
             }
-            is_oneshot = !strcmp(pm, "oneshot-buffered");
+            is_latched = !strcmp(pm, "oneshot-latched");
+            is_oneshot = !strcmp(pm, "oneshot-buffered") || is_latched;
         }
         if (!is_oneshot && (bp->oneshot_prog_ns || bp->oneshot_flush_ms)) {
             error_setg(errp, "femu: oneshot_prog_ns and oneshot_flush_ms "
-                       "require prog_mode=oneshot-buffered");
+                       "require prog_mode=oneshot-buffered or "
+                       "oneshot-latched");
+            return;
+        }
+        if (!is_latched && bp->oneshot_latch_ns) {
+            error_setg(errp, "femu: oneshot_latch_ns requires "
+                       "prog_mode=oneshot-latched");
             return;
         }
         if (is_oneshot) {
@@ -7327,18 +7338,13 @@ static void femu_realize_steps(PCIDevice *pci_dev, Error **errp)
                 why = "gc_copyback";
             } else if (bp->die_parity || bp->rain_parity) {
                 why = "die_parity or rain_parity";
-            } else if (n->subsys && n->subsys->params.fdp.enabled) {
-                why = "FDP";
-            } else if (bp->tier_mode && *bp->tier_mode &&
-                       strcmp(bp->tier_mode, "off")) {
-                why = "tier_mode";
             } else if (map && *map && strcmp(map, "page") &&
                        strcmp(map, "dftl")) {
                 why = "a mapping other than page or dftl";
             }
             if (why) {
-                error_setg(errp, "femu: prog_mode=oneshot-buffered is not "
-                           "supported with %s", why);
+                error_setg(errp, "femu: prog_mode=%s is not supported with %s",
+                           pm, why);
                 return;
             }
         }
@@ -7500,6 +7506,21 @@ static void femu_realize_steps(PCIDevice *pci_dev, Error **errp)
                     n->fw_gc_shared;
     if (n->fw_enabled) {
         n->fw_core_avail = g_new0(uint64_t, n->fw_cores);
+    }
+    if (!n->dram_banks &&
+        (n->dram_row_bytes != 4096 || n->dram_trp_ns != 15 ||
+         n->dram_trcd_ns != 15 || n->dram_tcl_ns != 15)) {
+        error_setg(errp, "femu: dram_row_bytes, dram_trp_ns, dram_trcd_ns and "
+                   "dram_tcl_ns require dram_banks > 0");
+        return;
+    }
+    if (!femu_dram_init(&n->dram_model, n->dram_banks, n->dram_row_bytes,
+                        n->dram_trp_ns, n->dram_trcd_ns, n->dram_tcl_ns,
+                        n->dram_mbps)) {
+        error_setg(errp, "femu: dram_banks must be 0 or a power of two up to "
+                   "%u, and dram_row_bytes a power of two from 512 to 65536",
+                   FEMU_DRAM_MAX_BANKS);
+        return;
     }
     pthread_spin_init(&n->pcie_lock, PTHREAD_PROCESS_PRIVATE);
     pthread_spin_init(&n->dram_lock, PTHREAD_PROCESS_PRIVATE);
@@ -8497,6 +8518,8 @@ static const Property femu_props[] = {
                      false),
     DEFINE_PROP_UINT64("zns_reset_cmd_ns", FemuCtrl,
                        zns_params.zns_reset_cmd_ns, 0),
+    DEFINE_PROP_BOOL("zns_wear_level", FemuCtrl, zns_params.zns_wear_level,
+                     false),
     DEFINE_PROP_INT32("secsz", FemuCtrl, bb_params.secsz, 512),
     DEFINE_PROP_INT32("secs_per_pg", FemuCtrl, bb_params.secs_per_pg, 8),
     DEFINE_PROP_INT32("pgs_per_blk", FemuCtrl, bb_params.pgs_per_blk, 256),
@@ -8602,6 +8625,8 @@ static const Property femu_props[] = {
     DEFINE_PROP_STRING("prog_mode", FemuCtrl, bb_params.prog_mode),
     DEFINE_PROP_UINT64("oneshot_prog_ns", FemuCtrl,
                        bb_params.oneshot_prog_ns, 0),
+    DEFINE_PROP_UINT64("oneshot_latch_ns", FemuCtrl,
+                       bb_params.oneshot_latch_ns, 0),
     DEFINE_PROP_UINT32("oneshot_flush_ms", FemuCtrl,
                        bb_params.oneshot_flush_ms, 0),
     DEFINE_PROP_INT32("prog_pass2_ns", FemuCtrl, bb_params.prog_pass2_ns, 0),
@@ -8676,6 +8701,11 @@ static const Property femu_props[] = {
     DEFINE_PROP_UINT32("err_read_unc_ppm", FemuCtrl, err_read_unc_ppm, 0),
     DEFINE_PROP_UINT32("err_write_fail_ppm", FemuCtrl, err_write_fail_ppm, 0),
     DEFINE_PROP_UINT32("dram_mbps", FemuCtrl, dram_mbps, 0),
+    DEFINE_PROP_UINT32("dram_banks", FemuCtrl, dram_banks, 0),
+    DEFINE_PROP_UINT32("dram_row_bytes", FemuCtrl, dram_row_bytes, 4096),
+    DEFINE_PROP_UINT32("dram_trp_ns", FemuCtrl, dram_trp_ns, 15),
+    DEFINE_PROP_UINT32("dram_trcd_ns", FemuCtrl, dram_trcd_ns, 15),
+    DEFINE_PROP_UINT32("dram_tcl_ns", FemuCtrl, dram_tcl_ns, 15),
     DEFINE_PROP_UINT32("pcie_fabric_mbps", FemuCtrl, pcie_fabric_mbps, 0),
     DEFINE_PROP_UINT32("pcie_fabric", FemuCtrl, pcie_fabric, 0),
     DEFINE_PROP_UINT32("pcie_bandwidth_mbps", FemuCtrl, pcie_bandwidth_mbps, 0),

@@ -304,6 +304,10 @@
 #     @bus-write-pages / @host-write-pages.  Absent until the host
 #     has written a page.
 #
+# @oneshot-cut-lost-pages: unconfirmed staged or latched one-shot
+#     wordline pages rolled back by an unprotected power cut.
+#     Present only when at least one page was lost.
+#
 # Since: 10.1
 ##
 { 'struct': 'FemuWriteCounters',
@@ -319,7 +323,7 @@
             '*gc-fw-ns': 'uint64', '*idle-write-back-pages': 'uint64',
             '*bus-write-pages': 'uint64', '*waf': 'number',
             '*waf-data': 'number', '*waf-capacity': 'number',
-            '*waf-bus': 'number' } }
+            '*waf-bus': 'number', '*oneshot-cut-lost-pages': 'uint64' } }
 
 ##
 # @FemuLineCounts:
@@ -1298,6 +1302,19 @@
 # @next-offset: with kind @zones, the offset that continues the
 #     listing.  Absent after the last zone.
 #
+# @total-erases: physical block erases across all dies and planes.
+#     Present when above 0 or when zns_wear_level is enabled.
+#
+# @erase-min: fewest erases of any physical block in the namespace.
+#     Present when zns_wear_level is enabled.
+#
+# @erase-max: most erases of any physical block in the namespace.
+#     Present when zns_wear_level is enabled.
+#
+# @wear-pools-consistent: true when every physical superblock unit
+#     belongs to exactly one zone binding, ready heap, or erasing
+#     heap.  Present when zns_wear_level is enabled.
+#
 # Since: 10.1
 ##
 { 'struct': 'FemuZonedInfo',
@@ -1308,7 +1325,9 @@
             'page-overruns': 'uint64', 'media': 'FemuMediaTiming',
             '*capacity': 'FemuCapacityProvenance',
             '*zones': [ 'FemuZoneInfo' ], '*offset': 'uint32',
-            '*next-offset': 'uint32' } }
+            '*next-offset': 'uint32', '*total-erases': 'uint64',
+            '*erase-min': 'uint32', '*erase-max': 'uint32',
+            '*wear-pools-consistent': 'bool' } }
 
 ##
 # @FemuNamespaceInfo:

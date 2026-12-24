@@ -301,6 +301,11 @@
     "kind": "static",
     "type": "uint8"
    },
+   "dram_banks": {
+    "default": 0,
+    "kind": "static",
+    "type": "uint32"
+   },
    "dram_hit_ns": {
     "default": 0,
     "kind": "static",
@@ -308,6 +313,26 @@
    },
    "dram_mbps": {
     "default": 0,
+    "kind": "static",
+    "type": "uint32"
+   },
+   "dram_row_bytes": {
+    "default": 4096,
+    "kind": "static",
+    "type": "uint32"
+   },
+   "dram_tcl_ns": {
+    "default": 15,
+    "kind": "static",
+    "type": "uint32"
+   },
+   "dram_trcd_ns": {
+    "default": 15,
+    "kind": "static",
+    "type": "uint32"
+   },
+   "dram_trp_ns": {
+    "default": 15,
     "kind": "static",
     "type": "uint32"
    },
@@ -1170,6 +1195,11 @@
     "default": 0,
     "kind": "static",
     "type": "uint32"
+   },
+   "oneshot_latch_ns": {
+    "default": 0,
+    "kind": "static",
+    "type": "uint64"
    },
    "oneshot_prog_ns": {
     "default": 0,
@@ -2230,6 +2260,11 @@
     "default": 0,
     "kind": "static",
     "type": "int64"
+   },
+   "zns_wear_level": {
+    "default": false,
+    "kind": "static",
+    "type": "bool"
    },
    "zns_wl_align": {
     "default": false,

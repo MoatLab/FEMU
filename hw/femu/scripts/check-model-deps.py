@@ -32,6 +32,7 @@ from typing import Dict, List, Sequence, Tuple
 
 TIER1_GLOBS = (
     "hw/femu/inc/femu-model.h",
+    "hw/femu/inc/femu-dram.h",
     "hw/femu/bbssd/*-math.h",
     "hw/femu/bbssd/ftl-index.h",
     "hw/femu/zns/zns-math.h",

@@ -537,6 +537,12 @@ uint64_t ssd_host_now(const struct ssd *ssd)
     return n ? (uint64_t)femu_dev_now(n) : ssd->model_now_ns;
 }
 
+static uint64_t bb_dram_access(void *opaque, uint64_t addr, uint64_t bytes,
+                               uint64_t stime)
+{
+    return femu_ctrl_dram_access((FemuCtrl *)opaque, addr, bytes, stime);
+}
+
 /*
  * ssd_init - build the FTL of @ns into the zeroed ns->ssd
  *
@@ -552,6 +558,7 @@ bool ssd_init(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
     ftl_assert(ssd);
     ssd_set_ctrl(ssd, n);
     ssd_set_ns(ssd, ns);
+    ssd->dram_access = (n && n->dram_banks > 0) ? bb_dram_access : NULL;
     ssd->sparse_maps = n->sparse_maps;
     ssd->shared_data_cache = n->bb_params.shared_data_cache;
     ssd->test_cmt_slots = n->test_cmt_slots;

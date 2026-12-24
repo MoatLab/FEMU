@@ -893,6 +893,10 @@ static FemuNamespaceInfo *femu_query_ns_info(FemuQueryNs *q, bool lines)
         ctr->has_bus_write_pages = true;
         ctr->bus_write_pages = q->bus_pages;
     }
+    if (q->oneshot_cut_lost) {
+        ctr->has_oneshot_cut_lost_pages = true;
+        ctr->oneshot_cut_lost_pages = q->oneshot_cut_lost;
+    }
     if (q->host_pages) {
         ctr->has_waf = true;
         ctr->waf = (double)femu_media_pages(q->nand_pages, q->gc_pages,
@@ -1046,6 +1050,18 @@ static FemuNamespaceInfo *femu_query_zoned_info(FemuQueryZoned *q)
     info->max_active = q->max_active;
     info->padding_bytes = q->padding_bytes;
     info->page_overruns = q->page_overruns;
+    if (q->total_erases || q->wear_level) {
+        info->has_total_erases = true;
+        info->total_erases = q->total_erases;
+    }
+    if (q->wear_level) {
+        info->has_erase_min = true;
+        info->erase_min = q->erase_min;
+        info->has_erase_max = true;
+        info->erase_max = q->erase_max;
+        info->has_wear_pools_consistent = true;
+        info->wear_pools_consistent = q->wear_pools_ok;
+    }
 
     cnt->empty = q->counts[FEMU_ZONE_STATE_EMPTY];
     cnt->implicitly_open = q->counts[FEMU_ZONE_STATE_IMPLICITLY_OPEN];
@@ -1179,13 +1195,18 @@ static FemuProvenance *femu_query_provenance(FemuCtrl *n)
                   n->femu_mode, n->num_namespaces, n->shared_ftl ? 1 : 0,
                   n->ns_channel_groups);
     femu_prov_add(phys, "link_mbps=%u link_delay=%u wr_first=%d fab_mbps=%u "
-                  "mtu=%u hdr=%u cmd_frm=%d dpu=%u:%" PRIu64 " dram_mbps=%u",
+                  "mtu=%u hdr=%u cmd_frm=%d dpu=%u:%" PRIu64
+                  " dram_mbps=%u dram_banks=%u:%u:%u:%u:%u",
                   n->pcie_bandwidth_mbps, n->pcie_prop_delay_ns,
                   n->pcie_write_first ? 1 : 0,
                   n->fabric ? n->pcie_fabric_mbps : 0,
                   n->fabric_mtu_bytes, n->fabric_hdr_bytes,
                   n->fabric_cmd_framing ? 1 : 0,
-                  n->fabric_dpu_cores, n->fabric_dpu_page_ns, n->dram_mbps);
+                  n->fabric_dpu_cores, n->fabric_dpu_page_ns, n->dram_mbps,
+                  n->dram_banks, n->dram_banks ? n->dram_row_bytes : 0,
+                  n->dram_banks ? n->dram_trp_ns : 0,
+                  n->dram_banks ? n->dram_trcd_ns : 0,
+                  n->dram_banks ? n->dram_tcl_ns : 0);
     femu_prov_add(phys, "fw_en=%d fw_cores=%u fw_stage=%u fw_gc=%d "
                   "fw_cpu=%" PRIu64 " fw_rd=%" PRIu64 " fw_wr=%" PRIu64
                   " fw_oth=%" PRIu64 " fw_sub=%" PRIu64 " fw_cpl=%" PRIu64
@@ -1197,7 +1218,7 @@ static FemuProvenance *femu_query_provenance(FemuCtrl *n)
                   n->fw_desc_ns, n->fw_range_ns);
     femu_prov_add(phys, "cell=%u susp_floor=%u susp_shift=%" PRIu64
                   " bypass_max=%u preempt=%s bus_guards=%d "
-                  "prog=%s:%" PRIu64 ":%u jit=%u tail_ppm=%u "
+                  "prog=%s:%" PRIu64 ":%" PRIu64 ":%u jit=%u tail_ppm=%u "
                   "tail_pct=%u tseed=%u gc_seed=%" PRIu64 " rber=%u:%u",
                   n->nand_cell_type, n->suspend_floor_ns,
                   n->bb_params.suspend_max_shift_ns,
@@ -1210,6 +1231,7 @@ static FemuProvenance *femu_query_provenance(FemuCtrl *n)
                   n->bb_params.prog_mode :
                   (n->bb_params.prog_pass2_ns ? "two-pass" : "page"),
                   n->bb_params.oneshot_prog_ns,
+                  n->bb_params.oneshot_latch_ns,
                   n->bb_params.oneshot_flush_ms,
                   n->nand_jitter_ppm,
                   n->nand_tail_ppm, n->nand_tail_pct, n->nand_timing_seed,
@@ -1272,13 +1294,14 @@ static FemuProvenance *femu_query_provenance(FemuCtrl *n)
             const ZNSCtrlParams *zp = &n->zns_params;
 
             femu_prov_add(phys, "zns=%u:%u:%u:%u:%d:%u:%" PRIu64 ":%" PRIu64
-                          ":%d:%d:%" PRIu64,
+                          ":%d:%d:%" PRIu64 ":%d",
                           zp->zns_num_ch, zp->zns_num_lun, zp->zns_num_plane,
                           zp->zns_num_blk, zp->zns_flash_type, ns->num_zones,
                           ns->zone_size, ns->zone_capacity,
                           zp->zns_wl_align ? 1 : 0,
                           zp->zns_async_reset ? 1 : 0,
-                          zp->zns_reset_cmd_ns);
+                          zp->zns_reset_cmd_ns,
+                          zp->zns_wear_level ? 1 : 0);
         }
     }
 

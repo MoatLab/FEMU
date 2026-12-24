@@ -379,6 +379,21 @@ uint64_t ssd_buffer_hit_lat(struct ssd *ssd)
     return lat > 0 ? lat : 1;
 }
 
+uint64_t ssd_buffer_dram_lat(struct ssd *ssd, uint64_t lpn, uint64_t stime)
+{
+    uint64_t t, done, lat;
+
+    if (likely(!ssd->dram_access)) {
+        return ssd_buffer_hit_lat(ssd);
+    }
+    t = stime ? stime : ssd_now(ssd);
+    done = ssd->dram_access(ssd->ctrl_opaque,
+                            FEMU_DRAM_TAG_WB | (lpn * ssd->sp.pg_bytes),
+                            ssd->sp.pg_bytes, t);
+    lat = (done > t ? done - t : 0) + (uint64_t)ssd->sp.dram_hit_ns;
+    return lat > 0 ? lat : 1;
+}
+
 /*
  * Release the buffer. Safe only because femu_exit() joins the FTL thread first;
  * the pages it still owes are meaningless once the volatile backing store goes.
@@ -891,6 +906,14 @@ bool bbssd_power_loss(NvmeNamespace *ns, struct FemuFsCut *cut)
         ssd->pass2_staged_live = 0;
         ssd->pass2_earliest_done_ns = 0;
         lost = true;
+    }
+    /* one-shot staging/latches: unconfirmed wordline pages are lost on cut */
+    if (ssd->sp.prog_oneshot && ssd->prog_open_slots &&
+        ssd_oneshot_power_loss(ssd)) {
+        lost = true;
+        if (cut) {
+            cut->partial = true;
+        }
     }
     while ((entry = QTAILQ_FIRST(&ssd->write_buffer))) {
         ssd_buffer_remove(ssd, entry);
@@ -1960,7 +1983,7 @@ uint64_t ssd_read(struct ssd *ssd, NvmeRequest *req)
          * be holding pages that have not been written back yet.
          */
         if (ssd->write_buffer_cnt && ssd_buffer_lookup(ssd, lpn)) {
-            sublat = ssd_buffer_hit_lat(ssd);
+            sublat = ssd_buffer_dram_lat(ssd, lpn, base);
             wc_max(ssd, &maxlat, &best, sublat, NULL);
             ssd->sp.read_hit_cnt++;
             continue;
@@ -1988,7 +2011,7 @@ uint64_t ssd_read(struct ssd *ssd, NvmeRequest *req)
         }
         if (unlikely(spp->prog_oneshot) && ssd_oneshot_staged(ssd, &ppa)) {
             ssd->oneshot_staged_reads++;
-            sublat = MAX(wait, ssd_buffer_hit_lat(ssd));
+            sublat = MAX(wait, ssd_buffer_dram_lat(ssd, lpn, dstart));
             wc_max(ssd, &maxlat, &best, sublat, NULL);
             continue;
         }
@@ -1998,7 +2021,7 @@ uint64_t ssd_read(struct ssd *ssd, NvmeRequest *req)
          * NAND read (and its channel/LUN occupancy); a miss inserts the LPN and
          * falls through to the media. No-op when disabled (bit-identical default).
          */
-        sublat = rcache_touch(ssd, lpn);
+        sublat = rcache_touch(ssd, lpn, dstart);
         if (sublat) {
             wc_max(ssd, &maxlat, &best, sublat, NULL);
             continue;
@@ -2340,8 +2363,15 @@ uint64_t ssd_write(struct ssd *ssd, NvmeRequest *req)
         }
 
         /* accepting into DRAM is not free, even though it is not a program */
-        curlat = ssd_buffer_hit_lat(ssd);
-        wc_max(ssd, &maxlat, &best, curlat, NULL);
+        if (unlikely(ssd->dram_access != NULL) && lpn > start_lpn) {
+            for (uint64_t p = start_lpn; p < lpn; p++) {
+                curlat = ssd_buffer_dram_lat(ssd, p, req->stime);
+                wc_max(ssd, &maxlat, &best, curlat, NULL);
+            }
+        } else {
+            curlat = ssd_buffer_hit_lat(ssd);
+            wc_max(ssd, &maxlat, &best, curlat, NULL);
+        }
 
         ssd->buffer_full_destages += buffer_full;
         ssd_note_gc_stall(ssd, passes);

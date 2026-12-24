@@ -643,6 +643,10 @@ uint64_t ssd_oneshot_seal_range(struct ssd *ssd, uint64_t start_lpn,
 uint64_t ssd_oneshot_seal_all(struct ssd *ssd, uint64_t stime);
 uint64_t ssd_oneshot_seal_for_victim(struct ssd *ssd, int victim_line_id,
                                      uint64_t stime);
+void ssd_oneshot_drop_all(struct ssd *ssd);
+bool ssd_oneshot_power_loss(struct ssd *ssd);
+void ssd_fdp_note_pad_pages(struct ssd *ssd, struct line *line, uint64_t pads);
+void ssd_fdp_invalidate_page(struct ssd *ssd, struct ppa *ppa);
 void ssd_wp_skip_nonfree(struct ssd *ssd, struct line *line);
 bool ssd_host_out_of_lines(struct ssd *ssd);
 
@@ -830,12 +834,13 @@ void ssd_buffer_remove(struct ssd *ssd, struct buffer_entry *entry);
 struct buffer_entry *ssd_buffer_lookup(struct ssd *ssd, uint64_t lpn);
 void ssd_buffer_discard_range(struct ssd *ssd, uint64_t first, uint64_t last);
 uint64_t ssd_buffer_hit_lat(struct ssd *ssd);
+uint64_t ssd_buffer_dram_lat(struct ssd *ssd, uint64_t lpn, uint64_t stime);
 void ssd_read_check_wear(struct ssd *ssd, struct ppa *ppa, uint64_t stime);
 
 /* optional DRAM read cache (hw/femu/bbssd/ftl-cache.c) */
 bool rcache_init(struct ssd *ssd, uint32_t read_cache_mb,
                  uint32_t evict_policy);
-uint64_t rcache_touch(struct ssd *ssd, uint64_t lpn);
+uint64_t rcache_touch(struct ssd *ssd, uint64_t lpn, uint64_t stime);
 void rcache_reserve_write(struct ssd *ssd, uint64_t lpn);
 void rcache_invalidate(struct ssd *ssd, uint64_t lpn);
 void rcache_drop_all(struct ssd *ssd);

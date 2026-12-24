@@ -2958,6 +2958,84 @@ static void test_preempt_policies_and_bounds(void)
     nand_media_destroy(&m);
 }
 
+static void test_latch_din_and_confirm(void)
+{
+    NandMedia m;
+    NandMediaConfig cfg;
+    NandLoc l0 = { .ch = 0, .lun = 0, .pl = 0, .blk = 0, .pg = 0 };
+    NandLoc grp = {
+        .ch = 0, .lun = 0, .pl = 0, .blk = 0, .pg = 0,
+        .prog_npg = 3, .oneshot = 1, .latch_confirm = 1,
+    };
+    uint64_t t1, t2, t3, done;
+
+    /* 1. Staged channel: 3 latched data-ins + 1 confirm-only group tPROG */
+    bb_config(&cfg);
+    cfg.policy.channel_mode = NAND_CH_STAGED;
+    cfg.timing.cmd_addr_ns = 200;
+    cfg.timing.page_xfer_ns = 4000;
+    cfg.timing.status_ns = 150;
+    cfg.timing.oneshot_wr_ns = 60000;
+    nand_media_init(&m, &cfg);
+
+    t1 = nand_media_latch_din(&m, &l0, 0);
+    l0.pg = 1;
+    t2 = nand_media_latch_din(&m, &l0, 0);
+    l0.pg = 2;
+    t3 = nand_media_latch_din(&m, &l0, 0);
+    check("latch staged: comp 0 cmd+din", t1, 4200);
+    check("latch staged: comp 1 serializes on ch bus", t2, 8400);
+    check("latch staged: comp 2 serializes on ch bus", t3, 12600);
+    check("latch staged: LUN array stayed idle during latch", lun_avail[0], 0);
+    done = nand_media_op(&m, &grp, NAND_MEDIA_PROGRAM, t3).done_ns;
+    check("latch staged: confirm skips redundant data-in", done,
+          12600 + 60000);
+    nand_media_destroy(&m);
+
+    /* 2. Conventional ONFI with bus_guards */
+    bb_config(&cfg);
+    cfg.policy.channel_mode = NAND_CH_STAGED;
+    cfg.policy.onfi_order = true;
+    cfg.policy.bus_res_unbounded = true;
+    cfg.policy.bus_guards = true;
+    cfg.timing.wr_cmd_ns = 180;
+    cfg.timing.wr_post_ns = 90;
+    cfg.timing.page_xfer_ns = 3000;
+    cfg.timing.din_burst_ns = 100;
+    cfg.timing.status_ns = 200;
+    cfg.timing.tcs_ns = 20;
+    cfg.timing.oneshot_wr_ns = 50000;
+    reset_timelines();
+    nand_media_init(&m, &cfg);
+
+    l0.pg = 0;
+    t1 = nand_media_latch_din(&m, &l0, 0);
+    check("latch onfi: comp 0 cmd+din+burst on idle bus", t1,
+          180 + 3000 + 100);
+    done = nand_media_op(&m, &grp, NAND_MEDIA_PROGRAM, t1).done_ns;
+    check("latch onfi: confirm charges wr_post + tPROG + status only",
+          done, t1 + 90 + 50000 + 200);
+    nand_media_destroy(&m);
+
+    /* 3. ONFI SCA decoupled CA/DQ buses (SCT extends 40-30=10ns past DQ) */
+    cfg.policy.ca_separate = true;
+    cfg.timing.ca_turn_ns = 15;
+    cfg.timing.sca_packet_ns = 40;
+    cfg.timing.sca_tail_ns = 30;
+    cfg.timing.sca_tcdl_ns = 100;
+    cfg.timing.sca_tscd_min_ns = 25;
+    cfg.timing.sca_twpre2_ns = 10;
+    reset_timelines();
+    nand_media_init(&m, &cfg);
+
+    t1 = nand_media_latch_din(&m, &l0, 0);
+    check("latch sca: comp 0 transfers on DQ", t1 > 3000, 1);
+    done = nand_media_op(&m, &grp, NAND_MEDIA_PROGRAM, t1).done_ns;
+    check("latch sca: confirm waits 10ns SCT tail then wr_post+tPROG+status",
+          done, t1 + 10 + 90 + 50000 + 200);
+    nand_media_destroy(&m);
+}
+
 int main(void)
 {
     /*
@@ -2981,6 +3059,7 @@ int main(void)
     test_pe_suspend_asymmetric();
     test_pe_suspend_active_floor_and_deps();
     test_preempt_policies_and_bounds();
+    test_latch_din_and_confirm();
     test_pe_seal();
     test_pe_flush();
     test_gc_order();

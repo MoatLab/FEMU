@@ -22,7 +22,7 @@ Devices:
 
 ## `femu`: NVMe controller
 
-`-device femu` has 448 properties of its own and 6 QOM properties listed in [runtime-properties.md](runtime-properties.md).
+`-device femu` has 455 properties of its own and 6 QOM properties listed in [runtime-properties.md](runtime-properties.md).
 
 ### Mode, capacity and namespaces
 
@@ -244,9 +244,10 @@ Devices:
 | `read_prio` | `int32` | `0` | bbssd, CSD, KV: non-zero lets a read go ahead of the programs and erases queued on its LUN; it waits only for the one that runs. Plain channel model only (no bus phases or ONFI) |
 | `read_bypass_max` | `uint32` | `0` | bbssd, CSD, KV: with read_prio, maximum consecutive reads that may overtake queued programs or erases on a LUN before yielding to the head queued operation; 0 (default) allows any |
 | `nand_preempt_policy` | `str` | unset | bbssd, CSD, KV: pairwise preemption rule for pe_suspend and read_prio: legacy (default) lets any read suspend or bypass; host lets host reads suspend non-host P/E and bypass queued P/E while blocking non-host reads from preempting host P/E; sq-priority requires strict NVMe SQ priority > for active suspend and >= for queued bypass |
-| `prog_mode` | `str` | unset | bbssd, CSD: NAND wordline program discipline: page (default) programs one page per booking (or two-pass when prog_pass2_ns > 0); two-pass requires prog_pass2_ns > 0; oneshot-buffered assembles multi-bit wordline pages per frontier in controller SRAM before booking full-wordline data-in and one group program, sealing partial wordlines via allocator-aware padding on FUA, Flush, VWC disable, line close, GC victim durability, and idle deadlines |
-| `oneshot_prog_ns` | `uint64` | `0` | bbssd, CSD: with prog_mode=oneshot-buffered, explicit array program time in ns for a one-shot wordline group; 0 (default) uses pg_wr_lat or the cell table's full-sequence upper-page program latency |
-| `oneshot_flush_ms` | `uint32` | `0` | bbssd, CSD: with prog_mode=oneshot-buffered, quiet age in ms after which an open partial wordline is automatically sealed; 0 (default) leaves open wordlines until filled or explicitly flushed/closed |
+| `prog_mode` | `str` | unset | bbssd, CSD: NAND wordline program discipline: page (default) programs one page per booking (or two-pass when prog_pass2_ns > 0); two-pass requires prog_pass2_ns > 0; oneshot-buffered assembles multi-bit wordline pages per frontier in controller SRAM before booking full-wordline data-in and one group program; oneshot-latched books per-component bus data-in plus oneshot_latch_ns into bounded die page latches and confirms group tPROG when the wordline fills or seals; pSLC lines and FDP pSLC units resolve to 1 page per wordline |
+| `oneshot_prog_ns` | `uint64` | `0` | bbssd, CSD: with prog_mode=oneshot-buffered or oneshot-latched, explicit array program time in ns for a one-shot wordline group; 0 (default) uses pg_wr_lat or the cell table's full-sequence upper-page program latency |
+| `oneshot_latch_ns` | `uint64` | `0` | bbssd, CSD: with prog_mode=oneshot-latched, per-component internal die page-latch transfer overhead in ns after channel data-in (default 0) |
+| `oneshot_flush_ms` | `uint32` | `0` | bbssd, CSD: with prog_mode=oneshot-buffered or oneshot-latched, quiet age in ms after which an open partial wordline is automatically sealed; 0 (default) leaves open wordlines until filled or explicitly flushed/closed |
 | `prog_pass2_ns` | `int32` | `0` | bbssd, CSD: time in ns of the fine program pass of a wordline; the program time is the coarse pass. The fine pass runs on the die when prog_pass2_lag later wordlines of the block are programmed, or when the block fills; until then a read of the wordline comes from the controller buffer. 0 (default) is one pass |
 | `prog_pass2_lag` | `uint32` | `0` | bbssd, CSD: with prog_pass2_ns, the wordlines programmed after one before its fine pass, 1 to 16; 0 (default) means 1 |
 | `pass2_stage_pages` | `uint32` | `0` | bbssd, CSD: with prog_pass2_ns, maximum coarse-pass pages held in the staging buffer awaiting fine-pass completion before new programs stall; 0 (default) leaves staging unbounded |
@@ -421,6 +422,11 @@ Devices:
 | `pcie_prop_delay_ns` | `uint32` | `0` | Host link propagation delay in ns added to each Read, Write, Open-Channel vector transfer or Zone Append after its link transfer; 0 disables it |
 | `pcie_write_first` | `bool` | `on` | with the host link model: on (default) books a write's transfer before its media, as on a real drive; off charges it after the programs, the order before this option |
 | `dram_mbps` | `uint32` | `0` | Aggregate controller buffer bandwidth in MB/s (10^6 bytes/s) shared by both directions and all queues. Host data passes through the buffer twice. 0 (default) disables contention |
+| `dram_banks` | `uint32` | `0` | Optional bank-level controller DRAM contention model: power-of-two bank count from 1 to 64 interleaving consecutive dram_row_bytes rows across frontend staging, write buffer, read cache, and DFTL CMT lookups; 0 (default) disables bank-level row-buffer tracking |
+| `dram_row_bytes` | `uint32` | `4096` | With dram_banks > 0, open-page row-buffer size per controller DRAM bank in bytes, a power of two from 512 to 65536 (default 4096) |
+| `dram_trp_ns` | `uint32` | `15` | With dram_banks > 0, row precharge time tRP in ns charged on a per-bank open-row conflict (default 15) |
+| `dram_trcd_ns` | `uint32` | `15` | With dram_banks > 0, row activate-to-column delay tRCD in ns charged on a closed-row or row-conflict access (default 15) |
+| `dram_tcl_ns` | `uint32` | `15` | With dram_banks > 0, column CAS latency tCL in ns charged on every bank access including open-row hits (default 15) |
 | `fw_cpu_ns` | `uint64` | `0` | Controller firmware time in ns charged to each Read, Write and Zone Append, including Open-Channel vector reads and writes, serialized on a modelled core. 0 disables it |
 | `controller_iops_limit` | `uint32` | `0` | With rate_per_ns, aggregate Read/Write commands per second across namespace budgets. Zero disables the aggregate limit |
 | `controller_mbps_limit` | `uint32` | `0` | With rate_per_ns, aggregate Read/Write MB/s across namespace budgets. Zero disables the aggregate limit |
@@ -462,6 +468,7 @@ Devices:
 | `zns_wl_align` | `bool` | `off` | ZNS: pad partial write-cache flushes to the next flash_type wordline boundary on each programmed plane and account the padded bytes in query-femu padding-bytes (default off) |
 | `zns_async_reset` | `bool` | `off` | ZNS: complete Zone Reset after zns_reset_cmd_ns while the zone's block erases continue asynchronously on the NAND media timelines and gate subsequent writes to that zone (default off) |
 | `zns_reset_cmd_ns` | `uint64` | `0` | ZNS with zns_async_reset: controller command latency in ns charged to a Zone Reset CQE before background block erases finish (default 0) |
+| `zns_wear_level` | `bool` | `off` | ZNS: decouple logical zones from physical superblock units within each physical die-group using dual ready (lowest-wear) and erasing (earliest-ready) heaps so rewritten zones bind fresh ready blocks without waiting on background erases and level wear across blocks (default off) |
 | `zns_fzr_sec` | `uint32` | `0` | ZNS: seconds a zone may stay written but not finished before the controller sets Finish Zone Recommended and reports the zone as changed; 0 disables |
 | `zns_frl_sec` | `uint32` | `0` | ZNS: Finish Recommended Limit in seconds: after it, the controller finishes a zone with Finish Zone Recommended itself (a Zone Active Excursion); 0 means no excursion; needs zns_fzr_sec |
 | `zns_rzr_sec` | `uint32` | `0` | ZNS: seconds a zone may stay Full before the controller sets Reset Zone Recommended and reports the zone as changed; 0 disables |

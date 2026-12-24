@@ -10,6 +10,7 @@
 #include "ftl.h"
 #include "../nand/onfi.h"
 #include "ftl-internal.h"
+#include "ftl-tier.h"
 #include "ftl-qemu.h"
 
 /*
@@ -743,10 +744,17 @@ static inline uint8_t bb_cmd_prio(struct ssd *ssd, const struct nand_cmd *ncmd)
 
 static inline int ssd_oneshot_wl_pages(struct ssd *ssd, const struct ppa *ppa)
 {
+    struct line *line = get_line(ssd, (struct ppa *)ppa);
     int ct = ssd_ctrl(ssd) ? ssd_ctrl(ssd)->nand_cell_type : 0;
 
+    if (unlikely(ssd->tier) && ftl_tier_owns(ssd, line)) {
+        return 1;
+    }
+    if (unlikely(ssd->fdp_enabled) && line->my_ru && line->my_ru->slc) {
+        return 1;
+    }
     if (unlikely(ssd->mixed_nand)) {
-        ct = get_line(ssd, (struct ppa *)ppa)->cell;
+        ct = line->cell;
     }
     if (!ct) {
         ct = ssd->sp.cell_pages > 0 ? ssd->sp.cell_pages : 3;
@@ -773,20 +781,31 @@ static inline void ssd_pl_unlinear(const struct ssdparams *spp, uint32_t idx,
 bool ssd_oneshot_init(struct ssd *ssd)
 {
     struct ssdparams *spp = &ssd->sp;
-    uint64_t nfront, npls, bytes;
+    FemuCtrl *n = ssd_ctrl(ssd);
+    uint64_t nfront, max_lines, npls, bytes;
+    bool latched = spp->prog_mode == FEMU_PROG_ONESHOT_LATCH;
 
     ssd->cur_gc_src_line = -1;
     if (!spp->prog_oneshot) {
         return true;
     }
-    nfront = 8 + (ssd_ctrl(ssd) && ssd_ctrl(ssd)->streams ? 34 : 0);
-    if (nfront > (uint64_t)spp->tt_lines) {
-        nfront = MAX(spp->tt_lines, 1);
+    nfront = 8 + (n && n->streams ? 34 : 0);
+    max_lines = (uint64_t)MAX(spp->tt_lines, 1);
+    if (n && n->subsys && n->subsys->params.fdp.enabled) {
+        uint64_t nrg = MAX(n->subsys->endgrp.fdp.nrg, 1);
+        uint64_t nruh = MAX(n->subsys->params.fdp.nruh, 1);
+
+        nfront += 2ULL * nruh * nrg + 4;
+        max_lines *= nrg;
+    }
+    if (nfront > max_lines) {
+        nfront = max_lines;
     }
     npls = (uint64_t)spp->tt_pls;
     bytes = nfront * sizeof(FemuProgFrontier) +
             nfront * npls * sizeof(FemuProgSlot) +
-            nfront * sizeof(int16_t);
+            nfront * sizeof(int16_t) +
+            (latched ? npls * sizeof(uint64_t) : 0);
     ssd->prog_frontiers = ssd_try_alloc(ssd, nfront, sizeof(FemuProgFrontier),
                                         "one-shot frontiers");
     ssd->prog_slots_mem = ssd->prog_frontiers ?
@@ -795,9 +814,15 @@ bool ssd_oneshot_init(struct ssd *ssd)
     ssd->prog_free_fids = ssd->prog_slots_mem ?
         ssd_try_alloc(ssd, nfront, sizeof(int16_t),
                       "one-shot frontier ids") : NULL;
-    if (!ssd->prog_free_fids) {
+    if (latched && ssd->prog_free_fids) {
+        ssd->latch_reg_ready = ssd_try_alloc(ssd, npls, sizeof(uint64_t),
+                                             "one-shot latch registers");
+    }
+    if (!ssd->prog_free_fids || (latched && !ssd->latch_reg_ready)) {
         g_clear_pointer(&ssd->prog_frontiers, g_free);
         g_clear_pointer(&ssd->prog_slots_mem, g_free);
+        g_clear_pointer(&ssd->prog_free_fids, g_free);
+        g_clear_pointer(&ssd->latch_reg_ready, g_free);
         return false;
     }
     ssd_mem_hold(ssd, &ssd->mem_held.oneshot, FEMU_MEM_MEDIA, bytes);
@@ -806,6 +831,7 @@ bool ssd_oneshot_init(struct ssd *ssd)
     ssd->prog_open_slots = 0;
     ssd->prog_gen = 0;
     for (int f = 0; f < (int)nfront; f++) {
+        ssd->prog_frontiers[f].line = NULL;
         ssd->prog_frontiers[f].line_id = -1;
         ssd->prog_frontiers[f].open_slots = 0;
         ssd->prog_frontiers[f].touch_gen = 0;
@@ -821,9 +847,39 @@ void ssd_oneshot_free(struct ssd *ssd)
     g_clear_pointer(&ssd->prog_frontiers, g_free);
     g_clear_pointer(&ssd->prog_slots_mem, g_free);
     g_clear_pointer(&ssd->prog_free_fids, g_free);
+    g_clear_pointer(&ssd->latch_reg_ready, g_free);
     ssd->prog_nfrontiers = 0;
     ssd->prog_nfree_fids = 0;
     ssd->prog_open_slots = 0;
+}
+
+void ssd_oneshot_drop_all(struct ssd *ssd)
+{
+    if (!ssd->sp.prog_oneshot || !ssd->prog_frontiers) {
+        return;
+    }
+    for (int f = 0; f < ssd->prog_nfrontiers; f++) {
+        FemuProgFrontier *fr = &ssd->prog_frontiers[f];
+
+        if (fr->line) {
+            fr->line->prog_fid = -1;
+            fr->line = NULL;
+        }
+        fr->line_id = -1;
+        if (fr->open_slots) {
+            for (uint32_t i = 0; i < (uint32_t)ssd->sp.tt_pls; i++) {
+                fr->slots[i].present_mask = 0;
+            }
+            fr->open_slots = 0;
+        }
+        ssd->prog_free_fids[f] = (int16_t)(ssd->prog_nfrontiers - 1 - f);
+    }
+    ssd->prog_nfree_fids = ssd->prog_nfrontiers;
+    ssd->prog_open_slots = 0;
+    if (ssd->latch_reg_ready) {
+        memset(ssd->latch_reg_ready, 0,
+               (size_t)ssd->sp.tt_pls * sizeof(uint64_t));
+    }
 }
 
 bool ssd_oneshot_staged(struct ssd *ssd, const struct ppa *ppa)
@@ -862,6 +918,8 @@ static void ssd_oneshot_gc_fences(struct ssd *ssd, const FemuProgSlot *s,
         if (s->gc_src_line[c] >= 0) {
             struct ppa src = { .ppa = 0 };
 
+            src.g.ch = ch;
+            src.g.lun = lun;
             src.g.blk = s->gc_src_line[c];
             ssd_gc_fence(ssd, &src, &dst, done_ns);
         }
@@ -886,6 +944,7 @@ static NandLoc ssd_oneshot_build_loc(struct ssd *ssd, const FemuProgSlot *s,
     loc.prio = s->prio;
     loc.prog_npg = s->wl_slots;
     loc.oneshot = s->wl_slots > 1 ? 1 : 0;
+    loc.latch_confirm = ssd->sp.prog_mode == FEMU_PROG_ONESHOT_LATCH ? 1 : 0;
     loc.xfer_secs = nxfer * (uint32_t)ssd->sp.secs_per_pg;
     *nxfer_out = nxfer;
     return loc;
@@ -897,6 +956,7 @@ static uint64_t ssd_oneshot_commit_slot(struct ssd *ssd, int16_t fid,
 {
     FemuProgFrontier *fr = &ssd->prog_frontiers[fid];
     FemuProgSlot *s = &fr->slots[pl_idx];
+    struct ppa lp = { .ppa = 0 };
     struct line *line;
     uint32_t ch, lun, pl, nxfer = 0;
     uint64_t book_ns, done_ns;
@@ -907,7 +967,11 @@ static uint64_t ssd_oneshot_commit_slot(struct ssd *ssd, int16_t fid,
         return stime;
     }
     ssd_pl_unlinear(&ssd->sp, pl_idx, &ch, &lun, &pl);
-    line = &ssd->lm.lines[s->blk];
+    lp.g.ch = ch;
+    lp.g.lun = lun;
+    lp.g.pl = pl;
+    lp.g.blk = s->blk;
+    line = get_line(ssd, &lp);
     if (pad_missing) {
         uint64_t pads = 0;
 
@@ -935,6 +999,9 @@ static uint64_t ssd_oneshot_commit_slot(struct ssd *ssd, int16_t fid,
             ssd->oneshot_pad_pages += pads;
         }
         ssd->oneshot_seals++;
+        if (pads && ssd->fdp_enabled) {
+            ssd_fdp_note_pad_pages(ssd, line, pads);
+        }
     }
 
     book_ns = MAX(stime, s->ready_ns);
@@ -942,7 +1009,9 @@ static uint64_t ssd_oneshot_commit_slot(struct ssd *ssd, int16_t fid,
     ssd->media_ops[NAND_MEDIA_PROGRAM]++;
     qatomic_set(&ssd->media_plane_ops[NAND_MEDIA_PROGRAM],
                 qatomic_read(&ssd->media_plane_ops[NAND_MEDIA_PROGRAM]) + 1);
-    ssd->bus_write_pages += nxfer;
+    if (!loc.latch_confirm) {
+        ssd->bus_write_pages += nxfer;
+    }
     ssd->oneshot_groups++;
 
     if (unlikely(ssd->precon_fast)) {
@@ -954,6 +1023,10 @@ static uint64_t ssd_oneshot_commit_slot(struct ssd *ssd, int16_t fid,
         c = nand_media_op(&ssd->media, &loc, NAND_MEDIA_PROGRAM, book_ns);
     }
     done_ns = c.done_ns;
+    if (ssd->latch_reg_ready) {
+        ssd->latch_reg_ready[pl_idx] = MAX(ssd->latch_reg_ready[pl_idx],
+                                           done_ns);
+    }
     if (s->origin == NAND_ORIGIN_HOST) {
         ssd->last_prog_done = MAX(ssd->last_prog_done, (int64_t)done_ns);
     }
@@ -967,7 +1040,7 @@ static uint64_t ssd_oneshot_commit_slot(struct ssd *ssd, int16_t fid,
     if (ssd->prog_open_slots > 0) {
         ssd->prog_open_slots--;
     }
-    if (pad_missing) {
+    if (pad_missing && !ssd->fdp_enabled) {
         ssd_wp_skip_nonfree(ssd, line);
     }
     return done_ns;
@@ -992,15 +1065,15 @@ static int16_t ssd_oneshot_get_fid(struct ssd *ssd, struct line *line,
                 victim_f = f;
             }
         }
-        if (ssd->prog_frontiers[victim_f].line_id >= 0) {
-            ssd_oneshot_seal_line(
-                ssd, &ssd->lm.lines[ssd->prog_frontiers[victim_f].line_id],
-                stime);
+        if (ssd->prog_frontiers[victim_f].line) {
+            ssd_oneshot_seal_line(ssd, ssd->prog_frontiers[victim_f].line,
+                                  stime);
         }
     }
     ftl_assert(ssd->prog_nfree_fids > 0);
     fid = ssd->prog_free_fids[--ssd->prog_nfree_fids];
     line->prog_fid = fid;
+    ssd->prog_frontiers[fid].line = line;
     ssd->prog_frontiers[fid].line_id = line->id;
     ssd->prog_frontiers[fid].open_slots = 0;
     ssd->prog_frontiers[fid].touch_gen = ++ssd->prog_gen;
@@ -1022,6 +1095,7 @@ static bool ssd_oneshot_stage(struct ssd *ssd, const struct ppa *ppa,
     int16_t fid;
     uint32_t pl_idx, wl_start, blk_lim;
     uint8_t wl_slots, comp;
+    uint64_t comp_ready = stime;
     FemuProgFrontier *fr;
     FemuProgSlot *s;
 
@@ -1043,6 +1117,20 @@ static bool ssd_oneshot_stage(struct ssd *ssd, const struct ppa *ppa,
         (s->blk != (int32_t)ppa->g.blk || s->wl_start != wl_start)) {
         ssd_oneshot_commit_slot(ssd, fid, pl_idx, stime, true, NULL);
     }
+    if (ssd->sp.prog_mode == FEMU_PROG_ONESHOT_LATCH && ssd->latch_reg_ready) {
+        uint64_t t_in = MAX(stime, ssd->latch_reg_ready[pl_idx]);
+        NandLoc lloc = bb_decode_loc(ssd, (struct ppa *)ppa, t_in, true);
+        uint64_t din_end;
+
+        lloc.origin = origin;
+        lloc.prio = prio;
+        din_end = unlikely(ssd->precon_fast) ? t_in :
+                  nand_media_latch_din(&ssd->media, &lloc, t_in);
+        comp_ready = din_end + ssd->sp.oneshot_latch_ns;
+        ssd->latch_reg_ready[pl_idx] = MAX(ssd->latch_reg_ready[pl_idx],
+                                           comp_ready);
+        ssd->bus_write_pages++;
+    }
     if (!s->present_mask) {
         s->blk = ppa->g.blk;
         s->wl_start = wl_start;
@@ -1050,7 +1138,7 @@ static bool ssd_oneshot_stage(struct ssd *ssd, const struct ppa *ppa,
         s->origin = origin;
         s->prio = prio;
         s->open_ns = stime;
-        s->ready_ns = stime;
+        s->ready_ns = comp_ready;
         s->gen = ++ssd->prog_gen;
         for (int c = 0; c < NAND_MEDIA_MAX_PGTYPE; c++) {
             s->gc_src_line[c] = -1;
@@ -1058,7 +1146,7 @@ static bool ssd_oneshot_stage(struct ssd *ssd, const struct ppa *ppa,
         fr->open_slots++;
         ssd->prog_open_slots++;
     } else {
-        s->ready_ns = MAX(s->ready_ns, stime);
+        s->ready_ns = MAX(s->ready_ns, comp_ready);
         if (prio > s->prio) {
             s->prio = prio;
         }
@@ -1071,12 +1159,14 @@ static bool ssd_oneshot_stage(struct ssd *ssd, const struct ppa *ppa,
 
     if (s->present_mask == (uint8_t)((1u << wl_slots) - 1u)) {
         if (auto_commit) {
-            *done_out = ssd_oneshot_commit_slot(ssd, fid, pl_idx, stime,
+            *done_out = ssd_oneshot_commit_slot(ssd, fid, pl_idx, comp_ready,
                                                 false, cause);
+        } else {
+            *done_out = comp_ready;
         }
         return true;
     }
-    *done_out = stime;
+    *done_out = comp_ready;
     return true;
 }
 
@@ -1092,8 +1182,8 @@ uint64_t ssd_oneshot_seal_line(struct ssd *ssd, struct line *line,
     }
     fid = line->prog_fid;
     fr = &ssd->prog_frontiers[fid];
-    /* Detach prog_fid only after sealing slots; prevent re-entry via -2. */
     line->prog_fid = -1;
+    fr->line = NULL;
     fr->line_id = -1;
     for (uint32_t i = 0; fr->open_slots && i < (uint32_t)ssd->sp.tt_pls; i++) {
         if (fr->slots[i].present_mask) {
@@ -1239,6 +1329,146 @@ uint64_t ssd_oneshot_flush_idle(struct ssd *ssd, uint64_t now)
         ssd->buffer_bg_fence = MAX(ssd->buffer_bg_fence, max_done);
     }
     return max_done > now ? max_done - now : 0;
+}
+
+/*
+ * Unprotected power cut: unconfirmed components sitting in controller SRAM
+ * (oneshot-buffered) or volatile die page latches (oneshot-latched) never ran
+ * their wordline confirm + tPROG, so their mappings and logical LBAs are lost
+ * and the torn open wordlines are sealed past PG_FREE.
+ */
+bool ssd_oneshot_power_loss(struct ssd *ssd)
+{
+    FemuCtrl *n = ssd_ctrl(ssd);
+    uint32_t page_size = ssd_page_size(ssd);
+    bool lost = false;
+
+    if (!ssd->sp.prog_oneshot || !ssd->prog_frontiers ||
+        !ssd->prog_open_slots) {
+        return false;
+    }
+    for (int f = 0; f < ssd->prog_nfrontiers && ssd->prog_open_slots; f++) {
+        FemuProgFrontier *fr = &ssd->prog_frontiers[f];
+
+        if (!fr->open_slots) {
+            continue;
+        }
+        for (uint32_t i = 0; fr->open_slots && i < (uint32_t)ssd->sp.tt_pls;
+             i++) {
+            FemuProgSlot *s = &fr->slots[i];
+            struct ppa p = { .ppa = 0 };
+            struct line *line;
+            uint32_t ch, lun, pl;
+            uint64_t pads = 0;
+
+            if (!s->present_mask) {
+                continue;
+            }
+            ssd_pl_unlinear(&ssd->sp, i, &ch, &lun, &pl);
+            p.g.ch = ch;
+            p.g.lun = lun;
+            p.g.pl = pl;
+            p.g.blk = s->blk;
+            line = get_line(ssd, &p);
+
+            for (uint8_t comp = 0; comp < s->wl_slots; comp++) {
+                p.g.pg = s->wl_start + comp;
+                if (s->present_mask & (1u << comp)) {
+                    uint64_t lpn = get_rmap_ent(ssd, &p);
+
+                    if (lpn != INVALID_LPN && !rmap_is_tp(lpn) &&
+                        valid_lpn(ssd, lpn)) {
+                        struct ppa cur = get_maptbl_ent(ssd, lpn);
+
+                        if (cur.ppa == p.ppa) {
+                            NvmeNamespace *ns = ssd_lpn_ns(ssd, lpn);
+                            struct ppa unm = { .ppa = UNMAPPED_PPA };
+
+                            set_maptbl_ent(ssd, lpn, &unm);
+                            rcache_invalidate(ssd, lpn);
+                            if (ssd->fdp_written) {
+                                uint64_t per = page_size >> 9;
+                                uint64_t b0 = lpn * per;
+
+                                if (b0 < ssd->fdp_written_bits) {
+                                    bitmap_clear(ssd->fdp_written, b0,
+                                                 MIN(per,
+                                                     ssd->fdp_written_bits -
+                                                     b0));
+                                }
+                            }
+                            if (n && n->mbe && ns) {
+                                uint8_t idx = NVME_ID_NS_FLBAS_INDEX(
+                                    ns->id_ns.flbas);
+                                uint8_t shift = ns->id_ns.lbaf[idx].lbads;
+                                uint64_t off = lpn * page_size -
+                                               ssd_ns_byte_base(ssd, ns);
+                                uint64_t slba = off >> shift;
+                                uint32_t lbas = page_size >> shift;
+                                uint8_t *base =
+                                    (uint8_t *)n->mbe->logical_space +
+                                    ns->backend_offset;
+
+                                backend_lock_range(n->mbe,
+                                                   ns->backend_offset + off,
+                                                   page_size);
+                                backend_mark_dirty(n->mbe,
+                                                   ns->backend_offset + off,
+                                                   page_size);
+                                memset(base + off, 0, page_size);
+                                bitmap_clear(ns->util, slba, lbas);
+                                femu_lsi_clear(ns, slba, lbas);
+                                if (ns->sdc) {
+                                    bitmap_clear(ns->sdc, slba, lbas);
+                                }
+                                backend_unlock_range(n->mbe,
+                                                     ns->backend_offset + off,
+                                                     page_size);
+                            }
+                        }
+                    }
+                    set_rmap_ent(ssd, INVALID_LPN, &p);
+                    if (get_pg(ssd, &p)->status == PG_VALID) {
+                        if (ssd->fdp_enabled) {
+                            ssd_fdp_invalidate_page(ssd, &p);
+                        } else {
+                            mark_page_invalid(ssd, &p);
+                        }
+                    }
+                    ssd->oneshot_cut_lost++;
+                    lost = true;
+                } else if (get_pg(ssd, &p)->status == PG_FREE) {
+                    get_pg(ssd, &p)->status = PG_INVALID;
+                    get_blk(ssd, &p)->ipc++;
+                    get_blk(ssd, &p)->wp++;
+                    line->ipc++;
+                    pads++;
+                }
+            }
+            if (pads) {
+                ssd->pd_pad_pages += pads;
+                ssd->oneshot_pad_pages += pads;
+                if (ssd->fdp_enabled) {
+                    ssd_fdp_note_pad_pages(ssd, line, pads);
+                }
+            }
+            s->present_mask = 0;
+            if (fr->open_slots > 0) {
+                fr->open_slots--;
+            }
+            if (ssd->prog_open_slots > 0) {
+                ssd->prog_open_slots--;
+            }
+            if (!ssd->fdp_enabled) {
+                ssd_wp_skip_nonfree(ssd, line);
+            }
+        }
+    }
+    if (ssd->latch_reg_ready) {
+        memset(ssd->latch_reg_ready, 0,
+               (size_t)ssd->sp.tt_pls * sizeof(uint64_t));
+    }
+    return lost;
 }
 
 static uint64_t ssd_advance_one(struct ssd *ssd, struct ppa *ppa,
@@ -1637,7 +1867,9 @@ uint64_t ssd_advance_status_multiplane(struct ssd *ssd, struct ppa *ppas,
                     glocs[nready] = ssd_oneshot_build_loc(
                         ssd, s, ppas[i].g.ch, ppas[i].g.lun, ppas[i].g.pl,
                         book_ns, &nxfer);
-                    ssd->bus_write_pages += nxfer;
+                    if (!glocs[nready].latch_confirm) {
+                        ssd->bus_write_pages += nxfer;
+                    }
                     ssd->oneshot_groups++;
                     nready++;
                 }
@@ -1671,6 +1903,10 @@ uint64_t ssd_advance_status_multiplane(struct ssd *ssd, struct ppa *ppas,
                 uint32_t ch, lun_id, pl;
 
                 ssd_pl_unlinear(&ssd->sp, ready_pls[i], &ch, &lun_id, &pl);
+                if (ssd->latch_reg_ready) {
+                    ssd->latch_reg_ready[ready_pls[i]] =
+                        MAX(ssd->latch_reg_ready[ready_pls[i]], done_ns);
+                }
                 if (s->origin == NAND_ORIGIN_HOST) {
                     ssd->last_prog_done = MAX(ssd->last_prog_done,
                                               (int64_t)done_ns);

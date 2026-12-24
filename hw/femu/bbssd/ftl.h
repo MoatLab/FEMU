@@ -25,6 +25,7 @@ typedef struct Error Error;
 #include "qemu/thread.h"
 #endif
 #include "../inc/femu-model.h"
+#include "../inc/femu-dram.h"
 #include "../inc/pqueue.h"
 #include "../femu-mem.h"
 #include "../nand/nand.h"
@@ -285,6 +286,7 @@ struct ssdparams {
     uint8_t prog_mode;        /* FEMU_PROG_* */
     bool prog_oneshot;        /* prog_mode >= FEMU_PROG_ONESHOT_BUF */
     uint64_t oneshot_prog_ns;
+    uint64_t oneshot_latch_ns;
     uint32_t oneshot_flush_ms;
     int prog_pass2_ns;        /* fine program pass of a wordline; 0 = off */
     uint32_t prog_pass2_lag;  /* wordlines between coarse and fine, 1 or more */
@@ -540,6 +542,7 @@ typedef struct FemuProgSlot {
 } FemuProgSlot;
 
 typedef struct FemuProgFrontier {
+    struct line *line;
     int32_t      line_id;
     uint32_t     open_slots;
     uint64_t     touch_gen;
@@ -1126,6 +1129,7 @@ struct ssd {
     FemuProgFrontier *prog_frontiers;
     FemuProgSlot     *prog_slots_mem;
     int16_t          *prog_free_fids;
+    uint64_t         *latch_reg_ready;
     int               prog_nfrontiers;
     int               prog_nfree_fids;
     uint64_t          prog_open_slots;
@@ -1136,6 +1140,10 @@ struct ssd {
     uint64_t          oneshot_seals;
     uint64_t          oneshot_pad_pages;
     uint64_t          oneshot_staged_reads;
+    uint64_t          oneshot_cut_lost;
+    /* Optional controller DRAM bank-level contention callback (WS-5) */
+    uint64_t        (*dram_access)(void *opaque, uint64_t addr,
+                                   uint64_t bytes, uint64_t stime);
     /*
      * Namespaces that share this FTL (shared_ftl, or FDP): the first LPN of
      * each slice, in namespace order, and its write counters. A page counts

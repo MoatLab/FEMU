@@ -128,15 +128,30 @@ uint64_t cmt_touch(struct ssd *ssd, uint64_t lpn, uint64_t stime, bool is_write)
     struct ssdparams *spp = &ssd->sp;
     uint64_t tp_id = lpn / ssd->cmt.lpn_per_tp;
     int32_t slot = cmt_lookup(ssd, tp_id);
+    uint64_t t = (stime || unlikely(ssd->dram_access != NULL)) ?
+                 (stime ? stime : ssd_now(ssd)) : 0;
+    uint64_t dram_lat = 0;
     uint64_t lat = 0;
 
+    if (unlikely(ssd->dram_access != NULL)) {
+        uint64_t done = ssd->dram_access(ssd->ctrl_opaque,
+                                         FEMU_DRAM_TAG_CMT | (tp_id * 64ULL),
+                                         64, t);
+
+        if (done > t) {
+            dram_lat = done - t;
+            t = done;
+        }
+    }
     if (slot >= 0) {
         cmt_hit(ssd, slot, is_write);
-        return 0;
+        return dram_lat;
     }
 
     /* miss: model the translation-page access */
-    uint64_t t = stime ? stime : ssd_now(ssd);
+    if (!t) {
+        t = stime ? stime : ssd_now(ssd);
+    }
     ssd->cmt.misses++;
     uint32_t victim = cmt_clock_evict(ssd);
 
@@ -164,7 +179,7 @@ uint64_t cmt_touch(struct ssd *ssd, uint64_t lpn, uint64_t stime, bool is_write)
     tppa.g.lun = home % spp->luns_per_ch;
     struct nand_cmd trd = {.type = MAP_IO, .cmd = NAND_READ,
                            .stime = t + wb_lat};
-    lat = wb_lat + ssd_advance_status(ssd, &tppa, &trd);
+    lat = dram_lat + wb_lat + ssd_advance_status(ssd, &tppa, &trd);
 
     cmt_install(ssd, victim, tp_id, is_write, 0);
     return lat;
@@ -220,6 +235,12 @@ uint64_t cmt_access(struct ssd *ssd, uint64_t lpn, uint64_t stime,
      * the HMB went off, mark what changed under it before reading any TP.
      */
     tp_hmb_reconcile(ssd);
+    if (unlikely(ssd->dram_access != NULL)) {
+        uint64_t t = stime ? stime : ssd_now(ssd);
+
+        stime = ssd->dram_access(ssd->ctrl_opaque,
+                                 FEMU_DRAM_TAG_CMT | (tp * 64ULL), 64, t);
+    }
     slot = cmt_lookup(ssd, tp);
     if (slot >= 0) {
         cmt_hit(ssd, slot, is_write);

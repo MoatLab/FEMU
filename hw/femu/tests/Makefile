@@ -34,7 +34,7 @@ HAVE_GLIB := $(shell $(PKG_CONFIG) --exists glib-2.0 && echo 1)
 UNIT_TESTS = test-femu-nand-media test-femu-hybrid-oracle test-femu-cxl-spte \
              test-femu-cxl-cca-ring test-femu-kv-model test-femu-onfi-timing \
              test-femu-kv-lsm test-femu-kv-pack test-femu-gc-fw \
-             test-femu-fsched test-femu-causal-dag
+             test-femu-fsched test-femu-causal-dag test-femu-dram-bank
 ifeq ($(HAVE_GLIB),1)
 UNIT_TESTS += test-femu-cxl-cache test-femu-pqueue test-femu-cpl-queue \
               test-femu-ftl-index test-femu-opal test-femu-hpke \
@@ -84,6 +84,9 @@ test-femu-causal-dag: unit/test-causal-dag.c ../femu-causal.c \
                       ../inc/femu-model.h
 	$(CC) $(CFLAGS_TEST) $(INCLUDES) -o $@ unit/test-causal-dag.c \
 	    ../femu-causal.c
+
+test-femu-dram-bank: unit/test-dram-bank.c ../inc/femu-dram.h
+	$(CC) $(CFLAGS_TEST) $(INCLUDES) -o $@ unit/test-dram-bank.c
 
 test-femu-hybrid-oracle: unit/test-hybrid-oracle.c unit/hybrid-oracle.h
 	$(CC) $(CFLAGS_TEST) $(INCLUDES) -o $@ $<
@@ -223,7 +226,8 @@ clean:
 	      test-femu-rber-math test-femu-precon-math \
 	      test-femu-nand-profile test-femu-ext-ops \
 	      test-femu-checkpoint-chunks test-femu-zns-ftl-math \
-	      test-femu-causal-dag test-femu-ftl-engine femu-model \
+	      test-femu-causal-dag test-femu-dram-bank \
+	      test-femu-ftl-engine femu-model \
 	      nand-media.o onfi.o aes.o
 
 .PHONY: check check-docs check-tools clean

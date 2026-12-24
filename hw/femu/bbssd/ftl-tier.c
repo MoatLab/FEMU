@@ -801,7 +801,9 @@ static bool ftl_tier_fold_page(struct ssd *ssd, struct ppa *src, uint64_t now,
         ssd_gc_test_hold(ssd);
         wr.stime = ssd_gc_fw_slot_after(ssd, ready);
     }
+    ssd->cur_gc_src_line = src->g.blk;
     lat = ssd_advance_status(ssd, &dst, &wr);
+    ssd->cur_gc_src_line = -1;
     if (ssd->sp.fw_gc_page_ns) {
         ssd_gc_fw_take(ssd, wr.stime);
         ssd_gc_fw_check(ssd, ready, wr.stime, wr.at, wr.at + lat);
@@ -958,6 +960,13 @@ static uint64_t ftl_tier_fold_n(struct ssd *ssd, struct line *victim,
      * The line is still closed, so the erase takes pSLC timing. It starts
      * after the latest program, so each moved page is durable first.
      */
+    if (unlikely(spp->prog_oneshot && ssd->prog_open_slots)) {
+        uint64_t seal_base = fence;
+        uint64_t os_lat = ssd_oneshot_seal_for_victim(ssd, victim->id,
+                                                      seal_base);
+
+        fence = MAX(fence, seal_base + os_lat);
+    }
     start = fence;
     done = fence;
     ssd_gc_erase_check(ssd, victim, start);

@@ -944,17 +944,24 @@ static const FemuPropDesc femu_ctrl_descs[] = {
       "programs one page per booking (or two-pass when prog_pass2_ns > 0); "
       "two-pass requires prog_pass2_ns > 0; oneshot-buffered assembles "
       "multi-bit wordline pages per frontier in controller SRAM before "
-      "booking full-wordline data-in and one group program, sealing partial "
-      "wordlines via allocator-aware padding on FUA, Flush, VWC disable, "
-      "line close, GC victim durability, and idle deadlines" },
+      "booking full-wordline data-in and one group program; oneshot-latched "
+      "books per-component bus data-in plus oneshot_latch_ns into bounded "
+      "die page latches and confirms group tPROG when the wordline fills or "
+      "seals; pSLC lines and FDP pSLC units resolve to 1 page per wordline" },
     { "oneshot_prog_ns",
-      "bbssd, CSD: with prog_mode=oneshot-buffered, explicit array program "
-      "time in ns for a one-shot wordline group; 0 (default) uses pg_wr_lat "
-      "or the cell table's full-sequence upper-page program latency" },
+      "bbssd, CSD: with prog_mode=oneshot-buffered or oneshot-latched, "
+      "explicit array program time in ns for a one-shot wordline group; "
+      "0 (default) uses pg_wr_lat or the cell table's full-sequence "
+      "upper-page program latency" },
+    { "oneshot_latch_ns",
+      "bbssd, CSD: with prog_mode=oneshot-latched, per-component internal "
+      "die page-latch transfer overhead in ns after channel data-in "
+      "(default 0)" },
     { "oneshot_flush_ms",
-      "bbssd, CSD: with prog_mode=oneshot-buffered, quiet age in ms after "
-      "which an open partial wordline is automatically sealed; 0 (default) "
-      "leaves open wordlines until filled or explicitly flushed/closed" },
+      "bbssd, CSD: with prog_mode=oneshot-buffered or oneshot-latched, "
+      "quiet age in ms after which an open partial wordline is automatically "
+      "sealed; 0 (default) leaves open wordlines until filled or explicitly "
+      "flushed/closed" },
     { "prog_pass2_ns",
       "bbssd, CSD: time in ns of the fine program pass of a wordline; the "
       "program time is the coarse pass. The fine pass runs on the die when "
@@ -1543,6 +1550,23 @@ static const FemuPropDesc femu_ctrl_descs[] = {
       "Aggregate controller buffer bandwidth in MB/s (10^6 bytes/s) "
       "shared by both directions and all queues. Host data passes through "
       "the buffer twice. 0 (default) disables contention" },
+    { "dram_banks",
+      "Optional bank-level controller DRAM contention model: power-of-two "
+      "bank count from 1 to 64 interleaving consecutive dram_row_bytes rows "
+      "across frontend staging, write buffer, read cache, and DFTL CMT "
+      "lookups; 0 (default) disables bank-level row-buffer tracking" },
+    { "dram_row_bytes",
+      "With dram_banks > 0, open-page row-buffer size per controller DRAM "
+      "bank in bytes, a power of two from 512 to 65536 (default 4096)" },
+    { "dram_trp_ns",
+      "With dram_banks > 0, row precharge time tRP in ns charged on a "
+      "per-bank open-row conflict (default 15)" },
+    { "dram_trcd_ns",
+      "With dram_banks > 0, row activate-to-column delay tRCD in ns charged "
+      "on a closed-row or row-conflict access (default 15)" },
+    { "dram_tcl_ns",
+      "With dram_banks > 0, column CAS latency tCL in ns charged on every "
+      "bank access including open-row hits (default 15)" },
     { "pcie_fabric_mbps",
       "Shared uplink MB/s after enabling pcie_fabric. Nonzero adds a "
       "separate private endpoint stage at pcie_bandwidth_mbps" },
@@ -1694,6 +1718,12 @@ static const FemuPropDesc femu_ctrl_descs[] = {
     { "zns_reset_cmd_ns",
       "ZNS with zns_async_reset: controller command latency in ns charged "
       "to a Zone Reset CQE before background block erases finish (default 0)" },
+    { "zns_wear_level",
+      "ZNS: decouple logical zones from physical superblock units within "
+      "each physical die-group using dual ready (lowest-wear) and erasing "
+      "(earliest-ready) heaps so rewritten zones bind fresh ready blocks "
+      "without waiting on background erases and level wear across blocks "
+      "(default off)" },
     { "zns_fzr_sec",
       "ZNS: seconds a zone may stay written but not finished before the "
       "controller sets Finish Zone Recommended and reports the zone as "

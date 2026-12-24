@@ -211,7 +211,7 @@ void rcache_reserve_write(struct ssd *ssd, uint64_t lpn)
  * read). On a miss, insert the LPN (evicting via the selected policy if full) and
  * return 0 so the caller pays the NAND read. No-op (returns 0) when disabled.
  */
-uint64_t rcache_touch(struct ssd *ssd, uint64_t lpn)
+uint64_t rcache_touch(struct ssd *ssd, uint64_t lpn, uint64_t stime)
 {
     if (!ssd->rcache.capacity) {
         return 0;
@@ -241,6 +241,17 @@ uint64_t rcache_touch(struct ssd *ssd, uint64_t lpn)
             v->ref = true;
         }
         ssd->rcache.hits++;
+        if (unlikely(ssd->dram_access != NULL)) {
+            uint64_t t = stime ? stime : ssd_now(ssd);
+            uint64_t done = ssd->dram_access(
+                ssd->ctrl_opaque,
+                FEMU_DRAM_TAG_RCACHE | (lpn * ssd->sp.pg_bytes),
+                ssd->sp.pg_bytes, t);
+            uint64_t lat = (done > t ? done - t : 0) +
+                           (uint64_t)ssd->sp.dram_hit_ns;
+
+            return lat > 0 ? lat : 1;
+        }
         return ssd->rcache.hit_lat;
     }
 

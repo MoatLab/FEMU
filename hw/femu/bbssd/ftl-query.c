@@ -345,6 +345,7 @@ void ssd_query_collect(struct ssd *ssd, FemuQueryNs *q)
     }
     q->pad_pages = ssd->pd_pad_pages;
     q->bus_pages = ssd->bus_write_pages;
+    q->oneshot_cut_lost = ssd->oneshot_cut_lost;
     q->parity_on = ssd_parity_on(&ssd->sp);
     q->parity_pages = ssd->parity_pages;
     q->degraded_reads = ssd->degraded_reads;

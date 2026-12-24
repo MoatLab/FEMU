@@ -48,6 +48,7 @@ femu_unit_tests = {
                                        '../femu-checkpoint.c'),
   'test-femu-zns-ftl-math': files('unit/test-zns-ftl-math.c'),
   'test-femu-causal-dag': files('unit/test-causal-dag.c', '../femu-causal.c'),
+  'test-femu-dram-bank': files('unit/test-dram-bank.c'),
   'test-femu-ftl-engine': files('unit/test-ftl-engine.c',
                                 '../nand/nand-media.c', '../lib/pqueue.c',
                                 '../femu-causal.c', '../bbssd/ftl-engine.c',

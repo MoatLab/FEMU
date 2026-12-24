@@ -9817,6 +9817,10 @@ static void femu_register_nodes(void)
                  femu_test_zns_async_reset_and_wl, NULL);
     qos_add_test("oneshot-and-preempt", "femu",
                  femu_test_oneshot_and_preempt, NULL);
+    qos_add_test("oneshot-tier-fdp-cut-dram", "femu",
+                 femu_test_oneshot_tier_fdp_cut_dram, NULL);
+    qos_add_test("zns-gen-and-wear-pool", "femu",
+                 femu_test_zns_gen_and_wear_pool, NULL);
 }
 
 libqos_init(femu_register_nodes);

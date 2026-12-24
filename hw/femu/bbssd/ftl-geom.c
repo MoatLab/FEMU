@@ -977,10 +977,13 @@ void ssd_init_params(struct ssdparams *spp, FemuCtrl *n)
             spp->prog_mode = FEMU_PROG_TWO_PASS;
         } else if (!strcmp(n->bb_params.prog_mode, "oneshot-buffered")) {
             spp->prog_mode = FEMU_PROG_ONESHOT_BUF;
+        } else if (!strcmp(n->bb_params.prog_mode, "oneshot-latched")) {
+            spp->prog_mode = FEMU_PROG_ONESHOT_LATCH;
         }
     }
     spp->prog_oneshot = spp->prog_mode >= FEMU_PROG_ONESHOT_BUF;
     spp->oneshot_prog_ns = n->bb_params.oneshot_prog_ns;
+    spp->oneshot_latch_ns = n->bb_params.oneshot_latch_ns;
     spp->oneshot_flush_ms = n->bb_params.oneshot_flush_ms;
     spp->prog_pass2_ns = n->bb_params.prog_pass2_ns;
     spp->prog_pass2_lag = MAX(n->bb_params.prog_pass2_lag, 1);

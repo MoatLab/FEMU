@@ -26,6 +26,7 @@
 #include "inc/pqueue.h"
 #include "inc/cpl-queue.h"
 #include "inc/femu-model.h"
+#include "inc/femu-dram.h"
 #include "nand/nand.h"
 #include "femu-ext-ops.h"
 #include "femu-migrate.h"
@@ -2908,8 +2909,9 @@ typedef struct BbCtrlParams {
     int read_prio;    /* reads go ahead of queued programs/erases; 0 = off */
     uint32_t read_bypass_max; /* consecutive queued bypass cap; 0 = inf */
     char *nand_preempt_policy; /* legacy | host | sq-priority */
-    char *prog_mode;          /* page | two-pass | oneshot-buffered */
+    char *prog_mode;          /* page | two-pass | oneshot-* */
     uint64_t oneshot_prog_ns; /* one-shot group array tPROG (ns); 0 = table */
+    uint64_t oneshot_latch_ns; /* per-component latch transfer overhead (ns) */
     uint32_t oneshot_flush_ms; /* idle wordline seal deadline (ms); 0 = off */
     int prog_pass2_ns;        /* fine program pass of a wordline; 0 = off */
     int die_parity;           /* a parity program per full die stripe */
@@ -3011,6 +3013,7 @@ typedef struct ZNSCtrlParams {
     bool zns_wl_align;           /* pad partial write-cache flushes to WL */
     bool zns_async_reset;        /* complete Zone Reset asynchronously */
     uint64_t zns_reset_cmd_ns;   /* command latency of async Zone Reset */
+    bool zns_wear_level;         /* per-group dual-heap dynamic block pool */
 } ZNSCtrlParams;
 
 typedef struct CsdCtrlParams {
@@ -4009,6 +4012,12 @@ typedef struct FemuCtrl {
     pthread_spinlock_t fw_cpu_lock;
     /* Shared controller buffer port, independent of host DRAM speed. */
     uint32_t        dram_mbps;
+    uint32_t        dram_banks;
+    uint32_t        dram_row_bytes;
+    uint32_t        dram_trp_ns;
+    uint32_t        dram_trcd_ns;
+    uint32_t        dram_tcl_ns;
+    FemuDramModel   dram_model;
     uint64_t        dram_next_avail_time;
     pthread_spinlock_t dram_lock;
     /* inline encryption engine (crypto_mbps): one, shared by all queues */
@@ -5321,6 +5330,8 @@ uint64_t bb_ftl_read_ranges(FemuCtrl *n, NvmeRequest *req);
 
 /* per-namespace FTL entry points, dispatched by the controller's FTL thread */
 uint64_t bb_ftl_process_req(FemuCtrl *n, NvmeNamespace *ns, NvmeRequest *req);
+uint64_t femu_ctrl_dram_access(FemuCtrl *n, uint64_t addr, uint64_t bytes,
+                               uint64_t stime);
 bool femu_precon_check(FemuCtrl *n, Error **errp);
 bool femu_precon_run(FemuCtrl *n, Error **errp);
 void zns_refresh_service(FemuCtrl *n);

@@ -328,6 +328,280 @@ static inline bool mapped_ppa(struct ppa *ppa)
     return !(ppa->ppa == UNMAPPED_PPA);
 }
 
+static inline bool zns_ready_less(ZnsPhysUnit a, ZnsPhysUnit b)
+{
+    if (a.wear != b.wear) {
+        return a.wear < b.wear;
+    }
+    return a.blk_id < b.blk_id;
+}
+
+static inline bool zns_erasing_less(ZnsPhysUnit a, ZnsPhysUnit b)
+{
+    if (a.ready_ns != b.ready_ns) {
+        return a.ready_ns < b.ready_ns;
+    }
+    if (a.wear != b.wear) {
+        return a.wear < b.wear;
+    }
+    return a.blk_id < b.blk_id;
+}
+
+static void zns_ready_push(ZnsWearGroup *wg, ZnsPhysUnit u)
+{
+    uint32_t i;
+
+    ftl_assert(wg->ready_len < wg->cap);
+    i = wg->ready_len++;
+    while (i > 0) {
+        uint32_t p = (i - 1) / 2;
+
+        if (!zns_ready_less(u, wg->ready[p])) {
+            break;
+        }
+        wg->ready[i] = wg->ready[p];
+        i = p;
+    }
+    wg->ready[i] = u;
+}
+
+static ZnsPhysUnit zns_ready_pop(ZnsWearGroup *wg)
+{
+    ZnsPhysUnit top, last;
+    uint32_t i = 0, n;
+
+    ftl_assert(wg->ready_len > 0);
+    top = wg->ready[0];
+    n = --wg->ready_len;
+    if (!n) {
+        return top;
+    }
+    last = wg->ready[n];
+    for (;;) {
+        uint32_t l = 2 * i + 1;
+        uint32_t m = i;
+
+        if (l < n && zns_ready_less(wg->ready[l], last)) {
+            m = l;
+        }
+        if (l + 1 < n &&
+            zns_ready_less(wg->ready[l + 1],
+                           m == i ? last : wg->ready[m])) {
+            m = l + 1;
+        }
+        if (m == i) {
+            break;
+        }
+        wg->ready[i] = wg->ready[m];
+        i = m;
+    }
+    wg->ready[i] = last;
+    return top;
+}
+
+static void zns_erasing_push(ZnsWearGroup *wg, ZnsPhysUnit u)
+{
+    uint32_t i;
+
+    ftl_assert(wg->erasing_len < wg->cap);
+    i = wg->erasing_len++;
+    while (i > 0) {
+        uint32_t p = (i - 1) / 2;
+
+        if (!zns_erasing_less(u, wg->erasing[p])) {
+            break;
+        }
+        wg->erasing[i] = wg->erasing[p];
+        i = p;
+    }
+    wg->erasing[i] = u;
+}
+
+static ZnsPhysUnit zns_erasing_pop(ZnsWearGroup *wg)
+{
+    ZnsPhysUnit top, last;
+    uint32_t i = 0, n;
+
+    ftl_assert(wg->erasing_len > 0);
+    top = wg->erasing[0];
+    n = --wg->erasing_len;
+    if (!n) {
+        return top;
+    }
+    last = wg->erasing[n];
+    for (;;) {
+        uint32_t l = 2 * i + 1;
+        uint32_t m = i;
+
+        if (l < n && zns_erasing_less(wg->erasing[l], last)) {
+            m = l;
+        }
+        if (l + 1 < n &&
+            zns_erasing_less(wg->erasing[l + 1],
+                             m == i ? last : wg->erasing[m])) {
+            m = l + 1;
+        }
+        if (m == i) {
+            break;
+        }
+        wg->erasing[i] = wg->erasing[m];
+        i = m;
+    }
+    wg->erasing[i] = last;
+    return top;
+}
+
+static void zns_group_span(struct zns_ssd *zns, uint32_t g,
+                           uint32_t *ch_lo, uint32_t *lun_lo)
+{
+    uint64_t ch_groups = zns->num_ch / zns->chnls_per_zone;
+
+    *ch_lo = (uint32_t)((g % ch_groups) * zns->chnls_per_zone);
+    *lun_lo = (uint32_t)((g / ch_groups) * zns->luns_per_zone);
+}
+
+static uint32_t zns_unit_max_wear(struct zns_ssd *zns, uint32_t g,
+                                  uint32_t blk_id)
+{
+    uint32_t ch_lo, lun_lo, wear = 0;
+
+    zns_group_span(zns, g, &ch_lo, &lun_lo);
+    for (uint32_t ch = ch_lo; ch < ch_lo + zns->chnls_per_zone; ch++) {
+        for (uint32_t lun = lun_lo; lun < lun_lo + zns->luns_per_zone; lun++) {
+            for (uint32_t pl = 0; pl < zns->num_plane; pl++) {
+                uint32_t e = zns->ch[ch].fc[lun].plane[pl].blk[blk_id].
+                             erase_cnt;
+
+                if (e > wear) {
+                    wear = e;
+                }
+            }
+        }
+    }
+    return wear;
+}
+
+static bool zns_unit_any_written(struct zns_ssd *zns, uint32_t g,
+                                 uint32_t blk_id)
+{
+    uint32_t ch_lo, lun_lo;
+
+    zns_group_span(zns, g, &ch_lo, &lun_lo);
+    for (uint32_t ch = ch_lo; ch < ch_lo + zns->chnls_per_zone; ch++) {
+        for (uint32_t lun = lun_lo; lun < lun_lo + zns->luns_per_zone; lun++) {
+            for (uint32_t pl = 0; pl < zns->num_plane; pl++) {
+                if (zns->ch[ch].fc[lun].plane[pl].blk[blk_id].page_wp > 0) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+static void zns_unit_configure(struct zns_ssd *zns, uint32_t g,
+                               uint32_t blk_id, int nand_type)
+{
+    uint32_t ch_lo, lun_lo;
+
+    zns_group_span(zns, g, &ch_lo, &lun_lo);
+    for (uint32_t ch = ch_lo; ch < ch_lo + zns->chnls_per_zone; ch++) {
+        for (uint32_t lun = lun_lo; lun < lun_lo + zns->luns_per_zone; lun++) {
+            for (uint32_t pl = 0; pl < zns->num_plane; pl++) {
+                struct zns_blk *b =
+                    &zns->ch[ch].fc[lun].plane[pl].blk[blk_id];
+
+                b->nand_type = nand_type;
+                b->reads = 0;
+                b->programmed_ns = 0;
+                b->page_wp = 0;
+            }
+        }
+    }
+}
+
+void zns_ftl_rebuild_wear_pools(struct zns_ssd *zns, uint32_t num_zones)
+{
+    g_autofree uint8_t *used = NULL;
+    uint32_t G, nb;
+
+    if (!zns->wear_level || !zns->wear_groups || !zns->bound_blk) {
+        return;
+    }
+    G = zns->num_wear_groups;
+    nb = (uint32_t)zns->num_blk;
+    used = g_new0(uint8_t, (size_t)G * nb);
+    for (uint32_t z = 0; z < num_zones; z++) {
+        int32_t b = zns->bound_blk[z];
+
+        if (b >= 0 && (uint32_t)b < nb) {
+            used[(size_t)(z % G) * nb + (uint32_t)b] = 1;
+        }
+    }
+    for (uint32_t g = 0; g < G; g++) {
+        ZnsWearGroup *wg = &zns->wear_groups[g];
+
+        wg->ready_len = 0;
+        wg->erasing_len = 0;
+        for (uint32_t b = 0; b < nb; b++) {
+            if (!used[(size_t)g * nb + b]) {
+                ZnsPhysUnit u = {
+                    .ready_ns = 0,
+                    .wear = zns_unit_max_wear(zns, g, b),
+                    .blk_id = b,
+                };
+
+                zns_ready_push(wg, u);
+            }
+        }
+    }
+}
+
+bool zns_ftl_check_wear_pools(struct zns_ssd *zns, uint32_t num_zones)
+{
+    g_autofree uint8_t *seen = NULL;
+    uint32_t G, nb;
+
+    if (!zns->wear_level || !zns->wear_groups || !zns->bound_blk) {
+        return true;
+    }
+    G = zns->num_wear_groups;
+    nb = (uint32_t)zns->num_blk;
+    seen = g_new0(uint8_t, (size_t)G * nb);
+    for (uint32_t z = 0; z < num_zones; z++) {
+        int32_t b = zns->bound_blk[z];
+
+        if (b >= 0) {
+            if ((uint32_t)b >= nb) {
+                return false;
+            }
+            seen[(size_t)(z % G) * nb + (uint32_t)b]++;
+        }
+    }
+    for (uint32_t g = 0; g < G; g++) {
+        const ZnsWearGroup *wg = &zns->wear_groups[g];
+
+        for (uint32_t i = 0; i < wg->ready_len; i++) {
+            if (wg->ready[i].blk_id >= nb) {
+                return false;
+            }
+            seen[(size_t)g * nb + wg->ready[i].blk_id]++;
+        }
+        for (uint32_t i = 0; i < wg->erasing_len; i++) {
+            if (wg->erasing[i].blk_id >= nb) {
+                return false;
+            }
+            seen[(size_t)g * nb + wg->erasing[i].blk_id]++;
+        }
+    }
+    for (size_t k = 0; k < (size_t)G * nb; k++) {
+        if (seen[k] != 1) {
+            return false;
+        }
+    }
+    return true;
+}
+
 /*
  * The dies a zone owns: cpz channels from *ch_lo and lpz LUNs from *lun_lo,
  * all at block index *blk. The zones that share a block index sit on
@@ -340,6 +614,9 @@ static void zns_zone_span(struct zns_ssd *zns, uint32_t zone_idx,
     zns_math_zone_span(zone_idx, zns->num_ch, zns->num_lun,
                        zns->chnls_per_zone, zns->luns_per_zone,
                        ch_lo, lun_lo, blk);
+    if (zns->wear_level && zns->bound_blk && zns->bound_blk[zone_idx] >= 0) {
+        *blk = (uint32_t)zns->bound_blk[zone_idx];
+    }
 }
 
 /*
@@ -351,8 +628,50 @@ static int zns_zone_width(struct zns_ssd *zns, uint32_t zone_idx)
 {
     uint32_t ch, lun, blk;
 
+    if (zns->zone_density) {
+        return zns->zone_density[zone_idx];
+    }
     zns_zone_span(zns, zone_idx, &ch, &lun, &blk);
     return zns->ch[ch].fc[lun].plane[0].blk[blk].nand_type;
+}
+
+static bool zns_ensure_zone_bound(struct zns_ssd *zns, uint32_t zone_idx,
+                                  uint64_t stime)
+{
+    uint32_t g;
+    ZnsWearGroup *wg;
+    ZnsPhysUnit u;
+
+    if (!zns->wear_level || !zns->bound_blk || !zns->wear_groups ||
+        zns->bound_blk[zone_idx] >= 0) {
+        return true;
+    }
+    g = zone_idx % zns->num_wear_groups;
+    wg = &zns->wear_groups[g];
+    while (wg->erasing_len > 0 && wg->erasing[0].ready_ns <= stime) {
+        ZnsPhysUnit done = zns_erasing_pop(wg);
+
+        done.ready_ns = 0;
+        zns_ready_push(wg, done);
+    }
+    if (wg->ready_len > 0) {
+        u = zns_ready_pop(wg);
+        if (zns->erase_ready_ns) {
+            zns->erase_ready_ns[zone_idx] = 0;
+        }
+    } else if (wg->erasing_len > 0) {
+        u = zns_erasing_pop(wg);
+        if (zns->erase_ready_ns) {
+            zns->erase_ready_ns[zone_idx] = u.ready_ns;
+        }
+    } else {
+        ftl_err("ZNS wear pool exhausted for zone %u group %u\n",
+                zone_idx, g);
+        return false;
+    }
+    zns->bound_blk[zone_idx] = (int32_t)u.blk_id;
+    zns_unit_configure(zns, g, u.blk_id, zns_zone_width(zns, zone_idx));
+    return true;
 }
 
 /*
@@ -371,20 +690,24 @@ static uint64_t zns_blk_pages(struct zns_ssd *zns, struct zns_blk *blk)
 uint64_t zns_ftl_set_slc(struct zns_ssd *zns, uint32_t zone_idx)
 {
     uint32_t ch_lo, lun_lo, blk;
-    uint64_t pages = 0;
 
-    zns_zone_span(zns, zone_idx, &ch_lo, &lun_lo, &blk);
-    for (uint64_t ch = ch_lo; ch < ch_lo + zns->chnls_per_zone; ch++) {
-        for (uint64_t lun = lun_lo; lun < lun_lo + zns->luns_per_zone; lun++) {
-            for (uint64_t pl = 0; pl < zns->num_plane; pl++) {
-                struct zns_blk *b = &zns->ch[ch].fc[lun].plane[pl].blk[blk];
-
-                b->nand_type = SLC;
-                pages += zns_blk_pages(zns, b);
+    if (zns->zone_density) {
+        zns->zone_density[zone_idx] = SLC;
+    }
+    if (!zns->wear_level || (zns->bound_blk && zns->bound_blk[zone_idx] >= 0)) {
+        zns_zone_span(zns, zone_idx, &ch_lo, &lun_lo, &blk);
+        for (uint64_t ch = ch_lo; ch < ch_lo + zns->chnls_per_zone; ch++) {
+            for (uint64_t lun = lun_lo; lun < lun_lo + zns->luns_per_zone;
+                 lun++) {
+                for (uint64_t pl = 0; pl < zns->num_plane; pl++) {
+                    zns->ch[ch].fc[lun].plane[pl].blk[blk].nand_type = SLC;
+                }
             }
         }
     }
-    return pages * ZNS_PAGE_SIZE;
+    return zns_math_zone_bytes(zns->num_page, zns->flash_type, SLC,
+                               zns->num_plane, zns->chnls_per_zone,
+                               zns->luns_per_zone, ZNS_PAGE_SIZE);
 }
 
 /* the zone's blocks run in SLC mode; set at init, so no lock is needed */
@@ -414,6 +737,9 @@ static void zns_zone_die(struct zns_ssd *zns, uint32_t zone_idx,
     zns_math_zone_die(zone_idx, slot, zns->num_ch, zns->num_lun,
                       zns->chnls_per_zone, zns->luns_per_zone,
                       zns->zone_order_lun, ch, lun, blk);
+    if (zns->wear_level && zns->bound_blk && zns->bound_blk[zone_idx] >= 0) {
+        *blk = (uint32_t)zns->bound_blk[zone_idx];
+    }
 }
 
 /*
@@ -455,6 +781,12 @@ static int zns_get_wcidx(struct zns_ssd *zns, uint64_t sblk)
 
     for (i = 0; i < zns->cache.num_wc; i++) {
         if (zns->cache.write_cache[i].sblk == sblk) {
+            if (zns->ftl_gen &&
+                zns->cache.write_cache[i].gen != zns->ftl_gen[sblk]) {
+                zns->cache.write_cache[i].used = 0;
+                zns->cache.write_cache[i].sblk = INVALID_SBLK;
+                return -1;
+            }
             return i;
         }
     }
@@ -581,11 +913,6 @@ uint64_t zns_zone_reset(struct zns_ssd *zns, uint32_t zone_idx,
     uint64_t sublat, maxlat = 0;
     uint64_t total_blocks_erased = 0;
 
-    /* erase the blocks the zone owns: see zns_reset_block_state() */
-    zns_zone_span(zns, zone_idx, &ch_lo, &lun_lo, &blk_idx);
-    ch_hi = ch_lo + zns->chnls_per_zone;
-    lun_hi = lun_lo + zns->luns_per_zone;
-
     ftl_debug("=== Zone Reset Started for Zone %u ===\n", zone_idx);
 
     /* Step 1: Invalidate write cache (instant) */
@@ -593,6 +920,101 @@ uint64_t zns_zone_reset(struct zns_ssd *zns, uint32_t zone_idx,
 
     /* Step 2: Invalidate L2P mappings (instant) */
     zns_invalidate_zone_mappings(zns, zone_idx, zone_size_lbas, lbasz);
+
+    if (zns->wear_level && zns->bound_blk && zns->wear_groups) {
+        int32_t bound = zns->bound_blk[zone_idx];
+        uint32_t g = zone_idx % zns->num_wear_groups;
+        ZnsWearGroup *wg = &zns->wear_groups[g];
+        uint64_t base_t = stime ? stime :
+                          (zns->ctrl ? (uint64_t)femu_dev_now(zns->ctrl) : 0);
+        uint32_t wear;
+
+        if (zns->plane_base) {
+            zns->plane_base[zone_idx] =
+                (zns->plane_base[zone_idx] + 1) % zns->num_plane;
+        }
+        if (zns->zone_wp_slot) {
+            zns->zone_wp_slot[zone_idx] = 0;
+        }
+        if (zns->zone_wp_plane) {
+            zns->zone_wp_plane[zone_idx] = 0;
+        }
+        if (zns->erase_ready_ns) {
+            zns->erase_ready_ns[zone_idx] = 0;
+        }
+        if (bound < 0) {
+            return 0;
+        }
+        blk_idx = (uint32_t)bound;
+        zns->bound_blk[zone_idx] = -1;
+        if (zns->timing.reset_by_fill &&
+            !zns_unit_any_written(zns, g, blk_idx)) {
+            wear = zns_unit_max_wear(zns, g, blk_idx);
+            zns_unit_configure(zns, g, blk_idx, zns->flash_type);
+            zns_ready_push(wg, (ZnsPhysUnit) {
+                .ready_ns = 0,
+                .wear = wear,
+                .blk_id = blk_idx,
+            });
+            return 0;
+        }
+        zns_group_span(zns, g, &ch_lo, &lun_lo);
+        ch_hi = ch_lo + zns->chnls_per_zone;
+        lun_hi = lun_lo + zns->luns_per_zone;
+
+        erase_cmd.type = USER_IO;
+        erase_cmd.cmd = NAND_ERASE;
+        erase_cmd.stime = base_t;
+        for (ch = ch_lo; ch < ch_hi; ch++) {
+            for (lun = lun_lo; lun < lun_hi; lun++) {
+                if (zns->timing.lun_contention) {
+                    sublat = zns_erase_lun(zns, ch, lun, blk_idx, base_t,
+                                           &total_blocks_erased);
+                    maxlat = MAX(maxlat, sublat);
+                    continue;
+                }
+                for (pl = 0; pl < zns->num_plane; pl++) {
+                    ppa.ppa = 0;
+                    ppa.g.ch = ch;
+                    ppa.g.fc = lun;
+                    ppa.g.pl = pl;
+                    ppa.g.blk = blk_idx;
+                    if (zns_reset_skips(zns, &ppa)) {
+                        continue;
+                    }
+                    sublat = zns_advance_status(zns, &ppa, &erase_cmd);
+                    maxlat = MAX(maxlat, sublat);
+                    get_blk(zns, &ppa)->erase_cnt++;
+                    total_blocks_erased++;
+                }
+            }
+        }
+        qatomic_add(&zns->total_erases, total_blocks_erased);
+        if (zns_zone_width(zns, zone_idx) != zns->flash_type) {
+            qatomic_add(&zns->slc_erases, total_blocks_erased);
+        }
+        wear = zns_unit_max_wear(zns, g, blk_idx);
+        zns_unit_configure(zns, g, blk_idx, zns->flash_type);
+        if (maxlat > 0) {
+            zns_erasing_push(wg, (ZnsPhysUnit) {
+                .ready_ns = base_t + maxlat,
+                .wear = wear,
+                .blk_id = blk_idx,
+            });
+        } else {
+            zns_ready_push(wg, (ZnsPhysUnit) {
+                .ready_ns = 0,
+                .wear = wear,
+                .blk_id = blk_idx,
+            });
+        }
+        return maxlat;
+    }
+
+    /* erase the blocks the zone owns: see zns_reset_block_state() */
+    zns_zone_span(zns, zone_idx, &ch_lo, &lun_lo, &blk_idx);
+    ch_hi = ch_lo + zns->chnls_per_zone;
+    lun_hi = lun_lo + zns->luns_per_zone;
 
     /*
      * Step 3: Simulate physical erase across all channels/LUNs/planes
@@ -700,16 +1122,36 @@ static uint64_t zns_read(NvmeNamespace *ns, NvmeRequest *req)
 static uint64_t zns_wc_flush(struct zns_ssd* zns, int wcidx, int type,uint64_t stime)
 {
     struct zns_write_cache *wc = &zns->cache.write_cache[wcidx];
-    uint32_t zone_idx = wc->sblk;
+    uint32_t zone_idx;
     const int spp = ZNS_PAGE_SIZE / LOGICAL_PAGE_SIZE;
     uint64_t dies = zns->chnls_per_zone * zns->luns_per_zone;
     uint64_t stall = 0;
     int i,j,p,subpage;
     struct ppa ppa;
     uint64_t lpn;
-    int flash_type = zns_zone_width(zns, zone_idx);
+    int flash_type;
     uint64_t sublat = 0, maxlat = 0;
     bool prog;
+    int start_pl;
+    uint64_t ready_ns;
+    uint64_t wait_ns;
+    bool wl_align;
+
+    if (wc->sblk == INVALID_SBLK || !wc->used) {
+        wc->used = 0;
+        return 0;
+    }
+    zone_idx = (uint32_t)wc->sblk;
+    if (zns->ftl_gen && wc->gen != zns->ftl_gen[zone_idx]) {
+        wc->used = 0;
+        wc->sblk = INVALID_SBLK;
+        return 0;
+    }
+    if (!zns_ensure_zone_bound(zns, zone_idx, stime)) {
+        wc->used = 0;
+        return 0;
+    }
+    flash_type = zns_zone_width(zns, zone_idx);
 
     /*
      * Resume at the plane where this zone's previous flush stopped: a
@@ -718,12 +1160,12 @@ static uint64_t zns_wc_flush(struct zns_ssd* zns, int wcidx, int type,uint64_t s
      * plane-0 blocks, which then overrun num_page while the other planes'
      * blocks stay empty.
      */
-    int start_pl = zns->zone_wp_plane ? zns->zone_wp_plane[zone_idx] : 0;
-    uint64_t ready_ns = (zns->erase_ready_ns &&
-                         zns->erase_ready_ns[zone_idx] > stime) ?
-                        zns->erase_ready_ns[zone_idx] : stime;
-    uint64_t wait_ns = ready_ns - stime;
-    bool wl_align = zns->ctrl && zns->ctrl->zns_params.zns_wl_align;
+    start_pl = zns->zone_wp_plane ? zns->zone_wp_plane[zone_idx] : 0;
+    ready_ns = (zns->erase_ready_ns &&
+                zns->erase_ready_ns[zone_idx] > stime) ?
+               zns->erase_ready_ns[zone_idx] : stime;
+    wait_ns = ready_ns - stime;
+    wl_align = zns->ctrl && zns->ctrl->zns_params.zns_wl_align;
 
     i = 0;
     while (i < wc->used) {
@@ -842,6 +1284,19 @@ static uint64_t zns_wc_flush(struct zns_ssd* zns, int wcidx, int type,uint64_t s
     return maxlat;
 }
 
+void zns_ftl_flush_all_caches(struct zns_ssd *zns, uint64_t stime)
+{
+    if (!zns || !zns->cache.write_cache) {
+        return;
+    }
+    for (int i = 0; i < zns->cache.num_wc; i++) {
+        if (zns->cache.write_cache[i].used &&
+            zns->cache.write_cache[i].sblk != INVALID_SBLK) {
+            zns_wc_flush(zns, i, USER_IO, stime);
+        }
+    }
+}
+
 /*
  * Program what the write cache of a zone finished in this generation still
  * holds, from @stime but not before the finish, and keep the latest end of
@@ -902,6 +1357,10 @@ static void zns_late_add(struct zns_ssd *zns, uint32_t zone, uint64_t ns)
     g_array_append_val(zns->ftl_late, ev);
 }
 
+static uint64_t zns_zone_reset_gen(NvmeNamespace *ns, struct zns_ssd *zns,
+                                   uint32_t zone_idx, uint32_t gen,
+                                   uint64_t stime);
+
 static uint64_t zns_write(struct zns_ssd *zns, NvmeRequest *req)
 {
     uint64_t lba = req->slba;
@@ -915,9 +1374,30 @@ static uint64_t zns_write(struct zns_ssd *zns, NvmeRequest *req)
     NvmeNamespace *ns = req->ns;
     uint64_t req_zone = ns->zone_size_log2 > 0 ?
         req->slba >> ns->zone_size_log2 : req->slba / ns->zone_size;
-    int wcidx = zns_get_wcidx(zns, req_zone);
+    int wcidx;
     int32_t d;
 
+    /*
+     * Pre-mutation generation gate: drop writes from a superseded reset
+     * epoch before they can allocate, evict, or append to any write cache.
+     * If a write from a newer generation arrives before its deferred reset
+     * (e.g. across poller rings or after a deleted SQ dropped the reset),
+     * catch up the zone's FTL generation first so old state is cleared once.
+     */
+    d = (int32_t)(req->zone_gen - zns->ftl_gen[req_zone]);
+    if (d < 0) {
+        return 0;
+    }
+    if (d > 0) {
+        uint64_t rlat = zns_zone_reset_gen(ns, zns, (uint32_t)req_zone,
+                                           req->zone_gen, req->stime);
+
+        if (!ns->ctrl->zns_params.zns_async_reset) {
+            maxlat = MAX(maxlat, rlat);
+        }
+    }
+
+    wcidx = zns_get_wcidx(zns, req_zone);
     if(wcidx==-1)
     {
         /* take an empty cache; failing that, evict the fullest one */
@@ -934,8 +1414,12 @@ static uint64_t zns_write(struct zns_ssd *zns, NvmeRequest *req)
                 wcidx = i;
             }
         }
-        if(t_used) maxlat = zns_wc_flush(zns,wcidx,USER_IO,req->stime);
+        if (t_used) {
+            maxlat = MAX(maxlat,
+                         zns_wc_flush(zns, wcidx, USER_IO, req->stime));
+        }
         zns->cache.write_cache[wcidx].sblk = req_zone;
+        zns->cache.write_cache[wcidx].gen = zns->ftl_gen[req_zone];
         /* the slot keeps its native size; this zone's stripe sets the flush */
         zns->cache.write_cache[wcidx].cap = zns_zone_wc_cap(zns, req_zone);
     }
@@ -1025,9 +1509,17 @@ static uint64_t zns_zone_reset_gen(NvmeNamespace *ns, struct zns_ssd *zns,
 {
     uint64_t lat;
 
+    if ((int32_t)(gen - zns->ftl_gen[zone_idx]) <= 0) {
+        uint64_t end = zns->last_reset_end ? zns->last_reset_end[zone_idx] : 0;
+
+        return end > stime ? end - stime : 0;
+    }
     lat = zns_zone_reset(zns, zone_idx, ns->zone_size, zns->lbasz, stime);
+    if (zns->last_reset_end) {
+        zns->last_reset_end[zone_idx] = stime + lat;
+    }
     if (zns->erase_ready_ns) {
-        zns->erase_ready_ns[zone_idx] = stime + lat;
+        zns->erase_ready_ns[zone_idx] = zns->wear_level ? 0 : stime + lat;
     }
     zns->ftl_gen[zone_idx] = gen;
     zns->ftl_wait_new = true;
@@ -1112,7 +1604,13 @@ static void zns_refresh_zone(struct zns_ssd *zns,
     uint64_t start, erased = 0;
     uint32_t zone = ev->zone;
 
+    if (ev->gen != zns->ftl_gen[zone]) {
+        return;
+    }
     zns_finish_flush(zns, zone, ev->ns);
+    if (zns->wear_level && zns->bound_blk && zns->bound_blk[zone] < 0) {
+        return;
+    }
     start = MAX(ev->ns, zns->fin_done[zone]);
     zns_zone_span(zns, zone, &ch_lo, &lun_lo, &blk);
     for (uint32_t ch = ch_lo; ch < ch_lo + zns->chnls_per_zone; ch++) {

@@ -96,6 +96,8 @@ typedef struct NandLoc {
     uint8_t  prog_npg;
     /* Non-zero when programming a full-sequence one-shot wordline group */
     uint8_t  oneshot;
+    /* Non-zero when data-in was already latched via nand_media_latch_din() */
+    uint8_t  latch_confirm;
     /*
      * Sectors the data phase moves, when the controller transfers part of a
      * page (OC 1.2); 0 = the whole page. Needs cfg.secs_per_page.
@@ -643,6 +645,13 @@ NandOpCompletion nand_media_read_seq(NandMedia *m, const NandLoc *locs, int n,
 
 /* the extra correction time a read of @loc takes; 0 when the model is off */
 uint64_t nand_media_read_ecc_ns(NandMedia *m, const NandLoc *loc);
+
+/*
+ * Book one page of command + data-in transfer on @loc->ch into a die page
+ * latch without booking array tPROG; returns when the bus transfer finishes.
+ */
+uint64_t nand_media_latch_din(NandMedia *m, const NandLoc *loc,
+                              uint64_t stime);
 
 /*
  * The bus phase lengths an op is charged, after the fallbacks: a command

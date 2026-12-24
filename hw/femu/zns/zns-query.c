@@ -51,6 +51,33 @@ bool zns_query_collect(NvmeNamespace *ns, FemuQueryZoned *q)
     q->num_zones = ns->num_zones;
     q->padding_bytes = qatomic_read(&ns->zns->padding_bytes);
     q->page_overruns = qatomic_read(&ns->zns->page_overruns);
+    q->total_erases = qatomic_read(&ns->zns->total_erases);
+    q->wear_level = ns->zns->wear_level;
+    if (ns->zns->wear_level) {
+        uint32_t lo = UINT32_MAX;
+        uint32_t hi = 0;
+
+        for (uint64_t ch = 0; ch < ns->zns->num_ch; ch++) {
+            for (uint64_t lun = 0; lun < ns->zns->num_lun; lun++) {
+                for (uint64_t pl = 0; pl < ns->zns->num_plane; pl++) {
+                    for (uint64_t b = 0; b < ns->zns->num_blk; b++) {
+                        uint32_t e = ns->zns->ch[ch].fc[lun].plane[pl].
+                                     blk[b].erase_cnt;
+
+                        if (e < lo) {
+                            lo = e;
+                        }
+                        if (e > hi) {
+                            hi = e;
+                        }
+                    }
+                }
+            }
+        }
+        q->erase_min = lo == UINT32_MAX ? 0 : lo;
+        q->erase_max = hi;
+        q->wear_pools_ok = zns_ftl_check_wear_pools(ns->zns, ns->num_zones);
+    }
     q->counts[FEMU_ZONE_STATE_EMPTY] = st[NVME_ZONE_STATE_EMPTY];
     q->counts[FEMU_ZONE_STATE_IMPLICITLY_OPEN] =
         st[NVME_ZONE_STATE_IMPLICITLY_OPEN];

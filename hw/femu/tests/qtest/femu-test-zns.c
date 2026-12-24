@@ -5006,3 +5006,209 @@ void femu_test_zns_async_reset_and_wl(void *obj, void *data,
     g_free(pdev);
     qtest_pc_shutdown(qs);
 }
+
+/*
+ * Phase 3 WS-3b/c: generation-gated ZNS media pipeline, per-group dual-heap
+ * dynamic physical block pool (zns_wear_level), instant ready-block binding
+ * across async Zone Reset, unwritten detach conservation, and FEMUZNS2
+ * persist_file physical wear/binding save-reload parity.
+ */
+void femu_test_zns_gen_and_wear_pool(void *obj, void *data,
+                                     QGuestAllocator *alloc)
+{
+    g_autofree char *dir = g_dir_make_tmp("femu-zns-wl-XXXXXX", NULL);
+    g_autofree char *path = g_build_filename(dir, "zns.img", NULL);
+    g_autofree char *lock = g_strconcat(path, ".lock", NULL);
+    uint64_t saved_erases = 0;
+    uint32_t saved_min = 0, saved_max = 0;
+
+    for (int run = 1; run <= 2; run++) {
+        QOSState *qs = qtest_pc_boot(
+            "-machine pc -nodefaults "
+            "-device femu,id=zw,addr=5,femu_mode=3,devsz_mb=12,secsz=512,"
+            "zns_num_ch=2,zns_num_lun=1,zns_num_plane=1,zns_num_blk=4,"
+            "zns_chnls_per_zone=1,zns_luns_per_zone=1,zns_flash_type=3,"
+            "zns_slc_zones=1,zns_num_wc=2,zns_reset_by_fill=1,"
+            "zns_blk_er_lat=60000000,zns_async_reset=on,"
+            "zns_reset_cmd_ns=1000,zns_wear_level=on,persist_file=%s",
+            path);
+        QTestState *qts = qs->qts;
+        QPCIDevice *pdev = qpci_device_find(qs->pcibus, QPCI_DEVFN(5, 0));
+        FemuCtrlState c = { 0 };
+        uint64_t wbuf = guest_alloc(&qs->alloc, 4 * 4096);
+        uint64_t rbuf = guest_alloc(&qs->alloc, 4 * 4096);
+        uint8_t report[512] = { 0 };
+        uint64_t zslba[6] = { 0 };
+        QDict *rsp, *ns;
+        QList *zones;
+
+        if (run == 1) {
+            rsp = qtest_qmp(qts, "{'execute':'device_add','arguments':{"
+                            "'driver':'femu','id':'zbad','addr':'7',"
+                            "'devsz_mb':12,'femu_mode':1,"
+                            "'zns_wear_level':true}}");
+            g_assert_true(qdict_haskey(rsp, "error"));
+            g_assert_nonnull(strstr(qdict_get_str(
+                                        qdict_get_qdict(rsp, "error"), "desc"),
+                                    "ZNS namespace"));
+            qobject_unref(rsp);
+        }
+
+        femu_enable(&c, pdev, &qs->alloc);
+        femu_create_io_queues(&c);
+        femu_zone_report(&c, wbuf, report);
+        g_assert_cmpuint(ldq_le_p(report), ==, 8);
+        zslba[0] = ldq_le_p(report + 64 + 16);
+        zslba[1] = ldq_le_p(report + 128 + 16);
+        g_assert_cmpuint(zslba[1], >, zslba[0]);
+        for (int z = 2; z < 6; z++) {
+            zslba[z] = (uint64_t)z * (zslba[1] - zslba[0]);
+        }
+
+        if (run == 1) {
+            /*
+             * 1. Empty unbound Zone 0 still reports slc=true via immutable
+             *    zone_density, and explicit Open + Reset of unwritten Zone 2
+             *    performs 0 erases and leaks 0 blocks.
+             */
+            rsp = qtest_qmp(qts, "{'execute':'query-femu','arguments':{"
+                            "'path':'/machine/peripheral/zw',"
+                            "'kind':'zones','limit':6}}");
+            ns = qobject_to(QDict, qlist_peek(qdict_get_qlist(
+                                qdict_get_qdict(rsp, "return"),
+                                "namespaces")));
+            g_assert_true(qdict_get_bool(ns, "wear-pools-consistent"));
+            zones = qdict_get_qlist(ns, "zones");
+            g_assert_true(qdict_get_bool(
+                              qobject_to(QDict, qlist_peek(zones)), "slc"));
+            qobject_unref(rsp);
+
+            g_assert_cmpint(femu_zone_action(&c, zslba[2],
+                                             FEMU_ZONE_ACTION_OPEN),
+                            ==, NVME_SUCCESS);
+            g_assert_cmpint(femu_zone_action(&c, zslba[2],
+                                             FEMU_ZONE_ACTION_RESET),
+                            ==, NVME_SUCCESS);
+            ns = femu_query_ns(qts, "'path':'/machine/peripheral/zw'", &rsp);
+            g_assert_cmpuint(qdict_get_int(ns, "total-erases"), ==, 0);
+            g_assert_true(qdict_get_bool(ns, "wear-pools-consistent"));
+            qobject_unref(rsp);
+
+            /*
+             * 2. Hot-spot Zone 0 (group 0, SLC) and Zone 1 (group 1, TLC)
+             *    for 8 cycles. Each group has 4 physical blocks and 3 zones,
+             *    so after an async Reset (60 ms erase), an immediate rewrite
+             *    binds a spare ready block from ready_heap in < 30 ms (0
+             *    erase wait!) and spreads 8 erases evenly (2 per block).
+             */
+            for (int cyc = 0; cyc < 8; cyc++) {
+                gint64 t0 = g_get_monotonic_time();
+                gint64 elapsed_us;
+
+                qtest_memset(qts, wbuf, 0x30 + cyc, 4096);
+                g_assert_cmphex(FEMU_SC(femu_rw(&c, NVME_CMD_WRITE,
+                                                zslba[0], wbuf)),
+                                ==, NVME_SUCCESS);
+                qtest_memset(qts, wbuf, 0x60 + cyc, 4096);
+                g_assert_cmphex(FEMU_SC(femu_rw(&c, NVME_CMD_WRITE,
+                                                zslba[1], wbuf)),
+                                ==, NVME_SUCCESS);
+                if (cyc == 1) {
+                    /*
+                     * First cycle after async reset: SRAM-buffered writes must
+                     * complete immediately without stalling on the 60 ms die
+                     * erase in the background.
+                     */
+                    elapsed_us = g_get_monotonic_time() - t0;
+                    g_assert_cmpint(elapsed_us, <, 35000);
+                }
+                /* Finish both so their write caches flush to bound blocks. */
+                g_assert_cmpint(femu_zone_action(&c, zslba[0],
+                                                 FEMU_ZONE_ACTION_FINISH),
+                                ==, NVME_SUCCESS);
+                g_assert_cmpint(femu_zone_action(&c, zslba[1],
+                                                 FEMU_ZONE_ACTION_FINISH),
+                                ==, NVME_SUCCESS);
+                qtest_memset(qts, rbuf, 0, 4096);
+                g_assert_cmphex(FEMU_SC(femu_rw(&c, NVME_CMD_READ,
+                                                zslba[0], rbuf)),
+                                ==, NVME_SUCCESS);
+                g_assert_cmpuint(qtest_readb(qts, rbuf), ==, 0x30 + cyc);
+                qtest_memset(qts, rbuf, 0, 4096);
+                g_assert_cmphex(FEMU_SC(femu_rw(&c, NVME_CMD_READ,
+                                                zslba[1], rbuf)),
+                                ==, NVME_SUCCESS);
+                g_assert_cmpuint(qtest_readb(qts, rbuf), ==, 0x60 + cyc);
+
+                g_assert_cmpint(femu_zone_action(&c, zslba[0],
+                                                 FEMU_ZONE_ACTION_RESET),
+                                ==, NVME_SUCCESS);
+                g_assert_cmpint(femu_zone_action(&c, zslba[1],
+                                                 FEMU_ZONE_ACTION_RESET),
+                                ==, NVME_SUCCESS);
+            }
+
+            /* Write final persistent data into Zone 0 (SLC) and Zone 3 (TLC) */
+            qtest_memset(qts, wbuf, 0xc3, 4096);
+            g_assert_cmphex(FEMU_SC(femu_rw(&c, NVME_CMD_WRITE, zslba[0],
+                                            wbuf)), ==, NVME_SUCCESS);
+            qtest_memset(qts, wbuf, 0xd4, 4096);
+            g_assert_cmphex(FEMU_SC(femu_rw(&c, NVME_CMD_WRITE, zslba[3],
+                                            wbuf)), ==, NVME_SUCCESS);
+            g_assert_cmpint(femu_zone_action(&c, zslba[0],
+                                             FEMU_ZONE_ACTION_FINISH),
+                            ==, NVME_SUCCESS);
+            g_assert_cmpint(femu_zone_action(&c, zslba[3],
+                                             FEMU_ZONE_ACTION_FINISH),
+                            ==, NVME_SUCCESS);
+
+            ns = femu_query_ns(qts, "'path':'/machine/peripheral/zw'", &rsp);
+            saved_erases = qdict_get_int(ns, "total-erases");
+            saved_min = (uint32_t)qdict_get_int(ns, "erase-min");
+            saved_max = (uint32_t)qdict_get_int(ns, "erase-max");
+            g_assert_cmpuint(saved_erases, ==, 16);
+            g_assert_cmpuint(saved_min, ==, 2);
+            g_assert_cmpuint(saved_max, ==, 2);
+            g_assert_true(qdict_get_bool(ns, "wear-pools-consistent"));
+            qobject_unref(rsp);
+
+            femu_queue_free(&c, &c.io);
+            femu_disable(&c);
+            guest_free(&qs->alloc, rbuf);
+            guest_free(&qs->alloc, wbuf);
+            g_free(pdev);
+            qtest_qmp_send(qts, "{'execute':'quit'}");
+            qtest_set_expected_status(qts, 0);
+            qtest_wait_qemu(qts);
+            qtest_pc_shutdown(qs);
+        } else {
+            /* Reloaded from FEMUZNS2 persist_file: verify wear & payloads */
+            ns = femu_query_ns(qts, "'path':'/machine/peripheral/zw'", &rsp);
+            g_assert_cmpuint(qdict_get_int(ns, "total-erases"), ==,
+                             saved_erases);
+            g_assert_cmpuint(qdict_get_int(ns, "erase-min"), ==, saved_min);
+            g_assert_cmpuint(qdict_get_int(ns, "erase-max"), ==, saved_max);
+            g_assert_true(qdict_get_bool(ns, "wear-pools-consistent"));
+            qobject_unref(rsp);
+
+            qtest_memset(qts, rbuf, 0, 4096);
+            g_assert_cmphex(FEMU_SC(femu_rw(&c, NVME_CMD_READ, zslba[0],
+                                            rbuf)), ==, NVME_SUCCESS);
+            g_assert_cmpuint(qtest_readb(qts, rbuf), ==, 0xc3);
+            qtest_memset(qts, rbuf, 0, 4096);
+            g_assert_cmphex(FEMU_SC(femu_rw(&c, NVME_CMD_READ, zslba[3],
+                                            rbuf)), ==, NVME_SUCCESS);
+            g_assert_cmpuint(qtest_readb(qts, rbuf), ==, 0xd4);
+
+            femu_queue_free(&c, &c.io);
+            femu_disable(&c);
+            guest_free(&qs->alloc, rbuf);
+            guest_free(&qs->alloc, wbuf);
+            g_free(pdev);
+            qtest_pc_shutdown(qs);
+        }
+    }
+    unlink(lock);
+    unlink(path);
+    rmdir(dir);
+}
