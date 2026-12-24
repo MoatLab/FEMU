@@ -98,6 +98,10 @@ static void test_bbssd_write_read_gc(void)
     g_assert_cmpuint(s1.waf_x1000, >, 1000);
     g_assert_true(s1.victim_digest != 0);
     g_assert_true(s1.victim_digest == s2.victim_digest);
+    g_assert_true(ftl_engine_check_invariants(e1, &err));
+    g_assert_null(err);
+    g_assert_true(ftl_engine_check_invariants(e2, &err));
+    g_assert_null(err);
 
     ftl_engine_destroy(e1);
     ftl_engine_destroy(e2);
@@ -346,6 +350,12 @@ static void test_fdp_multi_ruh_isolation(void)
     g_assert_cmpuint(st.total_erases, >, 0);
     /* Hot RUH 1 blocks invalidate completely before reclaim -> low GC copy. */
     g_assert_cmpuint(st.waf_x1000, <, 1250);
+    {
+        char *inv_err = NULL;
+
+        g_assert_true(ftl_engine_check_invariants(eng, &inv_err));
+        g_assert_null(inv_err);
+    }
 
     ftl_engine_destroy(eng);
 }
@@ -490,6 +500,12 @@ static void test_bbssd_large_sparse_metadata_only(void)
 
     ftl_engine_stats(eng, &st);
     g_assert_cmpuint(st.host_write_pages, ==, G_N_ELEMENTS(probe_lpns));
+    {
+        char *inv_err = NULL;
+
+        g_assert_true(ftl_engine_check_invariants(eng, &inv_err));
+        g_assert_null(inv_err);
+    }
     ftl_engine_destroy(eng);
 #endif
 }

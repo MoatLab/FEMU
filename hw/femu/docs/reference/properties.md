@@ -22,7 +22,7 @@ Devices:
 
 ## `femu`: NVMe controller
 
-`-device femu` has 423 properties of its own and 6 QOM properties listed in [runtime-properties.md](runtime-properties.md).
+`-device femu` has 426 properties of its own and 6 QOM properties listed in [runtime-properties.md](runtime-properties.md).
 
 ### Mode, capacity and namespaces
 
@@ -348,10 +348,13 @@ Devices:
 | `wl_spread` | `int32` | `0` | bbssd, CSD: static wear levelling starts when the erases of lines in service differ by more than this and stops at half of it; it moves the least worn full line into the most worn free line and copies at most a quarter of the host pages; 0 (default) turns it off |
 | `gc_pace` | `bool` | `off` | bbssd, CSD: collect the victim line a few pages per host page written, in proportion to its valid pages, instead of in one pass; the forced pass stays as the last resort; off (default) |
 | `gc_adaptive` | `bool` | `off` | As free space approaches the forced GC threshold, reduce the gc_idle_ms quiet interval to as little as one eighth or increase gc_pace copy credit up to twofold. Off by default |
-| `precon_fill_pct` | `uint8` | `0` | bbssd: at realize, write this percent of the namespace's logical pages once, in order, through the FTL write and collection path with no host time, so the device starts aged; the write counters then start at zero and the wear stays. One namespace with page mapping only, and not with knobs whose decisions read the clock or data age (realize names them); a saved FTL (persist_ftl) wins. 0 (default) is off |
+| `precon_fill_pct` | `uint8` | `0` | bbssd: at realize, write this percent of the namespace's logical pages once through the FTL write and collection path with no host time, so the device starts aged; the write counters then start at zero and the wear stays. One namespace with page or coarse-iu mapping only, and not with knobs whose decisions read the clock or data age (realize names them); a saved FTL (persist_ftl) wins. 0 (default) is off |
+| `precon_fill_pattern` | `str` | unset | bbssd with precon_fill_pct: LPN order of the initial fill phase, seq (0 to fill - 1 in order, default) or permuted (duplicate-free bijective permutation scattered across the whole namespace) |
 | `precon_overwrite_pct` | `uint32` | `0` | bbssd with precon_fill_pct: page writes after the fill, in percent of the filled pages, 0 to 1000; 0 (default) writes none |
-| `precon_pattern` | `str` | unset | bbssd with precon_fill_pct: order of the writes after the fill, rand (uniform over the filled pages, default) or seq (in order, round again) |
-| `precon_seed` | `uint64` | `0` | bbssd with precon_fill_pct: seed of the rand order (splitmix64); the same seed gives the same pages |
+| `precon_pattern` | `str` | unset | bbssd with precon_fill_pct: order of the writes after the fill, rand (uniform over the filled pages, default), seq (in order, round again) or hotcold (skewed hot/cold split) |
+| `precon_hot_pct` | `uint32` | `0` | bbssd with precon_pattern=hotcold: percent of the filled pages in the hot subset, 1 to 99; 0 (default) is unset |
+| `precon_hot_write_pct` | `uint32` | `0` | bbssd with precon_pattern=hotcold: percent of phase-2 overwrites directed to the hot subset, 1 to 99; 0 (default) is unset |
+| `precon_seed` | `uint64` | `0` | bbssd with precon_fill_pct: seed of the permuted fill and rand or hotcold overwrite order (splitmix64); the same seed gives the same pages |
 | `gc_copyback` | `bool` | `off` | bbssd, CSD, FDP: collection moves a page on its die (copyback) when the destination is on the same channel, LUN and plane; collection takes victim pages in the order of the destination dies. A copyback skips ECC: the data never reaches the controller, so a real SSD does not correct its bit errors, and they can add up over repeated copybacks. FEMU models no bit errors, so here only the timing changes. For that reason a page whose read has extra ECC time, and every read reclaim or retention refresh, moves off-chip. Not for KV. Refused with gc_pace, pe_suspend, read_prio, cxl_ssd, namespace_modes, ns_mgmt, shared namespaces and the hybrid and fast mappings; off (default) |
 | `gc_erase_order` | `bool` | `on` | bbssd, CSD, FDP: collection and hybrid or fast merges program a copy when its read ends and erase a victim line after the latest copy program of its pages ends, as a real SSD must; with pe_suspend or read_prio the LUN of each copy is sealed before its read and after its program, so a read does not move either past the erase. KV books this order always. on (default); off restores the old timing of each path: each collection read, program and erase starts at the time collection runs, and a DFTL translation page copy still programs after its read |
 | `mapping` | `str` | unset | bbssd, CSD: logical-to-physical mapping scheme, one of page, dftl, hybrid, fast or coarse-iu; unset is page, and FDP takes page or dftl; coarse-iu maps power-of-two iu_pages (2 to 64) per L2P and reverse-map entry with write-buffer sub-IU coalescing |

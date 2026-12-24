@@ -706,6 +706,7 @@ struct ssd_precon {
     uint64_t erases;
     uint32_t waf_x1000;
     uint64_t ms;            /* host time of the run */
+    char state_digest[104]; /* 6x16-hex state fingerprint after precon */
 };
 
 struct ssd {

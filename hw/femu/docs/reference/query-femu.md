@@ -69,10 +69,23 @@ listing kind fits one namespace type:
 
 ## Reply
 
-The reply has the device `path`, the controller `mode` and one entry in
-`namespaces` for each selected namespace. Each entry has `nsid` and
-`mode` (`ocssd`, `bbssd`, `nossd`, `znssd`, `csd` or `kvssd`). The `mode`
-selects the other members of the entry.
+The reply has the device `path`, the controller `mode`, a controller-level
+`provenance` record, and one entry in `namespaces` for each selected
+namespace. Each entry has `nsid` and `mode` (`ocssd`, `bbssd`, `nossd`,
+`znssd`, `csd` or `kvssd`). The `mode` selects the other members of the
+entry.
+
+`provenance` identifies the emulated physical behavior and configuration
+inputs independently of `femu-persist.c`'s saved-state format digest:
+
+| Member | Content |
+| --- | --- |
+| `schema-version` | version of the provenance canonicalization schema (`1`) |
+| `config-generation` | configuration epoch (`1` at realize; incremented on QMP `femu-reload-nand` and BBSSD delay-control admin commands) |
+| `physical-digest` | `sha256:` digest over canonicalized effective physical geometry, timing tables, media rules, FTL policies, firmware/fabric caps, and preconditioning parameters (identical whether timing came from `nand_profile` or equivalent explicit properties) |
+| `input-digest` | `sha256:` digest over `physical-digest` inputs plus input provenance (explicit `op_pcent`, `pe_cycles_rated`, `pcie_fabric`, parsed `nand_profile` record, and ONFI parameter-page header) |
+| `array-timing-source` | `default`, `cell-table`, `nand-profile`, or `user-override` |
+| `bus-timing-source` | `off`, `onfi6-spec`, `onfi-param-page`, `nand-profile`, or `user-override` |
 
 ### BlackBox namespaces
 
@@ -81,10 +94,11 @@ A `bbssd` entry has these members:
 | Member | Content |
 | --- | --- |
 | `geometry` | `channels`, `luns-per-channel`, `planes-per-lun`, `blocks-per-plane`, `pages-per-block`, `page-size` (bytes), `pages-per-line`, and the totals `total-sectors`, `total-pages` and `total-blocks` |
+| `capacity` | non-overlapping native byte accounting across the FTL owner: `raw-native-bytes`, `host-addressable-bytes` (summed across namespaces sharing one FTL), `reserved-native-bytes` (OP and spare/reserve pool), `parity-native-bytes` (`die_parity` / `rain_parity`), `pslc-native-equivalent-bytes` (dense capacity currently consumed by pSLC lines), `metadata-native-bytes` (DFTL translation pages), and `retired-native-bytes` |
 | `counters` | `host-write-pages`, `nand-write-pages`, `gc-write-pages`, `block-erases`, `pad-write-pages` (only after a pad), `map-write-pages` and `map-read-pages` (only with `mapping=dftl` and no FDP), `parity-write-pages` and `degraded-reads` (only with `die_parity` or `rain_parity`), `failed-dies`, `rebuild-lines-left`, `rebuild-pages`, `lost-pages` and `lost-blocks` (only with `rain_parity`), `gc-fw-pages` and `gc-fw-ns` (only with `fw_gc_page_ns` above 0, bbssd only), `idle-write-back-pages` (only with `buffer_size`; 0 while `buffer_low_pcent` is 0), and `waf` |
 | `media` | the NAND bus timing: see [Media timing](#media-timing) |
 | `line-counts` | lines that are `free`, `victim`, `full`, `retired` and `spare`, and the `total`; absent with FDP |
-| `precondition` | only on a namespace that `precon_fill_pct` filled at this realize: `fill-pages`, `overwrite-pages`, `nand-write-pages`, `gc-write-pages`, `map-write-pages`, `pad-write-pages`, `parity-write-pages`, `block-erases`, `waf` and `elapsed-ms` of that run; the `counters` start at zero after it. See [preconditioning](../design/ftl.md#preconditioning-at-realize-precon_fill_pct) |
+| `precondition` | only on a namespace that `precon_fill_pct` filled at this realize: `fill-pages`, `overwrite-pages`, `nand-write-pages`, `gc-write-pages`, `map-write-pages`, `pad-write-pages`, `parity-write-pages`, `block-erases`, `waf`, `elapsed-ms`, and `state-digest` (deterministic 6-field initial FTL state fingerprint) of that run; the `counters` start at zero after it. See [preconditioning](../design/ftl.md#preconditioning-at-realize-precon_fill_pct) |
 | `fdp` | with FDP only: see [FDP namespaces](#fdp-namespaces) |
 | `lines` | with `kind` `lines`: `id`, `state`, `vpc`, `ipc`, `erase-min` and `erase-max` of each line |
 | `offset`, `next-offset` | with `kind` `lines` or `reclaim-units`: the first record in the listing, and the offset of the next call; `next-offset` is absent after the last record |
@@ -198,6 +212,7 @@ blocks.
 | --- | --- |
 | `lba-size` | bytes per logical block |
 | `zone-size`, `zone-capacity` | logical blocks per zone, and the writable part of a zone |
+| `capacity` | non-overlapping native byte accounting across the zoned media (`raw-native-bytes`, `host-addressable-bytes`, `reserved-native-bytes`, `pslc-native-equivalent-bytes`, `retired-native-bytes`) |
 | `max-open`, `max-active` | the zone resource limits; 0 means no limit |
 | `zone-counts` | zones that are `empty`, `implicitly-open`, `explicitly-open`, `closed`, `read-only`, `full` and `offline`, and the `total` |
 | `padding-bytes` | Cumulative unused bytes in programmed NAND pages after partial flushes. Excludes overruns and untouched planes |

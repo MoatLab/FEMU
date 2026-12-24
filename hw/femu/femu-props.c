@@ -1315,22 +1315,33 @@ static const FemuPropDesc femu_ctrl_descs[] = {
       "the same victims, so vary it to vary runs" },
     { "precon_fill_pct",
       "bbssd: at realize, write this percent of the namespace's logical "
-      "pages once, in order, through the FTL write and collection path "
-      "with no host time, so the device starts aged; the write counters "
-      "then start at zero and the wear stays. One namespace with page "
+      "pages once through the FTL write and collection path with no host "
+      "time, so the device starts aged; the write counters then start at "
+      "zero and the wear stays. One namespace with page or coarse-iu "
       "mapping only, and not with knobs whose decisions read the clock or "
       "data age (realize names them); a saved FTL (persist_ftl) wins. 0 "
       "(default) is off" },
+    { "precon_fill_pattern",
+      "bbssd with precon_fill_pct: LPN order of the initial fill phase, "
+      "seq (0 to fill - 1 in order, default) or permuted (duplicate-free "
+      "bijective permutation scattered across the whole namespace)" },
     { "precon_overwrite_pct",
       "bbssd with precon_fill_pct: page writes after the fill, in percent "
       "of the filled pages, 0 to 1000; 0 (default) writes none" },
     { "precon_pattern",
       "bbssd with precon_fill_pct: order of the writes after the fill, "
-      "rand (uniform over the filled pages, default) or seq (in order, "
-      "round again)" },
+      "rand (uniform over the filled pages, default), seq (in order, "
+      "round again) or hotcold (skewed hot/cold split)" },
+    { "precon_hot_pct",
+      "bbssd with precon_pattern=hotcold: percent of the filled pages in "
+      "the hot subset, 1 to 99; 0 (default) is unset" },
+    { "precon_hot_write_pct",
+      "bbssd with precon_pattern=hotcold: percent of phase-2 overwrites "
+      "directed to the hot subset, 1 to 99; 0 (default) is unset" },
     { "precon_seed",
-      "bbssd with precon_fill_pct: seed of the rand order (splitmix64); "
-      "the same seed gives the same pages" },
+      "bbssd with precon_fill_pct: seed of the permuted fill and rand or "
+      "hotcold overwrite order (splitmix64); the same seed gives the same "
+      "pages" },
     { "gc_strategy",
       "bbssd with FDP: reclaim unit victim strategy, 0 greedy, 1 "
       "cost-benefit, 2 random, 4 per-handle or 7 placement-aware. "

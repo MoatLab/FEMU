@@ -99,11 +99,15 @@ static const char *precon_refused(FemuCtrl *n)
 bool femu_precon_check(FemuCtrl *n, Error **errp)
 {
     const char *why;
+    bool hotcold;
 
     if (!n->precon_fill_pct) {
-        if (n->precon_overwrite_pct || n->precon_pattern) {
-            error_setg(errp, "precon_overwrite_pct and precon_pattern need "
-                       "precon_fill_pct");
+        if (n->precon_overwrite_pct || n->precon_pattern ||
+            n->precon_fill_pattern || n->precon_hot_pct ||
+            n->precon_hot_write_pct) {
+            error_setg(errp, "precon_overwrite_pct, precon_pattern, "
+                       "precon_fill_pattern, precon_hot_pct and "
+                       "precon_hot_write_pct need precon_fill_pct");
             return false;
         }
         return true;
@@ -112,14 +116,34 @@ bool femu_precon_check(FemuCtrl *n, Error **errp)
         error_setg(errp, "precon_fill_pct must be 0 to 100");
         return false;
     }
+    if (n->precon_fill_pattern &&
+        strcmp(n->precon_fill_pattern, "seq") &&
+        strcmp(n->precon_fill_pattern, "permuted")) {
+        error_setg(errp, "precon_fill_pattern must be seq or permuted");
+        return false;
+    }
     if (n->precon_overwrite_pct > PRECON_OVERWRITE_MAX_PCT) {
         error_setg(errp, "precon_overwrite_pct must be 0 to %u",
                    PRECON_OVERWRITE_MAX_PCT);
         return false;
     }
     if (n->precon_pattern && strcmp(n->precon_pattern, "rand") &&
-        strcmp(n->precon_pattern, "seq")) {
-        error_setg(errp, "precon_pattern must be rand or seq");
+        strcmp(n->precon_pattern, "seq") &&
+        strcmp(n->precon_pattern, "hotcold")) {
+        error_setg(errp, "precon_pattern must be rand or seq, or hotcold");
+        return false;
+    }
+    hotcold = n->precon_pattern && !strcmp(n->precon_pattern, "hotcold");
+    if (!hotcold && (n->precon_hot_pct || n->precon_hot_write_pct)) {
+        error_setg(errp, "precon_hot_pct and precon_hot_write_pct need "
+                   "precon_pattern=hotcold");
+        return false;
+    }
+    if (hotcold && (n->precon_hot_pct < 1 || n->precon_hot_pct > 99 ||
+                    n->precon_hot_write_pct < 1 ||
+                    n->precon_hot_write_pct > 99)) {
+        error_setg(errp, "precon_hot_pct and precon_hot_write_pct must "
+                   "each be 1 to 99 with precon_pattern=hotcold");
         return false;
     }
     why = precon_refused(n);
@@ -248,6 +272,7 @@ static bool ssd_precon_can_implicit_seq(FemuCtrl *n, struct ssd *ssd,
     uint64_t full_lines;
 
     if (!ssd->map_live || ssd_is_coarse_iu(ssd) || !plan->seq ||
+        plan->fill_mode != PRECON_FILL_SEQ ||
         plan->overwrite != 0 || plan->fill == 0) {
         return false;
     }
@@ -385,10 +410,20 @@ static bool ssd_precon_ns(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
                    "has metadata or exceeds mdts", ns->id);
         return false;
     }
-    precon_plan_init(&plan, ns->size / page, n->precon_fill_pct,
-                     n->precon_overwrite_pct,
-                     n->precon_pattern && !strcmp(n->precon_pattern, "seq"),
-                     n->precon_seed);
+    {
+        int fill_mode = (n->precon_fill_pattern &&
+                         !strcmp(n->precon_fill_pattern, "permuted")) ?
+                        PRECON_FILL_PERMUTED : PRECON_FILL_SEQ;
+        int pat = !n->precon_pattern ? PRECON_PAT_RAND :
+                  !strcmp(n->precon_pattern, "seq") ? PRECON_PAT_SEQ :
+                  !strcmp(n->precon_pattern, "hotcold") ? PRECON_PAT_HOTCOLD :
+                  PRECON_PAT_RAND;
+
+        precon_plan_init_ex(&plan, ns->size / page, n->precon_fill_pct,
+                            n->precon_overwrite_pct, fill_mode, pat,
+                            n->precon_hot_pct, n->precon_hot_write_pct,
+                            n->precon_seed);
+    }
     if (!plan.fill) {
         error_setg(errp, "precon_fill_pct: %u%% of namespace %u is less "
                    "than one flash page", n->precon_fill_pct, ns->id);
@@ -410,6 +445,10 @@ static bool ssd_precon_ns(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
                        "page %" PRIu64 " failed with status 0x%x", ns->id,
                        lpn, req->status);
             return false;
+        }
+        if (plan.fill_mode == PRECON_FILL_PERMUTED &&
+            plan.done <= plan.fill) {
+            nvme_mark_written(ns, lpn * lbas, lbas);
         }
         /*
          * Timing never steers a decision in this scope, so the booked
@@ -442,8 +481,10 @@ static bool ssd_precon_ns(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
         n->test_precon_break = 1 + MIN(ssd->precon_skipped, UINT32_MAX - 1);
     }
 precon_done:
-    for (uint64_t l = 0; l < plan.fill * lbas; l += 1ULL << 30) {
-        nvme_mark_written(ns, l, MIN(plan.fill * lbas - l, 1ULL << 30));
+    if (plan.fill_mode == PRECON_FILL_SEQ) {
+        for (uint64_t l = 0; l < plan.fill * lbas; l += 1ULL << 30) {
+            nvme_mark_written(ns, l, MIN(plan.fill * lbas - l, 1ULL << 30));
+        }
     }
     /* a host Write clears Global Data Erased; so does the plan */
     nvme_note_user_write(n);
@@ -465,6 +506,18 @@ precon_done:
         return false;
     }
     ssd_precon_zero(ssd);
+    {
+        g_autofree char *inv_err = NULL;
+        g_autofree char *sd = NULL;
+
+        if (!ftl_engine_check_invariants(ssd, &inv_err)) {
+            error_setg(errp, "precon_fill_pct: invariant failed: %s",
+                       inv_err ? inv_err : "unknown");
+            return false;
+        }
+        sd = ssd_state_digest(ssd);
+        g_strlcpy(pc->state_digest, sd, sizeof(pc->state_digest));
+    }
     femu_log("%s,precondition nsid %u: %" PRIu64 " pages, waf %u.%03u, "
              "%" PRIu64 " erases, %" PRIu64 " ms\n", n->devname, ns->id,
              total, pc->waf_x1000 / 1000, pc->waf_x1000 % 1000, pc->erases,
@@ -531,6 +584,8 @@ void ssd_query_precon(struct ssd *ssd, FemuQueryNs *q)
     q->precon_erases = pc->erases;
     q->precon_host = pc->host;
     q->precon_ms = pc->ms;
+    memcpy(q->precon_state_digest, pc->state_digest,
+           sizeof(q->precon_state_digest));
 }
 
 /* FNV-1a over the 8 bytes of @v */

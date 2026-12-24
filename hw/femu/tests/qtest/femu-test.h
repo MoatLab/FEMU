@@ -333,6 +333,10 @@ typedef struct FemuPreconCase {
     uint32_t fill;
     uint32_t overwrite;
     bool seq;
+    bool permuted_fill;
+    bool hotcold;
+    uint8_t hot_pct;
+    uint8_t hot_write_pct;
     uint64_t seed;
     bool flush;             /* ref ends with a Flush (write buffer) */
     bool brk;               /* control: x-precon-break=1 on pre */

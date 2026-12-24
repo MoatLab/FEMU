@@ -2801,10 +2801,23 @@ void femu_test_precon_refused(void *obj, void *data,
                        "0 to 100");
     femu_precon_refuse(qts, "'femu_mode':1,'precon_overwrite_pct':100",
                        "need precon_fill_pct");
+    femu_precon_refuse(qts, "'femu_mode':1,'precon_fill_pattern':'permuted'",
+                       "need precon_fill_pct");
+    femu_precon_refuse(qts, "'femu_mode':1,'precon_hot_pct':20",
+                       "need precon_fill_pct");
+    femu_precon_refuse(qts, "'femu_mode':1,'precon_hot_write_pct':80",
+                       "need precon_fill_pct");
     femu_precon_refuse(qts, "'femu_mode':1,'precon_fill_pct':50,"
                        "'precon_overwrite_pct':1001", "0 to 1000");
     femu_precon_refuse(qts, "'femu_mode':1,'precon_fill_pct':50,"
                        "'precon_pattern':'zigzag'", "rand or seq");
+    femu_precon_refuse(qts, "'femu_mode':1,'precon_fill_pct':50,"
+                       "'precon_fill_pattern':'zigzag'", "seq or permuted");
+    femu_precon_refuse(qts, "'femu_mode':1,'precon_fill_pct':50,"
+                       "'precon_hot_pct':20", "need precon_pattern=hotcold");
+    femu_precon_refuse(qts, "'femu_mode':1,'precon_fill_pct':50,"
+                       "'precon_pattern':'hotcold','precon_hot_pct':0,"
+                       "'precon_hot_write_pct':80", "1 to 99");
 }
 
 /*

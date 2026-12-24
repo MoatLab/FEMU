@@ -370,3 +370,99 @@ bool femu_causal_solve(const FemuIssue *issue, uint64_t done_ns,
     }
     return true;
 }
+
+static void femu_qprobe_advance(FemuQueueProbe *p, uint64_t now_ns)
+{
+    uint64_t t;
+    unsigned __int128 area;
+
+    if (!p->started) {
+        p->start_ns = now_ns;
+        p->last_ns = now_ns;
+        p->started = true;
+        return;
+    }
+    t = now_ns > p->last_ns ? now_ns : p->last_ns;
+    if (t > p->last_ns && p->depth > 0) {
+        area = ((unsigned __int128)p->area_hi << 64) | p->area_lo;
+        area += (unsigned __int128)p->depth * (t - p->last_ns);
+        p->area_lo = (uint64_t)area;
+        p->area_hi = (uint64_t)(area >> 64);
+    }
+    p->last_ns = t;
+}
+
+void femu_qprobe_init(FemuQueueProbe *p)
+{
+    if (!p) {
+        return;
+    }
+    memset(p, 0, sizeof(*p));
+}
+
+void femu_qprobe_reset(FemuQueueProbe *p, uint64_t now_ns)
+{
+    uint32_t cur;
+
+    if (!p) {
+        return;
+    }
+    cur = p->depth;
+    memset(p, 0, sizeof(*p));
+    p->depth = cur;
+    p->peak_depth = cur;
+    p->start_ns = now_ns;
+    p->last_ns = now_ns;
+    p->started = true;
+}
+
+void femu_qprobe_enter(FemuQueueProbe *p, uint64_t now_ns, uint32_t n)
+{
+    if (!p || !n) {
+        return;
+    }
+    femu_qprobe_advance(p, now_ns);
+    p->arrivals += n;
+    if (UINT32_MAX - p->depth < n) {
+        p->depth = UINT32_MAX;
+    } else {
+        p->depth += n;
+    }
+    if (p->depth > p->peak_depth) {
+        p->peak_depth = p->depth;
+    }
+}
+
+void femu_qprobe_leave(FemuQueueProbe *p, uint64_t now_ns, uint32_t n)
+{
+    if (!p || !n) {
+        return;
+    }
+    femu_qprobe_advance(p, now_ns);
+    p->departures += n;
+    p->depth = p->depth > n ? p->depth - n : 0;
+}
+
+uint64_t femu_qprobe_mean_milli(const FemuQueueProbe *p, uint64_t now_ns)
+{
+    uint64_t end_ns;
+    uint64_t span_ns;
+    unsigned __int128 area;
+    unsigned __int128 q;
+
+    if (!p || !p->started) {
+        return 0;
+    }
+    end_ns = now_ns > p->last_ns ? now_ns : p->last_ns;
+    if (end_ns <= p->start_ns) {
+        return 0;
+    }
+    span_ns = end_ns - p->start_ns;
+    area = ((unsigned __int128)p->area_hi << 64) | p->area_lo;
+    if (end_ns > p->last_ns && p->depth > 0) {
+        area += (unsigned __int128)p->depth * (end_ns - p->last_ns);
+    }
+    /* Split (area * 1000) / span_ns to avoid 128-bit overflow on huge runs. */
+    q = (area / span_ns) * 1000 + ((area % span_ns) * 1000) / span_ns;
+    return q > UINT64_MAX ? UINT64_MAX : (uint64_t)q;
+}

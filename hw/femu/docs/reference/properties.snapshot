@@ -1401,10 +1401,25 @@
     "kind": "static",
     "type": "bool"
    },
+   "precon_fill_pattern": {
+    "default": null,
+    "kind": "static",
+    "type": "str"
+   },
    "precon_fill_pct": {
     "default": 0,
     "kind": "static",
     "type": "uint8"
+   },
+   "precon_hot_pct": {
+    "default": 0,
+    "kind": "static",
+    "type": "uint32"
+   },
+   "precon_hot_write_pct": {
+    "default": 0,
+    "kind": "static",
+    "type": "uint32"
    },
    "precon_overwrite_pct": {
     "default": 0,

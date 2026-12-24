@@ -1029,6 +1029,10 @@ static void bb_flip_apply(FemuCtrl *n, int64_t cdw10)
         }
     }
 
+    if (cdw10 >= FEMU_ENABLE_GC_DELAY && cdw10 <= FEMU_DISABLE_DELAY_EMU) {
+        qatomic_set(&n->config_generation,
+                    qatomic_read(&n->config_generation) + 1);
+    }
     nvme_resume_pollers(n, resume);
 }
 

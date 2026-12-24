@@ -60,6 +60,21 @@ bool zns_query_collect(NvmeNamespace *ns, FemuQueryZoned *q)
     q->counts[FEMU_ZONE_STATE_READ_ONLY] = st[NVME_ZONE_STATE_READ_ONLY];
     q->counts[FEMU_ZONE_STATE_FULL] = st[NVME_ZONE_STATE_FULL];
     q->counts[FEMU_ZONE_STATE_OFFLINE] = st[NVME_ZONE_STATE_OFFLINE];
+    q->cap_raw_bytes = ns->zns->num_ch * ns->zns->num_lun *
+                       ns->zns->num_plane * ns->zns->num_blk *
+                       ns->zns->num_page * ZNS_PAGE_SIZE;
+    q->cap_host_bytes = (uint64_t)ns->num_zones * ns->zone_capacity *
+                        q->lba_size;
+    q->cap_pslc_bytes = ns->zns->slc_blocks * ns->zns->num_page *
+                        ZNS_PAGE_SIZE;
+    q->cap_retired_bytes = (uint64_t)q->counts[FEMU_ZONE_STATE_OFFLINE] *
+                           ns->zone_capacity * q->lba_size;
+    {
+        uint64_t used = q->cap_host_bytes + q->cap_retired_bytes;
+
+        q->cap_reserved_bytes = q->cap_raw_bytes > used ?
+                                q->cap_raw_bytes - used : 0;
+    }
 
     q->nr_zones = 0;
     for (i = q->offset; q->zones && i < ns->num_zones &&

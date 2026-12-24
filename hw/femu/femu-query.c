@@ -300,6 +300,13 @@ static bool femu_query_prepare(FemuCtrl *n, NvmeNamespace *ns,
 
         q->nsid = ns->id;
         q->generation = ns->creation_generation;
+        for (uint32_t k = 1; k <= n->namespace_limit; k++) {
+            NvmeNamespace *peer = nvme_ns(n, k);
+
+            if (peer && peer->ssd == ns->ssd) {
+                q->cap_host_bytes += peer->size;
+            }
+        }
         if (kind == FEMU_QUERY_KIND_BLOCKS) {
             struct ssdparams *spp = &ns->ssd->sp;
             uint32_t total = spp->nchs * spp->luns_per_ch * spp->pls_per_lun *
@@ -816,7 +823,22 @@ static FemuNamespaceInfo *femu_query_ns_info(FemuQueryNs *q, bool lines)
                                      q->precon_map, q->precon_pad,
                                      q->precon_parity) / q->precon_host : 0;
         pc->elapsed_ms = q->precon_ms;
+        if (q->precon_state_digest[0]) {
+            pc->state_digest = g_strdup(q->precon_state_digest);
+        }
         info->precondition = pc;
+    }
+    if (q->has_cap) {
+        FemuCapacityProvenance *cap = g_new0(FemuCapacityProvenance, 1);
+
+        cap->raw_native_bytes = q->cap_raw_bytes;
+        cap->host_addressable_bytes = q->cap_host_bytes;
+        cap->reserved_native_bytes = q->cap_reserved_bytes;
+        cap->pslc_native_equivalent_bytes = q->cap_pslc_bytes;
+        cap->parity_native_bytes = q->cap_parity_bytes;
+        cap->metadata_native_bytes = q->cap_meta_bytes;
+        cap->retired_native_bytes = q->cap_retired_bytes;
+        info->capacity = cap;
     }
 
     ctr->host_write_pages = q->host_pages;
@@ -1024,6 +1046,18 @@ static FemuNamespaceInfo *femu_query_zoned_info(FemuQueryZoned *q)
     cnt->offline = q->counts[FEMU_ZONE_STATE_OFFLINE];
     cnt->total = q->num_zones;
     info->zone_counts = cnt;
+    {
+        FemuCapacityProvenance *cap = g_new0(FemuCapacityProvenance, 1);
+
+        cap->raw_native_bytes = q->cap_raw_bytes;
+        cap->host_addressable_bytes = q->cap_host_bytes;
+        cap->reserved_native_bytes = q->cap_reserved_bytes;
+        cap->pslc_native_equivalent_bytes = q->cap_pslc_bytes;
+        cap->parity_native_bytes = 0;
+        cap->metadata_native_bytes = 0;
+        cap->retired_native_bytes = q->cap_retired_bytes;
+        info->capacity = cap;
+    }
 
     if (q->zones) {
         FemuZoneInfoList **tail = &info->zones;
@@ -1054,6 +1088,197 @@ static FemuNamespaceInfo *femu_query_zoned_info(FemuQueryZoned *q)
     return ns_info;
 }
 
+static void femu_prov_add(GString *s, const char *fmt, ...)
+    G_GNUC_PRINTF(2, 3);
+
+static void femu_prov_add(GString *s, const char *fmt, ...)
+{
+    va_list ap;
+
+    va_start(ap, fmt);
+    g_string_append_vprintf(s, fmt, ap);
+    va_end(ap);
+    g_string_append_c(s, '\n');
+}
+
+static char *femu_sha256_prefixed(const GString *s)
+{
+    g_autofree char *hex = g_compute_checksum_for_data(
+        G_CHECKSUM_SHA256, (const guchar *)s->str, s->len);
+
+    return g_strdup_printf("sha256:%s", hex);
+}
+
+static const char *femu_array_timing_source(FemuCtrl *n)
+{
+    if (n->nand_cell_type) {
+        return "cell-table";
+    }
+    if (n->nand_profile_data) {
+        return "nand-profile";
+    }
+    if (BBSSD(n) || CSD(n) || KVSSD(n)) {
+        if (n->bb_params.pg_rd_lat != NAND_READ_LATENCY ||
+            n->bb_params.pg_wr_lat != NAND_PROG_LATENCY ||
+            n->bb_params.blk_er_lat != NAND_ERASE_LATENCY) {
+            return "user-override";
+        }
+    }
+    if (ZNSSD(n) && (n->zns_params.zns_pg_rd_lat ||
+                     n->zns_params.zns_pg_wr_lat ||
+                     n->zns_params.zns_blk_er_lat)) {
+        return "user-override";
+    }
+    return "default";
+}
+
+static const char *femu_bus_timing_source(FemuCtrl *n)
+{
+    if ((BBSSD(n) || CSD(n) || KVSSD(n)) && n->bb_params.onfi_page_loaded) {
+        return "onfi-param-page";
+    }
+    if ((BBSSD(n) || CSD(n) || KVSSD(n)) && n->bb_params.onfi_mode >= 0) {
+        return "onfi6-spec";
+    }
+    if (n->nand_profile_data &&
+        (n->nand_profile_data->cmd_addr_ns ||
+         n->nand_profile_data->xfer_ns ||
+         n->nand_profile_data->status_ns)) {
+        return "nand-profile";
+    }
+    for (uint32_t i = 1; i <= n->namespace_limit; i++) {
+        NvmeNamespace *ns = nvme_ns(n, i);
+        FemuQuerySel tmp = { 0 };
+        const NandMedia *m = ns ? femu_query_media(n, ns, &tmp) : NULL;
+
+        if (m && m->cfg.policy.channel_mode == NAND_CH_STAGED) {
+            return "user-override";
+        }
+    }
+    return "off";
+}
+
+static FemuProvenance *femu_query_provenance(FemuCtrl *n)
+{
+    g_autoptr(GString) phys = g_string_sized_new(1024);
+    g_autoptr(GString) inp = g_string_sized_new(1024);
+    FemuProvenance *p = g_new0(FemuProvenance, 1);
+    uint64_t gen = qatomic_read(&n->config_generation);
+
+    femu_prov_add(phys, "schema=1 mode=%u ns=%u shared_ftl=%d ch_groups=%u",
+                  n->femu_mode, n->num_namespaces, n->shared_ftl ? 1 : 0,
+                  n->ns_channel_groups);
+    femu_prov_add(phys, "link_mbps=%u link_delay=%u wr_first=%d fab_mbps=%u "
+                  "dram_mbps=%u",
+                  n->pcie_bandwidth_mbps, n->pcie_prop_delay_ns,
+                  n->pcie_write_first ? 1 : 0,
+                  n->fabric ? n->pcie_fabric_mbps : 0, n->dram_mbps);
+    femu_prov_add(phys, "fw_en=%d fw_cores=%u fw_cpu=%" PRIu64
+                  " fw_rd=%" PRIu64 " fw_wr=%" PRIu64 " fw_oth=%" PRIu64,
+                  n->fw_enabled ? 1 : 0, n->fw_cores, n->fw_cpu_ns,
+                  n->fw_read_ns, n->fw_write_ns, n->fw_other_ns);
+    femu_prov_add(phys, "cell=%u susp_floor=%u jit=%u tail_ppm=%u "
+                  "tail_pct=%u tseed=%u gc_seed=%" PRIu64 " rber=%u:%u",
+                  n->nand_cell_type, n->suspend_floor_ns, n->nand_jitter_ppm,
+                  n->nand_tail_ppm, n->nand_tail_pct, n->nand_timing_seed,
+                  n->gc_seed, n->bb_params.rber_ppb,
+                  (n->bb_params.rber_ppb || n->blk_pe_limit) ?
+                  n->pe_cycles_rated : 0);
+    femu_prov_add(phys, "precon=%u:%s:%u:%s:%u:%u:%" PRIu64,
+                  n->precon_fill_pct,
+                  (n->precon_fill_pattern && *n->precon_fill_pattern) ?
+                  n->precon_fill_pattern : "seq",
+                  n->precon_overwrite_pct,
+                  (n->precon_pattern && *n->precon_pattern) ?
+                  n->precon_pattern : "rand",
+                  n->precon_hot_pct, n->precon_hot_write_pct,
+                  n->precon_seed);
+
+    for (uint32_t i = 1; i <= n->namespace_limit; i++) {
+        NvmeNamespace *ns = nvme_ns(n, i);
+        FemuQuerySel tmp = { 0 };
+        const NandMedia *m;
+
+        if (!ns) {
+            continue;
+        }
+        femu_prov_add(phys, "ns=%u mode=%u size=%" PRIu64 " lbads=%u ms=%u",
+                      ns->id, ns->femu_mode, ns->size, ns->lbaf.lbads,
+                      ns->lbaf.ms);
+        m = femu_query_media(n, ns, &tmp);
+        if (m) {
+            NandMediaPhases ph;
+
+            nand_media_phases(m, &ph);
+            femu_prov_add(phys, "media=%d:%d:%d:%d:%d:%d:%d:%d:"
+                          "%" PRIu64 ":%" PRIu64 ":%" PRIu64 ":%" PRIu64
+                          ":%" PRIu64 ":%" PRIu64 ":%" PRIu64 ":%" PRIu64
+                          ":%" PRIu64 ":%" PRIu64 ":%" PRIu64 ":%" PRIu64,
+                          ph.staged, ph.onfi_order, ph.page_reg_hold,
+                          ph.mp_status_per_plane, ph.sca, ph.cache_read,
+                          ph.flat_timing, ph.pgtype_timing,
+                          ph.rd_base_ns, ph.wr_base_ns, ph.er_base_ns,
+                          ph.page_xfer_ns, ph.rd_cmd_ns, ph.wr_cmd_ns,
+                          ph.er_cmd_ns, ph.status_ns, ph.dout_pre_ns,
+                          ph.dout_post_ns, ph.din_burst_ns, ph.wr_post_ns);
+        }
+        if (ns->ssd && !ns->ssd_borrowed) {
+            const struct ssdparams *sp = &ns->ssd->sp;
+
+            femu_prov_add(phys, "bb=%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:"
+                          "%d:%d:%d:%d:%s:%s",
+                          sp->nchs, sp->luns_per_ch, sp->pls_per_lun,
+                          sp->blks_per_pl, sp->pgs_per_blk, sp->secsz,
+                          sp->secs_per_pg, n->bb_params.gc_thres_pcent,
+                          n->bb_params.gc_thres_pcent_high, sp->buffer_size,
+                          sp->mp_program ? 1 : 0, sp->mp_read ? 1 : 0,
+                          sp->plane_first ? 1 : 0, sp->pe_suspend,
+                          sp->read_prio, sp->enable_gc_delay ? 1 : 0,
+                          ns->ssd->policy ? ns->ssd->policy->name : "greedy",
+                          ns->ssd->mapping ? ns->ssd->mapping->name : "page");
+        } else if (NS_ZNSSD(ns)) {
+            const ZNSCtrlParams *zp = &n->zns_params;
+
+            femu_prov_add(phys, "zns=%u:%u:%u:%u:%d:%u:%" PRIu64 ":%" PRIu64,
+                          zp->zns_num_ch, zp->zns_num_lun, zp->zns_num_plane,
+                          zp->zns_num_blk, zp->zns_flash_type, ns->num_zones,
+                          ns->zone_size, ns->zone_capacity);
+        }
+    }
+
+    g_string_append_len(inp, phys->str, (gssize)phys->len);
+    femu_prov_add(inp, "op_pcent=%u pe_rated=%u fabric_id=%u",
+                  n->op_pcent, n->pe_cycles_rated, n->pcie_fabric);
+    if (n->nand_profile_data) {
+        const NandProfile *np = n->nand_profile_data;
+
+        femu_prov_add(inp, "profile=v%d:%s:%d:%d:%" PRId64 ":%" PRId64 ":%"
+                      PRId64 ":%" PRId64 ":%" PRId64 ":%" PRId64 ":%d:%"
+                      PRId64,
+                      np->version, np->name, np->nand_type, np->profile_class,
+                      np->read_ns, np->program_ns, np->erase_ns,
+                      np->cmd_addr_ns, np->xfer_ns, np->status_ns,
+                      np->onfi_mode, np->pe_cycles_rated);
+    } else {
+        femu_prov_add(inp, "profile=none");
+    }
+    femu_prov_add(inp, "param_page=%d:%d:%d:%d:%d onfi_mode=%d",
+                  n->bb_params.onfi_page_loaded ? 1 : 0,
+                  n->bb_params.onfi_page_mode,
+                  n->bb_params.onfi_page_spare,
+                  n->bb_params.onfi_page_col,
+                  n->bb_params.onfi_page_row,
+                  n->bb_params.onfi_mode);
+
+    p->schema_version = 1;
+    p->config_generation = gen ? gen : 1;
+    p->physical_digest = femu_sha256_prefixed(phys);
+    p->input_digest = femu_sha256_prefixed(inp);
+    p->array_timing_source = g_strdup(femu_array_timing_source(n));
+    p->bus_timing_source = g_strdup(femu_bus_timing_source(n));
+    return p;
+}
+
 FemuInfo *coroutine_fn qmp_query_femu(const char *path, bool has_nsid,
                                       uint32_t nsid, bool has_kind,
                                       FemuQueryKind kind, bool has_offset,
@@ -1065,6 +1290,7 @@ FemuInfo *coroutine_fn qmp_query_femu(const char *path, bool has_nsid,
     FemuQueryZoned *zoned = NULL;
     FemuQuerySel *sel = NULL;
     FemuInfo *info = NULL;
+    FemuProvenance *prov = NULL;
     FemuMode ctrl_mode;
     Error *local_err = NULL;
     g_autofree char *qom_path = NULL;
@@ -1156,6 +1382,7 @@ FemuInfo *coroutine_fn qmp_query_femu(const char *path, bool has_nsid,
      */
     qom_path = object_get_canonical_path(OBJECT(n));
     ctrl_mode = femu_query_mode(n->femu_mode);
+    prov = femu_query_provenance(n);
     object_ref(OBJECT(n));
     femu_query_zoned_run(n, zoned, nr_zoned, &local_err);
     if (!local_err && req->nr_ns) {
@@ -1182,6 +1409,7 @@ FemuInfo *coroutine_fn qmp_query_femu(const char *path, bool has_nsid,
     info = g_new0(FemuInfo, 1);
     info->path = g_steal_pointer(&qom_path);
     info->mode = ctrl_mode;
+    info->provenance = g_steal_pointer(&prov);
     {
         FemuNamespaceInfoList **tail = &info->namespaces;
 
@@ -1203,6 +1431,7 @@ FemuInfo *coroutine_fn qmp_query_femu(const char *path, bool has_nsid,
     }
 
 out:
+    qapi_free_FemuProvenance(prov);
     for (i = 0; sel && i < cap; i++) {
         qapi_free_FemuSlowLunList(sel[i].slow_luns);
         g_free(sel[i].profile_name);

@@ -129,6 +129,29 @@ bool femu_causal_solve(const FemuIssue *issue, uint64_t done_ns,
                        uint64_t floor_ns, FemuDepMode mode,
                        FemuDepRing *ring, FemuCausalSummary *out);
 
+/*
+ * Time-weighted queue depth accumulator (O(1), allocation-free).
+ * Accumulates area = integral(depth(t) dt) in 128-bit nanosecond-items so
+ * multi-day high-QD runs cannot overflow.
+ */
+typedef struct FemuQueueProbe {
+    uint64_t area_lo;
+    uint64_t area_hi;
+    uint64_t start_ns;
+    uint64_t last_ns;
+    uint64_t arrivals;
+    uint64_t departures;
+    uint32_t depth;
+    uint32_t peak_depth;
+    bool     started;
+} FemuQueueProbe;
+
+void femu_qprobe_init(FemuQueueProbe *p);
+void femu_qprobe_reset(FemuQueueProbe *p, uint64_t now_ns);
+void femu_qprobe_enter(FemuQueueProbe *p, uint64_t now_ns, uint32_t n);
+void femu_qprobe_leave(FemuQueueProbe *p, uint64_t now_ns, uint32_t n);
+uint64_t femu_qprobe_mean_milli(const FemuQueueProbe *p, uint64_t now_ns);
+
 #ifndef FEMU_NVME_RECLAIM_UNIT_DEFINED
 #define FEMU_NVME_RECLAIM_UNIT_DEFINED
 typedef struct NvmeReclaimUnit {
@@ -265,6 +288,7 @@ FtlResult ftl_flush(FemuBlockEngine *eng, const FemuIssue *issue,
 void ftl_advance(FemuBlockEngine *eng, uint64_t model_ns);
 bool ftl_power_cut(FemuBlockEngine *eng, uint64_t cut_ns);
 void ftl_engine_stats(FemuBlockEngine *eng, FtlEngineStats *out);
+bool ftl_engine_check_invariants(FemuBlockEngine *eng, char **err_out);
 bool ftl_engine_save(FemuBlockEngine *eng, const char *path, char **err_out);
 bool ftl_engine_load(FemuBlockEngine *eng, const char *path, char **err_out);
 

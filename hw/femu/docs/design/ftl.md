@@ -1854,19 +1854,21 @@ end as after the same writes from the host.
 
 ```text
   realize: persist_file --> plan (no host time) --> PEL --> FTL thread
-  plan:    phase 1: logical pages 0 .. F-1, once, in order
-           phase 2: W more writes over the filled pages, seq or rand
+  plan:    phase 1: F logical pages, once (seq 0..F-1, or permuted over 0..N-1)
+           phase 2: W more writes over the filled pages (seq, rand, or hotcold)
            every 1024 writes and at the end: booked NAND time to idle
-           end: Flush (write buffer), traffic counters to 0
+           end: Flush (write buffer), traffic counters to 0, state-digest saved
   F = pages * precon_fill_pct / 100,  W = F * precon_overwrite_pct / 100
 ```
 
 | Property | Effect |
 | --- | --- |
 | `precon_fill_pct` | percent of the logical pages that phase 1 writes; 0 (default) is off |
+| `precon_fill_pattern` | `seq` (default, logical pages `0 .. F-1`) or `permuted` (duplicate-free cycle-walking Feistel bijection over `[0, pages)`, scattering partial fills without duplicate draws or $O(N)$ memory) |
 | `precon_overwrite_pct` | phase 2 writes in percent of the filled pages, 0 to 1000 |
-| `precon_pattern` | `rand` (default, uniform over the filled pages) or `seq` |
-| `precon_seed` | seed of the `rand` order (splitmix64) |
+| `precon_pattern` | `rand` (default, uniform over the filled pages), `seq`, or `hotcold` |
+| `precon_hot_pct`, `precon_hot_write_pct` | with `precon_pattern=hotcold`: percent of filled pages in the hot subset (1 to 99) and percent of phase-2 overwrites targeting that hot subset (1 to 99) |
+| `precon_seed` | seed of the `permuted` fill bijection and `rand` / `hotcold` phase-2 draws (splitmix64) |
 
 Rules:
 

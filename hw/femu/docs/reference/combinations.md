@@ -1560,6 +1560,11 @@ own description allows. A message keeps its format directives (`%s`,
 - power_states needs 100 <= throttle_light_pct <= throttle_heavy_pct <= 1000
 - power_states works with bbssd or CSD namespaces only
 
+## `precon_fill_pattern`
+
+- precon_fill_pattern must be seq or permuted
+- precon_overwrite_pct, precon_pattern, precon_fill_pattern, precon_hot_pct and precon_hot_write_pct need precon_fill_pct
+
 ## `precon_fill_pct`
 
 - precon_fill_pct is not supported with %s
@@ -1567,23 +1572,38 @@ own description allows. A message keeps its format directives (`%s`,
 - precon_fill_pct: %u%% of namespace %u is less than one flash page
 - precon_fill_pct: a multi-plane batch is still open after a request
 - precon_fill_pct: a one-page Write on namespace %u has metadata or exceeds mdts
+- precon_fill_pct: invariant failed: %s
 - precon_fill_pct: namespace %u: the final Flush failed with status 0x%x
 - precon_fill_pct: namespace %u: the write of page %
 - precon_fill_pct: no namespace has a bbssd FTL
 - precon_fill_pct: persist_file '%s' holds data but no FTL state
 - precon_fill_pct: the LBAs of namespace %u do not tile its flash pages
-- precon_overwrite_pct and precon_pattern need precon_fill_pct
+- precon_overwrite_pct, precon_pattern, precon_fill_pattern, precon_hot_pct and precon_hot_write_pct need precon_fill_pct
 - shared_nand_bus needs static independent FTLs without ns_channel_groups, csd_pause or precon_fill_pct
+
+## `precon_hot_pct`
+
+- precon_hot_pct and precon_hot_write_pct must each be 1 to 99 with precon_pattern=hotcold
+- precon_hot_pct and precon_hot_write_pct need precon_pattern=hotcold
+- precon_overwrite_pct, precon_pattern, precon_fill_pattern, precon_hot_pct and precon_hot_write_pct need precon_fill_pct
+
+## `precon_hot_write_pct`
+
+- precon_hot_pct and precon_hot_write_pct must each be 1 to 99 with precon_pattern=hotcold
+- precon_hot_pct and precon_hot_write_pct need precon_pattern=hotcold
+- precon_overwrite_pct, precon_pattern, precon_fill_pattern, precon_hot_pct and precon_hot_write_pct need precon_fill_pct
 
 ## `precon_overwrite_pct`
 
-- precon_overwrite_pct and precon_pattern need precon_fill_pct
 - precon_overwrite_pct must be 0 to %u
+- precon_overwrite_pct, precon_pattern, precon_fill_pattern, precon_hot_pct and precon_hot_write_pct need precon_fill_pct
 
 ## `precon_pattern`
 
-- precon_overwrite_pct and precon_pattern need precon_fill_pct
-- precon_pattern must be rand or seq
+- precon_hot_pct and precon_hot_write_pct must each be 1 to 99 with precon_pattern=hotcold
+- precon_hot_pct and precon_hot_write_pct need precon_pattern=hotcold
+- precon_overwrite_pct, precon_pattern, precon_fill_pattern, precon_hot_pct and precon_hot_write_pct need precon_fill_pct
+- precon_pattern must be rand or seq, or hotcold
 
 ## `prog_pass2_lag`
 

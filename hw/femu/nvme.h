@@ -3893,8 +3893,12 @@ typedef struct FemuCtrl {
     /* preconditioning at realize; precon_fill_pct 0 is off */
     uint8_t         precon_fill_pct;
     uint32_t        precon_overwrite_pct;
+    char           *precon_fill_pattern;
     char           *precon_pattern;
+    uint32_t        precon_hot_pct;
+    uint32_t        precon_hot_write_pct;
     uint64_t        precon_seed;
+    uint64_t        config_generation; /* provenance epoch; 1 at realize */
     bool            persist_ftl_loaded; /* realize loaded a saved FTL */
     bool            persist_file_loaded; /* realize loaded a persist_file */
     uint32_t        op_pcent; /* bbssd over-provisioning percent (0 = use devsz_mb) */

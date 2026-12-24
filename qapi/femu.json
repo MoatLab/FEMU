@@ -1108,6 +1108,11 @@
 #
 # @elapsed-ms: host time of the run, in milliseconds
 #
+# @state-digest: six 64-bit FNV-1a hashes of the FTL mapping, page,
+#     block, line, write-pointer and management state right after
+#     preconditioning, before any host command runs.  Present when
+#     computed at realize.
+#
 # Since: 10.1
 ##
 { 'struct': 'FemuPreconInfo',
@@ -1115,7 +1120,46 @@
             'nand-write-pages': 'uint64', 'gc-write-pages': 'uint64',
             'map-write-pages': 'uint64', 'pad-write-pages': 'uint64',
             'parity-write-pages': 'uint64', 'block-erases': 'uint64',
-            'waf': 'number', 'elapsed-ms': 'uint64' } }
+            'waf': 'number', 'elapsed-ms': 'uint64',
+            '*state-digest': 'str' } }
+
+##
+# @FemuCapacityProvenance:
+#
+# Non-overlapping physical and logical capacity breakdown of a
+# namespace's media owner, in bytes.  Omitted on secondary
+# namespaces that share another namespace's FTL (@shared-ftl-nsid),
+# so summing across namespaces never counts shared flash twice.
+#
+# @raw-native-bytes: physical NAND capacity at native cell density
+#
+# @host-addressable-bytes: logical namespace bytes on this FTL
+#
+# @reserved-native-bytes: over-provisioning, spare and end-of-life
+#     reserve capacity in native-density bytes
+#
+# @pslc-native-equivalent-bytes: native-density bytes carved out by
+#     static or borrowed pSLC lines or SLC zones
+#
+# @parity-native-bytes: native-density bytes dedicated to die or
+#     RAIN parity stripes
+#
+# @metadata-native-bytes: native-density bytes reserved for on-flash
+#     FTL translation pages
+#
+# @retired-native-bytes: native-density bytes in bad or retired
+#     blocks
+#
+# Since: 10.1
+##
+{ 'struct': 'FemuCapacityProvenance',
+  'data': { 'raw-native-bytes': 'uint64',
+            'host-addressable-bytes': 'uint64',
+            'reserved-native-bytes': 'uint64',
+            'pslc-native-equivalent-bytes': 'uint64',
+            'parity-native-bytes': 'uint64',
+            'metadata-native-bytes': 'uint64',
+            'retired-native-bytes': 'uint64' } }
 
 ##
 # @FemuBbssdInfo:
@@ -1149,6 +1193,9 @@
 # @precondition: what preconditioning at realize wrote, on a namespace
 #     this realize preconditioned (precon_fill_pct)
 #
+# @capacity: physical and logical capacity breakdown of this FTL.
+#     Absent on secondary namespaces sharing another FTL.
+#
 # @lines: with kind @lines, the lines from @offset, at most limit of
 #     them
 #
@@ -1181,6 +1228,7 @@
             '*shared-ftl-nsid': 'uint32',
             '*namespace-counters': 'FemuNamespaceWriteCounters',
             '*precondition': 'FemuPreconInfo',
+            '*capacity': 'FemuCapacityProvenance',
             '*lines': [ 'FemuLineInfo' ],
             '*blocks': [ 'FemuBlockInfo' ], '*dies': [ 'FemuDieInfo' ],
             '*most-waited': 'FemuDieInfo', '*offset': 'uint32',
@@ -1218,6 +1266,9 @@
 #
 # @media: NAND bus timing
 #
+# @capacity: physical and logical capacity breakdown of this zoned
+#     FTL
+#
 # @zones: with kind @zones, the zones from @offset, at most limit of
 #     them
 #
@@ -1234,6 +1285,7 @@
             'max-active': 'uint32', 'zone-counts': 'FemuZoneCounts',
             'padding-bytes': 'uint64',
             'page-overruns': 'uint64', 'media': 'FemuMediaTiming',
+            '*capacity': 'FemuCapacityProvenance',
             '*zones': [ 'FemuZoneInfo' ], '*offset': 'uint32',
             '*next-offset': 'uint32' } }
 
@@ -1256,6 +1308,47 @@
             'ocssd': 'FemuMediaInfo' } }
 
 ##
+# @FemuProvenance:
+#
+# Effective physical-model and input-configuration provenance of a
+# FEMU controller.  Two controllers with identical effective
+# geometry, timing and policies (for example, one configured via
+# @nand_profile and one via explicit properties) produce the same
+# @physical-digest and distinct @input-digest values.  Runtime
+# timing reloads increment @config-generation and update
+# @physical-digest.
+#
+# @schema-version: version of canonical provenance serialization
+#
+# @config-generation: configuration generation counter, starting at
+#     1 at realize and incremented on runtime timing reloads
+#
+# @physical-digest: sha256 digest of the canonical effective
+#     physical model (geometry, resolved media phases, FTL,
+#     firmware and link policies), excluding host paths, serial
+#     strings and runtime counters
+#
+# @input-digest: sha256 digest of explicit input properties and
+#     profile or parameter-page source contents
+#
+# @array-timing-source: where base NAND array timings came from
+#     (default, nand-profile, cell-table, or user-override)
+#
+# @bus-timing-source: where NAND channel bus timings came from
+#     (off, nand-profile, onfi-param-page, onfi6-spec, or
+#     user-override)
+#
+# Since: 10.1
+##
+{ 'struct': 'FemuProvenance',
+  'data': { 'schema-version': 'uint32',
+            'config-generation': 'uint64',
+            'physical-digest': 'str',
+            'input-digest': 'str',
+            'array-timing-source': 'str',
+            'bus-timing-source': 'str' } }
+
+##
 # @FemuInfo:
 #
 # State of a FEMU NVMe controller.
@@ -1264,12 +1357,15 @@
 #
 # @mode: controller mode
 #
+# @provenance: effective physical-model and input digests
+#
 # @namespaces: the selected namespaces, in nsid order
 #
 # Since: 10.1
 ##
 { 'struct': 'FemuInfo',
   'data': { 'path': 'str', 'mode': 'FemuMode',
+            'provenance': 'FemuProvenance',
             'namespaces': [ 'FemuNamespaceInfo' ] } }
 
 ##

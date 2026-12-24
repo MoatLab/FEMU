@@ -267,6 +267,8 @@ class Sampler:
                 if FAULT == "skip-fallback":
                     raise QmpError("planted")
                 dev["mode"] = reply.get("mode")
+                if "provenance" in reply:
+                    dev["provenance"] = reply["provenance"]
                 dev["namespaces"] = reply.get("namespaces", [])
                 return dev
             except QmpError as e:
@@ -286,6 +288,8 @@ class Sampler:
             try:
                 r = self._query(path, nsid)
                 dev.setdefault("mode", r.get("mode"))
+                if "provenance" in r:
+                    dev.setdefault("provenance", r["provenance"])
                 dev["namespaces"] += r.get("namespaces", [])
             except QmpError as e:
                 if "is not attached" in e.desc:

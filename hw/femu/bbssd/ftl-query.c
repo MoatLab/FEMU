@@ -12,6 +12,7 @@
 #include "qemu/timer.h"
 #include "ftl.h"
 #include "ftl-internal.h"
+#include "ftl-tier.h"
 #include "ftl-qemu.h"
 #include "../femu-query.h"
 
@@ -380,6 +381,46 @@ void ssd_query_collect(struct ssd *ssd, FemuQueryNs *q)
     ssd_query_blocks(ssd, q);
     ssd_query_dies(ssd, q);
     q->fdp = ssd->fdp_enabled;
+    if ((!q->shared_nsid || q->shared_nsid == q->nsid) &&
+        (!q->ftl_nsid || q->ftl_nsid == q->nsid)) {
+        uint64_t pg_bytes = q->page_size;
+        uint64_t line_bytes = (uint64_t)q->pgs_per_line * pg_bytes;
+        uint64_t used_bytes;
+
+        q->has_cap = true;
+        q->cap_raw_bytes = q->tt_pgs * pg_bytes;
+        q->cap_meta_bytes = (uint64_t)ssd->n_tps * pg_bytes;
+        if (!q->fdp) {
+            q->cap_retired_bytes = (uint64_t)lm->retired_line_cnt * line_bytes;
+        } else if (ssd->rg) {
+            uint64_t unit_bytes = (uint64_t)ssd->rg[0].rus[0].npages *
+                                  pg_bytes;
+
+            for (int g = 0; g < ssd->nrg; g++) {
+                const struct ru_mgmt *rm = ssd->rg[g].ru_mgmt;
+
+                q->cap_pslc_bytes += rm->slc_tt * unit_bytes;
+                for (int u = 0; u < ssd->rg[g].tt_nru; u++) {
+                    if (ssd->rg[g].rus[u].retired) {
+                        q->cap_retired_bytes += unit_bytes;
+                    }
+                }
+            }
+        }
+        if (ssd->tier) {
+            q->cap_pslc_bytes = ((uint64_t)ssd->tier->nlines +
+                                 ssd->tier->dyn_cnt) * line_bytes;
+        }
+        if (ssd->sp.die_parity || ssd->sp.rain_parity) {
+            uint32_t dies = MAX(spp->nchs * spp->luns_per_ch, 1);
+
+            q->cap_parity_bytes = (q->tt_pgs / dies) * pg_bytes;
+        }
+        used_bytes = q->cap_host_bytes + q->cap_parity_bytes +
+                     q->cap_meta_bytes + q->cap_retired_bytes;
+        q->cap_reserved_bytes = q->cap_raw_bytes > used_bytes ?
+                                q->cap_raw_bytes - used_bytes : 0;
+    }
     if (q->fdp) {
         ssd_query_fdp(ssd, q);
         return;

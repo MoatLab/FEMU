@@ -133,6 +133,16 @@ typedef struct FemuQueryNs {
     uint64_t precon_erases;
     uint64_t precon_host;       /* pages the plan wrote */
     uint64_t precon_ms;
+    char precon_state_digest[104];
+
+    bool has_cap;
+    uint64_t cap_raw_bytes;
+    uint64_t cap_host_bytes;
+    uint64_t cap_reserved_bytes;
+    uint64_t cap_pslc_bytes;
+    uint64_t cap_parity_bytes;
+    uint64_t cap_meta_bytes;
+    uint64_t cap_retired_bytes;
 
     uint32_t free_lines;
     uint32_t victim_lines;
@@ -222,6 +232,11 @@ typedef struct FemuQueryZoned {
     uint32_t counts[FEMU_ZONE_STATE__MAX];
     uint64_t page_overruns;
     uint64_t padding_bytes;
+    uint64_t cap_raw_bytes;
+    uint64_t cap_host_bytes;
+    uint64_t cap_reserved_bytes;
+    uint64_t cap_pslc_bytes;
+    uint64_t cap_retired_bytes;
 
     uint32_t offset;
     uint32_t max_zones;

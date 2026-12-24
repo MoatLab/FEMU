@@ -1995,3 +1995,351 @@ bool ftl_engine_load(FemuBlockEngine *eng, const char *path, char **err_out)
     ssd->wp.pg = hdr.wp_pg;
     return true;
 }
+
+static bool eng_inv_fail(char **err_out, const char *fmt, ...)
+    G_GNUC_PRINTF(2, 3);
+
+static bool eng_inv_fail(char **err_out, const char *fmt, ...)
+{
+    if (err_out) {
+        va_list ap;
+        char *msg = NULL;
+
+        va_start(ap, fmt);
+        msg = g_strdup_vprintf(fmt, ap);
+        va_end(ap);
+        *err_out = msg;
+    }
+    return false;
+}
+
+static bool eng_has_page_bijection(const struct ssd *ssd)
+{
+    return ssd->sp.iu_pages <= 1 &&
+           (!ssd->mapping || !strcmp(ssd->mapping->name, "page")) &&
+           !ssd_parity_on(&ssd->sp) && !ssd->tp_on;
+}
+
+static bool eng_check_active_block(struct ssd *ssd, int ch, int lun, int pl,
+                                   int blk_id, uint64_t *valid_out,
+                                   uint64_t *invalid_out, char **err_out)
+{
+    const struct ssdparams *spp = &ssd->sp;
+    const struct nand_block *blk = &ssd->ch[ch].lun[lun].pl[pl].blk[blk_id];
+    int vpc = 0;
+    int ipc = 0;
+    int max_used = 0;
+
+    for (int pg = 0; pg < spp->pgs_per_blk; pg++) {
+        int st = blk->pg[pg].status;
+
+        if (st == PG_VALID) {
+            if (eng_has_page_bijection(ssd)) {
+                struct ppa ppa = { .ppa = 0 };
+                struct ppa mppa;
+                uint64_t lpn;
+
+                ppa.g.ch = ch;
+                ppa.g.lun = lun;
+                ppa.g.pl = pl;
+                ppa.g.blk = blk_id;
+                ppa.g.pg = pg;
+                lpn = get_rmap_ent(ssd, &ppa);
+                if (lpn >= (uint64_t)spp->tt_pgs) {
+                    return eng_inv_fail(err_out,
+                                        "valid page (%d,%d,%d,%d,%d) has bad "
+                                        "rmap %" PRIu64,
+                                        ch, lun, pl, blk_id, pg, lpn);
+                }
+                mppa = get_maptbl_ent(ssd, lpn);
+                if (mppa.ppa != ppa.ppa) {
+                    return eng_inv_fail(err_out,
+                                        "rmap/map mismatch at LPN %" PRIu64,
+                                        lpn);
+                }
+            }
+            vpc++;
+            max_used = pg + 1;
+        } else if (st == PG_INVALID) {
+            if (eng_has_page_bijection(ssd)) {
+                struct ppa ppa = { .ppa = 0 };
+                uint64_t lpn;
+
+                ppa.g.ch = ch;
+                ppa.g.lun = lun;
+                ppa.g.pl = pl;
+                ppa.g.blk = blk_id;
+                ppa.g.pg = pg;
+                lpn = get_rmap_ent(ssd, &ppa);
+                if (lpn != INVALID_LPN) {
+                    return eng_inv_fail(err_out,
+                                        "invalid page (%d,%d,%d,%d,%d) "
+                                        "retains rmap %" PRIu64,
+                                        ch, lun, pl, blk_id, pg, lpn);
+                }
+            }
+            ipc++;
+            max_used = pg + 1;
+        } else if (st != PG_FREE) {
+            return eng_inv_fail(err_out, "unknown page status %d", st);
+        }
+    }
+    if (vpc != blk->vpc || ipc != blk->ipc) {
+        return eng_inv_fail(err_out,
+                            "block (%d,%d,%d,%d) counts vpc=%d/%d ipc=%d/%d",
+                            ch, lun, pl, blk_id, vpc, blk->vpc, ipc,
+                            blk->ipc);
+    }
+    if (blk->wp < max_used || blk->wp > spp->pgs_per_blk) {
+        return eng_inv_fail(err_out,
+                            "block (%d,%d,%d,%d) wp=%d outside [%d,%d]",
+                            ch, lun, pl, blk_id, blk->wp, max_used,
+                            spp->pgs_per_blk);
+    }
+    *valid_out += (uint64_t)vpc;
+    *invalid_out += (uint64_t)ipc;
+    return true;
+}
+
+bool ftl_engine_check_invariants(FemuBlockEngine *eng, char **err_out)
+{
+    struct ssd *ssd = eng;
+    const struct ssdparams *spp;
+    uint64_t total_valid_phys = 0;
+
+    if (err_out) {
+        *err_out = NULL;
+    }
+    if (!ssd) {
+        return eng_inv_fail(err_out, "NULL engine");
+    }
+    spp = &ssd->sp;
+
+    if (!ssd->fdp_enabled) {
+        g_autofree uint8_t *seen = g_new0(uint8_t, MAX(spp->tt_lines, 1));
+        struct line *ln;
+        uint32_t free_cnt = 0;
+        uint32_t full_cnt = 0;
+
+        QTAILQ_FOREACH(ln, &ssd->lm.free_line_list, entry) {
+            if (ln->id < 0 || ln->id >= spp->tt_lines || seen[ln->id]++) {
+                return eng_inv_fail(err_out, "duplicate/bad free line %d",
+                                    ln->id);
+            }
+            if (ln->vpc != 0 || ln->ipc != 0) {
+                return eng_inv_fail(err_out,
+                                    "free line %d non-empty vpc=%d ipc=%d",
+                                    ln->id, ln->vpc, ln->ipc);
+            }
+            free_cnt++;
+        }
+        QTAILQ_FOREACH(ln, &ssd->lm.full_line_list, entry) {
+            if (ln->id < 0 || ln->id >= spp->tt_lines || seen[ln->id]++) {
+                return eng_inv_fail(err_out, "duplicate/bad full line %d",
+                                    ln->id);
+            }
+            full_cnt++;
+        }
+        for (size_t i = 1; i < ssd->lm.victim_line_pq->size; i++) {
+            ln = ssd->lm.victim_line_pq->d[i];
+            if (!ln || ln->id < 0 || ln->id >= spp->tt_lines ||
+                seen[ln->id]++) {
+                return eng_inv_fail(err_out, "duplicate/bad victim line");
+            }
+        }
+        {
+            const struct write_pointer *wps[] = {
+                &ssd->wp, &ssd->hot_wp, &ssd->gc_wp, &ssd->log_wp,
+                &ssd->tp_wp,
+            };
+
+            for (size_t w = 0; w < ARRAY_SIZE(wps); w++) {
+                if (wps[w]->curline) {
+                    int id = wps[w]->curline->id;
+
+                    if (id < 0 || id >= spp->tt_lines || seen[id]++) {
+                        return eng_inv_fail(err_out,
+                                            "open wp line %d double-owned",
+                                            id);
+                    }
+                }
+            }
+        }
+        if (ssd->pace_line) {
+            int id = ssd->pace_line->id;
+
+            if (id < 0 || id >= spp->tt_lines || seen[id]++) {
+                return eng_inv_fail(err_out, "pace_line %d double-owned", id);
+            }
+        }
+        for (int b = 0; b < spp->tt_lines; b++) {
+            ln = &ssd->lm.lines[b];
+            if (ln->retired || ln->spare || ln->reserve) {
+                if (seen[b]++) {
+                    return eng_inv_fail(err_out,
+                                        "special line %d also on active list",
+                                        b);
+                }
+            }
+        }
+        if ((int)free_cnt != ssd->lm.free_line_cnt ||
+            (int)full_cnt != ssd->lm.full_line_cnt) {
+            return eng_inv_fail(err_out, "line list count mismatch");
+        }
+        for (int b = 0; b < spp->tt_lines; b++) {
+            uint64_t lv = 0;
+            uint64_t li = 0;
+
+            if (seen[b] != 1) {
+                return eng_inv_fail(err_out,
+                                    "line %d ownership count %u != 1",
+                                    b, seen[b]);
+            }
+            ln = &ssd->lm.lines[b];
+            if (ln->retired || ln->spare || ln->reserve) {
+                continue;
+            }
+            /* Skip faulting in untouched sparse pages of clean free lines. */
+            if (ssd->sparse_maps && ln->vpc == 0 && ln->ipc == 0 &&
+                ssd->wp.curline != ln && ssd->hot_wp.curline != ln &&
+                ssd->gc_wp.curline != ln) {
+                continue;
+            }
+            for (int ch = 0; ch < spp->nchs; ch++) {
+                for (int lun = 0; lun < spp->luns_per_ch; lun++) {
+                    for (int pl = 0; pl < spp->pls_per_lun; pl++) {
+                        if (!eng_check_active_block(ssd, ch, lun, pl, b, &lv,
+                                                    &li, err_out)) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            if ((int)lv != ln->vpc || (int)li != ln->ipc) {
+                return eng_inv_fail(err_out,
+                                    "line %d sum vpc=%" PRIu64 "/%d ipc=%"
+                                    PRIu64 "/%d", b, lv, ln->vpc, li,
+                                    ln->ipc);
+            }
+            total_valid_phys += lv;
+        }
+    } else {
+        for (uint16_t g = 0; g < ssd->nrg; g++) {
+            FemuReclaimGroup *rg = &ssd->rg[g];
+            struct ru_mgmt *rm = rg->ru_mgmt;
+            g_autofree uint8_t *seen = g_new0(uint8_t, MAX(rg->tt_nru, 1));
+            FemuReclaimUnit *ru;
+            uint64_t free_cnt = 0;
+
+            QTAILQ_FOREACH(ru, &rm->free_ru_list, entry) {
+                if ((int)ru->ruidx >= rg->tt_nru || seen[ru->ruidx]++) {
+                    return eng_inv_fail(err_out, "bad free RU %u", ru->ruidx);
+                }
+                free_cnt++;
+            }
+            QTAILQ_FOREACH(ru, &rm->full_ru_list, entry) {
+                if ((int)ru->ruidx >= rg->tt_nru || seen[ru->ruidx]++) {
+                    return eng_inv_fail(err_out, "bad full RU %u", ru->ruidx);
+                }
+            }
+            for (size_t i = 1; i < rm->victim_ru_pq->size; i++) {
+                ru = rm->victim_ru_pq->d[i];
+                if (!ru || (int)ru->ruidx >= rg->tt_nru ||
+                    seen[ru->ruidx]++) {
+                    return eng_inv_fail(err_out, "bad victim RU");
+                }
+            }
+            for (uint16_t h = 0; h < ssd->nruhs; h++) {
+                FemuRuHandle *ruh = &ssd->ruhs[h];
+
+                if (ruh->rus && ruh->rus[g]) {
+                    seen[ruh->rus[g]->ruidx]++;
+                }
+                if (ruh->gc_rus && ruh->gc_rus[g]) {
+                    seen[ruh->gc_rus[g]->ruidx]++;
+                }
+            }
+            if (free_cnt != rm->free_ru_cnt) {
+                return eng_inv_fail(err_out, "RU free count mismatch");
+            }
+            for (int u = 0; u < rg->tt_nru; u++) {
+                uint64_t uv = 0;
+                uint64_t ui = 0;
+
+                if (seen[u] != 1) {
+                    return eng_inv_fail(err_out,
+                                        "RG %u RU %d ownership %u != 1",
+                                        g, u, seen[u]);
+                }
+                ru = &rg->rus[u];
+                if (ssd->sparse_maps && ru->vpc == 0 && ru->ipc == 0) {
+                    continue;
+                }
+                for (int li = 0; li < ru->n_lines; li++) {
+                    int b = ru->lines[li]->id;
+                    uint64_t lv = 0;
+                    uint64_t l_i = 0;
+
+                    for (int ch = rg->ch0; ch < rg->ch0 + rg->nch; ch++) {
+                        for (int lun = rg->lun0; lun < rg->lun0 + rg->nlun;
+                             lun++) {
+                            for (int pl = 0; pl < spp->pls_per_lun; pl++) {
+                                if (!eng_check_active_block(ssd, ch, lun, pl,
+                                                            b, &lv, &l_i,
+                                                            err_out)) {
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                    uv += lv;
+                    ui += l_i;
+                }
+                if ((int)uv != ru->vpc || (int)ui != ru->ipc) {
+                    return eng_inv_fail(err_out, "RG %u RU %d vpc/ipc drift",
+                                        g, u);
+                }
+                total_valid_phys += uv;
+            }
+        }
+    }
+
+    if (!ssd->sparse_maps && eng_has_page_bijection(ssd)) {
+        uint64_t mapped_lpns = 0;
+
+        for (uint64_t lpn = 0; lpn < (uint64_t)spp->tt_pgs; lpn++) {
+            struct ppa ppa = get_maptbl_ent(ssd, lpn);
+
+            if (!mapped_ppa(&ppa)) {
+                continue;
+            }
+            if ((int)ppa.g.ch >= spp->nchs ||
+                (int)ppa.g.lun >= spp->luns_per_ch ||
+                (int)ppa.g.pl >= spp->pls_per_lun ||
+                (int)ppa.g.blk >= spp->blks_per_pl ||
+                (int)ppa.g.pg >= spp->pgs_per_blk) {
+                return eng_inv_fail(err_out,
+                                    "LPN %" PRIu64 " maps out of bounds",
+                                    lpn);
+            }
+            if (ssd->ch[ppa.g.ch].lun[ppa.g.lun].pl[ppa.g.pl]
+                    .blk[ppa.g.blk].pg[ppa.g.pg].status != PG_VALID) {
+                return eng_inv_fail(err_out,
+                                    "LPN %" PRIu64 " maps non-valid page",
+                                    lpn);
+            }
+            if (get_rmap_ent(ssd, &ppa) != lpn) {
+                return eng_inv_fail(err_out,
+                                    "LPN %" PRIu64 " forward/reverse mismatch",
+                                    lpn);
+            }
+            mapped_lpns++;
+        }
+        if (mapped_lpns != total_valid_phys) {
+            return eng_inv_fail(err_out,
+                                "mapped LPNs %" PRIu64 " != valid pages %"
+                                PRIu64, mapped_lpns, total_valid_phys);
+        }
+    }
+    return true;
+}

@@ -393,6 +393,8 @@ def inspect(q, report: Dict[str, Any],
                            "namespace then reports no FTL state")
         sample = stat.Sampler(qmp, [path]).sample()["devices"][path]
         dev["mode"] = sample.get("mode")
+        if "provenance" in sample:
+            dev["provenance"] = sample["provenance"]
         if "error" in sample:
             dev["query-error"] = sample["error"]
         boot_modes = mode_names(qmp, path)
@@ -413,8 +415,9 @@ def inspect(q, report: Dict[str, Any],
             entry.update(ident)
             if "error" in ns:
                 entry["query-error"] = ns["error"]
-            for key in ("geometry", "line-counts", "lba-size", "zone-size",
-                        "zone-capacity", "max-open", "max-active"):
+            for key in ("geometry", "capacity", "line-counts", "lba-size",
+                        "zone-size", "zone-capacity", "max-open",
+                        "max-active"):
                 if key in ns:
                     entry[key if key != "lba-size" else "zoned-lba-size"] = \
                         ns[key]
@@ -786,6 +789,14 @@ def report_text(code: int, r: Dict[str, Any]) -> str:
         if c.get("model"):
             lines.append(f"  controller: {c['model']}, enabled with "
                          f"{d.get('enable')}")
+        pv = d.get("provenance")
+        if pv:
+            lines.append(
+                f"  provenance: physical {pv.get('physical-digest', '?')[:23]}"
+                f"..., input {pv.get('input-digest', '?')[:23]}..., "
+                f"gen {pv.get('config-generation')}, array "
+                f"{pv.get('array-timing-source')}, bus "
+                f"{pv.get('bus-timing-source')}")
         if d.get("note"):
             lines.append(f"  note: {d['note']}")
         if d.get("query-error"):
@@ -1015,6 +1026,71 @@ def _profile_checks(t, qemu: str, tmp: str) -> None:
     t.check("control shipped profiles: one source removed is caught",
             code == 0 and profile_missing_sources(cut) == ["read_ns"],
             f"exit {code}")
+
+    # Provenance & capacity checks: profile vs equivalent CLI configuration
+    pfile = os.path.join(tmp, "prov.nprof")
+    with open(pfile, "w") as fh:
+        fh.write(PROFILE_TEXT.format(nt="tlc"))
+    c_prof, r_prof = check(qemu, ["-device",
+                                  f"femu,{SMALL_BB},nand_profile={pfile}"])
+    c_cli, r_cli = check(qemu, ["-device",
+                                f"femu,{SMALL_BB},pg_rd_lat=60000,"
+                                "pg_wr_lat=200000,blk_er_lat=2000000,"
+                                "pe_cycles_rated=1000"])
+    pv_prof = ((r_prof.get("devices") or [{}])[0].get("provenance") or {})
+    pv_cli = ((r_cli.get("devices") or [{}])[0].get("provenance") or {})
+    ns_prof = ((r_prof.get("devices") or [{}])[0].get("namespaces") or [{}])[0]
+    cap = ns_prof.get("capacity") or {}
+    t.check("provenance: profile vs equivalent CLI share physical-digest "
+            "and differ in input-digest",
+            c_prof == 0 and c_cli == 0
+            and pv_prof.get("physical-digest", "").startswith("sha256:")
+            and len(pv_prof.get("physical-digest", "")) == 71
+            and pv_prof.get("physical-digest") == pv_cli.get("physical-digest")
+            and pv_prof.get("input-digest") != pv_cli.get("input-digest")
+            and pv_prof.get("array-timing-source") == "nand-profile"
+            and pv_cli.get("array-timing-source") == "user-override"
+            and pv_prof.get("config-generation") == 1,
+            f"prof={pv_prof} cli={pv_cli}")
+    t.check("capacity provenance: non-overlapping native byte conservation",
+            cap.get("raw-native-bytes") == ns_prof.get("raw-bytes")
+            and cap.get("host-addressable-bytes") ==
+            ns_prof.get("capacity-bytes")
+            and cap.get("raw-native-bytes") == (
+                cap.get("host-addressable-bytes", -1)
+                + cap.get("reserved-native-bytes", 0)
+                + cap.get("parity-native-bytes", 0)
+                + cap.get("metadata-native-bytes", 0)
+                + cap.get("retired-native-bytes", 0)),
+            str(cap))
+
+    # femu-reload-nand increments config-generation and updates physical-digest
+    pfile2 = os.path.join(tmp, "prov2.nprof")
+    with open(pfile2, "w") as fh:
+        fh.write(PROFILE_TEXT.format(nt="tlc").replace("00060000", "00045000"))
+    q = stat.QemuUnderQtest(qemu, ["-machine", "pc", "-device",
+                                   f"femu,id=pv0,{SMALL_BB},"
+                                   f"nand_profile={pfile}"], tmp)
+    try:
+        mem = stat.GuestMemory.of(q.qmp)
+        stat.enable_bus0(q.qmp, q.qt, mem)
+        before = q.qmp.execute("query-femu",
+                               {"path": "/machine/peripheral/pv0"})
+        q.qmp.execute("femu-reload-nand",
+                      {"path": "/machine/peripheral/pv0", "file": pfile2})
+        after = q.qmp.execute("query-femu",
+                              {"path": "/machine/peripheral/pv0"})
+    finally:
+        q.close()
+    p0 = before.get("provenance") or {}
+    p1 = after.get("provenance") or {}
+    t.check("provenance: femu-reload-nand increments config-generation and "
+            "updates physical-digest",
+            p0.get("config-generation") == 1
+            and p1.get("config-generation") == 2
+            and p0.get("physical-digest") != p1.get("physical-digest")
+            and p0.get("input-digest") != p1.get("input-digest"),
+            f"before={p0} after={p1}")
 
 
 def self_test(qemu: str) -> int:

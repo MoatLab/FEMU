@@ -6281,6 +6281,8 @@ void femu_reload_nand(FemuCtrl *n, const char *file, Error **errp)
             qemu_mutex_unlock(&kv->lock);
         }
     }
+    qatomic_set(&n->config_generation,
+                qatomic_read(&n->config_generation) + 1);
     nvme_resume_pollers(n, resume);
 }
 
@@ -7585,6 +7587,7 @@ static void femu_realize_steps(PCIDevice *pci_dev, Error **errp)
         femu_realize_undo(n);
         return;
     }
+    n->config_generation = 1;
 
     if (nvme_ns_shared(n)) {
         if (!n->subsys->storage) {
@@ -8319,9 +8322,13 @@ static const Property femu_props[] = {
     DEFINE_PROP_STRING("gc_policy", FemuCtrl, bb_params.gc_policy),
     DEFINE_PROP_UINT64("gc_seed", FemuCtrl, gc_seed, 0),
     DEFINE_PROP_UINT8("precon_fill_pct", FemuCtrl, precon_fill_pct, 0),
+    DEFINE_PROP_STRING("precon_fill_pattern", FemuCtrl, precon_fill_pattern),
     DEFINE_PROP_UINT32("precon_overwrite_pct", FemuCtrl, precon_overwrite_pct,
                        0),
     DEFINE_PROP_STRING("precon_pattern", FemuCtrl, precon_pattern),
+    DEFINE_PROP_UINT32("precon_hot_pct", FemuCtrl, precon_hot_pct, 0),
+    DEFINE_PROP_UINT32("precon_hot_write_pct", FemuCtrl,
+                       precon_hot_write_pct, 0),
     DEFINE_PROP_UINT64("precon_seed", FemuCtrl, precon_seed, 0),
     DEFINE_PROP_UINT32("read_cache_mb", FemuCtrl, read_cache_mb, 0),
     DEFINE_PROP_STRING("cache_evict", FemuCtrl, bb_params.cache_evict),

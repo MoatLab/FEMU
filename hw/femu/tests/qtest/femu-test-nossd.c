@@ -8967,13 +8967,18 @@ static void femu_precon_follow(FemuCtrlState *c, uint64_t buf)
 void femu_test_precon(void *obj, void *data, QGuestAllocator *alloc)
 {
     const FemuPreconCase *k = data;
+    const char *pat = k->hotcold ? "hotcold" : (k->seq ? "seq" : "rand");
+    const char *fill_pat = k->permuted_fill ? "permuted" : "seq";
+    g_autofree char *hc_opts = k->hotcold ?
+        g_strdup_printf(",precon_hot_pct=%u,precon_hot_write_pct=%u",
+                        k->hot_pct, k->hot_write_pct) : g_strdup("");
     QOSState *qs = qtest_pc_boot(
         "-machine pc -nodefaults "
         "-device femu,id=ref,addr=5," FEMU_PRECON_GEOM "%s "
         "-device femu,id=pre,addr=6," FEMU_PRECON_GEOM "%s,"
-        "precon_fill_pct=%u,precon_overwrite_pct=%u,precon_pattern=%s,"
-        "precon_seed=%" PRIu64 "%s",
-        k->opts, k->opts, k->fill, k->overwrite, k->seq ? "seq" : "rand",
+        "precon_fill_pct=%u,precon_fill_pattern=%s,precon_overwrite_pct=%u,"
+        "precon_pattern=%s%s,precon_seed=%" PRIu64 "%s",
+        k->opts, k->opts, k->fill, fill_pat, k->overwrite, pat, hc_opts,
         k->seed, k->brk ? ",x-precon-break=1" : "");
     QTestState *qts = qs->qts;
     QPCIDevice *rdev = qpci_device_find(qs->pcibus, QPCI_DEVFN(5, 0));
@@ -8997,8 +9002,13 @@ void femu_test_precon(void *obj, void *data, QGuestAllocator *alloc)
     femu_create_io_queues(&rc);
     femu_enable(&pc, pdev, &qs->alloc);
     femu_create_io_queues(&pc);
-    precon_plan_init(&plan, FEMU_PRECON_PAGES, k->fill, k->overwrite, k->seq,
-                     k->seed);
+    precon_plan_init_ex(&plan, FEMU_PRECON_PAGES, k->fill, k->overwrite,
+                        k->permuted_fill ? PRECON_FILL_PERMUTED :
+                                           PRECON_FILL_SEQ,
+                        k->hotcold ? PRECON_PAT_HOTCOLD :
+                                     (k->seq ? PRECON_PAT_SEQ :
+                                               PRECON_PAT_RAND),
+                        k->hot_pct, k->hot_write_pct, k->seed);
     skip = k->short_ref ? 1 : 0;
     while (precon_plan_total(&plan) - plan.done > skip &&
            precon_plan_next(&plan, &lpn)) {
@@ -9051,6 +9061,16 @@ void femu_test_precon(void *obj, void *data, QGuestAllocator *alloc)
     g_assert_cmpuint(r0[2], >, 0);
     g_assert_cmpfloat_with_epsilon(qdict_get_double(info, "waf"), waf,
                                    0.000001);
+    {
+        QDict *srsp = qtest_qmp(qts, "{'execute':'qom-get','arguments':{"
+                                "'path':'/machine/peripheral/pre',"
+                                "'property':'x-ftl-state'}}");
+
+        g_assert_true(qdict_haskey(info, "state-digest"));
+        g_assert_cmpstr(qdict_get_str(info, "state-digest"), ==,
+                        qdict_get_str(srsp, "return"));
+        qobject_unref(srsp);
+    }
     qobject_unref(info);
 
     /* the same workload after: the same counter changes and state */

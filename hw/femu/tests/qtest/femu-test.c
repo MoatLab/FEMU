@@ -321,6 +321,10 @@ static const FemuPreconCase femu_precon_break = {
 static const FemuPreconCase femu_precon_short = {
     .opts = "", .fill = 90, .overwrite = 300, .seed = 11, .short_ref = true,
 };
+static const FemuPreconCase femu_precon_permuted_hotcold = {
+    .opts = "", .fill = 60, .permuted_fill = true, .overwrite = 250,
+    .hotcold = true, .hot_pct = 20, .hot_write_pct = 80, .seed = 17,
+};
 
 /* the rotational subsystems of the rotational-* tests */
 static void *femu_rot_before(GString *cmd_line, void *arg)
@@ -3333,6 +3337,9 @@ static void femu_register_nodes(void)
                  &(QOSGraphTestOptions) { .arg = (void *)&femu_precon_wear });
     qos_add_test("precon-pace", "femu", femu_test_precon,
                  &(QOSGraphTestOptions) { .arg = (void *)&femu_precon_pace });
+    qos_add_test("precon-permuted-hotcold", "femu", femu_test_precon,
+                 &(QOSGraphTestOptions) {
+        .arg = (void *)&femu_precon_permuted_hotcold });
     qos_add_test("precon-control-break", "femu", femu_test_precon,
                  &(QOSGraphTestOptions) {
         .arg = (void *)&femu_precon_break });

@@ -220,12 +220,46 @@ static void test_wait_parts_branch_and_ring_wrap(void)
     femu_dep_ring_free(&ring);
 }
 
+static void test_queue_probe_integral(void)
+{
+    FemuQueueProbe qp;
+
+    femu_qprobe_init(&qp);
+    CHECK(femu_qprobe_mean_milli(&qp, 1000) == 0);
+
+    /*
+     * t=1000: enter 2 -> depth 2 for [1000, 3000) => area 4000
+     * t=3000: enter 4 -> depth 6 for [3000, 4000) => area +6000 = 10000
+     * t=4000: leave 3 -> depth 3 for [4000, 6000) => area +6000 = 16000
+     * t=6000: leave 3 -> depth 0 for [6000, 11000) => area +0 = 16000
+     * Total span [1000, 11000) = 10000 ns => mean = 1.600 = 1600 milli.
+     */
+    femu_qprobe_enter(&qp, 1000, 2);
+    femu_qprobe_enter(&qp, 3000, 4);
+    /* Out-of-order timestamp <= last_ns must clamp without underflow. */
+    femu_qprobe_leave(&qp, 2500, 1);
+    femu_qprobe_enter(&qp, 2500, 1);
+    femu_qprobe_leave(&qp, 4000, 3);
+    femu_qprobe_leave(&qp, 6000, 3);
+    CHECK(qp.depth == 0);
+    CHECK(qp.peak_depth == 6);
+    CHECK(qp.arrivals == 7 && qp.departures == 7);
+    CHECK(femu_qprobe_mean_milli(&qp, 11000) == 1600);
+
+    /* Large multi-day window (100 days at QD=1024) must not overflow. */
+    femu_qprobe_reset(&qp, 0);
+    femu_qprobe_enter(&qp, 0, 1024);
+    CHECK(femu_qprobe_mean_milli(&qp, 100ULL * 86400ULL * 1000000000ULL) ==
+          1024000);
+}
+
 int main(void)
 {
     test_serial_chain();
     test_parallel_fork_join();
     test_overlapping_critical_intervals_and_cycles();
     test_wait_parts_branch_and_ring_wrap();
+    test_queue_probe_integral();
     printf("1..%d\n", ntests);
     return failures ? 1 : 0;
 }
