@@ -171,10 +171,40 @@ void nvme_wake_all_workers(FemuCtrl *n, bool bump_topo)
  */
 
 /* Mark written blocks allocated and clear their invalid status. */
+/*
+ * True when every bit of [@start, @start + @nr) is set. Reads only, so an
+ * overwrite of written blocks leaves the bitmap lines shared between
+ * pollers instead of taking them exclusive for a locked OR that changes
+ * nothing. A range of up to two words, the common case, is two loads.
+ */
+static inline bool nvme_bm_range_full(const unsigned long *bm, uint64_t start,
+                                      uint64_t nr)
+{
+    uint64_t w0 = start / BITS_PER_LONG;
+    uint64_t w1 = (start + nr - 1) / BITS_PER_LONG;
+    unsigned long m0 = BITMAP_FIRST_WORD_MASK(start);
+    unsigned long m1 = BITMAP_LAST_WORD_MASK(start + nr);
+
+    if (w0 == w1) {
+        m0 &= m1;
+        return (qatomic_read(&bm[w0]) & m0) == m0;
+    }
+    if ((qatomic_read(&bm[w0]) & m0) != m0 ||
+        (qatomic_read(&bm[w1]) & m1) != m1) {
+        return false;
+    }
+    for (uint64_t w = w0 + 1; w < w1; w++) {
+        if (qatomic_read(&bm[w]) != ~0UL) {
+            return false;
+        }
+    }
+    return true;
+}
+
 void nvme_mark_written(NvmeNamespace *ns, uint64_t slba, uint32_t nlb)
 {
     nvme_note_ns_write(ns);
-    if (ns->util && nlb) {
+    if (ns->util && nlb && !nvme_bm_range_full(ns->util, slba, nlb)) {
         bitmap_set_atomic(ns->util, slba, nlb);
         if (ns->util_pop) {
             uint64_t l0 = slba >> NVME_BM_LEAF_SHIFT;

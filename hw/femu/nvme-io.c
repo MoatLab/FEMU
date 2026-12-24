@@ -1029,6 +1029,27 @@ static inline void nvme_req_start(FemuCtrl *n, NvmeRequest *req,
     qatomic_set(&req->dsa_pending, false);
 }
 
+/*
+ * ftl_inline: run the FTL step of a domain request on this poller and
+ * queue it back to this poller's own return ring, where the completion
+ * pass finds it exactly as if a worker had returned it. The ring holds a
+ * slot for every request, so the enqueue does not fail on a correct
+ * device; if it does, the request goes straight to the deadline queue.
+ */
+static inline bool nvme_ftl_inline(FemuCtrl *n, NvmeRequest *req,
+                                   int index_poller)
+{
+    if (!n->ftl_inline_cfg || !femu_ftl_try_inline(n, index_poller, req)) {
+        return false;
+    }
+    if (unlikely(femu_ring_enqueue(n->to_poller[index_poller],
+                                   (void *)&req, 1) != 1)) {
+        femu_cplq_insert_mode(n->pq[index_poller], req, req->expire_time,
+                              femu_io_exact_clock(n));
+    }
+    return true;
+}
+
 /* Batch consecutive FTL ring enqueues from one SQ burst. */
 typedef struct NvmeFtlBatch {
     struct rte_ring *ring;
@@ -1166,10 +1187,18 @@ static inline void nvme_req_handoff(FemuCtrl *n, NvmeSQueue *sq,
             }
         }
         if (fb) {
+            if (is_domain && nvme_ftl_inline(n, req, index_poller)) {
+                return;
+            }
             nvme_ftl_batch_push(n, fb, ring, slot, is_domain, req,
                                 index_poller);
         } else {
-            int rc = femu_ring_enqueue(ring, (void *)&req, 1);
+            int rc;
+
+            if (is_domain && nvme_ftl_inline(n, req, index_poller)) {
+                return;
+            }
+            rc = femu_ring_enqueue(ring, (void *)&req, 1);
 
             if (unlikely(rc != 1)) {
                 nvme_handoff_failed(n, req, index_poller);
@@ -1782,7 +1811,12 @@ static inline void nvme_bb_dom_push(FemuCtrl *n, NvmeBbDomBatch *db,
                                     NvmeRequest *req, int index_poller)
 {
     if (likely(is_domain && slot < NVME_BB_DOM_MAX)) {
-        uint8_t c = db->cnt[slot];
+        uint8_t c;
+
+        if (nvme_ftl_inline(n, req, index_poller)) {
+            return;
+        }
+        c = db->cnt[slot];
 
         db->reqs[slot][c++] = req;
         db->cnt[slot] = c;
@@ -2832,8 +2866,14 @@ static bool nvme_process_cq_cpl(void *arg, int index_poller,
         }
         assert(req);
         if (likely(fast_cpl)) {
-            if (!femu_cplq_size(pq) &&
-                QTAILQ_EMPTY(&n->cpl_backlog[index_poller])) {
+            /*
+             * A request that is already due posts now, even with others
+             * still waiting in pq: the pass below posts every due one in
+             * this same sweep anyway. NVMe does not order the completions
+             * of independent commands, so this only skips an insert and
+             * a pop; no completion moves past its deadline.
+             */
+            if (QTAILQ_EMPTY(&n->cpl_backlog[index_poller])) {
                 if (!now_valid) {
                     now = femu_io_now(n);
                     now_valid = true;

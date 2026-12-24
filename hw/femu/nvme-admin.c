@@ -108,6 +108,18 @@ void hiops_rammap_build(FemuCtrl *n)
                       !n->cancel && !n->cxl_dev && !n->hiops_dsa &&
                       !n->reservations && !n->ocp &&
                       n->cqe_size == sizeof(NvmeCqe);
+    /*
+     * Inline FTL steps need the same isolation the domain workers have,
+     * and no controller-wide state that only the FTL thread may touch:
+     * the power broker, power states, end-of-life credits, SR-IOV, and
+     * the idle work the FTL thread runs over every namespace.
+     */
+    n->ftl_inline_cfg = n->ftl_inline && n->n_ftl_workers > 1 &&
+                        n->ns_ftl_spin && !n->device_mw &&
+                        !n->power_states && !n->eol_admit &&
+                        !n->sriov_max_vfs && !n->sriov_is_vf &&
+                        !n->tier_idle && !n->gc_idle && !n->buffer_bg &&
+                        !n->tier_upkeep && !n->durable_at_done && !n->plm;
 }
 
 /*

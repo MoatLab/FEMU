@@ -4380,6 +4380,12 @@ static void femu_domain_pause_others(FemuCtrl *n)
         }
         g_usleep(50);
     }
+    /* and wait out each inline step a poller is running */
+    if (n->ns_ftl_spin) {
+        for (uint32_t i = 0; i < n->num_namespaces; i++) {
+            qemu_spin_lock(&n->ns_ftl_spin[i].lock);
+        }
+    }
 }
 
 static void femu_domain_resume_others(FemuCtrl *n)
@@ -4387,8 +4393,57 @@ static void femu_domain_resume_others(FemuCtrl *n)
     if (!n->ftl_w_in_sweep || n->n_ftl_workers <= 1) {
         return;
     }
+    if (n->ns_ftl_spin) {
+        for (uint32_t i = 0; i < n->num_namespaces; i++) {
+            qemu_spin_unlock(&n->ns_ftl_spin[i].lock);
+        }
+    }
     qatomic_store_release(&n->ftl_copy_pause, false);
     femu_wake_ftl(n, false);
+}
+
+/* the lock of the namespace @req names, or NULL outside ftl_workers */
+static inline QemuSpin *femu_ns_spin(FemuCtrl *n, NvmeRequest *req)
+{
+    if (!n->ns_ftl_spin || !req->ns || !req->ns->id ||
+        req->ns->id > n->num_namespaces) {
+        return NULL;
+    }
+    return &n->ns_ftl_spin[req->ns->id - 1].lock;
+}
+
+/**
+ * femu_ftl_try_inline - time @req on the calling poller
+ * @n: the controller
+ * @poller: the calling poller
+ * @req: a request of a domain namespace, ready for its FTL step
+ *
+ * Each namespace of an ftl_workers controller has its own FTL. A poller
+ * that finds no worker inside it runs the step itself, so the request
+ * and the FTL state stay in this core's cache instead of crossing to a
+ * worker and back. A busy namespace, a Copy pause or a test hold leaves
+ * the request to the ring. Returns true when the step ran.
+ */
+bool femu_ftl_try_inline(FemuCtrl *n, int poller, NvmeRequest *req)
+{
+    QemuSpin *l = femu_ns_spin(n, req);
+
+    if (!l || qemu_spin_trylock(l)) {
+        return false;
+    }
+    /* a Copy that set the pause takes this lock before it runs */
+    if (unlikely(qatomic_load_acquire(&n->ftl_copy_pause) ||
+                 qatomic_read(&n->test_ftl_hold))) {
+        qemu_spin_unlock(l);
+        return false;
+    }
+    femu_ftl_execute(n, poller, req, false);
+    qemu_spin_unlock(l);
+    /* qtest only: count the steps, off the hot path of a real run */
+    if (unlikely(qtest_enabled())) {
+        qatomic_inc(&n->ftl_inline_steps);
+    }
+    return true;
 }
 
 /*
@@ -4407,6 +4462,7 @@ static void femu_ftl_run_domain_batch(FemuCtrl *n, void **batch,
 
     for (unsigned j = 0; j < count; j++) {
         NvmeRequest *req = batch[j];
+        QemuSpin *l;
         int p;
 
         if (j + 3 < count) {
@@ -4416,7 +4472,14 @@ static void femu_ftl_run_domain_batch(FemuCtrl *n, void **batch,
             __builtin_prefetch(pf + 128, 0, 3);
         }
         p = req->poller_idx;
+        l = femu_ns_spin(n, req);
+        if (l) {
+            qemu_spin_lock(l);
+        }
         femu_ftl_execute(n, p, req, false);
+        if (l) {
+            qemu_spin_unlock(l);
+        }
         if (likely(p > 0 && p <= FEMU_FTL_RET_POLLERS_MAX)) {
             if (!p_cnt[p]) {
                 active_p[n_active++] = (uint8_t)p;
@@ -7605,6 +7668,14 @@ static void femu_realize_steps(PCIDevice *pci_dev, Error **errp)
 
             n->ftl_w_in_sweep = qemu_memalign(64, sbytes);
             memset(n->ftl_w_in_sweep, 0, sbytes);
+            if (n->ftl_inline) {
+                size_t lbytes = sizeof(FemuNsSpin) * n->num_namespaces;
+
+                n->ns_ftl_spin = qemu_memalign(64, lbytes);
+                for (uint32_t i = 0; i < n->num_namespaces; i++) {
+                    qemu_spin_init(&n->ns_ftl_spin[i].lock);
+                }
+            }
             if (n->poll_adaptive) {
                 n->ftl_w_sleep = qemu_memalign(64, sizeof(FemuPollSleep) *
                                                n->n_ftl_workers);
@@ -7677,6 +7748,8 @@ static void femu_stop_ftl_thread(FemuCtrl *n)
         qemu_vfree(n->ftl_w_in_sweep);
         n->ftl_w_in_sweep = NULL;
     }
+    qemu_vfree(n->ns_ftl_spin);
+    n->ns_ftl_spin = NULL;
     n->ftl_thread_running = false;
     /* nothing serves a query posted after the thread's last pass */
     q = qatomic_xchg(&n->query_req, NULL);
@@ -7989,6 +8062,7 @@ static const Property femu_props[] = {
     DEFINE_PROP_BOOL("idle_backoff", FemuCtrl, idle_backoff, false),
     DEFINE_PROP_STRING("poll_mode", FemuCtrl, poll_mode),
     DEFINE_PROP_UINT32("ftl_workers", FemuCtrl, ftl_workers, 1),
+    DEFINE_PROP_BOOL("ftl_inline", FemuCtrl, ftl_inline, false),
     DEFINE_PROP_BOOL("numa_local_memory", FemuCtrl, numa_local_memory, false),
     DEFINE_PROP_INT32("io_numa_node", FemuCtrl, io_numa_node, -1),
     DEFINE_PROP_UINT8("multipoller_enabled", FemuCtrl, multipoller_enabled, 0),
@@ -10097,6 +10171,8 @@ static void femu_instance_init(Object *obj)
                             femu_test_cpl_count_get, NULL, NULL, NULL);
         femu_test_add_u32(obj, "x-ftl-ring-full",
                           &FEMU(obj)->ftl_ring_full, false);
+        femu_test_add_u32(obj, "x-ftl-inline-steps",
+                          &FEMU(obj)->ftl_inline_steps, false);
         femu_test_add_u32(obj, "x-ring-slots",
                           &FEMU(obj)->test_ring_slots, true);
         femu_test_add_u32(obj, "x-ocp-lat-skew-ms",

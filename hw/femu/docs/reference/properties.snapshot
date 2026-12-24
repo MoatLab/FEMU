@@ -461,6 +461,11 @@
     "kind": "static",
     "type": "uint8"
    },
+   "ftl_inline": {
+    "default": false,
+    "kind": "static",
+    "type": "bool"
+   },
    "ftl_workers": {
     "default": 1,
     "kind": "static",

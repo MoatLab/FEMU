@@ -1751,6 +1751,7 @@ void femu_test_poll_adaptive_races(void *obj, void *data,
                                    QGuestAllocator *alloc);
 void femu_test_ftl_workers_and_power_broker(void *obj, void *data,
                                             QGuestAllocator *alloc);
+void femu_test_ftl_inline(void *obj, void *data, QGuestAllocator *alloc);
 
 /* femu-test-kv.c */
 void femu_test_kv_namespaces_are_separate(void *obj, void *data,

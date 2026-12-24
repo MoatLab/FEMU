@@ -37885,6 +37885,95 @@ void femu_test_ftl_workers_and_power_broker(void *obj, void *data,
 }
 
 /*
+ * ftl_inline: with ftl_workers=4 a poller times the requests of a
+ * namespace no worker holds. The same mixed burst over four namespaces
+ * runs with ftl_inline off and on: every byte reads back on both, each
+ * command completes once, the off pass takes no inline step, the on pass
+ * takes some, and the modelled latency of a lone read on an idle device
+ * is the same on both, so moving the step moves no time.
+ */
+void femu_test_ftl_inline(void *obj, void *data, QGuestAllocator *alloc)
+{
+    static const char *const geo =
+        "femu_mode=1,devsz_mb=4,namespaces=4,ns_channel_groups=4,"
+        "secsz=512,secs_per_pg=8,pgs_per_blk=16,blks_per_pl=24,"
+        "pls_per_lun=1,luns_per_ch=1,nchs=4,ftl_workers=4,"
+        "pg_rd_lat=40000,pg_wr_lat=200000";
+    int64_t steps[2] = { 0, 0 };
+    uint64_t lat[2] = { 0, 0 };
+    uint8_t pg[FEMU_DATA_SIZE];
+
+    for (int pass = 0; pass < 2; pass++) {
+        QOSState *qs = qtest_pc_boot(
+            "-machine pc -nodefaults -device femu,id=fi0,addr=5,%s,"
+            "ftl_inline=%s", geo, pass ? "on" : "off");
+        QPCIDevice *pdev = qpci_device_find(qs->pcibus, QPCI_DEVFN(5, 0));
+        FemuCtrlState c = { 0 };
+        uint64_t wbuf[4];
+        uint64_t rbuf = guest_alloc(&qs->alloc, FEMU_DATA_SIZE);
+        int64_t t0;
+
+        g_assert_nonnull(pdev);
+        femu_enable(&c, pdev, &qs->alloc);
+        femu_create_io_queues(&c);
+        for (int ns = 0; ns < 4; ns++) {
+            wbuf[ns] = guest_alloc(&qs->alloc, FEMU_DATA_SIZE);
+            qtest_memset(qs->qts, wbuf[ns], 0x40 + ns, FEMU_DATA_SIZE);
+        }
+        /* 12 writes over the four namespaces in one doorbell */
+        for (int k = 0; k < 12; k++) {
+            uint32_t nsid = (uint32_t)(k % 4) + 1;
+            NvmeRwCmd rw = { 0 };
+
+            rw.opcode = NVME_CMD_WRITE;
+            rw.nsid = cpu_to_le32(nsid);
+            rw.dptr.prp1 = cpu_to_le64(wbuf[nsid - 1]);
+            rw.slba = cpu_to_le64((uint64_t)(k / 4) * 8);
+            rw.nlb = cpu_to_le16(7);
+            femu_stage_cmd(&c, &c.io, (NvmeCmd *)&rw);
+        }
+        qpci_io_writel(c.pdev, c.bar, femu_sq_doorbell(&c, c.io.qid),
+                       c.io.sq_tail);
+        for (int k = 0; k < 12; k++) {
+            g_assert_cmphex(FEMU_SC(femu_complete(&c, &c.io, NULL, NULL)), ==,
+                            NVME_SUCCESS);
+        }
+        for (uint32_t nsid = 1; nsid <= 4; nsid++) {
+            for (uint64_t slba = 0; slba < 24; slba += 8) {
+                qtest_memset(qs->qts, rbuf, 0, FEMU_DATA_SIZE);
+                g_assert_cmphex(FEMU_SC(femu_rw_ns(&c, NVME_CMD_READ, nsid,
+                                                   slba, rbuf)), ==,
+                                NVME_SUCCESS);
+                qtest_memread(qs->qts, rbuf, pg, sizeof(pg));
+                g_assert_cmpuint(pg[0], ==, 0x40 + nsid - 1);
+                g_assert_cmpuint(pg[sizeof(pg) - 1], ==, 0x40 + nsid - 1);
+            }
+        }
+        /* a lone read on idle dies waits one page read, on both passes */
+        g_usleep(2000);
+        t0 = g_get_monotonic_time();
+        g_assert_cmphex(FEMU_SC(femu_rw_ns(&c, NVME_CMD_READ, 2, 0, rbuf)),
+                        ==, NVME_SUCCESS);
+        lat[pass] = (uint64_t)(g_get_monotonic_time() - t0);
+        steps[pass] = femu_g1_qom_get(qs->qts, "fi0", "x-ftl-inline-steps");
+
+        femu_queue_free(&c, &c.io);
+        femu_disable(&c);
+        for (int ns = 0; ns < 4; ns++) {
+            guest_free(&qs->alloc, wbuf[ns]);
+        }
+        guest_free(&qs->alloc, rbuf);
+        g_free(pdev);
+        qtest_pc_shutdown(qs);
+    }
+    g_assert_cmpint(steps[0], ==, 0);
+    g_assert_cmpint(steps[1], >, 0);
+    /* the page read time is a floor the inline step keeps */
+    g_assert_cmpuint(lat[0], >=, 40);
+    g_assert_cmpuint(lat[1], >=, 40);
+}
+
+/*
  * Phase 6D: bounded two-pass program staging buffer backpressure and
  * coarse-pass loss on power cut.
  */

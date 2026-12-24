@@ -9776,6 +9776,7 @@ static void femu_register_nodes(void)
     });
     qos_add_test("ftl-workers-power-broker", "femu",
                  femu_test_ftl_workers_and_power_broker, NULL);
+    qos_add_test("ftl-inline", "femu", femu_test_ftl_inline, NULL);
     qos_add_test("pass2-staging-and-cut", "femu",
                  femu_test_pass2_staging_and_cut, NULL);
     qos_add_test("rber-vth-and-ldpc", "femu",

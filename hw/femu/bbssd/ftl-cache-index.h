@@ -1,8 +1,9 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /*
  * Linear probing for the read and translation caches. Only live slots
- * appear in the index. Both tables have more than twice as many buckets
- * as slots, so a probe always ends at an empty bucket.
+ * appear in the index. Both tables have a power-of-two count of buckets,
+ * more than twice their slots, so a probe always ends at an empty bucket
+ * and the home bucket is a multiply and a mask, not a division.
  */
 #ifndef FEMU_FTL_CACHE_INDEX_H
 #define FEMU_FTL_CACHE_INDEX_H
@@ -14,14 +15,36 @@ typedef struct FtlCacheIndex {
     uint64_t (*key)(const void *slots, uint32_t slot);
 } FtlCacheIndex;
 
-static inline uint32_t cache_home(uint64_t key, uint32_t size)
+/* the largest slot count cache_hash_size() takes */
+#define FTL_CACHE_MAX_SLOTS ((1U << 30) - 1)
+
+/* buckets for @slots slots: the least power of two above 2 * @slots */
+static inline uint32_t cache_hash_size(uint32_t slots)
 {
-    return (key * 2654435761u) % size;
+    uint32_t n = 2;
+
+    while (n <= 2 * slots) {
+        n <<= 1;
+    }
+    return n;
 }
 
-static inline uint32_t cache_next(uint32_t bucket, uint32_t size)
+static inline uint32_t cache_home(uint64_t key, uint32_t size)
 {
-    return bucket + 1 == size ? 0 : bucket + 1;
+    return (uint32_t)((key * UINT64_C(0x9e3779b97f4a7c15)) >> 32) &
+           (size - 1);
+}
+
+/* the slot after @i in a ring of @n slots, for the CLOCK hands */
+static inline uint32_t cache_next(uint32_t i, uint32_t n)
+{
+    return i + 1 == n ? 0 : i + 1;
+}
+
+/* the bucket after @bucket in a table of @size buckets */
+static inline uint32_t cache_bucket_next(uint32_t bucket, uint32_t size)
+{
+    return (bucket + 1) & (size - 1);
 }
 
 /* Return the matching bucket or the position for a new key. */
@@ -30,7 +53,7 @@ static inline uint32_t cache_probe(FtlCacheIndex idx, uint64_t key)
     uint32_t i = cache_home(key, idx.size);
 
     while (idx.hash[i] >= 0 && idx.key(idx.slots, idx.hash[i]) != key) {
-        i = cache_next(i, idx.size);
+        i = cache_bucket_next(i, idx.size);
     }
     return i;
 }
@@ -42,7 +65,7 @@ static inline uint32_t cache_probe(FtlCacheIndex idx, uint64_t key)
  */
 static inline void cache_erase(FtlCacheIndex idx, uint32_t hole)
 {
-    uint32_t i = cache_next(hole, idx.size);
+    uint32_t i = cache_bucket_next(hole, idx.size);
 
     while (idx.hash[i] >= 0) {
         uint64_t key = idx.key(idx.slots, idx.hash[i]);
@@ -53,7 +76,7 @@ static inline void cache_erase(FtlCacheIndex idx, uint32_t hole)
             idx.hash[hole] = idx.hash[i];
             hole = i;
         }
-        i = cache_next(i, idx.size);
+        i = cache_bucket_next(i, idx.size);
     }
     idx.hash[hole] = -1;
 }

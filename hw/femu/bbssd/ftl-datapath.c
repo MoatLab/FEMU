@@ -13,20 +13,88 @@
 #include "../femu-fsched.h"
 
 /*
- * Order buffer entries by logical page number. Compared rather than
- * subtracted: a page number is 64-bit and the difference between two of them
- * does not fit the int this has to return, so subtracting misorders the tree
- * for pages far enough apart and loses entries that are still in it.
+ * The buffer's page index: open addressing with linear probing over a
+ * power-of-two table at most half full, keyed by logical page number.
+ * A lookup is one multiply and usually one or two probes, with no
+ * allocation, where a balanced tree took a pointer chase and a compare
+ * callback per level. The LRU list keeps the order; the index only finds.
  */
-int comp_buffer(const void *a, const void *b)
+static inline uint32_t wb_home(const struct ssd *ssd, uint64_t lpn)
 {
-    uint64_t la = ((const struct buffer_entry *)a)->lpn;
-    uint64_t lb = ((const struct buffer_entry *)b)->lpn;
+    return (uint32_t)((lpn * UINT64_C(0x9e3779b97f4a7c15)) >> 32) &
+           ssd->wb_mask;
+}
 
-    if (la < lb) {
-        return -1;
+/* the bucket holding @lpn, or the empty bucket that ends its probe */
+static uint32_t wb_probe(const struct ssd *ssd, uint64_t lpn)
+{
+    uint32_t i = wb_home(ssd, lpn);
+
+    while (ssd->wb_hash[i] && ssd->wb_hash[i]->lpn != lpn) {
+        i = (i + 1) & ssd->wb_mask;
     }
-    return la > lb;
+    return i;
+}
+
+static void wb_index_put(struct ssd *ssd, struct buffer_entry *e)
+{
+    ssd->wb_hash[wb_probe(ssd, e->lpn)] = e;
+}
+
+/* Close the hole of a deletion, as ftl-cache-index.h does. */
+static void wb_index_del(struct ssd *ssd, uint64_t lpn)
+{
+    uint32_t hole = wb_probe(ssd, lpn);
+    uint32_t i = (hole + 1) & ssd->wb_mask;
+
+    if (!ssd->wb_hash[hole]) {
+        return;
+    }
+    while (ssd->wb_hash[i]) {
+        uint32_t home = wb_home(ssd, ssd->wb_hash[i]->lpn);
+
+        if (((i - home) & ssd->wb_mask) >= ((i - hole) & ssd->wb_mask)) {
+            ssd->wb_hash[hole] = ssd->wb_hash[i];
+            hole = i;
+        }
+        i = (i + 1) & ssd->wb_mask;
+    }
+    ssd->wb_hash[hole] = NULL;
+}
+
+/* Double the table once it would pass half full. */
+static void wb_index_grow(struct ssd *ssd)
+{
+    struct buffer_entry **old = ssd->wb_hash;
+    uint32_t n = ssd->wb_mask + 1;
+
+    ssd->wb_hash = g_new0(struct buffer_entry *, 2 * (size_t)n);
+    ssd->wb_mask = 2 * n - 1;
+    for (uint32_t i = 0; i < n; i++) {
+        if (old[i]) {
+            wb_index_put(ssd, old[i]);
+        }
+    }
+    g_free(old);
+}
+
+/* Size the index for buffer_size pages; none when the buffer is off. */
+void ssd_buffer_index_init(struct ssd *ssd)
+{
+    uint64_t n = 16;
+
+    QTAILQ_INIT(&ssd->write_buffer);
+    ssd->write_buffer_cnt = 0;
+    ssd->wb_hash = NULL;
+    ssd->wb_mask = 0;
+    if (ssd->sp.buffer_size <= 0) {
+        return;
+    }
+    while (n < 2 * (uint64_t)ssd->sp.buffer_size && n < (1ULL << 31)) {
+        n <<= 1;
+    }
+    ssd->wb_hash = g_new0(struct buffer_entry *, n);
+    ssd->wb_mask = (uint32_t)(n - 1);
 }
 
 /*
@@ -56,7 +124,7 @@ bool ssd_buffer_enabled(struct ssd *ssd)
      * plp protects. A failed protection in WTM mode writes through.
      */
     if ((n->power_loss && !n->vwc && !n->plp) ||
-        ssd->sp.buffer_size <= 0 || !ssd->wb_tree ||
+        ssd->sp.buffer_size <= 0 || !ssd->wb_hash ||
         unlikely(qatomic_read(&n->plp_wt))) {
         return false;
     }
@@ -192,7 +260,7 @@ void ssd_buffer_remove(struct ssd *ssd, struct buffer_entry *entry)
         buffer_wbf_unmark(ssd, entry, NULL);
     }
     QTAILQ_REMOVE(&ssd->write_buffer, entry, b_entry);
-    g_tree_remove(ssd->wb_tree, entry);
+    wb_index_del(ssd, entry->lpn);
     g_free(entry->undo);
     g_free(entry->lba_state);
     g_free(entry);
@@ -224,7 +292,11 @@ struct buffer_entry *ssd_buffer_accept(struct ssd *ssd, uint64_t lpn,
 
     entry = g_malloc0(sizeof(*entry) + mask_words * sizeof(*entry->written));
     entry->lpn = lpn;
-    g_tree_insert(ssd->wb_tree, entry, entry);
+    if (2 * ((uint64_t)ssd->write_buffer_cnt + 1) >
+        (uint64_t)ssd->wb_mask + 1) {
+        wb_index_grow(ssd);
+    }
+    wb_index_put(ssd, entry);
     QTAILQ_INSERT_TAIL(&ssd->write_buffer, entry, b_entry);
     ssd->write_buffer_cnt++;
     if (ssd_ctrl(ssd)->bb_params.shared_data_cache) {
@@ -237,9 +309,7 @@ struct buffer_entry *ssd_buffer_accept(struct ssd *ssd, uint64_t lpn,
 /* the entry holding @lpn, or NULL */
 struct buffer_entry *ssd_buffer_lookup(struct ssd *ssd, uint64_t lpn)
 {
-    struct buffer_entry target = { .lpn = lpn };
-
-    return ssd->wb_tree ? g_tree_lookup(ssd->wb_tree, &target) : NULL;
+    return ssd->wb_hash ? ssd->wb_hash[wb_probe(ssd, lpn)] : NULL;
 }
 
 /*
@@ -259,42 +329,28 @@ static bool ssd_buffer_discard(struct ssd *ssd, uint64_t lpn)
     return true;
 }
 
-struct buffer_range {
-    uint64_t first;
-    uint64_t last;
-};
-
-/* GTree asks which direction to search from this key. */
-static int buffer_find_range(const void *key, const void *data)
-{
-    const struct buffer_entry *entry = key;
-    const struct buffer_range *range = data;
-
-    if (entry->lpn < range->first) {
-        return 1;
-    }
-    return entry->lpn > range->last ? -1 : 0;
-}
-
 /*
  * A held page may have no mapping yet. Find the entries independently
- * of the mapping walk, with at most one miss for the whole interval.
- * Restart after each removal since the tree can rebalance.
+ * of the mapping walk: a short interval probes each of its pages, a long
+ * one walks the buffer once, whichever touches fewer entries.
  */
 void ssd_buffer_discard_range(struct ssd *ssd, uint64_t first, uint64_t last)
 {
-    struct buffer_range range = { first, last };
-    struct buffer_entry *entry;
+    struct buffer_entry *entry, *next;
 
     if (!ssd->write_buffer_cnt) {
         return;
     }
-    if (first == last) {
-        ssd_buffer_discard(ssd, first);
+    if (last - first < (uint64_t)ssd->write_buffer_cnt) {
+        for (uint64_t lpn = first; lpn <= last; lpn++) {
+            ssd_buffer_discard(ssd, lpn);
+        }
         return;
     }
-    while ((entry = g_tree_search(ssd->wb_tree, buffer_find_range, &range))) {
-        ssd_buffer_remove(ssd, entry);
+    QTAILQ_FOREACH_SAFE(entry, &ssd->write_buffer, b_entry, next) {
+        if (entry->lpn >= first && entry->lpn <= last) {
+            ssd_buffer_remove(ssd, entry);
+        }
     }
 }
 
@@ -338,10 +394,9 @@ void ssd_free_write_buffer(struct ssd *ssd)
     ssd->write_buffer_cnt = 0;
     ssd->buffer_bg_left = 0;
     ssd->wbf_marks = 0;
-    if (ssd->wb_tree) {
-        g_tree_destroy(ssd->wb_tree);
-        ssd->wb_tree = NULL;
-    }
+    g_free(ssd->wb_hash);
+    ssd->wb_hash = NULL;
+    ssd->wb_mask = 0;
 }
 
 /* the bytes and LBA states of page @lpn of @ns, as they are now */

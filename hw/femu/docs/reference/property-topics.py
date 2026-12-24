@@ -26,7 +26,7 @@ DEVICES = [
                       "x-flush-check",
                       "x-ftl-check", "x-ftl-fail-at", "x-ftl-hold",
                       "x-mem-taken",
-                      "x-ftl-probe", "x-ftl-ring-full",
+                      "x-ftl-probe", "x-ftl-ring-full", "x-ftl-inline-steps",
                       "x-ftl-state", "x-ftl-trace", "x-fuzz",
                       "x-fuzz-control",
                       "x-lsi", "x-lsi-state",
@@ -88,7 +88,7 @@ DEVICES = [
                 "props": [
                     "queues", "entries", "max_sqes", "max_cqes", "stride",
                     "adaptive_batch", "idle_backoff", "poll_mode",
-                    "ftl_workers",
+                    "ftl_workers", "ftl_inline",
                     "numa_local_memory", "io_numa_node",
                     "multipoller_enabled", "poller_ratio",
                     "hiops_inline", "hiops_rawmap", "hiops_dsa",

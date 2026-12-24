@@ -751,7 +751,9 @@ struct ssd {
     uint64_t stream_tags[32];
     uint64_t stream_gc_tag;
     QTAILQ_HEAD(write_buffer, buffer_entry) write_buffer;   /* LRU order */
-    GTree *wb_tree;                                         /* lpn lookup */
+    /* lpn lookup: open addressing, a power-of-two table of entries */
+    struct buffer_entry **wb_hash;
+    uint32_t wb_mask;
     int write_buffer_cnt;
     uint32_t wbf_marks;     /* buffered pages with a wb-fail mark */
     struct write_pointer log_wp; /* LOG class; its line is taken on first use */

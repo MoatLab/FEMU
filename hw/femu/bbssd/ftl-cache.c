@@ -343,9 +343,9 @@ bool rcache_init(struct ssd *ssd, uint32_t read_cache_mb,
         page_sz = 4096;
     }
     uint64_t cap = ((uint64_t)read_cache_mb * 1024 * 1024) / page_sz;
-    /* bound so capacity and hash_sz (= capacity * 2 + 1) never overflow uint32_t */
-    if (cap > (UINT32_MAX - 1) / 2) {
-        cap = (UINT32_MAX - 1) / 2;
+    /* bound so capacity and hash_sz (a power of two) fit uint32_t */
+    if (cap > FTL_CACHE_MAX_SLOTS) {
+        cap = FTL_CACHE_MAX_SLOTS;
     }
     if (cap < 1) {
         cap = 1;
@@ -368,7 +368,7 @@ bool rcache_init(struct ssd *ssd, uint32_t read_cache_mb,
     if (ssd->rcache.hit_lat < 1) {
         ssd->rcache.hit_lat = 1;
     }
-    ssd->rcache.hash_sz = (uint32_t)cap * 2 + 1;
+    ssd->rcache.hash_sz = cache_hash_size((uint32_t)cap);
     ssd->rcache.slots = ssd_try_alloc(ssd, cap, sizeof(*ssd->rcache.slots),
                                       "read cache slots");
     ssd->rcache.hash = ssd->rcache.slots ?

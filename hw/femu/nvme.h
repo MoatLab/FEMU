@@ -3001,6 +3001,10 @@ typedef struct OcCtrlParams {
 struct FemuCtrl;
 
 /* Each poller publishes its sweep twice per iteration. */
+typedef struct FemuNsSpin {
+    QemuSpin lock;
+} QEMU_ALIGNED(64) FemuNsSpin;
+
 typedef struct FemuSweep {
     bool active;
 } QEMU_ALIGNED(64) FemuSweep;
@@ -3224,6 +3228,16 @@ typedef struct FemuCtrl {
     struct FemuPollSleep *ftl_w_sleep;
     bool            ftl_copy_pause;
     uint32_t        ftl_copy_pending;
+    /*
+     * ftl_inline: a poller times a request of a domain namespace itself
+     * when no worker holds that namespace, instead of handing it across
+     * cores. One lock per namespace (by nsid - 1), each on its own cache
+     * line, only with ftl_inline on and ftl_workers > 1.
+     */
+    bool            ftl_inline;
+    bool            ftl_inline_cfg;
+    struct FemuNsSpin *ns_ftl_spin;
+    uint32_t        ftl_inline_steps;   /* qtest: x-ftl-inline-steps */
     /* Controller-wide power budget broker in mW (0 = off). */
     uint32_t        device_mw;
     QemuSpin        power_broker_lock;
@@ -4897,6 +4911,7 @@ void nvme_wake_poller(FemuCtrl *n, int index);
 void nvme_wake_poller_for_sq(FemuCtrl *n, uint32_t qid);
 void nvme_wake_all_pollers(FemuCtrl *n, bool bump_topo);
 void femu_wake_ftl(FemuCtrl *n, bool bump_topo);
+bool femu_ftl_try_inline(FemuCtrl *n, int poller, NvmeRequest *req);
 void femu_wake_ftl_slot(FemuCtrl *n, unsigned slot, bool bump_topo);
 void nvme_wake_all_workers(FemuCtrl *n, bool bump_topo);
 void nvme_start_dataplane(FemuCtrl *n);

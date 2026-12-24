@@ -10812,8 +10812,8 @@ void femu_test_memory_parts(void *obj, void *data,
         uint64_t add[3];        /* mapping, media, other */
         const char *geo;        /* NULL: FEMU_MEM_FTL */
     } cases[] = {
-        /* read cache of 1 MiB: 256 slots and a hash of 513 */
-        { "", ",read_cache_mb=1", { 0, 0, 256 * 24 + 513 * 4 } },
+        /* read cache of 1 MiB: 256 slots and a hash of 1024 */
+        { "", ",read_cache_mb=1", { 0, 0, 256 * 24 + 1024 * 4 } },
         /* RAIN over 4 dies: 4 failure ids and a 4 x 3 rank matrix */
         { "", ",rain_parity=1", { 0, 4 * 4 + 4 * 3 * 4, 0 } },
         /* a durable slot per buffer page */
@@ -10821,11 +10821,11 @@ void femu_test_memory_parts(void *obj, void *data,
           ",buffer_size=16,power_loss=on,durable_at_done=on",
           { 0, 0, 16 * 8 } },
         /*
-         * DFTL with a 1 MiB cache: 256 slots and a hash of 513, and one
+         * DFTL with a 1 MiB cache: 256 slots and a hash of 1024, and one
          * translation page of 512 LPNs (32 bytes and two one-word bitmaps)
          */
         { "", ",mapping=dftl,mapping_cache_mb=1",
-          { 256 * 24 + 513 * 4 + 32 + 2 * 8, 0, 0 }, FEMU_MEM_FTL13 },
+          { 256 * 24 + 1024 * 4 + 32 + 2 * 8, 0, 0 }, FEMU_MEM_FTL13 },
         /* hybrid: 80-byte state, 16 logs of 24 bytes, 49 blocks of 12 */
         { "", ",mapping=hybrid", { 80 + 16 * 24 + 49 * 12, 0, 0 } },
         /* FAST: 96-byte state, 49 dirty flags, 4096 dirty block ids */

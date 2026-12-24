@@ -267,9 +267,9 @@ bool cmt_init(struct ssd *ssd, uint32_t cache_mb)
         ssd->cmt.lpn_per_tp = 1;
     }
     uint64_t cap = ((uint64_t)cache_mb * 1024 * 1024) / pgsz;
-    /* bound so capacity and hash_sz (= capacity * 2 + 1) never overflow uint32_t */
-    if (cap > (UINT32_MAX - 1) / 2) {
-        cap = (UINT32_MAX - 1) / 2;
+    /* bound so capacity and hash_sz (a power of two) fit uint32_t */
+    if (cap > FTL_CACHE_MAX_SLOTS) {
+        cap = FTL_CACHE_MAX_SLOTS;
     }
     if (cap < 1) {
         cap = 1;
@@ -278,7 +278,7 @@ bool cmt_init(struct ssd *ssd, uint32_t cache_mb)
     if (ssd->test_cmt_slots) {
         cap = ssd->test_cmt_slots;
     }
-    ssd->cmt.hash_sz = (uint32_t)cap * 2 + 1;
+    ssd->cmt.hash_sz = cache_hash_size((uint32_t)cap);
     ssd->cmt.slots = ssd_try_alloc(ssd, cap, sizeof(*ssd->cmt.slots),
                                    "mapping cache slots");
     ssd->cmt.hash = ssd->cmt.slots ?

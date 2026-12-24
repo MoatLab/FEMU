@@ -273,6 +273,11 @@ static const FemuPropDesc femu_ctrl_descs[] = {
       "single-threaded). Above 1 partitions static multi-namespace bbssd "
       "domains across persistent worker threads while keeping ring ownership "
       "in the coordinator" },
+    { "ftl_inline",
+      "With ftl_workers above 1, a poller runs the FTL step of a request "
+      "itself when no worker holds its namespace (default off). Helps only "
+      "when each namespace is driven from one queue; queues that share "
+      "namespaces move FTL state between pollers and run slower" },
     { "numa_local_memory",
       "Bind the private backend and large anonymous FTL tables to "
       "io_numa_node before first touch. Requires a host NUMA node" },

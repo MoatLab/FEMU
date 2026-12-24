@@ -809,7 +809,7 @@ static inline void ssd_note_gc_stall(struct ssd *ssd, uint64_t passes_before)
 }
 
 /* DRAM write buffer (hw/femu/bbssd/ftl-datapath.c), shared with FDP */
-int comp_buffer(const void *a, const void *b);
+void ssd_buffer_index_init(struct ssd *ssd);
 bool ssd_buffer_enabled(struct ssd *ssd);
 void ssd_buffer_limits(struct ssd *ssd, int *watermark, int *batch);
 struct buffer_entry *ssd_buffer_accept(struct ssd *ssd, uint64_t lpn,
