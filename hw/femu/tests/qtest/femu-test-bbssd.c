@@ -8007,12 +8007,16 @@ void femu_test_ns_mgmt_bbssd_boot_cap(void *obj, void *data,
                                          "desc"), "bbssd_ns_limit"));
     qobject_unref(rsp);
 
-    /* The cap must not constrain fixed boot configurations. */
+    /*
+     * The cap must not constrain fixed boot configurations. Each fixed
+     * namespace numbers its pages from its backend offset, so the
+     * geometry holds all 5 MiB.
+     */
     rsp = qtest_qmp(qts, "{'execute':'device_add','arguments':{"
                     "'driver':'femu','id':'fixed','addr':'5',"
                     "'devsz_mb':5,'femu_mode':1,'ns_mgmt':false,"
                     "'namespaces':5,'secsz':512,'secs_per_pg':8,"
-                    "'pgs_per_blk':16,'blks_per_pl':40,'pls_per_lun':1,"
+                    "'pgs_per_blk':16,'blks_per_pl':80,'pls_per_lun':1,"
                     "'luns_per_ch':1,'nchs':1}}");
     g_assert_true(qdict_haskey(rsp, "return"));
     qobject_unref(rsp);
@@ -37902,6 +37906,23 @@ void femu_test_ftl_inline(void *obj, void *data, QGuestAllocator *alloc)
     int64_t steps[2] = { 0, 0 };
     uint64_t lat[2] = { 0, 0 };
     uint8_t pg[FEMU_DATA_SIZE];
+
+    /*
+     * Each namespace numbers its pages from its backend offset, so the
+     * last of four 2 MiB namespaces ends at 8 MiB, past the 6 MiB of raw
+     * geometry its own FTL has: realize refuses it rather than failing
+     * each I/O to its tail.
+     */
+    {
+        QTestState *qts = qtest_init("-machine pc -nodefaults");
+        g_autofree char *e = qtest_hmp(
+            qts, "device_add femu,id=fi-big,addr=6,femu_mode=1,devsz_mb=8,"
+            "namespaces=4,secsz=512,secs_per_pg=8,pgs_per_blk=16,"
+            "blks_per_pl=24,pls_per_lun=1,luns_per_ch=1,nchs=4");
+
+        g_assert_nonnull(strstr(e, "past the"));
+        qtest_quit(qts);
+    }
 
     for (int pass = 0; pass < 2; pass++) {
         QOSState *qs = qtest_pc_boot(

@@ -378,6 +378,33 @@ int bb_check_capacity(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
         return -1;
     }
 
+    /*
+     * Without ns_channel_groups, each namespace of a multi-namespace
+     * controller has an FTL of its own over the whole geometry, and its
+     * LPNs count from its slice of the backend (ssd_ns_byte_base()), as
+     * persist_ftl stores them. A namespace that ends past the pages of
+     * that geometry passes the size check above, then fails every I/O to
+     * its tail with "read past device geometry".
+     */
+    if (!n->shared_ftl && !n->ns_channel_groups && !n->ns_mgmt &&
+        page_bytes && ns->backend_offset) {
+        uint64_t raw_pgs = (uint64_t)p->blks_per_pl * pgs_per_line;
+        uint64_t end_pgs = DIV_ROUND_UP(ns->backend_offset + ns->size,
+                                        page_bytes);
+
+        if (end_pgs > raw_pgs) {
+            error_setg(errp, "FEMU bbssd: namespace %u ends %" PRIu64
+                       " MiB into the backend, past the %" PRIu64 " MiB "
+                       "its FTL maps: without ns_channel_groups each "
+                       "namespace numbers its pages from its offset; lower "
+                       "devsz_mb or namespaces, raise blks_per_pl, or set "
+                       "ns_channel_groups", ns->id,
+                       (ns->backend_offset + ns->size) >> 20,
+                       (raw_pgs * page_bytes) >> 20);
+            return -1;
+        }
+    }
+
     return 0;
 }
 
