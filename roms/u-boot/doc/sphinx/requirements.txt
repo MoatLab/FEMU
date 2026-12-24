@@ -2,4 +2,3 @@ docutils>=0.23.1
 sphinx
 sphinx_rtd_theme
 six
-recommonmark
