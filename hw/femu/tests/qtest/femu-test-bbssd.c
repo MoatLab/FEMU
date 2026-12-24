@@ -37885,7 +37885,7 @@ void femu_test_ftl_workers_and_power_broker(void *obj, void *data,
 }
 
 /*
- * ftl_inline: with ftl_workers=4 a poller times the requests of a
+ * ftl_inline: with ftl_workers=4 a poller times the reads of a
  * namespace no worker holds. The same mixed burst over four namespaces
  * runs with ftl_inline off and on: every byte reads back on both, each
  * command completes once, the off pass takes no inline step, the on pass

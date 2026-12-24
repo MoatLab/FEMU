@@ -1030,16 +1030,19 @@ static inline void nvme_req_start(FemuCtrl *n, NvmeRequest *req,
 }
 
 /*
- * ftl_inline: run the FTL step of a domain request on this poller and
+ * ftl_inline: run the FTL step of a domain read on this poller and
  * queue it back to this poller's own return ring, where the completion
  * pass finds it exactly as if a worker had returned it. The ring holds a
  * slot for every request, so the enqueue does not fail on a correct
  * device; if it does, the request goes straight to the deadline queue.
+ * Writes stay with the workers: their FTL step (allocation, GC) is
+ * longer and moving it between pollers cost more than it saved.
  */
 static inline bool nvme_ftl_inline(FemuCtrl *n, NvmeRequest *req,
                                    int index_poller)
 {
-    if (!n->ftl_inline_cfg || !femu_ftl_try_inline(n, index_poller, req)) {
+    if (!n->ftl_inline_cfg || req->is_write ||
+        !femu_ftl_try_inline(n, index_poller, req)) {
         return false;
     }
     if (unlikely(femu_ring_enqueue(n->to_poller[index_poller],
