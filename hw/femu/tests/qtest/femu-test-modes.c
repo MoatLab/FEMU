@@ -3498,9 +3498,9 @@ void femu_test_memory_ftl(void *obj, void *data,
                 g_assert_cmpuint(qdict_get_int(o, "media"), >, 0);
                 /*
                  * Two bitmaps of 65536 blocks (16384 bytes), and three
-                 * write caches with their LPN arrays (312 bytes).
+                 * write caches with their LPN arrays (336 bytes).
                  */
-                g_assert_cmpuint(qdict_get_int(o, "other"), ==, 16696);
+                g_assert_cmpuint(qdict_get_int(o, "other"), ==, 16720);
             }
         }
         g_assert_cmpuint(nr_ns, ==, 1);
