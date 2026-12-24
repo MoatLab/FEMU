@@ -330,6 +330,16 @@ default.
 See [the caching API guide](../features/cxl-cca.md) and the
 [tool README](../../tools/cca/README.md).
 
+## AI-storage benchmark and campaign suite: `hw/femu/tools/femu-ai-bench/`
+
+Standalone C11 workload engine (`femu-ai-bench`) and Python 3 campaign
+orchestrator (`run_campaigns.py`) for closed-loop LLM KV-cache offloading,
+Mixture-of-Experts (MoE) top-`k` weight streaming, and 13 paper-analog flash
+experiments across `posix`, `io-uring`, `nvme-fdp`, `nvme-zns`, `nvme-kv`,
+`cxl-mmap` (with `cca` BAR5 cache pinning) and `nvme-csd`. Build and run both
+self-tests with `make -C hw/femu/tools/femu-ai-bench check`. See the
+[tool README](../../tools/femu-ai-bench/README.md).
+
 ## Legacy scripts
 
 None of these start FEMU. Several hard-code paths on one lab machine
