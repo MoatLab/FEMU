@@ -13,7 +13,7 @@ FEMU prints its messages on QEMU's console:
 | `[FEMU] Log:` | stdout | information, such as a vendor command taking effect |
 | `[FEMU] Err:` | stderr | an error FEMU recovered from, such as a CSD program that failed to load |
 | `[FEMU] FTL-Log:`, `[FEMU] FTL-Err:` | stdout, stderr | the BlackBox FTL |
-| `[Misao] ZFTL-Log:`, `[Misao] ZFTL-Err:` | stdout, stderr | the ZNS FTL |
+| `[FEMU] ZFTL-Log:`, `[FEMU] ZFTL-Err:` | stdout, stderr | the ZNS FTL |
 | `[FEMU] FDP-Log:`, `[FEMU] FDP-Trace:` | stderr | FDP setup; placement and reclaim traces with `FEMU_FDP_DEBUG` |
 | `qemu-system-x86_64: -device femu,...: MESSAGE` | stderr | the device refused its options and QEMU did not start |
 
@@ -45,8 +45,7 @@ to the QEMU command line in the launcher:
 
 ## Run FEMU under gdb
 
-Do not use `gdb-run.sh`; it starts QEMU's stock `nvme` device, not FEMU.
-Instead, run a launcher's own command line under gdb. From `build-femu/`,
+Run a launcher's own command line under gdb. From `build-femu/`,
 make a copy of the launcher that starts QEMU through gdb, and run it:
 
 <!-- femu-untested: starts QEMU under gdb, which needs an interactive terminal -->
@@ -100,7 +99,7 @@ The debug messages (`Dbg:`) have no run-time switch. These macros, passed with
 | --- | --- |
 | `FEMU_DEBUG_NVME` | controller debug messages (`[FEMU] Dbg:`), and the per-command log that vendor command 0xEF with CDW10 6 and 7 turns on and off |
 | `FEMU_DEBUG_FTL` | BlackBox FTL debug messages (`[FEMU] FTL-Dbg:`), and the FTL invariant checks of BlackBox and ZNS |
-| `FEMU_DEBUG_ZFTL` | ZNS FTL debug messages (`[Misao] ZFTL-Dbg:`) |
+| `FEMU_DEBUG_ZFTL` | ZNS FTL debug messages (`[FEMU] ZFTL-Dbg:`) |
 | `FEMU_FTL_ASSERT` | the FTL invariant checks only, without the messages |
 
 For example:

@@ -1,20 +1,20 @@
 #!/bin/bash
-# Huaicheng <huaicheng@cs.uchicago.edu>
+# Install Debian/Ubuntu build dependencies for FEMU.
 # Please run this script as root.
+set -euo pipefail
 
-SYSTEM=`uname -s`
+SYSTEM="$(uname -s)"
 
 if [[ -f /etc/debian_version ]]; then
-	# Includes Ubuntu, Debian
-    apt-get install -y gcc pkg-config git libglib2.0-dev libfdt-dev libpixman-1-dev zlib1g-dev libdw-dev
-    apt-get install -y libaio-dev libslirp-dev
-
-	# Additional dependencies
-	apt-get install -y libnuma-dev
-    apt-get install -y ninja-build
+    apt-get update
+    apt-get install -y --no-install-recommends \
+        build-essential gcc pkg-config git ninja-build python3 python3-venv \
+        libglib2.0-dev libfdt-dev libpixman-1-dev zlib1g-dev libdw-dev \
+        libaio-dev liburing-dev libslirp-dev libnuma-dev \
+        libcap-ng-dev libattr1-dev
 else
-    echo "pkgdep: unsupported system type ($SYSTEM), please install QEMU depencies manually"
-	exit 1
+    echo "pkgdep: unsupported system ($SYSTEM); install QEMU deps manually" >&2
+    exit 1
 fi
 
 echo "===> Dependency installation ... Done!"

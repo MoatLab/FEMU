@@ -1,3 +1,4 @@
+#include "qemu/osdep.h"
 #include "dma.h"
 #include "system/memory_cached.h"
 

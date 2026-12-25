@@ -547,40 +547,38 @@ def no_pin(_=None):
 def realize(qemu, args, counts, allow, timeout):
     """Stage 1: start under qtest, confirm the devices over QMP, and refuse
     any unexpected stderr. Returns a list of problems."""
+    _femu_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    if _femu_dir not in sys.path:
+        sys.path.insert(0, _femu_dir)
+    from pyfemu.qmp import run_qmp_stdio
+
     argv = [qemu] + args + ["-accel", "qtest", "-qtest", "null",
                             "-display", "none", "-nodefaults", "-S",
                             "-qmp", "stdio"]
-    cmds = [{"execute": "qmp_capabilities"},
-            {"execute": "query-pci"},
+    cmds = [{"execute": "query-pci"},
             {"execute": "qom-list", "arguments": {"path": "/machine/peripheral"}},
             {"execute": "qom-list",
-             "arguments": {"path": "/machine/peripheral-anon"}},
-            {"execute": "quit"}]
-    text = "".join(json.dumps(c) + "\n" for c in cmds)
+             "arguments": {"path": "/machine/peripheral-anon"}}]
     try:
-        proc = subprocess.run(argv, input=text, capture_output=True, text=True,
-                              timeout=timeout, preexec_fn=no_pin)
+        rc, replies, stderr = run_qmp_stdio(
+            argv, cmds, timeout=timeout, preexec_fn=no_pin
+        )
     except subprocess.TimeoutExpired:
         return [f"QEMU did not finish within {timeout} s"]
     problems = []
-    replies = []
-    for line in proc.stdout.splitlines():
-        try:
-            msg = json.loads(line)
-        except ValueError:
-            continue
-        if "return" in msg or "error" in msg:
-            replies.append(msg)
-    bad = [line for line in proc.stderr.splitlines() if line.strip()
+    bad = [line for line in stderr.splitlines() if line.strip()
            and not PIN_NOTICE.search(line) and not INFO_LINE.match(line)
            and not any(a in line for a in allow)]
     if bad:
         problems.append("stderr: " + " | ".join(bad))
-    if len(replies) < 4 or any("error" in r for r in replies[:4]):
-        problems.append(f"QEMU exited with {proc.returncode} before answering "
-                        "QMP" if len(replies) < 4 else
+    if len(replies) < 3 or any("error" in r for r in replies[:3]):
+        problems.append(f"QEMU exited with {rc} before answering "
+                        "QMP" if len(replies) < 3 else
                         f"QMP error: {[r for r in replies if 'error' in r]}")
         return problems
+    # Prepend dummy capabilities reply so downstream indexing (replies[1..3])
+    # matches the historical layout cleanly.
+    replies = [{"return": {}}] + replies
     nvme = 0
 
     # Devices behind a bridge the firmware has not numbered (every CXL root

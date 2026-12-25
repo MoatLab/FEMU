@@ -146,37 +146,50 @@ static void init_tlc_page_pairing(void)
 static void init_qlc_page_pairing(void)
 {
     int i, j;
-    int rows = (MAX_SUPPORTED_PAGES_PER_BLOCK + 7) / 8;
     int lpflag = QLC_LOWER_PAGE;
     int page_per_row = 8;
 
-    int lowp[] = {0, 1, 2, 3, 4, 5, 8, 9};
-    int centerlp[] = {6, 7, 10, 11, 496, 497, 502, 503};
-    int centerup[] = {12, 13, 498, 499, 504, 505, 508, 509};
-    int uppp[] = {500, 501, 506, 507, 510, 511};
+    /* Head shadow-page preamble (pages 0..13) */
+    static const int lowp[] = {0, 1, 2, 3, 4, 5, 8, 9};
+    static const int centerlp[] = {6, 7, 10, 11};
+    static const int centerup[] = {12, 13};
+    /* Tail shadow-page epilogue (last 16 pages of the block table) */
+    const int tail = MAX_SUPPORTED_PAGES_PER_BLOCK - 16;
+    static const int tail_centerlp[] = {0, 1, 6, 7};
+    static const int tail_centerup[] = {2, 3, 8, 9, 12, 13};
+    static const int tail_uppp[] = {4, 5, 10, 11, 14, 15};
+
+    /* Fill full table with repeating 4-level paired rows first. */
+    for (i = 0; i < MAX_SUPPORTED_PAGES_PER_BLOCK; i += page_per_row) {
+        for (j = 0; j < page_per_row &&
+                    i + j + 1 < MAX_SUPPORTED_PAGES_PER_BLOCK; j += 2) {
+            qlc_tbl[i + j] = lpflag;
+            qlc_tbl[i + j + 1] = lpflag;
+            lpflag = (lpflag == QLC_UPPER_PAGE) ? QLC_LOWER_PAGE : lpflag + 1;
+        }
+    }
 
     for (i = 0; i < (int)(sizeof(lowp) / sizeof(lowp[0])); i++) {
         qlc_tbl[lowp[i]] = QLC_LOWER_PAGE;
     }
-
     for (i = 0; i < (int)(sizeof(centerlp) / sizeof(centerlp[0])); i++) {
         qlc_tbl[centerlp[i]] = QLC_LOWER_CENTER_PAGE;
     }
-
     for (i = 0; i < (int)(sizeof(centerup) / sizeof(centerup[0])); i++) {
         qlc_tbl[centerup[i]] = QLC_UPPER_CENTER_PAGE;
     }
 
-    for (i = 0; i < (int)(sizeof(uppp) / sizeof(uppp[0])); i++) {
-        qlc_tbl[uppp[i]] = QLC_UPPER_PAGE;
-    }
-
-    for (i = 0; i < rows - 3; i++) {
-        for (j = 0; j < page_per_row; j += 2) {
-            int idx = 8 + (i * page_per_row) + j;
-            qlc_tbl[idx] = lpflag;
-            qlc_tbl[idx + 1] = lpflag;
-            lpflag = (lpflag == QLC_UPPER_PAGE) ? QLC_LOWER_PAGE : lpflag + 1;
+    if (tail >= 14) {
+        for (i = 0; i < (int)(sizeof(tail_centerlp) / sizeof(tail_centerlp[0]));
+             i++) {
+            qlc_tbl[tail + tail_centerlp[i]] = QLC_LOWER_CENTER_PAGE;
+        }
+        for (i = 0; i < (int)(sizeof(tail_centerup) / sizeof(tail_centerup[0]));
+             i++) {
+            qlc_tbl[tail + tail_centerup[i]] = QLC_UPPER_CENTER_PAGE;
+        }
+        for (i = 0; i < (int)(sizeof(tail_uppp) / sizeof(tail_uppp[0])); i++) {
+            qlc_tbl[tail + tail_uppp[i]] = QLC_UPPER_PAGE;
         }
     }
 }

@@ -1,3 +1,4 @@
+#include "qemu/osdep.h"
 #include "./nvme.h"
 #include "qemu/range.h"
 #include "system/accel-irq.h"

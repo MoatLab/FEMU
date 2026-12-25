@@ -16,6 +16,7 @@
  * queue.
  */
 
+#include "qemu/osdep.h"
 #include "./nvme.h"
 #include "qemu/cutils.h"
 

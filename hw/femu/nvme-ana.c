@@ -17,6 +17,7 @@
  *   detach, and delete advance the Change Counts for the affected group.
  */
 
+#include "qemu/osdep.h"
 #include "./nvme.h"
 
 #define ANA_OPTIMIZED       1

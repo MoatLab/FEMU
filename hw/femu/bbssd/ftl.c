@@ -1,3 +1,4 @@
+#include "qemu/osdep.h"
 #include "ftl.h"
 #include "ftl-internal.h"
 #include "ftl-qemu.h"

@@ -26,7 +26,17 @@ import subprocess
 import sys
 import tempfile
 import time
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+_FEMU_DIR = Path(__file__).resolve().parents[2]
+if str(_FEMU_DIR) not in sys.path:
+    sys.path.insert(0, str(_FEMU_DIR))
+
+from pyfemu.qmp import (  # noqa: E402
+    QmpClient as _BaseQmpClient,
+    run_qmp_stdio,
+)
 
 
 SCHEMA_VERSION = "femu.experiment.manifest.v1"
@@ -352,53 +362,22 @@ CAMPAIGNS: List[CampaignSpec] = [
 
 
 class QmpClient:
-    """Minimal synchronous Unix-socket QMP client using Python stdlib only."""
+    """Thin adapter over hw/femu/pyfemu/qmp.py QmpClient."""
 
     def __init__(self, sock_path: str, timeout_sec: float = 15.0) -> None:
-        deadline = time.monotonic() + timeout_sec
-        while True:
-            self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            self.sock.settimeout(timeout_sec)
-            try:
-                self.sock.connect(sock_path)
-                break
-            except (ConnectionRefusedError, FileNotFoundError):
-                self.sock.close()
-                if time.monotonic() >= deadline:
-                    raise
-                time.sleep(0.05)
-        self.rfile = self.sock.makefile("r", encoding="utf-8")
-        greeting = self._read_msg()
-        if "QMP" not in greeting:
-            raise RuntimeError(f"Expected QMP greeting, got: {greeting}")
-        self.cmd("qmp_capabilities")
-
-    def _read_msg(self) -> Dict[str, Any]:
-        while True:
-            line = self.rfile.readline()
-            if not line:
-                raise EOFError("QMP connection closed unexpectedly")
-            msg = json.loads(line)
-            if "event" in msg:
-                continue
-            return msg
+        self._client = _BaseQmpClient.connect(
+            sock_path, timeout=timeout_sec, wait_sec=timeout_sec
+        )
 
     def cmd(self, execute: str,
             arguments: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-        req: Dict[str, Any] = {"execute": execute}
-        if arguments is not None:
-            req["arguments"] = arguments
-        self.sock.sendall((json.dumps(req) + "\r\n").encode("utf-8"))
-        rsp = self._read_msg()
+        rsp = self._client.cmd(execute, arguments)
         if "error" in rsp:
             raise RuntimeError(f"QMP {execute} error: {rsp['error']}")
         return rsp
 
     def close(self) -> None:
-        try:
-            self.rfile.close()
-        finally:
-            self.sock.close()
+        self._client.close()
 
 
 def git_head_sha(repo_dir: str) -> str:
@@ -619,17 +598,10 @@ def realize_all_campaigns(qemu_bin: str) -> List[str]:
                 "-accel", "qtest", "-qtest", "null", "-S",
                 "-nodefaults", "-display", "none", "-qmp", "stdio",
             ]
-            qmp_in = (
-                '{"execute":"qmp_capabilities"}\n'
-                '{"execute":"quit"}\n'
-            )
-            proc = subprocess.run(
-                argv, input=qmp_in, capture_output=True, text=True,
-                timeout=30.0,
-            )
-            if proc.returncode != 0:
+            rc, _, stderr = run_qmp_stdio(argv, [], timeout=30.0)
+            if rc != 0:
                 errors.append(
-                    f"{c.cid} ({group_name}) failed: {proc.stderr.strip()}"
+                    f"{c.cid} ({group_name}) failed: {stderr.strip()}"
                 )
     return errors
 

@@ -1,3 +1,4 @@
+#include "qemu/osdep.h"
 #include "./zns.h"
 #include "qemu/lockable.h"
 
@@ -1711,7 +1712,7 @@ static void zns_test_hold(FemuCtrl *n, uint32_t *ms)
     qatomic_dec(&n->test_zone_held);
 }
 
-/*Misao: backend read/write without latency emulation*/
+/* Backend read/write without latency emulation. */
 static uint16_t zns_nvme_rw(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
                            NvmeRequest *req,bool append)
 {
@@ -1802,7 +1803,7 @@ static uint16_t zns_nvme_rw(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
             }
         }
         if (status) {
-            femu_err("Misao check zone write failed with status (%u)\n",
+            femu_err("ZNS check zone write failed with status (%u)\n",
                      status);
             goto unmap;
         }
@@ -1820,14 +1821,14 @@ static uint16_t zns_nvme_rw(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
             goto unmap;
         }
 
-        /* Misao
-           Deallocated or Unwritten Logical Block Error (DULBE) is an option on
-           NVMe drives that allows a storage array to deallocate blocks that are
-           part of a volume. Deallocating blocks on a drive can greatly reduce
-           the time it takes to initialize volumes. In addition, hosts can
-           deallocate logical blocks in the volume using the NVMe Dataset
-           Management command.
-        */
+        /*
+         * Deallocated or Unwritten Logical Block Error (DULBE) is an option on
+         * NVMe drives that allows a storage array to deallocate blocks that are
+         * part of a volume. Deallocating blocks on a drive can greatly reduce
+         * the time it takes to initialize volumes. In addition, hosts can
+         * deallocate logical blocks in the volume using the NVMe Dataset
+         * Management command.
+         */
         if (NVME_ERR_REC_DULBE(ns->err_rec)) {
             status = nvme_check_dulbe(n, ns, slba, slba + nlb);
             if (status) {

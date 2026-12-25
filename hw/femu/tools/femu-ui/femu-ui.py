@@ -25,7 +25,14 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+_FEMU_DIR = Path(__file__).resolve().parents[2]
+if str(_FEMU_DIR) not in sys.path:
+    sys.path.insert(0, str(_FEMU_DIR))
+
+from pyfemu.qmp import QmpClient, QmpError  # noqa: E402
 
 
 INDEX_HTML = """<!doctype html>
@@ -231,28 +238,17 @@ es.onmessage = (e) => { try { render(JSON.parse(e.data)); } catch (_) {} };
 
 
 def qmp_query_femu(sock_path: str, timeout: float = 3.0) -> Dict[str, Any]:
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    s.settimeout(timeout)
-    s.connect(sock_path)
-    try:
-        fp = s.makefile("rwb", buffering=0)
-        fp.readline()  # greeting
-        fp.write(b'{"execute":"qmp_capabilities"}\n')
-        fp.readline()
-        fp.write(b'{"execute":"query-femu"}\n')
-        femu_resp = json.loads(fp.readline().decode("utf-8"))
-        stages_resp: Dict[str, Any] = {}
+    with QmpClient.connect(sock_path, timeout=timeout) as client:
+        femu_ret = client.execute("query-femu") or []
+        stages_ret: Any = []
         try:
-            fp.write(b'{"execute":"query-femu-stages"}\n')
-            stages_resp = json.loads(fp.readline().decode("utf-8"))
-        except (OSError, json.JSONDecodeError):
+            stages_ret = client.execute("query-femu-stages") or []
+        except QmpError:
             pass
         return {
-            "femu": femu_resp.get("return", []),
-            "stages": stages_resp.get("return", []),
+            "femu": femu_ret,
+            "stages": stages_ret,
         }
-    finally:
-        s.close()
 
 
 def load_trace_gantt(

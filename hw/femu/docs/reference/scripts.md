@@ -5,20 +5,15 @@ what it does, its arguments and the environment variables it reads. The
 top-level `femu-scripts` link points to `hw/femu/scripts/`, so from
 `build-femu/` you can also run them as `../femu-scripts/NAME`.
 
-Scripts marked **legacy** do not start FEMU. They start QEMU's stock `nvme`
-device or another disk on the old `x86_64-softmmu/` binary path, set thread
-affinity by hand, or prepare a specific lab machine. They are kept for
-reference. Do not use them.
-
 ## Build and setup
 
 | Script | Run from | What it does |
 | --- | --- | --- |
-| `pkgdep.sh` | anywhere, as root | Installs the build dependencies with `apt-get` on Debian and Ubuntu. Exits with `pkgdep: unsupported system type` elsewhere. CI does not run it. |
-| `femu-compile.sh` | `build-femu/` | Runs `make clean`, then `../configure --enable-kvm --target-list=x86_64-softmmu --enable-slirp --disable-libnfs --disable-libiscsi --disable-curl`, then `make` with one job per CPU. `--enable-csd-ubpf` adds uBPF CSD programs, `--enable-csd-ubpf=PATH` uses the uBPF tree at `PATH`, and `--werror` makes a compiler warning fail the build. Without that flag the script disables warnings as errors, since a newer compiler can warn in QEMU code. Any other argument is an error. See [build.md](../getting-started/build.md). |
+| `pkgdep.sh` | anywhere, as root | Runs `apt-get update` and installs the build dependencies on Debian and Ubuntu. Exits with `pkgdep: unsupported system type` elsewhere. CI does not run it. |
+| `femu-compile.sh` | `build-femu/` | Configures (when `build.ninja` is absent, `--clean` is given, or configure flags change) with `--enable-kvm --target-list=x86_64-softmmu --enable-slirp --disable-libnfs --disable-libiscsi --disable-curl`, then runs incremental `make -j$(nproc)`. `--clean` runs `make clean` first; `--enable-csd-ubpf` adds uBPF CSD programs, `--enable-csd-ubpf=PATH` uses the uBPF tree at `PATH`, and `--werror` makes a compiler warning fail the build. Any other argument is an error. See [build.md](../getting-started/build.md). |
 | `build-guest-kernel.sh` | the FEMU tree, `OUTDIR` | Downloads Linux 6.12.117, checks its SHA-256, merges `tests/functional/guest.config` into `tinyconfig` and builds `OUTDIR/bzImage`. It fails when an option of the fragment does not stay `=y`. Needs `libelf-dev`, `flex`, `bison` and `bc`. See [guest boot test](../guides/testing.md#guest-boot-test). |
 | `build-guest-initramfs.sh` | the FEMU tree, `OUTDIR` | Builds `OUTDIR/initramfs.cpio.gz` from a static busybox (`BUSYBOX=`, default `/usr/bin/busybox`), the static `femu-guest-check` helper and `tests/functional/init`. |
-| `femu-copy-scripts.sh` | `build-femu/` | Copies `pkgdep.sh`, `femu-compile.sh`, `make-guest-image.sh`, `femu-get-image.sh`, `run-guest-ssh.sh`, the `run-blackbox.sh`, `run-blackbox-fdp.sh`, `run-whitebox.sh`, `run-nossd.sh`, `run-zns.sh`, `run-csd.sh` and `run-kvssd.sh` launchers, `pin.sh` and `ftk/` into the current directory, overwriting earlier copies. It does not copy `run-cxlssd.sh`, `ssd-config.sh`, `configs/` or the guest tools; run those from `../femu-scripts/`. |
+| `femu-copy-scripts.sh` | `build-femu/` | Copies `pkgdep.sh`, `femu-compile.sh`, `make-guest-image.sh`, `femu-get-image.sh`, `run-guest-ssh.sh`, `femu-profile.py`, the `run-blackbox.sh`, `run-blackbox-fdp.sh`, `run-whitebox.sh`, `run-nossd.sh`, `run-zns.sh`, `run-csd.sh`, `run-kvssd.sh` and `run-cxlssd.sh` launchers, `pin.sh` and `ftk/` into the current directory, exiting non-zero if any source file is missing. |
 
 ## Guest image and access
 
@@ -377,27 +372,6 @@ and 4-tier HBM/CXL/HBF/NVMe experiments across `posix`, `io-uring`, `nvme-fdp`,
   microscope serving interactive SVG Channel/Die Gantt charts, block/RUH wear
   heatmaps, `io_stages` causal waterfalls, HBF/CXL 4-tier telemetry, and A/B
   manifest diffs. See the [UI README](../../tools/femu-ui/README.md).
-
-## Legacy scripts
-
-None of these start FEMU. Several hard-code paths on one lab machine
-(`/home/huaicheng/images`), the old `x86_64-softmmu/qemu-system-x86_64`
-binary, or a `u14s.qcow2` image.
-
-| Script | What it was for |
-| --- | --- |
-| `femu-run.sh`, `m.sh`, `s1.sh`, `s2.sh` | Start a VM with QEMU's stock `-device nvme` |
-| `f.sh`, `dp.sh`, `dp-run.sh`, `ide-run.sh`, `virtio-run.sh`, `null-run.sh` | Start a VM with a raw, tmpfs-backed, IDE, virtio-blk or null data disk instead of FEMU, for comparison runs |
-| `gdb-run.sh` | Start the stock `nvme` device under gdb; see [debugging](../guides/debugging.md#run-femu-under-gdb) for a version that runs FEMU |
-| `valgrind-run.sh` | Start the stock `nvme` device under valgrind, with properties that no longer exist |
-| `aff.sh PID` | Pin 20 consecutive thread IDs starting at `PID` to CPUs 5 to 24 |
-| `getaff.sh` | Print the CPU affinity of every thread of every `qemu` process |
-| `pre.sh` | Turn off address space randomization, format `/dev/nvme0n1` with ext4 and mount it for one lab user. **Destroys data** |
-| `pre-all.sh` | Run `pre.sh` and network setup over SSH on three named lab hosts |
-| `tuning.sh` | Stop a list of services on one lab machine |
-
-One more NoSSD launcher, and a benchmark harness in a subdirectory of
-`hw/femu/scripts/` with its own README, are not covered here.
 
 ## Related pages
 

@@ -320,7 +320,7 @@ Related issues: #4, #48, #139.
 ## How do I get debug output?
 
 FEMU prints lines that start with `[FEMU]` (`Log:`, `Err:`, `FTL-Log:`,
-`FTL-Err:`) and, for the ZNS FTL, `[Misao] ZFTL-` on QEMU's console.
+`FTL-Err:`, `ZFTL-Log:`, `ZFTL-Err:`) on QEMU's console.
 `run-blackbox.sh`, `run-zns.sh` and `run-csd.sh` save the console in
 `build-femu/log`; `run-blackbox-fdp.sh` writes `/tmp/femu-fdp.log`. There is no `FEMU_DEBUG` environment variable, and FEMU
 defines no QEMU trace events.

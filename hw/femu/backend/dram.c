@@ -1,3 +1,4 @@
+#include "qemu/osdep.h"
 #include <sys/syscall.h>
 #ifdef CONFIG_LINUX
 #include <linux/falloc.h>

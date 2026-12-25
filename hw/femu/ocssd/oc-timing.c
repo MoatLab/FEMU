@@ -1,3 +1,4 @@
+#include "qemu/osdep.h"
 #include "../nvme.h"
 #include "./oc12.h"
 #include "./oc20.h"

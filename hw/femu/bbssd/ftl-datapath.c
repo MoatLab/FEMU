@@ -3305,7 +3305,7 @@ uint64_t ssd_trim(struct ssd *ssd, NvmeRequest *req)
     int nr_ranges = req->dsm_nr_ranges;
 
     if (!ranges || nr_ranges <= 0) {
-        printf("TRIM: Invalid ranges or count\n");
+        ftl_err("TRIM: Invalid ranges or count\n");
         return 0;
     }
 

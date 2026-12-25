@@ -1,3 +1,4 @@
+#include "qemu/osdep.h"
 #include "./oc20.h"
 #include "./oc-timing.h"
 

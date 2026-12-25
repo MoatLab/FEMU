@@ -193,7 +193,7 @@ struct zns_ssd {
     struct zns_ch *ch;
     struct write_pointer wp;
 
-    SSDNandFlashTiming timing; /*Misao: accurate  timing emulation for zns ssd.*/
+    SSDNandFlashTiming timing; /* accurate timing emulation for ZNS SSD */
     NandMedia media;           /* shared NAND op timing (hw/femu/nand) */
 
     /*
@@ -267,7 +267,7 @@ struct zns_ssd {
     uint64_t stripe_unit;
     struct zns_sram cache;
 
-    /*Misao: we still need a ftl in consumer devices*/
+    /* Consumer ZNS devices still maintain an internal L2P mapping table. */
     uint64_t l2p_sz; /* = # of 4KiB pages*/
     uint64_t *maptbl; /* inverted PPAs, zero for an unmapped page */
 

@@ -1,3 +1,4 @@
+#include "qemu/osdep.h"
 #include "../nvme.h"
 
 static void bb_init_ctrl_str(FemuCtrl *n, NvmeNamespace *ns)

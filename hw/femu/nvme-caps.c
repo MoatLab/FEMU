@@ -7,6 +7,7 @@
  * what every mode actually answers.
  */
 
+#include "qemu/osdep.h"
 #include "./nvme.h"
 #include "./ocssd/oc12.h"
 #include "./ocssd/oc20.h"

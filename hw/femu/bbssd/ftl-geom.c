@@ -1167,7 +1167,6 @@ static bool ssd_init_nand_lun(struct ssd *ssd, struct nand_lun *lun)
         }
     }
     lun->next_lun_avail_time = 0;
-    lun->busy = false;
     return true;
 }
 
@@ -1189,7 +1188,6 @@ bool ssd_init_ch(struct ssd *ssd, struct ssd_channel *ch)
         }
     }
     ch->next_ch_avail_time = 0;
-    ch->busy = 0;
     return true;
 }
 

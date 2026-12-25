@@ -28,6 +28,12 @@ import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+_FEMU_DIR = Path(__file__).resolve().parents[1]
+if str(_FEMU_DIR) not in sys.path:
+    sys.path.insert(0, str(_FEMU_DIR))
+
+from pyfemu.qmp import QmpClient  # noqa: E402
+
 BAR = 0xe0000000
 PAGE = 4096
 
@@ -52,8 +58,7 @@ class QtestNvme:
     def __init__(self, sock: socket.socket, qmp_sock: socket.socket):
         self.sock = sock
         self.reader = sock.makefile("rb")
-        self.qmp_sock = qmp_sock
-        self.qmp_reader = qmp_sock.makefile("rb")
+        self.qmp_client = QmpClient(qmp_sock, timeout=30.0)
         self.next_addr = 0x100000
 
     def qtest(self, cmds: List[str]) -> List[bytes]:
@@ -68,20 +73,10 @@ class QtestNvme:
         return out
 
     def qmp(self, execute: str, **arguments) -> dict:
-        msg = {"execute": execute}
-        if arguments:
-            msg["arguments"] = arguments
-        self.qmp_sock.sendall((json.dumps(msg) + "\n").encode("utf-8"))
-        while True:
-            raw = self.qmp_reader.readline()
-            if not raw:
-                raise RuntimeError(f"EOF waiting for QMP {execute}")
-            resp = json.loads(raw)
-            if "event" in resp:
-                continue
-            if "error" in resp:
-                raise RuntimeError(f"QMP {execute} failed: {resp['error']}")
-            return resp
+        resp = self.qmp_client.cmd(execute, arguments or None)
+        if "error" in resp:
+            raise RuntimeError(f"QMP {execute} failed: {resp['error']}")
+        return resp
 
     def alloc(self, size: int) -> int:
         addr = self.next_addr
@@ -342,10 +337,6 @@ def run_qemu_workload(
             qmp_peer.close()
             try:
                 drv = QtestNvme(host, qmp_host)
-                greet = json.loads(drv.qmp_reader.readline())
-                if "QMP" not in greet:
-                    raise RuntimeError(f"missing QMP greeting: {greet}")
-                drv.qmp("qmp_capabilities")
                 iosq, iocq, buf = drv.init_ctrl_and_ioq()
                 drv.run_serial_commands(iosq, iocq, buf, cmds, block_size)
                 if query_ftl_trace:

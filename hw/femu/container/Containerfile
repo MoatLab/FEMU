@@ -57,9 +57,8 @@ FROM deps AS femu
 COPY . /femu
 WORKDIR /femu/build-femu
 
-# The same steps as getting-started/build.md. femu-compile.sh starts with
-# "make clean", which finds no Makefile here and is harmless. The launchers
-# must be here, since femu-copy-scripts.sh exits 0 when a source is missing.
+# The same steps as getting-started/build.md. Verify the copied launchers and
+# compiled binaries are present after build.
 RUN cp ../femu-scripts/femu-copy-scripts.sh . && \
     ./femu-copy-scripts.sh && \
     test -x run-blackbox.sh && test -x run-guest-ssh.sh && \

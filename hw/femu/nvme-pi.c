@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Protection information (16, 32, and 64-bit guard), after hw/nvme/dif.c. */
+#include "qemu/osdep.h"
 #include "nvme-pi.h"
 #include "qemu/crc32c.h"
 

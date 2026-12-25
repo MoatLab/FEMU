@@ -1,3 +1,4 @@
+#include "qemu/osdep.h"
 #include "zns.h"
 #include "zns-math.h"
 
@@ -758,9 +759,9 @@ static struct ppa get_new_page(struct zns_ssd *zns, uint32_t zone_idx)
     ppa.g.fc = lun;
     ppa.g.blk = blk;
     ppa.g.V = 1; /* not padding page */
-    if(!valid_ppa(zns,&ppa))
-    {
-        ftl_err("[Misao] invalid ppa: ch %u lun %u pl %u blk %u pg %u subpg  %u \n",ppa.g.ch,ppa.g.fc,ppa.g.pl,ppa.g.blk,ppa.g.pg,ppa.g.spg);
+    if (!valid_ppa(zns, &ppa)) {
+        ftl_err("invalid ppa: ch %u lun %u pl %u blk %u pg %u subpg %u\n",
+                ppa.g.ch, ppa.g.fc, ppa.g.pl, ppa.g.blk, ppa.g.pg, ppa.g.spg);
         ppa.ppa = UNMAPPED_PPA;
     }
     return ppa;

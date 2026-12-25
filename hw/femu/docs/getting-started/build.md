@@ -146,8 +146,8 @@ what changed:
 make -j"$(nproc)"
 ```
 
-`./femu-compile.sh` always starts with `make clean` and reruns `configure`, so
-use it only for a full rebuild.
+`./femu-compile.sh` performs an incremental build when `build.ninja` already
+exists; pass `./femu-compile.sh --clean` for a full clean rebuild.
 
 After you pull new scripts, run `./femu-copy-scripts.sh` again. It overwrites
 the copies in `build-femu/`, including any run script you edited there.

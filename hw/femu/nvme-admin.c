@@ -1,3 +1,4 @@
+#include "qemu/osdep.h"
 #include "./nvme.h"
 #include "femu-sriov.h"
 #include "femu-writes.h"

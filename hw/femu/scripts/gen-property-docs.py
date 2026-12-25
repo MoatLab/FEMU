@@ -32,6 +32,12 @@ import runpy
 import subprocess
 import sys
 
+_FEMU_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if _FEMU_DIR not in sys.path:
+    sys.path.insert(0, _FEMU_DIR)
+
+from pyfemu.qmp import run_qmp_stdio  # noqa: E402
+
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__),
                                     "..", "..", ".."))
 REF_DIR = os.path.join(ROOT, "hw", "femu", "docs", "reference")
@@ -74,19 +80,10 @@ def qmp(qemu, commands, qtest=False):
             "-qmp", "stdio"]
     if qtest:
         argv[3:3] = ["-accel", "qtest", "-qtest", "null"]
-    seq = [{"execute": "qmp_capabilities"}] + commands + [{"execute": "quit"}]
-    text = "".join(json.dumps(c) + "\n" for c in seq)
-    proc = subprocess.run(argv, input=text, capture_output=True, text=True,
-                          timeout=60)
-    replies = []
-    for line in proc.stdout.splitlines():
-        msg = json.loads(line)
-        if "return" in msg or "error" in msg:
-            replies.append(msg)
-    replies = replies[1:1 + len(commands)]
+    _, replies, stderr = run_qmp_stdio(argv, commands, timeout=60)
     if len(replies) != len(commands):
         sys.exit("gen-property-docs: QMP returned %d replies for %d commands"
-                 "\n%s" % (len(replies), len(commands), proc.stderr))
+                 "\n%s" % (len(replies), len(commands), stderr))
     out = []
     for cmd, msg in zip(commands, replies):
         if "error" in msg:

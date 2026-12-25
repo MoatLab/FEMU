@@ -104,7 +104,12 @@ extern "C" {
 #ifndef qemu_build_assert
 #define qemu_build_assert(test) QEMU_BUILD_BUG_ON(!(test))
 #endif
-#include "rte_branch_prediction.h"
+#ifndef likely
+#define likely(x)   __builtin_expect(!!(x), 1)
+#endif
+#ifndef unlikely
+#define unlikely(x) __builtin_expect(!!(x), 0)
+#endif
 #define __rte_always_inline inline
 
 

@@ -1,3 +1,4 @@
+#include "qemu/osdep.h"
 #include "../nvme.h"
 #include "qemu/error-report.h"
 #include "ftl-qemu.h"
@@ -1181,7 +1182,7 @@ static uint16_t bb_flip(FemuCtrl *n, NvmeCmd *cmd)
         femu_log("%s,Log print [Disabled]!\n", n->devname);
         break;
     default:
-        printf("FEMU:%s,Not implemented flip cmd (%lu)\n", n->devname, cdw10);
+        femu_err("%s,Not implemented flip cmd (%lu)\n", n->devname, cdw10);
     }
     return NVME_SUCCESS;
 }

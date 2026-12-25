@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
+#include "qemu/osdep.h"
 #include "nvme.h"
 #include "bbssd/ftl-qemu.h"
 

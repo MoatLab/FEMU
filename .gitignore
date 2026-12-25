@@ -25,7 +25,17 @@ GTAGS
 build/
 build-femu/
 /build-asan/
+__pycache__/
 # CI job logs land in the tree root and under build-debug.
 *.log
-# Local session notes; documentation .md files are tracked.
+# Local session notes and scratch plans; documentation .md files are tracked.
 /cc-session.md
+/codex-session.md
+hw/femu/.local-plans/
+# Standalone FEMU tool binaries
+hw/femu/tools/femu-model/femu-model
+hw/femu/tools/femu-transports/femu-hostd
+hw/femu/tools/femu-transports/femu-nvmf
+hw/femu/tools/femu-cxl-fabricd/femu-cxl-fabricd
+hw/femu/tools/femu-plugin-sdk/*.so
+hw/femu/tools/femu-ai-bench/femu-ai-bench

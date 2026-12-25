@@ -21,17 +21,17 @@ bool zns_ftl_check_wear_pools(struct zns_ssd *zns, uint32_t num_zones);
 
 #ifdef FEMU_DEBUG_ZFTL
 #define ftl_debug(fmt, ...) \
-    do { printf("[Misao] ZFTL-Dbg: " fmt, ## __VA_ARGS__); } while (0)
+    do { printf("[FEMU] ZFTL-Dbg: " fmt, ## __VA_ARGS__); } while (0)
 #else
 #define ftl_debug(fmt, ...) \
     do { } while (0)
 #endif
 
 #define ftl_err(fmt, ...) \
-    do { fprintf(stderr, "[Misao] ZFTL-Err: " fmt, ## __VA_ARGS__); } while (0)
+    do { fprintf(stderr, "[FEMU] ZFTL-Err: " fmt, ## __VA_ARGS__); } while (0)
 
 #define ftl_log(fmt, ...) \
-    do { printf("[Misao] ZFTL-Log: " fmt, ## __VA_ARGS__); } while (0)
+    do { printf("[FEMU] ZFTL-Log: " fmt, ## __VA_ARGS__); } while (0)
 
 
 /*

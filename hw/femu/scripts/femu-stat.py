@@ -48,7 +48,19 @@ import subprocess
 import sys
 import tempfile
 import time
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+_FEMU_DIR = Path(__file__).resolve().parents[1]
+if str(_FEMU_DIR) not in sys.path:
+    sys.path.insert(0, str(_FEMU_DIR))
+
+from pyfemu.qmp import (  # noqa: E402
+    QmpClient as _BaseQmpClient,
+    QmpConnectError as _BaseQmpConnectError,
+    QmpError as _BaseQmpError,
+    find_femu_devices as _find_femu_devices,
+)
 
 # A fault the self-test plants to prove that a check can fail. Empty in
 # normal use.
@@ -69,13 +81,8 @@ SHORT = {"host-write-pages": "host", "nand-write-pages": "nand",
 MAX_NSID = 256
 
 
-class QmpError(Exception):
+class QmpError(_BaseQmpError):
     """A QMP command returned an error."""
-
-    def __init__(self, desc: str, cls: str = "GenericError"):
-        super().__init__(desc)
-        self.desc = desc
-        self.cls = cls
 
 
 class ToolError(Exception):
@@ -83,80 +90,39 @@ class ToolError(Exception):
 
 
 # --------------------------------------------------------------------------
-# QMP client
+# QMP client (delegated to hw/femu/pyfemu/qmp.py)
 
-class QmpClient:
-    """QMP over a stream socket: the greeting, qmp_capabilities, and
-    commands matched to their replies by id. Events are skipped."""
+class QmpClient(_BaseQmpClient):
+    """QMP over a stream socket: delegates wire protocol to pyfemu.qmp."""
 
     def __init__(self, sock: socket.socket, timeout: float = 30.0):
-        self.sock = sock
-        self.sock.settimeout(timeout)
-        self.file = sock.makefile("rwb")
-        self.next_id = 0
-        greeting = self._read()
-        if not isinstance(greeting, dict) or \
-                not isinstance(greeting.get("QMP"), dict):
-            raise ToolError(f"not a QMP server: {greeting!r}")
-        self.execute("qmp_capabilities")
+        try:
+            super().__init__(sock, timeout=timeout)
+        except _BaseQmpConnectError as e:
+            raise ToolError(str(e)) from e
+        except _BaseQmpError as e:
+            raise QmpError(e.desc, e.cls) from e
 
     @classmethod
     def connect(cls, address: str, timeout: float = 30.0) -> "QmpClient":
         """Connect to a Unix socket path, or to HOST:PORT."""
-        host, sep, port = address.rpartition(":")
         try:
-            if sep and port.isdigit() and not os.path.exists(address):
-                sock = socket.create_connection((host or "localhost",
-                                                 int(port)), timeout)
-            else:
-                sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                sock.settimeout(timeout)
-                sock.connect(address)
-        except OSError as e:
-            raise ToolError(f"cannot connect to QMP at {address}: {e}")
-        return cls(sock, timeout)
-
-    def _read(self) -> Dict[str, Any]:
-        try:
-            line = self.file.readline()
-        except (OSError, socket.timeout) as e:
-            raise ToolError(f"QMP connection failed: {e}")
-        if not line:
-            raise ToolError("QMP connection closed")
-        try:
-            return json.loads(line)
-        except ValueError:
-            raise ToolError(f"QMP sent something that is not JSON: {line!r}")
+            base = _BaseQmpClient.connect(address, timeout=timeout)
+        except _BaseQmpConnectError as e:
+            raise ToolError(str(e)) from e
+        except _BaseQmpError as e:
+            raise QmpError(e.desc, e.cls) from e
+        inst = cls.__new__(cls)
+        inst.__dict__.update(base.__dict__)
+        return inst
 
     def execute(self, cmd: str, args: Optional[Dict[str, Any]] = None) -> Any:
-        self.next_id += 1
-        msg: Dict[str, Any] = {"execute": cmd, "id": self.next_id}
-        if args:
-            msg["arguments"] = args
         try:
-            self.file.write(json.dumps(msg).encode() + b"\n")
-            self.file.flush()
-        except OSError as e:
-            raise ToolError(f"QMP connection failed: {e}")
-        while True:
-            reply = self._read()
-            if not isinstance(reply, dict):
-                raise ToolError(f"QMP sent a reply that is not an object: "
-                                f"{reply!r}")
-            if "event" in reply or reply.get("id") != self.next_id:
-                continue
-            if "error" in reply:
-                err = reply["error"] if isinstance(reply["error"], dict) \
-                    else {}
-                raise QmpError(err.get("desc", "?"), err.get("class", "?"))
-            return reply.get("return")
-
-    def close(self) -> None:
-        try:
-            self.file.close()
-            self.sock.close()
-        except OSError:
-            pass
+            return super().execute(cmd, args)
+        except _BaseQmpConnectError as e:
+            raise ToolError(str(e)) from e
+        except _BaseQmpError as e:
+            raise QmpError(e.desc, e.cls) from e
 
 
 # --------------------------------------------------------------------------
@@ -164,16 +130,7 @@ class QmpClient:
 
 def find_devices(qmp: QmpClient) -> List[str]:
     """QOM paths of every femu device."""
-    paths = []
-    for parent in ("/machine/peripheral", "/machine/peripheral-anon"):
-        try:
-            children = qmp.execute("qom-list", {"path": parent})
-        except QmpError:
-            continue
-        for child in children:
-            if child.get("type") == "child<femu>":
-                paths.append(f"{parent}/{child['name']}")
-    return paths
+    return _find_femu_devices(qmp)
 
 
 def is_per_ns_fallback_error(desc: str) -> bool:

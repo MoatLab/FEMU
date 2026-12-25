@@ -22,6 +22,7 @@
  * so this is the FEMU rule for an element with none.
  */
 
+#include "qemu/osdep.h"
 #include "./nvme.h"
 #include "qemu/main-loop.h"
 #include "qapi/error.h"

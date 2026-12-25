@@ -27,6 +27,12 @@ import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+_FEMU_DIR = Path(__file__).resolve().parents[1]
+if str(_FEMU_DIR) not in sys.path:
+    sys.path.insert(0, str(_FEMU_DIR))
+
+from pyfemu.qmp import QmpClient  # noqa: E402
+
 BAR = 0xE0000000
 PAGE = 4096
 
@@ -117,8 +123,7 @@ class MiniQtestNvme:
     def __init__(self, qt_conn: socket.socket, qmp_conn: socket.socket):
         self.qt = qt_conn
         self.qt_r = qt_conn.makefile("rb")
-        self.qmp = qmp_conn
-        self.qmp_r = qmp_conn.makefile("rb")
+        self.qmp_client = QmpClient(qmp_conn, timeout=30.0)
         self.next_dma = 0x100000
         self.cid = 1
         self.asq = self._alloc(16 * 64)
@@ -136,34 +141,16 @@ class MiniQtestNvme:
         self.prp_w = self._alloc(PAGE)
         self.prp_r = self._alloc(PAGE)
         self.dsm_buf = self._alloc(PAGE)
-        self._init_qmp()
 
     def _alloc(self, size: int) -> int:
         addr = self.next_dma
         self.next_dma += ((size + PAGE - 1) // PAGE) * PAGE
         return addr
 
-    def _init_qmp(self) -> None:
-        banner = self.qmp_r.readline()
-        if not banner:
-            raise RuntimeError("empty QMP greeting")
-        self.qmp_call("qmp_capabilities")
-
     def qmp_call(
         self, execute: str, arguments: Optional[Dict[str, object]] = None
     ) -> Dict[str, object]:
-        req: Dict[str, object] = {"execute": execute}
-        if arguments is not None:
-            req["arguments"] = arguments
-        self.qmp.sendall((json.dumps(req) + "\n").encode("utf-8"))
-        while True:
-            line = self.qmp_r.readline()
-            if not line:
-                raise RuntimeError(f"EOF waiting for QMP {execute}")
-            msg = json.loads(line.decode("utf-8"))
-            if "event" in msg:
-                continue
-            return msg
+        return self.qmp_client.cmd(execute, arguments)
 
     def qt_batch(self, cmds: List[str]) -> List[bytes]:
         self.qt.sendall(("\n".join(cmds) + "\n").encode("ascii"))

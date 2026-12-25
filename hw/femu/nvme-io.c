@@ -1,3 +1,4 @@
+#include "qemu/osdep.h"
 #include "./nvme.h"
 #include "./dsa-copy.h"
 #ifdef CONFIG_LINUX

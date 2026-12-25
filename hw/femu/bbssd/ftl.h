@@ -209,7 +209,6 @@ struct nand_lun {
     int npls;
     /* the program/erase barrier with plane_reads, else all array work */
     uint64_t next_lun_avail_time;
-    bool busy;
     uint64_t gc_endtime;
     struct ssd_mp_batch mp_prog;  /* programs not yet charged (mp_program) */
     struct ssd_mp_batch mp_rd;    /* reads not yet charged (mp_read) */
@@ -234,7 +233,6 @@ struct ssd_channel {
     unsigned long mp_luns[2][BITS_TO_LONGS(1 << LUN_BITS)];
     int nluns;
     uint64_t next_ch_avail_time;
-    bool busy;
     uint64_t gc_endtime;
 };
 

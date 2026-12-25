@@ -194,13 +194,11 @@ static bool ssd_precon_idle(struct ssd *ssd, Error **errp)
 
         ssd_bus_owner(ssd)->ch[c].next_ch_avail_time = 0;
         ch->gc_endtime = 0;
-        ch->busy = false;
         for (int l = 0; l < ch->nluns; l++) {
             struct nand_lun *lun = &ch->lun[l];
 
             lun->next_lun_avail_time = 0;
             lun->gc_endtime = 0;
-            lun->busy = false;
             for (int p = 0; p < lun->npls; p++) {
                 lun->pl[p].next_pl_avail_time = 0;
             }

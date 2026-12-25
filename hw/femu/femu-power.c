@@ -35,6 +35,7 @@
  * CQ, does not count as busy.
  */
 
+#include "qemu/osdep.h"
 #include "./nvme.h"
 #include "trace.h"
 

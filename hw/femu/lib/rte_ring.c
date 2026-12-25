@@ -72,6 +72,7 @@
 #define _GNU_SOURCE
 #endif
 
+#include "qemu/osdep.h"
 #include <sys/types.h>
 #include <unistd.h>
 #include <stdio.h>
