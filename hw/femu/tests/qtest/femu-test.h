@@ -2163,5 +2163,10 @@ void femu_test_nvme_tp4159_cdq_migration(void *obj, void *data,
                                          QGuestAllocator *alloc);
 void femu_test_cxl_hbf_and_hdmdb_uffd(void *obj, void *data,
                                       QGuestAllocator *alloc);
+void femu_test_props_bbssd_tuning(void *obj, void *data,
+                                  QGuestAllocator *alloc);
+void femu_test_props_fdp_streams(void *obj, void *data,
+                                 QGuestAllocator *alloc);
+void femu_test_props_modes(void *obj, void *data, QGuestAllocator *alloc);
 
 #endif

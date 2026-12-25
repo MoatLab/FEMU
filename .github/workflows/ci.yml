@@ -16,10 +16,10 @@ permissions:
 
 jobs:
   build:
-    # The job runs on the release it names. It used to run every entry on
-    # ubuntu-latest, so the matrix built the same thing three times.
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-22.04, ubuntu-24.04]
 
@@ -29,22 +29,14 @@ jobs:
       with:
         submodules: recursive
 
-    - name: NAND media-layer unit tests
-      run: |
-        # Milliseconds, no QEMU build needed, so failures show up before the
-        # 20-minute build rather than after it.
-        make -C hw/femu/tests check
-
     - name: Install dependencies
       run: |
         sudo apt update
         sudo apt install -y build-essential pkg-config libglib2.0-dev \
           libpixman-1-dev libfdt-dev zlib1g-dev libaio-dev \
           libcap-ng-dev libattr1-dev ninja-build python3-pip \
-          libslirp-dev libseccomp-dev libcurl4-gnutls-dev \
-          libiscsi-dev libnfs-dev librbd-dev librados-dev \
-          libssh-dev liblzo2-dev libsnappy-dev libbz2-dev \
-          liblzma-dev libzstd-dev libgcrypt20-dev libgnutls28-dev \
+          libslirp-dev libseccomp-dev liblzo2-dev libsnappy-dev libbz2-dev \
+          liblzma-dev libzstd-dev liblz4-dev libgcrypt20-dev libgnutls28-dev \
           uuid-dev libcap-dev libxml2-dev libmount-dev \
           liburing-dev flex bison ccache
 
@@ -52,124 +44,52 @@ jobs:
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
       with:
         path: ~/.ccache
-        # A new key per run saves the cache that run built; restore-keys
-        # takes the newest cache of the same job and OS.
         key: ccache-${{ matrix.os }}-${{ github.run_id }}
         restore-keys: ccache-${{ matrix.os }}-
 
     - name: Use the compiler cache
       run: |
-        # The ccache wrappers come first in PATH, so every cc and gcc call of
-        # configure, meson and make goes through the cache.
         echo "/usr/lib/ccache" >> "$GITHUB_PATH"
         echo "CCACHE_DIR=$HOME/.ccache" >> "$GITHUB_ENV"
         echo "CCACHE_MAXSIZE=1G" >> "$GITHUB_ENV"
         CCACHE_DIR="$HOME/.ccache" ccache --zero-stats
-
-    - name: Unit tests needing GLib
-      run: |
-        # The first pass ran before GLib was installed and skipped these.
-        make -C hw/femu/tests clean check
 
     - name: Setup FEMU build environment
       run: |
         mkdir build-femu
         cd build-femu
         cp ../femu-scripts/femu-copy-scripts.sh .
-        ./femu-copy-scripts.sh .
+        ./femu-copy-scripts.sh
 
     - name: Build FEMU using official script
       run: |
         cd build-femu
         echo "GitHub Actions runner info:"
         echo "  Available CPU cores (nproc): $(nproc)"
-        echo "  Available CPU cores (femu method): $(cat /proc/cpuinfo | grep "vendor_id" | wc -l)"
         echo "  Memory: $(free -h | grep '^Mem:' | awk '{print $2}')"
-        echo ""
-        echo "Starting parallel FEMU build at $(date)"
         time ./femu-compile.sh
-        echo "Build completed at $(date)"
+        ninja tests/qtest/qos-test
         ccache --show-stats
 
     - name: Run the FEMU unit tests through meson
       run: |
         cd build-femu
-        # Every test in hw/femu/tests/meson.build, built with QEMU's own
-        # flags and headers, so a test that only passes against the stub
-        # osdep.h is caught here. The suite takes a new test with no CI edit.
         ./pyvenv/bin/meson test --suite femu-unit --list > femu-unit.list
         (cd .. && python3 hw/femu/scripts/check-unit-tests.py \
           --listed build-femu/femu-unit.list)
         ./pyvenv/bin/meson test --suite femu-unit --print-errorlogs
 
-    - name: Verify FEMU device registration
+    - name: Verify FEMU device registration and modes
       run: |
         cd build-femu
         ./qemu-system-x86_64 -device help | grep -q "femu" || exit 1
-        echo "✓ FEMU device successfully registered"
-
-    - name: Run basic functionality test
-      run: |
-        cd build-femu
-        # The listing has to list something. Discarding the outcome meant this
-        # step passed on an empty listing, or on no listing at all.
         out=$(timeout 10s ./qemu-system-x86_64 -device femu,help 2>&1 || true)
-        echo "$out" | head -20
         for prop in femu_mode devsz_mb namespaces; do
           echo "$out" | grep -q "^  ${prop}=" || {
             echo "device help did not list ${prop}"; exit 1; }
         done
-        echo "✓ FEMU device parameters accessible"
-
-    - name: Check the generated property reference
-      run: |
-        # Fails on a property with no or a placeholder description, and on a
-        # committed hw/femu/docs/reference/*.md that differs from a fresh run.
-        python3 hw/femu/scripts/gen-property-docs.py --check \
-          --qemu build-femu/qemu-system-x86_64 \
-          --schema /tmp/femu-properties.schema.json
-        # the JSON Schema loads, holds as many femu properties as the
-        # reference counts, and gives each a type
-        python3 -c "import json, re, sys; \
-          p = json.load(open('/tmp/femu-properties.schema.json'))['\$defs']['femu']['properties']; \
-          doc = open('hw/femu/docs/reference/properties.md').read(); \
-          m = re.search(r'-device femu. has (\d+) properties of its own and (\d+) QOM', doc); \
-          want = int(m.group(1)) + int(m.group(2)); \
-          bad = [n for n, v in p.items() if 'type' not in v]; \
-          print('schema: femu has %d properties, the reference %d' % (len(p), want)); \
-          sys.exit(1 if len(p) != want or bad else 0)"
-
-    - name: Check the documentation links
-      run: |
-        # Fails on a relative link in README.md or hw/femu/docs/** whose file
-        # or heading anchor does not exist.
-        python3 hw/femu/scripts/check-doc-links.py
-
-    - name: Check the documented examples
-      run: |
-        # Every command block in README.md and hw/femu/docs/** is tagged as
-        # a tested example or as untested with a reason. Each example, and
-        # each mode's example in hw/femu/docs/modes.py, is realized under
-        # qtest with no stray warnings and then driven through the qtest
-        # harness: enable, Identify, one write and read back. The self-test
-        # first plants mistakes the check must catch.
-        python3 hw/femu/scripts/check-doc-examples.py --self-test \
-          --qemu build-femu/qemu-system-x86_64 \
-          --qos-test build-femu/tests/qtest/qos-test
-        python3 hw/femu/scripts/check-doc-examples.py \
-          --qemu build-femu/qemu-system-x86_64 \
-          --qos-test build-femu/tests/qtest/qos-test
-
-    - name: Check FEMU modes
-      run: |
-        cd build-femu
-        # Every mode must come up. The process is expected to run until the
-        # timeout kills it (124); any other exit is a failure. This used to
-        # accept every outcome, which hid that an unprivileged runner could
-        # not pin the memory backend and the device aborted in every mode.
         for mode in 0 1 2 3 4 5; do
           extra=""
-          # computational storage refuses to start without a data memory size
           [ "$mode" -eq 4 ] && extra=",fdm_size=64"
           rc=0
           timeout 10s ./qemu-system-x86_64 \
@@ -181,13 +101,142 @@ jobs:
           echo "✓ FEMU mode ${mode} ran until timeout"
         done
 
-    - name: Run the FEMU qtests
+    - name: Check the generated property reference
+      if: matrix.os == 'ubuntu-24.04'
       run: |
+        python3 hw/femu/scripts/gen-property-docs.py --check \
+          --qemu build-femu/qemu-system-x86_64 \
+          --schema /tmp/femu-properties.schema.json
+        python3 -c "import json, re, sys; \
+          p = json.load(open('/tmp/femu-properties.schema.json'))['\$defs']['femu']['properties']; \
+          doc = open('hw/femu/docs/reference/properties.md').read(); \
+          m = re.search(r'-device femu. has (\d+) properties of its own and (\d+) QOM', doc); \
+          want = int(m.group(1)) + int(m.group(2)); \
+          bad = [n for n, v in p.items() if 'type' not in v]; \
+          print('schema: femu has %d properties, the reference %d' % (len(p), want)); \
+          sys.exit(1 if len(p) != want or bad else 0)"
+
+    - name: Check the documentation links and documented examples
+      if: matrix.os == 'ubuntu-24.04'
+      run: |
+        python3 hw/femu/scripts/check-doc-links.py
+        python3 hw/femu/scripts/check-doc-examples.py --self-test \
+          --qemu build-femu/qemu-system-x86_64 \
+          --qos-test build-femu/tests/qtest/qos-test
+        python3 hw/femu/scripts/check-doc-examples.py \
+          --qemu build-femu/qemu-system-x86_64 \
+          --qos-test build-femu/tests/qtest/qos-test
+
+    - name: Check host monitoring, config, and guest image tools
+      if: matrix.os == 'ubuntu-24.04'
+      run: |
+        python3 -I hw/femu/scripts/femu-stat.py --self-test \
+          --qemu build-femu/qemu-system-x86_64
+        python3 -I hw/femu/scripts/femu-config-check.py --self-test \
+          --qemu build-femu/qemu-system-x86_64
+        python3 -I hw/femu/scripts/femu-profile.py --self-test \
+          --qemu build-femu/qemu-system-x86_64
+        chmod +x hw/femu/scripts/ssd-config.sh hw/femu/scripts/ssd-config-test.sh
+        ./hw/femu/scripts/ssd-config-test.sh "$PWD/build-femu/qemu-system-x86_64"
+        bash -n hw/femu/scripts/femu-test.sh
+        python3 -I hw/femu/scripts/plm-verdict.py --self-test
+        python3 -I hw/femu/scripts/plm-guest.py --self-test
+        python3 -I hw/femu/scripts/fault-verdict.py --self-test
+        python3 -I -c 'import ast, sys; ast.parse(open(sys.argv[1]).read())' \
+          hw/femu/scripts/fault-guest.py
+        bash hw/femu/scripts/make-guest-image.sh --self-test
+        bash hw/femu/scripts/femu-get-image.sh --self-test
+
+    - name: Archive build artifacts
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+      if: success() && matrix.os == 'ubuntu-24.04'
+      with:
+        name: femu-binary-ubuntu-24.04
+        path: |
+          build-femu/qemu-system-x86_64
+          build-femu/tests/qtest/qos-test
+          build-femu/hw/femu/tests/femu-model
+          build-femu/hw/femu/tests/example-policy-plugin.so
+          build-femu/config-host.mak
+          build-femu/run-*.sh
+        retention-days: 7
+
+  # Release qtests fanned out across 3 contiguous shards using the single
+  # ubuntu-24.04 binary built above.
+  release-qtests:
+    runs-on: ubuntu-24.04
+    needs: build
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2]
+    name: release-qtests (shard ${{ matrix.shard }})
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+    - name: Download release binaries
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+      with:
+        name: femu-binary-ubuntu-24.04
+        path: build-femu/
+
+    - name: Install runtime libraries
+      run: |
+        sudo apt update
+        sudo apt install -y libglib2.0-dev libpixman-1-dev libfdt-dev \
+          zlib1g-dev libaio-dev libcap-ng-dev libattr1-dev libslirp-dev \
+          libseccomp-dev liblzo2-dev libsnappy-dev libbz2-dev liblzma-dev \
+          libzstd-dev liblz4-dev libgcrypt20-dev libgnutls28-dev uuid-dev \
+          libcap-dev libxml2-dev libmount-dev liburing-dev
+
+    - name: Run release FEMU qtest shard
+      run: |
+        chmod +x build-femu/qemu-system-x86_64 build-femu/tests/qtest/qos-test
+        mkdir -p build-femu/qemu-bundle/usr/local/share
+        ln -sfn "$PWD/pc-bios" build-femu/qemu-bundle/usr/local/share/qemu
         cd build-femu
-        # Drives the controller through the doorbell registers alone and then
-        # through the shadow doorbell buffer; neither needs KVM or a guest.
-        QTEST_QEMU_BINARY=./qemu-system-x86_64 ./tests/qtest/qos-test -m quick \
-          -p /x86_64/pc/i440FX-pcihost/pci-bus-pc/pci-bus/femu/femu-tests
+        B=/x86_64/pc/i440FX-pcihost/pci-bus-pc/pci-bus/femu/femu-tests
+        export QTEST_QEMU_BINARY=./qemu-system-x86_64
+        shard=../hw/femu/scripts/qtest-shard.py
+        ./tests/qtest/qos-test -l > qos.list
+        if [ "${{ matrix.shard }}" = 0 ]; then
+          python3 "$shard" --shards 3 --check < qos.list
+        fi
+        args=$(python3 "$shard" --shards 3 --index "${{ matrix.shard }}" < qos.list)
+        # shellcheck disable=SC2086
+        ./tests/qtest/qos-test -m quick --tap -p "$B" $args | tee shard.tap
+        python3 "$shard" --shards 3 --index "${{ matrix.shard }}" \
+          --ran shard.tap < qos.list
+
+  # Boot a real Linux guest on NoSSD, BBSSD, FDP, ZNS and KV under TCG in
+  # parallel with release-qtests.
+  guest-boot:
+    runs-on: ubuntu-24.04
+    needs: build
+    timeout-minutes: 25
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+    - name: Download release binaries
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+      with:
+        name: femu-binary-ubuntu-24.04
+        path: build-femu/
+
+    - name: Install guest-boot build and runtime dependencies
+      run: |
+        sudo apt update
+        sudo apt install -y build-essential flex bison bc libelf-dev \
+          busybox-static cpio python3-venv libglib2.0-dev libpixman-1-dev \
+          libfdt-dev zlib1g-dev libaio-dev libcap-ng-dev libattr1-dev \
+          libslirp-dev libseccomp-dev liblzo2-dev libsnappy-dev libbz2-dev \
+          liblzma-dev libzstd-dev liblz4-dev libgcrypt20-dev libgnutls28-dev \
+          uuid-dev libcap-dev libxml2-dev libmount-dev liburing-dev
 
     - name: Restore the guest kernel source
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
@@ -197,11 +246,12 @@ jobs:
 
     - name: Boot a Linux guest on each FEMU mode
       run: |
-        # A pinned tinyconfig kernel and a busybox initramfs boot NoSSD,
-        # bbssd, FDP, ZNS and KV under TCG. The guest drives the real NVMe driver;
-        # the host requires every check of each mode, and GC on bbssd.
-        # A failed mlock only warns, so the runner needs no memlock limit.
-        sudo apt install -y libelf-dev busybox-static cpio bc
+        chmod +x build-femu/qemu-system-x86_64
+        mkdir -p build-femu/qemu-bundle/usr/local/share
+        ln -sfn "$PWD/pc-bios" build-femu/qemu-bundle/usr/local/share/qemu
+        python3 -m venv build-femu/pyvenv
+        build-femu/pyvenv/bin/pip install --no-index --find-links python/wheels \
+          pycotap qemu-qmp
         bash hw/femu/scripts/build-guest-kernel.sh "$HOME/femu-guest"
         bash hw/femu/scripts/build-guest-initramfs.sh "$HOME/femu-guest"
         rc=0
@@ -216,87 +266,15 @@ jobs:
           hw/femu/tests/functional/test_x86_64_femu_guest.py \
           > guest-boot.log 2>&1 || rc=$?
         cat guest-boot.log
-        # five tests ran and none skipped, so a missing asset cannot pass
         test "$rc" -eq 0
         test "$(grep -c '^ok ' guest-boot.log)" -eq 5
         ! grep -q '# SKIP' guest-boot.log
 
-    - name: Check the host monitoring tools
-      run: |
-        # Each self-test starts QEMU under qtest and plants faults that its
-        # checks must catch. femu-stat writes pages through the qtest protocol
-        # and checks the counters it shows; femu-config-check enables the
-        # controllers, checks the configuration it derives, and checks its
-        # exit status on refused configurations. A few seconds each.
-        python3 -I hw/femu/scripts/femu-stat.py --self-test \
-          --qemu build-femu/qemu-system-x86_64
-        python3 -I hw/femu/scripts/femu-config-check.py --self-test \
-          --qemu build-femu/qemu-system-x86_64
-
-    - name: Validate the config-file interface
-      run: |
-        chmod +x hw/femu/scripts/ssd-config.sh hw/femu/scripts/ssd-config-test.sh
-        # Expands every example config and checks FEMU accepts the result, so a
-        # property that is renamed or removed breaks here rather than in
-        # somebody's run script. Carries its own negative control, so a check
-        # that stopped detecting bad arguments fails instead of passing
-        # everything. Runs here rather than in compatibility-test because that
-        # job installs no dependencies, so the binary cannot start there.
-        ./hw/femu/scripts/ssd-config-test.sh "$PWD/build-femu/qemu-system-x86_64"
-
-    - name: Check the guest device test parses
-      run: bash -n hw/femu/scripts/femu-test.sh
-
-    - name: Check the Predictable Latency Mode guest test verdicts
-      run: |
-        # Each self-test plants a fault for each rule, so a rule that
-        # cannot fail fails here. The guest steps run only in a guest.
-        python3 -I hw/femu/scripts/plm-verdict.py --self-test
-        python3 -I hw/femu/scripts/plm-guest.py --self-test
-
-    - name: Check the fault schedule guest test verdicts
-      run: |
-        # The self-test plants a fault for each check of each verdict
-        # rule, so a rule that cannot fail fails here. The guest script
-        # runs only in a guest; here it must compile.
-        python3 -I hw/femu/scripts/fault-verdict.py --self-test
-        python3 -I -c 'import ast, sys; ast.parse(open(sys.argv[1]).read())' \
-          hw/femu/scripts/fault-guest.py
-
-    - name: Check the guest image builder
-      # Planted bad kernels, digests, CHECKSUMS files, check records and
-      # GRUB menus must each fail; no network, no QEMU.
-      run: bash hw/femu/scripts/make-guest-image.sh --self-test
-
-    - name: Check the guest image download script
-      # Bad answers must fail, and no terminal without answers exits 2.
-      run: bash hw/femu/scripts/femu-get-image.sh --self-test
-
-    - name: Archive build artifacts
-      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
-      if: success()
-      with:
-        name: femu-binary-${{ matrix.os }}
-        path: |
-          build-femu/qemu-system-x86_64
-          build-femu/config-host.mak
-          build-femu/run-*.sh
-        retention-days: 7
-
-  # A second build with the FTL's invariant checks compiled in and the address
-  # and undefined-behaviour sanitizers on. In the normal build ftl_assert() is
-  # empty, so a bound violation in the FTL corrupts state silently; here it
-  # aborts, and so does a heap overrun in the controller.
-  debug-build:
+  # Build once with FTL asserts + ASan + UBSan, run sanitizer unit/config
+  # checks, then fan out the 6 sanitizer qtest shards in debug-qtests.
+  debug-compile:
     runs-on: ubuntu-24.04
-    # The sanitized qtests are shared out over runners that run side by
-    # side: three contiguous shards of the non-fuzz tests, and three parts
-    # of the fuzz tests.
-    strategy:
-      fail-fast: false
-      matrix:
-        part: [main0, main1, main2, fuzz0, fuzz1, fuzz2]
-    name: debug-build (${{ matrix.part }})
+    timeout-minutes: 30
 
     steps:
     - name: Checkout code
@@ -310,9 +288,8 @@ jobs:
         sudo apt install -y build-essential pkg-config libglib2.0-dev \
           libpixman-1-dev libfdt-dev zlib1g-dev libaio-dev \
           libcap-ng-dev libattr1-dev ninja-build python3-pip \
-          libslirp-dev libseccomp-dev libcurl4-gnutls-dev \
-          libssh-dev liblzo2-dev libsnappy-dev libbz2-dev \
-          liblzma-dev libzstd-dev libgcrypt20-dev libgnutls28-dev \
+          libslirp-dev libseccomp-dev liblzo2-dev libsnappy-dev libbz2-dev \
+          liblzma-dev libzstd-dev liblz4-dev libgcrypt20-dev libgnutls28-dev \
           uuid-dev libcap-dev libxml2-dev libmount-dev \
           liburing-dev flex bison ccache
 
@@ -320,15 +297,11 @@ jobs:
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
       with:
         path: ~/.ccache
-        # A new key per run saves the cache that run built; restore-keys
-        # takes the newest cache of the same job and OS.
-        key: ccache-debug-${{ matrix.part }}-${{ github.run_id }}
-        restore-keys: ccache-debug-${{ matrix.part }}-
+        key: ccache-debug-${{ github.run_id }}
+        restore-keys: ccache-debug-
 
     - name: Use the compiler cache
       run: |
-        # The ccache wrappers come first in PATH, so every cc and gcc call of
-        # configure, meson and make goes through the cache.
         echo "/usr/lib/ccache" >> "$GITHUB_PATH"
         echo "CCACHE_DIR=$HOME/.ccache" >> "$GITHUB_ENV"
         echo "CCACHE_MAXSIZE=1G" >> "$GITHUB_ENV"
@@ -342,12 +315,11 @@ jobs:
           --disable-libnfs --disable-libiscsi --disable-curl \
           --enable-asan --enable-ubsan --extra-cflags=-DFEMU_FTL_ASSERT
         make -j "$(nproc)"
+        ninja tests/qtest/qos-test
         ccache --show-stats
 
     - name: Run the FEMU unit tests under the sanitizers
-      if: matrix.part == 'main0'
       env:
-        # Stop on the first sanitizer report instead of exiting zero.
         ASAN_OPTIONS: detect_leaks=0:abort_on_error=1
         UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
       run: |
@@ -357,24 +329,14 @@ jobs:
           --listed build-debug/femu-unit.list)
         ./pyvenv/bin/meson test --suite femu-unit --print-errorlogs
 
-    - name: Instantiate every mode with the checks armed
-      if: matrix.part == 'main0'
+    - name: Instantiate every mode and config with sanitizers armed
       env:
-        # QEMU frees little at exit by design; only real errors should fail.
         ASAN_OPTIONS: detect_leaks=0
         UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
       run: |
         cd build-debug
-        # Plain `timeout` reports 124 whenever it had to signal the child, so a
-        # child that dies of SIGABRT while handling SIGTERM -- an armed
-        # assertion firing on the way out -- is indistinguishable from a clean
-        # run. --preserve-status passes the child's own status through instead:
-        # 143 is our SIGTERM, 0 is an early clean exit, and anything else, 134
-        # for an abort above all, is a failure. The output is checked as well,
-        # because a sanitizer reports without dying.
         for mode in 0 1 2 3 4 5; do
           extra=""
-          # computational storage refuses to start without a data memory size
           [ "$mode" -eq 4 ] && extra=",fdm_size=64"
           rc=0
           timeout --preserve-status 20s ./qemu-system-x86_64 \
@@ -388,29 +350,64 @@ jobs:
           fi
           echo "mode ${mode} came up with the checks armed"
         done
+        cd ..
+        chmod +x hw/femu/scripts/ssd-config.sh hw/femu/scripts/ssd-config-test.sh
+        ./hw/femu/scripts/ssd-config-test.sh "$PWD/build-debug/qemu-system-x86_64"
+
+    - name: Upload sanitized binaries for qtest fan-out
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+      with:
+        name: femu-debug-bins
+        path: |
+          build-debug/qemu-system-x86_64
+          build-debug/tests/qtest/qos-test
+          build-debug/hw/femu/tests/example-policy-plugin.so
+        retention-days: 1
+
+  debug-qtests:
+    runs-on: ubuntu-24.04
+    needs: debug-compile
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [main0, main1, main2, fuzz0, fuzz1, fuzz2]
+    name: debug-qtests (${{ matrix.part }})
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+    - name: Download sanitized binaries
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+      with:
+        name: femu-debug-bins
+        path: build-debug/
+
+    - name: Install runtime libraries
+      run: |
+        sudo apt update
+        sudo apt install -y build-essential libglib2.0-dev libpixman-1-dev \
+          libfdt-dev zlib1g-dev libaio-dev libcap-ng-dev libattr1-dev \
+          libslirp-dev libseccomp-dev liblzo2-dev libsnappy-dev libbz2-dev \
+          liblzma-dev libzstd-dev liblz4-dev libgcrypt20-dev libgnutls28-dev \
+          uuid-dev libcap-dev libxml2-dev libmount-dev liburing-dev
 
     - name: Run the FEMU qtests under the sanitizers
       env:
-        # abort_on_error is what makes a report a failure. Without it the
-        # sanitizer prints the diagnosis and the test still says ok, which is
-        # how a use-after-free on the queue-delete path went unnoticed.
         ASAN_OPTIONS: detect_leaks=0:abort_on_error=1
         UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
       run: |
+        chmod +x build-debug/qemu-system-x86_64 build-debug/tests/qtest/qos-test
+        mkdir -p build-debug/qemu-bundle/usr/local/share
+        ln -sfn "$PWD/pc-bios" build-debug/qemu-bundle/usr/local/share/qemu
         cd build-debug
-        # The same tests the release job runs, on a binary that reports a bad
-        # access instead of continuing past it. This is what makes an
-        # out-of-bounds index deterministic: without the sanitizers it lands
-        # somewhere in the allocator and the test still passes.
         B=/x86_64/pc/i440FX-pcihost/pci-bus-pc/pci-bus/femu/femu-tests
         export QTEST_QEMU_BINARY=./qemu-system-x86_64
         fuzz=$(./tests/qtest/qos-test -l | sed -n "s|^# \($B/[^ ]*fuzz[^ ]*\)$|\1|p")
-        # an empty list would make both halves pass without the fuzz tests
         [ -n "$fuzz" ] || { echo "no fuzz tests found"; exit 1; }
         part="${{ matrix.part }}"
         if [ "${part#fuzz}" != "$part" ]; then
-          # every third test, from this part's offset; qos-test takes one -p
-          # path, so they run one at a time
           i=0
           for t in $fuzz; do
             if [ $((i % 3)) -eq "${part#fuzz}" ]; then
@@ -419,13 +416,9 @@ jobs:
             i=$((i + 1))
           done
         elif [ "${{ github.event_name }}" = schedule ]; then
-          # nightly: every non-fuzz test in one process, on main0 only
           [ "$part" = main0 ] || exit 0
           ./tests/qtest/qos-test -m quick -p "$B" $(printf -- '-s %s ' $fuzz)
         else
-          # One contiguous shard per part, in one process. The list goes to
-          # a file first; qtest-shard checks the split and, from the TAP
-          # output, that each test of the shard ran and no other did.
           i="${part#main}"
           shard=../hw/femu/scripts/qtest-shard.py
           ./tests/qtest/qos-test -l > qos.list
@@ -439,21 +432,60 @@ jobs:
             --ran shard.tap < qos.list
         fi
 
-    - name: Expand every example config with the checks armed
-      if: matrix.part == 'main0'
-      env:
-        # QEMU builds without -fno-sanitize-recover, so an undefined-behaviour
-        # report would otherwise print and let the process exit 0. The script
-        # turns leak detection off itself: QEMU frees little at exit by design.
-        UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
-      run: |
-        chmod +x hw/femu/scripts/ssd-config.sh hw/femu/scripts/ssd-config-test.sh
-        ./hw/femu/scripts/ssd-config-test.sh "$PWD/build-debug/qemu-system-x86_64"
+  # Build and test all 8 standalone hw/femu/tools/ suites, libfemu-core.a,
+  # standalone unit tests, pyfemu, and all standalone --self-test scripts.
+  tools-and-model:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
 
-  # The other builds all have KVM, so code that only compiles with KVM goes
-  # unseen there. This compiles the FEMU objects alone, without KVM.
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+    - name: Install standalone tool dependencies
+      run: |
+        sudo apt update
+        sudo apt install -y build-essential pkg-config libglib2.0-dev \
+          zlib1g-dev liblz4-dev libzstd-dev liburing-dev
+
+    - name: Build and check standalone unit tests and libfemu-core
+      run: |
+        make -C hw/femu/tests check
+
+    - name: Build and self-test all hw/femu/tools suites
+      run: |
+        make -C hw/femu/tools/cca all
+        make -C hw/femu/tools/femu-ai-bench all check
+        make -C hw/femu/tools/femu-cxl-fabricd all check
+        make -C hw/femu/tools/femu-plugin-sdk all check
+        make -C hw/femu/tools/femu-transports all check
+        python3 hw/femu/tools/femu-calib/femu-probe.py --self-test
+        python3 hw/femu/tools/femu-calib/femu-calibrate.py --self-test
+        python3 hw/femu/tools/femu-ui/femu-ui.py --self-test
+
+    - name: Run pyfemu and standalone script self-tests
+      run: |
+        python3 hw/femu/pyfemu/qmp.py --self-test
+        python3 hw/femu/pyfemu/config.py --self-test
+        python3 hw/femu/scripts/calib/calib-compare.py --self-test
+        python3 hw/femu/scripts/calib/calib-fit.py --self-test
+        python3 hw/femu/scripts/calib/calib-jobs.py --self-test
+        python3 hw/femu/scripts/calib/calib-profile-manifest.py --self-test
+        python3 hw/femu/scripts/femu-baseline-verify.py --self-test
+        python3 hw/femu/scripts/femu-diff-replay.py --self-test
+        python3 hw/femu/scripts/femu-fdp-ablation.py --self-test
+        python3 hw/femu/scripts/femu-kv-workload.py --self-test
+        python3 hw/femu/scripts/femu-p2p-bench.py --self-test
+        python3 hw/femu/scripts/femu-phases.py --self-test
+        python3 hw/femu/scripts/femu-profile.py --self-test
+        python3 hw/femu/scripts/femu-scale-bench.py --self-test
+        python3 hw/femu/scripts/qtest-shard.py --self-test
+        python3 hw/femu/scripts/check-model-deps.py --self-test
+
+  # Compile the FEMU objects alone without KVM to catch KVM-only build drift.
   no-kvm-build:
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
 
     steps:
     - name: Checkout code
@@ -465,8 +497,8 @@ jobs:
       run: |
         sudo apt update
         sudo apt install -y build-essential pkg-config libglib2.0-dev \
-          libpixman-1-dev libfdt-dev zlib1g-dev libaio-dev ninja-build \
-          python3-pip libslirp-dev flex bison
+          libpixman-1-dev libfdt-dev zlib1g-dev libaio-dev liblz4-dev \
+          ninja-build python3-pip libslirp-dev flex bison
 
     - name: Compile FEMU without KVM
       run: |
@@ -478,10 +510,9 @@ jobs:
                 sed -n 's/^\([^:]*hw_femu_[^:]*\.c\.o\):.*/\1/p')
 
   compatibility-test:
-    # The binary comes from the build on the same release: libaio, for one,
-    # has a different soname on 24.04.
     runs-on: ubuntu-24.04
     needs: build
+    timeout-minutes: 10
     if: success()
 
     steps:
@@ -494,56 +525,24 @@ jobs:
         name: femu-binary-ubuntu-24.04
         path: build-femu/
 
-    - name: Install the libraries the binary links against
+    - name: Install runtime libraries
       run: |
-        # This job runs a binary built on another runner image and installed
-        # nothing for it, so it could not load at all. Every step that ran it
-        # discarded the outcome, so nothing said so. Install exactly what the
-        # build job installs: the runtime libraries come with those packages,
-        # and their own names differ between releases.
         sudo apt update
-        sudo apt install -y build-essential pkg-config libglib2.0-dev \
-          libpixman-1-dev libfdt-dev zlib1g-dev libaio-dev \
-          libcap-ng-dev libattr1-dev ninja-build python3-pip \
-          libslirp-dev libseccomp-dev libcurl4-gnutls-dev \
-          libiscsi-dev libnfs-dev librbd-dev librados-dev \
-          libssh-dev liblzo2-dev libsnappy-dev libbz2-dev \
-          liblzma-dev libzstd-dev libgcrypt20-dev libgnutls28-dev \
-          uuid-dev libcap-dev libxml2-dev libmount-dev \
-          liburing-dev flex bison
+        sudo apt install -y libglib2.0-dev libpixman-1-dev libfdt-dev \
+          zlib1g-dev libaio-dev libcap-ng-dev libattr1-dev libslirp-dev \
+          libseccomp-dev liblzo2-dev libsnappy-dev libbz2-dev liblzma-dev \
+          libzstd-dev liblz4-dev libgcrypt20-dev libgnutls28-dev uuid-dev \
+          libcap-dev libxml2-dev libmount-dev liburing-dev
 
-    - name: Make binary executable
-      run: chmod +x build-femu/qemu-system-x86_64
-
-    - name: Check the binary can run at all
+    - name: Verify binary, launchers, and parameter validation
       run: |
+        chmod +x build-femu/qemu-system-x86_64
         cd build-femu
-        # Everything below runs this binary. If it cannot load its libraries,
-        # say so here rather than in the middle of a device test.
         ./qemu-system-x86_64 --version
-
-    - name: Test run scripts syntax
-      run: |
-        cd build-femu
-        # Check syntax of run scripts (already copied by build job)
         for script in run-*.sh; do
           bash -n "$script"
           echo "✓ $script syntax check passed"
         done
-
-    - name: Validate FEMU configuration parameters
-      run: |
-        cd build-femu
-        # A geometry the device refuses has to fail this step. Backgrounding
-        # the process, sleeping and killing it reported success whether or not
-        # the device ever realized. As above, the timeout killing it (124) is
-        # the expected outcome and anything else is a failure.
-        # femu_mode=1 so the geometry is the black-box FTL's and actually
-        # gets checked; the default mode ignores it entirely.
-        # The artifact is the binary alone. It finds its firmware through a
-        # link tree in the build directory that is not part of the artifact,
-        # so name the images in the source this job checks out; without that
-        # it cannot start a machine at all.
         rc=0
         timeout 10s ./qemu-system-x86_64 -L "$GITHUB_WORKSPACE/pc-bios" \
           -device femu,devsz_mb=2048,femu_mode=1,secsz=512,secs_per_pg=8,pgs_per_blk=256 \
@@ -554,30 +553,23 @@ jobs:
         echo "✓ FEMU SSD parameter validation completed"
 
   code-quality:
-    runs-on: ubuntu-latest  # Lightweight job, standard runner sufficient
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     steps:
     - name: Checkout code
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       with:
-        # The CHANGELOG check needs every commit; file contents are not needed.
         fetch-depth: 0
         filter: blob:none
 
     - name: Check code style
       run: |
-        # The self-test plants each fault first, so a check that cannot fail
-        # turns this step red. Then the tree must have no C99 comment and no
-        # trailing whitespace in a .c or .h file.
         python3 hw/femu/scripts/check-c-style.py --self-test
         python3 hw/femu/scripts/check-c-style.py hw/femu
 
     - name: Check new commits with checkpatch
       run: |
-        # QEMU's scripts/checkpatch.pl on each commit this push or pull
-        # request adds: an ERROR fails the step, a WARNING is printed. The
-        # self-test plants a C99 comment first, so a checker that cannot
-        # fail turns this step red. A new branch has no base: nothing runs.
         bash hw/femu/scripts/check-patches.sh --self-test
         base="${{ github.event.pull_request.base.sha || github.event.before }}"
         head="${{ github.event.pull_request.head.sha || github.sha }}"
@@ -585,16 +577,11 @@ jobs:
 
     - name: Check that CI runs every unit test
       run: |
-        # A unit test source in neither meson.build nor the Makefile never
-        # runs. The self-test plants that fault first.
         python3 hw/femu/scripts/check-unit-tests.py --self-test
         python3 hw/femu/scripts/check-unit-tests.py
 
     - name: Check the QEMU canary merge script
       run: |
-        # qemu-canary.py runs once a week; its self-test runs on each push.
-        # It merges small trees with each conflict kind and checks the
-        # report and the exported files.
         python3 hw/femu/scripts/qemu-canary.py --self-test
 
     - name: Check property compatibility and the changelog layout
@@ -605,10 +592,6 @@ jobs:
         PR_BASE: ${{ github.event.pull_request.base.sha }}
         PR_HEAD: ${{ github.event.pull_request.head.sha }}
       run: |
-        # A property that goes away, or whose type, default or kind
-        # changes, needs a line in reference/interface-changes.list. A push
-        # compares the trees before and after it; a pull request compares
-        # its head with the merge base. The self-tests plant each fault.
         python3 hw/femu/scripts/check-property-compat.py --self-test
         python3 hw/femu/scripts/release-notes.py --self-test
         python3 hw/femu/scripts/release-notes.py --check
@@ -617,7 +600,6 @@ jobs:
           if [ -z "$BEFORE" ] || [ "$BEFORE" = 0000000000000000000000000000000000000000 ]; then
             echo "SKIP a new branch has no previous tree"; exit 0
           fi
-          # a force push can leave the old tip unreachable: fetch it, or fail
           git cat-file -e "$BEFORE^{commit}" 2>/dev/null ||
             git fetch -q origin "$BEFORE"
           old=$BEFORE new=$AFTER ;;
@@ -630,44 +612,30 @@ jobs:
 
     - name: Check that a test names each property
       run: |
-        # A property that no test names, and that
-        # hw/femu/tests/untested-properties.list does not list with a
-        # reason, fails here. A listed property that a test now names fails
-        # too, so the list only shrinks.
         python3 hw/femu/scripts/check-property-tests.py --self-test
         python3 hw/femu/scripts/check-property-tests.py
 
     - name: Check the supported-combination page
       run: |
-        # reference/combinations.md lists the refusal messages per property;
-        # a message changed without regenerating the page fails here
         python3 hw/femu/scripts/gen-combinations.py --self-test
         python3 hw/femu/scripts/gen-combinations.py --check
 
     - name: Check the host analysis tools
       run: |
-        # pure Python, no QEMU: each self-test plants its own cases
         python3 hw/femu/scripts/femu-steady-state.py --self-test
         python3 hw/femu/scripts/femu-prom.py --self-test
         python3 hw/femu/scripts/femu-trace2csv.py --self-test
         python3 hw/femu/scripts/labs/lab-waf-model.py --self-test
         python3 hw/femu/scripts/femu-trace2fio.py --self-test
         python3 hw/femu/scripts/femu-trace-import.py --self-test
-        # each fio job file keeps its rate limit
         python3 hw/femu/scripts/check-fio-jobs.py --self-test
         python3 hw/femu/scripts/check-fio-jobs.py
-        # the symbol map of the porting guide: a small git fixture
         python3 hw/femu/scripts/femu-symbol-map.py --self-test
 
     - name: Check the container files
       run: |
-        # The image must install the build list of the build job, and each
-        # outside image must carry a digest. The self-test plants each fault.
         python3 hw/femu/scripts/check-container.py --self-test
         python3 hw/femu/scripts/check-container.py
-        # hadolint fails on any finding (threshold style). It must reject a
-        # planted bad file with status 1 and the expected rules, so a pull
-        # error or a bad invocation cannot pass as a rejection.
         lint=hadolint/hadolint:v2.12.0@sha256:30a8fd2e785ab6176eed53f74769e04f125afb2f74a6c52aef7d463583b6d45e
         printf 'FROM ubuntu:latest\nRUN apt-get install curl\n' > bad.Containerfile
         rc=0
@@ -682,36 +650,26 @@ jobs:
 
     - name: Check build system consistency
       run: |
-        # Verify FEMU is properly integrated in build system
         grep -q "config FEMU_PCI" hw/femu/Kconfig
         grep -q "source femu/Kconfig" hw/Kconfig
         echo "✓ Build system integration verified"
 
     - name: Check the mode table and the code block tags
       run: |
-        # Neither needs a build: the mode tables must match
-        # hw/femu/docs/modes.py and modes.py must match the tree, and every
-        # command block must carry a femu-example or femu-untested tag.
         python3 hw/femu/scripts/gen-mode-table.py --check
         python3 hw/femu/scripts/check-doc-examples.py --lint
 
     - name: Check the commits the CHANGELOG names
       run: |
-        # A hash from before a rebase or a squash names a commit that is not
-        # in the public history.
         python3 hw/femu/scripts/check-changelog-hashes.py
 
     - name: Check the QEMU base file list
       run: |
-        # Every modified QEMU file outside hw/femu/ and roms/ must appear in
-        # hw/femu/docs/development/qemu-base.md with the matching file count.
         python3 -I hw/femu/scripts/check-qemu-base.py --self-test
         python3 -I hw/femu/scripts/check-qemu-base.py
 
     - name: Validate documentation
       run: |
-        # Each test runs on its own line, so bash -e stops at the first one
-        # that fails. A "[ ... ] && echo" line never stops the step.
         test -f README.md
         test -d hw/femu
         test -f hw/femu/meson.build

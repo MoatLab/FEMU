@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
 """
-Check that each device property is named by a test or a script.
+Check that each device property is named by a test under hw/femu/tests/.
 
 The property names come from hw/femu/docs/reference/properties.md, which
 gen-property-docs.py writes from the binary and CI checks. A property
-counts as named when a file under hw/femu/tests/ or hw/femu/scripts/ holds
+counts as named when a file under hw/femu/tests/ holds
 the name as a whole word. hw/femu/tests/untested-properties.list lists the
-properties that no file names yet, one per line, with a reason:
+properties that no test file names yet, one per line, with a reason:
 
     NAME  REASON
 
@@ -29,7 +29,7 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..")
 FEMU = os.path.join(ROOT, "hw", "femu")
 REFERENCE = os.path.join(FEMU, "docs", "reference", "properties.md")
 EXEMPT = os.path.join(FEMU, "tests", "untested-properties.list")
-SEARCH = [os.path.join(FEMU, "tests"), os.path.join(FEMU, "scripts")]
+SEARCH = [os.path.join(FEMU, "tests")]
 # files that list property names without using them
 SKIP = {"gen-property-docs.py", "check-property-tests.py",
         "untested-properties.list", "check-property-compat.py"}
@@ -102,10 +102,11 @@ def check(props, text, exempt_text):
     for p in props:
         hit = named(p, text)
         if not hit and p not in exempt:
-            problems.append(f"{p}: no test or script names it; add a test, "
-                            "or a line with a reason to untested-properties.list")
+            problems.append(f"{p}: no test names it; add a test under "
+                            "hw/femu/tests/, or a line with a reason to "
+                            "untested-properties.list")
         if hit and p in exempt:
-            problems.append(f"{p}: a test or script names it now; remove it "
+            problems.append(f"{p}: a test names it now; remove it "
                             "from untested-properties.list")
     for p in exempt:
         if p not in props:
@@ -170,7 +171,7 @@ def main():
         return 1
     n = len(read_exempt(exempt_text)[0])
     print(f"check-property-tests: {len(props)} properties, {len(props) - n} "
-          f"named by a test or script, {n} listed as untested")
+          f"named by a test, {n} listed as untested")
     return 0
 
 
