@@ -326,6 +326,28 @@ static void femu_cancel_walk(FemuCtrl *n, FemuCancelOp *op)
         rc = femu_ring_enqueue(ftl, (void **)&t, 1);
         assert(rc == 1);
     }
+    if (n->n_ftl_workers > 1 && n->to_ftl_w) {
+        for (uint32_t s = 0; s < n->n_ftl_workers; s++) {
+            struct rte_ring *wring = n->to_ftl_w[s];
+
+            if (!wring) {
+                continue;
+            }
+            count = femu_ring_count(wring);
+            for (i = 0; i < count; i++) {
+                int rc = femu_ring_dequeue(wring, (void **)&t, 1);
+
+                assert(rc == 1);
+                if (femu_cancel_match(op, t) &&
+                    femu_cancel_take(op, t, false)) {
+                    t->cancel = true;
+                    op->ceda++;
+                }
+                rc = femu_ring_enqueue(wring, (void **)&t, 1);
+                assert(rc == 1);
+            }
+        }
+    }
 }
 
 /* run Cancel @c with the dataplane paused; @batch holds the later ones */

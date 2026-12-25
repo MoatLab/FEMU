@@ -508,6 +508,10 @@ static void nvme_resume_controller(FemuCtrl *n, bool was_started)
         return;
     }
 
+    if (n->hiops_ram_dirty) {
+        n->hiops_ram_dirty = false;
+        hiops_rammap_rescan(n);
+    }
     /* the FTL thread publishes the query-stats copies again */
     qatomic_inc(&n->stats_epoch);
     smp_mb();   /* land every change before a poller can observe the flag */
@@ -518,8 +522,13 @@ static void nvme_resume_controller(FemuCtrl *n, bool was_started)
 /* Under BQL, a nested pause must not resume its caller's work. */
 bool nvme_pause_pollers(FemuCtrl *n)
 {
-    NvmeSubsystem *subsys = n->subsys;
+    NvmeSubsystem *subsys;
     bool pf_resumed;
+
+    if (n->sriov_is_vf && n->sriov_pf) {
+        n = n->sriov_pf;
+    }
+    subsys = n->subsys;
 
     if (!nvme_ns_shared(n)) {
         pf_resumed = nvme_pause_controller(n);
@@ -766,26 +775,31 @@ void nvme_thaw(FemuCtrl *n)
 
 void nvme_resume_pollers(FemuCtrl *n, bool was_started)
 {
-    NvmeSubsystem *subsys = n->subsys;
-    bool pf_resume = was_started;
+    NvmeSubsystem *subsys;
+    bool pf_resume;
+
+    if (!was_started) {
+        return;
+    }
+    if (n->sriov_is_vf && n->sriov_pf) {
+        n = n->sriov_pf;
+    }
+    subsys = n->subsys;
+    pf_resume = was_started;
 
     if (n->sriov_max_vfs > 0 && !n->sriov_is_vf && n->sriov_vf_paused) {
         uint16_t nvfs = pcie_sriov_num_vfs(&n->parent_obj);
 
-        pf_resume = was_started && n->sriov_pf_resume;
-        if (was_started) {
-            for (uint16_t i = 0;
-                 i < nvfs && i < ARRAY_SIZE(n->sriov_vf_resume); i++) {
-                PCIDevice *vf_dev =
-                    pcie_sriov_get_vf_at_index(&n->parent_obj, i);
+        pf_resume = n->sriov_pf_resume;
+        for (uint16_t i = 0;
+             i < nvfs && i < ARRAY_SIZE(n->sriov_vf_resume); i++) {
+            PCIDevice *vf_dev =
+                pcie_sriov_get_vf_at_index(&n->parent_obj, i);
 
-                if (vf_dev && n->sriov_vf_resume[i]) {
-                    nvme_resume_controller(FEMU(vf_dev), true);
-                }
-                n->sriov_vf_resume[i] = false;
+            if (vf_dev && n->sriov_vf_resume[i]) {
+                nvme_resume_controller(FEMU(vf_dev), true);
             }
-        } else {
-            memset(n->sriov_vf_resume, 0, sizeof(n->sriov_vf_resume));
+            n->sriov_vf_resume[i] = false;
         }
         n->sriov_pf_resume = false;
         n->sriov_vf_paused = false;
@@ -1184,11 +1198,12 @@ static int nvme_req_on_sq(void *item, void *sq)
 }
 
 /* Rotate each original entry once, retaining the order of other SQs. */
-static void nvme_drain_ring(FemuCtrl *n, struct rte_ring *ring,
-                            NvmeSQueue *sq, bool to_ftl)
+static size_t nvme_drain_ring(FemuCtrl *n, struct rte_ring *ring,
+                              NvmeSQueue *sq, bool to_ftl)
 {
     void *batch[32];
     size_t left = femu_ring_count(ring);
+    size_t dropped = 0;
 
     while (left) {
         size_t count = femu_ring_dequeue(ring, batch,
@@ -1202,12 +1217,15 @@ static void nvme_drain_ring(FemuCtrl *n, struct rte_ring *ring,
 
             if (sq && req->sq != sq) {
                 batch[kept++] = req;
-            } else if (req->fused) {
-                /* Release staging and credits of a pair that never ran. */
-                femu_fused_drop(n, req);
-            } else if (to_ftl) {
-                /* The backend saw the data but the FTL did not. */
-                n->persist_torn = true;
+            } else {
+                dropped++;
+                if (req->fused) {
+                    /* Release staging and credits of a pair that never ran. */
+                    femu_fused_drop(n, req);
+                } else if (to_ftl) {
+                    /* The backend saw the data but the FTL did not. */
+                    n->persist_torn = true;
+                }
             }
         }
         if (kept) {
@@ -1216,6 +1234,7 @@ static void nvme_drain_ring(FemuCtrl *n, struct rte_ring *ring,
             assert(sent == kept);
         }
     }
+    return dropped;
 }
 
 /* The departing SQ releases its request payloads in nvme_free_sq(). */
@@ -1277,7 +1296,14 @@ void nvme_drain_sq(FemuCtrl *n, NvmeSQueue *sq)
 
     for (int p = first; p <= last; p++) {
         if (n->to_ftl && n->to_ftl[p]) {
-            nvme_drain_ring(n, n->to_ftl[p], sq, true);
+            size_t dropped = nvme_drain_ring(n, n->to_ftl[p], sq, true);
+
+            if (dropped && n->n_ftl_workers > 1) {
+                uint32_t prev = qatomic_read(&n->ftl_copy_pending);
+
+                qatomic_set(&n->ftl_copy_pending,
+                            prev > dropped ? prev - (uint32_t)dropped : 0);
+            }
         }
         if (n->to_poller && n->to_poller[p]) {
             nvme_drain_ring(n, n->to_poller[p], sq, false);
@@ -1288,6 +1314,16 @@ void nvme_drain_sq(FemuCtrl *n, NvmeSQueue *sq)
         if (n->pq && n->pq[p]) {
             femu_cplq_remove_if(n->pq[p], sq ? nvme_req_on_sq : NULL, sq);
         }
+    }
+    if (n->n_ftl_workers > 1 && n->to_ftl_w) {
+        for (uint32_t s = 0; s < n->n_ftl_workers; s++) {
+            if (n->to_ftl_w[s]) {
+                nvme_drain_ring(n, n->to_ftl_w[s], sq, true);
+            }
+        }
+    }
+    if (!sq && n->n_ftl_workers > 1) {
+        qatomic_set(&n->ftl_copy_pending, 0);
     }
 }
 
@@ -1444,6 +1480,13 @@ void nvme_retire_ns_requests_status(FemuCtrl *n, NvmeNamespace *ns,
                         req->cmd.fuse == FEMU_FUSE_SECOND) {
                         femu_fused_account(n, p, req);
                     }
+                    if (r == 0 && n->n_ftl_workers > 1) {
+                        uint32_t prev = qatomic_read(&n->ftl_copy_pending);
+
+                        if (prev > 0) {
+                            qatomic_set(&n->ftl_copy_pending, prev - 1);
+                        }
+                    }
                     nvme_retire_ns_request(req, completed, status);
                     nvme_backlog_push(req);
                 } else {
@@ -1474,6 +1517,31 @@ void nvme_retire_ns_requests_status(FemuCtrl *n, NvmeNamespace *ns,
                                   femu_io_exact_clock(n));
         }
         g_free(kept);
+    }
+    if (n->n_ftl_workers > 1 && n->to_ftl_w) {
+        for (uint32_t s = 0; s < n->n_ftl_workers; s++) {
+            struct rte_ring *wring = n->to_ftl_w[s];
+
+            if (!wring) {
+                continue;
+            }
+            count = femu_ring_count(wring);
+            for (i = 0; i < count; i++) {
+                int rc = femu_ring_dequeue(wring, (void **)&req, 1);
+
+                assert(rc == 1);
+                if (nvme_retiring(req, ns)) {
+                    bool completed = req->status != NVME_SUCCESS ||
+                        req->fused_ran;
+
+                    nvme_retire_ns_request(req, completed, status);
+                    nvme_backlog_push(req);
+                } else {
+                    rc = femu_ring_enqueue(wring, (void **)&req, 1);
+                    assert(rc == 1);
+                }
+            }
+        }
     }
     for (q = 1; n->cq && q <= n->nr_io_queues; q++) {
         if (!n->cq[q]) {
@@ -1578,6 +1646,7 @@ void nvme_free_sq(NvmeSQueue *sq, FemuCtrl *n)
         }
     }
     qemu_vfree(sq->io_req);
+    sq->io_req = NULL;
     g_clear_pointer(&sq->req_timing, g_free);
     g_clear_pointer(&sq->req_cause, g_free);
     g_free(sq->abort_cid);
@@ -1585,6 +1654,7 @@ void nvme_free_sq(NvmeSQueue *sq, FemuCtrl *n)
     sq->nr_aborts = 0;
     if (sq->prp_list) {
         g_free(sq->prp_list);
+        sq->prp_list = NULL;
     }
     if (sq->sqid) {
         if (!--sq->backlog->users) {
@@ -1673,7 +1743,8 @@ uint16_t nvme_init_sq(NvmeSQueue *sq, FemuCtrl *n, uint64_t dma_addr, uint16_t
         sq->io_req = qemu_memalign(64, req_bytes);
         memset(sq->io_req, 0, req_bytes);
     }
-    sq->req_timing = (n->fw_enabled || n->pcie_enabled || n->io_stages) ?
+    sq->req_timing = (n->fw_enabled || n->pcie_enabled || n->io_stages ||
+                      n->dram_mbps || n->dram_banks || n->crypto_mbps) ?
                      g_new0(FemuReqTiming, sq->size) : NULL;
     sq->req_cause = n->io_causes ? g_new0(FemuReqCause, sq->size) : NULL;
     sq->abort_cid = g_new0(uint32_t, sq->size);
@@ -1830,6 +1901,7 @@ void nvme_free_cq(NvmeCQueue *cq, FemuCtrl *n)
     nvme_cq_irq_cleanup(cq);
     if (cq->prp_list) {
         g_free(cq->prp_list);
+        cq->prp_list = NULL;
     }
     if (cq->cqid) {
         qemu_vfree(cq);

@@ -1706,7 +1706,8 @@ nvme_nossd_inline_burst(FemuCtrl *n, NvmeSQueue *sq, NvmeCQueue *cq,
         NvmeCqe *dst;
 
         __builtin_prefetch(&sqes[pf_head], 0, 3);
-        if ((cmd->opcode != NVME_CMD_READ && !is_write) || cmd->psdt) {
+        if ((cmd->opcode != NVME_CMD_READ && !is_write) ||
+            cmd->psdt || cmd->fuse) {
             break;
         }
         nsid = le32_to_cpu(cmd->nsid);
@@ -1714,7 +1715,8 @@ nvme_nossd_inline_burst(FemuCtrl *n, NvmeSQueue *sq, NvmeCQueue *cq,
             NvmeNamespace *ns = nvme_ns(n, nsid);
             uint8_t lba_idx;
 
-            if (!ns || !NS_NOSSD(ns) || ns->id_ns.nsze == 0) {
+            if (!ns || !NS_NOSSD(ns) || ns->id_ns.nsze == 0 ||
+                unlikely(qatomic_read(&ns->san_busy))) {
                 break;
             }
             lba_idx = NVME_ID_NS_FLBAS_INDEX(ns->id_ns.flbas);
@@ -2043,7 +2045,8 @@ nvme_bbssd_submit_burst(FemuCtrl *n, NvmeSQueue *sq, int index_poller,
             NvmeNamespace *ns = nvme_ns(n, nsid);
             uint8_t lba_idx;
 
-            if (!ns || !NS_BBSSD(ns) || ns->id_ns.nsze == 0) {
+            if (!ns || !NS_BBSSD(ns) || ns->id_ns.nsze == 0 ||
+                unlikely(qatomic_read(&ns->san_busy))) {
                 break;
             }
             lba_idx = NVME_ID_NS_FLBAS_INDEX(ns->id_ns.flbas);
@@ -2228,6 +2231,7 @@ nvme_bbssd_submit_burst(FemuCtrl *n, NvmeSQueue *sq, int index_poller,
                         ctr->nr_host_rd_bytes + rd_bytes);
         }
         if (wr_cmds) {
+            nvme_note_user_write(n);
             qatomic_set(&ctr->nr_host_wr_cmds,
                         ctr->nr_host_wr_cmds + wr_cmds);
             qatomic_set(&ctr->nr_host_wr_bytes,
@@ -2448,6 +2452,7 @@ static uint32_t nvme_process_sq_io(NvmeSQueue *sq, int index_poller,
     bool fast_inline = n->fast_nossd_cfg && !n->replay_clock &&
                        !n->print_log && !qatomic_read(&n->iotrace_on) &&
                        !qatomic_read(&n->test_copy_hold) &&
+                       !unlikely(nvme_sanitize_busy(n)) &&
                        !sq->nr_aborts && !left;
     int64_t sweep_now = batch_clock ? femu_io_now(n) : 0;
     bool did_isr = false;
@@ -2485,6 +2490,7 @@ static uint32_t nvme_process_sq_io(NvmeSQueue *sq, int index_poller,
     } else if (n->fast_bbssd_cfg && batch_clock && !n->print_log &&
                !qatomic_read(&n->iotrace_on) &&
                !qatomic_read(&n->test_copy_hold) &&
+               !unlikely(nvme_sanitize_busy(n)) &&
                !sq->nr_aborts && !left && sq->phys_contig) {
         taken = nvme_bbssd_submit_burst(n, sq, index_poller, burst, sweep_now);
     }
@@ -3028,18 +3034,12 @@ static inline void nvme_ic_flush_run(FemuCtrl *n, NvmeCQueue **ic_cq,
     *ic_urgent = false;
 }
 
-static inline bool nvme_fast_cpl_try(FemuCtrl *n, int index_poller,
-                                     NvmeRequest *req, uint64_t now,
-                                     NvmeCqBatch *batch, NvmeCQueue **last_cq,
-                                     NvmeCQueue **ic_cq, uint32_t *ic_cnt,
-                                     bool *ic_urgent)
+static inline bool nvme_fast_cpl_can(FemuCtrl *n, int index_poller,
+                                     const NvmeRequest *req,
+                                     NvmeCQueue **cq_out)
 {
     NvmeSQueue *sq = req->sq;
     NvmeCQueue *cq = n->cq[sq->cqid];
-    FemuPollerCtr *ctr;
-    NvmeCqe *dst;
-    uint16_t status_field;
-    uint32_t dw3;
 
     if (unlikely(!cq || !cq->is_active || !cq->phys_contig ||
                  !cq->dma_addr_hva || req->csd_use || req->wbf_tok ||
@@ -3052,8 +3052,24 @@ static inline bool nvme_fast_cpl_try(FemuCtrl *n, int index_poller,
                  nvme_cq_full(cq))) {
         return false;
     }
+    *cq_out = cq;
+    return true;
+}
 
-    if (unlikely(req->qsg.nsg || req->iov.niov)) {
+static inline void nvme_fast_cpl_post(FemuCtrl *n, int index_poller,
+                                      NvmeCQueue *cq, NvmeRequest *req,
+                                      uint64_t now, NvmeCqBatch *batch,
+                                      NvmeCQueue **last_cq, NvmeCQueue **ic_cq,
+                                      uint32_t *ic_cnt, bool *ic_urgent)
+{
+    NvmeSQueue *sq = req->sq;
+    FemuPollerCtr *ctr;
+    NvmeCqe *dst;
+    uint16_t status_field;
+    uint32_t dw3;
+
+    if (unlikely(req->dsm_ranges || req->fdp_pids ||
+                 req->zone_resets.nr || req->zone_finishes.nr)) {
         nvme_req_release_ranges(req);
     }
     status_field = (req->status << 1) | cq->phase;
@@ -3097,6 +3113,21 @@ static inline bool nvme_fast_cpl_try(FemuCtrl *n, int index_poller,
         nvme_batch_add(batch, cq);
         *last_cq = cq;
     }
+}
+
+static inline bool nvme_fast_cpl_try(FemuCtrl *n, int index_poller,
+                                     NvmeRequest *req, uint64_t now,
+                                     NvmeCqBatch *batch, NvmeCQueue **last_cq,
+                                     NvmeCQueue **ic_cq, uint32_t *ic_cnt,
+                                     bool *ic_urgent)
+{
+    NvmeCQueue *cq;
+
+    if (unlikely(!nvme_fast_cpl_can(n, index_poller, req, &cq))) {
+        return false;
+    }
+    nvme_fast_cpl_post(n, index_poller, cq, req, now, batch, last_cq,
+                       ic_cq, ic_cnt, ic_urgent);
     return true;
 }
 
@@ -3425,23 +3456,13 @@ static bool nvme_process_cq_cpl(void *arg, int index_poller,
         if (unlikely(qatomic_load_acquire(&req->dsa_pending))) {
             break;
         }
-        if (likely(fast_cpl) &&
-            QTAILQ_EMPTY(&n->cpl_backlog[index_poller])) {
-            NvmeSQueue *sq = req->sq;
-            NvmeCQueue *fcq = n->cq[sq->cqid];
+        if (likely(fast_cpl)) {
+            NvmeCQueue *fcq;
 
-            if (likely(fcq && fcq->is_active && fcq->phys_contig &&
-                       fcq->dma_addr_hva && !req->csd_use && !req->wbf_tok &&
-                       !(req->cmd_opcode == NVME_CMD_ZONE_MGMT_SEND &&
-                         req->ns && req->ns->csi == NVME_CSI_ZONED) &&
-                       (n->nr_pollers == 1 ||
-                        (QTAILQ_FIRST(&fcq->sq_list) == sq &&
-                         !QTAILQ_NEXT(sq, entry))) &&
-                       !nvme_cq_full(fcq))) {
+            if (likely(nvme_fast_cpl_can(n, index_poller, req, &fcq))) {
                 femu_cplq_pop(pq);
-                (void)nvme_fast_cpl_try(n, index_poller, req, now, batch,
-                                        &last_cq, &ic_cq, &ic_cnt,
-                                        &ic_urgent);
+                nvme_fast_cpl_post(n, index_poller, fcq, req, now, batch,
+                                   &last_cq, &ic_cq, &ic_cnt, &ic_urgent);
                 posted = true;
                 continue;
             }
@@ -4118,6 +4139,7 @@ void *nvme_poller(void *arg)
                          next_due > now + FEMU_ADAPTIVE_SPIN_MARGIN_NS)) {
                         if (nvme_poller_try_park(owner, ps, index,
                                                  next_due, now)) {
+                            in_sweep = false;
                             idle_since = 0;
                             continue;
                         }
@@ -4290,12 +4312,12 @@ static uint16_t nvme_rw_extended(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
         qemu_mutex_unlock(&ns->mdata_lock);
     } else {
         qemu_mutex_lock(&ns->mdata_lock);
-        backend_lock_range(n->mbe, data_offset, nlb * ds);
+        backend_lock_range_ro(n->mbe, data_offset, nlb * ds);
         for (i = 0; i < nlb; i++) {
             memcpy(buf + i * unit, data + i * ds, ds);
             memcpy(buf + i * unit + ds, ns->mdata + (slba + i) * ms, ms);
         }
-        backend_unlock_range(n->mbe, data_offset, nlb * ds);
+        backend_unlock_range_ro(n->mbe, data_offset, nlb * ds);
         qemu_mutex_unlock(&ns->mdata_lock);
         status = dma_read_cmd_exact(n, cmd, buf, len);
         if (status) {
@@ -4375,11 +4397,11 @@ uint16_t nvme_rw(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd, NvmeRequest *req)
     if (n->power_loss) {
         req->slba = slba;
         req->nlb = nlb;
-        backend_lock_range(n->mbe, data_offset, data_size);
+        backend_lock_range_ro(n->mbe, data_offset, data_size);
         err = dma_read_cmd_exact(n, cmd,
                                  (uint8_t *)n->mbe->logical_space + data_offset,
                                  data_size);
-        backend_unlock_range(n->mbe, data_offset, data_size);
+        backend_unlock_range_ro(n->mbe, data_offset, data_size);
         return err;
     }
 
@@ -4822,6 +4844,9 @@ static uint16_t nvme_copy(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
     if (nvme_dp_dtype_invalid(ns, (dw12 >> 20) & 0xf)) {
         return NVME_INVALID_FIELD | NVME_DNR;
     }
+    if (!n->mbe || !n->mbe->logical_space) {
+        return NVME_INVALID_OPCODE | NVME_DNR;
+    }
     base = (uint8_t *)n->mbe->logical_space + ns->backend_offset;
     ms = nvme_ns_ms(ns);
     /* durable_at_done keeps the before-images of data bytes only */
@@ -4983,11 +5008,11 @@ static uint16_t nvme_copy(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
             if (sms) {
                 qemu_mutex_lock(&s->mdata_lock);
             }
-            backend_lock_range(n->mbe, s->backend_offset + (slba << lbads),
-                               (uint64_t)nlb << lbads);
+            backend_lock_range_ro(n->mbe, s->backend_offset + (slba << lbads),
+                                  (uint64_t)nlb << lbads);
             memcpy(dbuf, sbase + (slba << lbads), (uint64_t)nlb << lbads);
-            backend_unlock_range(n->mbe, s->backend_offset + (slba << lbads),
-                                 (uint64_t)nlb << lbads);
+            backend_unlock_range_ro(n->mbe, s->backend_offset + (slba << lbads),
+                                    (uint64_t)nlb << lbads);
             if (sms) {
                 memcpy(mbuf, s->mdata + slba * ms, (size_t)nlb * ms);
                 qemu_mutex_unlock(&s->mdata_lock);
@@ -5099,14 +5124,14 @@ static uint16_t nvme_compare_extended(FemuCtrl *n, NvmeNamespace *ns,
         return status;
     }
     qemu_mutex_lock(&ns->mdata_lock);
-    backend_lock_range(n->mbe, data_offset, nlb * ds);
+    backend_lock_range_ro(n->mbe, data_offset, nlb * ds);
     for (i = 0; i < nlb && status == NVME_SUCCESS; i++) {
         if (memcmp(host + i * unit, data + i * ds, ds) ||
             memcmp(host + i * unit + ds, ns->mdata + (slba + i) * ms, ms)) {
             status = NVME_CMP_FAILURE | NVME_DNR;
         }
     }
-    backend_unlock_range(n->mbe, data_offset, nlb * ds);
+    backend_unlock_range_ro(n->mbe, data_offset, nlb * ds);
     qemu_mutex_unlock(&ns->mdata_lock);
     return status;
 }
@@ -5198,11 +5223,11 @@ static uint16_t nvme_compare(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
         if (status) {
             return status;
         }
-        backend_lock_range(n->mbe, offset, data_size);
+        backend_lock_range_ro(n->mbe, offset, data_size);
         status = memcmp((uint8_t *)n->mbe->logical_space + offset, host,
                         data_size) ? NVME_CMP_FAILURE | NVME_DNR :
                                      NVME_SUCCESS;
-        backend_unlock_range(n->mbe, offset, data_size);
+        backend_unlock_range_ro(n->mbe, offset, data_size);
         return status;
     }
     sc = nvme_rw_map(n, ns, cmd, req, &map, data_size);
@@ -5219,7 +5244,7 @@ static uint16_t nvme_compare(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
         qemu_mutex_lock(&ns->mdata_lock);
     }
     lock_off = offset;
-    backend_lock_range(n->mbe, lock_off, data_size);
+    backend_lock_range_ro(n->mbe, lock_off, data_size);
     for (i = 0; i < map.sg.nsg; i++) {
         const ScatterGatherEntry *sg = &map.sg.sg[i];
         const uint8_t *dev = (const uint8_t *)n->mbe->logical_space + offset;
@@ -5230,7 +5255,7 @@ static uint16_t nvme_compare(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
         }
         offset += sg->len;
     }
-    backend_unlock_range(n->mbe, lock_off, data_size);
+    backend_unlock_range_ro(n->mbe, lock_off, data_size);
     femu_unmap_blocks(&map);
 
     if (ns->mdata) {
@@ -5267,6 +5292,7 @@ static uint16_t nvme_write_zeros(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
 
     /* the encryption engine charges what a programming Write Zeroes writes */
     req->wz_deac = deac;
+    req->slba = slba;
     req->nlb = nlb;
     nvme_note_user_write(n);
 

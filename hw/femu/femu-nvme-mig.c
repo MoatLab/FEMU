@@ -86,20 +86,26 @@ static bool cdq_parse_prps(FemuCtrl *n, uint64_t prp1, uint64_t prp2,
         pages[1] = prp2;
     } else if (nr_pages > 2U) {
         uint64_t list_addr = prp2;
-        uint32_t ents_per_pg = pgsz / 8U;
         uint32_t filled = 1U;
+        uint32_t hops = 0;
 
         if (!list_addr || (list_addr & 7ULL) != 0) {
             g_free(pages);
             return false;
         }
         while (filled < nr_pages) {
+            uint32_t ents_in_pg =
+                (pgsz - (uint32_t)(list_addr & pmask)) / 8U;
             uint32_t idx = 0;
 
-            while (filled < nr_pages && idx < ents_per_pg) {
+            if (!ents_in_pg || ++hops > nr_pages + 2U) {
+                g_free(pages);
+                return false;
+            }
+            while (filled < nr_pages && idx < ents_in_pg) {
                 uint64_t ent = 0;
 
-                if (idx == ents_per_pg - 1U && filled + 1U < nr_pages) {
+                if (idx == ents_in_pg - 1U && filled + 1U < nr_pages) {
                     if (pci_dma_read(&n->parent_obj, list_addr + idx * 8ULL,
                                      &ent, sizeof(ent)) != MEMTX_OK) {
                         g_free(pages);
@@ -188,6 +194,15 @@ static uint8_t *nvme_mig_pack_ftl_stream(FemuCtrl *n, size_t *out_len)
     nsh = ns0->nr_ssd_shards > 1 ? ns0->nr_ssd_shards : 1;
 
     femu_stream_writer_init(&sw);
+    {
+        uint64_t now_le = cpu_to_le64((uint64_t)femu_dev_now(n));
+
+        if (!femu_stream_write_chunk(&sw, FEMU_CHUNK_CTRL_STATE, 0,
+                                     &now_le, sizeof(now_le))) {
+            femu_stream_writer_destroy(&sw);
+            return NULL;
+        }
+    }
     for (uint32_t sh = 0; sh < nsh; sh++) {
         struct ssd *ssd = ns0->nr_ssd_shards > 1 ? ns0->ssd_shards[sh]
                                                  : ns0->ssd;
@@ -228,8 +243,23 @@ static bool nvme_mig_unpack_ftl_stream(FemuCtrl *n, const uint8_t *buf,
     nsh = ns0->nr_ssd_shards > 1 ? ns0->nr_ssd_shards : 1;
 
     /* Pass 1: validate every shard chunk & CRC-32C before mutating live FTL. */
-    if (!femu_stream_reader_init(&sr, buf, len) || sr.nr_chunks != nsh) {
+    if (!femu_stream_reader_init(&sr, buf, len) ||
+        (sr.nr_chunks != nsh && sr.nr_chunks != nsh + 1U)) {
         return false;
+    }
+    bool has_time = (sr.nr_chunks == nsh + 1U);
+    int64_t src_now_ns = 0;
+
+    if (has_time) {
+        uint16_t ctype = 0, inst = 0;
+        const uint8_t *cdata = NULL;
+        size_t clen = 0;
+
+        if (!femu_stream_read_next(&sr, &ctype, &inst, &cdata, &clen) ||
+            ctype != FEMU_CHUNK_CTRL_STATE || clen != sizeof(uint64_t)) {
+            return false;
+        }
+        src_now_ns = (int64_t)ldq_le_p(cdata);
     }
     for (uint32_t sh = 0; sh < nsh; sh++) {
         uint16_t ctype = 0, inst = 0;
@@ -252,18 +282,34 @@ static bool nvme_mig_unpack_ftl_stream(FemuCtrl *n, const uint8_t *buf,
     if (!femu_stream_reader_init(&sr, buf, len)) {
         return false;
     }
-    for (uint32_t sh = 0; sh < nsh; sh++) {
+    if (has_time) {
         uint16_t ctype = 0, inst = 0;
         const uint8_t *cdata = NULL;
         size_t clen = 0;
-        struct ssd *ssd = ns0->nr_ssd_shards > 1 ? ns0->ssd_shards[sh]
-                                                 : ns0->ssd;
-        Error *err = NULL;
 
-        if (!femu_stream_read_next(&sr, &ctype, &inst, &cdata, &clen) ||
-            !ssd_persist_load(ssd, cdata, clen, &key, true, &err)) {
-            error_free(err);
+        if (!femu_stream_read_next(&sr, &ctype, &inst, &cdata, &clen)) {
             return false;
+        }
+    }
+    {
+        int64_t delta = has_time ? (femu_dev_now(n) - src_now_ns) : 0;
+
+        for (uint32_t sh = 0; sh < nsh; sh++) {
+            uint16_t ctype = 0, inst = 0;
+            const uint8_t *cdata = NULL;
+            size_t clen = 0;
+            struct ssd *ssd = ns0->nr_ssd_shards > 1 ? ns0->ssd_shards[sh]
+                                                     : ns0->ssd;
+            Error *err = NULL;
+
+            if (!femu_stream_read_next(&sr, &ctype, &inst, &cdata, &clen) ||
+                !ssd_persist_load(ssd, cdata, clen, &key, true, &err)) {
+                error_free(err);
+                return false;
+            }
+            if (has_time) {
+                ssd_rebase_timestamps(ssd, delta);
+            }
         }
     }
     return true;
@@ -273,11 +319,14 @@ void femu_nvme_mig_reset(FemuCtrl *n)
 {
     FemuNvmeMigState *ms = &n->nvme_mig;
 
+    qatomic_set(&ms->udmq_active, false);
+    qemu_mutex_lock(&n->nvme_mig_lock);
     for (int i = 0; i < FEMU_NVME_MAX_CDQ; i++) {
         cdq_free_pages(&ms->cdqs[i]);
     }
     memset(ms, 0, sizeof(*ms));
     ms->next_cdq_id = 1;
+    qemu_mutex_unlock(&n->nvme_mig_lock);
 }
 
 void femu_nvme_mig_record_write(FemuCtrl *n, uint32_t nsid, uint64_t slba,
@@ -301,6 +350,11 @@ void femu_nvme_mig_record_write(FemuCtrl *n, uint32_t nsid, uint64_t slba,
     }
     slot = q->tail % q->cap_entries;
     next_tail = (slot + 1U) % q->cap_entries;
+    if (next_tail == q->head) {
+        q->dropped++;
+        qemu_mutex_unlock(&n->nvme_mig_lock);
+        return;
+    }
     ent.nsid = cpu_to_le32(nsid);
     ent.nlb = cpu_to_le32(nlb);
     ent.slba = cpu_to_le64(slba);
@@ -458,6 +512,7 @@ uint16_t femu_nvme_cmd_track_send(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe)
 uint16_t femu_nvme_cmd_track_recv(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe)
 {
     FemuNvmeMigState *ms = &n->nvme_mig;
+    uint32_t dw11 = le32_to_cpu(cmd->cdw11);
     uint64_t prp1 = le64_to_cpu(cmd->dptr.prp1);
     uint64_t prp2 = le64_to_cpu(cmd->dptr.prp2);
     FemuNvmeMigQueueState qs;
@@ -466,7 +521,7 @@ uint16_t femu_nvme_cmd_track_recv(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe)
     if (!n->nvme_live_mig) {
         return NVME_INVALID_OPCODE | NVME_DNR;
     }
-    if (!prp1) {
+    if (!prp1 || (dw11 && ((uint64_t)dw11 + 1ULL) * 4ULL < sizeof(qs))) {
         return NVME_INVALID_FIELD | NVME_DNR;
     }
     memset(&qs, 0, sizeof(qs));
@@ -501,17 +556,26 @@ uint16_t femu_nvme_cmd_mig_send(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe)
     if (!n->nvme_live_mig) {
         return NVME_INVALID_OPCODE | NVME_DNR;
     }
-    switch (sel) {
-    case NVME_MIG_SEND_SUSPEND:
+    if (sel == NVME_MIG_SEND_SUSPEND) {
         if (!ms->suspended) {
-            ms->suspended_resume_pollers = nvme_pause_pollers(n);
+            bool resume = false;
+            Error *err = NULL;
+            int64_t deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+
+            if (!nvme_freeze_drain(n, deadline, &resume, &err)) {
+                error_free(err);
+                return NVME_INTERNAL_DEV_ERROR | NVME_DNR;
+            }
+            nvme_thaw(n);
+            ms->suspended_resume_pollers = resume;
             qemu_mutex_lock(&n->nvme_mig_lock);
             ms->suspended = true;
             ms->suspend_cnt++;
             qemu_mutex_unlock(&n->nvme_mig_lock);
         }
         return NVME_SUCCESS;
-
+    }
+    switch (sel) {
     case NVME_MIG_SEND_RESUME:
         if (ms->suspended) {
             bool resume = ms->suspended_resume_pollers;
@@ -529,8 +593,8 @@ uint16_t femu_nvme_cmd_mig_send(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe)
         uint64_t prp1 = le64_to_cpu(cmd->dptr.prp1);
         uint64_t prp2 = le64_to_cpu(cmd->dptr.prp2);
         uint32_t numd = dw11;
-        size_t total_len = numd ? (size_t)(numd + 1U) * 4U
-                                : sizeof(FemuNvmeMigBlob);
+        uint64_t total_len = numd ? ((uint64_t)numd + 1ULL) * 4ULL
+                                  : (uint64_t)sizeof(FemuNvmeMigBlob);
         g_autofree uint8_t *buf = NULL;
         FemuNvmeMigBlob blob;
         uint32_t want_crc;
@@ -541,8 +605,12 @@ uint16_t femu_nvme_cmd_mig_send(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe)
             total_len > FEMU_STREAM_MAX_BYTES) {
             return NVME_INVALID_FIELD | NVME_DNR;
         }
-        buf = g_malloc(total_len);
-        if (dma_write_prp(n, buf, total_len, prp1, prp2) != NVME_SUCCESS) {
+        buf = g_try_malloc((size_t)total_len);
+        if (!buf) {
+            return NVME_INTERNAL_DEV_ERROR | NVME_DNR;
+        }
+        if (dma_write_prp(n, buf, (size_t)total_len, prp1, prp2) !=
+            NVME_SUCCESS) {
             return NVME_DATA_TRAS_ERROR | NVME_DNR;
         }
         memcpy(&blob, buf, sizeof(blob));
@@ -559,10 +627,18 @@ uint16_t femu_nvme_cmd_mig_send(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe)
         if ((flags & FEMU_NVME_MIG_STREAM_FLAG) &&
             total_len > sizeof(blob)) {
             if (!ms->suspended) {
-                was_paused = nvme_pause_pollers(n);
+                Error *err = NULL;
+                int64_t deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+
+                if (!nvme_freeze_drain(n, deadline, &was_paused, &err)) {
+                    error_free(err);
+                    return NVME_INTERNAL_DEV_ERROR | NVME_DNR;
+                }
+                nvme_thaw(n);
             }
             if (!nvme_mig_unpack_ftl_stream(n, buf + sizeof(blob),
-                                            total_len - sizeof(blob))) {
+                                            (size_t)(total_len -
+                                                     sizeof(blob)))) {
                 if (!ms->suspended) {
                     nvme_resume_pollers(n, was_paused);
                 }
@@ -628,9 +704,12 @@ uint16_t femu_nvme_cmd_mig_recv(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe)
         FemuCdq *q;
         g_autofree uint8_t *ftl_stream = NULL;
         size_t ftl_len = 0;
-        uint32_t max_bytes = dw11 ? (dw11 + 1U) * 4U : 0U;
+        uint64_t max_bytes = dw11 ? ((uint64_t)dw11 + 1ULL) * 4ULL : 0ULL;
         bool include_stream = false;
 
+        if (dw11 && max_bytes < sizeof(blob)) {
+            return NVME_INVALID_FIELD | NVME_DNR;
+        }
         if (n->ssd) {
             hwp = n->ssd->host_write_pages;
             nwp = n->ssd->nand_write_pages;
@@ -639,7 +718,14 @@ uint16_t femu_nvme_cmd_mig_recv(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe)
             bool was_paused = false;
 
             if (!ms->suspended) {
-                was_paused = nvme_pause_pollers(n);
+                Error *err = NULL;
+                int64_t deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+
+                if (!nvme_freeze_drain(n, deadline, &was_paused, &err)) {
+                    error_free(err);
+                    return NVME_INTERNAL_DEV_ERROR | NVME_DNR;
+                }
+                nvme_thaw(n);
             }
             ftl_stream = nvme_mig_pack_ftl_stream(n, &ftl_len);
             if (!ms->suspended) {
@@ -674,8 +760,11 @@ uint16_t femu_nvme_cmd_mig_recv(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe)
 
         if (include_stream) {
             size_t total = sizeof(blob) + ftl_len;
-            g_autofree uint8_t *out = g_malloc(total);
+            g_autofree uint8_t *out = g_try_malloc(total);
 
+            if (!out) {
+                return NVME_INTERNAL_DEV_ERROR | NVME_DNR;
+            }
             memcpy(out, &blob, sizeof(blob));
             memcpy(out + sizeof(blob), ftl_stream, ftl_len);
             if (dma_read_prp(n, out, total, prp1, prp2) != NVME_SUCCESS) {
@@ -696,6 +785,10 @@ uint16_t femu_nvme_cmd_mig_recv(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe)
         FemuCdq *q;
         uint32_t nsq = 0;
         uint32_t ncq = 0;
+
+        if (dw11 && ((uint64_t)dw11 + 1ULL) * 4ULL < sizeof(qs)) {
+            return NVME_INVALID_FIELD | NVME_DNR;
+        }
 
         for (uint32_t i = 0; i < n->nr_io_queues + 1; i++) {
             if (n->sq && n->sq[i]) {

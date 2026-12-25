@@ -1295,6 +1295,7 @@ void femu_wake_ftl_slot(FemuCtrl *n, unsigned slot, bool bump_topo);
 void nvme_wake_all_workers(FemuCtrl *n, bool bump_topo);
 void nvme_start_dataplane(FemuCtrl *n);
 void hiops_rammap_build(FemuCtrl *n);
+void hiops_rammap_rescan(FemuCtrl *n);
 void hiops_rammap_teardown(FemuCtrl *n);
 void nvme_wrr_reset(FemuCtrl *n);
 bool nvme_pause_pollers(FemuCtrl *n);

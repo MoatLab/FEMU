@@ -144,7 +144,8 @@ static void hiops_rammap_scan(FemuCtrl *n)
                 break;
             }
             if (memory_region_is_ram(mr) && !memory_region_is_ram_device(mr) &&
-                !memory_region_is_rom(mr)) {
+                !memory_region_is_rom(mr) && !mr->rom_device &&
+                !memory_region_has_ram_discard_manager(mr)) {
                 n->hiops_ram[n->hiops_nram].gpa_base = gpa;
                 n->hiops_ram[n->hiops_nram].size = len;
                 n->hiops_ram[n->hiops_nram].hva_base =
@@ -212,12 +213,14 @@ static void hiops_mem_region_add(MemoryListener *listener,
 {
     FemuCtrl *n = container_of(listener, FemuCtrl, hiops_mem_listener);
 
-    if (!n->hiops_listener_registered || !n->dataplane_started) {
+    if (!n->hiops_listener_registered) {
         return;
     }
     if (memory_region_is_ram(section->mr) &&
         !memory_region_is_ram_device(section->mr) &&
-        !memory_region_is_rom(section->mr)) {
+        !memory_region_is_rom(section->mr) &&
+        !section->mr->rom_device &&
+        !memory_region_has_ram_discard_manager(section->mr)) {
         n->hiops_ram_dirty = true;
     }
 }
@@ -248,13 +251,22 @@ static void hiops_mem_commit(MemoryListener *listener)
     if (!n->hiops_listener_registered || !n->hiops_ram_dirty) {
         return;
     }
-    n->hiops_ram_dirty = false;
     if (n->dataplane_started) {
         bool resume = nvme_pause_pollers(n);
 
+        n->hiops_ram_dirty = false;
         hiops_rammap_scan(n);
         nvme_resume_pollers(n, resume);
     }
+    /*
+     * If pollers are currently paused, keep hiops_ram_dirty=true so
+     * nvme_resume_controller() rescans before pollers re-enter the fast path.
+     */
+}
+
+void hiops_rammap_rescan(FemuCtrl *n)
+{
+    hiops_rammap_scan(n);
 }
 
 void hiops_rammap_build(FemuCtrl *n)

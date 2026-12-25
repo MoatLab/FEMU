@@ -92,7 +92,29 @@ static inline bool backend_has_payload(const SsdDramBackend *b)
 void backend_init_range_locks(SsdDramBackend *b);
 void backend_free_range_locks(SsdDramBackend *b);
 #define FEMU_DIRTY_UNIT 65536
-void backend_mark_dirty(SsdDramBackend *b, uint64_t off, uint64_t len);
+void backend_mark_dirty_slow(SsdDramBackend *b, uint64_t off, uint64_t len);
+static inline void backend_mark_dirty(SsdDramBackend *b, uint64_t off,
+                                      uint64_t len)
+{
+    if (unlikely(!b || !len || off >= (uint64_t)b->size)) {
+        return;
+    }
+    if (likely(!b->dirty && b->populated)) {
+        uint64_t c0 = off >> FEMU_POP_SHIFT;
+        uint64_t end = off + (len <= (uint64_t)b->size - off ?
+                              len : (uint64_t)b->size - off);
+        uint64_t c1 = (end - 1) >> FEMU_POP_SHIFT;
+
+        if (likely(c0 == c1 &&
+                   (qatomic_read(&b->populated[BIT_WORD(c0)]) &
+                    BIT_MASK(c0)))) {
+            return;
+        }
+    }
+    if (unlikely(b->dirty || b->populated)) {
+        backend_mark_dirty_slow(b, off, len);
+    }
+}
 void backend_mark_mig_dirty(SsdDramBackend *b, uint64_t off, uint64_t len);
 void backend_mark_ckpt_dirty(SsdDramBackend *b, uint64_t off, uint64_t len);
 bool backend_chunk_populated(const SsdDramBackend *b, uint64_t off,
@@ -101,8 +123,10 @@ void backend_zero_range(SsdDramBackend *b, uint64_t off, uint64_t len,
                         bool trim_discard);
 void backend_sync_range(SsdDramBackend *b, uint64_t off, uint64_t len);
 void backend_lock_range(SsdDramBackend *b, uint64_t off, uint64_t len);
+void backend_lock_range_ro(SsdDramBackend *b, uint64_t off, uint64_t len);
 void backend_lock_zero_range(SsdDramBackend *b, uint64_t off, uint64_t len);
 void backend_unlock_range(SsdDramBackend *b, uint64_t off, uint64_t len);
+void backend_unlock_range_ro(SsdDramBackend *b, uint64_t off, uint64_t len);
 
 unsigned long *nvme_bitmap_try_new(uint64_t nbits);
 void nvme_bitmap_free(unsigned long *bm, uint64_t nbits);

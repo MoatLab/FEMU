@@ -559,7 +559,7 @@ void backend_mark_mig_dirty(SsdDramBackend *b, uint64_t off, uint64_t len)
     memory_region_set_dirty(b->mig_mr, off, end - off);
 }
 
-void backend_mark_dirty(SsdDramBackend *b, uint64_t off, uint64_t len)
+void backend_mark_dirty_slow(SsdDramBackend *b, uint64_t off, uint64_t len)
 {
     uint64_t end;
 
@@ -799,6 +799,11 @@ void backend_lock_range(SsdDramBackend *b, uint64_t off, uint64_t len)
     }
 }
 
+void backend_lock_range_ro(SsdDramBackend *b, uint64_t off, uint64_t len)
+{
+    lock_range(b, off, len);
+}
+
 void backend_lock_zero_range(SsdDramBackend *b, uint64_t off, uint64_t len)
 {
     lock_range(b, off, len);
@@ -827,6 +832,11 @@ void backend_unlock_range(SsdDramBackend *b, uint64_t off, uint64_t len)
 {
     /* Publish migration dirtiness AFTER the mutation, before unlocking. */
     backend_mark_mig_dirty(b, off, len);
+    unlock_range(b, off, len);
+}
+
+void backend_unlock_range_ro(SsdDramBackend *b, uint64_t off, uint64_t len)
+{
     unlock_range(b, off, len);
 }
 

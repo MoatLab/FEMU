@@ -76,7 +76,9 @@ void nvme_clear_ctrl(FemuCtrl *n, bool shutdown, uint8_t why)
      * added to do.
      */
     resume = nvme_pause_pollers(n);
+    n->mig_resume_pollers = false;
     hiops_rammap_teardown(n);
+    femu_nvme_mig_reset(n);
     femu_rate_stop(n);
     /* the queues go below: a held cache disable cannot complete now */
     femu_vwc_drop(n);
@@ -2647,20 +2649,24 @@ void femu_realize_steps(PCIDevice *pci_dev, Error **errp)
             return;
         }
         if (n->hostmem || n->migratable || n->cxl_dev || n->persist_file ||
-            nvme_ns_shared(n)) {
+            nvme_ns_shared(n) || n->meta > 0 || n->power_loss ||
+            n->durable_at_done || n->pi || n->opal || n->kpio || n->sdc ||
+            OCSSD(n)) {
             error_setg(errp, "femu: backend_mode=sparse-file is not supported "
-                       "with memdev, migratable, cxl_ssd, persist_file or "
-                       "shared namespaces");
+                       "with memdev, migratable, cxl_ssd, persist_file, "
+                       "shared namespaces, meta, power_loss, durable_at_done, "
+                       "pi, x-opal, kpio, sdc or OCSSD");
             return;
         }
     } else if (n->backend_mode && !strcmp(n->backend_mode, "metaonly")) {
         if (n->hostmem || n->migratable || n->cxl_dev || n->persist_file ||
-            nvme_ns_shared(n) || n->power_loss || n->durable_at_done ||
-            n->pi || n->opal || n->kpio || n->sdc) {
+            nvme_ns_shared(n) || n->meta > 0 || n->power_loss ||
+            n->durable_at_done || n->pi || n->opal || n->kpio || n->sdc ||
+            OCSSD(n)) {
             error_setg(errp, "femu: backend_mode=metaonly is not supported "
                        "with memdev, migratable, cxl_ssd, persist_file, "
-                       "shared namespaces, power_loss, durable_at_done, pi, "
-                       "x-opal, kpio or sdc");
+                       "shared namespaces, meta, power_loss, durable_at_done, "
+                       "pi, x-opal, kpio, sdc or OCSSD");
             return;
         }
     }
@@ -3818,6 +3824,7 @@ static void femu_exit(PCIDevice *pci_dev)
 {
     FemuCtrl *n = FEMU(pci_dev);
 
+    hiops_rammap_teardown(n);
     femu_sriov_exit_pf(n);
     if (n->sriov_is_vf) {
         femu_sriov_detach_vf(n);
@@ -3876,6 +3883,7 @@ static void femu_exit(PCIDevice *pci_dev)
     femu_mem_check_empty(&n->mem, "a controller");
 
     nvme_clear_ctrl(n, true, FEMU_FS_WHY_UNPLUG);
+    femu_nvme_mig_reset(n);
     nvme_destroy_poller(n);
     /* the pollers are gone: no grant can read it any more */
     femu_opal_stop(n);

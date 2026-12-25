@@ -894,7 +894,7 @@ void femu_save_hold_set(FemuCtrl *n, bool hold)
 /* whether a background save writes @path (resolved) */
 static bool persist_job_path(FemuCtrl *n, const char *path)
 {
-    return n->save_job && !strcmp(n->save_job->path, path);
+    return n->save_job && path && !strcmp(n->save_job->path, path);
 }
 
 static int persist_job_match(Object *obj, void *opaque)
@@ -1061,7 +1061,7 @@ static int persist_path_match(Object *obj, void *opaque)
         return 0;
     }
     /* a background save renames its file over the path when it ends */
-    if (persist_job_path(n, u->path)) {
+    if (n->save_job && persist_same(n->save_job->path, u)) {
         return 1;
     }
     if (n != u->self && (persist_same(n->iotrace_path, u) ||
@@ -1866,9 +1866,24 @@ bool femu_persist_init(FemuCtrl *n, Error **errp)
                     NvmeNamespace *ns = &n->namespaces[i];
 
                     limit += 2 * persist_bitmap_len(ns);
+                    if (n->kpio) {
+                        limit += 8 + ns->ns_blks * sizeof(uint64_t);
+                    }
                     if (persist_ftl_ns(ns)) {
                         limit += 8 + ssd_persist_max_len(ns->ssd);
                     }
+                }
+                if (n->kpio) {
+                    limit += 8 + (1ULL << 20);
+                }
+                if (n->reservations) {
+                    limit += 8 + (uint64_t)n->num_namespaces * 4096ULL + 4096;
+                }
+                if (n->opal && !n->kpio) {
+                    limit += 8 + (2ULL << 20);
+                }
+                if (n->femu_mode == FEMU_ZNSSD_MODE) {
+                    limit += 8 + (64ULL << 20);
                 }
             }
         }

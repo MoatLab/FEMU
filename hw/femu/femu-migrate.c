@@ -22,8 +22,9 @@
 #include "femu-stream.h"
 #include "bbssd/ftl.h"
 
-#define FEMU_MIG_Q_ACTIVE   (1u << 0)
-#define FEMU_MIG_Q_IRQ      (1u << 1)
+#define FEMU_MIG_Q_ACTIVE    (1u << 0)
+#define FEMU_MIG_Q_IRQ       (1u << 1)
+#define FEMU_MIG_Q_DISCONTIG (1u << 2)
 
 static uint64_t fnv1a_u64(uint64_t h, uint64_t v)
 {
@@ -330,7 +331,8 @@ static int femu_vmstate_pre_save(void *opaque)
             n->mig_cq[i].peer_or_vec = (uint16_t)cq->vector;
             n->mig_cq[i].phase_or_prio = cq->phase;
             n->mig_cq[i].flags = FEMU_MIG_Q_ACTIVE |
-                                 (cq->irq_enabled ? FEMU_MIG_Q_IRQ : 0);
+                                 (cq->irq_enabled ? FEMU_MIG_Q_IRQ : 0) |
+                                 (cq->phys_contig ? 0 : FEMU_MIG_Q_DISCONTIG);
             n->mig_cq[i].dma_addr = cq->dma_addr;
         }
         if (n->sq && n->sq[i]) {
@@ -341,8 +343,9 @@ static int femu_vmstate_pre_save(void *opaque)
             n->mig_sq[i].head = (uint16_t)sq->head;
             n->mig_sq[i].tail = (uint16_t)sq->tail;
             n->mig_sq[i].peer_or_vec = sq->cqid;
-            n->mig_sq[i].phase_or_prio = NVME_Q_PRIO_HIGH;
-            n->mig_sq[i].flags = FEMU_MIG_Q_ACTIVE;
+            n->mig_sq[i].phase_or_prio = sq->qprio;
+            n->mig_sq[i].flags = FEMU_MIG_Q_ACTIVE |
+                                 (sq->phys_contig ? 0 : FEMU_MIG_Q_DISCONTIG);
             n->mig_sq[i].dma_addr = sq->dma_addr;
         }
     }
@@ -377,7 +380,7 @@ static int femu_vmstate_pre_save(void *opaque)
                 }
             }
             n->mig_ftl_buf = femu_stream_writer_finish(&sw, &slen);
-            if (!n->mig_ftl_buf || slen > UINT32_MAX) {
+            if (!n->mig_ftl_buf || slen > FEMU_STREAM_MAX_BYTES) {
                 g_clear_pointer(&n->mig_ftl_buf, g_free);
                 return -EIO;
             }
@@ -388,6 +391,10 @@ static int femu_vmstate_pre_save(void *opaque)
                                                2, false);
 
             if (!arr) {
+                return -EIO;
+            }
+            if (arr->len > FEMU_STREAM_MAX_BYTES) {
+                g_byte_array_free(arr, true);
                 return -EIO;
             }
             n->mig_ftl_len = arr->len;
@@ -428,6 +435,14 @@ static int femu_vmstate_pre_load(void *opaque)
 {
     FemuCtrl *n = opaque;
 
+    /*
+     * Clear any previously active queues/dataplane (e.g. loadvm onto a live
+     * VM) before VMState overwrites BAR/queue fields, preventing leaks and
+     * dangling queue state.
+     */
+    if (n->dataplane_started || (n->sq && n->sq[0]) || (n->cq && n->cq[0])) {
+        nvme_clear_ctrl(n, false, FEMU_FS_WHY_RESET);
+    }
     g_clear_pointer(&n->mig_ftl_buf, g_free);
     g_clear_pointer(&n->mig_data_buf, g_free);
     n->mig_ftl_len = 0;
@@ -623,14 +638,22 @@ static int femu_vmstate_post_load(void *opaque, int version_id)
     /*
      * 4. Reconstruct Admin CQ/SQ first, then start dataplane (so nr_pollers
      * is initialized before I/O SQs attach), then pause pollers and restore
-     * I/O queues + shadow doorbell mappings.
+     * I/O queues + shadow doorbell mappings. Validate every untrusted field
+     * (head/tail, vector/cqid bounds, duplicate qid) before calling init.
      */
     if (n->mig_n_cq > 0 && (n->mig_cq[0].flags & FEMU_MIG_Q_ACTIVE) &&
         n->mig_cq[0].size) {
         FemuMigQueue *mq = &n->mig_cq[0];
+        uint32_t msix_nr = n->parent_obj.msix_entries_nr;
 
+        if (mq->head >= mq->size || mq->tail >= mq->size ||
+            (msix_nr && mq->peer_or_vec >= msix_nr)) {
+            ret = -EINVAL;
+            goto fail_unwind;
+        }
         if (nvme_init_cq(&n->admin_cq, n, mq->dma_addr, 0, mq->peer_or_vec,
-                         mq->size, (mq->flags & FEMU_MIG_Q_IRQ) != 0, 1)) {
+                         mq->size, (mq->flags & FEMU_MIG_Q_IRQ) != 0,
+                         !(mq->flags & FEMU_MIG_Q_DISCONTIG))) {
             ret = -EINVAL;
             goto fail_unwind;
         }
@@ -643,8 +666,14 @@ static int femu_vmstate_post_load(void *opaque, int version_id)
         n->mig_sq[0].size) {
         FemuMigQueue *mq = &n->mig_sq[0];
 
-        if (nvme_init_sq(&n->admin_sq, n, mq->dma_addr, 0, mq->peer_or_vec,
-                         mq->size, mq->phase_or_prio, 1)) {
+        if (mq->head >= mq->size || mq->tail >= mq->size ||
+            mq->peer_or_vec != 0 || !n->cq[0]) {
+            ret = -EINVAL;
+            goto fail_unwind;
+        }
+        if (nvme_init_sq(&n->admin_sq, n, mq->dma_addr, 0, 0,
+                         mq->size, mq->phase_or_prio,
+                         !(mq->flags & FEMU_MIG_Q_DISCONTIG))) {
             ret = -EINVAL;
             goto fail_unwind;
         }
@@ -658,8 +687,9 @@ static int femu_vmstate_post_load(void *opaque, int version_id)
 
     if (n->dataplane_started) {
         bool resume = nvme_pause_pollers(n);
+        uint32_t msix_nr = n->parent_obj.msix_entries_nr;
 
-        if (n->mig_ftl_len > (64U << 20)) {
+        if (n->mig_ftl_len > FEMU_STREAM_MAX_BYTES) {
             ret = -EINVAL;
             goto fail_unwind;
         }
@@ -670,19 +700,23 @@ static int femu_vmstate_post_load(void *opaque, int version_id)
             if (!(mq->flags & FEMU_MIG_Q_ACTIVE) || !mq->size) {
                 continue;
             }
-            if (!mq->qid || mq->qid >= qmax || mq->head >= mq->size ||
-                mq->tail >= mq->size) {
+            if (!mq->qid || mq->qid >= qmax || n->cq[mq->qid] ||
+                mq->head >= mq->size || mq->tail >= mq->size ||
+                mq->peer_or_vec > n->nr_io_queues ||
+                (msix_nr && mq->peer_or_vec >= msix_nr)) {
                 ret = -EINVAL;
                 goto fail_unwind;
             }
             cq = qemu_memalign(64, sizeof(*cq));
             memset(cq, 0, sizeof(*cq));
             if (nvme_init_cq(cq, n, mq->dma_addr, mq->qid, mq->peer_or_vec,
-                             mq->size, (mq->flags & FEMU_MIG_Q_IRQ) != 0, 1)) {
+                             mq->size, (mq->flags & FEMU_MIG_Q_IRQ) != 0,
+                             !(mq->flags & FEMU_MIG_Q_DISCONTIG))) {
                 qemu_vfree(cq);
                 ret = -EINVAL;
                 goto fail_unwind;
             }
+            nvme_setup_virq(n, cq);
             cq->head = mq->head;
             cq->tail = mq->tail;
             cq->phase = mq->phase_or_prio;
@@ -696,15 +730,18 @@ static int femu_vmstate_post_load(void *opaque, int version_id)
             if (!(mq->flags & FEMU_MIG_Q_ACTIVE) || !mq->size) {
                 continue;
             }
-            if (!mq->qid || mq->qid >= qmax || mq->head >= mq->size ||
-                mq->tail >= mq->size) {
+            if (!mq->qid || mq->qid >= qmax || n->sq[mq->qid] ||
+                mq->head >= mq->size || mq->tail >= mq->size ||
+                !mq->peer_or_vec || mq->peer_or_vec >= qmax ||
+                !n->cq[mq->peer_or_vec]) {
                 ret = -EINVAL;
                 goto fail_unwind;
             }
             sq = qemu_memalign(64, sizeof(*sq));
             memset(sq, 0, sizeof(*sq));
             if (nvme_init_sq(sq, n, mq->dma_addr, mq->qid, mq->peer_or_vec,
-                             mq->size, mq->phase_or_prio, 1)) {
+                             mq->size, mq->phase_or_prio,
+                             !(mq->flags & FEMU_MIG_Q_DISCONTIG))) {
                 qemu_vfree(sq);
                 ret = -EINVAL;
                 goto fail_unwind;
