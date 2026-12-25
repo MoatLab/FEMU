@@ -2550,8 +2550,6 @@ void femu_realize_steps(PCIDevice *pci_dev, Error **errp)
             return;
         }
         femu_sriov_inherit_vf(n, FEMU(pf_dev));
-    } else if (!femu_sriov_init_pf_state(n, errp)) {
-        return;
     }
 
     if (!femu_io_cpus_init(n, errp) || !femu_mode_resolve(n, errp) ||
@@ -2627,6 +2625,9 @@ void femu_realize_steps(PCIDevice *pci_dev, Error **errp)
                        "multiple of NAND page size", n->ftl_shard_stripe_kb);
             return;
         }
+    }
+    if (!pci_is_vf(pci_dev) && !femu_sriov_init_pf_state(n, errp)) {
+        return;
     }
     if (n->backend_mode && *n->backend_mode &&
         strcmp(n->backend_mode, "dram") &&
@@ -3194,14 +3195,16 @@ void femu_realize_steps(PCIDevice *pci_dev, Error **errp)
             .fdp_enabled = n->subsys && n->subsys->params.fdp.enabled,
             .arg = n->policy_plugin_arg,
         };
-        g_autofree char *perr = NULL;
+        char *perr = NULL;
 
         n->policy_plugin_inst = femu_plugin_load(n->policy_plugin, &pinfo,
                                                  &perr);
         if (!n->policy_plugin_inst) {
             error_setg(errp, "femu: %s", perr ? perr : "plugin load failed");
+            free(perr);
             return;
         }
+        free(perr);
     }
     qemu_spin_init(&n->pcie_lock);
     qemu_spin_init(&n->dram_lock);

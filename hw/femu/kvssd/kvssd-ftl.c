@@ -1847,8 +1847,8 @@ static bool kv_gc_line(FemuKvssdState *s, int64_t t0, KvGcFull *f,
         s->lsm_gc_base = 0;
         s->lsm_gc_level = -1;
         kv_lsm_gc_check_done(s->lsm);
-        tmove = t0 + (int64_t)s->lsm_gc;
-        tdone = tmove;
+        tmove = MAX(tmove, t0 + (int64_t)s->lsm_gc);
+        tdone = MAX(tdone, tmove);
     }
 
     for (uint32_t i = 0; i < npg; i++) {
@@ -2701,11 +2701,13 @@ typedef struct KvListBuf {
 static bool kv_list_add(KvListBuf *lb, const uint8_t *key, uint8_t kl)
 {
     uint32_t need = 2 + kl;
-    uint32_t padded = (lb->pos + need + 3) & ~3u;
+    uint64_t padded64 = ((uint64_t)lb->pos + need + 3ULL) & ~3ULL;
+    uint32_t padded;
 
-    if (padded > lb->hbs) {
+    if (padded64 > lb->hbs) {
         return false;
     }
+    padded = (uint32_t)padded64;
     if (padded > lb->cap) {
         uint32_t grown = MAX(padded, (uint32_t)MIN(lb->hbs, 2ULL * lb->cap));
 
@@ -3069,14 +3071,21 @@ static bool kv_index_size(FemuKvssdState *s, FemuCtrl *n, uint64_t cap)
         return false;
     }
     s->table = g_try_new0(FemuKvssdMappingEntry, slots);
-    s->table_cap = s->table ? (uint32_t)slots : 0;
-    return s->table != NULL;
+    if (!s->table) {
+        femu_mem_give(&n->budget, slots * sizeof(FemuKvssdMappingEntry));
+        s->table_cap = 0;
+        return false;
+    }
+    s->table_cap = (uint32_t)slots;
+    return true;
 }
 
 FemuKvssdState *kvssd_ftl_alloc(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
 {
     FemuKvssdState *s;
     uint64_t cap;
+    uint64_t taken = 0;
+    bool lock_init = false;
 
     /*
      * KV reclaims by taking the emptiest line off the shared victim queue.
@@ -3178,15 +3187,23 @@ FemuKvssdState *kvssd_ftl_alloc(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
         g_free(s);
         return NULL;
     }
+    taken += (uint64_t)s->hash_slots * sizeof(FemuKvssdMappingEntry);
     s->index = &kv_index_hash;
     s->packed = g_hash_table_new(g_int64_hash, g_int64_equal);
     /* each take matches a part that kv_mem_sync() charges */
-    if (!femu_mem_take(&n->budget,
-                       2ULL * s->ssd->lm.tt_lines * sizeof(uint64_t),
-                       "KV line byte counts") ||
-        !femu_mem_take(&n->budget, s->value_capacity, "KV value arena")) {
-        femu_mem_budget_error(&n->budget, errp);
-        goto fail;
+    {
+        uint64_t line_bytes = 2ULL * s->ssd->lm.tt_lines * sizeof(uint64_t);
+
+        if (!femu_mem_take(&n->budget, line_bytes, "KV line byte counts")) {
+            femu_mem_budget_error(&n->budget, errp);
+            goto fail;
+        }
+        taken += line_bytes;
+        if (!femu_mem_take(&n->budget, s->value_capacity, "KV value arena")) {
+            femu_mem_budget_error(&n->budget, errp);
+            goto fail;
+        }
+        taken += s->value_capacity;
     }
     s->line_live = g_try_new0(uint64_t, s->ssd->lm.tt_lines);
     s->line_dead = g_try_new0(uint64_t, s->ssd->lm.tt_lines);
@@ -3194,6 +3211,10 @@ FemuKvssdState *kvssd_ftl_alloc(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
     s->values = g_try_malloc0(s->value_capacity);
     s->values_bytes = s->value_capacity;
     if (s->table && s->values && n->kv_index && !strcmp(n->kv_index, "lsm")) {
+        uint64_t free_bytes = (uint64_t)s->hash_slots * sizeof(uint32_t);
+        uint64_t memt_bytes = (uint64_t)n->kv_lsm_memtable_keys *
+                              sizeof(KvLsmRec);
+
         /* a meta page record: 16 key bytes, 8 pointer, 8 length and flags */
         if (s->pgsz < KV_LSM_REC_BYTES) {
             error_setg(errp, "FEMU kvssd: kv_index=lsm needs a page of at "
@@ -3201,14 +3222,16 @@ FemuKvssdState *kvssd_ftl_alloc(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
                        s->pgsz);
             goto fail;
         }
-        if (!femu_mem_take(&n->budget,
-                           (uint64_t)s->hash_slots * sizeof(uint32_t),
-                           "KV free slots") ||
-            !femu_mem_take(&n->budget, (uint64_t)n->kv_lsm_memtable_keys *
-                           sizeof(KvLsmRec), "KV LSM memtable")) {
+        if (!femu_mem_take(&n->budget, free_bytes, "KV free slots")) {
             femu_mem_budget_error(&n->budget, errp);
             goto fail;
         }
+        taken += free_bytes;
+        if (!femu_mem_take(&n->budget, memt_bytes, "KV LSM memtable")) {
+            femu_mem_budget_error(&n->budget, errp);
+            goto fail;
+        }
+        taken += memt_bytes;
         s->lsm = g_try_new0(KvLsm, 1);
         s->free_slots = g_try_new(uint32_t, s->hash_slots);
         s->free_cap = s->free_slots ? s->hash_slots : 0;
@@ -3233,6 +3256,7 @@ FemuKvssdState *kvssd_ftl_alloc(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
 
     kv_mem_sync(s);
     qemu_mutex_init(&s->lock);
+    lock_init = true;
     /* the owner check of every page, for tests; it is slow */
     s->check = getenv("FEMU_KV_CHECK") != NULL;
 
@@ -3255,6 +3279,10 @@ FemuKvssdState *kvssd_ftl_alloc(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
     return s;
 
 fail:
+    if (lock_init) {
+        qemu_mutex_destroy(&s->lock);
+    }
+    femu_mem_give(&n->budget, taken);
     kv_tree_free(s);
     g_hash_table_destroy(s->packed);
     g_free(s->line_live);

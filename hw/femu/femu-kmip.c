@@ -361,6 +361,7 @@ bool femu_aes_kw_unwrap(const uint8_t *kek, uint32_t kek_len,
     uint32_t blocks;
     uint8_t a[8];
     uint8_t b[16];
+    uint8_t diff = 0;
     AES_KEY key;
     uint32_t i;
     int j;
@@ -368,7 +369,7 @@ bool femu_aes_kw_unwrap(const uint8_t *kek, uint32_t kek_len,
 
     if (!kw_key_ok(kek_len) || n < 24 || n % 8 ||
         AES_set_decrypt_key(kek, kek_len * 8, &key)) {
-        if (n > 8) {
+        if (out && n > 8) {
             femu_kmip_wipe(out, n - 8);
         }
         femu_kmip_wipe(&key, sizeof(key));
@@ -388,7 +389,10 @@ bool femu_aes_kw_unwrap(const uint8_t *kek, uint32_t kek_len,
             memcpy(out + 8 * (i - 1), b + 8, 8);
         }
     }
-    ok = !memcmp(a, kw_iv, 8);
+    for (i = 0; i < 8; i++) {
+        diff |= a[i] ^ kw_iv[i];
+    }
+    ok = (diff == 0);
     if (!ok) {
         femu_kmip_wipe(out, n - 8);
     }

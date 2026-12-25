@@ -629,12 +629,17 @@ bool femu_spdm_init(FemuCtrl *n, uint16_t offset, Error **errp)
     s->timeout_ms = n->spdm_timeout_ms;
     s->fd = femu_spdm_connect(n->spdm_port, s->timeout_ms, errp);
     if (s->fd < 0) {
+        femu_mem_give(&n->budget, FEMU_SPDM_MBOX_SIZE);
         g_free(s);
         return false;
     }
     if (!femu_spdm_doe_version(s)) {
         error_setg(errp, "spdm_port: the peer at port %u gave no SPDM "
                    "VERSION reply", n->spdm_port);
+        if (s->fd >= 0) {
+            close(s->fd);
+        }
+        femu_mem_give(&n->budget, FEMU_SPDM_MBOX_SIZE);
         g_free(s);
         return false;
     }

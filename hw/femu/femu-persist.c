@@ -957,6 +957,8 @@ static bool persist_check(FemuCtrl *n, Error **errp)
         why = "metadata (ms)";
     } else if (n->sanitize_ms) {
         why = "sanitize_ms (a sanitize in progress is not kept)";
+    } else if (n->opal_mpa) {
+        why = "opal_mpa";
     }
     if (why) {
         error_setg(errp, "persist_file is not supported with %s", why);

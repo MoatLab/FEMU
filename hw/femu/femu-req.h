@@ -315,6 +315,8 @@ typedef struct NvmeRequest {
     /* events_file: lie action (FEMU_FS_ACT_*) and hang flag */
     uint8_t                 fs_lie;
     uint8_t                 fs_hang;
+    /* ZNS: write was admitted against an active ZRWA window */
+    bool                    zrwa_write;
 } QEMU_ALIGNED(64) NvmeRequest;
 
 /*

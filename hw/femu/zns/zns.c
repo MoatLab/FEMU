@@ -1,5 +1,6 @@
 #include "qemu/osdep.h"
 #include "./zns.h"
+#include "zns-math.h"
 #include "qemu/lockable.h"
 
 #define MIN_DISCARD_GRANULARITY     (4 * KiB)
@@ -870,7 +871,9 @@ uint16_t zns_check_compare(NvmeNamespace *ns, NvmeCmd *cmd)
     if (slba >= nsze || nlb > nsze - slba) {
         return NVME_LBA_RANGE | NVME_DNR;
     }
-    status = zns_check_zone_read(ns, slba, nlb);
+    WITH_QEMU_LOCK_GUARD(&ns->zns->zone_lock) {
+        status = zns_check_zone_read(ns, slba, nlb);
+    }
 
     return status ? status | NVME_DNR : NVME_SUCCESS;
 }
@@ -974,34 +977,37 @@ static void zns_finalize_zoned_write(NvmeNamespace *ns, NvmeRequest *req, bool f
         return;
     }
 
-    if (zone->d.za & NVME_ZA_ZRWA_VALID) {
-        /*
-         * With a ZRWA the write pointer only moves when a write crosses the
-         * window, and it moves in whole flush-granularity units. Writes that
-         * land inside the window leave it where it is.
-         */
-        uint64_t ezrwa = zone->w_ptr + ns->zrwa_size; /* one past the window */
-        uint64_t elba = slba + nlb;
-
+    if (req->zrwa_write) {
         if (failed) {
             res->slba = 0;
         }
-        if (elba > ezrwa) {
-            uint64_t over = elba - ezrwa;
-            uint64_t fg = ns->zrwafg_size;
-            uint64_t boundary = zns_zone_wr_boundary(zone);
+        /*
+         * With a ZRWA the write pointer only moves when a write crosses the
+         * window, and it moves in whole flush-granularity units. Writes that
+         * land inside the window leave it where it is. Another concurrent ZRWA
+         * write may have already filled the zone and released the ZRWA.
+         */
+        if (zone->d.za & NVME_ZA_ZRWA_VALID) {
+            uint64_t ezrwa = zone->w_ptr + ns->zrwa_size;
+            uint64_t elba = slba + nlb;
 
-            zone->w_ptr += ((over + fg - 1) / fg) * fg;
-            if (zone->w_ptr > boundary) {
-                zone->w_ptr = boundary; /* never past the zone's capacity */
+            if (elba > ezrwa) {
+                uint64_t over = elba - ezrwa;
+                uint64_t fg = ns->zrwafg_size;
+                uint64_t boundary = zns_zone_wr_boundary(zone);
+
+                zone->w_ptr += ((over + fg - 1) / fg) * fg;
+                if (zone->w_ptr > boundary) {
+                    zone->w_ptr = boundary; /* never past zone capacity */
+                }
+                zone->d.wp = zone->w_ptr;
             }
-            zone->d.wp = zone->w_ptr;
-        }
-        if (zone->w_ptr >= zns_zone_wr_boundary(zone)) {
-            zns_zrwa_release(ns, zone);
-            zns_zone_set_full(ns, zone);
-            /* the ZRWA writes sit in the cache: program them, as Finish does */
-            zns_finish_note(ns, zone, NULL, true);
+            if (zone->w_ptr >= zns_zone_wr_boundary(zone)) {
+                zns_zrwa_release(ns, zone);
+                zns_zone_set_full(ns, zone);
+                /* the ZRWA writes sit in the cache: program them */
+                zns_finish_note(ns, zone, NULL, true);
+            }
         }
         return;
     }
@@ -1798,6 +1804,7 @@ static uint16_t zns_nvme_rw(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
                 /* finalize, on success or failure, takes it back */
                 zone->inflight++;
                 ns->zns->inflight_total++;
+                req->zrwa_write = (zone->d.za & NVME_ZA_ZRWA_VALID) != 0;
                 wp = zns_advance_zone_wp(ns, zone, nlb);
                 zns_touch_open_zone(ns, zone);
             }
@@ -1816,7 +1823,9 @@ static uint16_t zns_nvme_rw(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
     }
     else
     {
-        status = zns_check_zone_read(ns, slba, nlb);
+        WITH_QEMU_LOCK_GUARD(&ns->zns->zone_lock) {
+            status = zns_check_zone_read(ns, slba, nlb);
+        }
         if (status) {
             goto unmap;
         }
@@ -1857,7 +1866,7 @@ static uint16_t zns_nvme_rw(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
      */
     if (ret && req->is_write) {
         WITH_QEMU_LOCK_GUARD(&ns->zns->zone_lock) {
-            zns_finalize_zoned_write(ns, req, false);
+            zns_finalize_zoned_write(ns, req, true);
         }
     }
     if (ret) {
@@ -1955,6 +1964,7 @@ static uint16_t zns_zone_mgmt_send(FemuCtrl *n, NvmeRequest *req)
     NvmeZone *zone;
     uintptr_t *resets;
     uint8_t *zd_ext;
+    g_autofree uint8_t *staged = NULL;
     uint32_t dw13 = le32_to_cpu(cmd->cdw13);
     uint64_t slba = 0;
     uint32_t zone_idx = 0;
@@ -1968,6 +1978,36 @@ static uint16_t zns_zone_mgmt_send(FemuCtrl *n, NvmeRequest *req)
     all = dw13 & 0x100;
 
     req->status = NVME_SUCCESS;
+
+    /*
+     * Stage Set Zone Descriptor Extension data from guest memory before taking
+     * zone_lock so DMA never runs under the zone lock (avoiding BQL inversion
+     * and leaving zd_ext untouched if the state check rejects the command).
+     */
+    if (action == NVME_ZONE_ACTION_SET_ZD_EXT) {
+        if (all || !ns->zd_extension_size) {
+            return NVME_INVALID_FIELD | NVME_DNR;
+        }
+        status = zns_get_mgmt_zone_slba_idx(n, ns, cmd, &slba, &zone_idx);
+        if (status) {
+            return status;
+        }
+        zone = &ns->zone_array[zone_idx];
+        if (slba != zone->d.zslba) {
+            return NVME_INVALID_FIELD | NVME_DNR;
+        }
+        if (zone->d.zt == NVME_ZONE_TYPE_CONVENTIONAL) {
+            return NVME_ZONE_INVAL_TRANSITION | NVME_DNR;
+        }
+        staged = g_try_malloc0(ns->zd_extension_size);
+        if (!staged) {
+            return NVME_INTERNAL_DEV_ERROR | NVME_DNR;
+        }
+        status = dma_write_cmd(n, cmd, staged, ns->zd_extension_size);
+        if (status) {
+            return status;
+        }
+    }
 
     /* every action here moves zones between the state lists */
     QEMU_LOCK_GUARD(&ns->zns->zone_lock);
@@ -2091,8 +2131,6 @@ static uint16_t zns_zone_mgmt_send(FemuCtrl *n, NvmeRequest *req)
         status = zns_do_zone_op(ns, zone, proc_mask, zns_offline_zone, req);
         break;
     case NVME_ZONE_ACTION_SET_ZD_EXT: {
-        g_autofree uint8_t *staged = NULL;
-
         if (all || !ns->zd_extension_size) {
             return NVME_INVALID_FIELD | NVME_DNR;
         }
@@ -2114,17 +2152,6 @@ static uint16_t zns_zone_mgmt_send(FemuCtrl *n, NvmeRequest *req)
             if (status) {
                 return status | NVME_DNR;
             }
-        }
-        /*
-         * Into a buffer of its own first. The transfer used to land in the
-         * extension itself before the state was tested, so a command that came
-         * back refused had already replaced what the host reads in an extended
-         * report.
-         */
-        staged = g_malloc0(ns->zd_extension_size);
-        status = dma_write_cmd(n, cmd, staged, ns->zd_extension_size);
-        if (status) {
-            return status;
         }
         status = zns_set_zd_ext(ns, zone);
         if (status == NVME_SUCCESS) {
@@ -3250,6 +3277,11 @@ bool zns_persist_load(FemuCtrl *n, const uint8_t *buf, size_t len,
         QTAILQ_INIT(&ns->full_zones);
         ns->nr_open_zones = 0;
         ns->nr_active_zones = 0;
+        if (ns->zns) {
+            memset(ns->zns->zone_states, 0, sizeof(ns->zns->zone_states));
+        }
+
+        uint32_t zrwa_used = 0;
 
         for (uint32_t z = 0; z < nz; z++) {
             NvmeZone *zone = &ns->zone_array[z];
@@ -3258,13 +3290,49 @@ bool zns_persist_load(FemuCtrl *n, const uint8_t *buf, size_t len,
             uint64_t wp = ldq_le_p(buf + pos + 8);
             uint64_t w_ptr = ldq_le_p(buf + pos + 16);
             NvmeZoneState state = zs >> 4;
+            uint64_t wr_end = zns_zone_wr_boundary(zone);
 
             pos += 24;
+            if ((zs & 0x0f) != 0) {
+                error_setg(errp, "persist_file: invalid ZNS zone state flags");
+                return false;
+            }
+            switch (state) {
+            case NVME_ZONE_STATE_EMPTY:
+            case NVME_ZONE_STATE_IMPLICITLY_OPEN:
+            case NVME_ZONE_STATE_EXPLICITLY_OPEN:
+            case NVME_ZONE_STATE_CLOSED:
+            case NVME_ZONE_STATE_READ_ONLY:
+            case NVME_ZONE_STATE_FULL:
+            case NVME_ZONE_STATE_OFFLINE:
+                break;
+            default:
+                error_setg(errp, "persist_file: unknown ZNS zone state 0x%x",
+                           state);
+                return false;
+            }
+            if (wp < zone->d.zslba || wp > wr_end ||
+                w_ptr < zone->d.zslba || w_ptr > wr_end) {
+                error_setg(errp, "persist_file: ZNS write pointer out of "
+                           "bounds on zone %u", z);
+                return false;
+            }
+            if (za & NVME_ZA_ZRWA_VALID) {
+                if (!ns->zrwa_size || zrwa_used >= ns->zrwa_num) {
+                    error_setg(errp, "persist_file: ZNS ZRWA count exceeds "
+                               "configured zns_zrwa_num");
+                    return false;
+                }
+                zrwa_used++;
+            }
             memset(&zone->entry, 0, sizeof(zone->entry));
             zone->d.zs = zs;
             zone->d.za = za;
             zone->d.wp = wp;
             zone->w_ptr = w_ptr;
+            if (ns->zns) {
+                ns->zns->zone_states[state]++;
+            }
 
             switch (state) {
             case NVME_ZONE_STATE_EXPLICITLY_OPEN:
@@ -3288,6 +3356,19 @@ bool zns_persist_load(FemuCtrl *n, const uint8_t *buf, size_t len,
                 break;
             }
         }
+        if (ns->max_open_zones && ns->nr_open_zones > ns->max_open_zones) {
+            error_setg(errp, "persist_file: ZNS open zone count exceeds limit");
+            return false;
+        }
+        if (ns->max_active_zones &&
+            ns->nr_active_zones > ns->max_active_zones) {
+            error_setg(errp,
+                       "persist_file: ZNS active zone count exceeds limit");
+            return false;
+        }
+        if (ns->zrwa_size) {
+            ns->zrwa_avail = ns->zrwa_num - zrwa_used;
+        }
         if (ext) {
             memcpy(ns->zd_extensions, buf + pos, (size_t)nz * ext);
             pos += (size_t)nz * ext;
@@ -3297,7 +3378,7 @@ bool zns_persist_load(FemuCtrl *n, const uint8_t *buf, size_t len,
             uint64_t nblks = zns->num_ch * zns->num_lun * zns->num_plane *
                              zns->num_blk;
             uint64_t mapped_cnt;
-            size_t phys_bytes;
+            uint64_t phys_bytes;
 
             if (pos + 24 > len) {
                 error_setg(errp, "persist_file: truncated ZNS wear header");
@@ -3307,25 +3388,46 @@ bool zns_persist_load(FemuCtrl *n, const uint8_t *buf, size_t len,
             zns->slc_erases = ldq_le_p(buf + pos + 8);
             mapped_cnt = ldq_le_p(buf + pos + 16);
             pos += 24;
-            if (mapped_cnt > zns->l2p_sz) {
+            if (mapped_cnt > zns->l2p_sz ||
+                mapped_cnt > (UINT64_MAX / 16) - nz - nblks) {
                 error_setg(errp, "persist_file: invalid ZNS mapped L2P count");
                 return false;
             }
-            phys_bytes = (size_t)nz * 16 + (size_t)nblks * 16 +
-                         (size_t)mapped_cnt * 16;
-            if (pos + phys_bytes > len) {
+            phys_bytes = ((uint64_t)nz + nblks + mapped_cnt) * 16ULL;
+            if (phys_bytes > len - pos) {
                 error_setg(errp, "persist_file: truncated ZNS physical state");
                 return false;
             }
             for (uint32_t z = 0; z < nz; z++) {
+                int32_t bound = (int32_t)ldl_le_p(buf + pos + 8);
+                uint8_t wp_plane = buf[pos + 12];
+                uint8_t density = buf[pos + 14];
+
+                if (bound < -1 ||
+                    (bound >= 0 && (uint64_t)bound >= zns->num_blk)) {
+                    error_setg(errp, "persist_file: ZNS bound_blk out of "
+                               "range on zone %u", z);
+                    return false;
+                }
+                if (wp_plane >= zns->num_plane) {
+                    error_setg(errp, "persist_file: ZNS zone_wp_plane out of "
+                               "range on zone %u", z);
+                    return false;
+                }
+                if (zns->zone_density &&
+                    (density < SLC || density > QLC)) {
+                    error_setg(errp, "persist_file: invalid ZNS zone_density "
+                               "on zone %u", z);
+                    return false;
+                }
                 zns->zone_wp_slot[z] = ldq_le_p(buf + pos);
-                zns->bound_blk[z] = (int32_t)ldl_le_p(buf + pos + 8);
-                zns->zone_wp_plane[z] = buf[pos + 12];
+                zns->bound_blk[z] = bound;
+                zns->zone_wp_plane[z] = wp_plane;
                 if (zns->plane_base) {
                     zns->plane_base[z] = buf[pos + 13] % zns->num_plane;
                 }
                 if (zns->zone_density) {
-                    zns->zone_density[z] = buf[pos + 14];
+                    zns->zone_density[z] = density;
                 }
                 pos += 16;
             }
@@ -3335,10 +3437,27 @@ bool zns_persist_load(FemuCtrl *n, const uint8_t *buf, size_t len,
                         for (uint64_t b = 0; b < zns->num_blk; b++) {
                             struct zns_blk *blk =
                                 &zns->ch[ch].fc[lun].plane[pl].blk[b];
+                            uint64_t page_wp = ldq_le_p(buf + pos);
+                            uint32_t erase_cnt = ldl_le_p(buf + pos + 8);
+                            int nand_type = (int)ldl_le_p(buf + pos + 12);
+                            uint64_t max_pgs;
 
-                            blk->page_wp = ldq_le_p(buf + pos);
-                            blk->erase_cnt = ldl_le_p(buf + pos + 8);
-                            blk->nand_type = (int)ldl_le_p(buf + pos + 12);
+                            if (nand_type < SLC || nand_type > QLC) {
+                                error_setg(errp, "persist_file: invalid ZNS "
+                                           "block nand_type %d", nand_type);
+                                return false;
+                            }
+                            max_pgs = zns_math_blk_pages(zns->num_page,
+                                                         zns->flash_type,
+                                                         nand_type);
+                            if (page_wp > max_pgs) {
+                                error_setg(errp, "persist_file: ZNS block "
+                                           "page_wp exceeds block capacity");
+                                return false;
+                            }
+                            blk->page_wp = page_wp;
+                            blk->erase_cnt = erase_cnt;
+                            blk->nand_type = nand_type;
                             pos += 16;
                         }
                     }
@@ -3348,10 +3467,20 @@ bool zns_persist_load(FemuCtrl *n, const uint8_t *buf, size_t len,
             for (uint64_t m = 0; m < mapped_cnt; m++) {
                 uint64_t lpn = ldq_le_p(buf + pos);
                 uint64_t val = ldq_le_p(buf + pos + 8);
+                struct ppa p = { .ppa = ~val };
 
                 pos += 16;
                 if (lpn >= zns->l2p_sz) {
                     error_setg(errp, "persist_file: ZNS LPN out of range");
+                    return false;
+                }
+                if (p.ppa != UNMAPPED_PPA &&
+                    (p.g.ch >= zns->num_ch || p.g.fc >= zns->num_lun ||
+                     p.g.pl >= zns->num_plane || p.g.blk >= zns->num_blk ||
+                     p.g.pg >= zns->num_page ||
+                     p.g.spg >= ZNS_PAGE_SIZE / LOGICAL_PAGE_SIZE)) {
+                    error_setg(errp, "persist_file: ZNS mapped PPA out of "
+                               "range");
                     return false;
                 }
                 zns->maptbl[lpn] = val;

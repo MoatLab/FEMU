@@ -2182,7 +2182,7 @@ static void femu_fsched_park(FemuCtrl *n, NvmeRequest *req, uint8_t act)
     f->park_cid = le16_to_cpu(req->cmd.cid);
     f->park_act = act;
     f->bh_tries = 0;
-    qatomic_set(&f->park_gen, g);
+    qatomic_store_release(&f->park_gen, g);
     qatomic_store_release(&n->fs_fence, g);
     qatomic_store_release(&n->fs_parked, req);
     qemu_bh_schedule(f->park_bh);
@@ -2488,7 +2488,7 @@ static void femu_fsched_park_bh(void *opaque)
 {
     FemuCtrl *n = opaque;
     struct FemuFsched *f = n->fsched;
-    uint32_t g = qatomic_read(&f->park_gen);
+    uint32_t g = qatomic_load_acquire(&f->park_gen);
     FemuFrRec rec;
 
     if (qatomic_read(&n->test_fs_bh_hold)) {
@@ -2514,7 +2514,7 @@ static void femu_fsched_park_bh(void *opaque)
         }
         return;
     }
-    qatomic_set(&f->park_gen, 0);
+    qatomic_store_release(&f->park_gen, 0);
     if (f->park_act == FEMU_FS_ACT_POWER_LOSS) {
         femu_power_cut(n, true);
         return;

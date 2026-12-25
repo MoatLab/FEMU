@@ -144,9 +144,18 @@ FemuZnsEngine *zftl_engine_create(const FemuZnsConfig *cfg, char **err_out)
         c = &def;
     }
     if ((c->lba_bytes != 512 && c->lba_bytes != 4096) ||
-        !c->num_ch || !c->num_lun || !c->num_plane || !c->devsz_mb) {
+        !c->num_ch || !c->num_lun || !c->num_plane || !c->devsz_mb ||
+        c->devsz_mb > (UINT64_MAX >> 20)) {
         if (err_out) {
             *err_out = strdup("invalid ZNS geometry");
+        }
+        return NULL;
+    }
+    if (c->flash_type != 0 &&
+        (c->flash_type < SLC || c->flash_type > QLC ||
+         c->flash_type >= NAND_MEDIA_MAX_FLASH)) {
+        if (err_out) {
+            *err_out = strdup("invalid ZNS flash_type (must be SLC..QLC)");
         }
         return NULL;
     }
@@ -164,9 +173,17 @@ FemuZnsEngine *zftl_engine_create(const FemuZnsConfig *cfg, char **err_out)
                  ((uint64_t)c->num_ch * c->num_lun * c->num_plane *
                   num_page * ZENG_PHYS_PG);
     cap_bytes = c->zone_cap_bytes ? c->zone_cap_bytes : zone_bytes;
-    if (size_bytes < zone_bytes || cap_bytes > zone_bytes) {
+    if (zone_bytes < c->lba_bytes || cap_bytes < c->lba_bytes ||
+        size_bytes < zone_bytes || cap_bytes > zone_bytes ||
+        size_bytes / zone_bytes > UINT32_MAX) {
         if (err_out) {
-            *err_out = strdup("devsz_mb smaller than zone_size_bytes");
+            *err_out = strdup("invalid ZNS zone_size_bytes/zone_cap_bytes");
+        }
+        return NULL;
+    }
+    if (c->wear_level && (size_bytes / zone_bytes) > num_blk) {
+        if (err_out) {
+            *err_out = strdup("ZNS wear_level requires num_zones <= num_blk");
         }
         return NULL;
     }
@@ -505,12 +522,13 @@ ZftlResult zftl_submit(FemuZnsEngine *eng, const FemuIssue *issue,
         return res;
     }
 
-    uint32_t zone_idx = (uint32_t)(io->slba / eng->zone_lbas);
-    if (zone_idx >= eng->num_zones) {
+    uint64_t zidx = io->slba / eng->zone_lbas;
+    if (zidx >= eng->num_zones) {
         res.status = FEMU_MODEL_ERR_LBA_RANGE;
         res.completion_ns = issue->arrival_ns;
         return res;
     }
+    uint32_t zone_idx = (uint32_t)zidx;
 
     if (io->op == ZFTL_OP_RESET_ZONE) {
         maxlat = zeng_reset_one_zone(eng, zone_idx, issue->arrival_ns);
@@ -526,8 +544,17 @@ ZftlResult zftl_submit(FemuZnsEngine *eng, const FemuIssue *issue,
     }
 
     if (io->op == ZFTL_OP_READ) {
-        uint64_t start_lpn = io->slba / secs_per_pg;
-        uint64_t end_lpn = (io->slba + io->nlb - 1) / secs_per_pg;
+        uint64_t total_lbas = eng->size_bytes / eng->cfg.lba_bytes;
+        uint64_t start_lpn;
+        uint64_t end_lpn;
+
+        if (io->slba >= total_lbas || io->nlb > total_lbas - io->slba) {
+            res.status = FEMU_MODEL_ERR_LBA_RANGE;
+            res.completion_ns = issue->arrival_ns;
+            return res;
+        }
+        start_lpn = io->slba / secs_per_pg;
+        end_lpn = (io->slba + io->nlb - 1) / secs_per_pg;
 
         eng->read_ops++;
 
@@ -554,7 +581,8 @@ ZftlResult zftl_submit(FemuZnsEngine *eng, const FemuIssue *issue,
         int wcidx = -1;
 
         if (slba != eng->zone_wp_lba[zone_idx] ||
-            (slba - zbase) + io->nlb > eng->zone_cap_lbas) {
+            io->nlb > eng->zone_cap_lbas ||
+            (slba - zbase) > eng->zone_cap_lbas - io->nlb) {
             res.status = FEMU_MODEL_ERR_LBA_RANGE;
             res.completion_ns = issue->arrival_ns;
             return res;

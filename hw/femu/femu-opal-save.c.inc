@@ -385,8 +385,23 @@ static const char *femu_opal_load_locking(FemuOpal *o, SaveRd *rd)
 
         rg->start = sv_get64(rd);
         rg->len = sv_get64(rd);
-        if (rg->start > o->cfg.nlbas || rg->len > o->cfg.nlbas - rg->start) {
+        if (r == 0) {
+            if (rg->start || rg->len) {
+                sv_bad(rd, "the Opal Global Range cannot have bounds");
+            }
+        } else if (rg->start > o->cfg.nlbas ||
+                   rg->len > o->cfg.nlbas - rg->start) {
             sv_bad(rd, "an Opal locking range exceeds the namespace");
+        } else if (rg->len) {
+            for (int j = 1; j < r; j++) {
+                const FemuOpalRange *prev = &sp->range[j];
+
+                if (prev->len && rg->start < prev->start + prev->len &&
+                    prev->start < rg->start + rg->len) {
+                    sv_bad(rd, "Opal locking ranges overlap");
+                    break;
+                }
+            }
         }
         rg->rle = sv_get_bool(rd);
         rg->wle = sv_get_bool(rd);

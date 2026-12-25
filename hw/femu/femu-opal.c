@@ -1388,8 +1388,15 @@ static void femu_opal_random(FemuOpal *o, const FemuOpalTok *t, int n,
         r->status = FEMU_OPAL_ST_INVALID_PARAMETER;
         return;
     }
-    for (i = 0; i < t[0].val; i++) {
-        b[i] = g_random_int();
+    if (o->cfg.rand) {
+        if (!o->cfg.rand(o->cfg.opaque, b, t[0].val)) {
+            r->status = FEMU_OPAL_ST_FAIL;
+            return;
+        }
+    } else {
+        for (i = 0; i < t[0].val; i++) {
+            b[i] = g_random_int();
+        }
     }
     femu_opal_enc_ctrl(&r->e, TOK_SL);
     femu_opal_enc_bytes(&r->e, b, t[0].val);

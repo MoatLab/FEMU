@@ -434,6 +434,10 @@ static int set_writefail_sector(FemuCtrl *n, NvmeNamespace *ns, char *secinfo)
         return 1;
     }
 
+    if (ch >= geo->num_grp || lun >= geo->num_lun || chk >= geo->num_chk) {
+        return 1;
+    }
+
     if (!get_unsigned(secinfo, "sec=", &sec)) {
         return 1;
     }
@@ -468,13 +472,16 @@ static int oc20_resetfail_load(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
 
     fp = fopen(params->resetfail_fname, "r");
     if (!fp) {
-        femu_err("Could not open resetfail file");
+        error_setg(errp, "OC 2.0: could not open resetfail file '%s'",
+                   params->resetfail_fname);
         return 1;
     }
 
     while (fgets(line, sizeof(line), fp)) {
         if (set_resetfail_chunk(n, ns, line)) {
-            femu_err("Could not parse resetfail line: %s", line);
+            fclose(fp);
+            error_setg(errp, "OC 2.0: invalid resetfail entry in '%s'",
+                       params->resetfail_fname);
             return 1;
         }
     }
@@ -495,13 +502,16 @@ static int oc20_writefail_load(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
 
     fp = fopen(params->writefail_fname, "r");
     if (!fp) {
-        femu_err("Could not open writefail file");
+        error_setg(errp, "OC 2.0: could not open writefail file '%s'",
+                   params->writefail_fname);
         return 1;
     }
 
     while (fgets(line, sizeof(line), fp)) {
         if (set_writefail_sector(n, ns, line)) {
-            femu_err("Could not parse writefail line: %s", line);
+            fclose(fp);
+            error_setg(errp, "OC 2.0: invalid writefail entry in '%s'",
+                       params->writefail_fname);
             return 1;
         }
     }
@@ -555,6 +565,11 @@ static uint16_t oc20_rw(FemuCtrl *n, NvmeCmd *cmd, NvmeRequest *req,
     unsigned nr_updates = 0;
     uint64_t predef = 0;
     uint8_t pattern = (ns->id_ns.dlfeat & 0x7) == 0x2 ? 0xff : 0x00;
+
+    err = nvme_check_mdts(n, (uint64_t)nlb << lbads);
+    if (err) {
+        return err;
+    }
 
     req->is_write = oc20_rw_is_write(req);
     if (req->is_write) {
@@ -735,7 +750,10 @@ static uint16_t oc20_set_chunks(FemuCtrl *n, Oc20Namespace *lns, uint64_t off,
         return NVME_INVALID_FIELD | NVME_DNR;
     }
 
-    cs = g_new(Oc20CS, nr);
+    cs = g_try_new(Oc20CS, nr);
+    if (!cs) {
+        return NVME_INTERNAL_DEV_ERROR | NVME_DNR;
+    }
     ret = oc20_dma_write(n, (uint8_t *)cs, len, cmd);
     if (ret) {
         return ret;
@@ -1220,6 +1238,10 @@ static int oc20_init_namespace(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
     lbaf->lun_offset = id_ctrl->lbaf.sec_len + id_ctrl->lbaf.chk_len;
     lbaf->grp_offset = (id_ctrl->lbaf.sec_len + id_ctrl->lbaf.chk_len +
                         id_ctrl->lbaf.lun_len);
+    if (lbaf->grp_offset + id_ctrl->lbaf.grp_len >= 64) {
+        error_setg(errp, "OC 2.0 address bit width exceeds 63 bits");
+        return 1;
+    }
 
     /* Address component selection MASK */
     lbaf->grp_mask = ((1ULL << id_ctrl->lbaf.grp_len) - 1) << lbaf->grp_offset;
@@ -1232,7 +1254,7 @@ static int oc20_init_namespace(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
         cpu_to_le64(1ULL << (lbaf->grp_offset + id_ctrl->lbaf.grp_len));
 
     if (oc20_init_chunk_info(lns)) {
-        femu_err("Could not load chunk info");
+        error_setg(errp, "OC 2.0: could not initialize chunk descriptors");
         return 1;
     }
 
@@ -1256,7 +1278,6 @@ static int oc20_init_namespace(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
 
     lns->writefail = NULL;
     if (params->writefail_fname) {
-        abort();
         lns->writefail = g_malloc0_n(ns->ns_blks, sizeof(*lns->writefail));
         if (oc20_writefail_load(n, ns, errp)) {
             return 1;
@@ -1440,7 +1461,14 @@ static int64_t oc20_chip_op(FemuCtrl *n, NvmeNamespace *ns, uint64_t lba,
 
 static void oc20_init(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
 {
+    Oc20Ctrl *ln = n->ext_ops.state;
+
     (void)ns;
+
+    /* oc20_init_namespaces() and oc20_media_init() initialize once */
+    if (ln && ln->lun_avail) {
+        return;
+    }
 
     if (!oc_timing_geometry_ok(n, errp)) {
         return;
@@ -1473,17 +1501,21 @@ static void oc20_init(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
 
 static void oc20_exit(FemuCtrl *n)
 {
+    Oc20Ctrl *ln = n->ext_ops.state;
     int i;
 
-    for (i = 0; i < n->num_namespaces; i++) {
+    for (i = 0; n->namespaces && i < n->num_namespaces; i++) {
         NvmeNamespace *ns = &n->namespaces[i];
         oc20_free_namespace(n, ns);
     }
 
-    oc_media_exit(n, &((Oc20Ctrl *)n->ext_ops.state)->media);
-    g_clear_pointer(&((Oc20Ctrl *)n->ext_ops.state)->lun_avail, g_free);
-    g_clear_pointer(&((Oc20Ctrl *)n->ext_ops.state)->ch_avail, g_free);
-    g_free(n->ext_ops.state);
+    if (!ln) {
+        return;
+    }
+    oc_media_exit(n, &ln->media);
+    g_clear_pointer(&ln->lun_avail, g_free);
+    g_clear_pointer(&ln->ch_avail, g_free);
+    g_free(ln);
     n->ext_ops.state = NULL;
 }
 

@@ -907,15 +907,18 @@ int main(int argc, char **argv)
             bcfg.devsz_mb = (uint64_t)g_ascii_strtoull(optarg, NULL, 0);
             zcfg.devsz_mb = bcfg.devsz_mb;
             break;
-        case OPT_BLOCK_SIZE:
-            bcfg.lba_bytes = (uint32_t)g_ascii_strtoull(optarg, NULL, 0);
-            if (!bcfg.lba_bytes || (bcfg.lba_bytes & (bcfg.lba_bytes - 1U))) {
-                fprintf(stderr, "femu-model: --block-size must be a power of "
-                        "two >= 512\n");
+        case OPT_BLOCK_SIZE: {
+            uint64_t v = 0;
+
+            if (!parse_u64_tok(optarg, 0, &v) || (v != 512 && v != 4096)) {
+                fprintf(stderr, "femu-model: --block-size must be 512 or "
+                        "4096\n");
                 return 2;
             }
+            bcfg.lba_bytes = (uint32_t)v;
             zcfg.lba_bytes = bcfg.lba_bytes;
             break;
+        }
         case OPT_DEPTH:
             depth = atoi(optarg);
             break;
@@ -964,30 +967,85 @@ int main(int argc, char **argv)
         case OPT_BUF_SZ:
             bcfg.buffer_size = atoi(optarg);
             break;
-        case OPT_FDP_NRG:
-            bcfg.fdp_nrg = (uint16_t)atoi(optarg);
+        case OPT_FDP_NRG: {
+            uint64_t v = 0;
+
+            if (!parse_u64_tok(optarg, 0, &v) || v < 1 || v > UINT16_MAX) {
+                fprintf(stderr, "femu-model: --fdp-nrg must be in 1..65535\n");
+                return 2;
+            }
+            bcfg.fdp_nrg = (uint16_t)v;
             break;
-        case OPT_FDP_NRUHS:
-            bcfg.fdp_nruhs = (uint16_t)atoi(optarg);
+        }
+        case OPT_FDP_NRUHS: {
+            uint64_t v = 0;
+
+            if (!parse_u64_tok(optarg, 0, &v) || v < 1 || v > UINT16_MAX) {
+                fprintf(stderr,
+                        "femu-model: --fdp-nruhs must be in 1..65535\n");
+                return 2;
+            }
+            bcfg.fdp_nruhs = (uint16_t)v;
             break;
+        }
         case OPT_FDP_LPR:
             bcfg.fdp_lines_per_ru = atoi(optarg);
             break;
-        case OPT_ZNS_CH:
-            zcfg.num_ch = (uint8_t)atoi(optarg);
+        case OPT_ZNS_CH: {
+            uint64_t v = 0;
+
+            if (!parse_u64_tok(optarg, 0, &v) || v < 1 || v > UINT8_MAX) {
+                fprintf(stderr,
+                        "femu-model: --zns-num-ch must be in 1..255\n");
+                return 2;
+            }
+            zcfg.num_ch = (uint8_t)v;
             break;
-        case OPT_ZNS_LUN:
-            zcfg.num_lun = (uint8_t)atoi(optarg);
+        }
+        case OPT_ZNS_LUN: {
+            uint64_t v = 0;
+
+            if (!parse_u64_tok(optarg, 0, &v) || v < 1 || v > UINT8_MAX) {
+                fprintf(stderr,
+                        "femu-model: --zns-num-lun must be in 1..255\n");
+                return 2;
+            }
+            zcfg.num_lun = (uint8_t)v;
             break;
-        case OPT_ZNS_PLANE:
-            zcfg.num_plane = (uint8_t)atoi(optarg);
+        }
+        case OPT_ZNS_PLANE: {
+            uint64_t v = 0;
+
+            if (!parse_u64_tok(optarg, 0, &v) || v < 1 || v > UINT8_MAX) {
+                fprintf(stderr,
+                        "femu-model: --zns-num-plane must be in 1..255\n");
+                return 2;
+            }
+            zcfg.num_plane = (uint8_t)v;
             break;
-        case OPT_ZNS_BLK:
-            zcfg.num_blk = (uint8_t)atoi(optarg);
+        }
+        case OPT_ZNS_BLK: {
+            uint64_t v = 0;
+
+            if (!parse_u64_tok(optarg, 0, &v) || v < 1 || v > UINT8_MAX) {
+                fprintf(stderr,
+                        "femu-model: --zns-num-blk must be in 1..255\n");
+                return 2;
+            }
+            zcfg.num_blk = (uint8_t)v;
             break;
-        case OPT_ZNS_FT:
-            zcfg.flash_type = (uint8_t)atoi(optarg);
+        }
+        case OPT_ZNS_FT: {
+            uint64_t v = 0;
+
+            if (!parse_u64_tok(optarg, 0, &v) || v < 1 || v > 4) {
+                fprintf(stderr,
+                        "femu-model: --zns-flash-type must be in 1..4\n");
+                return 2;
+            }
+            zcfg.flash_type = (uint8_t)v;
             break;
+        }
         case OPT_ZNS_RD:
             zcfg.pg_rd_lat_ns = (int64_t)g_ascii_strtoll(optarg, NULL, 0);
             break;
@@ -1141,6 +1199,12 @@ int main(int argc, char **argv)
                     "[--trace IN.csv] [--output OUT.csv] [--bench-ops N]\n");
             return 2;
         }
+    }
+
+    if (bcfg.lba_bytes > (uint64_t)bcfg.secsz * bcfg.secs_per_pg) {
+        fprintf(stderr,
+                "femu-model: --block-size exceeds NAND page size\n");
+        return 2;
     }
 
     if (bcfg.payload_mode == FEMU_PAYLOAD_METADATA_ONLY &&

@@ -601,7 +601,31 @@ static void test_phase123_physics_parity(void)
     g_assert_cmpuint(zst.async_resets, ==, 6);
     g_assert_cmpuint(zst.wear_remaps, >, 0);
     g_assert_cmpuint(strlen(zst.physical_digest), ==, 64);
+
+    /* 64-bit zone_idx must not truncate to 0 on large slba */
+    {
+        FemuIssue iss = { .id = 99, .arrival_ns = 100000000ULL };
+        ZftlIo zio = {
+            .op = ZFTL_OP_READ,
+            .nsid = 1,
+            .slba = (1ULL << 32) * (zcfg.zone_size_bytes / zcfg.lba_bytes),
+            .nlb = 1,
+        };
+        ZftlResult res = zftl_submit(zeng, &iss, &zio);
+
+        g_assert_cmpuint(res.status, ==, FEMU_MODEL_ERR_LBA_RANGE);
+    }
     zftl_engine_destroy(zeng);
+
+    /* Reject invalid flash_type before indexing timing tables */
+    {
+        char *zerr = NULL;
+
+        zcfg.flash_type = 99;
+        g_assert_null(zftl_engine_create(&zcfg, &zerr));
+        g_assert_nonnull(zerr);
+        free(zerr);
+    }
 }
 
 int main(int argc, char **argv)

@@ -160,6 +160,12 @@ static void test_ed25519_canonical(void)
     pk[0] = 0xee;
     pk[31] = 0x7f;
     g_assert_false(femu_ed25519_verify(sig, (const uint8_t *)"abc", 3, pk));
+
+    /* RFC 8032 5.1.3 step 3: x == 0 (y = 1) with sign bit 1 is non-canonical */
+    memset(pk, 0, sizeof(pk));
+    pk[0] = 0x01;
+    pk[31] = 0x80;
+    g_assert_false(femu_ed25519_verify(sig, (const uint8_t *)"abc", 3, pk));
 }
 
 static void test_hkdf(void)

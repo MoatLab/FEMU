@@ -16,13 +16,28 @@ static void set_plugin_err(char **err_out, const char *fmt, ...)
 static void set_plugin_err(char **err_out, const char *fmt, ...)
 {
     va_list ap;
+    va_list ap_copy;
+    int need;
+    char *buf;
 
     if (!err_out) {
         return;
     }
     va_start(ap, fmt);
-    *err_out = g_strdup_vprintf(fmt, ap);
+    va_copy(ap_copy, ap);
+    need = vsnprintf(NULL, 0, fmt, ap);
     va_end(ap);
+    if (need < 0) {
+        va_end(ap_copy);
+        *err_out = NULL;
+        return;
+    }
+    buf = malloc((size_t)need + 1);
+    if (buf) {
+        vsnprintf(buf, (size_t)need + 1, fmt, ap_copy);
+    }
+    va_end(ap_copy);
+    *err_out = buf;
 }
 
 FemuPluginInstance *femu_plugin_load(const char *so_path,

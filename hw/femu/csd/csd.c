@@ -173,15 +173,19 @@ static void csd_init(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
     }
 
 
-    if (CSD_SLM(n)) {
-        if (!femu_mem_take(&n->budget,
-                           (uint64_t)n->csd_params.slm_size_mb * MiB,
+    bool create_ctrl = !n->csd_ctrl_state;
+    uint64_t slm_bytes = 0;
+
+    if (create_ctrl && CSD_SLM(n)) {
+        slm_bytes = (uint64_t)n->csd_params.slm_size_mb * MiB;
+        if (!femu_mem_take(&n->budget, slm_bytes,
                            "CSD subsystem local memory")) {
             femu_mem_budget_error(&n->budget, errp);
             return;
         }
-        slm = g_try_malloc0((uint64_t)n->csd_params.slm_size_mb * MiB);
+        slm = g_try_malloc0(slm_bytes);
         if (!slm) {
+            femu_mem_give(&n->budget, slm_bytes);
             error_setg(errp, "CSD: cannot allocate csd_slm_size");
             return;
         }
@@ -203,7 +207,15 @@ static void csd_init(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
         }
         ns->ssd = NULL;
         g_free(ssd);
-        g_free(slm);
+        if (slm) {
+            femu_mem_give(&n->budget, slm_bytes);
+            g_free(slm);
+        }
+        return;
+    }
+
+    /* Controller-scoped CSD state and worker threads are created once. */
+    if (!create_ctrl) {
         return;
     }
 
@@ -661,7 +673,7 @@ static uint16_t csd_compute_activate(FemuCtrl *n, NvmeCmd *cmd)
     FemuCsdState *csd = csd_state(n);
     NvmeCsdProgramActivationCmd *activation =
         (NvmeCsdProgramActivationCmd *)cmd;
-    uint16_t pind = activation->pind;
+    uint16_t pind = le16_to_cpu(activation->pind);
     uint8_t sel = activation->sel;
     FemuCsdProgram *program;
 
@@ -1419,7 +1431,7 @@ static uint16_t csd_create_group(FemuCtrl *n, NvmeCmd *cmd, NvmeRequest *req)
     g_hash_table_insert(csd->groups, GUINT_TO_POINTER(id), group);
     qemu_mutex_unlock(&csd->lock);
 
-    req->cqe.n.result = id;
+    req->cqe.n.result = cpu_to_le32(id);
     return NVME_SUCCESS;
 }
 
@@ -1489,24 +1501,34 @@ static uint16_t csd_alloc_fdm(FemuCtrl *n, NvmeCmd *cmd, NvmeRequest *req)
         return NVME_CAP_EXCEEDED | NVME_DNR;
     }
 
+    afdm = g_try_new0(FemuCsdAfdm, 1);
+    if (!afdm) {
+        qemu_mutex_unlock(&csd->lock);
+        return NVME_INTERNAL_DEV_ERROR | NVME_DNR;
+    }
+    afdm->data = g_try_malloc0(size);
+    if (!afdm->data) {
+        g_free(afdm);
+        qemu_mutex_unlock(&csd->lock);
+        return NVME_INTERNAL_DEV_ERROR | NVME_DNR;
+    }
+
     id = csd->next_afdm_id++;
     if (id == 0) {
         csd->next_afdm_id = 1;
         id = csd->next_afdm_id++;
     }
 
-    afdm = g_new0(FemuCsdAfdm, 1);
     afdm->id = id;
     afdm->refs = 1;
     afdm->csd = csd;
     afdm->size = size;
-    afdm->data = g_malloc0(size);
 
     g_hash_table_insert(csd->afdms, GUINT_TO_POINTER(id), afdm);
     csd->fdm_used += size;
     qemu_mutex_unlock(&csd->lock);
 
-    req->cqe.n.result = id;
+    req->cqe.n.result = cpu_to_le32(id);
     return NVME_SUCCESS;
 }
 
@@ -1540,19 +1562,31 @@ static uint16_t csd_read_afdm(FemuCtrl *n, NvmeCmd *cmd, NvmeRequest *req)
     FemuCsdAfdm *afdm;
     uint16_t status;
 
+    status = nvme_check_mdts(n, size);
+    if (status) {
+        return status;
+    }
+
     qemu_mutex_lock(&csd->lock);
     afdm = csd_get_afdm_locked(csd, id);
     status = csd_check_afdm_range(afdm, offset, size);
     if (!status) {
-        status = dma_read_cmd(n, cmd, afdm->data + offset, size);
+        afdm->refs++;
     }
     qemu_mutex_unlock(&csd->lock);
+
+    if (!status) {
+        status = dma_read_cmd(n, cmd, afdm->data + offset, size);
+        qemu_mutex_lock(&csd->lock);
+        csd_afdm_unref(afdm);
+        qemu_mutex_unlock(&csd->lock);
+    }
 
     if (status) {
         return status | NVME_DNR;
     }
 
-    req->cqe.n.result = size;
+    req->cqe.n.result = cpu_to_le32((uint32_t)size);
     return NVME_SUCCESS;
 }
 
@@ -1566,19 +1600,31 @@ static uint16_t csd_write_afdm(FemuCtrl *n, NvmeCmd *cmd, NvmeRequest *req)
     FemuCsdAfdm *afdm;
     uint16_t status;
 
+    status = nvme_check_mdts(n, size);
+    if (status) {
+        return status;
+    }
+
     qemu_mutex_lock(&csd->lock);
     afdm = csd_get_afdm_locked(csd, id);
     status = csd_check_afdm_range(afdm, offset, size);
     if (!status) {
-        status = dma_write_cmd(n, cmd, afdm->data + offset, size);
+        afdm->refs++;
     }
     qemu_mutex_unlock(&csd->lock);
+
+    if (!status) {
+        status = dma_write_cmd(n, cmd, afdm->data + offset, size);
+        qemu_mutex_lock(&csd->lock);
+        csd_afdm_unref(afdm);
+        qemu_mutex_unlock(&csd->lock);
+    }
 
     if (status) {
         return status | NVME_DNR;
     }
 
-    req->cqe.n.result = size;
+    req->cqe.n.result = cpu_to_le32((uint32_t)size);
     return NVME_SUCCESS;
 }
 

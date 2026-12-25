@@ -139,7 +139,8 @@ int main(int argc, char **argv)
         return 2;
     }
     memset(wbuf, 0, sizeof(wbuf));
-    strcpy(wbuf, "the quick brown fox jumps over the lazy KV-SSD");
+    snprintf(wbuf, sizeof(wbuf), "%s",
+             "the quick brown fox jumps over the lazy KV-SSD");
     uint32_t vlen = (uint32_t)strlen(wbuf) + 1;
 
     printf("KVPROBE_BEGIN dev=%s key=%s vlen=%u\n", dev, key, vlen);

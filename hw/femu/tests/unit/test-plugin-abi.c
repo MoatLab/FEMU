@@ -37,14 +37,14 @@ static void test_plugin_loader_errors(void)
     inst = femu_plugin_load("", &info, &err);
     g_assert_null(inst);
     g_assert_nonnull(err);
-    g_free(err);
+    free(err);
     err = NULL;
 
     inst = femu_plugin_load("/nonexistent/femu-plugin-does-not-exist.so",
                             &info, &err);
     g_assert_null(inst);
     g_assert_nonnull(err);
-    g_free(err);
+    free(err);
     err = NULL;
 
     info.arg = "fail_init";
@@ -52,7 +52,7 @@ static void test_plugin_loader_errors(void)
     g_assert_null(inst);
     g_assert_nonnull(err);
     g_assert_nonnull(strstr(err, "requested init failure"));
-    g_free(err);
+    free(err);
 }
 
 static void test_plugin_engine_gc_classify_and_vendor(void)

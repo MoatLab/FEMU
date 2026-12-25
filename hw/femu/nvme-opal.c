@@ -364,7 +364,11 @@ bool femu_opal_io(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
     if (cmd->opcode == NVME_CMD_VERIFY) {
         return true;
     }
-    buf = g_malloc0(size);
+    buf = g_try_malloc0(size);
+    if (!buf) {
+        *status = NVME_INTERNAL_DEV_ERROR | NVME_DNR;
+        return true;
+    }
     if (a == FEMU_OPAL_SHADOW) {
         femu_opal_mbr_read(n->opal_tper, slba * NVME_ID_NS_LBADS_BYTES(ns),
                            buf, size);
@@ -373,7 +377,11 @@ bool femu_opal_io(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
         *status = dma_read_cmd(n, cmd, buf, size);
         return true;
     }
-    host = g_malloc(size);
+    host = g_try_malloc(size);
+    if (!host) {
+        *status = NVME_INTERNAL_DEV_ERROR | NVME_DNR;
+        return true;
+    }
     *status = dma_write_cmd(n, cmd, host, size);
     if (!*status && memcmp(host, buf, size)) {
         *status = NVME_CMP_FAILURE | NVME_DNR;
@@ -434,12 +442,16 @@ static uint8_t *kpio_media(FemuCtrl *n, NvmeNamespace *ns, uint64_t slba,
 static uint16_t kpio_read(FemuCtrl *n, NvmeNamespace *ns, uint64_t slba,
                           uint32_t nlb, uint64_t kid, uint8_t *buf)
 {
-    g_autofree uint64_t *kids = g_new(uint64_t, nlb);
+    g_autofree uint64_t *kids = g_try_new(uint64_t, nlb);
     uint64_t off;
     uint64_t len;
     uint64_t bad;
     uint16_t status = NVME_SUCCESS;
     uint8_t *media = kpio_media(n, ns, slba, &off, &len, nlb);
+
+    if (!kids) {
+        return NVME_INTERNAL_DEV_ERROR | NVME_DNR;
+    }
 
     backend_lock_range(n->mbe, off, len);
     if (femu_lba_bad(ns, slba, slba + nlb, &bad)) {
@@ -465,8 +477,12 @@ static uint16_t kpio_write(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
     uint64_t off;
     uint64_t len;
     uint8_t *media = kpio_media(n, ns, slba, &off, &len, nlb);
-    g_autofree uint8_t *buf = g_malloc(len);
+    g_autofree uint8_t *buf = g_try_malloc(len);
     uint16_t status;
+
+    if (!buf) {
+        return NVME_INTERNAL_DEV_ERROR | NVME_DNR;
+    }
 
     /* a PRP, SGL or CMB write moves data from here, also when it fails */
     nvme_note_ns_write(ns);
@@ -560,7 +576,11 @@ bool femu_kpio_io(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
         *status = kpio_write(n, ns, cmd, slba, nlb, kid);
         return true;
     }
-    buf = g_malloc(size);
+    buf = g_try_malloc(size);
+    if (!buf) {
+        *status = NVME_INTERNAL_DEV_ERROR | NVME_DNR;
+        return true;
+    }
     *status = kpio_read(n, ns, slba, nlb, kid, buf);
     if (*status) {
         return true;
@@ -570,7 +590,11 @@ bool femu_kpio_io(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
         return true;
     }
     /* Compare moves data to the controller only (NVM 3.3.1) */
-    host = g_malloc(size);
+    host = g_try_malloc(size);
+    if (!host) {
+        *status = NVME_INTERNAL_DEV_ERROR | NVME_DNR;
+        return true;
+    }
     *status = dma_write_cmd_exact(n, cmd, host, size);
     if (!*status && memcmp(host, buf, size)) {
         *status = NVME_CMP_FAILURE | NVME_DNR;

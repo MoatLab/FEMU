@@ -109,6 +109,18 @@ bool femu_sriov_init_pf_state(FemuCtrl *n, Error **errp)
         error_setg(errp, "femu: sriov_max_vfs requires a PCIe bus/root port");
         return false;
     }
+    if (n->nr_io_queues < 2) {
+        error_setg(errp, "femu: sriov_max_vfs requires queues >= 2");
+        return false;
+    }
+    if ((n->femu_mode != FEMU_BBSSD_MODE && n->femu_mode != FEMU_NOSSD_MODE) ||
+        n->namespace_modes || n->ftl_workers > 1 || n->ftl_shards > 1 ||
+        n->cxl_dev) {
+        error_setg(errp, "femu: sriov_max_vfs requires bbssd or nossd mode "
+                   "with single-worker FTL (no namespace_modes, "
+                   "ftl_workers > 1, ftl_shards > 1, or cxl_ssd)");
+        return false;
+    }
     vq_flex = n->sriov_vq_flexible ? n->sriov_vq_flexible :
               (uint32_t)max_vfs * 4;
     vi_flex = n->sriov_vi_flexible ? n->sriov_vi_flexible :

@@ -544,6 +544,10 @@ static bool edunpackneg(gf r[4], const uint8_t p[32])
     if (fneq(chk, num)) {
         return false;
     }
+    /* RFC 8032 5.1.3 step 3: x == 0 with sign bit 1 is non-canonical */
+    if (!fneq(r[0], gf0) && (p[31] >> 7)) {
+        return false;
+    }
     if (fpar(r[0]) == (p[31] >> 7)) {
         fsub(r[0], gf0, r[0]);
     }
@@ -787,10 +791,16 @@ static void aead_tag(uint8_t tag[16], const uint8_t key[32],
                      const uint8_t nonce[12], const uint8_t *aad, size_t al,
                      const uint8_t *ct, size_t n)
 {
-    size_t pa = ROUND_UP(al, 16);
-    size_t pc = ROUND_UP(n, 16);
-    g_autofree uint8_t *mac = g_malloc0(pa + pc + 16);
+    size_t pa;
+    size_t pc;
+    g_autofree uint8_t *mac = NULL;
     uint8_t otk[64];
+
+    g_assert(al <= SIZE_MAX - 15 && n <= SIZE_MAX - 15);
+    pa = ROUND_UP(al, 16);
+    pc = ROUND_UP(n, 16);
+    g_assert(pa <= SIZE_MAX - 16 && pc <= SIZE_MAX - 16 - pa);
+    mac = g_malloc0(pa + pc + 16);
 
     chacha_block(otk, key, 0, nonce);
     if (al) {

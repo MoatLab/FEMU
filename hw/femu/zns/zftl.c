@@ -1185,6 +1185,9 @@ static uint64_t zns_wc_flush(struct zns_ssd* zns, int wcidx, int type,uint64_t s
             }
             /* new write */
             ppa = get_new_page(zns, zone_idx);
+            if (ppa.ppa == UNMAPPED_PPA) {
+                break;
+            }
             ppa.g.pl = zns->plane_base ?
                 zns_math_plane_phys(p, zns->plane_base[zone_idx],
                                     zns->num_plane) : p;

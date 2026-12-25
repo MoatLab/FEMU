@@ -82,8 +82,8 @@ static bool oc12_ppa_in_geometry(Oc12Ctrl *ln, uint64_t ppa)
     return PPA_CH(ln, ppa)  < c->num_ch &&
            PPA_LUN(ln, ppa) < c->num_lun &&
            PPA_PLN(ln, ppa) < c->num_pln &&
-           PPA_BLK(ln, ppa) < c->num_blk &&
-           PPA_PG(ln, ppa)  < c->num_pg &&
+           PPA_BLK(ln, ppa) < le16_to_cpu(c->num_blk) &&
+           PPA_PG(ln, ppa)  < le16_to_cpu(c->num_pg) &&
            PPA_SEC(ln, ppa) < ln->params.sec_per_pg;
 }
 
@@ -606,7 +606,7 @@ static uint16_t oc12_bbt_get(FemuCtrl *n, NvmeCmd *cmd)
     uint64_t prp1 = le64_to_cpu(bbt_cmd->prp1);
     uint64_t prp2 = le64_to_cpu(bbt_cmd->prp2);
     uint64_t ppa = le64_to_cpu(bbt_cmd->spba);
-    int blks_per_lun = c->num_blk * c->num_pln;
+    int blks_per_lun = le16_to_cpu(c->num_blk) * c->num_pln;
     int lun, ch, lunid;
     Oc12Bbt *bbt;
     int ret = NVME_SUCCESS;
@@ -654,7 +654,7 @@ static void oc12_bbt_update(Oc12Ctrl *ln, NvmeNamespace *ns, uint64_t ppa,
     uint32_t i;
 
     *oc12_bbt_entry(ln, ns, ppa, PPA_PLN(ln, ppa)) = value;
-    for (i = 0; i < (uint32_t)c->num_blk * c->num_pln; i++) {
+    for (i = 0; i < (uint32_t)le16_to_cpu(c->num_blk) * c->num_pln; i++) {
         fact += !!(bbt->blk[i] & OC12_BBT_FACTORY);
         grown += !!(bbt->blk[i] & OC12_BBT_GROWN);
         dresv += !!(bbt->blk[i] & OC12_BBT_DEVICE);
@@ -690,10 +690,14 @@ static uint16_t oc12_bbt_set(FemuCtrl *n, NvmeCmd *cmd)
      * the end of the per-lun table and then wrote the host's byte through it.
      */
     if (nlb == 1) {
+        bool resume;
+
         if (!oc12_ppa_in_geometry(ln, spba)) {
             return NVME_INVALID_FIELD | NVME_DNR;
         }
+        resume = nvme_pause_pollers(n);
         oc12_bbt_update(ln, ns, spba, value);
+        nvme_resume_pollers(n, resume);
         return NVME_SUCCESS;
     }
 
@@ -716,8 +720,13 @@ static uint16_t oc12_bbt_set(FemuCtrl *n, NvmeCmd *cmd)
         }
     }
 
-    for (i = 0; i < nlb; i++) {
-        oc12_bbt_update(ln, ns, ppas[i], value);
+    {
+        bool resume = nvme_pause_pollers(n);
+
+        for (i = 0; i < nlb; i++) {
+            oc12_bbt_update(ln, ns, ppas[i], value);
+        }
+        nvme_resume_pollers(n, resume);
     }
 
     g_free(ppas);
@@ -814,17 +823,18 @@ static void oc12_init_id_ctrl(Oc12Ctrl *ln)
 
     /* Addr format: CHANNEL | LUN | BLOCK | PAGE | PLANE | SECTOR */
     ln_id->ppaf.sect_offset = 0;
-    ln_id->ppaf.sect_len    = qemu_fls(cpu_to_le16(ln->params.sec_per_pg) - 1);
+    ln_id->ppaf.sect_len    = qemu_fls(ln->params.sec_per_pg - 1);
     ln_id->ppaf.pln_offset  = ln_id->ppaf.sect_offset + ln_id->ppaf.sect_len;
-    ln_id->ppaf.pln_len     = qemu_fls(cpu_to_le16(ln->params.num_pln) - 1);
+    ln_id->ppaf.pln_len     = qemu_fls(ln->params.num_pln - 1);
     ln_id->ppaf.pg_offset   = ln_id->ppaf.pln_offset + ln_id->ppaf.pln_len;
-    ln_id->ppaf.pg_len      = qemu_fls(cpu_to_le16(ln->params.pgs_per_blk) - 1);
+    ln_id->ppaf.pg_len      = qemu_fls(ln->params.pgs_per_blk - 1);
     ln_id->ppaf.blk_offset  = ln_id->ppaf.pg_offset + ln_id->ppaf.pg_len;
-    ln_id->ppaf.blk_len     = qemu_fls(cpu_to_le16(ln->id_ctrl.groups[0].num_blk) - 1);
+    ln_id->ppaf.blk_len     =
+        qemu_fls(le16_to_cpu(ln->id_ctrl.groups[0].num_blk) - 1);
     ln_id->ppaf.lun_offset  = ln_id->ppaf.blk_offset + ln_id->ppaf.blk_len;
-    ln_id->ppaf.lun_len     = qemu_fls(cpu_to_le16(ln->params.num_lun) - 1);
+    ln_id->ppaf.lun_len     = qemu_fls(ln->params.num_lun - 1);
     ln_id->ppaf.ch_offset   = ln_id->ppaf.lun_offset + ln_id->ppaf.lun_len;
-    ln_id->ppaf.ch_len      = qemu_fls(cpu_to_le16(ln->params.num_ch) - 1);
+    ln_id->ppaf.ch_len      = qemu_fls(ln->params.num_ch - 1);
 }
 
 static int oc12_init_meta(FemuCtrl *n, Oc12Ctrl *ln)
@@ -863,7 +873,8 @@ static void oc12_mem_charge(FemuCtrl *n, NvmeNamespace *ns)
     now[FEMU_MEM_MAPPING] = ns->tbl ? oc12_tbl_size(ns) : 0;
     if (ns->bbtbl) {
         now[FEMU_MEM_MEDIA] = luns * (sizeof(Oc12Bbt *) + sizeof(Oc12Bbt) +
-                                      (uint64_t)c->num_blk * c->num_pln);
+                                      (uint64_t)le16_to_cpu(c->num_blk) *
+                                      c->num_pln);
     }
     nvme_ns_mem_mode(ns, now);
 }
@@ -878,7 +889,7 @@ static int oc12_init_bbtbl(FemuCtrl *n, NvmeNamespace *ns)
     int i;
 
     nr_tt_luns = c->num_ch * c->num_lun;
-    blks_per_lun = c->num_blk * c->num_pln;
+    blks_per_lun = le16_to_cpu(c->num_blk) * c->num_pln;
     ns->bbtbl = g_malloc0(sizeof(Oc12Bbt *) * nr_tt_luns);
 
     for (i = 0; i < nr_tt_luns; i++) {
@@ -1120,7 +1131,7 @@ static int oc12_init_more(FemuCtrl *n, Error **errp)
         /* calculated values */
         lps->sec_per_pl = lps->sec_per_pg * c->num_pln;
         lps->sec_per_blk = lps->sec_per_pl * lps->pgs_per_blk;
-        lps->sec_per_lun = lps->sec_per_blk * c->num_blk;
+        lps->sec_per_lun = lps->sec_per_blk * le16_to_cpu(c->num_blk);
         lps->sec_per_ch = lps->sec_per_lun * c->num_lun;
         lps->total_secs = lps->sec_per_ch * c->num_ch;
 
@@ -1132,7 +1143,7 @@ static int oc12_init_more(FemuCtrl *n, Error **errp)
         lps->pl_units = lps->sec_per_pg;
         lps->pg_units = lps->pl_units * c->num_pln;
         lps->blk_units = lps->pg_units * lps->pgs_per_blk;
-        lps->lun_units = lps->blk_units * c->num_blk;
+        lps->lun_units = lps->blk_units * le16_to_cpu(c->num_blk);
         lps->ch_units = lps->lun_units * c->num_lun;
         lps->total_units = lps->ch_units * c->num_ch;
 
@@ -1279,6 +1290,11 @@ static void oc12_init(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
     (void)ns;
 
     int i;
+
+    /* oc12_init_more() initializes controller state and all namespaces once */
+    if (n->oc12_ctrl) {
+        return;
+    }
 
     /* Guest page addresses index the selected NAND page-type table. */
     if (n->flash_type < SLC || n->flash_type > QLC ||
