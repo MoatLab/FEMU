@@ -1008,13 +1008,19 @@ void femu_test_ns_retire(void *obj, void *data, QGuestAllocator *alloc)
     for (i = 0; i < FEMU_QSIZE - 1; i++) {
         femu_submit(&c, &c.io, &cmd);
     }
-    do {
-        qtest_memread(c.pdev->bus->qts,
-                      c.io.cq_addr + (FEMU_QSIZE - 2) * sizeof(cqe),
-                      &cqe, sizeof(cqe));
-        g_assert_cmpint(waited++, <, FEMU_POLL_LIMIT_MS);
-        g_usleep(1000);
-    } while (!(le16_to_cpu(cqe.status) & 1));
+    {
+        uint32_t last_idx = c.io.cq_head + FEMU_QSIZE - 2;
+        uint32_t last_slot = last_idx % FEMU_QSIZE;
+        uint16_t last_phase = c.io.phase ^ (last_idx >= FEMU_QSIZE ? 1 : 0);
+
+        do {
+            qtest_memread(c.pdev->bus->qts,
+                          c.io.cq_addr + last_slot * sizeof(cqe),
+                          &cqe, sizeof(cqe));
+            g_assert_cmpint(waited++, <, FEMU_POLL_LIMIT_MS);
+            g_usleep(1000);
+        } while ((le16_to_cpu(cqe.status) & 1) != last_phase);
+    }
     qtest_memread(c.pdev->bus->qts, c.io.cq_addr, full, sizeof(full));
 
     femu_ns_fixture(c.pdev->bus->qts, "retire");

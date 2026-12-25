@@ -7211,11 +7211,20 @@ static uint16_t nvme_admin_cmd(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe)
     case NVME_ADM_CMD_VIRT_MGMT:
         return femu_sriov_virt_mgmt(n, cmd, cqe);
     case NVME_ADM_CMD_CDQ:
-        return femu_nvme_cmd_cdq(n, cmd, cqe);
+        if (n->nvme_live_mig) {
+            return femu_nvme_cmd_cdq(n, cmd, cqe);
+        }
+        break;
     case NVME_ADM_CMD_MIG_SEND:
-        return femu_nvme_cmd_mig_send(n, cmd, cqe);
+        if (n->nvme_live_mig) {
+            return femu_nvme_cmd_mig_send(n, cmd, cqe);
+        }
+        break;
     case NVME_ADM_CMD_MIG_RECV:
-        return femu_nvme_cmd_mig_recv(n, cmd, cqe);
+        if (n->nvme_live_mig) {
+            return femu_nvme_cmd_mig_recv(n, cmd, cqe);
+        }
+        break;
     case NVME_ADM_CMD_MI_SEND:
     case NVME_ADM_CMD_MI_RECV:
         return femu_mi_admin(n, cmd, cqe);
@@ -7228,15 +7237,17 @@ static uint16_t nvme_admin_cmd(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe)
         return nvme_security(n, cmd,
                              cmd->opcode == NVME_ADM_CMD_SECURITY_SEND);
     default:
-        if (n->ext_ops.admin_cmd_cqe) {
-            return n->ext_ops.admin_cmd_cqe(n, cmd, cqe);
-        }
-        if (n->ext_ops.admin_cmd) {
-            return n->ext_ops.admin_cmd(n, cmd);
-        }
-
-        return NVME_INVALID_OPCODE | NVME_DNR;
+        break;
     }
+
+    if (n->ext_ops.admin_cmd_cqe) {
+        return n->ext_ops.admin_cmd_cqe(n, cmd, cqe);
+    }
+    if (n->ext_ops.admin_cmd) {
+        return n->ext_ops.admin_cmd(n, cmd);
+    }
+
+    return NVME_INVALID_OPCODE | NVME_DNR;
 }
 
 /*
