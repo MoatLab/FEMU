@@ -4979,7 +4979,8 @@ static void *femu_ftl_thread(void *arg)
                     }
                 }
                 if (unlikely(n_dworkers > 1 &&
-                             req->cmd.opcode == NVME_CMD_COPY)) {
+                             (req->cmd.opcode == NVME_CMD_COPY ||
+                              req->ftl_multi_shard))) {
                     femu_domain_pause_others(n);
                     pair = femu_ftl_execute(n, i, req, post);
                     femu_domain_resume_others(n);
@@ -7035,6 +7036,94 @@ static void femu_realize_steps(PCIDevice *pci_dev, Error **errp)
                    "csd_pause, gc_idle, plm, opal or kpio)");
         return;
     }
+    if (!n->ftl_shards || n->ftl_shards > FEMU_FTL_WORKERS_MAX ||
+        (n->ftl_shards & (n->ftl_shards - 1))) {
+        error_setg(errp, "ftl_shards must be a power of two from 1 to %d",
+                   FEMU_FTL_WORKERS_MAX);
+        return;
+    }
+    if (n->ftl_shard_stripe_kb < 4 || n->ftl_shard_stripe_kb > 4096 ||
+        (n->ftl_shard_stripe_kb & (n->ftl_shard_stripe_kb - 1))) {
+        error_setg(errp, "ftl_shard_stripe_kb must be a power of two from "
+                   "4 to 4096");
+        return;
+    }
+    if (n->ftl_shards > 1) {
+        uint64_t pg_bytes = (uint64_t)n->bb_params.secsz *
+                            (uint64_t)n->bb_params.secs_per_pg;
+        uint64_t stripe_bytes = (uint64_t)n->ftl_shard_stripe_kb * 1024ULL;
+        bool ch_ok = n->configured_nchs >= (int)n->ftl_shards &&
+                     (n->configured_nchs % (int)n->ftl_shards) == 0;
+        bool lun_ok = n->configured_luns >= (int)n->ftl_shards &&
+                      (n->configured_luns % (int)n->ftl_shards) == 0;
+
+        if (n->femu_mode != FEMU_BBSSD_MODE || n->namespace_modes ||
+            n->num_namespaces != 1 || n->ftl_workers > 1 || n->ftl_inline ||
+            n->shared_ftl ||
+            n->shared_nand_bus || n->ns_mgmt || nvme_ns_shared(n) ||
+            n->subsys || n->cxl_dev || n->events_file || n->power_loss ||
+            n->durable_at_done || n->fused_cw || n->parallel_read_kib ||
+            n->replay_clock || n->bb_params.gc_idle_ms || n->plm ||
+            n->streams || n->persist_ftl || n->die_slow || n->die_stats ||
+            n->precon_fill_pct || n->bb_params.die_parity ||
+            n->bb_params.rain_parity || n->bb_params.tier_mode ||
+            (n->bb_params.mapping_scheme && *n->bb_params.mapping_scheme &&
+             strcmp(n->bb_params.mapping_scheme, "page"))) {
+            error_setg(errp, "ftl_shards > 1 requires a single plain bbssd "
+                       "namespace with mapping=page and ftl_workers=1");
+            return;
+        }
+        if (!ch_ok && !lun_ok) {
+            error_setg(errp, "ftl_shards=%u must divide nchs (%d) or "
+                       "luns_per_ch (%d)", n->ftl_shards,
+                       n->configured_nchs, n->configured_luns);
+            return;
+        }
+        if (!pg_bytes || stripe_bytes < pg_bytes ||
+            (stripe_bytes % pg_bytes) != 0) {
+            error_setg(errp, "ftl_shard_stripe_kb (%u KiB) must be a "
+                       "multiple of NAND page size", n->ftl_shard_stripe_kb);
+            return;
+        }
+    }
+    if (n->backend_mode && *n->backend_mode &&
+        strcmp(n->backend_mode, "dram") &&
+        strcmp(n->backend_mode, "sparse-file") &&
+        strcmp(n->backend_mode, "metaonly")) {
+        error_setg(errp, "femu: backend_mode must be dram, sparse-file or "
+                   "metaonly");
+        return;
+    }
+    if (n->backend_file && *n->backend_file &&
+        (!n->backend_mode || strcmp(n->backend_mode, "sparse-file"))) {
+        error_setg(errp, "femu: backend_file requires "
+                   "backend_mode=sparse-file");
+        return;
+    }
+    if (n->backend_mode && !strcmp(n->backend_mode, "sparse-file")) {
+        if (!n->backend_file || !*n->backend_file) {
+            error_setg(errp, "femu: backend_mode=sparse-file requires "
+                       "backend_file");
+            return;
+        }
+        if (n->hostmem || n->migratable || n->cxl_dev || n->persist_file ||
+            nvme_ns_shared(n)) {
+            error_setg(errp, "femu: backend_mode=sparse-file is not supported "
+                       "with memdev, migratable, cxl_ssd, persist_file or "
+                       "shared namespaces");
+            return;
+        }
+    } else if (n->backend_mode && !strcmp(n->backend_mode, "metaonly")) {
+        if (n->hostmem || n->migratable || n->cxl_dev || n->persist_file ||
+            nvme_ns_shared(n) || n->power_loss || n->durable_at_done ||
+            n->pi || n->opal || n->kpio || n->sdc) {
+            error_setg(errp, "femu: backend_mode=metaonly is not supported "
+                       "with memdev, migratable, cxl_ssd, persist_file, "
+                       "shared namespaces, power_loss, durable_at_done, pi, "
+                       "x-opal, kpio or sdc");
+            return;
+        }
+    }
     if (n->poll_mode && *n->poll_mode) {
         if (!strcmp(n->poll_mode, "adaptive")) {
             n->poll_adaptive = true;
@@ -7474,6 +7563,16 @@ static void femu_realize_steps(PCIDevice *pci_dev, Error **errp)
                 return;
             }
             n->mbe = NULL;
+        } else if (n->backend_mode && !strcmp(n->backend_mode, "metaonly")) {
+            if (init_dram_backend_metaonly(&n->mbe, bs_size, errp)) {
+                return;
+            }
+        } else if (n->backend_mode &&
+                   !strcmp(n->backend_mode, "sparse-file")) {
+            if (init_dram_backend_sparse_file(&n->mbe, n->backend_file,
+                                              bs_size, errp)) {
+                return;
+            }
         } else if (!femu_mem_take(&n->budget, bs_size, "memory backend")) {
             femu_mem_budget_error(&n->budget, errp);
             return;
@@ -7883,7 +7982,10 @@ static void femu_realize_steps(PCIDevice *pci_dev, Error **errp)
 
     n->use_ftl_thread = femu_needs_ftl_thread(n);
     n->n_ftl_workers = 1;
-    if (n->use_ftl_thread && n->ftl_workers > 1 && !n->test_fuzz) {
+    if (n->use_ftl_thread && n->ftl_shards > 1 && !n->test_fuzz &&
+        n->namespaces && n->namespaces[0].nr_ssd_shards > 1) {
+        n->n_ftl_workers = n->namespaces[0].nr_ssd_shards;
+    } else if (n->use_ftl_thread && n->ftl_workers > 1 && !n->test_fuzz) {
         bool disjoint = true;
 
         for (uint32_t a = 0; a < n->num_namespaces && disjoint; a++) {
@@ -8311,6 +8413,9 @@ static const Property femu_props[] = {
     DEFINE_PROP_BOOL("idle_backoff", FemuCtrl, idle_backoff, false),
     DEFINE_PROP_STRING("poll_mode", FemuCtrl, poll_mode),
     DEFINE_PROP_UINT32("ftl_workers", FemuCtrl, ftl_workers, 1),
+    DEFINE_PROP_UINT32("ftl_shards", FemuCtrl, ftl_shards, 1),
+    DEFINE_PROP_UINT32("ftl_shard_stripe_kb", FemuCtrl,
+                       ftl_shard_stripe_kb, 64),
     DEFINE_PROP_BOOL("ftl_inline", FemuCtrl, ftl_inline, false),
     DEFINE_PROP_BOOL("numa_local_memory", FemuCtrl, numa_local_memory, false),
     DEFINE_PROP_INT32("io_numa_node", FemuCtrl, io_numa_node, -1),
@@ -8590,6 +8695,8 @@ static const Property femu_props[] = {
     DEFINE_PROP_STRING("cache_evict", FemuCtrl, bb_params.cache_evict),
     DEFINE_PROP_BOOL("sparse_maps", FemuCtrl, sparse_maps, false),
     DEFINE_PROP_BOOL("backend_reserve", FemuCtrl, backend_reserve, true),
+    DEFINE_PROP_STRING("backend_mode", FemuCtrl, backend_mode),
+    DEFINE_PROP_STRING("backend_file", FemuCtrl, backend_file),
     DEFINE_PROP_STRING("mapping", FemuCtrl, bb_params.mapping_scheme),
     DEFINE_PROP_UINT32("mapping_cache_mb", FemuCtrl, mapping_cache_mb, 0),
     DEFINE_PROP_STRING("nand_tiers", FemuCtrl, bb_params.nand_tiers),
@@ -9301,9 +9408,26 @@ static char *femu_test_ftl_check(Object *obj, Error **errp)
         return NULL;
     }
     resume = nvme_pause_pollers(n);
-    ssd_check_mapping(ns->ssd, &mapped, &lost, &orphans, &tp_pages, &tp_bad);
-    moves = ssd_tp_moves(ns->ssd);
-    pending = ssd_tp_pending_count(ns->ssd);
+    if (ns->nr_ssd_shards > 1) {
+        mapped = lost = orphans = tp_pages = tp_bad = moves = pending = 0;
+        for (uint32_t s = 0; s < ns->nr_ssd_shards; s++) {
+            uint64_t sm, sl, so, stp, stb;
+
+            ssd_check_mapping(ns->ssd_shards[s], &sm, &sl, &so, &stp, &stb);
+            mapped += sm;
+            lost += sl;
+            orphans += so;
+            tp_pages += stp;
+            tp_bad += stb;
+            moves += ssd_tp_moves(ns->ssd_shards[s]);
+            pending += ssd_tp_pending_count(ns->ssd_shards[s]);
+        }
+    } else {
+        ssd_check_mapping(ns->ssd, &mapped, &lost, &orphans, &tp_pages,
+                          &tp_bad);
+        moves = ssd_tp_moves(ns->ssd);
+        pending = ssd_tp_pending_count(ns->ssd);
+    }
     nvme_resume_pollers(n, resume);
     return g_strdup_printf("%" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64
                            " %" PRIu64 " %" PRIu64 " %" PRIu64, mapped, lost,

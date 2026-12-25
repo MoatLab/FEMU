@@ -932,6 +932,69 @@ static void bb_init(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
         return;
     }
 
+    if (n->ftl_shards > 1) {
+        uint32_t S = n->ftl_shards;
+        uint64_t pg_bytes = (uint64_t)n->bb_params.secsz *
+                            (uint64_t)n->bb_params.secs_per_pg;
+        uint64_t stripe_bytes = (uint64_t)n->ftl_shard_stripe_kb * 1024ULL;
+        int orig_nchs = n->configured_nchs;
+        int orig_luns = n->configured_luns;
+        uint64_t orig_ns_size = ns->size;
+        bool split_ch = (orig_nchs >= (int)S && (orig_nchs % (int)S) == 0);
+
+        ns->ssd_shards = g_new0(struct ssd *, S);
+        ns->nr_ssd_shards = S;
+        ns->shard_stripe_pgs = (uint32_t)(stripe_bytes / pg_bytes);
+        ns->shard_stripe_shift = (uint8_t)ctz64(stripe_bytes);
+        ns->shard_shift = (uint8_t)ctz32(S);
+
+        if (split_ch) {
+            n->configured_nchs = orig_nchs / (int)S;
+        } else {
+            n->configured_luns = orig_luns / (int)S;
+        }
+        ns->size = orig_ns_size / S;
+
+        for (uint32_t s = 0; s < S; s++) {
+            struct ssd *sh = g_malloc0(sizeof(struct ssd));
+
+            sh->shard_id = s;
+            sh->nr_shards = S;
+            sh->shard_stripe_pgs = ns->shard_stripe_pgs;
+            sh->shard_stripe_pg_shift = (uint8_t)ctz32(ns->shard_stripe_pgs);
+            sh->shard_shift = ns->shard_shift;
+            sh->dataplane_started_ptr = &n->dataplane_started;
+            sh->ssdname = (char *)n->devname;
+            ns->ssd = sh;
+            if (!ssd_init(n, ns, errp)) {
+                g_free(sh);
+                ns->ssd = NULL;
+                for (uint32_t j = 0; j < s; j++) {
+                    ssd_free(ns->ssd_shards[j]);
+                    g_free(ns->ssd_shards[j]);
+                }
+                g_clear_pointer(&ns->ssd_shards, g_free);
+                ns->nr_ssd_shards = 0;
+                n->configured_nchs = orig_nchs;
+                n->configured_luns = orig_luns;
+                ns->size = orig_ns_size;
+                return;
+            }
+            ns->ssd_shards[s] = sh;
+        }
+        n->configured_nchs = orig_nchs;
+        n->configured_luns = orig_luns;
+        ns->size = orig_ns_size;
+        ns->ssd = ns->ssd_shards[0];
+        if (!n->ssd) {
+            n->ssd = ns->ssd_shards[0];
+        }
+        if (!n->ns_mgmt) {
+            bb_init_ctrl_str(n, ns);
+        }
+        return;
+    }
+
     ssd = ns->ssd = g_malloc0(sizeof(struct ssd));
 
     if (!n->ns_mgmt) {
@@ -998,37 +1061,43 @@ static void bb_flip_apply(FemuCtrl *n, int64_t cdw10)
     }
 
     for (i = 0; i < n->namespace_limit; i++) {
-        struct ssd *ssd = n->namespaces[i].ssd;
+        NvmeNamespace *ns = &n->namespaces[i];
+        uint32_t nsh = ns->nr_ssd_shards > 1 ? ns->nr_ssd_shards : 1;
 
-        if (!n->namespaces[i].allocated || !ssd) {
+        if (!ns->allocated || !ns->ssd) {
             continue;
         }
+        for (uint32_t s = 0; s < nsh; s++) {
+            struct ssd *ssd = ns->nr_ssd_shards > 1 ? ns->ssd_shards[s] :
+                              ns->ssd;
 
-        switch (cdw10) {
-        case FEMU_ENABLE_GC_DELAY:
-            ssd->sp.enable_gc_delay = true;
-            break;
-        case FEMU_DISABLE_GC_DELAY:
-            ssd->sp.enable_gc_delay = false;
-            break;
-        case FEMU_ENABLE_DELAY_EMU:
-            ssd->sp.pg_rd_lat = NAND_READ_LATENCY;
-            ssd->sp.pg_wr_lat = NAND_PROG_LATENCY;
-            ssd->sp.blk_er_lat = NAND_ERASE_LATENCY;
-            ssd->sp.ch_xfer_lat = 0;
-            /* refresh the media-layer timing snapshot from the updated params */
-            bb_nand_media_refresh_timing(ssd);
-            break;
-        case FEMU_DISABLE_DELAY_EMU:
-            ssd->sp.pg_rd_lat = 0;
-            ssd->sp.pg_wr_lat = 0;
-            ssd->sp.blk_er_lat = 0;
-            ssd->sp.ch_xfer_lat = 0;
-            /* refresh the media-layer timing snapshot from the updated params */
-            bb_nand_media_refresh_timing(ssd);
-            break;
-        default:
-            break;
+            if (!ssd) {
+                continue;
+            }
+            switch (cdw10) {
+            case FEMU_ENABLE_GC_DELAY:
+                ssd->sp.enable_gc_delay = true;
+                break;
+            case FEMU_DISABLE_GC_DELAY:
+                ssd->sp.enable_gc_delay = false;
+                break;
+            case FEMU_ENABLE_DELAY_EMU:
+                ssd->sp.pg_rd_lat = NAND_READ_LATENCY;
+                ssd->sp.pg_wr_lat = NAND_PROG_LATENCY;
+                ssd->sp.blk_er_lat = NAND_ERASE_LATENCY;
+                ssd->sp.ch_xfer_lat = 0;
+                bb_nand_media_refresh_timing(ssd);
+                break;
+            case FEMU_DISABLE_DELAY_EMU:
+                ssd->sp.pg_rd_lat = 0;
+                ssd->sp.pg_wr_lat = 0;
+                ssd->sp.blk_er_lat = 0;
+                ssd->sp.ch_xfer_lat = 0;
+                bb_nand_media_refresh_timing(ssd);
+                break;
+            default:
+                break;
+            }
         }
     }
 
@@ -1154,6 +1223,21 @@ static void bb_ns_exit(FemuCtrl *n, NvmeNamespace *ns)
             o->ssd = NULL;
             o->ssd_shared = false;
         }
+    }
+    if (ns->ssd_shards) {
+        if (n->ssd == ns->ssd) {
+            n->ssd = NULL;
+        }
+        for (uint32_t s = 0; s < ns->nr_ssd_shards; s++) {
+            if (ns->ssd_shards[s]) {
+                ssd_free(ns->ssd_shards[s]);
+                g_free(ns->ssd_shards[s]);
+            }
+        }
+        g_clear_pointer(&ns->ssd_shards, g_free);
+        ns->nr_ssd_shards = 0;
+        ns->ssd = NULL;
+        return;
     }
     ssd_free(ns->ssd);
     g_free(ns->ssd);

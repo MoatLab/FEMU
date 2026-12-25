@@ -2754,9 +2754,11 @@ static void ssd_deallocate_range(struct ssd *ssd, NvmeNamespace *ns,
     uint64_t end = begin + (nlb << ns->lbaf.lbads);
     uint64_t first = begin / pg;
     uint64_t past = end / pg;
+    uint64_t total_pgs = (uint64_t)ssd->sp.tt_pgs *
+                         (ssd->nr_shards > 1 ? ssd->nr_shards : 1);
 
-    if (!nlb || past > ssd->sp.tt_pgs ||
-        (past == ssd->sp.tt_pgs && end % pg)) {
+    if (!nlb || past > total_pgs ||
+        (past == total_pgs && end % pg)) {
         return;
     }
     /* If both edges share a page, the trailing check alone decides. */
@@ -2768,7 +2770,16 @@ static void ssd_deallocate_range(struct ssd *ssd, NvmeNamespace *ns,
         past++;
     }
     if (first < past) {
-        ssd_deallocate_lpns(ssd, first, past - 1);
+        if (unlikely(ssd->nr_shards > 1)) {
+            uint64_t lfirst = ssd_shard_local_lpn(ssd, first);
+            uint64_t llast = ssd_shard_local_lpn(ssd, past - 1);
+
+            if (llast < (uint64_t)ssd->sp.tt_pgs) {
+                ssd_deallocate_lpns(ssd, lfirst, llast);
+            }
+        } else {
+            ssd_deallocate_lpns(ssd, first, past - 1);
+        }
     }
 }
 
@@ -2949,6 +2960,35 @@ uint64_t ssd_write_zeroes(struct ssd *ssd, NvmeRequest *req)
  */
 void bbssd_deallocate_lbas(NvmeNamespace *ns, uint64_t slba, uint64_t nlb)
 {
+    if (unlikely(ns->nr_ssd_shards > 1)) {
+        uint8_t lbads = ns->lbaf.lbads;
+        uint64_t stripe_lbas = (1ULL << ns->shard_stripe_shift) >> lbads;
+        uint64_t cur = slba;
+        uint64_t rem = nlb;
+
+        while (rem > 0) {
+            uint64_t st = cur / stripe_lbas;
+            uint64_t st_end = (st + 1ULL) * stripe_lbas;
+            uint64_t chunk = MIN(rem, st_end - cur);
+            uint32_t sid = (uint32_t)(st & (ns->nr_ssd_shards - 1U));
+            struct ssd *ssd = ns->ssd_shards[sid];
+            NvmeRequest req = { .ns = ns };
+            uint64_t start_lpn, end_lpn;
+
+            if (ssd && ssd->sp.tt_pgs &&
+                ssd_lpn_range_full(ssd, &req, cur, chunk,
+                                   &start_lpn, &end_lpn) &&
+                start_lpn < ssd->sp.tt_pgs) {
+                ssd_deallocate_lpns(ssd, start_lpn,
+                                    MIN(end_lpn,
+                                        (uint64_t)ssd->sp.tt_pgs - 1));
+            }
+            cur += chunk;
+            rem -= chunk;
+        }
+        return;
+    }
+
     struct ssd *ssd = ns->ssd;
     NvmeRequest req = { .ns = ns };
     uint64_t start_lpn;
@@ -2971,45 +3011,49 @@ void bbssd_deallocate_lbas(NvmeNamespace *ns, uint64_t slba, uint64_t nlb)
  */
 void bbssd_deallocate_all(NvmeNamespace *ns)
 {
-    struct ssd *ssd = ns->ssd;
+    uint32_t nsh = ns->nr_ssd_shards > 1 ? ns->nr_ssd_shards : 1;
 
-    if (!ssd || !ssd->sp.tt_pgs) {
-        return;
-    }
-    /* plm: every line may be free now, so the preparation tries again */
-    qatomic_set(&ssd->plm_stalled, false);
-    /* durable_at_done: the namespace's data is gone, and so is its history */
-    if (ssd_durable_on(ssd)) {
-        ssd_durable_drop_ns(ssd, ns);
-    }
-    if (ssd->fdp_enabled) {
-        ssd_deallocate_fdp_ns(ssd, ns);
-    } else if (ssd_ctrl(ssd)->shared_ftl) {
-        /*
-         * Only the slice of @ns goes. The other namespaces keep their
-         * pages, their buffered entries and the write-back fence their
-         * Flush waits for. Page mapping only: no translation page.
-         */
-        uint64_t pg = (uint64_t)ssd->sp.secsz * ssd->sp.secs_per_pg;
-        uint64_t base = ssd_ns_byte_base(ssd, ns);
-        uint64_t last = MIN(DIV_ROUND_UP(base + ns->size, pg),
-                            (uint64_t)ssd->sp.tt_pgs);
+    for (uint32_t s = 0; s < nsh; s++) {
+        struct ssd *ssd = ns->nr_ssd_shards > 1 ? ns->ssd_shards[s] : ns->ssd;
 
-        if (last > base / pg) {
-            ssd_deallocate_lpns(ssd, base / pg, last - 1);
+        if (!ssd || !ssd->sp.tt_pgs) {
+            continue;
         }
-    } else {
-        ssd_deallocate_lpns(ssd, 0, ssd->sp.tt_pgs - 1);
-        /* the translation pages go with the data, unwritten */
-        tp_discard_all(ssd);
-        /* the data a pending write-back held is gone: Flush owes it nothing */
-        ssd->buffer_bg_fence = 0;
-        ssd->buffer_unsealed = false;
-        ssd->buffer_flush_fence = 0;
-    }
-    /* plm: log 0Ah shows the new room at once, not at the next step */
-    if (ssd->plm) {
-        femu_plm_publish(ssd_ctrl(ssd));
+        /* plm: every line may be free now, so the preparation tries again */
+        qatomic_set(&ssd->plm_stalled, false);
+        /* durable_at_done: the namespace's data is gone, and so is its history */
+        if (ssd_durable_on(ssd)) {
+            ssd_durable_drop_ns(ssd, ns);
+        }
+        if (ssd->fdp_enabled) {
+            ssd_deallocate_fdp_ns(ssd, ns);
+        } else if (ssd_ctrl(ssd)->shared_ftl) {
+            /*
+             * Only the slice of @ns goes. The other namespaces keep their
+             * pages, their buffered entries and the write-back fence their
+             * Flush waits for. Page mapping only: no translation page.
+             */
+            uint64_t pg = (uint64_t)ssd->sp.secsz * ssd->sp.secs_per_pg;
+            uint64_t base = ssd_ns_byte_base(ssd, ns);
+            uint64_t last = MIN(DIV_ROUND_UP(base + ns->size, pg),
+                                (uint64_t)ssd->sp.tt_pgs);
+
+            if (last > base / pg) {
+                ssd_deallocate_lpns(ssd, base / pg, last - 1);
+            }
+        } else {
+            ssd_deallocate_lpns(ssd, 0, ssd->sp.tt_pgs - 1);
+            /* the translation pages go with the data, unwritten */
+            tp_discard_all(ssd);
+            /* the data a pending write-back held is gone: Flush owes it nothing */
+            ssd->buffer_bg_fence = 0;
+            ssd->buffer_unsealed = false;
+            ssd->buffer_flush_fence = 0;
+        }
+        /* plm: log 0Ah shows the new room at once, not at the next step */
+        if (ssd->plm) {
+            femu_plm_publish(ssd_ctrl(ssd));
+        }
     }
 }
 

@@ -1224,8 +1224,50 @@ static inline void nvme_req_handoff(FemuCtrl *n, NvmeSQueue *sq,
         if (n->stage_sets) {
             req->t_handoff = femu_io_now(n);
         }
-        if (n->n_ftl_workers > 1 && n->to_ftl_w &&
-            req->cmd_opcode != NVME_CMD_COPY) {
+        if (n->n_ftl_workers > 1 && n->to_ftl_w && req->ns &&
+            req->ns->nr_ssd_shards > 1) {
+            NvmeNamespace *sns = req->ns;
+            bool is_rw = (req->cmd_opcode == NVME_CMD_READ ||
+                          req->cmd_opcode == NVME_CMD_WRITE ||
+                          req->cmd_opcode == NVME_CMD_WRITE_ZEROES ||
+                          req->cmd_opcode == NVME_CMD_COMPARE ||
+                          req->cmd_opcode == NVME_CMD_VERIFY);
+
+            req->poller_idx = (uint16_t)index_poller;
+            if (is_rw && req->nlb > 0) {
+                uint64_t off0 = req->slba << sns->lbaf.lbads;
+                uint64_t off1 = ((req->slba + req->nlb) << sns->lbaf.lbads) - 1;
+                uint64_t st0 = off0 >> sns->shard_stripe_shift;
+                uint64_t st1 = off1 >> sns->shard_stripe_shift;
+
+                if (st0 == st1) {
+                    slot = (unsigned)(st0 & (sns->nr_ssd_shards - 1U));
+                    req->ftl_shard = (uint16_t)slot;
+                    req->ftl_multi_shard = false;
+                    ring = n->to_ftl_w[slot];
+                    is_domain = true;
+                } else {
+                    req->ftl_multi_shard = true;
+                }
+            } else {
+                req->ftl_multi_shard = true;
+            }
+            if (!is_domain) {
+                ring = n->to_ftl[index_poller];
+                if (fb) {
+                    nvme_ftl_batch_flush(n, fb, index_poller);
+                }
+                qatomic_inc(&n->ftl_copy_pending);
+                if (unlikely(femu_ring_enqueue(ring, (void *)&req, 1) != 1)) {
+                    qatomic_dec(&n->ftl_copy_pending);
+                    nvme_handoff_failed(n, req, index_poller);
+                } else if (n->use_ftl_thread) {
+                    femu_wake_ftl(n, false);
+                }
+                return;
+            }
+        } else if (n->n_ftl_workers > 1 && n->to_ftl_w &&
+                   req->cmd_opcode != NVME_CMD_COPY) {
             slot = (req->ns && req->ns->id) ?
                    ((req->ns->id - 1) % n->n_ftl_workers) : 0;
             req->poller_idx = (uint16_t)index_poller;
@@ -2063,6 +2105,21 @@ nvme_bbssd_submit_burst(FemuCtrl *n, NvmeSQueue *sq, int index_poller,
         }
         if (unlikely(!h0 || !h1)) {
             break;
+        }
+        if (unlikely(cached_ns->nr_ssd_shards > 1)) {
+            uint64_t off0 = slba << cached_shift;
+            uint64_t st0 = off0 >> cached_ns->shard_stripe_shift;
+            uint64_t st1 = (off0 + data_size - 1ULL) >>
+                           cached_ns->shard_stripe_shift;
+
+            if (unlikely(st0 != st1)) {
+                break;
+            }
+            cached_slot = (unsigned)(st0 & (cached_ns->nr_ssd_shards - 1U));
+            cached_ring = n->to_ftl_w[cached_slot];
+            cached_is_domain = true;
+            req->ftl_shard = (uint16_t)cached_slot;
+            req->ftl_multi_shard = false;
         }
 
         QTAILQ_REMOVE(&sq->req_list, req, entry);
@@ -3941,7 +3998,8 @@ void *nvme_poller(void *arg)
                 continue;
             }
             in_sweep = true;
-            if (n->hiops_dsa && n->dsa_ctx && !n->dsa_ctx[index]) {
+            if (n->hiops_dsa && n->dsa_ctx && !n->dsa_ctx[index] &&
+                n->mbe && n->mbe->logical_space) {
                 n->dsa_ctx[index] = dsa_copy_open(index, n->nr_pollers);
                 if (n->dsa_ctx[index]) {
                     bool ok = dsa_copy_map_region(n->mbe->logical_space,
@@ -4122,6 +4180,7 @@ static bool nvme_rw_rawmap(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
                 (n->nr_pollers > 1 || n->cxl_dev || n->sriov_max_vfs ||
                  n->sriov_is_vf || nvme_ns_shared(n));
     if (unlikely(n->hiops_dsa) && !req->is_write && BBSSD(n) && n->dsa_ctx &&
+        n->mbe && n->mbe->logical_space &&
         !need_lock &&
         (!n->dsa_min_copy || data_size >= n->dsa_min_copy)) {
         int pidx = (req->sq->sqid - 1) % n->nr_pollers + 1;
@@ -5087,6 +5146,31 @@ static uint16_t nvme_compare(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
     if (ns->mdata && (cmd->psdt == NVME_PSDT_SGL_MPTR_SGL ||
                       (le64_to_cpu(rw->mptr) & 0x3))) {
         return NVME_INVALID_FIELD | NVME_DNR;
+    }
+    if (!n->mbe || !n->mbe->logical_space) {
+        if (n->mbe && n->mbe->mode == FEMU_STORE_METAONLY) {
+            return NVME_INVALID_OPCODE | NVME_DNR;
+        }
+        if (n->mbe && n->mbe->mode == FEMU_STORE_SPARSE_FILE) {
+            g_autofree uint8_t *host = g_malloc(data_size);
+            g_autofree uint8_t *dev = g_malloc(data_size);
+            uint16_t status;
+
+            if (femu_lba_bad(ns, slba, elba, &bad)) {
+                return nvme_read_fail(n, req, cmd, ns, bad);
+            }
+            status = dma_write_cmd_exact(n, cmd, host, data_size);
+            if (status) {
+                return status;
+            }
+            if (backend_rw_raw(n->mbe, offset, dev, data_size, NULL, 0,
+                               false, true)) {
+                return NVME_INTERNAL_DEV_ERROR | NVME_DNR;
+            }
+            return memcmp(dev, host, data_size) ?
+                   NVME_CMP_FAILURE | NVME_DNR : NVME_SUCCESS;
+        }
+        return NVME_INTERNAL_DEV_ERROR | NVME_DNR;
     }
     if (n->power_loss) {
         g_autofree uint8_t *host = g_malloc(data_size);

@@ -99,6 +99,16 @@ static const FemuPropDesc femu_ctrl_descs[] = {
       "default); off maps the internal backing store demand-paged with "
       "MAP_NORESERVE without mlock and reclaims full deallocated host pages "
       "via MADV_DONTNEED; not with memdev or cxl_ssd" },
+    { "backend_mode",
+      "Logical payload store backend: dram (default, internal DRAM or "
+      "memdev), sparse-file (host sparse file via pread/pwrite and "
+      "fallocate hole punch on DSM Deallocate; requires backend_file), or "
+      "metaonly (zero payload RAM for high-capacity FTL/NAND timing "
+      "emulation; reads return zero bytes)" },
+    { "backend_file",
+      "Host file path backing the logical byte store when "
+      "backend_mode=sparse-file; created and sized to devsz_mb at realize; "
+      "refused for other backend_mode values" },
     { "mem_limit",
       "Startup memory limit in bytes (QEMU size syntax): realize refuses "
       "the device before an allocation that passes it; counts the retained "
@@ -273,6 +283,14 @@ static const FemuPropDesc femu_ctrl_descs[] = {
       "single-threaded). Above 1 partitions static multi-namespace bbssd "
       "domains across persistent worker threads while keeping ring ownership "
       "in the coordinator" },
+    { "ftl_shards",
+      "Number of parallel stripe-interleaved FTL shards for a single bbssd "
+      "namespace (power of two from 1 to 16; default 1 is unsharded). Above "
+      "1 partitions channels or LUNs and LBA stripes across independent FTL "
+      "worker threads with lock-free single-shard hot-path routing" },
+    { "ftl_shard_stripe_kb",
+      "Stripe granularity in KiB across FTL shards when ftl_shards > 1 "
+      "(power of two from 4 to 4096, multiple of NAND page size; default 64)" },
     { "ftl_inline",
       "With ftl_workers above 1, a poller runs the FTL step of a read "
       "itself when no worker holds its namespace (default off). Helps "

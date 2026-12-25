@@ -69,7 +69,8 @@ DEVICES = [
                 "kind": "static",
                 "props": [
                     "femu_mode", "mode", "devsz_mb", "memdev",
-                    "backend_reserve", "mem_limit",
+                    "backend_reserve", "backend_mode", "backend_file",
+                    "mem_limit",
                     "namespaces",
                     "namespace_sizes",
                     "namespace_modes", "namespace_phls", "op_pcent", "subsys",
@@ -88,7 +89,8 @@ DEVICES = [
                 "props": [
                     "queues", "entries", "max_sqes", "max_cqes", "stride",
                     "adaptive_batch", "idle_backoff", "poll_mode",
-                    "ftl_workers", "ftl_inline",
+                    "ftl_workers", "ftl_shards", "ftl_shard_stripe_kb",
+                    "ftl_inline",
                     "numa_local_memory", "io_numa_node",
                     "multipoller_enabled", "poller_ratio",
                     "hiops_inline", "hiops_rawmap", "hiops_dsa",

@@ -76,7 +76,7 @@ bool femu_sanns_busy(FemuCtrl *n)
 /* the Crypto Erase stand-in: everything of @ns reads as never written */
 static void femu_sanns_erase(FemuCtrl *n, NvmeNamespace *ns)
 {
-    if (n->mbe && n->mbe->logical_space) {
+    if (backend_has_payload(n->mbe)) {
         backend_lock_zero_range(n->mbe, ns->backend_offset, ns->extent_size);
         backend_zero_range(n->mbe, ns->backend_offset, ns->extent_size, true);
         backend_unlock_range(n->mbe, ns->backend_offset, ns->extent_size);

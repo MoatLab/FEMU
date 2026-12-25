@@ -1,4 +1,7 @@
 #include <sys/syscall.h>
+#ifdef CONFIG_LINUX
+#include <linux/falloc.h>
+#endif
 #include "../dma.h"
 #include "qapi/error.h"
 #include "system/hostmem.h"
@@ -171,6 +174,7 @@ int init_dram_backend(SsdDramBackend **mbe, int64_t nbytes, int node,
 {
     SsdDramBackend *b = g_malloc0(sizeof(SsdDramBackend));
 
+    b->fd = -1;
     b->size = nbytes;
     b->trim_granule = qemu_real_host_page_size();
     if (!reserve || node >= 0) {
@@ -316,6 +320,7 @@ int init_dram_backend_memdev(SsdDramBackend **mbe,
     named_file = qemu_ram_is_named_file(rb);
 
     b = g_malloc0(sizeof(*b));
+    b->fd = -1;
     b->logical_space = memory_region_get_ram_ptr(mr);
     b->size = nbytes;
     b->mode = shared ? FEMU_STORE_HOST_SYNC : FEMU_STORE_MEMDEV_RAM;
@@ -347,6 +352,7 @@ int init_dram_backend_migratable(SsdDramBackend **mbe, Object *owner,
     SsdDramBackend *b = g_malloc0(sizeof(*b));
     MemoryRegion *mr = g_new0(MemoryRegion, 1);
 
+    b->fd = -1;
     *mbe = NULL;
     if (!memory_region_init_ram(mr, owner, "femu.backend",
                                 (uint64_t)nbytes, errp)) {
@@ -371,6 +377,57 @@ int init_dram_backend_migratable(SsdDramBackend **mbe, Object *owner,
         g_free(b);
         return -1;
     }
+    backend_init_range_locks(b);
+    *mbe = b;
+    return 0;
+}
+
+int init_dram_backend_sparse_file(SsdDramBackend **mbe, const char *path,
+                                  int64_t nbytes, Error **errp)
+{
+    SsdDramBackend *b;
+    int fd;
+
+    *mbe = NULL;
+    if (!path || !*path) {
+        error_setg(errp, "femu: backend_mode=sparse-file requires backend_file");
+        return -1;
+    }
+    fd = open(path, O_RDWR | O_CREAT, 0644);
+    if (fd < 0) {
+        error_setg_errno(errp, errno, "femu: cannot open backend_file '%s'",
+                         path);
+        return -1;
+    }
+    if (ftruncate(fd, (off_t)nbytes) < 0) {
+        error_setg_errno(errp, errno, "femu: cannot size backend_file '%s' "
+                         "to %" PRId64 " bytes", path, nbytes);
+        close(fd);
+        return -1;
+    }
+    b = g_malloc0(sizeof(*b));
+    b->fd = fd;
+    b->fd_owned = true;
+    b->size = nbytes;
+    b->mode = FEMU_STORE_SPARSE_FILE;
+    b->trim_granule = qemu_real_host_page_size();
+    b->zero_trim_ok = true;
+    backend_init_range_locks(b);
+    *mbe = b;
+    return 0;
+}
+
+int init_dram_backend_metaonly(SsdDramBackend **mbe, int64_t nbytes,
+                               Error **errp)
+{
+    SsdDramBackend *b = g_malloc0(sizeof(*b));
+
+    (void)errp;
+    b->fd = -1;
+    b->size = nbytes;
+    b->mode = FEMU_STORE_METAONLY;
+    b->trim_granule = qemu_real_host_page_size();
+    b->zero_trim_ok = true;
     backend_init_range_locks(b);
     *mbe = b;
     return 0;
@@ -426,6 +483,11 @@ void free_dram_backend(SsdDramBackend *b)
         } else {
             g_free(b->logical_space);
         }
+    }
+    if (b->fd_owned && b->fd >= 0) {
+        close(b->fd);
+        b->fd = -1;
+        b->fd_owned = false;
     }
     backend_free_range_locks(b);
     if (b->populated) {
@@ -569,16 +631,78 @@ static void backend_clear_populated_aligned(SsdDramBackend *b, uint64_t p0,
     }
 }
 
+static int backend_file_rw(int fd, uint64_t off, uint8_t *buf, uint64_t len,
+                           bool is_write)
+{
+    uint64_t done = 0;
+
+    while (done < len) {
+        ssize_t n;
+
+        if (is_write) {
+            n = pwrite(fd, buf + done, (size_t)(len - done),
+                       (off_t)(off + done));
+        } else {
+            n = pread(fd, buf + done, (size_t)(len - done),
+                      (off_t)(off + done));
+        }
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -errno;
+        }
+        if (n == 0) {
+            if (!is_write) {
+                memset(buf + done, 0, (size_t)(len - done));
+                return 0;
+            }
+            return -EIO;
+        }
+        done += (uint64_t)n;
+    }
+    return 0;
+}
+
 void backend_zero_range(SsdDramBackend *b, uint64_t off, uint64_t len,
                         bool trim_discard)
 {
     uint64_t end;
     uint8_t *base;
 
-    if (!b || !b->logical_space || !len || off >= (uint64_t)b->size) {
+    if (!b || !len || off >= (uint64_t)b->size) {
         return;
     }
     len = MIN(len, (uint64_t)b->size - off);
+    if (b->mode == FEMU_STORE_METAONLY) {
+        return;
+    }
+    if (b->mode == FEMU_STORE_SPARSE_FILE && b->fd >= 0) {
+#if defined(CONFIG_LINUX) && defined(FALLOC_FL_PUNCH_HOLE)
+        if (trim_discard &&
+            fallocate(b->fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+                      (off_t)off, (off_t)len) == 0) {
+            return;
+        }
+#endif
+        {
+            uint8_t zeros[4096] = { 0 };
+            uint64_t cur = 0;
+
+            while (cur < len) {
+                uint64_t chunk = MIN((uint64_t)sizeof(zeros), len - cur);
+
+                if (backend_file_rw(b->fd, off + cur, zeros, chunk, true)) {
+                    break;
+                }
+                cur += chunk;
+            }
+        }
+        return;
+    }
+    if (!b->logical_space) {
+        return;
+    }
     end = off + len;
     base = (uint8_t *)b->logical_space;
 
@@ -620,8 +744,14 @@ void backend_sync_range(SsdDramBackend *b, uint64_t off, uint64_t len)
 {
     MemoryRegion *mr;
 
-    if (!b || !b->hostmem || b->mode != FEMU_STORE_HOST_SYNC ||
-        !len || off >= (uint64_t)b->size) {
+    if (!b || !len || off >= (uint64_t)b->size) {
+        return;
+    }
+    if (b->mode == FEMU_STORE_SPARSE_FILE && b->fd >= 0) {
+        (void)fdatasync(b->fd);
+        return;
+    }
+    if (!b->hostmem || b->mode != FEMU_STORE_HOST_SYNC) {
         return;
     }
     mr = host_memory_backend_get_memory(b->hostmem);
@@ -754,6 +884,33 @@ int backend_rw_raw(SsdDramBackend *b, uint64_t off, uint8_t *h0, uint64_t len0,
     if (!backend_covers(b, off, total)) {
         return -ERANGE;
     }
+    if (unlikely(!base)) {
+        if (b->mode == FEMU_STORE_METAONLY) {
+            if (!is_write) {
+                memset(h0, 0, len0);
+                if (rem) {
+                    memset(h1, 0, rem);
+                }
+            }
+            return 0;
+        }
+        if (b->mode == FEMU_STORE_SPARSE_FILE && b->fd >= 0) {
+            int rc;
+
+            if (need_lock) {
+                lock_range(b, off, total);
+            }
+            rc = backend_file_rw(b->fd, off, h0, len0, is_write);
+            if (!rc && rem) {
+                rc = backend_file_rw(b->fd, off + len0, h1, rem, is_write);
+            }
+            if (need_lock) {
+                unlock_range(b, off, total);
+            }
+            return rc;
+        }
+        return -EIO;
+    }
     if (need_lock) {
         lock_range(b, off, total);
     }
@@ -797,7 +954,40 @@ int backend_rw(FemuCtrl *n, NvmeRequest *req, FemuBlockMap *map, uint64_t off)
     ret = femu_dma_map_blocks(n, sg, !req->is_write, &list);
     if (!ret || (!req->is_write && list.nr)) {
         lock_range(b, off, sg->size);
-        if (req->is_write) {
+        if (unlikely(!base)) {
+            if (b->mode == FEMU_STORE_METAONLY) {
+                if (req->is_write) {
+                    nvme_mark_written(req->ns, req->slba, req->nlb);
+                } else {
+                    femu_dma_store_blocks(n, list.v, list.nr, NULL, 0);
+                }
+            } else if (b->mode == FEMU_STORE_SPARSE_FILE && b->fd >= 0) {
+                uint64_t cur_off = off;
+
+                for (size_t si = 0; si < list.nr; si++) {
+                    const FemuDmaSpan *s = &list.v[si];
+                    uint8_t *ptr = s->mr ?
+                        qemu_map_ram_ptr(s->mr->ram_block, s->xlat) :
+                        (uint8_t *)n->cmbuf + s->xlat;
+                    int frc = backend_file_rw(b->fd, cur_off, ptr, s->len,
+                                              req->is_write);
+
+                    if (frc) {
+                        ret = frc;
+                        break;
+                    }
+                    if (!req->is_write && s->mr) {
+                        memory_region_set_dirty(s->mr, s->xlat, s->len);
+                    }
+                    cur_off += s->len;
+                }
+                if (!ret && req->is_write) {
+                    nvme_mark_written(req->ns, req->slba, req->nlb);
+                }
+            } else {
+                ret = -EIO;
+            }
+        } else if (req->is_write) {
             const FemuDmaSpan *next = list.v;
             bool hold = qatomic_read(&n->test_copy_hold);
 

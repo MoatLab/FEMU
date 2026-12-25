@@ -135,6 +135,16 @@ static inline uint64_t ssd_lba_byte_offset(struct ssd *ssd, NvmeRequest *req,
     return ssd_ns_byte_base(ssd, req->ns) + (slba << lbads);
 }
 
+static inline uint64_t ssd_shard_local_lpn(const struct ssd *ssd,
+                                           uint64_t g_lpn)
+{
+    uint64_t mask = (uint64_t)ssd->shard_stripe_pgs - 1ULL;
+    uint64_t stripe = g_lpn >> ssd->shard_stripe_pg_shift;
+    uint64_t local_stripe = stripe >> ssd->shard_shift;
+
+    return (local_stripe << ssd->shard_stripe_pg_shift) | (g_lpn & mask);
+}
+
 static inline void ssd_lpn_range(struct ssd *ssd, NvmeRequest *req,
                                  uint64_t slba, uint64_t nlb,
                                  uint64_t *start_lpn, uint64_t *end_lpn)
@@ -143,19 +153,25 @@ static inline void ssd_lpn_range(struct ssd *ssd, NvmeRequest *req,
     uint64_t off = ssd_lba_byte_offset(ssd, req, slba);
     uint64_t last = off + (nlb << lbads) - 1;
     uint8_t sh = ssd->sp.pg_shift;
+    uint64_t s;
+    uint64_t e;
 
     if (likely(sh)) {
-        *start_lpn = off >> sh;
-        *end_lpn = last >> sh;
-        return;
-    }
-    {
+        s = off >> sh;
+        e = last >> sh;
+    } else {
         uint64_t pg = ssd->sp.pg_bytes ? ssd->sp.pg_bytes :
                       (uint64_t)ssd->sp.secsz * ssd->sp.secs_per_pg;
 
-        *start_lpn = off / pg;
-        *end_lpn = last / pg;
+        s = off / pg;
+        e = last / pg;
     }
+    if (unlikely(ssd->nr_shards > 1)) {
+        s = ssd_shard_local_lpn(ssd, s);
+        e = ssd_shard_local_lpn(ssd, e);
+    }
+    *start_lpn = s;
+    *end_lpn = e;
 }
 
 static inline bool ssd_lpn_range_full(struct ssd *ssd, NvmeRequest *req,
@@ -170,12 +186,20 @@ static inline bool ssd_lpn_range_full(struct ssd *ssd, NvmeRequest *req,
     uint64_t first = sh ? ((off + pg - 1) >> sh) : DIV_ROUND_UP(off, pg);
     uint64_t past = sh ? ((off + (nlb << lbads)) >> sh) :
                     ((off + (nlb << lbads)) / pg);
+    uint64_t s;
+    uint64_t e;
 
     if (past <= first) {
         return false;
     }
-    *start_lpn = first;
-    *end_lpn = past - 1;
+    s = first;
+    e = past - 1;
+    if (unlikely(ssd->nr_shards > 1)) {
+        s = ssd_shard_local_lpn(ssd, s);
+        e = ssd_shard_local_lpn(ssd, e);
+    }
+    *start_lpn = s;
+    *end_lpn = e;
     return true;
 }
 

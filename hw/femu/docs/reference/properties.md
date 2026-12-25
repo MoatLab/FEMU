@@ -22,7 +22,7 @@ Devices:
 
 ## `femu`: NVMe controller
 
-`-device femu` has 457 properties of its own and 6 QOM properties listed in [runtime-properties.md](runtime-properties.md).
+`-device femu` has 461 properties of its own and 6 QOM properties listed in [runtime-properties.md](runtime-properties.md).
 
 ### Mode, capacity and namespaces
 
@@ -33,6 +33,8 @@ Devices:
 | `devsz_mb` | `uint32` | `1024` | Size of the host memory backend in MiB, split across namespaces unless namespace_sizes is set; bbssd with op_pcent sizes from the NAND geometry instead |
 | `memdev` | `link<memory-backend>` | unset | Optional QEMU HostMemoryBackend (memory-backend-ram, memory-backend-memfd or memory-backend-file) supplying the logical byte store of at least devsz_mb MiB (or NAND capacity with op_pcent); shared backends (share=on) are refused with power_loss, durable_at_done or persist_file; not with backend_reserve=off, numa_local_memory, cxl_ssd or pure KV namespaces; unset (default) allocates an internal DRAM backend |
 | `backend_reserve` | `bool` | `on` | Reserve and pin the internal DRAM backing store at realize (on, default); off maps the internal backing store demand-paged with MAP_NORESERVE without mlock and reclaims full deallocated host pages via MADV_DONTNEED; not with memdev or cxl_ssd |
+| `backend_mode` | `str` | unset | Logical payload store backend: dram (default, internal DRAM or memdev), sparse-file (host sparse file via pread/pwrite and fallocate hole punch on DSM Deallocate; requires backend_file), or metaonly (zero payload RAM for high-capacity FTL/NAND timing emulation; reads return zero bytes) |
+| `backend_file` | `str` | unset | Host file path backing the logical byte store when backend_mode=sparse-file; created and sized to devsz_mb at realize; refused for other backend_mode values |
 | `mem_limit` | `size` | `0` | Startup memory limit in bytes (QEMU size syntax): realize refuses the device before an allocation that passes it; counts the retained bytes query-femu-memory reports, not memory that I/O adds later; a lazy FTL table counts in full, which is what is resident under -overcommit mem-lock=on; not with ZNS, ocssd or cxl_ssd; 0 (default) sets no limit |
 | `namespaces` | `uint32` | `1` | Number of namespaces created at boot, 1 to 256; OCSSD supports only 1, and FDP more than 1 only when all are bbssd or all nossd |
 | `namespace_sizes` | `str` | unset | Comma-separated size in bytes of each namespace (QEMU size syntax such as 4G,2G), one non-empty entry per namespace, summing to at most the backend; unset splits the backend evenly |
@@ -68,6 +70,8 @@ Devices:
 | `idle_backoff` | `bool` | `off` | After 256 idle sweeps request progressively longer sleeps up to 32 us. Host scheduling can add further wakeup latency |
 | `poll_mode` | `str` | unset | Dataplane polling mode: busy (default) spins unconditionally; adaptive parks idle pollers and the FTL thread on a monotonic futex/event wait with SQ/CQ EventIdx echo and deadline-aware wakeups; not with events_file, idle_backoff or x-replay-clock |
 | `ftl_workers` | `uint32` | `1` | Number of parallel FTL domain workers (1 to 16; default 1 is single-threaded). Above 1 partitions static multi-namespace bbssd domains across persistent worker threads while keeping ring ownership in the coordinator |
+| `ftl_shards` | `uint32` | `1` | Number of parallel stripe-interleaved FTL shards for a single bbssd namespace (power of two from 1 to 16; default 1 is unsharded). Above 1 partitions channels or LUNs and LBA stripes across independent FTL worker threads with lock-free single-shard hot-path routing |
+| `ftl_shard_stripe_kb` | `uint32` | `64` | Stripe granularity in KiB across FTL shards when ftl_shards > 1 (power of two from 4 to 4096, multiple of NAND page size; default 64) |
 | `ftl_inline` | `bool` | `off` | With ftl_workers above 1, a poller runs the FTL step of a read itself when no worker holds its namespace (default off). Helps read-only loads; mixed loads contend with the workers for the namespace and can run slower |
 | `numa_local_memory` | `bool` | `off` | Bind the private backend and large anonymous FTL tables to io_numa_node before first touch. Requires a host NUMA node |
 | `io_numa_node` | `int32` | `-1` | Host NUMA node for FTL and poller threads. -1 keeps inherited CPU affinity. Otherwise assign workers round robin across allowed CPUs on that node, starting with the FTL thread when present |

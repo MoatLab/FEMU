@@ -1248,6 +1248,14 @@ static FemuProvenance *femu_query_provenance(FemuCtrl *n)
                   n->precon_pattern : "rand",
                   n->precon_hot_pct, n->precon_hot_write_pct,
                   n->precon_seed);
+    if (n->ftl_shards > 1) {
+        femu_prov_add(phys, "ftl_shards=%u:%u", n->ftl_shards,
+                      n->ftl_shard_stripe_kb);
+    }
+    if (n->backend_mode && *n->backend_mode &&
+        strcmp(n->backend_mode, "dram")) {
+        femu_prov_add(phys, "backend_mode=%s", n->backend_mode);
+    }
     if (n->policy_plugin_inst) {
         femu_prov_add(phys, "plugin=%s:%s:%s",
                       femu_plugin_name(n->policy_plugin_inst),

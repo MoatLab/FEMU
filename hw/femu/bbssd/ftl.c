@@ -1773,9 +1773,9 @@ void bbssd_fs_fail(NvmeNamespace *ns, NvmeRequest *req, bool read,
     ssd_media_error(ns->ctrl, ssd, ns, req, slba);
 }
 
-uint64_t bb_ftl_process_req(FemuCtrl *n, NvmeNamespace *ns, NvmeRequest *req)
+static uint64_t bb_ftl_process_req_ssd(FemuCtrl *n, NvmeNamespace *ns,
+                                       struct ssd *ssd, NvmeRequest *req)
 {
-    struct ssd *ssd = ns->ssd;
     uint64_t lat = 0;
     uint16_t status0;
 
@@ -2107,6 +2107,117 @@ uint64_t bb_ftl_process_req(FemuCtrl *n, NvmeNamespace *ns, NvmeRequest *req)
         qemu_mutex_unlock(&n->streams_lock);
     }
     return lat;
+}
+
+uint64_t bb_ftl_process_req(FemuCtrl *n, NvmeNamespace *ns, NvmeRequest *req)
+{
+    if (unlikely(ns && ns->nr_ssd_shards > 1)) {
+        uint32_t S = ns->nr_ssd_shards;
+        uint64_t maxlat = 0;
+
+        if (!req->ftl_multi_shard) {
+            uint16_t sid = req->ftl_shard < S ? req->ftl_shard : 0;
+
+            return bb_ftl_process_req_ssd(n, ns, ns->ssd_shards[sid], req);
+        }
+        if (req->cmd.opcode == NVME_CMD_FLUSH) {
+            for (uint32_t s = 0; s < S; s++) {
+                uint64_t l = bb_ftl_process_req_ssd(n, ns, ns->ssd_shards[s],
+                                                    req);
+
+                if (l > maxlat) {
+                    maxlat = l;
+                }
+            }
+            return maxlat;
+        }
+        if (req->cmd.opcode == NVME_CMD_DSM && req->dsm_ranges &&
+            req->dsm_nr_ranges > 0) {
+            NvmeDsmRange *orig_ranges = req->dsm_ranges;
+            uint32_t orig_nr = req->dsm_nr_ranges;
+            uint32_t orig_attr = req->dsm_attributes;
+            uint8_t lbads = ns->lbaf.lbads;
+            uint64_t stripe_lbas = (1ULL << ns->shard_stripe_shift) >> lbads;
+
+            for (uint32_t r = 0; r < orig_nr; r++) {
+                uint64_t cur = le64_to_cpu(orig_ranges[r].slba);
+                uint64_t rem = le32_to_cpu(orig_ranges[r].nlb);
+
+                while (rem > 0) {
+                    uint64_t st = cur / stripe_lbas;
+                    uint64_t st_end = (st + 1ULL) * stripe_lbas;
+                    uint64_t chunk = MIN(rem, st_end - cur);
+                    NvmeDsmRange *sub = g_new(NvmeDsmRange, 1);
+                    uint32_t sid = (uint32_t)(st & (S - 1U));
+                    uint64_t l;
+
+                    sub->cattr = orig_ranges[r].cattr;
+                    sub->nlb = cpu_to_le32((uint32_t)chunk);
+                    sub->slba = cpu_to_le64(cur);
+                    req->dsm_ranges = sub;
+                    req->dsm_nr_ranges = 1;
+                    req->dsm_attributes = orig_attr;
+                    l = bb_ftl_process_req_ssd(n, ns, ns->ssd_shards[sid],
+                                               req);
+                    if (req->dsm_ranges == sub) {
+                        nvme_req_release_dsm(req);
+                    }
+                    if (l > maxlat) {
+                        maxlat = l;
+                    }
+                    cur += chunk;
+                    rem -= chunk;
+                }
+            }
+            g_free(orig_ranges);
+            req->dsm_ranges = NULL;
+            req->dsm_nr_ranges = 0;
+            req->dsm_attributes = 0;
+            return maxlat;
+        }
+        if (req->nlb > 0) {
+            uint64_t orig_slba = req->slba;
+            uint32_t orig_nlb = req->nlb;
+            bool is_wz = (req->cmd.opcode == NVME_CMD_WRITE_ZEROES);
+            NvmeRwCmd *rw = (NvmeRwCmd *)&req->cmd;
+            uint64_t orig_rw_slba = rw->slba;
+            uint16_t orig_rw_nlb = rw->nlb;
+            uint8_t lbads = ns->lbaf.lbads;
+            uint64_t stripe_lbas = (1ULL << ns->shard_stripe_shift) >> lbads;
+            uint64_t cur = orig_slba;
+            uint64_t rem = orig_nlb;
+
+            while (rem > 0) {
+                uint64_t st = cur / stripe_lbas;
+                uint64_t st_end = (st + 1ULL) * stripe_lbas;
+                uint64_t chunk = MIN(rem, st_end - cur);
+                uint32_t sid = (uint32_t)(st & (S - 1U));
+                uint64_t l;
+
+                req->slba = cur;
+                req->nlb = (uint32_t)chunk;
+                if (is_wz) {
+                    rw->slba = cpu_to_le64(cur);
+                    rw->nlb = cpu_to_le16((uint16_t)(chunk - 1));
+                }
+                l = bb_ftl_process_req_ssd(n, ns, ns->ssd_shards[sid], req);
+                if (l > maxlat) {
+                    maxlat = l;
+                }
+                cur += chunk;
+                rem -= chunk;
+            }
+            req->slba = orig_slba;
+            req->nlb = orig_nlb;
+            if (is_wz) {
+                rw->slba = orig_rw_slba;
+                rw->nlb = orig_rw_nlb;
+            }
+            return maxlat;
+        }
+        return bb_ftl_process_req_ssd(n, ns, ns->ssd_shards[0], req);
+    }
+    return bb_ftl_process_req_ssd(n, ns, ns->ssd, req);
 }
 
 /*

@@ -2156,6 +2156,8 @@ typedef struct NvmeRequest {
     uint16_t                is_write;
     uint16_t                ctrl;
     uint16_t                poller_idx; /* poller that submitted this request */
+    uint16_t                ftl_shard;  /* owning shard when ftl_shards > 1 */
+    bool                    ftl_multi_shard; /* spans stripes or flush/dsm */
     uint8_t                 cmd_opcode;
     /* a Write Zeroes that only deallocates programs no data */
     bool                    wz_deac;
@@ -2687,6 +2689,11 @@ typedef struct NvmeNamespace {
     uint8_t         csi;
     FemuExtCtrlOps  ext_ops;
     struct ssd      *ssd; /* bbssd FTL for this namespace */
+    struct ssd     **ssd_shards; /* sharded FTL instances (ftl_shards > 1) */
+    uint32_t         nr_ssd_shards;
+    uint32_t         shard_stripe_pgs;
+    uint8_t          shard_stripe_shift;
+    uint8_t          shard_shift;
     bool            ssd_borrowed; /* @ssd belongs to a linked CXL medium */
     /* @ssd belongs to the first namespace: FDP namespaces share one FTL */
     bool            ssd_shared;
@@ -3278,6 +3285,10 @@ typedef struct FemuCtrl {
     /* Phase 5A: multi-domain parallel FTL workers (1 = default bit-exact). */
     uint32_t        ftl_workers;
     uint32_t        n_ftl_workers;
+    uint32_t        ftl_shards;
+    uint32_t        ftl_shard_stripe_kb;
+    char            *backend_mode;
+    char            *backend_file;
     struct rte_ring **to_ftl_w;
     FemuSweep       *ftl_w_in_sweep;
     struct FemuPollSleep *ftl_w_sleep;

@@ -40085,3 +40085,275 @@ void femu_test_policy_plugin_live(void *obj, void *data,
     g_free(dev0);
     qtest_pc_shutdown(qs);
 }
+
+void femu_test_bbssd_ftl_shards(void *obj, void *data,
+                                QGuestAllocator *alloc)
+{
+    QOSState *qs;
+    QTestState *qts;
+    QPCIDevice *dev;
+    FemuCtrlState c = { 0 };
+    uint64_t wbuf;
+    uint64_t rbuf;
+    uint64_t list;
+    QDict *rsp;
+    uint64_t mapped = 0;
+    uint64_t lost = 1;
+    uint64_t orphans = 1;
+
+    qs = qtest_pc_boot(
+        "-M q35 -device femu,id=sh0,addr=4,femu_mode=1,devsz_mb=4,"
+        "secsz=512,secs_per_pg=8,pgs_per_blk=16,blks_per_pl=24,"
+        "pls_per_lun=1,luns_per_ch=2,nchs=4,gc_thres_pcent=70,"
+        "gc_thres_pcent_high=85,ftl_shards=4,ftl_shard_stripe_kb=16,"
+        "queues=4,multipoller_enabled=1,poller_ratio=1,"
+        "pg_rd_lat=500,pg_wr_lat=1000,blk_er_lat=2000");
+    qts = qs->qts;
+
+    /* Invalid ftl_shards / stripe configurations must fail realize cleanly. */
+    rsp = qtest_qmp(qts, "{'execute':'device_add','arguments':{"
+                    "'driver':'femu','id':'badsh1','addr':'8','devsz_mb':4,"
+                    "'femu_mode':1,'ftl_shards':3}}");
+    g_assert_true(qdict_haskey(rsp, "error"));
+    qobject_unref(rsp);
+
+    rsp = qtest_qmp(qts, "{'execute':'device_add','arguments':{"
+                    "'driver':'femu','id':'badsh2','addr':'8','devsz_mb':4,"
+                    "'femu_mode':1,'nchs':2,'luns_per_ch':2,'ftl_shards':4}}");
+    g_assert_true(qdict_haskey(rsp, "error"));
+    qobject_unref(rsp);
+
+    dev = qpci_device_find(qs->pcibus, QPCI_DEVFN(4, 0));
+    g_assert_nonnull(dev);
+    femu_enable(&c, dev, &qs->alloc);
+    femu_create_io_queues(&c);
+
+    wbuf = guest_alloc(&qs->alloc, 16 * 4096);
+    rbuf = guest_alloc(&qs->alloc, 16 * 4096);
+    list = guest_alloc(&qs->alloc, 4096);
+
+    /* Single-shard 4 KiB writes across all 4 stripes. */
+    for (int iter = 0; iter < 600; iter++) {
+        uint64_t pg = ((uint64_t)iter * 5ULL) % 512ULL;
+        uint8_t pat = (uint8_t)(0x20 + (pg & 0x7f));
+
+        qtest_memset(qts, wbuf, pat, 4096);
+        g_assert_cmphex(FEMU_SC(femu_rw(&c, NVME_CMD_WRITE, pg * 8ULL, wbuf)),
+                        ==, NVME_SUCCESS);
+    }
+
+    /* Multi-shard 64 KiB write spanning all 4 shards simultaneously. */
+    {
+        NvmeRwCmd rw;
+        uint16_t got = 0;
+
+        for (int p = 0; p < 16; p++) {
+            qtest_memset(qts, wbuf + (uint64_t)p * 4096ULL,
+                         (uint8_t)(0x80 + p), 4096);
+            if (p > 0) {
+                qtest_writeq(qts, list + (uint64_t)(p - 1) * 8ULL,
+                             wbuf + (uint64_t)p * 4096ULL);
+            }
+        }
+        memset(&rw, 0, sizeof(rw));
+        rw.opcode = NVME_CMD_WRITE;
+        rw.nsid = cpu_to_le32(1);
+        rw.dptr.prp1 = cpu_to_le64(wbuf);
+        rw.dptr.prp2 = cpu_to_le64(list);
+        rw.slba = 0;
+        rw.nlb = cpu_to_le16(16 * 8 - 1);
+        femu_submit(&c, &c.io, (NvmeCmd *)&rw);
+        g_assert_cmphex(FEMU_SC(femu_complete(&c, &c.io, &got, NULL)), ==,
+                        NVME_SUCCESS);
+        g_assert_cmphex(FEMU_SC(femu_rw(&c, NVME_CMD_FLUSH, 0, wbuf)), ==,
+                        NVME_SUCCESS);
+
+        /* Multi-shard 64 KiB read verifying exact byte integrity across shards. */
+        qtest_memset(qts, rbuf, 0, 16 * 4096);
+        for (int p = 1; p < 16; p++) {
+            qtest_writeq(qts, list + (uint64_t)(p - 1) * 8ULL,
+                         rbuf + (uint64_t)p * 4096ULL);
+        }
+        rw.opcode = NVME_CMD_READ;
+        rw.dptr.prp1 = cpu_to_le64(rbuf);
+        femu_submit(&c, &c.io, (NvmeCmd *)&rw);
+        g_assert_cmphex(FEMU_SC(femu_complete(&c, &c.io, &got, NULL)), ==,
+                        NVME_SUCCESS);
+        for (int p = 0; p < 16; p++) {
+            g_assert_cmpuint(qtest_readb(qts, rbuf + (uint64_t)p * 4096ULL),
+                             ==, (uint8_t)(0x80 + p));
+        }
+    }
+
+    /* Multi-shard DSM Deallocate covering 2 stripes (8 pages = 64 LBAs). */
+    {
+        NvmeDsmRange rng = {
+            .cattr = 0,
+            .nlb = cpu_to_le32(64),
+            .slba = cpu_to_le64(0),
+        };
+        NvmeDsmCmd dsm;
+        uint16_t cid = 0;
+
+        qtest_memwrite(qts, list, &rng, sizeof(rng));
+        memset(&dsm, 0, sizeof(dsm));
+        dsm.opcode = NVME_CMD_DSM;
+        dsm.nsid = cpu_to_le32(1);
+        dsm.dptr.prp1 = cpu_to_le64(list);
+        dsm.nr = 0;
+        dsm.attributes = cpu_to_le32(NVME_DSMGMT_AD);
+        femu_submit(&c, &c.io, (NvmeCmd *)&dsm);
+        g_assert_cmphex(FEMU_SC(femu_complete(&c, &c.io, &cid, NULL)), ==,
+                        NVME_SUCCESS);
+    }
+
+    rsp = qtest_qmp(qts, "{'execute':'qom-get','arguments':{"
+                    "'path':'/machine/peripheral/sh0',"
+                    "'property':'x-ftl-check'}}");
+    g_assert_true(qdict_haskey(rsp, "return"));
+    g_assert_cmpint(sscanf(qdict_get_str(rsp, "return"),
+                           "%" SCNu64 " %" SCNu64 " %" SCNu64,
+                           &mapped, &lost, &orphans), ==, 3);
+    g_assert_cmpuint(mapped, >, 0);
+    g_assert_cmpuint(lost, ==, 0);
+    g_assert_cmpuint(orphans, ==, 0);
+    qobject_unref(rsp);
+
+    guest_free(&qs->alloc, list);
+    guest_free(&qs->alloc, rbuf);
+    guest_free(&qs->alloc, wbuf);
+    femu_queue_free(&c, &c.io);
+    femu_disable(&c);
+    g_free(dev);
+    qtest_pc_shutdown(qs);
+}
+
+void femu_test_backend_sparse_and_metaonly(void *obj, void *data,
+                                           QGuestAllocator *alloc)
+{
+    char tmpl[] = "/tmp/femu-sparse-XXXXXX";
+    int fd;
+    g_autofree char *cmdline = NULL;
+    QOSState *qs;
+    QTestState *qts;
+    QPCIDevice *dev_sp;
+    QPCIDevice *dev_mo;
+    FemuCtrlState csp = { 0 };
+    FemuCtrlState cmo = { 0 };
+    uint64_t wbuf;
+    uint64_t rbuf;
+    uint64_t list;
+    QDict *rsp;
+
+    fd = mkstemp(tmpl);
+    g_assert_cmpint(fd, >=, 0);
+    close(fd);
+
+    cmdline = g_strdup_printf(
+        "-M q35 "
+        "-device femu,id=sp0,addr=4,femu_mode=1,devsz_mb=8,"
+        "secsz=512,secs_per_pg=8,pgs_per_blk=16,blks_per_pl=40,"
+        "pls_per_lun=1,luns_per_ch=2,nchs=2,pg_rd_lat=500,pg_wr_lat=1000,"
+        "blk_er_lat=2000,backend_mode=sparse-file,backend_file=%s "
+        "-device femu,id=mo0,addr=5,femu_mode=1,devsz_mb=65536,"
+        "secsz=512,secs_per_pg=8,pgs_per_blk=4096,blks_per_pl=64,"
+        "pls_per_lun=2,luns_per_ch=8,nchs=8,sparse_maps=on,"
+        "pg_rd_lat=500,pg_wr_lat=1000,blk_er_lat=2000,backend_mode=metaonly",
+        tmpl);
+
+    qs = qtest_pc_boot("%s", cmdline);
+    qts = qs->qts;
+
+    /* Refusal checks for backend_mode / backend_file combinations. */
+    rsp = qtest_qmp(qts, "{'execute':'device_add','arguments':{"
+                    "'driver':'femu','id':'badbm1','addr':'8','devsz_mb':4,"
+                    "'femu_mode':1,'backend_mode':'sparse-file'}}");
+    g_assert_true(qdict_haskey(rsp, "error"));
+    qobject_unref(rsp);
+
+    rsp = qtest_qmp(qts, "{'execute':'device_add','arguments':{"
+                    "'driver':'femu','id':'badbm2','addr':'8','devsz_mb':4,"
+                    "'femu_mode':1,'backend_mode':'metaonly',"
+                    "'power_loss':true}}");
+    g_assert_true(qdict_haskey(rsp, "error"));
+    qobject_unref(rsp);
+
+    dev_sp = qpci_device_find(qs->pcibus, QPCI_DEVFN(4, 0));
+    dev_mo = qpci_device_find(qs->pcibus, QPCI_DEVFN(5, 0));
+    g_assert_nonnull(dev_sp);
+    g_assert_nonnull(dev_mo);
+    femu_enable(&csp, dev_sp, &qs->alloc);
+    femu_create_io_queues(&csp);
+    femu_enable(&cmo, dev_mo, &qs->alloc);
+    femu_create_io_queues(&cmo);
+
+    wbuf = guest_alloc(&qs->alloc, 4096);
+    rbuf = guest_alloc(&qs->alloc, 4096);
+    list = guest_alloc(&qs->alloc, 4096);
+
+    /* Sparse-file: write, verify readback + Compare + DSM hole punch. */
+    qtest_memset(qts, wbuf, 0x6d, 4096);
+    g_assert_cmphex(FEMU_SC(femu_rw(&csp, NVME_CMD_WRITE, 16, wbuf)), ==,
+                    NVME_SUCCESS);
+    qtest_memset(qts, rbuf, 0, 4096);
+    g_assert_cmphex(FEMU_SC(femu_rw(&csp, NVME_CMD_READ, 16, rbuf)), ==,
+                    NVME_SUCCESS);
+    g_assert_cmpuint(qtest_readb(qts, rbuf), ==, 0x6d);
+    g_assert_cmpuint(qtest_readb(qts, rbuf + 4095), ==, 0x6d);
+
+    g_assert_cmphex(FEMU_SC(femu_rw(&csp, NVME_CMD_COMPARE, 16, wbuf)), ==,
+                    NVME_SUCCESS);
+    qtest_writeb(qts, wbuf, 0x7e);
+    g_assert_cmphex(FEMU_SC(femu_rw(&csp, NVME_CMD_COMPARE, 16, wbuf)), ==,
+                    NVME_CMP_FAILURE);
+
+    {
+        NvmeDsmRange rng = {
+            .cattr = 0,
+            .nlb = cpu_to_le32(8),
+            .slba = cpu_to_le64(16),
+        };
+        NvmeDsmCmd dsm;
+        uint16_t cid = 0;
+
+        qtest_memwrite(qts, list, &rng, sizeof(rng));
+        memset(&dsm, 0, sizeof(dsm));
+        dsm.opcode = NVME_CMD_DSM;
+        dsm.nsid = cpu_to_le32(1);
+        dsm.dptr.prp1 = cpu_to_le64(list);
+        dsm.nr = 0;
+        dsm.attributes = cpu_to_le32(NVME_DSMGMT_AD);
+        femu_submit(&csp, &csp.io, (NvmeCmd *)&dsm);
+        g_assert_cmphex(FEMU_SC(femu_complete(&csp, &csp.io, &cid, NULL)), ==,
+                        NVME_SUCCESS);
+    }
+    qtest_memset(qts, rbuf, 0xff, 4096);
+    g_assert_cmphex(FEMU_SC(femu_rw(&csp, NVME_CMD_READ, 16, rbuf)), ==,
+                    NVME_SUCCESS);
+    g_assert_cmpuint(qtest_readb(qts, rbuf), ==, 0);
+
+    /* Metaonly 64 GiB device: writes map FTL with 0 payload RAM, reads zero. */
+    qtest_memset(qts, wbuf, 0xaa, 4096);
+    g_assert_cmphex(FEMU_SC(femu_rw(&cmo, NVME_CMD_WRITE, 0, wbuf)), ==,
+                    NVME_SUCCESS);
+    g_assert_cmphex(FEMU_SC(femu_rw(&cmo, NVME_CMD_WRITE, 1000000, wbuf)), ==,
+                    NVME_SUCCESS);
+    qtest_memset(qts, rbuf, 0x55, 4096);
+    g_assert_cmphex(FEMU_SC(femu_rw(&cmo, NVME_CMD_READ, 1000000, rbuf)), ==,
+                    NVME_SUCCESS);
+    g_assert_cmpuint(qtest_readb(qts, rbuf), ==, 0);
+    g_assert_cmphex(FEMU_SC(femu_rw(&cmo, NVME_CMD_COMPARE, 0, wbuf)), ==,
+                    NVME_INVALID_OPCODE);
+
+    guest_free(&qs->alloc, list);
+    guest_free(&qs->alloc, rbuf);
+    guest_free(&qs->alloc, wbuf);
+    femu_queue_free(&cmo, &cmo.io);
+    femu_disable(&cmo);
+    femu_queue_free(&csp, &csp.io);
+    femu_disable(&csp);
+    g_free(dev_mo);
+    g_free(dev_sp);
+    qtest_pc_shutdown(qs);
+    unlink(tmpl);
+}

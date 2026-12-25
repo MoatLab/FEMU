@@ -28,11 +28,15 @@ typedef enum FemuStoreMode {
     FEMU_STORE_ANON_MAPPED = 1, /* anonymous private mmap */
     FEMU_STORE_MEMDEV_RAM = 2,  /* private QEMU HostMemoryBackend */
     FEMU_STORE_HOST_SYNC = 3,   /* MAP_SHARED QEMU HostMemoryBackend */
+    FEMU_STORE_SPARSE_FILE = 4, /* host sparse file via pread/pwrite/fallocate */
+    FEMU_STORE_METAONLY = 5,    /* zero payload RAM (FTL/NAND timing only) */
 } FemuStoreMode;
 
 /* DRAM or HostMemoryBackend SSD logical byte store */
 typedef struct SsdDramBackend {
     void    *logical_space;
+    int      fd;            /* host file fd for FEMU_STORE_SPARSE_FILE, else -1 */
+    bool     fd_owned;
     uint8_t *dirty;         /* one byte per 64 KiB of backend data */
     unsigned long *populated; /* one bit per 256 KiB touched by writes */
     unsigned long *pop_l1;    /* one bit per 64 populated chunks (16 MiB) */
@@ -64,6 +68,10 @@ int init_dram_backend_memdev(SsdDramBackend **mbe,
                              int64_t nbytes, Error **errp);
 int init_dram_backend_migratable(SsdDramBackend **mbe, Object *owner,
                                  int64_t nbytes, Error **errp);
+int init_dram_backend_sparse_file(SsdDramBackend **mbe, const char *path,
+                                  int64_t nbytes, Error **errp);
+int init_dram_backend_metaonly(SsdDramBackend **mbe, int64_t nbytes,
+                               Error **errp);
 void free_dram_backend(SsdDramBackend *b);
 
 int backend_rw_vector(SsdDramBackend *b, QEMUSGList *qsg,
@@ -71,6 +79,11 @@ int backend_rw_vector(SsdDramBackend *b, QEMUSGList *qsg,
                       uint64_t fill_mask, uint8_t fill_byte);
 int backend_rw_raw(SsdDramBackend *b, uint64_t off, uint8_t *h0, uint64_t len0,
                    uint8_t *h1, uint64_t rem, bool is_write, bool need_lock);
+
+static inline bool backend_has_payload(const SsdDramBackend *b)
+{
+    return b && (b->logical_space || b->mode == FEMU_STORE_SPARSE_FILE);
+}
 void backend_init_range_locks(SsdDramBackend *b);
 void backend_free_range_locks(SsdDramBackend *b);
 #define FEMU_DIRTY_UNIT 65536

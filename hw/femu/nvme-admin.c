@@ -83,6 +83,7 @@ void hiops_rammap_build(FemuCtrl *n)
                              !n->dram_banks && !n->crypto_mbps && !n->rate;
     n->fast_batch_clock_cfg = !n->stage_sets && !n->io_trace && !n->rate;
     n->fast_nossd_cfg = n->fast_skip_clock_cfg && n->hiops_nram > 0 &&
+                        n->mbe && n->mbe->logical_space &&
                         !n->power_loss && !n->fused_cw && !n->eol_admit &&
                         !n->reservations && !n->opal && !n->kpio &&
                         !n->cancel && !n->ns_wp && !n->power_states &&
@@ -92,7 +93,8 @@ void hiops_rammap_build(FemuCtrl *n)
                         !n->sdc && !n->err_read_unc_ppm &&
                         !n->err_write_fail_ppm;
     n->fast_bbssd_cfg = BBSSD(n) && n->fast_batch_clock_cfg &&
-                        n->hiops_nram > 0 && !n->hiops_dsa &&
+                        n->hiops_nram > 0 && n->mbe && n->mbe->logical_space &&
+                        !n->hiops_dsa &&
                         !n->pcie_enabled && !n->fw_enabled &&
                         !n->dram_mbps && !n->dram_banks &&
                         !n->crypto_mbps && !n->power_loss &&
@@ -6022,7 +6024,7 @@ static uint16_t nvme_format_namespace(NvmeNamespace *ns, uint8_t lba_idx,
      * clear the backing store with them so a controller with the
      * deallocated-block error disabled reads zeros rather than stale data.
      */
-    if (n->mbe && n->mbe->logical_space) {
+    if (backend_has_payload(n->mbe)) {
         backend_mark_ckpt_dirty(n->mbe, ns->backend_offset, ns->size);
         backend_zero_range(n->mbe, ns->backend_offset, ns->size, true);
     }

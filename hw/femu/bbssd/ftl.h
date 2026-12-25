@@ -1159,6 +1159,12 @@ struct ssd {
     uint64_t          mbe_size;
     /* Optional runtime policy plugin instance (Wave 1b FemuPolicyOps) */
     struct FemuPluginInstance *policy_plugin;
+    /* Single-namespace sharded FTL metadata (Wave 2a ftl_shards > 1) */
+    uint32_t          shard_id;
+    uint32_t          nr_shards;
+    uint32_t          shard_stripe_pgs;
+    uint8_t           shard_stripe_pg_shift;
+    uint8_t           shard_shift;
     /* Standalone engine FW core & DRAM bank models (unused on QEMU hot path) */
     FemuDramModel     eng_dram;
     uint32_t          eng_fw_cores;

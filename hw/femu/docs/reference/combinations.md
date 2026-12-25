@@ -39,6 +39,19 @@ own description allows. A message keeps its format directives (`%s`,
 
 - awupf_lbas: %s
 
+## `backend_file`
+
+- femu: backend_file requires backend_mode=sparse-file
+- femu: backend_mode=sparse-file requires backend_file
+
+## `backend_mode`
+
+- femu: backend_file requires backend_mode=sparse-file
+- femu: backend_mode must be dram, sparse-file or metaonly
+- femu: backend_mode=metaonly is not supported with memdev, migratable, cxl_ssd, persist_file, shared namespaces, power_loss, durable_at_done, pi, x-opal, kpio or sdc
+- femu: backend_mode=sparse-file is not supported with memdev, migratable, cxl_ssd, persist_file or shared namespaces
+- femu: backend_mode=sparse-file requires backend_file
+
 ## `backend_reserve`
 
 - femu: backend_reserve=off is not supported with cxl_ssd
@@ -254,6 +267,8 @@ own description allows. A message keeps its format directives (`%s`,
 - cxl_ssd requires the femu-cxl-ssd to have ftl=on
 - die_slow requires bbssd or CSD with one namespace, and no ns_mgmt, namespace_modes, subsystem or cxl_ssd
 - die_stats requires bbssd, with no namespace_modes, subsystem or cxl_ssd
+- femu: backend_mode=metaonly is not supported with memdev, migratable, cxl_ssd, persist_file, shared namespaces, power_loss, durable_at_done, pi, x-opal, kpio or sdc
+- femu: backend_mode=sparse-file is not supported with memdev, migratable, cxl_ssd, persist_file or shared namespaces
 - femu: backend_reserve=off is not supported with cxl_ssd
 - femu: memdev is not supported with cxl_ssd
 - femu: migratable=on is not supported with SR-IOV, shared storage, femu-subsys, or cxl_ssd
@@ -382,6 +397,7 @@ own description allows. A message keeps its format directives (`%s`,
 - FEMU bbssd: rain_parity is 0 or 1, and does not work with die_parity, prog_pass2_ns, wl_spread, pd_open_close_sec, Streams, durable_at_done, gc_pace or the pSLC tier; with failed_die it needs three dies, and it takes at most 1024 dies
 - durable_at_done is not supported with %s
 - durable_at_done needs power_loss=on
+- femu: backend_mode=metaonly is not supported with memdev, migratable, cxl_ssd, persist_file, shared namespaces, power_loss, durable_at_done, pi, x-opal, kpio or sdc
 - femu: shared memdev (share=on) is not supported with power_loss, durable_at_done or persist_file
 
 ## `ecc_retention_sec`
@@ -581,8 +597,20 @@ own description allows. A message keeps its format directives (`%s`,
 - ftl-precopy requires an FTL below 4 GiB
 - ftl-precopy requires live-migration and ftl
 
+## `ftl_shard_stripe_kb`
+
+- ftl_shard_stripe_kb (%u KiB) must be a multiple of NAND page size
+- ftl_shard_stripe_kb must be a power of two from 4 to 4096
+
+## `ftl_shards`
+
+- ftl_shards > 1 requires a single plain bbssd namespace with mapping=page and ftl_workers=1
+- ftl_shards must be a power of two from 1 to %d
+- ftl_shards=%u must divide nchs (%d) or luns_per_ch (%d)
+
 ## `ftl_workers`
 
+- ftl_shards > 1 requires a single plain bbssd namespace with mapping=page and ftl_workers=1
 - ftl_workers > 1 requires static multi-namespace bbssd with independent FTL domains (no shared_ftl, shared_nand_bus, ns_mgmt, subsys/FDP, events_file, power_loss, fused_cw, parallel_read_kib, x-replay-clock, csd_pause, gc_idle, plm, opal or kpio)
 - ftl_workers must be between 1 and %d
 
@@ -788,6 +816,7 @@ own description allows. A message keeps its format directives (`%s`,
 
 ## `kpio`
 
+- femu: backend_mode=metaonly is not supported with memdev, migratable, cxl_ssd, persist_file, shared namespaces, power_loss, durable_at_done, pi, x-opal, kpio or sdc
 - ftl_workers > 1 requires static multi-namespace bbssd with independent FTL domains (no shared_ftl, shared_nand_bus, ns_mgmt, subsys/FDP, events_file, power_loss, fused_cw, parallel_read_kib, x-replay-clock, csd_pause, gc_idle, plm, opal or kpio)
 - kpio and kpio_tags must match the other controllers of the shared namespaces
 - kpio does not work with FDP
@@ -918,6 +947,7 @@ own description allows. A message keeps its format directives (`%s`,
 
 - FEMU bbssd: fdp.nrg (%u) must divide nchs (%d), or be a multiple of nchs that divides the %u dies of nchs x luns_per_ch: a reclaim group is a set of whole channels, or of LUNs of one channel
 - die_slow: nchs must be 1 to %d and luns_per_ch 1 to %d
+- ftl_shards=%u must divide nchs (%d) or luns_per_ch (%d)
 - ns_channel_groups must divide namespaces and nchs, and namespaces per group must divide luns_per_ch
 - ns_channel_groups needs nchs <= %d and luns_per_ch <= %d
 
@@ -943,6 +973,7 @@ own description allows. A message keeps its format directives (`%s`,
 - FEMU bbssd: unknown mapping "%s"
 - Streams requires page or dftl mapping
 - femu: pd_open_read_limit and pd_open_close_sec are not supported with mapping=%s
+- ftl_shards > 1 requires a single plain bbssd namespace with mapping=page and ftl_workers=1
 - hmb_mb %u MiB is smaller than the mapping table of this device (8 bytes per page)
 - hot_window_lines needs hot_cold_sep with page or dftl mapping and no Streams or cxl_ssd
 - persist_ftl needs mapping=page or mapping=coarse-iu
@@ -986,6 +1017,8 @@ own description allows. A message keeps its format directives (`%s`,
 
 ## `memdev`
 
+- femu: backend_mode=metaonly is not supported with memdev, migratable, cxl_ssd, persist_file, shared namespaces, power_loss, durable_at_done, pi, x-opal, kpio or sdc
+- femu: backend_mode=sparse-file is not supported with memdev, migratable, cxl_ssd, persist_file or shared namespaces
 - femu: cannot allocate memdev population bitmap
 - femu: memdev '%s' has %
 - femu: memdev '%s' is already in use
@@ -1009,6 +1042,8 @@ own description allows. A message keeps its format directives (`%s`,
 
 ## `migratable`
 
+- femu: backend_mode=metaonly is not supported with memdev, migratable, cxl_ssd, persist_file, shared namespaces, power_loss, durable_at_done, pi, x-opal, kpio or sdc
+- femu: backend_mode=sparse-file is not supported with memdev, migratable, cxl_ssd, persist_file or shared namespaces
 - femu: cannot allocate migratable population bitmap
 - femu: migratable=on currently requires a single namespace without metadata/PI, CMB, or events_file
 - femu: migratable=on is not supported with SR-IOV, shared storage, femu-subsys, or cxl_ssd
@@ -1121,6 +1156,8 @@ own description allows. A message keeps its format directives (`%s`,
 - bbssd_ns_limit must be between 1 and %u and cover the boot namespaces
 - csd_pause cannot be used with shared namespaces: two clocks would time one FTL
 - csd_slm_size and csd_cp need room for %u more namespaces
+- femu: backend_mode=metaonly is not supported with memdev, migratable, cxl_ssd, persist_file, shared namespaces, power_loss, durable_at_done, pi, x-opal, kpio or sdc
+- femu: backend_mode=sparse-file is not supported with memdev, migratable, cxl_ssd, persist_file or shared namespaces
 - femu: memdev is not used by pure KV namespaces
 - femu: onfi_mode is not supported with ns_mgmt or shared namespaces
 - femu: onfi_mode needs bbssd, CSD or KV namespaces; namespace %u is not one
@@ -1209,6 +1246,7 @@ own description allows. A message keeps its format directives (`%s`,
 
 - FEMU bbssd: fdp.nrg (%u) must divide nchs (%d), or be a multiple of nchs that divides the %u dies of nchs x luns_per_ch: a reclaim group is a set of whole channels, or of LUNs of one channel
 - die_slow: nchs must be 1 to %d and luns_per_ch 1 to %d
+- ftl_shards=%u must divide nchs (%d) or luns_per_ch (%d)
 - ns_channel_groups must divide namespaces and nchs, and namespaces per group must divide luns_per_ch
 - ns_channel_groups needs nchs <= %d and luns_per_ch <= %d
 
@@ -1453,6 +1491,8 @@ own description allows. A message keeps its format directives (`%s`,
 - FEMU: rrl is not supported with persist_file
 - events_log: '%s' is the events_file, or a persist_file, pel_file, io_trace or events_log of a device
 - femu-save-data: background=true cannot write this device's own persist_file '%s'
+- femu: backend_mode=metaonly is not supported with memdev, migratable, cxl_ssd, persist_file, shared namespaces, power_loss, durable_at_done, pi, x-opal, kpio or sdc
+- femu: backend_mode=sparse-file is not supported with memdev, migratable, cxl_ssd, persist_file or shared namespaces
 - femu: rain_loss is not supported with persist_file
 - femu: shared memdev (share=on) is not supported with power_loss, durable_at_done or persist_file
 - io_trace: '%s' is a persist_file, pel_file or io_trace of a device
@@ -1553,6 +1593,7 @@ own description allows. A message keeps its format directives (`%s`,
 
 ## `pi`
 
+- femu: backend_mode=metaonly is not supported with memdev, migratable, cxl_ssd, persist_file, shared namespaces, power_loss, durable_at_done, pi, x-opal, kpio or sdc
 - pif is 0, 1 or 2; 1 and 2 need pi=on and meta of 16 or more
 
 ## `pif`
@@ -1645,6 +1686,7 @@ own description allows. A message keeps its format directives (`%s`,
 - action power-loss needs power_loss=on
 - csd_slm_size and csd_cp cannot be used with ns_mgmt, power_loss or a CXL link
 - durable_at_done needs power_loss=on
+- femu: backend_mode=metaonly is not supported with memdev, migratable, cxl_ssd, persist_file, shared namespaces, power_loss, durable_at_done, pi, x-opal, kpio or sdc
 - femu: migratable=on is not supported with volatile write cache or power_loss
 - femu: shared memdev (share=on) is not supported with power_loss, durable_at_done or persist_file
 - ftl_workers > 1 requires static multi-namespace bbssd with independent FTL domains (no shared_ftl, shared_nand_bus, ns_mgmt, subsys/FDP, events_file, power_loss, fused_cw, parallel_read_kib, x-replay-clock, csd_pause, gc_idle, plm, opal or kpio)
@@ -1878,6 +1920,7 @@ own description allows. A message keeps its format directives (`%s`,
 
 ## `sdc`
 
+- femu: backend_mode=metaonly is not supported with memdev, migratable, cxl_ssd, persist_file, shared namespaces, power_loss, durable_at_done, pi, x-opal, kpio or sdc
 - sdc is not supported with %s
 - sdc needs power_loss=on
 - sdc_ppm and sdc_kind need sdc=on

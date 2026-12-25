@@ -9823,6 +9823,10 @@ static void femu_register_nodes(void)
                  femu_test_zns_gen_and_wear_pool, NULL);
     qos_add_test("policy-plugin-live", "femu",
                  femu_test_policy_plugin_live, NULL);
+    qos_add_test("bbssd-ftl-shards", "femu",
+                 femu_test_bbssd_ftl_shards, NULL);
+    qos_add_test("backend-sparse-and-metaonly", "femu",
+                 femu_test_backend_sparse_and_metaonly, NULL);
 }
 
 libqos_init(femu_register_nodes);

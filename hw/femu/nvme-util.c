@@ -249,7 +249,7 @@ void nvme_store_with_metadata(NvmeNamespace *ns, uint64_t slba, uint32_t nlb,
 void nvme_mark_uncorrectable(NvmeNamespace *ns, uint64_t slba, uint32_t nlb)
 {
     FemuCtrl *n = ns->ctrl;
-    bool store = n->mbe && n->mbe->logical_space;
+    bool store = backend_has_payload(n->mbe);
     uint64_t off = ns->backend_offset + (slba << ns->lbaf.lbads);
     uint64_t len = (uint64_t)nlb << ns->lbaf.lbads;
 
@@ -347,7 +347,7 @@ void nvme_zero_range_kid(FemuCtrl *n, NvmeNamespace *ns, uint64_t slba,
 
     uint64_t off = 0;
     uint64_t len = 0;
-    bool store = n->mbe && n->mbe->logical_space;
+    bool store = backend_has_payload(n->mbe);
 
     if (ns->mdata) {
         qemu_mutex_lock(&ns->mdata_lock);

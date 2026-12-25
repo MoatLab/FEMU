@@ -41,6 +41,16 @@
     "kind": "static",
     "type": "uint32"
    },
+   "backend_file": {
+    "default": null,
+    "kind": "static",
+    "type": "str"
+   },
+   "backend_mode": {
+    "default": null,
+    "kind": "static",
+    "type": "str"
+   },
    "backend_reserve": {
     "default": true,
     "kind": "static",
@@ -515,6 +525,16 @@
     "default": false,
     "kind": "static",
     "type": "bool"
+   },
+   "ftl_shard_stripe_kb": {
+    "default": 64,
+    "kind": "static",
+    "type": "uint32"
+   },
+   "ftl_shards": {
+    "default": 1,
+    "kind": "static",
+    "type": "uint32"
    },
    "ftl_workers": {
     "default": 1,

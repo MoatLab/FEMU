@@ -2153,5 +2153,9 @@ void femu_test_zns_gen_and_wear_pool(void *obj, void *data,
                                      QGuestAllocator *alloc);
 void femu_test_policy_plugin_live(void *obj, void *data,
                                   QGuestAllocator *alloc);
+void femu_test_bbssd_ftl_shards(void *obj, void *data,
+                                QGuestAllocator *alloc);
+void femu_test_backend_sparse_and_metaonly(void *obj, void *data,
+                                           QGuestAllocator *alloc);
 
 #endif
