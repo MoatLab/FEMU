@@ -2157,5 +2157,11 @@ void femu_test_bbssd_ftl_shards(void *obj, void *data,
                                 QGuestAllocator *alloc);
 void femu_test_backend_sparse_and_metaonly(void *obj, void *data,
                                            QGuestAllocator *alloc);
+void femu_test_bbssd_compress_impr_rber(void *obj, void *data,
+                                        QGuestAllocator *alloc);
+void femu_test_nvme_tp4159_cdq_migration(void *obj, void *data,
+                                         QGuestAllocator *alloc);
+void femu_test_cxl_hbf_and_hdmdb_uffd(void *obj, void *data,
+                                      QGuestAllocator *alloc);
 
 #endif

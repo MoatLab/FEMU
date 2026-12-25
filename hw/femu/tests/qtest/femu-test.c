@@ -9827,6 +9827,12 @@ static void femu_register_nodes(void)
                  femu_test_bbssd_ftl_shards, NULL);
     qos_add_test("backend-sparse-and-metaonly", "femu",
                  femu_test_backend_sparse_and_metaonly, NULL);
+    qos_add_test("bbssd-compress-impr-rber", "femu",
+                 femu_test_bbssd_compress_impr_rber, NULL);
+    qos_add_test("nvme-tp4159-cdq-migration", "femu",
+                 femu_test_nvme_tp4159_cdq_migration, NULL);
+    qos_add_test("cxl-hbf-and-hdmdb-uffd", "femu",
+                 femu_test_cxl_hbf_and_hdmdb_uffd, NULL);
 }
 
 libqos_init(femu_register_nodes);

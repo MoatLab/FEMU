@@ -41,6 +41,12 @@
 #include "system/runstate.h"
 #include "system/reset.h"
 #include "spte.h"
+#ifdef CONFIG_LINUX
+#include <linux/userfaultfd.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#endif
 
 OBJECT_DECLARE_SIMPLE_TYPE(FemuCxlSsd, FEMU_CXL_SSD)
 
@@ -2101,8 +2107,8 @@ static void cxl_realize(PCIDevice *dev, Error **errp)
     bool label_ram_reg = false;
 
     if (s->der && strcmp(s->der, "off") && strcmp(s->der, "memslot") &&
-        strcmp(s->der, "cylon")) {
-        error_setg(errp, "der must be off, memslot or cylon");
+        strcmp(s->der, "cylon") && strcmp(s->der, "uffd")) {
+        error_setg(errp, "der must be off, memslot, uffd or cylon");
         return;
     }
     /*
@@ -2154,6 +2160,24 @@ static void cxl_realize(PCIDevice *dev, Error **errp)
                    "into 2 MiB-aligned regions", FEMU_CXL_DCD_MAX_REGIONS);
         return;
     }
+    if (s->hbf_stacks < 1 || s->hbf_stacks > 16 ||
+        s->hbf_dies_per_stack < 1 || s->hbf_dies_per_stack > 16 ||
+        s->hbf_planes_per_die < 1 || s->hbf_planes_per_die > 8) {
+        error_setg(errp, "HBF geometry out of range (stacks 1..16, "
+                   "dies-per-stack 1..16, planes-per-die 1..8)");
+        return;
+    }
+    if (s->hbf_read_gbps < 1 || s->hbf_read_gbps > 6400 ||
+        s->hbf_write_gbps < 1 || s->hbf_write_gbps > 3200 ||
+        s->hbf_tile_bytes < 4096 || s->hbf_tile_bytes > 65536 ||
+        (s->hbf_tile_bytes & (s->hbf_tile_bytes - 1)) != 0 ||
+        s->hbf_pe_limit < 10 || s->hbf_pe_limit > 100000 ||
+        s->hbf_hbm_cache_mb > 16384) {
+        error_setg(errp, "HBF bandwidth, tile size, P/E limit or HBM cache "
+                   "size out of range");
+        return;
+    }
+    s->hdm_db_enabled = ct3d->hdmdb;
     if (s->prefetch_degree > size / 4096 ||
         s->prefetch_stride > size / 4096) {
         error_setg(errp, "prefetch value exceeds media pages");
@@ -3163,6 +3187,9 @@ static void cxl_init(Object *obj)
     cxl_add_counter(obj, "der-emul-fills", &s->direct.emul_fills);
     cxl_add_counter(obj, "der-emul-fetch-fills", &s->direct.emul_fetch_fills);
     cxl_add_counter(obj, "der-emul-failures", &s->direct.emul_failures);
+    cxl_add_counter(obj, "der-uffd-faults", &s->direct.uffd_faults);
+    cxl_add_counter(obj, "der-uffd-copies", &s->direct.uffd_copies);
+    cxl_add_counter(obj, "der-uffd-evicts", &s->direct.uffd_evicts);
     cxl_add_counter(obj, "der-replacements", &s->direct.replacements);
     object_property_add_str(obj, "checkpoint-save", NULL, cxl_checkpoint_save);
     object_property_add_bool(obj, "flush-cache", NULL, cxl_flush);
@@ -3187,6 +3214,22 @@ static void cxl_init(Object *obj)
                         NULL, NULL, &s->qos_bytes[0]);
     object_property_add(obj, "qos-nvme-bytes", "uint64", cxl_atomic_get,
                         NULL, NULL, &s->qos_bytes[1]);
+    object_property_add(obj, "hbf-read-tiles", "uint64", cxl_atomic_get,
+                        NULL, NULL, &s->hbf_read_tiles);
+    object_property_add(obj, "hbf-write-tiles", "uint64", cxl_atomic_get,
+                        NULL, NULL, &s->hbf_write_tiles);
+    object_property_add(obj, "hbf-hbm-hits", "uint64", cxl_atomic_get,
+                        NULL, NULL, &s->hbf_hbm_hits);
+    object_property_add(obj, "hbf-bw-throttles", "uint64", cxl_atomic_get,
+                        NULL, NULL, &s->hbf_bw_throttles);
+    object_property_add(obj, "hbf-wear-pct", "uint64", cxl_atomic_get,
+                        NULL, NULL, &s->hbf_wear_pct);
+    object_property_add(obj, "hdm-db-bi-sent", "uint64", cxl_atomic_get,
+                        NULL, NULL, &s->hdm_db_bi_sent);
+    object_property_add(obj, "hdm-db-bi-acked", "uint64", cxl_atomic_get,
+                        NULL, NULL, &s->hdm_db_bi_acked);
+    object_property_add(obj, "hdm-db-conflicts", "uint64", cxl_atomic_get,
+                        NULL, NULL, &s->hdm_db_conflicts);
     cxl_add_counter(obj, "cold-hits", &s->cache.cold_hits);
     cxl_add_counter(obj, "cache-hits", &s->cache.hits);
     cxl_add_counter(obj, "cache-misses", &s->cache.misses);
@@ -3211,6 +3254,19 @@ static const Property cxl_props[] = {
                      false),
     DEFINE_PROP_UINT32("cache-pages", FemuCxlSsd, media.cache_pages, 1024),
     DEFINE_PROP_UINT32("dcd-regions", FemuCxlSsd, media.dcd_regions, 0),
+    DEFINE_PROP_BOOL("hbf", FemuCxlSsd, media.hbf, false),
+    DEFINE_PROP_UINT32("hbf-stacks", FemuCxlSsd, media.hbf_stacks, 8),
+    DEFINE_PROP_UINT32("hbf-dies-per-stack", FemuCxlSsd,
+                       media.hbf_dies_per_stack, 8),
+    DEFINE_PROP_UINT32("hbf-planes-per-die", FemuCxlSsd,
+                       media.hbf_planes_per_die, 4),
+    DEFINE_PROP_UINT32("hbf-read-gbps", FemuCxlSsd, media.hbf_read_gbps, 1600),
+    DEFINE_PROP_UINT32("hbf-write-gbps", FemuCxlSsd, media.hbf_write_gbps, 200),
+    DEFINE_PROP_UINT32("hbf-tile-bytes", FemuCxlSsd,
+                       media.hbf_tile_bytes, 16384),
+    DEFINE_PROP_UINT32("hbf-pe-limit", FemuCxlSsd, media.hbf_pe_limit, 1000),
+    DEFINE_PROP_UINT32("hbf-hbm-cache-mb", FemuCxlSsd,
+                       media.hbf_hbm_cache_mb, 0),
     DEFINE_PROP_BOOL("adaptive-prefetch", FemuCxlSsd,
                      media.adaptive_prefetch, false),
     DEFINE_PROP_UINT32("cold-hit-ns", FemuCxlSsd, media.cold_hit_ns, 0),
@@ -3975,13 +4031,58 @@ void femu_cxl_der_init(FemuCxlDer *der, FemuCxlSsd *dev, const char *mode,
     der->maps = g_hash_table_new(g_int64_hash, g_int64_equal);
     der->windows = g_ptr_array_new();
     g_queue_init(&der->installed);
+    der->uffd_fd = -1;
     der->cylon = mode && !strcmp(mode, "cylon");
+    der->uffd = mode && !strcmp(mode, "uffd");
     if (der->cylon) {
         der->probes++;
         der->fast = femu_cylon_prepare(der, &reason);
         if (!der->fast) {
             femu_cxl_der_fallback(der, reason);
         }
+    } else if (der->uffd) {
+        der->probes++;
+#if defined(CONFIG_LINUX) && defined(__NR_userfaultfd)
+        int fd = (int)syscall(__NR_userfaultfd, O_CLOEXEC | O_NONBLOCK);
+#ifdef UFFD_USER_MODE_ONLY
+        if (fd < 0 && errno == EPERM) {
+            fd = (int)syscall(__NR_userfaultfd,
+                              O_CLOEXEC | O_NONBLOCK | UFFD_USER_MODE_ONLY);
+        }
+#endif
+        if (fd >= 0) {
+            struct uffdio_api api = { .api = UFFD_API, .features = 0 };
+
+            if (ioctl(fd, UFFDIO_API, &api) == 0) {
+                size_t reg_sz = 16 * 4096;
+                void *reg = mmap(NULL, reg_sz, PROT_READ | PROT_WRITE,
+                                 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+                if (reg != MAP_FAILED) {
+                    struct uffdio_register ureg = {
+                        .range = {
+                            .start = (uintptr_t)reg,
+                            .len = reg_sz,
+                        },
+                        .mode = UFFDIO_REGISTER_MODE_MISSING,
+                    };
+
+                    if (ioctl(fd, UFFDIO_REGISTER, &ureg) == 0) {
+                        der->uffd_fd = fd;
+                        der->uffd_region = reg;
+                        der->uffd_size = reg_sz;
+                        der->available = true;
+                        return;
+                    }
+                    munmap(reg, reg_sz);
+                }
+            }
+            close(fd);
+        }
+        femu_cxl_der_fallback(der, "Linux userfaultfd unavailable");
+#else
+        femu_cxl_der_fallback(der, "userfaultfd requires Linux");
+#endif
     } else {
         der->memslot = mode && !strcmp(mode, "memslot");
         der->available = der->memslot;
@@ -4195,6 +4296,36 @@ bool femu_cxl_der_map(FemuCxlDer *der, uint64_t hpa, uint64_t dpa,
     if (!der->cylon && g_hash_table_contains(der->maps, &lpn)) {
         return true;
     }
+    if (der->uffd && der->available) {
+        uint64_t *key = g_new(uint64_t, 1);
+
+        *key = lpn;
+        g_hash_table_insert(der->maps, key, key);
+        der->mapped++;
+        der->uffd_faults++;
+#if defined(CONFIG_LINUX) && defined(UFFDIO_COPY)
+        if (der->uffd_fd >= 0 && der->uffd_region &&
+            der->dev->media.backend.logical_space &&
+            (lpn + 1) * 4096ULL <= (uint64_t)der->dev->media.backend.size) {
+            uint8_t *slot = (uint8_t *)der->uffd_region +
+                            ((lpn & 15ULL) * 4096ULL);
+            struct uffdio_copy cp = {
+                .dst = (uintptr_t)slot,
+                .src = (uintptr_t)((uint8_t *)
+                                   der->dev->media.backend.logical_space +
+                                   lpn * 4096ULL),
+                .len = 4096,
+                .mode = 0,
+            };
+
+            (void)madvise(slot, 4096, MADV_DONTNEED);
+            if (ioctl(der->uffd_fd, UFFDIO_COPY, &cp) == 0) {
+                der->uffd_copies++;
+            }
+        }
+#endif
+        return true;
+    }
     /* A ratio run covers selected pages; never add one-page aliases there. */
     if (!der->cylon && femu_cxl_ratio_selected(der->ratio, lpn)) {
         return lpn < der->ratio_end;
@@ -4369,7 +4500,8 @@ static void cxl_ratio(FemuCxlSsd *dev, uint64_t ratio, Error **errp)
         error_setg(errp, "unsupported Cylon direct ratio");
         return;
     }
-    if (ratio && (!s->der || !strcmp(s->der, "off"))) {
+    if (ratio && (!s->der || !strcmp(s->der, "off") ||
+                  !strcmp(s->der, "uffd"))) {
         error_setg(errp, "a direct ratio requires der=memslot or der=cylon");
         return;
     }
@@ -4409,13 +4541,37 @@ out:
 
 void femu_cxl_der_remove(FemuCxlDer *der, uint64_t lpn)
 {
-    FemuCxlMap *map = g_hash_table_lookup(der->maps, &lpn);
+    FemuCxlMap *map;
 
     assert(femu_cxl_locked());
     if (der->cylon) {
         femu_cylon_remove(der, lpn);
         return;
     }
+    if (der->uffd) {
+        uint64_t *key = g_hash_table_lookup(der->maps, &lpn);
+
+        if (!key) {
+            return;
+        }
+        g_hash_table_remove(der->maps, &lpn);
+        g_free(key);
+        if (der->mapped) {
+            der->mapped--;
+        }
+        der->revocations++;
+        der->uffd_evicts++;
+#ifdef CONFIG_LINUX
+        if (der->uffd_region) {
+            uint8_t *slot = (uint8_t *)der->uffd_region +
+                            ((lpn & 15ULL) * 4096ULL);
+
+            (void)madvise(slot, 4096, MADV_DONTNEED);
+        }
+#endif
+        return;
+    }
+    map = g_hash_table_lookup(der->maps, &lpn);
     if (!map) {
         return;
     }
@@ -4511,6 +4667,25 @@ void femu_cxl_der_destroy(FemuCxlDer *der)
 {
     femu_cxl_der_clear(der);
     femu_cylon_destroy(der);
+#if defined(CONFIG_LINUX) && defined(UFFDIO_UNREGISTER)
+    if (der->uffd_fd >= 0 && der->uffd_region && der->uffd_size) {
+        struct uffdio_range ur = {
+            .start = (uintptr_t)der->uffd_region,
+            .len = der->uffd_size,
+        };
+
+        (void)ioctl(der->uffd_fd, UFFDIO_UNREGISTER, &ur);
+    }
+    if (der->uffd_region && der->uffd_size) {
+        munmap(der->uffd_region, der->uffd_size);
+        der->uffd_region = NULL;
+        der->uffd_size = 0;
+    }
+    if (der->uffd_fd >= 0) {
+        close(der->uffd_fd);
+        der->uffd_fd = -1;
+    }
+#endif
     der->available = false;
     g_clear_pointer(&der->marked, g_hash_table_destroy);
     g_hash_table_destroy(der->maps);

@@ -3,7 +3,7 @@
 """Orchestrate FEMU AI-storage and paper-analog experiment campaigns.
 
 Provides:
-  - 13 reproducible full-stack storage & AI experiment campaigns (C01..C13)
+  - 14 reproducible full-stack storage & AI experiment campaigns (C01..C14)
   - WS-0 Experiment Manifest v1 generation pairing host/git metadata, seed,
     workload JSON metrics, and live QMP query-femu provenance digests
   - Level-1 deterministic verifier (CRC-32C failures == 0, lifecycle
@@ -326,6 +326,28 @@ CAMPAIGNS: List[CampaignSpec] = [
         metric="get_p99_us",
         hypothesis="lower",
     ),
+    CampaignSpec(
+        cid="C14_hbf_four_tier_ai",
+        title="4-tier AI inference (HBM -> CXL-DRAM -> HBF -> NVMe) vs. CXL",
+        paper_analog="High Bandwidth Flash (HBF) AI weight/KV stack tiering",
+        treatment_devices=[
+            "femu-cxl-ssd,id=cxl0,hbf=on,hbf-stacks=8,hbf-dies-per-stack=8,"
+            "hbf-planes-per-die=4,hbf-read-gbps=1600,hbf-write-gbps=200,"
+            "hbf-tile-bytes=16384,hbf-pe-limit=1000,hbf-hbm-cache-mb=64,"
+            "cache-pages=4096,cache-policy=clock",
+        ],
+        control_devices=[
+            "femu-cxl-ssd,id=cxl0,hbf=off,cache-pages=4096,cache-policy=clock",
+        ],
+        bench_args=[
+            "--engine", "moe", "--backend", "cxl-mmap",
+            "--dram-policy", "exclusive", "--prefetch-window", "2",
+            "--layers", "12", "--experts", "16", "--top-k", "2",
+        ],
+        metric="critical_stall_per_step_us",
+        hypothesis="lower",
+        notes="Evaluates 3D-stacked HBF read-dominant bandwidth and HBM cache.",
+    ),
 ]
 
 
@@ -614,7 +636,7 @@ def realize_all_campaigns(qemu_bin: str) -> List[str]:
 
 def run_qmp_smoke(qemu_bin: str, bench_bin: str, repo_dir: str,
                   out_manifest: Optional[str] = None) -> int:
-    """Realize all 13 campaigns, then capture live provenance digests via QMP,
+    """Realize all 14 campaigns, then capture live provenance digests via QMP,
     run femu-ai-bench, emit an Experiment Manifest, and verify Level 1."""
     realize_errs = realize_all_campaigns(qemu_bin)
     if realize_errs:
@@ -731,8 +753,8 @@ def run_qmp_smoke(qemu_bin: str, bench_bin: str, repo_dir: str,
 
 def run_selftest(repo_dir: str, bench_bin: str) -> int:
     # 1. Campaign catalog completeness check
-    if len(CAMPAIGNS) != 13:
-        sys.stderr.write(f"Expected 13 campaigns, found {len(CAMPAIGNS)}\n")
+    if len(CAMPAIGNS) != 14:
+        sys.stderr.write(f"Expected 14 campaigns, found {len(CAMPAIGNS)}\n")
         return 1
     seen_ids = set()
     for c in CAMPAIGNS:
@@ -866,7 +888,7 @@ def run_selftest(repo_dir: str, bench_bin: str) -> int:
         sys.stderr.write("Biased negative control should fail equivalence!\n")
         return 1
 
-    print("run_campaigns: self-test passed (13 campaigns, Level-1 & Level-2)")
+    print("run_campaigns: self-test passed (14 campaigns, Level-1 & Level-2)")
     return 0
 
 
@@ -879,7 +901,7 @@ def main() -> int:
     ap.add_argument("--self-test", action="store_true",
                     help="Run deterministic Level-1 and Level-2 self-tests")
     ap.add_argument("--list", action="store_true",
-                    help="List all 13 paper-analog and AI-storage campaigns")
+                    help="List all 14 paper-analog and AI-storage campaigns")
     ap.add_argument("--campaign", metavar="ID",
                     help="Print dry-run QEMU and femu-ai-bench plan for ID")
     ap.add_argument("--qmp-smoke", action="store_true",

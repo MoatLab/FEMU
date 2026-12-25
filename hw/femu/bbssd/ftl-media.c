@@ -382,6 +382,10 @@ bool bb_nand_media_init(struct ssd *ssd)
         !cfg.policy.read_prio &&
         ssd_ns(ssd) && (NS_BBSSD(ssd_ns(ssd)) || NS_CSD(ssd_ns(ssd)))) {
         cfg.policy.array_contend = NAND_CONTEND_LUN_PE_PLANE_READ;
+        cfg.policy.impr_max_planes = ssd_ctrl(ssd)->impr_max_planes;
+        cfg.policy.impr_same_pgtype = ssd_ctrl(ssd)->impr_same_pgtype;
+        cfg.policy.die_icc_max_ma = ssd_ctrl(ssd)->die_icc_max_ma;
+        cfg.policy.plane_read_ma = ssd_ctrl(ssd)->plane_read_ma;
     }
     cfg.timeline = &bb_timeline_ops;
     cfg.timeline_opaque = ssd;

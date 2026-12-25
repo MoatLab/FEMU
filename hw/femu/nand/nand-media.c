@@ -127,10 +127,16 @@ uint32_t nand_media_cap_row(NandMediaTiming *t, int fast, int slow, int npt)
 /* true when nand_media_try_init() allocates for @cfg */
 bool nand_media_needs_memory(const NandMediaConfig *cfg)
 {
+    bool need_impr = cfg->policy.array_contend ==
+                     NAND_CONTEND_LUN_PE_PLANE_READ &&
+                     cfg->policy.impr_same_pgtype &&
+                     cfg->nchs && cfg->luns_per_ch && cfg->planes_per_lun;
+
     return (!cfg->shared_bus && cfg->policy.channel_mode == NAND_CH_STAGED &&
             cfg->nchs) ||
            ((cfg->policy.pe_suspend || cfg->policy.read_prio) &&
-            cfg->nchs && cfg->luns_per_ch && cfg->planes_per_lun);
+            cfg->nchs && cfg->luns_per_ch && cfg->planes_per_lun) ||
+           need_impr;
 }
 
 /*
@@ -155,6 +161,8 @@ static int media_init(NandMedia *m, const NandMediaConfig *cfg, bool strict)
     m->lun_pct = NULL;
     m->die_stat = NULL;
     m->owner = NULL;
+    m->plane_pgtype = NULL;
+    m->impr_staggers = 0;
     m->seal_waits = 0;
     m->susp_rej_raw = 0;
     m->susp_rej_floor = 0;
@@ -191,6 +199,15 @@ static int media_init(NandMedia *m, const NandMediaConfig *cfg, bool strict)
         m->susp = media_calloc((size_t)cfg->nchs * cfg->luns_per_ch *
                                cfg->planes_per_lun, sizeof(*m->susp));
         if (!m->susp && strict) {
+            goto fail;
+        }
+    }
+    if (cfg->policy.array_contend == NAND_CONTEND_LUN_PE_PLANE_READ &&
+        cfg->policy.impr_same_pgtype &&
+        cfg->nchs && cfg->luns_per_ch && cfg->planes_per_lun) {
+        m->plane_pgtype = media_calloc((size_t)cfg->nchs * cfg->luns_per_ch *
+                                       cfg->planes_per_lun, 1);
+        if (!m->plane_pgtype && strict) {
             goto fail;
         }
     }
@@ -235,6 +252,8 @@ void nand_media_destroy(NandMedia *m)
     m->ca_res = NULL;
     free(m->susp);
     m->susp = NULL;
+    free(m->plane_pgtype);
+    m->plane_pgtype = NULL;
     free(m->owner);
     m->owner = NULL;
 }
@@ -276,6 +295,9 @@ void nand_media_idle(NandMedia *m)
     if (m->owner) {
         memset(m->owner, 0, luns * (1 + cfg->planes_per_lun));
     }
+    if (m->plane_pgtype) {
+        memset(m->plane_pgtype, 0, luns * cfg->planes_per_lun);
+    }
     m->seal_waits = 0;
     m->susp_rej_raw = 0;
     m->susp_rej_floor = 0;
@@ -285,6 +307,7 @@ void nand_media_idle(NandMedia *m)
     m->susp_rej_policy = 0;
     m->prio_rej_policy = 0;
     m->prio_rej_bypass = 0;
+    m->impr_staggers = 0;
 }
 
 static uint64_t bus_lists_bytes(const NandBusResList *l, uint32_t nchs)
@@ -320,6 +343,11 @@ uint64_t nand_media_cfg_bytes(const NandMediaConfig *cfg)
         bytes += (uint64_t)cfg->nchs * cfg->luns_per_ch *
                  cfg->planes_per_lun * sizeof(*((NandMedia *)NULL)->susp);
     }
+    if (cfg->policy.array_contend == NAND_CONTEND_LUN_PE_PLANE_READ &&
+        cfg->policy.impr_same_pgtype &&
+        cfg->nchs && cfg->luns_per_ch && cfg->planes_per_lun) {
+        bytes += (uint64_t)cfg->nchs * cfg->luns_per_ch * cfg->planes_per_lun;
+    }
     return bytes;
 }
 
@@ -345,6 +373,10 @@ uint64_t nand_media_bytes(const NandMedia *m)
     }
     if (m->owner) {
         bytes += nand_media_owner_bytes(m);
+    }
+    if (m->plane_pgtype) {
+        bytes += (uint64_t)m->cfg.nchs * m->cfg.luns_per_ch *
+                 m->cfg.planes_per_lun;
     }
     return bytes;
 }
@@ -1115,11 +1147,19 @@ static uint64_t *plane_of(NandMedia *m, const NandLoc *loc, uint32_t p)
 }
 
 /*
- * NAND_CONTEND_LUN_PE_PLANE_READ (independent plane reads):
- *   read:     start after the LUN's P/E barrier and its own plane
- *   P/E:      start after the barrier and every plane of the LUN
+ * NAND_CONTEND_LUN_PE_PLANE_READ (independent plane reads / IMPR):
+ *   read:     start after the LUN's P/E barrier and its own plane,
+ *             enforcing optional impr_max_planes, impr_same_pgtype and
+ *             per-die peak-current (die_icc_max_ma / plane_read_ma) limits.
+ *   P/E:      start after the barrier and every plane of the LUN.
  * Callers that do not name the operation get the P/E rule, the safe one.
  */
+static size_t pr_plane_idx(const NandMedia *m, const NandLoc *loc, uint32_t p)
+{
+    return ((size_t)loc->ch * m->cfg.luns_per_ch + loc->lun) *
+           m->cfg.planes_per_lun + p;
+}
+
 static uint64_t pr_start(NandMedia *m, const NandLoc *loc, uint64_t t,
                          bool read)
 {
@@ -1127,7 +1167,67 @@ static uint64_t pr_start(NandMedia *m, const NandLoc *loc, uint64_t t,
                                                     loc));
 
     if (read) {
-        return mx(s, *plane_of(m, loc, loc->pl));
+        uint32_t cap = m->cfg.planes_per_lun;
+        bool same_pg = m->cfg.policy.impr_same_pgtype && m->plane_pgtype;
+
+        s = mx(s, *plane_of(m, loc, loc->pl));
+        if (m->cfg.policy.impr_max_planes &&
+            m->cfg.policy.impr_max_planes < cap) {
+            cap = m->cfg.policy.impr_max_planes;
+        }
+        if (m->cfg.policy.die_icc_max_ma && m->cfg.policy.plane_read_ma) {
+            uint32_t icc_cap = m->cfg.policy.die_icc_max_ma /
+                               m->cfg.policy.plane_read_ma;
+
+            if (icc_cap < 1) {
+                icc_cap = 1;
+            }
+            if (icc_cap < cap) {
+                cap = icc_cap;
+            }
+        }
+        if (cap >= m->cfg.planes_per_lun && !same_pg) {
+            return s;
+        }
+        for (uint32_t guard = 0; guard <= m->cfg.planes_per_lun; guard++) {
+            uint32_t active = 0;
+            uint64_t earliest = UINT64_MAX;
+            uint64_t conflict = 0;
+
+            for (uint32_t p = 0; p < m->cfg.planes_per_lun; p++) {
+                uint64_t pend;
+
+                if (p == loc->pl) {
+                    continue;
+                }
+                pend = *plane_of(m, loc, p);
+                if (pend <= s) {
+                    continue;
+                }
+                if (same_pg &&
+                    m->plane_pgtype[pr_plane_idx(m, loc, p)] !=
+                    loc->page_type) {
+                    conflict = mx(conflict, pend);
+                } else {
+                    active++;
+                    if (pend < earliest) {
+                        earliest = pend;
+                    }
+                }
+            }
+            if (conflict > s) {
+                s = conflict;
+                m->impr_staggers++;
+                continue;
+            }
+            if (active >= cap && earliest < UINT64_MAX) {
+                s = earliest;
+                m->impr_staggers++;
+                continue;
+            }
+            break;
+        }
+        return s;
     }
     for (uint32_t p = 0; p < m->cfg.planes_per_lun; p++) {
         s = mx(s, *plane_of(m, loc, p));
@@ -1140,6 +1240,9 @@ static void pr_commit(NandMedia *m, const NandLoc *loc, uint64_t done,
 {
     if (read) {
         *plane_of(m, loc, loc->pl) = done;
+        if (m->plane_pgtype) {
+            m->plane_pgtype[pr_plane_idx(m, loc, loc->pl)] = loc->page_type;
+        }
         return;
     }
     *m->cfg.timeline->lun_avail(m->cfg.timeline_opaque, loc) = done;

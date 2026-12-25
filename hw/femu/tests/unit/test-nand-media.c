@@ -3036,6 +3036,98 @@ static void test_latch_din_and_confirm(void)
     nand_media_destroy(&m);
 }
 
+/*
+ * 6/8-plane IMPR constraints and die peak-current (Icc) droop staggering:
+ *  1) impr_max_planes=2 on an 8-plane die allows 2 concurrent plane reads and
+ *     staggers the 3rd behind the earliest finisher.
+ *  2) die_icc_max_ma=100, plane_read_ma=40 caps concurrency to floor(100/40)=2
+ *     even when impr_max_planes is unset.
+ *  3) impr_same_pgtype=true staggers a MSB read on plane 1 behind an active
+ *     LSB read on plane 0, while allowing a matching LSB read on plane 2.
+ */
+static uint64_t impr_pl[NAND_TEST_LUNS][8];
+static uint64_t *t_impr_pl(void *o, const NandLoc *l)
+{
+    (void)o;
+    return &impr_pl[(l->ch * 8 + l->lun) % NAND_TEST_LUNS][l->pl % 8];
+}
+static const NandTimelineOps impr_timeline = {
+    .ch_avail = t_ch, .lun_avail = t_lun, .plane_avail = t_impr_pl,
+};
+
+static void test_impr_and_icc_droop(void)
+{
+    NandMediaConfig cfg;
+    NandMedia m;
+    NandLoc l0, l1, l2;
+    const uint64_t t0 = 500000;
+    NandOpCompletion c0, c1, c2;
+
+    bb_config(&cfg);
+    memset(impr_pl, 0, sizeof(impr_pl));
+    reset_timelines();
+    cfg.planes_per_lun = 8;
+    cfg.policy.ecc_on_read = false;
+    cfg.policy.array_contend = NAND_CONTEND_LUN_PE_PLANE_READ;
+    cfg.policy.impr_max_planes = 2;
+    cfg.timeline = &impr_timeline;
+    nand_media_init(&m, &cfg);
+
+    l0 = pr_loc(0, 0);
+    l1 = pr_loc(0, 1);
+    l2 = pr_loc(0, 2);
+    c0 = nand_media_op(&m, &l0, NAND_MEDIA_READ, t0);
+    c1 = nand_media_op(&m, &l1, NAND_MEDIA_READ, t0 + 100);
+    c2 = nand_media_op(&m, &l2, NAND_MEDIA_READ, t0 + 200);
+    check("impr max_planes=2: p0 overlaps p1", c1.done_ns, t0 + 100 + 10000);
+    check("impr max_planes=2: p2 staggered behind p0", c2.done_ns,
+          c0.done_ns + 10000);
+    check("impr max_planes=2: stagger count", m.impr_staggers, 1);
+    nand_media_destroy(&m);
+
+    bb_config(&cfg);
+    memset(impr_pl, 0, sizeof(impr_pl));
+    reset_timelines();
+    cfg.planes_per_lun = 8;
+    cfg.policy.ecc_on_read = false;
+    cfg.policy.array_contend = NAND_CONTEND_LUN_PE_PLANE_READ;
+    cfg.policy.die_icc_max_ma = 100;
+    cfg.policy.plane_read_ma = 40;
+    cfg.timeline = &impr_timeline;
+    nand_media_init(&m, &cfg);
+
+    c0 = nand_media_op(&m, &l0, NAND_MEDIA_READ, t0);
+    c1 = nand_media_op(&m, &l1, NAND_MEDIA_READ, t0 + 50);
+    c2 = nand_media_op(&m, &l2, NAND_MEDIA_READ, t0 + 100);
+    check("impr icc droop: p2 staggered behind p0", c2.done_ns,
+          c0.done_ns + 10000);
+    check("impr icc droop: stagger count", m.impr_staggers, 1);
+    nand_media_destroy(&m);
+
+    bb_config(&cfg);
+    memset(impr_pl, 0, sizeof(impr_pl));
+    reset_timelines();
+    cfg.planes_per_lun = 4;
+    cfg.policy.ecc_on_read = false;
+    cfg.policy.array_contend = NAND_CONTEND_LUN_PE_PLANE_READ;
+    cfg.policy.impr_same_pgtype = true;
+    cfg.timeline = &impr_timeline;
+    nand_media_init(&m, &cfg);
+
+    l0.page_type = 0;
+    l1.page_type = 2;
+    l2.page_type = 0;
+    c0 = nand_media_op(&m, &l0, NAND_MEDIA_READ, t0);
+    c2 = nand_media_op(&m, &l2, NAND_MEDIA_READ, t0 + 100);
+    c1 = nand_media_op(&m, &l1, NAND_MEDIA_READ, t0 + 200);
+    check("impr same_pgtype: matching LSB overlaps", c2.done_ns,
+          t0 + 100 + 10000);
+    check("impr same_pgtype: differing MSB waits for both LSBs",
+          c1.done_ns, c2.done_ns + 10000);
+    check("impr same_pgtype: stagger count", m.impr_staggers, 1);
+    nand_media_destroy(&m);
+}
+
 int main(void)
 {
     /*
@@ -3069,6 +3161,7 @@ int main(void)
     test_unbounded_windows();
     test_staged_out_of_order();
     test_plane_reads();
+    test_impr_and_icc_droop();
     test_die_slow();
     test_channel_power();
     test_die_stats();

@@ -22,7 +22,7 @@ Devices:
 
 ## `femu`: NVMe controller
 
-`-device femu` has 461 properties of its own and 6 QOM properties listed in [runtime-properties.md](runtime-properties.md).
+`-device femu` has 473 properties of its own and 6 QOM properties listed in [runtime-properties.md](runtime-properties.md).
 
 ### Mode, capacity and namespaces
 
@@ -105,6 +105,7 @@ Devices:
 | `sriov_vi_flexible` | `uint16` | `0` | SR-IOV flexible MSI-X interrupt vector pool available for Secondary Controller assignment; 0 (default) auto-sizes to sriov_max_vfs * 2 |
 | `sriov_vf_bw_mbps` | `uint32` | `0` | SR-IOV optional per-VF bandwidth cap in MB/s; 0 (default) is unlimited |
 | `migratable` | `bool` | `off` | Allow QEMU VMState live migration and savevm/loadvm of this FEMU controller (transfers BAR0, queues, backing store, and BBSSD FTL state with config-digest verification); off (default) installs a migration blocker |
+| `nvme_live_mig` | `bool` | `off` | Enable NVMe 2.4 TP4159/TP4188 hardware live migration Admin opcodes: Controller Data Queue (26h, UDMQ dirty-LBA tracking), Migration Send (21h) and Migration Receive (22h) |
 | `acl` | `uint8` | `3` | Abort Command Limit reported in Identify Controller (0's based); an Abort run with more than acl others queued behind it fails |
 | `cqr` | `uint8` | `1` | CAP.CQR: 1 requires physically contiguous queues, 0 allows PRP-list queues |
 | `vwc` | `uint8` | `0` | 1 advertises a volatile write cache, which the host can turn off with feature 06h to stop bbssd buffering writes; 0 advertises none and refuses feature 06h. Flush drains the bbssd write buffer either way. On KV with 1, Flush programs the open page of packed values, and with the cache off each Store programs it; 0 or 1 |
@@ -282,6 +283,10 @@ Devices:
 | `rber_pe_double` | `uint32` | `0` | bbssd with rber_ppb: block erases that double the raw bit error rate; 0 (default) leaves wear out |
 | `rber_age_double_sec` | `uint32` | `0` | bbssd with rber_ppb: data age in seconds that doubles the raw bit error rate, from the line close, or the first program with pd_open_age; 0 (default) leaves age out |
 | `rber_read_double` | `uint32` | `0` | bbssd with rber_ppb: block reads since its erase that double the raw bit error rate; 0 (default) leaves read disturb out |
+| `rber_write_temp_c` | `uint32` | `0` | bbssd with rber_ppb: program temperature in Celsius (0 to 125) for cross-temperature Vth-shift RBER modelling with rber_read_temp_c; 0 (default) disables cross-temperature shift |
+| `rber_read_temp_c` | `uint32` | `0` | bbssd with rber_ppb: read temperature in Celsius (0 to 125) paired with rber_write_temp_c (every 15 C delta doubles RBER); 0 disables |
+| `ldpc_soft_steps` | `uint32` | `0` | bbssd with rber_ppb: additional progressive soft-decision RVC sensing steps (0 to 8) executed on soft decode; 0 (default) off |
+| `ldpc_soft_step_ns` | `uint32` | `0` | bbssd with rber_ppb: extra controller ns per progressive soft RVC sensing step (0 to 10000000); 0 (default) adds media pass only |
 | `ecc_cw_bytes` | `uint32` | `1024` | bbssd with rber_ppb: data bytes per ECC codeword, 256 or more; it divides the page into 16 codewords or fewer |
 | `ecc_hard_bits` | `uint32` | `40` | bbssd with rber_ppb: bit errors per codeword that hard decode corrects, 1 to 1024 |
 | `ecc_soft_bits` | `uint32` | `72` | bbssd with rber_ppb: bit errors per codeword that soft decode corrects, ecc_hard_bits to 1024; 0 turns soft decode off |
@@ -340,6 +345,10 @@ Devices:
 | `throttle_heavy_pct` | `uint32` | `300` | with throttle: NAND array time at the heavy level, in percent of nominal, up to 1000 |
 | `hot_k` | `uint16` | `0` | with throttle and ocp=off: autonomous protection enters the heavy level at this temperature in kelvin and leaves 2 K below; 0 (default) is off; ocp=on uses 350 K and 348 K |
 | `plane_reads` | `bool` | `off` | bbssd, CSD: reads on different planes of one die overlap; a program or erase still holds the whole die; plain channel model only (no ONFI, bus phases, pe_suspend or read_prio); no effect with one plane per LUN |
+| `impr_max_planes` | `uint32` | `0` | with plane_reads: maximum concurrent independent plane reads per die (0 to 8); 0 (default) allows all planes per LUN |
+| `impr_same_pgtype` | `bool` | `off` | with plane_reads: restrict concurrent independent plane reads on one die to matching page types (LSB/CSB/MSB/XSB); differing types stagger |
+| `die_icc_max_ma` | `uint32` | `0` | with plane_reads and plane_read_ma: per-die peak current budget in mA limiting concurrent plane reads (Icc droop staggering); 0 disables |
+| `plane_read_ma` | `uint32` | `0` | with plane_reads and die_icc_max_ma: current draw in mA per active plane read; 0 (default) disables Icc droop staggering |
 | `err_read_unc_ppm` | `uint32` | `0` | bbssd, CSD: reads per million that fail as Unrecovered Read Error, injected at a fixed period; 0 disables |
 | `err_write_fail_ppm` | `uint32` | `0` | bbssd, CSD and ZNS: writes per million that fail, injected at a fixed period (a ZNS zone then goes read-only); 0 disables |
 | `read_reclaim_limit` | `int32` | `0` | bbssd, CSD: when a host read finds its block has taken this many reads since its erase, that line is queued and rewritten on a following write, one line at a time (under FDP, its reclaim unit); 0 disables |
@@ -393,6 +402,9 @@ Devices:
 | `buffer_adaptive` | `bool` | `off` | bbssd, CSD: scale idle write-back batches with buffer occupancy and net refill since the previous batch. Requires buffer_low_pcent. Off by default |
 | `buffer_low_pcent` | `int32` | `0` | bbssd, CSD: with buffer_size, an idle FTL thread writes buffered pages back, one per die once all dies are free, until the fill level falls to this percent; below buffer_thres_pcent; not with shared namespaces or power_loss; 0 (default) writes back only when the buffer reaches buffer_thres_pcent |
 | `buffer_thres_pcent` | `int32` | `90` | bbssd, CSD: buffer fill level in percent at which buffered pages are written to NAND, 1 to 100 when buffer_size > 0 |
+| `inline_compress` | `str` | unset | bbssd: inline hardware compression packing mode: off (default), fixed (uses compress_ratio_pct), or lz4 (fast payload compressibility packing reducing physical NAND page writes) |
+| `compress_ratio_pct` | `uint32` | `100` | with inline_compress: target compressed page size percentage (10 to 100, default 100; e.g. 50 models 2:1 packing) |
+| `inline_dedup` | `bool` | `off` | bbssd: enable inline content-hash deduplication across 4 KiB pages to avoid duplicate NAND page programs while preserving data integrity |
 | `fdp_trim_erase_all` | `int32` | `0` | bbssd with FDP: non-zero makes a deallocate reset every reclaim unit instead of the given ranges |
 | `debug_ftl` | `bool` | `off` | bbssd, CSD, KV: print a message when a page is programmed while not free or invalidated while not valid, and print merge counts for hybrid and fast mapping |
 
@@ -596,7 +608,7 @@ QEMU's internal compatibility properties (`x-max-bounce-buffer-size`, `x-pcie-ar
 
 ## `femu-cxl-ssd`: CXL Type-3 SSD
 
-`-device femu-cxl-ssd` has 39 properties of its own, 12 inherited from `cxl-type3` and 88 QOM properties listed in [runtime-properties.md](runtime-properties.md).
+`-device femu-cxl-ssd` has 48 properties of its own, 12 inherited from `cxl-type3` and 99 QOM properties listed in [runtime-properties.md](runtime-properties.md).
 
 ### Cache
 
@@ -633,12 +645,21 @@ QEMU's internal compatibility properties (`x-max-bounce-buffer-size`, `x-pcie-ar
 | `channel-ns` | `uint64` | `0` | NAND channel transfer time per page in ns, at most one second |
 | `cylon-first-touch-program` | `bool` | `off` | Charge a NAND program instead of a free read when a read reaches a page the FTL has never mapped, as the Cylon experiments do |
 | `cylon-free-writeback` | `bool` | `off` | Write dirty pages back on eviction and flush with no NAND program and no media time, as the Cylon experiments do |
+| `hbf` | `bool` | `off` | Enable High Bandwidth Flash (HBF) 3D-stacked vertical flash tier modelling with asymmetric stack bandwidth, tile granularity, wear tracking and optional stacked HBM front-cache |
+| `hbf-stacks` | `uint32` | `8` | With hbf=on: number of vertical HBF flash stacks (1 to 16, default 8) |
+| `hbf-dies-per-stack` | `uint32` | `8` | With hbf=on: stacked NAND dies per HBF stack (1 to 16, default 8) |
+| `hbf-planes-per-die` | `uint32` | `4` | With hbf=on: read planes per HBF die (1 to 8, default 4) |
+| `hbf-read-gbps` | `uint32` | `1600` | With hbf=on: aggregate HBF read bandwidth ceiling in GB/s (1 to 6400, default 1600) |
+| `hbf-write-gbps` | `uint32` | `200` | With hbf=on: aggregate HBF write bandwidth ceiling in GB/s (1 to 3200, default 200) |
+| `hbf-tile-bytes` | `uint32` | `16384` | With hbf=on: HBF flash tile transfer granularity in bytes, power of two from 4096 to 65536 (default 16384) |
+| `hbf-pe-limit` | `uint32` | `1000` | With hbf=on: HBF endurance limit in erases per block (10 to 100000, default 1000) |
+| `hbf-hbm-cache-mb` | `uint32` | `0` | With hbf=on: optional stacked HBM front-cache capacity in MiB (0 to 16384, default 0 disabled) |
 
 ### Direct mapping (DER)
 
 | Property | Type | Default | Description |
 | --- | --- | --- | --- |
-| `der` | `str` | unset | Direct mapping of cached pages into the guest: off (MMIO only, the default), memslot (KVM memory slot aliases, not under TCG) or cylon (a Cylon host kernel) |
+| `der` | `str` | unset | Direct mapping of cached pages into the guest: off (MMIO only, the default), memslot (KVM memory slot aliases, not under TCG), uffd (stock-kernel Linux userfaultfd missing-page handler) or cylon (a Cylon host kernel) |
 | `der-replace-rate` | `uint32` | `64` | With der=memslot and no free alias (1024 shared by all devices, fewer if KVM has fewer free slots), the most aliases per second a repeatedly missing page may displace; 0 disables replacement |
 | `cylon-kernel-ack` | `bool` | `off` | Must be on with der=cylon to state that the host runs a Cylon kernel with the dual-slot fixes; the device does not check it |
 | `cylon-emul-exit` | `bool` | `on` | With der=cylon, ask the host kernel to return accesses it cannot decode on unmapped pages to FEMU, which maps the page; off keeps stock KVM behaviour (a guest #UD or an internal error) only if no other device of the VM turned the VM-wide capability on |
@@ -664,7 +685,7 @@ These belong to QEMU's `cxl-type3` device. The descriptions say how `femu-cxl-ss
 | Property | Type | Default | Description |
 | --- | --- | --- | --- |
 | `cdat` | `str` | unset | Host file holding the CDAT table returned over DOE; unset builds a table from the backends; femu-cxl-ssd leaves it unchanged |
-| `hdm-db` | `bool` | `off` | Report HDM-DB back-invalidation in the HDM decoders; needs x-256b-flit=on; femu-cxl-ssd leaves it unchanged |
+| `hdm-db` | `bool` | `off` | Report HDM-DB back-invalidation in the HDM decoders and track back-invalidation snoops on cache evictions; needs x-256b-flit=on |
 | `lsa` | `link<memory-backend>` | unset | Label storage area backend served by Get and Set LSA; femu-cxl-ssd accepts it only with lsa-control=off |
 | `memdev` | `link<memory-backend>` | unset | Legacy persistent memory backend of cxl-type3; femu-cxl-ssd refuses it at realize |
 | `num-dc-regions` | `uint8` | `0` | Number of dynamic capacity regions; femu-cxl-ssd requires it to stay 0 |
@@ -685,7 +706,7 @@ QEMU's internal compatibility properties (`x-max-bounce-buffer-size`, `x-pcie-ar
 
 These exist only when QEMU runs under qtest (`-accel qtest`) and serve FEMU's own tests. They are not part of the user interface.
 
-- `femu`: `x-backend-size`, `x-cmt-slots`, `x-copy-held`, `x-copy-hold`, `x-cpl-count`, `x-cpl-hold`, `x-csd-pause-stats`, `x-durable-check`, `x-eol-enter`, `x-events-now`, `x-fault-bh-hold`, `x-fault-draw`, `x-fault-held`, `x-fault-hold`, `x-fault-hung`, `x-fault-lie-lost`, `x-fault-log-hold`, `x-fault-parked`, `x-fault-sel`, `x-fault-wbf-aer`, `x-fdp-check`, `x-fdp-interference`, `x-fdp-ns-mapped`, `x-fdp-slc`, `x-fetch-hold`, `x-flush-check`, `x-ftl-check`, `x-ftl-fail-at`, `x-ftl-hold`, `x-ftl-inline-steps`, `x-ftl-probe`, `x-ftl-ring-full`, `x-ftl-state`, `x-ftl-trace`, `x-fused-inflight`, `x-fuzz`, `x-fuzz-control`, `x-gc-clock`, `x-gc-frontier`, `x-gc-fw`, `x-gc-hold-us`, `x-gc-idle`, `x-gc-idle-hold`, `x-gc-idle-kick`, `x-gc-idle-latch`, `x-gc-idle-order`, `x-gc-lines`, `x-gc-order`, `x-gc-pass-off`, `x-idle-mw`, `x-lsi`, `x-lsi-state`, `x-maint-idle`, `x-mem-taken`, `x-mig-stats`, `x-ns-test`, `x-oc12-clock`, `x-oc12-trace`, `x-ocp-lat-skew-ms`, `x-opal-gkey`, `x-opal-power-cycle`, `x-pass2-stats`, `x-persist-schema`, `x-place-fail`, `x-place-skip`, `x-plm-after-copy`, `x-plm-dtwwt`, `x-plm-event`, `x-plm-ftl`, `x-plm-gc-us`, `x-plm-hold-cap`, `x-plm-lines`, `x-plm-pace`, `x-poll-arm-hold`, `x-poll-stats`, `x-power-broker`, `x-precon-break`, `x-query-delay-ms`, `x-rain-check`, `x-rain-fail`, `x-range-waits`, `x-rber-research`, `x-rber-u`, `x-replay-booking`, `x-replay-clock`, `x-replay-queued`, `x-ring-slots`, `x-save-hold`, `x-sdc`, `x-sriov-stats`, `x-stage-hold-ms`, `x-stream-test`, `x-telemetry-trigger`, `x-tier-check`, `x-tier-fold-stop`, `x-tp-hold`, `x-zone-draining`, `x-zone-held`, `x-zone-lock-hold-ms`, `x-zone-log-changes`, `x-zone-log-hold-ms`, `x-zone-report-hold-ms`, `x-zone-write-hold-ms`
+- `femu`: `x-backend-size`, `x-cmt-slots`, `x-comp-stats`, `x-copy-held`, `x-copy-hold`, `x-cpl-count`, `x-cpl-hold`, `x-csd-pause-stats`, `x-durable-check`, `x-eol-enter`, `x-events-now`, `x-fault-bh-hold`, `x-fault-draw`, `x-fault-held`, `x-fault-hold`, `x-fault-hung`, `x-fault-lie-lost`, `x-fault-log-hold`, `x-fault-parked`, `x-fault-sel`, `x-fault-wbf-aer`, `x-fdp-check`, `x-fdp-interference`, `x-fdp-ns-mapped`, `x-fdp-slc`, `x-fetch-hold`, `x-flush-check`, `x-ftl-check`, `x-ftl-fail-at`, `x-ftl-hold`, `x-ftl-inline-steps`, `x-ftl-probe`, `x-ftl-ring-full`, `x-ftl-state`, `x-ftl-trace`, `x-fused-inflight`, `x-fuzz`, `x-fuzz-control`, `x-gc-clock`, `x-gc-frontier`, `x-gc-fw`, `x-gc-hold-us`, `x-gc-idle`, `x-gc-idle-hold`, `x-gc-idle-kick`, `x-gc-idle-latch`, `x-gc-idle-order`, `x-gc-lines`, `x-gc-order`, `x-gc-pass-off`, `x-idle-mw`, `x-lsi`, `x-lsi-state`, `x-maint-idle`, `x-mem-taken`, `x-mig-stats`, `x-ns-test`, `x-oc12-clock`, `x-oc12-trace`, `x-ocp-lat-skew-ms`, `x-opal-gkey`, `x-opal-power-cycle`, `x-pass2-stats`, `x-persist-schema`, `x-place-fail`, `x-place-skip`, `x-plm-after-copy`, `x-plm-dtwwt`, `x-plm-event`, `x-plm-ftl`, `x-plm-gc-us`, `x-plm-hold-cap`, `x-plm-lines`, `x-plm-pace`, `x-poll-arm-hold`, `x-poll-stats`, `x-power-broker`, `x-precon-break`, `x-query-delay-ms`, `x-rain-check`, `x-rain-fail`, `x-range-waits`, `x-rber-research`, `x-rber-u`, `x-replay-booking`, `x-replay-clock`, `x-replay-queued`, `x-ring-slots`, `x-save-hold`, `x-sdc`, `x-sriov-stats`, `x-stage-hold-ms`, `x-stream-test`, `x-telemetry-trigger`, `x-tier-check`, `x-tier-fold-stop`, `x-tp-hold`, `x-zone-draining`, `x-zone-held`, `x-zone-lock-hold-ms`, `x-zone-log-changes`, `x-zone-log-hold-ms`, `x-zone-report-hold-ms`, `x-zone-write-hold-ms`
 - `femu-subsys`: `x-fdp-state`, `x-mem-taken`
 - `femu-cxl-ssd`: `test-change-dpa`, `test-fault`, `test-fault-decode`, `test-fault-delivery`, `test-fault-fill`, `test-fault-repeats`, `test-fault-version`, `test-fault-walk`, `test-fill`, `test-fill-race`, `test-ftl-delay`, `test-ftl-fail-at`, `test-ftl-hold`, `test-ftl-holding`, `test-guarded-write`, `test-lock-mutex`, `test-lock-wanted`, `test-map`, `test-media-disabled`, `test-nvme-after-posted`, `test-owner`, `test-posted-done`, `test-prefetch-race`, `test-prefetch-race-end`, `test-protect`, `test-protect-window`, `test-revoke-ahead`, `test-revoke-ahead-keep`, `test-rip`, `test-slot-reservation`, `test-storm`, `test-storm-ns`, `test-storm-served`, `test-storm-stops`, `test-storm-wait`, `test-thread-read`, `test-unprotect`, `x-dcd-offer`, `x-dcd-stats`
 

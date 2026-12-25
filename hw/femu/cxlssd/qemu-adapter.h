@@ -74,6 +74,29 @@ struct FemuCxlMedia {
     uint32_t cache_pages;
     uint32_t dcd_regions;
     FemuCxlDcd dcd;
+    /* High Bandwidth Flash (HBF) 3D-stacked flash tier & HBM cache */
+    bool hbf;
+    uint32_t hbf_stacks;
+    uint32_t hbf_dies_per_stack;
+    uint32_t hbf_planes_per_die;
+    uint32_t hbf_read_gbps;
+    uint32_t hbf_write_gbps;
+    uint32_t hbf_tile_bytes;
+    uint32_t hbf_pe_limit;
+    uint32_t hbf_hbm_cache_mb;
+    uint64_t *hbf_stack_ready;
+    uint64_t *hbf_hbm_tags;
+    uint32_t hbf_hbm_slots;
+    uint64_t hbf_read_tiles;
+    uint64_t hbf_write_tiles;
+    uint64_t hbf_hbm_hits;
+    uint64_t hbf_bw_throttles;
+    uint64_t hbf_wear_pct;
+    /* CXL 3.x HDM-DB back-invalidation tracking */
+    bool hdm_db_enabled;
+    uint64_t hdm_db_bi_sent;
+    uint64_t hdm_db_bi_acked;
+    uint64_t hdm_db_conflicts;
     uint32_t cache_ways;
     char *cache_policy;
     uint32_t cold_hit_ns;

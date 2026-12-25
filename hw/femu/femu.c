@@ -5517,6 +5517,7 @@ static void femu_realize_undo(FemuCtrl *n)
         n->aer_bh = NULL;
         qemu_mutex_destroy(&n->aer_lock);
         qemu_mutex_destroy(&n->streams_lock);
+        qemu_mutex_destroy(&n->nvme_mig_lock);
     }
     g_free(n->features.int_vector_config);
     n->features.int_vector_config = NULL;
@@ -6470,6 +6471,45 @@ static bool femu_plane_reads_check(FemuCtrl *n, Error **errp)
 
     g_autofree uint8_t *modes = NULL;
 
+    if (n->impr_max_planes > 8) {
+        error_setg(errp, "impr_max_planes must be 0 to 8");
+        return false;
+    }
+    if ((n->die_icc_max_ma != 0) != (n->plane_read_ma != 0)) {
+        error_setg(errp, "die_icc_max_ma and plane_read_ma must be set "
+                   "together");
+        return false;
+    }
+    if ((n->impr_max_planes || n->impr_same_pgtype ||
+         n->die_icc_max_ma || n->plane_read_ma) && !n->plane_reads) {
+        error_setg(errp, "impr_max_planes, impr_same_pgtype, die_icc_max_ma "
+                   "and plane_read_ma require plane_reads=on");
+        return false;
+    }
+    if (bp->rber_write_temp_c > 125 || bp->rber_read_temp_c > 125) {
+        error_setg(errp, "rber_write_temp_c and rber_read_temp_c must be "
+                   "0 to 125");
+        return false;
+    }
+    if (bp->ldpc_soft_steps > 8) {
+        error_setg(errp, "ldpc_soft_steps must be 0 to 8");
+        return false;
+    }
+    if (bp->ldpc_soft_step_ns > 10000000) {
+        error_setg(errp, "ldpc_soft_step_ns must be 0 to 10000000");
+        return false;
+    }
+    if (n->inline_compress && *n->inline_compress &&
+        strcmp(n->inline_compress, "off") &&
+        strcmp(n->inline_compress, "fixed") &&
+        strcmp(n->inline_compress, "lz4")) {
+        error_setg(errp, "inline_compress must be off, fixed or lz4");
+        return false;
+    }
+    if (n->compress_ratio_pct < 10 || n->compress_ratio_pct > 100) {
+        error_setg(errp, "compress_ratio_pct must be 10 to 100");
+        return false;
+    }
     if (!n->plane_reads) {
         return true;
     }
@@ -7711,6 +7751,8 @@ static void femu_realize_steps(PCIDevice *pci_dev, Error **errp)
     QSIMPLEQ_INIT(&n->aer_queue);
     qemu_mutex_init(&n->aer_lock);
     qemu_mutex_init(&n->streams_lock);
+    qemu_mutex_init(&n->nvme_mig_lock);
+    femu_nvme_mig_reset(n);
     n->aer_bh = qemu_bh_new_guarded(femu_aer_bh, n,
                                     &DEVICE(n)->mem_reentrancy_guard);
     femu_cancel_init(n);
@@ -8335,6 +8377,7 @@ static void femu_exit(PCIDevice *pci_dev)
     n->aer_bh = NULL;
     qemu_mutex_destroy(&n->aer_lock);
     qemu_mutex_destroy(&n->streams_lock);
+    qemu_mutex_destroy(&n->nvme_mig_lock);
     femu_cancel_exit(n);
     if (!n->shared_storage && !n->cxl_dev) {
         free_dram_backend(n->mbe);
@@ -8499,6 +8542,7 @@ static const Property femu_props[] = {
     DEFINE_PROP_UINT16("sriov_vi_flexible", FemuCtrl, sriov_vi_flexible, 0),
     DEFINE_PROP_UINT32("sriov_vf_bw_mbps", FemuCtrl, sriov_vf_bw_mbps, 0),
     DEFINE_PROP_BOOL("migratable", FemuCtrl, migratable, false),
+    DEFINE_PROP_BOOL("nvme_live_mig", FemuCtrl, nvme_live_mig, false),
     DEFINE_PROP_UINT8("dpc", FemuCtrl, dpc, 0),
     DEFINE_PROP_UINT8("dps", FemuCtrl, dps, 0),
     DEFINE_PROP_UINT8("mc", FemuCtrl, mc, 0),
@@ -8721,6 +8765,14 @@ static const Property femu_props[] = {
                        bb_params.rber_age_double_sec, 0),
     DEFINE_PROP_UINT32("rber_read_double", FemuCtrl,
                        bb_params.rber_read_double, 0),
+    DEFINE_PROP_UINT32("rber_write_temp_c", FemuCtrl,
+                       bb_params.rber_write_temp_c, 0),
+    DEFINE_PROP_UINT32("rber_read_temp_c", FemuCtrl,
+                       bb_params.rber_read_temp_c, 0),
+    DEFINE_PROP_UINT32("ldpc_soft_steps", FemuCtrl,
+                       bb_params.ldpc_soft_steps, 0),
+    DEFINE_PROP_UINT32("ldpc_soft_step_ns", FemuCtrl,
+                       bb_params.ldpc_soft_step_ns, 0),
     DEFINE_PROP_UINT32("ecc_cw_bytes", FemuCtrl, bb_params.ecc_cw_bytes, 1024),
     DEFINE_PROP_UINT32("ecc_hard_bits", FemuCtrl, bb_params.ecc_hard_bits, 40),
     DEFINE_PROP_UINT32("ecc_soft_bits", FemuCtrl, bb_params.ecc_soft_bits, 72),
@@ -8839,6 +8891,13 @@ static const Property femu_props[] = {
     DEFINE_PROP_BOOL("stage_ns", FemuCtrl, stage_ns, false),
     DEFINE_PROP_BOOL("throttle", FemuCtrl, throttle, false),
     DEFINE_PROP_BOOL("plane_reads", FemuCtrl, plane_reads, false),
+    DEFINE_PROP_UINT32("impr_max_planes", FemuCtrl, impr_max_planes, 0),
+    DEFINE_PROP_BOOL("impr_same_pgtype", FemuCtrl, impr_same_pgtype, false),
+    DEFINE_PROP_UINT32("die_icc_max_ma", FemuCtrl, die_icc_max_ma, 0),
+    DEFINE_PROP_UINT32("plane_read_ma", FemuCtrl, plane_read_ma, 0),
+    DEFINE_PROP_STRING("inline_compress", FemuCtrl, inline_compress),
+    DEFINE_PROP_UINT32("compress_ratio_pct", FemuCtrl, compress_ratio_pct, 100),
+    DEFINE_PROP_BOOL("inline_dedup", FemuCtrl, inline_dedup, false),
     DEFINE_PROP_UINT32("throttle_light_pct", FemuCtrl, throttle_light_pct, 150),
     DEFINE_PROP_UINT32("throttle_heavy_pct", FemuCtrl, throttle_heavy_pct, 300),
     DEFINE_PROP_UINT16("hot_k", FemuCtrl, hot_k, 0),
@@ -10017,6 +10076,22 @@ static char *femu_test_rber_research_get(Object *obj, Error **errp)
                            ssd->rber_ctr[1]);
 }
 
+static char *femu_test_comp_stats_get(Object *obj, Error **errp)
+{
+    FemuCtrl *n = FEMU(obj);
+    struct ssd *ssd = n->ssd;
+
+    if (!ssd) {
+        return g_strdup("0 0 0 0 0 0");
+    }
+    return g_strdup_printf("%" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64
+                           " %" PRIu64 " %" PRIu64,
+                           ssd->comp_host_pages, ssd->comp_phys_pages,
+                           ssd->comp_pages_saved, ssd->dedup_hits,
+                           ssd->media.impr_staggers,
+                           ssd->rber_soft_steps_total);
+}
+
 static char *femu_test_power_broker_get(Object *obj, Error **errp)
 {
     FemuCtrl *n = FEMU(obj);
@@ -10623,6 +10698,8 @@ static void femu_instance_init(Object *obj)
                                 femu_test_pass2_stats_get, NULL);
         object_property_add_str(obj, "x-rber-research",
                                 femu_test_rber_research_get, NULL);
+        object_property_add_str(obj, "x-comp-stats",
+                                femu_test_comp_stats_get, NULL);
         object_property_add_str(obj, "x-sriov-stats",
                                 femu_test_sriov_stats_get, NULL);
         object_property_add_str(obj, "x-mig-stats",

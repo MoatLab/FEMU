@@ -776,6 +776,35 @@ bool ssd_init(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
     if (ssd->sp.vth_tracker_mode == 1) {
         ssd->vth_blk_step = g_malloc0((size_t)ssd->sp.tt_blks);
     }
+    ssd->inline_compress_mode = 0;
+    ssd->compress_ratio_pct = n->compress_ratio_pct ? n->compress_ratio_pct :
+                              100;
+    ssd->inline_dedup = n->inline_dedup;
+    ssd->comp_last_ppa.ppa = UNMAPPED_PPA;
+    if (n->inline_compress && !strcmp(n->inline_compress, "fixed")) {
+        ssd->inline_compress_mode = 1;
+    } else if (n->inline_compress && !strcmp(n->inline_compress, "lz4")) {
+        ssd->inline_compress_mode = 2;
+    }
+    if (ssd->inline_compress_mode && (!ns || !NS_KVSSD(ns)) &&
+        ssd->sp.tt_pgs > 0) {
+        ssd->comp_packed = g_malloc0((size_t)ssd->sp.tt_pgs);
+    }
+    if (ssd->inline_dedup && (!ns || !NS_KVSSD(ns)) && ssd->sp.tt_pgs > 0) {
+        uint64_t cap = 1024;
+        uint64_t want = (uint64_t)ssd->sp.tt_pgs * 2ULL;
+
+        if (want > (1ULL << 20)) {
+            want = 1ULL << 20;
+        }
+        while (cap < want) {
+            cap <<= 1;
+        }
+        ssd->dedup_tbl = g_malloc0((size_t)cap * sizeof(*ssd->dedup_tbl));
+        ssd->dedup_mask = (uint32_t)(cap - 1);
+        ssd->dedup_owner = g_malloc0((size_t)ssd->sp.tt_pgs *
+                                     sizeof(*ssd->dedup_owner));
+    }
 
     if (!ssd_init_lines(ssd)) {
         return ssd_init_fail(ssd, errp);
@@ -2248,6 +2277,10 @@ void ssd_free(struct ssd *ssd)
     }
 
     g_clear_pointer(&ssd->vth_blk_step, g_free);
+    g_clear_pointer(&ssd->comp_packed, g_free);
+    g_clear_pointer(&ssd->dedup_tbl, g_free);
+    g_clear_pointer(&ssd->dedup_owner, g_free);
+    ssd->dedup_mask = 0;
     rcache_destroy(ssd);
     ssd_oneshot_free(ssd);
     tp_free(ssd);

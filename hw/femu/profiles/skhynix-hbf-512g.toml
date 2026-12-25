@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # High Bandwidth Flash (HBF) AI inference stack preset (SK hynix / SanDisk class)
-# Wave 3a adds hbf=on vertical stack / tile-read / HBM-cache parameters.
 
 [device]
 name = "skhynix-hbf-512g"
@@ -16,3 +15,12 @@ luns-per-channel = 8
 read-ns = 12000
 program-ns = 250000
 erase-ns = 2500000
+hbf = true
+hbf-stacks = 8
+hbf-dies-per-stack = 8
+hbf-planes-per-die = 4
+hbf-read-gbps = 1600
+hbf-write-gbps = 200
+hbf-tile-bytes = 16384
+hbf-pe-limit = 1000
+hbf-hbm-cache-mb = 64

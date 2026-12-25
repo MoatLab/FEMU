@@ -260,6 +260,14 @@ typedef struct NandMediaPolicy {
      */
     bool            bus_guards;
     uint32_t        luns_per_target;
+    /*
+     * 6/8-plane IMPR constraints and die peak-current (Icc) droop budget
+     * under NAND_CONTEND_LUN_PE_PLANE_READ (all 0/false = legacy unlimited).
+     */
+    uint32_t        impr_max_planes;
+    bool            impr_same_pgtype;
+    uint32_t        die_icc_max_ma;
+    uint32_t        plane_read_ma;
 } NandMediaPolicy;
 
 /*
@@ -469,6 +477,9 @@ typedef struct NandMedia {
     uint64_t susp_rej_policy;
     uint64_t prio_rej_policy;
     uint64_t prio_rej_bypass;
+    /* IMPR plane/page-type/Icc droop stagger counter & last-plane page type */
+    uint64_t impr_staggers;
+    uint8_t *plane_pgtype;
     /*
      * Wait causes: per LUN, the owner of the LUN word, then of each plane
      * word (NAND_BY()); 0 is no owner. NULL unless nand_media_track().

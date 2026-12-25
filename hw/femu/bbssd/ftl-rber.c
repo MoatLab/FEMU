@@ -85,6 +85,13 @@ static double rber_lambda(struct ssd *ssd, struct ppa *ppa, uint64_t now,
     if (spp->rber_read_double) {
         lg += (double)reads / spp->rber_read_double;
     }
+    /* Cross-temp Vth shift: every 15 C |T_write - T_read| doubles RBER. */
+    if (spp->rber_write_temp_c && spp->rber_read_temp_c) {
+        double dt = fabs((double)spp->rber_write_temp_c -
+                         (double)spp->rber_read_temp_c);
+
+        lg += dt / 15.0;
+    }
     /* compare in log2 so a large exponent never overflows exp2() */
     return lg >= log2(cap) ? cap : exp2(lg);
 }
@@ -284,9 +291,22 @@ uint64_t ssd_rber_read(struct ssd *ssd, struct ppa *ppa, const NandLoc *loc,
     }
     if (soft_cws) {
         uint64_t cost = (uint64_t)soft_cws * spp->ecc_soft_cw_ns;
+        uint32_t soft_steps = 0;
 
         for (uint32_t s = 0; s < spp->rr_soft_senses; s++) {
             done = ssd_media_read_pass(ssd, ppa, loc, done);
+        }
+        if (spp->ldpc_soft_steps > 0) {
+            double sev = spp->ecc_hard_bits ?
+                         lam / (double)spp->ecc_hard_bits : 1.0;
+
+            soft_steps = (uint32_t)MIN((double)spp->ldpc_soft_steps,
+                                       fmax(1.0, ceil(sev)));
+            for (uint32_t st = 0; st < soft_steps; st++) {
+                done = ssd_media_read_pass(ssd, ppa, loc, done);
+                done += spp->ldpc_soft_step_ns;
+            }
+            ssd->rber_soft_steps_total += soft_steps;
         }
         done += spp->rr_soft_ns;
         rber_book_ldpc(ssd, &done, &decode_ns, cost);

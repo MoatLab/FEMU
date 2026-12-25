@@ -91,7 +91,7 @@ void hiops_rammap_build(FemuCtrl *n)
                         !n->persist_file && !n->sriov_max_vfs &&
                         !n->sriov_is_vf && !n->ocp && !n->fsched &&
                         !n->sdc && !n->err_read_unc_ppm &&
-                        !n->err_write_fail_ppm;
+                        !n->err_write_fail_ppm && !n->nvme_live_mig;
     n->fast_bbssd_cfg = BBSSD(n) && n->fast_batch_clock_cfg &&
                         n->hiops_nram > 0 && n->mbe && n->mbe->logical_space &&
                         !n->hiops_dsa &&
@@ -105,7 +105,7 @@ void hiops_rammap_build(FemuCtrl *n)
                         !n->sriov_is_vf && !n->ocp && !n->fsched && !n->sdc &&
                         !n->io_causes && !n->streams && !n->plp &&
                         !n->err_read_unc_ppm && !n->err_write_fail_ppm &&
-                        !nvme_ns_shared(n);
+                        !nvme_ns_shared(n) && !n->nvme_live_mig;
     n->fast_cpl_cfg = !n->stage_sets && !n->fused_cw && !n->pcie_enabled &&
                       !n->dram_mbps && !n->dram_banks &&
                       !n->crypto_mbps && !n->fw_enabled &&
@@ -7210,6 +7210,12 @@ static uint16_t nvme_admin_cmd(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe)
         return NVME_INVALID_OPCODE | NVME_DNR;
     case NVME_ADM_CMD_VIRT_MGMT:
         return femu_sriov_virt_mgmt(n, cmd, cqe);
+    case NVME_ADM_CMD_CDQ:
+        return femu_nvme_cmd_cdq(n, cmd, cqe);
+    case NVME_ADM_CMD_MIG_SEND:
+        return femu_nvme_cmd_mig_send(n, cmd, cqe);
+    case NVME_ADM_CMD_MIG_RECV:
+        return femu_nvme_cmd_mig_recv(n, cmd, cqe);
     case NVME_ADM_CMD_MI_SEND:
     case NVME_ADM_CMD_MI_RECV:
         return femu_mi_admin(n, cmd, cqe);

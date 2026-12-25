@@ -30,6 +30,7 @@
 #include "nand/nand.h"
 #include "femu-ext-ops.h"
 #include "femu-migrate.h"
+#include "femu-nvme-mig.h"
 
 typedef struct FemuCtrl FemuCtrl;
 typedef struct FemuSaveJob FemuSaveJob;
@@ -2872,6 +2873,10 @@ typedef struct BbCtrlParams {
     uint32_t rber_age_pe;
     uint32_t rber_age_double_sec; /* data age per doubling; 0 = no term */
     uint32_t rber_read_double; /* block reads per doubling; 0 = no term */
+    uint32_t rber_write_temp_c; /* cross-temp write temperature C; 0 = off */
+    uint32_t rber_read_temp_c;  /* cross-temp read temperature C; 0 = off */
+    uint32_t ldpc_soft_steps;   /* extra soft-decision RVC steps; 0 = off */
+    uint32_t ldpc_soft_step_ns; /* ns per soft-decision RVC step; 0 = off */
     uint32_t ecc_cw_bytes;    /* data bytes per ECC codeword */
     uint32_t ecc_hard_bits;   /* bits hard decode corrects per codeword */
     uint32_t ecc_soft_bits;   /* bits soft decode corrects; 0 = no soft */
@@ -3241,6 +3246,9 @@ typedef struct FemuCtrl {
     bool            sriov_ftl_lock_init;
     int64_t         sriov_bw_next_ns;
     bool            migratable;
+    bool            nvme_live_mig;
+    FemuNvmeMigState nvme_mig;
+    QemuMutex       nvme_mig_lock;
     Error           *migration_blocker;
     VMChangeStateEntry *mig_vmstate_cb;
     bool            mig_vm_stopped;
@@ -3851,6 +3859,13 @@ typedef struct FemuCtrl {
      * the media layer reads only throttle_pct_now, atomically.
      */
     bool            plane_reads;    /* bbssd, CSD: independent plane reads */
+    uint32_t        impr_max_planes; /* IMPR max concurrent read planes */
+    bool            impr_same_pgtype; /* IMPR same-page-type constraint */
+    uint32_t        die_icc_max_ma; /* per-die peak current limit (mA) */
+    uint32_t        plane_read_ma;  /* current draw per plane read (mA) */
+    char           *inline_compress; /* inline compression: off|fixed|lz4 */
+    uint32_t        compress_ratio_pct; /* fixed ratio percent (10..100) */
+    bool            inline_dedup;   /* inline content-hash deduplication */
     bool            throttle;
     uint32_t        throttle_light_pct;
     uint32_t        throttle_heavy_pct;

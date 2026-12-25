@@ -166,6 +166,11 @@
     "kind": "static",
     "type": "int32"
    },
+   "compress_ratio_pct": {
+    "default": 100,
+    "kind": "static",
+    "type": "uint32"
+   },
    "context_switch_time": {
     "default": 200,
     "kind": "static",
@@ -270,6 +275,11 @@
     "default": null,
     "kind": "runtime",
     "type": "string"
+   },
+   "die_icc_max_ma": {
+    "default": 0,
+    "kind": "static",
+    "type": "uint32"
    },
    "die_parity": {
     "default": 0,
@@ -741,10 +751,30 @@
     "kind": "static",
     "type": "uint32"
    },
+   "impr_max_planes": {
+    "default": 0,
+    "kind": "static",
+    "type": "uint32"
+   },
+   "impr_same_pgtype": {
+    "default": false,
+    "kind": "static",
+    "type": "bool"
+   },
    "inject_die": {
     "default": 0,
     "kind": "static",
     "type": "int32"
+   },
+   "inline_compress": {
+    "default": null,
+    "kind": "static",
+    "type": "str"
+   },
+   "inline_dedup": {
+    "default": false,
+    "kind": "static",
+    "type": "bool"
    },
    "intc": {
     "default": 0,
@@ -882,6 +912,16 @@
     "type": "uint8"
    },
    "ldpc_decoders": {
+    "default": 0,
+    "kind": "static",
+    "type": "uint32"
+   },
+   "ldpc_soft_step_ns": {
+    "default": 0,
+    "kind": "static",
+    "type": "uint32"
+   },
+   "ldpc_soft_steps": {
     "default": 0,
     "kind": "static",
     "type": "uint32"
@@ -1161,6 +1201,11 @@
     "kind": "static",
     "type": "bool"
    },
+   "nvme_live_mig": {
+    "default": false,
+    "kind": "static",
+    "type": "bool"
+   },
    "nvme_mi": {
     "default": false,
     "kind": "static",
@@ -1431,6 +1476,11 @@
     "kind": "static",
     "type": "int32"
    },
+   "plane_read_ma": {
+    "default": 0,
+    "kind": "static",
+    "type": "uint32"
+   },
    "plane_reads": {
     "default": false,
     "kind": "static",
@@ -1656,6 +1706,11 @@
     "kind": "static",
     "type": "uint32"
    },
+   "rber_read_temp_c": {
+    "default": 0,
+    "kind": "static",
+    "type": "uint32"
+   },
    "rber_seed": {
     "default": 1,
     "kind": "static",
@@ -1665,6 +1720,11 @@
     "default": false,
     "kind": "static",
     "type": "bool"
+   },
+   "rber_write_temp_c": {
+    "default": 0,
+    "kind": "static",
+    "type": "uint32"
    },
    "read_bypass_max": {
     "default": 0,
@@ -2698,6 +2758,21 @@
     "kind": "runtime",
     "type": "uint64"
    },
+   "der-uffd-copies": {
+    "default": null,
+    "kind": "runtime",
+    "type": "uint64"
+   },
+   "der-uffd-evicts": {
+    "default": null,
+    "kind": "runtime",
+    "type": "uint64"
+   },
+   "der-uffd-faults": {
+    "default": null,
+    "kind": "runtime",
+    "type": "uint64"
+   },
    "dma-accesses": {
     "default": null,
     "kind": "runtime",
@@ -2773,10 +2848,95 @@
     "kind": "static",
     "type": "uint32"
    },
+   "hbf": {
+    "default": false,
+    "kind": "static",
+    "type": "bool"
+   },
+   "hbf-bw-throttles": {
+    "default": null,
+    "kind": "runtime",
+    "type": "uint64"
+   },
+   "hbf-dies-per-stack": {
+    "default": 8,
+    "kind": "static",
+    "type": "uint32"
+   },
+   "hbf-hbm-cache-mb": {
+    "default": 0,
+    "kind": "static",
+    "type": "uint32"
+   },
+   "hbf-hbm-hits": {
+    "default": null,
+    "kind": "runtime",
+    "type": "uint64"
+   },
+   "hbf-pe-limit": {
+    "default": 1000,
+    "kind": "static",
+    "type": "uint32"
+   },
+   "hbf-planes-per-die": {
+    "default": 4,
+    "kind": "static",
+    "type": "uint32"
+   },
+   "hbf-read-gbps": {
+    "default": 1600,
+    "kind": "static",
+    "type": "uint32"
+   },
+   "hbf-read-tiles": {
+    "default": null,
+    "kind": "runtime",
+    "type": "uint64"
+   },
+   "hbf-stacks": {
+    "default": 8,
+    "kind": "static",
+    "type": "uint32"
+   },
+   "hbf-tile-bytes": {
+    "default": 16384,
+    "kind": "static",
+    "type": "uint32"
+   },
+   "hbf-wear-pct": {
+    "default": null,
+    "kind": "runtime",
+    "type": "uint64"
+   },
+   "hbf-write-gbps": {
+    "default": 200,
+    "kind": "static",
+    "type": "uint32"
+   },
+   "hbf-write-tiles": {
+    "default": null,
+    "kind": "runtime",
+    "type": "uint64"
+   },
    "hdm-db": {
     "default": false,
     "kind": "static",
     "type": "bool"
+   },
+   "hdm-db-bi-acked": {
+    "default": null,
+    "kind": "runtime",
+    "type": "uint64"
+   },
+   "hdm-db-bi-sent": {
+    "default": null,
+    "kind": "runtime",
+    "type": "uint64"
+   },
+   "hdm-db-conflicts": {
+    "default": null,
+    "kind": "runtime",
+    "type": "uint64"
    },
    "invalidations": {
     "default": null,

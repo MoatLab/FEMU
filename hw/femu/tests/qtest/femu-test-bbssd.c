@@ -10,6 +10,7 @@
 
 #include "qemu/osdep.h"
 #include "femu-test.h"
+#include "../../femu-nvme-mig.h"
 
 /*
  * The zone append size limit is derived when the controller starts, by the hook
@@ -40356,4 +40357,315 @@ void femu_test_backend_sparse_and_metaonly(void *obj, void *data,
     g_free(dev_sp);
     qtest_pc_shutdown(qs);
     unlink(tmpl);
+}
+
+void femu_test_bbssd_compress_impr_rber(void *obj, void *data,
+                                        QGuestAllocator *alloc)
+{
+    QOSState *qs;
+    QTestState *qts;
+    QPCIDevice *d_fix, *d_lz4, *d_rber;
+    FemuCtrlState c_fix = { 0 }, c_lz4 = { 0 }, c_rber = { 0 };
+    uint64_t wbuf, rbuf;
+    QDict *rsp;
+    const char *st;
+    uint64_t ch = 0, cp = 0, cs = 0, dh = 0, is = 0, ss = 0;
+    uint64_t mapped = 0, lost = 0, orphans = 0, tp = 0, tp_bad = 0;
+    uint64_t moves = 0, pending = 0;
+    uint8_t rnd[4096];
+    uint32_t seed = 0x12345678U;
+
+    qs = qtest_pc_boot(
+        "-M q35 "
+        "-device femu,id=cfix,addr=4,femu_mode=1,devsz_mb=4,secsz=512,"
+        "secs_per_pg=8,pgs_per_blk=16,blks_per_pl=40,pls_per_lun=1,"
+        "luns_per_ch=2,nchs=2,pg_rd_lat=500,pg_wr_lat=1000,blk_er_lat=2000,"
+        "inline_compress=fixed,compress_ratio_pct=50 "
+        "-device femu,id=clz4,addr=5,femu_mode=1,devsz_mb=4,secsz=512,"
+        "secs_per_pg=8,pgs_per_blk=16,blks_per_pl=40,pls_per_lun=1,"
+        "luns_per_ch=2,nchs=2,pg_rd_lat=500,pg_wr_lat=1000,blk_er_lat=2000,"
+        "inline_compress=lz4,inline_dedup=on "
+        "-device femu,id=crber,addr=6,femu_mode=1,devsz_mb=4,secsz=512,"
+        "secs_per_pg=8,pgs_per_blk=16,blks_per_pl=40,pls_per_lun=4,"
+        "luns_per_ch=1,nchs=1,pg_rd_lat=500,pg_wr_lat=1000,blk_er_lat=2000,"
+        "plane_reads=on,impr_max_planes=2,impr_same_pgtype=on,"
+        "die_icc_max_ma=100,plane_read_ma=40,"
+        "rber_ppb=2000000,rber_write_temp_c=85,rber_read_temp_c=25,"
+        "ldpc_soft_steps=2,ldpc_soft_step_ns=200,rber_timing_only=on,"
+        "rr_steps=2,ecc_hard_bits=10,ecc_soft_bits=64");
+    qts = qs->qts;
+
+    d_fix = qpci_device_find(qs->pcibus, QPCI_DEVFN(4, 0));
+    d_lz4 = qpci_device_find(qs->pcibus, QPCI_DEVFN(5, 0));
+    d_rber = qpci_device_find(qs->pcibus, QPCI_DEVFN(6, 0));
+    g_assert_nonnull(d_fix);
+    g_assert_nonnull(d_lz4);
+    g_assert_nonnull(d_rber);
+    femu_enable(&c_fix, d_fix, &qs->alloc);
+    femu_create_io_queues(&c_fix);
+    femu_enable(&c_lz4, d_lz4, &qs->alloc);
+    femu_create_io_queues(&c_lz4);
+    femu_enable(&c_rber, d_rber, &qs->alloc);
+    femu_create_io_queues(&c_rber);
+
+    wbuf = guest_alloc(&qs->alloc, 4096);
+    rbuf = guest_alloc(&qs->alloc, 4096);
+
+    /* Part A: Fixed 2:1 compression saves 16 of 32 physical NAND pages. */
+    for (uint64_t p = 0; p < 32; p++) {
+        qtest_memset(qts, wbuf, (uint8_t)(0x20 + p), 4096);
+        g_assert_cmphex(FEMU_SC(femu_rw(&c_fix, NVME_CMD_WRITE, p * 8, wbuf)),
+                        ==, NVME_SUCCESS);
+    }
+    for (uint64_t p = 0; p < 32; p++) {
+        qtest_memset(qts, rbuf, 0, 4096);
+        g_assert_cmphex(FEMU_SC(femu_rw(&c_fix, NVME_CMD_READ, p * 8, rbuf)),
+                        ==, NVME_SUCCESS);
+        g_assert_cmpuint(qtest_readb(qts, rbuf), ==, (uint8_t)(0x20 + p));
+    }
+    rsp = qtest_qmp(qts, "{ 'execute': 'qom-get', 'arguments': "
+                    "{ 'path': '/machine/peripheral/cfix', "
+                    "'property': 'x-comp-stats' } }");
+    st = qdict_get_str(rsp, "return");
+    g_assert_cmpint(sscanf(st, "%" SCNu64 " %" SCNu64 " %" SCNu64 " %" SCNu64
+                           " %" SCNu64 " %" SCNu64,
+                           &ch, &cp, &cs, &dh, &is, &ss), ==, 6);
+    g_assert_cmpuint(ch, ==, 32);
+    g_assert_cmpuint(cp, ==, 16);
+    g_assert_cmpuint(cs, ==, 16);
+    qobject_unref(rsp);
+
+    rsp = qtest_qmp(qts, "{ 'execute': 'qom-get', 'arguments': "
+                    "{ 'path': '/machine/peripheral/cfix', "
+                    "'property': 'x-ftl-check' } }");
+    st = qdict_get_str(rsp, "return");
+    g_assert_cmpint(sscanf(st, "%" SCNu64 " %" SCNu64 " %" SCNu64 " %" SCNu64
+                           " %" SCNu64 " %" SCNu64 " %" SCNu64,
+                           &mapped, &lost, &orphans, &tp, &tp_bad,
+                           &moves, &pending), ==, 7);
+    g_assert_cmpuint(lost, ==, 0);
+    g_assert_cmpuint(orphans, ==, 0);
+    qobject_unref(rsp);
+
+    /* Part B: Inline LZ4 + Dedup absorbs identical + compressible pages. */
+    qtest_memset(qts, wbuf, 0x5a, 4096);
+    for (uint64_t p = 0; p < 16; p++) {
+        g_assert_cmphex(FEMU_SC(femu_rw(&c_lz4, NVME_CMD_WRITE, p * 8, wbuf)),
+                        ==, NVME_SUCCESS);
+    }
+    for (uint64_t p = 16; p < 24; p++) {
+        for (size_t i = 0; i < sizeof(rnd); i++) {
+            seed = seed * 1664525U + 1013904223U;
+            rnd[i] = (uint8_t)(seed >> 24);
+        }
+        qtest_memwrite(qts, wbuf, rnd, sizeof(rnd));
+        g_assert_cmphex(FEMU_SC(femu_rw(&c_lz4, NVME_CMD_WRITE, p * 8, wbuf)),
+                        ==, NVME_SUCCESS);
+    }
+    qtest_memset(qts, rbuf, 0, 4096);
+    g_assert_cmphex(FEMU_SC(femu_rw(&c_lz4, NVME_CMD_READ, 15 * 8, rbuf)),
+                    ==, NVME_SUCCESS);
+    g_assert_cmpuint(qtest_readb(qts, rbuf), ==, 0x5a);
+
+    rsp = qtest_qmp(qts, "{ 'execute': 'qom-get', 'arguments': "
+                    "{ 'path': '/machine/peripheral/clz4', "
+                    "'property': 'x-comp-stats' } }");
+    st = qdict_get_str(rsp, "return");
+    g_assert_cmpint(sscanf(st, "%" SCNu64 " %" SCNu64 " %" SCNu64 " %" SCNu64
+                           " %" SCNu64 " %" SCNu64,
+                           &ch, &cp, &cs, &dh, &is, &ss), ==, 6);
+    g_assert_cmpuint(dh, >=, 1);
+    g_assert_cmpuint(cs + dh, >=, 14);
+    qobject_unref(rsp);
+
+    rsp = qtest_qmp(qts, "{ 'execute': 'qom-get', 'arguments': "
+                    "{ 'path': '/machine/peripheral/clz4', "
+                    "'property': 'x-ftl-check' } }");
+    st = qdict_get_str(rsp, "return");
+    g_assert_cmpint(sscanf(st, "%" SCNu64 " %" SCNu64 " %" SCNu64 " %" SCNu64
+                           " %" SCNu64 " %" SCNu64 " %" SCNu64,
+                           &mapped, &lost, &orphans, &tp, &tp_bad,
+                           &moves, &pending), ==, 7);
+    g_assert_cmpuint(lost, ==, 0);
+    g_assert_cmpuint(orphans, ==, 0);
+    qobject_unref(rsp);
+
+    /* Part C: Cross-temp RBER + soft RVC steps + IMPR/Icc configuration. */
+    qtest_memset(qts, wbuf, 0xa5, 4096);
+    for (uint64_t p = 0; p < 8; p++) {
+        g_assert_cmphex(FEMU_SC(femu_rw(&c_rber, NVME_CMD_WRITE, p * 8, wbuf)),
+                        ==, NVME_SUCCESS);
+    }
+    for (uint64_t p = 0; p < 8; p++) {
+        g_assert_cmphex(FEMU_SC(femu_rw(&c_rber, NVME_CMD_READ, p * 8, rbuf)),
+                        ==, NVME_SUCCESS);
+    }
+    rsp = qtest_qmp(qts, "{ 'execute': 'qom-get', 'arguments': "
+                    "{ 'path': '/machine/peripheral/crber', "
+                    "'property': 'x-comp-stats' } }");
+    st = qdict_get_str(rsp, "return");
+    g_assert_cmpint(sscanf(st, "%" SCNu64 " %" SCNu64 " %" SCNu64 " %" SCNu64
+                           " %" SCNu64 " %" SCNu64,
+                           &ch, &cp, &cs, &dh, &is, &ss), ==, 6);
+    g_assert_cmpuint(ss, >=, 1);
+    qobject_unref(rsp);
+
+    guest_free(&qs->alloc, rbuf);
+    guest_free(&qs->alloc, wbuf);
+    femu_queue_free(&c_rber, &c_rber.io);
+    femu_disable(&c_rber);
+    femu_queue_free(&c_lz4, &c_lz4.io);
+    femu_disable(&c_lz4);
+    femu_queue_free(&c_fix, &c_fix.io);
+    femu_disable(&c_fix);
+    g_free(d_rber);
+    g_free(d_lz4);
+    g_free(d_fix);
+    qtest_pc_shutdown(qs);
+}
+
+void femu_test_nvme_tp4159_cdq_migration(void *obj, void *data,
+                                         QGuestAllocator *alloc)
+{
+    QOSState *qs;
+    QTestState *qts;
+    QPCIDevice *pdev;
+    FemuCtrlState c = { 0 };
+    uint64_t cdq_buf, state_buf, qst_buf, wbuf, rbuf;
+    NvmeCmd cmd;
+    uint16_t cid = 0;
+    uint32_t res = 0;
+    uint16_t cdqid;
+    FemuUdmqEntry ents[4];
+    FemuNvmeMigBlob blob;
+    FemuNvmeMigQueueState mqs;
+    const uint64_t slbas[4] = { 0, 8, 24, 40 };
+
+    qs = qtest_pc_boot(
+        "-M q35 -device femu,id=mig0,addr=4,femu_mode=1,devsz_mb=4,"
+        "secsz=512,secs_per_pg=8,pgs_per_blk=16,blks_per_pl=40,"
+        "pls_per_lun=1,luns_per_ch=2,nchs=2,pg_rd_lat=500,pg_wr_lat=1000,"
+        "blk_er_lat=2000,nvme_live_mig=on");
+    qts = qs->qts;
+    pdev = qpci_device_find(qs->pcibus, QPCI_DEVFN(4, 0));
+    g_assert_nonnull(pdev);
+    femu_enable(&c, pdev, &qs->alloc);
+    femu_create_io_queues(&c);
+
+    cdq_buf = guest_alloc(&qs->alloc, 4096);
+    state_buf = guest_alloc(&qs->alloc, 4096);
+    qst_buf = guest_alloc(&qs->alloc, 4096);
+    wbuf = guest_alloc(&qs->alloc, 4096);
+    rbuf = guest_alloc(&qs->alloc, 4096);
+    qtest_memset(qts, cdq_buf, 0, 4096);
+
+    /* Create Controller Data Queue (UDMQ, Admin opcode 26h SEL=0). */
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.opcode = NVME_ADM_CMD_CDQ;
+    cmd.dptr.prp1 = cpu_to_le64(cdq_buf);
+    cmd.cdw10 = cpu_to_le32(NVME_CDQ_SEL_CREATE);
+    cmd.cdw11 = cpu_to_le32(1024); /* 4096 bytes */
+    femu_submit(&c, &c.admin, &cmd);
+    g_assert_cmphex(FEMU_SC(femu_complete(&c, &c.admin, &cid, &res)), ==,
+                    NVME_SUCCESS);
+    cdqid = (uint16_t)(res & 0xffffU);
+    g_assert_cmpuint(cdqid, >=, 1);
+
+    /* Start UDMQ dirty-LBA tracking (Admin opcode 21h SEL=3, EN=1). */
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.opcode = NVME_ADM_CMD_MIG_SEND;
+    cmd.cdw10 = cpu_to_le32(NVME_MIG_SEND_TRACK_UDMQ | (1U << 8));
+    cmd.cdw11 = cpu_to_le32(cdqid);
+    femu_submit(&c, &c.admin, &cmd);
+    g_assert_cmphex(FEMU_SC(femu_complete(&c, &c.admin, &cid, &res)), ==,
+                    NVME_SUCCESS);
+
+    /* Perform 4 host writes; verify all 4 appear in guest UDMQ DMA ring. */
+    for (int i = 0; i < 4; i++) {
+        qtest_memset(qts, wbuf, (uint8_t)(0x41 + i), 4096);
+        g_assert_cmphex(FEMU_SC(femu_rw(&c, NVME_CMD_WRITE, slbas[i], wbuf)),
+                        ==, NVME_SUCCESS);
+    }
+    qtest_memread(qts, cdq_buf, ents, sizeof(ents));
+    for (int i = 0; i < 4; i++) {
+        g_assert_cmpuint(le32_to_cpu(ents[i].nsid), ==, 1);
+        g_assert_cmpuint(le32_to_cpu(ents[i].nlb), ==, 8);
+        g_assert_cmpuint(le64_to_cpu(ents[i].slba), ==, slbas[i]);
+        g_assert_cmpuint(le64_to_cpu(ents[i].seq), ==, (uint64_t)(i + 1));
+    }
+
+    /* Suspend Controller (21h SEL=0) and Get Controller State (22h SEL=0). */
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.opcode = NVME_ADM_CMD_MIG_SEND;
+    cmd.cdw10 = cpu_to_le32(NVME_MIG_SEND_SUSPEND);
+    femu_submit(&c, &c.admin, &cmd);
+    g_assert_cmphex(FEMU_SC(femu_complete(&c, &c.admin, &cid, &res)), ==,
+                    NVME_SUCCESS);
+
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.opcode = NVME_ADM_CMD_MIG_RECV;
+    cmd.dptr.prp1 = cpu_to_le64(state_buf);
+    cmd.cdw10 = cpu_to_le32(NVME_MIG_RECV_GET_STATE);
+    femu_submit(&c, &c.admin, &cmd);
+    g_assert_cmphex(FEMU_SC(femu_complete(&c, &c.admin, &cid, &res)), ==,
+                    NVME_SUCCESS);
+    g_assert_cmpuint(res, ==, sizeof(FemuNvmeMigBlob));
+    qtest_memread(qts, state_buf, &blob, sizeof(blob));
+    g_assert_cmphex(le32_to_cpu(blob.magic), ==, FEMU_NVME_MIG_MAGIC);
+    g_assert_cmpuint(le32_to_cpu(blob.flags) & 1U, ==, 1);
+    g_assert_cmpuint(le64_to_cpu(blob.udmq_posted), ==, 4);
+    g_assert_cmpuint(le32_to_cpu(blob.active_cdqs), ==, 1);
+
+    /* Get Controller Queue State (22h SEL=1). */
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.opcode = NVME_ADM_CMD_MIG_RECV;
+    cmd.dptr.prp1 = cpu_to_le64(qst_buf);
+    cmd.cdw10 = cpu_to_le32(NVME_MIG_RECV_GET_QUEUES);
+    femu_submit(&c, &c.admin, &cmd);
+    g_assert_cmphex(FEMU_SC(femu_complete(&c, &c.admin, &cid, &res)), ==,
+                    NVME_SUCCESS);
+    qtest_memread(qts, qst_buf, &mqs, sizeof(mqs));
+    g_assert_cmpuint(le16_to_cpu(mqs.active_udmq_id), ==, cdqid);
+    g_assert_cmpuint(le16_to_cpu(mqs.suspended), ==, 1);
+    g_assert_cmpuint(le64_to_cpu(mqs.udmq_posted), ==, 4);
+
+    /* Set Controller State (21h SEL=2) + Resume (21h SEL=1). */
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.opcode = NVME_ADM_CMD_MIG_SEND;
+    cmd.dptr.prp1 = cpu_to_le64(state_buf);
+    cmd.cdw10 = cpu_to_le32(NVME_MIG_SEND_SET_STATE);
+    femu_submit(&c, &c.admin, &cmd);
+    g_assert_cmphex(FEMU_SC(femu_complete(&c, &c.admin, &cid, &res)), ==,
+                    NVME_SUCCESS);
+
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.opcode = NVME_ADM_CMD_MIG_SEND;
+    cmd.cdw10 = cpu_to_le32(NVME_MIG_SEND_RESUME);
+    femu_submit(&c, &c.admin, &cmd);
+    g_assert_cmphex(FEMU_SC(femu_complete(&c, &c.admin, &cid, &res)), ==,
+                    NVME_SUCCESS);
+
+    /* Verify payload survives suspend/state-load/resume, then Delete CDQ. */
+    qtest_memset(qts, rbuf, 0, 4096);
+    g_assert_cmphex(FEMU_SC(femu_rw(&c, NVME_CMD_READ, slbas[3], rbuf)), ==,
+                    NVME_SUCCESS);
+    g_assert_cmpuint(qtest_readb(qts, rbuf), ==, 0x44);
+
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.opcode = NVME_ADM_CMD_CDQ;
+    cmd.cdw10 = cpu_to_le32(NVME_CDQ_SEL_DELETE);
+    cmd.cdw11 = cpu_to_le32(cdqid);
+    femu_submit(&c, &c.admin, &cmd);
+    g_assert_cmphex(FEMU_SC(femu_complete(&c, &c.admin, &cid, &res)), ==,
+                    NVME_SUCCESS);
+
+    guest_free(&qs->alloc, rbuf);
+    guest_free(&qs->alloc, wbuf);
+    guest_free(&qs->alloc, qst_buf);
+    guest_free(&qs->alloc, state_buf);
+    guest_free(&qs->alloc, cdq_buf);
+    femu_queue_free(&c, &c.io);
+    femu_disable(&c);
+    g_free(pdev);
+    qtest_pc_shutdown(qs);
 }

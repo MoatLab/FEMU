@@ -46,7 +46,7 @@ DEVICES = [
                       "x-persist-schema", "x-place-fail", "x-place-skip",
                       "x-poll-arm-hold", "x-poll-stats", "x-power-broker",
                       "x-fdp-interference", "x-pass2-stats", "x-rber-research",
-                      "x-sriov-stats", "x-mig-stats",
+                      "x-comp-stats", "x-sriov-stats", "x-mig-stats",
                       "x-plm-after-copy", "x-plm-dtwwt", "x-plm-event",
                       "x-plm-ftl", "x-plm-gc-us", "x-plm-hold-cap",
                       "x-plm-lines", "x-plm-pace",
@@ -106,7 +106,8 @@ DEVICES = [
                 "props": [
                     "vid", "did", "pci_pm", "sriov_max_vfs",
                     "sriov_vq_flexible", "sriov_vi_flexible",
-                    "sriov_vf_bw_mbps", "migratable", "acl", "cqr", "vwc",
+                    "sriov_vf_bw_mbps", "migratable", "nvme_live_mig",
+                    "acl", "cqr", "vwc",
                     "temperature", "mpsmin",
                     "mpsmax", "oacs", "oncs", "sgl", "cmbsz", "cmbloc",
                     "fw_slots", "sanitize_ms", "sanitize_ops", "ana", "nvme_mi",
@@ -189,7 +190,9 @@ DEVICES = [
                     "rber_timing_only",
                     "rr_depth_ns", "rber_age_temp_k", "rber_age_pe",
                     "rber_pe_double", "rber_age_double_sec",
-                    "rber_read_double", "ecc_cw_bytes", "ecc_hard_bits",
+                    "rber_read_double", "rber_write_temp_c",
+                    "rber_read_temp_c", "ldpc_soft_steps",
+                    "ldpc_soft_step_ns", "ecc_cw_bytes", "ecc_hard_bits",
                     "ecc_soft_bits", "rr_steps", "rr_gain", "rr_floor_pct",
                     "rr_set_ns", "ecc_hard_cw_ns", "ecc_soft_cw_ns",
                     "rr_soft_senses", "rr_soft_ns", "rrl", "rber_seed",
@@ -211,7 +214,9 @@ DEVICES = [
                     "nand_timing_seed",
                     "nand_temp_ppm_per_k", "nand_wear_ppm_per_pe",
                     "throttle",
-                    "throttle_light_pct", "throttle_heavy_pct", "hot_k", "plane_reads",
+                    "throttle_light_pct", "throttle_heavy_pct", "hot_k",
+                    "plane_reads", "impr_max_planes", "impr_same_pgtype",
+                    "die_icc_max_ma", "plane_read_ma",
                     "err_read_unc_ppm",
                     "err_write_fail_ppm", "read_reclaim_limit",
                     "retention_limit_sec", "age_scale",
@@ -241,6 +246,7 @@ DEVICES = [
                     "fw_gc_page_ns", "iu_pages",
                     "shared_data_cache", "buffer_reuse",
                     "buffer_adaptive", "buffer_low_pcent", "buffer_thres_pcent",
+                    "inline_compress", "compress_ratio_pct", "inline_dedup",
                     "fdp_trim_erase_all",
                     "debug_ftl",
                 ],
@@ -453,6 +459,9 @@ DEVICES = [
                     "blocks-per-plane", "gc-threshold", "gc-threshold-high",
                     "read-ns", "program-ns", "erase-ns", "channel-ns",
                     "cylon-first-touch-program", "cylon-free-writeback",
+                    "hbf", "hbf-stacks", "hbf-dies-per-stack",
+                    "hbf-planes-per-die", "hbf-read-gbps", "hbf-write-gbps",
+                    "hbf-tile-bytes", "hbf-pe-limit", "hbf-hbm-cache-mb",
                 ],
             },
             {
@@ -521,6 +530,9 @@ DEVICES = [
                     "qos-cxl-ns", "qos-nvme-ns", "qos-cxl-bytes",
                     "qos-nvme-bytes",
                     "dma-accesses", "dma-media-ops", "dma-media-time-ns",
+                    "hbf-read-tiles", "hbf-write-tiles", "hbf-hbm-hits",
+                    "hbf-bw-throttles", "hbf-wear-pct",
+                    "hdm-db-bi-sent", "hdm-db-bi-acked", "hdm-db-conflicts",
                 ],
             },
             {
@@ -540,6 +552,7 @@ DEVICES = [
                     "der-ahead-remaps", "der-fault-bql", "der-emul-fills",
                     "der-emul-fetch-fills",
                     "der-emul-failures",
+                    "der-uffd-faults", "der-uffd-copies", "der-uffd-evicts",
                 ],
             },
             {
@@ -567,8 +580,9 @@ DEVICES = [
                 "unchanged"
             ),
             "hdm-db": (
-                "Report HDM-DB back-invalidation in the HDM decoders; needs "
-                "x-256b-flit=on; femu-cxl-ssd leaves it unchanged"
+                "Report HDM-DB back-invalidation in the HDM decoders and "
+                "track back-invalidation snoops on cache evictions; needs "
+                "x-256b-flit=on"
             ),
             "lsa": (
                 "Label storage area backend served by Get and Set LSA; "

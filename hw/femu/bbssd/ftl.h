@@ -378,6 +378,10 @@ struct ssdparams {
     uint32_t rber_pe_double;
     uint32_t rber_age_double_sec;
     uint32_t rber_read_double;
+    uint32_t rber_write_temp_c;
+    uint32_t rber_read_temp_c;
+    uint32_t ldpc_soft_steps;
+    uint32_t ldpc_soft_step_ns;
     uint32_t ecc_cw_bytes;
     uint32_t ecc_hard_bits;
     uint32_t ecc_soft_bits;
@@ -1111,6 +1115,27 @@ struct ssd {
     uint64_t vth_steps_saved;
     uint64_t ldpc_contended;
     uint64_t ldpc_wait_ns;
+    uint64_t rber_soft_steps_total;
+    /* Inline hardware compression & deduplication (off by default) */
+    uint8_t  inline_compress_mode;  /* 0=off, 1=fixed, 2=lz4 */
+    uint32_t compress_ratio_pct;
+    bool     inline_dedup;
+    uint32_t comp_accum_bytes;
+    struct ppa comp_last_ppa;
+    uint8_t *comp_packed;           /* per-LPN flag: packed into shared page */
+    uint64_t comp_host_pages;
+    uint64_t comp_phys_pages;
+    uint64_t comp_pages_saved;
+    uint64_t comp_bytes_saved;
+    struct {
+        uint64_t hash;
+        uint64_t owner_lpn;
+        bool valid;
+    } *dedup_tbl;
+    uint32_t dedup_mask;
+    uint64_t *dedup_owner;          /* 1-indexed owner_lpn; 0 = unique */
+    uint64_t dedup_hits;
+    uint64_t dedup_pages_saved;
     uint64_t parity_pages;          /* die parity programs (die_parity) */
     int rain_cursor;                /* next line the rebuild looks at */
     uint64_t rain_rebuild_pages;    /* pages the rebuild moved */

@@ -1042,6 +1042,10 @@ void ssd_init_params(struct ssdparams *spp, FemuCtrl *n)
     spp->rber_pe_double = n->bb_params.rber_pe_double;
     spp->rber_age_double_sec = n->bb_params.rber_age_double_sec;
     spp->rber_read_double = n->bb_params.rber_read_double;
+    spp->rber_write_temp_c = n->bb_params.rber_write_temp_c;
+    spp->rber_read_temp_c = n->bb_params.rber_read_temp_c;
+    spp->ldpc_soft_steps = n->bb_params.ldpc_soft_steps;
+    spp->ldpc_soft_step_ns = n->bb_params.ldpc_soft_step_ns;
     spp->ecc_cw_bytes = n->bb_params.ecc_cw_bytes;
     spp->ecc_hard_bits = n->bb_params.ecc_hard_bits;
     spp->ecc_soft_bits = n->bb_params.ecc_soft_bits;

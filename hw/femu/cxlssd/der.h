@@ -24,6 +24,14 @@ typedef struct FemuCxlDer {
     bool cylon;
     /* der=memslot: mappings are memory regions, changed under the BQL. */
     bool memslot;
+    /* der=uffd: stock-kernel Linux userfaultfd missing-page handler. */
+    bool uffd;
+    int uffd_fd;
+    void *uffd_region;
+    size_t uffd_size;
+    uint64_t uffd_faults;
+    uint64_t uffd_copies;
+    uint64_t uffd_evicts;
     FemuCylon *fast;
     FemuCxlCache *cache;
     /* Windows that route here, valid for one invalidation generation. */

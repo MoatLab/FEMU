@@ -124,6 +124,14 @@ or in the HMP monitor with `qom-get` and `qom-set`. Event counters are cleared b
 | `dma-accesses` | `uint64` | Read-only: accesses made inside another device's MMIO handler or bottom half, typically its DMA; served without waiting, they never fill the cache and are not cache hits or misses |
 | `dma-media-ops` | `uint64` | Read-only: media operations queued for dma-accesses to uncached pages, one per run of consecutive accesses to a page within one MMIO handler or bottom half, plus one per run of writes to a page whose write-back is in progress; nobody waits for them; stays 0 with ftl=off |
 | `dma-media-time-ns` | `uint64` | Read-only: modelled media time of dma-media-ops, not part of media-time-ns; a refused program counts in media-full |
+| `hbf-read-tiles` | `uint64` | Read-only: HBF flash tiles read from vertical HBF stacks |
+| `hbf-write-tiles` | `uint64` | Read-only: HBF flash tiles written to vertical HBF stacks |
+| `hbf-hbm-hits` | `uint64` | Read-only: read tiles served directly from the HBF stacked HBM cache |
+| `hbf-bw-throttles` | `uint64` | Read-only: HBF tile operations delayed by per-stack bandwidth pacing |
+| `hbf-wear-pct` | `uint64` | Read-only: estimated HBF endurance wear percentage (0 to 100) |
+| `hdm-db-bi-sent` | `uint64` | Read-only: CXL 3.x HDM-DB back-invalidation snoops issued on eviction or coherence invalidation |
+| `hdm-db-bi-acked` | `uint64` | Read-only: CXL 3.x HDM-DB back-invalidation acknowledgements received |
+| `hdm-db-conflicts` | `uint64` | Read-only: dirty-line conflicts resolved via HDM-DB back-invalidation |
 
 ### Direct mapping counters
 
@@ -157,6 +165,9 @@ or in the HMP monitor with `qom-get` and `qom-set`. Event counters are cleared b
 | `der-emul-fills` | `uint64` | Read-only: exits for an access KVM could not decode that FEMU served by a fill and a mapping, repeats and cache hits included; not instructions or unique pages; stats-reset keeps it |
 | `der-emul-fetch-fills` | `uint64` | Read-only: the der-emul-fills exits for code the guest executed from an unmapped page; stats-reset keeps it |
 | `der-emul-failures` | `uint64` | Read-only: such exits FEMU could not serve (unmappable page or no progress); each one stops the VM; stats-reset keeps it |
+| `der-uffd-faults` | `uint64` | Read-only: stock-kernel userfaultfd missing-page faults serviced by der=uffd |
+| `der-uffd-copies` | `uint64` | Read-only: userfaultfd UFFDIO_COPY page installations performed by der=uffd |
+| `der-uffd-evicts` | `uint64` | Read-only: userfaultfd page evictions (MADV_DONTNEED) performed by der=uffd |
 
 ### Caching API counters
 

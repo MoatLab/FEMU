@@ -4212,6 +4212,9 @@ static bool nvme_rw_rawmap(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
     req->status = NVME_SUCCESS;
     if (req->is_write) {
         nvme_mark_written(ns, slba, nlb);
+        if (unlikely(n->nvme_mig.udmq_active)) {
+            femu_nvme_mig_record_write(n, ns->id, slba, nlb);
+        }
         if (n->subsys && n->subsys->endgrp.fdp.enabled) {
             req->fdp_dspec = le16_to_cpu(rw->dspec);
             req->fdp_dtype = (le16_to_cpu(rw->control) >> 4) & 0xF;
@@ -4452,6 +4455,9 @@ uint16_t nvme_rw(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd, NvmeRequest *req)
         qemu_mutex_unlock(&ns->mdata_lock);
     }
     if (!ret && req->is_write) {
+        if (unlikely(n->nvme_mig.udmq_active)) {
+            femu_nvme_mig_record_write(n, ns->id, slba, nlb);
+        }
         nvme_fdp_host_write(n, ns, req->fdp_dtype, req->fdp_dspec, nlb, true);
     }
     if (!ret) {

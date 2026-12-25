@@ -700,6 +700,10 @@ static const FemuPropDesc femu_ctrl_descs[] = {
       "controller (transfers BAR0, queues, backing store, and BBSSD FTL "
       "state with config-digest verification); off (default) installs a "
       "migration blocker" },
+    { "nvme_live_mig",
+      "Enable NVMe 2.4 TP4159/TP4188 hardware live migration Admin opcodes: "
+      "Controller Data Queue (26h, UDMQ dirty-LBA tracking), Migration Send "
+      "(21h) and Migration Receive (22h)" },
     { "pif",
       "with pi: the protection information guard; 0 (default) is the "
       "16-bit CRC with 8-byte tuples, 1 is the 32-bit CRC-32C with 16-byte "
@@ -1105,6 +1109,19 @@ static const FemuPropDesc femu_ctrl_descs[] = {
     { "rber_read_double",
       "bbssd with rber_ppb: block reads since its erase that double the "
       "raw bit error rate; 0 (default) leaves read disturb out" },
+    { "rber_write_temp_c",
+      "bbssd with rber_ppb: program temperature in Celsius (0 to 125) for "
+      "cross-temperature Vth-shift RBER modelling with rber_read_temp_c; "
+      "0 (default) disables cross-temperature shift" },
+    { "rber_read_temp_c",
+      "bbssd with rber_ppb: read temperature in Celsius (0 to 125) paired "
+      "with rber_write_temp_c (every 15 C delta doubles RBER); 0 disables" },
+    { "ldpc_soft_steps",
+      "bbssd with rber_ppb: additional progressive soft-decision RVC "
+      "sensing steps (0 to 8) executed on soft decode; 0 (default) off" },
+    { "ldpc_soft_step_ns",
+      "bbssd with rber_ppb: extra controller ns per progressive soft RVC "
+      "sensing step (0 to 10000000); 0 (default) adds media pass only" },
     { "ecc_cw_bytes",
       "bbssd with rber_ppb: data bytes per ECC codeword, 256 or more; "
       "it divides the page into 16 codewords or fewer" },
@@ -1253,6 +1270,28 @@ static const FemuPropDesc femu_ctrl_descs[] = {
       "bbssd, CSD: reads on different planes of one die overlap; a program or "
       "erase still holds the whole die; plain channel model only (no ONFI, bus "
       "phases, pe_suspend or read_prio); no effect with one plane per LUN" },
+    { "impr_max_planes",
+      "with plane_reads: maximum concurrent independent plane reads per die "
+      "(0 to 8); 0 (default) allows all planes per LUN" },
+    { "impr_same_pgtype",
+      "with plane_reads: restrict concurrent independent plane reads on one "
+      "die to matching page types (LSB/CSB/MSB/XSB); differing types stagger" },
+    { "die_icc_max_ma",
+      "with plane_reads and plane_read_ma: per-die peak current budget in mA "
+      "limiting concurrent plane reads (Icc droop staggering); 0 disables" },
+    { "plane_read_ma",
+      "with plane_reads and die_icc_max_ma: current draw in mA per active "
+      "plane read; 0 (default) disables Icc droop staggering" },
+    { "inline_compress",
+      "bbssd: inline hardware compression packing mode: off (default), fixed "
+      "(uses compress_ratio_pct), or lz4 (fast payload compressibility packing "
+      "reducing physical NAND page writes)" },
+    { "compress_ratio_pct",
+      "with inline_compress: target compressed page size percentage (10 to "
+      "100, default 100; e.g. 50 models 2:1 packing)" },
+    { "inline_dedup",
+      "bbssd: enable inline content-hash deduplication across 4 KiB pages "
+      "to avoid duplicate NAND page programs while preserving data integrity" },
     { "throttle",
       "bbssd, CSD: thermal throttling on the thermal model (needs "
       "thermal_tau_ms); enables feature 10h (HCTM) and stretches NAND "

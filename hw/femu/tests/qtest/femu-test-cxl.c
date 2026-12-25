@@ -6674,3 +6674,83 @@ void femu_test_cxl_dcd_lifecycle(void *obj, void *data,
 
     qtest_quit(qts);
 }
+
+static uint64_t cxl_qom_u64(QTestState *qts, const char *prop)
+{
+    QDict *rsp = qtest_qmp(qts, "{ 'execute': 'qom-get', 'arguments': "
+                           "{ 'path': '/machine/peripheral/ssd', "
+                           "'property': %s } }", prop);
+    uint64_t val = (uint64_t)qdict_get_int(rsp, "return");
+
+    qobject_unref(rsp);
+    return val;
+}
+
+void femu_test_cxl_hbf_and_hdmdb_uffd(void *obj, void *data,
+                                      QGuestAllocator *alloc)
+{
+    /* Part A: High Bandwidth Flash (HBF) stack pacing + HBM front-cache. */
+    {
+        QTestState *qts = qtest_initf(FEMU_CXL_MACHINE
+            "-device femu-cxl-ssd,id=ssd,bus=rp0,volatile-memdev=mem,"
+            "cache-pages=16,cache-ways=4,ftl=on,fast-load=on,"
+            "hbf=on,hbf-stacks=8,hbf-dies-per-stack=8,hbf-planes-per-die=4,"
+            "hbf-read-gbps=1600,hbf-write-gbps=200,hbf-tile-bytes=16384,"
+            "hbf-pe-limit=1000,hbf-hbm-cache-mb=4");
+        uint64_t rtiles, wtiles, hhits, throttles, wear;
+
+        femu_cxl_decode(qts);
+        for (uint64_t p = 0; p < 32; p++) {
+            qtest_writeq(qts, FEMU_CXL_WINDOW + p * 4096, 0x1000 + p);
+        }
+        /* Re-read evicted tiles: hits stacked HBM front-cache on tile 0..7. */
+        for (uint64_t p = 0; p < 32; p++) {
+            g_assert_cmphex(qtest_readq(qts, FEMU_CXL_WINDOW + p * 4096),
+                            ==, 0x1000 + p);
+        }
+        rtiles = cxl_qom_u64(qts, "hbf-read-tiles");
+        wtiles = cxl_qom_u64(qts, "hbf-write-tiles");
+        hhits = cxl_qom_u64(qts, "hbf-hbm-hits");
+        throttles = cxl_qom_u64(qts, "hbf-bw-throttles");
+        wear = cxl_qom_u64(qts, "hbf-wear-pct");
+        g_assert_cmpuint(rtiles, >=, 1);
+        g_assert_cmpuint(wtiles, >=, 16);
+        g_assert_cmpuint(hhits, >=, 1);
+        g_assert_cmpuint(wear, <=, 100);
+        (void)throttles;
+        qtest_quit(qts);
+    }
+
+    /* Part B: CXL 3.x HDM-DB back-invalidation + stock-kernel der=uffd. */
+    {
+        QTestState *qts = qtest_initf(FEMU_CXL_MACHINE
+            "-device femu-cxl-ssd,id=ssd,bus=rp0,volatile-memdev=mem,"
+            "cache-pages=16,cache-ways=4,ftl=on,fast-load=on,"
+            "x-256b-flit=on,hdm-db=on,der=uffd");
+        uint64_t bi_sent, bi_acked, bi_conf, probes, copies, evicts, fb;
+        uint64_t ufaults;
+
+        femu_cxl_decode(qts);
+        for (uint64_t p = 0; p < 32; p++) {
+            qtest_writeq(qts, FEMU_CXL_WINDOW + p * 4096, 0x2000 + p);
+        }
+        for (uint64_t p = 0; p < 32; p++) {
+            g_assert_cmphex(qtest_readq(qts, FEMU_CXL_WINDOW + p * 4096),
+                            ==, 0x2000 + p);
+        }
+        bi_sent = cxl_qom_u64(qts, "hdm-db-bi-sent");
+        bi_acked = cxl_qom_u64(qts, "hdm-db-bi-acked");
+        bi_conf = cxl_qom_u64(qts, "hdm-db-conflicts");
+        probes = cxl_qom_u64(qts, "der-probes");
+        ufaults = cxl_qom_u64(qts, "der-uffd-faults");
+        copies = cxl_qom_u64(qts, "der-uffd-copies");
+        evicts = cxl_qom_u64(qts, "der-uffd-evicts");
+        fb = cxl_qom_u64(qts, "der-fallbacks");
+        g_assert_cmpuint(bi_sent, >=, 16);
+        g_assert_cmpuint(bi_acked, ==, bi_sent);
+        g_assert_cmpuint(bi_conf, >=, 16);
+        g_assert_cmpuint(probes, ==, 1);
+        g_assert_true((ufaults > 0 && copies > 0 && evicts > 0) || fb > 0);
+        qtest_quit(qts);
+    }
+}

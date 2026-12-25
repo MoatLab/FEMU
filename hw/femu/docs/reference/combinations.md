@@ -191,6 +191,10 @@ own description allows. A message keeps its format directives (`%s`,
 
 - cold-hit-ns requires cache-policy=adaptive and a delay of at most one second
 
+## `compress_ratio_pct`
+
+- compress_ratio_pct must be 10 to 100
+
 ## `controller_iops_limit`
 
 - controller_iops_limit and controller_mbps_limit require rate_per_ns=on
@@ -295,7 +299,7 @@ own description allows. A message keeps its format directives (`%s`,
 ## `der`
 
 - a direct ratio requires der=memslot or der=cylon
-- der must be off, memslot or cylon
+- der must be off, memslot, uffd or cylon
 - der=%s cannot run with x-change-vmfd-on-reset=on
 - der=cylon requires cylon-kernel-ack=on after reviewing the host dual-mode leaf lifetime fix
 - der=memslot is not supported with TCG; use KVM, or der=off
@@ -325,6 +329,11 @@ own description allows. A message keeps its format directives (`%s`,
 
 - die-slow needs a realized controller with die_slow=on
 - die-slow takes "<ch>:<lun>:<pct>": a channel below %d, a LUN below %d and a percent 100 to 10000
+
+## `die_icc_max_ma`
+
+- die_icc_max_ma and plane_read_ma must be set together
+- impr_max_planes, impr_same_pgtype, die_icc_max_ma and plane_read_ma require plane_reads=on
 
 ## `die_parity`
 
@@ -754,9 +763,22 @@ own description allows. A message keeps its format directives (`%s`,
 
 - poll_mode=adaptive cannot be combined with idle_backoff
 
+## `impr_max_planes`
+
+- impr_max_planes must be 0 to 8
+- impr_max_planes, impr_same_pgtype, die_icc_max_ma and plane_read_ma require plane_reads=on
+
+## `impr_same_pgtype`
+
+- impr_max_planes, impr_same_pgtype, die_icc_max_ma and plane_read_ma require plane_reads=on
+
 ## `inject_die`
 
 - FEMU bbssd: inject_die must be 0 to dies - 1
+
+## `inline_compress`
+
+- inline_compress must be off, fixed or lz4
 
 ## `intc`
 
@@ -906,6 +928,14 @@ own description allows. A message keeps its format directives (`%s`,
 ## `ldpc_decoders`
 
 - FEMU bbssd: ldpc_decoders must be 0 to 64 and requires rber_ppb > 0
+
+## `ldpc_soft_step_ns`
+
+- ldpc_soft_step_ns must be 0 to 10000000
+
+## `ldpc_soft_steps`
+
+- ldpc_soft_steps must be 0 to 8
 
 ## `live-migration`
 
@@ -1600,9 +1630,15 @@ own description allows. A message keeps its format directives (`%s`,
 
 - pif is 0, 1 or 2; 1 and 2 need pi=on and meta of 16 or more
 
+## `plane_read_ma`
+
+- die_icc_max_ma and plane_read_ma must be set together
+- impr_max_planes, impr_same_pgtype, die_icc_max_ma and plane_read_ma require plane_reads=on
+
 ## `plane_reads`
 
 - die_stats does not count plane_reads, pe_suspend, read priority, cache reads or bus timing yet
+- impr_max_planes, impr_same_pgtype, die_icc_max_ma and plane_read_ma require plane_reads=on
 - plane_reads needs the plain channel model: no ONFI profile, onfi_cache_read, bus phases, pe_suspend or read_prio
 - plane_reads works with bbssd, CSD or KV namespaces only (KV keeps the LUN rule)
 
@@ -1842,9 +1878,17 @@ own description allows. A message keeps its format directives (`%s`,
 - rr_depth_ns needs rber_ppb and at most 10000000 ns
 - x-rber-u requires rber_ppb
 
+## `rber_read_temp_c`
+
+- rber_write_temp_c and rber_read_temp_c must be 0 to 125
+
 ## `rber_timing_only`
 
 - femu: rber_timing_only needs rber_ppb
+
+## `rber_write_temp_c`
+
+- rber_write_temp_c and rber_read_temp_c must be 0 to 125
 
 ## `read_bypass_max`
 

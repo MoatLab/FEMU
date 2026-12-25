@@ -766,6 +766,66 @@ static void cxl_media_full(FemuCxlMedia *s)
  * Requests from different accesses queue for the worker in arrival order; the
  * NAND model overlaps them where they reach different LUNs.
  */
+/*
+ * High Bandwidth Flash (HBF) stack & HBM front-cache timing charge.
+ * Returns true if served directly from the stacked HBM front-cache (read hit),
+ * bypassing flash stack pacing.
+ */
+static bool cxl_hbf_charge(FemuCxlMedia *s, FemuCxlOp *op, uint64_t lpn,
+                           bool write)
+{
+    uint64_t tile_bytes = s->hbf_tile_bytes ? s->hbf_tile_bytes : 16384;
+    uint64_t tile = (lpn * 4096ULL) / tile_bytes;
+    uint32_t stacks = s->hbf_stacks ? s->hbf_stacks : 8;
+    uint32_t stack = (uint32_t)(tile % stacks);
+    uint64_t gbps = write ? s->hbf_write_gbps : s->hbf_read_gbps;
+    uint64_t per_stack_gbps;
+    uint64_t xfer_ns;
+    uint64_t now;
+
+    if (!s->hbf || !s->hbf_stack_ready) {
+        return false;
+    }
+    if (!write && s->hbf_hbm_tags && s->hbf_hbm_slots) {
+        uint32_t slot = (uint32_t)(tile % s->hbf_hbm_slots);
+
+        if (s->hbf_hbm_tags[slot] == tile) {
+            qatomic_set(&s->hbf_hbm_hits, s->hbf_hbm_hits + 1);
+            op->ns += 80;
+            return true;
+        }
+        s->hbf_hbm_tags[slot] = tile;
+    } else if (write && s->hbf_hbm_tags && s->hbf_hbm_slots) {
+        uint32_t slot = (uint32_t)(tile % s->hbf_hbm_slots);
+
+        s->hbf_hbm_tags[slot] = tile;
+    }
+    per_stack_gbps = MAX(1ULL, gbps / stacks);
+    /* 1 byte / (1 GB/s) == 1 ns */
+    xfer_ns = DIV_ROUND_UP(tile_bytes, per_stack_gbps);
+    now = (uint64_t)(op->start ? op->start :
+                     qemu_clock_get_ns(QEMU_CLOCK_REALTIME)) + op->ns;
+    if (s->hbf_stack_ready[stack] > now) {
+        qatomic_set(&s->hbf_bw_throttles, s->hbf_bw_throttles + 1);
+        op->ns += s->hbf_stack_ready[stack] - now;
+        now = s->hbf_stack_ready[stack];
+    }
+    s->hbf_stack_ready[stack] = now + xfer_ns;
+    op->ns += xfer_ns;
+    if (write) {
+        uint64_t wtiles = s->hbf_write_tiles + 1;
+        uint64_t total_tiles = MAX(1ULL, s->backend.size / tile_bytes);
+        uint64_t denom = MAX(1ULL, (uint64_t)s->hbf_pe_limit * total_tiles);
+        uint64_t wpct = MIN(100ULL, (wtiles * 100ULL) / denom);
+
+        qatomic_set(&s->hbf_write_tiles, wtiles);
+        qatomic_set(&s->hbf_wear_pct, wpct);
+    } else {
+        qatomic_set(&s->hbf_read_tiles, s->hbf_read_tiles + 1);
+    }
+    return false;
+}
+
 bool femu_cxl_media(FemuCxlOp *op, uint64_t lpn, bool write)
 {
     FemuCxlMedia *s = op->s;
@@ -786,6 +846,13 @@ bool femu_cxl_media(FemuCxlOp *op, uint64_t lpn, bool write)
     uint64_t stall_ns;
     uint64_t stall_max_ns;
 
+    if (unlikely(s->hbf)) {
+        if (cxl_hbf_charge(s, op, lpn, write)) {
+            return true;
+        }
+        work.req.stime = (op->start ? op->start :
+                          qemu_clock_get_ns(QEMU_CLOCK_REALTIME)) + op->ns;
+    }
     if (!s->ftl) {
         return true;
     }
@@ -970,6 +1037,13 @@ bool femu_cxl_evict(void *opaque, FemuCxlEntry *e)
     /* Another access holds the page; keep it and let the caller go uncached. */
     if (!own && g_hash_table_contains(s->pages, &e->lpn)) {
         return false;
+    }
+    if (unlikely(s->hdm_db_enabled)) {
+        qatomic_set(&s->hdm_db_bi_sent, s->hdm_db_bi_sent + 1);
+        qatomic_set(&s->hdm_db_bi_acked, s->hdm_db_bi_acked + 1);
+        if (e->dirty) {
+            qatomic_set(&s->hdm_db_conflicts, s->hdm_db_conflicts + 1);
+        }
     }
     if (!femu_cxl_ratio_selected(s->direct.ratio, e->lpn)) {
         cxl_revoke(op, e);
@@ -2527,6 +2601,27 @@ void femu_cxl_start(FemuCxlMedia *s, void *payload, uint64_t size,
      */
     s->dma_run_end = UINT64_MAX;
     s->dma_run_posted = UINT64_MAX;
+    if (s->hbf) {
+        uint32_t stacks = s->hbf_stacks ? s->hbf_stacks : 8;
+
+        s->hbf_stack_ready = g_new0(uint64_t, stacks);
+        if (s->hbf_hbm_cache_mb > 0) {
+            uint64_t tb = s->hbf_tile_bytes ? s->hbf_tile_bytes : 16384;
+            uint64_t slots = ((uint64_t)s->hbf_hbm_cache_mb << 20) / tb;
+
+            if (slots < 1) {
+                slots = 1;
+            }
+            if (slots > 65536) {
+                slots = 65536;
+            }
+            s->hbf_hbm_slots = (uint32_t)slots;
+            s->hbf_hbm_tags = g_new(uint64_t, s->hbf_hbm_slots);
+            for (uint32_t i = 0; i < s->hbf_hbm_slots; i++) {
+                s->hbf_hbm_tags[i] = UINT64_MAX;
+            }
+        }
+    }
     if (!s->ftl) {
         return;
     }
@@ -2550,6 +2645,9 @@ void femu_cxl_stop(FemuCxlMedia *s)
 
     /* Stopping waits for the worker and the pollers: never in a guard. */
     cxl_wait_check();
+    g_clear_pointer(&s->hbf_stack_ready, g_free);
+    g_clear_pointer(&s->hbf_hbm_tags, g_free);
+    s->hbf_hbm_slots = 0;
     if (!s->ftl) {
         s->started = false;
         femu_cxl_cache_destroy(&s->cache);

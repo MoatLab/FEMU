@@ -28,6 +28,31 @@ static const FemuPropDesc cxl_descs[] = {
       "Enable CXL 3.1 Dynamic Capacity Device (DCD) mailbox opcodes "
       "4800h-4803h with 1 to 8 equal 2 MiB-aligned regions; 0 (default) "
       "disables DCD" },
+    { "hbf",
+      "Enable High Bandwidth Flash (HBF) 3D-stacked vertical flash tier "
+      "modelling with asymmetric stack bandwidth, tile granularity, wear "
+      "tracking and optional stacked HBM front-cache" },
+    { "hbf-stacks",
+      "With hbf=on: number of vertical HBF flash stacks (1 to 16, default 8)" },
+    { "hbf-dies-per-stack",
+      "With hbf=on: stacked NAND dies per HBF stack (1 to 16, default 8)" },
+    { "hbf-planes-per-die",
+      "With hbf=on: read planes per HBF die (1 to 8, default 4)" },
+    { "hbf-read-gbps",
+      "With hbf=on: aggregate HBF read bandwidth ceiling in GB/s (1 to 6400, "
+      "default 1600)" },
+    { "hbf-write-gbps",
+      "With hbf=on: aggregate HBF write bandwidth ceiling in GB/s (1 to 3200, "
+      "default 200)" },
+    { "hbf-tile-bytes",
+      "With hbf=on: HBF flash tile transfer granularity in bytes, power of "
+      "two from 4096 to 65536 (default 16384)" },
+    { "hbf-pe-limit",
+      "With hbf=on: HBF endurance limit in erases per block (10 to 100000, "
+      "default 1000)" },
+    { "hbf-hbm-cache-mb",
+      "With hbf=on: optional stacked HBM front-cache capacity in MiB (0 to "
+      "16384, default 0 disabled)" },
     { "cache-split-page",
       "Adaptive cache: first 4 KiB page of the upper demand range. "
       "Zero selects the midpoint" },
@@ -87,8 +112,9 @@ static const FemuPropDesc cxl_descs[] = {
     /* direct endpoint remapping */
     { "der",
       "Direct mapping of cached pages into the guest: off (MMIO only, the "
-      "default), memslot (KVM memory slot aliases, not under TCG) or "
-      "cylon (a Cylon host kernel)" },
+      "default), memslot (KVM memory slot aliases, not under TCG), uffd "
+      "(stock-kernel Linux userfaultfd missing-page handler) or cylon "
+      "(a Cylon host kernel)" },
     { "der-replace-rate",
       "With der=memslot and no free alias (1024 shared by all devices, "
       "fewer if KVM has fewer free slots), the most aliases per second a "
@@ -405,6 +431,32 @@ static const FemuPropDesc cxl_runtime_descs[] = {
     { "der-emul-failures",
       "Read-only: such exits FEMU could not serve (unmappable page or no "
       "progress); each one stops the VM; stats-reset keeps it" },
+    { "der-uffd-faults",
+      "Read-only: stock-kernel userfaultfd missing-page faults serviced by "
+      "der=uffd" },
+    { "der-uffd-copies",
+      "Read-only: userfaultfd UFFDIO_COPY page installations performed by "
+      "der=uffd" },
+    { "der-uffd-evicts",
+      "Read-only: userfaultfd page evictions (MADV_DONTNEED) performed by "
+      "der=uffd" },
+    { "hbf-read-tiles",
+      "Read-only: HBF flash tiles read from vertical HBF stacks" },
+    { "hbf-write-tiles",
+      "Read-only: HBF flash tiles written to vertical HBF stacks" },
+    { "hbf-hbm-hits",
+      "Read-only: read tiles served directly from the HBF stacked HBM cache" },
+    { "hbf-bw-throttles",
+      "Read-only: HBF tile operations delayed by per-stack bandwidth pacing" },
+    { "hbf-wear-pct",
+      "Read-only: estimated HBF endurance wear percentage (0 to 100)" },
+    { "hdm-db-bi-sent",
+      "Read-only: CXL 3.x HDM-DB back-invalidation snoops issued on eviction "
+      "or coherence invalidation" },
+    { "hdm-db-bi-acked",
+      "Read-only: CXL 3.x HDM-DB back-invalidation acknowledgements received" },
+    { "hdm-db-conflicts",
+      "Read-only: dirty-line conflicts resolved via HDM-DB back-invalidation" },
 
     /* caching API counters */
     { "cca-commands",
