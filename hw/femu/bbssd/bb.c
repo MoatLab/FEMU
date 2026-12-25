@@ -953,6 +953,14 @@ static void bb_init(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
         uint64_t orig_ns_size = ns->size;
         bool split_ch = (orig_nchs >= (int)S && (orig_nchs % (int)S) == 0);
 
+        if (orig_ns_size % ((uint64_t)S * stripe_bytes) != 0) {
+            error_setg(errp, "ftl_shards=%u requires namespace size (%" PRIu64
+                       " bytes) to be a multiple of ftl_shards * "
+                       "ftl_shard_stripe_kb (%" PRIu64 " bytes)",
+                       S, orig_ns_size, (uint64_t)S * stripe_bytes);
+            return;
+        }
+
         ns->ssd_shards = g_new0(struct ssd *, S);
         ns->nr_ssd_shards = S;
         ns->shard_stripe_pgs = (uint32_t)(stripe_bytes / pg_bytes);

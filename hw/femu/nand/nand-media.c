@@ -1796,13 +1796,17 @@ static bool suspend_read_start(NandMedia *m, const NandLoc *loc, uint64_t t,
         return false;
     }
     if (st->rd_end > t) {
+        uint64_t active_end = st->pe_end;
         uint8_t act_orig = st->pe_origin;
         uint8_t act_prio = st->pe_prio;
+        bool act_erase = st->pe_is_erase;
 
         for (int i = 0; i < st->nwin; i++) {
             if (st->win_start[i] <= t && t < st->win_end[i]) {
+                active_end = st->win_end[i];
                 act_orig = st->win_origin[i];
                 act_prio = st->win_prio[i];
+                act_erase = (st->win_op[i] == NAND_MEDIA_ERASE);
                 break;
             }
         }
@@ -1811,11 +1815,11 @@ static bool suspend_read_start(NandMedia *m, const NandLoc *loc, uint64_t t,
             return false;
         }
         if (m->preempt_cb) {
-            uint8_t cur_op = st->pe_is_erase ? NAND_MEDIA_ERASE
-                                             : NAND_MEDIA_PROGRAM;
+            uint8_t cur_op = act_erase ? NAND_MEDIA_ERASE
+                                       : NAND_MEDIA_PROGRAM;
             int dec = m->preempt_cb(m->preempt_opaque, loc->ch, loc->lun,
                                     cur_op, NAND_MEDIA_READ, st->nsusp,
-                                    st->pe_end > t ? st->pe_end - t : 0, t);
+                                    active_end > t ? active_end - t : 0, t);
 
             if (dec == 0) {
                 m->susp_rej_policy++;
@@ -1846,7 +1850,11 @@ static bool suspend_read_start(NandMedia *m, const NandLoc *loc, uint64_t t,
                 break;
             }
             if (st->win_start[i] > t) {
-                active_end = st->win_start[i];
+                if (m->cfg.policy.read_prio && st->win_floor <= t) {
+                    return false;
+                }
+                active_end = st->win_floor > t ? st->win_floor :
+                             st->win_start[i];
                 break;
             }
         }
@@ -2752,6 +2760,18 @@ NandOpCompletion nand_media_op_cause(NandMedia *m, const NandLoc *loc,
                 uint64_t done = rs + alat;
 
                 array_suspend_extend(m, loc, t, shift);
+                t = bus_later(m, loc->ch, stime, done, dout_ns(m, loc));
+                t = bus_later(m, loc->ch, stime, t, m->cfg.timing.status_ns);
+                c.done_ns = t;
+                c.latency_ns = c.done_ns - stime;
+                if (m->cfg.timeline->unlock_lun) {
+                    m->cfg.timeline->unlock_lun(m->cfg.timeline_opaque, loc);
+                }
+                return c;
+            } else if (prio_read_start(m, loc, t, busy, alat, &rs, &shift)) {
+                uint64_t done = rs + alat;
+
+                array_suspend_extend(m, loc, rs, shift);
                 t = bus_later(m, loc->ch, stime, done, dout_ns(m, loc));
                 t = bus_later(m, loc->ch, stime, t, m->cfg.timing.status_ns);
                 c.done_ns = t;

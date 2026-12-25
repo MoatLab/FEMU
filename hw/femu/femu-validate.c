@@ -2076,6 +2076,14 @@ bool femu_plane_reads_check(FemuCtrl *n, Error **errp)
         error_setg(errp, "compress_ratio_pct must be 10 to 100");
         return false;
     }
+    if (((n->inline_compress && *n->inline_compress &&
+          strcmp(n->inline_compress, "off")) || n->inline_dedup) &&
+        (n->power_loss || n->persist_ftl || n->migratable ||
+         n->ftl_shards > 1)) {
+        error_setg(errp, "inline_compress and inline_dedup are not supported "
+                   "with power_loss, persist_ftl, migratable or ftl_shards > 1");
+        return false;
+    }
     if (!n->plane_reads) {
         return true;
     }

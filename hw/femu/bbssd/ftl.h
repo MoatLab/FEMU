@@ -1124,12 +1124,17 @@ struct ssd {
     struct ppa comp_last_ppa;
     uint64_t comp_pending_lpns[64];
     uint32_t comp_pending_cnt;
+    uint64_t *comp_head;            /* per phys-page packed extent list head */
     struct {
         struct ppa ppa;
+        uint64_t   prev_lpn;
+        uint64_t   next_lpn;
         uint16_t   offset;
         uint16_t   comp_len;
         bool       packed;
     } *comp_ext;                    /* per-LPN compressed extent metadata */
+    char    *lz4_scratch;           /* reusable LZ4 output scratch buffer */
+    int      lz4_scratch_cap;
     uint64_t comp_host_pages;
     uint64_t comp_phys_pages;
     uint64_t comp_pages_saved;

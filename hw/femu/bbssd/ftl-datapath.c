@@ -2276,6 +2276,8 @@ static bool ssd_try_comp_dedup(struct ssd *ssd, NvmeNamespace *ns,
                                uint64_t lpn, uint64_t *hash_out,
                                bool *has_hash);
 static void ssd_dedup_record(struct ssd *ssd, uint64_t lpn, uint64_t h);
+static void ssd_comp_ext_link(struct ssd *ssd, uint64_t lpn, struct ppa ppa,
+                              uint16_t off, uint16_t clen);
 
 uint64_t ssd_write(struct ssd *ssd, NvmeRequest *req)
 {
@@ -2570,7 +2572,9 @@ uint64_t ssd_write(struct ssd *ssd, NvmeRequest *req)
 
                             if (plpn < (uint64_t)ssd->sp.tt_pgs &&
                                 ssd->comp_ext[plpn].packed) {
-                                ssd->comp_ext[plpn].ppa = cur;
+                                ssd_comp_ext_link(ssd, plpn, cur,
+                                                  ssd->comp_ext[plpn].offset,
+                                                  ssd->comp_ext[plpn].comp_len);
                             }
                         }
                         ssd->comp_pending_cnt = 0;
@@ -2698,14 +2702,25 @@ static const uint8_t *ssd_lpn_payload_ptr(struct ssd *ssd, NvmeNamespace *ns,
 {
     FemuCtrl *n = ssd_ctrl(ssd);
     uint64_t pg = ssd_page_size(ssd);
-    uint64_t base = ns ? ns->backend_offset : 0ULL;
+    NvmeNamespace *pns = ssd_lpn_ns(ssd, lpn);
+    uint64_t ns_base;
+    uint64_t lpn_off;
     uint64_t off;
 
-    if (!n || !n->mbe || !n->mbe->logical_space || ssd->nr_shards > 1) {
+    if (!pns) {
+        pns = ns;
+    }
+    if (!n || !n->mbe || !n->mbe->logical_space || !pns ||
+        ssd->nr_shards > 1) {
         return NULL;
     }
-    off = base + lpn * pg;
-    if (off < base || off + pg > (uint64_t)n->mbe->size) {
+    ns_base = ssd_ns_byte_base(ssd, pns);
+    if (lpn > UINT64_MAX / pg || lpn * pg < ns_base) {
+        return NULL;
+    }
+    lpn_off = lpn * pg - ns_base;
+    off = pns->backend_offset + lpn_off;
+    if (off < pns->backend_offset || off + pg > (uint64_t)n->mbe->size) {
         return NULL;
     }
     return (const uint8_t *)n->mbe->logical_space + off;
@@ -2714,15 +2729,22 @@ static const uint8_t *ssd_lpn_payload_ptr(struct ssd *ssd, NvmeNamespace *ns,
 static uint64_t ssd_page_fnv64(const uint8_t *buf, uint32_t len)
 {
     uint64_t h = 0xcbf29ce484222325ULL;
+    uint32_t i = 0;
 
-    for (uint32_t i = 0; i < len; i++) {
+    for (; i + 8 <= len; i += 8) {
+        h ^= ldq_he_p(buf + i);
+        h *= 0x100000001b3ULL;
+        h ^= h >> 33;
+    }
+    for (; i < len; i++) {
         h ^= buf[i];
         h *= 0x100000001b3ULL;
     }
     return h;
 }
 
-static uint32_t ssd_measure_lz4_bytes(const uint8_t *buf, uint32_t pg_bytes,
+static uint32_t ssd_measure_lz4_bytes(struct ssd *ssd, const uint8_t *buf,
+                                      uint32_t pg_bytes,
                                       uint32_t fallback_pct)
 {
     uint32_t floor_b = MAX(64U, pg_bytes / 10U);
@@ -2733,17 +2755,23 @@ static uint32_t ssd_measure_lz4_bytes(const uint8_t *buf, uint32_t pg_bytes,
 #ifdef HAVE_FEMU_LZ4
     {
         int dst_cap = LZ4_compressBound((int)pg_bytes);
-        g_autofree char *dst = g_malloc((size_t)dst_cap);
-        int csz = LZ4_compress_default((const char *)buf, dst,
-                                       (int)pg_bytes, dst_cap);
+        g_autofree char *tmp = NULL;
+        char *dst = (ssd && ssd->lz4_scratch &&
+                     ssd->lz4_scratch_cap >= dst_cap) ?
+                    ssd->lz4_scratch : (tmp = g_try_malloc((size_t)dst_cap));
 
-        if (csz > 0) {
-            uint32_t out = (uint32_t)csz;
+        if (dst) {
+            int csz = LZ4_compress_default((const char *)buf, dst,
+                                           (int)pg_bytes, dst_cap);
 
-            if (out < floor_b) {
-                out = floor_b;
+            if (csz > 0) {
+                uint32_t out = (uint32_t)csz;
+
+                if (out < floor_b) {
+                    out = floor_b;
+                }
+                return MIN(out, pg_bytes);
             }
-            return MIN(out, pg_bytes);
         }
     }
 #endif
@@ -2785,6 +2813,137 @@ static uint32_t ssd_measure_lz4_bytes(const uint8_t *buf, uint32_t pg_bytes,
     }
 }
 
+static void ssd_comp_ext_unlink(struct ssd *ssd, uint64_t lpn)
+{
+    if (!ssd->comp_ext || lpn >= (uint64_t)ssd->sp.tt_pgs ||
+        !ssd->comp_ext[lpn].packed) {
+        return;
+    }
+    if (ssd->comp_head && mapped_ppa(&ssd->comp_ext[lpn].ppa) &&
+        valid_ppa(ssd, &ssd->comp_ext[lpn].ppa)) {
+        uint64_t pgidx = ppa2pgidx(ssd, &ssd->comp_ext[lpn].ppa);
+        uint64_t prev = ssd->comp_ext[lpn].prev_lpn;
+        uint64_t next = ssd->comp_ext[lpn].next_lpn;
+
+        if (prev != INVALID_LPN) {
+            ssd->comp_ext[prev].next_lpn = next;
+        } else if (ssd->comp_head[pgidx] == lpn) {
+            ssd->comp_head[pgidx] = next;
+        }
+        if (next != INVALID_LPN) {
+            ssd->comp_ext[next].prev_lpn = prev;
+        }
+    }
+    ssd->comp_ext[lpn].packed = false;
+    ssd->comp_ext[lpn].ppa.ppa = UNMAPPED_PPA;
+    ssd->comp_ext[lpn].prev_lpn = INVALID_LPN;
+    ssd->comp_ext[lpn].next_lpn = INVALID_LPN;
+    ssd->comp_ext[lpn].offset = 0;
+    ssd->comp_ext[lpn].comp_len = 0;
+}
+
+static void ssd_comp_ext_link(struct ssd *ssd, uint64_t lpn, struct ppa ppa,
+                              uint16_t off, uint16_t clen)
+{
+    if (!ssd->comp_ext || lpn >= (uint64_t)ssd->sp.tt_pgs) {
+        return;
+    }
+    ssd_comp_ext_unlink(ssd, lpn);
+    ssd->comp_ext[lpn].packed = true;
+    ssd->comp_ext[lpn].ppa = ppa;
+    ssd->comp_ext[lpn].offset = off;
+    ssd->comp_ext[lpn].comp_len = clen;
+    ssd->comp_ext[lpn].prev_lpn = INVALID_LPN;
+    ssd->comp_ext[lpn].next_lpn = INVALID_LPN;
+    if (ssd->comp_head && mapped_ppa(&ppa) && valid_ppa(ssd, &ppa)) {
+        uint64_t pgidx = ppa2pgidx(ssd, &ppa);
+        uint64_t head = ssd->comp_head[pgidx];
+
+        ssd->comp_ext[lpn].next_lpn = head;
+        if (head != INVALID_LPN) {
+            ssd->comp_ext[head].prev_lpn = lpn;
+        }
+        ssd->comp_head[pgidx] = lpn;
+    }
+}
+
+/*
+ * Promote a packed compressed extent on @old_ppa to become the physical
+ * page's primary maptbl/rmap anchor before @old_lpn releases @old_ppa.
+ * Returns true if ownership transferred (caller must NOT invalidate @old_ppa).
+ */
+static bool ssd_comp_ext_promote(struct ssd *ssd, uint64_t old_lpn,
+                                 const struct ppa *old_ppa)
+{
+    uint64_t pgidx;
+    uint64_t anchor;
+    struct ppa ppa;
+    struct ppa unmapped = { .ppa = UNMAPPED_PPA };
+
+    if (!ssd->comp_ext || !ssd->comp_head || !old_ppa) {
+        return false;
+    }
+    ppa = *old_ppa;
+    if (!mapped_ppa(&ppa) || !valid_ppa(ssd, &ppa)) {
+        return false;
+    }
+    pgidx = ppa2pgidx(ssd, &ppa);
+    anchor = ssd->comp_head[pgidx];
+    if (anchor == INVALID_LPN || anchor >= (uint64_t)ssd->sp.tt_pgs ||
+        anchor == old_lpn) {
+        return false;
+    }
+    ssd_comp_ext_unlink(ssd, anchor);
+    set_maptbl_ent(ssd, anchor, &ppa);
+    set_rmap_ent(ssd, anchor, &ppa);
+    set_maptbl_ent(ssd, old_lpn, &unmapped);
+    if (ssd->tp_on) {
+        tp_note(ssd, anchor);
+        tp_note(ssd, old_lpn);
+    }
+    rcache_invalidate(ssd, old_lpn);
+    return true;
+}
+
+void ssd_comp_ext_relocate(struct ssd *ssd, struct ppa *old_ppa,
+                           struct ppa *new_ppa)
+{
+    uint64_t old_idx;
+    uint64_t new_idx;
+    uint64_t head;
+    uint64_t cur;
+    uint64_t tail;
+    uint64_t dst_head;
+
+    if (likely(!ssd->inline_compress_mode || !ssd->comp_ext ||
+               !ssd->comp_head)) {
+        return;
+    }
+    if (ssd->comp_last_ppa.ppa == old_ppa->ppa) {
+        ssd->comp_last_ppa = *new_ppa;
+    }
+    old_idx = ppa2pgidx(ssd, old_ppa);
+    head = ssd->comp_head[old_idx];
+    if (head == INVALID_LPN) {
+        return;
+    }
+    new_idx = ppa2pgidx(ssd, new_ppa);
+    cur = head;
+    tail = head;
+    while (cur != INVALID_LPN) {
+        ssd->comp_ext[cur].ppa = *new_ppa;
+        tail = cur;
+        cur = ssd->comp_ext[cur].next_lpn;
+    }
+    ssd->comp_head[old_idx] = INVALID_LPN;
+    dst_head = ssd->comp_head[new_idx];
+    ssd->comp_ext[tail].next_lpn = dst_head;
+    if (dst_head != INVALID_LPN) {
+        ssd->comp_ext[dst_head].prev_lpn = tail;
+    }
+    ssd->comp_head[new_idx] = head;
+}
+
 /*
  * Release @lpn from inline deduplication safely:
  * - If @lpn was an alias pointing to an owner, decrement owner's refcnt.
@@ -2807,11 +2966,13 @@ static bool ssd_dedup_release_lpn(struct ssd *ssd, uint64_t lpn)
             ssd->dedup_refcnt[own]--;
         }
         ssd->dedup_owner[lpn] = 0;
+        rcache_invalidate(ssd, lpn);
         return false;
     }
     if (ssd->dedup_refcnt[lpn] > 0) {
         uint64_t new_own = UINT64_MAX;
         uint16_t rem = ssd->dedup_refcnt[lpn];
+        uint16_t promoted = 0;
         struct ppa old = get_maptbl_ent(ssd, lpn);
         struct ppa unmapped = { .ppa = UNMAPPED_PPA };
 
@@ -2822,6 +2983,7 @@ static bool ssd_dedup_release_lpn(struct ssd *ssd, uint64_t lpn)
                     ssd->dedup_owner[cand] = 0;
                 } else {
                     ssd->dedup_owner[cand] = new_own + 1;
+                    promoted++;
                 }
                 if (--rem == 0) {
                     break;
@@ -2830,28 +2992,42 @@ static bool ssd_dedup_release_lpn(struct ssd *ssd, uint64_t lpn)
         }
         ssd->dedup_refcnt[lpn] = 0;
         if (new_own != UINT64_MAX) {
-            ssd->dedup_refcnt[new_own] =
-                (uint16_t)(ssd->dedup_refcnt[new_own] +
-                           (ssd->dedup_refcnt[lpn] ? 0 : 0));
-            /* Count exact surviving aliases pointing at new_own. */
-            uint16_t cnt = 0;
-
-            for (uint64_t c = 0; c < (uint64_t)ssd->sp.tt_pgs; c++) {
-                if (ssd->dedup_owner[c] == new_own + 1) {
-                    cnt++;
-                }
-            }
-            ssd->dedup_refcnt[new_own] = cnt;
+            ssd->dedup_refcnt[new_own] = promoted;
             if (mapped_ppa(&old) && valid_ppa(ssd, &old)) {
                 set_maptbl_ent(ssd, new_own, &old);
                 set_rmap_ent(ssd, new_own, &old);
                 set_maptbl_ent(ssd, lpn, &unmapped);
+                if (ssd->tp_on) {
+                    tp_note(ssd, new_own);
+                    tp_note(ssd, lpn);
+                }
                 rcache_invalidate(ssd, lpn);
                 if (ssd->dedup_tbl) {
-                    for (uint32_t i = 0; i <= ssd->dedup_mask; i++) {
-                        if (ssd->dedup_tbl[i].valid &&
-                            ssd->dedup_tbl[i].owner_lpn == lpn) {
-                            ssd->dedup_tbl[i].owner_lpn = new_own;
+                    const uint8_t *obuf = ssd_lpn_payload_ptr(ssd, NULL,
+                                                              new_own);
+                    bool updated = false;
+
+                    if (obuf) {
+                        uint64_t h = ssd_page_fnv64(obuf,
+                                                    (uint32_t)ssd_page_size(ssd));
+
+                        for (uint32_t p = 0; p < 4; p++) {
+                            uint32_t idx = (uint32_t)((h + p) &
+                                                      ssd->dedup_mask);
+
+                            if (ssd->dedup_tbl[idx].valid &&
+                                ssd->dedup_tbl[idx].owner_lpn == lpn) {
+                                ssd->dedup_tbl[idx].owner_lpn = new_own;
+                                updated = true;
+                            }
+                        }
+                    }
+                    if (!updated) {
+                        for (uint32_t i = 0; i <= ssd->dedup_mask; i++) {
+                            if (ssd->dedup_tbl[i].valid &&
+                                ssd->dedup_tbl[i].owner_lpn == lpn) {
+                                ssd->dedup_tbl[i].owner_lpn = new_own;
+                            }
                         }
                     }
                 }
@@ -2874,10 +3050,16 @@ static void ssd_unmap_existing_lpn(struct ssd *ssd, uint64_t lpn)
     }
     old = get_maptbl_ent(ssd, lpn);
     if (mapped_ppa(&old) && valid_ppa(ssd, &old)) {
+        if (ssd_comp_ext_promote(ssd, lpn, &old)) {
+            return;
+        }
         mark_page_invalid(ssd, &old);
         set_rmap_ent(ssd, INVALID_LPN, &old);
         old.ppa = UNMAPPED_PPA;
         set_maptbl_ent(ssd, lpn, &old);
+        if (ssd->tp_on) {
+            tp_note(ssd, lpn);
+        }
         rcache_invalidate(ssd, lpn);
     }
 }
@@ -2896,10 +3078,7 @@ static bool ssd_try_comp_dedup(struct ssd *ssd, NvmeNamespace *ns,
     *has_hash = false;
     *hash_out = 0;
     if (ssd->comp_ext && lpn < (uint64_t)ssd->sp.tt_pgs) {
-        ssd->comp_ext[lpn].packed = false;
-        ssd->comp_ext[lpn].ppa.ppa = UNMAPPED_PPA;
-        ssd->comp_ext[lpn].offset = 0;
-        ssd->comp_ext[lpn].comp_len = 0;
+        ssd_comp_ext_unlink(ssd, lpn);
     }
     if (ssd->inline_dedup && ssd->dedup_tbl && ssd->dedup_owner &&
         ssd->dedup_refcnt) {
@@ -2921,7 +3100,7 @@ static bool ssd_try_comp_dedup(struct ssd *ssd, NvmeNamespace *ns,
                     struct ppa oppa = own < (uint64_t)ssd->sp.tt_pgs ?
                         get_maptbl_ent(ssd, own) :
                         (struct ppa){ .ppa = UNMAPPED_PPA };
-                    const uint8_t *obuf = ssd_lpn_payload_ptr(ssd, ns, own);
+                    const uint8_t *obuf = ssd_lpn_payload_ptr(ssd, NULL, own);
 
                     if (mapped_ppa(&oppa) && valid_ppa(ssd, &oppa) &&
                         ssd->dedup_refcnt[own] < UINT16_MAX &&
@@ -2951,7 +3130,7 @@ static bool ssd_try_comp_dedup(struct ssd *ssd, NvmeNamespace *ns,
             if (!buf) {
                 buf = ssd_lpn_payload_ptr(ssd, ns, lpn);
             }
-            cbytes = ssd_measure_lz4_bytes(buf, pg_bytes,
+            cbytes = ssd_measure_lz4_bytes(ssd, buf, pg_bytes,
                                            ssd->compress_ratio_pct);
         }
         ssd->comp_host_pages++;
@@ -2960,16 +3139,22 @@ static bool ssd_try_comp_dedup(struct ssd *ssd, NvmeNamespace *ns,
 
             ssd_unmap_existing_lpn(ssd, lpn);
             ssd->comp_accum_bytes += cbytes;
-            ssd->comp_ext[lpn].packed = true;
-            ssd->comp_ext[lpn].ppa = ssd->comp_last_ppa;
-            ssd->comp_ext[lpn].offset = off;
-            ssd->comp_ext[lpn].comp_len = (uint16_t)cbytes;
+            ssd_comp_ext_link(ssd, lpn, ssd->comp_last_ppa, off,
+                              (uint16_t)cbytes);
             if (ssd->comp_pending_cnt < ARRAY_SIZE(ssd->comp_pending_lpns)) {
                 ssd->comp_pending_lpns[ssd->comp_pending_cnt++] = lpn;
             }
             ssd->comp_pages_saved++;
             ssd->comp_bytes_saved += (pg_bytes - cbytes);
             return true;
+        }
+        /* About to program @lpn directly: preserve any packed peers on its old PPA. */
+        if (lpn < (uint64_t)ssd->sp.tt_pgs) {
+            struct ppa old = get_maptbl_ent(ssd, lpn);
+
+            if (mapped_ppa(&old) && valid_ppa(ssd, &old)) {
+                ssd_comp_ext_promote(ssd, lpn, &old);
+            }
         }
         ssd->comp_accum_bytes = (ssd->comp_accum_bytes + cbytes) - pg_bytes;
         ssd->comp_phys_pages++;
@@ -3020,8 +3205,7 @@ static void ssd_deallocate_lpns(struct ssd *ssd, uint64_t start_lpn,
         uint64_t skip_to;
 
         if (unlikely(ssd->comp_ext && lpn < (uint64_t)ssd->sp.tt_pgs)) {
-            ssd->comp_ext[lpn].packed = false;
-            ssd->comp_ext[lpn].ppa.ppa = UNMAPPED_PPA;
+            ssd_comp_ext_unlink(ssd, lpn);
         }
         if (unlikely(ssd->dedup_owner && lpn < (uint64_t)ssd->sp.tt_pgs)) {
             if (ssd_dedup_release_lpn(ssd, lpn)) {
@@ -3061,6 +3245,10 @@ static void ssd_deallocate_lpns(struct ssd *ssd, uint64_t start_lpn,
         if (ssd->mapping->trim) {
             ssd->mapping->trim(ssd, lpn);
         } else {
+            if (unlikely(ssd->inline_compress_mode &&
+                         ssd_comp_ext_promote(ssd, lpn, &ppa))) {
+                continue;
+            }
             mark_page_invalid(ssd, &ppa);
             set_rmap_ent(ssd, INVALID_LPN, &ppa);
             ppa.ppa = UNMAPPED_PPA;
@@ -3431,6 +3619,17 @@ void bbssd_deallocate_all(NvmeNamespace *ns)
             ssd->buffer_bg_fence = 0;
             ssd->buffer_unsealed = false;
             ssd->buffer_flush_fence = 0;
+            ssd->comp_last_ppa.ppa = UNMAPPED_PPA;
+            ssd->comp_accum_bytes = 0;
+            ssd->comp_pending_cnt = 0;
+            if (ssd->comp_head) {
+                memset(ssd->comp_head, 0xff,
+                       (size_t)ssd->sp.tt_pgs * sizeof(*ssd->comp_head));
+            }
+            if (ssd->dedup_tbl) {
+                memset(ssd->dedup_tbl, 0,
+                       ((size_t)ssd->dedup_mask + 1) * sizeof(*ssd->dedup_tbl));
+            }
         }
         /* plm: log 0Ah shows the new room at once, not at the next step */
         if (ssd->plm) {

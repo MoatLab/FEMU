@@ -479,7 +479,9 @@ bool bb_nand_media_init(struct ssd *ssd)
         ssd_mem_hold(ssd, &ssd->mem_held.die_stat, FEMU_MEM_MEDIA,
                      sizeof(NandDieStat) * spp->nchs * spp->luns_per_ch);
     }
-    nand_media_set_preempt_cb(&ssd->media, bb_plugin_preempt_cb, ssd);
+    if (ssd->policy_plugin && ssd->policy_plugin->desc->decide_preempt) {
+        nand_media_set_preempt_cb(&ssd->media, bb_plugin_preempt_cb, ssd);
+    }
     return true;
 }
 

@@ -59,10 +59,10 @@ static void rber_prepare_consts(struct ssd *ssd)
     double cap = fmin(4.0 * MAX(spp->ecc_hard_bits, spp->ecc_soft_bits),
                       (double)bits);
 
-    ssd->rber_base_lg = log2((double)spp->rber_ppb / 1e9) +
-                        log2((double)bits);
+    ssd->rber_base_lg = (bits > 0 && spp->rber_ppb > 0) ?
+        log2((double)spp->rber_ppb / 1e9) + log2((double)bits) : -INFINITY;
     ssd->rber_cap = cap;
-    ssd->rber_cap_lg = log2(cap);
+    ssd->rber_cap_lg = cap > 0.0 ? log2(cap) : -INFINITY;
     ssd->rber_inv_pe_double = spp->rber_pe_double ?
                               1.0 / (double)spp->rber_pe_double : 0.0;
     ssd->rber_inv_age_double = spp->rber_age_double_sec ?
@@ -70,7 +70,8 @@ static void rber_prepare_consts(struct ssd *ssd)
     ssd->rber_inv_read_double = spp->rber_read_double ?
                                 1.0 / (double)spp->rber_read_double : 0.0;
     /* Cross-temp Vth shift: every 15 C |T_write - T_read| doubles RBER. */
-    ssd->rber_temp_lg = (spp->rber_write_temp_c != spp->rber_read_temp_c) ?
+    ssd->rber_temp_lg = (spp->rber_write_temp_c && spp->rber_read_temp_c &&
+                         spp->rber_write_temp_c != spp->rber_read_temp_c) ?
         fabs((double)spp->rber_write_temp_c -
              (double)spp->rber_read_temp_c) / 15.0 : 0.0;
     ssd->rber_const_ready = true;
@@ -177,6 +178,9 @@ uint64_t ssd_rber_read(struct ssd *ssd, struct ppa *ppa, const NandLoc *loc,
     double f = spp->rr_floor_pct / 100.0;
     double hard[FTL_RBER_STEPS_MAX + 1];
     double soft = 0;
+    double soft_prob[9];
+    bool soft_prob_ready = false;
+    uint32_t max_soft_step = 0;
     uint64_t first = done;
     uint32_t retries = 0;
     uint8_t finished[FTL_RBER_STEPS_MAX + 1] = { 0 };
@@ -237,19 +241,30 @@ uint64_t ssd_rber_read(struct ssd *ssd, struct ppa *ppa, const NandLoc *loc,
             bool cw_ok = false;
 
             if (spp->ldpc_soft_steps > 0) {
-                /* Progressive soft sensing: each extra read step raises bits. */
-                for (uint32_t st = 1; st <= spp->ldpc_soft_steps; st++) {
-                    uint32_t sbits = spp->ecc_hard_bits +
-                        ((spp->ecc_soft_bits > spp->ecc_hard_bits ?
-                          spp->ecc_soft_bits - spp->ecc_hard_bits : 0) * st) /
-                        spp->ldpc_soft_steps;
-                    double sp = rber_cdf(sbits, eff_lam, rber_logj);
+                uint32_t nsteps = MIN(spp->ldpc_soft_steps, 8U);
+                double u = rber_draw(ssd);
+                uint32_t cw_step = nsteps;
 
-                    if (rber_pass(rber_draw(ssd), sp)) {
+                if (!soft_prob_ready) {
+                    uint32_t span = spp->ecc_soft_bits > spp->ecc_hard_bits ?
+                        spp->ecc_soft_bits - spp->ecc_hard_bits : 0;
+
+                    for (uint32_t st = 1; st <= nsteps; st++) {
+                        uint32_t sbits = spp->ecc_hard_bits +
+                                         (span * st) / nsteps;
+
+                        soft_prob[st] = rber_cdf(sbits, eff_lam, rber_logj);
+                    }
+                    soft_prob_ready = true;
+                }
+                for (uint32_t st = 1; st <= nsteps; st++) {
+                    if (rber_pass(u, soft_prob[st])) {
                         cw_ok = true;
+                        cw_step = st;
                         break;
                     }
                 }
+                max_soft_step = MAX(max_soft_step, cw_step);
             } else {
                 if (!soft_cws) {
                     soft = rber_cdf(spp->ecc_soft_bits, eff_lam, rber_logj);
@@ -329,16 +344,10 @@ uint64_t ssd_rber_read(struct ssd *ssd, struct ppa *ppa, const NandLoc *loc,
     }
     if (soft_cws) {
         uint64_t cost = (uint64_t)soft_cws * spp->ecc_soft_cw_ns;
-        uint32_t soft_steps = 0;
 
         if (spp->ldpc_soft_steps > 0) {
-            double last = att * spp->rr_gain;
-            double eff_lam = lam * (f + (1.0 - f) * last);
-            double sev = spp->ecc_hard_bits ?
-                         eff_lam / (double)spp->ecc_hard_bits : 1.0;
+            uint32_t soft_steps = MAX(1U, max_soft_step);
 
-            soft_steps = (uint32_t)MIN((double)spp->ldpc_soft_steps,
-                                       fmax(1.0, ceil(sev)));
             for (uint32_t st = 0; st < soft_steps; st++) {
                 done = ssd_media_read_pass(ssd, ppa, loc, done);
                 rber_book_ldpc(ssd, &done, &decode_ns, spp->ldpc_soft_step_ns);

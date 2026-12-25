@@ -1291,6 +1291,8 @@ void nvme_wake_poller_for_sq(FemuCtrl *n, uint32_t qid);
 void nvme_wake_all_pollers(FemuCtrl *n, bool bump_topo);
 void femu_wake_ftl(FemuCtrl *n, bool bump_topo);
 bool femu_ftl_try_inline(FemuCtrl *n, int poller, NvmeRequest *req);
+void femu_domain_pause_others(FemuCtrl *n);
+void femu_domain_resume_others(FemuCtrl *n);
 void femu_wake_ftl_slot(FemuCtrl *n, unsigned slot, bool bump_topo);
 void nvme_wake_all_workers(FemuCtrl *n, bool bump_topo);
 void nvme_start_dataplane(FemuCtrl *n);

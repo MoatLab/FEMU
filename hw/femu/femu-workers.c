@@ -341,7 +341,7 @@ typedef struct FemuDomainWorker {
     unsigned slot;
 } QEMU_ALIGNED(64) FemuDomainWorker;
 
-static void femu_domain_pause_others(FemuCtrl *n)
+void femu_domain_pause_others(FemuCtrl *n)
 {
     if (!n->ftl_w_in_sweep || n->n_ftl_workers <= 1) {
         return;
@@ -370,7 +370,7 @@ static void femu_domain_pause_others(FemuCtrl *n)
     }
 }
 
-static void femu_domain_resume_others(FemuCtrl *n)
+void femu_domain_resume_others(FemuCtrl *n)
 {
     if (!n->ftl_w_in_sweep || n->n_ftl_workers <= 1) {
         return;
@@ -421,6 +421,7 @@ bool femu_ftl_try_inline(FemuCtrl *n, int poller, NvmeRequest *req)
     }
     femu_ftl_execute(n, poller, req, false);
     qemu_spin_unlock(l);
+    qatomic_set(&n->stats_dirty, true);
     /* qtest only: count the steps, off the hot path of a real run */
     if (unlikely(qtest_enabled())) {
         qatomic_inc(&n->ftl_inline_steps);
@@ -582,6 +583,9 @@ static void *femu_domain_worker_fn(void *opaque)
 
         count = femu_ring_dequeue(ring, batch, FEMU_FTL_DOMAIN_BURST);
         femu_ftl_run_domain_batch(n, batch, count);
+        if (count > 0) {
+            qatomic_set(&n->stats_dirty, true);
+        }
         if (!amortize) {
             smp_mb(); /* publish work before clearing active */
             qatomic_set(&n->ftl_w_in_sweep[s].active, false);
@@ -973,7 +977,13 @@ void *femu_ftl_thread(void *arg)
             }
             if ((n->buffer_bg || n->durable_at_done || n->oneshot_idle) &&
                 !(n->bb_params.coordinated_idle && n->gc_idle)) {
-                bb_buffer_idle(n);
+                if (unlikely(n_dworkers > 1)) {
+                    femu_domain_pause_others(n);
+                    bb_buffer_idle(n);
+                    femu_domain_resume_others(n);
+                } else {
+                    bb_buffer_idle(n);
+                }
             }
             if (ftl_lock) {
                 qemu_mutex_unlock(ftl_lock);
@@ -981,7 +991,7 @@ void *femu_ftl_thread(void *arg)
         }
 
         /* the query-stats copies of the counters this pass changed */
-        if (busy || idle || n->stats_dirty ||
+        if (busy || idle || qatomic_read(&n->stats_dirty) ||
             qatomic_read(&n->stats_epoch) != n->stats_epoch_seen) {
             if (ftl_lock) {
                 qemu_mutex_lock(ftl_lock);

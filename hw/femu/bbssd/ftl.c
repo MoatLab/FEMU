@@ -1,4 +1,7 @@
 #include "qemu/osdep.h"
+#ifdef HAVE_FEMU_LZ4
+#include <lz4.h>
+#endif
 #include "ftl.h"
 #include "ftl-internal.h"
 #include "ftl-qemu.h"
@@ -792,6 +795,26 @@ bool ssd_init(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
         ssd->comp_ext = ssd_alloc(ssd, FEMU_MEM_MAPPING, ssd->sp.tt_pgs,
                                   sizeof(*ssd->comp_ext),
                                   "inline compression extents");
+        ssd->comp_head = ssd_alloc(ssd, FEMU_MEM_MAPPING, ssd->sp.tt_pgs,
+                                   sizeof(*ssd->comp_head),
+                                   "inline compression page heads");
+        if (!ssd->comp_ext || !ssd->comp_head) {
+            return ssd_init_fail(ssd, errp);
+        }
+        memset(ssd->comp_head, 0xff,
+               (size_t)ssd->sp.tt_pgs * sizeof(*ssd->comp_head));
+#ifdef HAVE_FEMU_LZ4
+        if (ssd->inline_compress_mode == 2) {
+            int cap = LZ4_compressBound((int)ssd_page_size(ssd));
+
+            if (cap > 0) {
+                ssd->lz4_scratch = g_try_malloc((size_t)cap);
+                if (ssd->lz4_scratch) {
+                    ssd->lz4_scratch_cap = cap;
+                }
+            }
+        }
+#endif
     }
     if (ssd->inline_dedup && (!ns || !NS_KVSSD(ns)) && ssd->sp.tt_pgs > 0) {
         uint64_t cap = 1024;
@@ -813,6 +836,9 @@ bool ssd_init(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
         ssd->dedup_refcnt = ssd_alloc(ssd, FEMU_MEM_MAPPING, ssd->sp.tt_pgs,
                                       sizeof(*ssd->dedup_refcnt),
                                       "inline dedup refcounts");
+        if (!ssd->dedup_tbl || !ssd->dedup_owner || !ssd->dedup_refcnt) {
+            return ssd_init_fail(ssd, errp);
+        }
     }
 
     if (!ssd_init_lines(ssd)) {
@@ -2183,6 +2209,77 @@ uint64_t bb_ftl_process_req(FemuCtrl *n, NvmeNamespace *ns, NvmeRequest *req)
             }
             return maxlat;
         }
+        if (req->cmd.opcode == NVME_CMD_COPY) {
+            NvmeDsmRange *orig_ranges = req->dsm_ranges;
+            uint32_t orig_nr = req->dsm_nr_ranges;
+            uint64_t orig_slba = req->slba;
+            uint32_t orig_nlb = req->nlb;
+            int64_t orig_stime = req->stime;
+            uint8_t orig_op = req->cmd.opcode;
+            uint8_t lbads = ns->lbaf.lbads;
+            uint64_t stripe_lbas = (1ULL << ns->shard_stripe_shift) >> lbads;
+            uint64_t rlat = 0;
+            uint64_t wlat = 0;
+
+            req->cmd.opcode = NVME_CMD_READ;
+            for (uint32_t r = 0; orig_ranges && r < orig_nr; r++) {
+                uint64_t cur = le64_to_cpu(orig_ranges[r].slba);
+                uint64_t rem = le32_to_cpu(orig_ranges[r].nlb);
+
+                while (rem > 0) {
+                    uint64_t st = cur / stripe_lbas;
+                    uint64_t st_end = (st + 1ULL) * stripe_lbas;
+                    uint64_t chunk = MIN(rem, st_end - cur);
+                    uint32_t sid = (uint32_t)(st & (S - 1U));
+                    bool failed = req->status != NVME_SUCCESS;
+                    uint64_t l;
+
+                    req->slba = cur;
+                    req->nlb = (uint32_t)chunk;
+                    l = bb_ftl_process_req_ssd(n, ns, ns->ssd_shards[sid],
+                                               req);
+                    if (l > rlat) {
+                        rlat = l;
+                    }
+                    if (!failed && req->status != NVME_SUCCESS) {
+                        req->cqe.n.result = cpu_to_le32(r);
+                    }
+                    cur += chunk;
+                    rem -= chunk;
+                }
+            }
+            if (orig_nlb > 0) {
+                uint64_t cur = orig_slba;
+                uint64_t rem = orig_nlb;
+
+                req->cmd.opcode = NVME_CMD_WRITE;
+                req->stime = orig_stime + (int64_t)rlat;
+                while (rem > 0) {
+                    uint64_t st = cur / stripe_lbas;
+                    uint64_t st_end = (st + 1ULL) * stripe_lbas;
+                    uint64_t chunk = MIN(rem, st_end - cur);
+                    uint32_t sid = (uint32_t)(st & (S - 1U));
+                    uint64_t l;
+
+                    req->slba = cur;
+                    req->nlb = (uint32_t)chunk;
+                    l = bb_ftl_process_req_ssd(n, ns, ns->ssd_shards[sid],
+                                               req);
+                    if (l > wlat) {
+                        wlat = l;
+                    }
+                    cur += chunk;
+                    rem -= chunk;
+                }
+            }
+            req->cmd.opcode = orig_op;
+            req->slba = orig_slba;
+            req->nlb = orig_nlb;
+            req->stime = orig_stime;
+            req->dsm_ranges = orig_ranges;
+            req->dsm_nr_ranges = orig_nr;
+            return rlat + wlat;
+        }
         if (req->cmd.opcode == NVME_CMD_DSM && req->dsm_ranges &&
             req->dsm_nr_ranges > 0) {
             NvmeDsmRange *orig_ranges = req->dsm_ranges;
@@ -2306,6 +2403,11 @@ void ssd_free(struct ssd *ssd)
     }
 
     g_clear_pointer(&ssd->vth_blk_step, g_free);
+    g_clear_pointer(&ssd->lz4_scratch, g_free);
+    ssd->lz4_scratch_cap = 0;
+    ssd_release(ssd, FEMU_MEM_MAPPING, ssd->comp_head, spp->tt_pgs,
+                sizeof(*ssd->comp_head));
+    ssd->comp_head = NULL;
     ssd_release(ssd, FEMU_MEM_MAPPING, ssd->comp_ext, spp->tt_pgs,
                 sizeof(*ssd->comp_ext));
     ssd->comp_ext = NULL;

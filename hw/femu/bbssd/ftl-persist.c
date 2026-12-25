@@ -1391,6 +1391,7 @@ bool ssd_persist_load(struct ssd *ssd, const uint8_t *buf, size_t len,
          ftlp_check(ssd, &s, errp);
     if (ok && commit) {
         ftlp_commit(ssd, &s);
+        ssd->rber_const_ready = false;
         if (ssd->persist_incremental_cache) {
             ftlp_cache_maps(ssd, buf + FTLP_HDR);
         }
@@ -2506,6 +2507,7 @@ static bool ftlp_load_sparse(struct ssd *ssd, const uint8_t *buf, size_t len,
          ftlp_check_sparse(ssd, &s, errp);
     if (ok && commit) {
         ftlp_commit_sparse(ssd, &s);
+        ssd->rber_const_ready = false;
         ssd_stats_publish(ssd);
     }
     ftlp_sparse_free(&s);

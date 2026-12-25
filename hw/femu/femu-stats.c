@@ -464,6 +464,7 @@ static void femu_stats_schemas_cb(StatsSchemaList **result, Error **errp)
 static bool femu_stats_publish(FemuCtrl *n)
 {
     bool shared = nvme_ns_shared(n);
+    bool paused_workers = false;
     uint64_t pass = ++n->stats_pub_count;
 
     qatomic_set(&n->ftl_in_sweep, true);
@@ -471,6 +472,10 @@ static bool femu_stats_publish(FemuCtrl *n)
     if (!n->dataplane_started) {
         qatomic_store_release(&n->ftl_in_sweep, false);
         return false;
+    }
+    if (unlikely(n->n_ftl_workers > 1)) {
+        femu_domain_pause_others(n);
+        paused_workers = true;
     }
     if (shared) {
         qemu_mutex_lock(&n->subsys->ns_lock);
@@ -498,6 +503,9 @@ static bool femu_stats_publish(FemuCtrl *n)
     if (shared) {
         qemu_mutex_unlock(&n->subsys->ns_lock);
     }
+    if (unlikely(paused_workers)) {
+        femu_domain_resume_others(n);
+    }
     qatomic_store_release(&n->ftl_in_sweep, false);
     return true;
 }
@@ -515,7 +523,7 @@ void femu_stats_tick(FemuCtrl *n, bool busy, bool idle)
     int64_t now;
 
     if (busy || idle) {
-        n->stats_dirty = true;
+        qatomic_set(&n->stats_dirty, true);
         if (busy && (++n->stats_passes & 31)) {
             return;
         }
@@ -527,7 +535,7 @@ void femu_stats_tick(FemuCtrl *n, bool busy, bool idle)
         now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
     }
     if (femu_stats_publish(n)) {
-        n->stats_dirty = false;
+        qatomic_set(&n->stats_dirty, false);
         n->stats_epoch_seen = epoch;
         n->stats_pub_ns = now;
     }

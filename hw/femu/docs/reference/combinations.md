@@ -626,6 +626,8 @@ own description allows. A message keeps its format directives (`%s`,
 - ftl_shards > 1 requires a single plain bbssd namespace with mapping=page and ftl_workers=1
 - ftl_shards must be a power of two from 1 to %d
 - ftl_shards=%u must divide nchs (%d) or luns_per_ch (%d)
+- ftl_shards=%u requires namespace size (%
+- inline_compress and inline_dedup are not supported with power_loss, persist_ftl, migratable or ftl_shards > 1
 
 ## `ftl_workers`
 
@@ -788,7 +790,12 @@ own description allows. A message keeps its format directives (`%s`,
 
 ## `inline_compress`
 
+- inline_compress and inline_dedup are not supported with power_loss, persist_ftl, migratable or ftl_shards > 1
 - inline_compress must be off, fixed or lz4
+
+## `inline_dedup`
+
+- inline_compress and inline_dedup are not supported with power_loss, persist_ftl, migratable or ftl_shards > 1
 
 ## `intc`
 
@@ -1093,6 +1100,7 @@ own description allows. A message keeps its format directives (`%s`,
 - femu: migratable=on is not supported with volatile write cache or power_loss
 - femu: migratable=on requires bbssd mode
 - femu: migratable=on supports at most %u I/O queues
+- inline_compress and inline_dedup are not supported with power_loss, persist_ftl, migratable or ftl_shards > 1
 
 ## `mode`
 
@@ -1598,6 +1606,7 @@ own description allows. A message keeps its format directives (`%s`,
 
 ## `persist_ftl`
 
+- inline_compress and inline_dedup are not supported with power_loss, persist_ftl, migratable or ftl_shards > 1
 - persist_ftl is not supported with %s
 - persist_ftl is not supported with FDP
 - persist_ftl needs femu_mode=1 (bbssd)
@@ -1741,6 +1750,7 @@ own description allows. A message keeps its format directives (`%s`,
 - femu: migratable=on is not supported with volatile write cache or power_loss
 - femu: shared memdev (share=on) is not supported with power_loss, durable_at_done or persist_file
 - ftl_workers > 1 requires static multi-namespace bbssd with independent FTL domains (no shared_ftl, shared_nand_bus, ns_mgmt, subsys/FDP, events_file, power_loss, fused_cw, parallel_read_kib, x-replay-clock, csd_pause, gc_idle, plm, opal or kpio)
+- inline_compress and inline_dedup are not supported with power_loss, persist_ftl, migratable or ftl_shards > 1
 - parallel_read_kib needs at least two private channel groups, one per namespace, without plm, power_loss, events_file, streams, fused_cw, power_states or idle GC
 - plp needs power_loss=on
 - power_loss requires bbssd, buffer_size > 0, and no metadata, namespace management or subsystem
