@@ -1,3 +1,6 @@
+#include "qemu/osdep.h"
+#include "hw/pci/pci.h"
+#include "hw/pci/pcie_sriov.h"
 #include "./nvme.h"
 #ifdef CONFIG_LINUX
 #include <linux/futex.h>
@@ -507,20 +510,46 @@ static void nvme_resume_controller(FemuCtrl *n, bool was_started)
 bool nvme_pause_pollers(FemuCtrl *n)
 {
     NvmeSubsystem *subsys = n->subsys;
+    bool pf_resumed;
 
     if (!nvme_ns_shared(n)) {
-        return nvme_pause_controller(n);
-    }
-    if (subsys->ns_paused) {
+        pf_resumed = nvme_pause_controller(n);
+    } else if (subsys->ns_paused) {
         return false;
-    }
-    subsys->ns_paused = true;
-    for (uint32_t i = 0; i < NVME_MAX_CONTROLLERS; i++) {
-        FemuCtrl *ctrl = nvme_subsys_ctrl(subsys, i);
+    } else {
+        subsys->ns_paused = true;
+        for (uint32_t i = 0; i < NVME_MAX_CONTROLLERS; i++) {
+            FemuCtrl *ctrl = nvme_subsys_ctrl(subsys, i);
 
-        subsys->ns_resume[i] = ctrl && nvme_pause_controller(ctrl);
+            subsys->ns_resume[i] = ctrl && nvme_pause_controller(ctrl);
+        }
+        pf_resumed = true;
     }
-    return true;
+
+    if (n->sriov_max_vfs > 0 && !n->sriov_is_vf) {
+        uint16_t nvfs;
+        bool any_vf = false;
+
+        if (n->sriov_vf_paused) {
+            return false;
+        }
+        nvfs = pcie_sriov_num_vfs(&n->parent_obj);
+        n->sriov_vf_paused = true;
+        n->sriov_pf_resume = pf_resumed;
+        for (uint16_t i = 0; i < nvfs && i < ARRAY_SIZE(n->sriov_vf_resume);
+             i++) {
+            PCIDevice *vf_dev = pcie_sriov_get_vf_at_index(&n->parent_obj, i);
+
+            if (vf_dev) {
+                n->sriov_vf_resume[i] = nvme_pause_controller(FEMU(vf_dev));
+                any_vf |= n->sriov_vf_resume[i];
+            } else {
+                n->sriov_vf_resume[i] = false;
+            }
+        }
+        return pf_resumed || any_vf;
+    }
+    return pf_resumed;
 }
 
 /*
@@ -721,10 +750,32 @@ void nvme_thaw(FemuCtrl *n)
 void nvme_resume_pollers(FemuCtrl *n, bool was_started)
 {
     NvmeSubsystem *subsys = n->subsys;
+    bool pf_resume = was_started;
 
+    if (n->sriov_max_vfs > 0 && !n->sriov_is_vf && n->sriov_vf_paused) {
+        uint16_t nvfs = pcie_sriov_num_vfs(&n->parent_obj);
+
+        pf_resume = was_started && n->sriov_pf_resume;
+        if (was_started) {
+            for (uint16_t i = 0;
+                 i < nvfs && i < ARRAY_SIZE(n->sriov_vf_resume); i++) {
+                PCIDevice *vf_dev =
+                    pcie_sriov_get_vf_at_index(&n->parent_obj, i);
+
+                if (vf_dev && n->sriov_vf_resume[i]) {
+                    nvme_resume_controller(FEMU(vf_dev), true);
+                }
+                n->sriov_vf_resume[i] = false;
+            }
+        } else {
+            memset(n->sriov_vf_resume, 0, sizeof(n->sriov_vf_resume));
+        }
+        n->sriov_pf_resume = false;
+        n->sriov_vf_paused = false;
+    }
     if (!nvme_ns_shared(n)) {
-        nvme_resume_controller(n, was_started);
-    } else if (was_started) {
+        nvme_resume_controller(n, pf_resume);
+    } else if (pf_resume) {
         for (uint32_t i = 0; i < NVME_MAX_CONTROLLERS; i++) {
             FemuCtrl *ctrl = nvme_subsys_ctrl(subsys, i);
 

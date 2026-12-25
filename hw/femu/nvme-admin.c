@@ -85,6 +85,7 @@ void hiops_rammap_build(FemuCtrl *n)
     n->fast_nossd_cfg = n->fast_skip_clock_cfg && n->hiops_nram > 0 &&
                         n->mbe && n->mbe->logical_space &&
                         !n->power_loss && !n->fused_cw && !n->eol_admit &&
+                        !n->eol_read_only && !n->ana &&
                         !n->reservations && !n->opal && !n->kpio &&
                         !n->cancel && !n->ns_wp && !n->power_states &&
                         !n->subsys && !n->cxl_dev && !n->meta &&
@@ -98,7 +99,8 @@ void hiops_rammap_build(FemuCtrl *n)
                         !n->pcie_enabled && !n->fw_enabled &&
                         !n->dram_mbps && !n->dram_banks &&
                         !n->crypto_mbps && !n->power_loss &&
-                        !n->fused_cw && !n->eol_admit && !n->reservations &&
+                        !n->fused_cw && !n->eol_admit && !n->eol_read_only &&
+                        !n->ana && !n->reservations &&
                         !n->opal && !n->kpio && !n->cancel && !n->ns_wp &&
                         !n->power_states && !n->subsys && !n->cxl_dev &&
                         !n->meta && !n->persist_file && !n->sriov_max_vfs &&

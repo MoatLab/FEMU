@@ -49,10 +49,119 @@ static uint32_t mig_count_cdqs(const FemuNvmeMigState *ms)
     return cnt;
 }
 
+static void cdq_free_pages(FemuCdq *q)
+{
+    g_clear_pointer(&q->pages, g_free);
+    q->nr_pages = 0;
+}
+
+static bool cdq_parse_prps(FemuCtrl *n, uint64_t prp1, uint64_t prp2,
+                           uint32_t size_bytes, uint64_t **pages_out,
+                           uint32_t *nr_out)
+{
+    uint32_t pgsz = n->page_size ? n->page_size : 4096U;
+    uint64_t pmask = (uint64_t)pgsz - 1ULL;
+    uint32_t nr_pages;
+    uint64_t *pages;
+
+    if (!prp1 || (prp1 & pmask) != 0 || !size_bytes) {
+        return false;
+    }
+    nr_pages = (size_bytes + pgsz - 1U) / pgsz;
+    if (nr_pages == 0 || nr_pages > 1024U) {
+        return false;
+    }
+    pages = g_new0(uint64_t, nr_pages);
+    pages[0] = prp1;
+    if (nr_pages == 2U) {
+        if (!prp2 || (prp2 & pmask) != 0) {
+            g_free(pages);
+            return false;
+        }
+        pages[1] = prp2;
+    } else if (nr_pages > 2U) {
+        uint64_t list_addr = prp2;
+        uint32_t ents_per_pg = pgsz / 8U;
+        uint32_t filled = 1U;
+
+        if (!list_addr || (list_addr & 7ULL) != 0) {
+            g_free(pages);
+            return false;
+        }
+        while (filled < nr_pages) {
+            uint32_t idx = 0;
+
+            while (filled < nr_pages && idx < ents_per_pg) {
+                uint64_t ent = 0;
+
+                if (idx == ents_per_pg - 1U && filled + 1U < nr_pages) {
+                    if (pci_dma_read(&n->parent_obj, list_addr + idx * 8ULL,
+                                     &ent, sizeof(ent)) != MEMTX_OK) {
+                        g_free(pages);
+                        return false;
+                    }
+                    list_addr = le64_to_cpu(ent);
+                    if (!list_addr || (list_addr & pmask) != 0) {
+                        g_free(pages);
+                        return false;
+                    }
+                    break;
+                }
+                if (pci_dma_read(&n->parent_obj, list_addr + idx * 8ULL,
+                                 &ent, sizeof(ent)) != MEMTX_OK) {
+                    g_free(pages);
+                    return false;
+                }
+                ent = le64_to_cpu(ent);
+                if (!ent || (ent & pmask) != 0) {
+                    g_free(pages);
+                    return false;
+                }
+                pages[filled++] = ent;
+                idx++;
+            }
+        }
+    }
+    *pages_out = pages;
+    *nr_out = nr_pages;
+    return true;
+}
+
+static bool cdq_dma_write(FemuCtrl *n, const FemuCdq *q, uint32_t off,
+                          const void *src, uint32_t len)
+{
+    const uint8_t *p = src;
+    uint32_t pgsz = q->page_size ? q->page_size : 4096U;
+    uint32_t done = 0;
+
+    if (!q->pages || !q->nr_pages || off + len > q->size_bytes) {
+        return false;
+    }
+    while (done < len) {
+        uint32_t cur = off + done;
+        uint32_t pg_idx = cur / pgsz;
+        uint32_t pg_off = cur % pgsz;
+        uint32_t chunk = MIN(len - done, pgsz - pg_off);
+
+        if (pg_idx >= q->nr_pages) {
+            return false;
+        }
+        if (pci_dma_write(&n->parent_obj, q->pages[pg_idx] + pg_off,
+                          p + done, chunk) != MEMTX_OK) {
+            return false;
+        }
+        done += chunk;
+    }
+    return true;
+}
+
 void femu_nvme_mig_reset(FemuCtrl *n)
 {
     FemuNvmeMigState *ms = &n->nvme_mig;
 
+    for (int i = 0; i < FEMU_NVME_MAX_CDQ; i++) {
+        cdq_free_pages(&ms->cdqs[i]);
+    }
     memset(ms, 0, sizeof(*ms));
     ms->next_cdq_id = 1;
 }
@@ -64,14 +173,14 @@ void femu_nvme_mig_record_write(FemuCtrl *n, uint32_t nsid, uint64_t slba,
     FemuCdq *q;
     FemuUdmqEntry ent;
     uint32_t slot;
-    uint64_t addr;
+    uint32_t off;
 
     if (!n->nvme_live_mig || !qatomic_read(&ms->udmq_active)) {
         return;
     }
     qemu_mutex_lock(&n->nvme_mig_lock);
     q = mig_find_cdq(ms, ms->active_udmq_id);
-    if (!q || !q->cap_entries || !q->dma_addr) {
+    if (!q || !q->cap_entries || !q->pages) {
         qemu_mutex_unlock(&n->nvme_mig_lock);
         return;
     }
@@ -80,8 +189,8 @@ void femu_nvme_mig_record_write(FemuCtrl *n, uint32_t nsid, uint64_t slba,
     ent.nlb = cpu_to_le32(nlb);
     ent.slba = cpu_to_le64(slba);
     ent.seq = cpu_to_le64(++ms->udmq_seq);
-    addr = q->dma_addr + (uint64_t)slot * sizeof(ent);
-    if (pci_dma_write(&n->parent_obj, addr, &ent, sizeof(ent)) == MEMTX_OK) {
+    off = slot * (uint32_t)sizeof(ent);
+    if (cdq_dma_write(n, q, off, &ent, (uint32_t)sizeof(ent))) {
         q->tail = (slot + 1U) % q->cap_entries;
         q->posted++;
     } else {
@@ -102,9 +211,12 @@ uint16_t femu_nvme_cmd_cdq(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe)
     }
     if (sel == NVME_CDQ_SEL_CREATE) {
         uint64_t prp1 = le64_to_cpu(cmd->dptr.prp1);
+        uint64_t prp2 = le64_to_cpu(cmd->dptr.prp2);
         uint32_t size_dw = dw11;
         uint32_t size_bytes;
         uint8_t cdq_type = (dw10 >> 8) & 0xffU;
+        uint64_t *pages = NULL;
+        uint32_t nr_pages = 0;
         FemuCdq *free_q = NULL;
 
         if (!prp1 || size_dw < (sizeof(FemuUdmqEntry) / 4U) ||
@@ -112,6 +224,9 @@ uint16_t femu_nvme_cmd_cdq(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe)
             return NVME_INVALID_FIELD | NVME_DNR;
         }
         size_bytes = size_dw * 4U;
+        if (!cdq_parse_prps(n, prp1, prp2, size_bytes, &pages, &nr_pages)) {
+            return NVME_INVALID_FIELD | NVME_DNR;
+        }
         qemu_mutex_lock(&n->nvme_mig_lock);
         for (int i = 0; i < FEMU_NVME_MAX_CDQ; i++) {
             if (!ms->cdqs[i].active) {
@@ -121,16 +236,21 @@ uint16_t femu_nvme_cmd_cdq(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe)
         }
         if (!free_q) {
             qemu_mutex_unlock(&n->nvme_mig_lock);
-            return NVME_NO_COMPLETE | NVME_DNR;
+            g_free(pages);
+            return NVME_INTERNAL_DEV_ERROR | NVME_DNR;
         }
         if (!ms->next_cdq_id) {
             ms->next_cdq_id = 1;
         }
+        cdq_free_pages(free_q);
         memset(free_q, 0, sizeof(*free_q));
         free_q->active = true;
         free_q->cdqid = ms->next_cdq_id++;
         free_q->cdq_type = cdq_type;
         free_q->dma_addr = prp1;
+        free_q->pages = pages;
+        free_q->nr_pages = nr_pages;
+        free_q->page_size = n->page_size ? n->page_size : 4096U;
         free_q->size_bytes = size_bytes;
         free_q->cap_entries = size_bytes / (uint32_t)sizeof(FemuUdmqEntry);
         cqe->n.result = cpu_to_le32(free_q->cdqid);
@@ -152,6 +272,7 @@ uint16_t femu_nvme_cmd_cdq(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe)
             ms->active_udmq_id = 0;
         }
         q->active = false;
+        cdq_free_pages(q);
         qemu_mutex_unlock(&n->nvme_mig_lock);
         return NVME_SUCCESS;
     }
@@ -190,6 +311,7 @@ uint16_t femu_nvme_cmd_mig_send(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe)
         uint32_t want_crc;
 
         if (!prp1 ||
+            (prp1 & (n->page_size - 1)) + sizeof(blob) > n->page_size ||
             pci_dma_read(&n->parent_obj, prp1, &blob,
                          sizeof(blob)) != MEMTX_OK) {
             return NVME_INVALID_FIELD | NVME_DNR;
@@ -281,7 +403,8 @@ uint16_t femu_nvme_cmd_mig_recv(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe)
         ms->state_saves++;
         qemu_mutex_unlock(&n->nvme_mig_lock);
 
-        if (pci_dma_write(&n->parent_obj, prp1, &blob,
+        if ((prp1 & (n->page_size - 1)) + sizeof(blob) > n->page_size ||
+            pci_dma_write(&n->parent_obj, prp1, &blob,
                           sizeof(blob)) != MEMTX_OK) {
             return NVME_DATA_TRAS_ERROR | NVME_DNR;
         }
@@ -317,7 +440,8 @@ uint16_t femu_nvme_cmd_mig_recv(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe)
         }
         qemu_mutex_unlock(&n->nvme_mig_lock);
 
-        if (pci_dma_write(&n->parent_obj, prp1, &qs, sizeof(qs)) != MEMTX_OK) {
+        if ((prp1 & (n->page_size - 1)) + sizeof(qs) > n->page_size ||
+            pci_dma_write(&n->parent_obj, prp1, &qs, sizeof(qs)) != MEMTX_OK) {
             return NVME_DATA_TRAS_ERROR | NVME_DNR;
         }
         cqe->n.result = cpu_to_le32((uint32_t)sizeof(qs));

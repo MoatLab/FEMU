@@ -18,6 +18,11 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
+try:
+    import tomllib  # Python 3.11+
+except ImportError:
+    tomllib = None  # type: ignore[assignment]
+
 
 def _strip_toml_comment(line: str) -> str:
     in_str = False
@@ -71,6 +76,8 @@ def load_profile(path: Path) -> Dict[str, Any]:
     text = path.read_text(encoding="utf-8")
     if path.suffix == ".json":
         return json.loads(text)
+    if tomllib is not None:
+        return tomllib.loads(text)
     data: Dict[str, Any] = {}
     cur: Dict[str, Any] = data
     for lineno, raw_line in enumerate(text.splitlines(), 1):
@@ -93,7 +100,7 @@ def load_profile(path: Path) -> Dict[str, Any]:
 def _fmt_qemu_val(v: Any) -> str:
     if isinstance(v, bool):
         return "on" if v else "off"
-    return str(v)
+    return str(v).replace(",", ",,")
 
 
 def compile_qemu_args(

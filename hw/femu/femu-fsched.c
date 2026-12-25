@@ -459,7 +459,7 @@ bool femu_fs_parse(const FemuFsDev *dev, const char *s, int lineno,
     if (strlen(s) >= sizeof(text)) {
         return fs_fail(err, errlen, "the line is too long");
     }
-    strcpy(text, s);
+    snprintf(text, sizeof(text), "%s", s);
     for (p = text; *p;) {
         p += strspn(p, " \t");
         if (!*p) {
@@ -492,7 +492,7 @@ bool femu_fs_parse(const FemuFsDev *dev, const char *s, int lineno,
         }
         l->act = tok[1][0] == 'a' ? FEMU_FS_ACT_ANA : FEMU_FS_ACT_SLOW;
         l->grp = FEMU_FS_GRP_NONE;
-        strcpy(l->action, tok[1]);
+        snprintf(l->action, sizeof(l->action), "%s", tok[1]);
         return true;
     }
     for (size_t i = 0; i < ARRAY_SIZE(fs_actions); i++) {

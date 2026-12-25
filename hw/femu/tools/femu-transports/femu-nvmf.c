@@ -24,6 +24,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 #include "femu-model.h"
 
@@ -332,10 +333,15 @@ static void nvmf_serve_conn(NvmfTarget *t, int fd)
         } else if (pdu.cmd.opcode == 0x01) { /* Write (+ FDP DTYPE=2/DSPEC) */
             uint64_t slba = ((uint64_t)pdu.cmd.cdw11 << 32) | pdu.cmd.cdw10;
             uint32_t nlb = (pdu.cmd.cdw12 & 0xffffU) + 1U;
+            uint64_t bytes = (uint64_t)nlb * t->cfg.lba_bytes;
             uint8_t dtype = (uint8_t)((pdu.cmd.cdw12 >> 20) & 0xfU);
             uint16_t dspec = (uint16_t)(pdu.cmd.cdw13 >> 16);
             FtlIo io;
 
+            if (bytes > 131072U || bytes > inline_len) {
+                nvmf_send_rsp(fd, pdu.cmd.cid, 0x0002, 0);
+                continue;
+            }
             memset(&io, 0, sizeof(io));
             io.op = FTL_OP_WRITE;
             io.nsid = iss.domain_id;
@@ -349,9 +355,13 @@ static void nvmf_serve_conn(NvmfTarget *t, int fd)
         } else if (pdu.cmd.opcode == 0x02) { /* Read */
             uint64_t slba = ((uint64_t)pdu.cmd.cdw11 << 32) | pdu.cmd.cdw10;
             uint32_t nlb = (pdu.cmd.cdw12 & 0xffffU) + 1U;
-            uint32_t bytes = nlb * t->cfg.lba_bytes;
+            uint64_t bytes = (uint64_t)nlb * t->cfg.lba_bytes;
             FtlIo io;
 
+            if (bytes > 131072U) {
+                nvmf_send_rsp(fd, pdu.cmd.cid, 0x0002, 0);
+                continue;
+            }
             memset(&io, 0, sizeof(io));
             io.op = FTL_OP_READ;
             io.nsid = iss.domain_id;
@@ -359,8 +369,8 @@ static void nvmf_serve_conn(NvmfTarget *t, int fd)
             io.nlb = nlb;
             io.read_buf = io_buf;
             res = ftl_submit(t->eng, &iss, &io);
-            if (res.status == FEMU_MODEL_OK && bytes <= 131072U) {
-                nvmf_send_c2h(fd, pdu.cmd.cid, io_buf, bytes, false);
+            if (res.status == FEMU_MODEL_OK) {
+                nvmf_send_c2h(fd, pdu.cmd.cid, io_buf, (uint32_t)bytes, false);
             }
             nvmf_send_rsp(fd, pdu.cmd.cid, res.status,
                           (uint32_t)res.latency_ns);
@@ -666,10 +676,13 @@ int main(int argc, char **argv)
                 port);
         for (;;) {
             int cfd = accept(lfd, NULL, NULL);
+            struct timeval tv = { .tv_sec = 30, .tv_usec = 0 };
 
             if (cfd < 0) {
                 break;
             }
+            setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
             nvmf_serve_conn(&tgt, cfd);
             close(cfd);
         }

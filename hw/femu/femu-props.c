@@ -701,9 +701,9 @@ static const FemuPropDesc femu_ctrl_descs[] = {
       "state with config-digest verification); off (default) installs a "
       "migration blocker" },
     { "nvme_live_mig",
-      "Enable NVMe 2.4 TP4159/TP4188 hardware live migration Admin opcodes: "
-      "Controller Data Queue (26h, UDMQ dirty-LBA tracking), Migration Send "
-      "(21h) and Migration Receive (22h)" },
+      "Enable NVMe 2.1/2.2 TP4159/TP4118 hardware live migration Admin "
+      "opcodes: Controller Data Queue (45h, UDMQ dirty-LBA tracking), "
+      "Migration Send (41h) and Migration Receive (42h)" },
     { "pif",
       "with pi: the protection information guard; 0 (default) is the "
       "16-bit CRC with 8-byte tuples, 1 is the 32-bit CRC-32C with 16-byte "

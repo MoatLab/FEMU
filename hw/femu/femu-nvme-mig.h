@@ -14,10 +14,12 @@ typedef struct FemuCtrl FemuCtrl;
 typedef struct NvmeCmd NvmeCmd;
 typedef struct NvmeCqe NvmeCqe;
 
-/* NVMe 2.4 Admin command opcodes (TP4159 / TP4188) */
-#define NVME_ADM_CMD_MIG_SEND 0x21
-#define NVME_ADM_CMD_MIG_RECV 0x22
-#define NVME_ADM_CMD_CDQ      0x26
+/* NVMe 2.1/2.2 ratified Admin command opcodes (TP4159 / TP4118) */
+#define NVME_ADM_CMD_TRACK_SEND 0x3d
+#define NVME_ADM_CMD_TRACK_RECV 0x3e
+#define NVME_ADM_CMD_MIG_SEND   0x41
+#define NVME_ADM_CMD_MIG_RECV   0x42
+#define NVME_ADM_CMD_CDQ        0x45
 
 /* CDQ Management SEL values */
 #define NVME_CDQ_SEL_CREATE   0x00
@@ -76,6 +78,9 @@ typedef struct FemuCdq {
     uint16_t cdqid;
     uint8_t cdq_type; /* 0 = UDMQ */
     uint64_t dma_addr;
+    uint64_t *pages;
+    uint32_t nr_pages;
+    uint32_t page_size;
     uint32_t size_bytes;
     uint32_t cap_entries;
     uint32_t head;

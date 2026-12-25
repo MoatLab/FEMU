@@ -75,6 +75,13 @@ static bool femu_mig_rings_empty(FemuCtrl *n)
             return false;
         }
     }
+    if (n->to_ftl_w) {
+        for (uint32_t w = 0; w < n->n_ftl_workers; w++) {
+            if (n->to_ftl_w[w] && femu_ring_count(n->to_ftl_w[w])) {
+                return false;
+            }
+        }
+    }
     return true;
 }
 
@@ -237,9 +244,10 @@ bool femu_migrate_init(FemuCtrl *n, Error **errp)
             return false;
         }
         if (n->num_namespaces > 1 || n->meta > 0 || n->cmbsz > 0 ||
-            n->events_file) {
+            n->events_file || n->ftl_shards > 1) {
             error_setg(errp, "femu: migratable=on currently requires a single "
-                       "namespace without metadata/PI, CMB, or events_file");
+                       "namespace without metadata/PI, CMB, events_file, or "
+                       "ftl_shards");
             return false;
         }
         n->mig_vmstate_cb =
@@ -387,6 +395,16 @@ static bool femu_mig_remap_dbbuf(FemuCtrl *n)
     void *dbs_hva, *eis_hva;
     uint32_t dbbuf_entry_sz = 1u << (2 + n->db_stride);
 
+    if (n->dbs_addr_hva) {
+        dma_memory_unmap(as, (void *)n->dbs_addr_hva, n->dbbuf_map_len,
+                         DMA_DIRECTION_FROM_DEVICE, 0);
+        n->dbs_addr_hva = 0;
+    }
+    if (n->eis_addr_hva) {
+        dma_memory_unmap(as, (void *)n->eis_addr_hva, n->dbbuf_map_len,
+                         DMA_DIRECTION_FROM_DEVICE, 0);
+        n->eis_addr_hva = 0;
+    }
     if (!dbs_addr || !eis_addr) {
         return true;
     }
@@ -537,12 +555,21 @@ static int femu_vmstate_post_load(void *opaque, int version_id)
     if (n->dataplane_started) {
         bool resume = nvme_pause_pollers(n);
 
+        if (n->mig_ftl_len > (64U << 20)) {
+            ret = -EINVAL;
+            goto fail_unwind;
+        }
         for (uint32_t i = 1; i < qmax && i < n->mig_n_cq; i++) {
             FemuMigQueue *mq = &n->mig_cq[i];
             NvmeCQueue *cq;
 
             if (!(mq->flags & FEMU_MIG_Q_ACTIVE) || !mq->size) {
                 continue;
+            }
+            if (!mq->qid || mq->qid >= qmax || mq->head >= mq->size ||
+                mq->tail >= mq->size) {
+                ret = -EINVAL;
+                goto fail_unwind;
             }
             cq = g_malloc0(sizeof(*cq));
             if (nvme_init_cq(cq, n, mq->dma_addr, mq->qid, mq->peer_or_vec,
@@ -563,6 +590,11 @@ static int femu_vmstate_post_load(void *opaque, int version_id)
 
             if (!(mq->flags & FEMU_MIG_Q_ACTIVE) || !mq->size) {
                 continue;
+            }
+            if (!mq->qid || mq->qid >= qmax || mq->head >= mq->size ||
+                mq->tail >= mq->size) {
+                ret = -EINVAL;
+                goto fail_unwind;
             }
             sq = g_malloc0(sizeof(*sq));
             if (nvme_init_sq(sq, n, mq->dma_addr, mq->qid, mq->peer_or_vec,

@@ -2622,10 +2622,10 @@ void femu_cxl_start(FemuCxlMedia *s, void *payload, uint64_t size,
             }
         }
     }
+    qemu_mutex_init(&s->lock);
     if (!s->ftl) {
         return;
     }
-    qemu_mutex_init(&s->lock);
     qemu_mutex_init(&s->post_lock);
     qemu_event_init(&s->worker_event, false);
     qemu_cond_init(&s->posted_cond);
@@ -2649,6 +2649,7 @@ void femu_cxl_stop(FemuCxlMedia *s)
     g_clear_pointer(&s->hbf_hbm_tags, g_free);
     s->hbf_hbm_slots = 0;
     if (!s->ftl) {
+        qemu_mutex_destroy(&s->lock);
         s->started = false;
         femu_cxl_cache_destroy(&s->cache);
         return;

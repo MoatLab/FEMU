@@ -6,6 +6,8 @@
 
 #include "qemu/osdep.h"
 #include <dlfcn.h>
+#include <limits.h>
+#include <sys/stat.h>
 #include "femu-plugin-loader.h"
 
 static void set_plugin_err(char **err_out, const char *fmt, ...)
@@ -34,6 +36,9 @@ FemuPluginInstance *femu_plugin_load(const char *so_path,
     FemuPluginInstance *inst;
     FemuPluginDeviceInfo local_info;
     char err_buf[256] = { 0 };
+    char resolved[PATH_MAX];
+    struct stat st;
+    const char *allow_dir = getenv("FEMU_PLUGIN_DIR");
 
     if (err_out) {
         *err_out = NULL;
@@ -42,9 +47,34 @@ FemuPluginInstance *femu_plugin_load(const char *so_path,
         set_plugin_err(err_out, "policy_plugin path is empty");
         return NULL;
     }
+    if (!realpath(so_path, resolved) || stat(resolved, &st) != 0 ||
+        !S_ISREG(st.st_mode)) {
+        set_plugin_err(err_out,
+                       "policy_plugin '%s' must be an existing regular file",
+                       so_path);
+        return NULL;
+    }
+    if (allow_dir && *allow_dir) {
+        char base[PATH_MAX];
+        size_t blen;
+
+        if (!realpath(allow_dir, base)) {
+            set_plugin_err(err_out, "FEMU_PLUGIN_DIR '%s' is invalid",
+                           allow_dir);
+            return NULL;
+        }
+        blen = strlen(base);
+        if (strncmp(resolved, base, blen) != 0 ||
+            (resolved[blen] != '/' && resolved[blen] != '\0')) {
+            set_plugin_err(err_out,
+                           "policy_plugin '%s' escapes FEMU_PLUGIN_DIR '%s'",
+                           resolved, base);
+            return NULL;
+        }
+    }
 
     dlerror();
-    handle = dlopen(so_path, RTLD_NOW | RTLD_LOCAL);
+    handle = dlopen(resolved, RTLD_NOW | RTLD_LOCAL);
     if (!handle) {
         const char *dle = dlerror();
 
@@ -101,7 +131,8 @@ FemuPluginInstance *femu_plugin_load(const char *so_path,
     }
     inst->dl_handle = handle;
     inst->desc = desc;
-    snprintf(inst->path, sizeof(inst->path), "%s", so_path);
+    pthread_mutex_init(&inst->lock, NULL);
+    snprintf(inst->path, sizeof(inst->path), "%.255s", resolved);
     snprintf(inst->name, sizeof(inst->name), "%s", desc->name);
     snprintf(inst->version, sizeof(inst->version), "%s",
              desc->version ? desc->version : "0.0");
@@ -111,9 +142,11 @@ FemuPluginInstance *femu_plugin_load(const char *so_path,
 
     if (desc->init) {
         inst->ctx = desc->init(&local_info, err_buf, sizeof(err_buf));
-        if (!inst->ctx && err_buf[0]) {
+        if (!inst->ctx) {
             set_plugin_err(err_out, "plugin '%s' init failed: %s",
-                           inst->name, err_buf);
+                           inst->name,
+                           err_buf[0] ? err_buf : "init returned NULL");
+            pthread_mutex_destroy(&inst->lock);
             free(inst);
             dlclose(handle);
             return NULL;
@@ -128,8 +161,11 @@ void femu_plugin_unload(FemuPluginInstance *inst)
         return;
     }
     if (inst->desc && inst->desc->exit) {
+        pthread_mutex_lock(&inst->lock);
         inst->desc->exit(inst->ctx);
+        pthread_mutex_unlock(&inst->lock);
     }
+    pthread_mutex_destroy(&inst->lock);
     if (inst->dl_handle) {
         dlclose(inst->dl_handle);
     }
@@ -155,8 +191,10 @@ int femu_plugin_select_victim(FemuPluginInstance *inst,
     if (!inst || !inst->desc || !inst->desc->select_victim || !ncands) {
         return -1;
     }
+    pthread_mutex_lock(&inst->lock);
     inst->stats.victim_calls++;
     idx = inst->desc->select_victim(inst->ctx, cands, ncands, now_ns, force);
+    pthread_mutex_unlock(&inst->lock);
     if (idx < 0 || (size_t)idx >= ncands) {
         return -1;
     }
@@ -171,8 +209,10 @@ int femu_plugin_classify_write(FemuPluginInstance *inst,
     if (!inst || !inst->desc || !inst->desc->classify_write || !hint) {
         return FEMU_PLUGIN_CLASS_DEFAULT;
     }
+    pthread_mutex_lock(&inst->lock);
     inst->stats.classify_calls++;
     cls = inst->desc->classify_write(inst->ctx, hint);
+    pthread_mutex_unlock(&inst->lock);
     if (cls < FEMU_PLUGIN_CLASS_DATA || cls > FEMU_PLUGIN_CLASS_GC) {
         return FEMU_PLUGIN_CLASS_DEFAULT;
     }
@@ -182,11 +222,16 @@ int femu_plugin_classify_write(FemuPluginInstance *inst,
 bool femu_plugin_admit_cache(FemuPluginInstance *inst,
                              const FemuCacheCand *cand)
 {
+    bool ok;
+
     if (!inst || !inst->desc || !inst->desc->admit_cache || !cand) {
         return true;
     }
+    pthread_mutex_lock(&inst->lock);
     inst->stats.cache_calls++;
-    return inst->desc->admit_cache(inst->ctx, cand);
+    ok = inst->desc->admit_cache(inst->ctx, cand);
+    pthread_mutex_unlock(&inst->lock);
+    return ok;
 }
 
 int femu_plugin_decide_preempt(FemuPluginInstance *inst,
@@ -197,8 +242,10 @@ int femu_plugin_decide_preempt(FemuPluginInstance *inst,
     if (!inst || !inst->desc || !inst->desc->decide_preempt || !cand) {
         return FEMU_PLUGIN_PREEMPT_DEFAULT;
     }
+    pthread_mutex_lock(&inst->lock);
     inst->stats.preempt_calls++;
     dec = inst->desc->decide_preempt(inst->ctx, cand);
+    pthread_mutex_unlock(&inst->lock);
     if (dec != FEMU_PLUGIN_PREEMPT_WAIT && dec != FEMU_PLUGIN_PREEMPT_ALLOW) {
         return FEMU_PLUGIN_PREEMPT_DEFAULT;
     }
@@ -213,12 +260,15 @@ bool femu_plugin_handle_vendor_cmd(FemuPluginInstance *inst,
     if (!inst || !inst->desc || !inst->desc->handle_vendor_cmd || !cmd) {
         return false;
     }
+    pthread_mutex_lock(&inst->lock);
     cmd->handled = false;
     rc = inst->desc->handle_vendor_cmd(inst->ctx, cmd);
     if (rc == 0 && cmd->handled) {
         inst->stats.vendor_calls++;
+        pthread_mutex_unlock(&inst->lock);
         return true;
     }
+    pthread_mutex_unlock(&inst->lock);
     return false;
 }
 
@@ -230,6 +280,8 @@ void femu_plugin_get_stats(const FemuPluginInstance *inst,
     }
     memset(out, 0, sizeof(*out));
     if (inst) {
+        pthread_mutex_lock(&((FemuPluginInstance *)inst)->lock);
         *out = inst->stats;
+        pthread_mutex_unlock(&((FemuPluginInstance *)inst)->lock);
     }
 }

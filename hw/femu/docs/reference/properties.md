@@ -105,7 +105,7 @@ Devices:
 | `sriov_vi_flexible` | `uint16` | `0` | SR-IOV flexible MSI-X interrupt vector pool available for Secondary Controller assignment; 0 (default) auto-sizes to sriov_max_vfs * 2 |
 | `sriov_vf_bw_mbps` | `uint32` | `0` | SR-IOV optional per-VF bandwidth cap in MB/s; 0 (default) is unlimited |
 | `migratable` | `bool` | `off` | Allow QEMU VMState live migration and savevm/loadvm of this FEMU controller (transfers BAR0, queues, backing store, and BBSSD FTL state with config-digest verification); off (default) installs a migration blocker |
-| `nvme_live_mig` | `bool` | `off` | Enable NVMe 2.4 TP4159/TP4188 hardware live migration Admin opcodes: Controller Data Queue (26h, UDMQ dirty-LBA tracking), Migration Send (21h) and Migration Receive (22h) |
+| `nvme_live_mig` | `bool` | `off` | Enable NVMe 2.1/2.2 TP4159/TP4118 hardware live migration Admin opcodes: Controller Data Queue (45h, UDMQ dirty-LBA tracking), Migration Send (41h) and Migration Receive (42h) |
 | `acl` | `uint8` | `3` | Abort Command Limit reported in Identify Controller (0's based); an Abort run with more than acl others queued behind it fails |
 | `cqr` | `uint8` | `1` | CAP.CQR: 1 requires physically contiguous queues, 0 allows PRP-list queues |
 | `vwc` | `uint8` | `0` | 1 advertises a volatile write cache, which the host can turn off with feature 06h to stop bbssd buffering writes; 0 advertises none and refuses feature 06h. Flush drains the bbssd write buffer either way. On KV with 1, Flush programs the open page of packed values, and with the cache off each Store programs it; 0 or 1 |
@@ -729,3 +729,4 @@ debugging and host-placement aids, not device configuration, so they have no
 | `FEMU_DSA_NUMA` | Intel DSA copy engine (`hw/femu/dsa-copy.c`) | Non-zero value restricts `/dev/dsa/wq*` selection to DSA work queues on the poller's local NUMA node when `hiops_dsa=on`. |
 | `FEMU_DSA_PCI` | Intel DSA copy engine (`hw/femu/dsa-copy.c`) | Comma-separated list of DSA PCI BDFs (for example `0000:75:01.0,0000:f2:01.0`) bound to `vfio-pci` to use when `/dev/dsa/wq*` SVA is unavailable and `hiops_dsa=on`. |
 | `FEMU_DSA_RATIO` | NVMe I/O poller (`hw/femu/nvme-io.c`) | Percentage (`0` to `100`, default `100`) of qualifying BBSSD reads offloaded to Intel DSA when `hiops_dsa=on`; the remainder run on the CPU copy path for hybrid CPU+DSA throughput. |
+| `FEMU_PLUGIN_DIR` | policy plugin loader (`hw/femu/femu-plugin-loader.c`) | Optional host directory confining `policy_plugin` shared libraries via `realpath()` so `dlopen()` refuses plugins outside the allowed directory. |

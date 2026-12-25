@@ -108,12 +108,25 @@ function el(tag, attrs, text) {
   if (text !== undefined) e.textContent = text;
   return e;
 }
+function addKpi(parent, label, val) {
+  const card = document.createElement("div");
+  card.className = "kpi";
+  const lbl = document.createElement("div");
+  lbl.className = "lbl";
+  lbl.textContent = String(label);
+  const v = document.createElement("div");
+  v.className = "val";
+  v.textContent = String(val);
+  card.appendChild(lbl);
+  card.appendChild(v);
+  parent.appendChild(card);
+}
 function render(snap) {
   const dig = snap.physical_digest || "n/a";
   document.getElementById("status").textContent =
     `Source: ${snap.source} | Mode: ${snap.mode} | Digest: ${dig}`;
   const kpis = document.getElementById("kpis");
-  kpis.innerHTML = "";
+  kpis.replaceChildren();
   const cards = [
     ["Host Writes (pg)", snap.host_write_pages],
     ["NAND Writes (pg)", snap.nand_write_pages],
@@ -123,9 +136,7 @@ function render(snap) {
     ["Dedup Hits", snap.dedup_hits || 0]
   ];
   for (const [l, v] of cards) {
-    kpis.innerHTML +=
-      `<div class="kpi"><div class="lbl">${l}</div>` +
-      `<div class="val">${v}</div></div>`;
+    addKpi(kpis, l, v);
   }
   const wf = document.getElementById("waterfall");
   wf.innerHTML = "";
@@ -188,12 +199,10 @@ function render(snap) {
     }));
   });
   const tk = document.getElementById("tier-kpis");
-  tk.innerHTML = "";
+  tk.replaceChildren();
   const tiers = snap.tiers || {};
   for (const [k, v] of Object.entries(tiers)) {
-    tk.innerHTML +=
-      `<div class="kpi"><div class="lbl">${k}</div>` +
-      `<div class="val">${v}</div></div>`;
+    addKpi(tk, k, v);
   }
 }
 async function refresh() {
@@ -201,11 +210,15 @@ async function refresh() {
   render(s);
   const d = await (await fetch("/api/diff")).json();
   const tb = document.querySelector("#diff-tbl tbody");
-  tb.innerHTML = "";
+  tb.replaceChildren();
   for (const row of (d.rows || [])) {
-    tb.innerHTML +=
-      `<tr><td>${row.metric}</td><td>${row.a}</td>` +
-      `<td>${row.b}</td><td>${row.delta_pct}%</td></tr>`;
+    const tr = document.createElement("tr");
+    for (const cell of [row.metric, row.a, row.b, `${row.delta_pct}%`]) {
+      const td = document.createElement("td");
+      td.textContent = String(cell);
+      tr.appendChild(td);
+    }
+    tb.appendChild(tr);
   }
 }
 refresh();
@@ -227,8 +240,17 @@ def qmp_query_femu(sock_path: str, timeout: float = 3.0) -> Dict[str, Any]:
         fp.write(b'{"execute":"qmp_capabilities"}\n')
         fp.readline()
         fp.write(b'{"execute":"query-femu"}\n')
-        line = fp.readline()
-        return json.loads(line.decode("utf-8"))
+        femu_resp = json.loads(fp.readline().decode("utf-8"))
+        stages_resp: Dict[str, Any] = {}
+        try:
+            fp.write(b'{"execute":"query-femu-stages"}\n')
+            stages_resp = json.loads(fp.readline().decode("utf-8"))
+        except (OSError, json.JSONDecodeError):
+            pass
+        return {
+            "femu": femu_resp.get("return", []),
+            "stages": stages_resp.get("return", []),
+        }
     finally:
         s.close()
 
@@ -240,7 +262,8 @@ def load_trace_gantt(
     with open(trace_csv, "r", encoding="utf-8") as fp:
         reader = csv.reader(fp)
         for row in reader:
-            if not row or row[0].startswith("#") or row[0] == "t_submit":
+            if not row or row[0].startswith("#") or \
+               row[0].startswith("t_submit"):
                 continue
             if len(row) < 8:
                 continue
@@ -384,6 +407,7 @@ class MicroscopeContext:
         self.compare = compare
         self.trace_csv = trace_csv
         self.tick = 0
+        self._lock = threading.Lock()
         self.snap_a = (
             snapshot_from_manifest(manifest, trace_csv) if manifest else None
         )
@@ -392,22 +416,69 @@ class MicroscopeContext:
         )
 
     def current_snapshot(self) -> Dict[str, Any]:
+        with self._lock:
+            self.tick += 1
+            cur_tick = self.tick
         if self.qmp_sock:
             try:
                 raw = qmp_query_femu(self.qmp_sock)
-                snap = make_demo_snapshot(self.tick)
-                snap["source"] = f"qmp:{self.qmp_sock}"
-                snap["qmp_raw"] = raw.get("return", {})
-                self.tick += 1
-                return snap
+                devs = raw.get("femu", [])
+                hwp = 0
+                nwp = 0
+                gwp = 0
+                erases = 0
+                mode = "qmp"
+                if isinstance(devs, list) and devs:
+                    d0 = devs[0]
+                    mode = str(d0.get("mode", "qmp"))
+                    for ns in d0.get("namespaces", []):
+                        hwp += int(ns.get("host-write-pages", 0))
+                        nwp += int(ns.get("nand-write-pages", 0))
+                        gwp += int(ns.get("gc-write-pages", 0))
+                        erases += int(ns.get("erases", 0))
+                io_stages: Dict[str, Any] = {}
+                st_list = raw.get("stages", [])
+                if isinstance(st_list, list) and st_list:
+                    for k, v in st_list[0].items():
+                        if isinstance(v, (int, float)):
+                            io_stages[str(k)] = v
+                return {
+                    "source": f"qmp:{self.qmp_sock}",
+                    "mode": mode,
+                    "timestamp_s": round(time.time(), 3),
+                    "physical_digest": "live-qmp",
+                    "host_write_pages": hwp,
+                    "nand_write_pages": nwp,
+                    "waf": round((nwp + gwp) / max(1, hwp), 3) if hwp else 0.0,
+                    "total_erases": erases,
+                    "comp_pages_saved": 0,
+                    "dedup_hits": 0,
+                    "io_stages_ns": io_stages,
+                    "gantt": [],
+                    "blocks": [],
+                    "tiers": {},
+                    "qmp_raw": devs,
+                }
             except OSError as exc:
-                snap = make_demo_snapshot(self.tick)
-                snap["source"] = f"qmp-error:{exc}"
-                return snap
+                return {
+                    "source": f"qmp-error:{exc}",
+                    "mode": "error",
+                    "timestamp_s": round(time.time(), 3),
+                    "physical_digest": "error",
+                    "host_write_pages": 0,
+                    "nand_write_pages": 0,
+                    "waf": 0.0,
+                    "total_erases": 0,
+                    "comp_pages_saved": 0,
+                    "dedup_hits": 0,
+                    "io_stages_ns": {},
+                    "gantt": [],
+                    "blocks": [],
+                    "tiers": {},
+                }
         if self.snap_a:
             return self.snap_a
-        self.tick += 1
-        return make_demo_snapshot(self.tick)
+        return make_demo_snapshot(cur_tick)
 
     def current_diff(self) -> Dict[str, Any]:
         return compute_manifest_diff(self.snap_a, self.snap_b)

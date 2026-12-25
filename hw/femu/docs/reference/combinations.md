@@ -461,7 +461,7 @@ own description allows. A message keeps its format directives (`%s`,
 - events_log needs events_file
 - events_log: '%s' is the events_file, or a persist_file, pel_file, io_trace or events_log of a device
 - events_start=qmp needs events_file
-- femu: migratable=on currently requires a single namespace without metadata/PI, CMB, or events_file
+- femu: migratable=on currently requires a single namespace without metadata/PI, CMB, events_file, or ftl_shards
 - ftl_workers > 1 requires static multi-namespace bbssd with independent FTL domains (no shared_ftl, shared_nand_bus, ns_mgmt, subsys/FDP, events_file, power_loss, fused_cw, parallel_read_kib, x-replay-clock, csd_pause, gc_idle, plm, opal or kpio)
 - parallel_read_kib needs at least two private channel groups, one per namespace, without plm, power_loss, events_file, streams, fused_cw, power_states or idle GC
 - poll_mode=adaptive is not supported with events_file
@@ -613,6 +613,7 @@ own description allows. A message keeps its format directives (`%s`,
 
 ## `ftl_shards`
 
+- femu: migratable=on currently requires a single namespace without metadata/PI, CMB, events_file, or ftl_shards
 - ftl_shards > 1 requires a single plain bbssd namespace with mapping=page and ftl_workers=1
 - ftl_shards must be a power of two from 1 to %d
 - ftl_shards=%u must divide nchs (%d) or luns_per_ch (%d)
@@ -1075,7 +1076,7 @@ own description allows. A message keeps its format directives (`%s`,
 - femu: backend_mode=metaonly is not supported with memdev, migratable, cxl_ssd, persist_file, shared namespaces, power_loss, durable_at_done, pi, x-opal, kpio or sdc
 - femu: backend_mode=sparse-file is not supported with memdev, migratable, cxl_ssd, persist_file or shared namespaces
 - femu: cannot allocate migratable population bitmap
-- femu: migratable=on currently requires a single namespace without metadata/PI, CMB, or events_file
+- femu: migratable=on currently requires a single namespace without metadata/PI, CMB, events_file, or ftl_shards
 - femu: migratable=on is not supported with SR-IOV, shared storage, femu-subsys, or cxl_ssd
 - femu: migratable=on is not supported with volatile write cache or power_loss
 - femu: migratable=on requires bbssd mode

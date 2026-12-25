@@ -28,6 +28,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
@@ -247,7 +248,7 @@ static void host_process_admin_sq(HostServer *s, uint16_t new_tail)
     HostNvmeCmd *ring = (HostNvmeCmd *)host_gpa_to_hva(
         s, s->asq.gpa, (uint64_t)s->asq.size * sizeof(HostNvmeCmd));
 
-    if (!ring || !s->asq.size) {
+    if (!ring || !s->asq.size || new_tail >= s->asq.size) {
         return;
     }
     while (s->asq.head != new_tail) {
@@ -295,7 +296,7 @@ static void host_process_io_sq(HostServer *s, uint16_t new_tail)
     HostNvmeCmd *ring = (HostNvmeCmd *)host_gpa_to_hva(
         s, s->iosq.gpa, (uint64_t)s->iosq.size * sizeof(HostNvmeCmd));
 
-    if (!ring || !s->iosq.size) {
+    if (!ring || !s->iosq.size || new_tail >= s->iosq.size) {
         return;
     }
     while (s->iosq.head != new_tail) {
@@ -451,45 +452,63 @@ static void host_serve_vfu_conn(HostServer *s, int conn_fd)
                    plen >= sizeof(VfuDmaMap) && got_fd >= 0 &&
                    s->ndma < 8) {
             VfuDmaMap dm;
+            struct stat st;
             void *p;
 
             memcpy(&dm, inbuf, sizeof(dm));
-            p = mmap(NULL, (size_t)dm.size, PROT_READ | PROT_WRITE,
-                     MAP_SHARED, got_fd, (off_t)dm.offset);
-            if (p == MAP_FAILED) {
+            if (fstat(got_fd, &st) != 0 || dm.size == 0 ||
+                dm.offset > (uint64_t)st.st_size ||
+                dm.size > (uint64_t)st.st_size - dm.offset) {
                 rep.flags |= VFIO_USER_F_ERROR;
-                rep.error_no = (uint32_t)errno;
+                rep.error_no = EINVAL;
                 close(got_fd);
+                got_fd = -1;
             } else {
-                s->dma[s->ndma++] = (HostDmaRegion) {
-                    .gpa = dm.addr,
-                    .size = dm.size,
-                    .hva = (uint8_t *)p,
-                    .fd = got_fd,
-                };
+                p = mmap(NULL, (size_t)dm.size, PROT_READ | PROT_WRITE,
+                         MAP_SHARED, got_fd, (off_t)dm.offset);
+                if (p == MAP_FAILED) {
+                    rep.flags |= VFIO_USER_F_ERROR;
+                    rep.error_no = (uint32_t)errno;
+                    close(got_fd);
+                } else {
+                    s->dma[s->ndma++] = (HostDmaRegion) {
+                        .gpa = dm.addr,
+                        .size = dm.size,
+                        .hva = (uint8_t *)p,
+                        .fd = got_fd,
+                    };
+                }
+                got_fd = -1;
             }
         } else if (hdr.cmd == VFIO_USER_REGION_READ &&
                    plen >= sizeof(VfuRegAccess)) {
             VfuRegAccess ra;
 
             memcpy(&ra, inbuf, sizeof(ra));
-            memcpy(outbuf, &ra, sizeof(ra));
-            rlen = sizeof(ra) + ra.count;
-            memset(outbuf + sizeof(ra), 0, ra.count);
-            if (ra.region == VFIO_REGION_PCI_CFG &&
-                ra.offset + ra.count <= sizeof(s->pci_cfg)) {
-                memcpy(outbuf + sizeof(ra), s->pci_cfg + ra.offset, ra.count);
-            } else if (ra.region == VFIO_REGION_BAR0) {
-                if (ra.offset == 0x00 && ra.count == 8) {
-                    uint64_t cap = 0x000000200001003fULL;
+            if (ra.count > sizeof(outbuf) - sizeof(ra)) {
+                rep.flags |= VFIO_USER_F_ERROR;
+                rep.error_no = EINVAL;
+            } else {
+                memcpy(outbuf, &ra, sizeof(ra));
+                rlen = sizeof(ra) + ra.count;
+                memset(outbuf + sizeof(ra), 0, ra.count);
+                if (ra.region == VFIO_REGION_PCI_CFG &&
+                    ra.offset <= sizeof(s->pci_cfg) &&
+                    ra.count <= sizeof(s->pci_cfg) - ra.offset) {
+                    memcpy(outbuf + sizeof(ra), s->pci_cfg + ra.offset,
+                           ra.count);
+                } else if (ra.region == VFIO_REGION_BAR0) {
+                    if (ra.offset == 0x00 && ra.count == 8) {
+                        uint64_t cap = 0x000000200001003fULL;
 
-                    memcpy(outbuf + sizeof(ra), &cap, 8);
-                } else if (ra.offset == 0x08 && ra.count == 4) {
-                    uint32_t vs = 0x00020100U;
+                        memcpy(outbuf + sizeof(ra), &cap, 8);
+                    } else if (ra.offset == 0x08 && ra.count == 4) {
+                        uint32_t vs = 0x00020100U;
 
-                    memcpy(outbuf + sizeof(ra), &vs, 4);
-                } else if (ra.offset == 0x1c && ra.count == 4) {
-                    memcpy(outbuf + sizeof(ra), &s->csts, 4);
+                        memcpy(outbuf + sizeof(ra), &vs, 4);
+                    } else if (ra.offset == 0x1c && ra.count == 4) {
+                        memcpy(outbuf + sizeof(ra), &s->csts, 4);
+                    }
                 }
             }
         } else if (hdr.cmd == VFIO_USER_REGION_WRITE &&
@@ -499,7 +518,7 @@ static void host_serve_vfu_conn(HostServer *s, int conn_fd)
 
             memcpy(&ra, inbuf, sizeof(ra));
             if (ra.region == VFIO_REGION_BAR0 &&
-                plen >= sizeof(ra) + ra.count) {
+                ra.count <= plen - sizeof(ra)) {
                 if (ra.offset == 0x14 && ra.count == 4) {
                     memcpy(&s->cc, wdata, 4);
                     if (s->cc & 1U) {
@@ -536,11 +555,12 @@ static void host_serve_vfu_conn(HostServer *s, int conn_fd)
             memcpy(outbuf, &ra, sizeof(ra));
             rlen = sizeof(ra);
         } else {
-            if (got_fd >= 0) {
-                close(got_fd);
-            }
             rep.flags |= VFIO_USER_F_ERROR;
             rep.error_no = ENOTSUP;
+        }
+        if (got_fd >= 0) {
+            close(got_fd);
+            got_fd = -1;
         }
         rep.msg_size = (uint32_t)(sizeof(rep) + rlen);
         if (!send_vfu_msg(conn_fd, &rep, rlen ? outbuf : NULL, rlen, -1)) {

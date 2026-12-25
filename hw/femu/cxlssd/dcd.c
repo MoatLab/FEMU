@@ -193,11 +193,21 @@ static void dcd_purge_range_coherent(FemuCxlMedia *s, uint64_t start_dpa,
     uint64_t first_lpn = start_dpa / 4096;
     uint64_t n_lpns = len / 4096;
     uint64_t lpn;
+    bool prev_busy = s->busy;
 
-    /* Drain any concurrent CXL accesses before mutating cache/FTL/memory. */
+    /* Block new accesses while draining in-flight ones without holding BQL. */
+    s->busy = true;
     while (s->accesses > 0) {
+        bool had_bql = bql_locked();
+
         femu_cxl_unlock();
+        if (had_bql) {
+            bql_unlock();
+        }
         g_usleep(10);
+        if (had_bql) {
+            bql_lock();
+        }
         femu_cxl_lock();
     }
 
@@ -208,7 +218,7 @@ static void dcd_purge_range_coherent(FemuCxlMedia *s, uint64_t start_dpa,
         for (lpn = first_lpn; lpn < first_lpn + n_lpns; lpn++) {
             FemuCxlEntry *ce = g_hash_table_lookup(s->cache.entries, &lpn);
 
-            if (ce) {
+            if (ce && !ce->writeback) {
                 femu_cxl_cache_remove(&s->cache, ce, NULL, NULL);
                 s->dcd.cache_invalidations++;
             }
@@ -249,6 +259,7 @@ static void dcd_purge_range_coherent(FemuCxlMedia *s, uint64_t start_dpa,
     }
 
     qemu_mutex_unlock(&s->lock);
+    s->busy = prev_busy;
 }
 
 /* CXL r3.1 Section 8.2.9.9.9.1: Get Dynamic Capacity Configuration (4800h) */

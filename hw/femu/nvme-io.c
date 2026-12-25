@@ -2028,7 +2028,8 @@ nvme_bbssd_submit_burst(FemuCtrl *n, NvmeSQueue *sq, int index_poller,
         }
 
         is_write = (cmd->opcode == NVME_CMD_WRITE);
-        if ((cmd->opcode != NVME_CMD_READ && !is_write) || cmd->psdt) {
+        if ((cmd->opcode != NVME_CMD_READ && !is_write) ||
+            cmd->psdt || cmd->fuse) {
             break;
         }
         nsid = le32_to_cpu(cmd->nsid);
@@ -6124,20 +6125,29 @@ static uint16_t nvme_io_cmd(FemuCtrl *n, NvmeCmd *cmd, NvmeRequest *req)
             vcmd.cdw15 = le32_to_cpu(cmd->cdw15);
             vcmd.now_ns = req->stime;
             if (dir && prp1 && vcmd.cdw10 > 0) {
+                uint64_t pg_off = prp1 & (n->page_size - 1);
+
                 xfer = MIN(vcmd.cdw10, (uint32_t)sizeof(kbuf));
+                if (pg_off + xfer > n->page_size) {
+                    return NVME_INVALID_FIELD | NVME_DNR;
+                }
                 vcmd.data = kbuf;
                 vcmd.data_len = xfer;
                 if (dir & 0x1) {
-                    dma_memory_read(&address_space_memory, prp1, kbuf, xfer,
-                                    MEMTXATTRS_UNSPECIFIED);
+                    if (pci_dma_read(&n->parent_obj, prp1, kbuf,
+                                     xfer) != MEMTX_OK) {
+                        return NVME_DATA_TRAS_ERROR | NVME_DNR;
+                    }
                 } else {
                     memset(kbuf, 0, xfer);
                 }
             }
             if (femu_plugin_handle_vendor_cmd(n->policy_plugin_inst, &vcmd)) {
                 if ((dir & 0x2) && xfer && prp1) {
-                    dma_memory_write(&address_space_memory, prp1, kbuf, xfer,
-                                     MEMTXATTRS_UNSPECIFIED);
+                    if (pci_dma_write(&n->parent_obj, prp1, kbuf,
+                                      xfer) != MEMTX_OK) {
+                        return NVME_DATA_TRAS_ERROR | NVME_DNR;
+                    }
                 }
                 req->cqe.n.result = cpu_to_le32(vcmd.cqe_dw0);
                 req->reqlat = vcmd.modeled_lat_ns;

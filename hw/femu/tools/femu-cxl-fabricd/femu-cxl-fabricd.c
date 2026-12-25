@@ -71,6 +71,7 @@ typedef struct FabricState {
     uint64_t        bi_sent;
     uint64_t        bi_acked;
     uint64_t        bi_conflicts;
+    uint32_t        active_clients;
     int             stop;
 } FabricState;
 
@@ -100,33 +101,50 @@ static int send_msg(int fd, const FabricMsg *m, int pass_fd)
 
 static int recv_msg(int fd, FabricMsg *m, int *out_fd)
 {
-    struct iovec iov = { .iov_base = m, .iov_len = sizeof(*m) };
-    struct msghdr hdr;
-    char cbuf[CMSG_SPACE(sizeof(int))];
-    ssize_t n;
+    uint8_t *dst = (uint8_t *)m;
+    size_t got = 0;
 
     if (out_fd) {
         *out_fd = -1;
     }
-    memset(&hdr, 0, sizeof(hdr));
-    hdr.msg_iov = &iov;
-    hdr.msg_iovlen = 1;
-    hdr.msg_control = cbuf;
-    hdr.msg_controllen = sizeof(cbuf);
-    n = recvmsg(fd, &hdr, 0);
-    if (n != (ssize_t)sizeof(*m)) {
-        return -1;
-    }
-    if (out_fd) {
-        for (struct cmsghdr *cm = CMSG_FIRSTHDR(&hdr); cm;
-             cm = CMSG_NXTHDR(&hdr, cm)) {
-            if (cm->cmsg_level == SOL_SOCKET &&
-                cm->cmsg_type == SCM_RIGHTS &&
-                cm->cmsg_len >= CMSG_LEN(sizeof(int))) {
-                memcpy(out_fd, CMSG_DATA(cm), sizeof(int));
-                break;
+    while (got < sizeof(*m)) {
+        struct iovec iov = {
+            .iov_base = dst + got,
+            .iov_len = sizeof(*m) - got,
+        };
+        struct msghdr hdr;
+        char cbuf[CMSG_SPACE(sizeof(int))];
+        ssize_t n;
+
+        memset(&hdr, 0, sizeof(hdr));
+        hdr.msg_iov = &iov;
+        hdr.msg_iovlen = 1;
+        if (got == 0) {
+            hdr.msg_control = cbuf;
+            hdr.msg_controllen = sizeof(cbuf);
+        }
+        n = recvmsg(fd, &hdr, 0);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -1;
+        }
+        if (n == 0) {
+            return -1;
+        }
+        if (got == 0 && out_fd) {
+            for (struct cmsghdr *cm = CMSG_FIRSTHDR(&hdr); cm;
+                 cm = CMSG_NXTHDR(&hdr, cm)) {
+                if (cm->cmsg_level == SOL_SOCKET &&
+                    cm->cmsg_type == SCM_RIGHTS &&
+                    cm->cmsg_len >= CMSG_LEN(sizeof(int))) {
+                    memcpy(out_fd, CMSG_DATA(cm), sizeof(int));
+                    break;
+                }
             }
         }
+        got += (size_t)n;
     }
     return 0;
 }
@@ -135,12 +153,14 @@ static int32_t fabric_extent_add(FabricState *st, uint32_t host_id,
                                  uint64_t base_mb, uint64_t len_mb,
                                  bool shared)
 {
-    uint64_t end_mb = base_mb + len_mb;
+    uint64_t end_mb;
     int free_idx = -1;
 
-    if (!len_mb || end_mb > st->pool_mb || host_id >= FABRIC_MAX_HOSTS) {
+    if (!len_mb || base_mb > st->pool_mb || len_mb > st->pool_mb - base_mb ||
+        host_id >= FABRIC_MAX_HOSTS) {
         return -EINVAL;
     }
+    end_mb = base_mb + len_mb;
     for (int i = 0; i < FABRIC_MAX_EXTENTS; i++) {
         FabricExtent *e = &st->extents[i];
 
@@ -248,7 +268,9 @@ static void *client_thread(void *arg)
         pthread_mutex_lock(&st->lock);
         switch (req.opcode) {
         case FOP_CONNECT:
-            if (req.host_id >= FABRIC_MAX_HOSTS) {
+            if (my_host < FABRIC_MAX_HOSTS ||
+                req.host_id >= FABRIC_MAX_HOSTS ||
+                st->hosts[req.host_id].connected) {
                 rep.status = -EINVAL;
             } else {
                 my_host = req.host_id;
@@ -261,22 +283,36 @@ static void *client_thread(void *arg)
             break;
 
         case FOP_EXTENT_ADD:
-            rep.status = fabric_extent_add(st, req.host_id, req.arg0, req.arg1,
-                                           req.arg2 != 0);
-            rep.arg2 = fabric_active_extents(st);
+            if (my_host >= FABRIC_MAX_HOSTS) {
+                rep.status = -EPERM;
+            } else {
+                rep.status = fabric_extent_add(st, my_host, req.arg0, req.arg1,
+                                               req.arg2 != 0);
+                rep.arg2 = fabric_active_extents(st);
+            }
             break;
 
         case FOP_EXTENT_RELEASE:
-            rep.status = fabric_extent_release(st, req.host_id, req.arg0,
-                                               req.arg1);
-            rep.arg2 = fabric_active_extents(st);
+            if (my_host >= FABRIC_MAX_HOSTS) {
+                rep.status = -EPERM;
+            } else {
+                rep.status = fabric_extent_release(st, my_host, req.arg0,
+                                                   req.arg1);
+                rep.arg2 = fabric_active_extents(st);
+            }
             break;
 
         case FOP_BI_SNOOP: {
-            uint32_t mask = fabric_owners_for_page(st, req.arg0);
-            uint32_t peers = mask & ~(1U << req.host_id);
+            uint32_t mask;
+            uint32_t peers;
             uint64_t snoops = 0;
 
+            if (my_host >= FABRIC_MAX_HOSTS) {
+                rep.status = -EPERM;
+                break;
+            }
+            mask = fabric_owners_for_page(st, req.arg0);
+            peers = mask & ~(1U << my_host);
             for (uint32_t h = 0; h < FABRIC_MAX_HOSTS; h++) {
                 if ((peers & (1U << h)) && st->hosts[h].connected) {
                     st->bi_sent++;
@@ -301,7 +337,11 @@ static void *client_thread(void *arg)
             break;
 
         case FOP_QUIT:
-            st->stop = 1;
+            if (my_host >= FABRIC_MAX_HOSTS) {
+                rep.status = -EPERM;
+            } else {
+                st->stop = 1;
+            }
             break;
 
         default:
@@ -313,16 +353,29 @@ static void *client_thread(void *arg)
         if (send_msg(fd, &rep, pass_fd) != 0) {
             break;
         }
-        if (req.opcode == FOP_QUIT) {
+        if (req.opcode == FOP_QUIT && rep.status == 0) {
             break;
         }
     }
+    pthread_mutex_lock(&st->lock);
     if (my_host < FABRIC_MAX_HOSTS) {
-        pthread_mutex_lock(&st->lock);
+        for (int i = 0; i < FABRIC_MAX_EXTENTS; i++) {
+            FabricExtent *e = &st->extents[i];
+
+            if (e->active && (e->owner_mask & (1U << my_host))) {
+                e->owner_mask &= ~(1U << my_host);
+                if (!e->owner_mask) {
+                    e->active = false;
+                }
+            }
+        }
         st->hosts[my_host].connected = false;
         st->hosts[my_host].fd = -1;
-        pthread_mutex_unlock(&st->lock);
     }
+    if (st->active_clients > 0) {
+        st->active_clients--;
+    }
+    pthread_mutex_unlock(&st->lock);
     close(fd);
     return NULL;
 }
@@ -353,10 +406,22 @@ static void *server_loop(void *arg)
             }
             break;
         }
+        pthread_mutex_lock(&sa->st->lock);
+        if (sa->st->active_clients >= FABRIC_MAX_HOSTS) {
+            pthread_mutex_unlock(&sa->st->lock);
+            close(cfd);
+            continue;
+        }
+        sa->st->active_clients++;
+        pthread_mutex_unlock(&sa->st->lock);
+
         ClientCtx *cc = calloc(1, sizeof(*cc));
         pthread_t th;
 
         if (!cc) {
+            pthread_mutex_lock(&sa->st->lock);
+            sa->st->active_clients--;
+            pthread_mutex_unlock(&sa->st->lock);
             close(cfd);
             continue;
         }
@@ -365,6 +430,9 @@ static void *server_loop(void *arg)
         if (pthread_create(&th, NULL, client_thread, cc) == 0) {
             pthread_detach(th);
         } else {
+            pthread_mutex_lock(&sa->st->lock);
+            sa->st->active_clients--;
+            pthread_mutex_unlock(&sa->st->lock);
             free(cc);
             close(cfd);
         }

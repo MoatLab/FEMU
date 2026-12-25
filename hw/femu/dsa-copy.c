@@ -496,7 +496,7 @@ static void dsa_scan_portals(void)
     }
     while ((e = readdir(d)) && n < DSA_MAX_PORTALS) {
         if (strncmp(e->d_name, "wq", 2) == 0 && strlen(e->d_name) < 32) {
-            strcpy(names[n], e->d_name);
+            snprintf(names[n], sizeof(names[n]), "%.31s", e->d_name);
             n++;
         }
     }
@@ -537,7 +537,7 @@ static void dsa_scan_portals(void)
             close(p->fd);
             continue;
         }
-        strcpy(p->name, names[i]);
+        snprintf(p->name, sizeof(p->name), "%.31s", names[i]);
         p->wq_size = dsa_sysfs_read_int(names[i], "size");
         if (p->wq_size <= 0) {
             p->wq_size = 16;

@@ -25,8 +25,10 @@ uint8_t get_page_type(int flash_type, int pg)
             return (uint8_t)(((pg - 8) / 2) % 3);
         case QLC:
             return (uint8_t)(((pg - 8) / 2) % 4);
+        case PLC:
+            return (uint8_t)(((pg - 8) / 2) % 5);
         default:
-            abort();
+            return SLC_PAGE;
         }
     }
 
@@ -39,8 +41,10 @@ uint8_t get_page_type(int flash_type, int pg)
         return tlc_tbl[pg];
     case QLC:
         return qlc_tbl[pg];
+    case PLC:
+        return (uint8_t)(pg >= 8 ? (((pg - 8) / 2) % 5) : (pg % 5));
     default:
-        abort();
+        return SLC_PAGE;
     }
 }
 

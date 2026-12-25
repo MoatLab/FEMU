@@ -24,7 +24,8 @@ static uint16_t oc20_dma_write(FemuCtrl *n, uint8_t *ptr, uint32_t len,
 }
 
 #ifdef DEBUG_OC20
-static int oc20_lba_str(char *buf, FemuCtrl *n, NvmeNamespace *ns, uint64_t lba)
+static int oc20_lba_str(char *buf, size_t bufsz, FemuCtrl *n,
+                        NvmeNamespace *ns, uint64_t lba)
 {
     Oc20Namespace *lns = ns->state;
     Oc20AddrF *addrf = &lns->lbaf;
@@ -38,9 +39,9 @@ static int oc20_lba_str(char *buf, FemuCtrl *n, NvmeNamespace *ns, uint64_t lba)
     chunk = OC20_LBA_GET_CHUNK(addrf, lba);
     sectr = OC20_LBA_GET_SECTR(addrf, lba);
 
-    return sprintf(buf, "lba 0x%016"PRIx64" pugrp %"PRIu8" punit %"PRIu8
-                   " chunk %"PRIu16" sectr %"PRIu32, lba, pugrp, punit, chunk,
-                   sectr);
+    return snprintf(buf, bufsz, "lba 0x%016"PRIx64" pugrp %"PRIu8
+                    " punit %"PRIu8" chunk %"PRIu16" sectr %"PRIu32,
+                    lba, pugrp, punit, chunk, sectr);
 }
 #endif
 

@@ -3244,6 +3244,9 @@ typedef struct FemuCtrl {
     uint64_t        sriov_vf_flr_resets;
     QemuMutex       sriov_ftl_lock;
     bool            sriov_ftl_lock_init;
+    bool            sriov_vf_paused;
+    bool            sriov_pf_resume;
+    bool            sriov_vf_resume[64];
     int64_t         sriov_bw_next_ns;
     bool            migratable;
     bool            nvme_live_mig;

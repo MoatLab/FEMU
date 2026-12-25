@@ -81,11 +81,18 @@ void nvme_bitmap_zero(unsigned long *bm, uint64_t nbits)
 /* Dedicated mappings only. Never change the policy of adjacent allocations. */
 bool backend_bind_node(void *p, size_t len, int node)
 {
+#if defined(CONFIG_LINUX) && defined(SYS_mbind)
     g_autofree unsigned long *mask = bitmap_new(node + 2);
 
     set_bit(node, mask);
     return syscall(SYS_mbind, p, len, 2 /* MPOL_BIND */, mask,
                    (unsigned long)node + 2, 0) == 0;
+#else
+    (void)p;
+    (void)len;
+    (void)node;
+    return false;
+#endif
 }
 
 /* Coperd: FEMU Memory Backend (mbe) for emulated SSD */
@@ -103,6 +110,7 @@ bool backend_bind_node(void *p, size_t len, int node)
  */
 static void mbe_numa_bind(void *addr, int64_t len)
 {
+#if defined(CONFIG_LINUX) && defined(SYS_mbind)
     const char *il = getenv("FEMU_MBE_INTERLEAVE");
     if (!il || !il[0]) {
         return;
@@ -114,21 +122,9 @@ static void mbe_numa_bind(void *addr, int64_t len)
     int mode = strcmp(il, "on") ? 2 /* MPOL_BIND */ : 3 /* MPOL_INTERLEAVE */;
     unsigned long nodemask = strcmp(il, "on") ? (1ul << atoi(il)) : 0x3ul;
 
-    /*
-     * mbind(2) requires a page-aligned start address; g_malloc0 returns only
-     * malloc alignment. Round the start down and the length up to whole pages
-     * so the policy covers every page backing the buffer. (Touching the shared
-     * boundary pages is harmless: the policy only steers where not-yet-faulted
-     * pages land, and the prealloc below faults our buffer immediately.)
-     */
     long pgsz = sysconf(_SC_PAGESIZE);
     uintptr_t start = (uintptr_t)addr & ~((uintptr_t)pgsz - 1);
     uintptr_t end = ((uintptr_t)addr + len + pgsz - 1) & ~((uintptr_t)pgsz - 1);
-    /*
-     * MPOL_MF_MOVE (0x2): g_malloc0 has already zeroed (hence faulted) the
-     * pages onto the default node, so a plain mbind would not relocate them.
-     * MF_MOVE migrates the already-resident pages to the target node now.
-     */
     if (syscall(SYS_mbind, (void *)start, end - start, mode, &nodemask,
                 sizeof(nodemask) * 8, 0x2 /* MPOL_MF_MOVE */)) {
         femu_err("backend: mbind(FEMU_MBE_INTERLEAVE=%s) failed: %s\n",
@@ -137,6 +133,10 @@ static void mbe_numa_bind(void *addr, int64_t len)
         femu_log("backend: %ld MB bound via FEMU_MBE_INTERLEAVE=%s\n",
                  (long)(len >> 20), il);
     }
+#else
+    (void)addr;
+    (void)len;
+#endif
 }
 
 static bool backend_init_populated(SsdDramBackend *b, bool prefilled)
@@ -567,7 +567,8 @@ void backend_mark_dirty(SsdDramBackend *b, uint64_t off, uint64_t len)
         uint64_t c0 = off >> FEMU_POP_SHIFT;
         uint64_t c1 = (end - 1) >> FEMU_POP_SHIFT;
 
-        if (c0 == c1 && test_bit(c0, b->populated)) {
+        if (c0 == c1 &&
+            (qatomic_read(&b->populated[BIT_WORD(c0)]) & BIT_MASK(c0))) {
             return;
         }
         bitmap_set_atomic(b->populated, c0, c1 - c0 + 1);
@@ -787,18 +788,18 @@ static void lock_range(SsdDramBackend *b, uint64_t off, uint64_t len)
 /* Conservatively include mixed read/modify/write and rollback paths. */
 void backend_lock_range(SsdDramBackend *b, uint64_t off, uint64_t len)
 {
+    lock_range(b, off, len);
     if (b) {
         backend_mark_dirty(b, off, len);
     }
-    lock_range(b, off, len);
 }
 
 void backend_lock_zero_range(SsdDramBackend *b, uint64_t off, uint64_t len)
 {
+    lock_range(b, off, len);
     if (b) {
         backend_mark_ckpt_dirty(b, off, len);
     }
-    lock_range(b, off, len);
 }
 
 static void unlock_range(SsdDramBackend *b, uint64_t off, uint64_t len)

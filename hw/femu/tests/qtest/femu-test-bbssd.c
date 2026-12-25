@@ -38956,12 +38956,13 @@ void femu_test_vmstate_migrate_dirty_precopy(void *obj, void *data,
     }
 
     /*
-     * Slow precopy, and a zero downtime limit: precopy only switches over
-     * once nothing is left to send, and the loops below keep pages dirty.
+     * Dirty scratch before starting precopy with a tight bandwidth cap and
+     * zero downtime limit so migration cannot finish before Phase 1 queries.
      */
+    qtest_memset(src->qts, scratch, 0xaa, SCRATCH);
     qtest_qmp_assert_success(src->qts,
                              "{'execute':'migrate-set-parameters','arguments':"
-                             "{'max-bandwidth':4194304,'downtime-limit':0}}");
+                             "{'max-bandwidth':262144,'downtime-limit':0}}");
     qtest_qmp_assert_success(src->qts,
                              "{'execute':'migrate','arguments':{'uri':%s}}",
                              uri);
@@ -40559,7 +40560,7 @@ void femu_test_nvme_tp4159_cdq_migration(void *obj, void *data,
     rbuf = guest_alloc(&qs->alloc, 4096);
     qtest_memset(qts, cdq_buf, 0, 4096);
 
-    /* Create Controller Data Queue (UDMQ, Admin opcode 26h SEL=0). */
+    /* Create Controller Data Queue (UDMQ, Admin opcode 45h SEL=0). */
     memset(&cmd, 0, sizeof(cmd));
     cmd.opcode = NVME_ADM_CMD_CDQ;
     cmd.dptr.prp1 = cpu_to_le64(cdq_buf);
@@ -40571,7 +40572,7 @@ void femu_test_nvme_tp4159_cdq_migration(void *obj, void *data,
     cdqid = (uint16_t)(res & 0xffffU);
     g_assert_cmpuint(cdqid, >=, 1);
 
-    /* Start UDMQ dirty-LBA tracking (Admin opcode 21h SEL=3, EN=1). */
+    /* Start UDMQ dirty-LBA tracking (Admin opcode 41h SEL=3, EN=1). */
     memset(&cmd, 0, sizeof(cmd));
     cmd.opcode = NVME_ADM_CMD_MIG_SEND;
     cmd.cdw10 = cpu_to_le32(NVME_MIG_SEND_TRACK_UDMQ | (1U << 8));
@@ -40650,6 +40651,40 @@ void femu_test_nvme_tp4159_cdq_migration(void *obj, void *data,
     g_assert_cmphex(FEMU_SC(femu_rw(&c, NVME_CMD_READ, slbas[3], rbuf)), ==,
                     NVME_SUCCESS);
     g_assert_cmpuint(qtest_readb(qts, rbuf), ==, 0x44);
+
+    /* Verify 9th CDQ creation fails cleanly without hanging the Admin SQ. */
+    {
+        uint16_t extra[FEMU_NVME_MAX_CDQ - 1];
+
+        for (int i = 0; i < FEMU_NVME_MAX_CDQ - 1; i++) {
+            memset(&cmd, 0, sizeof(cmd));
+            cmd.opcode = NVME_ADM_CMD_CDQ;
+            cmd.dptr.prp1 = cpu_to_le64(cdq_buf);
+            cmd.cdw10 = cpu_to_le32(NVME_CDQ_SEL_CREATE);
+            cmd.cdw11 = cpu_to_le32(1024);
+            femu_submit(&c, &c.admin, &cmd);
+            g_assert_cmphex(FEMU_SC(femu_complete(&c, &c.admin, &cid, &res)),
+                            ==, NVME_SUCCESS);
+            extra[i] = (uint16_t)(res & 0xffffU);
+        }
+        memset(&cmd, 0, sizeof(cmd));
+        cmd.opcode = NVME_ADM_CMD_CDQ;
+        cmd.dptr.prp1 = cpu_to_le64(cdq_buf);
+        cmd.cdw10 = cpu_to_le32(NVME_CDQ_SEL_CREATE);
+        cmd.cdw11 = cpu_to_le32(1024);
+        femu_submit(&c, &c.admin, &cmd);
+        g_assert_cmphex(FEMU_SC(femu_complete(&c, &c.admin, &cid, &res)), ==,
+                        NVME_INTERNAL_DEV_ERROR);
+        for (int i = 0; i < FEMU_NVME_MAX_CDQ - 1; i++) {
+            memset(&cmd, 0, sizeof(cmd));
+            cmd.opcode = NVME_ADM_CMD_CDQ;
+            cmd.cdw10 = cpu_to_le32(NVME_CDQ_SEL_DELETE);
+            cmd.cdw11 = cpu_to_le32(extra[i]);
+            femu_submit(&c, &c.admin, &cmd);
+            g_assert_cmphex(FEMU_SC(femu_complete(&c, &c.admin, &cid, &res)),
+                            ==, NVME_SUCCESS);
+        }
+    }
 
     memset(&cmd, 0, sizeof(cmd));
     cmd.opcode = NVME_ADM_CMD_CDQ;

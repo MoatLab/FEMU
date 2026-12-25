@@ -6,6 +6,7 @@
 #ifndef FEMU_PLUGIN_LOADER_H
 #define FEMU_PLUGIN_LOADER_H
 
+#include <pthread.h>
 #include "inc/femu-plugin.h"
 
 typedef struct FemuPluginStats {
@@ -20,6 +21,7 @@ typedef struct FemuPluginInstance {
     void                 *dl_handle;
     const FemuPluginDesc *desc;
     void                 *ctx;
+    pthread_mutex_t       lock;
     char                  path[256];
     char                  name[64];
     char                  version[32];

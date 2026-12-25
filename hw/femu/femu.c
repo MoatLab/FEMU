@@ -4856,7 +4856,19 @@ static void *femu_ftl_thread(void *arg)
                 FemuQueryReq *q = qatomic_xchg(&n->query_req, NULL);
 
                 if (q) {
+                    if (n_dworkers > 1) {
+                        femu_domain_pause_others(n);
+                    }
+                    if (ftl_owner->sriov_ftl_lock_init) {
+                        qemu_mutex_lock(&ftl_owner->sriov_ftl_lock);
+                    }
                     femu_query_service(n, q);
+                    if (ftl_owner->sriov_ftl_lock_init) {
+                        qemu_mutex_unlock(&ftl_owner->sriov_ftl_lock);
+                    }
+                    if (n_dworkers > 1) {
+                        femu_domain_resume_others(n);
+                    }
                 }
             }
             n->ftl_in_sweep = false;
@@ -5022,7 +5034,13 @@ static void *femu_ftl_thread(void *arg)
             n->ftl_in_sweep = true;
             smp_mb(); /* publish the sweep before checking for a pause */
             if (n->dataplane_started) {
+                if (ftl_owner->sriov_ftl_lock_init) {
+                    qemu_mutex_lock(&ftl_owner->sriov_ftl_lock);
+                }
                 zns_refresh_service(n);
+                if (ftl_owner->sriov_ftl_lock_init) {
+                    qemu_mutex_unlock(&ftl_owner->sriov_ftl_lock);
+                }
                 busy = true;
             }
             n->ftl_in_sweep = false;
