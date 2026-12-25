@@ -1180,6 +1180,22 @@ sudo fio --name=fdp --filename=/dev/ng0n1 --ioengine=io_uring_cmd --cmd_type=nvm
    ([timing model](../concepts/timing-model.md#changing-timing-at-run-time)).
    Restart QEMU after using them.
 
+## Digital-twin calibration and live browser microscope
+
+- **Black-box SSD calibration (`hw/femu/tools/femu-calib/`):**
+  `femu-probe.py` characterizes a physical NVMe block device (using `O_DIRECT`
+  multi-QD sweeps), a scratch file, or `femu-model` into a `femu.probe.v1`
+  curve JSON covering QD=1 read/write, QD scaling, SLC write knee, 70/30 mixed
+  interference, and IU RMW ratios. `femu-calibrate.py` fits FEMU timing,
+  geometry, write-buffer, and firmware parameters against the probe, enforces
+  a held-out p50/p99 relative error gate, and emits a validated SSD-DSL
+  `.toml` preset plus `femu.calibration.v1` provenance JSON.
+- **Live SSD microscope (`hw/femu/tools/femu-ui/femu-ui.py`):**
+  Zero-dependency local HTTP/SSE web UI connecting to QEMU's QMP socket (or
+  replaying recorded manifests) to render live channel/die Gantt timelines,
+  block wear heatmaps, `io_stages` latency waterfalls, HBF/CXL tier KPIs, and
+  A/B experiment diffs.
+
 ## Related pages
 
 - [Timing model](../concepts/timing-model.md)

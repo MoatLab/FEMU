@@ -346,9 +346,9 @@ and 4-tier HBM/CXL/HBF/NVMe experiments across `posix`, `io-uring`, `nvme-fdp`,
 - `hw/femu/scripts/femu-profile.py`: compiles declarative TOML/JSON SSD
   profiles under `hw/femu/profiles/` (`solidigm-d5-p5336-qlc.toml`,
   `samsung-pm9d3a-tlc.toml`, `kioxia-xlflash-g2-slc.toml`,
-  `zns-enterprise-wearpool.toml`, `cxl-cmm-h-adaptive.toml`,
-  `skhynix-hbf-512g.toml`) into QEMU `-device` arguments and verifies
-  realization with `--self-test --qemu BINARY`.
+  `dell-cd8p-e3s-1.6t.toml`, `zns-enterprise-wearpool.toml`,
+  `cxl-cmm-h-adaptive.toml`, `skhynix-hbf-512g.toml`) into QEMU `-device`
+  arguments and verifies realization with `--self-test --qemu BINARY`.
 - `hw/femu/tools/femu-plugin-sdk/`: versioned `FemuPolicyOps` v1 C plugin ABI
   example (`example-policy-plugin.c`) and project scaffolder
   (`femu-plugin-init.py`) loaded via `policy_plugin=` / `policy_plugin_arg=`.

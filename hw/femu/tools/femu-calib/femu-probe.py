@@ -18,12 +18,15 @@ Outputs canonical JSON matching schema ``femu.probe.v1``.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import datetime
 import hashlib
 import json
 import math
+import mmap
 import os
 import random
+import stat
 import subprocess
 import sys
 import tempfile
@@ -176,14 +179,34 @@ def probe_model_binary(
     w1 = run_case(0, 1)
     mix = run_case(70, 8)
 
-    qd1_rd_p50 = round(r1.get("lat_p50_ns", pg_rd_lat) / 1000.0, 2)
-    qd1_rd_p99 = round(r1.get("lat_p99_ns", pg_rd_lat) / 1000.0, 2)
-    qd16_rd_p50 = round(r16.get("lat_p50_ns", pg_rd_lat) / 1000.0, 2)
-    qd16_rd_p99 = round(r16.get("lat_p99_ns", pg_rd_lat) / 1000.0, 2)
-    qd1_wr_p50 = round(w1.get("lat_p50_ns", pg_wr_lat) / 1000.0, 2)
-    qd1_wr_p99 = round(w1.get("lat_p99_ns", pg_wr_lat) / 1000.0, 2)
-    mix_p50 = round(mix.get("lat_p50_ns", pg_rd_lat) / 1000.0, 2)
-    mix_p99 = round(mix.get("lat_p99_ns", pg_wr_lat) / 1000.0, 2)
+    qd1_rd_p50 = round(
+        float(r1.get("p50_us", r1.get("lat_p50_ns", pg_rd_lat) / 1000.0)), 2
+    )
+    qd1_rd_p99 = round(
+        float(r1.get("p99_us", r1.get("lat_p99_ns", pg_rd_lat) / 1000.0)), 2
+    )
+    qd16_rd_p50 = round(
+        float(r16.get("p50_us", r16.get("lat_p50_ns", pg_rd_lat) / 1000.0)),
+        2,
+    )
+    qd16_rd_p99 = round(
+        float(r16.get("p99_us", r16.get("lat_p99_ns", pg_rd_lat) / 1000.0)),
+        2,
+    )
+    qd1_wr_p50 = round(
+        float(w1.get("p50_us", w1.get("lat_p50_ns", pg_wr_lat) / 1000.0)), 2
+    )
+    qd1_wr_p99 = round(
+        float(w1.get("p99_us", w1.get("lat_p99_ns", pg_wr_lat) / 1000.0)), 2
+    )
+    mix_p50 = round(
+        float(mix.get("p50_us", mix.get("lat_p50_ns", pg_rd_lat) / 1000.0)),
+        2,
+    )
+    mix_p99 = round(
+        float(mix.get("p99_us", mix.get("lat_p99_ns", pg_wr_lat) / 1000.0)),
+        2,
+    )
 
     doc: Dict[str, Any] = {
         "schema": SCHEMA_VERSION,
@@ -226,22 +249,57 @@ def probe_model_binary(
     return doc
 
 
+def _aligned_buf(size: int) -> mmap.mmap:
+    return mmap.mmap(-1, size)
+
+
+def _direct_pread(fd: int, buf: mmap.mmap, off: int) -> None:
+    os.preadv(fd, [memoryview(buf)], off)
+
+
+def _direct_pwrite(fd: int, buf: mmap.mmap, off: int) -> None:
+    os.pwritev(fd, [memoryview(buf)], off)
+
+
 def probe_file_or_device(
-    path: str, samples: int = 256, seed: int = 7
+    path: str, samples: int = 256, seed: int = 7, max_mb: int = 256
 ) -> Dict[str, Any]:
-    """Safe stdlib pread/pwrite probe against a scratch file or device."""
+    """Safe stdlib O_DIRECT preadv/pwritev probe for files or block devices."""
     rng = random.Random(seed)
     st = os.stat(path)
-    total_bytes = st.st_size
-    if total_bytes < 1024 * 1024:
-        raise ValueError(f"probe target {path} must be at least 1 MiB")
-    max_pg = (total_bytes // 4096) - 16
-    buf_4k = bytes(4096)
-    buf_16k = bytes(16384)
-    buf_64k = bytes(65536)
+    is_blk = stat.S_ISBLK(st.st_mode)
+    o_direct = getattr(os, "O_DIRECT", 0)
+    used_direct = False
 
-    fd = os.open(path, os.O_RDWR)
     try:
+        fd = os.open(path, os.O_RDWR | o_direct)
+        used_direct = bool(o_direct)
+    except OSError:
+        fd = os.open(path, os.O_RDWR)
+
+    try:
+        total_bytes = (
+            os.lseek(fd, 0, os.SEEK_END) if is_blk else st.st_size
+        )
+        if total_bytes < 1024 * 1024:
+            raise ValueError(f"probe target {path} must be at least 1 MiB")
+        win_bytes = min(total_bytes, max(1, max_mb) * 1024 * 1024)
+        max_pg = max(16, (win_bytes // 4096) - 16)
+
+        buf_4k = _aligned_buf(4096)
+        buf_16k = _aligned_buf(16384)
+        buf_64k = _aligned_buf(65536)
+        rd_4k = _aligned_buf(4096)
+
+        # Verify O_DIRECT works on this fs (tmpfs can allow open but EINVAL IO)
+        if used_direct:
+            try:
+                _direct_pread(fd, rd_4k, 0)
+            except OSError:
+                os.close(fd)
+                fd = os.open(path, os.O_RDWR)
+                used_direct = False
+
         rd_lat: List[float] = []
         wr_lat: List[float] = []
         mix_lat: List[float] = []
@@ -251,37 +309,79 @@ def probe_file_or_device(
         for _ in range(samples):
             off = rng.randint(0, max_pg) * 4096
             t0 = time.perf_counter_ns()
-            os.pread(fd, 4096, off)
+            _direct_pread(fd, rd_4k, off)
             rd_lat.append((time.perf_counter_ns() - t0) / 1000.0)
 
         for _ in range(samples):
             off = rng.randint(0, max_pg) * 4096
             t0 = time.perf_counter_ns()
-            os.pwrite(fd, buf_4k, off)
+            _direct_pwrite(fd, buf_4k, off)
             wr_lat.append((time.perf_counter_ns() - t0) / 1000.0)
 
         for i in range(samples):
             off = rng.randint(0, max_pg) * 4096
             t0 = time.perf_counter_ns()
             if (i % 10) < 7:
-                os.pread(fd, 4096, off)
+                _direct_pread(fd, rd_4k, off)
             else:
-                os.pwrite(fd, buf_4k, off)
+                _direct_pwrite(fd, buf_4k, off)
             mix_lat.append((time.perf_counter_ns() - t0) / 1000.0)
 
         for _ in range(max(16, samples // 4)):
             off = rng.randint(0, max(1, max_pg - 16)) * 4096
             t0 = time.perf_counter_ns()
-            os.pwrite(fd, buf_16k, off)
+            _direct_pwrite(fd, buf_16k, off)
             w16_lat.append((time.perf_counter_ns() - t0) / 1000.0)
             t0 = time.perf_counter_ns()
-            os.pwrite(fd, buf_64k, off)
+            _direct_pwrite(fd, buf_64k, off)
             w64_lat.append((time.perf_counter_ns() - t0) / 1000.0)
+
+        rd_p50 = round(max(0.1, percentile(rd_lat, 50.0)), 2)
+        rd_p99 = round(max(0.1, percentile(rd_lat, 99.0)), 2)
+        qd_sweep: List[Dict[str, Any]] = [
+            {"qd": 1, "p50_us": rd_p50, "p99_us": rd_p99,
+             "iops": round(1e6 / rd_p50, 1)},
+        ]
+        if is_blk and used_direct:
+            for qd in (4, 16, 64):
+                per_thr = max(8, samples // qd)
+
+                def _worker(tid: int) -> List[float]:
+                    trng = random.Random(seed + qd * 100 + tid)
+                    tb = _aligned_buf(4096)
+                    lats: List[float] = []
+                    try:
+                        for _ in range(per_thr):
+                            off = trng.randint(0, max_pg) * 4096
+                            t0 = time.perf_counter_ns()
+                            _direct_pread(fd, tb, off)
+                            lats.append((time.perf_counter_ns() - t0) / 1000.0)
+                    finally:
+                        tb.close()
+                    return lats
+
+                t_start = time.perf_counter()
+                all_lats: List[float] = []
+                with concurrent.futures.ThreadPoolExecutor(
+                    max_workers=qd
+                ) as pool:
+                    for res in pool.map(_worker, range(qd)):
+                        all_lats.extend(res)
+                elapsed = max(1e-6, time.perf_counter() - t_start)
+                qd_sweep.append({
+                    "qd": qd,
+                    "p50_us": round(max(0.1, percentile(all_lats, 50.0)), 2),
+                    "p99_us": round(max(0.1, percentile(all_lats, 99.0)), 2),
+                    "iops": round(len(all_lats) / elapsed, 1),
+                })
+
+        buf_4k.close()
+        buf_16k.close()
+        buf_64k.close()
+        rd_4k.close()
     finally:
         os.close(fd)
 
-    rd_p50 = round(max(0.1, percentile(rd_lat, 50.0)), 2)
-    rd_p99 = round(max(0.1, percentile(rd_lat, 99.0)), 2)
     wr_p50 = round(max(0.1, percentile(wr_lat, 50.0)), 2)
     wr_p99 = round(max(0.1, percentile(wr_lat, 99.0)), 2)
     mix_p50 = round(max(0.1, percentile(mix_lat, 50.0)), 2)
@@ -295,16 +395,14 @@ def probe_file_or_device(
             datetime.timezone.utc
         ).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "target": path,
-        "source": "direct-probe",
+        "source": "o_direct-block" if (is_blk and used_direct)
+                  else "direct-probe",
         "curves": {
             "qd1_randread_4k": {"p50_us": rd_p50, "p99_us": rd_p99},
-            "qd_sweep_randread_4k": [
-                {"qd": 1, "p50_us": rd_p50, "p99_us": rd_p99,
-                 "iops": round(1e6 / rd_p50, 1)},
-            ],
+            "qd_sweep_randread_4k": qd_sweep,
             "qd1_randwrite_4k": {"p50_us": wr_p50, "p99_us": wr_p99},
             "seq_fill_slc_knee": {
-                "knee_mb": round(total_bytes / (1024.0 * 1024.0), 1),
+                "knee_mb": round(win_bytes / (1024.0 * 1024.0), 1),
                 "slc_bw_mbps": round(4000.0 / wr_p50, 1),
                 "steady_bw_mbps": round(4000.0 / wr_p99, 1),
             },
@@ -390,6 +488,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--buffer-size", type=int, default=256)
     ap.add_argument("--fw-submit-ns", type=int, default=3000)
     ap.add_argument("--samples", type=int, default=256)
+    ap.add_argument("--max-mb", type=int, default=256,
+                    help="Probe window cap in MiB for large block devices")
     ap.add_argument("-o", "--output", help="Write JSON output to file")
     args = ap.parse_args(argv)
 
@@ -403,7 +503,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             args.buffer_size, args.fw_submit_ns,
         )
     elif args.target_file:
-        doc = probe_file_or_device(args.target_file, samples=args.samples)
+        doc = probe_file_or_device(
+            args.target_file, samples=args.samples, max_mb=args.max_mb
+        )
     else:
         doc = probe_analytical_target({
             "pg_rd_lat_ns": float(args.pg_rd_lat),

@@ -1699,3 +1699,30 @@ For example, use `CXL_SIZE=96G CACHE_POLICY=clock PREFETCH_DEGREE=3` and
 supply guest boot arguments after the script name; they are passed to QEMU.
 The script changes no host tuning, allocates no huge pages itself and never
 invokes sudo.
+
+## High Bandwidth Flash (HBF), HDM-DB, `der=uffd`, and `femu-cxl-fabricd`
+
+`femu-cxl-ssd` includes four extensions for AI-era memory tiers and CXL 3.x
+fabrics:
+
+- **High Bandwidth Flash (`hbf=on`):** Models stacked 3D HBF dies and an
+  optional HBM read-buffer tier using `hbf-stacks`, `hbf-dies-per-stack`,
+  `hbf-planes-per-die`, `hbf-read-gbps`, `hbf-write-gbps`, `hbf-tile-bytes`,
+  `hbf-pe-limit`, and `hbf-hbm-cache-mb`. Runtime QOM counters expose
+  `hbf-tile-reads`, `hbf-tile-writes`, `hbf-hbm-hits`, `hbf-hbm-misses`,
+  `hbf-pe-cycles`, and `hbf-endurance-pct`. A reference preset lives in
+  `hw/femu/profiles/skhynix-hbf-512g.toml`, and a 4-tier AI campaign
+  (`C14_hbf_four_tier_ai`) is included in `hw/femu/tools/femu-ai-bench/`.
+- **CXL 3.x `HDM-DB` back-invalidation (`hdm-db=on`):** Tracks shared-extent
+  coherence traffic through runtime QOM counters `hdm-db-bi-sent`,
+  `hdm-db-bi-acked`, and `hdm-db-bi-conflicts`.
+- **Stock-kernel `der=uffd`:** Uses standard Linux `userfaultfd`
+  (`UFFDIO_API`, `UFFDIO_REGISTER`, `UFFDIO_COPY`, `MADV_DONTNEED`) so
+  cache-resident pages avoid repeated MMIO exits without requiring a custom
+  host kernel, falling back automatically to MMIO if `userfaultfd` is
+  unavailable.
+- **Multi-VM CXL 3.2 fabric daemon (`hw/femu/tools/femu-cxl-fabricd/`):**
+  Standalone Unix-socket daemon distributing a shared `memfd` pool via
+  `SCM_RIGHTS` to multiple QEMU VMs or host clients while enforcing exclusive
+  vs. shared DCD extent ownership and arbitrating `HDM-DB` back-invalidation
+  snoops.
