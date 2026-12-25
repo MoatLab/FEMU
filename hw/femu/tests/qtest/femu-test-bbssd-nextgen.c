@@ -2213,10 +2213,10 @@ static void femu_mig_hold(QTestState *qts, const char *id, uint32_t on)
  * Phase 1 overwrites a set of slots with increasing generations while
  * precopy iterates. Phase 2 makes the race certain: x-copy-hold stops one
  * write halfway through its copy, and at least two dirty-bitmap syncs pass
- * before it is let go. 4 MiB of scratch guest RAM is rewritten on every
- * loop pass, with a zero downtime limit and 4 MB/s of bandwidth, so the
- * pending set never empties and precopy cannot switch over (and stop the
- * VM) while the write is held. A
+ * before it is let go. 2 MiB of scratch guest RAM is rewritten with non-zero
+ * bytes on every loop pass, with a zero downtime limit and 1 MiB/s of
+ * bandwidth, so zero-page compression cannot collapse the buffer and precopy
+ * cannot switch over (and stop the VM) while the write is held. A
  * migration dirty mark published before the copy is consumed by those
  * syncs, the torn page is sent, and nothing sends it again. Each slot on
  * the destination must hold the last acknowledged generation, whole.
@@ -2224,7 +2224,7 @@ static void femu_mig_hold(QTestState *qts, const char *id, uint32_t on)
 void femu_test_vmstate_migrate_dirty_precopy(void *obj, void *data,
                                              QGuestAllocator *alloc)
 {
-    enum { SLOTS = 16, HELD_SLOT = 3, SCRATCH = 4 * 1024 * 1024 };
+    enum { SLOTS = 16, HELD_SLOT = 3, SCRATCH = 2 * 1024 * 1024 };
     g_autofree char *dir = g_dir_make_tmp("femu-mig-dirty-XXXXXX", NULL);
     g_autofree char *sock = g_build_filename(dir, "mig.sock", NULL);
     g_autofree char *uri = g_strdup_printf("unix:%s", sock);
@@ -2268,11 +2268,13 @@ void femu_test_vmstate_migrate_dirty_precopy(void *obj, void *data,
     /*
      * Dirty scratch before starting precopy with a tight bandwidth cap and
      * zero downtime limit so migration cannot finish before Phase 1 queries.
+     * Keep scratch bytes non-zero (1..255) so QEMU zero-page detection never
+     * collapses the buffer and triggers premature switchover.
      */
     qtest_memset(src->qts, scratch, 0xaa, SCRATCH);
     qtest_qmp_assert_success(src->qts,
                              "{'execute':'migrate-set-parameters','arguments':"
-                             "{'max-bandwidth':262144,'downtime-limit':0}}");
+                             "{'max-bandwidth':1048576,'downtime-limit':0}}");
     qtest_qmp_assert_success(src->qts,
                              "{'execute':'migrate','arguments':{'uri':%s}}",
                              uri);
@@ -2288,7 +2290,7 @@ void femu_test_vmstate_migrate_dirty_precopy(void *obj, void *data,
             break;
         }
         g_assert_cmpint(g_get_monotonic_time(), <, deadline);
-        qtest_memset(src->qts, scratch, writes & 0xff, SCRATCH);
+        qtest_memset(src->qts, scratch, 1 + (writes % 255), SCRATCH);
         s = g % SLOTS;
         femu_mig_pattern(pg, g);
         qtest_memwrite(src->qts, sbuf, pg, sizeof(pg));
@@ -2300,6 +2302,7 @@ void femu_test_vmstate_migrate_dirty_precopy(void *obj, void *data,
     g_assert_cmpuint(writes, >, 0);
 
     /* Phase 2: hold one write halfway through its copy across two syncs. */
+    qtest_memset(src->qts, scratch, 0x55, SCRATCH);
     femu_mig_hold(src->qts, "migd", 1);
     femu_mig_pattern(pg, g);
     qtest_memwrite(src->qts, sbuf, pg, sizeof(pg));
@@ -2312,6 +2315,7 @@ void femu_test_vmstate_migrate_dirty_precopy(void *obj, void *data,
     femu_submit(&sc, &sc.io, (NvmeCmd *)&rw);
     while (!femu_mig_prop(src->qts, "migd", "x-copy-held")) {
         g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+        qtest_memset(src->qts, scratch, 0x5a, SCRATCH);
         g_usleep(1000);
     }
     g_free(femu_mig_query(src->qts, &syncs0));
@@ -2323,7 +2327,7 @@ void femu_test_vmstate_migrate_dirty_precopy(void *obj, void *data,
             break;
         }
         g_assert_cmpint(g_get_monotonic_time(), <, deadline);
-        qtest_memset(src->qts, scratch, i & 0xff, SCRATCH);
+        qtest_memset(src->qts, scratch, 1 + (i % 255), SCRATCH);
         g_usleep(1000);
     }
     femu_mig_hold(src->qts, "migd", 0);
