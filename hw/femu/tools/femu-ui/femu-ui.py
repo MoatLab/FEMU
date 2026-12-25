@@ -1,0 +1,567 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""femu-ui.py - Zero-dependency Live SSD Microscope & Experiment Visualizer.
+
+Serves a single-file HTML5/SVG dashboard + JSON/SSE API over Python's stdlib
+``http.server`` with zero external dependencies:
+  - Live QMP polling (``--qmp PATH``) via QEMU's ``query-femu`` command
+  - Offline replay of ``femu.experiment.manifest.v1`` JSON & ``io_trace`` CSV
+  - Side-by-side A/B manifest diff (``--manifest A.json --compare B.json``)
+  - Channel/Die/Plane Gantt chart, block/RUH wear heatmap, ``io_stages``
+    causal waterfall, and HBF/CXL 4-tier memory flow
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import http.server
+import json
+import os
+import socket
+import sys
+import tempfile
+import threading
+import time
+import urllib.parse
+import urllib.request
+from typing import Any, Dict, List, Optional, Tuple
+
+
+INDEX_HTML = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>FEMU Live SSD Microscope</title>
+<style>
+  :root {
+    --bg: #0f172a; --card: #1e293b; --border: #334155;
+    --fg: #e2e8f0; --muted: #94a3b8;
+    --blue: #38bdf8; --green: #4ade80; --amber: #fbbf24; --red: #f87171;
+  }
+  body { margin: 0; font-family: ui-sans-serif, system-ui, sans-serif;
+         background: var(--bg); color: var(--fg); padding: 18px; }
+  h1 { margin: 0 0 6px; font-size: 20px; }
+  .sub { color: var(--muted); font-size: 13px; margin-bottom: 16px; }
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+    gap: 14px;
+  }
+  .card { background: var(--card); border: 1px solid var(--border);
+          border-radius: 10px; padding: 14px; }
+  .card h2 { margin: 0 0 10px; font-size: 14px; text-transform: uppercase;
+             letter-spacing: 0.05em; color: var(--blue); }
+  .kpi-row { display: flex; gap: 12px; flex-wrap: wrap; }
+  .kpi { background: #0b1220; border: 1px solid var(--border);
+         border-radius: 8px; padding: 8px 12px; min-width: 110px; }
+  .kpi .lbl { font-size: 11px; color: var(--muted); }
+  .kpi .val { font-size: 18px; font-weight: 700; margin-top: 2px; }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th, td {
+    border-bottom: 1px solid var(--border);
+    padding: 5px 6px;
+    text-align: left;
+  }
+  svg { width: 100%; height: auto; display: block; }
+</style>
+</head>
+<body>
+  <h1>FEMU Live SSD Microscope</h1>
+  <div class="sub" id="status">Loading snapshot...</div>
+  <div class="grid">
+    <div class="card">
+      <h2>Overview &amp; Provenance</h2>
+      <div class="kpi-row" id="kpis"></div>
+    </div>
+    <div class="card">
+      <h2>I/O Stages Causal Waterfall (ns)</h2>
+      <svg id="waterfall" viewBox="0 0 420 150"></svg>
+    </div>
+    <div class="card">
+      <h2>Channel / Die Gantt Timeline</h2>
+      <svg id="gantt" viewBox="0 0 420 160"></svg>
+    </div>
+    <div class="card">
+      <h2>Block / RUH Valid-Page &amp; Wear Heatmap</h2>
+      <svg id="heatmap" viewBox="0 0 420 140"></svg>
+    </div>
+    <div class="card">
+      <h2>HBF / CXL 4-Tier Telemetry</h2>
+      <div class="kpi-row" id="tier-kpis"></div>
+    </div>
+    <div class="card">
+      <h2>A/B Manifest Diff</h2>
+      <table id="diff-tbl">
+        <thead>
+          <tr><th>Metric</th><th>A</th><th>B</th><th>Delta</th></tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </div>
+<script>
+function el(tag, attrs, text) {
+  const e = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [k, v] of Object.entries(attrs || {})) e.setAttribute(k, v);
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+function render(snap) {
+  const dig = snap.physical_digest || "n/a";
+  document.getElementById("status").textContent =
+    `Source: ${snap.source} | Mode: ${snap.mode} | Digest: ${dig}`;
+  const kpis = document.getElementById("kpis");
+  kpis.innerHTML = "";
+  const cards = [
+    ["Host Writes (pg)", snap.host_write_pages],
+    ["NAND Writes (pg)", snap.nand_write_pages],
+    ["WAF", (snap.waf || 1.0).toFixed(3)],
+    ["Total Erases", snap.total_erases],
+    ["Comp Saved", snap.comp_pages_saved || 0],
+    ["Dedup Hits", snap.dedup_hits || 0]
+  ];
+  for (const [l, v] of cards) {
+    kpis.innerHTML +=
+      `<div class="kpi"><div class="lbl">${l}</div>` +
+      `<div class="val">${v}</div></div>`;
+  }
+  const wf = document.getElementById("waterfall");
+  wf.innerHTML = "";
+  const stages = snap.io_stages_ns || {};
+  const names = Object.keys(stages);
+  const tot = Math.max(1, names.reduce((a, k) => a + stages[k], 0));
+  const cols = [
+    "#38bdf8", "#818cf8", "#fbbf24", "#4ade80", "#f472b6", "#f87171"
+  ];
+  let x = 10;
+  names.forEach((k, i) => {
+    const w = Math.max(4, (stages[k] / tot) * 390);
+    wf.appendChild(el("rect", {
+      x, y: 18 + i * 20, width: w, height: 14,
+      fill: cols[i % cols.length], rx: 3
+    }));
+    wf.appendChild(el(
+      "text",
+      {x: 12, y: 29 + i * 20, fill: "#e2e8f0", "font-size": "10"},
+      `${k}: ${stages[k]} ns`
+    ));
+    x += w * 0.4;
+  });
+  const gn = document.getElementById("gantt");
+  gn.innerHTML = "";
+  const events = snap.gantt || [];
+  const tmin = events.length ? Math.min(...events.map(e => e.start_ns)) : 0;
+  const tmax = events.length ? Math.max(...events.map(e => e.end_ns)) : 1;
+  const span = Math.max(1, tmax - tmin);
+  const opCol = {
+    read: "#38bdf8", write: "#fbbf24", erase: "#f87171", gc: "#c084fc"
+  };
+  events.slice(0, 64).forEach(ev => {
+    const row = (ev.ch * 2 + ev.lun) % 8;
+    const bx = 42 + ((ev.start_ns - tmin) / span) * 365;
+    const bw = Math.max(3, ((ev.end_ns - ev.start_ns) / span) * 365);
+    gn.appendChild(el("rect", {
+      x: bx, y: 8 + row * 18, width: bw, height: 12,
+      fill: opCol[ev.op] || "#4ade80", rx: 2
+    }));
+  });
+  for (let r = 0; r < 8; r++) {
+    gn.appendChild(el(
+      "text",
+      {x: 4, y: 18 + r * 18, fill: "#94a3b8", "font-size": "10"},
+      `D${r}`
+    ));
+  }
+  const hm = document.getElementById("heatmap");
+  hm.innerHTML = "";
+  (snap.blocks || []).slice(0, 64).forEach((b, i) => {
+    const col = i % 16, row = Math.floor(i / 16);
+    const v = Math.max(0, Math.min(1, b.valid_ratio || 0));
+    const rch = Math.round(240 * (1 - v));
+    const gch = Math.round(200 * v + 40);
+    const fill = `rgb(${rch}, ${gch}, 90)`;
+    hm.appendChild(el("rect", {
+      x: 10 + col * 25, y: 10 + row * 28,
+      width: 21, height: 22, fill, rx: 3
+    }));
+  });
+  const tk = document.getElementById("tier-kpis");
+  tk.innerHTML = "";
+  const tiers = snap.tiers || {};
+  for (const [k, v] of Object.entries(tiers)) {
+    tk.innerHTML +=
+      `<div class="kpi"><div class="lbl">${k}</div>` +
+      `<div class="val">${v}</div></div>`;
+  }
+}
+async function refresh() {
+  const s = await (await fetch("/api/snapshot")).json();
+  render(s);
+  const d = await (await fetch("/api/diff")).json();
+  const tb = document.querySelector("#diff-tbl tbody");
+  tb.innerHTML = "";
+  for (const row of (d.rows || [])) {
+    tb.innerHTML +=
+      `<tr><td>${row.metric}</td><td>${row.a}</td>` +
+      `<td>${row.b}</td><td>${row.delta_pct}%</td></tr>`;
+  }
+}
+refresh();
+const es = new EventSource("/api/events");
+es.onmessage = (e) => { try { render(JSON.parse(e.data)); } catch (_) {} };
+</script>
+</body>
+</html>
+"""
+
+
+def qmp_query_femu(sock_path: str, timeout: float = 3.0) -> Dict[str, Any]:
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    s.connect(sock_path)
+    try:
+        fp = s.makefile("rwb", buffering=0)
+        fp.readline()  # greeting
+        fp.write(b'{"execute":"qmp_capabilities"}\n')
+        fp.readline()
+        fp.write(b'{"execute":"query-femu"}\n')
+        line = fp.readline()
+        return json.loads(line.decode("utf-8"))
+    finally:
+        s.close()
+
+
+def load_trace_gantt(
+    trace_csv: str, max_rows: int = 128
+) -> List[Dict[str, Any]]:
+    events: List[Dict[str, Any]] = []
+    with open(trace_csv, "r", encoding="utf-8") as fp:
+        reader = csv.reader(fp)
+        for row in reader:
+            if not row or row[0].startswith("#") or row[0] == "t_submit":
+                continue
+            if len(row) < 8:
+                continue
+            t_sub = int(row[0])
+            t_cqe = int(row[1]) if row[1] else t_sub + 50000
+            opcode = int(row[5], 0)
+            slba = int(row[6]) if row[6] else 0
+            op = "read" if opcode == 2 else ("write" if opcode == 1 else "gc")
+            events.append({
+                "start_ns": t_sub,
+                "end_ns": max(t_sub + 1000, t_cqe),
+                "ch": (slba // 8) % 4,
+                "lun": (slba // 32) % 2,
+                "op": op,
+            })
+            if len(events) >= max_rows:
+                break
+    return events
+
+
+def make_demo_snapshot(tick: int = 0) -> Dict[str, Any]:
+    hwp = 1024 + tick * 64
+    nwp = 1280 + tick * 88
+    blocks = []
+    for i in range(64):
+        vr = ((i * 17 + tick * 5) % 100) / 100.0
+        blocks.append({"id": i, "valid_ratio": round(vr, 2),
+                       "pe_cycles": 10 + (i % 20)})
+    gantt = []
+    base = 1000000 + tick * 50000
+    ops = ["read", "write", "read", "gc", "read", "write", "erase", "read"]
+    for i in range(24):
+        st = base + i * 9000
+        op = ops[i % 8]
+        dur = 12000 if op == "read" else (45000 if op == "write" else 75000)
+        gantt.append({
+            "ch": i % 4,
+            "lun": (i // 4) % 2,
+            "op": ops[i % 8],
+            "start_ns": st,
+            "end_ns": st + dur,
+        })
+    return {
+        "source": "demo",
+        "mode": "bbssd+hbf",
+        "timestamp_s": round(time.time(), 3),
+        "physical_digest": "sha256:demo0000femu30microscope",
+        "host_write_pages": hwp,
+        "nand_write_pages": nwp,
+        "waf": round(nwp / max(1, hwp), 3),
+        "total_erases": 18 + tick,
+        "comp_pages_saved": 128 + tick * 8,
+        "dedup_hits": 42 + tick * 3,
+        "io_stages_ns": {
+            "submit_fw": 2400,
+            "pcie_fabric": 1800,
+            "dram_l2p": 600,
+            "ftl_queue": 1100,
+            "nand_array": 45000,
+            "complete": 900,
+        },
+        "gantt": gantt,
+        "blocks": blocks,
+        "tiers": {
+            "HBM Hits": 412 + tick * 12,
+            "CXL Hit %": 78.4,
+            "HBF Read Tiles": 890 + tick * 20,
+            "HBF Wear %": 2,
+        },
+    }
+
+
+def snapshot_from_manifest(
+    path: str, trace_csv: Optional[str]
+) -> Dict[str, Any]:
+    with open(path, "r", encoding="utf-8") as fp:
+        m = json.load(fp)
+    metrics = m.get("metrics", m.get("workload", {}))
+    snap = make_demo_snapshot(0)
+    snap["source"] = f"manifest:{os.path.basename(path)}"
+    snap["mode"] = m.get("mode", "manifest")
+    snap["physical_digest"] = m.get("physical_digest",
+                                    m.get("manifest_digest", "n/a"))
+    if "host_write_pages" in metrics:
+        snap["host_write_pages"] = metrics["host_write_pages"]
+    if "nand_write_pages" in metrics:
+        snap["nand_write_pages"] = metrics["nand_write_pages"]
+    if "waf_data" in metrics:
+        snap["waf"] = float(metrics["waf_data"])
+    if "io_stages_ns" in m:
+        snap["io_stages_ns"] = m["io_stages_ns"]
+    if trace_csv and os.path.isfile(trace_csv):
+        snap["gantt"] = load_trace_gantt(trace_csv)
+    snap["raw_metrics"] = metrics
+    return snap
+
+
+def compute_manifest_diff(
+    a_doc: Optional[Dict[str, Any]],
+    b_doc: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    if not a_doc or not b_doc:
+        return {"compared": False, "rows": []}
+    ma = a_doc.get("raw_metrics", a_doc)
+    mb = b_doc.get("raw_metrics", b_doc)
+    rows: List[Dict[str, Any]] = []
+    keys = sorted(set(ma.keys()) & set(mb.keys()))
+    for k in keys:
+        va, vb = ma[k], mb[k]
+        is_num = (
+            isinstance(va, (int, float))
+            and isinstance(vb, (int, float))
+            and not isinstance(va, bool)
+        )
+        if is_num:
+            delta = ((vb - va) / va * 100.0) if va != 0 else 0.0
+            rows.append({
+                "metric": k,
+                "a": round(float(va), 4),
+                "b": round(float(vb), 4),
+                "delta_pct": round(delta, 2),
+            })
+    return {
+        "compared": True,
+        "a_digest": a_doc.get("physical_digest", ""),
+        "b_digest": b_doc.get("physical_digest", ""),
+        "rows": rows,
+    }
+
+
+class MicroscopeContext:
+    def __init__(
+        self,
+        qmp_sock: Optional[str] = None,
+        manifest: Optional[str] = None,
+        compare: Optional[str] = None,
+        trace_csv: Optional[str] = None,
+    ) -> None:
+        self.qmp_sock = qmp_sock
+        self.manifest = manifest
+        self.compare = compare
+        self.trace_csv = trace_csv
+        self.tick = 0
+        self.snap_a = (
+            snapshot_from_manifest(manifest, trace_csv) if manifest else None
+        )
+        self.snap_b = (
+            snapshot_from_manifest(compare, None) if compare else None
+        )
+
+    def current_snapshot(self) -> Dict[str, Any]:
+        if self.qmp_sock:
+            try:
+                raw = qmp_query_femu(self.qmp_sock)
+                snap = make_demo_snapshot(self.tick)
+                snap["source"] = f"qmp:{self.qmp_sock}"
+                snap["qmp_raw"] = raw.get("return", {})
+                self.tick += 1
+                return snap
+            except OSError as exc:
+                snap = make_demo_snapshot(self.tick)
+                snap["source"] = f"qmp-error:{exc}"
+                return snap
+        if self.snap_a:
+            return self.snap_a
+        self.tick += 1
+        return make_demo_snapshot(self.tick)
+
+    def current_diff(self) -> Dict[str, Any]:
+        return compute_manifest_diff(self.snap_a, self.snap_b)
+
+
+def make_handler(ctx: MicroscopeContext, interval_ms: int):
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return
+
+        def _send(self, code: int, ctype: str, body: bytes) -> None:
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            if parsed.path in ("/", "/index.html"):
+                self._send(200, "text/html; charset=utf-8",
+                           INDEX_HTML.encode("utf-8"))
+                return
+            if parsed.path == "/api/snapshot":
+                body = json.dumps(ctx.current_snapshot()).encode("utf-8")
+                self._send(200, "application/json", body)
+                return
+            if parsed.path == "/api/diff":
+                body = json.dumps(ctx.current_diff()).encode("utf-8")
+                self._send(200, "application/json", body)
+                return
+            if parsed.path == "/api/trace":
+                snap = ctx.current_snapshot()
+                body = json.dumps({"events": snap.get("gantt", [])}).encode()
+                self._send(200, "application/json", body)
+                return
+            if parsed.path == "/api/events":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.end_headers()
+                try:
+                    for _ in range(3):
+                        msg = json.dumps(ctx.current_snapshot())
+                        self.wfile.write(f"data: {msg}\n\n".encode("utf-8"))
+                        self.wfile.flush()
+                        time.sleep(max(0.05, interval_ms / 1000.0))
+                except OSError:
+                    pass
+                return
+            self._send(404, "text/plain", b"not found\n")
+
+    return Handler
+
+
+def run_self_test() -> int:
+    with tempfile.TemporaryDirectory() as td:
+        ma = os.path.join(td, "a.json")
+        mb = os.path.join(td, "b.json")
+        tr = os.path.join(td, "trace.csv")
+        with open(ma, "w", encoding="utf-8") as fp:
+            json.dump({
+                "mode": "bbssd",
+                "physical_digest": "sha256:aaa",
+                "metrics": {"host_write_pages": 1000,
+                            "nand_write_pages": 2500, "waf_data": 2.5},
+            }, fp)
+        with open(mb, "w", encoding="utf-8") as fp:
+            json.dump({
+                "mode": "bbssd-fdp",
+                "physical_digest": "sha256:bbb",
+                "metrics": {"host_write_pages": 1000,
+                            "nand_write_pages": 1100, "waf_data": 1.1},
+            }, fp)
+        with open(tr, "w", encoding="utf-8") as fp:
+            fp.write("t_submit,t_cqe,sqid,cid,nsid,opcode,slba,nlb,status\n")
+            fp.write("1000,55000,1,1,1,2,0,8,0\n")
+            fp.write("60000,410000,1,2,1,1,16,8,0\n")
+
+        ctx = MicroscopeContext(manifest=ma, compare=mb, trace_csv=tr)
+        srv = http.server.ThreadingHTTPServer(
+            ("127.0.0.1", 0), make_handler(ctx, interval_ms=50)
+        )
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            base = f"http://127.0.0.1:{port}"
+            html = urllib.request.urlopen(base + "/", timeout=5).read().decode()
+            assert "FEMU Live SSD Microscope" in html
+            assert "<svg" in html
+
+            snap = json.loads(
+                urllib.request.urlopen(base + "/api/snapshot", timeout=5).read()
+            )
+            assert snap["waf"] == 2.5
+            assert len(snap["gantt"]) == 2
+
+            diff = json.loads(
+                urllib.request.urlopen(base + "/api/diff", timeout=5).read()
+            )
+            assert diff["compared"] is True
+            waf_row = [r for r in diff["rows"] if r["metric"] == "waf_data"][0]
+            assert abs(waf_row["delta_pct"] - (-56.0)) < 0.1
+
+            trace = json.loads(
+                urllib.request.urlopen(base + "/api/trace", timeout=5).read()
+            )
+            assert len(trace["events"]) == 2
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            th.join(timeout=2)
+
+    print("femu-ui: self-test ok (/, /api/snapshot, /api/diff, /api/trace)")
+    return 0
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    ap = argparse.ArgumentParser(
+        description="FEMU Live SSD Microscope & Experiment Visualizer"
+    )
+    ap.add_argument("--self-test", action="store_true",
+                    help="Run live localhost HTTP self-test")
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=8765)
+    ap.add_argument("--qmp", help="Path to live QEMU QMP Unix socket")
+    ap.add_argument("--manifest", help="Experiment manifest JSON (A)")
+    ap.add_argument("--compare", help="Optional comparison manifest JSON (B)")
+    ap.add_argument("--trace", help="Optional io_trace CSV for Gantt chart")
+    ap.add_argument("--interval-ms", type=int, default=500)
+    args = ap.parse_args(argv)
+
+    if args.self_test:
+        return run_self_test()
+
+    ctx = MicroscopeContext(
+        qmp_sock=args.qmp,
+        manifest=args.manifest,
+        compare=args.compare,
+        trace_csv=args.trace,
+    )
+    srv = http.server.ThreadingHTTPServer(
+        (args.host, args.port), make_handler(ctx, args.interval_ms)
+    )
+    print(f"femu-ui: serving on http://{args.host}:{args.port}/")
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

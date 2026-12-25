@@ -334,11 +334,49 @@ See [the caching API guide](../features/cxl-cca.md) and the
 
 Standalone C11 workload engine (`femu-ai-bench`) and Python 3 campaign
 orchestrator (`run_campaigns.py`) for closed-loop LLM KV-cache offloading,
-Mixture-of-Experts (MoE) top-`k` weight streaming, and 13 paper-analog flash
-experiments across `posix`, `io-uring`, `nvme-fdp`, `nvme-zns`, `nvme-kv`,
-`cxl-mmap` (with `cca` BAR5 cache pinning) and `nvme-csd`. Build and run both
-self-tests with `make -C hw/femu/tools/femu-ai-bench check`. See the
+Mixture-of-Experts (MoE) top-`k` weight streaming, and 14 paper-analog flash
+and 4-tier HBM/CXL/HBF/NVMe experiments across `posix`, `io-uring`, `nvme-fdp`,
+`nvme-zns`, `nvme-kv`, `cxl-mmap` (with `cca` BAR5 cache pinning) and
+`nvme-csd`. Build and run both self-tests with
+`make -C hw/femu/tools/femu-ai-bench check`. See the
 [tool README](../../tools/femu-ai-bench/README.md).
+
+## Policy plugin SDK and SSD-DSL profiles
+
+- `hw/femu/scripts/femu-profile.py`: compiles declarative TOML/JSON SSD
+  profiles under `hw/femu/profiles/` (`solidigm-d5-p5336-qlc.toml`,
+  `samsung-pm9d3a-tlc.toml`, `kioxia-xlflash-g2-slc.toml`,
+  `zns-enterprise-wearpool.toml`, `cxl-cmm-h-adaptive.toml`,
+  `skhynix-hbf-512g.toml`) into QEMU `-device` arguments and verifies
+  realization with `--self-test --qemu BINARY`.
+- `hw/femu/tools/femu-plugin-sdk/`: versioned `FemuPolicyOps` v1 C plugin ABI
+  example (`example-policy-plugin.c`) and project scaffolder
+  (`femu-plugin-init.py`) loaded via `policy_plugin=` / `policy_plugin_arg=`.
+  See the [plugin SDK README](../../tools/femu-plugin-sdk/README.md).
+
+## Multi-transport daemons and CXL 3.2 fabric
+
+- `hw/femu/tools/femu-transports/`: standalone `femu-hostd` (`vfio-user` +
+  Linux `ublk` dispatcher) and `femu-nvmf` (NVMe-oF/TCP 1.1 target with FDP
+  and JBOF DPU pacing) linked directly against `libfemu-core.a`. Verify with
+  `make -C hw/femu/tools/femu-transports check`. See the
+  [transports README](../../tools/femu-transports/README.md).
+- `hw/femu/tools/femu-cxl-fabricd/`: multi-VM CXL 3.2 shared-`memfd` Dynamic
+  Capacity Device (DCD) extent and `HDM-DB` back-invalidation coherence daemon.
+  Verify with `make -C hw/femu/tools/femu-cxl-fabricd check`. See the
+  [CXL fabric README](../../tools/femu-cxl-fabricd/README.md).
+
+## Automated digital-twin calibration and live SSD microscope
+
+- `hw/femu/tools/femu-calib/`: zero-dependency `femu-probe.py`
+  (`femu.probe.v1` black-box SSD curve probe) and `femu-calibrate.py`
+  (coordinate-descent optimizer enforcing a `< 5%` held-out p50/p99 error gate
+  and emitting signed SSD-DSL `.toml` presets). See the
+  [calibration README](../../tools/femu-calib/README.md).
+- `hw/femu/tools/femu-ui/`: zero-dependency `femu-ui.py` live HTTP/SSE
+  microscope serving interactive SVG Channel/Die Gantt charts, block/RUH wear
+  heatmaps, `io_stages` causal waterfalls, HBF/CXL 4-tier telemetry, and A/B
+  manifest diffs. See the [UI README](../../tools/femu-ui/README.md).
 
 ## Legacy scripts
 
