@@ -39,9 +39,11 @@ typedef struct Error Error;
 struct rte_ring;
 typedef struct NvmeRuHandle NvmeRuHandle;
 
-#define INVALID_PPA     (~(0ULL))
-#define INVALID_LPN     (~(0ULL))
-#define UNMAPPED_PPA    (~(0ULL))
+#include "../inc/femu-ppa.h"
+
+#define INVALID_PPA     FEMU_INVALID_PPA
+#define INVALID_LPN     FEMU_INVALID_LPN
+#define UNMAPPED_PPA    FEMU_UNMAPPED_PPA
 
 /* forward declarations for FDP types */
 typedef struct FemuReclaimGroup FemuReclaimGroup;
@@ -1185,6 +1187,7 @@ struct ssd {
     /* Single-namespace sharded FTL metadata (Wave 2a ftl_shards > 1) */
     uint32_t          shard_id;
     uint32_t          nr_shards;
+    bool              persist_incremental_cache;
     uint32_t          shard_stripe_pgs;
     uint8_t           shard_stripe_pg_shift;
     uint8_t           shard_shift;

@@ -866,6 +866,8 @@ bool ssd_init(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
     }
 
     /* FDP vs non-FDP init path */
+    ssd->persist_incremental_cache = n->persist_incremental &&
+                                     !n->persist_load_only;
     ssd->fdp_enabled = (n->subsys != NULL &&
                         n->subsys->params.fdp.enabled);
     ssd->fdp_debug = (getenv("FEMU_FDP_DEBUG") != NULL);

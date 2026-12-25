@@ -294,6 +294,21 @@ void femu_temp_eval(FemuCtrl *n)
     n->temp_cond_prev = cond && aec;
 }
 
+static uint64_t thermal_ns_plane_ops(NvmeNamespace *ns, int op)
+{
+    if (ns->nr_ssd_shards > 1) {
+        uint64_t total = 0;
+
+        for (uint32_t sh = 0; sh < ns->nr_ssd_shards; sh++) {
+            if (ns->ssd_shards[sh]) {
+                total += ssd_plane_ops(ns->ssd_shards[sh], op);
+            }
+        }
+        return total;
+    }
+    return ssd_plane_ops(ns->ssd, op);
+}
+
 /* nJ of the plane operations counted since the last step */
 static double femu_thermal_energy_nj(FemuCtrl *n)
 {
@@ -313,7 +328,7 @@ static double femu_thermal_energy_nj(FemuCtrl *n)
             continue;
         }
         for (op = 0; op < 3; op++) {
-            uint64_t now = ssd_plane_ops(ns->ssd, op);
+            uint64_t now = thermal_ns_plane_ops(ns, op);
             uint64_t *last = &n->thermal_ops[i * 3 + op];
 
             e += (double)(now - *last) * price[op];
@@ -500,7 +515,7 @@ void femu_thermal_start(FemuCtrl *n)
 
         if (ns->allocated && ns->ssd) {
             for (op = 0; op < 3; op++) {
-                n->thermal_ops[i * 3 + op] = ssd_plane_ops(ns->ssd, op);
+                n->thermal_ops[i * 3 + op] = thermal_ns_plane_ops(ns, op);
             }
         }
     }

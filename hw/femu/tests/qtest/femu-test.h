@@ -2155,6 +2155,8 @@ void femu_test_policy_plugin_live(void *obj, void *data,
                                   QGuestAllocator *alloc);
 void femu_test_bbssd_ftl_shards(void *obj, void *data,
                                 QGuestAllocator *alloc);
+void femu_test_bbssd_ftl_shards_migrate(void *obj, void *data,
+                                        QGuestAllocator *alloc);
 void femu_test_backend_sparse_and_metaonly(void *obj, void *data,
                                            QGuestAllocator *alloc);
 void femu_test_bbssd_compress_impr_rber(void *obj, void *data,

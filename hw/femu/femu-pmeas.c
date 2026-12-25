@@ -87,8 +87,18 @@ static double femu_pmeas_energy_nj(FemuCtrl *n)
             continue;
         }
         for (op = 0; op < 3; op++) {
-            uint64_t now = ssd_plane_ops(ns->ssd, op);
+            uint64_t now = 0;
             uint64_t *last = &n->pm_ops[i * 3 + op];
+
+            if (ns->nr_ssd_shards > 1) {
+                for (uint32_t sh = 0; sh < ns->nr_ssd_shards; sh++) {
+                    if (ns->ssd_shards[sh]) {
+                        now += ssd_plane_ops(ns->ssd_shards[sh], op);
+                    }
+                }
+            } else {
+                now = ssd_plane_ops(ns->ssd, op);
+            }
 
             e += (double)(now - *last) * price[op];
             *last = now;

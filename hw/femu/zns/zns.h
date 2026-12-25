@@ -20,9 +20,6 @@
 /* chunk size = 4MiB = 256*16KiB */
 #define ZNS_LOG_CHUNK_SIZE (8)
 
-#define UNMAPPED_PPA    (~(0ULL))
-#define INVALID_LPN     (~(0ULL))
-#define INVALID_PPA     (~(0ULL))
 #define INVALID_SBLK     (~(0ULL))
 
 /**

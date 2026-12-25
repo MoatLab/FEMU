@@ -2,10 +2,11 @@
 #define __FEMU_ZFTL_H
 
 #include "../nvme.h"
+#include "../inc/femu-ppa.h"
 
-#define INVALID_PPA     (~(0ULL))
-#define INVALID_LPN     (~(0ULL))
-#define UNMAPPED_PPA    (~(0ULL))
+#define INVALID_PPA     FEMU_INVALID_PPA
+#define INVALID_LPN     FEMU_INVALID_LPN
+#define UNMAPPED_PPA    FEMU_UNMAPPED_PPA
 
 
 

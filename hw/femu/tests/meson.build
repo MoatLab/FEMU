@@ -71,6 +71,7 @@ femu_unit_tests = {
                                   '../cxlssd/cca-ring.c'),
   'test-femu-checkpoint-chunks': files('unit/test-checkpoint-chunks.c',
                                        '../femu-checkpoint.c'),
+  'test-femu-stream': files('unit/test-stream.c', '../femu-stream.c'),
   'test-femu-zns-ftl-math': files('unit/test-zns-ftl-math.c'),
   'test-femu-causal-dag': files('unit/test-causal-dag.c', '../femu-causal.c'),
   'test-femu-dram-bank': files('unit/test-dram-bank.c'),

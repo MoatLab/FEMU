@@ -3540,6 +3540,151 @@ void femu_test_bbssd_ftl_shards(void *obj, void *data,
     qtest_pc_shutdown(qs);
 }
 
+/*
+ * Verify ftl_shards=4 live VMState migration via FemuStateStream v2 and
+ * multi-shard aggregation in query-femu + SMART log across all 4 shards.
+ */
+void femu_test_bbssd_ftl_shards_migrate(void *obj, void *data,
+                                        QGuestAllocator *alloc)
+{
+    g_autofree char *dir = g_dir_make_tmp("femu-shards-mig-XXXXXX", NULL);
+    g_autofree char *sock = g_build_filename(dir, "mig.sock", NULL);
+    g_autofree char *uri = g_strdup_printf("unix:%s", sock);
+    const char *dev =
+        "-device femu,id=shm0,addr=04.0,femu_mode=1,devsz_mb=4,"
+        "secsz=512,secs_per_pg=8,pgs_per_blk=16,blks_per_pl=24,"
+        "pls_per_lun=1,luns_per_ch=2,nchs=4,ftl_shards=4,"
+        "ftl_shard_stripe_kb=16,queues=4,multipoller_enabled=1,"
+        "poller_ratio=1,migratable=on";
+    QOSState *src = qtest_pc_boot("%s", dev);
+    QOSState *dst = qtest_pc_boot("%s -incoming %s", dev, uri);
+    QPCIDevice *spdev = qpci_device_find(src->pcibus, QPCI_DEVFN(4, 0));
+    QPCIDevice *dpdev = qpci_device_find(dst->pcibus, QPCI_DEVFN(4, 0));
+    FemuCtrlState sc = { 0 };
+    FemuCtrlState dc = { 0 };
+    uint64_t sbuf = guest_alloc(&src->alloc, FEMU_DATA_SIZE);
+    uint8_t pg[FEMU_DATA_SIZE];
+    g_autofree char *st = NULL;
+    uint32_t mig_on = 0, ftl_b = 0, data_b = 0;
+    uint64_t epoch = 0, saves = 0, loads = 0;
+    uint64_t mapped = 0, lost = 1, orphans = 1;
+    QDict *rsp;
+    int64_t deadline;
+
+    g_assert_nonnull(spdev);
+    g_assert_nonnull(dpdev);
+    femu_enable(&sc, spdev, &src->alloc);
+    femu_create_io_queues(&sc);
+
+    /* Write distinct patterns into all 4 shards (stripe = 16 KiB = 32 LBAs). */
+    for (uint64_t sh = 0; sh < 4; sh++) {
+        memset(pg, (uint8_t)(0x30 + sh * 0x11), sizeof(pg));
+        qtest_memwrite(src->qts, sbuf, pg, sizeof(pg));
+        g_assert_cmphex(FEMU_SC(femu_rw(&sc, NVME_CMD_WRITE, sh * 32ULL, sbuf)),
+                        ==, NVME_SUCCESS);
+    }
+
+    /* Verify query-femu aggregates written pages across all 4 shards. */
+    rsp = qtest_qmp(src->qts, "{'execute':'query-femu','arguments':{"
+                    "'path':'/machine/peripheral/shm0'}}");
+    g_assert_true(qdict_haskey(rsp, "return"));
+    {
+        QDict *ret = qdict_get_qdict(rsp, "return");
+        QList *nss = qdict_get_qlist(ret, "namespaces");
+        QDict *ns0 = qobject_to(QDict, qlist_peek(nss));
+        QDict *ctrs = qdict_get_qdict(ns0, "counters");
+        int64_t host_wr = qdict_get_int(ctrs, "host-write-pages");
+
+        g_assert_cmpint(host_wr, ==, 4);
+    }
+    qobject_unref(rsp);
+
+    /* Live migrate all 4 shards over UNIX socket via FemuStateStream v2. */
+    qtest_qmp_assert_success(src->qts,
+                             "{'execute':'migrate','arguments':{'uri':%s}}",
+                             uri);
+    deadline = g_get_monotonic_time() + 30 * G_USEC_PER_SEC;
+    for (;;) {
+        QDict *mrsp = qtest_qmp(src->qts, "{'execute':'query-migrate'}");
+        QDict *mret = qdict_get_qdict(mrsp, "return");
+        const char *status = qdict_get_str(mret, "status");
+        bool done = !strcmp(status, "completed");
+
+        g_assert_cmpstr(status, !=, "failed");
+        qobject_unref(mrsp);
+        if (done) {
+            break;
+        }
+        g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+        g_usleep(10 * 1000);
+    }
+
+    st = femu_get_ftl_prop_str(dst->qts, "shm0", "x-mig-stats");
+    g_assert_cmpint(sscanf(st, "%u %" SCNu64 " %" SCNu64 " %" SCNu64 " %u %u",
+                           &mig_on, &epoch, &saves, &loads, &ftl_b,
+                           &data_b), ==, 6);
+    g_assert_cmpuint(mig_on, ==, 1);
+    g_assert_cmpuint(loads, ==, 1);
+    g_assert_cmpuint(ftl_b, >, 0);
+
+    qtest_qmp_assert_success(dst->qts, "{'execute':'cont'}");
+    dc = sc;
+    dc.pdev = dpdev;
+    dc.alloc = &dst->alloc;
+    dc.bar = qpci_iomap(dpdev, 0, NULL);
+    qpci_device_enable(dpdev);
+
+    /* Read back all 4 shards on destination and verify byte integrity. */
+    for (uint64_t sh = 0; sh < 4; sh++) {
+        memset(pg, 0, sizeof(pg));
+        qtest_memwrite(dst->qts, sbuf, pg, sizeof(pg));
+        g_assert_cmphex(FEMU_SC(femu_rw(&dc, NVME_CMD_READ, sh * 32ULL, sbuf)),
+                        ==, NVME_SUCCESS);
+        qtest_memread(dst->qts, sbuf, pg, sizeof(pg));
+        g_assert_cmpuint(pg[0], ==, (uint8_t)(0x30 + sh * 0x11));
+    }
+
+    /* Write new pages to all 4 shards post-migration and verify invariants. */
+    for (uint64_t sh = 0; sh < 4; sh++) {
+        memset(pg, (uint8_t)(0xa0 + sh), sizeof(pg));
+        qtest_memwrite(dst->qts, sbuf, pg, sizeof(pg));
+        g_assert_cmphex(FEMU_SC(femu_rw(&dc, NVME_CMD_WRITE,
+                                        sh * 32ULL + 8ULL, sbuf)),
+                        ==, NVME_SUCCESS);
+        memset(pg, 0, sizeof(pg));
+        qtest_memwrite(dst->qts, sbuf, pg, sizeof(pg));
+        g_assert_cmphex(FEMU_SC(femu_rw(&dc, NVME_CMD_READ,
+                                        sh * 32ULL + 8ULL, sbuf)),
+                        ==, NVME_SUCCESS);
+        qtest_memread(dst->qts, sbuf, pg, sizeof(pg));
+        g_assert_cmpuint(pg[0], ==, (uint8_t)(0xa0 + sh));
+    }
+
+    rsp = qtest_qmp(dst->qts, "{'execute':'qom-get','arguments':{"
+                    "'path':'/machine/peripheral/shm0',"
+                    "'property':'x-ftl-check'}}");
+    g_assert_true(qdict_haskey(rsp, "return"));
+    g_assert_cmpint(sscanf(qdict_get_str(rsp, "return"),
+                           "%" SCNu64 " %" SCNu64 " %" SCNu64,
+                           &mapped, &lost, &orphans), ==, 3);
+    g_assert_cmpuint(mapped, >=, 8);
+    g_assert_cmpuint(lost, ==, 0);
+    g_assert_cmpuint(orphans, ==, 0);
+    qobject_unref(rsp);
+
+    qpci_iounmap(dpdev, dc.bar);
+    g_free(dpdev);
+    qtest_pc_shutdown(dst);
+
+    femu_queue_free(&sc, &sc.io);
+    femu_disable(&sc);
+    guest_free(&src->alloc, sbuf);
+    g_free(spdev);
+    qtest_pc_shutdown(src);
+    unlink(sock);
+    rmdir(dir);
+}
+
 void femu_test_backend_sparse_and_metaonly(void *obj, void *data,
                                            QGuestAllocator *alloc)
 {

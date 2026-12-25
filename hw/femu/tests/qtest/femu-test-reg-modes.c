@@ -2316,6 +2316,8 @@ void femu_register_tests_modes(void)
                  femu_test_policy_plugin_live, NULL);
     qos_add_test("bbssd-ftl-shards", "femu",
                  femu_test_bbssd_ftl_shards, NULL);
+    qos_add_test("bbssd-ftl-shards-migrate", "femu",
+                 femu_test_bbssd_ftl_shards_migrate, NULL);
     qos_add_test("backend-sparse-and-metaonly", "femu",
                  femu_test_backend_sparse_and_metaonly, NULL);
     qos_add_test("bbssd-compress-impr-rber", "femu",

@@ -572,14 +572,24 @@ void bb_buffer_idle(FemuCtrl *n)
         /* an FTL that namespaces share takes one step, through its owner */
         if (ns->allocated && ns->ssd && !ns->ssd_shared &&
             (NS_BBSSD(ns) || NS_CSD(ns))) {
-            if (ssd_durable_on(ns->ssd)) {
-                ssd_durable_retire(ns->ssd, ssd_now(ns->ssd));
-            }
-            if (n->buffer_bg) {
-                ssd_buffer_bg_step(ns->ssd, ssd_now(ns->ssd));
-            }
-            if (n->oneshot_idle) {
-                ssd_oneshot_flush_idle(ns->ssd, ssd_now(ns->ssd));
+            uint32_t nsh = ns->nr_ssd_shards > 1 ? ns->nr_ssd_shards : 1;
+
+            for (uint32_t sh = 0; sh < nsh; sh++) {
+                struct ssd *ssd = ns->nr_ssd_shards > 1 ? ns->ssd_shards[sh]
+                                                        : ns->ssd;
+
+                if (!ssd) {
+                    continue;
+                }
+                if (ssd_durable_on(ssd)) {
+                    ssd_durable_retire(ssd, ssd_now(ssd));
+                }
+                if (n->buffer_bg) {
+                    ssd_buffer_bg_step(ssd, ssd_now(ssd));
+                }
+                if (n->oneshot_idle) {
+                    ssd_oneshot_flush_idle(ssd, ssd_now(ssd));
+                }
             }
         }
     }
@@ -982,6 +992,28 @@ static void bb_init(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
                 return;
             }
             ns->ssd_shards[s] = sh;
+            if (n->die_stats && !sh->media.die_stat) {
+                error_setg(errp, "die_stats does not count plane_reads, "
+                           "pe_suspend, read priority, cache reads or bus "
+                           "timing yet");
+                for (uint32_t j = 0; j <= s; j++) {
+                    ssd_free(ns->ssd_shards[j]);
+                    g_free(ns->ssd_shards[j]);
+                }
+                g_clear_pointer(&ns->ssd_shards, g_free);
+                ns->nr_ssd_shards = 0;
+                ns->ssd = NULL;
+                n->configured_nchs = orig_nchs;
+                n->configured_luns = orig_luns;
+                ns->size = orig_ns_size;
+                return;
+            }
+            if (n->bb_params.gc_idle_ms) {
+                sh->gc_idle_ns = (uint64_t)n->bb_params.gc_idle_ms * 1000000;
+                sh->gc_idle_wait = sh->gc_idle_ns;
+                sh->maint_idle = n->bb_params.maint_idle;
+                n->gc_idle = true;
+            }
         }
         n->configured_nchs = orig_nchs;
         n->configured_luns = orig_luns;

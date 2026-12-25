@@ -652,7 +652,8 @@ jobs:
       run: |
         grep -q "config FEMU_PCI" hw/femu/Kconfig
         grep -q "source femu/Kconfig" hw/Kconfig
-        echo "✓ Build system integration verified"
+        python3 hw/femu/scripts/check-model-deps.py
+        echo "✓ Build system and Tier-1/Tier-2 model boundaries verified"
 
     - name: Check the mode table and the code block tags
       run: |

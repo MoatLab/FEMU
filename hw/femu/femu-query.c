@@ -81,6 +81,41 @@ void femu_query_service(FemuCtrl *n, FemuQueryReq *req)
             continue;
         }
         ssd_query_collect(ns->ssd, q);
+        if (ns->nr_ssd_shards > 1) {
+            for (uint32_t sh = 1; sh < ns->nr_ssd_shards; sh++) {
+                FemuQueryNs sq = { .nsid = q->nsid,
+                                   .generation = q->generation };
+
+                if (!ns->ssd_shards[sh]) {
+                    continue;
+                }
+                ssd_query_collect(ns->ssd_shards[sh], &sq);
+                q->tt_lines += sq.tt_lines;
+                q->tt_secs += sq.tt_secs;
+                q->tt_pgs += sq.tt_pgs;
+                q->tt_blks += sq.tt_blks;
+                q->host_pages += sq.host_pages;
+                q->nand_pages += sq.nand_pages;
+                q->gc_pages += sq.gc_pages;
+                q->pad_pages += sq.pad_pages;
+                q->bus_pages += sq.bus_pages;
+                q->parity_pages += sq.parity_pages;
+                q->degraded_reads += sq.degraded_reads;
+                q->map_pages += sq.map_pages;
+                q->map_reads += sq.map_reads;
+                q->erases += sq.erases;
+                q->idle_reclaims += sq.idle_reclaims;
+                q->idle_refreshes += sq.idle_refreshes;
+                q->gc_fw_pages += sq.gc_fw_pages;
+                q->gc_fw_ns += sq.gc_fw_ns;
+                q->buffer_bg_pages += sq.buffer_bg_pages;
+                q->free_lines += sq.free_lines;
+                q->victim_lines += sq.victim_lines;
+                q->full_lines += sq.full_lines;
+                q->retired_lines += sq.retired_lines;
+                q->spare_lines += sq.spare_lines;
+            }
+        }
     }
     if (shared) {
         qemu_mutex_unlock(&n->subsys->ns_lock);
@@ -2037,12 +2072,21 @@ FemuMemory *qmp_query_femu_memory(const char *path, Error **errp)
         QAPI_LIST_PREPEND(e->owners, g_strdup(id));
         /* an FTL that several namespaces share appears once in owners */
         if (ns->ssd && !ns->ssd_borrowed) {
-            g_autofree char *fid = g_strdup_printf("%s/ftl%" PRIu32, store,
-                                                   ns->ssd->mem_id);
+            uint32_t nsh = ns->nr_ssd_shards > 1 ? ns->nr_ssd_shards : 1;
 
-            femu_mem_put(&otail, seen, fid, FEMU_MEM_OWNER_KIND_FTL,
-                         &ns->ssd->mem, 0);
-            QAPI_LIST_PREPEND(e->owners, g_strdup(fid));
+            for (uint32_t sh = 0; sh < nsh; sh++) {
+                struct ssd *ssd = ns->nr_ssd_shards > 1 ? ns->ssd_shards[sh]
+                                                        : ns->ssd;
+                if (!ssd) {
+                    continue;
+                }
+                g_autofree char *fid = g_strdup_printf("%s/ftl%" PRIu32, store,
+                                                       ssd->mem_id);
+
+                femu_mem_put(&otail, seen, fid, FEMU_MEM_OWNER_KIND_FTL,
+                             &ssd->mem, 0);
+                QAPI_LIST_PREPEND(e->owners, g_strdup(fid));
+            }
         }
         /*
          * The owner of the backend slice, for a namespace that uses one.

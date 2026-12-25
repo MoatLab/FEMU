@@ -19,6 +19,7 @@
 #include "nvme.h"
 #include "femu-fsched.h"
 #include "femu-migrate.h"
+#include "femu-stream.h"
 #include "bbssd/ftl.h"
 
 #define FEMU_MIG_Q_ACTIVE   (1u << 0)
@@ -244,10 +245,9 @@ bool femu_migrate_init(FemuCtrl *n, Error **errp)
             return false;
         }
         if (n->num_namespaces > 1 || n->meta > 0 || n->cmbsz > 0 ||
-            n->events_file || n->ftl_shards > 1) {
+            n->events_file) {
             error_setg(errp, "femu: migratable=on currently requires a single "
-                       "namespace without metadata/PI, CMB, events_file, or "
-                       "ftl_shards");
+                       "namespace without metadata/PI, CMB, or events_file");
             return false;
         }
         n->mig_vmstate_cb =
@@ -331,18 +331,52 @@ static int femu_vmstate_pre_save(void *opaque)
         }
     }
 
-    /* Serialize BBSSD FTL state into an in-memory buffer. */
+    /* Serialize BBSSD FTL state (single or sharded via FemuStateStream v2). */
     g_clear_pointer(&n->mig_ftl_buf, g_free);
     n->mig_ftl_len = 0;
     if (BBSSD(n) && n->ssd) {
-        GByteArray *arr = ssd_persist_save(n->ssd, n->mig_hdr.config_digest,
-                                           2, false);
+        NvmeNamespace *ns0 = &n->namespaces[0];
 
-        if (!arr) {
-            return -EIO;
+        if (ns0->nr_ssd_shards > 1) {
+            FemuStreamWriter sw;
+            size_t slen = 0;
+
+            femu_stream_writer_init(&sw);
+            for (uint32_t sh = 0; sh < ns0->nr_ssd_shards; sh++) {
+                GByteArray *arr = ssd_persist_save(ns0->ssd_shards[sh],
+                                                   n->mig_hdr.config_digest,
+                                                   2, false);
+                bool ok;
+
+                if (!arr) {
+                    femu_stream_writer_destroy(&sw);
+                    return -EIO;
+                }
+                ok = femu_stream_write_chunk(&sw, FEMU_CHUNK_FTL_SHARD,
+                                             (uint16_t)sh, arr->data, arr->len);
+                g_byte_array_free(arr, true);
+                if (!ok) {
+                    femu_stream_writer_destroy(&sw);
+                    return -EIO;
+                }
+            }
+            n->mig_ftl_buf = femu_stream_writer_finish(&sw, &slen);
+            if (!n->mig_ftl_buf || slen > UINT32_MAX) {
+                g_clear_pointer(&n->mig_ftl_buf, g_free);
+                return -EIO;
+            }
+            n->mig_ftl_len = (uint32_t)slen;
+        } else {
+            GByteArray *arr = ssd_persist_save(n->ssd,
+                                               n->mig_hdr.config_digest,
+                                               2, false);
+
+            if (!arr) {
+                return -EIO;
+            }
+            n->mig_ftl_len = arr->len;
+            n->mig_ftl_buf = g_byte_array_free(arr, false);
         }
-        n->mig_ftl_len = arr->len;
-        n->mig_ftl_buf = g_byte_array_free(arr, false);
     }
 
     /*
@@ -481,11 +515,40 @@ static int femu_vmstate_post_load(void *opaque, int version_id)
         goto out;
     }
     if (BBSSD(n) && n->ssd) {
+        NvmeNamespace *ns0 = &n->namespaces[0];
         Error *err = NULL;
 
         if (!n->mig_ftl_buf || !n->mig_ftl_len ||
-            !ssd_persist_load(n->ssd, n->mig_ftl_buf, n->mig_ftl_len,
-                              &key, false, &err)) {
+            n->mig_ftl_len > FEMU_STREAM_MAX_BYTES) {
+            ret = -EINVAL;
+            goto out;
+        }
+        if (ns0->nr_ssd_shards > 1) {
+            FemuStreamReader sr;
+            uint32_t seen_shards = 0;
+
+            if (!femu_stream_reader_init(&sr, n->mig_ftl_buf, n->mig_ftl_len) ||
+                sr.nr_chunks != ns0->nr_ssd_shards) {
+                ret = -EINVAL;
+                goto out;
+            }
+            while (seen_shards < ns0->nr_ssd_shards) {
+                uint16_t ctype = 0, inst = 0;
+                const uint8_t *cdata = NULL;
+                size_t clen = 0;
+
+                if (!femu_stream_read_next(&sr, &ctype, &inst, &cdata, &clen) ||
+                    ctype != FEMU_CHUNK_FTL_SHARD || inst != seen_shards ||
+                    !ssd_persist_load(ns0->ssd_shards[inst], cdata, clen,
+                                      &key, false, &err)) {
+                    error_free(err);
+                    ret = -EINVAL;
+                    goto out;
+                }
+                seen_shards++;
+            }
+        } else if (!ssd_persist_load(n->ssd, n->mig_ftl_buf, n->mig_ftl_len,
+                                     &key, false, &err)) {
             error_free(err);
             ret = -EINVAL;
             goto out;
@@ -495,16 +558,41 @@ static int femu_vmstate_post_load(void *opaque, int version_id)
     /* 2. Commit validated FTL state and rebase media timestamps. */
     mutated = true;
     if (BBSSD(n) && n->ssd && n->mig_ftl_buf && n->mig_ftl_len) {
+        NvmeNamespace *ns0 = &n->namespaces[0];
         Error *err = NULL;
+        int64_t delta = femu_dev_now(n) - n->mig_hdr.model_now_ns;
 
-        if (!ssd_persist_load(n->ssd, n->mig_ftl_buf, n->mig_ftl_len,
-                              &key, true, &err)) {
-            error_free(err);
-            ret = -EINVAL;
-            goto fail_unwind;
+        if (ns0->nr_ssd_shards > 1) {
+            FemuStreamReader sr;
+
+            if (!femu_stream_reader_init(&sr, n->mig_ftl_buf, n->mig_ftl_len)) {
+                ret = -EINVAL;
+                goto fail_unwind;
+            }
+            for (uint32_t sh = 0; sh < ns0->nr_ssd_shards; sh++) {
+                uint16_t ctype = 0, inst = 0;
+                const uint8_t *cdata = NULL;
+                size_t clen = 0;
+
+                if (!femu_stream_read_next(&sr, &ctype, &inst, &cdata, &clen) ||
+                    ctype != FEMU_CHUNK_FTL_SHARD || inst != sh ||
+                    !ssd_persist_load(ns0->ssd_shards[sh], cdata, clen,
+                                      &key, true, &err)) {
+                    error_free(err);
+                    ret = -EINVAL;
+                    goto fail_unwind;
+                }
+                ssd_rebase_timestamps(ns0->ssd_shards[sh], delta);
+            }
+        } else {
+            if (!ssd_persist_load(n->ssd, n->mig_ftl_buf, n->mig_ftl_len,
+                                  &key, true, &err)) {
+                error_free(err);
+                ret = -EINVAL;
+                goto fail_unwind;
+            }
+            ssd_rebase_timestamps(n->ssd, delta);
         }
-        ssd_rebase_timestamps(n->ssd,
-                              femu_dev_now(n) - n->mig_hdr.model_now_ns);
     }
 
     /* 3. Restore derived page/queue entry sizes when CC.EN is active. */

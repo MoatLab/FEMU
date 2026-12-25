@@ -263,6 +263,38 @@ static bool femu_stats_ns(NvmeNamespace *ns, uint32_t ftl_nsid,
     if (!ssd_stats_read(ns->ssd, ns->id, &s, deadline)) {
         return false;
     }
+    if (ns->nr_ssd_shards > 1) {
+        for (uint32_t sh = 1; sh < ns->nr_ssd_shards; sh++) {
+            FemuStatsNs ss;
+
+            if (!ns->ssd_shards[sh] ||
+                !ssd_stats_read(ns->ssd_shards[sh], ns->id, &ss, deadline)) {
+                return false;
+            }
+            s.host_pages += ss.host_pages;
+            s.nand_pages += ss.nand_pages;
+            s.gc_pages += ss.gc_pages;
+            s.pad_pages += ss.pad_pages;
+            s.map_pages += ss.map_pages;
+            s.map_reads += ss.map_reads;
+            s.parity_pages += ss.parity_pages;
+            s.degraded_reads += ss.degraded_reads;
+            s.lost_pages += ss.lost_pages;
+            s.lost_blocks += ss.lost_blocks;
+            s.erases += ss.erases;
+            s.idle_reclaims += ss.idle_reclaims;
+            s.idle_refreshes += ss.idle_refreshes;
+            s.free_lines += ss.free_lines;
+            s.victim_lines += ss.victim_lines;
+            s.full_lines += ss.full_lines;
+            s.retired_lines += ss.retired_lines;
+            s.spare_lines += ss.spare_lines;
+            s.total_lines += ss.total_lines;
+            s.ns_host_pages += ss.ns_host_pages;
+            s.ns_nand_pages += ss.ns_nand_pages;
+            s.ns_gc_pages += ss.ns_gc_pages;
+        }
+    }
     femu_stat_set(sv, FEMU_STAT_NSID, ns->id);
     femu_stat_set(sv, FEMU_STAT_GENERATION, ns->creation_generation);
     femu_stat_set(sv, FEMU_STAT_PAGE_SIZE, s.page_size);
@@ -450,14 +482,18 @@ static bool femu_stats_publish(FemuCtrl *n)
         if (!femu_stats_ns_ok(ns)) {
             continue;
         }
-        /* a shared FTL copies all its namespaces in one go */
-        ssd = ns->ssd;
-        if (ssd->stats_pub_by == n && ssd->stats_pub_pass == pass) {
-            continue;
+        uint32_t nsh = ns->nr_ssd_shards > 1 ? ns->nr_ssd_shards : 1;
+
+        for (uint32_t sh = 0; sh < nsh; sh++) {
+            ssd = ns->nr_ssd_shards > 1 ? ns->ssd_shards[sh] : ns->ssd;
+            if (!ssd || (ssd->stats_pub_by == n &&
+                         ssd->stats_pub_pass == pass)) {
+                continue;
+            }
+            ssd->stats_pub_by = n;
+            ssd->stats_pub_pass = pass;
+            ssd_stats_publish(ssd);
         }
-        ssd->stats_pub_by = n;
-        ssd->stats_pub_pass = pass;
-        ssd_stats_publish(ssd);
     }
     if (shared) {
         qemu_mutex_unlock(&n->subsys->ns_lock);

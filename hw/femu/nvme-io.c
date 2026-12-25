@@ -195,17 +195,17 @@ static bool nvme_link_write_first(FemuCtrl *n, const NvmeRequest *req)
  * Only pollers book controller resources unless GC shares firmware cores.
  * Reset clears their timelines after pausing the dataplane.
  */
-static inline void nvme_resource_lock(FemuCtrl *n, pthread_spinlock_t *lock)
+static inline void nvme_resource_lock(FemuCtrl *n, QemuSpin *lock)
 {
     if (n->nr_pollers > 1 || unlikely(n->fw_gc_shared)) {
-        pthread_spin_lock(lock);
+        qemu_spin_lock(lock);
     }
 }
 
-static inline void nvme_resource_unlock(FemuCtrl *n, pthread_spinlock_t *lock)
+static inline void nvme_resource_unlock(FemuCtrl *n, QemuSpin *lock)
 {
     if (n->nr_pollers > 1 || unlikely(n->fw_gc_shared)) {
-        pthread_spin_unlock(lock);
+        qemu_spin_unlock(lock);
     }
 }
 
@@ -214,10 +214,10 @@ uint64_t femu_ctrl_dram_access(FemuCtrl *n, uint64_t addr, uint64_t bytes,
 {
     uint64_t done;
 
-    pthread_spin_lock(&n->dram_lock);
+    qemu_spin_lock(&n->dram_lock);
     done = femu_dram_access(&n->dram_model, addr, bytes, stime);
     n->dram_next_avail_time = n->dram_model.bus_avail_ns;
-    pthread_spin_unlock(&n->dram_lock);
+    qemu_spin_unlock(&n->dram_lock);
     return done;
 }
 
@@ -3850,7 +3850,8 @@ static bool nvme_poller_try_park(NvmePollerThreadArgument *owner,
 
     /* qtest hook: hold inside ARMING to force race interleavings. */
     if (unlikely(qatomic_read(&n->test_poll_arm_hold))) {
-        while (qatomic_read(&n->test_poll_arm_hold) && !n->poller_stopping &&
+        while (qatomic_read(&n->test_poll_arm_hold) &&
+               !qatomic_read(&n->poller_stopping) &&
                n->dataplane_started) {
             g_usleep(100);
         }
@@ -3862,7 +3863,7 @@ static bool nvme_poller_try_park(NvmePollerThreadArgument *owner,
     /* Final re-check of every work source before parking. */
     if (qatomic_load_acquire(&ps->wake_gen) != gen ||
         qatomic_load_acquire(&ps->topo_gen) != topo ||
-        n->poller_stopping || !n->dataplane_started ||
+        qatomic_read(&n->poller_stopping) || !n->dataplane_started ||
         qatomic_load_acquire(&n->adm_freeze) ||
         nvme_to_poller_pending(n, index)) {
         qatomic_store_release(&ps->state, FEMU_POLL_ACTIVE);
@@ -3947,7 +3948,7 @@ void *nvme_poller(void *arg)
 #endif
     /* the log trace backend reads its file under RCU */
     rcu_register_thread();
-    while (!n->poller_stopping) {
+    while (!qatomic_read(&n->poller_stopping)) {
         uint32_t ids, first, last;
         uint64_t fetched = 0;
         bool admit_wait = false;
@@ -3971,7 +3972,8 @@ void *nvme_poller(void *arg)
 
                 qatomic_store_release(&ps->state, FEMU_POLL_QUIESCED);
                 smp_mb(); /* publish QUIESCED before rechecking dataplane */
-                if (!n->dataplane_started && !n->poller_stopping) {
+                if (!n->dataplane_started &&
+                    !qatomic_read(&n->poller_stopping)) {
                     femu_poll_wait(ps, gen, 0);
                 }
                 qatomic_store_release(&ps->state, FEMU_POLL_ACTIVE);

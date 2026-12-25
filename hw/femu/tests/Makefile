@@ -41,6 +41,7 @@ UNIT_TESTS += test-femu-cxl-cache test-femu-pqueue test-femu-cpl-queue \
               test-femu-kmip test-femu-tier-math test-femu-rber-math \
               test-femu-precon-math test-femu-nand-profile \
               test-femu-ext-ops test-femu-checkpoint-chunks \
+              test-femu-stream \
               test-femu-zns-ftl-math test-femu-ftl-engine \
               test-femu-plugin-abi
 endif
@@ -112,6 +113,15 @@ test-femu-cxl-cca-ring: unit/test-cxl-cca-ring.c ../cxlssd/cca-ring.c \
 
 aes.o: $(ROOT)/crypto/aes.c $(ROOT)/include/crypto/aes.h
 	$(CC) $(CFLAGS_LIB) $(GLIB_INCLUDES) -c -o $@ $(ROOT)/crypto/aes.c
+
+crc32c.o: $(ROOT)/util/crc32c.c $(ROOT)/include/qemu/crc32c.h
+	$(CC) $(CFLAGS_LIB) $(GLIB_INCLUDES) -include sys/uio.h \
+	    -c -o $@ $(ROOT)/util/crc32c.c
+
+test-femu-stream: unit/test-stream.c ../femu-stream.c ../femu-stream.h \
+                  crc32c.o
+	$(CC) $(CFLAGS_GLIB_TEST) $(GLIB_INCLUDES) -include sys/uio.h -o $@ \
+	    unit/test-stream.c ../femu-stream.c crc32c.o $(GLIB_LIBS)
 
 test-femu-pqueue: unit/test-pqueue.c ../lib/pqueue.c ../inc/pqueue.h
 	$(CC) $(CFLAGS_GLIB_TEST) $(GLIB_INCLUDES) -o $@ \
@@ -278,10 +288,11 @@ clean:
 	      test-femu-hpke test-femu-kmip test-femu-tier-math \
 	      test-femu-rber-math test-femu-precon-math \
 	      test-femu-nand-profile test-femu-ext-ops \
-	      test-femu-checkpoint-chunks test-femu-zns-ftl-math \
+	      test-femu-checkpoint-chunks test-femu-stream \
+	      test-femu-zns-ftl-math \
 	      test-femu-causal-dag test-femu-dram-bank \
 	      test-femu-ftl-engine test-femu-plugin-abi example-policy-plugin.so \
 	      femu-model libfemu-core.a \
-	      $(CORE_OBJS) nand-media.o onfi.o aes.o
+	      $(CORE_OBJS) nand-media.o onfi.o aes.o crc32c.o
 
 .PHONY: check check-docs check-tools clean

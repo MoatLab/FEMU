@@ -1,14 +1,18 @@
 system_ss.add(when: 'CONFIG_FEMU_PCI',
               if_true: files('dma.c', 'dsa-copy.c', 'intr.c', 'nvme-util.c',
-                             'nvme-admin.c', 'nvme-caps.c', 'nvme-io.c',
+                             'nvme-admin.c', 'admin-identify.c',
+                             'admin-features.c', 'admin-logs.c',
+                             'nvme-caps.c', 'nvme-io.c',
                              'nvme-rate.c',
                              'nvme-pi.c',
                              'nvme-pel.c', 'femu-persist.c', 'femu-checkpoint.c',
-                             'femu-iotrace.c', 'femu-events.c', 'femu-fsched.c', 'femu-frec.c', 'nvme-resv.c', 'nvme-ana.c', 'nvme-lsi.c', 'nvme-streams.c', 'femu.c',
+                             'femu-iotrace.c', 'femu-events.c', 'femu-fsched.c', 'femu-frec.c', 'nvme-resv.c', 'nvme-ana.c', 'nvme-lsi.c', 'nvme-streams.c',
+                             'femu.c', 'femu-subsys.c', 'femu-validate.c',
+                             'femu-workers.c', 'femu-test-hooks.c',
                              'femu-props.c', 'femu-query.c', 'femu-stats.c', 'femu-thermal.c', 'femu-power.c', 'femu-pmeas.c', 'femu-wp.c', 'femu-plm.c', 'femu-opal.c', 'femu-hpke.c', 'femu-kmip.c', 'nvme-opal.c', 'femu-sanitize-ns.c', 'femu-cancel.c', 'femu-spdm.c', 'nvme-mi.c', 'nvme-fused.c', 'femu-plp.c', 'femu-sdc.c',
                              'femu-freeze.c', 'nvme-ocp.c', 'femu-ext-ops.c',
                              'femu-causal.c', 'femu-plugin-loader.c',
-                             'femu-sriov.c', 'femu-migrate.c',
+                             'femu-sriov.c', 'femu-migrate.c', 'femu-stream.c',
                              'femu-nvme-mig.c',
                              'nossd/nop.c', 'nand/nand.c',
                              'nand/nand-media.c', 'nand/onfi.c',
@@ -49,7 +53,7 @@ system_ss.add(when: ['CONFIG_FEMU_PCI', 'CONFIG_CXL_MEM_DEVICE'],
                              'cxlssd/dcd.c', 'cxlssd/props.c'))
 specific_ss.add(when: 'CONFIG_FEMU_PCI', if_true: files('femu-freeze-kvm.c'))
 specific_ss.add(when: ['CONFIG_FEMU_PCI', 'CONFIG_CXL_MEM_DEVICE'],
-                if_true: files('cxlssd/qemu-adapter.c'))
+                if_true: files('cxlssd/qemu-adapter.c', 'cxlssd/cxl-der.c'))
 
 subdir('profiles')
 

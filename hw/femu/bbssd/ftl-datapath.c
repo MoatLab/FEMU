@@ -679,18 +679,26 @@ uint16_t bbssd_flush_all(FemuCtrl *n)
          * A KV namespace has an ssd for timing, but no buffer or lines. A
          * shared namespace has the buffer of the controller that made it.
          */
-        if (ns->allocated && ns->ssd && (NS_BBSSD(ns) || NS_CSD(ns)) &&
-            (ns->ssd->sp.buffer_size > 0 || ns->ssd->sp.prog_oneshot)) {
-            struct ssd *ssd = ns->ssd;
-            uint64_t lat = ssd_buffer_destage(ssd, 0, now);
+        if (ns->allocated && ns->ssd && (NS_BBSSD(ns) || NS_CSD(ns))) {
+            uint32_t nsh = ns->nr_ssd_shards > 1 ? ns->nr_ssd_shards : 1;
 
-            if (unlikely(ssd->sp.prog_oneshot)) {
-                lat = MAX(lat, ssd_oneshot_seal_all(ssd, now));
-            }
-            /* no command waits for these programs; a later Flush does */
-            ssd->buffer_bg_fence = MAX(ssd->buffer_bg_fence, now + lat);
-            if (ssd->write_buffer_cnt && !status) {
-                status = NVME_CAP_EXCEEDED | NVME_DNR;
+            for (uint32_t sh = 0; sh < nsh; sh++) {
+                struct ssd *ssd = ns->nr_ssd_shards > 1 ? ns->ssd_shards[sh]
+                                                        : ns->ssd;
+                uint64_t lat;
+
+                if (!ssd || (!ssd->sp.buffer_size && !ssd->sp.prog_oneshot)) {
+                    continue;
+                }
+                lat = ssd_buffer_destage(ssd, 0, now);
+                if (unlikely(ssd->sp.prog_oneshot)) {
+                    lat = MAX(lat, ssd_oneshot_seal_all(ssd, now));
+                }
+                /* no command waits for these programs; a later Flush does */
+                ssd->buffer_bg_fence = MAX(ssd->buffer_bg_fence, now + lat);
+                if (ssd->write_buffer_cnt && !status) {
+                    status = NVME_CAP_EXCEEDED | NVME_DNR;
+                }
             }
         }
     }
