@@ -147,31 +147,13 @@ bool nand_media_needs_memory(const NandMediaConfig *cfg)
  */
 static int media_init(NandMedia *m, const NandMediaConfig *cfg, bool strict)
 {
+    memset(m, 0, sizeof(*m));
     if (cfg->shared_bus &&
         (cfg->shared_bus->cfg.nchs < cfg->nchs ||
          cfg->shared_bus->cfg.policy.ca_separate != cfg->policy.ca_separate)) {
-        memset(m, 0, sizeof(*m));
         return -EINVAL;
     }
     m->cfg = *cfg;
-    m->bus_res = NULL;
-    m->ca_res = NULL;
-    m->susp = NULL;
-    m->throttle_pct = NULL;
-    m->lun_pct = NULL;
-    m->die_stat = NULL;
-    m->owner = NULL;
-    m->plane_pgtype = NULL;
-    m->impr_staggers = 0;
-    m->seal_waits = 0;
-    m->susp_rej_raw = 0;
-    m->susp_rej_floor = 0;
-    m->susp_rej_gap = 0;
-    m->susp_rej_max = 0;
-    m->susp_rej_shift = 0;
-    m->susp_rej_policy = 0;
-    m->prio_rej_policy = 0;
-    m->prio_rej_bypass = 0;
     if (cfg->shared_bus) {
         m->bus_res = cfg->shared_bus->bus_res;
         m->ca_res = cfg->shared_bus->ca_res;
