@@ -830,7 +830,8 @@ static void cxl_hbf_charge_flash_tile(FemuCxlMedia *s, FemuCxlOp *op,
 
         /* Account real FTL WAF/GC writes when FTL is active. */
         if (s->ftl && s->ns.ssd) {
-            uint64_t nand_pgs = ssd_nand_write_pages(s->ns.ssd);
+            uint64_t nand_pgs = MAX(s->media_writes,
+                                    qatomic_read(&s->posted_writes));
             uint64_t pgs_per_tile = MAX(1ULL, tile_bytes / 4096ULL);
 
             eff_writes = MAX(wtiles, nand_pgs / pgs_per_tile);
@@ -857,12 +858,15 @@ static bool cxl_hbf_charge(FemuCxlMedia *s, FemuCxlOp *op, uint64_t lpn,
         FemuCxlHbmLine *base = &s->hbf_hbm_lines[(size_t)set * s->hbf_hbm_ways];
         FemuCxlHbmLine *victim = &base[0];
         uint64_t seq = ++s->hbf_hbm_clock;
+        bool hit = false;
 
         for (uint32_t w = 0; w < s->hbf_hbm_ways; w++) {
             if (base[w].valid && base[w].tag == tile) {
                 base[w].lru_seq = seq;
+                hit = true;
                 if (write) {
-                    base[w].dirty = true;
+                    /* Write-through below updates flash; keep clean in HBM. */
+                    base[w].dirty = false;
                     break;
                 }
                 qatomic_set(&s->hbf_hbm_hits, s->hbf_hbm_hits + 1);
@@ -871,20 +875,18 @@ static bool cxl_hbf_charge(FemuCxlMedia *s, FemuCxlOp *op, uint64_t lpn,
             }
             if (!base[w].valid) {
                 victim = &base[w];
-                break;
-            }
-            if (base[w].lru_seq < victim->lru_seq) {
+            } else if (victim->valid && base[w].lru_seq < victim->lru_seq) {
                 victim = &base[w];
             }
         }
-        if (!(victim->valid && victim->tag == tile)) {
+        if (!hit) {
             if (victim->valid && victim->dirty) {
                 /* Write back dirty evicted HBM tile to 3D HBF flash array. */
                 cxl_hbf_charge_flash_tile(s, op, victim->tag, true);
             }
             victim->tag = tile;
             victim->valid = true;
-            victim->dirty = write;
+            victim->dirty = false;
             victim->lru_seq = seq;
         }
     }
@@ -1193,22 +1195,29 @@ static void *cxl_fabric_snoop_worker(void *opaque)
 
             bql_lock();
             WITH_FEMU_CXL_LOCK() {
-                if (s->started && !s->closing) {
-                    FemuCxlEntry *ent = femu_cxl_cache_find(&s->cache, lpn);
+                while (s->started && !s->closing) {
+                    FemuCxlEntry *ent = g_hash_table_lookup(s->cache.entries,
+                                                            &lpn);
 
+                    if ((s->pages && g_hash_table_contains(s->pages, &lpn)) ||
+                        (ent && ent->writeback)) {
+                        femu_cxl_wait(&s->idle);
+                        continue;
+                    }
                     if (ent) {
-                        femu_cxl_cache_remove(&s->cache, ent, NULL, NULL);
                         femu_cxl_der_remove(&s->direct, lpn);
+                        femu_cxl_cache_remove(&s->cache, ent, NULL, NULL);
                         s->cache_entries = g_hash_table_size(s->cache.entries);
                     }
                     if (s->fabric_mem && s->backend.logical_space &&
-                        (lpn + 1ULL) * 4096ULL <= s->fabric_mem_size &&
-                        (lpn + 1ULL) * 4096ULL <= (uint64_t)s->backend.size) {
+                        lpn < s->fabric_mem_size / 4096ULL &&
+                        lpn < (uint64_t)s->backend.size / 4096ULL) {
                         memcpy((uint8_t *)s->backend.logical_space +
                                lpn * 4096ULL,
                                (uint8_t *)s->fabric_mem + lpn * 4096ULL, 4096);
                     }
                     qatomic_inc(&s->hdm_db_bi_acked);
+                    break;
                 }
             }
             bql_unlock();
@@ -1230,7 +1239,7 @@ bool femu_cxl_fabric_connect(FemuCxlMedia *s, Error **errp)
 {
 #ifndef _WIN32
     struct sockaddr_un addr;
-    FemuCxlFabricMsg req, rep;
+    FemuCxlFabricMsg req, rep = { 0 };
     int fd = -1, sfd = -1, mfd = -1;
     uint64_t pool_mb;
 
@@ -1357,18 +1366,26 @@ void femu_cxl_fabric_disconnect(FemuCxlMedia *s)
     }
     s->fabric_connected = false;
     if (s->fabric_snoop_started) {
-        bool had_bql = bql_locked();
-
         qatomic_set(&s->fabric_stopping, true);
         if (s->fabric_snoop_fd >= 0) {
             shutdown(s->fabric_snoop_fd, SHUT_RDWR);
         }
-        if (had_bql) {
-            bql_unlock();
-        }
-        qemu_thread_join(&s->fabric_snoop_thread);
-        if (had_bql) {
-            bql_lock();
+        if (femu_cxl_locked()) {
+            FemuCxlHeld held;
+
+            femu_cxl_drop(&held);
+            qemu_thread_join(&s->fabric_snoop_thread);
+            femu_cxl_retake(&held);
+        } else {
+            bool had_bql = bql_locked();
+
+            if (had_bql) {
+                bql_unlock();
+            }
+            qemu_thread_join(&s->fabric_snoop_thread);
+            if (had_bql) {
+                bql_lock();
+            }
         }
         s->fabric_snoop_started = false;
     }
@@ -1401,8 +1418,8 @@ void femu_cxl_fabric_disconnect(FemuCxlMedia *s)
 static void cxl_fabric_snoop_page(FemuCxlMedia *s, FemuCxlOp *op, uint64_t lpn,
                                   bool dirty)
 {
-    if (s->fabric_connected && (lpn + 1ULL) * 4096ULL <= s->fabric_mem_size) {
-        FemuCxlFabricMsg req, rep;
+    if (s->fabric_connected && lpn < s->fabric_mem_size / 4096ULL) {
+        FemuCxlFabricMsg req, rep = { 0 };
         FemuCxlHeld held;
         bool ok;
 
@@ -1458,8 +1475,8 @@ bool femu_cxl_evict(void *opaque, FemuCxlEntry *e)
     }
     if (unlikely(s->hdm_db_enabled || s->fabric_connected)) {
         if (e->dirty && s->fabric_mem && s->backend.logical_space &&
-            (e->lpn + 1ULL) * 4096ULL <= s->fabric_mem_size &&
-            (e->lpn + 1ULL) * 4096ULL <= (uint64_t)s->backend.size) {
+            e->lpn < s->fabric_mem_size / 4096ULL &&
+            e->lpn < (uint64_t)s->backend.size / 4096ULL) {
             memcpy((uint8_t *)s->fabric_mem + e->lpn * 4096ULL,
                    (uint8_t *)s->backend.logical_space + e->lpn * 4096ULL,
                    4096);
@@ -2083,8 +2100,17 @@ MemTxResult femu_cxl_access_nowait(FemuCxlMedia *s, uint64_t dpa,
     s->dma_run_end = dpa + size;
     if (write) {
         memcpy((uint8_t *)s->backend.logical_space + dpa, data, size);
+        if (unlikely(s->fabric_mem) && dpa <= s->fabric_mem_size &&
+            size <= s->fabric_mem_size - dpa) {
+            memcpy((uint8_t *)s->fabric_mem + dpa, data, size);
+        }
         femu_cxl_nvme_mark(s, dpa, size);
     } else {
+        if (unlikely(s->fabric_mem) && dpa <= s->fabric_mem_size &&
+            size <= s->fabric_mem_size - dpa) {
+            memcpy((uint8_t *)s->backend.logical_space + dpa,
+                   (uint8_t *)s->fabric_mem + dpa, size);
+        }
         memcpy(data, (uint8_t *)s->backend.logical_space + dpa, size);
     }
     return MEMTX_OK;
@@ -3072,6 +3098,37 @@ void femu_cxl_start(FemuCxlMedia *s, void *payload, uint64_t size,
     s->stopping = false;
     qemu_thread_create(&s->worker, "femu-cxl-ftl", cxl_worker, s,
                        QEMU_THREAD_JOINABLE);
+}
+
+void femu_cxl_hbf_reset(FemuCxlMedia *s)
+{
+    uint32_t stacks;
+    uint32_t dies;
+    uint32_t planes;
+
+    if (!s->hbf) {
+        return;
+    }
+    stacks = s->hbf_stacks ? s->hbf_stacks : 8;
+    dies = s->hbf_dies_per_stack ? s->hbf_dies_per_stack : 8;
+    planes = s->hbf_planes_per_die ? s->hbf_planes_per_die : 4;
+    if (s->hbf_stack_ready) {
+        memset(s->hbf_stack_ready, 0, (size_t)stacks * sizeof(uint64_t));
+    }
+    if (s->hbf_die_ready) {
+        memset(s->hbf_die_ready, 0,
+               (size_t)stacks * dies * sizeof(uint64_t));
+    }
+    if (s->hbf_plane_ready) {
+        memset(s->hbf_plane_ready, 0,
+               (size_t)stacks * dies * planes * sizeof(uint64_t));
+    }
+    if (s->hbf_hbm_lines && s->hbf_hbm_sets && s->hbf_hbm_ways) {
+        memset(s->hbf_hbm_lines, 0,
+               (size_t)s->hbf_hbm_sets * s->hbf_hbm_ways *
+               sizeof(*s->hbf_hbm_lines));
+    }
+    s->hbf_hbm_clock = 0;
 }
 
 void femu_cxl_stop(FemuCxlMedia *s)

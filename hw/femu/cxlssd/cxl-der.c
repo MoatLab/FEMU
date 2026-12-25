@@ -102,14 +102,14 @@ static void *femu_cxl_uffd_worker(void *opaque)
 
             if (fault_addr >= base && fault_addr < base + der->uffd_size) {
                 uint32_t slot = (uint32_t)((fault_addr - base) >> 12);
-                uint64_t lpn = qatomic_read(&der->uffd_slot_lpn[slot]);
+                uint64_t lpn = qatomic_load_acquire(&der->uffd_slot_lpn[slot]);
                 uint8_t *back = der->dev->media.backend.logical_space;
                 uint64_t bsz = (uint64_t)der->dev->media.backend.size;
                 uint8_t zero_pg[4096];
                 const void *src = zero_pg;
                 struct uffdio_copy cp;
 
-                if (back && (lpn + 1ULL) * 4096ULL <= bsz) {
+                if (back && lpn < bsz / 4096ULL) {
                     src = back + lpn * 4096ULL;
                 } else {
                     memset(zero_pg, 0, sizeof(zero_pg));
@@ -122,6 +122,20 @@ static void *femu_cxl_uffd_worker(void *opaque)
                 qatomic_inc(&der->uffd_faults);
                 if (ioctl(der->uffd_fd, UFFDIO_COPY, &cp) == 0) {
                     qatomic_inc(&der->uffd_copies);
+                } else {
+                    struct uffdio_zeropage zp = {
+                        .range = { .start = fault_addr, .len = 4096 },
+                        .mode = 0,
+                    };
+
+                    if (ioctl(der->uffd_fd, UFFDIO_ZEROPAGE, &zp) != 0) {
+                        struct uffdio_range wake = {
+                            .start = fault_addr,
+                            .len = 4096,
+                        };
+
+                        (void)ioctl(der->uffd_fd, UFFDIO_WAKE, &wake);
+                    }
                 }
             }
         }
@@ -441,7 +455,7 @@ bool femu_cxl_der_map(FemuCxlDer *der, uint64_t hpa, uint64_t dpa,
              * read the unmapped slot to trigger a real kernel UFFD missing
              * page fault serviced via UFFDIO_COPY.
              */
-            qatomic_set(&der->uffd_slot_lpn[slot_idx], lpn);
+            qatomic_store_release(&der->uffd_slot_lpn[slot_idx], lpn);
             (void)madvise((void *)slot, 4096, MADV_DONTNEED);
             (void)*slot;
         }
@@ -3436,7 +3450,8 @@ void cxl_dump_spt(FemuCxlDer *der, FILE *file, uint64_t limit)
     int n;
 
     n = fprintf(file, "mode=%s ratio=%" PRIu64 " mapped=%" PRIu64 "\n",
-                der->cylon ? "cylon" : "memslot", der->ratio, der->mapped);
+                der->cylon ? "cylon" : (der->uffd ? "uffd" : "memslot"),
+                der->ratio, der->mapped);
     bytes = MAX(n, 0);
     g_hash_table_iter_init(&it, der->maps);
     while (g_hash_table_iter_next(&it, NULL, &value)) {
@@ -3453,7 +3468,11 @@ void cxl_dump_spt(FemuCxlDer *der, FILE *file, uint64_t limit)
                         page->lpn, qatomic_read(page->sptep));
         } else
 #endif
-        {
+        if (der->uffd) {
+            uint64_t *lpn = value;
+
+            n = fprintf(file, "lpn=%" PRIu64 " uffd=1\n", *lpn);
+        } else {
             FemuCxlMap *map = value;
 
             n = fprintf(file, "lpn=%" PRIu64 " pages=%" PRIu64 "\n",

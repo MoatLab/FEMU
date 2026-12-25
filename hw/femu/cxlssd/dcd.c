@@ -184,8 +184,9 @@ bool femu_cxl_dcd_offer(FemuCxlMedia *s, uint64_t start_dpa, uint64_t len)
 }
 
 /*
- * Coherently drain in-flight accesses, purge DRAM cache lines, chunk-TRIM
+ * Coherently purge DRAM cache lines, revoke direct mappings, chunk-TRIM
  * the underlying FTL, and zero DPA memory for [start_dpa, start_dpa + len).
+ * Caller holds cxl_lock and the exclusive media guard (femu_cxl_enter()).
  */
 static void dcd_purge_range_coherent(FemuCxlMedia *s, uint64_t start_dpa,
                                      uint64_t len)
@@ -193,31 +194,13 @@ static void dcd_purge_range_coherent(FemuCxlMedia *s, uint64_t start_dpa,
     uint64_t first_lpn = start_dpa / 4096;
     uint64_t n_lpns = len / 4096;
     uint64_t lpn;
-    bool prev_busy = s->busy;
 
-    /* Block new accesses while draining in-flight ones without holding BQL. */
-    s->busy = true;
-    while (s->accesses > 0) {
-        bool had_bql = bql_locked();
-
-        femu_cxl_unlock();
-        if (had_bql) {
-            bql_unlock();
-        }
-        g_usleep(10);
-        if (had_bql) {
-            bql_lock();
-        }
-        femu_cxl_lock();
-    }
-
-    qemu_mutex_lock(&s->lock);
-
-    /* Drop every cached page belonging to the released DPA extent. */
+    /* Drop every cached page and direct mapping in the released DPA extent. */
     if (s->cache.entries) {
         for (lpn = first_lpn; lpn < first_lpn + n_lpns; lpn++) {
             FemuCxlEntry *ce = g_hash_table_lookup(s->cache.entries, &lpn);
 
+            femu_cxl_der_remove(&s->direct, lpn);
             if (ce && !ce->writeback) {
                 femu_cxl_cache_remove(&s->cache, ce, NULL, NULL);
                 s->dcd.cache_invalidations++;
@@ -225,6 +208,8 @@ static void dcd_purge_range_coherent(FemuCxlMedia *s, uint64_t start_dpa,
         }
         s->cache_entries = g_hash_table_size(s->cache.entries);
     }
+
+    qemu_mutex_lock(&s->lock);
 
     /* Chunk FTL TRIM so nlb never wraps uint32_t even at >= 2 TiB. */
     if (s->ftl && s->ns.ssd) {
@@ -259,7 +244,6 @@ static void dcd_purge_range_coherent(FemuCxlMedia *s, uint64_t start_dpa,
     }
 
     qemu_mutex_unlock(&s->lock);
-    s->busy = prev_busy;
 }
 
 /* CXL r3.1 Section 8.2.9.9.9.1: Get Dynamic Capacity Configuration (4800h) */
@@ -274,13 +258,14 @@ static CXLRetCode femu_dcd_get_cfg(const struct cxl_cmd *cmd,
     FemuDcdGetCfgHdr *hdr = (FemuDcdGetCfgHdr *)payload_out;
     FemuDcdRegionCfg *regs;
     FemuDcdGetCfgTail *tail;
-    uint32_t start = in->start_region_id;
+    uint32_t start;
     uint32_t cnt, active = 0, i;
     size_t total_len;
 
     if (len_in < sizeof(*in)) {
         return CXL_MBOX_INVALID_PAYLOAD_LENGTH;
     }
+    start = in->start_region_id;
     if (start >= dcd->num_regions) {
         return CXL_MBOX_INVALID_INPUT;
     }
@@ -497,60 +482,66 @@ static CXLRetCode femu_dcd_release(const struct cxl_cmd *cmd,
         return CXL_MBOX_INVALID_EXTENT_LIST;
     }
 
-    /* Commit releases (supporting exact, prefix, suffix, and middle splits). */
-    for (i = 0; i < cnt; i++) {
-        uint64_t r0 = le64_to_cpu(exts[i].start_dpa);
-        uint64_t rlen = le64_to_cpu(exts[i].len);
-        uint64_t r1 = r0 + rlen;
-        FemuCxlDcdExtent *e = NULL;
+    {
+        FEMU_CXL_LOCK_GUARD();
 
-        for (j = 0; j < FEMU_CXL_DCD_MAX_EXTENTS; j++) {
-            FemuCxlDcdExtent *cand = &dcd->extents[j];
+        femu_cxl_enter(s);
+        /* Commit releases (supporting exact, prefix, suffix, middle splits). */
+        for (i = 0; i < cnt; i++) {
+            uint64_t r0 = le64_to_cpu(exts[i].start_dpa);
+            uint64_t rlen = le64_to_cpu(exts[i].len);
+            uint64_t r1 = r0 + rlen;
+            FemuCxlDcdExtent *e = NULL;
 
-            if (cand->state == FEMU_CXL_DCD_ACTIVE &&
-                r0 >= cand->start_dpa &&
-                r0 - cand->start_dpa <= cand->len &&
-                rlen <= cand->len - (r0 - cand->start_dpa)) {
-                e = cand;
-                break;
+            for (j = 0; j < FEMU_CXL_DCD_MAX_EXTENTS; j++) {
+                FemuCxlDcdExtent *cand = &dcd->extents[j];
+
+                if (cand->state == FEMU_CXL_DCD_ACTIVE &&
+                    r0 >= cand->start_dpa &&
+                    r0 - cand->start_dpa <= cand->len &&
+                    rlen <= cand->len - (r0 - cand->start_dpa)) {
+                    e = cand;
+                    break;
+                }
             }
-        }
-        g_assert(e != NULL);
+            g_assert(e != NULL);
 
-        if (r0 == e->start_dpa && rlen == e->len) {
-            e->state = FEMU_CXL_DCD_REVOKING;
-            e->state = FEMU_CXL_DCD_DRAINING;
-            dcd_purge_range_coherent(s, r0, rlen);
-            e->generation++;
-            e->state = FEMU_CXL_DCD_RELEASED;
-        } else if (r0 == e->start_dpa) {
-            /* Prefix release: shrink active extent from the front. */
-            e->start_dpa = r1;
-            e->len -= rlen;
-            e->generation++;
-            dcd_purge_range_coherent(s, r0, rlen);
-        } else if (r1 == e->start_dpa + e->len) {
-            /* Suffix release: shrink active extent from the tail. */
-            e->len -= rlen;
-            e->generation++;
-            dcd_purge_range_coherent(s, r0, rlen);
-        } else {
-            /* Middle split: keep [e->start_dpa, r0) and add [r1, e_end). */
-            uint64_t e_end = e->start_dpa + e->len;
-            FemuCxlDcdExtent *right = dcd_alloc_slot(dcd);
+            if (r0 == e->start_dpa && rlen == e->len) {
+                e->state = FEMU_CXL_DCD_REVOKING;
+                e->state = FEMU_CXL_DCD_DRAINING;
+                dcd_purge_range_coherent(s, r0, rlen);
+                e->generation++;
+                e->state = FEMU_CXL_DCD_RELEASED;
+            } else if (r0 == e->start_dpa) {
+                /* Prefix release: shrink active extent from the front. */
+                e->start_dpa = r1;
+                e->len -= rlen;
+                e->generation++;
+                dcd_purge_range_coherent(s, r0, rlen);
+            } else if (r1 == e->start_dpa + e->len) {
+                /* Suffix release: shrink active extent from the tail. */
+                e->len -= rlen;
+                e->generation++;
+                dcd_purge_range_coherent(s, r0, rlen);
+            } else {
+                /* Middle split: keep [e->start_dpa, r0) and add [r1, e_end). */
+                uint64_t e_end = e->start_dpa + e->len;
+                FemuCxlDcdExtent *right = dcd_alloc_slot(dcd);
 
-            g_assert(right != NULL);
-            e->len = r0 - e->start_dpa;
-            e->generation++;
-            right->start_dpa = r1;
-            right->len = e_end - r1;
-            right->region_id = e->region_id;
-            right->generation = e->generation;
-            right->state = FEMU_CXL_DCD_ACTIVE;
-            dcd_purge_range_coherent(s, r0, rlen);
+                g_assert(right != NULL);
+                e->len = r0 - e->start_dpa;
+                e->generation++;
+                right->start_dpa = r1;
+                right->len = e_end - r1;
+                right->region_id = e->region_id;
+                right->generation = e->generation;
+                right->state = FEMU_CXL_DCD_ACTIVE;
+                dcd_purge_range_coherent(s, r0, rlen);
+            }
+            dcd->releases++;
+            dcd->extent_list_gen++;
         }
-        dcd->releases++;
-        dcd->extent_list_gen++;
+        femu_cxl_leave(s);
     }
     *len_out = 0;
     return CXL_MBOX_SUCCESS;
@@ -583,12 +574,16 @@ void femu_cxl_dcd_reset(FemuCxlMedia *s)
     uint64_t rsize = s->dcd.region_size;
     uint64_t bsize = s->dcd.block_size;
 
-    for (uint32_t i = 0; i < FEMU_CXL_DCD_MAX_EXTENTS; i++) {
-        FemuCxlDcdExtent *e = &s->dcd.extents[i];
+    if (s->started) {
+        femu_cxl_enter(s);
+        for (uint32_t i = 0; i < FEMU_CXL_DCD_MAX_EXTENTS; i++) {
+            FemuCxlDcdExtent *e = &s->dcd.extents[i];
 
-        if (e->state == FEMU_CXL_DCD_ACTIVE) {
-            dcd_purge_range_coherent(s, e->start_dpa, e->len);
+            if (e->state == FEMU_CXL_DCD_ACTIVE) {
+                dcd_purge_range_coherent(s, e->start_dpa, e->len);
+            }
         }
+        femu_cxl_leave(s);
     }
     memset(&s->dcd, 0, sizeof(s->dcd));
     s->dcd.num_regions = regions;

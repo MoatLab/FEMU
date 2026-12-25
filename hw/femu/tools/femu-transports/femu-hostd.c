@@ -41,20 +41,21 @@
 #endif
 #include "femu-model.h"
 
-/* Standard vfio-user v0.0 wire protocol constants */
+/* Standard vfio-user v0.0 wire protocol constants (hw/vfio-user/protocol.h) */
 #define VFIO_USER_VERSION            1
 #define VFIO_USER_DMA_MAP            2
 #define VFIO_USER_DMA_UNMAP          3
 #define VFIO_USER_DEVICE_GET_INFO    4
 #define VFIO_USER_DEVICE_GET_REGINFO 5
-#define VFIO_USER_DEVICE_GET_IRQINFO 6
-#define VFIO_USER_DEVICE_SET_IRQS    7
-#define VFIO_USER_REGION_READ        8
-#define VFIO_USER_REGION_WRITE       9
-#define VFIO_USER_DEVICE_RESET       11
+#define VFIO_USER_DEVICE_GET_IRQINFO 7
+#define VFIO_USER_DEVICE_SET_IRQS    8
+#define VFIO_USER_REGION_READ        9
+#define VFIO_USER_REGION_WRITE       10
+#define VFIO_USER_DEVICE_RESET       13
 
 #define VFIO_USER_F_TYPE_COMMAND     0U
 #define VFIO_USER_F_TYPE_REPLY       1U
+#define VFIO_USER_F_NO_REPLY         (1U << 4)
 #define VFIO_USER_F_ERROR            (1U << 5)
 
 #define VFIO_REGION_BAR0             0U
@@ -76,17 +77,18 @@ typedef struct VfuVersion {
 } __attribute__((packed)) VfuVersion;
 
 typedef struct VfuDmaMap {
-    uint64_t addr;
-    uint64_t size;
-    uint64_t offset;
-    uint32_t prot;
+    uint32_t argsz;
     uint32_t flags;
+    uint64_t offset;
+    uint64_t iova;
+    uint64_t size;
 } __attribute__((packed)) VfuDmaMap;
 
 typedef struct VfuDmaUnmap {
-    uint64_t addr;
-    uint64_t size;
+    uint32_t argsz;
     uint32_t flags;
+    uint64_t iova;
+    uint64_t size;
 } __attribute__((packed)) VfuDmaUnmap;
 
 typedef struct VfuDevInfo {
@@ -418,12 +420,16 @@ static bool host_prp_rw(HostServer *s, uint64_t prp1, uint64_t prp2,
     }
     /* PRP2 points to a PRP list of 64-bit page addresses. */
     {
-        uint64_t list_gpa = prp2;
-        uint32_t idx = 0;
+        uint64_t list_base = prp2 & ~(uint64_t)(pgsz - 1U);
+        uint32_t idx = (uint32_t)((prp2 & (pgsz - 1U)) / 8U);
+        uint32_t hops = 0;
 
+        if ((prp2 & 7U) != 0) {
+            return false;
+        }
         while (done < len) {
             uint64_t *entp = (uint64_t *)host_gpa_to_hva(
-                s, list_gpa + (uint64_t)idx * 8ULL, 8ULL);
+                s, list_base + (uint64_t)idx * 8ULL, 8ULL);
             uint64_t pg_gpa;
             uint32_t chunk;
             uint8_t *p;
@@ -433,8 +439,11 @@ static bool host_prp_rw(HostServer *s, uint64_t prp1, uint64_t prp2,
             }
             pg_gpa = *entp;
             if (idx == (pgsz / 8U) - 1U && len - done > pgsz) {
-                list_gpa = pg_gpa;
-                idx = 0;
+                if ((pg_gpa & 7U) != 0 || ++hops > 64U) {
+                    return false;
+                }
+                list_base = pg_gpa & ~(uint64_t)(pgsz - 1U);
+                idx = (uint32_t)((pg_gpa & (pgsz - 1U)) / 8U);
                 continue;
             }
             chunk = len - done;
@@ -497,37 +506,37 @@ static void host_process_admin_sq(HostServer *s, uint16_t new_tail)
 
         s->asq.head = (uint16_t)((s->asq.head + 1U) % s->asq.size);
         if (cmd.opcode == 0x06) { /* Identify */
-            uint8_t *dst = host_gpa_to_hva(s, cmd.prp1, 4096);
+            uint8_t idbuf[4096];
+            uint8_t cns = (uint8_t)(cmd.cdw10 & 0xffU);
 
-            if (!dst) {
-                status = 0x0002;
+            memset(idbuf, 0, sizeof(idbuf));
+            if (cns == 1U) {
+                idbuf[0] = 0x36;
+                idbuf[1] = 0x1b;
+                memcpy(idbuf + 4, "FEMUHOSTD001", 12);
+                memcpy(idbuf + 24, "FEMU-HOSTD-VFIO-USER", 20);
+                idbuf[77] = 5;     /* MDTS = 128 KiB */
+                idbuf[512] = 0x66; /* SQES */
+                idbuf[513] = 0x44; /* CQES */
+                idbuf[516] = 1;    /* NN = 1 */
+            } else if (cns == 0U) {
+                uint64_t nsze = (s->cfg.devsz_mb << 20) / s->cfg.lba_bytes;
+
+                memcpy(idbuf, &nsze, sizeof(nsze));
+                memcpy(idbuf + 8, &nsze, sizeof(nsze));
+                memcpy(idbuf + 16, &nsze, sizeof(nsze));
+                idbuf[128 + 2] = 9; /* 512 B LBA */
+            } else if (cns == 2U) {
+                uint32_t one = 1;
+
+                memcpy(idbuf, &one, sizeof(one));
             } else {
-                uint8_t cns = (uint8_t)(cmd.cdw10 & 0xffU);
-
-                memset(dst, 0, 4096);
-                if (cns == 1U) {
-                    dst[0] = 0x36;
-                    dst[1] = 0x1b;
-                    memcpy(dst + 4, "FEMUHOSTD001", 12);
-                    memcpy(dst + 24, "FEMU-HOSTD-VFIO-USER", 20);
-                    dst[77] = 5;     /* MDTS = 128 KiB */
-                    dst[512] = 0x66; /* SQES */
-                    dst[513] = 0x44; /* CQES */
-                    dst[516] = 1;    /* NN = 1 */
-                } else if (cns == 0U) {
-                    uint64_t nsze = (s->cfg.devsz_mb << 20) / s->cfg.lba_bytes;
-
-                    memcpy(dst, &nsze, sizeof(nsze));
-                    memcpy(dst + 8, &nsze, sizeof(nsze));
-                    memcpy(dst + 16, &nsze, sizeof(nsze));
-                    dst[128 + 2] = 9; /* 512 B LBA */
-                } else if (cns == 2U) {
-                    uint32_t one = 1;
-
-                    memcpy(dst, &one, sizeof(one));
-                } else {
-                    status = 0x0002;
-                }
+                status = 0x0002;
+            }
+            if (status == 0 &&
+                !host_prp_rw(s, cmd.prp1, cmd.prp2, idbuf, sizeof(idbuf),
+                             false)) {
+                status = 0x0002;
             }
         } else if (cmd.opcode == 0x05) { /* Create I/O CQ */
             uint16_t qid = (uint16_t)(cmd.cdw10 & 0xffffU);
@@ -818,7 +827,7 @@ static void host_serve_vfu_conn(HostServer *s, int conn_fd)
         if (hdr.cmd == VFIO_USER_VERSION) {
             static const char caps[] =
                 "{\"capabilities\":{\"max_msg_fds\":8,"
-                "\"max_data_xfer_size\":1048576}}";
+                "\"max_data_xfer_size\":4096}}";
             VfuVersion v = { .major = 0, .minor = 0 };
 
             memcpy(outbuf, &v, sizeof(v));
@@ -882,7 +891,7 @@ static void host_serve_vfu_conn(HostServer *s, int conn_fd)
                     close(got_fd);
                 } else {
                     s->dma[s->ndma++] = (HostDmaRegion) {
-                        .gpa = dm.addr,
+                        .gpa = dm.iova,
                         .size = dm.size,
                         .hva = (uint8_t *)p,
                         .fd = got_fd,
@@ -897,7 +906,7 @@ static void host_serve_vfu_conn(HostServer *s, int conn_fd)
 
             memcpy(&du, inbuf, sizeof(du));
             for (size_t i = 0; i < s->ndma; i++) {
-                if (s->dma[i].gpa == du.addr && s->dma[i].size == du.size) {
+                if (s->dma[i].gpa == du.iova && s->dma[i].size == du.size) {
                     munmap(s->dma[i].hva, (size_t)s->dma[i].size);
                     close(s->dma[i].fd);
                     s->dma[i] = s->dma[s->ndma - 1];
@@ -950,8 +959,10 @@ static void host_serve_vfu_conn(HostServer *s, int conn_fd)
             const uint8_t *wdata = inbuf + sizeof(ra);
 
             memcpy(&ra, inbuf, sizeof(ra));
-            if (ra.region == VFIO_REGION_BAR0 &&
-                ra.count <= plen - sizeof(ra)) {
+            if (ra.count > plen - sizeof(ra)) {
+                rep.flags |= VFIO_USER_F_ERROR;
+                rep.error_no = EINVAL;
+            } else if (ra.region == VFIO_REGION_BAR0) {
                 if (ra.offset == 0x14 && ra.count == 4) {
                     memcpy(&s->cc, wdata, 4);
                     if (s->cc & 1U) {
@@ -987,8 +998,10 @@ static void host_serve_vfu_conn(HostServer *s, int conn_fd)
                     host_process_io_sq(s, sqid, (uint16_t)db);
                 }
             }
-            memcpy(outbuf, &ra, sizeof(ra));
-            rlen = sizeof(ra);
+            if (!(rep.flags & VFIO_USER_F_ERROR)) {
+                memcpy(outbuf, &ra, sizeof(ra));
+                rlen = sizeof(ra);
+            }
         } else {
             rep.flags |= VFIO_USER_F_ERROR;
             rep.error_no = ENOTSUP;
@@ -996,6 +1009,9 @@ static void host_serve_vfu_conn(HostServer *s, int conn_fd)
         if (got_fd >= 0) {
             close(got_fd);
             got_fd = -1;
+        }
+        if (hdr.flags & VFIO_USER_F_NO_REPLY) {
+            continue;
         }
         rep.msg_size = (uint32_t)(sizeof(rep) + rlen);
         if (!send_vfu_msg(conn_fd, &rep, rlen ? outbuf : NULL, rlen, -1)) {
@@ -1069,6 +1085,8 @@ typedef struct MiniUring {
     struct io_uring_cqe *cqes;
 } MiniUring;
 
+static void mini_uring_destroy(MiniUring *u);
+
 static int mini_uring_init(MiniUring *u, uint32_t entries, uint32_t flags)
 {
     struct io_uring_params p;
@@ -1096,7 +1114,10 @@ static int mini_uring_init(MiniUring *u, uint32_t entries, uint32_t flags)
                    MAP_SHARED | MAP_POPULATE, u->ring_fd, IORING_OFF_SQES);
     if (u->sq_ring == MAP_FAILED || u->cq_ring == MAP_FAILED ||
         u->sqes == MAP_FAILED) {
-        return -errno;
+        int err = -errno;
+
+        mini_uring_destroy(u);
+        return err;
     }
     u->sq_head = (uint32_t *)(u->sq_ring + p.sq_off.head);
     u->sq_tail = (uint32_t *)(u->sq_ring + p.sq_off.tail);
@@ -1169,7 +1190,12 @@ static int ublk_ctrl_rpc(MiniUring *ctrl_ring, int ctrl_fd, uint32_t cmd_op,
     memcpy(sqe + 48, ccmd, sizeof(*ccmd));
     mini_uring_advance_sq(ctrl_ring, 1);
 
-    if (mini_uring_enter(ctrl_ring, 1, 1) < 0) {
+    int ent;
+
+    do {
+        ent = mini_uring_enter(ctrl_ring, 1, 1);
+    } while (ent < 0 && errno == EINTR);
+    if (ent < 0) {
         return -errno;
     }
     head = atomic_load_explicit((_Atomic uint32_t *)ctrl_ring->cq_head,
@@ -1436,6 +1462,18 @@ static int run_ublk_server(uint64_t size_mb)
         }
     }
 
+    /* Tear down io_ring + cdev before joining START_DEV so SIGINT never hangs. */
+    mini_uring_destroy(&io_ring);
+    memset(&io_ring, 0, sizeof(io_ring));
+    io_ring.ring_fd = -1;
+    if (iods) {
+        munmap(iods, iods_sz);
+        iods = NULL;
+    }
+    if (cdev_fd >= 0) {
+        close(cdev_fd);
+        cdev_fd = -1;
+    }
     pthread_join(sth, NULL);
     memset(&cc, 0, sizeof(cc));
     cc.dev_id = info.dev_id;
@@ -1577,8 +1615,13 @@ static int run_self_test(void)
     gram = mmap(NULL, 1024 * 1024, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
     assert(gram != MAP_FAILED);
     {
-        VfuDmaMap dm = { .addr = 0x100000ULL, .size = 1024 * 1024,
-                         .offset = 0, .prot = 3 };
+        VfuDmaMap dm = {
+            .argsz = sizeof(dm),
+            .flags = 3,
+            .offset = 0,
+            .iova = 0x100000ULL,
+            .size = 1024 * 1024,
+        };
 
         vfu_client_rpc(sv[1], mid++, VFIO_USER_DMA_MAP, &dm, sizeof(dm), mfd,
                        rep, &rlen);
@@ -1702,7 +1745,12 @@ static int run_self_test(void)
         vfu_client_rpc(sv[1], mid++, VFIO_USER_DEVICE_RESET, NULL, 0, -1,
                        rep, &rlen);
         {
-            VfuDmaUnmap du = { .addr = 0x100000ULL, .size = 1024 * 1024 };
+            VfuDmaUnmap du = {
+                .argsz = sizeof(du),
+                .flags = 0,
+                .iova = 0x100000ULL,
+                .size = 1024 * 1024,
+            };
 
             vfu_client_rpc(sv[1], mid++, VFIO_USER_DMA_UNMAP, &du, sizeof(du),
                            -1, rep, &rlen);
@@ -1820,6 +1868,9 @@ int main(int argc, char **argv)
         sun.sun_family = AF_UNIX;
         if (strlen(sock_path) >= sizeof(sun.sun_path)) {
             fprintf(stderr, "femu-hostd: socket path too long\n");
+            if (lfd >= 0) {
+                close(lfd);
+            }
             ftl_engine_destroy(srv.eng);
             return 1;
         }
@@ -1827,6 +1878,9 @@ int main(int argc, char **argv)
         if (lfd < 0 || bind(lfd, (struct sockaddr *)&sun, sizeof(sun)) < 0 ||
             chmod(sock_path, 0600) < 0 || listen(lfd, 4) < 0) {
             perror("femu-hostd: socket");
+            if (lfd >= 0) {
+                close(lfd);
+            }
             ftl_engine_destroy(srv.eng);
             return 1;
         }

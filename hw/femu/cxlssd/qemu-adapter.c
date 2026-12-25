@@ -978,6 +978,7 @@ static void adapter_reset_hold(Object *obj, ResetType type)
     /* A reboot loses the library state behind pins and uncached ranges. */
     femu_cxl_cca_reset(&FEMU_CXL_SSD(dev)->media, CCA_RESET_ALL);
     femu_cxl_dcd_reset(&FEMU_CXL_SSD(dev)->media);
+    femu_cxl_hbf_reset(&FEMU_CXL_SSD(dev)->media);
     if (!dev->cci.initialized) {
         qemu_mutex_destroy(&dev->cci.bg.lock);
     } else {
@@ -2182,6 +2183,7 @@ static void cxl_realize(PCIDevice *dev, Error **errp)
         if (s->cca_enabled) {
             object_unparent(OBJECT(&s->cca.shm));
         }
+        femu_cxl_fabric_disconnect(s);
         return;
     }
     /*
@@ -2195,11 +2197,13 @@ static void cxl_realize(PCIDevice *dev, Error **errp)
         if (len > G_MAXUINT) {
             error_setg(errp, "ftl-precopy requires an FTL below 4 GiB");
             femu_cxl_free_ftl(s);
+            femu_cxl_fabric_disconnect(s);
             return;
         }
         if (!memory_region_init_ram(&FEMU_CXL_SSD(dev)->ftl_ram, OBJECT(dev),
                                     "femu-cxl-ftl", len, errp)) {
             femu_cxl_free_ftl(s);
+            femu_cxl_fabric_disconnect(s);
             return;
         }
         ftl_ram_reg = true;
@@ -2211,6 +2215,7 @@ static void cxl_realize(PCIDevice *dev, Error **errp)
                                     FEMU_CXL_LSA_SIZE, errp)) {
             cxl_unregister_failed_ram(dev, ftl_ram_reg, label_ram_reg);
             femu_cxl_free_ftl(s);
+            femu_cxl_fabric_disconnect(s);
             return;
         }
         label_ram_reg = true;
@@ -2223,6 +2228,7 @@ static void cxl_realize(PCIDevice *dev, Error **errp)
                                     size / 4096, errp)) {
             cxl_unregister_failed_ram(dev, ftl_ram_reg, label_ram_reg);
             femu_cxl_free_ftl(s);
+            femu_cxl_fabric_disconnect(s);
             return;
         }
         s->migration_map = map;
@@ -2237,6 +2243,7 @@ static void cxl_realize(PCIDevice *dev, Error **errp)
             if (s->cca_enabled) {
                 object_unparent(OBJECT(&s->cca.shm));
             }
+            femu_cxl_fabric_disconnect(s);
             error_setg(errp, "cannot allocate the CXL written sector bitmap");
             return;
         }
@@ -2251,6 +2258,7 @@ static void cxl_realize(PCIDevice *dev, Error **errp)
             if (s->cca_enabled) {
                 object_unparent(OBJECT(&s->cca.shm));
             }
+            femu_cxl_fabric_disconnect(s);
             return;
         }
     }
@@ -2276,6 +2284,7 @@ static void cxl_realize(PCIDevice *dev, Error **errp)
         if (s->cca_enabled) {
             object_unparent(OBJECT(&s->cca.shm));
         }
+        femu_cxl_fabric_disconnect(s);
         host_memory_backend_set_mapped(ct3d->hostvmem, false);
         error_propagate(errp, local_err);
         return;

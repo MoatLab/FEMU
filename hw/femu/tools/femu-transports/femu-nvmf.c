@@ -185,6 +185,9 @@ typedef struct NvmfDsmRange {
 
 typedef struct NvmfTarget {
     pthread_mutex_t  lock;
+    pthread_cond_t   conns_done;
+    uint32_t         active_conns;
+    int              conn_fds[64];
     FemuBlockEngine *eng;
     FemuBlockConfig  cfg;
     uint32_t         dpu_cores;
@@ -206,7 +209,7 @@ typedef struct NvmfConn {
     int         fd;
     uint16_t    qid;
     uint16_t    sq_head;
-    uint16_t    sq_size;
+    uint32_t    sq_size;
     bool        connected;
     bool        is_discovery;
     uint16_t    next_ttag;
@@ -417,8 +420,9 @@ static bool nvmf_fetch_h2c(NvmfConn *c, uint16_t cid, uint8_t *buf,
         if (!io_all(c->fd, &dp, sizeof(dp), false)) {
             return false;
         }
-        if (dp.hdr.type != NVME_TCP_H2C_DATA || dp.hdr.hlen < sizeof(dp) ||
-            dp.hdr.plen < dp.hdr.hlen) {
+        if (dp.hdr.type != NVME_TCP_H2C_DATA || dp.hdr.hlen != sizeof(dp) ||
+            dp.hdr.plen < dp.hdr.hlen || rd_le16(dp.cid) != cid ||
+            rd_le16(dp.ttag) != ttag) {
             return false;
         }
         pad = dp.hdr.pdo > sizeof(dp) ? (uint32_t)(dp.hdr.pdo - sizeof(dp))
@@ -428,11 +432,11 @@ static bool nvmf_fetch_h2c(NvmfConn *c, uint16_t cid, uint8_t *buf,
         }
         dlen = rd_le32(dp.data_length);
         doff = rd_le32(dp.data_offset);
-        if (dlen > need || doff > need - dlen ||
+        if (dlen == 0 || doff != got || dlen > need - got ||
             dp.hdr.plen < sizeof(dp) + pad + dlen) {
             return false;
         }
-        if (dlen > 0 && !io_all(c->fd, buf + doff, dlen, false)) {
+        if (!io_all(c->fd, buf + doff, dlen, false)) {
             return false;
         }
         if (dp.hdr.plen > sizeof(dp) + pad + dlen) {
@@ -525,7 +529,7 @@ static bool nvmf_handle_fabrics(NvmfConn *c, const NvmfCmd *cmd,
         if (data_len == 0) {
             data_len = inline_len;
         }
-        if (data_len > NVMF_MAX_IO_BYTES) {
+        if (data_len < sizeof(cdata) || data_len > NVMF_MAX_IO_BYTES) {
             return nvmf_send_rsp(c, cid, 0x0002, 0);
         }
         if (data_len > inline_len) {
@@ -534,23 +538,22 @@ static bool nvmf_handle_fabrics(NvmfConn *c, const NvmfCmd *cmd,
             }
         }
         memset(&cdata, 0, sizeof(cdata));
-        if (data_len >= sizeof(cdata)) {
-            memcpy(&cdata, io_buf, sizeof(cdata));
-            cdata.subnqn[sizeof(cdata.subnqn) - 1] = '\0';
-        }
-        if (qid > t->max_io_queues) {
+        memcpy(&cdata, io_buf, sizeof(cdata));
+        cdata.subnqn[sizeof(cdata.subnqn) - 1] = '\0';
+        if (qid > t->max_io_queues || sqsize > 127U) {
             return nvmf_send_rsp(c, cid, 0x0002, 0);
         }
-        if (cdata.subnqn[0] != '\0') {
-            if (!strcmp(cdata.subnqn, NVME_DISC_SUBSYS_NAME)) {
-                c->is_discovery = true;
-            } else if (strcmp(cdata.subnqn, t->nqn) != 0) {
-                /* Invalid subnqn */
+        if (!strcmp(cdata.subnqn, NVME_DISC_SUBSYS_NAME)) {
+            if (qid != 0) {
                 return nvmf_send_rsp(c, cid, 0x0182, 0);
             }
+            c->is_discovery = true;
+        } else if (strcmp(cdata.subnqn, t->nqn) != 0) {
+            /* Invalid subnqn */
+            return nvmf_send_rsp(c, cid, 0x0182, 0);
         }
         c->qid = qid;
-        c->sq_size = sqsize ? (uint16_t)(sqsize + 1U) : 128U;
+        c->sq_size = (uint32_t)sqsize + 1U;
         c->connected = true;
         return nvmf_send_rsp(c, cid, 0, 1U); /* cntlid = 1 */
     }
@@ -642,13 +645,15 @@ static bool nvmf_handle_admin(NvmfConn *c, const NvmfCmd *cmd,
         uint8_t lid = (uint8_t)(dw10 & 0xffU);
         uint32_t numdl = (dw10 >> 16) & 0xffffU;
         uint32_t numdu = dw11 & 0xffffU;
-        uint32_t len = (((numdu << 16) | numdl) + 1U) * 4U;
+        uint64_t len64 = ((((uint64_t)numdu << 16) | numdl) + 1ULL) * 4ULL;
+        uint32_t len;
         uint64_t lpo = ((uint64_t)rd_le32(cmd->cdw13) << 32) |
                        rd_le32(cmd->cdw12);
 
-        if (len > NVMF_MAX_IO_BYTES) {
+        if (len64 > NVMF_MAX_IO_BYTES) {
             return nvmf_send_rsp(c, cid, 0x0002, 0);
         }
+        len = (uint32_t)len64;
         memset(io_buf, 0, len);
         if (lid == 0x70U) { /* Discovery Log Page */
             uint8_t page[sizeof(NvmfDiscPageHdr) + sizeof(NvmfDiscPageEntry)];
@@ -856,7 +861,7 @@ static void nvmf_serve_conn(NvmfTarget *t, int fd)
     NvmfConn conn;
     NvmeTcpIcReq icreq;
     NvmeTcpIcResp icresp;
-    uint8_t *io_buf = malloc(NVMF_MAX_IO_BYTES);
+    uint8_t *io_buf = calloc(1, NVMF_MAX_IO_BYTES);
     int one = 1;
 
     if (!io_buf) {
@@ -938,15 +943,30 @@ static void nvmf_serve_conn(NvmfTarget *t, int fd)
 typedef struct NvmfWorkerArg {
     NvmfTarget *tgt;
     int         cfd;
+    int         slot;
 } NvmfWorkerArg;
 
 static void *nvmf_conn_thread(void *opaque)
 {
     NvmfWorkerArg *wa = opaque;
+    NvmfTarget *t = wa->tgt;
+    int cfd = wa->cfd;
+    int slot = wa->slot;
 
-    nvmf_serve_conn(wa->tgt, wa->cfd);
-    close(wa->cfd);
     free(wa);
+    nvmf_serve_conn(t, cfd);
+    pthread_mutex_lock(&t->lock);
+    if (slot >= 0 && slot < 64) {
+        t->conn_fds[slot] = -1;
+    }
+    if (t->active_conns > 0) {
+        t->active_conns--;
+        if (t->active_conns == 0) {
+            pthread_cond_broadcast(&t->conns_done);
+        }
+    }
+    pthread_mutex_unlock(&t->lock);
+    close(cfd);
     return NULL;
 }
 
@@ -973,6 +993,10 @@ static void *nvmf_test_srv_fn(void *opaque)
         assert(wa);
         wa->tgt = ts->tgt;
         wa->cfd = cfd;
+        wa->slot = -1;
+        pthread_mutex_lock(&ts->tgt->lock);
+        ts->tgt->active_conns++;
+        pthread_mutex_unlock(&ts->tgt->lock);
         assert(pthread_create(&workers[spawned++], NULL,
                               nvmf_conn_thread, wa) == 0);
     }
@@ -1060,6 +1084,10 @@ static int run_self_test(void)
 
     memset(&tgt, 0, sizeof(tgt));
     pthread_mutex_init(&tgt.lock, NULL);
+    pthread_cond_init(&tgt.conns_done, NULL);
+    for (int i = 0; i < 64; i++) {
+        tgt.conn_fds[i] = -1;
+    }
     femu_block_config_default(&tgt.cfg);
     tgt.cfg.devsz_mb = 4;
     tgt.cfg.nchs = 2;
@@ -1260,6 +1288,7 @@ static int run_self_test(void)
     assert(ftl_engine_check_invariants(tgt.eng, &err));
     assert(!err);
     ftl_engine_destroy(tgt.eng);
+    pthread_cond_destroy(&tgt.conns_done);
     pthread_mutex_destroy(&tgt.lock);
     printf("femu-nvmf: self-test ok (multi-queue NVMe-oF/TCP 1.1 + Discovery "
            "+ R2T/H2C + FDP -> libfemu-core)\n");
@@ -1339,6 +1368,10 @@ int main(int argc, char **argv)
 
         memset(&tgt, 0, sizeof(tgt));
         pthread_mutex_init(&tgt.lock, NULL);
+        pthread_cond_init(&tgt.conns_done, NULL);
+        for (int i = 0; i < 64; i++) {
+            tgt.conn_fds[i] = -1;
+        }
         femu_block_config_default(&tgt.cfg);
         tgt.cfg.devsz_mb = size_mb;
         tgt.cfg.fdp_enabled = fdp;
@@ -1353,18 +1386,30 @@ int main(int argc, char **argv)
         if (!tgt.eng) {
             fprintf(stderr, "femu-nvmf: %s\n", err ? err : "init failed");
             free(err);
+            pthread_cond_destroy(&tgt.conns_done);
+            pthread_mutex_destroy(&tgt.lock);
             return 1;
         }
         lfd = socket(AF_INET, SOCK_STREAM, 0);
+        if (lfd < 0) {
+            perror("femu-nvmf: socket");
+            ftl_engine_destroy(tgt.eng);
+            pthread_cond_destroy(&tgt.conns_done);
+            pthread_mutex_destroy(&tgt.lock);
+            return 1;
+        }
         setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
         memset(&sin, 0, sizeof(sin));
         sin.sin_family = AF_INET;
         sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         sin.sin_port = htons((uint16_t)port);
-        if (lfd < 0 || bind(lfd, (struct sockaddr *)&sin, sizeof(sin)) < 0 ||
+        if (bind(lfd, (struct sockaddr *)&sin, sizeof(sin)) < 0 ||
             listen(lfd, 32) < 0) {
             perror("femu-nvmf: listen");
+            close(lfd);
             ftl_engine_destroy(tgt.eng);
+            pthread_cond_destroy(&tgt.conns_done);
+            pthread_mutex_destroy(&tgt.lock);
             return 1;
         }
         fprintf(stderr, "femu-nvmf: listening on 127.0.0.1:%" PRIu64
@@ -1373,6 +1418,7 @@ int main(int argc, char **argv)
             int cfd = accept(lfd, NULL, NULL);
             NvmfWorkerArg *wa;
             pthread_t th;
+            int slot = -1;
 
             if (cfd < 0) {
                 if (errno == EINTR) {
@@ -1380,22 +1426,62 @@ int main(int argc, char **argv)
                 }
                 break;
             }
+            pthread_mutex_lock(&tgt.lock);
+            for (int i = 0; i < 64; i++) {
+                if (tgt.conn_fds[i] < 0) {
+                    slot = i;
+                    tgt.conn_fds[i] = cfd;
+                    tgt.active_conns++;
+                    break;
+                }
+            }
+            pthread_mutex_unlock(&tgt.lock);
+            if (slot < 0) {
+                close(cfd);
+                continue;
+            }
             wa = calloc(1, sizeof(*wa));
             if (!wa) {
+                pthread_mutex_lock(&tgt.lock);
+                tgt.conn_fds[slot] = -1;
+                tgt.active_conns--;
+                if (tgt.active_conns == 0) {
+                    pthread_cond_broadcast(&tgt.conns_done);
+                }
+                pthread_mutex_unlock(&tgt.lock);
                 close(cfd);
                 continue;
             }
             wa->tgt = &tgt;
             wa->cfd = cfd;
+            wa->slot = slot;
             if (pthread_create(&th, NULL, nvmf_conn_thread, wa) == 0) {
                 pthread_detach(th);
             } else {
                 free(wa);
+                pthread_mutex_lock(&tgt.lock);
+                tgt.conn_fds[slot] = -1;
+                tgt.active_conns--;
+                if (tgt.active_conns == 0) {
+                    pthread_cond_broadcast(&tgt.conns_done);
+                }
+                pthread_mutex_unlock(&tgt.lock);
                 close(cfd);
             }
         }
         close(lfd);
+        pthread_mutex_lock(&tgt.lock);
+        for (int i = 0; i < 64; i++) {
+            if (tgt.conn_fds[i] >= 0) {
+                shutdown(tgt.conn_fds[i], SHUT_RDWR);
+            }
+        }
+        while (tgt.active_conns > 0) {
+            pthread_cond_wait(&tgt.conns_done, &tgt.lock);
+        }
+        pthread_mutex_unlock(&tgt.lock);
         ftl_engine_destroy(tgt.eng);
+        pthread_cond_destroy(&tgt.conns_done);
         pthread_mutex_destroy(&tgt.lock);
     }
     return 0;

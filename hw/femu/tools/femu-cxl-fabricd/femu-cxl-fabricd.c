@@ -22,6 +22,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -35,6 +36,7 @@ typedef FemuCxlFabricMsg FabricMsg;
 
 typedef struct FabricExtent {
     bool     active;
+    bool     shared;
     uint32_t owner_mask;
     uint64_t base_mb;
     uint64_t len_mb;
@@ -51,6 +53,8 @@ typedef struct FabricHost {
 
 typedef struct FabricState {
     pthread_mutex_t lock;
+    pthread_cond_t  clients_done;
+    int             lfd;
     int             memfd;
     uint64_t        pool_mb;
     FabricHost      hosts[FABRIC_MAX_HOSTS];
@@ -61,6 +65,24 @@ typedef struct FabricState {
     uint32_t        active_clients;
     int             stop;
 } FabricState;
+
+static void fabric_wait_clients(FabricState *st)
+{
+    pthread_mutex_lock(&st->lock);
+    st->stop = 1;
+    if (st->lfd >= 0) {
+        shutdown(st->lfd, SHUT_RDWR);
+    }
+    for (uint32_t i = 0; i < FABRIC_MAX_HOSTS; i++) {
+        if (st->hosts[i].fd >= 0) {
+            shutdown(st->hosts[i].fd, SHUT_RDWR);
+        }
+    }
+    while (st->active_clients > 0) {
+        pthread_cond_wait(&st->clients_done, &st->lock);
+    }
+    pthread_mutex_unlock(&st->lock);
+}
 
 static int send_msg(int fd, const FabricMsg *m, int pass_fd)
 {
@@ -177,7 +199,8 @@ static int32_t fabric_extent_add(FabricState *st, uint32_t host_id,
             }
             continue;
         }
-        if (e->base_mb == base_mb && e->len_mb == len_mb && shared) {
+        if (e->base_mb == base_mb && e->len_mb == len_mb &&
+            e->shared && shared) {
             e->owner_mask |= (1U << host_id);
             return 0;
         }
@@ -189,6 +212,7 @@ static int32_t fabric_extent_add(FabricState *st, uint32_t host_id,
         return -ENOSPC;
     }
     st->extents[free_idx].active = true;
+    st->extents[free_idx].shared = shared;
     st->extents[free_idx].owner_mask = (1U << host_id);
     st->extents[free_idx].base_mb = base_mb;
     st->extents[free_idx].len_mb = len_mb;
@@ -230,7 +254,7 @@ static uint32_t fabric_active_extents(const FabricState *st)
 
 static uint32_t fabric_owners_for_page(const FabricState *st, uint64_t page)
 {
-    uint64_t mb = (page * 4096ULL) >> 20;
+    uint64_t mb = page >> 8;
     uint32_t mask = 0;
 
     for (uint32_t i = 0; i < FABRIC_MAX_EXTENTS; i++) {
@@ -274,27 +298,47 @@ static void *client_thread(void *arg)
         rep.host_id = req.host_id;
 
         if (req.opcode == FOP_CONNECT_SNOOP) {
+            bool ok = false;
+
             pthread_mutex_lock(&st->lock);
             if (req.host_id >= FABRIC_MAX_HOSTS ||
-                !st->hosts[req.host_id].connected ||
-                st->hosts[req.host_id].snoop_fd >= 0) {
+                !st->hosts[req.host_id].connected) {
                 rep.status = -EINVAL;
             } else {
-                st->hosts[req.host_id].snoop_fd = fd;
-                my_host = req.host_id;
-                is_snoop_chan = true;
+                pthread_mutex_lock(&st->hosts[req.host_id].snoop_lock);
+                if (st->hosts[req.host_id].snoop_fd >= 0) {
+                    rep.status = -EINVAL;
+                } else {
+                    ok = true;
+                }
+                pthread_mutex_unlock(&st->hosts[req.host_id].snoop_lock);
             }
             pthread_mutex_unlock(&st->lock);
-            (void)send_msg(fd, &rep, -1);
-            /*
-             * Ownership of this fd now belongs to peers issuing BI_SNOOP on
-             * host->snoop_fd. Return without closing fd; primary disconnect
-             * tears it down cleanly.
-             */
+
+            /* Reply before publishing snoop_fd so no BI_SNOOP interleaves. */
+            if (send_msg(fd, &rep, -1) == 0 && ok) {
+                struct timeval tv = { .tv_sec = 5, .tv_usec = 0 };
+
+                (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+                (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+                pthread_mutex_lock(&st->lock);
+                if (st->hosts[req.host_id].connected && !st->stop) {
+                    pthread_mutex_lock(&st->hosts[req.host_id].snoop_lock);
+                    if (st->hosts[req.host_id].snoop_fd < 0) {
+                        st->hosts[req.host_id].snoop_fd = fd;
+                        is_snoop_chan = true;
+                    }
+                    pthread_mutex_unlock(&st->hosts[req.host_id].snoop_lock);
+                }
+                pthread_mutex_unlock(&st->lock);
+            }
             if (is_snoop_chan) {
                 pthread_mutex_lock(&st->lock);
                 if (st->active_clients > 0) {
                     st->active_clients--;
+                    if (st->active_clients == 0) {
+                        pthread_cond_broadcast(&st->clients_done);
+                    }
                 }
                 pthread_mutex_unlock(&st->lock);
                 return NULL;
@@ -303,8 +347,8 @@ static void *client_thread(void *arg)
         }
 
         if (req.opcode == FOP_BI_SNOOP) {
-            int peer_fds[FABRIC_MAX_HOSTS];
             uint32_t peer_ids[FABRIC_MAX_HOSTS];
+            bool peer_acked[FABRIC_MAX_HOSTS];
             uint32_t npeers = 0;
             uint64_t snoops = 0;
             uint64_t acked = 0;
@@ -320,18 +364,20 @@ static void *client_thread(void *arg)
                 for (uint32_t h = 0; h < FABRIC_MAX_HOSTS; h++) {
                     if ((peers & (1U << h)) && st->hosts[h].connected) {
                         peer_ids[npeers] = h;
-                        peer_fds[npeers] = st->hosts[h].snoop_fd;
+                        peer_acked[npeers] = false;
                         npeers++;
                     }
                 }
                 pthread_mutex_unlock(&st->lock);
 
-                /* Deliver real wire BI_SNOOP -> BI_ACK to each peer snoop fd. */
+                /* Deliver real wire BI_SNOOP -> BI_ACK under snoop_lock. */
                 for (uint32_t i = 0; i < npeers; i++) {
                     uint32_t h = peer_ids[i];
-                    int sfd = peer_fds[i];
+                    int sfd;
 
                     snoops++;
+                    pthread_mutex_lock(&st->hosts[h].snoop_lock);
+                    sfd = st->hosts[h].snoop_fd;
                     if (sfd >= 0) {
                         FabricMsg smsg;
                         FabricMsg ack;
@@ -342,28 +388,34 @@ static void *client_thread(void *arg)
                         smsg.host_id = my_host;
                         smsg.arg0 = req.arg0; /* DPA page */
 
-                        pthread_mutex_lock(&st->hosts[h].snoop_lock);
                         if (send_msg(sfd, &smsg, -1) == 0 &&
                             recv_msg(sfd, &ack, NULL) == 0 &&
                             ack.magic == FABRIC_MAGIC &&
                             ack.opcode == FOP_BI_ACK && ack.status == 0) {
                             acked++;
+                            peer_acked[i] = true;
                         }
-                        pthread_mutex_unlock(&st->hosts[h].snoop_lock);
                     } else {
                         /* Peer registered without snoop callback: local ack */
                         acked++;
+                        peer_acked[i] = true;
                     }
+                    pthread_mutex_unlock(&st->hosts[h].snoop_lock);
                 }
 
                 pthread_mutex_lock(&st->lock);
                 st->bi_sent += snoops;
                 st->bi_acked += acked;
                 for (uint32_t i = 0; i < npeers; i++) {
-                    st->hosts[peer_ids[i]].bi_acks_sent++;
+                    if (peer_acked[i]) {
+                        st->hosts[peer_ids[i]].bi_acks_sent++;
+                    }
                 }
                 if (snoops > 0) {
                     st->bi_conflicts++;
+                }
+                if (acked < snoops) {
+                    rep.status = -EIO;
                 }
                 rep.arg0 = st->bi_sent;
                 rep.arg1 = st->bi_acked;
@@ -425,6 +477,9 @@ static void *client_thread(void *arg)
                 rep.status = -EPERM;
             } else {
                 st->stop = 1;
+                if (st->lfd >= 0) {
+                    shutdown(st->lfd, SHUT_RDWR);
+                }
             }
             break;
 
@@ -441,11 +496,20 @@ static void *client_thread(void *arg)
             break;
         }
     }
+    if (my_host < FABRIC_MAX_HOSTS) {
+        int sfd;
+
+        pthread_mutex_lock(&st->hosts[my_host].snoop_lock);
+        sfd = st->hosts[my_host].snoop_fd;
+        st->hosts[my_host].snoop_fd = -1;
+        if (sfd >= 0) {
+            shutdown(sfd, SHUT_RDWR);
+            close(sfd);
+        }
+        pthread_mutex_unlock(&st->hosts[my_host].snoop_lock);
+    }
     pthread_mutex_lock(&st->lock);
     if (my_host < FABRIC_MAX_HOSTS) {
-        int sfd = st->hosts[my_host].snoop_fd;
-
-        st->hosts[my_host].snoop_fd = -1;
         for (uint32_t i = 0; i < FABRIC_MAX_EXTENTS; i++) {
             FabricExtent *e = &st->extents[i];
 
@@ -458,13 +522,12 @@ static void *client_thread(void *arg)
         }
         st->hosts[my_host].connected = false;
         st->hosts[my_host].fd = -1;
-        if (sfd >= 0) {
-            shutdown(sfd, SHUT_RDWR);
-            close(sfd);
-        }
     }
     if (st->active_clients > 0) {
         st->active_clients--;
+        if (st->active_clients == 0) {
+            pthread_cond_broadcast(&st->clients_done);
+        }
     }
     pthread_mutex_unlock(&st->lock);
     close(fd);
@@ -581,7 +644,10 @@ static int run_self_test(void)
              (int)getpid());
     unlink(sock_path);
     memset(&st, 0, sizeof(st));
+    st.lfd = -1;
+    st.memfd = -1;
     pthread_mutex_init(&st.lock, NULL);
+    pthread_cond_init(&st.clients_done, NULL);
     for (uint32_t i = 0; i < FABRIC_MAX_HOSTS; i++) {
         st.hosts[i].fd = -1;
         st.hosts[i].snoop_fd = -1;
@@ -595,6 +661,11 @@ static int run_self_test(void)
     }
 
     lfd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (lfd < 0) {
+        fprintf(stderr, "femu-cxl-fabricd: socket failed\n");
+        goto out;
+    }
+    st.lfd = lfd;
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
     snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_path);
@@ -736,13 +807,17 @@ out_stop:
     }
     close(c0);
     close(c1);
+    fabric_wait_clients(&st);
 out:
-    close(lfd);
+    if (lfd >= 0) {
+        close(lfd);
+    }
     close(st.memfd);
     unlink(sock_path);
     for (uint32_t i = 0; i < FABRIC_MAX_HOSTS; i++) {
         pthread_mutex_destroy(&st.hosts[i].snoop_lock);
     }
+    pthread_cond_destroy(&st.clients_done);
     pthread_mutex_destroy(&st.lock);
     return rc;
 }
@@ -781,6 +856,11 @@ int main(int argc, char **argv)
     }
 
     signal(SIGPIPE, SIG_IGN);
+    if (!sock_path || !*sock_path ||
+        strlen(sock_path) >= sizeof(((struct sockaddr_un *)0)->sun_path)) {
+        fprintf(stderr, "femu-cxl-fabricd: invalid socket path\n");
+        return 1;
+    }
     {
         FabricState st;
         struct sockaddr_un addr;
@@ -788,7 +868,10 @@ int main(int argc, char **argv)
         int lfd;
 
         memset(&st, 0, sizeof(st));
+        st.lfd = -1;
+        st.memfd = -1;
         pthread_mutex_init(&st.lock, NULL);
+        pthread_cond_init(&st.clients_done, NULL);
         for (uint32_t i = 0; i < FABRIC_MAX_HOSTS; i++) {
             st.hosts[i].fd = -1;
             st.hosts[i].snoop_fd = -1;
@@ -803,9 +886,15 @@ int main(int argc, char **argv)
         }
         unlink(sock_path);
         lfd = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (lfd < 0) {
+            perror("socket");
+            close(st.memfd);
+            return 1;
+        }
+        st.lfd = lfd;
         memset(&addr, 0, sizeof(addr));
         addr.sun_family = AF_UNIX;
-        snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_path);
+        memcpy(addr.sun_path, sock_path, strlen(sock_path) + 1);
         if (bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) != 0 ||
             chmod(sock_path, 0600) != 0 || listen(lfd, 16) != 0) {
             perror("bind/listen");
@@ -819,12 +908,14 @@ int main(int argc, char **argv)
         sa.st = &st;
         sa.lfd = lfd;
         server_loop(&sa);
+        fabric_wait_clients(&st);
         close(lfd);
         close(st.memfd);
         unlink(sock_path);
         for (uint32_t i = 0; i < FABRIC_MAX_HOSTS; i++) {
             pthread_mutex_destroy(&st.hosts[i].snoop_lock);
         }
+        pthread_cond_destroy(&st.clients_done);
         pthread_mutex_destroy(&st.lock);
     }
     return 0;
