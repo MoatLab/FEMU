@@ -42,7 +42,7 @@ UNIT_TESTS += test-femu-cxl-cache test-femu-pqueue test-femu-cpl-queue \
               test-femu-precon-math test-femu-nand-profile \
               test-femu-ext-ops test-femu-checkpoint-chunks \
               test-femu-zns-ftl-math test-femu-ftl-engine \
-              test-femu-plugin
+              test-femu-plugin-abi
 endif
 
 test-femu-nand-media: $(TEST_SRC) nand-media.o ../nand/nand-media.h
@@ -203,7 +203,7 @@ example-policy-plugin.so: ../tools/femu-plugin-sdk/example-policy-plugin.c \
 	$(CC) -O2 -Wall -Wextra -Werror -std=gnu11 -fPIC -shared \
 	    -I../inc -o $@ ../tools/femu-plugin-sdk/example-policy-plugin.c
 
-test-femu-plugin: unit/test-plugin-abi.c libfemu-core.a \
+test-femu-plugin-abi: unit/test-plugin-abi.c libfemu-core.a \
                   example-policy-plugin.so ../inc/femu-plugin.h
 	$(CC) $(CFLAGS_GLIB_TEST) $(GLIB_INCLUDES) -DFEMU_UNIT_STANDALONE \
 	    -o $@ unit/test-plugin-abi.c libfemu-core.a $(GLIB_LIBS) -ldl -lm
@@ -280,7 +280,7 @@ clean:
 	      test-femu-nand-profile test-femu-ext-ops \
 	      test-femu-checkpoint-chunks test-femu-zns-ftl-math \
 	      test-femu-causal-dag test-femu-dram-bank \
-	      test-femu-ftl-engine test-femu-plugin example-policy-plugin.so \
+	      test-femu-ftl-engine test-femu-plugin-abi example-policy-plugin.so \
 	      femu-model libfemu-core.a \
 	      $(CORE_OBJS) nand-media.o onfi.o aes.o
 

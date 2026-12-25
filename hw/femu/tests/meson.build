@@ -75,7 +75,7 @@ femu_unit_tests = {
   'test-femu-causal-dag': files('unit/test-causal-dag.c', '../femu-causal.c'),
   'test-femu-dram-bank': files('unit/test-dram-bank.c'),
   'test-femu-ftl-engine': files('unit/test-ftl-engine.c'),
-  'test-femu-plugin': files('unit/test-plugin-abi.c'),
+  'test-femu-plugin-abi': files('unit/test-plugin-abi.c'),
 }
 
 femu_unit_inc = include_directories('..', '../cxlssd')
@@ -86,19 +86,19 @@ femu_unit_extra_deps = {
   ],
   'test-femu-checkpoint-chunks': [zlib],
   'test-femu-ftl-engine': [femu_core_dep],
-  'test-femu-plugin': [femu_core_dep],
+  'test-femu-plugin-abi': [femu_core_dep],
 }
 
 foreach test_name, test_src : femu_unit_tests
   exe = executable(test_name, test_src, genh,
                    include_directories: femu_unit_inc,
-                   c_args: test_name == 'test-femu-plugin' ?
+                   c_args: test_name == 'test-femu-plugin-abi' ?
                            ['-DFEMU_TEST_PLUGIN_PATH="' +
                             femu_example_plugin.full_path() + '"'] : [],
                    dependencies: [qemuutil] +
                                  femu_unit_extra_deps.get(test_name, []))
   test(test_name, exe,
-       depends: test_name == 'test-femu-plugin' ? [femu_example_plugin] : [],
+       depends: test_name == 'test-femu-plugin-abi' ? [femu_example_plugin] : [],
        env: test_env,
        args: ['--tap', '-k'],
        protocol: 'tap',
