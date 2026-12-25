@@ -221,6 +221,7 @@ DEVICES = [
                 "props": [
                     "gc_thres_pcent", "gc_thres_pcent_high",
                     "gc_thres_base", "gc_bg_invalid_pcent", "gc_policy",
+                    "policy_plugin", "policy_plugin_arg",
                     "gc_seed", "gc_strategy", "wl_spread", "gc_pace",
                     "gc_adaptive",
                     "precon_fill_pct", "precon_fill_pattern",

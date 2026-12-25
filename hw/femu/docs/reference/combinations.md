@@ -1613,6 +1613,14 @@ own description allows. A message keeps its format directives (`%s`,
 
 - plp_health must be 0 to 65534
 
+## `policy_plugin`
+
+- femu: policy_plugin_arg requires policy_plugin
+
+## `policy_plugin_arg`
+
+- femu: policy_plugin_arg requires policy_plugin
+
 ## `poll_mode`
 
 - poll_mode must be 'busy' or 'adaptive'

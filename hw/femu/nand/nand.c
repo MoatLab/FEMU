@@ -1,4 +1,6 @@
-#include "../nvme.h"
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+#include "qemu/osdep.h"
+#include "nand.h"
 
 /* Single definition of the shared NAND physics state (declared extern in nand.h). */
 struct NandFlashTiming nand_flash_timing;
@@ -84,21 +86,23 @@ uint32_t get_rated_pe_cycles(int flash_type)
  * Lower/Upper page pairing in one block
  * Shadow page programming sequence to reduce cell-to-cell interference
  */
-static void init_mlc_page_pairing(FemuCtrl *n)
+static void init_mlc_page_pairing(void)
 {
     int i;
     int lowp[] = {0, 1, 2, 3, 4, 5, 7, 8, 502, 503, 506, 507, 509, 510};
     int uppp[] = {6, 9, 504, 505, 508, 511};
     int lpflag = MLC_LOWER_PAGE;
 
-    for (i = 0; i < sizeof(lowp)/sizeof(lowp[0]); i++)
+    for (i = 0; i < (int)(sizeof(lowp) / sizeof(lowp[0])); i++) {
         mlc_tbl[lowp[i]] = MLC_LOWER_PAGE;
+    }
 
-    for (i = 0; i < sizeof(uppp)/sizeof(uppp[0]); i++)
+    for (i = 0; i < (int)(sizeof(uppp) / sizeof(uppp[0])); i++) {
         mlc_tbl[uppp[i]] = MLC_UPPER_PAGE;
+    }
 
     for (i = 10; i <= MAX_SUPPORTED_PAGES_PER_BLOCK - 12; i += 2) {
-        mlc_tbl[i] = mlc_tbl[i+1] = lpflag;
+        mlc_tbl[i] = mlc_tbl[i + 1] = lpflag;
         lpflag = (lpflag == MLC_LOWER_PAGE) ? MLC_UPPER_PAGE : MLC_LOWER_PAGE;
     }
 }
@@ -107,33 +111,35 @@ static void init_mlc_page_pairing(FemuCtrl *n)
  * TLC Layout as described in the paper: "Characterization and Error-Correcting
  * Codes for TLC Flash Memories ICNC'2012" by Yaakobi et. al.
  */
-static void init_tlc_page_pairing(FemuCtrl *n)
+static void init_tlc_page_pairing(void)
 {
     int i, j;
     int rows = (MAX_SUPPORTED_PAGES_PER_BLOCK + 5) / 6;
     int lpflag = TLC_LOWER_PAGE;
-    int page_per_row=6;
+    int page_per_row = 6;
 
     int lowp[] = {0, 1, 2, 3, 4, 5};
     int centerp[] = {6, 7};
 
-    for (i = 0; i < sizeof(lowp)/sizeof(lowp[0]); i++)
+    for (i = 0; i < (int)(sizeof(lowp) / sizeof(lowp[0])); i++) {
         tlc_tbl[lowp[i]] = TLC_LOWER_PAGE;
+    }
 
-    for (i = 0; i < sizeof(centerp)/sizeof(centerp[0]); i++)
+    for (i = 0; i < (int)(sizeof(centerp) / sizeof(centerp[0])); i++) {
         tlc_tbl[centerp[i]] = TLC_CENTER_PAGE;
+    }
 
     for (i = 0; i < rows - 2; i++) {
-        for(j = 0; j < page_per_row; j += 2) {
+        for (j = 0; j < page_per_row; j += 2) {
             int idx = 8 + (i * page_per_row) + j;
-            tlc_tbl[idx] = tlc_tbl[idx+1] = lpflag;
+            tlc_tbl[idx] = tlc_tbl[idx + 1] = lpflag;
             lpflag = (lpflag == TLC_UPPER_PAGE) ? TLC_LOWER_PAGE : lpflag + 1;
         }
     }
 }
 
 /* QLC-NAND Flash Mapping with Shadow-Page programming Sequence */
-static void init_qlc_page_pairing(FemuCtrl *n)
+static void init_qlc_page_pairing(void)
 {
     int i, j;
     int rows = (MAX_SUPPORTED_PAGES_PER_BLOCK + 7) / 8;
@@ -171,7 +177,7 @@ static void init_qlc_page_pairing(FemuCtrl *n)
     }
 }
 
-static void init_nand_flash_timing(FemuCtrl *n)
+static void init_nand_flash_timing(void)
 {
     nand_flash_timing = (NandFlashTiming) {
         /* From low pages to high/upper pages */
@@ -241,13 +247,13 @@ static void init_nand_flash_timing(FemuCtrl *n)
 int init_nand_flash(void *opaque)
 {
     static gsize filled;
-    FemuCtrl *n = (FemuCtrl *)opaque;
 
+    (void)opaque;
     if (g_once_init_enter(&filled)) {
-        init_mlc_page_pairing(n);
-        init_tlc_page_pairing(n);
-        init_qlc_page_pairing(n);
-        init_nand_flash_timing(n);
+        init_mlc_page_pairing();
+        init_tlc_page_pairing();
+        init_qlc_page_pairing();
+        init_nand_flash_timing();
         g_once_init_leave(&filled, 1);
     }
 

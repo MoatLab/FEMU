@@ -31,6 +31,7 @@
 #include "./femu-sriov.h"
 #include "./femu-fsched.h"
 #include "./femu-query.h"
+#include "./femu-plugin-loader.h"
 #include "./nvme-opal.h"
 
 /*
@@ -4121,6 +4122,10 @@ static uint64_t femu_ftl_process_req(FemuCtrl *n, NvmeRequest *req)
     if (!ns) {
         return 0;
     }
+    if (unlikely(req->cmd_opcode >= 0xc0 && n->policy_plugin_inst &&
+                 req->reqlat)) {
+        return req->reqlat;
+    }
     /* x-opal: the data came from the MBR shadow or was zeros */
     if (unlikely(req->opal_synth)) {
         return femu_opal_synth_lat(req);
@@ -5502,6 +5507,8 @@ static void femu_realize_undo(FemuCtrl *n)
     if (!n->shared_storage) {
         femu_exit_extensions(n);
     }
+    femu_plugin_unload(n->policy_plugin_inst);
+    n->policy_plugin_inst = NULL;
 
     femu_cancel_exit(n);
     if (n->aer_bh) {
@@ -7522,6 +7529,35 @@ static void femu_realize_steps(PCIDevice *pci_dev, Error **errp)
                    FEMU_DRAM_MAX_BANKS);
         return;
     }
+    if (n->policy_plugin_arg && *n->policy_plugin_arg &&
+        (!n->policy_plugin || !*n->policy_plugin)) {
+        error_setg(errp, "femu: policy_plugin_arg requires policy_plugin");
+        return;
+    }
+    if (n->policy_plugin && *n->policy_plugin) {
+        FemuPluginDeviceInfo pinfo = {
+            .abi_version = FEMU_PLUGIN_ABI_VERSION,
+            .page_bytes = (uint32_t)n->bb_params.secsz *
+                          (uint32_t)n->bb_params.secs_per_pg,
+            .devsz_mb = n->memsz,
+            .nchs = n->configured_nchs,
+            .luns_per_ch = n->configured_luns,
+            .pls_per_lun = n->bb_params.pls_per_lun,
+            .pgs_per_blk = n->bb_params.pgs_per_blk,
+            .blks_per_pl = n->bb_params.blks_per_pl,
+            .tt_lines = n->bb_params.blks_per_pl,
+            .fdp_enabled = n->subsys && n->subsys->params.fdp.enabled,
+            .arg = n->policy_plugin_arg,
+        };
+        g_autofree char *perr = NULL;
+
+        n->policy_plugin_inst = femu_plugin_load(n->policy_plugin, &pinfo,
+                                                 &perr);
+        if (!n->policy_plugin_inst) {
+            error_setg(errp, "femu: %s", perr ? perr : "plugin load failed");
+            return;
+        }
+    }
     pthread_spin_init(&n->pcie_lock, PTHREAD_PROCESS_PRIVATE);
     pthread_spin_init(&n->dram_lock, PTHREAD_PROCESS_PRIVATE);
     n->dram_next_avail_time = 0;
@@ -8182,6 +8218,8 @@ static void femu_exit(PCIDevice *pci_dev)
     if (!n->shared_storage) {
         femu_exit_extensions(n);
     }
+    femu_plugin_unload(n->policy_plugin_inst);
+    n->policy_plugin_inst = NULL;
     femu_spdm_exit(n);
     femu_mi_exit(n);
     femu_mem_check_empty(&n->mem, "a controller");
@@ -8536,6 +8574,8 @@ static const Property femu_props[] = {
     DEFINE_PROP_STRING("gc_thres_base", FemuCtrl, bb_params.gc_thres_base),
     DEFINE_PROP_INT32("gc_strategy", FemuCtrl, bb_params.gc_strategy, 0),
     DEFINE_PROP_STRING("gc_policy", FemuCtrl, bb_params.gc_policy),
+    DEFINE_PROP_STRING("policy_plugin", FemuCtrl, policy_plugin),
+    DEFINE_PROP_STRING("policy_plugin_arg", FemuCtrl, policy_plugin_arg),
     DEFINE_PROP_UINT64("gc_seed", FemuCtrl, gc_seed, 0),
     DEFINE_PROP_UINT8("precon_fill_pct", FemuCtrl, precon_fill_pct, 0),
     DEFINE_PROP_STRING("precon_fill_pattern", FemuCtrl, precon_fill_pattern),

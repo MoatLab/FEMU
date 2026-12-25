@@ -56,6 +56,15 @@ struct FemuZnsEngine {
     uint64_t      *zone_wp_slot;
     uint32_t      *zone_wp_plane;
     uint64_t      *zone_ftl_lbas;
+    uint32_t      *zone_pblk;
+    uint32_t      *pblk_erases;
+    uint8_t       *pblk_in_use;
+    uint64_t       read_ops;
+    uint64_t       write_ops;
+    uint64_t       reset_ops;
+    uint64_t       async_resets;
+    uint64_t       wear_remaps;
+    char           physical_digest[65];
     ZengWriteCache wc[ZENG_NUM_WC];
 };
 
@@ -206,14 +215,39 @@ FemuZnsEngine *zftl_engine_create(const FemuZnsConfig *cfg, char **err_out)
     e->zone_wp_slot = calloc(e->num_zones, sizeof(uint64_t));
     e->zone_wp_plane = calloc(e->num_zones, sizeof(uint32_t));
     e->zone_ftl_lbas = calloc(e->num_zones, sizeof(uint64_t));
+    e->zone_pblk = calloc(e->num_zones, sizeof(uint32_t));
+    e->pblk_erases = calloc(e->num_blk, sizeof(uint32_t));
+    e->pblk_in_use = calloc(e->num_blk, sizeof(uint8_t));
     if (!e->maptbl || !e->ch_avail || !e->lun_avail || !e->pl_avail ||
         !e->blk_wp || !e->blk_erases || !e->zone_wp_lba ||
-        !e->zone_wp_slot || !e->zone_wp_plane || !e->zone_ftl_lbas) {
+        !e->zone_wp_slot || !e->zone_wp_plane || !e->zone_ftl_lbas ||
+        !e->zone_pblk || !e->pblk_erases || !e->pblk_in_use) {
         zftl_engine_destroy(e);
         return NULL;
     }
     for (uint32_t z = 0; z < e->num_zones; z++) {
         e->zone_wp_lba[z] = (uint64_t)z * e->zone_lbas;
+        e->zone_pblk[z] = z % e->num_blk;
+        if (z < e->num_blk) {
+            e->pblk_in_use[z] = 1;
+        }
+    }
+    {
+        g_autofree gchar *desc = g_strdup_printf(
+            "schema=1:mode=znssd:size_mb=%" PRIu64 ":lba=%u:zsz=%" PRIu64
+            ":zcap=%" PRIu64 ":geo=%u:%u:%u:%u:ft=%u:lat=%" PRId64 ":%"
+            PRId64 ":%" PRId64 ":async=%d:%" PRIu64 ":wl=%d",
+            e->cfg.devsz_mb, e->cfg.lba_bytes, e->cfg.zone_size_bytes,
+            e->cfg.zone_cap_bytes, e->cfg.num_ch, e->cfg.num_lun,
+            e->cfg.num_plane, e->cfg.num_blk, e->cfg.flash_type,
+            e->cfg.pg_rd_lat_ns, e->cfg.pg_wr_lat_ns, e->cfg.blk_er_lat_ns,
+            e->cfg.async_reset ? 1 : 0, e->cfg.reset_cmd_ns,
+            e->cfg.wear_level ? 1 : 0);
+        g_autofree gchar *hex = g_compute_checksum_for_string(
+            G_CHECKSUM_SHA256, desc, -1);
+
+        snprintf(e->physical_digest, sizeof(e->physical_digest), "%s",
+                 hex ? hex : "");
     }
 
     wc_max = zns_math_zone_wc_cap(ZENG_PHYS_PG, ZENG_LOGICAL_PG,
@@ -276,6 +310,9 @@ void zftl_engine_destroy(FemuZnsEngine *eng)
     free(eng->zone_wp_slot);
     free(eng->zone_wp_plane);
     free(eng->zone_ftl_lbas);
+    free(eng->zone_pblk);
+    free(eng->pblk_erases);
+    free(eng->pblk_in_use);
     free(eng);
 }
 
@@ -324,7 +361,8 @@ static uint64_t zeng_wc_flush(FemuZnsEngine *e, int wcidx, uint64_t stime)
                               e->cfg.num_ch, e->cfg.num_lun,
                               e->cfg.num_ch, e->cfg.num_lun,
                               false, &ch, &lun, &blk);
-            blk = blk % e->num_blk;
+            blk = e->cfg.wear_level ? e->zone_pblk[zone_idx] :
+                  (blk % e->num_blk);
             wp_ptr = zeng_blk_wp_ptr(e, ch, lun, p, blk);
             for (uint8_t j = 0; j < e->cfg.flash_type && i < wc->used; j++) {
                 if (*wp_ptr >= e->num_page) {
@@ -392,14 +430,18 @@ static uint64_t zeng_reset_one_zone(FemuZnsEngine *e, uint32_t zone_idx,
 
     zns_math_zone_span(zone_idx, e->cfg.num_ch, e->cfg.num_lun,
                        e->cfg.num_ch, e->cfg.num_lun, &ch_lo, &lun_lo, &blk);
-    blk = blk % e->num_blk;
+    blk = e->cfg.wear_level ? e->zone_pblk[zone_idx] : (blk % e->num_blk);
+    e->pblk_erases[blk]++;
     for (uint32_t ch = ch_lo; ch < ch_lo + e->cfg.num_ch; ch++) {
         for (uint32_t lun = lun_lo; lun < lun_lo + e->cfg.num_lun; lun++) {
             for (uint32_t pl = 0; pl < e->cfg.num_plane; pl++) {
                 uint32_t *wp = zeng_blk_wp_ptr(e, ch, lun, pl, blk);
                 uint64_t sub = zeng_media_op(e, ch, lun, pl, blk, 0,
                                              NAND_MEDIA_ERASE, stime);
+                size_t bidx = (((size_t)ch * e->cfg.num_lun + lun) *
+                               e->cfg.num_plane + pl) * e->num_blk + blk;
 
+                e->blk_erases[bidx]++;
                 *wp = 0;
                 if (sub > maxlat) {
                     maxlat = sub;
@@ -407,10 +449,32 @@ static uint64_t zeng_reset_one_zone(FemuZnsEngine *e, uint32_t zone_idx,
             }
         }
     }
+    if (e->cfg.wear_level && e->num_blk > 1) {
+        uint32_t best = blk;
+        uint32_t best_ec = e->pblk_erases[blk];
+
+        for (uint32_t b = 0; b < e->num_blk; b++) {
+            if (!e->pblk_in_use[b] && e->pblk_erases[b] < best_ec) {
+                best = b;
+                best_ec = e->pblk_erases[b];
+            }
+        }
+        if (best != blk) {
+            e->pblk_in_use[blk] = 0;
+            e->pblk_in_use[best] = 1;
+            e->zone_pblk[zone_idx] = best;
+            e->wear_remaps++;
+        }
+    }
     e->zone_wp_lba[zone_idx] = zslba;
     e->zone_wp_slot[zone_idx] = 0;
     e->zone_wp_plane[zone_idx] = 0;
     e->zone_ftl_lbas[zone_idx] = 0;
+    e->reset_ops++;
+    if (e->cfg.async_reset) {
+        e->async_resets++;
+        return e->cfg.reset_cmd_ns ? e->cfg.reset_cmd_ns : 1000ULL;
+    }
     return maxlat;
 }
 
@@ -465,6 +529,8 @@ ZftlResult zftl_submit(FemuZnsEngine *eng, const FemuIssue *issue,
         uint64_t start_lpn = io->slba / secs_per_pg;
         uint64_t end_lpn = (io->slba + io->nlb - 1) / secs_per_pg;
 
+        eng->read_ops++;
+
         for (uint64_t lpn = start_lpn; lpn <= end_lpn && lpn < eng->l2p_sz;
              lpn++) {
             ZengPpa p = eng->maptbl[lpn];
@@ -493,6 +559,7 @@ ZftlResult zftl_submit(FemuZnsEngine *eng, const FemuIssue *issue,
             res.completion_ns = issue->arrival_ns;
             return res;
         }
+        eng->write_ops++;
         res.appended_slba = slba;
         eng->zone_wp_lba[zone_idx] += io->nlb;
         start_lpn = slba / secs_per_pg;
@@ -570,4 +637,32 @@ ZftlResult zftl_submit(FemuZnsEngine *eng, const FemuIssue *issue,
     res.latency_ns = maxlat;
     res.completion_ns = issue->arrival_ns + maxlat;
     return res;
+}
+
+void zftl_engine_stats(const FemuZnsEngine *eng, FemuZnsStats *out)
+{
+    uint32_t emin = UINT32_MAX;
+    uint32_t emax = 0;
+
+    if (!eng || !out) {
+        return;
+    }
+    memset(out, 0, sizeof(*out));
+    out->read_ops = eng->read_ops;
+    out->write_ops = eng->write_ops;
+    out->reset_ops = eng->reset_ops;
+    out->async_resets = eng->async_resets;
+    out->wear_remaps = eng->wear_remaps;
+    for (uint32_t b = 0; b < eng->num_blk; b++) {
+        if (eng->pblk_erases[b] < emin) {
+            emin = eng->pblk_erases[b];
+        }
+        if (eng->pblk_erases[b] > emax) {
+            emax = eng->pblk_erases[b];
+        }
+    }
+    out->erase_min = (emin == UINT32_MAX) ? 0 : emin;
+    out->erase_max = emax;
+    snprintf(out->physical_digest, sizeof(out->physical_digest), "%s",
+             eng->physical_digest);
 }

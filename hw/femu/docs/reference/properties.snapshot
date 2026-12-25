@@ -1481,6 +1481,16 @@
     "kind": "static",
     "type": "int32"
    },
+   "policy_plugin": {
+    "default": null,
+    "kind": "static",
+    "type": "str"
+   },
+   "policy_plugin_arg": {
+    "default": null,
+    "kind": "static",
+    "type": "str"
+   },
    "poll_mode": {
     "default": null,
     "kind": "static",

@@ -8,6 +8,7 @@
 #include "qemu/osdep.h"
 #include "hw/femu/inc/femu-model.h"
 #include <getopt.h>
+#include <math.h>
 #include <time.h>
 
 typedef struct TraceRow {
@@ -314,8 +315,56 @@ static void comp_note_discard(FemuCompState *cs, uint64_t slba, uint32_t nlb)
     comp_update_thin(cs);
 }
 
+typedef struct SynthWorkload {
+    uint64_t ops;
+    uint32_t read_pct;
+    double   zipf_alpha;
+    uint64_t seed;
+    bool     latency_pct;
+} SynthWorkload;
+
+static int cmp_u64_asc(const void *a, const void *b)
+{
+    uint64_t x = *(const uint64_t *)a;
+    uint64_t y = *(const uint64_t *)b;
+
+    return (x > y) - (x < y);
+}
+
+static uint64_t synth_next_rng(uint64_t *st)
+{
+    uint64_t x = *st ? *st : 0x9e3779b97f4a7c15ULL;
+
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    *st = x;
+    return x * 0x2545f4914f6cdd1dULL;
+}
+
+static uint64_t synth_pick_lpn(uint64_t *rng, uint64_t max_pgs, double alpha)
+{
+    uint64_t r = synth_next_rng(rng);
+
+    if (max_pgs <= 1) {
+        return 0;
+    }
+    if (alpha <= 0.0) {
+        return r % max_pgs;
+    }
+    /* Power-law inverse-CDF approximation suitable for fast-forward aging */
+    {
+        double u = (double)(r >> 11) * (1.0 / 9007199254740992.0);
+        double eps = 1.0 / 1000000000000.0;
+        double p = pow(u > eps ? u : eps, 1.0 + alpha * 2.0);
+        uint64_t idx = (uint64_t)(p * (double)max_pgs);
+
+        return idx < max_pgs ? idx : max_pgs - 1;
+    }
+}
+
 static int run_block_engine(const FemuBlockConfig *cfg, TraceRow *rows,
-                            size_t nrows, uint64_t bench_ops, int depth,
+                            size_t nrows, const SynthWorkload *sw, int depth,
                             const char *from_ckpt, const char *save_ckpt,
                             const char *out_path, double compress_ratio,
                             uint32_t thin_limit_pct)
@@ -326,6 +375,10 @@ static int run_block_engine(const FemuBlockConfig *cfg, TraceRow *rows,
     uint64_t t0;
     uint64_t t1;
     uint64_t *slot_free = NULL;
+    uint64_t *lat_samples = NULL;
+    size_t lat_cap = 0;
+    size_t lat_cnt = 0;
+    uint64_t bench_ops = sw ? sw->ops : 0;
     size_t total_ops = nrows ? nrows : (size_t)bench_ops;
     FemuCompState cs = {
         .compress_ratio = compress_ratio,
@@ -366,6 +419,12 @@ static int run_block_engine(const FemuBlockConfig *cfg, TraceRow *rows,
         free(cs.lpn_bytes);
         ftl_engine_destroy(eng);
         return 1;
+    }
+    if (sw && sw->latency_pct) {
+        lat_cap = total_ops < 65536 ? total_ops : 65536;
+        if (lat_cap > 0) {
+            lat_samples = calloc(lat_cap, sizeof(uint64_t));
+        }
     }
 
     t0 = monotonic_ns();
@@ -420,6 +479,13 @@ static int run_block_engine(const FemuBlockConfig *cfg, TraceRow *rows,
             r->t_cqe = res.completion_ns;
             r->status = res.status;
             slot_free[slot] = res.completion_ns;
+            if (lat_samples && lat_cap) {
+                if (lat_cnt < lat_cap) {
+                    lat_samples[lat_cnt++] = res.latency_ns;
+                } else {
+                    lat_samples[i % lat_cap] = res.latency_ns;
+                }
+            }
         }
     } else {
         uint64_t lbas_per_pg =
@@ -427,17 +493,23 @@ static int run_block_engine(const FemuBlockConfig *cfg, TraceRow *rows,
         uint64_t max_pgs = ((cfg->devsz_mb << 20) /
                             ((uint64_t)cfg->secsz * cfg->secs_per_pg));
         uint64_t cur_ns = 0;
+        uint64_t rng = (sw && sw->seed) ? sw->seed : 0x517cc1b727220a95ULL;
+        uint32_t read_pct = sw ? sw->read_pct : 75;
+        double alpha = sw ? sw->zipf_alpha : 0.0;
 
         for (uint64_t i = 0; i < bench_ops; i++) {
-            uint64_t lpn = (i * 2654435761ULL) % max_pgs;
+            size_t slot = (size_t)(i % (uint64_t)depth);
+            uint64_t lpn = synth_pick_lpn(&rng, max_pgs, alpha);
+            bool is_rd = (synth_next_rng(&rng) % 100ULL) < read_pct;
+            uint64_t issue_ns = u64_max(cur_ns, slot_free[slot]);
             FemuIssue iss = {
                 .id = i + 1,
-                .arrival_ns = cur_ns,
+                .arrival_ns = issue_ns,
                 .sequence = i + 1,
                 .domain_id = 1,
             };
             FtlIo io = {
-                .op = (i & 3) == 0 ? FTL_OP_WRITE : FTL_OP_READ,
+                .op = is_rd ? FTL_OP_READ : FTL_OP_WRITE,
                 .nsid = 1,
                 .slba = lpn * lbas_per_pg,
                 .nlb = (uint32_t)lbas_per_pg,
@@ -446,8 +518,15 @@ static int run_block_engine(const FemuBlockConfig *cfg, TraceRow *rows,
             };
             FtlResult res = comp_submit_io(eng, &iss, &io, &cs);
 
-            cur_ns = iss.arrival_ns + 1000ULL;
-            (void)res;
+            slot_free[slot] = res.completion_ns;
+            cur_ns = issue_ns + 1000ULL;
+            if (lat_samples && lat_cap) {
+                if (lat_cnt < lat_cap) {
+                    lat_samples[lat_cnt++] = res.latency_ns;
+                } else {
+                    lat_samples[i % lat_cap] = res.latency_ns;
+                }
+            }
         }
     }
     t1 = monotonic_ns();
@@ -456,12 +535,14 @@ static int run_block_engine(const FemuBlockConfig *cfg, TraceRow *rows,
         fprintf(stderr, "femu-model: save checkpoint failed: %s\n",
                 err ? err : "unknown");
         free(err);
+        free(lat_samples);
         free(cs.lpn_bytes);
         free(slot_free);
         ftl_engine_destroy(eng);
         return 1;
     }
     if (out_path && nrows > 0 && !write_trace_csv(out_path, rows, nrows)) {
+        free(lat_samples);
         free(cs.lpn_bytes);
         free(slot_free);
         ftl_engine_destroy(eng);
@@ -472,6 +553,16 @@ static int run_block_engine(const FemuBlockConfig *cfg, TraceRow *rows,
     {
         uint64_t dt = t1 > t0 ? t1 - t0 : 1;
         uint64_t ops_sec = ((uint64_t)total_ops * 1000000000ULL) / dt;
+        double p50_us = 0.0;
+        double p99_us = 0.0;
+        double p999_us = 0.0;
+
+        if (lat_samples && lat_cnt > 0) {
+            qsort(lat_samples, lat_cnt, sizeof(uint64_t), cmp_u64_asc);
+            p50_us = (double)lat_samples[(lat_cnt * 50) / 100] / 1000.0;
+            p99_us = (double)lat_samples[(lat_cnt * 99) / 100] / 1000.0;
+            p999_us = (double)lat_samples[(lat_cnt * 999) / 1000] / 1000.0;
+        }
 
         printf("{\n"
                "  \"mode\": \"%s\",\n"
@@ -481,12 +572,30 @@ static int run_block_engine(const FemuBlockConfig *cfg, TraceRow *rows,
                "  \"host_write_pages\": %" PRIu64 ",\n"
                "  \"nand_write_pages\": %" PRIu64 ",\n"
                "  \"gc_write_pages\": %" PRIu64 ",\n"
+               "  \"bus_write_pages\": %" PRIu64 ",\n"
                "  \"total_erases\": %" PRIu64 ",\n"
+               "  \"erase_min\": %u,\n"
+               "  \"erase_max\": %u,\n"
                "  \"waf_x1000\": %u,\n"
+               "  \"waf_bus_x1000\": %u,\n"
+               "  \"oneshot_groups\": %" PRIu64 ",\n"
+               "  \"dram_row_hits\": %" PRIu64 ",\n"
+               "  \"dram_row_conflicts\": %" PRIu64 ",\n"
+               "  \"physical_digest\": \"sha256:%s\",\n"
                "  \"victim_digest\": \"0x%016" PRIx64 "\"",
                cfg->fdp_enabled ? "fdp" : "bbssd", total_ops, dt, ops_sec,
                st.host_write_pages, st.nand_write_pages, st.gc_write_pages,
-               st.total_erases, st.waf_x1000, st.victim_digest);
+               st.bus_write_pages, st.total_erases, st.erase_min,
+               st.erase_max, st.waf_x1000, st.waf_bus_x1000,
+               st.oneshot_groups, st.dram_row_hits, st.dram_row_conflicts,
+               st.physical_digest, st.victim_digest);
+        if (lat_samples && lat_cnt > 0) {
+            printf(",\n"
+                   "  \"p50_us\": %.3f,\n"
+                   "  \"p99_us\": %.3f,\n"
+                   "  \"p999_us\": %.3f",
+                   p50_us, p99_us, p999_us);
+        }
         if (compress_ratio > 1.0 || thin_limit_pct) {
             uint64_t cap_bytes = cs.max_phys_pgs * cs.pg_sz;
             double used_pct = cap_bytes ?
@@ -509,6 +618,7 @@ static int run_block_engine(const FemuBlockConfig *cfg, TraceRow *rows,
         }
     }
 
+    free(lat_samples);
     free(cs.lpn_bytes);
     free(slot_free);
     ftl_engine_destroy(eng);
@@ -591,14 +701,24 @@ static int run_zns_engine(const FemuZnsConfig *zcfg, TraceRow *rows,
     {
         uint64_t dt = t1 > t0 ? t1 - t0 : 1;
         uint64_t ops_sec = nrows ? ((uint64_t)nrows * 1000000000ULL) / dt : 0;
+        FemuZnsStats zst;
 
+        zftl_engine_stats(zeng, &zst);
         printf("{\n"
                "  \"mode\": \"znssd\",\n"
                "  \"commands\": %zu,\n"
                "  \"elapsed_wall_ns\": %" PRIu64 ",\n"
-               "  \"ops_per_sec\": %" PRIu64 "\n"
+               "  \"ops_per_sec\": %" PRIu64 ",\n"
+               "  \"reset_ops\": %" PRIu64 ",\n"
+               "  \"async_resets\": %" PRIu64 ",\n"
+               "  \"wear_remaps\": %" PRIu64 ",\n"
+               "  \"erase_min\": %u,\n"
+               "  \"erase_max\": %u,\n"
+               "  \"physical_digest\": \"sha256:%s\"\n"
                "}\n",
-               nrows, dt, ops_sec);
+               nrows, dt, ops_sec, zst.reset_ops, zst.async_resets,
+               zst.wear_remaps, zst.erase_min, zst.erase_max,
+               zst.physical_digest);
     }
 
     free(slot_free);
@@ -650,6 +770,27 @@ enum {
     OPT_PAYLOAD_COMPRESS,
     OPT_COMPRESS_RATIO,
     OPT_THIN_LIMIT_PCT,
+    OPT_PROG_MODE,
+    OPT_ONESHOT_PROG_NS,
+    OPT_ONESHOT_LATCH_NS,
+    OPT_CELL_PAGES,
+    OPT_DRAM_BANKS,
+    OPT_DRAM_MBPS,
+    OPT_FW_CORES,
+    OPT_FW_SUBMIT_NS,
+    OPT_FW_COMPLETE_NS,
+    OPT_PREEMPT_POLICY,
+    OPT_ONFI_BUS_GUARDS,
+    OPT_ZNS_ASYNC_RESET,
+    OPT_ZNS_WEAR_LEVEL,
+    OPT_POLICY_PLUGIN,
+    OPT_POLICY_PLUGIN_ARG,
+    OPT_AGE_GB,
+    OPT_AGE_TBW,
+    OPT_MIX_READ_PCT,
+    OPT_ZIPF,
+    OPT_SEED,
+    OPT_LATENCY_PCT,
 };
 
 int main(int argc, char **argv)
@@ -698,6 +839,27 @@ int main(int argc, char **argv)
         { "payload-compress", no_argument, NULL, OPT_PAYLOAD_COMPRESS },
         { "compress-ratio", required_argument, NULL, OPT_COMPRESS_RATIO },
         { "thin-limit-pct", required_argument, NULL, OPT_THIN_LIMIT_PCT },
+        { "prog-mode", required_argument, NULL, OPT_PROG_MODE },
+        { "oneshot-prog-ns", required_argument, NULL, OPT_ONESHOT_PROG_NS },
+        { "oneshot-latch-ns", required_argument, NULL, OPT_ONESHOT_LATCH_NS },
+        { "cell-pages", required_argument, NULL, OPT_CELL_PAGES },
+        { "dram-banks", required_argument, NULL, OPT_DRAM_BANKS },
+        { "dram-mbps", required_argument, NULL, OPT_DRAM_MBPS },
+        { "fw-cores", required_argument, NULL, OPT_FW_CORES },
+        { "fw-submit-ns", required_argument, NULL, OPT_FW_SUBMIT_NS },
+        { "fw-complete-ns", required_argument, NULL, OPT_FW_COMPLETE_NS },
+        { "preempt-policy", required_argument, NULL, OPT_PREEMPT_POLICY },
+        { "onfi-bus-guards", no_argument, NULL, OPT_ONFI_BUS_GUARDS },
+        { "zns-async-reset", no_argument, NULL, OPT_ZNS_ASYNC_RESET },
+        { "zns-wear-level", no_argument, NULL, OPT_ZNS_WEAR_LEVEL },
+        { "policy-plugin", required_argument, NULL, OPT_POLICY_PLUGIN },
+        { "policy-plugin-arg", required_argument, NULL, OPT_POLICY_PLUGIN_ARG },
+        { "age-gb", required_argument, NULL, OPT_AGE_GB },
+        { "age-tbw", required_argument, NULL, OPT_AGE_TBW },
+        { "mix-read-pct", required_argument, NULL, OPT_MIX_READ_PCT },
+        { "zipf", required_argument, NULL, OPT_ZIPF },
+        { "seed", required_argument, NULL, OPT_SEED },
+        { "latency-pct", no_argument, NULL, OPT_LATENCY_PCT },
         { NULL, 0, NULL, 0 },
     };
     FemuBlockConfig bcfg;
@@ -707,7 +869,15 @@ int main(int argc, char **argv)
     const char *out_path = NULL;
     const char *from_ckpt = NULL;
     const char *save_ckpt = NULL;
-    uint64_t bench_ops = 0;
+    SynthWorkload sw = {
+        .ops = 0,
+        .read_pct = 75,
+        .zipf_alpha = 0.0,
+        .seed = 0,
+        .latency_pct = false,
+    };
+    double age_gb = 0.0;
+    bool read_pct_set = false;
     int depth = 1;
     int opt;
     bool want_pi = false;
@@ -829,7 +999,7 @@ int main(int argc, char **argv)
             save_ckpt = optarg;
             break;
         case OPT_BENCH_OPS:
-            bench_ops = (uint64_t)g_ascii_strtoull(optarg, NULL, 0);
+            sw.ops = (uint64_t)g_ascii_strtoull(optarg, NULL, 0);
             break;
         case OPT_DEP_MODE:
             if (!strcmp(optarg, "detailed")) {
@@ -879,6 +1049,86 @@ int main(int argc, char **argv)
                 return 2;
             }
             break;
+        case OPT_PROG_MODE:
+            if (!strcmp(optarg, "page")) {
+                bcfg.prog_mode = 0;
+            } else if (!strcmp(optarg, "oneshot-buffered")) {
+                bcfg.prog_mode = 2;
+            } else if (!strcmp(optarg, "oneshot-latched")) {
+                bcfg.prog_mode = 3;
+            } else {
+                fprintf(stderr, "femu-model: unknown --prog-mode '%s'\n",
+                        optarg);
+                return 2;
+            }
+            break;
+        case OPT_ONESHOT_PROG_NS:
+            bcfg.oneshot_prog_ns = (uint64_t)g_ascii_strtoull(optarg, NULL, 0);
+            break;
+        case OPT_ONESHOT_LATCH_NS:
+            bcfg.oneshot_latch_ns = (uint64_t)g_ascii_strtoull(optarg, NULL, 0);
+            break;
+        case OPT_CELL_PAGES:
+            bcfg.cell_pages = atoi(optarg);
+            break;
+        case OPT_DRAM_BANKS:
+            bcfg.dram_banks = (uint32_t)g_ascii_strtoull(optarg, NULL, 0);
+            break;
+        case OPT_DRAM_MBPS:
+            bcfg.dram_mbps = (uint32_t)g_ascii_strtoull(optarg, NULL, 0);
+            break;
+        case OPT_FW_CORES:
+            bcfg.fw_cores = (uint32_t)g_ascii_strtoull(optarg, NULL, 0);
+            break;
+        case OPT_FW_SUBMIT_NS:
+            bcfg.fw_submit_ns = (uint32_t)g_ascii_strtoull(optarg, NULL, 0);
+            break;
+        case OPT_FW_COMPLETE_NS:
+            bcfg.fw_complete_ns = (uint32_t)g_ascii_strtoull(optarg, NULL, 0);
+            break;
+        case OPT_PREEMPT_POLICY:
+            if (!strcmp(optarg, "fair")) {
+                bcfg.preempt_policy = 1;
+            } else if (!strcmp(optarg, "deadline")) {
+                bcfg.preempt_policy = 2;
+            } else {
+                bcfg.preempt_policy = 0;
+            }
+            break;
+        case OPT_ONFI_BUS_GUARDS:
+            bcfg.onfi_bus_guards = true;
+            break;
+        case OPT_ZNS_ASYNC_RESET:
+            zcfg.async_reset = true;
+            break;
+        case OPT_ZNS_WEAR_LEVEL:
+            zcfg.wear_level = true;
+            break;
+        case OPT_POLICY_PLUGIN:
+            bcfg.policy_plugin = optarg;
+            break;
+        case OPT_POLICY_PLUGIN_ARG:
+            bcfg.policy_plugin_arg = optarg;
+            break;
+        case OPT_AGE_GB:
+            age_gb = g_ascii_strtod(optarg, NULL);
+            break;
+        case OPT_AGE_TBW:
+            age_gb = g_ascii_strtod(optarg, NULL) * 1024.0;
+            break;
+        case OPT_MIX_READ_PCT:
+            sw.read_pct = (uint32_t)g_ascii_strtoull(optarg, NULL, 0);
+            read_pct_set = true;
+            break;
+        case OPT_ZIPF:
+            sw.zipf_alpha = g_ascii_strtod(optarg, NULL);
+            break;
+        case OPT_SEED:
+            sw.seed = (uint64_t)g_ascii_strtoull(optarg, NULL, 0);
+            break;
+        case OPT_LATENCY_PCT:
+            sw.latency_pct = true;
+            break;
         default:
             fprintf(stderr,
                     "usage: femu-model [--mode bbssd|fdp|znssd] "
@@ -896,8 +1146,22 @@ int main(int argc, char **argv)
         return 2;
     }
 
-    if (!trace_path && !bench_ops) {
-        fprintf(stderr, "femu-model: specify --trace or --bench-ops\n");
+    if (age_gb > 0.0) {
+        uint64_t pg_sz = (uint64_t)bcfg.secsz * bcfg.secs_per_pg;
+        uint64_t pages = (uint64_t)((age_gb * 1024.0 * 1024.0 * 1024.0) /
+                                    (double)(pg_sz ? pg_sz : 4096ULL));
+
+        if (!sw.ops) {
+            sw.ops = pages > 0 ? pages : 1;
+        }
+        if (!read_pct_set) {
+            sw.read_pct = 0;
+        }
+    }
+
+    if (!trace_path && !sw.ops) {
+        fprintf(stderr,
+                "femu-model: specify --trace, --bench-ops, or --age-gb\n");
         return 2;
     }
     if (trace_path) {
@@ -922,11 +1186,11 @@ int main(int argc, char **argv)
         rc = run_zns_engine(&zcfg, rows, nrows, depth, out_path);
     } else if (!strcmp(mode, "fdp")) {
         bcfg.fdp_enabled = true;
-        rc = run_block_engine(&bcfg, rows, nrows, bench_ops, depth,
+        rc = run_block_engine(&bcfg, rows, nrows, &sw, depth,
                               from_ckpt, save_ckpt, out_path,
                               compress_ratio, thin_limit_pct);
     } else if (!strcmp(mode, "bbssd")) {
-        rc = run_block_engine(&bcfg, rows, nrows, bench_ops, depth,
+        rc = run_block_engine(&bcfg, rows, nrows, &sw, depth,
                               from_ckpt, save_ckpt, out_path,
                               compress_ratio, thin_limit_pct);
     } else {

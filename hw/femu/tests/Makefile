@@ -41,7 +41,8 @@ UNIT_TESTS += test-femu-cxl-cache test-femu-pqueue test-femu-cpl-queue \
               test-femu-kmip test-femu-tier-math test-femu-rber-math \
               test-femu-precon-math test-femu-nand-profile \
               test-femu-ext-ops test-femu-checkpoint-chunks \
-              test-femu-zns-ftl-math test-femu-ftl-engine
+              test-femu-zns-ftl-math test-femu-ftl-engine \
+              test-femu-plugin
 endif
 
 test-femu-nand-media: $(TEST_SRC) nand-media.o ../nand/nand-media.h
@@ -151,21 +152,73 @@ test-femu-zns-ftl-math: unit/test-zns-ftl-math.c ../zns/zns-math.h
 	$(CC) $(CFLAGS_GLIB_TEST) $(GLIB_INCLUDES) -o $@ \
 	    unit/test-zns-ftl-math.c $(GLIB_LIBS)
 
-MODEL_ENGINE_SRCS = ../nand/nand-media.c ../nand/onfi.c ../lib/pqueue.c \
-                    ../femu-causal.c ../bbssd/ftl-engine.c \
-                    ../zns/zftl-engine.c
+MODEL_ENGINE_SRCS = ../nand/nand-media.c ../nand/onfi.c ../nand/nand.c \
+                    ../lib/pqueue.c ../femu-causal.c ../femu-plugin-loader.c \
+                    ../bbssd/ftl-engine.c ../zns/zftl-engine.c
+CORE_OBJS = core-nand-media.o core-onfi.o core-nand.o core-pqueue.o \
+            core-causal.o core-plugin-loader.o core-ftl-engine.o \
+            core-zftl-engine.o core-kv-model.o core-kv-lsm.o core-kv-pack.o
 
-test-femu-ftl-engine: unit/test-ftl-engine.c $(MODEL_ENGINE_SRCS) \
+core-nand-media.o: ../nand/nand-media.c ../nand/nand-media.h
+	$(CC) $(CFLAGS_LIB) $(GLIB_INCLUDES) -DFEMU_UNIT_STANDALONE -c -o $@ $<
+
+core-onfi.o: ../nand/onfi.c ../nand/onfi.h
+	$(CC) $(CFLAGS_LIB) $(GLIB_INCLUDES) -DFEMU_UNIT_STANDALONE -c -o $@ $<
+
+core-nand.o: ../nand/nand.c ../nand/nand.h
+	$(CC) $(CFLAGS_LIB) $(GLIB_INCLUDES) -DFEMU_UNIT_STANDALONE -c -o $@ $<
+
+core-pqueue.o: ../lib/pqueue.c ../inc/pqueue.h
+	$(CC) $(CFLAGS_LIB) $(GLIB_INCLUDES) -DFEMU_UNIT_STANDALONE -c -o $@ $<
+
+core-causal.o: ../femu-causal.c ../inc/femu-model.h
+	$(CC) $(CFLAGS_LIB) $(GLIB_INCLUDES) -DFEMU_UNIT_STANDALONE -c -o $@ $<
+
+core-plugin-loader.o: ../femu-plugin-loader.c ../femu-plugin-loader.h \
+                      ../inc/femu-plugin.h
+	$(CC) $(CFLAGS_LIB) $(GLIB_INCLUDES) -DFEMU_UNIT_STANDALONE -c -o $@ $<
+
+core-ftl-engine.o: ../bbssd/ftl-engine.c ../inc/femu-model.h ../bbssd/ftl.h \
+                   ../bbssd/ftl-internal.h ../femu-plugin-loader.h
+	$(CC) $(CFLAGS_LIB) $(GLIB_INCLUDES) -DFEMU_UNIT_STANDALONE -c -o $@ $<
+
+core-zftl-engine.o: ../zns/zftl-engine.c ../inc/femu-model.h \
+                    ../zns/zns-math.h
+	$(CC) $(CFLAGS_LIB) $(GLIB_INCLUDES) -DFEMU_UNIT_STANDALONE -c -o $@ $<
+
+core-kv-model.o: ../kvssd/kv-model.c ../kvssd/kv-model.h
+	$(CC) $(CFLAGS_LIB) $(GLIB_INCLUDES) -DFEMU_UNIT_STANDALONE -c -o $@ $<
+
+core-kv-lsm.o: ../kvssd/kv-lsm.c ../kvssd/kv-lsm.h
+	$(CC) $(CFLAGS_LIB) $(GLIB_INCLUDES) -DFEMU_UNIT_STANDALONE -c -o $@ $<
+
+core-kv-pack.o: ../kvssd/kv-pack.c ../kvssd/kv-pack.h
+	$(CC) $(CFLAGS_LIB) $(GLIB_INCLUDES) -DFEMU_UNIT_STANDALONE -c -o $@ $<
+
+libfemu-core.a: $(CORE_OBJS)
+	$(AR) rcs $@ $(CORE_OBJS)
+
+example-policy-plugin.so: ../tools/femu-plugin-sdk/example-policy-plugin.c \
+                          ../inc/femu-plugin.h
+	$(CC) -O2 -Wall -Wextra -Werror -std=gnu11 -fPIC -shared \
+	    -I../inc -o $@ ../tools/femu-plugin-sdk/example-policy-plugin.c
+
+test-femu-plugin: unit/test-plugin-abi.c libfemu-core.a \
+                  example-policy-plugin.so ../inc/femu-plugin.h
+	$(CC) $(CFLAGS_GLIB_TEST) $(GLIB_INCLUDES) -DFEMU_UNIT_STANDALONE \
+	    -o $@ unit/test-plugin-abi.c libfemu-core.a $(GLIB_LIBS) -ldl -lm
+
+test-femu-ftl-engine: unit/test-ftl-engine.c libfemu-core.a \
                       ../inc/femu-model.h ../bbssd/ftl.h \
                       ../bbssd/ftl-internal.h
 	$(CC) $(CFLAGS_GLIB_TEST) $(GLIB_INCLUDES) -DFEMU_UNIT_STANDALONE \
-	    -o $@ unit/test-ftl-engine.c $(MODEL_ENGINE_SRCS) $(GLIB_LIBS)
+	    -o $@ unit/test-ftl-engine.c libfemu-core.a $(GLIB_LIBS) -ldl -lm
 
-femu-model: ../tools/femu-model/femu-model.c $(MODEL_ENGINE_SRCS) \
+femu-model: ../tools/femu-model/femu-model.c libfemu-core.a \
             ../inc/femu-model.h ../bbssd/ftl.h ../bbssd/ftl-internal.h
 	$(CC) $(CFLAGS_GLIB_TEST) $(GLIB_INCLUDES) -DFEMU_UNIT_STANDALONE \
-	    -o $@ ../tools/femu-model/femu-model.c $(MODEL_ENGINE_SRCS) \
-	    $(GLIB_LIBS)
+	    -o $@ ../tools/femu-model/femu-model.c libfemu-core.a \
+	    $(GLIB_LIBS) -ldl -lm
 
 test-femu-ext-ops: unit/test-ext-ops.c ../femu-ext-ops.c ../femu-ext-ops.h \
                    ../bbssd/ftl-ops.c ../bbssd/ftl-ops.h
@@ -227,7 +280,8 @@ clean:
 	      test-femu-nand-profile test-femu-ext-ops \
 	      test-femu-checkpoint-chunks test-femu-zns-ftl-math \
 	      test-femu-causal-dag test-femu-dram-bank \
-	      test-femu-ftl-engine femu-model \
-	      nand-media.o onfi.o aes.o
+	      test-femu-ftl-engine test-femu-plugin example-policy-plugin.so \
+	      femu-model libfemu-core.a \
+	      $(CORE_OBJS) nand-media.o onfi.o aes.o
 
 .PHONY: check check-docs check-tools clean

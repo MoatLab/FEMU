@@ -25,6 +25,7 @@
 #include "kvssd/kvssd.h"
 #include "femu-query.h"
 #include "femu-writes.h"
+#include "femu-plugin-loader.h"
 
 /* How long the FTL thread may take to pick a request up. */
 #define FEMU_QUERY_TIMEOUT_NS   (5 * NANOSECONDS_PER_SECOND)
@@ -1247,6 +1248,13 @@ static FemuProvenance *femu_query_provenance(FemuCtrl *n)
                   n->precon_pattern : "rand",
                   n->precon_hot_pct, n->precon_hot_write_pct,
                   n->precon_seed);
+    if (n->policy_plugin_inst) {
+        femu_prov_add(phys, "plugin=%s:%s:%s",
+                      femu_plugin_name(n->policy_plugin_inst),
+                      femu_plugin_version(n->policy_plugin_inst),
+                      (n->policy_plugin_arg && *n->policy_plugin_arg) ?
+                      n->policy_plugin_arg : "");
+    }
 
     for (uint32_t i = 1; i <= n->namespace_limit; i++) {
         NvmeNamespace *ns = nvme_ns(n, i);

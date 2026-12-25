@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Enterprise ZNS SSD preset with async zone reset and dynamic wear-level pool
+
+[device]
+name = "zns-enterprise-wearpool"
+type = "femu"
+mode = "znssd"
+devsz_mb = 256
+lba_index = 3
+
+[zns]
+zns_num_ch = 4
+zns_num_lun = 4
+zns_num_plane = 2
+zns_num_blk = 32
+zns_flash_type = 3
+zns_pg_rd_lat = 48000
+zns_pg_wr_lat = 650000
+zns_blk_er_lat = 3000000
+zns_async_reset = true
+zns_reset_cmd_ns = 1500
+zns_wear_level = true
+zns_wl_align = true
+
+[controller]
+fw_cores = 4
+fw_stage = "split"
+fw_submit_ns = 1000
+fw_complete_ns = 800

@@ -10,6 +10,7 @@
 #include "ftl.h"
 #include "ftl-internal.h"
 #include "ftl-cache-index.h"
+#include "../femu-plugin-loader.h"
 
 static uint64_t rcache_key(const void *slots, uint32_t slot)
 {
@@ -256,6 +257,21 @@ uint64_t rcache_touch(struct ssd *ssd, uint64_t lpn, uint64_t stime)
     }
 
     ssd->rcache.misses++;
+    if (unlikely(ssd->policy_plugin != NULL) &&
+        ssd->policy_plugin->desc->admit_cache) {
+        FemuCacheCand cc = {
+            .lpn = lpn,
+            .nsid = 1,
+            .cache_used = ssd->rcache.resident,
+            .cache_cap = ssd->rcache.capacity,
+            .is_read = true,
+            .now_ns = stime ? stime : ssd_now(ssd),
+        };
+
+        if (!femu_plugin_admit_cache(ssd->policy_plugin, &cc)) {
+            return 0;
+        }
+    }
     uint32_t limit = rcache_limit(ssd);
     bool promote = ssd->rcache.evict_policy != 3;
 

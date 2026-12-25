@@ -1,0 +1,235 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/*
+ * Tier-2 dynamic shared-library loader for FemuPolicyOps v1 plugins.
+ * Compiles identically inside QEMU and standalone libfemu-core binaries.
+ */
+
+#include "qemu/osdep.h"
+#include <dlfcn.h>
+#include "femu-plugin-loader.h"
+
+static void set_plugin_err(char **err_out, const char *fmt, ...)
+    G_GNUC_PRINTF(2, 3);
+
+static void set_plugin_err(char **err_out, const char *fmt, ...)
+{
+    va_list ap;
+
+    if (!err_out) {
+        return;
+    }
+    va_start(ap, fmt);
+    *err_out = g_strdup_vprintf(fmt, ap);
+    va_end(ap);
+}
+
+FemuPluginInstance *femu_plugin_load(const char *so_path,
+                                     const FemuPluginDeviceInfo *info,
+                                     char **err_out)
+{
+    void *handle;
+    void *sym;
+    FemuPluginEntryFn entry;
+    const FemuPluginDesc *desc;
+    FemuPluginInstance *inst;
+    FemuPluginDeviceInfo local_info;
+    char err_buf[256] = { 0 };
+
+    if (err_out) {
+        *err_out = NULL;
+    }
+    if (!so_path || !*so_path) {
+        set_plugin_err(err_out, "policy_plugin path is empty");
+        return NULL;
+    }
+
+    dlerror();
+    handle = dlopen(so_path, RTLD_NOW | RTLD_LOCAL);
+    if (!handle) {
+        const char *dle = dlerror();
+
+        set_plugin_err(err_out, "failed to load plugin '%s': %s",
+                       so_path, dle ? dle : "unknown dlopen error");
+        return NULL;
+    }
+
+    dlerror();
+    sym = dlsym(handle, FEMU_PLUGIN_ENTRY_SYM);
+    if (!sym) {
+        const char *dle = dlerror();
+
+        set_plugin_err(err_out, "plugin '%s' missing symbol '%s': %s",
+                       so_path, FEMU_PLUGIN_ENTRY_SYM,
+                       dle ? dle : "not found");
+        dlclose(handle);
+        return NULL;
+    }
+
+    memcpy(&entry, &sym, sizeof(entry));
+    desc = entry();
+    if (!desc) {
+        set_plugin_err(err_out, "plugin '%s': %s returned NULL",
+                       so_path, FEMU_PLUGIN_ENTRY_SYM);
+        dlclose(handle);
+        return NULL;
+    }
+    if (desc->abi_version != FEMU_PLUGIN_ABI_VERSION) {
+        set_plugin_err(err_out,
+                       "plugin '%s' ABI version %u != expected %u",
+                       so_path, desc->abi_version, FEMU_PLUGIN_ABI_VERSION);
+        dlclose(handle);
+        return NULL;
+    }
+    if (!desc->name || !*desc->name) {
+        set_plugin_err(err_out, "plugin '%s' has empty descriptor name",
+                       so_path);
+        dlclose(handle);
+        return NULL;
+    }
+
+    memset(&local_info, 0, sizeof(local_info));
+    if (info) {
+        local_info = *info;
+    }
+    local_info.abi_version = FEMU_PLUGIN_ABI_VERSION;
+
+    inst = calloc(1, sizeof(*inst));
+    if (!inst) {
+        set_plugin_err(err_out, "out of memory allocating plugin instance");
+        dlclose(handle);
+        return NULL;
+    }
+    inst->dl_handle = handle;
+    inst->desc = desc;
+    snprintf(inst->path, sizeof(inst->path), "%s", so_path);
+    snprintf(inst->name, sizeof(inst->name), "%s", desc->name);
+    snprintf(inst->version, sizeof(inst->version), "%s",
+             desc->version ? desc->version : "0.0");
+    if (local_info.arg) {
+        snprintf(inst->arg, sizeof(inst->arg), "%s", local_info.arg);
+    }
+
+    if (desc->init) {
+        inst->ctx = desc->init(&local_info, err_buf, sizeof(err_buf));
+        if (!inst->ctx && err_buf[0]) {
+            set_plugin_err(err_out, "plugin '%s' init failed: %s",
+                           inst->name, err_buf);
+            free(inst);
+            dlclose(handle);
+            return NULL;
+        }
+    }
+    return inst;
+}
+
+void femu_plugin_unload(FemuPluginInstance *inst)
+{
+    if (!inst) {
+        return;
+    }
+    if (inst->desc && inst->desc->exit) {
+        inst->desc->exit(inst->ctx);
+    }
+    if (inst->dl_handle) {
+        dlclose(inst->dl_handle);
+    }
+    free(inst);
+}
+
+const char *femu_plugin_name(const FemuPluginInstance *inst)
+{
+    return inst ? inst->name : "none";
+}
+
+const char *femu_plugin_version(const FemuPluginInstance *inst)
+{
+    return inst ? inst->version : "0.0";
+}
+
+int femu_plugin_select_victim(FemuPluginInstance *inst,
+                              const FemuVictimCand *cands, size_t ncands,
+                              uint64_t now_ns, bool force)
+{
+    int idx;
+
+    if (!inst || !inst->desc || !inst->desc->select_victim || !ncands) {
+        return -1;
+    }
+    inst->stats.victim_calls++;
+    idx = inst->desc->select_victim(inst->ctx, cands, ncands, now_ns, force);
+    if (idx < 0 || (size_t)idx >= ncands) {
+        return -1;
+    }
+    return idx;
+}
+
+int femu_plugin_classify_write(FemuPluginInstance *inst,
+                               const FemuWriteHint *hint)
+{
+    int cls;
+
+    if (!inst || !inst->desc || !inst->desc->classify_write || !hint) {
+        return FEMU_PLUGIN_CLASS_DEFAULT;
+    }
+    inst->stats.classify_calls++;
+    cls = inst->desc->classify_write(inst->ctx, hint);
+    if (cls < FEMU_PLUGIN_CLASS_DATA || cls > FEMU_PLUGIN_CLASS_GC) {
+        return FEMU_PLUGIN_CLASS_DEFAULT;
+    }
+    return cls;
+}
+
+bool femu_plugin_admit_cache(FemuPluginInstance *inst,
+                             const FemuCacheCand *cand)
+{
+    if (!inst || !inst->desc || !inst->desc->admit_cache || !cand) {
+        return true;
+    }
+    inst->stats.cache_calls++;
+    return inst->desc->admit_cache(inst->ctx, cand);
+}
+
+int femu_plugin_decide_preempt(FemuPluginInstance *inst,
+                               const FemuPreemptCand *cand)
+{
+    int dec;
+
+    if (!inst || !inst->desc || !inst->desc->decide_preempt || !cand) {
+        return FEMU_PLUGIN_PREEMPT_DEFAULT;
+    }
+    inst->stats.preempt_calls++;
+    dec = inst->desc->decide_preempt(inst->ctx, cand);
+    if (dec != FEMU_PLUGIN_PREEMPT_WAIT && dec != FEMU_PLUGIN_PREEMPT_ALLOW) {
+        return FEMU_PLUGIN_PREEMPT_DEFAULT;
+    }
+    return dec;
+}
+
+bool femu_plugin_handle_vendor_cmd(FemuPluginInstance *inst,
+                                   FemuVendorCmd *cmd)
+{
+    int rc;
+
+    if (!inst || !inst->desc || !inst->desc->handle_vendor_cmd || !cmd) {
+        return false;
+    }
+    cmd->handled = false;
+    rc = inst->desc->handle_vendor_cmd(inst->ctx, cmd);
+    if (rc == 0 && cmd->handled) {
+        inst->stats.vendor_calls++;
+        return true;
+    }
+    return false;
+}
+
+void femu_plugin_get_stats(const FemuPluginInstance *inst,
+                           FemuPluginStats *out)
+{
+    if (!out) {
+        return;
+    }
+    memset(out, 0, sizeof(*out));
+    if (inst) {
+        *out = inst->stats;
+    }
+}

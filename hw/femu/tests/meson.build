@@ -13,6 +13,31 @@ femu_cca_guest = static_library(
   build_by_default: false,
 )
 
+femu_dl = cc.find_library('dl', required: false)
+
+femu_core_lib = static_library(
+  'femu-core',
+  files('../nand/nand-media.c', '../nand/onfi.c', '../nand/nand.c',
+        '../lib/pqueue.c', '../femu-causal.c', '../femu-plugin-loader.c',
+        '../bbssd/ftl-engine.c', '../zns/zftl-engine.c',
+        '../kvssd/kv-model.c', '../kvssd/kv-lsm.c', '../kvssd/kv-pack.c'),
+  genh,
+  include_directories: include_directories('..', '../cxlssd'),
+  dependencies: [qemuutil, femu_dl],
+  build_by_default: false,
+)
+
+femu_core_dep = declare_dependency(link_with: femu_core_lib,
+                                   dependencies: [femu_dl])
+
+femu_example_plugin = shared_module(
+  'example-policy-plugin',
+  files('../tools/femu-plugin-sdk/example-policy-plugin.c'),
+  include_directories: include_directories('../inc'),
+  name_prefix: '',
+  build_by_default: true,
+)
+
 femu_unit_tests = {
   'test-femu-hybrid-oracle': files('unit/test-hybrid-oracle.c'),
   'test-femu-nand-media': files('unit/test-nand-media.c',
@@ -49,10 +74,8 @@ femu_unit_tests = {
   'test-femu-zns-ftl-math': files('unit/test-zns-ftl-math.c'),
   'test-femu-causal-dag': files('unit/test-causal-dag.c', '../femu-causal.c'),
   'test-femu-dram-bank': files('unit/test-dram-bank.c'),
-  'test-femu-ftl-engine': files('unit/test-ftl-engine.c',
-                                '../nand/nand-media.c', '../lib/pqueue.c',
-                                '../femu-causal.c', '../bbssd/ftl-engine.c',
-                                '../zns/zftl-engine.c'),
+  'test-femu-ftl-engine': files('unit/test-ftl-engine.c'),
+  'test-femu-plugin': files('unit/test-plugin-abi.c'),
 }
 
 femu_unit_inc = include_directories('..', '../cxlssd')
@@ -62,14 +85,20 @@ femu_unit_extra_deps = {
     declare_dependency(link_with: femu_cca_guest),
   ],
   'test-femu-checkpoint-chunks': [zlib],
+  'test-femu-ftl-engine': [femu_core_dep],
+  'test-femu-plugin': [femu_core_dep],
 }
 
 foreach test_name, test_src : femu_unit_tests
   exe = executable(test_name, test_src, genh,
                    include_directories: femu_unit_inc,
+                   c_args: test_name == 'test-femu-plugin' ?
+                           ['-DFEMU_TEST_PLUGIN_PATH="' +
+                            femu_example_plugin.full_path() + '"'] : [],
                    dependencies: [qemuutil] +
                                  femu_unit_extra_deps.get(test_name, []))
   test(test_name, exe,
+       depends: test_name == 'test-femu-plugin' ? [femu_example_plugin] : [],
        env: test_env,
        args: ['--tap', '-k'],
        protocol: 'tap',
@@ -79,12 +108,10 @@ endforeach
 
 femu_model_exe = executable(
   'femu-model',
-  files('../tools/femu-model/femu-model.c',
-        '../nand/nand-media.c', '../nand/onfi.c', '../lib/pqueue.c',
-        '../femu-causal.c', '../bbssd/ftl-engine.c', '../zns/zftl-engine.c'),
+  files('../tools/femu-model/femu-model.c'),
   genh,
   include_directories: femu_unit_inc,
-  dependencies: [qemuutil],
+  dependencies: [qemuutil, femu_core_dep],
   build_by_default: true,
 )
 

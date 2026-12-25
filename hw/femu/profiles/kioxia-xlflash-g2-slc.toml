@@ -1,0 +1,37 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Ultra-low-latency SCM-class SLC SSD preset (Kioxia XL-FLASH Gen2 class)
+
+[device]
+name = "kioxia-xlflash-g2-slc"
+type = "femu"
+mode = "bbssd"
+devsz_mb = 256
+
+[nand]
+nchs = 8
+luns_per_ch = 8
+pls_per_lun = 2
+pgs_per_blk = 128
+blks_per_pl = 32
+secsz = 512
+secs_per_pg = 8
+pg_rd_lat = 5000
+pg_wr_lat = 55000
+blk_er_lat = 600000
+cell_pages = 1
+plane_reads = true
+
+[controller]
+dram_banks = 16
+dram_mbps = 32000
+fw_cores = 8
+fw_stage = "split"
+fw_submit_ns = 400
+fw_complete_ns = 300
+pcie_bandwidth_mbps = 14500
+
+[ftl]
+gc_policy = "greedy"
+gc_thres_pcent = 75
+gc_thres_pcent_high = 95
+buffer_size = 128

@@ -152,6 +152,8 @@ struct nand_page {
 #define FTL_RBER_SCRIPT_MAX 64
 #define FTL_RBER_STEPS_MAX  16    /* rr_steps limit */
 #define FTL_RBER_BITS_MAX   1024  /* ecc_hard_bits, ecc_soft_bits limit */
+#define FTL_RRL_DEFAULT     4
+#define FTL_RRL_FAST_FAIL   15
 
 struct nand_block {
     struct nand_page *pg;
@@ -1144,6 +1146,29 @@ struct ssd {
     /* Optional controller DRAM bank-level contention callback (WS-5) */
     uint64_t        (*dram_access)(void *opaque, uint64_t addr,
                                    uint64_t bytes, uint64_t stime);
+    /* Tier-2 RBER/RRL controller bridge (keeps ftl-rber.c free of nvme.h) */
+    uint32_t          rber_age_temp_k;
+    uint32_t          rber_age_pe;
+    uint32_t          rr_depth_ns;
+    bool              rrl_enabled;
+    uint8_t          *rrl_level_ptr;
+    double          (*retention_factor)(void *opaque, uint64_t now,
+                                        uint64_t span);
+    /* Tier-2 debug/experiment backing store view (keeps ftl-exp.c clean) */
+    uint8_t          *mbe_base;
+    uint64_t          mbe_size;
+    /* Optional runtime policy plugin instance (Wave 1b FemuPolicyOps) */
+    struct FemuPluginInstance *policy_plugin;
+    /* Standalone engine FW core & DRAM bank models (unused on QEMU hot path) */
+    FemuDramModel     eng_dram;
+    uint32_t          eng_fw_cores;
+    uint32_t          eng_fw_submit_ns;
+    uint32_t          eng_fw_complete_ns;
+    uint64_t          eng_fw_avail_ns[64];
+    uint32_t          eng_oneshot_pending;
+    uint32_t          eng_oneshot_wl_pages;
+    uint64_t          eng_oneshot_last_latch_ns;
+    char              eng_physical_digest[65];
     /*
      * Namespaces that share this FTL (shared_ftl, or FDP): the first LPN of
      * each slice, in namespace order, and its write counters. A page counts
@@ -1367,6 +1392,10 @@ static inline bool ssd_plm_paced(struct ssd *ssd)
 void ftl_rber_init_tables(void);
 uint64_t ssd_rber_read(struct ssd *ssd, struct ppa *ppa, const NandLoc *loc,
                        uint64_t done, uint64_t reads);
+#ifndef FEMU_SSD_RBER_COUNTERS_DECLARED
+#define FEMU_SSD_RBER_COUNTERS_DECLARED
+void ssd_rber_counters(struct ssd *ssd, uint64_t out[4]);
+#endif
 uint64_t ssd_media_read_pass(struct ssd *ssd, struct ppa *ppa,
                              const NandLoc *loc, uint64_t t);
 uint64_t ssd_buffer_bg_step(struct ssd *ssd, uint64_t now);

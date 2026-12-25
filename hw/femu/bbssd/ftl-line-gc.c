@@ -14,6 +14,7 @@
 #include "ftl-qemu.h"
 #include "ftl-gc-fw-math.h"
 #include "../trace.h"
+#include "../femu-plugin-loader.h"
 
 /* victim-line priority-queue callbacks */
 static inline int victim_line_cmp_pri(pqueue_pri_t next, pqueue_pri_t curr)
@@ -3044,7 +3045,46 @@ static int do_gc_pass(struct ssd *ssd, bool force)
         return 0;
     }
 
-    victim_line = ssd->policy->select_victim_line(ssd, force);
+    if (unlikely(ssd->policy_plugin != NULL) &&
+        ssd->policy_plugin->desc->select_victim &&
+        ssd->lm.victim_line_pq && pqueue_size(ssd->lm.victim_line_pq) > 0) {
+        pqueue_t *pq = ssd->lm.victim_line_pq;
+        size_t n = pq->size - 1;
+        g_autofree FemuVictimCand *cands = g_new0(FemuVictimCand, n);
+        g_autofree struct line **ptrs = g_new0(struct line *, n);
+        size_t cnt = 0;
+        int pick;
+
+        for (size_t i = 1; i < pq->size; i++) {
+            struct line *ln = pq->d[i];
+
+            if (!force && !ssd_bg_line_ok(ssd, ln)) {
+                continue;
+            }
+            cands[cnt].line_id = ln->id;
+            cands[cnt].vpc = ln->vpc;
+            cands[cnt].ipc = ln->ipc;
+            cands[cnt].pgs_per_line = ssd_line_data_pgs(ssd, ln);
+            cands[cnt].erase_cnt = ssd->ch[0].lun[0].pl[0]
+                                       .blk[ln->id].erase_cnt;
+            cands[cnt].close_time_ns = ln->close_time;
+            cands[cnt].open_time_ns = ln->open_time;
+            cands[cnt].close_seq = ln->close_seq;
+            cands[cnt].stream_tag = ln->stream_tag;
+            ptrs[cnt] = ln;
+            cnt++;
+        }
+        pick = femu_plugin_select_victim(ssd->policy_plugin, cands, cnt,
+                                         ssd_now(ssd), force);
+        if (pick >= 0 && (size_t)pick < cnt) {
+            victim_line = ptrs[pick];
+            pqueue_remove(pq, victim_line);
+        } else {
+            victim_line = ssd->policy->select_victim_line(ssd, force);
+        }
+    } else {
+        victim_line = ssd->policy->select_victim_line(ssd, force);
+    }
     if (!victim_line) {
         return -1;
     }

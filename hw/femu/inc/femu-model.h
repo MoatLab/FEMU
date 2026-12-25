@@ -208,6 +208,24 @@ typedef struct FemuBlockConfig {
     int32_t  fdp_lines_per_ru;
     char     gc_policy[32];
     char     mapping_scheme[32];
+    /* Phase 1-3 physics parity knobs (0 / false preserves legacy default) */
+    uint8_t  prog_mode;          /* 0=page, 2=oneshot-buffered, 3=latched */
+    uint8_t  preempt_policy;     /* 0=read-first, 1=fair, 2=deadline */
+    bool     onfi_bus_guards;
+    int32_t  cell_pages;         /* bits/cell for one-shot grouping (1..5) */
+    uint64_t oneshot_prog_ns;
+    uint64_t oneshot_latch_ns;
+    uint32_t dram_banks;         /* 0=off, pow2 1..64 */
+    uint32_t dram_row_bytes;     /* default 4096 when dram_banks > 0 */
+    uint32_t dram_trp_ns;
+    uint32_t dram_trcd_ns;
+    uint32_t dram_tcl_ns;
+    uint32_t dram_mbps;
+    uint32_t fw_cores;           /* 0=off, 1..64 causal FW cores */
+    uint32_t fw_submit_ns;
+    uint32_t fw_complete_ns;
+    const char *policy_plugin;
+    const char *policy_plugin_arg;
     FemuPayloadMode payload_mode;
     FemuDepMode     dep_mode;
 } FemuBlockConfig;
@@ -265,12 +283,24 @@ typedef struct FtlEngineStats {
     uint64_t host_write_pages;
     uint64_t nand_write_pages;
     uint64_t gc_write_pages;
+    uint64_t bus_write_pages;
     uint64_t total_erases;
     uint64_t victim_digest;
+    uint64_t oneshot_groups;
+    uint64_t oneshot_seals;
+    uint64_t dram_row_hits;
+    uint64_t dram_row_conflicts;
+    uint64_t plugin_victim_calls;
+    uint64_t plugin_classify_calls;
+    uint64_t plugin_vendor_calls;
+    uint32_t erase_min;
+    uint32_t erase_max;
     uint32_t waf_x1000;
+    uint32_t waf_bus_x1000;
     uint32_t free_lines;
     uint32_t full_lines;
     uint32_t victim_lines;
+    char     physical_digest[65];
 } FtlEngineStats;
 
 typedef struct ssd FemuBlockEngine;
@@ -291,6 +321,11 @@ void ftl_engine_stats(FemuBlockEngine *eng, FtlEngineStats *out);
 bool ftl_engine_check_invariants(FemuBlockEngine *eng, char **err_out);
 bool ftl_engine_save(FemuBlockEngine *eng, const char *path, char **err_out);
 bool ftl_engine_load(FemuBlockEngine *eng, const char *path, char **err_out);
+bool ftl_engine_vendor_cmd(FemuBlockEngine *eng, const FemuIssue *issue,
+                           uint8_t opcode, uint32_t nsid, uint32_t cdw10,
+                           uint32_t cdw11, void *data, uint32_t data_len,
+                           uint16_t *status_out, uint32_t *dw0_out,
+                           uint64_t *lat_ns_out);
 
 /*
  * Typed ZNS storage model engine configuration and entry points.
@@ -312,7 +347,21 @@ typedef struct FemuZnsConfig {
     int64_t  pg_xfer_lat_ns;
     int64_t  status_lat_ns;
     bool     page_types;
+    bool     async_reset;
+    uint64_t reset_cmd_ns;
+    bool     wear_level;
 } FemuZnsConfig;
+
+typedef struct FemuZnsStats {
+    uint64_t read_ops;
+    uint64_t write_ops;
+    uint64_t reset_ops;
+    uint64_t async_resets;
+    uint64_t wear_remaps;
+    uint32_t erase_min;
+    uint32_t erase_max;
+    char     physical_digest[65];
+} FemuZnsStats;
 
 typedef enum ZftlOp {
     ZFTL_OP_READ = 0,
@@ -345,5 +394,6 @@ FemuZnsEngine *zftl_engine_create(const FemuZnsConfig *cfg, char **err_out);
 void zftl_engine_destroy(FemuZnsEngine *eng);
 ZftlResult zftl_submit(FemuZnsEngine *eng, const FemuIssue *issue,
                        const ZftlIo *io);
+void zftl_engine_stats(const FemuZnsEngine *eng, FemuZnsStats *out);
 
 #endif /* FEMU_INC_MODEL_H */

@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# High-density QLC datacenter SSD preset (modeled after Solidigm D5-P5336 class)
+
+[device]
+name = "solidigm-d5-p5336-qlc"
+type = "femu"
+mode = "bbssd"
+devsz_mb = 512
+
+[nand]
+nchs = 8
+luns_per_ch = 4
+pls_per_lun = 4
+pgs_per_blk = 256
+blks_per_pl = 64
+secsz = 512
+secs_per_pg = 8
+pg_rd_lat = 110000
+pg_wr_lat = 1600000
+blk_er_lat = 4500000
+cell_pages = 4
+prog_mode = "oneshot-latched"
+oneshot_prog_ns = 3200000
+oneshot_latch_ns = 40000
+plane_reads = true
+
+[controller]
+dram_banks = 8
+dram_mbps = 12800
+fw_cores = 4
+fw_stage = "split"
+fw_submit_ns = 1800
+fw_complete_ns = 1200
+
+[ftl]
+gc_policy = "cost-benefit"
+gc_thres_pcent = 75
+gc_thres_pcent_high = 95
+iu_pages = 4

@@ -543,6 +543,11 @@ static uint64_t bb_dram_access(void *opaque, uint64_t addr, uint64_t bytes,
     return femu_ctrl_dram_access((FemuCtrl *)opaque, addr, bytes, stime);
 }
 
+static double bb_retention_factor(void *opaque, uint64_t now, uint64_t span)
+{
+    return femu_retention_factor((FemuCtrl *)opaque, now, span);
+}
+
 /*
  * ssd_init - build the FTL of @ns into the zeroed ns->ssd
  *
@@ -559,6 +564,15 @@ bool ssd_init(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
     ssd_set_ctrl(ssd, n);
     ssd_set_ns(ssd, ns);
     ssd->dram_access = (n && n->dram_banks > 0) ? bb_dram_access : NULL;
+    ssd->rber_age_temp_k = n ? n->bb_params.rber_age_temp_k : 0;
+    ssd->rber_age_pe = n ? n->bb_params.rber_age_pe : 0;
+    ssd->rr_depth_ns = n ? n->bb_params.rr_depth_ns : 0;
+    ssd->rrl_enabled = n ? n->rrl : false;
+    ssd->rrl_level_ptr = n ? &n->rrl_level : NULL;
+    ssd->retention_factor = n ? bb_retention_factor : NULL;
+    ssd->mbe_base = (n && n->mbe) ? (uint8_t *)n->mbe->logical_space : NULL;
+    ssd->mbe_size = (n && n->mbe) ? (uint64_t)n->mbe->size : 0;
+    ssd->policy_plugin = n ? n->policy_plugin_inst : NULL;
     ssd->sparse_maps = n->sparse_maps;
     ssd->shared_data_cache = n->bb_params.shared_data_cache;
     ssd->test_cmt_slots = n->test_cmt_slots;

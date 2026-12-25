@@ -1353,6 +1353,14 @@ static const FemuPropDesc femu_ctrl_descs[] = {
       "bbssd, CSD: victim policy, one of greedy, random, cost-benefit, fifo "
       "or d-choice; unset is greedy. Under FDP it picks the reclaim unit "
       "strategy, and a name other than greedy needs gc_strategy=0" },
+    { "policy_plugin",
+      "Path to a compiled FemuPolicyOps v1 shared library (.so) exporting "
+      "femu_plugin_init() to override GC victim selection, write "
+      "classification, read-cache admission, and custom NVMe vendor I/O "
+      "opcodes (0xc0..0xff); unset (default) uses built-in policies" },
+    { "policy_plugin_arg",
+      "Optional configuration string passed to the loaded policy_plugin's "
+      "init() callback; requires policy_plugin" },
     { "gc_seed",
       "bbssd, CSD: seed for the victims the random and d-choice gc_policy "
       "and the FDP random gc_strategy pick; the same seed and workload pick "

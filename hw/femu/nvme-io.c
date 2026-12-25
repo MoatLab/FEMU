@@ -10,6 +10,7 @@
 #include "nvme-opal.h"
 #include "csd/csd.h"
 #include "kvssd/kvssd.h"
+#include "femu-plugin-loader.h"
 #include "trace.h"
 
 /*
@@ -6001,14 +6002,65 @@ static uint16_t nvme_io_cmd(FemuCtrl *n, NvmeCmd *cmd, NvmeRequest *req)
             return nvme_io_mgmt_send(n, req);
         }
         return NVME_INVALID_OPCODE | NVME_DNR;
-    default:
+    default: {
+        uint16_t ext_rc = NVME_INVALID_OPCODE | NVME_DNR;
+
         /* dispatch on the namespace's mode, not the controller's */
         if (ns->ext_ops.io_cmd) {
-            return ns->ext_ops.io_cmd(n, ns, cmd, req);
+            ext_rc = ns->ext_ops.io_cmd(n, ns, cmd, req);
+            if ((ext_rc & 0x7ff) != NVME_INVALID_OPCODE) {
+                return ext_rc;
+            }
+        }
+        if (unlikely(n->policy_plugin_inst != NULL) &&
+            cmd->opcode >= 0xc0 &&
+            n->policy_plugin_inst->desc->handle_vendor_cmd) {
+            FemuVendorCmd vcmd;
+            uint8_t kbuf[4096];
+            uint32_t xfer = 0;
+            uint8_t dir = cmd->opcode & 0x3;
+            uint64_t prp1 = le64_to_cpu(cmd->dptr.prp1);
+
+            memset(&vcmd, 0, sizeof(vcmd));
+            vcmd.opcode = cmd->opcode;
+            vcmd.flags = cmd->fuse;
+            vcmd.cid = le16_to_cpu(cmd->cid);
+            vcmd.nsid = le32_to_cpu(cmd->nsid);
+            vcmd.cdw10 = le32_to_cpu(cmd->cdw10);
+            vcmd.cdw11 = le32_to_cpu(cmd->cdw11);
+            vcmd.cdw12 = le32_to_cpu(cmd->cdw12);
+            vcmd.cdw13 = le32_to_cpu(cmd->cdw13);
+            vcmd.cdw14 = le32_to_cpu(cmd->cdw14);
+            vcmd.cdw15 = le32_to_cpu(cmd->cdw15);
+            vcmd.now_ns = req->stime;
+            if (dir && prp1 && vcmd.cdw10 > 0) {
+                xfer = MIN(vcmd.cdw10, (uint32_t)sizeof(kbuf));
+                vcmd.data = kbuf;
+                vcmd.data_len = xfer;
+                if (dir & 0x1) {
+                    dma_memory_read(&address_space_memory, prp1, kbuf, xfer,
+                                    MEMTXATTRS_UNSPECIFIED);
+                } else {
+                    memset(kbuf, 0, xfer);
+                }
+            }
+            if (femu_plugin_handle_vendor_cmd(n->policy_plugin_inst, &vcmd)) {
+                if ((dir & 0x2) && xfer && prp1) {
+                    dma_memory_write(&address_space_memory, prp1, kbuf, xfer,
+                                     MEMTXATTRS_UNSPECIFIED);
+                }
+                req->cqe.n.result = cpu_to_le32(vcmd.cqe_dw0);
+                req->reqlat = vcmd.modeled_lat_ns;
+                return vcmd.status;
+            }
+        }
+        if (ns->ext_ops.io_cmd) {
+            return ext_rc;
         }
 
         femu_err("%s, NVME_INVALID_OPCODE\n", __func__);
         return NVME_INVALID_OPCODE | NVME_DNR;
+    }
     }
 }
 

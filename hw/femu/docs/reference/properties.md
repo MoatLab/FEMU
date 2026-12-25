@@ -22,7 +22,7 @@ Devices:
 
 ## `femu`: NVMe controller
 
-`-device femu` has 455 properties of its own and 6 QOM properties listed in [runtime-properties.md](runtime-properties.md).
+`-device femu` has 457 properties of its own and 6 QOM properties listed in [runtime-properties.md](runtime-properties.md).
 
 ### Mode, capacity and namespaces
 
@@ -351,6 +351,8 @@ Devices:
 | `gc_thres_base` | `str` | unset | bbssd, CSD: the lines gc_thres_pcent and gc_thres_pcent_high count. raw: every line. spare: the lines left once the namespaces are full. The forced level is then at least one line per open write pointer, and realize refuses fewer than 2 more spare lines. Under FDP it counts the reclaim units of each group, and the forced level is at least fdp.nruh. auto (unset, the default): spare with op_pcent, else raw; where spare would refuse, auto keeps raw and warns |
 | `gc_bg_invalid_pcent` | `uint8` | `0` | bbssd, CSD, FDP: least percent of invalid pages in the victim of a background garbage collection pass, 1 to 100; FDP counts every page an erase gives back, unwritten ones too; a victim with no valid page always passes; 0 (default) keeps the 1/8 rule, rounded down; forced collection does not use it |
 | `gc_policy` | `str` | unset | bbssd, CSD: victim policy, one of greedy, random, cost-benefit, fifo or d-choice; unset is greedy. Under FDP it picks the reclaim unit strategy, and a name other than greedy needs gc_strategy=0 |
+| `policy_plugin` | `str` | unset | Path to a compiled FemuPolicyOps v1 shared library (.so) exporting femu_plugin_init() to override GC victim selection, write classification, read-cache admission, and custom NVMe vendor I/O opcodes (0xc0..0xff); unset (default) uses built-in policies |
+| `policy_plugin_arg` | `str` | unset | Optional configuration string passed to the loaded policy_plugin's init() callback; requires policy_plugin |
 | `gc_seed` | `uint64` | `0` | bbssd, CSD: seed for the victims the random and d-choice gc_policy and the FDP random gc_strategy pick; the same seed and workload pick the same victims, so vary it to vary runs |
 | `gc_strategy` | `int32` | `0` | bbssd with FDP: reclaim unit victim strategy, 0 greedy, 1 cost-benefit, 2 random, 4 per-handle or 7 placement-aware. A gc_policy other than greedy picks it instead |
 | `wl_spread` | `int32` | `0` | bbssd, CSD: static wear levelling starts when the erases of lines in service differ by more than this and stops at half of it; it moves the least worn full line into the most worn free line and copies at most a quarter of the host pages; 0 (default) turns it off |

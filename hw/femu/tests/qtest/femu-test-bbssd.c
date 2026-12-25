@@ -39926,3 +39926,162 @@ void femu_test_oneshot_tier_fdp_cut_dram(void *obj, void *data,
     g_free(dev0);
     qtest_pc_shutdown(qs);
 }
+
+void femu_test_policy_plugin_live(void *obj, void *data,
+                                  QGuestAllocator *alloc)
+{
+    const char *so_cands[] = {
+        "hw/femu/tests/example-policy-plugin.so",
+        "./example-policy-plugin.so",
+    };
+    const char *so_path = NULL;
+    QOSState *qs;
+    QTestState *qts;
+    QPCIDevice *dev0;
+    QPCIDevice *dev1;
+    FemuCtrlState c0 = { 0 };
+    FemuCtrlState c1 = { 0 };
+    uint64_t wbuf;
+    uint64_t rbuf;
+    uint64_t list;
+    QDict *rsp;
+    g_autofree char *d0 = NULL;
+    g_autofree char *d1 = NULL;
+    g_autofree char *cmdline = NULL;
+
+    for (size_t i = 0; i < ARRAY_SIZE(so_cands); i++) {
+        if (g_file_test(so_cands[i], G_FILE_TEST_EXISTS)) {
+            so_path = so_cands[i];
+            break;
+        }
+    }
+    g_assert_nonnull(so_path);
+
+    cmdline = g_strdup_printf(
+        "-M q35 -device femu,id=p0,addr=4,femu_mode=1,devsz_mb=3,"
+        "secsz=512,secs_per_pg=8,pgs_per_blk=16,blks_per_pl=20,"
+        "pls_per_lun=1,luns_per_ch=2,nchs=2,gc_thres_pcent=70,"
+        "gc_thres_pcent_high=85,hot_cold_sep=on,read_cache_mb=1,"
+        "pg_rd_lat=1000,pg_wr_lat=2000,blk_er_lat=5000 "
+        "-device femu,id=p1,addr=5,femu_mode=1,devsz_mb=3,"
+        "secsz=512,secs_per_pg=8,pgs_per_blk=16,blks_per_pl=20,"
+        "pls_per_lun=1,luns_per_ch=2,nchs=2,gc_thres_pcent=70,"
+        "gc_thres_pcent_high=85,hot_cold_sep=on,read_cache_mb=1,"
+        "pg_rd_lat=1000,pg_wr_lat=2000,blk_er_lat=5000,"
+        "policy_plugin=%s,policy_plugin_arg=mode=cb:skip_even",
+        so_path);
+
+    qs = qtest_pc_boot("%s", cmdline);
+    qts = qs->qts;
+
+    /* Refusal check: policy_plugin_arg without policy_plugin fails realize. */
+    rsp = qtest_qmp(qts, "{'execute':'device_add','arguments':{"
+                    "'driver':'femu','id':'badplug','addr':'8','devsz_mb':2,"
+                    "'femu_mode':1,'policy_plugin_arg':'mode=cb'}}");
+    g_assert_true(qdict_haskey(rsp, "error"));
+    qobject_unref(rsp);
+
+    dev0 = qpci_device_find(qs->pcibus, QPCI_DEVFN(4, 0));
+    dev1 = qpci_device_find(qs->pcibus, QPCI_DEVFN(5, 0));
+    g_assert_nonnull(dev0);
+    g_assert_nonnull(dev1);
+    femu_enable(&c0, dev0, &qs->alloc);
+    femu_create_io_queues(&c0);
+    femu_enable(&c1, dev1, &qs->alloc);
+    femu_create_io_queues(&c1);
+
+    /* Provenance physical-digest must differ when policy_plugin is loaded. */
+    rsp = qtest_qmp(qts, "{'execute':'query-femu','arguments':{"
+                    "'path':'/machine/peripheral/p0'}}");
+    g_assert_true(qdict_haskey(rsp, "return"));
+    d0 = g_strdup(qdict_get_str(qdict_get_qdict(qdict_get_qdict(rsp, "return"),
+                                                "provenance"),
+                                "physical-digest"));
+    qobject_unref(rsp);
+
+    rsp = qtest_qmp(qts, "{'execute':'query-femu','arguments':{"
+                    "'path':'/machine/peripheral/p1'}}");
+    g_assert_true(qdict_haskey(rsp, "return"));
+    d1 = g_strdup(qdict_get_str(qdict_get_qdict(qdict_get_qdict(rsp, "return"),
+                                                "provenance"),
+                                "physical-digest"));
+    qobject_unref(rsp);
+    g_assert_cmpstr(d0, !=, d1);
+
+    wbuf = guest_alloc(&qs->alloc, 32 * 4096);
+    rbuf = guest_alloc(&qs->alloc, 4096);
+    list = guest_alloc(&qs->alloc, 4096);
+    qtest_memset(qts, wbuf, 0x3b, 32 * 4096);
+
+    /* Drive overwrites to trigger plugin classify_write & select_victim. */
+    for (int iter = 0; iter < 40; iter++) {
+        uint64_t pg = ((uint64_t)iter * 19ULL) % 512ULL;
+
+        g_assert_cmphex(FEMU_SC(femu_write_pages(&c1, pg, 32, wbuf, list)),
+                        ==, NVME_SUCCESS);
+    }
+    /* Drive even + odd reads to exercise plugin admit_cache (skip_even). */
+    for (uint64_t pg = 0; pg < 16; pg++) {
+        g_assert_cmphex(FEMU_SC(femu_rw(&c1, NVME_CMD_READ, pg * 8ULL, rbuf)),
+                        ==, NVME_SUCCESS);
+    }
+
+    /* Issue custom vendor I/O opcode 0xc2 (read telemetry struct via DMA). */
+    {
+        NvmeCmd vcmd;
+        uint32_t out[8] = { 0 };
+        uint32_t dw0 = 0;
+        uint16_t cid = 0;
+        uint16_t st;
+
+        qtest_memset(qts, rbuf, 0, 4096);
+        memset(&vcmd, 0, sizeof(vcmd));
+        vcmd.opcode = 0xc2;
+        vcmd.nsid = cpu_to_le32(1);
+        vcmd.dptr.prp1 = cpu_to_le64(rbuf);
+        vcmd.cdw10 = cpu_to_le32(32);
+        vcmd.cdw11 = cpu_to_le32(0x55aa1234U);
+        femu_submit(&c1, &c1.io, &vcmd);
+        st = femu_complete(&c1, &c1.io, &cid, &dw0);
+        g_assert_cmphex(FEMU_SC(st), ==, NVME_SUCCESS);
+        qtest_memread(qts, rbuf, out, sizeof(out));
+        g_assert_cmphex(out[0], ==, 0xfe40c201U);
+        g_assert_cmpuint(out[1], >, 0);
+        g_assert_cmpuint(dw0, ==, out[1]);
+        g_assert_cmpuint(out[2] + out[3], >, 0);
+        g_assert_cmpuint(out[4], >, 0);
+        g_assert_cmpuint(out[5], >, 0);
+        g_assert_cmpuint(out[6], ==, 1);
+        g_assert_cmphex(out[7], ==, 0x55aa1234U ^ 0xfe40c201U);
+    }
+
+    /* Verify FTL invariants after plugin-driven GC and classification. */
+    {
+        uint64_t mapped = 0;
+        uint64_t lost = 1;
+        uint64_t orphans = 1;
+
+        rsp = qtest_qmp(qts, "{'execute':'qom-get','arguments':{"
+                        "'path':'/machine/peripheral/p1',"
+                        "'property':'x-ftl-check'}}");
+        g_assert_true(qdict_haskey(rsp, "return"));
+        g_assert_cmpint(sscanf(qdict_get_str(rsp, "return"),
+                               "%" SCNu64 " %" SCNu64 " %" SCNu64,
+                               &mapped, &lost, &orphans), ==, 3);
+        g_assert_cmpuint(mapped, >, 0);
+        g_assert_cmpuint(lost, ==, 0);
+        g_assert_cmpuint(orphans, ==, 0);
+        qobject_unref(rsp);
+    }
+
+    guest_free(&qs->alloc, list);
+    guest_free(&qs->alloc, rbuf);
+    guest_free(&qs->alloc, wbuf);
+    femu_queue_free(&c1, &c1.io);
+    femu_disable(&c1);
+    femu_queue_free(&c0, &c0.io);
+    femu_disable(&c0);
+    g_free(dev1);
+    g_free(dev0);
+    qtest_pc_shutdown(qs);
+}

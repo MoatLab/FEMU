@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Mainstream Gen5 enterprise TLC SSD preset (Samsung PM9D3a class)
+
+[device]
+name = "samsung-pm9d3a-tlc"
+type = "femu"
+mode = "bbssd"
+devsz_mb = 512
+
+[nand]
+nchs = 8
+luns_per_ch = 8
+pls_per_lun = 2
+pgs_per_blk = 256
+blks_per_pl = 32
+secsz = 512
+secs_per_pg = 8
+pg_rd_lat = 45000
+pg_wr_lat = 480000
+blk_er_lat = 3000000
+cell_pages = 3
+prog_mode = "oneshot-buffered"
+oneshot_prog_ns = 1200000
+pe_suspend = 1
+tsusp_ns = 15000
+tresume_ns = 10000
+nand_preempt_policy = "host"
+
+[controller]
+dram_banks = 16
+dram_mbps = 25600
+fw_cores = 8
+fw_stage = "split"
+fw_submit_ns = 900
+fw_complete_ns = 600
+pcie_bandwidth_mbps = 14000
+
+[ftl]
+gc_policy = "greedy"
+gc_thres_pcent = 75
+gc_thres_pcent_high = 95
+read_cache_mb = 16
+buffer_size = 512

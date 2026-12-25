@@ -18,7 +18,6 @@
 #include <math.h>
 #include "ftl.h"
 #include "ftl-internal.h"
-#include "ftl-qemu.h"
 #include "ftl-rber-math.h"
 
 /*
@@ -68,20 +67,18 @@ static double rber_lambda(struct ssd *ssd, struct ppa *ppa, uint64_t now,
     }
     if (spp->rber_age_double_sec) {
         uint64_t from = spp->pd_open_age ? line->open_time : line->close_time;
-        double age = (double)ssd_data_age_ns(ssd, from, now) /
-                     NANOSECONDS_PER_SECOND;
+        double age = (double)ssd_data_age_ns(ssd, from, now) / 1e9;
 
-        const BbCtrlParams *p = &ssd_ctrl(ssd)->bb_params;
-
-        if (p->rber_age_temp_k) {
+        if (ssd->rber_age_temp_k && ssd->retention_factor) {
             uint64_t end = now + ssd->age_off;
 
             if (from && end > from) {
-                age *= femu_retention_factor(ssd_ctrl(ssd), now, end - from);
+                age *= ssd->retention_factor(ssd->ctrl_opaque, now, end - from);
             }
         }
-        if (p->rber_age_pe) {
-            age *= 1.0 + (double)get_blk(ssd, ppa)->erase_cnt / p->rber_age_pe;
+        if (ssd->rber_age_pe) {
+            age *= 1.0 + (double)get_blk(ssd, ppa)->erase_cnt /
+                         ssd->rber_age_pe;
         }
         lg += age / spp->rber_age_double_sec;
     }
@@ -161,10 +158,10 @@ uint64_t ssd_rber_read(struct ssd *ssd, struct ppa *ppa, const NandLoc *loc,
     uint64_t decode_ns = 0;
     bool limit = false;
     double att = 1.0;
-    int level = ssd_ctrl(ssd)->rrl && ssd->rrl_read ?
-                qatomic_read(&ssd_ctrl(ssd)->rrl_level) : NVME_RRL_DEFAULT;
-    uint32_t steps = level >= NVME_RRL_FAST_FAIL ? 0 : spp->rr_steps;
-    bool soft_ok = level <= NVME_RRL_DEFAULT && spp->ecc_soft_bits;
+    int level = (ssd->rrl_enabled && ssd->rrl_read && ssd->rrl_level_ptr) ?
+                qatomic_read(ssd->rrl_level_ptr) : FTL_RRL_DEFAULT;
+    uint32_t steps = level >= FTL_RRL_FAST_FAIL ? 0 : spp->rr_steps;
+    bool soft_ok = level <= FTL_RRL_DEFAULT && spp->ecc_soft_bits;
     uint64_t bidx = (((uint64_t)ppa->g.ch * spp->luns_per_ch + ppa->g.lun) *
                      spp->pls_per_lun + ppa->g.pl) * spp->blks_per_pl +
                     ppa->g.blk;
@@ -219,7 +216,7 @@ uint64_t ssd_rber_read(struct ssd *ssd, struct ppa *ppa, const NandLoc *loc,
                 limit = true;
                 ssd->rber_failed |= !ssd->sp.rber_timing_only;
             }
-        } else if (level > NVME_RRL_DEFAULT) {
+        } else if (level > FTL_RRL_DEFAULT) {
             /* the level stops here: the read fails */
             ssd->rber_failed = true;
             limit = true;
@@ -276,7 +273,7 @@ uint64_t ssd_rber_read(struct ssd *ssd, struct ppa *ppa, const NandLoc *loc,
     }
     /* Corrected codewords leave the decoder before the next retry. */
     for (uint32_t k = start_k; k <= retries; k++) {
-        uint64_t extra = (uint64_t)k * ssd_ctrl(ssd)->bb_params.rr_depth_ns;
+        uint64_t extra = (uint64_t)k * ssd->rr_depth_ns;
         uint64_t cost = (uint64_t)cws * (spp->ecc_hard_cw_ns + extra);
 
         if (k > start_k) {

@@ -4020,6 +4020,9 @@ typedef struct FemuCtrl {
     FemuDramModel   dram_model;
     uint64_t        dram_next_avail_time;
     pthread_spinlock_t dram_lock;
+    char            *policy_plugin;
+    char            *policy_plugin_arg;
+    struct FemuPluginInstance *policy_plugin_inst;
     /* inline encryption engine (crypto_mbps): one, shared by all queues */
     uint32_t        crypto_mbps;
     uint64_t        crypto_next_avail_time;
@@ -5402,7 +5405,10 @@ typedef struct FemuOcpBlocks {
 } FemuOcpBlocks;
 void ssd_ocp_blocks(struct ssd *ssd, FemuOcpBlocks *b);
 /* the four counters of the raw bit error model, in C0h order */
+#ifndef FEMU_SSD_RBER_COUNTERS_DECLARED
+#define FEMU_SSD_RBER_COUNTERS_DECLARED
 void ssd_rber_counters(struct ssd *ssd, uint64_t out[4]);
+#endif
 uint64_t ssd_tp_moves(struct ssd *ssd);
 uint64_t ssd_tp_pending_count(struct ssd *ssd);
 char *ssd_probe_lpn(struct ssd *ssd, uint64_t lpn);

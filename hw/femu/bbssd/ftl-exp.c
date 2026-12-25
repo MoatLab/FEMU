@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /*
  * Data-remanence experiment logging (debug only; all paths are off unless the
  * FEMU_EXP_LOG / FEMU_DUMP_LPN environment variables are set). Watches specific
@@ -8,7 +9,6 @@
 #include "qemu/osdep.h"
 #include "ftl.h"
 #include "ftl-internal.h"
-#include "ftl-qemu.h"
 
 /*
  * Deleted-data-remanence experiment instrumentation (debug only; does not change
@@ -36,7 +36,7 @@ void exp_load_cfg(void)
 
     v = getenv("FEMU_DUMP_LPN");
     if (v && v[0] != '\0') {
-        exp_dump_lpn = strtoull(v, NULL, 0);
+        exp_dump_lpn = (uint64_t)g_ascii_strtoull(v, NULL, 0);
         exp_dump_lpn_set = true;
     }
 }
@@ -53,18 +53,17 @@ void femu_dbg_dump_lpn(struct ssd *ssd, uint64_t lpn)
     uint64_t page_bytes = (uint64_t)spp->secs_per_pg * spp->secsz; /* 4096 */
     uint64_t off = lpn * page_bytes;
     struct ppa ppa = get_maptbl_ent(ssd, lpn);
-    FemuCtrl *n = ssd_ctrl(ssd);
     uint8_t *base;
 
-    if (!n || !n->mbe || !n->mbe->logical_space) {
+    if (!ssd->mbe_base) {
         fprintf(stderr, "[DUMP] backend not ready\n");
         return;
     }
-    if (off + page_bytes > (uint64_t)n->mbe->size) {
+    if (off + page_bytes > ssd->mbe_size) {
         fprintf(stderr, "[DUMP] lpn=%lu out of range\n", lpn);
         return;
     }
-    base = (uint8_t *)n->mbe->logical_space + off;
+    base = ssd->mbe_base + off;
 
     fprintf(stderr, "[DUMP] lpn=%lu off=0x%lx mapped=%d", lpn, off,
             mapped_ppa(&ppa));
@@ -92,16 +91,15 @@ void femu_dbg_scan_secret(struct ssd *ssd, const char *tag)
     uint64_t page_bytes, size;
     uint8_t *buf;
     size_t slen;
-    FemuCtrl *n = ssd_ctrl(ssd);
     int hits = 0;
 
-    if (!sec || !n || !n->mbe || !n->mbe->logical_space) {
+    if (!sec || !ssd->mbe_base) {
         return;
     }
 
     page_bytes = (uint64_t)spp->secs_per_pg * spp->secsz;
-    buf = (uint8_t *)n->mbe->logical_space;
-    size = (uint64_t)n->mbe->size;
+    buf = ssd->mbe_base;
+    size = ssd->mbe_size;
     slen = strlen(sec);
 
     for (uint64_t i = 0; i + slen <= size; i++) {
@@ -145,18 +143,17 @@ bool femu_dbg_lpn_has_secret(struct ssd *ssd, uint64_t lpn)
     struct ssdparams *spp = &ssd->sp;
     uint64_t page_bytes, off;
     uint8_t *base;
-    FemuCtrl *n = ssd_ctrl(ssd);
     size_t slen;
 
-    if (!sec || !n || !n->mbe || !n->mbe->logical_space) {
+    if (!sec || !ssd->mbe_base) {
         return false;
     }
     page_bytes = (uint64_t)spp->secs_per_pg * spp->secsz;
     off = lpn * page_bytes;
-    if (off + page_bytes > (uint64_t)n->mbe->size) {
+    if (off + page_bytes > ssd->mbe_size) {
         return false;
     }
-    base = (uint8_t *)n->mbe->logical_space + off;
+    base = ssd->mbe_base + off;
     slen = strlen(sec);
     for (uint64_t i = 0; i + slen <= page_bytes; i++)
         if (base[i] == (uint8_t)sec[0] && memcmp(base + i, sec, slen) == 0)

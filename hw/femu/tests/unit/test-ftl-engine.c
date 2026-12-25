@@ -510,6 +510,100 @@ static void test_bbssd_large_sparse_metadata_only(void)
 #endif
 }
 
+static void test_phase123_physics_parity(void)
+{
+    FemuBlockConfig cfg;
+    FemuBlockEngine *eng;
+    FtlEngineStats st;
+    FemuZnsConfig zcfg;
+    FemuZnsEngine *zeng;
+    FemuZnsStats zst;
+
+    /* One-shot latched + DRAM banks + causal FW cores in libfemu-core. */
+    femu_block_config_default(&cfg);
+    cfg.devsz_mb = 3;
+    cfg.nchs = 2;
+    cfg.luns_per_ch = 2;
+    cfg.pgs_per_blk = 16;
+    cfg.blks_per_pl = 20;
+    cfg.prog_mode = 3; /* oneshot-latched */
+    cfg.cell_pages = 3;
+    cfg.oneshot_prog_ns = 900000;
+    cfg.oneshot_latch_ns = 25000;
+    cfg.dram_banks = 4;
+    cfg.dram_mbps = 8000;
+    cfg.fw_cores = 2;
+    cfg.fw_submit_ns = 1500;
+    cfg.fw_complete_ns = 1000;
+    cfg.onfi_bus_guards = true;
+
+    eng = ftl_engine_create(&cfg, NULL);
+    g_assert_nonnull(eng);
+
+    for (uint64_t i = 0; i < 12; i++) {
+        FemuIssue iss = { .id = i + 1, .arrival_ns = i * 5000ULL };
+        FtlIo wio = {
+            .op = FTL_OP_WRITE,
+            .nsid = 1,
+            .slba = i * 8ULL,
+            .nlb = 8,
+        };
+        FtlResult r = ftl_submit(eng, &iss, &wio);
+
+        g_assert_cmpuint(r.status, ==, FEMU_MODEL_OK);
+        g_assert_cmpuint(r.latency_ns, >=, 25000);
+    }
+    for (uint64_t i = 0; i < 6; i++) {
+        FemuIssue iss = {
+            .id = 100 + i,
+            .arrival_ns = 2000000ULL + i * 1000ULL,
+        };
+        FtlIo rio = {
+            .op = FTL_OP_READ,
+            .nsid = 1,
+            .slba = i * 8ULL,
+            .nlb = 8,
+        };
+        g_assert_cmpuint(ftl_submit(eng, &iss, &rio).status, ==, FEMU_MODEL_OK);
+    }
+    ftl_engine_stats(eng, &st);
+    g_assert_cmpuint(st.oneshot_groups, ==, 4);
+    g_assert_cmpuint(st.bus_write_pages, ==, 12);
+    g_assert_cmpuint(st.dram_row_hits + st.dram_row_conflicts, >, 0);
+    g_assert_cmpuint(strlen(st.physical_digest), ==, 64);
+    ftl_engine_destroy(eng);
+
+    /* ZNS async reset + wear-level pool remapping in libfemu-core. */
+    femu_zns_config_default(&zcfg);
+    zcfg.devsz_mb = 64;
+    zcfg.lba_bytes = 4096;
+    zcfg.zone_size_bytes = 16ULL << 20;
+    zcfg.zone_cap_bytes = 16ULL << 20;
+    zcfg.num_ch = 2;
+    zcfg.num_lun = 2;
+    zcfg.num_plane = 1;
+    zcfg.num_blk = 16;
+    zcfg.async_reset = true;
+    zcfg.reset_cmd_ns = 1200;
+    zcfg.wear_level = true;
+    zeng = zftl_engine_create(&zcfg, NULL);
+    g_assert_nonnull(zeng);
+
+    for (uint64_t r = 0; r < 6; r++) {
+        FemuIssue iss = { .id = r + 1, .arrival_ns = r * 5000000ULL };
+        ZftlIo zio = { .op = ZFTL_OP_RESET_ZONE, .nsid = 1, .slba = 0 };
+        ZftlResult res = zftl_submit(zeng, &iss, &zio);
+
+        g_assert_cmpuint(res.status, ==, FEMU_MODEL_OK);
+        g_assert_cmpuint(res.latency_ns, ==, 1200);
+    }
+    zftl_engine_stats(zeng, &zst);
+    g_assert_cmpuint(zst.async_resets, ==, 6);
+    g_assert_cmpuint(zst.wear_remaps, >, 0);
+    g_assert_cmpuint(strlen(zst.physical_digest), ==, 64);
+    zftl_engine_destroy(zeng);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -525,5 +619,7 @@ int main(int argc, char **argv)
                     test_zns_engine);
     g_test_add_func("/femu/ftl-engine/large-sparse-metadata-only",
                     test_bbssd_large_sparse_metadata_only);
+    g_test_add_func("/femu/ftl-engine/phase123-physics-parity",
+                    test_phase123_physics_parity);
     return g_test_run();
 }

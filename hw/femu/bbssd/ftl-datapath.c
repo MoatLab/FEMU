@@ -11,6 +11,7 @@
 #include "ftl-qemu.h"
 #include "ftl-gc-fw-math.h"
 #include "../femu-fsched.h"
+#include "../femu-plugin-loader.h"
 
 /*
  * The buffer's page index: open addressing with linear probing over a
@@ -1500,6 +1501,28 @@ static uint64_t ssd_program_lpn(struct ssd *ssd, uint64_t lpn, uint64_t stime,
 
     /* mapping scheme picks placement (page/dftl: data class, no reclaim) */
     plan = ssd->mapping->prepare_write(ssd, lpn, USER_IO);
+    if (unlikely(ssd->policy_plugin != NULL) &&
+        ssd->policy_plugin->desc->classify_write) {
+        FemuWriteHint hint = {
+            .lpn = lpn,
+            .slba = lpn * (uint64_t)ssd->sp.secs_per_pg,
+            .nlb = (uint32_t)ssd->sp.secs_per_pg,
+            .nsid = 1,
+            .stream_id = stream >= 0 ? (uint16_t)stream : 0,
+            .io_type = USER_IO,
+            .now_ns = stime,
+            .is_overwrite = ssd_lpn_mapped(ssd, lpn),
+        };
+        int pcls = femu_plugin_classify_write(ssd->policy_plugin, &hint);
+
+        if (pcls == FEMU_PLUGIN_CLASS_HOT && ssd->sp.hot_cold_sep) {
+            plan.target_class = FEMU_MAP_CLASS_HOT;
+        } else if (pcls == FEMU_PLUGIN_CLASS_GC && ssd->sp.gc_frontier) {
+            plan.target_class = FEMU_MAP_CLASS_GC;
+        } else if (pcls == FEMU_PLUGIN_CLASS_DATA) {
+            plan.target_class = FEMU_MAP_CLASS_DATA;
+        }
+    }
 
     /* the page content changes: drop any stale read-cache entry for it */
     rcache_invalidate(ssd, lpn);

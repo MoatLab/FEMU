@@ -33,6 +33,7 @@ from typing import Dict, List, Sequence, Tuple
 TIER1_GLOBS = (
     "hw/femu/inc/femu-model.h",
     "hw/femu/inc/femu-dram.h",
+    "hw/femu/inc/femu-plugin.h",
     "hw/femu/bbssd/*-math.h",
     "hw/femu/bbssd/ftl-index.h",
     "hw/femu/zns/zns-math.h",
@@ -42,6 +43,7 @@ TIER1_GLOBS = (
 # frontend types, add its glob here so CI keeps it decoupled.
 TIER2_ENFORCED_GLOBS = (
     "hw/femu/nand/nand.h",
+    "hw/femu/nand/nand.c",
     "hw/femu/nand/nand-media.c",
     "hw/femu/nand/nand-media.h",
     "hw/femu/nand/nand-profile.c",
@@ -54,6 +56,7 @@ TIER2_ENFORCED_GLOBS = (
     "hw/femu/bbssd/ftl-cache-index.h",
     "hw/femu/bbssd/ftl-cache.c",
     "hw/femu/bbssd/ftl-engine.c",
+    "hw/femu/bbssd/ftl-exp.c",
     "hw/femu/bbssd/ftl-map.c",
     "hw/femu/bbssd/ftl-map-cmt.c",
     "hw/femu/bbssd/ftl-map-coarse.c",
@@ -61,6 +64,7 @@ TIER2_ENFORCED_GLOBS = (
     "hw/femu/bbssd/ftl-map-hybrid.c",
     "hw/femu/bbssd/ftl-ops.c",
     "hw/femu/bbssd/ftl-ops.h",
+    "hw/femu/bbssd/ftl-rber.c",
     "hw/femu/zns/zftl-engine.c",
     "hw/femu/kvssd/kv-model.c",
     "hw/femu/kvssd/kv-model.h",
@@ -70,6 +74,8 @@ TIER2_ENFORCED_GLOBS = (
     "hw/femu/kvssd/kv-pack.h",
     "hw/femu/lib/pqueue.c",
     "hw/femu/femu-causal.c",
+    "hw/femu/femu-plugin-loader.h",
+    "hw/femu/femu-plugin-loader.c",
 )
 
 # Candidate engine trees tracked by --audit during decoupling.
@@ -90,7 +96,7 @@ TIER1_FORBIDDEN_INC = re.compile(
 )
 
 TIER2_FORBIDDEN_INC = re.compile(
-    r"(^|/)(nvme\.h)$|^(hw/|system/|exec/|migration/)"
+    r"(^|/)(nvme\.h|ftl-qemu\.h)$|^(hw/|system/|exec/|migration/)"
 )
 
 TIER2_FORBIDDEN_SYM = re.compile(

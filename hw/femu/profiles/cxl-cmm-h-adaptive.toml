@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# CXL Type-3 hybrid memory-flash device preset (Samsung CMM-H class)
+
+[device]
+name = "cxl-cmm-h-adaptive"
+type = "femu-cxl-ssd"
+mem_size_mb = 256
+
+[cxl]
+ftl = true
+cache-pages = 4096
+cache-policy = "s3-fifo"
+channels = 4
+luns-per-channel = 4
+read-ns = 25000
+program-ns = 180000
+erase-ns = 2000000

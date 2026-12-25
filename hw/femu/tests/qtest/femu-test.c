@@ -9821,6 +9821,8 @@ static void femu_register_nodes(void)
                  femu_test_oneshot_tier_fdp_cut_dram, NULL);
     qos_add_test("zns-gen-and-wear-pool", "femu",
                  femu_test_zns_gen_and_wear_pool, NULL);
+    qos_add_test("policy-plugin-live", "femu",
+                 femu_test_policy_plugin_live, NULL);
 }
 
 libqos_init(femu_register_nodes);
