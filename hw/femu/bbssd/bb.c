@@ -564,7 +564,7 @@ int bb_check_gc_idle(FemuCtrl *n, const char *mode, Error **errp)
 /* the idle FTL thread writes buffered pages back (buffer_low_pcent) */
 void bb_buffer_idle(FemuCtrl *n)
 {
-    n->ftl_in_sweep = true;
+    qatomic_set(&n->ftl_in_sweep, true);
     smp_mb();   /* publish the flag before re-reading the pause state */
     for (uint32_t i = 0; n->dataplane_started && i < n->namespace_limit; i++) {
         NvmeNamespace *ns = &n->namespaces[i];
@@ -597,7 +597,7 @@ void bb_buffer_idle(FemuCtrl *n)
     if (unlikely(n->plm) && n->dataplane_started) {
         femu_plm_publish(n);
     }
-    n->ftl_in_sweep = false;
+    qatomic_store_release(&n->ftl_in_sweep, false);
 }
 
 static void bb_run_gc_idle_step(struct ssd *ssd, uint64_t now)
@@ -621,7 +621,7 @@ void bb_coordinated_idle(FemuCtrl *n)
     bool hold, gc, fold, drain;
     uint64_t now;
 
-    n->ftl_in_sweep = true;
+    qatomic_set(&n->ftl_in_sweep, true);
     smp_mb(); /* Publish the sweep before checking for a pause. */
     if (!n->dataplane_started || !ssd) {
         goto out;
@@ -670,7 +670,7 @@ void bb_coordinated_idle(FemuCtrl *n)
         femu_plm_publish(n);
     }
 out:
-    n->ftl_in_sweep = false;
+    qatomic_store_release(&n->ftl_in_sweep, false);
 }
 
 void bb_gc_idle(FemuCtrl *n)
@@ -685,7 +685,7 @@ void bb_gc_idle(FemuCtrl *n)
     if (!ssd_gc_idle_due(ssd, now)) {
         return;
     }
-    n->ftl_in_sweep = true;
+    qatomic_set(&n->ftl_in_sweep, true);
     smp_mb();   /* publish the flag before re-reading the pause state */
     /*
      * A qtest hook may have changed the hold or the fence while this
@@ -705,7 +705,7 @@ void bb_gc_idle(FemuCtrl *n)
             femu_plm_publish(n);
         }
     }
-    n->ftl_in_sweep = false;
+    qatomic_store_release(&n->ftl_in_sweep, false);
 }
 
 /*
@@ -725,7 +725,7 @@ void bb_plm_idle(FemuCtrl *n)
                  !ssd_plm_prep_due(ssd, ssd_now(ssd)))) {
         return;
     }
-    n->ftl_in_sweep = true;
+    qatomic_set(&n->ftl_in_sweep, true);
     smp_mb();   /* publish the flag before re-reading the pause state */
     if (n->dataplane_started) {
         if (ssd_plm_pace_due(ssd)) {
@@ -735,7 +735,7 @@ void bb_plm_idle(FemuCtrl *n)
         }
         femu_plm_step(n);
     }
-    n->ftl_in_sweep = false;
+    qatomic_store_release(&n->ftl_in_sweep, false);
 }
 
 /*

@@ -441,12 +441,13 @@ static bool nvme_pause_wait(FemuCtrl *n, int64_t deadline)
 {
     int p;
     bool busy;
+    uint32_t spins = 0;
 
     do {
         busy = false;
         if (n->poller_on && n->poller_in_sweep) {
             for (p = 1; p <= (int)n->nr_pollers; p++) {
-                if (qatomic_read(&n->poller_in_sweep[p].active)) {
+                if (qatomic_load_acquire(&n->poller_in_sweep[p].active)) {
                     busy = true;
                     break;
                 }
@@ -457,12 +458,12 @@ static bool nvme_pause_wait(FemuCtrl *n, int64_t deadline)
          * does, so waiting only for the pollers leaves it free to touch state
          * the caller is about to release.
          */
-        if (n->ftl_thread_running && n->ftl_in_sweep) {
+        if (n->ftl_thread_running && qatomic_load_acquire(&n->ftl_in_sweep)) {
             busy = true;
         }
         if (!busy && n->ftl_thread_running && n->ftl_w_in_sweep) {
             for (uint32_t s = 1; s < n->n_ftl_workers; s++) {
-                if (qatomic_read(&n->ftl_w_in_sweep[s].active)) {
+                if (qatomic_load_acquire(&n->ftl_w_in_sweep[s].active)) {
                     busy = true;
                     break;
                 }
@@ -472,7 +473,15 @@ static bool nvme_pause_wait(FemuCtrl *n, int64_t deadline)
             if (deadline && g_get_monotonic_time() > deadline) {
                 return false;
             }
-            usleep(100);
+            if (spins < 64) {
+                spins++;
+                g_thread_yield();
+            } else if (spins < 128) {
+                spins++;
+                g_usleep(5);
+            } else {
+                g_usleep(50);
+            }
         }
     } while (busy);
     return true;
@@ -641,11 +650,19 @@ bool nvme_freeze_drain(FemuCtrl *n, int64_t deadline, bool *resume,
     }
     for (i = 0; i < nc; i++) {
         for (int p = 1; seq[i] && p <= (int)c[i]->nr_pollers; p++) {
-            while (qatomic_load_acquire(&c[i]->adm_freeze_ack[p]) != seq[i]) {
+            uint32_t spins = 0;
+
+            while (qatomic_load_acquire(&c[i]->adm_freeze_ack[p].val) !=
+                   seq[i]) {
                 if (g_get_monotonic_time() > deadline) {
                     goto undo;
                 }
-                usleep(100);
+                if (spins < 64) {
+                    spins++;
+                    g_thread_yield();
+                } else {
+                    g_usleep(spins++ < 128 ? 5 : 50);
+                }
             }
         }
     }
@@ -1560,8 +1577,9 @@ void nvme_free_sq(NvmeSQueue *sq, FemuCtrl *n)
             femu_wbf_dropped(n, &sq->io_req[i]);
         }
     }
-    g_free(sq->io_req);
+    qemu_vfree(sq->io_req);
     g_clear_pointer(&sq->req_timing, g_free);
+    g_clear_pointer(&sq->req_cause, g_free);
     g_free(sq->abort_cid);
     sq->abort_cid = NULL;
     sq->nr_aborts = 0;
@@ -1573,7 +1591,7 @@ void nvme_free_sq(NvmeSQueue *sq, FemuCtrl *n)
             assert(QTAILQ_EMPTY(&sq->backlog->pending));
             g_free(sq->backlog);
         }
-        g_free(sq);
+        qemu_vfree(sq);
     }
 }
 
@@ -1649,9 +1667,15 @@ uint16_t nvme_init_sq(NvmeSQueue *sq, FemuCtrl *n, uint64_t dma_addr, uint16_t
         }
     }
 
-    sq->io_req = g_malloc0(sq->size * sizeof(*sq->io_req));
+    {
+        size_t req_bytes = (size_t)sq->size * sizeof(*sq->io_req);
+
+        sq->io_req = qemu_memalign(64, req_bytes);
+        memset(sq->io_req, 0, req_bytes);
+    }
     sq->req_timing = (n->fw_enabled || n->pcie_enabled || n->io_stages) ?
                      g_new0(FemuReqTiming, sq->size) : NULL;
+    sq->req_cause = n->io_causes ? g_new0(FemuReqCause, sq->size) : NULL;
     sq->abort_cid = g_new0(uint32_t, sq->size);
     QTAILQ_INIT(&sq->req_list);
     QTAILQ_INIT(&sq->out_req_list);
@@ -1808,7 +1832,7 @@ void nvme_free_cq(NvmeCQueue *cq, FemuCtrl *n)
         g_free(cq->prp_list);
     }
     if (cq->cqid) {
-        g_free(cq);
+        qemu_vfree(cq);
     }
 }
 

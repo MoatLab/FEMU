@@ -342,6 +342,69 @@ typedef struct FemuSweep {
     bool active;
 } QEMU_ALIGNED(64) FemuSweep;
 
+/* Per-poller ack slot (adm_freeze_ack, fs_fence_ack), cacheline-isolated. */
+typedef struct FemuPollerAck {
+    uint32_t val;
+} QEMU_ALIGNED(64) FemuPollerAck;
+
+/*
+ * Named slow-path feature bits on FemuCtrl.slow_path_mask. Any feature that
+ * hooks the I/O path sets its bit in femu_compute_slow_path_mask(), replacing
+ * ad-hoc multi-flag conjunctions across fast_nossd_cfg / fast_bbssd_cfg.
+ */
+enum {
+    FEMU_SLOW_STAGE_SETS    = 1ULL << 0,
+    FEMU_SLOW_IO_TRACE      = 1ULL << 1,
+    FEMU_SLOW_RATE          = 1ULL << 2,
+    FEMU_SLOW_PCIE          = 1ULL << 3,
+    FEMU_SLOW_FW            = 1ULL << 4,
+    FEMU_SLOW_DRAM          = 1ULL << 5,
+    FEMU_SLOW_CRYPTO        = 1ULL << 6,
+    FEMU_SLOW_POWER_LOSS    = 1ULL << 7,
+    FEMU_SLOW_FUSED_CW      = 1ULL << 8,
+    FEMU_SLOW_EOL           = 1ULL << 9,
+    FEMU_SLOW_ANA           = 1ULL << 10,
+    FEMU_SLOW_RESERVATIONS  = 1ULL << 11,
+    FEMU_SLOW_OPAL_KPIO     = 1ULL << 12,
+    FEMU_SLOW_CANCEL        = 1ULL << 13,
+    FEMU_SLOW_NS_WP         = 1ULL << 14,
+    FEMU_SLOW_POWER_STATES  = 1ULL << 15,
+    FEMU_SLOW_SUBSYS        = 1ULL << 16,
+    FEMU_SLOW_CXL_DEV       = 1ULL << 17,
+    FEMU_SLOW_META          = 1ULL << 18,
+    FEMU_SLOW_PERSIST       = 1ULL << 19,
+    FEMU_SLOW_SRIOV         = 1ULL << 20,
+    FEMU_SLOW_OCP           = 1ULL << 21,
+    FEMU_SLOW_FSCHED        = 1ULL << 22,
+    FEMU_SLOW_SDC           = 1ULL << 23,
+    FEMU_SLOW_ERR_INJECT    = 1ULL << 24,
+    FEMU_SLOW_NVME_MIG      = 1ULL << 25,
+    FEMU_SLOW_HIOPS_DSA     = 1ULL << 26,
+    FEMU_SLOW_IO_CAUSES     = 1ULL << 27,
+    FEMU_SLOW_STREAMS       = 1ULL << 28,
+    FEMU_SLOW_PLP           = 1ULL << 29,
+    FEMU_SLOW_NS_SHARED     = 1ULL << 30,
+};
+
+#define FEMU_SLOW_OBS_MASK \
+    (FEMU_SLOW_STAGE_SETS | FEMU_SLOW_IO_TRACE | FEMU_SLOW_RATE)
+
+#define FEMU_SLOW_TIMING_MASK \
+    (FEMU_SLOW_PCIE | FEMU_SLOW_FW | FEMU_SLOW_DRAM | FEMU_SLOW_CRYPTO)
+
+#define FEMU_SLOW_COMMON_MASK \
+    (FEMU_SLOW_POWER_LOSS | FEMU_SLOW_FUSED_CW | FEMU_SLOW_EOL | \
+     FEMU_SLOW_ANA | FEMU_SLOW_RESERVATIONS | FEMU_SLOW_OPAL_KPIO | \
+     FEMU_SLOW_CANCEL | FEMU_SLOW_NS_WP | FEMU_SLOW_POWER_STATES | \
+     FEMU_SLOW_SUBSYS | FEMU_SLOW_CXL_DEV | FEMU_SLOW_META | \
+     FEMU_SLOW_PERSIST | FEMU_SLOW_SRIOV | FEMU_SLOW_OCP | \
+     FEMU_SLOW_FSCHED | FEMU_SLOW_SDC | FEMU_SLOW_ERR_INJECT | \
+     FEMU_SLOW_NVME_MIG)
+
+#define FEMU_SLOW_BBSSD_ONLY_MASK \
+    (FEMU_SLOW_HIOPS_DSA | FEMU_SLOW_IO_CAUSES | FEMU_SLOW_STREAMS | \
+     FEMU_SLOW_PLP | FEMU_SLOW_NS_SHARED)
+
 typedef struct FemuFabric {
     QLIST_ENTRY(FemuFabric) entry;
     uint32_t id;
@@ -957,7 +1020,7 @@ typedef struct FemuCtrl {
     NvmeRequest     *fs_parked;
     bool            fs_cfs;
     uint32_t        fs_fence;
-    uint32_t        *fs_fence_ack;
+    FemuPollerAck   *fs_fence_ack;
     uint64_t        fault_hung;         /* requests a hang holds now */
     uint32_t        test_fs_bh_hold;    /* qtest x-fault-bh-hold */
     char            *events_log;        /* fault records, one JSON line each */
@@ -1292,9 +1355,9 @@ typedef struct FemuCtrl {
     FemuFabric      *fabric;
     uint32_t        pcie_prop_delay_ns;
     bool            pcie_write_first;   /* a write books the link before media */
-    uint64_t        pcie_tx_next_avail_time;
+    uint64_t        pcie_tx_next_avail_time QEMU_ALIGNED(64);
     uint64_t        pcie_rx_next_avail_time;
-    QemuSpin pcie_lock;
+    QemuSpin        pcie_lock;
     uint64_t        fw_cpu_ns;
     /* per-opcode firmware time; 0 takes fw_cpu_ns */
     uint64_t        fw_read_ns;
@@ -1312,7 +1375,7 @@ typedef struct FemuCtrl {
     uint32_t        fw_cores;       /* firmware cores, each serial */
     bool            fw_enabled;     /* any firmware time is charged */
     uint64_t        *fw_core_avail; /* min-heap above four cores */
-    QemuSpin fw_cpu_lock;
+    QemuSpin        fw_cpu_lock QEMU_ALIGNED(64);
     /* Shared controller buffer port, independent of host DRAM speed. */
     uint32_t        dram_mbps;
     uint32_t        dram_banks;
@@ -1321,15 +1384,15 @@ typedef struct FemuCtrl {
     uint32_t        dram_trcd_ns;
     uint32_t        dram_tcl_ns;
     FemuDramModel   dram_model;
-    uint64_t        dram_next_avail_time;
-    QemuSpin dram_lock;
+    uint64_t        dram_next_avail_time QEMU_ALIGNED(64);
+    QemuSpin        dram_lock;
     char            *policy_plugin;
     char            *policy_plugin_arg;
     struct FemuPluginInstance *policy_plugin_inst;
-    /* inline encryption engine (crypto_mbps): one, shared by all queues */
-    uint32_t        crypto_mbps;
+    /* inline encryption engine (crypto_mbps): isolated from dram_lock */
+    uint32_t        crypto_mbps QEMU_ALIGNED(64);
     uint64_t        crypto_next_avail_time;
-    QemuSpin crypto_lock;
+    QemuSpin        crypto_lock;
     char            *namespace_sizes; /* per-NS sizes "8G,4G"; NULL = equal split */
     /* per-NS modes "znssd,bbssd"; NULL = all femu_mode */
     char            *namespace_modes;
@@ -1431,6 +1494,7 @@ typedef struct FemuCtrl {
     bool            hiops_dsa;     /* async Intel DSA read-copy offload */
     uint32_t        dsa_min_copy;  /* min read bytes for DSA offload (0=all) */
     struct DsaCopyCtx **dsa_ctx;   /* [1..nr_pollers] per-poller DSA contexts */
+    uint64_t        slow_path_mask;
     bool            fast_skip_clock_cfg;
     bool            fast_batch_clock_cfg;
     bool            fast_nossd_cfg;
@@ -1443,6 +1507,9 @@ typedef struct FemuCtrl {
         uint64_t size;
         uint8_t *hva_base;
     } hiops_ram[32];               /* guest-RAM sections cached at start */
+    MemoryListener  hiops_mem_listener;
+    bool            hiops_listener_registered;
+    bool            hiops_ram_dirty;
 
     /*
      * Poller quiesce handshake. A poller sets poller_in_sweep[idx].active (with
@@ -1459,7 +1526,7 @@ typedef struct FemuCtrl {
      * a request, so a caller that has cleared dataplane_started can wait until
      * the thread is between requests and touching nothing.
      */
-    volatile bool   ftl_in_sweep;
+    bool            ftl_in_sweep;
     /*
      * A query-femu request waiting for the FTL thread, which takes it between
      * two requests. Posted and taken back with atomic exchanges.
@@ -1472,12 +1539,12 @@ typedef struct FemuCtrl {
     uint32_t        test_fetch_hold;    /* pollers take no SQE */
     /*
      * Admission freeze: pollers take no SQE while adm_freeze is nonzero,
-     * and each stores the value it saw in adm_freeze_ack[poller] at the end
-     * of a sweep. A drain waits on the acks, then on the to_ftl rings.
+     * and each stores the value it saw in adm_freeze_ack[poller].val at the
+     * end of a sweep. A drain waits on the acks, then on the to_ftl rings.
      */
     uint32_t        adm_freeze;
     uint32_t        adm_freeze_seq;
-    uint32_t        *adm_freeze_ack;
+    FemuPollerAck   *adm_freeze_ack;
     /*
      * x-ftl-hold handshake: each change of test_ftl_hold takes a new
      * test_ftl_hold_req, and the FTL stores the last one it took in

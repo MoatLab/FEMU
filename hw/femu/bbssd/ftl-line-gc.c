@@ -3061,32 +3061,54 @@ static int do_gc_pass(struct ssd *ssd, bool force)
         ssd->lm.victim_line_pq && pqueue_size(ssd->lm.victim_line_pq) > 0) {
         pqueue_t *pq = ssd->lm.victim_line_pq;
         size_t n = pq->size - 1;
-        g_autofree FemuVictimCand *cands = g_new0(FemuVictimCand, n);
-        g_autofree struct line **ptrs = g_new0(struct line *, n);
+        FemuVictimCand *cands;
+        struct line **ptrs;
         size_t cnt = 0;
-        int pick;
+        int pick = -1;
 
-        for (size_t i = 1; i < pq->size; i++) {
-            struct line *ln = pq->d[i];
+        if (n > ssd->plugin_vcap) {
+            FemuVictimCand *nc = realloc(ssd->plugin_vcands,
+                                         n * sizeof(*nc));
+            struct line **np = nc ? realloc(ssd->plugin_vptrs,
+                                            n * sizeof(*np)) : NULL;
 
-            if (!force && !ssd_bg_line_ok(ssd, ln)) {
-                continue;
+            if (nc) {
+                ssd->plugin_vcands = nc;
             }
-            cands[cnt].line_id = ln->id;
-            cands[cnt].vpc = ln->vpc;
-            cands[cnt].ipc = ln->ipc;
-            cands[cnt].pgs_per_line = ssd_line_data_pgs(ssd, ln);
-            cands[cnt].erase_cnt = ssd->ch[0].lun[0].pl[0]
-                                       .blk[ln->id].erase_cnt;
-            cands[cnt].close_time_ns = ln->close_time;
-            cands[cnt].open_time_ns = ln->open_time;
-            cands[cnt].close_seq = ln->close_seq;
-            cands[cnt].stream_tag = ln->stream_tag;
-            ptrs[cnt] = ln;
-            cnt++;
+            if (np) {
+                ssd->plugin_vptrs = np;
+            }
+            if (nc && np) {
+                ssd->plugin_vcap = n;
+            }
         }
-        pick = femu_plugin_select_victim(ssd->policy_plugin, cands, cnt,
-                                         ssd_now(ssd), force);
+        cands = ssd->plugin_vcands;
+        ptrs = ssd->plugin_vptrs;
+        if (cands && ptrs && ssd->plugin_vcap >= n) {
+            for (size_t i = 1; i < pq->size; i++) {
+                struct line *ln = pq->d[i];
+
+                if (!force && !ssd_bg_line_ok(ssd, ln)) {
+                    continue;
+                }
+                cands[cnt] = (FemuVictimCand) {
+                    .line_id = ln->id,
+                    .vpc = ln->vpc,
+                    .ipc = ln->ipc,
+                    .pgs_per_line = ssd_line_data_pgs(ssd, ln),
+                    .erase_cnt = ssd->ch[0].lun[0].pl[0]
+                                     .blk[ln->id].erase_cnt,
+                    .close_time_ns = ln->close_time,
+                    .open_time_ns = ln->open_time,
+                    .close_seq = ln->close_seq,
+                    .stream_tag = ln->stream_tag,
+                };
+                ptrs[cnt] = ln;
+                cnt++;
+            }
+            pick = femu_plugin_select_victim(ssd->policy_plugin, cands, cnt,
+                                             ssd_now(ssd), force);
+        }
         if (pick >= 0 && (size_t)pick < cnt) {
             victim_line = ptrs[pick];
             pqueue_remove(pq, victim_line);

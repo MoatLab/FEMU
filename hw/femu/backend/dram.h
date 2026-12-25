@@ -32,6 +32,11 @@ typedef enum FemuStoreMode {
     FEMU_STORE_METAONLY = 5,    /* zero payload RAM (FTL/NAND timing only) */
 } FemuStoreMode;
 
+/* Cacheline-isolated striped backend range lock. */
+typedef struct FemuRangeLock {
+    QemuMutex lock;
+} QEMU_ALIGNED(64) FemuRangeLock;
+
 /* DRAM or HostMemoryBackend SSD logical byte store */
 typedef struct SsdDramBackend {
     void    *logical_space;
@@ -53,7 +58,7 @@ typedef struct SsdDramBackend {
     bool    zero_trim_ok;   /* MADV_DONTNEED reads back deterministic zeros */
     struct HostMemoryBackend *hostmem;
     struct MemoryRegion *mig_mr; /* QEMU migratable RAMBlock (migratable=on) */
-    QemuMutex *range_locks; /* NULL: accesses take no lock */
+    FemuRangeLock *range_locks; /* NULL: accesses take no lock */
     uint64_t range_waits;   /* lock takes that found the lock held */
 } SsdDramBackend;
 

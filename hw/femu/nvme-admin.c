@@ -13,26 +13,123 @@
 #include "trace.h"
 #include "admin-internal.h"
 
+static uint64_t femu_compute_slow_path_mask(FemuCtrl *n)
+{
+    uint64_t m = 0;
+
+    if (n->stage_sets) {
+        m |= FEMU_SLOW_STAGE_SETS;
+    }
+    if (n->io_trace) {
+        m |= FEMU_SLOW_IO_TRACE;
+    }
+    if (n->rate) {
+        m |= FEMU_SLOW_RATE;
+    }
+    if (n->pcie_enabled) {
+        m |= FEMU_SLOW_PCIE;
+    }
+    if (n->fw_enabled) {
+        m |= FEMU_SLOW_FW;
+    }
+    if (n->dram_mbps || n->dram_banks) {
+        m |= FEMU_SLOW_DRAM;
+    }
+    if (n->crypto_mbps) {
+        m |= FEMU_SLOW_CRYPTO;
+    }
+    if (n->power_loss) {
+        m |= FEMU_SLOW_POWER_LOSS;
+    }
+    if (n->fused_cw) {
+        m |= FEMU_SLOW_FUSED_CW;
+    }
+    if (n->eol_admit || n->eol_read_only) {
+        m |= FEMU_SLOW_EOL;
+    }
+    if (n->ana) {
+        m |= FEMU_SLOW_ANA;
+    }
+    if (n->reservations) {
+        m |= FEMU_SLOW_RESERVATIONS;
+    }
+    if (n->opal || n->kpio) {
+        m |= FEMU_SLOW_OPAL_KPIO;
+    }
+    if (n->cancel) {
+        m |= FEMU_SLOW_CANCEL;
+    }
+    if (n->ns_wp) {
+        m |= FEMU_SLOW_NS_WP;
+    }
+    if (n->power_states) {
+        m |= FEMU_SLOW_POWER_STATES;
+    }
+    if (n->subsys) {
+        m |= FEMU_SLOW_SUBSYS;
+    }
+    if (n->cxl_dev) {
+        m |= FEMU_SLOW_CXL_DEV;
+    }
+    if (n->meta) {
+        m |= FEMU_SLOW_META;
+    }
+    if (n->persist_file) {
+        m |= FEMU_SLOW_PERSIST;
+    }
+    if (n->sriov_max_vfs || n->sriov_is_vf) {
+        m |= FEMU_SLOW_SRIOV;
+    }
+    if (n->ocp) {
+        m |= FEMU_SLOW_OCP;
+    }
+    if (n->fsched) {
+        m |= FEMU_SLOW_FSCHED;
+    }
+    if (n->sdc) {
+        m |= FEMU_SLOW_SDC;
+    }
+    if (n->err_read_unc_ppm || n->err_write_fail_ppm) {
+        m |= FEMU_SLOW_ERR_INJECT;
+    }
+    if (n->nvme_live_mig) {
+        m |= FEMU_SLOW_NVME_MIG;
+    }
+    if (n->hiops_dsa) {
+        m |= FEMU_SLOW_HIOPS_DSA;
+    }
+    if (n->io_causes) {
+        m |= FEMU_SLOW_IO_CAUSES;
+    }
+    if (n->streams) {
+        m |= FEMU_SLOW_STREAMS;
+    }
+    if (n->plp) {
+        m |= FEMU_SLOW_PLP;
+    }
+    if (nvme_ns_shared(n)) {
+        m |= FEMU_SLOW_NS_SHARED;
+    }
+    return m;
+}
+
 /*
- * Build the flat guest-RAM GPA->HVA table consulted by nvme_rw_rawmap().
- * Runs once at dataplane start on the vCPU/main thread under the BQL using
- * address_space_translate() under an RCU read lock (no map/unmap refcount
- * contention at high vCPU counts). Skipped when live migration, TCG, vIOMMU,
- * fuzzing, or MAP_SHARED host-sync backends are active so dirty logging, TB
- * invalidation, IOMMU translation, and fuzzer hooks keep full QEMU DMA.
+ * Scan guest-RAM GPA->HVA sections and refresh fast-path predicates from
+ * slow_path_mask. Must run under BQL while pollers are stopped or paused.
  */
-void hiops_rammap_build(FemuCtrl *n)
+static void hiops_rammap_scan(FemuCtrl *n)
 {
     AddressSpace *as = pci_get_address_space(&n->parent_obj);
     unsigned mdts_shift = 12 + NVME_CAP_MPSMIN(n->bar.cap) + n->mdts;
     uint64_t gpa = 0;
     const uint64_t gpa_max = 1ULL << 46;
     int gaps = 0;
+    uint64_t slow;
+    bool has_mbe = n->mbe && n->mbe->logical_space;
 
     n->hiops_nram = 0;
     if (n->hiops_rawmap && !n->migratable && !n->test_fuzz && !tcg_enabled() &&
-        n->mbe && n->mbe->logical_space &&
-        n->mbe->mode != FEMU_STORE_HOST_SYNC &&
+        has_mbe && n->mbe->mode != FEMU_STORE_HOST_SYNC &&
         pci_device_iommu_address_space(&n->parent_obj) ==
         &address_space_memory) {
         RCU_READ_LOCK_GUARD();
@@ -75,44 +172,25 @@ void hiops_rammap_build(FemuCtrl *n)
         }
     }
 
+    slow = femu_compute_slow_path_mask(n);
+    n->slow_path_mask = slow;
     n->mdts_max_bytes = (n->mdts && mdts_shift < 64) ?
                         (UINT64_C(1) << mdts_shift) : UINT64_MAX;
-    n->fast_skip_clock_cfg = NOSSD(n) && n->hiops_inline && !n->stage_sets &&
-                             !n->io_trace && !n->pcie_enabled &&
-                             !n->fw_enabled && !n->dram_mbps &&
-                             !n->dram_banks && !n->crypto_mbps && !n->rate;
-    n->fast_batch_clock_cfg = !n->stage_sets && !n->io_trace && !n->rate;
+    n->fast_skip_clock_cfg = NOSSD(n) && n->hiops_inline &&
+                             !(slow & (FEMU_SLOW_OBS_MASK |
+                                       FEMU_SLOW_TIMING_MASK));
+    n->fast_batch_clock_cfg = !(slow & FEMU_SLOW_OBS_MASK);
     n->fast_nossd_cfg = n->fast_skip_clock_cfg && n->hiops_nram > 0 &&
-                        n->mbe && n->mbe->logical_space &&
-                        !n->power_loss && !n->fused_cw && !n->eol_admit &&
-                        !n->eol_read_only && !n->ana &&
-                        !n->reservations && !n->opal && !n->kpio &&
-                        !n->cancel && !n->ns_wp && !n->power_states &&
-                        !n->subsys && !n->cxl_dev && !n->meta &&
-                        !n->persist_file && !n->sriov_max_vfs &&
-                        !n->sriov_is_vf && !n->ocp && !n->fsched &&
-                        !n->sdc && !n->err_read_unc_ppm &&
-                        !n->err_write_fail_ppm && !n->nvme_live_mig;
+                        has_mbe && !(slow & FEMU_SLOW_COMMON_MASK);
     n->fast_bbssd_cfg = BBSSD(n) && n->fast_batch_clock_cfg &&
-                        n->hiops_nram > 0 && n->mbe && n->mbe->logical_space &&
-                        !n->hiops_dsa &&
-                        !n->pcie_enabled && !n->fw_enabled &&
-                        !n->dram_mbps && !n->dram_banks &&
-                        !n->crypto_mbps && !n->power_loss &&
-                        !n->fused_cw && !n->eol_admit && !n->eol_read_only &&
-                        !n->ana && !n->reservations &&
-                        !n->opal && !n->kpio && !n->cancel && !n->ns_wp &&
-                        !n->power_states && !n->subsys && !n->cxl_dev &&
-                        !n->meta && !n->persist_file && !n->sriov_max_vfs &&
-                        !n->sriov_is_vf && !n->ocp && !n->fsched && !n->sdc &&
-                        !n->io_causes && !n->streams && !n->plp &&
-                        !n->err_read_unc_ppm && !n->err_write_fail_ppm &&
-                        !nvme_ns_shared(n) && !n->nvme_live_mig;
-    n->fast_cpl_cfg = !n->stage_sets && !n->fused_cw && !n->pcie_enabled &&
-                      !n->dram_mbps && !n->dram_banks &&
-                      !n->crypto_mbps && !n->fw_enabled &&
-                      !n->cancel && !n->cxl_dev && !n->hiops_dsa &&
-                      !n->reservations && !n->ocp &&
+                        n->hiops_nram > 0 && has_mbe &&
+                        !(slow & (FEMU_SLOW_COMMON_MASK |
+                                  FEMU_SLOW_TIMING_MASK |
+                                  FEMU_SLOW_BBSSD_ONLY_MASK));
+    n->fast_cpl_cfg = !(slow & (FEMU_SLOW_STAGE_SETS | FEMU_SLOW_FUSED_CW |
+                                FEMU_SLOW_TIMING_MASK | FEMU_SLOW_CANCEL |
+                                FEMU_SLOW_CXL_DEV | FEMU_SLOW_HIOPS_DSA |
+                                FEMU_SLOW_RESERVATIONS | FEMU_SLOW_OCP)) &&
                       n->cqe_size == sizeof(NvmeCqe);
     /*
      * Inline FTL steps need the same isolation the domain workers have,
@@ -127,6 +205,85 @@ void hiops_rammap_build(FemuCtrl *n)
                         !n->tier_idle && !n->gc_idle && !n->buffer_bg &&
                         !n->oneshot_idle && !n->tier_upkeep &&
                         !n->durable_at_done && !n->plm;
+}
+
+static void hiops_mem_region_add(MemoryListener *listener,
+                                 MemoryRegionSection *section)
+{
+    FemuCtrl *n = container_of(listener, FemuCtrl, hiops_mem_listener);
+
+    if (!n->hiops_listener_registered || !n->dataplane_started) {
+        return;
+    }
+    if (memory_region_is_ram(section->mr) &&
+        !memory_region_is_ram_device(section->mr) &&
+        !memory_region_is_rom(section->mr)) {
+        n->hiops_ram_dirty = true;
+    }
+}
+
+static void hiops_mem_region_del(MemoryListener *listener,
+                                 MemoryRegionSection *section)
+{
+    FemuCtrl *n = container_of(listener, FemuCtrl, hiops_mem_listener);
+
+    if (!n->hiops_listener_registered || !n->hiops_nram) {
+        return;
+    }
+    if (memory_region_is_ram(section->mr)) {
+        bool resume = nvme_pause_pollers(n);
+
+        n->hiops_nram = 0;
+        n->fast_nossd_cfg = false;
+        n->fast_bbssd_cfg = false;
+        n->hiops_ram_dirty = true;
+        nvme_resume_pollers(n, resume);
+    }
+}
+
+static void hiops_mem_commit(MemoryListener *listener)
+{
+    FemuCtrl *n = container_of(listener, FemuCtrl, hiops_mem_listener);
+
+    if (!n->hiops_listener_registered || !n->hiops_ram_dirty) {
+        return;
+    }
+    n->hiops_ram_dirty = false;
+    if (n->dataplane_started) {
+        bool resume = nvme_pause_pollers(n);
+
+        hiops_rammap_scan(n);
+        nvme_resume_pollers(n, resume);
+    }
+}
+
+void hiops_rammap_build(FemuCtrl *n)
+{
+    hiops_rammap_scan(n);
+    if (n->hiops_nram > 0 && !n->hiops_listener_registered) {
+        n->hiops_mem_listener = (MemoryListener) {
+            .name = "femu-hiops-ram",
+            .region_add = hiops_mem_region_add,
+            .region_del = hiops_mem_region_del,
+            .commit = hiops_mem_commit,
+        };
+        memory_listener_register(&n->hiops_mem_listener,
+                                 pci_get_address_space(&n->parent_obj));
+        n->hiops_ram_dirty = false;
+        n->hiops_listener_registered = true;
+    }
+}
+
+void hiops_rammap_teardown(FemuCtrl *n)
+{
+    if (n->hiops_listener_registered) {
+        n->hiops_listener_registered = false;
+        n->hiops_ram_dirty = false;
+        memory_listener_unregister(&n->hiops_mem_listener);
+    }
+    n->hiops_nram = 0;
+    n->fast_nossd_cfg = false;
+    n->fast_bbssd_cfg = false;
 }
 
 /*
@@ -616,11 +773,12 @@ static uint16_t nvme_create_sq(FemuCtrl *n, NvmeCmd *cmd)
         return NVME_INVALID_FIELD | NVME_DNR;
     }
 
-    sq = g_malloc0(sizeof(*sq));
+    sq = qemu_memalign(64, sizeof(*sq));
+    memset(sq, 0, sizeof(*sq));
     if (nvme_init_sq(sq, n, prp1, sqid, cqid, qsize + 1,
                 NVME_SQ_FLAGS_QPRIO(qflags),
                 NVME_SQ_FLAGS_PC(qflags))) {
-        g_free(sq);
+        qemu_vfree(sq);
         return NVME_INVALID_FIELD | NVME_DNR;
     }
 
@@ -688,11 +846,12 @@ static uint16_t nvme_create_cq(FemuCtrl *n, NvmeCmd *cmd)
         return NVME_INVALID_FIELD | NVME_DNR;
     }
 
-    cq = g_malloc0(sizeof(*cq));
+    cq = qemu_memalign(64, sizeof(*cq));
     assert(cq != NULL);
+    memset(cq, 0, sizeof(*cq));
     if (nvme_init_cq(cq, n, prp1, cqid, vector, qsize + 1,
                      NVME_CQ_FLAGS_IEN(qflags), NVME_CQ_FLAGS_PC(qflags))) {
-        g_free(cq);
+        qemu_vfree(cq);
         return NVME_INVALID_FIELD | NVME_DNR;
     }
 
@@ -804,8 +963,11 @@ static void nvme_init_poller(FemuCtrl *n)
     }
     /* events_file hang: per poller, the requests it holds with no CQE */
     if (n->fsched) {
+        size_t fbytes = sizeof(FemuPollerAck) * (n->nr_pollers + 1);
+
         n->fs_hung = g_new0(union cq_req_list, n->nr_pollers + 1);
-        n->fs_fence_ack = g_new0(uint32_t, n->nr_pollers + 1);
+        n->fs_fence_ack = qemu_memalign(64, fbytes);
+        memset(n->fs_fence_ack, 0, fbytes);
         for (i = 1; i <= n->nr_pollers; i++) {
             QTAILQ_INIT(&n->fs_hung[i]);
         }
@@ -827,7 +989,10 @@ static void nvme_init_poller(FemuCtrl *n)
         }
     }
     if (!n->adm_freeze_ack) {
-        n->adm_freeze_ack = g_new0(uint32_t, n->nr_pollers + 1);
+        size_t abytes = sizeof(FemuPollerAck) * (n->nr_pollers + 1);
+
+        n->adm_freeze_ack = qemu_memalign(64, abytes);
+        memset(n->adm_freeze_ack, 0, abytes);
     }
 
     /*

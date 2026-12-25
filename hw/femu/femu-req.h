@@ -167,9 +167,14 @@ typedef struct NvmeZoneChanges {
     uint32_t capacity;
 } NvmeZoneChanges;
 
+typedef struct FemuReqCause {
+    FemuIssue     issue;
+    FemuWaitParts wait;
+} FemuReqCause;
+
 typedef struct NvmeRequest {
     /*
-     * Cache line 0 (64 B): hot submission, FTL timing, and CQE fields
+     * Cache line 0 (0..63): hot submission, FTL timing, and CQE fields
      * shared between the poller and FTL worker threads on every I/O.
      */
     struct NvmeSQueue       *sq;
@@ -180,8 +185,8 @@ typedef struct NvmeRequest {
     int64_t                 reqlat;
     NvmeCqe                 cqe;
     /*
-     * Cache line 1 (64 B): hot command flags, poller free-list / pqueue
-     * linkage, and timestamps.
+     * Cache line 1 (64..127): hot command flags, poller free-list / pqueue
+     * linkage, submit timestamp, xfer_bytes, and compact boolean flags.
      */
     uint32_t                nlb;
     uint16_t                status;
@@ -189,29 +194,43 @@ typedef struct NvmeRequest {
     uint16_t                ctrl;
     uint16_t                poller_idx; /* poller that submitted this request */
     uint16_t                ftl_shard;  /* owning shard when ftl_shards > 1 */
-    bool                    ftl_multi_shard; /* spans stripes or flush/dsm */
     uint8_t                 cmd_opcode;
-    /* a Write Zeroes that only deallocates programs no data */
-    bool                    wz_deac;
-    /* a Cancel found it before its FTL step (cancel=on, femu-cancel.c) */
-    bool                    cancel;
-    bool                    dsa_pending; /* async Intel DSA copy in flight */
+    bool                    ftl_multi_shard; /* spans stripes or flush/dsm */
     QTAILQ_ENTRY(NvmeRequest) entry;
     /* position in the priority queue for delay emulation */
     size_t                  pos;
     /* the submit time; stime moves past it when a write books the link */
     int64_t                 t_submit;
-    /* when the CQE was written: one sample for every latency it feeds */
-    int64_t                 t_cqe;
     /*
      * Bytes this command really moved, for the modes whose transfer size is not
      * a block count. Zero everywhere else; the block arithmetic applies there.
      */
     uint64_t                xfer_bytes;
-    /* Cache line 2 (64 B): 64-byte NVMe command copy. */
+    /* a Write Zeroes that only deallocates programs no data */
+    bool                    wz_deac;
+    /* a Cancel found it before its FTL step (cancel=on, femu-cancel.c) */
+    bool                    cancel;
+    bool                    dsa_pending; /* async Intel DSA copy in flight */
+    /* the write paid its host-link transfer before the media */
+    bool                    link_early;
+    /* x-opal: served from the MBR shadow or as zeros, not the media */
+    bool                    opal_synth;
+    /* io_causes: whether the FTL filled sq->req_cause for this command */
+    bool                    wait_covered;
+    /* End-of-life admission state (FemuCtrl.eol_admit) */
+    bool                    eol_held;
+    bool                    eol_ro;
+    /* Cache line 2 (128..191): 64-byte NVMe command copy (exact CL start). */
     NvmeCmd                 cmd;
 
+    /*
+     * Cache line 3+ (cold): completion / mode / fault / fused / DMA fields
+     * untouched by the BBSSD/NoSSD fast paths. Packed by alignment so total
+     * struct size is an odd multiple of 64 bytes (zero L1D set conflicts).
+     */
     struct NvmeCQueue       *cq;
+    /* when the CQE was written: one sample for every latency it feeds */
+    int64_t                 t_cqe;
     uint8_t                 *write_data; /* power-loss model, FTL owned */
     /*
      * fused_cw: a Compare carries the Write of its pair here until the pair
@@ -220,135 +239,83 @@ typedef struct NvmeRequest {
     struct NvmeRequest      *fused;
     uint8_t                 *fused_cmp;
     uint8_t                 *fused_wr;
-    /* the pair ran: a later retirement keeps its status */
-    bool                    fused_ran;
-    /* the Write's error entry waits for its final status */
-    bool                    fused_log;
-    /* where a staging fault is in the command, 0 if none */
-    uint16_t                fused_eloc;
-    /* the bytes of the pair, fixed at staging */
-    uint32_t                fused_bytes;
     uint64_t                meta_size;
     uint64_t                mptr;
     void                    *meta_buf;
-    QEMUSGList              qsg;
-    QEMUIOVector            iov;
     int64_t                 wake_ns;    /* PS3 exit latency first */
-    /* the write paid its host-link transfer before the media */
-    bool                    link_early;
-    /* x-opal: served from the MBR shadow or as zeros, not the media */
-    bool                    opal_synth;
     /* kpio: the key id of a tagged Write Zeroes, from its admission */
     uint64_t                kpio_kid;
     /* io_stages: when the poller handed it to the FTL ring, and got it back */
     int64_t                 t_handoff;
     int64_t                 t_return;
-    /*
-     * io_causes: the waits on the path that set the latency, and whether
-     * the FTL filled them for this command
-     */
-    FemuIssue               issue;
-    FemuWaitParts           wait;
-    bool                    wait_covered;
-    int64_t                 gcrt;
-
     /* ZNS */
     void                    *opaque;
-
     /*
      * The invalidation batch a linked CXL medium must apply before this
      * command completes, so its cache no longer holds what it replaced.
      */
     uint64_t                cxl_seq;
-
     /* DSM (Dataset Management) related fields */
-    NvmeDsmRange    *dsm_ranges;
-    int             dsm_nr_ranges;
-    uint32_t        dsm_attributes;
-
-    /*
-     * Zones whose media reset the poller deferred to the FTL thread. See
-     * zns_zone_reset_state().
-     */
-    NvmeZoneChanges zone_resets;
-
-    /*
-     * Zones a Finish moved to Full. The FTL thread programs what their
-     * write caches still hold, and the command ends after that.
-     */
-    NvmeZoneChanges zone_finishes;
-    /* a zoned write: the generation of its zone when it was placed */
-    uint32_t        zone_gen;
-    /* reservation preempt-and-abort generation observed at submission */
-    uint32_t        resv_gen;
-
+    NvmeDsmRange            *dsm_ranges;
     /*
      * Placement identifiers a Reclaim Unit Handle Update named, in host order,
      * for the FTL thread, which owns the units behind them.
      */
-    uint16_t        *fdp_pids;
-    uint32_t        nr_fdp_pids;
-
-    /* FDP (Flexible Data Placement) */
-    uint16_t        fdp_dspec;
-    uint8_t         fdp_dtype;
-
+    uint16_t                *fdp_pids;
     /*
      * Set by a mode that finishes the command on a thread of its own. The
      * poller hands the request to it instead of the FTL ring, and the mode
      * puts it on that poller's completion ring when it is done.
      */
     void            (*defer)(FemuCtrl *n, struct NvmeRequest *req, int poller);
-
     /*
      * The program and Memory Range Set an Execute on a compute namespace
      * holds until its completion is posted or the command is dropped; zero
      * when it holds none. See femu_csd_req_done().
      */
-    uint64_t        csd_use;
-
-    /*
-     * End-of-life admission (FemuCtrl.eol_admit): the pages this write holds
-     * in its namespace's reserve until the FTL is done with it, whether it
-     * holds any, and whether the media was read-only when it came in.
-     */
-    uint32_t        eol_pages;
-    bool            eol_held;
-    bool            eol_ro;
-    /*
-     * events_file: the lie a command line selected for this command, a
-     * FEMU_FS_ACT_*, or 0. Set and cleared in one FTL step.
-     */
-    uint8_t         fs_lie;
-    /*
-     * events_file hang: set in the FTL step of a command that a hang line
-     * selected. Its poller then keeps it on n->fs_hung with no CQE.
-     */
-    uint8_t         fs_hang;
-    /*
-     * events_file wb-fail: the fault slot (from 1) whose mark this Write
-     * puts on the pages it buffers, or 0. Set and cleared in one FTL step.
-     */
-    uint16_t        fs_wbf;
-    /*
-     * events_file delay: the ms a delay line adds to this completion, or
-     * 0. The FTL step sets it; the poller adds it after the shared link,
-     * engine and firmware bookings, so it moves no other command.
-     */
-    uint32_t        fs_delay_ms;
+    uint64_t                csd_use;
     /*
      * The wb-fail report=once failures this completion holds: they are
      * consumed when its CQE posts, and pending again if it never does.
      */
-    uint64_t        wbf_tok;
+    uint64_t                wbf_tok;
+    /* events_file hang: match count and select record id */
+    uint64_t                fs_match;
+    uint64_t                fs_cause;
+    QEMUSGList              qsg;
+    QEMUIOVector            iov;
     /*
-     * events_file hang: the line (from 1), its match count and the id of
-     * the select record, for the records of a hung command.
+     * Zones whose media reset or finish the poller deferred to the FTL thread.
      */
-    uint16_t        fs_line;
-    uint64_t        fs_match;
-    uint64_t        fs_cause;
-} NvmeRequest;
+    NvmeZoneChanges         zone_resets;
+    NvmeZoneChanges         zone_finishes;
+    /* the bytes of the fused pair, fixed at staging */
+    uint32_t                fused_bytes;
+    int                     dsm_nr_ranges;
+    uint32_t                dsm_attributes;
+    /* a zoned write: the generation of its zone when it was placed */
+    uint32_t                zone_gen;
+    /* reservation preempt-and-abort generation observed at submission */
+    uint32_t                resv_gen;
+    uint32_t                nr_fdp_pids;
+    uint32_t                eol_pages;
+    /* events_file delay (ms) added after shared link/fw bookings */
+    uint32_t                fs_delay_ms;
+    /* where a staging fault is in the fused command, 0 if none */
+    uint16_t                fused_eloc;
+    /* FDP (Flexible Data Placement) */
+    uint16_t                fdp_dspec;
+    /* events_file wb-fail slot (from 1) and hang line (from 1) */
+    uint16_t                fs_wbf;
+    uint16_t                fs_line;
+    /* the fused pair ran / Write error entry waits for final status */
+    bool                    fused_ran;
+    bool                    fused_log;
+    uint8_t                 fdp_dtype;
+    /* events_file: lie action (FEMU_FS_ACT_*) and hang flag */
+    uint8_t                 fs_lie;
+    uint8_t                 fs_hang;
+} QEMU_ALIGNED(64) NvmeRequest;
 
 /*
  * A check that failed only after it read the stored data still read the
@@ -420,6 +387,7 @@ typedef QTAILQ_HEAD(sq_list, NvmeSQueue) NvmeSqList;
 typedef QTAILQ_HEAD(cq_req_list, NvmeRequest) NvmeCqReqList;
 
 typedef struct NvmeSQueue {
+    /* Poller-owned and read-mostly submission queue fields. */
     struct FemuCtrl *ctrl;
     uint8_t     phys_contig;
     uint8_t     qprio;          /* QPRIO of Create I/O SQ: 0 urgent to 3 low */
@@ -427,7 +395,6 @@ typedef struct NvmeSQueue {
     uint16_t    cqid;
     uint8_t     hiops_ram_hint;
     uint32_t    head;
-    uint32_t    tail;
     uint32_t    size;
     uint64_t    dma_addr;
     uint64_t    dma_addr_hva;
@@ -435,6 +402,7 @@ typedef struct NvmeSQueue {
     uint64_t    *prp_list;
     NvmeRequest *io_req;
     FemuReqTiming *req_timing;  /* sidecar when timing models are on */
+    FemuReqCause *req_cause;    /* sidecar when io_causes is on */
     struct NvmeCplGroup *backlog;
     NvmeSqReqList req_list;
     NvmeOutReqList out_req_list;
@@ -452,13 +420,26 @@ typedef struct NvmeSQueue {
      */
     uint32_t    *abort_cid;
     uint32_t    nr_aborts;
-} NvmeSQueue;
+
+    /*
+     * Doorbell-written tail isolated onto its own cache line so vCPU MMIO
+     * doorbell stores do not false-share with poller-owned head/req_list.
+     */
+    uint32_t    tail QEMU_ALIGNED(64);
+} QEMU_ALIGNED(64) NvmeSQueue;
 
 static inline FemuReqTiming *nvme_req_timing(const NvmeRequest *req)
 {
     NvmeSQueue *sq = req->sq;
 
     return (sq && sq->req_timing) ? &sq->req_timing[req - sq->io_req] : NULL;
+}
+
+static inline FemuReqCause *nvme_req_cause(const NvmeRequest *req)
+{
+    NvmeSQueue *sq = req->sq;
+
+    return (sq && sq->req_cause) ? &sq->req_cause[req - sq->io_req] : NULL;
 }
 
 /* Queue depths need not be powers of two. Positions are already in range. */
@@ -483,13 +464,11 @@ static inline bool nvme_sq_empty(const NvmeSQueue *sq)
 }
 
 typedef struct NvmeCQueue {
+    /* Read-mostly / management fields. */
     struct FemuCtrl *ctrl;
     uint8_t     phys_contig;
-    uint8_t     phase;
     uint16_t    cqid;
     uint16_t    irq_enabled;
-    uint32_t    head;
-    uint32_t    tail;
     uint32_t    vector;
     uint32_t    size;
     uint64_t    dma_addr;
@@ -510,10 +489,33 @@ typedef struct NvmeCQueue {
     uint64_t    db_addr_hva;
     uint64_t    eventidx_addr;
     uint64_t    eventidx_addr_hva;
-    uint32_t    last_eventidx;
-    QemuSpin    post_lock;      /* held to post when pollers share the queue */
     bool        is_active;
-} NvmeCQueue;
+
+    /*
+     * Poller-owned completion posting cache line: post_lock, tail, phase, and
+     * shadow eventidx cursor stay together away from doorbell-written head.
+     */
+    QemuSpin    post_lock QEMU_ALIGNED(64);
+    uint32_t    tail;
+    uint32_t    last_eventidx;
+    uint8_t     phase;
+
+    /*
+     * Doorbell-written head isolated onto its own cache line so vCPU MMIO
+     * doorbell updates do not false-share with poller CQE writes.
+     */
+    uint32_t    head QEMU_ALIGNED(64);
+} QEMU_ALIGNED(64) NvmeCQueue;
+
+static inline void femu_check_req_layout(void)
+{
+    QEMU_BUILD_BUG_ON(offsetof(NvmeRequest, cmd) != 128);
+    QEMU_BUILD_BUG_ON(sizeof(NvmeRequest) % 64 != 0);
+    QEMU_BUILD_BUG_ON((offsetof(NvmeSQueue, head) / 64) ==
+                      (offsetof(NvmeSQueue, tail) / 64));
+    QEMU_BUILD_BUG_ON((offsetof(NvmeCQueue, head) / 64) ==
+                      (offsetof(NvmeCQueue, tail) / 64));
+}
 
 /*
  * One FIFO per (poller, CQ) pair with at least one attached SQ. Only

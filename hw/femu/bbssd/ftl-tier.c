@@ -1325,12 +1325,12 @@ void bb_tier_idle(FemuCtrl *n)
     if (n->buffer_bg && ssd_buffer_bg_wants(ssd)) {
         return;
     }
-    n->ftl_in_sweep = true;
+    qatomic_set(&n->ftl_in_sweep, true);
     smp_mb();   /* publish the flag before re-reading the pause state */
     if (n->dataplane_started) {
         ftl_tier_idle_step(ssd, now);
     }
-    n->ftl_in_sweep = false;
+    qatomic_store_release(&n->ftl_in_sweep, false);
 }
 
 /**
@@ -1351,12 +1351,12 @@ void bb_tier_upkeep(FemuCtrl *n)
     if (!ftl_tier_upkeep_due(ssd, now)) {
         return;
     }
-    n->ftl_in_sweep = true;
+    qatomic_set(&n->ftl_in_sweep, true);
     smp_mb();   /* publish the flag before re-reading the pause state */
     if (n->dataplane_started) {
         ftl_tier_upkeep_step(ssd, now);
     }
-    n->ftl_in_sweep = false;
+    qatomic_store_release(&n->ftl_in_sweep, false);
 }
 
 static bool ftl_tier_publish_step(struct ssd *ssd, uint64_t now);

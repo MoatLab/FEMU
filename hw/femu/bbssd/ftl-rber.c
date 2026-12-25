@@ -51,19 +51,46 @@ void ftl_rber_init_tables(void)
     }
 }
 
+/* Precompute SSD-constant RBER log2 / reciprocal terms once per ssd. */
+static void rber_prepare_consts(struct ssd *ssd)
+{
+    struct ssdparams *spp = &ssd->sp;
+    uint64_t bits = (uint64_t)spp->ecc_cw_bytes * 8;
+    double cap = fmin(4.0 * MAX(spp->ecc_hard_bits, spp->ecc_soft_bits),
+                      (double)bits);
+
+    ssd->rber_base_lg = log2((double)spp->rber_ppb / 1e9) +
+                        log2((double)bits);
+    ssd->rber_cap = cap;
+    ssd->rber_cap_lg = log2(cap);
+    ssd->rber_inv_pe_double = spp->rber_pe_double ?
+                              1.0 / (double)spp->rber_pe_double : 0.0;
+    ssd->rber_inv_age_double = spp->rber_age_double_sec ?
+                               1.0 / (double)spp->rber_age_double_sec : 0.0;
+    ssd->rber_inv_read_double = spp->rber_read_double ?
+                                1.0 / (double)spp->rber_read_double : 0.0;
+    /* Cross-temp Vth shift: every 15 C |T_write - T_read| doubles RBER. */
+    ssd->rber_temp_lg = (spp->rber_write_temp_c != spp->rber_read_temp_c) ?
+        fabs((double)spp->rber_write_temp_c -
+             (double)spp->rber_read_temp_c) / 15.0 : 0.0;
+    ssd->rber_const_ready = true;
+}
+
 /* the expected bit errors of one codeword of the page at @ppa */
 static double rber_lambda(struct ssd *ssd, struct ppa *ppa, uint64_t now,
                           uint64_t reads)
 {
     struct ssdparams *spp = &ssd->sp;
     struct line *line = get_line(ssd, ppa);
-    uint64_t bits = (uint64_t)spp->ecc_cw_bytes * 8;
-    double cap = fmin(4.0 * MAX(spp->ecc_hard_bits, spp->ecc_soft_bits),
-                      (double)bits);
-    double lg = log2(spp->rber_ppb * 1e-9) + log2((double)bits);
+    double lg;
+
+    if (unlikely(!ssd->rber_const_ready)) {
+        rber_prepare_consts(ssd);
+    }
+    lg = ssd->rber_base_lg + ssd->rber_temp_lg;
 
     if (spp->rber_pe_double) {
-        lg += (double)get_blk(ssd, ppa)->erase_cnt / spp->rber_pe_double;
+        lg += (double)get_blk(ssd, ppa)->erase_cnt * ssd->rber_inv_pe_double;
     }
     if (spp->rber_age_double_sec) {
         uint64_t from = spp->pd_open_age ? line->open_time : line->close_time;
@@ -80,20 +107,13 @@ static double rber_lambda(struct ssd *ssd, struct ppa *ppa, uint64_t now,
             age *= 1.0 + (double)get_blk(ssd, ppa)->erase_cnt /
                          ssd->rber_age_pe;
         }
-        lg += age / spp->rber_age_double_sec;
+        lg += age * ssd->rber_inv_age_double;
     }
     if (spp->rber_read_double) {
-        lg += (double)reads / spp->rber_read_double;
-    }
-    /* Cross-temp Vth shift: every 15 C |T_write - T_read| doubles RBER. */
-    if (spp->rber_write_temp_c != spp->rber_read_temp_c) {
-        double dt = fabs((double)spp->rber_write_temp_c -
-                         (double)spp->rber_read_temp_c);
-
-        lg += dt / 15.0;
+        lg += (double)reads * ssd->rber_inv_read_double;
     }
     /* compare in log2 so a large exponent never overflows exp2() */
-    return lg >= log2(cap) ? cap : exp2(lg);
+    return lg >= ssd->rber_cap_lg ? ssd->rber_cap : exp2(lg);
 }
 
 /*

@@ -161,23 +161,39 @@ static bool femu_mig_quiesce(FemuCtrl *n)
         nvme_wake_all_workers(n, true);
 
         for (int p = 1; p <= n->nr_pollers; p++) {
-            while (qatomic_load_acquire(&n->adm_freeze_ack[p]) != seq) {
+            uint32_t spins = 0;
+
+            while (qatomic_load_acquire(&n->adm_freeze_ack[p].val) != seq) {
                 if (g_get_monotonic_time() > deadline) {
                     nvme_thaw(n);
                     return false;
                 }
-                g_usleep(100);
+                if (spins < 64) {
+                    spins++;
+                    g_thread_yield();
+                } else {
+                    g_usleep(spins++ < 128 ? 5 : 50);
+                }
             }
         }
     }
 
     /* 2. Drain to_ftl, to_poller, and pq[] while pollers post completions. */
-    while (!femu_mig_rings_empty(n)) {
-        if (g_get_monotonic_time() > deadline) {
-            nvme_thaw(n);
-            return false;
+    {
+        uint32_t spins = 0;
+
+        while (!femu_mig_rings_empty(n)) {
+            if (g_get_monotonic_time() > deadline) {
+                nvme_thaw(n);
+                return false;
+            }
+            if (spins < 64) {
+                spins++;
+                g_thread_yield();
+            } else {
+                g_usleep(spins++ < 128 ? 5 : 50);
+            }
         }
-        g_usleep(100);
     }
 
     /* 3. Pause pollers and FTL thread cleanly. */
@@ -659,10 +675,11 @@ static int femu_vmstate_post_load(void *opaque, int version_id)
                 ret = -EINVAL;
                 goto fail_unwind;
             }
-            cq = g_malloc0(sizeof(*cq));
+            cq = qemu_memalign(64, sizeof(*cq));
+            memset(cq, 0, sizeof(*cq));
             if (nvme_init_cq(cq, n, mq->dma_addr, mq->qid, mq->peer_or_vec,
                              mq->size, (mq->flags & FEMU_MIG_Q_IRQ) != 0, 1)) {
-                g_free(cq);
+                qemu_vfree(cq);
                 ret = -EINVAL;
                 goto fail_unwind;
             }
@@ -684,10 +701,11 @@ static int femu_vmstate_post_load(void *opaque, int version_id)
                 ret = -EINVAL;
                 goto fail_unwind;
             }
-            sq = g_malloc0(sizeof(*sq));
+            sq = qemu_memalign(64, sizeof(*sq));
+            memset(sq, 0, sizeof(*sq));
             if (nvme_init_sq(sq, n, mq->dma_addr, mq->qid, mq->peer_or_vec,
                              mq->size, mq->phase_or_prio, 1)) {
-                g_free(sq);
+                qemu_vfree(sq);
                 ret = -EINVAL;
                 goto fail_unwind;
             }

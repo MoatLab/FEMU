@@ -2364,7 +2364,7 @@ static void femu_fsched_hang_ring(FemuCtrl *n, int p, NvmeSQueue *sq)
 static bool femu_fsched_fenced(FemuCtrl *n, uint32_t g)
 {
     for (uint32_t p = 1; n->fs_fence_ack && p <= n->nr_pollers; p++) {
-        if (qatomic_load_acquire(&n->fs_fence_ack[p]) == g) {
+        if (qatomic_load_acquire(&n->fs_fence_ack[p].val) == g) {
             continue;
         }
         if (!qatomic_read(&n->dataplane_started) &&

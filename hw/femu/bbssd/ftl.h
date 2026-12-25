@@ -176,14 +176,14 @@ struct nand_block {
      */
     bool failed;
     uint32_t uid;
+    /* data pages programmed since the last erase; 0 < wp < npgs: open */
+    int wp;
     /*
      * Reads of this block since it was last erased. Reading a page stresses the
      * others in the block, so read reclaim rewrites the line once this reaches
      * read_reclaim_limit; the largest value is also reported in log page C0h.
      */
     uint64_t read_cnt;
-    /* data pages programmed since the last erase; 0 < wp < npgs: open */
-    int wp;
 };
 
 struct nand_plane {
@@ -1192,6 +1192,19 @@ struct ssd {
     uint64_t          mbe_size;
     /* Optional runtime policy plugin instance (Wave 1b FemuPolicyOps) */
     struct FemuPluginInstance *policy_plugin;
+    /* Reusable scratch buffers for plugin select_victim (zero per-GC alloc) */
+    void             *plugin_vcands;
+    struct line     **plugin_vptrs;
+    size_t            plugin_vcap;
+    /* Precomputed RBER constants (eliminates per-read log2/div calls) */
+    double            rber_base_lg;
+    double            rber_cap;
+    double            rber_cap_lg;
+    double            rber_inv_pe_double;
+    double            rber_inv_age_double;
+    double            rber_inv_read_double;
+    double            rber_temp_lg;
+    bool              rber_const_ready;
     /* Single-namespace sharded FTL metadata (Wave 2a ftl_shards > 1) */
     uint32_t          shard_id;
     uint32_t          nr_shards;

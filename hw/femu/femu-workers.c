@@ -718,7 +718,7 @@ void *femu_ftl_thread(void *arg)
          * holds a request.
          */
         if (!n->dataplane_started) {
-            n->ftl_in_sweep = false;
+            qatomic_store_release(&n->ftl_in_sweep, false);
             if (ps) {
                 uint32_t gen = qatomic_load_acquire(&ps->wake_gen);
 
@@ -737,7 +737,7 @@ void *femu_ftl_thread(void *arg)
 
         /* Service a state query between bursts. */
         if (unlikely(qatomic_read(&n->query_req))) {
-            n->ftl_in_sweep = true;
+            qatomic_set(&n->ftl_in_sweep, true);
             smp_mb();   /* publish the flag before re-reading the pause state */
             if (n->dataplane_started) {
                 FemuQueryReq *q = qatomic_xchg(&n->query_req, NULL);
@@ -758,7 +758,7 @@ void *femu_ftl_thread(void *arg)
                     }
                 }
             }
-            n->ftl_in_sweep = false;
+            qatomic_store_release(&n->ftl_in_sweep, false);
         }
 
         /*
@@ -795,10 +795,10 @@ void *femu_ftl_thread(void *arg)
              * Doing it once per pass would put a barrier in the idle spin,
              * which changes how this thread and the pollers interleave.
              */
-            n->ftl_in_sweep = true;
+            qatomic_set(&n->ftl_in_sweep, true);
             smp_mb();   /* publish the flag before re-reading the pause state */
             if (!n->dataplane_started) {
-                n->ftl_in_sweep = false;
+                qatomic_store_release(&n->ftl_in_sweep, false);
                 break;
             }
             /*
@@ -806,7 +806,7 @@ void *femu_ftl_thread(void *arg)
              * requests, so none admitted after a restored hold runs.
              */
             if (unlikely(qatomic_read(&n->test_ftl_hold_req) != hold_req)) {
-                n->ftl_in_sweep = false;
+                qatomic_store_release(&n->ftl_in_sweep, false);
                 break;
             }
 
@@ -815,7 +815,7 @@ void *femu_ftl_thread(void *arg)
              * FTL work, so no later command changes the media after it.
              */
             if (unlikely(n->fsched) && qatomic_load_acquire(&n->fs_parked)) {
-                n->ftl_in_sweep = false;
+                qatomic_store_release(&n->ftl_in_sweep, false);
                 break;
             }
 
@@ -829,7 +829,7 @@ void *femu_ftl_thread(void *arg)
             room = femu_ftl_ring_room(n, i, n->fused_cw ? 2 : 1);
             if (unlikely(!room)) {
                 stalled = true;
-                n->ftl_in_sweep = false;
+                qatomic_store_release(&n->ftl_in_sweep, false);
                 continue;
             }
 
@@ -844,7 +844,7 @@ void *femu_ftl_thread(void *arg)
             count = femu_ring_dequeue(n->to_ftl[i], batch, limit);
             trace_femu_ftl_burst(i, count);
             if (unlikely(!count)) {
-                n->ftl_in_sweep = false;
+                qatomic_store_release(&n->ftl_in_sweep, false);
                 continue;
             }
 
@@ -859,7 +859,7 @@ void *femu_ftl_thread(void *arg)
 
                 /* a cfs or power-loss holds it, unrun, until a reclaim */
                 if (unlikely(st == FEMU_FS_STEP_PARK)) {
-                    n->ftl_in_sweep = false;
+                    qatomic_store_release(&n->ftl_in_sweep, false);
                     break;
                 }
                 post = st == FEMU_FS_STEP_POST;
@@ -897,7 +897,7 @@ void *femu_ftl_thread(void *arg)
                 }
             }
             femu_ftl_return(n, i, batch, count);
-            n->ftl_in_sweep = false;
+            qatomic_store_release(&n->ftl_in_sweep, false);
         }
         /* Drain domain worker 0's lock-free ring when ftl_workers > 1. */
         if (n_dworkers > 1 && n->to_ftl_w && n->to_ftl_w[0] &&
@@ -905,7 +905,7 @@ void *femu_ftl_thread(void *arg)
             unsigned count;
 
             busy = true;
-            n->ftl_in_sweep = true;
+            qatomic_set(&n->ftl_in_sweep, true);
             smp_mb(); /* publish the flag before re-reading the pause state */
             if (n->dataplane_started &&
                 qatomic_read(&n->test_ftl_hold_req) == hold_req) {
@@ -913,12 +913,12 @@ void *femu_ftl_thread(void *arg)
                                           FEMU_FTL_DOMAIN_BURST);
                 femu_ftl_run_domain_batch(n, batch, count);
             }
-            n->ftl_in_sweep = false;
+            qatomic_store_release(&n->ftl_in_sweep, false);
         }
         /* A timer can request a refresh even without guest I/O. */
         if (unlikely(n->zns_params.zns_refresh_media &&
                      qatomic_read(&n->zns_refresh_pending))) {
-            n->ftl_in_sweep = true;
+            qatomic_set(&n->ftl_in_sweep, true);
             smp_mb(); /* publish the sweep before checking for a pause */
             if (n->dataplane_started) {
                 if (ftl_owner->sriov_ftl_lock_init) {
@@ -930,7 +930,7 @@ void *femu_ftl_thread(void *arg)
                 }
                 busy = true;
             }
-            n->ftl_in_sweep = false;
+            qatomic_store_release(&n->ftl_in_sweep, false);
         }
         /* a full ring waits for the poller: do not spin on it */
         if (unlikely(stalled)) {

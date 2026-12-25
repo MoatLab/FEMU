@@ -346,18 +346,19 @@ static void nvme_stage_band_add(FemuStageSet *set, int64_t total,
 static void nvme_cause_add(FemuCauseTab *tab, const NvmeRequest *req,
                            int64_t total)
 {
+    FemuReqCause *rc = nvme_req_cause(req);
     int b = nvme_stage_bucket(total > 0 ? total : 0);
     int win = FEMU_WAIT_NCAT;
     uint64_t top = FEMU_WAIT_FLOOR_NS;
 
     /* a cancel can still turn the status after the FTL */
-    if (!req->wait_covered || req->status != NVME_SUCCESS) {
+    if (!rc || !req->wait_covered || req->status != NVME_SUCCESS) {
         qatomic_set(&tab->uncovered[b], tab->uncovered[b] + 1);
         return;
     }
     for (int c = 0; c < FEMU_WAIT_NCAT; c++) {
-        uint64_t v = req->wait.ns[c];
-        uint64_t ov = req->wait.overlap_ns[c];
+        uint64_t v = rc->wait.ns[c];
+        uint64_t ov = rc->wait.overlap_ns[c];
 
         if (v > top) {
             top = v;
@@ -370,13 +371,13 @@ static void nvme_cause_add(FemuCauseTab *tab, const NvmeRequest *req,
             qatomic_set(&tab->overlap_ns[c][b], tab->overlap_ns[c][b] + ov);
         }
     }
-    if (req->wait.residual_ns) {
+    if (rc->wait.residual_ns) {
         qatomic_set(&tab->residual_ns[b],
-                    tab->residual_ns[b] + req->wait.residual_ns);
+                    tab->residual_ns[b] + rc->wait.residual_ns);
     }
-    if (req->wait.model_ns) {
+    if (rc->wait.model_ns) {
         qatomic_set(&tab->model_ns[b],
-                    tab->model_ns[b] + req->wait.model_ns);
+                    tab->model_ns[b] + rc->wait.model_ns);
     }
     qatomic_set(&tab->win[win][b], tab->win[win][b] + 1);
 }
@@ -1013,7 +1014,11 @@ static inline void nvme_req_start(FemuCtrl *n, NvmeRequest *req,
     /* io_causes: no wait carries over from the last use of the slot */
     req->wait_covered = false;
     if (unlikely(n->io_causes)) {
-        memset(&req->wait, 0, sizeof(req->wait));
+        FemuReqCause *rc = nvme_req_cause(req);
+
+        if (rc) {
+            memset(&rc->wait, 0, sizeof(rc->wait));
+        }
     }
     req->wz_deac = false;
     req->cancel = false;
@@ -3247,7 +3252,7 @@ static bool nvme_process_cq_cpl(void *arg, int index_poller,
 
         if (fence && !(index_poller == n->nr_pollers &&
                        unlikely(qatomic_read(&n->test_cpl_hold) == 3))) {
-            qatomic_store_release(&n->fs_fence_ack[index_poller], fence);
+            qatomic_store_release(&n->fs_fence_ack[index_poller].val, fence);
             return true;
         }
     }
@@ -4083,7 +4088,7 @@ void *nvme_poller(void *arg)
         }
         if (unlikely(fz)) {
             /* this sweep took no SQE: the drain may count on it */
-            qatomic_store_release(&n->adm_freeze_ack[index], fz);
+            qatomic_store_release(&n->adm_freeze_ack[index].val, fz);
         }
 
         if (ps) {

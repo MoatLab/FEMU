@@ -466,10 +466,10 @@ static bool femu_stats_publish(FemuCtrl *n)
     bool shared = nvme_ns_shared(n);
     uint64_t pass = ++n->stats_pub_count;
 
-    n->ftl_in_sweep = true;
+    qatomic_set(&n->ftl_in_sweep, true);
     smp_mb();   /* publish the flag before re-reading the pause state */
     if (!n->dataplane_started) {
-        n->ftl_in_sweep = false;
+        qatomic_store_release(&n->ftl_in_sweep, false);
         return false;
     }
     if (shared) {
@@ -498,7 +498,7 @@ static bool femu_stats_publish(FemuCtrl *n)
     if (shared) {
         qemu_mutex_unlock(&n->subsys->ns_lock);
     }
-    n->ftl_in_sweep = false;
+    qatomic_store_release(&n->ftl_in_sweep, false);
     return true;
 }
 

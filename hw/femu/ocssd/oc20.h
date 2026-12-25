@@ -220,6 +220,10 @@ typedef struct Oc20Ctrl {
 
 void oc20_refresh_timing(FemuCtrl *n);
 
+typedef struct Oc20ChunkLock {
+    QemuMutex lock;
+} QEMU_ALIGNED(64) Oc20ChunkLock;
+
 typedef struct Oc20Namespace {
     Oc20NamespaceGeometry id_ctrl;
     Oc20AddrF  lbaf;
@@ -240,7 +244,7 @@ typedef struct Oc20Namespace {
     Oc20CS *chunk_info;
     bool metadata_used;
     uint8_t (*metadata)[OC20_META_BYTES]; /* dense sector order */
-    QemuMutex *chunk_locks; /* striped by chunk for multiple pollers */
+    Oc20ChunkLock *chunk_locks; /* striped by chunk for multiple pollers */
 } Oc20Namespace;
 
 typedef struct NvmeRequest NvmeRequest;

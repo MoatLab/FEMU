@@ -1734,8 +1734,12 @@ void ssd_wear_health(struct ssd *ssd, FemuWearHealth *h, bool need_spare)
 static void ssd_wait_take(struct ssd *ssd, NvmeRequest *req)
 {
     if (ssd->wc_on) {
-        req->wait = ssd->wc_last;
-        req->wait_covered = true;
+        FemuReqCause *rc = nvme_req_cause(req);
+
+        if (rc) {
+            rc->wait = ssd->wc_last;
+            req->wait_covered = true;
+        }
     }
 }
 
@@ -2105,9 +2109,13 @@ static uint64_t bb_ftl_process_req_ssd(FemuCtrl *n, NvmeNamespace *ns,
      * final latency, so the early exits of the Flush case count too.
      */
     if (ssd->wc_on && req->cmd.opcode == NVME_CMD_FLUSH) {
-        memset(&req->wait, 0, sizeof(req->wait));
-        req->wait.ns[FEMU_WAIT_BUFFER] = lat;
-        req->wait_covered = true;
+        FemuReqCause *rc = nvme_req_cause(req);
+
+        if (rc) {
+            memset(&rc->wait, 0, sizeof(rc->wait));
+            rc->wait.ns[FEMU_WAIT_BUFFER] = lat;
+            req->wait_covered = true;
+        }
     }
 
     /*
@@ -2123,23 +2131,27 @@ static uint64_t bb_ftl_process_req_ssd(FemuCtrl *n, NvmeNamespace *ns,
     if (req->status != NVME_SUCCESS) {
         req->wait_covered = false;
     } else if (ssd->wc_on && req->wait_covered) {
+        FemuReqCause *rc = nvme_req_cause(req);
         FemuDepMode dmode = (n && n->io_causes_detail) ?
                             FEMU_DEP_DETAILED : FEMU_DEP_AGGREGATE;
 
-        req->issue.id = ((uint64_t)(req->sq ? req->sq->sqid : 0) << 16) |
-                        req->cqe.cid;
-        req->issue.arrival_ns = req->stime;
-        req->issue.sequence = n ? qatomic_fetch_inc(&n->next_issue_seq) + 1 : 0;
-        req->issue.domain_id = ns ? ns->id : 0;
-        req->issue.flags = req->cmd.opcode;
-        if (dmode == FEMU_DEP_DETAILED && n) {
-            qemu_spin_lock(&n->dep_ring_lock);
-            femu_wait_parts_finalize(&req->wait, lat, &req->issue, dmode,
-                                     &n->dep_ring);
-            qemu_spin_unlock(&n->dep_ring_lock);
-        } else {
-            femu_wait_parts_finalize(&req->wait, lat, &req->issue,
-                                     FEMU_DEP_AGGREGATE, NULL);
+        if (rc) {
+            rc->issue.id = ((uint64_t)(req->sq ? req->sq->sqid : 0) << 16) |
+                           req->cqe.cid;
+            rc->issue.arrival_ns = req->stime;
+            rc->issue.sequence = n ? qatomic_fetch_inc(&n->next_issue_seq) + 1
+                                   : 0;
+            rc->issue.domain_id = ns ? ns->id : 0;
+            rc->issue.flags = req->cmd.opcode;
+            if (dmode == FEMU_DEP_DETAILED && n) {
+                qemu_spin_lock(&n->dep_ring_lock);
+                femu_wait_parts_finalize(&rc->wait, lat, &rc->issue, dmode,
+                                         &n->dep_ring);
+                qemu_spin_unlock(&n->dep_ring_lock);
+            } else {
+                femu_wait_parts_finalize(&rc->wait, lat, &rc->issue,
+                                         FEMU_DEP_AGGREGATE, NULL);
+            }
         }
     }
 
@@ -2275,6 +2287,12 @@ void ssd_free(struct ssd *ssd)
     if (!ssd) {
         return;
     }
+    QEMU_BUILD_BUG_ON(sizeof(struct nand_block) > 48);
+    free(ssd->plugin_vcands);
+    free(ssd->plugin_vptrs);
+    ssd->plugin_vcands = NULL;
+    ssd->plugin_vptrs = NULL;
+    ssd->plugin_vcap = 0;
     spp = &ssd->sp;
 
     /*

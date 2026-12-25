@@ -76,7 +76,7 @@ void nvme_clear_ctrl(FemuCtrl *n, bool shutdown, uint8_t why)
      * added to do.
      */
     resume = nvme_pause_pollers(n);
-    n->hiops_nram = 0;
+    hiops_rammap_teardown(n);
     femu_rate_stop(n);
     /* the queues go below: a held cache disable cannot complete now */
     femu_vwc_drop(n);
@@ -3598,6 +3598,9 @@ static void femu_qdev_realize(DeviceState *dev, Error **errp)
 {
     Error *err = NULL;
 
+    femu_check_req_layout();
+    QEMU_BUILD_BUG_ON((offsetof(FemuCtrl, dram_lock) / 64) ==
+                      (offsetof(FemuCtrl, crypto_lock) / 64));
     femu_parent_realize(dev, &err);
     if (err) {
         error_propagate(errp, err);
@@ -3705,7 +3708,8 @@ static void nvme_destroy_poller(FemuCtrl *n)
     g_clear_pointer(&n->ic_held, g_free);
     /* unplug gave back every hung request in femu_events_free() */
     g_clear_pointer(&n->fs_hung, g_free);
-    g_clear_pointer(&n->fs_fence_ack, g_free);
+    qemu_vfree(n->fs_fence_ack);
+    n->fs_fence_ack = NULL;
     qemu_vfree(n->poller_in_sweep);
     n->poller_in_sweep = NULL;
     if (n->poller_sleep) {
@@ -3715,7 +3719,8 @@ static void nvme_destroy_poller(FemuCtrl *n)
         qemu_vfree(n->poller_sleep);
         n->poller_sleep = NULL;
     }
-    g_clear_pointer(&n->adm_freeze_ack, g_free);
+    qemu_vfree(n->adm_freeze_ack);
+    n->adm_freeze_ack = NULL;
     if (n->dsa_ctx) {
         for (i = 1; i <= n->nr_pollers; i++) {
             if (n->dsa_ctx[i]) {

@@ -929,7 +929,7 @@ static uint64_t oc20_lock_chunks(Oc20Namespace *lns, const uint64_t *lbas,
         mask |= 1ULL << (idx % OC20_CHUNK_LOCKS);
     }
     for (uint64_t left = mask; left; left &= left - 1) {
-        qemu_mutex_lock(&lns->chunk_locks[ctz64(left)]);
+        qemu_mutex_lock(&lns->chunk_locks[ctz64(left)].lock);
     }
     return mask;
 }
@@ -976,7 +976,7 @@ static uint16_t oc20_io_cmd(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
              oc20_erase(n, cmd, req, lbas) : oc20_rw(n, cmd, req, lbas);
 
     for (; locks; locks &= locks - 1) {
-        qemu_mutex_unlock(&lns->chunk_locks[ctz64(locks)]);
+        qemu_mutex_unlock(&lns->chunk_locks[ctz64(locks)].lock);
     }
     return status;
 }
@@ -990,7 +990,7 @@ static void oc20_mem_charge(NvmeNamespace *ns)
     if (lns) {
         now[FEMU_MEM_MEDIA] = sizeof(*lns) + lns->chunkinfo_size +
             ns->ns_blks * sizeof(*lns->metadata) +
-            (lns->chunk_locks ? OC20_CHUNK_LOCKS * sizeof(QemuMutex) : 0) +
+            (lns->chunk_locks ? OC20_CHUNK_LOCKS * sizeof(Oc20ChunkLock) : 0) +
             (lns->resetfail ? lns->chks_total * sizeof(*lns->resetfail) : 0);
     }
     nvme_ns_mem_mode(ns, now);
@@ -1009,9 +1009,9 @@ static void oc20_free_namespace(FemuCtrl *n, NvmeNamespace *ns)
     g_free(lns->resetfail);
     if (lns->chunk_locks) {
         for (int i = 0; i < OC20_CHUNK_LOCKS; i++) {
-            qemu_mutex_destroy(&lns->chunk_locks[i]);
+            qemu_mutex_destroy(&lns->chunk_locks[i].lock);
         }
-        g_free(lns->chunk_locks);
+        qemu_vfree(lns->chunk_locks);
     }
     g_free(lns->metadata);
     g_free(lns->chunk_info);
@@ -1244,9 +1244,12 @@ static int oc20_init_namespace(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
         }
     }
     if (n->multipoller_enabled && n->nr_io_queues > MAX(1u, n->poller_ratio)) {
-        lns->chunk_locks = g_new(QemuMutex, OC20_CHUNK_LOCKS);
+        size_t bytes = sizeof(Oc20ChunkLock) * OC20_CHUNK_LOCKS;
+
+        lns->chunk_locks = qemu_memalign(64, bytes);
+        memset(lns->chunk_locks, 0, bytes);
         for (int i = 0; i < OC20_CHUNK_LOCKS; i++) {
-            qemu_mutex_init(&lns->chunk_locks[i]);
+            qemu_mutex_init(&lns->chunk_locks[i].lock);
         }
     }
     oc20_mem_charge(ns);

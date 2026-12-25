@@ -4,6 +4,7 @@
 #include <linux/falloc.h>
 #endif
 #include "../dma.h"
+#include "qemu/memalign.h"
 #include "qapi/error.h"
 #include "system/hostmem.h"
 #include "system/ramblock.h"
@@ -437,12 +438,15 @@ int init_dram_backend_metaonly(SsdDramBackend **mbe, int64_t nbytes,
 /* A backend another device lends takes its locks from the borrower. */
 void backend_init_range_locks(SsdDramBackend *b)
 {
+    size_t bytes = sizeof(FemuRangeLock) * BACKEND_RANGE_LOCKS;
+
     if (b->range_locks) {
         return;
     }
-    b->range_locks = g_new(QemuMutex, BACKEND_RANGE_LOCKS);
+    b->range_locks = qemu_memalign(64, bytes);
+    memset(b->range_locks, 0, bytes);
     for (int i = 0; i < BACKEND_RANGE_LOCKS; i++) {
-        qemu_mutex_init(&b->range_locks[i]);
+        qemu_mutex_init(&b->range_locks[i].lock);
     }
 }
 
@@ -452,9 +456,9 @@ void backend_free_range_locks(SsdDramBackend *b)
         return;
     }
     for (int i = 0; i < BACKEND_RANGE_LOCKS; i++) {
-        qemu_mutex_destroy(&b->range_locks[i]);
+        qemu_mutex_destroy(&b->range_locks[i].lock);
     }
-    g_free(b->range_locks);
+    qemu_vfree(b->range_locks);
     b->range_locks = NULL;
 }
 
@@ -778,9 +782,9 @@ static void lock_range(SsdDramBackend *b, uint64_t off, uint64_t len)
     nr = backend_range_runs(off, len, run);
     for (r = 0; r < nr; r++) {
         for (i = run[r][0]; i <= run[r][1]; i++) {
-            if (qemu_mutex_trylock(&b->range_locks[i])) {
+            if (qemu_mutex_trylock(&b->range_locks[i].lock)) {
                 qatomic_inc(&b->range_waits);
-                qemu_mutex_lock(&b->range_locks[i]);
+                qemu_mutex_lock(&b->range_locks[i].lock);
             }
         }
     }
@@ -814,7 +818,7 @@ static void unlock_range(SsdDramBackend *b, uint64_t off, uint64_t len)
     nr = backend_range_runs(off, len, run);
     for (r = 0; r < nr; r++) {
         for (i = run[r][0]; i <= run[r][1]; i++) {
-            qemu_mutex_unlock(&b->range_locks[i]);
+            qemu_mutex_unlock(&b->range_locks[i].lock);
         }
     }
 }
