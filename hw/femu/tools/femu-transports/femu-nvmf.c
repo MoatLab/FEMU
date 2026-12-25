@@ -2,12 +2,18 @@
 /*
  * Standalone NVMe-oF/TCP 1.1 target daemon backed by libfemu-core.a.
  *
- * Implements standard NVMe/TCP PDUs (ICReq, ICResp, CapsuleCmd, CapsuleResp,
- * C2HData), Fabrics Connect/Property Get/Set, Identify, FDP Write
- * (DTYPE=2 / DSPEC placement), Read, Flush, DSM Deallocate, and shared JBOF
- * DPU pacing across controllers/namespaces.
+ * Compatible with Linux kernel nvme-tcp (`nvme discover -t tcp` and
+ * `nvme connect -t tcp`):
+ *  - Multi-connection server supporting concurrent Admin (QID 0) and
+ *    N I/O queues (QID 1..N) over TCP
+ *  - Full ICReq/ICResp, Fabrics Connect (1024-byte payload), Property
+ *    Get/Set (CAP/VS/CC/CSTS), Discovery Log Page (LID 0x70), Identify
+ *    (CNS 00h/01h/02h/03h/1Ch), Get/Set Features, Keep Alive, AER hold
+ *  - Inline CapsuleCmd AND R2T/H2CData writes, C2HData reads, Flush,
+ *    and spec-compliant 16-byte range-list DSM Deallocate
+ *  - FDP placement (DTYPE=2 / DSPEC) and shared JBOF DPU pacing
  *
- * Run `./femu-nvmf --self-test` for a full live loopback TCP session.
+ * Run `./femu-nvmf --self-test` for a multi-connection loopback TCP test.
  */
 
 #define _GNU_SOURCE
@@ -17,7 +23,9 @@
 #include <getopt.h>
 #include <inttypes.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -28,12 +36,15 @@
 #include <unistd.h>
 #include "femu-model.h"
 
-/* NVMe/TCP 1.1 PDU types (Figure 5) */
+/* NVMe/TCP 1.1 PDU types */
 #define NVME_TCP_ICREQ        0x00U
 #define NVME_TCP_ICRESP       0x01U
 #define NVME_TCP_CMD          0x04U
 #define NVME_TCP_RSP          0x05U
+#define NVME_TCP_H2C_DATA     0x06U
 #define NVME_TCP_C2H_DATA     0x07U
+#define NVME_TCP_R2T          0x09U
+
 #define NVME_TCP_F_DATA_LAST  (1U << 2)
 #define NVME_TCP_F_DATA_SUCC  (1U << 3)
 
@@ -42,6 +53,10 @@
 #define NVME_FCTYPE_PROP_SET  0x00U
 #define NVME_FCTYPE_CONNECT   0x01U
 #define NVME_FCTYPE_PROP_GET  0x04U
+
+#define NVME_DISC_SUBSYS_NAME "nqn.2014-08.org.nvmexpress.discovery"
+#define NVMF_MAX_IO_BYTES     (128U * 1024U)
+#define NVMF_MAX_IO_QUEUES    16U
 
 typedef struct NvmeTcpHdr {
     uint8_t  type;
@@ -69,20 +84,27 @@ typedef struct NvmeTcpIcResp {
     uint8_t    rsvd[112];
 } __attribute__((packed)) NvmeTcpIcResp;
 
+typedef struct NvmfSglDesc {
+    uint64_t addr;
+    uint32_t length;
+    uint8_t  rsvd[3];
+    uint8_t  type;
+} __attribute__((packed)) NvmfSglDesc;
+
 typedef struct NvmfCmd {
-    uint8_t  opcode;
-    uint8_t  flags;
-    uint16_t cid;
-    uint32_t nsid;
-    uint64_t rsvd2;
-    uint64_t mptr;
-    uint8_t  dptr[16];
-    uint32_t cdw10;
-    uint32_t cdw11;
-    uint32_t cdw12;
-    uint32_t cdw13;
-    uint32_t cdw14;
-    uint32_t cdw15;
+    uint8_t     opcode;
+    uint8_t     flags;
+    uint16_t    cid;
+    uint32_t    nsid;
+    uint64_t    rsvd2;
+    uint64_t    mptr;
+    NvmfSglDesc sgl;
+    uint32_t    cdw10;
+    uint32_t    cdw11;
+    uint32_t    cdw12;
+    uint32_t    cdw13;
+    uint32_t    cdw14;
+    uint32_t    cdw15;
 } __attribute__((packed)) NvmfCmd;
 
 typedef struct NvmfCqe {
@@ -107,13 +129,62 @@ typedef struct NvmeTcpRspPdu {
 typedef struct NvmeTcpDataPdu {
     NvmeTcpHdr hdr;
     uint16_t   cid;
-    uint16_t   rsvd;
+    uint16_t   ttag;
     uint32_t   data_offset;
     uint32_t   data_length;
     uint32_t   rsvd2;
 } __attribute__((packed)) NvmeTcpDataPdu;
 
+typedef struct NvmeTcpR2tPdu {
+    NvmeTcpHdr hdr;
+    uint16_t   cid;
+    uint16_t   ttag;
+    uint32_t   r2t_offset;
+    uint32_t   r2t_length;
+    uint32_t   rsvd2;
+} __attribute__((packed)) NvmeTcpR2tPdu;
+
+typedef struct NvmfConnectData {
+    uint8_t  hostid[16];
+    uint16_t cntlid;
+    uint8_t  rsvd1[238];
+    char     subnqn[256];
+    char     hostnqn[256];
+    uint8_t  rsvd2[256];
+} __attribute__((packed)) NvmfConnectData;
+
+typedef struct NvmfDiscPageHdr {
+    uint64_t genctr;
+    uint64_t numrec;
+    uint16_t recfmt;
+    uint8_t  rsvd[1006];
+} __attribute__((packed)) NvmfDiscPageHdr;
+
+typedef struct NvmfDiscPageEntry {
+    uint8_t  trtype;
+    uint8_t  adrfam;
+    uint8_t  subtype;
+    uint8_t  treq;
+    uint16_t portid;
+    uint16_t cntlid;
+    uint16_t asqsz;
+    uint16_t eflags;
+    uint8_t  rsvd1[20];
+    char     trsvcid[32];
+    uint8_t  rsvd2[192];
+    char     subnqn[256];
+    char     traddr[256];
+    uint8_t  tsas[256];
+} __attribute__((packed)) NvmfDiscPageEntry;
+
+typedef struct NvmfDsmRange {
+    uint32_t cattr;
+    uint32_t nlb;
+    uint64_t slba;
+} __attribute__((packed)) NvmfDsmRange;
+
 typedef struct NvmfTarget {
+    pthread_mutex_t  lock;
     FemuBlockEngine *eng;
     FemuBlockConfig  cfg;
     uint32_t         dpu_cores;
@@ -124,8 +195,65 @@ typedef struct NvmfTarget {
     uint64_t         sim_ns;
     uint64_t         seq;
     uint64_t         tcp_cmds;
-    char             nqn[128];
+    uint16_t         port;
+    uint32_t         max_io_queues;
+    char             nqn[256];
+    char             addr[64];
 } NvmfTarget;
+
+typedef struct NvmfConn {
+    NvmfTarget *tgt;
+    int         fd;
+    uint16_t    qid;
+    uint16_t    sq_head;
+    uint16_t    sq_size;
+    bool        connected;
+    bool        is_discovery;
+    uint16_t    next_ttag;
+} NvmfConn;
+
+static volatile sig_atomic_t g_stop;
+
+static void handle_sig(int sig)
+{
+    (void)sig;
+    g_stop = 1;
+}
+
+static uint16_t rd_le16(uint16_t v)
+{
+    return v;
+}
+
+static uint32_t rd_le32(uint32_t v)
+{
+    return v;
+}
+
+static uint64_t rd_le64(uint64_t v)
+{
+    return v;
+}
+
+static void put_le16(uint8_t *p, uint16_t v)
+{
+    p[0] = (uint8_t)(v & 0xffU);
+    p[1] = (uint8_t)((v >> 8) & 0xffU);
+}
+
+static void put_le32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v & 0xffU);
+    p[1] = (uint8_t)((v >> 8) & 0xffU);
+    p[2] = (uint8_t)((v >> 16) & 0xffU);
+    p[3] = (uint8_t)((v >> 24) & 0xffU);
+}
+
+static void put_le64(uint8_t *p, uint64_t v)
+{
+    put_le32(p, (uint32_t)(v & 0xffffffffULL));
+    put_le32(p + 4, (uint32_t)(v >> 32));
+}
 
 static bool parse_u64_strict(const char *s, uint64_t *out)
 {
@@ -150,7 +278,7 @@ static bool io_all(int fd, void *buf, size_t len, bool is_write)
     size_t done = 0;
 
     while (done < len) {
-        ssize_t n = is_write ? send(fd, p + done, len - done, 0) :
+        ssize_t n = is_write ? send(fd, p + done, len - done, MSG_NOSIGNAL) :
                                recv(fd, p + done, len - done, 0);
 
         if (n < 0) {
@@ -163,6 +291,21 @@ static bool io_all(int fd, void *buf, size_t len, bool is_write)
             return false;
         }
         done += (size_t)n;
+    }
+    return true;
+}
+
+static bool skip_bytes(int fd, size_t len)
+{
+    uint8_t trash[256];
+
+    while (len > 0) {
+        size_t chunk = len > sizeof(trash) ? sizeof(trash) : len;
+
+        if (!io_all(fd, trash, chunk, false)) {
+            return false;
+        }
+        len -= chunk;
     }
     return true;
 }
@@ -192,7 +335,8 @@ static uint64_t nvmf_dpu_book(NvmfTarget *t, uint64_t stime, uint32_t pages)
     return t->dpu_avail[best];
 }
 
-static bool nvmf_send_rsp(int fd, uint16_t cid, uint16_t status, uint32_t dw0)
+static bool nvmf_send_rsp64(NvmfConn *c, uint16_t cid, uint16_t status,
+                            uint32_t dw0, uint32_t dw1)
 {
     NvmeTcpRspPdu rsp;
 
@@ -201,13 +345,22 @@ static bool nvmf_send_rsp(int fd, uint16_t cid, uint16_t status, uint32_t dw0)
     rsp.hdr.hlen = sizeof(rsp);
     rsp.hdr.plen = sizeof(rsp);
     rsp.cqe.dw0 = dw0;
+    rsp.cqe.dw1 = dw1;
+    rsp.cqe.sq_head = c->sq_head;
+    rsp.cqe.sq_id = c->qid;
     rsp.cqe.cid = cid;
     rsp.cqe.status = (uint16_t)(status << 1);
-    return io_all(fd, &rsp, sizeof(rsp), true);
+    return io_all(c->fd, &rsp, sizeof(rsp), true);
 }
 
-static bool nvmf_send_c2h(int fd, uint16_t cid, const void *data, uint32_t len,
-                          bool with_success)
+static bool nvmf_send_rsp(NvmfConn *c, uint16_t cid, uint16_t status,
+                          uint32_t dw0)
+{
+    return nvmf_send_rsp64(c, cid, status, dw0, 0);
+}
+
+static bool nvmf_send_c2h(NvmfConn *c, uint16_t cid, const void *data,
+                          uint32_t len, bool with_success)
 {
     NvmeTcpDataPdu dp;
 
@@ -221,19 +374,500 @@ static bool nvmf_send_c2h(int fd, uint16_t cid, const void *data, uint32_t len,
     dp.cid = cid;
     dp.data_offset = 0;
     dp.data_length = len;
-    return io_all(fd, &dp, sizeof(dp), true) &&
-           io_all(fd, (void *)data, len, true);
+    return io_all(c->fd, &dp, sizeof(dp), true) &&
+           (len == 0 || io_all(c->fd, (void *)data, len, true));
+}
+
+/*
+ * Pull remaining host-to-controller bytes via R2T + H2CData PDUs when the host
+ * did not send all bytes inline inside the CapsuleCmd PDU.
+ */
+static bool nvmf_fetch_h2c(NvmfConn *c, uint16_t cid, uint8_t *buf,
+                           uint32_t have, uint32_t need)
+{
+    NvmeTcpR2tPdu r2t;
+    uint16_t ttag;
+    uint32_t got = have;
+
+    if (have >= need) {
+        return true;
+    }
+    ttag = ++c->next_ttag;
+    if (!ttag) {
+        ttag = ++c->next_ttag;
+    }
+    memset(&r2t, 0, sizeof(r2t));
+    r2t.hdr.type = NVME_TCP_R2T;
+    r2t.hdr.hlen = sizeof(r2t);
+    r2t.hdr.plen = sizeof(r2t);
+    r2t.cid = cid;
+    r2t.ttag = ttag;
+    r2t.r2t_offset = have;
+    r2t.r2t_length = need - have;
+    if (!io_all(c->fd, &r2t, sizeof(r2t), true)) {
+        return false;
+    }
+
+    while (got < need) {
+        NvmeTcpDataPdu dp;
+        uint32_t dlen;
+        uint32_t doff;
+        uint32_t pad;
+
+        if (!io_all(c->fd, &dp, sizeof(dp), false)) {
+            return false;
+        }
+        if (dp.hdr.type != NVME_TCP_H2C_DATA || dp.hdr.hlen < sizeof(dp) ||
+            dp.hdr.plen < dp.hdr.hlen) {
+            return false;
+        }
+        pad = dp.hdr.pdo > sizeof(dp) ? (uint32_t)(dp.hdr.pdo - sizeof(dp))
+                                      : 0U;
+        if (pad > 0 && !skip_bytes(c->fd, pad)) {
+            return false;
+        }
+        dlen = rd_le32(dp.data_length);
+        doff = rd_le32(dp.data_offset);
+        if (dlen > need || doff > need - dlen ||
+            dp.hdr.plen < sizeof(dp) + pad + dlen) {
+            return false;
+        }
+        if (dlen > 0 && !io_all(c->fd, buf + doff, dlen, false)) {
+            return false;
+        }
+        if (dp.hdr.plen > sizeof(dp) + pad + dlen) {
+            if (!skip_bytes(c->fd, dp.hdr.plen - (sizeof(dp) + pad + dlen))) {
+                return false;
+            }
+        }
+        got += dlen;
+    }
+    return true;
+}
+
+static void nvmf_fill_id_ctrl(const NvmfConn *c, uint8_t *buf)
+{
+    const NvmfTarget *t = c->tgt;
+
+    memset(buf, 0, 4096);
+    put_le16(buf + 0, 0x1b36U);     /* VID */
+    put_le16(buf + 2, 0x1b36U);     /* SSVID */
+    memset(buf + 4, ' ', 20);
+    memcpy(buf + 4, "FEMU00000001", 12);
+    memset(buf + 24, ' ', 40);
+    memcpy(buf + 24, "FEMU-NVMF-TCP-1.1", 17);
+    memset(buf + 64, ' ', 8);
+    memcpy(buf + 64, "1.1.0", 5);
+    buf[72] = 0;                    /* RAB */
+    buf[73] = 0x00;
+    buf[74] = 0x02;
+    buf[75] = 0xb3;                 /* IEEE */
+    buf[77] = 5;                    /* MDTS: 2^5 * 4 KiB = 128 KiB */
+    put_le16(buf + 78, 1U);         /* CNTLID */
+    put_le32(buf + 80, 0x00010400U); /* VER: NVMe 1.4 */
+    buf[111] = c->is_discovery ? 2U : 1U; /* CNTRLTYPE: 2=Discovery, 1=IO */
+    put_le16(buf + 256, 0U);        /* OACS */
+    buf[258] = 3;                   /* ACL */
+    buf[259] = 3;                   /* AERL */
+    buf[260] = 1;                   /* FRMW */
+    buf[261] = 0x04;                /* LPA: Extended data for Get Log Page */
+    buf[262] = 63;                  /* ELPE */
+    put_le16(buf + 320, 120U);      /* KAS: 100ms units */
+    buf[512] = 0x66;                /* SQES: 64B min/max */
+    buf[513] = 0x44;                /* CQES: 16B min/max */
+    put_le16(buf + 514, 128U);      /* MAXCMD */
+    put_le32(buf + 516, c->is_discovery ? 0U : 1U); /* NN */
+    put_le16(buf + 520, 0x0004U);   /* ONCS: DSM */
+    buf[525] = 0x01;                /* VWC: present */
+    /* SGLS: SGL supported (bit 0) + keyed/offset optional */
+    put_le32(buf + 536, 0x00000001U);
+    snprintf((char *)(buf + 768), 256, "%s",
+             c->is_discovery ? NVME_DISC_SUBSYS_NAME : t->nqn);
+    put_le32(buf + 1792, 4U);       /* IOCCSZ: 64B / 16 */
+    put_le32(buf + 1796, 1U);       /* IORCSZ: 16B / 16 */
+    put_le16(buf + 1800, 0U);       /* ICDOFF */
+    buf[1802] = 0;                  /* FCATT */
+    buf[1803] = 1;                  /* MSDBD */
+}
+
+static void nvmf_fill_id_ns(const NvmfTarget *t, uint8_t *buf)
+{
+    uint64_t lba_bytes = t->cfg.lba_bytes ? t->cfg.lba_bytes : 512U;
+    uint64_t nsze = (t->cfg.devsz_mb << 20) / lba_bytes;
+    uint8_t lbads = 9;
+
+    while ((1ULL << lbads) < lba_bytes && lbads < 16) {
+        lbads++;
+    }
+    memset(buf, 0, 4096);
+    put_le64(buf + 0, nsze);        /* NSZE */
+    put_le64(buf + 8, nsze);        /* NCAP */
+    put_le64(buf + 16, nsze);       /* NUSE */
+    buf[25] = 0;                    /* NLBAF: 1 format */
+    buf[26] = 0;                    /* FLBAS: format 0 */
+    /* LBAF[0] at offset 128: ms=0, lbads, rp=0 */
+    buf[128 + 2] = lbads;
+}
+
+static bool nvmf_handle_fabrics(NvmfConn *c, const NvmfCmd *cmd,
+                                uint8_t *io_buf, uint32_t inline_len)
+{
+    NvmfTarget *t = c->tgt;
+    uint8_t fctype = (uint8_t)(rd_le32(cmd->nsid) & 0xffU);
+    uint16_t cid = rd_le16(cmd->cid);
+
+    if (fctype == NVME_FCTYPE_CONNECT) {
+        uint16_t qid = (uint16_t)((rd_le32(cmd->cdw10) >> 16) & 0xffffU);
+        uint16_t sqsize = (uint16_t)(rd_le32(cmd->cdw11) & 0xffffU);
+        uint32_t data_len = rd_le32(cmd->sgl.length);
+        NvmfConnectData cdata;
+
+        if (data_len == 0) {
+            data_len = inline_len;
+        }
+        if (data_len > NVMF_MAX_IO_BYTES) {
+            return nvmf_send_rsp(c, cid, 0x0002, 0);
+        }
+        if (data_len > inline_len) {
+            if (!nvmf_fetch_h2c(c, cid, io_buf, inline_len, data_len)) {
+                return false;
+            }
+        }
+        memset(&cdata, 0, sizeof(cdata));
+        if (data_len >= sizeof(cdata)) {
+            memcpy(&cdata, io_buf, sizeof(cdata));
+            cdata.subnqn[sizeof(cdata.subnqn) - 1] = '\0';
+        }
+        if (qid > t->max_io_queues) {
+            return nvmf_send_rsp(c, cid, 0x0002, 0);
+        }
+        if (cdata.subnqn[0] != '\0') {
+            if (!strcmp(cdata.subnqn, NVME_DISC_SUBSYS_NAME)) {
+                c->is_discovery = true;
+            } else if (strcmp(cdata.subnqn, t->nqn) != 0) {
+                /* Invalid subnqn */
+                return nvmf_send_rsp(c, cid, 0x0182, 0);
+            }
+        }
+        c->qid = qid;
+        c->sq_size = sqsize ? (uint16_t)(sqsize + 1U) : 128U;
+        c->connected = true;
+        return nvmf_send_rsp(c, cid, 0, 1U); /* cntlid = 1 */
+    }
+
+    if (fctype == NVME_FCTYPE_PROP_SET) {
+        uint32_t off = rd_le32(cmd->cdw11);
+        uint32_t val = rd_le32(cmd->cdw12);
+
+        pthread_mutex_lock(&t->lock);
+        if (off == 0x14U) { /* CC */
+            t->cc = val;
+            t->csts = (val & 1U) ? 1U : 0U;
+            if (((val >> 14) & 3U) != 0U) {
+                t->csts |= (2U << 2); /* SHST = complete */
+            }
+        }
+        pthread_mutex_unlock(&t->lock);
+        return nvmf_send_rsp(c, cid, 0, 0);
+    }
+
+    if (fctype == NVME_FCTYPE_PROP_GET) {
+        uint32_t off = rd_le32(cmd->cdw11);
+        uint32_t dw0 = 0;
+        uint32_t dw1 = 0;
+
+        pthread_mutex_lock(&t->lock);
+        if (off == 0x00U) { /* CAP (64-bit) */
+            /* MQES=127 (0x7f), CQR=1, TO=30 (0x1e), CSS=NVM (bit 37) */
+            uint64_t cap = 0x007fULL | (1ULL << 16) | (30ULL << 24) |
+                           (1ULL << 37);
+
+            dw0 = (uint32_t)(cap & 0xffffffffULL);
+            dw1 = (uint32_t)(cap >> 32);
+        } else if (off == 0x08U) { /* VS */
+            dw0 = 0x00010400U;
+        } else if (off == 0x14U) { /* CC */
+            dw0 = t->cc;
+        } else if (off == 0x1cU) { /* CSTS */
+            dw0 = t->csts;
+        }
+        pthread_mutex_unlock(&t->lock);
+        return nvmf_send_rsp64(c, cid, 0, dw0, dw1);
+    }
+
+    return nvmf_send_rsp(c, cid, 0x0002, 0);
+}
+
+static bool nvmf_handle_admin(NvmfConn *c, const NvmfCmd *cmd,
+                              uint8_t *io_buf)
+{
+    NvmfTarget *t = c->tgt;
+    uint16_t cid = rd_le16(cmd->cid);
+
+    switch (cmd->opcode) {
+    case 0x06U: { /* Identify */
+        uint8_t cns = (uint8_t)(rd_le32(cmd->cdw10) & 0xffU);
+        uint32_t nsid = rd_le32(cmd->nsid);
+
+        memset(io_buf, 0, 4096);
+        if (cns == 0x01U) {
+            nvmf_fill_id_ctrl(c, io_buf);
+        } else if (cns == 0x00U) {
+            if (c->is_discovery || nsid != 1U) {
+                return nvmf_send_rsp(c, cid, 0x000b, 0);
+            }
+            nvmf_fill_id_ns(t, io_buf);
+        } else if (cns == 0x02U) { /* Active NS ID list */
+            if (!c->is_discovery) {
+                put_le32(io_buf, 1U);
+            }
+        } else if (cns == 0x03U) { /* NS ID Descriptor list (UUID) */
+            if (c->is_discovery || nsid != 1U) {
+                return nvmf_send_rsp(c, cid, 0x000b, 0);
+            }
+            io_buf[0] = 3;  /* NIDT = UUID */
+            io_buf[1] = 16; /* NIDL = 16 */
+            memcpy(io_buf + 4, "FEMU-NVMF-NS0001", 16);
+        } else if (cns == 0x1cU) { /* I/O Command Set data structure */
+            put_le64(io_buf, 1ULL); /* NVM command set supported */
+        } else {
+            return nvmf_send_rsp(c, cid, 0x0002, 0);
+        }
+        return nvmf_send_c2h(c, cid, io_buf, 4096, true);
+    }
+
+    case 0x02U: { /* Get Log Page */
+        uint32_t dw10 = rd_le32(cmd->cdw10);
+        uint32_t dw11 = rd_le32(cmd->cdw11);
+        uint8_t lid = (uint8_t)(dw10 & 0xffU);
+        uint32_t numdl = (dw10 >> 16) & 0xffffU;
+        uint32_t numdu = dw11 & 0xffffU;
+        uint32_t len = (((numdu << 16) | numdl) + 1U) * 4U;
+        uint64_t lpo = ((uint64_t)rd_le32(cmd->cdw13) << 32) |
+                       rd_le32(cmd->cdw12);
+
+        if (len > NVMF_MAX_IO_BYTES) {
+            return nvmf_send_rsp(c, cid, 0x0002, 0);
+        }
+        memset(io_buf, 0, len);
+        if (lid == 0x70U) { /* Discovery Log Page */
+            uint8_t page[sizeof(NvmfDiscPageHdr) + sizeof(NvmfDiscPageEntry)];
+            NvmfDiscPageHdr *dh = (NvmfDiscPageHdr *)page;
+            NvmfDiscPageEntry *de =
+                (NvmfDiscPageEntry *)(page + sizeof(NvmfDiscPageHdr));
+
+            memset(page, 0, sizeof(page));
+            dh->genctr = 1;
+            dh->numrec = 1;
+            dh->recfmt = 0;
+
+            de->trtype = 3;      /* TCP */
+            de->adrfam = 1;      /* IPv4 */
+            de->subtype = 2;     /* NVMe subsystem */
+            de->treq = 0;
+            de->portid = 1;
+            de->cntlid = 0xffffU;
+            de->asqsz = 128;
+            snprintf(de->trsvcid, sizeof(de->trsvcid), "%u", t->port);
+            snprintf(de->subnqn, sizeof(de->subnqn), "%s", t->nqn);
+            snprintf(de->traddr, sizeof(de->traddr), "%s", t->addr);
+
+            if (lpo < sizeof(page)) {
+                size_t avail = sizeof(page) - (size_t)lpo;
+                size_t copy = len < avail ? len : avail;
+
+                memcpy(io_buf, page + lpo, copy);
+            }
+            return nvmf_send_c2h(c, cid, io_buf, len, true);
+        }
+        if (lid == 0x02U && len >= 4) { /* SMART / Health */
+            put_le16(io_buf + 1, 310U); /* Composite temp: 310 K */
+            return nvmf_send_c2h(c, cid, io_buf, len, true);
+        }
+        if (lid == 0x01U || lid == 0x03U || lid == 0x04U || lid == 0x05U) {
+            return nvmf_send_c2h(c, cid, io_buf, len, true);
+        }
+        return nvmf_send_rsp(c, cid, 0x0109, 0); /* Invalid Log Page */
+    }
+
+    case 0x09U: /* Set Features */
+    case 0x0aU: { /* Get Features */
+        uint8_t fid = (uint8_t)(rd_le32(cmd->cdw10) & 0xffU);
+        uint32_t dw0 = 0;
+
+        if (fid == 0x07U) { /* Number of Queues */
+            uint32_t nq = t->max_io_queues > 0 ? t->max_io_queues - 1U : 0U;
+
+            dw0 = (nq << 16) | nq;
+        }
+        return nvmf_send_rsp(c, cid, 0, dw0);
+    }
+
+    case 0x0cU: /* Async Event Request: hold silently until disconnect */
+        return true;
+
+    case 0x18U: /* Keep Alive */
+        return nvmf_send_rsp(c, cid, 0, 0);
+
+    default:
+        return nvmf_send_rsp(c, cid, 0x0001, 0); /* Invalid Command Opcode */
+    }
+}
+
+static bool nvmf_handle_io(NvmfConn *c, const NvmfCmd *cmd, uint8_t *io_buf,
+                           uint32_t inline_len)
+{
+    NvmfTarget *t = c->tgt;
+    uint16_t cid = rd_le16(cmd->cid);
+    uint32_t nsid = rd_le32(cmd->nsid);
+    FemuIssue iss;
+    FtlResult res;
+
+    memset(&iss, 0, sizeof(iss));
+    memset(&res, 0, sizeof(res));
+
+    if (cmd->opcode == 0x00U) { /* Flush */
+        pthread_mutex_lock(&t->lock);
+        t->seq++;
+        iss.id = t->seq;
+        iss.sequence = t->seq;
+        iss.domain_id = nsid ? nsid : 1U;
+        iss.arrival_ns = nvmf_dpu_book(t, t->sim_ns, 1U);
+        t->sim_ns += 4000ULL;
+        res = ftl_flush(t->eng, &iss, iss.domain_id);
+        pthread_mutex_unlock(&t->lock);
+        return nvmf_send_rsp(c, cid, res.status, (uint32_t)res.latency_ns);
+    }
+
+    if (cmd->opcode == 0x09U) { /* DSM Deallocate */
+        uint32_t nr = (rd_le32(cmd->cdw10) & 0xffU) + 1U;
+        uint32_t dsm_bytes = nr * (uint32_t)sizeof(NvmfDsmRange);
+        uint32_t attr = rd_le32(cmd->cdw11);
+        FtlDiscardRange ranges[256];
+
+        if (nr > 256U || dsm_bytes > NVMF_MAX_IO_BYTES) {
+            return nvmf_send_rsp(c, cid, 0x0002, 0);
+        }
+        if (dsm_bytes > inline_len) {
+            if (!nvmf_fetch_h2c(c, cid, io_buf, inline_len, dsm_bytes)) {
+                return false;
+            }
+        }
+        if ((attr & (1U << 2)) == 0U) { /* AD bit not set -> no-op */
+            return nvmf_send_rsp(c, cid, 0, 0);
+        }
+        for (uint32_t i = 0; i < nr; i++) {
+            NvmfDsmRange r;
+
+            memcpy(&r, io_buf + i * sizeof(r), sizeof(r));
+            ranges[i].slba = rd_le64(r.slba);
+            ranges[i].nlb = rd_le32(r.nlb);
+        }
+        pthread_mutex_lock(&t->lock);
+        t->seq++;
+        iss.id = t->seq;
+        iss.sequence = t->seq;
+        iss.domain_id = nsid ? nsid : 1U;
+        iss.arrival_ns = nvmf_dpu_book(t, t->sim_ns, 1U);
+        t->sim_ns += 4000ULL;
+        res = ftl_discard(t->eng, &iss, iss.domain_id, ranges, nr);
+        pthread_mutex_unlock(&t->lock);
+        return nvmf_send_rsp(c, cid, res.status, (uint32_t)res.latency_ns);
+    }
+
+    if (cmd->opcode == 0x01U) { /* Write (+ FDP DTYPE=2 / DSPEC) */
+        uint64_t slba = ((uint64_t)rd_le32(cmd->cdw11) << 32) |
+                        rd_le32(cmd->cdw10);
+        uint32_t nlb = (rd_le32(cmd->cdw12) & 0xffffU) + 1U;
+        uint64_t bytes = (uint64_t)nlb * t->cfg.lba_bytes;
+        uint8_t dtype = (uint8_t)((rd_le32(cmd->cdw12) >> 20) & 0xfU);
+        uint16_t dspec = (uint16_t)(rd_le32(cmd->cdw13) >> 16);
+        FtlIo io;
+
+        if (bytes == 0 || bytes > NVMF_MAX_IO_BYTES) {
+            return nvmf_send_rsp(c, cid, 0x0002, 0);
+        }
+        if (bytes > inline_len) {
+            if (!nvmf_fetch_h2c(c, cid, io_buf, inline_len, (uint32_t)bytes)) {
+                return false;
+            }
+        }
+        memset(&io, 0, sizeof(io));
+        io.op = FTL_OP_WRITE;
+        io.nsid = nsid ? nsid : 1U;
+        io.slba = slba;
+        io.nlb = nlb;
+        io.placement_id = (dtype == 2U) ? dspec : 0U;
+        io.write_buf = io_buf;
+
+        pthread_mutex_lock(&t->lock);
+        t->seq++;
+        iss.id = t->seq;
+        iss.sequence = t->seq;
+        iss.domain_id = io.nsid;
+        iss.arrival_ns = nvmf_dpu_book(t, t->sim_ns,
+                                       (uint32_t)((bytes + 4095ULL) / 4096ULL));
+        t->sim_ns += 4000ULL;
+        res = ftl_submit(t->eng, &iss, &io);
+        pthread_mutex_unlock(&t->lock);
+        return nvmf_send_rsp(c, cid, res.status, (uint32_t)res.latency_ns);
+    }
+
+    if (cmd->opcode == 0x02U) { /* Read */
+        uint64_t slba = ((uint64_t)rd_le32(cmd->cdw11) << 32) |
+                        rd_le32(cmd->cdw10);
+        uint32_t nlb = (rd_le32(cmd->cdw12) & 0xffffU) + 1U;
+        uint64_t bytes = (uint64_t)nlb * t->cfg.lba_bytes;
+        FtlIo io;
+
+        if (bytes == 0 || bytes > NVMF_MAX_IO_BYTES) {
+            return nvmf_send_rsp(c, cid, 0x0002, 0);
+        }
+        memset(&io, 0, sizeof(io));
+        io.op = FTL_OP_READ;
+        io.nsid = nsid ? nsid : 1U;
+        io.slba = slba;
+        io.nlb = nlb;
+        io.read_buf = io_buf;
+
+        pthread_mutex_lock(&t->lock);
+        t->seq++;
+        iss.id = t->seq;
+        iss.sequence = t->seq;
+        iss.domain_id = io.nsid;
+        iss.arrival_ns = nvmf_dpu_book(t, t->sim_ns,
+                                       (uint32_t)((bytes + 4095ULL) / 4096ULL));
+        t->sim_ns += 4000ULL;
+        res = ftl_submit(t->eng, &iss, &io);
+        pthread_mutex_unlock(&t->lock);
+        if (res.status == FEMU_MODEL_OK) {
+            if (!nvmf_send_c2h(c, cid, io_buf, (uint32_t)bytes, false)) {
+                return false;
+            }
+        }
+        return nvmf_send_rsp(c, cid, res.status, (uint32_t)res.latency_ns);
+    }
+
+    return nvmf_send_rsp(c, cid, 0x0001, 0);
 }
 
 static void nvmf_serve_conn(NvmfTarget *t, int fd)
 {
+    NvmfConn conn;
     NvmeTcpIcReq icreq;
     NvmeTcpIcResp icresp;
-    uint8_t *io_buf = malloc(131072);
+    uint8_t *io_buf = malloc(NVMF_MAX_IO_BYTES);
+    int one = 1;
 
     if (!io_buf) {
         return;
     }
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    memset(&conn, 0, sizeof(conn));
+    conn.tgt = t;
+    conn.fd = fd;
+    conn.sq_size = 128;
+
     if (!io_all(fd, &icreq, sizeof(icreq), false) ||
         icreq.hdr.type != NVME_TCP_ICREQ) {
         free(io_buf);
@@ -243,7 +877,10 @@ static void nvmf_serve_conn(NvmfTarget *t, int fd)
     icresp.hdr.type = NVME_TCP_ICRESP;
     icresp.hdr.hlen = sizeof(icresp);
     icresp.hdr.plen = sizeof(icresp);
-    icresp.maxdata = 131072U;
+    icresp.pfv = 0;
+    icresp.cpda = 0;
+    icresp.digest = 0;
+    icresp.maxdata = NVMF_MAX_IO_BYTES;
     if (!io_all(fd, &icresp, sizeof(icresp), true)) {
         free(io_buf);
         return;
@@ -251,9 +888,9 @@ static void nvmf_serve_conn(NvmfTarget *t, int fd)
 
     for (;;) {
         NvmeTcpCmdPdu pdu;
+        uint32_t pad;
         uint32_t inline_len;
-        FemuIssue iss;
-        FtlResult res;
+        bool ok;
 
         if (!io_all(fd, &pdu, sizeof(pdu), false)) {
             break;
@@ -261,139 +898,86 @@ static void nvmf_serve_conn(NvmfTarget *t, int fd)
         if (pdu.hdr.type != NVME_TCP_CMD || pdu.hdr.plen < sizeof(pdu)) {
             break;
         }
-        inline_len = pdu.hdr.plen - (uint32_t)sizeof(pdu);
-        if (inline_len > 131072U) {
+        pad = (pdu.hdr.pdo > sizeof(pdu)) ?
+              (uint32_t)(pdu.hdr.pdo - sizeof(pdu)) : 0U;
+        if (pdu.hdr.plen < sizeof(pdu) + pad) {
+            break;
+        }
+        inline_len = pdu.hdr.plen - (uint32_t)sizeof(pdu) - pad;
+        if (inline_len > NVMF_MAX_IO_BYTES) {
+            break;
+        }
+        if (pad > 0 && !skip_bytes(fd, pad)) {
             break;
         }
         if (inline_len > 0 && !io_all(fd, io_buf, inline_len, false)) {
             break;
         }
+        conn.sq_head = (uint16_t)((conn.sq_head + 1U) % conn.sq_size);
+
+        pthread_mutex_lock(&t->lock);
         t->tcp_cmds++;
+        pthread_mutex_unlock(&t->lock);
 
-        /* NVMe Fabrics Connect / Property Get / Property Set */
         if (pdu.cmd.opcode == NVME_FABRICS_OPCODE) {
-            uint8_t fctype = (uint8_t)(pdu.cmd.nsid & 0xffU);
-
-            if (fctype == NVME_FCTYPE_CONNECT) {
-                nvmf_send_rsp(fd, pdu.cmd.cid, 0, 1);
-            } else if (fctype == NVME_FCTYPE_PROP_SET) {
-                if (pdu.cmd.cdw11 == 0x14U) {
-                    t->cc = pdu.cmd.cdw12;
-                    t->csts = (t->cc & 1U) ? 1U : 0U;
-                }
-                nvmf_send_rsp(fd, pdu.cmd.cid, 0, 0);
-            } else if (fctype == NVME_FCTYPE_PROP_GET) {
-                uint32_t val = (pdu.cmd.cdw11 == 0x1cU) ? t->csts : 0U;
-
-                nvmf_send_rsp(fd, pdu.cmd.cid, 0, val);
-            } else {
-                nvmf_send_rsp(fd, pdu.cmd.cid, 0x0002, 0);
-            }
-            continue;
-        }
-
-        if (pdu.cmd.opcode == 0x06) { /* Identify */
-            memset(io_buf, 0, 4096);
-            if ((pdu.cmd.cdw10 & 0xffU) == 1U) {
-                memcpy(io_buf + 24, "FEMU-NVMF-TCP-1.1", 17);
-                snprintf((char *)(io_buf + 768), 128, "%s", t->nqn);
-            } else {
-                uint64_t nsze = (t->cfg.devsz_mb << 20) / t->cfg.lba_bytes;
-
-                memcpy(io_buf, &nsze, sizeof(nsze));
-            }
-            nvmf_send_c2h(fd, pdu.cmd.cid, io_buf, 4096, true);
-            continue;
-        }
-
-        memset(&iss, 0, sizeof(iss));
-        memset(&res, 0, sizeof(res));
-        t->seq++;
-        iss.id = t->seq;
-        iss.sequence = t->seq;
-        iss.domain_id = pdu.cmd.nsid ? pdu.cmd.nsid : 1U;
-        iss.arrival_ns = nvmf_dpu_book(t, t->sim_ns,
-                                       inline_len ? (inline_len / 4096U + 1U) :
-                                                    1U);
-        t->sim_ns += 4000ULL;
-
-        if (pdu.cmd.opcode == 0x00) { /* Flush */
-            res = ftl_flush(t->eng, &iss, iss.domain_id);
-            nvmf_send_rsp(fd, pdu.cmd.cid, res.status,
-                          (uint32_t)res.latency_ns);
-        } else if (pdu.cmd.opcode == 0x09) { /* DSM Deallocate */
-            FtlDiscardRange dr = {
-                .slba = ((uint64_t)pdu.cmd.cdw11 << 32) | pdu.cmd.cdw10,
-                .nlb = pdu.cmd.cdw12 ? pdu.cmd.cdw12 : 8U,
-            };
-
-            res = ftl_discard(t->eng, &iss, iss.domain_id, &dr, 1);
-            nvmf_send_rsp(fd, pdu.cmd.cid, res.status,
-                          (uint32_t)res.latency_ns);
-        } else if (pdu.cmd.opcode == 0x01) { /* Write (+ FDP DTYPE=2/DSPEC) */
-            uint64_t slba = ((uint64_t)pdu.cmd.cdw11 << 32) | pdu.cmd.cdw10;
-            uint32_t nlb = (pdu.cmd.cdw12 & 0xffffU) + 1U;
-            uint64_t bytes = (uint64_t)nlb * t->cfg.lba_bytes;
-            uint8_t dtype = (uint8_t)((pdu.cmd.cdw12 >> 20) & 0xfU);
-            uint16_t dspec = (uint16_t)(pdu.cmd.cdw13 >> 16);
-            FtlIo io;
-
-            if (bytes > 131072U || bytes > inline_len) {
-                nvmf_send_rsp(fd, pdu.cmd.cid, 0x0002, 0);
-                continue;
-            }
-            memset(&io, 0, sizeof(io));
-            io.op = FTL_OP_WRITE;
-            io.nsid = iss.domain_id;
-            io.slba = slba;
-            io.nlb = nlb;
-            io.placement_id = (dtype == 2U) ? dspec : 0U;
-            io.write_buf = io_buf;
-            res = ftl_submit(t->eng, &iss, &io);
-            nvmf_send_rsp(fd, pdu.cmd.cid, res.status,
-                          (uint32_t)res.latency_ns);
-        } else if (pdu.cmd.opcode == 0x02) { /* Read */
-            uint64_t slba = ((uint64_t)pdu.cmd.cdw11 << 32) | pdu.cmd.cdw10;
-            uint32_t nlb = (pdu.cmd.cdw12 & 0xffffU) + 1U;
-            uint64_t bytes = (uint64_t)nlb * t->cfg.lba_bytes;
-            FtlIo io;
-
-            if (bytes > 131072U) {
-                nvmf_send_rsp(fd, pdu.cmd.cid, 0x0002, 0);
-                continue;
-            }
-            memset(&io, 0, sizeof(io));
-            io.op = FTL_OP_READ;
-            io.nsid = iss.domain_id;
-            io.slba = slba;
-            io.nlb = nlb;
-            io.read_buf = io_buf;
-            res = ftl_submit(t->eng, &iss, &io);
-            if (res.status == FEMU_MODEL_OK) {
-                nvmf_send_c2h(fd, pdu.cmd.cid, io_buf, (uint32_t)bytes, false);
-            }
-            nvmf_send_rsp(fd, pdu.cmd.cid, res.status,
-                          (uint32_t)res.latency_ns);
+            ok = nvmf_handle_fabrics(&conn, &pdu.cmd, io_buf, inline_len);
+        } else if (!conn.connected) {
+            ok = nvmf_send_rsp(&conn, rd_le16(pdu.cmd.cid), 0x000c, 0);
+        } else if (conn.qid == 0) {
+            ok = nvmf_handle_admin(&conn, &pdu.cmd, io_buf);
         } else {
-            nvmf_send_rsp(fd, pdu.cmd.cid, FEMU_MODEL_ERR_INVALID, 0);
+            ok = nvmf_handle_io(&conn, &pdu.cmd, io_buf, inline_len);
+        }
+        if (!ok) {
+            break;
         }
     }
     free(io_buf);
 }
 
+typedef struct NvmfWorkerArg {
+    NvmfTarget *tgt;
+    int         cfd;
+} NvmfWorkerArg;
+
+static void *nvmf_conn_thread(void *opaque)
+{
+    NvmfWorkerArg *wa = opaque;
+
+    nvmf_serve_conn(wa->tgt, wa->cfd);
+    close(wa->cfd);
+    free(wa);
+    return NULL;
+}
+
 typedef struct NvmfTestSrv {
     NvmfTarget *tgt;
     int         lfd;
+    int         nconns;
 } NvmfTestSrv;
 
 static void *nvmf_test_srv_fn(void *opaque)
 {
     NvmfTestSrv *ts = opaque;
-    int cfd = accept(ts->lfd, NULL, NULL);
+    pthread_t workers[4];
+    int spawned = 0;
 
-    if (cfd >= 0) {
-        nvmf_serve_conn(ts->tgt, cfd);
-        close(cfd);
+    for (int i = 0; i < ts->nconns && i < 4; i++) {
+        int cfd = accept(ts->lfd, NULL, NULL);
+        NvmfWorkerArg *wa;
+
+        if (cfd < 0) {
+            break;
+        }
+        wa = calloc(1, sizeof(*wa));
+        assert(wa);
+        wa->tgt = ts->tgt;
+        wa->cfd = cfd;
+        assert(pthread_create(&workers[spawned++], NULL,
+                              nvmf_conn_thread, wa) == 0);
+    }
+    for (int i = 0; i < spawned; i++) {
+        pthread_join(workers[i], NULL);
     }
     return NULL;
 }
@@ -406,7 +990,7 @@ static void nvmf_cli_cmd(int fd, const NvmfCmd *cmd, const void *wdata,
     memset(&pdu, 0, sizeof(pdu));
     pdu.hdr.type = NVME_TCP_CMD;
     pdu.hdr.hlen = sizeof(pdu);
-    pdu.hdr.pdo = sizeof(pdu);
+    pdu.hdr.pdo = wlen ? sizeof(pdu) : 0;
     pdu.hdr.plen = (uint32_t)sizeof(pdu) + wlen;
     pdu.cmd = *cmd;
     assert(io_all(fd, &pdu, sizeof(pdu), true));
@@ -415,25 +999,67 @@ static void nvmf_cli_cmd(int fd, const NvmfCmd *cmd, const void *wdata,
     }
 }
 
+static int nvmf_cli_connect_queue(const struct sockaddr_in *sin,
+                                  uint16_t qid, const char *subnqn)
+{
+    NvmeTcpIcReq icreq;
+    NvmeTcpIcResp icresp;
+    NvmeTcpRspPdu rsp;
+    NvmfCmd cmd;
+    NvmfConnectData cd;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+
+    assert(fd >= 0);
+    assert(connect(fd, (const struct sockaddr *)sin, sizeof(*sin)) == 0);
+
+    memset(&icreq, 0, sizeof(icreq));
+    icreq.hdr.type = NVME_TCP_ICREQ;
+    icreq.hdr.hlen = sizeof(icreq);
+    icreq.hdr.plen = sizeof(icreq);
+    assert(io_all(fd, &icreq, sizeof(icreq), true));
+    assert(io_all(fd, &icresp, sizeof(icresp), false));
+    assert(icresp.hdr.type == NVME_TCP_ICRESP);
+
+    memset(&cd, 0, sizeof(cd));
+    cd.cntlid = qid == 0 ? 0xffffU : 1U;
+    snprintf(cd.subnqn, sizeof(cd.subnqn), "%s", subnqn);
+    snprintf(cd.hostnqn, sizeof(cd.hostnqn),
+             "nqn.2014-08.org.nvmexpress:uuid:selftest");
+
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.opcode = NVME_FABRICS_OPCODE;
+    cmd.nsid = NVME_FCTYPE_CONNECT;
+    cmd.cid = (uint16_t)(1 + qid);
+    cmd.sgl.length = sizeof(cd);
+    cmd.cdw10 = ((uint32_t)qid << 16);
+    cmd.cdw11 = 127U;
+    nvmf_cli_cmd(fd, &cmd, &cd, sizeof(cd));
+    assert(io_all(fd, &rsp, sizeof(rsp), false));
+    assert((rsp.cqe.status >> 1) == 0);
+    return fd;
+}
+
 static int run_self_test(void)
 {
     NvmfTarget tgt;
     int lfd;
-    int cfd;
+    int disc_fd;
+    int adm_fd;
+    int io_fd;
     struct sockaddr_in sin;
     socklen_t slen = sizeof(sin);
     pthread_t th;
     NvmfTestSrv ts;
-    NvmeTcpIcReq icreq;
-    NvmeTcpIcResp icresp;
     NvmeTcpRspPdu rsp;
     NvmeTcpDataPdu dp;
+    NvmeTcpR2tPdu r2t;
     uint8_t buf[4096];
     uint8_t rbuf[4096];
     FtlEngineStats st;
     char *err = NULL;
 
     memset(&tgt, 0, sizeof(tgt));
+    pthread_mutex_init(&tgt.lock, NULL);
     femu_block_config_default(&tgt.cfg);
     tgt.cfg.devsz_mb = 4;
     tgt.cfg.nchs = 2;
@@ -446,6 +1072,8 @@ static int run_self_test(void)
     tgt.cfg.payload_mode = FEMU_PAYLOAD_BYTES;
     tgt.dpu_cores = 2;
     tgt.dpu_page_ns = 1500;
+    tgt.max_io_queues = 4;
+    snprintf(tgt.addr, sizeof(tgt.addr), "127.0.0.1");
     snprintf(tgt.nqn, sizeof(tgt.nqn),
              "nqn.2019-08.org.qemu:femu-nvmf-selftest");
     tgt.eng = ftl_engine_create(&tgt.cfg, &err);
@@ -459,63 +1087,87 @@ static int run_self_test(void)
     sin.sin_port = 0;
     assert(bind(lfd, (struct sockaddr *)&sin, sizeof(sin)) == 0);
     assert(getsockname(lfd, (struct sockaddr *)&sin, &slen) == 0);
-    assert(listen(lfd, 2) == 0);
+    tgt.port = ntohs(sin.sin_port);
+    assert(listen(lfd, 8) == 0);
 
     ts.tgt = &tgt;
     ts.lfd = lfd;
+    ts.nconns = 3; /* Discovery + Admin QID 0 + I/O QID 1 */
     assert(pthread_create(&th, NULL, nvmf_test_srv_fn, &ts) == 0);
 
-    cfd = socket(AF_INET, SOCK_STREAM, 0);
-    assert(cfd >= 0);
-    assert(connect(cfd, (struct sockaddr *)&sin, sizeof(sin)) == 0);
+    /* 1. Discovery controller session: Get Log Page LID=70h */
+    disc_fd = nvmf_cli_connect_queue(&sin, 0, NVME_DISC_SUBSYS_NAME);
+    {
+        NvmfCmd cmd;
+        uint8_t disc_buf[2048];
+        NvmfDiscPageHdr *dh = (NvmfDiscPageHdr *)disc_buf;
+        NvmfDiscPageEntry *de =
+            (NvmfDiscPageEntry *)(disc_buf + sizeof(NvmfDiscPageHdr));
 
-    /* 1. ICReq / ICResp handshake */
-    memset(&icreq, 0, sizeof(icreq));
-    icreq.hdr.type = NVME_TCP_ICREQ;
-    icreq.hdr.hlen = sizeof(icreq);
-    icreq.hdr.plen = sizeof(icreq);
-    assert(io_all(cfd, &icreq, sizeof(icreq), true));
-    assert(io_all(cfd, &icresp, sizeof(icresp), false));
-    assert(icresp.hdr.type == NVME_TCP_ICRESP);
+        memset(&cmd, 0, sizeof(cmd));
+        cmd.opcode = 0x02; /* Get Log Page on Admin queue */
+        cmd.cid = 5;
+        cmd.cdw10 = 0x70U | ((2048U / 4U - 1U) << 16);
+        nvmf_cli_cmd(disc_fd, &cmd, NULL, 0);
+        assert(io_all(disc_fd, &dp, sizeof(dp), false));
+        assert(dp.hdr.type == NVME_TCP_C2H_DATA && dp.data_length == 2048);
+        assert(io_all(disc_fd, disc_buf, sizeof(disc_buf), false));
+        assert(dh->numrec == 1);
+        assert(de->trtype == 3 && strcmp(de->subnqn, tgt.nqn) == 0);
+    }
+    close(disc_fd);
 
-    /* 2. Fabrics Connect -> CC.EN -> CSTS.RDY -> Identify */
+    /* 2. Concurrent Admin QID 0 + I/O QID 1 TCP sessions */
+    adm_fd = nvmf_cli_connect_queue(&sin, 0, tgt.nqn);
     {
         NvmfCmd cmd;
 
         memset(&cmd, 0, sizeof(cmd));
         cmd.opcode = NVME_FABRICS_OPCODE;
-        cmd.nsid = NVME_FCTYPE_CONNECT;
-        cmd.cid = 1;
-        nvmf_cli_cmd(cfd, &cmd, NULL, 0);
-        assert(io_all(cfd, &rsp, sizeof(rsp), false));
-        assert((rsp.cqe.status >> 1) == 0);
+        cmd.nsid = NVME_FCTYPE_PROP_GET;
+        cmd.cid = 2;
+        cmd.cdw11 = 0x00U; /* CAP */
+        nvmf_cli_cmd(adm_fd, &cmd, NULL, 0);
+        assert(io_all(adm_fd, &rsp, sizeof(rsp), false));
+        assert((rsp.cqe.status >> 1) == 0 && (rsp.cqe.dw0 & 0xffffU) == 127U);
 
         cmd.nsid = NVME_FCTYPE_PROP_SET;
-        cmd.cid = 2;
+        cmd.cid = 3;
         cmd.cdw11 = 0x14U;
         cmd.cdw12 = 1U;
-        nvmf_cli_cmd(cfd, &cmd, NULL, 0);
-        assert(io_all(cfd, &rsp, sizeof(rsp), false));
+        nvmf_cli_cmd(adm_fd, &cmd, NULL, 0);
+        assert(io_all(adm_fd, &rsp, sizeof(rsp), false));
 
         cmd.nsid = NVME_FCTYPE_PROP_GET;
-        cmd.cid = 3;
+        cmd.cid = 4;
         cmd.cdw11 = 0x1cU;
-        nvmf_cli_cmd(cfd, &cmd, NULL, 0);
-        assert(io_all(cfd, &rsp, sizeof(rsp), false));
+        nvmf_cli_cmd(adm_fd, &cmd, NULL, 0);
+        assert(io_all(adm_fd, &rsp, sizeof(rsp), false));
         assert(rsp.cqe.dw0 == 1U);
 
         memset(&cmd, 0, sizeof(cmd));
-        cmd.opcode = 0x06;
-        cmd.cid = 4;
+        cmd.opcode = 0x06; /* Identify Ctrl */
+        cmd.cid = 5;
         cmd.cdw10 = 1;
-        nvmf_cli_cmd(cfd, &cmd, NULL, 0);
-        assert(io_all(cfd, &dp, sizeof(dp), false));
+        nvmf_cli_cmd(adm_fd, &cmd, NULL, 0);
+        assert(io_all(adm_fd, &dp, sizeof(dp), false));
         assert(dp.hdr.type == NVME_TCP_C2H_DATA && dp.data_length == 4096);
-        assert(io_all(cfd, rbuf, 4096, false));
+        assert(io_all(adm_fd, rbuf, 4096, false));
         assert(memcmp(rbuf + 24, "FEMU-NVMF-TCP-1.1", 17) == 0);
+        assert(rbuf[512] == 0x66 && rbuf[513] == 0x44);
+
+        /* Keep Alive on Admin queue */
+        memset(&cmd, 0, sizeof(cmd));
+        cmd.opcode = 0x18;
+        cmd.cid = 6;
+        nvmf_cli_cmd(adm_fd, &cmd, NULL, 0);
+        assert(io_all(adm_fd, &rsp, sizeof(rsp), false));
+        assert((rsp.cqe.status >> 1) == 0);
     }
 
-    /* 3. FDP Writes across RUH 0 and RUH 1 + Readback verification */
+    io_fd = nvmf_cli_connect_queue(&sin, 1, tgt.nqn);
+
+    /* 3. Inline FDP Writes + R2T/H2CData non-inline Write + Readbacks */
     for (uint32_t i = 0; i < 32; i++) {
         NvmfCmd cmd;
 
@@ -527,8 +1179,30 @@ static int run_self_test(void)
         cmd.cdw10 = i * 8U;
         cmd.cdw12 = (2U << 20) | 7U; /* DTYPE=2 (FDP), NLB=8 */
         cmd.cdw13 = (i & 1U) << 16;  /* DSPEC = RUH 0 or 1 */
-        nvmf_cli_cmd(cfd, &cmd, buf, sizeof(buf));
-        assert(io_all(cfd, &rsp, sizeof(rsp), false));
+        if (i == 31) {
+            /* Exercise R2T -> H2CData path (0 inline bytes) */
+            NvmeTcpDataPdu h2c;
+
+            nvmf_cli_cmd(io_fd, &cmd, NULL, 0);
+            assert(io_all(io_fd, &r2t, sizeof(r2t), false));
+            assert(r2t.hdr.type == NVME_TCP_R2T &&
+                   r2t.r2t_length == sizeof(buf));
+            memset(&h2c, 0, sizeof(h2c));
+            h2c.hdr.type = NVME_TCP_H2C_DATA;
+            h2c.hdr.flags = NVME_TCP_F_DATA_LAST;
+            h2c.hdr.hlen = sizeof(h2c);
+            h2c.hdr.pdo = sizeof(h2c);
+            h2c.hdr.plen = (uint32_t)sizeof(h2c) + sizeof(buf);
+            h2c.cid = cmd.cid;
+            h2c.ttag = r2t.ttag;
+            h2c.data_offset = 0;
+            h2c.data_length = sizeof(buf);
+            assert(io_all(io_fd, &h2c, sizeof(h2c), true));
+            assert(io_all(io_fd, buf, sizeof(buf), true));
+        } else {
+            nvmf_cli_cmd(io_fd, &cmd, buf, sizeof(buf));
+        }
+        assert(io_all(io_fd, &rsp, sizeof(rsp), false));
         assert((rsp.cqe.status >> 1) == 0);
     }
 
@@ -541,41 +1215,43 @@ static int run_self_test(void)
         cmd.nsid = 1;
         cmd.cdw10 = i * 8U;
         cmd.cdw12 = 7U;
-        nvmf_cli_cmd(cfd, &cmd, NULL, 0);
-        assert(io_all(cfd, &dp, sizeof(dp), false));
+        nvmf_cli_cmd(io_fd, &cmd, NULL, 0);
+        assert(io_all(io_fd, &dp, sizeof(dp), false));
         assert(dp.hdr.type == NVME_TCP_C2H_DATA && dp.data_length == 4096);
-        assert(io_all(cfd, rbuf, 4096, false));
-        assert(io_all(cfd, &rsp, sizeof(rsp), false));
+        assert(io_all(io_fd, rbuf, 4096, false));
+        assert(io_all(io_fd, &rsp, sizeof(rsp), false));
         assert((rsp.cqe.status >> 1) == 0);
         assert(rsp.cqe.dw0 >= (uint32_t)tgt.cfg.pg_rd_lat);
         assert(rbuf[0] == (uint8_t)(0x40 + i) &&
                rbuf[4095] == (uint8_t)(0x40 + i));
     }
 
-    /* 4. DSM Deallocate + Flush */
+    /* 4. Spec-compliant 16-byte DSM Deallocate + Flush */
     {
         NvmfCmd cmd;
+        NvmfDsmRange dr = { .cattr = 0, .nlb = 8, .slba = 0 };
 
         memset(&cmd, 0, sizeof(cmd));
         cmd.opcode = 0x09;
         cmd.cid = 200;
         cmd.nsid = 1;
-        cmd.cdw10 = 0;
-        cmd.cdw12 = 8;
-        nvmf_cli_cmd(cfd, &cmd, NULL, 0);
-        assert(io_all(cfd, &rsp, sizeof(rsp), false));
+        cmd.cdw10 = 0; /* 1 range (0-based) */
+        cmd.cdw11 = (1U << 2); /* AD */
+        nvmf_cli_cmd(io_fd, &cmd, &dr, sizeof(dr));
+        assert(io_all(io_fd, &rsp, sizeof(rsp), false));
         assert((rsp.cqe.status >> 1) == 0);
 
         memset(&cmd, 0, sizeof(cmd));
         cmd.opcode = 0x00;
         cmd.cid = 201;
         cmd.nsid = 1;
-        nvmf_cli_cmd(cfd, &cmd, NULL, 0);
-        assert(io_all(cfd, &rsp, sizeof(rsp), false));
+        nvmf_cli_cmd(io_fd, &cmd, NULL, 0);
+        assert(io_all(io_fd, &rsp, sizeof(rsp), false));
         assert((rsp.cqe.status >> 1) == 0);
     }
 
-    close(cfd);
+    close(io_fd);
+    close(adm_fd);
     pthread_join(th, NULL);
     close(lfd);
 
@@ -584,8 +1260,9 @@ static int run_self_test(void)
     assert(ftl_engine_check_invariants(tgt.eng, &err));
     assert(!err);
     ftl_engine_destroy(tgt.eng);
-    printf("femu-nvmf: self-test ok (NVMe-oF/TCP 1.1 + FDP + DPU -> "
-           "libfemu-core)\n");
+    pthread_mutex_destroy(&tgt.lock);
+    printf("femu-nvmf: self-test ok (multi-queue NVMe-oF/TCP 1.1 + Discovery "
+           "+ R2T/H2C + FDP -> libfemu-core)\n");
     return 0;
 }
 
@@ -596,6 +1273,7 @@ int main(int argc, char **argv)
         { "size-mb", required_argument, NULL, 'm' },
         { "dpu-cores", required_argument, NULL, 'c' },
         { "dpu-page-ns", required_argument, NULL, 'd' },
+        { "nqn", required_argument, NULL, 'n' },
         { "fdp", no_argument, NULL, 'f' },
         { "self-test", no_argument, NULL, 'T' },
         { NULL, 0, NULL, 0 },
@@ -604,11 +1282,12 @@ int main(int argc, char **argv)
     uint64_t size_mb = 64;
     uint64_t dpu_cores = 2;
     uint64_t dpu_page_ns = 1000;
+    const char *nqn = "nqn.2019-08.org.qemu:femu-nvmf";
     bool fdp = false;
     bool self_test = false;
     int opt;
 
-    while ((opt = getopt_long(argc, argv, "p:m:c:d:fT", opts, NULL)) != -1) {
+    while ((opt = getopt_long(argc, argv, "p:m:c:d:n:fT", opts, NULL)) != -1) {
         if (opt == 'p') {
             if (!parse_u64_strict(optarg, &port) || port > 65535) {
                 return 2;
@@ -625,6 +1304,8 @@ int main(int argc, char **argv)
             if (!parse_u64_strict(optarg, &dpu_page_ns)) {
                 return 2;
             }
+        } else if (opt == 'n') {
+            nqn = optarg;
         } else if (opt == 'f') {
             fdp = true;
         } else if (opt == 'T') {
@@ -639,6 +1320,17 @@ int main(int argc, char **argv)
     }
 
     {
+        struct sigaction sa;
+
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = handle_sig;
+        sigaction(SIGINT, &sa, NULL);
+        sigaction(SIGTERM, &sa, NULL);
+        sa.sa_handler = SIG_IGN;
+        sigaction(SIGPIPE, &sa, NULL);
+    }
+
+    {
         NvmfTarget tgt;
         struct sockaddr_in sin;
         int lfd;
@@ -646,14 +1338,17 @@ int main(int argc, char **argv)
         char *err = NULL;
 
         memset(&tgt, 0, sizeof(tgt));
+        pthread_mutex_init(&tgt.lock, NULL);
         femu_block_config_default(&tgt.cfg);
         tgt.cfg.devsz_mb = size_mb;
         tgt.cfg.fdp_enabled = fdp;
         tgt.cfg.payload_mode = FEMU_PAYLOAD_BYTES;
         tgt.dpu_cores = (uint32_t)dpu_cores;
         tgt.dpu_page_ns = (uint32_t)dpu_page_ns;
-        snprintf(tgt.nqn, sizeof(tgt.nqn),
-                 "nqn.2019-08.org.qemu:femu-nvmf");
+        tgt.port = (uint16_t)port;
+        tgt.max_io_queues = NVMF_MAX_IO_QUEUES;
+        snprintf(tgt.addr, sizeof(tgt.addr), "127.0.0.1");
+        snprintf(tgt.nqn, sizeof(tgt.nqn), "%s", nqn);
         tgt.eng = ftl_engine_create(&tgt.cfg, &err);
         if (!tgt.eng) {
             fprintf(stderr, "femu-nvmf: %s\n", err ? err : "init failed");
@@ -667,27 +1362,41 @@ int main(int argc, char **argv)
         sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         sin.sin_port = htons((uint16_t)port);
         if (lfd < 0 || bind(lfd, (struct sockaddr *)&sin, sizeof(sin)) < 0 ||
-            listen(lfd, 8) < 0) {
+            listen(lfd, 32) < 0) {
             perror("femu-nvmf: listen");
             ftl_engine_destroy(tgt.eng);
             return 1;
         }
-        fprintf(stderr, "femu-nvmf: listening on 127.0.0.1:%" PRIu64 "\n",
-                port);
-        for (;;) {
+        fprintf(stderr, "femu-nvmf: listening on 127.0.0.1:%" PRIu64
+                " (nqn=%s)\n", port, tgt.nqn);
+        while (!g_stop) {
             int cfd = accept(lfd, NULL, NULL);
-            struct timeval tv = { .tv_sec = 30, .tv_usec = 0 };
+            NvmfWorkerArg *wa;
+            pthread_t th;
 
             if (cfd < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
                 break;
             }
-            setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-            setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-            nvmf_serve_conn(&tgt, cfd);
-            close(cfd);
+            wa = calloc(1, sizeof(*wa));
+            if (!wa) {
+                close(cfd);
+                continue;
+            }
+            wa->tgt = &tgt;
+            wa->cfd = cfd;
+            if (pthread_create(&th, NULL, nvmf_conn_thread, wa) == 0) {
+                pthread_detach(th);
+            } else {
+                free(wa);
+                close(cfd);
+            }
         }
         close(lfd);
         ftl_engine_destroy(tgt.eng);
+        pthread_mutex_destroy(&tgt.lock);
     }
     return 0;
 }

@@ -10,6 +10,7 @@
 #include "ftl.h"
 #include "../nand/onfi.h"
 #include "ftl-internal.h"
+#include "../femu-plugin-loader.h"
 #include "ftl-tier.h"
 #include "ftl-qemu.h"
 
@@ -176,6 +177,30 @@ static const NandTimelineOps bb_timeline_ops = {
  * timing bound by the LUN only, with no channel-bus accounting. This reproduces
  * the historical ssd_advance_status latency exactly.
  */
+static int bb_plugin_preempt_cb(void *opaque, uint32_t ch, uint32_t lun,
+                                uint8_t cur_op, uint8_t incoming_op,
+                                uint32_t suspends_done, uint64_t remaining_ns,
+                                uint64_t now_ns)
+{
+    struct ssd *ssd = opaque;
+
+    if (!ssd || !ssd->policy_plugin ||
+        !ssd->policy_plugin->desc->decide_preempt) {
+        return FEMU_PLUGIN_PREEMPT_DEFAULT;
+    }
+    FemuPreemptCand pc = {
+        .ch = ch,
+        .lun = lun,
+        .cur_op = cur_op,
+        .incoming_op = incoming_op,
+        .suspends_done = suspends_done,
+        .remaining_ns = remaining_ns,
+        .now_ns = now_ns,
+    };
+
+    return femu_plugin_decide_preempt(ssd->policy_plugin, &pc);
+}
+
 bool bb_nand_media_init(struct ssd *ssd)
 {
     struct ssdparams *spp = &ssd->sp;
@@ -454,6 +479,7 @@ bool bb_nand_media_init(struct ssd *ssd)
         ssd_mem_hold(ssd, &ssd->mem_held.die_stat, FEMU_MEM_MEDIA,
                      sizeof(NandDieStat) * spp->nchs * spp->luns_per_ch);
     }
+    nand_media_set_preempt_cb(&ssd->media, bb_plugin_preempt_cb, ssd);
     return true;
 }
 

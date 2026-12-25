@@ -608,7 +608,7 @@ QEMU's internal compatibility properties (`x-max-bounce-buffer-size`, `x-pcie-ar
 
 ## `femu-cxl-ssd`: CXL Type-3 SSD
 
-`-device femu-cxl-ssd` has 48 properties of its own, 12 inherited from `cxl-type3` and 99 QOM properties listed in [runtime-properties.md](runtime-properties.md).
+`-device femu-cxl-ssd` has 50 properties of its own, 12 inherited from `cxl-type3` and 99 QOM properties listed in [runtime-properties.md](runtime-properties.md).
 
 ### Cache
 
@@ -654,6 +654,8 @@ QEMU's internal compatibility properties (`x-max-bounce-buffer-size`, `x-pcie-ar
 | `hbf-tile-bytes` | `uint32` | `16384` | With hbf=on: HBF flash tile transfer granularity in bytes, power of two from 4096 to 65536 (default 16384) |
 | `hbf-pe-limit` | `uint32` | `1000` | With hbf=on: HBF endurance limit in erases per block (10 to 100000, default 1000) |
 | `hbf-hbm-cache-mb` | `uint32` | `0` | With hbf=on: optional stacked HBM front-cache capacity in MiB (0 to 16384, default 0 disabled) |
+| `fabric-socket` | `str` | unset | Unix socket path of a running femu-cxl-fabricd daemon for multi-VM shared memfd backing and real wire HDM-DB BI_SNOOP/BI_ACK coherence |
+| `fabric-host-id` | `uint32` | `0` | Host identifier (0 to 15) when connected to femu-cxl-fabricd via fabric-socket |
 
 ### Direct mapping (DER)
 
@@ -730,3 +732,4 @@ debugging and host-placement aids, not device configuration, so they have no
 | `FEMU_DSA_PCI` | Intel DSA copy engine (`hw/femu/dsa-copy.c`) | Comma-separated list of DSA PCI BDFs (for example `0000:75:01.0,0000:f2:01.0`) bound to `vfio-pci` to use when `/dev/dsa/wq*` SVA is unavailable and `hiops_dsa=on`. |
 | `FEMU_DSA_RATIO` | NVMe I/O poller (`hw/femu/nvme-io.c`) | Percentage (`0` to `100`, default `100`) of qualifying BBSSD reads offloaded to Intel DSA when `hiops_dsa=on`; the remainder run on the CPU copy path for hybrid CPU+DSA throughput. |
 | `FEMU_PLUGIN_DIR` | policy plugin loader (`hw/femu/femu-plugin-loader.c`) | Optional host directory confining `policy_plugin` shared libraries via `realpath()` so `dlopen()` refuses plugins outside the allowed directory. |
+| `XDG_RUNTIME_DIR` | standalone host transport daemon (`hw/femu/tools/femu-transports/femu-hostd.c`) | Default parent directory for the `vfio-user` Unix socket (`$XDG_RUNTIME_DIR/femu-hostd.sock`, falling back to `/tmp/femu-hostd.sock`) when `--socket` is omitted. |

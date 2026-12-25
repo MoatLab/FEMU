@@ -1717,9 +1717,12 @@ FtlResult ftl_submit(FemuBlockEngine *eng, const FemuIssue *issue,
                         .is_overwrite = mapped_ppa(&(struct ppa){
                             .ppa = ~ssd->maptbl[lpn].ppa }),
                     };
+                    int pcls = femu_plugin_classify_write(ssd->policy_plugin,
+                                                          &hint);
 
-                    (void)femu_plugin_classify_write(ssd->policy_plugin,
-                                                     &hint);
+                    if (pcls >= 0 && ssd->fdp_enabled && ssd->nruhs > 0) {
+                        ruhid = (uint16_t)((uint32_t)pcls % ssd->nruhs);
+                    }
                 }
                 sublat = fw_sub_lat + eng_program_one_lpn(ssd, lpn, rgid,
                                                           ruhid, eff_arrival,

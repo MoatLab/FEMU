@@ -6753,4 +6753,67 @@ void femu_test_cxl_hbf_and_hdmdb_uffd(void *obj, void *data,
         g_assert_true((ufaults > 0 && copies > 0 && evicts > 0) || fb > 0);
         qtest_quit(qts);
     }
+
+#ifdef CONFIG_LINUX
+    /* Part C: 2-VM CXL 3.2 shared memfd + wire BI_SNOOP/BI_ACK coherence. */
+    {
+        g_autofree char *dir = g_dir_make_tmp("femu-cxl-fab-XXXXXX", NULL);
+        g_autofree char *sock = g_build_filename(dir, "fabric.sock", NULL);
+        const char *bin = "hw/femu/tools/femu-cxl-fabricd/femu-cxl-fabricd";
+
+        if (g_file_test(bin, G_FILE_TEST_IS_EXECUTABLE)) {
+            GPid pid = 0;
+            gchar *argv[] = {
+                (gchar *)bin, (gchar *)"--socket", sock,
+                (gchar *)"--pool-mb", (gchar *)"4", NULL
+            };
+
+            if (g_spawn_async(NULL, argv, NULL,
+                              G_SPAWN_DO_NOT_REAP_CHILD |
+                              G_SPAWN_STDOUT_TO_DEV_NULL |
+                              G_SPAWN_STDERR_TO_DEV_NULL,
+                              NULL, NULL, &pid, NULL)) {
+                QTestState *vm0, *vm1;
+                uint64_t bi0, bi1;
+
+                for (int i = 0; i < 50 && !g_file_test(sock, G_FILE_TEST_EXISTS);
+                     i++) {
+                    g_usleep(20000);
+                }
+                vm0 = qtest_initf(FEMU_CXL_MACHINE
+                    "-device femu-cxl-ssd,id=ssd,bus=rp0,volatile-memdev=mem,"
+                    "cache-pages=16,cache-ways=4,ftl=on,fast-load=on,"
+                    "x-256b-flit=on,hdm-db=on,"
+                    "fabric-socket=%s,fabric-host-id=0", sock);
+                vm1 = qtest_initf(FEMU_CXL_MACHINE
+                    "-device femu-cxl-ssd,id=ssd,bus=rp0,volatile-memdev=mem,"
+                    "cache-pages=16,cache-ways=4,ftl=on,fast-load=on,"
+                    "x-256b-flit=on,hdm-db=on,"
+                    "fabric-socket=%s,fabric-host-id=1", sock);
+                femu_cxl_decode(vm0);
+                femu_cxl_decode(vm1);
+
+                /* VM1 warms page 2, VM0 writes page 2 -> wire BI_SNOOP -> VM1! */
+                (void)qtest_readq(vm1, FEMU_CXL_WINDOW + 2 * 4096);
+                qtest_writeq(vm0, FEMU_CXL_WINDOW + 2 * 4096,
+                             0xcafe12345678beefULL);
+                /* VM1 reads back VM0's coherent write through shared memfd. */
+                g_assert_cmphex(qtest_readq(vm1, FEMU_CXL_WINDOW + 2 * 4096),
+                                ==, 0xcafe12345678beefULL);
+
+                bi0 = cxl_qom_u64(vm0, "hdm-db-bi-sent");
+                bi1 = cxl_qom_u64(vm1, "hdm-db-bi-acked");
+                g_assert_cmpuint(bi0, >=, 1);
+                g_assert_cmpuint(bi1, >=, 1);
+
+                qtest_quit(vm1);
+                qtest_quit(vm0);
+                kill(pid, SIGTERM);
+                g_spawn_close_pid(pid);
+            }
+        }
+        unlink(sock);
+        rmdir(dir);
+    }
+#endif
 }

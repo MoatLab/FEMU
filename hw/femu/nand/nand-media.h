@@ -448,8 +448,15 @@ typedef struct NandDieStat {
 
 uint64_t nand_die_rise_uk(const NandDieStat *d, uint64_t now, uint64_t tau);
 
+typedef int (*NandPreemptCb)(void *opaque, uint32_t ch, uint32_t lun,
+                             uint8_t cur_op, uint8_t incoming_op,
+                             uint32_t suspends_done, uint64_t remaining_ns,
+                             uint64_t now_ns);
+
 typedef struct NandMedia {
     NandMediaConfig cfg;
+    NandPreemptCb preempt_cb;
+    void *preempt_opaque;
     NandBusResList *bus_res;   /* nchs entries; NULL unless NAND_CH_STAGED */
     NandBusResList *ca_res;    /* nchs CA buses; NULL unless ca_separate */
     NandSuspendState *susp;    /* NULL unless pe_suspend or read_prio */
@@ -522,6 +529,7 @@ uint32_t nand_media_cap_row(NandMediaTiming *t, int fast, int slow,
 void nand_media_test_fail(uint32_t at);
 void nand_media_destroy(NandMedia *m);
 void nand_media_idle(NandMedia *m);
+void nand_media_set_preempt_cb(NandMedia *m, NandPreemptCb cb, void *opaque);
 
 /*
  * Keep the owner of each timeline word from now on. Each booking then takes

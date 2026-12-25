@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /*
- * NVMe 2.4 TP4159 / TP4188 Hardware Live Migration (CDQ / UDMQ /
- * Migration Send / Migration Receive) for FEMU.
+ * NVMe 2.1/2.2 TP4159 / TP4188 Hardware Live Migration (CDQ / UDMQ /
+ * Track Send / Track Receive / Migration Send / Migration Receive) for FEMU.
  */
 
 #ifndef FEMU_NVME_MIG_H
@@ -22,22 +22,31 @@ typedef struct NvmeCqe NvmeCqe;
 #define NVME_ADM_CMD_CDQ        0x45
 
 /* CDQ Management SEL values */
-#define NVME_CDQ_SEL_CREATE   0x00
-#define NVME_CDQ_SEL_DELETE   0x01
+#define NVME_CDQ_SEL_CREATE     0x00
+#define NVME_CDQ_SEL_DELETE     0x01
+#define NVME_CDQ_SEL_SET_HEAD   0x02
 
-/* Migration Send SEL values */
+/* Track Send SEL values (0x3d) */
+#define NVME_TRACK_SEND_STOP    0x00
+#define NVME_TRACK_SEND_START   0x01
+#define NVME_TRACK_SEND_HEAD    0x02
+
+/* Migration Send SEL values (0x41) */
 #define NVME_MIG_SEND_SUSPEND    0x00
 #define NVME_MIG_SEND_RESUME     0x01
 #define NVME_MIG_SEND_SET_STATE  0x02
 #define NVME_MIG_SEND_TRACK_UDMQ 0x03
 
-/* Migration Receive SEL values */
+/* Migration Receive SEL values (0x42) */
 #define NVME_MIG_RECV_GET_STATE  0x00
 #define NVME_MIG_RECV_GET_QUEUES 0x01
 
-#define FEMU_NVME_MAX_CDQ 8
-#define FEMU_NVME_MIG_MAGIC 0x47494d46U /* "FMIG" */
-#define FEMU_NVME_MIG_VERSION 1U
+/* Identify Controller CTRATT bit for TP4159 Live Migration / CDQ */
+#define NVME_CTRATT_LIVE_MIG     (1U << 21)
+
+#define FEMU_NVME_MAX_CDQ        8
+#define FEMU_NVME_MIG_MAGIC      0x47494d46U /* "FMIG" */
+#define FEMU_NVME_MIG_VERSION    1U
 
 /* 24-byte User Data Migration Queue (UDMQ) dirty-LBA entry */
 typedef struct FemuUdmqEntry {
@@ -47,12 +56,12 @@ typedef struct FemuUdmqEntry {
     uint64_t seq;
 } FemuUdmqEntry;
 
-/* Serialized NVMe 2.4 controller migration state header */
+/* Serialized NVMe TP4159 controller migration state header */
 typedef struct FemuNvmeMigBlob {
     uint32_t magic;
     uint32_t version;
     uint32_t cntlid;
-    uint32_t flags;
+    uint32_t flags;       /* bit 0: suspended, bit 1: FemuStateStream appended */
     uint64_t host_write_pages;
     uint64_t nand_write_pages;
     uint64_t udmq_posted;
@@ -61,7 +70,7 @@ typedef struct FemuNvmeMigBlob {
     uint32_t crc32;
 } FemuNvmeMigBlob;
 
-/* Serialized controller queue state snapshot (SEL=1) */
+/* Serialized controller queue / tracking state snapshot */
 typedef struct FemuNvmeMigQueueState {
     uint32_t nr_sqs;
     uint32_t nr_cqs;
@@ -91,6 +100,7 @@ typedef struct FemuCdq {
 
 typedef struct FemuNvmeMigState {
     bool suspended;
+    bool suspended_resume_pollers;
     bool udmq_active;
     uint16_t active_udmq_id;
     uint16_t next_cdq_id;
@@ -103,6 +113,8 @@ typedef struct FemuNvmeMigState {
 } FemuNvmeMigState;
 
 uint16_t femu_nvme_cmd_cdq(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe);
+uint16_t femu_nvme_cmd_track_send(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe);
+uint16_t femu_nvme_cmd_track_recv(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe);
 uint16_t femu_nvme_cmd_mig_send(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe);
 uint16_t femu_nvme_cmd_mig_recv(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe);
 void femu_nvme_mig_record_write(FemuCtrl *n, uint32_t nsid, uint64_t slba,

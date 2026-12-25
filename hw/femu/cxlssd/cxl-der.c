@@ -45,6 +45,8 @@
 #include "spte.h"
 #ifdef CONFIG_LINUX
 #include <linux/userfaultfd.h>
+#include <poll.h>
+#include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
@@ -61,6 +63,73 @@ void femu_cxl_der_fallback(FemuCxlDer *der, const char *reason)
     }
 }
 
+#if defined(CONFIG_LINUX) && defined(__NR_userfaultfd) && defined(UFFDIO_COPY)
+static void *femu_cxl_uffd_worker(void *opaque)
+{
+    FemuCxlDer *der = opaque;
+    struct pollfd pfds[2] = {
+        { .fd = der->uffd_fd, .events = POLLIN },
+        { .fd = der->uffd_stop_fd, .events = POLLIN },
+    };
+
+    while (!qatomic_read(&der->uffd_stopping)) {
+        int rc = poll(pfds, 2, -1);
+
+        if (rc < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        if (pfds[1].revents & POLLIN) {
+            break;
+        }
+        if (!(pfds[0].revents & POLLIN)) {
+            continue;
+        }
+        for (;;) {
+            struct uffd_msg msg;
+            ssize_t n = read(der->uffd_fd, &msg, sizeof(msg));
+
+            if (n <= 0) {
+                break;
+            }
+            if (msg.event != UFFD_EVENT_PAGEFAULT) {
+                continue;
+            }
+            uint64_t fault_addr = msg.arg.pagefault.address & ~4095ULL;
+            uintptr_t base = (uintptr_t)der->uffd_region;
+
+            if (fault_addr >= base && fault_addr < base + der->uffd_size) {
+                uint32_t slot = (uint32_t)((fault_addr - base) >> 12);
+                uint64_t lpn = qatomic_read(&der->uffd_slot_lpn[slot]);
+                uint8_t *back = der->dev->media.backend.logical_space;
+                uint64_t bsz = (uint64_t)der->dev->media.backend.size;
+                uint8_t zero_pg[4096];
+                const void *src = zero_pg;
+                struct uffdio_copy cp;
+
+                if (back && (lpn + 1ULL) * 4096ULL <= bsz) {
+                    src = back + lpn * 4096ULL;
+                } else {
+                    memset(zero_pg, 0, sizeof(zero_pg));
+                }
+                cp.dst = fault_addr;
+                cp.src = (uintptr_t)src;
+                cp.len = 4096;
+                cp.mode = 0;
+                cp.copy = 0;
+                qatomic_inc(&der->uffd_faults);
+                if (ioctl(der->uffd_fd, UFFDIO_COPY, &cp) == 0) {
+                    qatomic_inc(&der->uffd_copies);
+                }
+            }
+        }
+    }
+    return NULL;
+}
+#endif
+
 void femu_cxl_der_init(FemuCxlDer *der, FemuCxlSsd *dev, const char *mode,
                        FemuCxlCache *cache)
 {
@@ -72,6 +141,7 @@ void femu_cxl_der_init(FemuCxlDer *der, FemuCxlSsd *dev, const char *mode,
     der->windows = g_ptr_array_new();
     g_queue_init(&der->installed);
     der->uffd_fd = -1;
+    der->uffd_stop_fd = -1;
     der->cylon = mode && !strcmp(mode, "cylon");
     der->uffd = mode && !strcmp(mode, "uffd");
     if (der->cylon) {
@@ -82,7 +152,7 @@ void femu_cxl_der_init(FemuCxlDer *der, FemuCxlSsd *dev, const char *mode,
         }
     } else if (der->uffd) {
         der->probes++;
-#if defined(CONFIG_LINUX) && defined(__NR_userfaultfd)
+#if defined(CONFIG_LINUX) && defined(__NR_userfaultfd) && defined(UFFDIO_COPY)
         int fd = (int)syscall(__NR_userfaultfd, O_CLOEXEC | O_NONBLOCK);
 #ifdef UFFD_USER_MODE_ONLY
         if (fd < 0 && errno == EPERM) {
@@ -94,10 +164,14 @@ void femu_cxl_der_init(FemuCxlDer *der, FemuCxlSsd *dev, const char *mode,
             struct uffdio_api api = { .api = UFFD_API, .features = 0 };
 
             if (ioctl(fd, UFFDIO_API, &api) == 0) {
-                size_t reg_sz = 16 * 4096;
-                void *reg = mmap(NULL, reg_sz, PROT_READ | PROT_WRITE,
-                                 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                uint32_t npgs = MAX(dev->media.cache_pages, 64U);
+                size_t reg_sz;
+                void *reg;
 
+                npgs = MIN(npgs, 16384U); /* up to 64 MiB uffd cache window */
+                reg_sz = (size_t)npgs * 4096U;
+                reg = mmap(NULL, reg_sz, PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
                 if (reg != MAP_FAILED) {
                     struct uffdio_register ureg = {
                         .range = {
@@ -106,13 +180,27 @@ void femu_cxl_der_init(FemuCxlDer *der, FemuCxlSsd *dev, const char *mode,
                         },
                         .mode = UFFDIO_REGISTER_MODE_MISSING,
                     };
+                    int efd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
 
-                    if (ioctl(fd, UFFDIO_REGISTER, &ureg) == 0) {
+                    if (efd >= 0 && ioctl(fd, UFFDIO_REGISTER, &ureg) == 0) {
                         der->uffd_fd = fd;
+                        der->uffd_stop_fd = efd;
                         der->uffd_region = reg;
                         der->uffd_size = reg_sz;
+                        der->uffd_pages = npgs;
+                        der->uffd_slot_lpn = g_new0(uint64_t, npgs);
+                        der->uffd_stopping = false;
+                        der->uffd_thread = g_new0(QemuThread, 1);
+                        qemu_thread_create((QemuThread *)der->uffd_thread,
+                                           "femu-cxl-uffd",
+                                           femu_cxl_uffd_worker, der,
+                                           QEMU_THREAD_JOINABLE);
+                        der->uffd_thread_started = true;
                         der->available = true;
                         return;
+                    }
+                    if (efd >= 0) {
+                        close(efd);
                     }
                     munmap(reg, reg_sz);
                 }
@@ -342,26 +430,20 @@ bool femu_cxl_der_map(FemuCxlDer *der, uint64_t hpa, uint64_t dpa,
         *key = lpn;
         g_hash_table_insert(der->maps, key, key);
         der->mapped++;
-        der->uffd_faults++;
 #if defined(CONFIG_LINUX) && defined(UFFDIO_COPY)
-        if (der->uffd_fd >= 0 && der->uffd_region &&
-            der->dev->media.backend.logical_space &&
-            (lpn + 1) * 4096ULL <= (uint64_t)der->dev->media.backend.size) {
-            uint8_t *slot = (uint8_t *)der->uffd_region +
-                            ((lpn & 15ULL) * 4096ULL);
-            struct uffdio_copy cp = {
-                .dst = (uintptr_t)slot,
-                .src = (uintptr_t)((uint8_t *)
-                                   der->dev->media.backend.logical_space +
-                                   lpn * 4096ULL),
-                .len = 4096,
-                .mode = 0,
-            };
+        if (der->uffd_region && der->uffd_pages && der->uffd_slot_lpn) {
+            uint32_t slot_idx = (uint32_t)(lpn % der->uffd_pages);
+            volatile uint8_t *slot = (volatile uint8_t *)der->uffd_region +
+                                     ((size_t)slot_idx << 12);
 
-            (void)madvise(slot, 4096, MADV_DONTNEED);
-            if (ioctl(der->uffd_fd, UFFDIO_COPY, &cp) == 0) {
-                der->uffd_copies++;
-            }
+            /*
+             * Publish LPN for the dedicated userfaultfd handler thread and
+             * read the unmapped slot to trigger a real kernel UFFD missing
+             * page fault serviced via UFFDIO_COPY.
+             */
+            qatomic_set(&der->uffd_slot_lpn[slot_idx], lpn);
+            (void)madvise((void *)slot, 4096, MADV_DONTNEED);
+            (void)*slot;
         }
 #endif
         return true;
@@ -602,9 +684,9 @@ void femu_cxl_der_remove(FemuCxlDer *der, uint64_t lpn)
         der->revocations++;
         der->uffd_evicts++;
 #ifdef CONFIG_LINUX
-        if (der->uffd_region) {
+        if (der->uffd_region && der->uffd_pages) {
             uint8_t *slot = (uint8_t *)der->uffd_region +
-                            ((lpn & 15ULL) * 4096ULL);
+                            ((size_t)(lpn % der->uffd_pages) << 12);
 
             (void)madvise(slot, 4096, MADV_DONTNEED);
         }
@@ -708,6 +790,17 @@ void femu_cxl_der_destroy(FemuCxlDer *der)
     femu_cxl_der_clear(der);
     femu_cylon_destroy(der);
 #if defined(CONFIG_LINUX) && defined(UFFDIO_UNREGISTER)
+    if (der->uffd_thread_started) {
+        uint64_t one = 1;
+
+        qatomic_set(&der->uffd_stopping, true);
+        if (der->uffd_stop_fd >= 0) {
+            (void)!write(der->uffd_stop_fd, &one, sizeof(one));
+        }
+        qemu_thread_join((QemuThread *)der->uffd_thread);
+        g_clear_pointer(&der->uffd_thread, g_free);
+        der->uffd_thread_started = false;
+    }
     if (der->uffd_fd >= 0 && der->uffd_region && der->uffd_size) {
         struct uffdio_range ur = {
             .start = (uintptr_t)der->uffd_region,
@@ -720,6 +813,12 @@ void femu_cxl_der_destroy(FemuCxlDer *der)
         munmap(der->uffd_region, der->uffd_size);
         der->uffd_region = NULL;
         der->uffd_size = 0;
+    }
+    g_clear_pointer(&der->uffd_slot_lpn, g_free);
+    der->uffd_pages = 0;
+    if (der->uffd_stop_fd >= 0) {
+        close(der->uffd_stop_fd);
+        der->uffd_stop_fd = -1;
     }
     if (der->uffd_fd >= 0) {
         close(der->uffd_fd);

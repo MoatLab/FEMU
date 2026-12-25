@@ -1882,6 +1882,9 @@ static void nvme_init_ctrl(FemuCtrl *n)
         id->ctratt |= cpu_to_le32(NVME_CTRATT_PMS);
         id->ipmsr = cpu_to_le16(5 << 8 | 100);
     }
+    if (n->nvme_live_mig) {
+        id->ctratt |= cpu_to_le32(NVME_CTRATT_LIVE_MIG);
+    }
 
     /* an extended self-test takes a minute at most; both complete at once */
     id->edstt        = cpu_to_le16(1);

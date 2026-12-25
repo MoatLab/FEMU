@@ -503,6 +503,15 @@ own description allows. A message keeps its format directives (`%s`,
 - meta/extended need a matching metadata capability (mc)
 - vwc, intc, cqr and extended are single bits
 
+## `fabric-host-id`
+
+- fabric-host-id must be 0 to %u
+
+## `fabric-socket`
+
+- fabric-socket is unsupported on Windows
+- fabric-socket path is too long
+
 ## `fabric_cmd_framing`
 
 - fabric_cmd_framing needs pcie_bandwidth_mbps or pcie_prop_delay_ns

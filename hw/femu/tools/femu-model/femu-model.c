@@ -909,6 +909,11 @@ int main(int argc, char **argv)
             break;
         case OPT_BLOCK_SIZE:
             bcfg.lba_bytes = (uint32_t)g_ascii_strtoull(optarg, NULL, 0);
+            if (!bcfg.lba_bytes || (bcfg.lba_bytes & (bcfg.lba_bytes - 1U))) {
+                fprintf(stderr, "femu-model: --block-size must be a power of "
+                        "two >= 512\n");
+                return 2;
+            }
             zcfg.lba_bytes = bcfg.lba_bytes;
             break;
         case OPT_DEPTH:

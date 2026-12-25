@@ -462,6 +462,7 @@ DEVICES = [
                     "hbf", "hbf-stacks", "hbf-dies-per-stack",
                     "hbf-planes-per-die", "hbf-read-gbps", "hbf-write-gbps",
                     "hbf-tile-bytes", "hbf-pe-limit", "hbf-hbm-cache-mb",
+                    "fabric-socket", "fabric-host-id",
                 ],
             },
             {

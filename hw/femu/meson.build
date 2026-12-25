@@ -39,6 +39,12 @@ system_ss.add(when: 'CONFIG_FEMU_PCI',
                              'backend/dram.c'),
               if_false: files('femu-query-stub.c'))
 system_ss.add(when: 'CONFIG_FEMU_PCI', if_true: [files('nvme-fw.c'), zlib])
+femu_lz4 = dependency('liblz4', required: false)
+if femu_lz4.found()
+  system_ss.add(when: 'CONFIG_FEMU_PCI',
+                if_true: [declare_dependency(compile_args: ['-DHAVE_FEMU_LZ4'],
+                                             dependencies: [femu_lz4])])
+endif
 # The CSD shared library loader uses GModule even without QEMU plugins
 # or modules. In those builds GLib does not bring in GModule for us.
 if config_all_devices.has_key('CONFIG_FEMU_PCI') and not gmodule.found()

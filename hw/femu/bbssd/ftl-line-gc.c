@@ -2047,6 +2047,17 @@ static bool gc_write_page(struct ssd *ssd, struct ppa *old_ppa,
         return false;
     }
     gc_move_to(ssd, old_ppa, &new_ppa, stream_wp, tag, false, ready);
+    if (unlikely(ssd->inline_compress_mode && ssd->comp_ext)) {
+        if (ssd->comp_last_ppa.ppa == old_ppa->ppa) {
+            ssd->comp_last_ppa = new_ppa;
+        }
+        for (uint64_t clpn = 0; clpn < (uint64_t)ssd->sp.tt_pgs; clpn++) {
+            if (ssd->comp_ext[clpn].packed &&
+                ssd->comp_ext[clpn].ppa.ppa == old_ppa->ppa) {
+                ssd->comp_ext[clpn].ppa = new_ppa;
+            }
+        }
+    }
     return true;
 }
 

@@ -27,8 +27,14 @@ typedef struct FemuCxlDer {
     /* der=uffd: stock-kernel Linux userfaultfd missing-page handler. */
     bool uffd;
     int uffd_fd;
+    int uffd_stop_fd;
     void *uffd_region;
     size_t uffd_size;
+    uint32_t uffd_pages;
+    uint64_t *uffd_slot_lpn;
+    void *uffd_thread; /* QemuThread*, opaque for standalone unit tests */
+    bool uffd_thread_started;
+    bool uffd_stopping;
     uint64_t uffd_faults;
     uint64_t uffd_copies;
     uint64_t uffd_evicts;

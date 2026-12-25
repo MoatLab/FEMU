@@ -2168,7 +2168,12 @@ static void cxl_realize(PCIDevice *dev, Error **errp)
                    "der=off and cca=off");
         return;
     }
+    if (s->fabric_socket && *s->fabric_socket &&
+        !femu_cxl_fabric_connect(s, errp)) {
+        return;
+    }
     if (s->cca_enabled && !femu_cxl_cca_alloc(s, OBJECT(dev), errp)) {
+        femu_cxl_fabric_disconnect(s);
         return;
     }
     /* before the parent: a refused FTL leaves only the CCA region to undo */
@@ -2336,6 +2341,7 @@ static void cxl_realize(PCIDevice *dev, Error **errp)
 /* Free the media once no operation holds the guard. */
 static void cxl_media_release(FemuCxlMedia *s)
 {
+    femu_cxl_fabric_disconnect(s);
     femu_cxl_der_destroy(&s->direct);
     femu_cxl_stop(s);
     if (s->live_migration) {
@@ -3178,6 +3184,8 @@ static const Property cxl_props[] = {
     DEFINE_PROP_UINT32("hbf-pe-limit", FemuCxlSsd, media.hbf_pe_limit, 1000),
     DEFINE_PROP_UINT32("hbf-hbm-cache-mb", FemuCxlSsd,
                        media.hbf_hbm_cache_mb, 0),
+    DEFINE_PROP_STRING("fabric-socket", FemuCxlSsd, media.fabric_socket),
+    DEFINE_PROP_UINT32("fabric-host-id", FemuCxlSsd, media.fabric_host_id, 0),
     DEFINE_PROP_BOOL("adaptive-prefetch", FemuCxlSsd,
                      media.adaptive_prefetch, false),
     DEFINE_PROP_UINT32("cold-hit-ns", FemuCxlSsd, media.cold_hit_ns, 0),

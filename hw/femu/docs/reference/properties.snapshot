@@ -2793,6 +2793,16 @@
     "kind": "static",
     "type": "uint64"
    },
+   "fabric-host-id": {
+    "default": 0,
+    "kind": "static",
+    "type": "uint32"
+   },
+   "fabric-socket": {
+    "default": null,
+    "kind": "static",
+    "type": "str"
+   },
    "fast-load": {
     "default": null,
     "kind": "runtime",

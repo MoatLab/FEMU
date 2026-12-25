@@ -3674,6 +3674,16 @@ static uint16_t nvme_admin_cmd(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe)
         return NVME_INVALID_OPCODE | NVME_DNR;
     case NVME_ADM_CMD_VIRT_MGMT:
         return femu_sriov_virt_mgmt(n, cmd, cqe);
+    case NVME_ADM_CMD_TRACK_SEND:
+        if (n->nvme_live_mig) {
+            return femu_nvme_cmd_track_send(n, cmd, cqe);
+        }
+        break;
+    case NVME_ADM_CMD_TRACK_RECV:
+        if (n->nvme_live_mig) {
+            return femu_nvme_cmd_track_recv(n, cmd, cqe);
+        }
+        break;
     case NVME_ADM_CMD_CDQ:
         if (n->nvme_live_mig) {
             return femu_nvme_cmd_cdq(n, cmd, cqe);

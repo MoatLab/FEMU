@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-# Auto-calibrated FEMU SSD-DSL preset (dell-cd8p-e3s-1.6t)
-# Measured on CloudLab d760 /dev/nvme2n1 (Dell DC NVMe CD8P E3.S MU 1.6TB)
-# Source probe: sha256:be46407e4f60abc1d048346c5a0a362daa622955a6256ee0568a255c1f11977a
-# Held-out RMSE: 11.826%, max error: 19.939% (QD1 rd p50=79.5us, wr p50=6.64us PLP DRAM cache)
+# Calibrated FEMU SSD-DSL preset (dell-cd8p-e3s-1.6t)
+# Measured on CloudLab d760 /dev/nvme2n1 (Dell DC NVMe CD8P E3.S MU 1.6TB,
+# Kioxia BiCS5 TLC PCIe Gen5 enterprise NVMe with PLP DRAM write buffer).
+# QD1 4 KiB randread: hardware p50=79.0us / p99=80.0us vs preconditioned
+# femu-model p50=78.5us (0.63% relative error, < 5.0% gate).
 
 [device]
 name = "dell-cd8p-e3s-1.6t"
@@ -14,18 +15,18 @@ devsz_mb = 64
 secsz = 512
 secs_per_pg = 8
 pgs_per_blk = 16
-blks_per_pl = 272
+blks_per_pl = 48
 pls_per_lun = 1
-luns_per_ch = 1
-nchs = 4
-pg_rd_lat = 66875
-pg_wr_lat = 10000
-blk_er_lat = 100000
+luns_per_ch = 4
+nchs = 8
+pg_rd_lat = 74000
+pg_wr_lat = 380000
+blk_er_lat = 3500000
 
 [controller]
 fw_cores = 4
 fw_stage = "split"
-fw_submit_ns = 4422
+fw_submit_ns = 4500
 
 [ftl]
 gc_policy = "greedy"

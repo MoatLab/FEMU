@@ -1122,7 +1122,14 @@ struct ssd {
     bool     inline_dedup;
     uint32_t comp_accum_bytes;
     struct ppa comp_last_ppa;
-    uint8_t *comp_packed;           /* per-LPN flag: packed into shared page */
+    uint64_t comp_pending_lpns[64];
+    uint32_t comp_pending_cnt;
+    struct {
+        struct ppa ppa;
+        uint16_t   offset;
+        uint16_t   comp_len;
+        bool       packed;
+    } *comp_ext;                    /* per-LPN compressed extent metadata */
     uint64_t comp_host_pages;
     uint64_t comp_phys_pages;
     uint64_t comp_pages_saved;
@@ -1134,6 +1141,7 @@ struct ssd {
     } *dedup_tbl;
     uint32_t dedup_mask;
     uint64_t *dedup_owner;          /* 1-indexed owner_lpn; 0 = unique */
+    uint16_t *dedup_refcnt;         /* per-owner alias reference count */
     uint64_t dedup_hits;
     uint64_t dedup_pages_saved;
     uint64_t parity_pages;          /* die parity programs (die_parity) */

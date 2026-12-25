@@ -35,6 +35,7 @@ TIER1_GLOBS = (
     "hw/femu/inc/femu-dram.h",
     "hw/femu/inc/femu-plugin.h",
     "hw/femu/inc/femu-ppa.h",
+    "hw/femu/inc/femu-cxl-fabric.h",
     "hw/femu/inc/nvme-spec.h",
     "hw/femu/bbssd/*-math.h",
     "hw/femu/bbssd/ftl-index.h",

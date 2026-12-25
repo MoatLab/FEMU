@@ -789,7 +789,9 @@ bool ssd_init(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
     }
     if (ssd->inline_compress_mode && (!ns || !NS_KVSSD(ns)) &&
         ssd->sp.tt_pgs > 0) {
-        ssd->comp_packed = g_malloc0((size_t)ssd->sp.tt_pgs);
+        ssd->comp_ext = ssd_alloc(ssd, FEMU_MEM_MAPPING, ssd->sp.tt_pgs,
+                                  sizeof(*ssd->comp_ext),
+                                  "inline compression extents");
     }
     if (ssd->inline_dedup && (!ns || !NS_KVSSD(ns)) && ssd->sp.tt_pgs > 0) {
         uint64_t cap = 1024;
@@ -801,10 +803,16 @@ bool ssd_init(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
         while (cap < want) {
             cap <<= 1;
         }
-        ssd->dedup_tbl = g_malloc0((size_t)cap * sizeof(*ssd->dedup_tbl));
+        ssd->dedup_tbl = ssd_alloc(ssd, FEMU_MEM_MAPPING, cap,
+                                   sizeof(*ssd->dedup_tbl),
+                                   "inline dedup table");
         ssd->dedup_mask = (uint32_t)(cap - 1);
-        ssd->dedup_owner = g_malloc0((size_t)ssd->sp.tt_pgs *
-                                     sizeof(*ssd->dedup_owner));
+        ssd->dedup_owner = ssd_alloc(ssd, FEMU_MEM_MAPPING, ssd->sp.tt_pgs,
+                                     sizeof(*ssd->dedup_owner),
+                                     "inline dedup owners");
+        ssd->dedup_refcnt = ssd_alloc(ssd, FEMU_MEM_MAPPING, ssd->sp.tt_pgs,
+                                      sizeof(*ssd->dedup_refcnt),
+                                      "inline dedup refcounts");
     }
 
     if (!ssd_init_lines(ssd)) {
@@ -2280,9 +2288,21 @@ void ssd_free(struct ssd *ssd)
     }
 
     g_clear_pointer(&ssd->vth_blk_step, g_free);
-    g_clear_pointer(&ssd->comp_packed, g_free);
-    g_clear_pointer(&ssd->dedup_tbl, g_free);
-    g_clear_pointer(&ssd->dedup_owner, g_free);
+    ssd_release(ssd, FEMU_MEM_MAPPING, ssd->comp_ext, spp->tt_pgs,
+                sizeof(*ssd->comp_ext));
+    ssd->comp_ext = NULL;
+    if (ssd->dedup_tbl) {
+        ssd_release(ssd, FEMU_MEM_MAPPING, ssd->dedup_tbl,
+                    (uint64_t)ssd->dedup_mask + 1ULL,
+                    sizeof(*ssd->dedup_tbl));
+        ssd->dedup_tbl = NULL;
+    }
+    ssd_release(ssd, FEMU_MEM_MAPPING, ssd->dedup_owner, spp->tt_pgs,
+                sizeof(*ssd->dedup_owner));
+    ssd->dedup_owner = NULL;
+    ssd_release(ssd, FEMU_MEM_MAPPING, ssd->dedup_refcnt, spp->tt_pgs,
+                sizeof(*ssd->dedup_refcnt));
+    ssd->dedup_refcnt = NULL;
     ssd->dedup_mask = 0;
     rcache_destroy(ssd);
     ssd_oneshot_free(ssd);

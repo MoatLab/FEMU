@@ -212,14 +212,32 @@ uint64_t ssd_rber_read(struct ssd *ssd, struct ppa *ppa, const NandLoc *loc,
          * rule that charges time only.
          */
         if (soft_ok) {
-            if (!soft_cws) {
-                double last = att * spp->rr_gain;
+            double last = att * spp->rr_gain;
+            double eff_lam = lam * (f + (1 - f) * last);
+            bool cw_ok = false;
 
-                soft = rber_cdf(spp->ecc_soft_bits, lam * (f + (1 - f) * last),
-                                rber_logj);
+            if (spp->ldpc_soft_steps > 0) {
+                /* Progressive soft sensing: each extra read step raises bits. */
+                for (uint32_t st = 1; st <= spp->ldpc_soft_steps; st++) {
+                    uint32_t sbits = spp->ecc_hard_bits +
+                        ((spp->ecc_soft_bits > spp->ecc_hard_bits ?
+                          spp->ecc_soft_bits - spp->ecc_hard_bits : 0) * st) /
+                        spp->ldpc_soft_steps;
+                    double sp = rber_cdf(sbits, eff_lam, rber_logj);
+
+                    if (rber_pass(rber_draw(ssd), sp)) {
+                        cw_ok = true;
+                        break;
+                    }
+                }
+            } else {
+                if (!soft_cws) {
+                    soft = rber_cdf(spp->ecc_soft_bits, eff_lam, rber_logj);
+                }
+                cw_ok = rber_pass(rber_draw(ssd), soft);
             }
             soft_cws++;
-            if (!rber_pass(rber_draw(ssd), soft)) {
+            if (!cw_ok) {
                 limit = true;
                 ssd->rber_failed |= !ssd->sp.rber_timing_only;
             }

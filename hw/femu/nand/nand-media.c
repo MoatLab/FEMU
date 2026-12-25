@@ -1786,6 +1786,12 @@ static bool prio_read_start(NandMedia *m, const NandLoc *loc, uint64_t t,
  * The state is read and written without a lock, so the caller must serialize
  * the operations on a position -- bbssd and ZNS run them on one FTL thread.
  */
+void nand_media_set_preempt_cb(NandMedia *m, NandPreemptCb cb, void *opaque)
+{
+    m->preempt_cb = cb;
+    m->preempt_opaque = opaque;
+}
+
 static bool suspend_read_start(NandMedia *m, const NandLoc *loc, uint64_t t,
                                uint64_t busy_until, uint64_t alat,
                                uint64_t *start, uint64_t *shift)
@@ -1822,6 +1828,18 @@ static bool suspend_read_start(NandMedia *m, const NandLoc *loc, uint64_t t,
             m->susp_rej_policy++;
             return false;
         }
+        if (m->preempt_cb) {
+            uint8_t cur_op = st->pe_is_erase ? NAND_MEDIA_ERASE
+                                             : NAND_MEDIA_PROGRAM;
+            int dec = m->preempt_cb(m->preempt_opaque, loc->ch, loc->lun,
+                                    cur_op, NAND_MEDIA_READ, st->nsusp,
+                                    st->pe_end > t ? st->pe_end - t : 0, t);
+
+            if (dec == 0) {
+                m->susp_rej_policy++;
+                return false;
+            }
+        }
         if (m->cfg.suspend_max_shift_ns &&
             st->shift_acc_ns + alat > m->cfg.suspend_max_shift_ns) {
             m->susp_rej_shift++;
@@ -1853,6 +1871,17 @@ static bool suspend_read_start(NandMedia *m, const NandLoc *loc, uint64_t t,
         if (!preempt_allow_suspend(m, loc, act_orig, act_prio)) {
             m->susp_rej_policy++;
             return false;
+        }
+        if (m->preempt_cb) {
+            uint8_t cur_op = act_erase ? NAND_MEDIA_ERASE : NAND_MEDIA_PROGRAM;
+            int dec = m->preempt_cb(m->preempt_opaque, loc->ch, loc->lun,
+                                    cur_op, NAND_MEDIA_READ, st->nsusp,
+                                    active_end > t ? active_end - t : 0, t);
+
+            if (dec == 0) {
+                m->susp_rej_policy++;
+                return false;
+            }
         }
         /* Joining an existing read window pays no new entry cost. */
         if (active_end - t <= m->cfg.suspend_floor_ns) {

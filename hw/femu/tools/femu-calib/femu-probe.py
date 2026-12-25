@@ -140,6 +140,25 @@ def probe_analytical_target(params: Dict[str, float]) -> Dict[str, Any]:
     return doc
 
 
+def _is_mounted_block_device(path: str) -> bool:
+    """Refuse destructive probing on any mounted block device or partition."""
+    real = os.path.realpath(path)
+    base = os.path.basename(real)
+    try:
+        with open("/proc/mounts", "r", encoding="utf-8") as fp:
+            for line in fp:
+                dev = line.split()[0] if line.strip() else ""
+                if not dev.startswith("/dev/"):
+                    continue
+                dreal = os.path.realpath(dev)
+                dbase = os.path.basename(dreal)
+                if dreal == real or dbase.startswith(base):
+                    return True
+    except OSError:
+        pass
+    return False
+
+
 def probe_model_binary(
     model_bin: str,
     nchs: int,
@@ -151,33 +170,51 @@ def probe_model_binary(
     fw_submit_ns: int,
     ops: int = 2000,
 ) -> Dict[str, Any]:
-    """Run femu-model binary directly to gather real libfemu-core curves."""
-    def run_case(read_pct: int, depth: int) -> Dict[str, Any]:
-        cmd = [
-            model_bin,
-            "--mode", "bbssd",
-            "--size-mb", "64",
-            "--nchs", str(nchs),
-            "--luns-per-ch", str(luns_per_ch),
-            "--pg-rd-lat", str(pg_rd_lat),
-            "--pg-wr-lat", str(pg_wr_lat),
-            "--blk-er-lat", str(blk_er_lat),
-            "--buffer-size", str(buffer_size),
-            "--fw-cores", "4",
-            "--fw-submit-ns", str(fw_submit_ns),
+    """Run preconditioned femu-model binary to gather real libfemu-core curves."""
+    with tempfile.NamedTemporaryFile(suffix=".ckpt", delete=False) as tf:
+        ckpt_path = tf.name
+
+    base_args = [
+        model_bin,
+        "--mode", "bbssd",
+        "--size-mb", "64",
+        "--nchs", str(nchs),
+        "--luns-per-ch", str(luns_per_ch),
+        "--pg-rd-lat", str(pg_rd_lat),
+        "--pg-wr-lat", str(pg_wr_lat),
+        "--blk-er-lat", str(blk_er_lat),
+        "--buffer-size", str(buffer_size),
+        "--fw-cores", "4",
+        "--fw-submit-ns", str(fw_submit_ns),
+        "--seed", "42",
+    ]
+
+    def run_case(read_pct: int, depth: int, from_ckpt: bool) -> Dict[str, Any]:
+        cmd = list(base_args) + [
             "--bench-ops", str(ops),
             "--mix-read-pct", str(read_pct),
             "--depth", str(depth),
-            "--seed", "42",
             "--latency-pct",
         ]
+        if from_ckpt:
+            cmd += ["--from-checkpoint", ckpt_path]
         out = subprocess.check_output(cmd, text=True, timeout=60)
         return json.loads(out)
 
-    r1 = run_case(100, 1)
-    r16 = run_case(100, 16)
-    w1 = run_case(0, 1)
-    mix = run_case(70, 8)
+    try:
+        # Precondition the 64 MiB logical space first so reads hit real NAND.
+        precon_cmd = list(base_args) + [
+            "--age-gb", "0.065",
+            "--save-checkpoint", ckpt_path,
+        ]
+        subprocess.check_output(precon_cmd, text=True, timeout=60)
+        r1 = run_case(100, 1, True)
+        r16 = run_case(100, 16, True)
+        w1 = run_case(0, 1, True)
+        mix = run_case(70, 8, True)
+    finally:
+        if os.path.exists(ckpt_path):
+            os.unlink(ckpt_path)
 
     qd1_rd_p50 = round(
         float(r1.get("p50_us", r1.get("lat_p50_ns", pg_rd_lat) / 1000.0)), 2
@@ -262,12 +299,22 @@ def _direct_pwrite(fd: int, buf: mmap.mmap, off: int) -> None:
 
 
 def probe_file_or_device(
-    path: str, samples: int = 256, seed: int = 7, max_mb: int = 256
+    path: str, samples: int = 256, seed: int = 7, max_mb: int = 256,
+    allow_destructive_write: bool = False,
 ) -> Dict[str, Any]:
     """Safe stdlib O_DIRECT preadv/pwritev probe for files or block devices."""
     rng = random.Random(seed)
     st = os.stat(path)
     is_blk = stat.S_ISBLK(st.st_mode)
+    if is_blk and _is_mounted_block_device(path):
+        raise RuntimeError(
+            f"Refusing to probe mounted block device {path}"
+        )
+    if is_blk and not allow_destructive_write:
+        raise RuntimeError(
+            f"Refusing destructive write probe on raw block device {path} "
+            f"without --allow-destructive-write"
+        )
     o_direct = getattr(os, "O_DIRECT", 0)
     used_direct = False
 
@@ -490,6 +537,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--samples", type=int, default=256)
     ap.add_argument("--max-mb", type=int, default=256,
                     help="Probe window cap in MiB for large block devices")
+    ap.add_argument("--allow-destructive-write", action="store_true",
+                    help="Explicitly allow O_DIRECT writes to an unmounted "
+                         "raw block device")
     ap.add_argument("-o", "--output", help="Write JSON output to file")
     args = ap.parse_args(argv)
 
@@ -504,7 +554,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
     elif args.target_file:
         doc = probe_file_or_device(
-            args.target_file, samples=args.samples, max_mb=args.max_mb
+            args.target_file, samples=args.samples, max_mb=args.max_mb,
+            allow_destructive_write=args.allow_destructive_write,
         )
     else:
         doc = probe_analytical_target({

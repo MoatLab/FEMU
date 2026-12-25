@@ -39,15 +39,47 @@ PROBE_MOD = _load_probe_module()
 CALIB_SCHEMA = "femu.calibration.v1"
 
 
+def _enforce_physical_order(cand: Dict[str, float]) -> Dict[str, float]:
+    """Enforce NAND physics: pg_rd_lat < pg_wr_lat < blk_er_lat."""
+    c = dict(cand)
+    if c["pg_wr_lat_ns"] <= c["pg_rd_lat_ns"] * 1.25:
+        c["pg_wr_lat_ns"] = c["pg_rd_lat_ns"] * 1.5
+    if c["blk_er_lat_ns"] <= c["pg_wr_lat_ns"] * 2.0:
+        c["blk_er_lat_ns"] = c["pg_wr_lat_ns"] * 4.0
+    return c
+
+
 def evaluate_candidate(
     cand: Dict[str, float],
     target: Dict[str, Any],
+    model_bin: Optional[str] = None,
+    split: str = "all",
 ) -> Tuple[float, Dict[str, float]]:
-    """Compute held-out relative error (%) across all probe metrics."""
-    pred = PROBE_MOD.probe_analytical_target(cand)["curves"]
+    """Compute relative error (%) against target curves.
+
+    When ``model_bin`` is provided, executes preconditioned ``femu-model``;
+    otherwise uses FEMU's analytical response for fast warm-start search.
+    ``split`` may be ``train`` (QD=1 read/write + QD=16 read), ``held_out``
+    (70/30 mixed R/W + high-QD tail), or ``all``.
+    """
+    c = _enforce_physical_order(cand)
+    if model_bin and os.path.isfile(model_bin):
+        pred = PROBE_MOD.probe_model_binary(
+            model_bin,
+            int(round(c["nchs"])),
+            int(round(c["luns_per_ch"])),
+            int(round(c["pg_rd_lat_ns"])),
+            int(round(c["pg_wr_lat_ns"])),
+            int(round(c["blk_er_lat_ns"])),
+            int(round(c["buffer_size"])),
+            int(round(c["fw_submit_ns"])),
+            ops=800,
+        )["curves"]
+    else:
+        pred = PROBE_MOD.probe_analytical_target(c)["curves"]
     tc = target["curves"]
 
-    checks = [
+    train_checks = [
         ("qd1_rd_p50", pred["qd1_randread_4k"]["p50_us"],
          tc["qd1_randread_4k"]["p50_us"]),
         ("qd1_rd_p99", pred["qd1_randread_4k"]["p99_us"],
@@ -56,6 +88,8 @@ def evaluate_candidate(
          tc["qd1_randwrite_4k"]["p50_us"]),
         ("qd1_wr_p99", pred["qd1_randwrite_4k"]["p99_us"],
          tc["qd1_randwrite_4k"]["p99_us"]),
+    ]
+    held_checks = [
         ("mix_p50", pred["mix_70_30_rw"]["p50_us"],
          tc["mix_70_30_rw"]["p50_us"]),
         ("mix_p99", pred["mix_70_30_rw"]["p99_us"],
@@ -68,8 +102,15 @@ def evaluate_candidate(
     if t_sweep and p_sweep:
         t_hi = t_sweep[-1]
         p_match = min(p_sweep, key=lambda x: abs(x["qd"] - t_hi["qd"]))
-        checks.append(("qd_hi_p50", p_match["p50_us"], t_hi["p50_us"]))
-        checks.append(("qd_hi_p99", p_match["p99_us"], t_hi["p99_us"]))
+        held_checks.append(("qd_hi_p50", p_match["p50_us"], t_hi["p50_us"]))
+        held_checks.append(("qd_hi_p99", p_match["p99_us"], t_hi["p99_us"]))
+
+    if split == "train":
+        checks = train_checks
+    elif split == "held_out":
+        checks = held_checks
+    else:
+        checks = train_checks + held_checks
 
     errors: Dict[str, float] = {}
     sq_sum = 0.0
@@ -125,12 +166,13 @@ def fit_parameters(
         "luns_per_ch": 2.0,
     }
 
-    best_rmse, best_errs = evaluate_candidate(cand, target)
+    # Fit strictly on training curves, then evaluate held-out curves.
+    best_rmse, best_errs = evaluate_candidate(cand, target, split="train")
 
     # Also test buffered vs unbuffered discrete hypothesis
     alt = dict(cand)
     alt["buffer_size"] = 0.0 if buffered else max(64.0, knee_mb * 4.0)
-    alt_rmse, alt_errs = evaluate_candidate(alt, target)
+    alt_rmse, alt_errs = evaluate_candidate(alt, target, split="train")
     if alt_rmse < best_rmse:
         cand, best_rmse, best_errs = alt, alt_rmse, alt_errs
 
@@ -152,7 +194,8 @@ def fit_parameters(
                 if nv == cand[k]:
                     continue
                 trial[k] = nv
-                rmse, errs = evaluate_candidate(trial, target)
+                trial = _enforce_physical_order(trial)
+                rmse, errs = evaluate_candidate(trial, target, split="train")
                 if rmse + 1e-6 < best_rmse:
                     cand, best_rmse, best_errs = trial, rmse, errs
                     improved = True
@@ -169,14 +212,15 @@ def fit_parameters(
     # Snap nchs/luns_per_ch to clean powers of two where close
     for k in ("nchs", "luns_per_ch"):
         cur = int(round(cand[k]))
-        best_p2 = min((1, 2, 4, 8, 16), key=lambda p: abs(p - cur))
-        trial = dict(cand)
-        trial[k] = float(best_p2)
-        rmse, errs = evaluate_candidate(trial, target)
+        best_p2 = min((2, 4, 8, 16), key=lambda p: abs(p - cur))
+        trial = _enforce_physical_order(dict(cand, **{k: float(best_p2)}))
+        rmse, errs = evaluate_candidate(trial, target, split="train")
         if rmse <= best_rmse + 0.5:
             cand, best_rmse, best_errs = trial, rmse, errs
 
-    return cand, round(best_rmse, 3), best_errs
+    cand = _enforce_physical_order(cand)
+    full_rmse, full_errs = evaluate_candidate(cand, target, split="all")
+    return cand, round(full_rmse, 3), full_errs
 
 
 def render_toml_preset(
@@ -239,10 +283,22 @@ def calibrate(
     probe_doc: Dict[str, Any],
     preset_name: str = "calibrated-ssd",
     max_error_gate_pct: float = 5.0,
+    model_bin: Optional[str] = None,
 ) -> Tuple[bool, str, Dict[str, Any]]:
     PROBE_MOD.validate_probe_doc(probe_doc)
     cand, rmse, errs = fit_parameters(probe_doc)
-    worst = max(errs.values()) if errs else 0.0
+    if model_bin and os.path.isfile(model_bin):
+        # Validate fitted parameters directly against preconditioned femu-model
+        m_rmse, m_errs = evaluate_candidate(
+            cand, probe_doc, model_bin=model_bin, split="held_out"
+        )
+        errs = dict(errs)
+        for k, v in m_errs.items():
+            errs[f"model_{k}"] = v
+        rmse = round(m_rmse, 3)
+        worst = max(m_errs.values()) if m_errs else 0.0
+    else:
+        worst = max(errs.values()) if errs else 0.0
     passed = worst <= max_error_gate_pct
     toml_text = render_toml_preset(
         preset_name, cand, probe_doc["probe_digest"], rmse, worst
@@ -359,6 +415,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--out-report", help="Write calibration report JSON")
     ap.add_argument("--max-error-pct", type=float, default=5.0,
                     help="Held-out maximum relative error gate in percent")
+    ap.add_argument("--model-bin",
+                    help="Path to femu-model binary for live preconditioned "
+                         "held-out verification")
     args = ap.parse_args(argv)
 
     if args.self_test:
@@ -371,6 +430,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     passed, toml_text, report = calibrate(
         probe_doc, preset_name=args.name,
         max_error_gate_pct=args.max_error_pct,
+        model_bin=args.model_bin,
     )
     if args.out_toml:
         with open(args.out_toml, "w", encoding="utf-8") as fp:

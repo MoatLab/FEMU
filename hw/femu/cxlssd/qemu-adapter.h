@@ -64,6 +64,13 @@ typedef struct FemuCxlReadStream {
     uint32_t depth;
 } FemuCxlReadStream;
 
+typedef struct FemuCxlHbmLine {
+    uint64_t tag;
+    uint64_t lru_seq;
+    bool     valid;
+    bool     dirty;
+} FemuCxlHbmLine;
+
 struct FemuCxlMedia {
     /* The device, for references that bottom halves hold. */
     Object *owner;
@@ -74,7 +81,7 @@ struct FemuCxlMedia {
     uint32_t cache_pages;
     uint32_t dcd_regions;
     FemuCxlDcd dcd;
-    /* High Bandwidth Flash (HBF) 3D-stacked flash tier & HBM cache */
+    /* High Bandwidth Flash (HBF) 3D-stacked flash tier & 4-way LRU HBM cache */
     bool hbf;
     uint32_t hbf_stacks;
     uint32_t hbf_dies_per_stack;
@@ -85,18 +92,35 @@ struct FemuCxlMedia {
     uint32_t hbf_pe_limit;
     uint32_t hbf_hbm_cache_mb;
     uint64_t *hbf_stack_ready;
-    uint64_t *hbf_hbm_tags;
-    uint32_t hbf_hbm_slots;
+    uint64_t *hbf_die_ready;
+    uint64_t *hbf_plane_ready;
+    FemuCxlHbmLine *hbf_hbm_lines;
+    uint32_t hbf_hbm_sets;
+    uint32_t hbf_hbm_ways;
+    uint64_t hbf_hbm_clock;
     uint64_t hbf_read_tiles;
     uint64_t hbf_write_tiles;
     uint64_t hbf_hbm_hits;
     uint64_t hbf_bw_throttles;
     uint64_t hbf_wear_pct;
-    /* CXL 3.x HDM-DB back-invalidation tracking */
+    /* CXL 3.x HDM-DB back-invalidation & femu-cxl-fabricd shared pool */
     bool hdm_db_enabled;
     uint64_t hdm_db_bi_sent;
     uint64_t hdm_db_bi_acked;
     uint64_t hdm_db_conflicts;
+    char *fabric_socket;
+    uint32_t fabric_host_id;
+    bool fabric_connected;
+    int fabric_fd;
+    int fabric_snoop_fd;
+    int fabric_memfd;
+    void *fabric_mem;
+    uint64_t fabric_mem_size;
+    QemuMutex fabric_rpc_lock;
+    bool fabric_rpc_lock_init;
+    QemuThread fabric_snoop_thread;
+    bool fabric_snoop_started;
+    bool fabric_stopping;
     uint32_t cache_ways;
     char *cache_policy;
     uint32_t cold_hit_ns;
@@ -507,6 +531,8 @@ void femu_cxl_free_ftl(FemuCxlMedia *s);
 void femu_cxl_start(FemuCxlMedia *s, void *payload, uint64_t size,
                      FemuCxlPolicy policy);
 void femu_cxl_stop(FemuCxlMedia *s);
+bool femu_cxl_fabric_connect(FemuCxlMedia *s, Error **errp);
+void femu_cxl_fabric_disconnect(FemuCxlMedia *s);
 uint64_t femu_cxl_nvme_ftl(FemuCtrl *n, NvmeNamespace *ns, NvmeRequest *req);
 void femu_cxl_nvme_bh(void *opaque);
 void femu_cxl_nvme_mark(FemuCxlMedia *s, uint64_t dpa, uint64_t len);

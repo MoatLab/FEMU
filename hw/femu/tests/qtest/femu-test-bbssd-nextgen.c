@@ -3918,8 +3918,20 @@ void femu_test_bbssd_compress_impr_rber(void *obj, void *data,
         g_assert_cmphex(FEMU_SC(femu_rw(&c_lz4, NVME_CMD_WRITE, p * 8, wbuf)),
                         ==, NVME_SUCCESS);
     }
+    /* Verify refcounted dedup owner overwrite keeps all aliases intact. */
+    qtest_memset(qts, wbuf, 0xee, 4096);
+    g_assert_cmphex(FEMU_SC(femu_rw(&c_lz4, NVME_CMD_WRITE, 0, wbuf)), ==,
+                    NVME_SUCCESS);
+    qtest_memset(qts, rbuf, 0, 4096);
+    g_assert_cmphex(FEMU_SC(femu_rw(&c_lz4, NVME_CMD_READ, 0, rbuf)), ==,
+                    NVME_SUCCESS);
+    g_assert_cmpuint(qtest_readb(qts, rbuf), ==, 0xee);
     qtest_memset(qts, rbuf, 0, 4096);
     g_assert_cmphex(FEMU_SC(femu_rw(&c_lz4, NVME_CMD_READ, 15 * 8, rbuf)),
+                    ==, NVME_SUCCESS);
+    g_assert_cmpuint(qtest_readb(qts, rbuf), ==, 0x5a);
+    qtest_memset(qts, rbuf, 0, 4096);
+    g_assert_cmphex(FEMU_SC(femu_rw(&c_lz4, NVME_CMD_READ, 1 * 8, rbuf)),
                     ==, NVME_SUCCESS);
     g_assert_cmpuint(qtest_readb(qts, rbuf), ==, 0x5a);
 
@@ -4050,7 +4062,28 @@ void femu_test_nvme_tp4159_cdq_migration(void *obj, void *data,
         g_assert_cmpuint(le64_to_cpu(ents[i].seq), ==, (uint64_t)(i + 1));
     }
 
-    /* Suspend Controller (21h SEL=0) and Get Controller State (22h SEL=0). */
+    /* Exercise Track Send (3Dh: update CDQ head) & Track Receive (3Eh). */
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.opcode = NVME_ADM_CMD_TRACK_SEND;
+    cmd.cdw10 = cpu_to_le32(NVME_TRACK_SEND_HEAD);
+    cmd.cdw11 = cpu_to_le32(cdqid);
+    cmd.cdw12 = cpu_to_le32(2); /* consumer advanced head to 2 */
+    femu_submit(&c, &c.admin, &cmd);
+    g_assert_cmphex(FEMU_SC(femu_complete(&c, &c.admin, &cid, &res)), ==,
+                    NVME_SUCCESS);
+    g_assert_cmpuint(res, ==, 4);
+
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.opcode = NVME_ADM_CMD_TRACK_RECV;
+    cmd.dptr.prp1 = cpu_to_le64(qst_buf);
+    femu_submit(&c, &c.admin, &cmd);
+    g_assert_cmphex(FEMU_SC(femu_complete(&c, &c.admin, &cid, &res)), ==,
+                    NVME_SUCCESS);
+    qtest_memread(qts, qst_buf, &mqs, sizeof(mqs));
+    g_assert_cmpuint(le32_to_cpu(mqs.udmq_head), ==, 2);
+    g_assert_cmpuint(le32_to_cpu(mqs.udmq_tail), ==, 4);
+
+    /* Suspend Controller (41h SEL=0) and Get Controller State (42h SEL=0). */
     memset(&cmd, 0, sizeof(cmd));
     cmd.opcode = NVME_ADM_CMD_MIG_SEND;
     cmd.cdw10 = cpu_to_le32(NVME_MIG_SEND_SUSPEND);

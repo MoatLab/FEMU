@@ -53,6 +53,12 @@ static const FemuPropDesc cxl_descs[] = {
     { "hbf-hbm-cache-mb",
       "With hbf=on: optional stacked HBM front-cache capacity in MiB (0 to "
       "16384, default 0 disabled)" },
+    { "fabric-socket",
+      "Unix socket path of a running femu-cxl-fabricd daemon for multi-VM "
+      "shared memfd backing and real wire HDM-DB BI_SNOOP/BI_ACK coherence" },
+    { "fabric-host-id",
+      "Host identifier (0 to 15) when connected to femu-cxl-fabricd via "
+      "fabric-socket" },
     { "cache-split-page",
       "Adaptive cache: first 4 KiB page of the upper demand range. "
       "Zero selects the midpoint" },

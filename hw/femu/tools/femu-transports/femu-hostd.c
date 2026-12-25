@@ -3,15 +3,15 @@
  * Standalone multi-transport FEMU host daemon linking libfemu-core.a.
  *
  * Transports:
- *  - vfio-user: Unix-socket vfio-user v0.0 PCIe NVMe device server supporting
- *               VERSION, DEVICE_GET_INFO, REGION_INFO, DMA_MAP/UNMAP (memfd
- *               via SCM_RIGHTS), REGION_READ/WRITE (PCI config + NVMe BAR0),
- *               and live SQ/CQ ring execution through libfemu-core.
- *  - ublk:      Pure C11 Linux 6.0+ ublk control & descriptor plane exposing
- *               libfemu-core as bare-metal /dev/ublkbN without host kmods.
+ *  - vfio-user: Spec-compliant SOCK_STREAM vfio-user v0.0 PCIe NVMe server
+ *               supporting VERSION + JSON capabilities, DMA_MAP/DMA_UNMAP,
+ *               DEVICE_GET_INFO/REGINFO/IRQINFO/SET_IRQS/RESET, multi-queue
+ *               SQ/CQ, PRP1/PRP2/PRP-list DMA, and libfemu-core execution.
+ *  - ublk:      Real Linux 6.0+ io_uring ublk server (zero external liburing
+ *               dependency) exposing libfemu-core as live /dev/ublkbN.
  *
- * Run `./femu-hostd --self-test` for an end-to-end live vfio-user NVMe
- * Identify + Write + Read + Flush + invariant verification loop.
+ * Run `./femu-hostd --self-test` for an end-to-end live SOCK_STREAM
+ * vfio-user NVMe + PRP-list + ublk dispatch + invariant verification loop.
  */
 
 #define _GNU_SOURCE
@@ -21,17 +21,24 @@
 #include <getopt.h>
 #include <inttypes.h>
 #include <pthread.h>
+#include <signal.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <linux/io_uring.h>
+#endif
 #include "femu-model.h"
 
 /* Standard vfio-user v0.0 wire protocol constants */
@@ -40,8 +47,11 @@
 #define VFIO_USER_DMA_UNMAP          3
 #define VFIO_USER_DEVICE_GET_INFO    4
 #define VFIO_USER_DEVICE_GET_REGINFO 5
+#define VFIO_USER_DEVICE_GET_IRQINFO 6
+#define VFIO_USER_DEVICE_SET_IRQS    7
 #define VFIO_USER_REGION_READ        8
 #define VFIO_USER_REGION_WRITE       9
+#define VFIO_USER_DEVICE_RESET       11
 
 #define VFIO_USER_F_TYPE_COMMAND     0U
 #define VFIO_USER_F_TYPE_REPLY       1U
@@ -49,6 +59,8 @@
 
 #define VFIO_REGION_BAR0             0U
 #define VFIO_REGION_PCI_CFG          7U
+#define HOST_MAX_IO_QS               16U
+#define HOST_MAX_DMA_REGIONS         16U
 
 typedef struct VfuHdr {
     uint16_t msg_id;
@@ -71,6 +83,12 @@ typedef struct VfuDmaMap {
     uint32_t flags;
 } __attribute__((packed)) VfuDmaMap;
 
+typedef struct VfuDmaUnmap {
+    uint64_t addr;
+    uint64_t size;
+    uint32_t flags;
+} __attribute__((packed)) VfuDmaUnmap;
+
 typedef struct VfuDevInfo {
     uint32_t argsz;
     uint32_t flags;
@@ -86,6 +104,13 @@ typedef struct VfuRegInfo {
     uint64_t size;
     uint64_t offset;
 } __attribute__((packed)) VfuRegInfo;
+
+typedef struct VfuIrqInfo {
+    uint32_t argsz;
+    uint32_t flags;
+    uint32_t index;
+    uint32_t count;
+} __attribute__((packed)) VfuIrqInfo;
 
 typedef struct VfuRegAccess {
     uint64_t offset;
@@ -120,17 +145,64 @@ typedef struct HostNvmeCqe {
     uint16_t status;
 } __attribute__((packed)) HostNvmeCqe;
 
-/* Linux 6.0+ ublk ABI constants (self-contained for older kernel headers) */
-#ifndef UBLK_U_CMD_ADD_DEV
-#define UBLK_U_CMD_ADD_DEV           0x04U
-#define UBLK_U_CMD_DEL_DEV           0x05U
-#define UBLK_U_CMD_START_DEV         0x06U
-#define UBLK_U_CMD_STOP_DEV          0x07U
-#define UBLK_IO_OP_READ              0U
-#define UBLK_IO_OP_WRITE             1U
-#define UBLK_IO_OP_FLUSH             2U
-#define UBLK_IO_OP_DISCARD           3U
+/*
+ * Self-contained Linux 6.0+ ublk UAPI ABI so femu-hostd compiles cleanly on
+ * older userspace headers (e.g. Ubuntu 22.04) while talking directly to a
+ * Linux 6.0+ ublk_drv kernel module via io_uring URING_CMD.
+ */
+#define HOST_UBLK_CMD_ADD_DEV         0x04U
+#define HOST_UBLK_CMD_DEL_DEV         0x05U
+#define HOST_UBLK_CMD_START_DEV       0x06U
+#define HOST_UBLK_CMD_STOP_DEV        0x07U
+#define HOST_UBLK_CMD_SET_PARAMS      0x08U
+
+#define HOST_UBLK_IO_FETCH_REQ        0x20U
+#define HOST_UBLK_IO_COMMIT_FETCH     0x21U
+
+#define HOST_UBLK_IO_RES_OK           0
+#define HOST_UBLK_IO_OP_READ          0U
+#define HOST_UBLK_IO_OP_WRITE         1U
+#define HOST_UBLK_IO_OP_FLUSH         2U
+#define HOST_UBLK_IO_OP_DISCARD       3U
+
+#define HOST_UBLK_F_CMD_IOCTL_ENCODE  (1ULL << 6)
+#define HOST_UBLK_PARAM_TYPE_BASIC    (1U << 0)
+#define HOST_UBLK_PARAM_TYPE_DISCARD  (1U << 1)
+
+#ifndef IORING_SETUP_SQE128
+#define IORING_SETUP_SQE128           (1U << 10)
 #endif
+#ifndef IORING_OP_URING_CMD_NUM
+#define IORING_OP_URING_CMD_NUM       46U
+#endif
+
+typedef struct HostUblkCtrlCmd {
+    uint32_t dev_id;
+    uint16_t queue_id;
+    uint16_t len;
+    uint64_t addr;
+    uint64_t data[1];
+    uint16_t dev_path_len;
+    uint16_t pad;
+    uint32_t reserved;
+} HostUblkCtrlCmd;
+
+typedef struct HostUblkDevInfo {
+    uint16_t nr_hw_queues;
+    uint16_t queue_depth;
+    uint16_t state;
+    uint16_t pad0;
+    uint32_t max_io_buf_bytes;
+    uint32_t dev_id;
+    int32_t  ublksrv_pid;
+    uint32_t pad1;
+    uint64_t flags;
+    uint64_t ublksrv_flags;
+    uint32_t owner_uid;
+    uint32_t owner_gid;
+    uint64_t reserved1;
+    uint64_t reserved2;
+} HostUblkDevInfo;
 
 typedef struct HostUblkDesc {
     uint32_t op_flags;
@@ -138,6 +210,72 @@ typedef struct HostUblkDesc {
     uint64_t start_sector;
     uint64_t addr;
 } HostUblkDesc;
+
+typedef struct HostUblkIoCmd {
+    uint16_t q_id;
+    uint16_t tag;
+    int32_t  result;
+    uint64_t addr;
+} HostUblkIoCmd;
+
+typedef struct HostUblkParamBasic {
+    uint32_t attrs;
+    uint8_t  logical_bs_shift;
+    uint8_t  physical_bs_shift;
+    uint8_t  io_opt_shift;
+    uint8_t  io_min_shift;
+    uint32_t max_sectors;
+    uint32_t chunk_sectors;
+    uint64_t dev_sectors;
+    uint64_t virt_boundary_mask;
+} HostUblkParamBasic;
+
+typedef struct HostUblkParamDiscard {
+    uint32_t discard_alignment;
+    uint32_t discard_granularity;
+    uint32_t max_discard_sectors;
+    uint32_t max_write_zeroes_sectors;
+    uint16_t max_discard_segments;
+    uint16_t reserved0;
+} HostUblkParamDiscard;
+
+typedef struct HostUblkParamDevt {
+    uint32_t char_major;
+    uint32_t char_minor;
+    uint32_t disk_major;
+    uint32_t disk_minor;
+} HostUblkParamDevt;
+
+typedef struct HostUblkParamZoned {
+    uint32_t max_open_zones;
+    uint32_t max_active_zones;
+    uint32_t max_zone_append_sectors;
+    uint8_t  reserved[20];
+} HostUblkParamZoned;
+
+typedef struct HostUblkParams {
+    uint32_t             len;
+    uint32_t             types;
+    HostUblkParamBasic   basic;
+    HostUblkParamDiscard discard;
+    HostUblkParamDevt    devt;
+    HostUblkParamZoned   zoned;
+} HostUblkParams;
+
+#define HOST_UBLK_U_CMD_ADD_DEV    _IOWR('u', HOST_UBLK_CMD_ADD_DEV, \
+                                         HostUblkCtrlCmd)
+#define HOST_UBLK_U_CMD_DEL_DEV    _IOWR('u', HOST_UBLK_CMD_DEL_DEV, \
+                                         HostUblkCtrlCmd)
+#define HOST_UBLK_U_CMD_START_DEV  _IOWR('u', HOST_UBLK_CMD_START_DEV, \
+                                         HostUblkCtrlCmd)
+#define HOST_UBLK_U_CMD_STOP_DEV   _IOWR('u', HOST_UBLK_CMD_STOP_DEV, \
+                                         HostUblkCtrlCmd)
+#define HOST_UBLK_U_CMD_SET_PARAMS _IOWR('u', HOST_UBLK_CMD_SET_PARAMS, \
+                                         HostUblkCtrlCmd)
+#define HOST_UBLK_U_IO_FETCH_REQ   _IOWR('u', HOST_UBLK_IO_FETCH_REQ, \
+                                         HostUblkIoCmd)
+#define HOST_UBLK_U_IO_COMMIT_FETCH _IOWR('u', HOST_UBLK_IO_COMMIT_FETCH, \
+                                          HostUblkIoCmd)
 
 typedef struct HostDmaRegion {
     uint64_t gpa;
@@ -152,13 +290,14 @@ typedef struct HostNvmeQueue {
     uint16_t head;
     uint16_t tail;
     uint16_t phase;
+    uint16_t cqid;
     bool     active;
 } HostNvmeQueue;
 
 typedef struct HostServer {
     FemuBlockEngine *eng;
     FemuBlockConfig  cfg;
-    HostDmaRegion    dma[8];
+    HostDmaRegion    dma[HOST_MAX_DMA_REGIONS];
     size_t           ndma;
     uint8_t          pci_cfg[256];
     uint32_t         cc;
@@ -168,13 +307,21 @@ typedef struct HostServer {
     uint64_t         acq_gpa;
     HostNvmeQueue    asq;
     HostNvmeQueue    acq;
-    HostNvmeQueue    iosq;
-    HostNvmeQueue    iocq;
+    HostNvmeQueue    iosq[HOST_MAX_IO_QS + 1];
+    HostNvmeQueue    iocq[HOST_MAX_IO_QS + 1];
     uint64_t         sim_ns;
     uint64_t         seq;
     uint64_t         total_io;
     uint64_t         last_lat_ns;
 } HostServer;
+
+static volatile sig_atomic_t g_host_stop;
+
+static void host_handle_sig(int sig)
+{
+    (void)sig;
+    g_host_stop = 1;
+}
 
 static bool parse_u64_strict(const char *s, uint64_t *out)
 {
@@ -216,6 +363,98 @@ static void host_init_pci_cfg(HostServer *s)
     s->pci_cfg[0x09] = 0x02;
     s->pci_cfg[0x0a] = 0x08;
     s->pci_cfg[0x0b] = 0x01;
+}
+
+static void host_reset_ctrl(HostServer *s)
+{
+    s->cc = 0;
+    s->csts = 0;
+    memset(&s->asq, 0, sizeof(s->asq));
+    memset(&s->acq, 0, sizeof(s->acq));
+    memset(s->iosq, 0, sizeof(s->iosq));
+    memset(s->iocq, 0, sizeof(s->iocq));
+}
+
+/* Scatter-gather PRP1 / PRP2 / PRP-list DMA transfer into/out of @buf. */
+static bool host_prp_rw(HostServer *s, uint64_t prp1, uint64_t prp2,
+                        uint8_t *buf, uint32_t len, bool is_write_to_dev)
+{
+    uint32_t pgsz = 4096U;
+    uint32_t off1 = (uint32_t)(prp1 & (pgsz - 1U));
+    uint32_t first = pgsz - off1;
+    uint32_t done = 0;
+
+    if (first > len) {
+        first = len;
+    }
+    {
+        uint8_t *p = host_gpa_to_hva(s, prp1, first);
+
+        if (!p) {
+            return false;
+        }
+        if (is_write_to_dev) {
+            memcpy(buf, p, first);
+        } else {
+            memcpy(p, buf, first);
+        }
+        done = first;
+    }
+    if (done == len) {
+        return true;
+    }
+    if (len - done <= pgsz) {
+        uint8_t *p = host_gpa_to_hva(s, prp2, len - done);
+
+        if (!p) {
+            return false;
+        }
+        if (is_write_to_dev) {
+            memcpy(buf + done, p, len - done);
+        } else {
+            memcpy(p, buf + done, len - done);
+        }
+        return true;
+    }
+    /* PRP2 points to a PRP list of 64-bit page addresses. */
+    {
+        uint64_t list_gpa = prp2;
+        uint32_t idx = 0;
+
+        while (done < len) {
+            uint64_t *entp = (uint64_t *)host_gpa_to_hva(
+                s, list_gpa + (uint64_t)idx * 8ULL, 8ULL);
+            uint64_t pg_gpa;
+            uint32_t chunk;
+            uint8_t *p;
+
+            if (!entp) {
+                return false;
+            }
+            pg_gpa = *entp;
+            if (idx == (pgsz / 8U) - 1U && len - done > pgsz) {
+                list_gpa = pg_gpa;
+                idx = 0;
+                continue;
+            }
+            chunk = len - done;
+            if (chunk > pgsz) {
+                chunk = pgsz;
+            }
+            p = host_gpa_to_hva(s, pg_gpa, chunk);
+            if (!p) {
+                return false;
+            }
+            if (is_write_to_dev) {
+                memcpy(buf + done, p, chunk);
+            } else {
+                memcpy(p, buf + done, chunk);
+            }
+            done += chunk;
+            idx++;
+        }
+    }
+    return true;
 }
 
 static void host_post_cqe(HostServer *s, HostNvmeQueue *cq, uint16_t sqid,
@@ -260,30 +499,82 @@ static void host_process_admin_sq(HostServer *s, uint16_t new_tail)
         if (cmd.opcode == 0x06) { /* Identify */
             uint8_t *dst = host_gpa_to_hva(s, cmd.prp1, 4096);
 
-            if (dst) {
+            if (!dst) {
+                status = 0x0002;
+            } else {
+                uint8_t cns = (uint8_t)(cmd.cdw10 & 0xffU);
+
                 memset(dst, 0, 4096);
-                if ((cmd.cdw10 & 0xffU) == 1U) {
+                if (cns == 1U) {
+                    dst[0] = 0x36;
+                    dst[1] = 0x1b;
+                    memcpy(dst + 4, "FEMUHOSTD001", 12);
                     memcpy(dst + 24, "FEMU-HOSTD-VFIO-USER", 20);
-                } else {
+                    dst[77] = 5;     /* MDTS = 128 KiB */
+                    dst[512] = 0x66; /* SQES */
+                    dst[513] = 0x44; /* CQES */
+                    dst[516] = 1;    /* NN = 1 */
+                } else if (cns == 0U) {
                     uint64_t nsze = (s->cfg.devsz_mb << 20) / s->cfg.lba_bytes;
 
                     memcpy(dst, &nsze, sizeof(nsze));
                     memcpy(dst + 8, &nsze, sizeof(nsze));
+                    memcpy(dst + 16, &nsze, sizeof(nsze));
+                    dst[128 + 2] = 9; /* 512 B LBA */
+                } else if (cns == 2U) {
+                    uint32_t one = 1;
+
+                    memcpy(dst, &one, sizeof(one));
+                } else {
+                    status = 0x0002;
                 }
             }
         } else if (cmd.opcode == 0x05) { /* Create I/O CQ */
-            s->iocq.gpa = cmd.prp1;
-            s->iocq.size = (uint16_t)((cmd.cdw10 >> 16) + 1U);
-            s->iocq.head = 0;
-            s->iocq.tail = 0;
-            s->iocq.phase = 1;
-            s->iocq.active = true;
+            uint16_t qid = (uint16_t)(cmd.cdw10 & 0xffffU);
+            uint16_t qsz = (uint16_t)((cmd.cdw10 >> 16) + 1U);
+
+            if (!qid || qid > HOST_MAX_IO_QS || qsz < 2) {
+                status = 0x0101;
+            } else {
+                s->iocq[qid].gpa = cmd.prp1;
+                s->iocq[qid].size = qsz;
+                s->iocq[qid].head = 0;
+                s->iocq[qid].tail = 0;
+                s->iocq[qid].phase = 1;
+                s->iocq[qid].active = true;
+            }
         } else if (cmd.opcode == 0x01) { /* Create I/O SQ */
-            s->iosq.gpa = cmd.prp1;
-            s->iosq.size = (uint16_t)((cmd.cdw10 >> 16) + 1U);
-            s->iosq.head = 0;
-            s->iosq.tail = 0;
-            s->iosq.active = true;
+            uint16_t qid = (uint16_t)(cmd.cdw10 & 0xffffU);
+            uint16_t qsz = (uint16_t)((cmd.cdw10 >> 16) + 1U);
+            uint16_t cqid = (uint16_t)(cmd.cdw11 >> 16);
+
+            if (!qid || qid > HOST_MAX_IO_QS || qsz < 2 ||
+                !cqid || cqid > HOST_MAX_IO_QS || !s->iocq[cqid].active) {
+                status = 0x0101;
+            } else {
+                s->iosq[qid].gpa = cmd.prp1;
+                s->iosq[qid].size = qsz;
+                s->iosq[qid].head = 0;
+                s->iosq[qid].tail = 0;
+                s->iosq[qid].cqid = cqid;
+                s->iosq[qid].active = true;
+            }
+        } else if (cmd.opcode == 0x00) { /* Delete I/O SQ */
+            uint16_t qid = (uint16_t)(cmd.cdw10 & 0xffffU);
+
+            if (qid && qid <= HOST_MAX_IO_QS) {
+                s->iosq[qid].active = false;
+            }
+        } else if (cmd.opcode == 0x04) { /* Delete I/O CQ */
+            uint16_t qid = (uint16_t)(cmd.cdw10 & 0xffffU);
+
+            if (qid && qid <= HOST_MAX_IO_QS) {
+                s->iocq[qid].active = false;
+            }
+        } else if (cmd.opcode == 0x09 || cmd.opcode == 0x0a) {
+            if ((cmd.cdw10 & 0xffU) == 0x07U) {
+                dw0 = ((HOST_MAX_IO_QS - 1U) << 16) | (HOST_MAX_IO_QS - 1U);
+            }
         } else {
             status = 0x0001;
         }
@@ -291,20 +582,37 @@ static void host_process_admin_sq(HostServer *s, uint16_t new_tail)
     }
 }
 
-static void host_process_io_sq(HostServer *s, uint16_t new_tail)
+static void host_process_io_sq(HostServer *s, uint16_t sqid, uint16_t new_tail)
 {
-    HostNvmeCmd *ring = (HostNvmeCmd *)host_gpa_to_hva(
-        s, s->iosq.gpa, (uint64_t)s->iosq.size * sizeof(HostNvmeCmd));
+    HostNvmeQueue *sq;
+    HostNvmeQueue *cq;
+    HostNvmeCmd *ring;
+    uint8_t *io_buf = NULL;
 
-    if (!ring || !s->iosq.size || new_tail >= s->iosq.size) {
+    if (!sqid || sqid > HOST_MAX_IO_QS || !s->iosq[sqid].active) {
         return;
     }
-    while (s->iosq.head != new_tail) {
-        HostNvmeCmd cmd = ring[s->iosq.head];
+    sq = &s->iosq[sqid];
+    cq = &s->iocq[sq->cqid];
+    if (!cq->active || !sq->size || new_tail >= sq->size) {
+        return;
+    }
+    ring = (HostNvmeCmd *)host_gpa_to_hva(
+        s, sq->gpa, (uint64_t)sq->size * sizeof(HostNvmeCmd));
+    if (!ring) {
+        return;
+    }
+    io_buf = malloc(131072);
+    if (!io_buf) {
+        return;
+    }
+
+    while (sq->head != new_tail) {
+        HostNvmeCmd cmd = ring[sq->head];
         FemuIssue iss;
         FtlResult res;
 
-        s->iosq.head = (uint16_t)((s->iosq.head + 1U) % s->iosq.size);
+        sq->head = (uint16_t)((sq->head + 1U) % sq->size);
         memset(&iss, 0, sizeof(iss));
         memset(&res, 0, sizeof(res));
         s->seq++;
@@ -320,91 +628,175 @@ static void host_process_io_sq(HostServer *s, uint16_t new_tail)
             uint64_t slba = ((uint64_t)cmd.cdw11 << 32) | cmd.cdw10;
             uint32_t nlb = (cmd.cdw12 & 0xffffU) + 1U;
             uint64_t bytes = (uint64_t)nlb * s->cfg.lba_bytes;
-            uint8_t *buf = host_gpa_to_hva(s, cmd.prp1, bytes);
             FtlIo io;
 
-            memset(&io, 0, sizeof(io));
-            io.op = (cmd.opcode == 0x01) ? FTL_OP_WRITE : FTL_OP_READ;
-            io.nsid = iss.domain_id;
-            io.slba = slba;
-            io.nlb = nlb;
-            io.write_buf = (cmd.opcode == 0x01) ? buf : NULL;
-            io.read_buf = (cmd.opcode == 0x02) ? buf : NULL;
-            res = ftl_submit(s->eng, &iss, &io);
+            if (bytes == 0 || bytes > 131072U) {
+                res.status = FEMU_MODEL_ERR_INVALID;
+            } else if (cmd.opcode == 0x01 &&
+                       !host_prp_rw(s, cmd.prp1, cmd.prp2, io_buf,
+                                    (uint32_t)bytes, true)) {
+                res.status = FEMU_MODEL_ERR_INVALID;
+            } else {
+                memset(&io, 0, sizeof(io));
+                io.op = (cmd.opcode == 0x01) ? FTL_OP_WRITE : FTL_OP_READ;
+                io.nsid = iss.domain_id;
+                io.slba = slba;
+                io.nlb = nlb;
+                io.write_buf = (cmd.opcode == 0x01) ? io_buf : NULL;
+                io.read_buf = (cmd.opcode == 0x02) ? io_buf : NULL;
+                res = ftl_submit(s->eng, &iss, &io);
+                if (cmd.opcode == 0x02 && res.status == FEMU_MODEL_OK &&
+                    !host_prp_rw(s, cmd.prp1, cmd.prp2, io_buf,
+                                 (uint32_t)bytes, false)) {
+                    res.status = FEMU_MODEL_ERR_INVALID;
+                }
+            }
         } else {
             res.status = FEMU_MODEL_ERR_INVALID;
         }
         s->total_io++;
         s->last_lat_ns = res.latency_ns;
-        host_post_cqe(s, &s->iocq, 1, s->iosq.head, cmd.cid, res.status,
+        host_post_cqe(s, cq, sqid, sq->head, cmd.cid, res.status,
                       (uint32_t)res.latency_ns);
     }
+    free(io_buf);
 }
 
 static bool send_vfu_msg(int fd, const VfuHdr *hdr, const void *payload,
                          size_t plen, int pass_fd)
 {
-    struct msghdr msg;
-    struct iovec iov[2];
-    char cbuf[CMSG_SPACE(sizeof(int))];
-    size_t niov = 1;
+    uint8_t frame[sizeof(*hdr) + 4096];
+    size_t total = sizeof(*hdr) + plen;
+    size_t sent = 0;
 
-    memset(&msg, 0, sizeof(msg));
-    iov[0].iov_base = (void *)hdr;
-    iov[0].iov_len = sizeof(*hdr);
-    if (payload && plen > 0) {
-        iov[1].iov_base = (void *)payload;
-        iov[1].iov_len = plen;
-        niov = 2;
+    if (plen > 4096) {
+        return false;
     }
-    msg.msg_iov = iov;
-    msg.msg_iovlen = niov;
-    if (pass_fd >= 0) {
-        struct cmsghdr *cm;
+    memcpy(frame, hdr, sizeof(*hdr));
+    if (plen > 0) {
+        memcpy(frame + sizeof(*hdr), payload, plen);
+    }
+    while (sent < total) {
+        struct msghdr msg;
+        struct iovec iov = {
+            .iov_base = frame + sent,
+            .iov_len = total - sent,
+        };
+        char cbuf[CMSG_SPACE(sizeof(int))];
+        ssize_t n;
 
-        memset(cbuf, 0, sizeof(cbuf));
+        memset(&msg, 0, sizeof(msg));
+        msg.msg_iov = &iov;
+        msg.msg_iovlen = 1;
+        if (sent == 0 && pass_fd >= 0) {
+            struct cmsghdr *cm;
+
+            memset(cbuf, 0, sizeof(cbuf));
+            msg.msg_control = cbuf;
+            msg.msg_controllen = sizeof(cbuf);
+            cm = CMSG_FIRSTHDR(&msg);
+            cm->cmsg_level = SOL_SOCKET;
+            cm->cmsg_type = SCM_RIGHTS;
+            cm->cmsg_len = CMSG_LEN(sizeof(int));
+            memcpy(CMSG_DATA(cm), &pass_fd, sizeof(int));
+        }
+        n = sendmsg(fd, &msg, MSG_NOSIGNAL);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return false;
+        }
+        if (n == 0) {
+            return false;
+        }
+        sent += (size_t)n;
+    }
+    return true;
+}
+
+static bool recv_stream_exact(int fd, uint8_t *buf, size_t len, int *got_fd)
+{
+    size_t got = 0;
+
+    while (got < len) {
+        struct msghdr msg;
+        struct iovec iov = {
+            .iov_base = buf + got,
+            .iov_len = len - got,
+        };
+        char cbuf[CMSG_SPACE(sizeof(int) * 4)];
+        ssize_t n;
+
+        memset(&msg, 0, sizeof(msg));
+        msg.msg_iov = &iov;
+        msg.msg_iovlen = 1;
         msg.msg_control = cbuf;
         msg.msg_controllen = sizeof(cbuf);
-        cm = CMSG_FIRSTHDR(&msg);
-        cm->cmsg_level = SOL_SOCKET;
-        cm->cmsg_type = SCM_RIGHTS;
-        cm->cmsg_len = CMSG_LEN(sizeof(int));
-        memcpy(CMSG_DATA(cm), &pass_fd, sizeof(int));
+
+        n = recvmsg(fd, &msg, 0);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return false;
+        }
+        if (n == 0) {
+            return false;
+        }
+        for (struct cmsghdr *cm = CMSG_FIRSTHDR(&msg); cm;
+             cm = CMSG_NXTHDR(&msg, cm)) {
+            if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) {
+                size_t nfds = (cm->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+                const int *fds = (const int *)CMSG_DATA(cm);
+
+                for (size_t i = 0; i < nfds; i++) {
+                    if (got_fd && *got_fd < 0) {
+                        *got_fd = fds[i];
+                    } else {
+                        close(fds[i]);
+                    }
+                }
+            }
+        }
+        got += (size_t)n;
     }
-    return sendmsg(fd, &msg, 0) == (ssize_t)(sizeof(*hdr) + plen);
+    return true;
 }
 
 static bool recv_vfu_msg(int fd, VfuHdr *hdr, uint8_t *payload, size_t cap,
                          size_t *plen_out, int *got_fd)
 {
-    struct msghdr msg;
-    struct iovec iov[2];
-    char cbuf[CMSG_SPACE(sizeof(int))];
-    ssize_t n;
+    size_t plen;
 
     *got_fd = -1;
     *plen_out = 0;
-    memset(&msg, 0, sizeof(msg));
-    iov[0].iov_base = hdr;
-    iov[0].iov_len = sizeof(*hdr);
-    iov[1].iov_base = payload;
-    iov[1].iov_len = cap;
-    msg.msg_iov = iov;
-    msg.msg_iovlen = 2;
-    msg.msg_control = cbuf;
-    msg.msg_controllen = sizeof(cbuf);
-
-    n = recvmsg(fd, &msg, 0);
-    if (n < (ssize_t)sizeof(*hdr)) {
+    if (!recv_stream_exact(fd, (uint8_t *)hdr, sizeof(*hdr), got_fd)) {
         return false;
     }
-    *plen_out = (size_t)n - sizeof(*hdr);
-    for (struct cmsghdr *cm = CMSG_FIRSTHDR(&msg); cm;
-         cm = CMSG_NXTHDR(&msg, cm)) {
-        if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) {
-            memcpy(got_fd, CMSG_DATA(cm), sizeof(int));
+    if (hdr->msg_size < sizeof(*hdr)) {
+        if (*got_fd >= 0) {
+            close(*got_fd);
+            *got_fd = -1;
         }
+        return false;
     }
+    plen = hdr->msg_size - sizeof(*hdr);
+    if (plen > cap) {
+        if (*got_fd >= 0) {
+            close(*got_fd);
+            *got_fd = -1;
+        }
+        return false;
+    }
+    if (plen > 0 && !recv_stream_exact(fd, payload, plen, got_fd)) {
+        if (*got_fd >= 0) {
+            close(*got_fd);
+            *got_fd = -1;
+        }
+        return false;
+    }
+    *plen_out = plen;
     return true;
 }
 
@@ -424,16 +816,20 @@ static void host_serve_vfu_conn(HostServer *s, int conn_fd)
         rep.error_no = 0;
 
         if (hdr.cmd == VFIO_USER_VERSION) {
+            static const char caps[] =
+                "{\"capabilities\":{\"max_msg_fds\":8,"
+                "\"max_data_xfer_size\":1048576}}";
             VfuVersion v = { .major = 0, .minor = 0 };
 
             memcpy(outbuf, &v, sizeof(v));
-            rlen = sizeof(v);
+            memcpy(outbuf + sizeof(v), caps, sizeof(caps));
+            rlen = sizeof(v) + sizeof(caps);
         } else if (hdr.cmd == VFIO_USER_DEVICE_GET_INFO) {
             VfuDevInfo di = {
                 .argsz = sizeof(di),
                 .flags = 1,
                 .num_regions = 8,
-                .num_irqs = 2,
+                .num_irqs = 5,
             };
 
             memcpy(outbuf, &di, sizeof(di));
@@ -448,9 +844,23 @@ static void host_serve_vfu_conn(HostServer *s, int conn_fd)
             ri.offset = 0;
             memcpy(outbuf, &ri, sizeof(ri));
             rlen = sizeof(ri);
+        } else if (hdr.cmd == VFIO_USER_DEVICE_GET_IRQINFO &&
+                   plen >= sizeof(VfuIrqInfo)) {
+            VfuIrqInfo ii;
+
+            memcpy(&ii, inbuf, sizeof(ii));
+            ii.flags = 1; /* EVENTFD */
+            ii.count = (ii.index == 2U) ? (HOST_MAX_IO_QS + 1U) : 1U;
+            memcpy(outbuf, &ii, sizeof(ii));
+            rlen = sizeof(ii);
+        } else if (hdr.cmd == VFIO_USER_DEVICE_SET_IRQS) {
+            rlen = 0;
+        } else if (hdr.cmd == VFIO_USER_DEVICE_RESET) {
+            host_reset_ctrl(s);
+            rlen = 0;
         } else if (hdr.cmd == VFIO_USER_DMA_MAP &&
                    plen >= sizeof(VfuDmaMap) && got_fd >= 0 &&
-                   s->ndma < 8) {
+                   s->ndma < HOST_MAX_DMA_REGIONS) {
             VfuDmaMap dm;
             struct stat st;
             void *p;
@@ -479,6 +889,29 @@ static void host_serve_vfu_conn(HostServer *s, int conn_fd)
                     };
                 }
                 got_fd = -1;
+            }
+        } else if (hdr.cmd == VFIO_USER_DMA_UNMAP &&
+                   plen >= sizeof(VfuDmaUnmap)) {
+            VfuDmaUnmap du;
+            bool found = false;
+
+            memcpy(&du, inbuf, sizeof(du));
+            for (size_t i = 0; i < s->ndma; i++) {
+                if (s->dma[i].gpa == du.addr && s->dma[i].size == du.size) {
+                    munmap(s->dma[i].hva, (size_t)s->dma[i].size);
+                    close(s->dma[i].fd);
+                    s->dma[i] = s->dma[s->ndma - 1];
+                    s->ndma--;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                rep.flags |= VFIO_USER_F_ERROR;
+                rep.error_no = ENOENT;
+            } else {
+                memcpy(outbuf, &du, sizeof(du));
+                rlen = sizeof(du);
             }
         } else if (hdr.cmd == VFIO_USER_REGION_READ &&
                    plen >= sizeof(VfuRegAccess)) {
@@ -532,7 +965,7 @@ static void host_serve_vfu_conn(HostServer *s, int conn_fd)
                         s->acq.tail = 0;
                         s->acq.phase = 1;
                     } else {
-                        s->csts = 0U;
+                        host_reset_ctrl(s);
                     }
                 } else if (ra.offset == 0x24 && ra.count == 4) {
                     memcpy(&s->aqa, wdata, 4);
@@ -545,11 +978,13 @@ static void host_serve_vfu_conn(HostServer *s, int conn_fd)
 
                     memcpy(&db, wdata, 4);
                     host_process_admin_sq(s, (uint16_t)db);
-                } else if (ra.offset == 0x1008 && ra.count == 4) {
+                } else if (ra.offset >= 0x1008 && ra.count == 4 &&
+                           ((ra.offset - 0x1000) % 8U) == 0U) {
+                    uint16_t sqid = (uint16_t)((ra.offset - 0x1000) / 8U);
                     uint32_t db = 0;
 
                     memcpy(&db, wdata, 4);
-                    host_process_io_sq(s, (uint16_t)db);
+                    host_process_io_sq(s, sqid, (uint16_t)db);
                 }
             }
             memcpy(outbuf, &ra, sizeof(ra));
@@ -590,10 +1025,10 @@ static FtlResult host_ublk_dispatch(HostServer *s, const HostUblkDesc *d)
     };
 
     s->sim_ns += 5000ULL;
-    if (op == UBLK_IO_OP_FLUSH) {
+    if (op == HOST_UBLK_IO_OP_FLUSH) {
         return ftl_flush(s->eng, &iss, 1);
     }
-    if (op == UBLK_IO_OP_DISCARD) {
+    if (op == HOST_UBLK_IO_OP_DISCARD) {
         FtlDiscardRange r = { .slba = d->start_sector, .nlb = d->nr_sectors };
 
         return ftl_discard(s->eng, &iss, 1, &r, 1);
@@ -603,15 +1038,440 @@ static FtlResult host_ublk_dispatch(HostServer *s, const HostUblkDesc *d)
         void *buf = (void *)(uintptr_t)d->addr;
 
         memset(&io, 0, sizeof(io));
-        io.op = (op == UBLK_IO_OP_WRITE) ? FTL_OP_WRITE : FTL_OP_READ;
+        io.op = (op == HOST_UBLK_IO_OP_WRITE) ? FTL_OP_WRITE : FTL_OP_READ;
         io.nsid = 1;
         io.slba = d->start_sector;
         io.nlb = d->nr_sectors;
-        io.write_buf = (op == UBLK_IO_OP_WRITE) ? buf : NULL;
-        io.read_buf = (op == UBLK_IO_OP_READ) ? buf : NULL;
+        io.write_buf = (op == HOST_UBLK_IO_OP_WRITE) ? buf : NULL;
+        io.read_buf = (op == HOST_UBLK_IO_OP_READ) ? buf : NULL;
         return ftl_submit(s->eng, &iss, &io);
     }
 }
+
+#ifdef __linux__
+/* Minimal pure-C11 io_uring wrapper (no liburing dependency). */
+typedef struct MiniUring {
+    int      ring_fd;
+    uint8_t *sq_ring;
+    size_t   sq_ring_sz;
+    uint8_t *cq_ring;
+    size_t   cq_ring_sz;
+    uint8_t *sqes;
+    size_t   sqes_sz;
+    size_t   sqe_stride;
+    uint32_t *sq_head;
+    uint32_t *sq_tail;
+    uint32_t *sq_mask;
+    uint32_t *sq_array;
+    uint32_t *cq_head;
+    uint32_t *cq_tail;
+    uint32_t *cq_mask;
+    struct io_uring_cqe *cqes;
+} MiniUring;
+
+static int mini_uring_init(MiniUring *u, uint32_t entries, uint32_t flags)
+{
+    struct io_uring_params p;
+
+    memset(u, 0, sizeof(*u));
+    u->ring_fd = -1;
+    memset(&p, 0, sizeof(p));
+    p.flags = flags;
+    u->ring_fd = (int)syscall(__NR_io_uring_setup, entries, &p);
+    if (u->ring_fd < 0) {
+        return -errno;
+    }
+    u->sqe_stride = (flags & IORING_SETUP_SQE128) ? 128U : 64U;
+    u->sq_ring_sz = p.sq_off.array + p.sq_entries * sizeof(uint32_t);
+    u->cq_ring_sz = p.cq_off.cqes + p.cq_entries * sizeof(struct io_uring_cqe);
+    u->sqes_sz = p.sq_entries * u->sqe_stride;
+
+    u->sq_ring = mmap(NULL, u->sq_ring_sz, PROT_READ | PROT_WRITE,
+                      MAP_SHARED | MAP_POPULATE, u->ring_fd,
+                      IORING_OFF_SQ_RING);
+    u->cq_ring = mmap(NULL, u->cq_ring_sz, PROT_READ | PROT_WRITE,
+                      MAP_SHARED | MAP_POPULATE, u->ring_fd,
+                      IORING_OFF_CQ_RING);
+    u->sqes = mmap(NULL, u->sqes_sz, PROT_READ | PROT_WRITE,
+                   MAP_SHARED | MAP_POPULATE, u->ring_fd, IORING_OFF_SQES);
+    if (u->sq_ring == MAP_FAILED || u->cq_ring == MAP_FAILED ||
+        u->sqes == MAP_FAILED) {
+        return -errno;
+    }
+    u->sq_head = (uint32_t *)(u->sq_ring + p.sq_off.head);
+    u->sq_tail = (uint32_t *)(u->sq_ring + p.sq_off.tail);
+    u->sq_mask = (uint32_t *)(u->sq_ring + p.sq_off.ring_mask);
+    u->sq_array = (uint32_t *)(u->sq_ring + p.sq_off.array);
+    u->cq_head = (uint32_t *)(u->cq_ring + p.cq_off.head);
+    u->cq_tail = (uint32_t *)(u->cq_ring + p.cq_off.tail);
+    u->cq_mask = (uint32_t *)(u->cq_ring + p.cq_off.ring_mask);
+    u->cqes = (struct io_uring_cqe *)(u->cq_ring + p.cq_off.cqes);
+    return 0;
+}
+
+static void mini_uring_destroy(MiniUring *u)
+{
+    if (u->sqes && u->sqes != MAP_FAILED) {
+        munmap(u->sqes, u->sqes_sz);
+    }
+    if (u->cq_ring && u->cq_ring != MAP_FAILED) {
+        munmap(u->cq_ring, u->cq_ring_sz);
+    }
+    if (u->sq_ring && u->sq_ring != MAP_FAILED) {
+        munmap(u->sq_ring, u->sq_ring_sz);
+    }
+    if (u->ring_fd >= 0) {
+        close(u->ring_fd);
+    }
+}
+
+static uint8_t *mini_uring_get_sqe(MiniUring *u)
+{
+    uint32_t tail = atomic_load_explicit((_Atomic uint32_t *)u->sq_tail,
+                                         memory_order_relaxed);
+    uint32_t idx = tail & *u->sq_mask;
+    uint8_t *sqe = u->sqes + idx * u->sqe_stride;
+
+    memset(sqe, 0, u->sqe_stride);
+    u->sq_array[idx] = idx;
+    return sqe;
+}
+
+static void mini_uring_advance_sq(MiniUring *u, uint32_t n)
+{
+    uint32_t tail = atomic_load_explicit((_Atomic uint32_t *)u->sq_tail,
+                                         memory_order_relaxed);
+
+    atomic_store_explicit((_Atomic uint32_t *)u->sq_tail, tail + n,
+                          memory_order_release);
+}
+
+static int mini_uring_enter(MiniUring *u, uint32_t to_submit,
+                            uint32_t min_complete)
+{
+    uint32_t flags = min_complete ? IORING_ENTER_GETEVENTS : 0U;
+
+    return (int)syscall(__NR_io_uring_enter, u->ring_fd, to_submit,
+                        min_complete, flags, NULL, 0);
+}
+
+static int ublk_ctrl_rpc(MiniUring *ctrl_ring, int ctrl_fd, uint32_t cmd_op,
+                         const HostUblkCtrlCmd *ccmd)
+{
+    uint8_t *sqe = mini_uring_get_sqe(ctrl_ring);
+    uint32_t head;
+    uint32_t tail;
+    int32_t res;
+
+    sqe[0] = (uint8_t)IORING_OP_URING_CMD_NUM;
+    memcpy(sqe + 4, &ctrl_fd, sizeof(int));
+    memcpy(sqe + 8, &cmd_op, sizeof(uint32_t));
+    memcpy(sqe + 48, ccmd, sizeof(*ccmd));
+    mini_uring_advance_sq(ctrl_ring, 1);
+
+    if (mini_uring_enter(ctrl_ring, 1, 1) < 0) {
+        return -errno;
+    }
+    head = atomic_load_explicit((_Atomic uint32_t *)ctrl_ring->cq_head,
+                                memory_order_relaxed);
+    tail = atomic_load_explicit((_Atomic uint32_t *)ctrl_ring->cq_tail,
+                                memory_order_acquire);
+    if (head == tail) {
+        return -EIO;
+    }
+    res = ctrl_ring->cqes[head & *ctrl_ring->cq_mask].res;
+    atomic_store_explicit((_Atomic uint32_t *)ctrl_ring->cq_head, head + 1,
+                          memory_order_release);
+    return res;
+}
+
+typedef struct UblkStartArg {
+    MiniUring *ctrl_ring;
+    int        ctrl_fd;
+    uint32_t   dev_id;
+    int        pid;
+    uint64_t   size_mb;
+    uint16_t   qdepth;
+    int        rc;
+} UblkStartArg;
+
+static void *ublk_start_thread(void *opaque)
+{
+    UblkStartArg *a = opaque;
+    HostUblkCtrlCmd cc;
+
+    memset(&cc, 0, sizeof(cc));
+    cc.dev_id = a->dev_id;
+    cc.queue_id = 0xffffU;
+    cc.data[0] = (uint64_t)a->pid;
+    a->rc = ublk_ctrl_rpc(a->ctrl_ring, a->ctrl_fd, HOST_UBLK_U_CMD_START_DEV,
+                          &cc);
+    if (a->rc < 0) {
+        fprintf(stderr, "femu-hostd: UBLK_U_CMD_START_DEV failed (%d)\n",
+                a->rc);
+        g_host_stop = 1;
+    } else {
+        fprintf(stderr, "femu-hostd: ublk ready at /dev/ublkb%u (%" PRIu64
+                " MiB, qdepth=%u)\n", a->dev_id, a->size_mb, a->qdepth);
+        fflush(stderr);
+    }
+    return NULL;
+}
+
+static int run_ublk_server(uint64_t size_mb)
+{
+    HostServer srv;
+    MiniUring ctrl_ring;
+    MiniUring io_ring;
+    HostUblkDevInfo info;
+    HostUblkCtrlCmd cc;
+    HostUblkParams params;
+    UblkStartArg sarg;
+    pthread_t sth;
+    const uint16_t qdepth = 64;
+    const uint32_t max_io = 131072;
+    int ctrl_fd = -1;
+    int cdev_fd = -1;
+    HostUblkDesc *iods = NULL;
+    size_t iods_sz;
+    uint8_t *io_pool = NULL;
+    char cdev_path[64];
+    char *err = NULL;
+    int rc = 1;
+
+    memset(&srv, 0, sizeof(srv));
+    femu_block_config_default(&srv.cfg);
+    srv.cfg.devsz_mb = size_mb;
+    srv.cfg.payload_mode = FEMU_PAYLOAD_BYTES;
+    srv.eng = ftl_engine_create(&srv.cfg, &err);
+    if (!srv.eng) {
+        fprintf(stderr, "femu-hostd: %s\n", err ? err : "ftl init failed");
+        free(err);
+        return 1;
+    }
+
+    ctrl_fd = open("/dev/ublk-control", O_RDWR);
+    if (ctrl_fd < 0) {
+        perror("femu-hostd: open /dev/ublk-control (modprobe ublk_drv)");
+        ftl_engine_destroy(srv.eng);
+        return 1;
+    }
+    if (mini_uring_init(&ctrl_ring, 8, IORING_SETUP_SQE128) < 0) {
+        perror("femu-hostd: io_uring_setup(ctrl)");
+        close(ctrl_fd);
+        ftl_engine_destroy(srv.eng);
+        return 1;
+    }
+
+    memset(&info, 0, sizeof(info));
+    info.nr_hw_queues = 1;
+    info.queue_depth = qdepth;
+    info.max_io_buf_bytes = max_io;
+    info.dev_id = UINT32_MAX;
+    info.ublksrv_pid = getpid();
+    info.flags = HOST_UBLK_F_CMD_IOCTL_ENCODE;
+
+    memset(&cc, 0, sizeof(cc));
+    cc.dev_id = UINT32_MAX;
+    cc.queue_id = 0xffffU;
+    cc.len = sizeof(info);
+    cc.addr = (uint64_t)(uintptr_t)&info;
+    if (ublk_ctrl_rpc(&ctrl_ring, ctrl_fd, HOST_UBLK_U_CMD_ADD_DEV, &cc) < 0) {
+        perror("femu-hostd: UBLK_U_CMD_ADD_DEV");
+        goto out_ctrl;
+    }
+
+    memset(&params, 0, sizeof(params));
+    params.len = sizeof(params);
+    params.types = HOST_UBLK_PARAM_TYPE_BASIC | HOST_UBLK_PARAM_TYPE_DISCARD;
+    params.basic.logical_bs_shift = 9;
+    params.basic.physical_bs_shift = 12;
+    params.basic.io_opt_shift = 12;
+    params.basic.io_min_shift = 9;
+    params.basic.max_sectors = max_io / 512U;
+    params.basic.dev_sectors = (size_mb << 20) / 512ULL;
+    params.discard.discard_granularity = 4096;
+    params.discard.max_discard_sectors = max_io / 512U;
+    params.discard.max_discard_segments = 1;
+
+    memset(&cc, 0, sizeof(cc));
+    cc.dev_id = info.dev_id;
+    cc.queue_id = 0xffffU;
+    cc.len = sizeof(params);
+    cc.addr = (uint64_t)(uintptr_t)&params;
+    if (ublk_ctrl_rpc(&ctrl_ring, ctrl_fd, HOST_UBLK_U_CMD_SET_PARAMS,
+                      &cc) < 0) {
+        perror("femu-hostd: UBLK_U_CMD_SET_PARAMS");
+        goto out_del;
+    }
+
+    snprintf(cdev_path, sizeof(cdev_path), "/dev/ublkc%u", info.dev_id);
+    cdev_fd = open(cdev_path, O_RDWR);
+    if (cdev_fd < 0) {
+        perror("femu-hostd: open /dev/ublkcN");
+        goto out_del;
+    }
+    iods_sz = (size_t)qdepth * sizeof(HostUblkDesc);
+    iods_sz = (iods_sz + 4095U) & ~4095U;
+    iods = mmap(NULL, iods_sz, PROT_READ, MAP_SHARED, cdev_fd, 0);
+    if (iods == MAP_FAILED) {
+        perror("femu-hostd: mmap ublkc");
+        iods = NULL;
+        goto out_cdev;
+    }
+    if (posix_memalign((void **)&io_pool, 4096,
+                       (size_t)qdepth * max_io) != 0) {
+        goto out_cdev;
+    }
+    memset(io_pool, 0, (size_t)qdepth * max_io);
+
+    if (mini_uring_init(&io_ring, qdepth * 2U, 0) < 0) {
+        perror("femu-hostd: io_uring_setup(io)");
+        goto out_cdev;
+    }
+
+    /* Queue initial UBLK_U_IO_FETCH_REQ for every tag before START_DEV. */
+    for (uint16_t tag = 0; tag < qdepth; tag++) {
+        uint8_t *sqe = mini_uring_get_sqe(&io_ring);
+        uint32_t cmd_op = HOST_UBLK_U_IO_FETCH_REQ;
+        uint64_t udata = tag;
+        HostUblkIoCmd ic = {
+            .q_id = 0,
+            .tag = tag,
+            .result = 0,
+            .addr = (uint64_t)(uintptr_t)(io_pool + (size_t)tag * max_io),
+        };
+
+        sqe[0] = (uint8_t)IORING_OP_URING_CMD_NUM;
+        memcpy(sqe + 4, &cdev_fd, sizeof(int));
+        memcpy(sqe + 8, &cmd_op, sizeof(uint32_t));
+        memcpy(sqe + 32, &udata, sizeof(uint64_t));
+        memcpy(sqe + 48, &ic, sizeof(ic));
+        mini_uring_advance_sq(&io_ring, 1);
+    }
+    if (mini_uring_enter(&io_ring, qdepth, 0) < 0) {
+        perror("femu-hostd: submit initial FETCH_REQ");
+        goto out_ioring;
+    }
+
+    /*
+     * START_DEV invokes kernel add_disk(), which reads the partition table
+     * through our io_ring before START_DEV returns. Run START_DEV on a helper
+     * thread and enter the I/O loop immediately.
+     */
+    sarg.ctrl_ring = &ctrl_ring;
+    sarg.ctrl_fd = ctrl_fd;
+    sarg.dev_id = info.dev_id;
+    sarg.pid = getpid();
+    sarg.size_mb = size_mb;
+    sarg.qdepth = qdepth;
+    sarg.rc = -1;
+    if (pthread_create(&sth, NULL, ublk_start_thread, &sarg) != 0) {
+        goto out_ioring;
+    }
+
+    {
+        struct sigaction sa;
+
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = host_handle_sig;
+        sigaction(SIGINT, &sa, NULL);
+        sigaction(SIGTERM, &sa, NULL);
+    }
+
+    while (!g_host_stop) {
+        int ent = mini_uring_enter(&io_ring, 0, 1);
+        uint32_t head;
+        uint32_t tail;
+        uint32_t submitted = 0;
+
+        if (ent < 0 && errno == EINTR) {
+            continue;
+        }
+        if (ent < 0) {
+            break;
+        }
+        head = atomic_load_explicit((_Atomic uint32_t *)io_ring.cq_head,
+                                    memory_order_relaxed);
+        tail = atomic_load_explicit((_Atomic uint32_t *)io_ring.cq_tail,
+                                    memory_order_acquire);
+        while (head != tail) {
+            struct io_uring_cqe *cqe = &io_ring.cqes[head & *io_ring.cq_mask];
+            uint16_t tag = (uint16_t)cqe->user_data;
+            int32_t cres = cqe->res;
+
+            head++;
+            if (cres == HOST_UBLK_IO_RES_OK && tag < qdepth) {
+                HostUblkDesc d = iods[tag];
+                uint8_t *buf = io_pool + (size_t)tag * max_io;
+                FtlResult fr;
+                uint8_t *sqe = mini_uring_get_sqe(&io_ring);
+                uint32_t cmd_op = HOST_UBLK_U_IO_COMMIT_FETCH;
+                uint64_t udata = tag;
+                HostUblkIoCmd ic = {
+                    .q_id = 0,
+                    .tag = tag,
+                    .addr = (uint64_t)(uintptr_t)buf,
+                };
+
+                d.addr = (uint64_t)(uintptr_t)buf;
+                fr = host_ublk_dispatch(&srv, &d);
+                ic.result = (fr.status == FEMU_MODEL_OK) ?
+                            (int32_t)(d.nr_sectors * 512U) : -EIO;
+                sqe[0] = (uint8_t)IORING_OP_URING_CMD_NUM;
+                memcpy(sqe + 4, &cdev_fd, sizeof(int));
+                memcpy(sqe + 8, &cmd_op, sizeof(uint32_t));
+                memcpy(sqe + 32, &udata, sizeof(uint64_t));
+                memcpy(sqe + 48, &ic, sizeof(ic));
+                mini_uring_advance_sq(&io_ring, 1);
+                submitted++;
+            } else if (cres < 0) {
+                g_host_stop = 1;
+            }
+        }
+        atomic_store_explicit((_Atomic uint32_t *)io_ring.cq_head, head,
+                              memory_order_release);
+        if (submitted > 0) {
+            (void)mini_uring_enter(&io_ring, submitted, 0);
+        }
+    }
+
+    pthread_join(sth, NULL);
+    memset(&cc, 0, sizeof(cc));
+    cc.dev_id = info.dev_id;
+    cc.queue_id = 0xffffU;
+    (void)ublk_ctrl_rpc(&ctrl_ring, ctrl_fd, HOST_UBLK_U_CMD_STOP_DEV, &cc);
+    rc = (sarg.rc == 0) ? 0 : 1;
+
+out_ioring:
+    mini_uring_destroy(&io_ring);
+out_cdev:
+    free(io_pool);
+    if (iods) {
+        munmap(iods, iods_sz);
+    }
+    if (cdev_fd >= 0) {
+        close(cdev_fd);
+    }
+out_del:
+    memset(&cc, 0, sizeof(cc));
+    cc.dev_id = info.dev_id;
+    cc.queue_id = 0xffffU;
+    (void)ublk_ctrl_rpc(&ctrl_ring, ctrl_fd, HOST_UBLK_U_CMD_DEL_DEV, &cc);
+out_ctrl:
+    mini_uring_destroy(&ctrl_ring);
+    close(ctrl_fd);
+    ftl_engine_destroy(srv.eng);
+    return rc;
+}
+#else
+static int run_ublk_server(uint64_t size_mb)
+{
+    (void)size_mb;
+    fprintf(stderr, "femu-hostd: ublk requires Linux 6.0+\n");
+    return 1;
+}
+#endif
 
 typedef struct SelfTestArg {
     HostServer *srv;
@@ -686,19 +1546,25 @@ static int run_self_test(void)
     assert(srv.eng && !err);
     host_init_pci_cfg(&srv);
 
-    assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) == 0);
+    /* Spec mandates SOCK_STREAM for vfio-user! */
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
     arg.srv = &srv;
     arg.fd = sv[0];
     assert(pthread_create(&th, NULL, vfu_selftest_server_fn, &arg) == 0);
 
-    /* 1. Negotiate vfio-user VERSION & inspect PCIe config header. */
+    /* 1. Negotiate vfio-user VERSION + JSON caps, IRQ info & PCIe header. */
     {
         VfuVersion v = { 0, 0 };
         VfuRegAccess ra = { .offset = 0, .region = VFIO_REGION_PCI_CFG,
                             .count = 16 };
+        VfuIrqInfo ii = { .argsz = sizeof(ii), .index = 2 };
 
         vfu_client_rpc(sv[1], mid++, VFIO_USER_VERSION, &v, sizeof(v), -1,
                        rep, &rlen);
+        assert(rlen > sizeof(v) &&
+               strstr((const char *)(rep + sizeof(v)), "max_msg_fds") != NULL);
+        vfu_client_rpc(sv[1], mid++, VFIO_USER_DEVICE_GET_IRQINFO, &ii,
+                       sizeof(ii), -1, rep, &rlen);
         vfu_client_rpc(sv[1], mid++, VFIO_USER_REGION_READ, &ra, sizeof(ra),
                        -1, rep, &rlen);
         assert(rep[sizeof(ra) + 0] == 0x36 && rep[sizeof(ra) + 1] == 0x1b);
@@ -739,29 +1605,32 @@ static int run_self_test(void)
         asqe[0].cid = 10;
         asqe[0].prp1 = 0x110000ULL;
         asqe[0].cdw10 = 1;
-        /* Create I/O CQ at 0x10c000 */
+        /* Create I/O CQ 1 at 0x10c000 */
         memset(&asqe[1], 0, sizeof(asqe[1]));
         asqe[1].opcode = 0x05;
         asqe[1].cid = 11;
         asqe[1].prp1 = 0x10c000ULL;
         asqe[1].cdw10 = (63U << 16) | 1U;
-        /* Create I/O SQ at 0x108000 */
+        /* Create I/O SQ 1 bound to CQ 1 at 0x108000 */
         memset(&asqe[2], 0, sizeof(asqe[2]));
         asqe[2].opcode = 0x01;
         asqe[2].cid = 12;
         asqe[2].prp1 = 0x108000ULL;
         asqe[2].cdw10 = (63U << 16) | 1U;
+        asqe[2].cdw11 = (1U << 16);
 
         db = 3;
         vfu_bar0_write(sv[1], mid++, 0x1000, &db, 4);
         assert((acqe[0].status >> 1) == 0 && (acqe[2].status >> 1) == 0);
         assert(memcmp(gram + 0x10000 + 24, "FEMU-HOSTD-VFIO-USER", 20) == 0);
+        assert(gram[0x10000 + 512] == 0x66 && gram[0x10000 + 513] == 0x44);
     }
 
-    /* 4. Submit 16x4 KiB Writes + Reads + Flush over vfio-user I/O SQ. */
+    /* 4. Submit 16x4 KiB Writes + 12 KiB PRP-list Write/Read over I/O SQ 1. */
     {
         HostNvmeCmd *isqe = (HostNvmeCmd *)(gram + 0x8000);
         HostNvmeCqe *icqe = (HostNvmeCqe *)(gram + 0xc000);
+        uint64_t *prpl = (uint64_t *)(gram + 0x60000);
         uint32_t tail = 0;
 
         for (uint32_t i = 0; i < 16; i++) {
@@ -777,6 +1646,21 @@ static int run_self_test(void)
             isqe[tail].cdw12 = 7U;
             tail++;
         }
+        /* 12 KiB (3 pages) multi-page write via PRP1 + PRP-list */
+        memset(gram + 0x70000, 0x7a, 4096);
+        memset(gram + 0x71000, 0x7b, 4096);
+        memset(gram + 0x72000, 0x7c, 4096);
+        prpl[0] = 0x171000ULL;
+        prpl[1] = 0x172000ULL;
+        memset(&isqe[tail], 0, sizeof(isqe[tail]));
+        isqe[tail].opcode = 0x01;
+        isqe[tail].cid = 150;
+        isqe[tail].nsid = 1;
+        isqe[tail].prp1 = 0x170000ULL;
+        isqe[tail].prp2 = 0x160000ULL;
+        isqe[tail].cdw10 = 200U;
+        isqe[tail].cdw12 = 23U; /* 24 sectors = 12 KiB */
+        tail++;
         vfu_bar0_write(sv[1], mid++, 0x1008, &tail, 4);
 
         for (uint32_t i = 0; i < 16; i++) {
@@ -791,12 +1675,37 @@ static int run_self_test(void)
             isqe[tail].cdw12 = 7U;
             tail++;
         }
+        /* Read back 12 KiB via PRP-list into 0x180000..0x182fff */
+        prpl[4] = 0x181000ULL;
+        prpl[5] = 0x182000ULL;
+        memset(&isqe[tail], 0, sizeof(isqe[tail]));
+        isqe[tail].opcode = 0x02;
+        isqe[tail].cid = 250;
+        isqe[tail].nsid = 1;
+        isqe[tail].prp1 = 0x180000ULL;
+        isqe[tail].prp2 = 0x160020ULL;
+        isqe[tail].cdw10 = 200U;
+        isqe[tail].cdw12 = 23U;
+        tail++;
         vfu_bar0_write(sv[1], mid++, 0x1008, &tail, 4);
 
         for (uint32_t i = 0; i < 16; i++) {
-            assert((icqe[16 + i].status >> 1) == 0);
-            assert(icqe[16 + i].dw0 >= (uint32_t)cfg.pg_rd_lat);
+            assert((icqe[17 + i].status >> 1) == 0);
+            assert(icqe[17 + i].dw0 >= (uint32_t)cfg.pg_rd_lat);
             assert(gram[0x40000 + i * 4096U] == (uint8_t)(0x30 + i));
+        }
+        assert((icqe[33].status >> 1) == 0);
+        assert(gram[0x80000] == 0x7a && gram[0x81000] == 0x7b &&
+               gram[0x82000] == 0x7c);
+
+        /* Exercise DEVICE_RESET and DMA_UNMAP. */
+        vfu_client_rpc(sv[1], mid++, VFIO_USER_DEVICE_RESET, NULL, 0, -1,
+                       rep, &rlen);
+        {
+            VfuDmaUnmap du = { .addr = 0x100000ULL, .size = 1024 * 1024 };
+
+            vfu_client_rpc(sv[1], mid++, VFIO_USER_DMA_UNMAP, &du, sizeof(du),
+                           -1, rep, &rlen);
         }
     }
 
@@ -812,13 +1721,13 @@ static int run_self_test(void)
         uint8_t ubuf[4096];
         uint8_t rbuf[4096];
         HostUblkDesc dw = {
-            .op_flags = UBLK_IO_OP_WRITE,
+            .op_flags = HOST_UBLK_IO_OP_WRITE,
             .nr_sectors = 8,
             .start_sector = 256,
             .addr = (uint64_t)(uintptr_t)ubuf,
         };
         HostUblkDesc dr = {
-            .op_flags = UBLK_IO_OP_READ,
+            .op_flags = HOST_UBLK_IO_OP_READ,
             .nr_sectors = 8,
             .start_sector = 256,
             .addr = (uint64_t)(uintptr_t)rbuf,
@@ -837,7 +1746,8 @@ static int run_self_test(void)
     assert(ftl_engine_check_invariants(srv.eng, &err));
     assert(!err);
     ftl_engine_destroy(srv.eng);
-    printf("femu-hostd: self-test ok (vfio-user + ublk -> libfemu-core)\n");
+    printf("femu-hostd: self-test ok (SOCK_STREAM vfio-user + PRP-list + "
+           "ublk -> libfemu-core)\n");
     return 0;
 }
 
@@ -851,7 +1761,8 @@ int main(int argc, char **argv)
         { NULL, 0, NULL, 0 },
     };
     const char *transport = "vfio-user";
-    const char *sock_path = "/tmp/femu-hostd.sock";
+    const char *sock_path = NULL;
+    char default_sock[104];
     uint64_t size_mb = 64;
     bool self_test = false;
     int opt;
@@ -877,13 +1788,7 @@ int main(int argc, char **argv)
         return run_self_test();
     }
     if (!strcmp(transport, "ublk")) {
-        if (access("/dev/ublk-control", R_OK | W_OK) != 0) {
-            fprintf(stderr, "femu-hostd: /dev/ublk-control unavailable "
-                    "(modprobe ublk_drv on Linux 6.0+)\n");
-            return 1;
-        }
-        fprintf(stderr, "femu-hostd: ublk control device detected\n");
-        return 0;
+        return run_ublk_server(size_mb);
     }
     if (!strcmp(transport, "vfio-user")) {
         HostServer srv;
@@ -891,6 +1796,13 @@ int main(int argc, char **argv)
         int lfd, cfd;
         char *err = NULL;
 
+        if (!sock_path) {
+            const char *rt = getenv("XDG_RUNTIME_DIR");
+
+            snprintf(default_sock, sizeof(default_sock), "%s/femu-hostd.sock",
+                     (rt && *rt) ? rt : "/tmp");
+            sock_path = default_sock;
+        }
         memset(&srv, 0, sizeof(srv));
         femu_block_config_default(&srv.cfg);
         srv.cfg.devsz_mb = size_mb;
@@ -903,17 +1815,23 @@ int main(int argc, char **argv)
         }
         host_init_pci_cfg(&srv);
         unlink(sock_path);
-        lfd = socket(AF_UNIX, SOCK_SEQPACKET, 0);
+        lfd = socket(AF_UNIX, SOCK_STREAM, 0);
         memset(&sun, 0, sizeof(sun));
         sun.sun_family = AF_UNIX;
-        snprintf(sun.sun_path, sizeof(sun.sun_path), "%s", sock_path);
+        if (strlen(sock_path) >= sizeof(sun.sun_path)) {
+            fprintf(stderr, "femu-hostd: socket path too long\n");
+            ftl_engine_destroy(srv.eng);
+            return 1;
+        }
+        memcpy(sun.sun_path, sock_path, strlen(sock_path) + 1);
         if (lfd < 0 || bind(lfd, (struct sockaddr *)&sun, sizeof(sun)) < 0 ||
-            listen(lfd, 4) < 0) {
+            chmod(sock_path, 0600) < 0 || listen(lfd, 4) < 0) {
             perror("femu-hostd: socket");
             ftl_engine_destroy(srv.eng);
             return 1;
         }
-        fprintf(stderr, "femu-hostd: vfio-user listening on %s\n", sock_path);
+        fprintf(stderr, "femu-hostd: vfio-user (SOCK_STREAM) listening on %s\n",
+                sock_path);
         cfd = accept(lfd, NULL, NULL);
         if (cfd >= 0) {
             host_serve_vfu_conn(&srv, cfd);
