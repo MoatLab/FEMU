@@ -8,13 +8,16 @@ comments, so a URL in a comment or a "//" in a format string passes. The
 check fails when it finds no source file, so a wrong path cannot pass.
 
 Usage:
-    check-c-style.py [DIR]     scan DIR (default: hw/femu), exit 1 on a finding
+    check-c-style.py [--warn-size] [DIR]  scan DIR (default: hw/femu)
     check-c-style.py --self-test
 """
 
 import os
 import sys
 import tempfile
+
+PROD_SIZE_BUDGET = 1500
+TEST_SIZE_BUDGET = 2500
 
 
 def c99_comment_lines(text):
@@ -87,7 +90,25 @@ def scan_tree(root):
     return files, findings
 
 
-def run(root):
+def size_warnings(root):
+    """Advisory report of .c files exceeding soft maintainability budgets."""
+    warns = []
+    for d, _, names in os.walk(root):
+        for name in sorted(names):
+            if not name.endswith(".c"):
+                continue
+            path = os.path.join(d, name)
+            with open(path, encoding="utf-8", errors="replace") as f:
+                nlines = sum(1 for _ in f)
+            rel = path.replace("\\", "/")
+            is_test = "/tests/" in rel or rel.startswith("tests/")
+            limit = TEST_SIZE_BUDGET if is_test else PROD_SIZE_BUDGET
+            if nlines > limit:
+                warns.append((path, nlines, limit))
+    return sorted(warns, key=lambda x: -x[1])
+
+
+def run(root, warn_size=False):
     if not os.path.isdir(root):
         print(f"check-c-style: {root}: not a directory", file=sys.stderr)
         return 2
@@ -97,6 +118,11 @@ def run(root):
         return 2
     for path, ln, why in findings:
         print(f"{path}:{ln}: {why}")
+    if warn_size:
+        warns = size_warnings(root)
+        for path, nlines, limit in warns:
+            print(f"WARN {path}: {nlines} lines (soft budget <= {limit})")
+        print(f"check-c-style: {len(warns)} file(s) over soft size budget")
     if findings:
         print(f"check-c-style: {len(findings)} finding(s) in {files} files",
               file=sys.stderr)
@@ -137,8 +163,15 @@ def self_test():
     if run(os.path.join(tempfile.gettempdir(), "check-c-style-none")) != 2:
         print("self-test: a missing directory did not fail")
         bad += 1
-    print(f"check-c-style self-test: {len(cases) + 3 - bad} of "
-          f"{len(cases) + 3} passed")
+    with tempfile.TemporaryDirectory() as tmp:
+        big = os.path.join(tmp, "big.c")
+        with open(big, "w") as f:
+            f.write("int x;\n" * (PROD_SIZE_BUDGET + 5))
+        if len(size_warnings(tmp)) != 1:
+            print("self-test: size_warnings missed oversized .c file")
+            bad += 1
+    print(f"check-c-style self-test: {len(cases) + 4 - bad} of "
+          f"{len(cases) + 4} passed")
     return 1 if bad else 0
 
 
@@ -146,10 +179,20 @@ def main():
     args = sys.argv[1:]
     if args == ["--self-test"]:
         return self_test()
-    if len(args) > 1:
+    warn_size = False
+    pos = []
+    for a in args:
+        if a == "--warn-size":
+            warn_size = True
+        elif a.startswith("-"):
+            print(__doc__, file=sys.stderr)
+            return 2
+        else:
+            pos.append(a)
+    if len(pos) > 1:
         print(__doc__, file=sys.stderr)
         return 2
-    return run(args[0] if args else "hw/femu")
+    return run(pos[0] if pos else "hw/femu", warn_size=warn_size)
 
 
 if __name__ == "__main__":

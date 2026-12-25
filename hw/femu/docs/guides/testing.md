@@ -5,8 +5,9 @@ CI; the last runs inside a booted guest.
 
 | Tests | Where | What they cover | Run with |
 | --- | --- | --- | --- |
-| Unit tests | `hw/femu/tests/unit/` | the NAND timing math, the poller completion timing wheel and FTL priority queue, the hybrid mapping, the CXL cache, page table entries and caching API ring | `make -C hw/femu/tests check`, and `meson test --suite femu-unit` in a build; each runs a different subset |
-| Device tests (qtest) | `hw/femu/tests/qtest/femu-test*.c` | about 1,200 cases that drive the controller through its registers with no guest: every mode, admin and I/O commands, error paths, fuzzers, the CXL SSD | `qos-test` |
+| Unit tests | `hw/femu/tests/unit/` | 29 standalone C/GLib suites covering NAND/ONFI timing, pqueue, timing wheel, FTL/ZNS math, `FemuStateStream v2`, CXL cache/SPTE/CCA, Opal/HPKE/KMIP, KV, causal DAG, DRAM bank, `libfemu-core`, and plugin ABI | `make -C hw/femu/tests check`, and `meson test --suite femu-unit` in a build |
+| Device tests (qtest) | `hw/femu/tests/qtest/femu-test-*.c` | ~1,700+ cases across modular domain files driving the controller through its registers with no guest: every mode, admin and I/O commands, fuzzers, CXL SSD, TP4159, plugins | `qos-test` (or `hw/femu/scripts/femu-dev.py --changed`) |
+| Standalone tools & profiles | `hw/femu/tools/`, `hw/femu/pyfemu/`, `hw/femu/profiles/` | `femu-model`, `femu-nvmf`, `femu-hostd`, `femu-cxl-fabricd`, `femu-plugin-sdk`, `femu-ai-bench`, `femu-calib`, `femu-ui`, `pyfemu`, and TOML profiles | `tools-and-model` CI job / `femu-dev.py` |
 | Documentation checks | `hw/femu/scripts/` | the property reference, mode tables, links and every example in the docs | `make -C hw/femu/tests check-docs` |
 | Host tool checks | `hw/femu/scripts/femu-stat.py`, `femu-config-check.py` | the host tools against QEMU under qtest, with planted faults | `make -C hw/femu/tests check-tools` |
 | Configuration files | `hw/femu/scripts/ssd-config-test.sh` | every file in `scripts/configs/` starts QEMU | `ssd-config-test.sh BINARY` |
@@ -46,9 +47,14 @@ cd build
 ./pyvenv/bin/meson test --suite femu-unit --print-errorlogs
 ```
 
-A new test goes in `tests/meson.build`, in `tests/Makefile`, or in both.
-`hw/femu/scripts/check-unit-tests.py` fails CI for a test source that is in
-neither list.
+Every unit test `hw/femu/tests/unit/test-<name>.c` must be registered as
+`test-femu-<name>` in **both** `hw/femu/tests/meson.build` and
+`hw/femu/tests/Makefile`. `hw/femu/scripts/check-unit-tests.py` fails CI on
+any mismatch between the two lists.
+
+For fast incremental verification of touched files, run
+`python3 hw/femu/scripts/femu-dev.py --changed --fast` (add `--build-dir build`
+to run targeted qtests as well).
 
 ## Device tests (qtest)
 

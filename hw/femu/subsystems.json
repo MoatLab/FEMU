@@ -1,0 +1,231 @@
+{
+  "_spdx": "/* SPDX-License-Identifier: GPL-2.0-or-later */",
+  "schema": "femu.subsystems.v1",
+  "subsystems": {
+    "core-nvme": {
+      "paths": [
+        "hw/femu/femu*.c",
+        "hw/femu/femu*.h",
+        "hw/femu/nvme*.c",
+        "hw/femu/nvme*.h",
+        "hw/femu/admin-*.c",
+        "hw/femu/admin-*.h",
+        "hw/femu/dma.*",
+        "hw/femu/intr.c",
+        "hw/femu/dsa-copy.*",
+        "hw/femu/backend/*",
+        "hw/femu/nossd/*",
+        "hw/femu/inc/nvme-spec.h",
+        "hw/femu/inc/cpl-queue.h",
+        "hw/femu/inc/pqueue.h",
+        "hw/femu/inc/rte_ring.h",
+        "hw/femu/inc/femu-model.h",
+        "hw/femu/inc/femu-dram.h",
+        "hw/femu/inc/femu-plugin.h",
+        "hw/femu/lib/*"
+      ],
+      "unit_tests": [
+        "test-femu-pqueue",
+        "test-femu-cpl-queue",
+        "test-femu-stream",
+        "test-femu-checkpoint-chunks",
+        "test-femu-causal-dag",
+        "test-femu-dram-bank",
+        "test-femu-fsched",
+        "test-femu-ext-ops",
+        "test-femu-plugin-abi"
+      ],
+      "qtest_patterns": [
+        "cc-states",
+        "io-causes",
+        "nvme-tp4159-cdq-migration",
+        "policy-plugin-live"
+      ],
+      "checks": [
+        "python3 hw/femu/scripts/check-c-style.py",
+        "python3 hw/femu/scripts/check-model-deps.py"
+      ]
+    },
+    "bbssd-ftl": {
+      "paths": [
+        "hw/femu/bbssd/*",
+        "hw/femu/nand/*",
+        "hw/femu/inc/femu-ppa.h"
+      ],
+      "unit_tests": [
+        "test-femu-nand-media",
+        "test-femu-onfi-timing",
+        "test-femu-nand-profile",
+        "test-femu-hybrid-oracle",
+        "test-femu-ftl-index",
+        "test-femu-tier-math",
+        "test-femu-rber-math",
+        "test-femu-precon-math",
+        "test-femu-gc-fw",
+        "test-femu-ftl-engine"
+      ],
+      "qtest_patterns": [
+        "bbssd-ftl-shards-migrate",
+        "bbssd-compress-impr-rber",
+        "rber-vth-and-ldpc",
+        "io-causes"
+      ],
+      "checks": [
+        "python3 hw/femu/scripts/check-c-style.py",
+        "python3 hw/femu/scripts/check-model-deps.py"
+      ]
+    },
+    "zns": {
+      "paths": [
+        "hw/femu/zns/*"
+      ],
+      "unit_tests": [
+        "test-femu-zns-ftl-math",
+        "test-femu-ftl-engine"
+      ],
+      "qtest_patterns": [
+        "zns"
+      ],
+      "checks": [
+        "python3 hw/femu/scripts/check-c-style.py",
+        "python3 hw/femu/scripts/check-model-deps.py"
+      ]
+    },
+    "ocssd": {
+      "paths": [
+        "hw/femu/ocssd/*"
+      ],
+      "unit_tests": [
+        "test-femu-nand-media"
+      ],
+      "qtest_patterns": [
+        "oc20"
+      ],
+      "checks": [
+        "python3 hw/femu/scripts/check-c-style.py"
+      ]
+    },
+    "kvssd": {
+      "paths": [
+        "hw/femu/kvssd/*"
+      ],
+      "unit_tests": [
+        "test-femu-kv-model",
+        "test-femu-kv-lsm",
+        "test-femu-kv-pack"
+      ],
+      "qtest_patterns": [
+        "kv-"
+      ],
+      "checks": [
+        "python3 hw/femu/scripts/check-c-style.py",
+        "python3 hw/femu/scripts/check-model-deps.py"
+      ]
+    },
+    "csd": {
+      "paths": [
+        "hw/femu/csd/*"
+      ],
+      "unit_tests": [
+        "test-femu-ext-ops"
+      ],
+      "qtest_patterns": [
+        "csd-"
+      ],
+      "checks": [
+        "python3 hw/femu/scripts/check-c-style.py"
+      ]
+    },
+    "cxlssd": {
+      "paths": [
+        "hw/femu/cxlssd/*",
+        "hw/femu/inc/femu-cxl-fabric.h"
+      ],
+      "unit_tests": [
+        "test-femu-cxl-cache",
+        "test-femu-cxl-spte",
+        "test-femu-cxl-cca-ring"
+      ],
+      "qtest_patterns": [
+        "cxl-hbf-and-hdmdb-uffd"
+      ],
+      "checks": [
+        "python3 hw/femu/scripts/check-c-style.py",
+        "python3 hw/femu/scripts/check-model-deps.py"
+      ]
+    },
+    "security": {
+      "paths": [
+        "hw/femu/femu-opal.c",
+        "hw/femu/nvme-opal.*",
+        "hw/femu/femu-hpke.c",
+        "hw/femu/femu-kmip.c",
+        "hw/femu/femu-spdm.c",
+        "hw/femu/nvme-mi.c"
+      ],
+      "unit_tests": [
+        "test-femu-opal",
+        "test-femu-hpke",
+        "test-femu-kmip"
+      ],
+      "qtest_patterns": [
+        "opal",
+        "spdm"
+      ],
+      "checks": [
+        "python3 hw/femu/scripts/check-c-style.py"
+      ]
+    },
+    "tools-and-profiles": {
+      "paths": [
+        "hw/femu/tools/**",
+        "hw/femu/pyfemu/**",
+        "hw/femu/profiles/**"
+      ],
+      "unit_tests": [
+        "test-femu-ftl-engine",
+        "test-femu-plugin-abi"
+      ],
+      "qtest_patterns": [],
+      "checks": [
+        "python3 hw/femu/pyfemu/qmp.py --self-test",
+        "python3 hw/femu/pyfemu/config.py --self-test",
+        "python3 hw/femu/scripts/femu-profile.py --self-test",
+        "python3 hw/femu/tools/femu-calib/femu-probe.py --self-test",
+        "python3 hw/femu/tools/femu-calib/femu-calibrate.py --self-test",
+        "python3 hw/femu/tools/femu-ui/femu-ui.py --self-test"
+      ]
+    },
+    "tests": {
+      "paths": [
+        "hw/femu/tests/**"
+      ],
+      "unit_tests": [],
+      "qtest_patterns": [],
+      "checks": [
+        "python3 hw/femu/scripts/check-c-style.py",
+        "python3 hw/femu/scripts/check-unit-tests.py",
+        "python3 hw/femu/scripts/check-property-tests.py"
+      ]
+    },
+    "docs-and-scripts": {
+      "paths": [
+        "hw/femu/docs/**",
+        "hw/femu/scripts/**",
+        "hw/femu/subsystems.json",
+        "README.md",
+        "AGENTS.md",
+        "ROADMAP.md",
+        "CONTRIBUTING.md",
+        ".github/**"
+      ],
+      "unit_tests": [],
+      "qtest_patterns": [],
+      "checks": [
+        "python3 hw/femu/scripts/check-doc-links.py",
+        "python3 hw/femu/scripts/gen-combinations.py --check",
+        "python3 hw/femu/scripts/check-qemu-base.py"
+      ]
+    }
+  }
+}

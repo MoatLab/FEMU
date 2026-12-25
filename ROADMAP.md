@@ -18,7 +18,20 @@ issue to propose or claim one.
 - Streams directive (opt-in) alongside Flexible Data Placement.
 - Zoned: ZRWA, conventional zones, zone width, Changed Zone List.
 - Robustness: structured fuzzers for admin, I/O, zoned, FDP, key-value,
-  Open-Channel and computational storage paths; ASan/UBSan CI.
+  Open-Channel and computational storage paths; ASan/UBSan + `-DFEMU_FTL_ASSERT`
+  build-once/fan-out CI covering all standalone tools and unit suites.
+- Architecture & performance: modular core headers (`inc/nvme-spec.h`,
+  `femu-{ctrl,ns,req,stream,validate,workers}.*`), unified `FemuStateStream v2`
+  (TLV + CRC-32C) with first-class `ftl_shards` live migration, cacheline-aligned
+  `NvmeRequest` (`cmd` at CL2 offset 128), isolated queue/lock cachelines,
+  `slow_path_mask` + `MemoryListener` for guest-RAM rawmap safety.
+- Real bare-metal/disaggregated protocols & fidelity: Linux `nvme-tcp` target
+  (`femu-nvmf`), `SOCK_STREAM` `vfio-user` and pure-C11 Linux `io_uring` `ublk`
+  (`femu-hostd`), 2-VM `femu-cxl-fabricd` wire `BI_SNOOP`/`BI_ACK`, `der=uffd`
+  fault-handler thread, 3D HBF `(stack, die, plane)` + 4-way LRU HBM, ratified
+  NVMe 2.1/2.2 TP4159 (`0x3d/3e/41/42/45`), real `liblz4` compression +
+  refcounted inline dedup, preconditioned `femu-model` calibration (`dell-cd8p-e3s-1.6t.toml`),
+  unified `pyfemu` library, and `femu-dev.py` + `subsystems.json` agent-native DX.
 
 ## Next
 - A published guest regression suite (`hw/femu/tests/guest/`).

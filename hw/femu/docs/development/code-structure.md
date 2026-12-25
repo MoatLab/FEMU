@@ -10,19 +10,24 @@ is in [architecture](../concepts/architecture.md).
 
 | Path | What is there |
 | --- | --- |
-| [`femu.c`](../../femu.c) | QOM types `femu` and `femu-subsys`, property definitions, realize and exit, the FTL thread, mode registration |
+| [`femu.c`](../../femu.c) | QOM type `femu`, property definitions, realize/exit lifecycle, mode registration |
+| [`femu-validate.c`](../../femu-validate.c) | Realize-time geometry, mode, and cross-property constraint validation |
+| [`femu-workers.c`](../../femu-workers.c) | FTL main thread, multi-domain / multi-shard worker loops, and adaptive sleep |
+| [`femu-subsys.c`](../../femu-subsys.c) | `femu-subsys` QOM type, FDP subsystem/endurance-group management, shared-namespace registry |
+| [`femu-test-hooks.c`](../../femu-test-hooks.c) | Qtest-only `x-*` fault, hold, and synchronization QOM hooks |
 | [`femu-props.c`](../../femu-props.c) | Help text for every `femu` and `femu-subsys` property (what `-device femu,help` prints) |
-| [`nvme.h`](../../nvme.h) | NVMe structures, the `femu_mode` enum and the controller state `FemuCtrl` |
+| [`nvme.h`](../../nvme.h), [`femu-ctrl.h`](../../femu-ctrl.h), [`femu-ns.h`](../../femu-ns.h), [`femu-req.h`](../../femu-req.h) | Modular controller (`FemuCtrl`), namespace (`NvmeNamespace`), and cacheline-aligned request/queue (`NvmeRequest`, `NvmeSQueue`, `NvmeCQueue`) headers |
 | [`femu-ext-ops.h`](../../femu-ext-ops.h) | `FemuExtCtrlOps`: the handler table each mode exports, and its rules ([extension interface](extension-interface.md)) |
-| [`nvme-admin.c`](../../nvme-admin.c) | Admin commands, starting the pollers, namespace management, asynchronous events |
+| [`nvme-admin.c`](../../nvme-admin.c), [`admin-identify.c`](../../admin-identify.c), [`admin-features.c`](../../admin-features.c), [`admin-logs.c`](../../admin-logs.c) | Admin command dispatch, Identify builders, Get/Set Features, SMART/OCP/telemetry logs, `hiops_rammap_build()` + `MemoryListener` |
 | [`nvme-caps.c`](../../nvme-caps.c) | What the controller advertises: the Commands Supported and Effects and Supported Log Pages entries, and the Identify bits derived from them |
 | [`nvme-io.c`](../../nvme-io.c) | I/O commands and the poller loop that fetches submissions and posts completions |
 | [`nvme-util.c`](../../nvme-util.c) | Deallocation state per LBA (TRIM, Write Zeroes with deallocate, DULBE), queue head and tail and completion posting helpers, poller pause and resume, the Timestamp feature |
 | [`nvme-pel.c`](../../nvme-pel.c) | Persistent Event log and its `pel_file` |
+| [`femu-stream.c`](../../femu-stream.c), [`femu-stream.h`](../../femu-stream.h) | Unified `FemuStateStream v2` TLV + CRC-32C binary state codec shared by live migration, TP4159, and checkpoints |
 | [`femu-checkpoint.c`](../../femu-checkpoint.c) | Incremental persistence, chunk checksums, generation indexes and recovery |
 | [`femu-persist.c`](../../femu-persist.c) | `persist_file`: the data backend kept across runs, and the FTL sections of `persist_ftl` |
 | [`femu-sriov.c`](../../femu-sriov.c) | PCIe SR-IOV PF/VF capability setup, resource pools, Virtualization Management and VF inheritance |
-| [`femu-migrate.c`](../../femu-migrate.c) | Opt-in QEMU VMState live migration (`migratable=on`), switchover quiesce and config-digest checks |
+| [`femu-migrate.c`](../../femu-migrate.c), [`femu-nvme-mig.c`](../../femu-nvme-mig.c) | Opt-in QEMU VMState live migration (`migratable=on`, including multi-shard FTL) and NVMe 2.1/2.2 TP4159 (`0x3d/3e/41/42/45`, CDQ) hardware live migration |
 | [`femu-causal.c`](../../femu-causal.c) | Critical-path wait attribution and dependency ring (`io_causes`, `io_causes_detail`) |
 | [`nvme-pi.c`](../../nvme-pi.c) | Metadata and protection information |
 | [`nvme-streams.c`](../../nvme-streams.c) | Streams directive |
@@ -34,14 +39,15 @@ is in [architecture](../concepts/architecture.md).
 | [`nossd/`](../../nossd) | NoSSD mode (`nop.c`) |
 | [`kvssd/`](../../kvssd) | Key-value mode: commands, its FTL, Identify and features |
 | [`csd/`](../../csd) | Computational storage mode and its private commands |
-| [`cxlssd/`](../../cxlssd) | `femu-cxl-ssd`: QOM glue, the page cache, the DER modes, the caching API, CXL 3.1 DCD (`dcd.c`) |
-| [`nand/`](../../nand) | NAND media layer: per-cell-type timing tables and the timing of each operation |
-| [`backend/`](../../backend) | The DRAM backend that holds the emulated medium |
-| [`lib/`](../../lib), [`inc/`](../../inc) | Lock-free rings, FTL victim priority queue, `O(1)` poller completion deadline queue (`inc/cpl-queue.h`), and public Tier-1 model types (`inc/femu-model.h`) |
-| [`scripts/`](../../scripts) | Build and launch scripts, configs, guest tools, model-tier and documentation checks ([scripts reference](../reference/scripts.md)) |
-| [`tools/`](../../tools) | Guest tools for the CXL caching API (`tools/cca/`) and the standalone `femu-model` runner (`tools/femu-model/`) |
+| [`cxlssd/`](../../cxlssd) | `femu-cxl-ssd`: QOM glue (`qemu-adapter.c`), DER (`cxl-der.c` incl. `der=uffd` thread), page cache, 3D HBF `(stack, die, plane)` + 4-way LRU HBM, CXL 3.1 DCD (`dcd.c`), `femu-cxl-fabricd` client, CCA |
+| [`nand/`](../../nand) | NAND media layer: per-cell-type timing tables, ONFI, IMPR, and plugin `decide_preempt` |
+| [`backend/`](../../backend) | Cacheline-padded striped DRAM/sparse-file/metaonly backend that holds the emulated medium |
+| [`lib/`](../../lib), [`inc/`](../../inc) | Lock-free rings, FTL victim priority queue, `O(1)` completion wheel (`cpl-queue.h`), and pure Tier-1 headers (`nvme-spec.h`, `femu-model.h`, `femu-ppa.h`, `femu-dram.h`, `femu-plugin.h`, `femu-cxl-fabric.h`) |
+| [`pyfemu/`](../../pyfemu), [`profiles/`](../../profiles) | Shared Python QMP/TOML config library (`pyfemu`) and declarative SSD-DSL profiles (`profiles/*.toml`) |
+| [`scripts/`](../../scripts), [`subsystems.json`](../../subsystems.json) | Build/launch scripts, `femu-dev.py` agent/developer test router, `femu-profile.py`, model-tier and documentation checks ([scripts reference](../reference/scripts.md)) |
+| [`tools/`](../../tools) | Standalone `femu-model`, `femu-transports` (Linux `nvme-tcp`, `vfio-user`, `io_uring` `ublk`), `femu-cxl-fabricd`, `femu-calib`, `femu-ui`, `femu-plugin-sdk`, `femu-ai-bench`, and `cca` |
 | [`container/`](../../container) | The Containerfile for the build image and the devcontainer ([container](../getting-started/container.md)) |
-| [`tests/`](../../tests) | Unit tests, the qtest file, CSD guest tests ([testing](../guides/testing.md)) |
+| [`tests/`](../../tests) | 29 unit suites (`tests/unit/`) and modular domain qtests (`tests/qtest/femu-test-*.c`), CSD guest tests ([testing](../guides/testing.md)) |
 | [`docs/`](..) | This documentation ([doc map](../README.md)) |
 
 ## Model/engine dependency tiers

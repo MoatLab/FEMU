@@ -4714,8 +4714,8 @@ M: Maksim Davydov <davydov-max@yandex-team.ru>
 S: Supported
 F: scripts/compare-machine-types.py
 
-FEMU (NVMe SSD emulator)
-------------------------
+FEMU (NVMe SSD emulator - Core & Frontend)
+------------------------------------------
 M: Huaicheng Li <lhcwhu@gmail.com>
 W: https://github.com/MoatLab/FEMU
 T: git https://github.com/MoatLab/FEMU.git
@@ -4723,12 +4723,6 @@ S: Maintained
 F: hw/femu/
 F: hw/Kconfig
 F: hw/meson.build
-F: hw/cxl/cxl-device-utils.c
-F: hw/cxl/cxl-host.c
-F: hw/cxl/cxl-mailbox-utils.c
-F: hw/pci-bridge/cxl_root_port.c
-F: hw/pci-bridge/pci_expander_bridge.c
-F: include/hw/cxl/cxl_device.h
 F: accel/kvm/kvm-all.c
 F: include/system/kvm.h
 F: include/qemu/main-loop.h
@@ -4750,8 +4744,66 @@ F: tests/qtest/meson.build
 F: tests/qtest/qmp-cmd-test.c
 F: tests/qtest/libqos/qgraph.h
 F: util/async.c
-F: hw/femu/docs/development/good-first-tasks.md
+F: AGENTS.md
+F: CLAUDE.md
 F: README.md
+F: ROADMAP.md
 F: CONTRIBUTING.md
 F: CODE_OF_CONDUCT.md
 F: SECURITY.md
+F: .github/CODEOWNERS
+
+FEMU BBSSD / FTL & NAND Timing
+------------------------------
+M: Huaicheng Li <lhcwhu@gmail.com>
+S: Maintained
+F: hw/femu/bbssd/
+F: hw/femu/nand/
+F: hw/femu/inc/femu-model.h
+F: hw/femu/inc/femu-ppa.h
+F: hw/femu/inc/femu-plugin.h
+
+FEMU ZNS & FDP
+--------------
+M: Huaicheng Li <lhcwhu@gmail.com>
+S: Maintained
+F: hw/femu/zns/
+F: hw/femu/bbssd/ftl-fdp.c
+F: hw/femu/femu-subsys.c
+
+FEMU CXL-SSD & 3D HBF
+---------------------
+M: Huaicheng Li <lhcwhu@gmail.com>
+S: Maintained
+F: hw/femu/cxlssd/
+F: hw/femu/inc/femu-cxl-fabric.h
+F: hw/femu/tools/femu-cxl-fabricd/
+F: hw/femu/tools/cca/
+F: hw/cxl/cxl-device-utils.c
+F: hw/cxl/cxl-host.c
+F: hw/cxl/cxl-mailbox-utils.c
+F: hw/pci-bridge/cxl_root_port.c
+F: hw/pci-bridge/pci_expander_bridge.c
+F: include/hw/cxl/cxl_device.h
+
+FEMU Security (Opal, KPIO, SPDM, MI)
+------------------------------------
+M: Huaicheng Li <lhcwhu@gmail.com>
+S: Maintained
+F: hw/femu/nvme-opal.c
+F: hw/femu/nvme-opal.h
+F: hw/femu/femu-opal.c
+F: hw/femu/femu-hpke.c
+F: hw/femu/femu-kmip.c
+F: hw/femu/femu-spdm.c
+F: hw/femu/nvme-mi.c
+
+FEMU Tools, Transports, Calibration & Profiles
+----------------------------------------------
+M: Huaicheng Li <lhcwhu@gmail.com>
+S: Maintained
+F: hw/femu/pyfemu/
+F: hw/femu/profiles/
+F: hw/femu/scripts/
+F: hw/femu/tools/
+F: hw/femu/subsystems.json

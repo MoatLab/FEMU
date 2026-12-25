@@ -15,6 +15,8 @@ Read these in order:
    ways to get an image, SSH access.
 4. [Quick start](getting-started/quick-start.md): build, boot a BlackBox SSD,
    run fio and read the write amplification factor.
+5. [Automated VM boot](getting-started/automated-vm.md): unattended KVM VM
+   boot, SSH execution, and clean shutdown steps.
 
 To build in a container instead, or to work in a devcontainer, see
 [Container](getting-started/container.md).

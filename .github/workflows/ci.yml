@@ -481,6 +481,7 @@ jobs:
         python3 hw/femu/scripts/femu-scale-bench.py --self-test
         python3 hw/femu/scripts/qtest-shard.py --self-test
         python3 hw/femu/scripts/check-model-deps.py --self-test
+        python3 hw/femu/scripts/femu-dev.py --self-test
 
   # Compile the FEMU objects alone without KVM to catch KVM-only build drift.
   no-kvm-build:

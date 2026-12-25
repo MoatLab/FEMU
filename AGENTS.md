@@ -1,123 +1,108 @@
-# FEMU for AI agents
+<!--
+SPDX-License-Identifier: GPL-2.0-or-later
+-->
 
-This file tells an automated agent how to build FEMU, start a guest with an
-emulated SSD, and run commands in it. Each step runs without questions.
-People can use the same steps. The full manual is in
-[hw/femu/docs/](hw/femu/docs/README.md).
+# FEMU Engineering Guide for Coding Agents
 
-```
- build FEMU --> guest image --> boot (background) --> wait for SSH
-     --> commands in the guest --> poweroff --> wait for QEMU to exit
-```
+This file is the engineering contract for AI coding agents (`AGENTS.md` and
+symlink `CLAUDE.md`) and human contributors editing `MoatLab/FEMU`.
+For unattended KVM guest VM boot instructions, see
+[hw/femu/docs/getting-started/automated-vm.md](hw/femu/docs/getting-started/automated-vm.md).
+The full user and design manual is in [hw/femu/docs/README.md](hw/femu/docs/README.md).
 
-## Host needs
+## 1. Architecture Seams & Module Boundaries
 
-- x86_64 Linux with KVM: `/dev/kvm` must be readable and writable.
-- `sudo` without a password prompt, or a cached credential (`sudo -v`).
-  The launchers start QEMU with `sudo`.
-- Free memory: the SSD size plus 4 GiB for the guest. The default BBSSD
-  launcher needs about 17 GiB.
-- Network access and `curl` for the guest image download.
-- Personalization uses `ssh-keygen`, `qemu-img`, `qemu-system-x86_64` and
-  a seed image builder. On Ubuntu, install `openssh-client` and
-  `cloud-image-utils` for `ssh-keygen` and `cloud-localds`. The FEMU
-  build provides both QEMU binaries.
+All FEMU code lives under `hw/femu/` so upstream QEMU rebases stay minimal
+(checked by `hw/femu/scripts/check-qemu-base.py`). Never touch files outside
+`hw/femu/` unless a hook is strictly required and recorded in
+[qemu-base.md](hw/femu/docs/development/qemu-base.md).
 
-## 1. Build
+FEMU enforces three clean architectural tiers via
+`hw/femu/scripts/check-model-deps.py` (CI hard gate, 0 violations):
+
+| Tier | Paths | Allowed Dependencies |
+| --- | --- | --- |
+| **Tier 1 (Pure headers)** | `hw/femu/inc/{nvme-spec,femu-model,femu-ppa,femu-dram,femu-plugin,femu-cxl-fabric,cpl-queue,pqueue,rte_ring}.h`, `bbssd/*-math.h`, `zns/zns-math.h` | Standard C headers only; zero QEMU or GLib headers |
+| **Tier 2 (Reusable core)** | `bbssd/ftl-engine.c`, `bbssd/ftl-map*.c`, `zns/zftl-engine.c`, `nand/`, `kvssd/kv-*.c`, `femu-causal.c`, `femu-stream.c`, `femu-plugin-loader.c` | Standard C + GLib/`qemuutil`; zero `nvme.h`, `hw/*`, `system/*`, `FemuCtrl`, `NvmeRequest`, or BQL calls |
+| **Tier 3 (QEMU adapters)** | `femu.c`, `femu-validate.c`, `femu-workers.c`, `femu-subsys.c`, `femu-migrate.c`, `nvme-*.c`, `admin-*.c`, `bbssd/bb.c`, `zns/zns.c`, `cxlssd/qemu-adapter.c`, `cxlssd/cxl-der.c` | Full QEMU QOM/PCI/CXL/KVM APIs |
+
+Shared Python libraries live in `hw/femu/pyfemu/` (`qmp.py`, `config.py`).
+Declarative SSD-DSL profiles live in `hw/femu/profiles/*.toml` and compile via
+`hw/femu/scripts/femu-profile.py`. Standalone host tools and transports live in
+`hw/femu/tools/` (`femu-model`, `femu-transports`, `femu-cxl-fabricd`,
+`femu-calib`, `femu-ui`, `femu-plugin-sdk`, `femu-ai-bench`, `cca`).
+
+## 2. Hard Engineering Invariants
+
+Every commit MUST satisfy all of the following before pushing:
+
+1. **Header order & C style:** Every `.c` file begins with `#include "qemu/osdep.h"`
+   (except standalone Tier-1/Tier-2 tools). Use C89 `/* */` comments only (never
+   `//`), no trailing whitespace, and 0 errors in `hw/femu/scripts/check-patches.sh`.
+   Always sign off commits (`git commit -s`).
+2. **Memory safety & no DoS:** Never call `abort()` on guest- or client-triggerable
+   paths; return NVMe error status / `CSTS.CFS = 1` / `Error **errp`. Never use
+   `strcpy`/`sprintf` (use `pstrcpy`/`snprintf`). Always validate DMA lengths,
+   PRP/SGL boundaries, and PCI address space (never raw `&address_space_memory`
+   bypassing vIOMMU).
+3. **Concurrency & locking:** Use QEMU primitives (`QemuMutex`, `QemuSpin`,
+   `qatomic_load_acquire`/`qatomic_store_release`) — never raw `pthread_spin_*`
+   or `volatile bool`. Preserve `WITH_FEMU_CXL_LOCK()` BQL rules in `cxlssd/`
+   (any background thread taking `s->lock` must hold BQL; unlock BQL around
+   `qemu_thread_join()`).
+4. **Hot-path cacheline layout:** Preserve `QEMU_BUILD_BUG_ON` invariants in
+   `femu-req.h` (`offsetof(NvmeRequest, cmd) == 128`, `sizeof(NvmeRequest) % 64 == 0`,
+   isolated `NvmeSQueue.head`/`tail`, `NvmeCQueue.head`/`tail`, and `FemuCtrl`
+   locks). Any feature hooking I/O must register its bit in
+   `femu_compute_slow_path_mask()` (`hw/femu/nvme-admin.c`).
+5. **Serialization:** Multi-section state transfers (live migration, TP4159,
+   checkpoints) use `FemuStateStream v2` (`hw/femu/femu-stream.{h,c}`) with
+   TLV chunking and CRC-32C verification.
+6. **Tests & coverage:** Every unit test `hw/femu/tests/unit/test-<name>.c`
+   must be registered as `test-femu-<name>` in **both**
+   `hw/femu/tests/meson.build` and `hw/femu/tests/Makefile`
+   (`check-unit-tests.py`). Every device property must be exercised by a test
+   under `hw/femu/tests/` (`check-property-tests.py`).
+
+## 3. Fast 5-Second Inner Loop
+
+Use `hw/femu/scripts/femu-dev.py` to route changed files automatically to the
+exact style checks, unit tests, and targeted qtests:
 
 ```sh
-git clone https://github.com/MoatLab/FEMU.git
-cd FEMU
-mkdir build-femu
-cd build-femu
-cp ../femu-scripts/femu-copy-scripts.sh .
-./femu-copy-scripts.sh
-sudo ./pkgdep.sh
-./femu-compile.sh
+# Dry-run or run fast checks + unit tests for current changes (structured JSON)
+python3 hw/femu/scripts/femu-dev.py --changed --fast --json
+
+# Incremental QEMU + qos-test rebuild (never run make clean unnecessarily)
+ninja -C build qemu-system-x86_64 tests/qtest/qos-test
+
+# Run a single targeted qtest (~1-3 seconds; use detect_leaks=0 under ASan)
+ASAN_OPTIONS=detect_leaks=0 QTEST_QEMU_BINARY=build/qemu-system-x86_64 \
+    build/tests/qtest/qos-test -m quick \
+    -p /x86_64/pc/i440FX-pcihost/pci-bus-pc/pci-bus/femu/femu-tests/<name>
+
+# Run standalone unit tests without QEMU (~2 seconds)
+make -C hw/femu/tests check
 ```
 
-Success: `./qemu-system-x86_64 -device help | grep -c '"femu'` prints 3.
+## 4. Property & Documentation Checklist
 
-## 2. Guest image
+When adding or changing any `DEFINE_PROP_*` or QOM property:
 
-The fastest way downloads the prebuilt image and adds an SSH key:
+1. Add help text in `hw/femu/femu-props.c` (or `hw/femu/cxlssd/props.c`) and
+   classify the topic in `hw/femu/docs/property-topics.py`.
+2. Add a real test in the appropriate domain file under `hw/femu/tests/qtest/`
+   (`femu-test-{bbssd-*,nossd-*,cxl,zns,kv,csd,oc}.c`).
+3. Regenerate docs and verify all gates pass:
 
 ```sh
-./femu-get-image.sh --user-name "NAME" --email "EMAIL" --org "ORGANIZATION"
+python3 hw/femu/scripts/gen-property-docs.py --qemu build/qemu-system-x86_64
+python3 hw/femu/scripts/gen-property-docs.py --qemu build/qemu-system-x86_64 --check
+python3 hw/femu/scripts/gen-combinations.py
+python3 hw/femu/scripts/check-c-style.py
+python3 hw/femu/scripts/check-model-deps.py
+python3 hw/femu/scripts/check-unit-tests.py
+python3 hw/femu/scripts/check-property-tests.py
+python3 hw/femu/scripts/check-doc-links.py
+hw/femu/scripts/check-patches.sh HEAD~1 HEAD
 ```
-
-FEMU asks who downloads the image, to learn about its user community.
-Ask your user for the name, email and organization. Do not invent them.
-If the user declines, pass `--anonymous` in their place. Without either,
-the script stops with exit status 2.
-
-To build the image locally instead, run `./make-guest-image.sh`.
-
-Success: exit status 0 and the file `~/images/u20s.qcow2`. The SSH key of
-user `femu` is `~/images/femu-guest-key`. If a build fails, read
-`~/images/provision.log`.
-
-## 3. Boot in the background
-
-<!-- femu-untested: needs KVM, sudo and a guest image -->
-```bash
-sudo -v
-./run-blackbox.sh < /dev/null > vm.log 2>&1 &
-echo $! > vm.pid
-```
-
-One guest uses one SSH port. To run two guests, give each its own
-`SSH_PORT` and use the same value for `run-guest-ssh.sh`.
-
-## 4. Wait for SSH
-
-<!-- femu-untested: needs a running guest -->
-```bash
-for i in $(seq 1 60); do
-    ./run-guest-ssh.sh true 2> /dev/null && break
-    sleep 5
-done
-./run-guest-ssh.sh true
-```
-
-The guest boots in about 30 seconds. If the last command fails, read
-`vm.log`: it holds the QEMU messages and the guest console.
-
-## 5. Commands in the guest
-
-<!-- femu-untested: needs a running guest -->
-```bash
-./run-guest-ssh.sh sudo nvme list
-./run-guest-ssh.sh sudo fio --name=t --filename=/dev/nvme0n1 --direct=1 \
-    --ioengine=libaio --rw=randwrite --bs=4k --iodepth=16 --size=1G
-```
-
-`/dev/nvme0n1` is the emulated SSD. The guest disk is `/dev/sda`. The
-[quick start](hw/femu/docs/getting-started/quick-start.md) shows how to
-read the write amplification factor.
-
-## 6. Stop
-
-<!-- femu-untested: needs a running guest -->
-```bash
-./run-guest-ssh.sh sudo poweroff || true
-for i in $(seq 1 60); do
-    pgrep -f FEMU-BBSSD-VM > /dev/null || break
-    sleep 2
-done
-```
-
-The emulated SSD lives in host memory. Its data is gone after the guest
-stops.
-
-## Rules for agents
-
-- Do not start a second guest on a port that is in use.
-- Stop each guest that you start. A guest left running holds its memory.
-- Each mode has its own launcher:
-  - `run-nossd.sh`, `run-zns.sh` and `run-kvssd.sh`;
-  - `run-csd.sh` and `run-blackbox-fdp.sh`.
-- With another launcher, steps 3 to 6 stay the same. Only the `pgrep` name
-  in step 6 changes.
-- Report failures with the FEMU commit (`git rev-parse HEAD`), the
-  launcher, `vm.log` and the guest `dmesg`.

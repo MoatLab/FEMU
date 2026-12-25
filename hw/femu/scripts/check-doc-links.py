@@ -18,8 +18,15 @@ import re
 import sys
 import urllib.parse
 
-DEFAULT_FILES = ["README.md"]
-DEFAULT_DIRS = ["hw/femu/docs"]
+DEFAULT_FILES = [
+    "README.md",
+    "AGENTS.md",
+    "CONTRIBUTING.md",
+    "ROADMAP.md",
+    "SECURITY.md",
+    ".github/pull_request_template.md",
+]
+DEFAULT_DIRS = ["hw/femu/docs", "hw/femu/tools"]
 
 FENCE_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})")
 HEADING_RE = re.compile(r"^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$")

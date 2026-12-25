@@ -36,7 +36,8 @@ Do the steps in this order. Stop at the first step that fails.
 11. Wait for the Release check workflow; download its `release-notes` artifact.
 12. Read `notes.md` and `compat.txt` in the artifact.
 13. Create the release: `gh release create <tag> --verify-tag --notes-file notes.md`.
-14. Attach the manual: `gh release upload <tag> hw/femu/docs/femu-manual.pdf`.
+14. Build the PDF manual from the companion `MoatLab/femu-manual` repository
+    and attach it: `gh release upload <tag> /path/to/femu-manual/femu-manual.pdf`.
 15. Check that the README release badge shows the new release.
 
 ## What the release check does

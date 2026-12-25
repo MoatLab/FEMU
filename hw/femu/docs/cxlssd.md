@@ -4,12 +4,22 @@ SPDX-License-Identifier: GPL-2.0-or-later
 
 # CXL SSD design
 
+> **Doc map:** User setup & CLI flags live in [modes/cxl-ssd.md](modes/cxl-ssd.md);
+> architectural overview lives in [design/cxl-ssd.md](design/cxl-ssd.md); this
+> page is the low-level implementation, locking, KVM/DER, fabric, and 3D HBF
+> engineering reference.
+
 The opt-in `femu-cxl-ssd` device subclasses QEMU's CXL Type-3 device. It takes
 an ordinary volatile memory backend, preserving standard decoder translation,
-capacity reporting, CDAT construction, and media-disable checks. It has no
-NVMe controller of its own and changes no existing FEMU mode; a bbssd `femu`
-controller can optionally share its medium (see "NVMe front end"). An
-unlinked device supports opt-in pre-copy migration and cold media transfer.
+capacity reporting, CDAT construction, and media-disable checks. It also
+supports multi-VM shared-pool coherence via `femu-cxl-fabricd`
+(`fabric-socket` / `fabric-host-id` with `SCM_RIGHTS` shared `memfd` and wire
+`BI_SNOOP`/`BI_ACK`), a dedicated `userfaultfd` fault-handler thread for
+`der=uffd`, and 3D HBF `(stack, die, plane)` parallelism with a 4-way
+set-associative dirty-tracked LRU HBM buffer. It has no NVMe controller of its
+own and changes no existing FEMU mode; a bbssd `femu` controller can
+optionally share its medium (see "NVMe front end"). An unlinked device
+supports opt-in pre-copy migration and cold media transfer.
 
 ## Live VM migration
 

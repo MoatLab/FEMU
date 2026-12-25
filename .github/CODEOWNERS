@@ -1,0 +1,23 @@
+# FEMU subsystem code owners (kept in sync with MAINTAINERS)
+# See https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-code-owners
+
+# Default FEMU ownership
+/hw/femu/                       @huaicheng
+/.github/                       @huaicheng
+/AGENTS.md                      @huaicheng
+/CLAUDE.md                      @huaicheng
+
+# Subsystem paths (add dedicated reviewers here as the team grows)
+/hw/femu/bbssd/                 @huaicheng
+/hw/femu/nand/                  @huaicheng
+/hw/femu/zns/                   @huaicheng
+/hw/femu/cxlssd/                @huaicheng
+/hw/femu/kvssd/                 @huaicheng
+/hw/femu/csd/                   @huaicheng
+/hw/femu/ocssd/                 @huaicheng
+/hw/femu/tools/                 @huaicheng
+/hw/femu/pyfemu/                @huaicheng
+/hw/femu/profiles/              @huaicheng
+/hw/femu/scripts/               @huaicheng
+/hw/femu/tests/                 @huaicheng
+/hw/femu/docs/                  @huaicheng
