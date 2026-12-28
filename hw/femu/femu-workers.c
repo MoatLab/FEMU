@@ -886,6 +886,8 @@ void *femu_ftl_thread(void *arg)
                 __builtin_prefetch(&next->expire_time, 1, 3);
                 __builtin_prefetch(&next->nlb, 0, 3);
                 __builtin_prefetch(&next->cmd, 0, 3);
+                __builtin_prefetch(&next->write_data, 1, 3);
+                __builtin_prefetch(&next->wake_ns, 0, 3);
             }
             if (unlikely(!count)) {
                 qatomic_store_release(&n->ftl_in_sweep, false);
