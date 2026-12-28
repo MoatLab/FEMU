@@ -166,6 +166,7 @@ bool bb_try_inline_read(NvmeRequest *req, int poller)
 {
     struct ssd *ssd = req->ns->ssd;
     struct ssdparams *sp;
+    struct nand_block *blk;
     struct ppa ppa;
     uint64_t first, last, *pages, start;
     NandLoc loc;
@@ -207,7 +208,9 @@ bool bb_try_inline_read(NvmeRequest *req, int poller)
     if (!mapped_ppa(&ppa) || !valid_ppa(ssd, &ppa)) {
         return false;
     }
-    qatomic_inc(&get_blk(ssd, &ppa)->read_cnt);
+    /* Fetch the counter while decoding and reserving the LUN. */
+    blk = get_blk(ssd, &ppa);
+    __builtin_prefetch(&blk->read_cnt, 1, 3);
     start = req->stime + sp->l2p_dram_ns;
     loc = bb_decode_loc(ssd, &ppa, start, true);
     loc.origin = NAND_ORIGIN_HOST;
@@ -215,6 +218,7 @@ bool bb_try_inline_read(NvmeRequest *req, int poller)
                4 - MIN(req->sq->qprio, 3) : 2;
     req->reqlat = sp->l2p_dram_ns +
         nand_media_op(&ssd->media, &loc, NAND_MEDIA_READ, start).latency_ns;
+    qatomic_inc(&blk->read_cnt);
     req->expire_time += req->reqlat;
     pages = &ssd->inline_reads[poller - 1].pages;
     qatomic_set(pages, qatomic_read(pages) + 1);
