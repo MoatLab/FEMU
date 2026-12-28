@@ -208,9 +208,18 @@ bool bb_try_inline_read(NvmeRequest *req, int poller)
     if (!mapped_ppa(&ppa) || !valid_ppa(ssd, &ppa)) {
         return false;
     }
-    /* Fetch the counter while decoding and reserving the LUN. */
+    /*
+     * Overlap the counter fetch with LUN scheduling on dedicated
+     * pollers. With several queues sharing a poller, retire the
+     * counter first to avoid delaying the next queue in the sweep.
+     */
     blk = get_blk(ssd, &ppa);
-    __builtin_prefetch(&blk->read_cnt, 1, 3);
+    if (req->ns->ctrl->nr_pollers == ssd->inline_slots) {
+        __builtin_prefetch(&blk->read_cnt, 1, 3);
+    } else {
+        qatomic_inc(&blk->read_cnt);
+        blk = NULL;
+    }
     start = req->stime + sp->l2p_dram_ns;
     loc = bb_decode_loc(ssd, &ppa, start, true);
     loc.origin = NAND_ORIGIN_HOST;
@@ -218,7 +227,9 @@ bool bb_try_inline_read(NvmeRequest *req, int poller)
                4 - MIN(req->sq->qprio, 3) : 2;
     req->reqlat = sp->l2p_dram_ns +
         nand_media_op(&ssd->media, &loc, NAND_MEDIA_READ, start).latency_ns;
-    qatomic_inc(&blk->read_cnt);
+    if (blk) {
+        qatomic_inc(&blk->read_cnt);
+    }
     req->expire_time += req->reqlat;
     pages = &ssd->inline_reads[poller - 1].pages;
     qatomic_set(pages, qatomic_read(pages) + 1);
