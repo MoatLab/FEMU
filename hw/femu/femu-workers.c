@@ -431,19 +431,39 @@ static void femu_wait_inline_reads(FemuCtrl *n)
 static bool femu_inline_zns(FemuCtrl *n, int poller, NvmeRequest *req)
 {
     FemuSweep *s = &n->poller_in_sweep[poller];
+    uint64_t lpn;
     bool done;
 
     if (req->cmd_opcode != NVME_CMD_READ || req->cmd.opcode != NVME_CMD_READ ||
         !req->ns || req->status != NVME_SUCCESS || req->fused ||
-        req->opal_synth || req->write_data || req->wake_ns) {
+        req->opal_synth || req->write_data || req->wake_ns ||
+        !zns_inline_candidate(req, &lpn)) {
         return false;
     }
-    qatomic_set(&s->inline_read, true);
-    smp_mb(); /* publish the reader before sampling the worker */
-    done = !qatomic_load_acquire(&n->ftl_in_sweep) &&
-           !qatomic_read(&n->test_ftl_hold) && n->dataplane_started &&
-           !femu_ring_count(n->to_ftl[poller]) && zns_try_inline_read(req);
-    qatomic_store_release(&s->inline_read, false);
+    /*
+     * A short worker burst should not divert every poller's next read
+     * to the worker, keeping its queue busy indefinitely. Drop the
+     * reader flag before waiting and bound the wait for mixed loads.
+     */
+    for (unsigned retry = 0; ; retry++) {
+        if (!qatomic_read(&n->ftl_in_sweep) &&
+            !femu_ring_count(n->to_ftl[poller])) {
+            qatomic_set(&s->inline_read, true);
+            smp_mb(); /* publish the reader before sampling the worker */
+            if (!qatomic_load_acquire(&n->ftl_in_sweep)) {
+                done = !qatomic_read(&n->test_ftl_hold) &&
+                       n->dataplane_started && zns_try_inline_read(req, lpn);
+                qatomic_store_release(&s->inline_read, false);
+                break;
+            }
+            qatomic_store_release(&s->inline_read, false);
+        }
+        if (retry == 256 || !qatomic_read(&n->dataplane_started) ||
+            qatomic_read(&n->test_ftl_hold)) {
+            return false;
+        }
+        cpu_relax();
+    }
     if (done && unlikely(qtest_enabled())) {
         qatomic_inc(&n->ftl_inline_steps);
     }

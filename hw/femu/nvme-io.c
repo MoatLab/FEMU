@@ -770,9 +770,17 @@ static inline void nvme_req_handoff(FemuCtrl *n, NvmeSQueue *sq,
         unsigned slot = 0;
         bool is_domain = false;
 
-        if (n->zns_inline_cfg && (!fb || !fb->count) &&
-            nvme_ftl_inline(n, req, index_poller)) {
-            return;
+        if (n->zns_inline_cfg && req->cmd_opcode == NVME_CMD_READ) {
+            /*
+             * Publish predecessors before testing the worker ring. A
+             * single fallback must not send the whole read burst there.
+             */
+            if (fb && fb->count) {
+                nvme_ftl_batch_flush(n, fb, index_poller);
+            }
+            if (nvme_ftl_inline(n, req, index_poller)) {
+                return;
+            }
         }
         if (n->stage_sets) {
             req->t_handoff = femu_io_now(n);
