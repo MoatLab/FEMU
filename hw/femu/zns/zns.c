@@ -831,25 +831,26 @@ static uint16_t zns_check_zone_read(NvmeNamespace *ns, uint64_t slba, uint32_t n
     uint64_t end = slba + nlb;
     uint16_t status;
 
+    /*
+     * A single-zone read needs only the atomic state byte. Zone starts
+     * and sizes are fixed while the dataplane runs. Keep the lock across
+     * multiple zones so all states belong to the same snapshot.
+     */
+    if (likely(end <= bndry)) {
+        return zns_check_zone_state_for_read(zone);
+    }
+
+    QEMU_LOCK_GUARD(&ns->zns->zone_lock);
     status = zns_check_zone_state_for_read(zone);
-    if (status != NVME_SUCCESS) {
-        ;
-    } else if (unlikely(end > bndry)) {
+    if (status == NVME_SUCCESS) {
         if (!ns->cross_zone_read) {
-            status = NVME_ZONE_BOUNDARY_ERROR;
-        } else {
-            /*
-             * Read across zone boundary - check that all subsequent
-             * zones that are being read have an appropriate state.
-             */
-            do {
-                zone++;
-                status = zns_check_zone_state_for_read(zone);
-                if (status != NVME_SUCCESS) {
-                    break;
-                }
-            } while (end > zns_zone_rd_boundary(ns, zone));
+            return NVME_ZONE_BOUNDARY_ERROR;
         }
+        do {
+            zone++;
+            status = zns_check_zone_state_for_read(zone);
+        } while (status == NVME_SUCCESS &&
+                 end > zns_zone_rd_boundary(ns, zone));
     }
 
     return status;
@@ -871,9 +872,7 @@ uint16_t zns_check_compare(NvmeNamespace *ns, NvmeCmd *cmd)
     if (slba >= nsze || nlb > nsze - slba) {
         return NVME_LBA_RANGE | NVME_DNR;
     }
-    WITH_QEMU_LOCK_GUARD(&ns->zns->zone_lock) {
-        status = zns_check_zone_read(ns, slba, nlb);
-    }
+    status = zns_check_zone_read(ns, slba, nlb);
 
     return status ? status | NVME_DNR : NVME_SUCCESS;
 }
@@ -1823,9 +1822,7 @@ static uint16_t zns_nvme_rw(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
     }
     else
     {
-        WITH_QEMU_LOCK_GUARD(&ns->zns->zone_lock) {
-            status = zns_check_zone_read(ns, slba, nlb);
-        }
+        status = zns_check_zone_read(ns, slba, nlb);
         if (status) {
             goto unmap;
         }

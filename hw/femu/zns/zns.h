@@ -525,7 +525,7 @@ static inline size_t zns_l2b(NvmeNamespace *ns, uint64_t lba)
 
 static inline NvmeZoneState zns_get_zone_state(NvmeZone *zone)
 {
-    return zone->d.zs >> 4;
+    return qatomic_read(&zone->d.zs) >> 4;
 }
 
 static inline void zns_set_zone_state(NvmeNamespace *ns, NvmeZone *zone,
@@ -537,7 +537,7 @@ static inline void zns_set_zone_state(NvmeNamespace *ns, NvmeZone *zone,
     if (zns_get_zone_state(zone)) {
         count[zns_get_zone_state(zone)]--;
     }
-    zone->d.zs = state << 4;
+    qatomic_set(&zone->d.zs, state << 4);
     count[state]++;
 }
 
