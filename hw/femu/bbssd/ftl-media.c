@@ -179,13 +179,25 @@ bool bb_try_inline_read(NvmeRequest *req, int poller)
     sp = &ssd->sp;
     if (ssd->fdp_enabled) {
         for (uint64_t g = 0; g < ssd->nrg; g++) {
-            if (ssd->rg[g].ru_mgmt->free_ru_cnt <=
-                ssd->rg[g].ru_mgmt->gc_thres_rus) {
+            struct ru_mgmt *rm = ssd->rg[g].ru_mgmt;
+
+            /* Even a refused nonempty unit can reorder the heap. */
+            if (rm->free_ru_cnt <= rm->gc_thres_rus &&
+                (rm->mgmt_type != GC_GLOBAL_GREEDY ||
+                 pqueue_size(rm->victim_ru_pq))) {
                 return false;
             }
         }
     } else if (should_gc(ssd)) {
-        return false;
+        /*
+         * Sequential fill can cross the threshold with no invalid pages.
+         * Greedy selection then only peeks at an empty heap. Other
+         * policies can consume a random draw even on an empty heap.
+         */
+        if (strcmp(ssd->policy->name, "greedy") ||
+            pqueue_size(ssd->lm.victim_line_pq)) {
+            return false;
+        }
     }
     ssd_lpn_range(ssd, req, req->slba, req->nlb, &first, &last);
     if (first != last || first >= sp->tt_pgs) {

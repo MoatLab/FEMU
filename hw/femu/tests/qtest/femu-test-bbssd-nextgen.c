@@ -1422,6 +1422,8 @@ void femu_test_lun_inline(void *obj, void *data, QGuestAllocator *alloc)
     const char *opts[] = {
         "ftl_inline=off", "ftl_inline=on", "ftl_inline=on,ch_xfer_lat=1000",
         "ftl_inline=on,gc_thres_pcent=1,gc_thres_pcent_high=100",
+        "ftl_inline=on,gc_thres_pcent=1,gc_thres_pcent_high=100,"
+        "gc_policy=random",
     };
 
     for (int pass = 0; pass < ARRAY_SIZE(opts); pass++) {
@@ -1461,10 +1463,27 @@ void femu_test_lun_inline(void *obj, void *data, QGuestAllocator *alloc)
                              reads + 4);
         }
         steps = femu_g1_qom_get(qs->qts, "fi", "x-ftl-inline-steps");
-        if (pass == 1) {
+        /* Only ordinary greedy collection can skip the empty heap. */
+        if (pass == 1 || pass == 3) {
             g_assert_cmpuint(steps, >, 0);
         } else {
             g_assert_cmpuint(steps, ==, 0);
+        }
+        if (pass == 3) {
+            /*
+             * Close the line containing the overwrite. One invalid
+             * page is below the collection policy's minimum, but the
+             * victim heap is no longer empty.
+             */
+            for (int i = 1; i <= 64; i++) {
+                g_assert_cmphex(femu_rw(&c, NVME_CMD_WRITE, 8 * i, buf),
+                                ==, NVME_SUCCESS);
+            }
+            g_assert_cmphex(femu_rw(&c, NVME_CMD_READ, 0, buf), ==,
+                            NVME_SUCCESS);
+            g_assert_cmpuint(femu_g1_qom_get(qs->qts, "fi",
+                                             "x-ftl-inline-steps"), ==,
+                             steps);
         }
         femu_queue_free(&c, &c.io);
         femu_disable(&c);
