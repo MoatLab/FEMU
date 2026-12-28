@@ -2415,10 +2415,38 @@ static void wc_run(NandArrayContend rule, bool track, uint64_t *done,
     nand_media_destroy(&m);
 }
 
+static void test_read_timelines(void)
+{
+    NandMediaConfig cfg;
+    NandMedia m;
+    NandLoc loc = { 0 };
+
+    for (unsigned both = 0; both < 2; both++) {
+        bb_config(&cfg);
+        cfg.policy.array_contend = both ? NAND_CONTEND_LUN_AND_PLANE :
+                                          NAND_CONTEND_PLANE_ONLY;
+        nand_media_init(&m, &cfg);
+        lun_avail[0] = 5000;
+        pl_avail[0] = 2000;
+        check("read: LUN ahead of plane",
+              nand_media_op(&m, &loc, NAND_MEDIA_READ, 1000).latency_ns,
+              both ? 14000 : 11000);
+        check("read: LUN commitment", lun_avail[0], both ? 15000 : 5000);
+        check("read: plane commitment", pl_avail[0], both ? 15000 : 12000);
+        pl_avail[0] = 22000;
+        check("read: plane ahead of LUN",
+              nand_media_op(&m, &loc, NAND_MEDIA_READ, 20000).done_ns, 32000);
+        check("read: idle array",
+              nand_media_op(&m, &loc, NAND_MEDIA_READ, 40000).done_ns, 50000);
+        nand_media_destroy(&m);
+    }
+}
+
 static void test_wait_causes_same_time(void)
 {
     static const NandArrayContend rules[] = {
         NAND_CONTEND_LUN_ONLY, NAND_CONTEND_LUN_AND_PLANE,
+        NAND_CONTEND_PLANE_ONLY,
         NAND_CONTEND_LUN_PE_PLANE_READ,
     };
     uint64_t d0[WC_OPS], d1[WC_OPS];
@@ -3170,6 +3198,7 @@ int main(void)
     test_media_fail();
     test_cap_row();
     test_array_environment();
+    test_read_timelines();
     test_wait_causes_same_time();
     test_wait_causes_owner();
     test_wait_causes_planes();

@@ -2645,6 +2645,35 @@ NandOpCompletion nand_media_op_cause(NandMedia *m, const NandLoc *loc,
             c.latency_ns = done - stime;
             return c;
         }
+        /*
+         * With a single owner and no preemption or attribution, a plane
+         * read consumes exactly the timelines it waits for. Resolve each
+         * word once. Keep the LUN-only atomic rule above separate.
+         */
+        if (op == NAND_MEDIA_READ && !m->susp && !m->owner &&
+            !m->cfg.channel_mw && !m->cfg.timeline->lock_lun &&
+            !m->cfg.timeline->unlock_lun &&
+            (m->cfg.policy.array_contend == NAND_CONTEND_PLANE_ONLY ||
+             m->cfg.policy.array_contend == NAND_CONTEND_LUN_AND_PLANE)) {
+            void *opaque = m->cfg.timeline_opaque;
+            uint64_t *plane = m->cfg.timeline->plane_avail(opaque, loc);
+            uint64_t *lun = NULL;
+            uint64_t start = mx(t, *plane);
+
+            if (m->cfg.policy.array_contend == NAND_CONTEND_LUN_AND_PLANE) {
+                lun = m->cfg.timeline->lun_avail(opaque, loc);
+                start = mx(start, *lun);
+            }
+            done = start + alat;
+            die_acct(m, loc, t, start, alat, op, 1);
+            if (lun) {
+                *lun = done;
+            }
+            *plane = done;
+            c.done_ns = done;
+            c.latency_ns = done - stime;
+            return c;
+        }
         if (m->cfg.timeline->lock_lun) {
             m->cfg.timeline->lock_lun(m->cfg.timeline_opaque, loc);
         }
