@@ -471,7 +471,7 @@ uint64_t ssd_coarse_program_iu(struct ssd *ssd, uint64_t liu,
     pstart = t0 + (uint64_t)ssd->sp.l2p_dram_ns + rd_lat;
     for (uint32_t s = 0; s < cm->iu_pages; s++) {
         struct ppa wppa;
-        struct nand_cmd swr;
+        struct nand_cmd swr = { 0 };
         uint64_t wlat;
 
         if (!((new_valid >> s) & 1ULL)) {

@@ -1151,7 +1151,7 @@ static bool ssd_mp_fits(struct ssd_mp_batch *b, struct ppa *ppa,
 static uint64_t ssd_mp_charge(struct ssd *ssd, struct ssd_mp_batch *b,
                               int cmd)
 {
-    struct nand_cmd ncmd;
+    struct nand_cmd ncmd = { 0 };
     uint64_t lat;
     int i;
 
@@ -1463,7 +1463,7 @@ static uint64_t ssd_program_lpn(struct ssd *ssd, uint64_t lpn, uint64_t stime,
                                 uint64_t base, int stream, bool *placed)
 {
     struct map_write_plan plan;
-    struct nand_cmd swr;
+    struct nand_cmd swr = { 0 };
     struct ppa ppa;
     uint64_t lat;
     uint64_t more;
@@ -2102,7 +2102,7 @@ uint64_t ssd_read(struct ssd *ssd, NvmeRequest *req)
             continue;
         }
 
-        struct nand_cmd srd;
+        struct nand_cmd srd = { 0 };
         srd.type = USER_IO;
         srd.cmd = NAND_READ;
         srd.stime = dstart;

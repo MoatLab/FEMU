@@ -2184,7 +2184,7 @@ static uint64_t fdp_program_page(struct ssd *ssd, FemuReclaimGroup *rg,
     uint64_t pg = (uint64_t)spp->secsz * spp->secs_per_pg;
     uint64_t per = pg >> FDP_WRITTEN_SHIFT;
     FemuReclaimUnit *ru = ruh->rus[rg->rgidx];
-    struct nand_cmd swr;
+    struct nand_cmd swr = { 0 };
     struct ppa ppa;
 
     ppa = get_maptbl_ent(ssd, lpn);
