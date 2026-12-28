@@ -847,6 +847,17 @@ void *femu_ftl_thread(void *arg)
                               (unsigned)FEMU_FTL_BURST);
             count = femu_ring_dequeue(n->to_ftl[i], batch, limit);
             trace_femu_ftl_burst(i, count);
+            /*
+             * Fetch the next requests from the submitting core while the
+             * first command runs. Keep the single-command path unchanged.
+             */
+            for (unsigned j = 1; j < count; j++) {
+                NvmeRequest *next = batch[j];
+
+                __builtin_prefetch(&next->expire_time, 1, 3);
+                __builtin_prefetch(&next->nlb, 0, 3);
+                __builtin_prefetch(&next->cmd, 0, 3);
+            }
             if (unlikely(!count)) {
                 qatomic_store_release(&n->ftl_in_sweep, false);
                 continue;
