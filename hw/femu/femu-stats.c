@@ -503,6 +503,8 @@ static bool femu_stats_publish(FemuCtrl *n)
     if (shared) {
         qemu_mutex_unlock(&n->subsys->ns_lock);
     }
+    /* Clear before releasing workers so a later update stays visible. */
+    qatomic_set(&n->stats_dirty, false);
     if (unlikely(paused_workers)) {
         femu_domain_resume_others(n);
     }
@@ -533,9 +535,17 @@ void femu_stats_tick(FemuCtrl *n, bool busy, bool idle)
         }
     } else {
         now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+        /*
+         * An empty coordinator ring says nothing about the other domains.
+         * Publishing pauses every worker, so keep the same rate limit
+         * between bursts unless a resume requires a fresh snapshot.
+         */
+        if (n->n_ftl_workers > 1 && epoch == n->stats_epoch_seen &&
+            now - n->stats_pub_ns < FEMU_STATS_PERIOD_NS) {
+            return;
+        }
     }
     if (femu_stats_publish(n)) {
-        qatomic_set(&n->stats_dirty, false);
         n->stats_epoch_seen = epoch;
         n->stats_pub_ns = now;
     }

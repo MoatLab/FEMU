@@ -384,6 +384,15 @@ void femu_domain_resume_others(FemuCtrl *n)
     femu_wake_ftl(n, false);
 }
 
+/* Wake the publisher once per dirty interval, including worker-only I/O. */
+static void femu_domain_dirty(FemuCtrl *n)
+{
+    if (!qatomic_read(&n->stats_dirty)) {
+        qatomic_set(&n->stats_dirty, true);
+        femu_wake_ftl_slot(n, 0, false);
+    }
+}
+
 /* the lock of the namespace @req names, or NULL outside ftl_workers */
 static inline QemuSpin *femu_ns_spin(FemuCtrl *n, NvmeRequest *req)
 {
@@ -420,8 +429,8 @@ bool femu_ftl_try_inline(FemuCtrl *n, int poller, NvmeRequest *req)
         return false;
     }
     femu_ftl_execute(n, poller, req, false);
+    femu_domain_dirty(n);
     qemu_spin_unlock(l);
-    qatomic_set(&n->stats_dirty, true);
     /* qtest only: count the steps, off the hot path of a real run */
     if (unlikely(qtest_enabled())) {
         qatomic_inc(&n->ftl_inline_steps);
@@ -584,7 +593,7 @@ static void *femu_domain_worker_fn(void *opaque)
         count = femu_ring_dequeue(ring, batch, FEMU_FTL_DOMAIN_BURST);
         femu_ftl_run_domain_batch(n, batch, count);
         if (count > 0) {
-            qatomic_set(&n->stats_dirty, true);
+            femu_domain_dirty(n);
         }
         if (!amortize) {
             smp_mb(); /* publish work before clearing active */
@@ -651,6 +660,9 @@ static bool femu_ftl_try_park(FemuCtrl *n, FemuPollSleep *ps,
         return false;
     }
 
+    if (n->n_ftl_workers > 1 && qatomic_read(&n->stats_dirty)) {
+        timeout_ns = SCALE_MS;
+    }
     qatomic_store_release(&ps->state, FEMU_POLL_PARKED);
     femu_poll_wait(ps, gen, timeout_ns);
     qatomic_store_release(&ps->state, FEMU_POLL_ACTIVE);
