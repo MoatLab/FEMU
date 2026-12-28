@@ -4007,6 +4007,43 @@ void femu_test_bbssd_ftl_shards(void *obj, void *data,
         }
     }
 
+    /* Every poller sends one read to each shard before we drain any CQ. */
+    {
+        FemuQueue extra[3] = { 0 };
+        FemuQueue *queues[] = { &c.io, &extra[0], &extra[1], &extra[2] };
+
+        for (int i = 1; i < 4; i++) {
+            femu_burst_queue(&c, queues[i], i + 1);
+        }
+        qtest_memset(qts, rbuf, 0, 16 * 4096);
+        for (int i = 0; i < 4; i++) {
+            for (int sh = 0; sh < 4; sh++) {
+                unsigned pg = 4 * sh + i;
+                NvmeRwCmd rw = { 0 };
+
+                rw.opcode = NVME_CMD_READ;
+                rw.nsid = cpu_to_le32(1);
+                rw.dptr.prp1 = cpu_to_le64(rbuf + pg * 4096);
+                rw.slba = cpu_to_le64(pg * 8);
+                rw.nlb = cpu_to_le16(7);
+                femu_submit(&c, queues[i], (NvmeCmd *)&rw);
+            }
+        }
+        for (int i = 0; i < 4; i++) {
+            for (int j = 0; j < 4; j++) {
+                uint16_t sc = femu_complete(&c, queues[i], NULL, NULL);
+
+                g_assert_cmphex(FEMU_SC(sc), ==, NVME_SUCCESS);
+            }
+        }
+        for (int pg = 0; pg < 16; pg++) {
+            g_assert_cmpuint(qtest_readb(qts, rbuf + pg * 4096), ==, 0x80 + pg);
+        }
+        for (int i = 1; i < 4; i++) {
+            femu_queue_free(&c, queues[i]);
+        }
+    }
+
     /* Multi-shard DSM Deallocate covering 2 stripes (8 pages = 64 LBAs). */
     {
         NvmeDsmRange rng = {
