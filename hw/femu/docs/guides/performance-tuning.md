@@ -153,7 +153,15 @@ On a host with more than one NUMA node, a thread that reads memory on the
 other node pays the inter-socket latency on every access. Each NVMe command
 copies its data between the guest's RAM and FEMU's device memory, so keep
 the vCPUs, the pollers, the guest RAM and the device memory on one node,
-unless you mean to study the other case.
+when they fit.
+
+If the vCPUs and dedicated pollers need two sockets, try placing guest RAM
+with the vCPUs and device memory with the pollers. Bind the guest memory
+object with `host-nodes` and `policy=bind`, pin the KVM vCPU threads to
+that node, and set `io_numa_node` to the other node. Bind the process's
+default memory allocations to the poller node. The copy still crosses
+sockets. Compare both socket assignments at the same queue depth and
+check tail latency as well as throughput.
 
 To keep the whole QEMU process on node 0, start the launcher under
 `numactl`:

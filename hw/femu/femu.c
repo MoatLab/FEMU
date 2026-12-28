@@ -1293,6 +1293,15 @@ void femu_realize_steps(PCIDevice *pci_dev, Error **errp)
         }
     }
 
+    /* Private, fixed queue ownership for the lifetime of the backend. */
+    if (n->ftl_inline && (BBSSD(n) || ZNSSD(n)) && !n->namespace_modes &&
+        n->mbe && n->mbe->logical_space && !n->hostmem && !n->migratable &&
+        !n->cxl_dev && !n->sriov_is_vf && !n->sriov_max_vfs &&
+        !nvme_ns_shared(n) && !n->shared_storage && n->num_namespaces == 1 &&
+        n->nr_io_queues > 1 && femu_poller_count(n) == n->nr_io_queues) {
+        backend_init_readers(n->mbe, n->nr_io_queues);
+    }
+
     /* the host-link model is armed only when a knob asks for it */
     n->pcie_enabled = (n->pcie_bandwidth_mbps || n->pcie_prop_delay_ns ||
                        n->fabric_dpu_cores);

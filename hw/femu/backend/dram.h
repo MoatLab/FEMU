@@ -35,7 +35,13 @@ typedef enum FemuStoreMode {
 /* Cacheline-isolated striped backend range lock. */
 typedef struct FemuRangeLock {
     QemuMutex lock;
+    bool writing;
 } QEMU_ALIGNED(64) FemuRangeLock;
+
+/* Single writer per slot. Zero means idle, otherwise stripe index + 1. */
+typedef struct FemuRangeReader {
+    unsigned stripe;
+} QEMU_ALIGNED(64) FemuRangeReader;
 
 /* DRAM or HostMemoryBackend SSD logical byte store */
 typedef struct SsdDramBackend {
@@ -59,6 +65,8 @@ typedef struct SsdDramBackend {
     struct HostMemoryBackend *hostmem;
     struct MemoryRegion *mig_mr; /* QEMU migratable RAMBlock (migratable=on) */
     FemuRangeLock *range_locks; /* NULL: accesses take no lock */
+    FemuRangeReader *readers;
+    unsigned nr_readers;
     uint64_t range_waits;   /* lock takes that found the lock held */
 } SsdDramBackend;
 
@@ -89,6 +97,7 @@ static inline bool backend_has_payload(const SsdDramBackend *b)
 {
     return b && (b->logical_space || b->mode == FEMU_STORE_SPARSE_FILE);
 }
+void backend_init_readers(SsdDramBackend *b, unsigned count);
 void backend_init_range_locks(SsdDramBackend *b);
 void backend_free_range_locks(SsdDramBackend *b);
 #define FEMU_DIRTY_UNIT 65536

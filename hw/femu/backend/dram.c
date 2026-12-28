@@ -455,6 +455,15 @@ void backend_init_range_locks(SsdDramBackend *b)
     }
 }
 
+void backend_init_readers(SsdDramBackend *b, unsigned count)
+{
+    size_t bytes = sizeof(*b->readers) * count;
+
+    b->readers = qemu_memalign(64, bytes);
+    memset(b->readers, 0, bytes);
+    b->nr_readers = count;
+}
+
 void backend_free_range_locks(SsdDramBackend *b)
 {
     if (!b || !b->range_locks) {
@@ -462,6 +471,11 @@ void backend_free_range_locks(SsdDramBackend *b)
     }
     for (int i = 0; i < BACKEND_RANGE_LOCKS; i++) {
         qemu_mutex_destroy(&b->range_locks[i].lock);
+    }
+    if (b->readers) {
+        qemu_vfree(b->readers);
+        b->readers = NULL;
+        b->nr_readers = 0;
     }
     qemu_vfree(b->range_locks);
     b->range_locks = NULL;
@@ -795,10 +809,47 @@ static void backend_lock_contended(SsdDramBackend *b, QemuMutex *lock,
 }
 
 /*
+ * The writer already owns the stripe mutexes, in index order. Close
+ * those stripes to new readers, then wait only for overlapping copies.
+ * Pair the barrier with the poller's publication before checking writing.
+ * A reader never takes another lock while its slot is published.
+ */
+static void backend_wait_readers(SsdDramBackend *b, int run[2][2], int nr)
+{
+    for (int r = 0; r < nr; r++) {
+        for (int i = run[r][0]; i <= run[r][1]; i++) {
+            qatomic_set(&b->range_locks[i].writing, true);
+        }
+    }
+    smp_mb(); /* publish the closed stripes before scanning readers */
+    for (unsigned i = 0; i < b->nr_readers; i++) {
+        for (unsigned retry = 0; ; retry++) {
+            unsigned token = qatomic_load_acquire(&b->readers[i].stripe);
+            int stripe = (int)token - 1;
+
+            if (!token || ((stripe < run[0][0] || stripe > run[0][1]) &&
+                           (nr == 1 || stripe < run[1][0] ||
+                            stripe > run[1][1]))) {
+                break;
+            }
+            if (!retry) {
+                qatomic_inc(&b->range_waits);
+            }
+            if (retry < 64) {
+                cpu_relax();
+            } else {
+                g_usleep(1);
+            }
+        }
+    }
+}
+
+/*
  * Make an access to [off, off + len) of the backing store atomic with
  * respect to every other access that takes the locks of its range.
  */
-static void lock_range(SsdDramBackend *b, uint64_t off, uint64_t len)
+static void lock_range(SsdDramBackend *b, uint64_t off, uint64_t len,
+                       bool write)
 {
     int run[2][2];
     int nr, r, i;
@@ -814,12 +865,15 @@ static void lock_range(SsdDramBackend *b, uint64_t off, uint64_t len)
             }
         }
     }
+    if (write && b->readers) {
+        backend_wait_readers(b, run, nr);
+    }
 }
 
 /* Conservatively include mixed read/modify/write and rollback paths. */
 void backend_lock_range(SsdDramBackend *b, uint64_t off, uint64_t len)
 {
-    lock_range(b, off, len);
+    lock_range(b, off, len, true);
     if (b) {
         backend_mark_dirty(b, off, len);
     }
@@ -827,12 +881,12 @@ void backend_lock_range(SsdDramBackend *b, uint64_t off, uint64_t len)
 
 void backend_lock_range_ro(SsdDramBackend *b, uint64_t off, uint64_t len)
 {
-    lock_range(b, off, len);
+    lock_range(b, off, len, false);
 }
 
 void backend_lock_zero_range(SsdDramBackend *b, uint64_t off, uint64_t len)
 {
-    lock_range(b, off, len);
+    lock_range(b, off, len, true);
     if (b) {
         backend_mark_ckpt_dirty(b, off, len);
     }
@@ -849,6 +903,9 @@ static void unlock_range(SsdDramBackend *b, uint64_t off, uint64_t len)
     nr = backend_range_runs(off, len, run);
     for (r = 0; r < nr; r++) {
         for (i = run[r][0]; i <= run[r][1]; i++) {
+            if (b->readers && qatomic_read(&b->range_locks[i].writing)) {
+                qatomic_store_release(&b->range_locks[i].writing, false);
+            }
             qemu_mutex_unlock(&b->range_locks[i].lock);
         }
     }
@@ -940,7 +997,7 @@ int backend_rw_raw(SsdDramBackend *b, uint64_t off, uint8_t *h0, uint64_t len0,
             int rc;
 
             if (need_lock) {
-                lock_range(b, off, total);
+                lock_range(b, off, total, is_write);
             }
             rc = backend_file_rw(b->fd, off, h0, len0, is_write);
             if (!rc && rem) {
@@ -954,7 +1011,7 @@ int backend_rw_raw(SsdDramBackend *b, uint64_t off, uint8_t *h0, uint64_t len0,
         return -EIO;
     }
     if (need_lock) {
-        lock_range(b, off, total);
+        lock_range(b, off, total, is_write);
     }
     if (is_write) {
         backend_mark_dirty(b, off, total);
@@ -995,7 +1052,7 @@ int backend_rw(FemuCtrl *n, NvmeRequest *req, FemuBlockMap *map, uint64_t off)
     RCU_READ_LOCK_GUARD();
     ret = femu_dma_map_blocks(n, sg, !req->is_write, &list);
     if (!ret || (!req->is_write && list.nr)) {
-        lock_range(b, off, sg->size);
+        lock_range(b, off, sg->size, req->is_write);
         if (unlikely(!base)) {
             if (b->mode == FEMU_STORE_METAONLY) {
                 if (req->is_write) {
@@ -1082,7 +1139,7 @@ int backend_rw_vector(SsdDramBackend *b, QEMUSGList *qsg,
         uint64_t len = qsg->sg[i].len;
 
         if (is_write) {
-            lock_range(b, off, len);
+            lock_range(b, off, len, true);
             backend_mark_dirty(b, off, len);
             backend_copy_spans(n, &next, base + off, len, &hold);
             backend_mark_mig_dirty(b, off, len);
@@ -1098,7 +1155,7 @@ int backend_rw_vector(SsdDramBackend *b, QEMUSGList *qsg,
             if (fill_mask & 1) {
                 femu_dma_store_blocks(n, first, next - first, NULL, fill_byte);
             } else {
-                lock_range(b, off, len);
+                lock_range(b, off, len, false);
                 femu_dma_store_blocks(n, first, next - first, base + off, 0);
                 unlock_range(b, off, len);
             }

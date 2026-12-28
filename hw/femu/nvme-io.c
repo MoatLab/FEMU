@@ -1517,6 +1517,38 @@ static inline void nvme_bb_dom_push(FemuCtrl *n, NvmeBbDomBatch *db,
     }
 }
 
+/*
+ * A dedicated poller can announce one in-granule copy. If a writer
+ * already owns the stripe, withdraw before waiting for its mutex.
+ */
+static inline void nvme_ssd_read(FemuCtrl *n, const uint8_t *mb,
+                                 uint8_t *h0, uint64_t len0,
+                                 uint8_t *h1, uint64_t rem, int poller)
+{
+    SsdDramBackend *b = n->mbe;
+    uint64_t off = mb - (uint8_t *)b->logical_space;
+    uint64_t granule = 1ULL << BACKEND_RANGE_SHIFT;
+
+    if (n->lun_inline_cfg && (unsigned)(poller - 1) < b->nr_readers &&
+        (off & (granule - 1)) + len0 + rem <= granule) {
+        unsigned stripe = (off >> BACKEND_RANGE_SHIFT) % BACKEND_RANGE_LOCKS;
+        FemuRangeReader *reader = &b->readers[poller - 1];
+
+        qatomic_set(&reader->stripe, stripe + 1);
+        smp_mb(); /* pairs with backend_wait_readers */
+        if (!qatomic_load_acquire(&b->range_locks[stripe].writing)) {
+            memcpy(h0, mb, len0);
+            if (rem) {
+                memcpy(h1, mb + len0, rem);
+            }
+            qatomic_store_release(&reader->stripe, 0);
+            return;
+        }
+        qatomic_store_release(&reader->stripe, 0);
+    }
+    nvme_burst_read(n, mb, h0, len0, h1, rem);
+}
+
 static inline void nvme_bb_rd_flush(FemuCtrl *n, NvmeBbRd *tile,
                                     uint32_t *nt_p, NvmeBbDomBatch *db,
                                     NvmeFtlBatch *fb, int index_poller)
@@ -1535,7 +1567,8 @@ static inline void nvme_bb_rd_flush(FemuCtrl *n, NvmeBbRd *tile,
         } else if (nt == 2 && k == 0 && tile[1].len0 >= 512) {
             nvme_prefetch_512_tail(tile[1].mb);
         }
-        nvme_burst_read(n, r->mb, r->h0, r->len0, r->h1, r->rem);
+        nvme_ssd_read(n, r->mb, r->h0, r->len0, r->h1, r->rem,
+                      index_poller);
         nvme_bb_dom_push(n, db, fb, r->ring, r->slot, r->is_domain,
                          r->req, index_poller);
     }
@@ -1786,7 +1819,7 @@ nvme_ssd_submit_burst(FemuCtrl *n, NvmeSQueue *sq, int index_poller,
             if (nt) {
                 nvme_bb_rd_flush(n, tile, &nt, &db, &fb, index_poller);
             }
-            nvme_burst_read(n, mb, h0, len0, h1, rem);
+            nvme_ssd_read(n, mb, h0, len0, h1, rem, index_poller);
             rd_cmds++;
             rd_bytes += data_size;
             nvme_bb_dom_push(n, &db, &fb, cached_ring, cached_slot,
