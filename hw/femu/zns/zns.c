@@ -828,7 +828,7 @@ static uint16_t zns_check_zone_state_for_read(NvmeZone *zone)
     return status;
 }
 
-static uint16_t zns_check_zone_read(NvmeNamespace *ns, uint64_t slba, uint32_t nlb)
+uint16_t zns_check_zone_read(NvmeNamespace *ns, uint64_t slba, uint32_t nlb)
 {
     NvmeZone *zone = zns_get_zone_by_slba(ns, slba);
     uint64_t bndry = zns_zone_rd_boundary(ns, zone);

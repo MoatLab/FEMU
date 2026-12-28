@@ -1631,6 +1631,8 @@ uint16_t dma_read_cmd_fill(FemuCtrl *n, NvmeCmd *cmd, const uint8_t *ptr,
                            uint32_t len, uint32_t xfer);
 
 
+/* Caller has already checked the namespace bounds. */
+uint16_t zns_check_zone_read(NvmeNamespace *ns, uint64_t slba, uint32_t nlb);
 uint16_t zns_check_compare(NvmeNamespace *ns, NvmeCmd *cmd);
 
 /* Sanitize Status SSTAT: Global Data Erased, cleared by any write after it */

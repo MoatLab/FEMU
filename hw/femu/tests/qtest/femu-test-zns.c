@@ -632,7 +632,8 @@ void femu_test_zns_inline(void *obj, void *data, QGuestAllocator *alloc)
     QFemu *femu = obj;
     QTestState *qts = femu->dev.bus->qts;
     FemuCtrlState c = { 0 };
-    uint64_t buf;
+    uint8_t report[192];
+    uint64_t buf, boundary;
     int64_t start, steps;
 
     femu_enable(&c, &femu->dev, alloc);
@@ -652,6 +653,17 @@ void femu_test_zns_inline(void *obj, void *data, QGuestAllocator *alloc)
     } else {
         g_assert_cmpint(steps, ==, 0);
     }
+    /* A refused read must leave the destination and media untouched. */
+    femu_zone_report(&c, buf, report);
+    boundary = ldq_le_p(report + 64 + 64 + 16);
+    g_assert_cmpuint(boundary, >, 1);
+    qtest_memset(qts, buf, 0xbd, FEMU_DATA_SIZE);
+    g_assert_cmphex(FEMU_SC(femu_rw(&c, NVME_CMD_READ, boundary - 1, buf)),
+                    ==, NVME_ZONE_BOUNDARY_ERROR);
+    femu_g1_all(qts, buf, FEMU_DATA_SIZE, 0xbd);
+    g_assert_cmpint(femu_g1_qom_get(qts, "zi", "x-ftl-inline-steps"),
+                    ==, steps);
+    femu_zns_check_page(&c, buf, 0, 0x3c);
     guest_free(alloc, buf);
     femu_queue_free(&c, &c.io);
     femu_disable(&c);

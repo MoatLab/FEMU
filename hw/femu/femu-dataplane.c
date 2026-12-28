@@ -186,7 +186,7 @@ static void hiops_rammap_scan(FemuCtrl *n)
     n->fast_batch_clock_cfg = !(slow & FEMU_SLOW_OBS_MASK);
     n->fast_nossd_cfg = n->fast_skip_clock_cfg && n->hiops_nram > 0 &&
                         has_mbe && !(slow & FEMU_SLOW_COMMON_MASK);
-    n->fast_bbssd_cfg = BBSSD(n) && n->fast_batch_clock_cfg &&
+    n->fast_ssd_cfg = BBSSD(n) && n->fast_batch_clock_cfg &&
                         n->hiops_nram > 0 && has_mbe &&
                         !(slow & (FEMU_SLOW_COMMON_MASK |
                                   FEMU_SLOW_TIMING_MASK |
@@ -221,9 +221,11 @@ static void hiops_rammap_scan(FemuCtrl *n)
      * End-of-life write protection and FDP placement do not affect
      * ordinary reads on a private inline namespace. The burst stops
      * before writes so they still go through admission and placement.
+     * Zoned reads must also pass the usual zone state and boundary
+     * checks. All zone changes use the general path.
      */
-    if (bb_inline && n->lun_inline_cfg && n->hiops_nram > 0 && has_mbe) {
-        n->fast_bbssd_cfg = true;
+    if (n->lun_inline_cfg && n->hiops_nram > 0 && has_mbe) {
+        n->fast_ssd_cfg = true;
     }
     n->ftl_inline_cfg = n->ftl_inline && n->n_ftl_workers > 1 &&
                         n->ns_ftl_spin && !n->device_mw &&
@@ -260,7 +262,7 @@ static void hiops_mem_region_del(MemoryListener *listener,
 
         n->hiops_nram = 0;
         n->fast_nossd_cfg = false;
-        n->fast_bbssd_cfg = false;
+        n->fast_ssd_cfg = false;
         n->hiops_ram_dirty = true;
         nvme_resume_pollers(n, resume);
     }
@@ -311,7 +313,7 @@ void hiops_rammap_teardown(FemuCtrl *n)
     }
     n->hiops_nram = 0;
     n->fast_nossd_cfg = false;
-    n->fast_bbssd_cfg = false;
+    n->fast_ssd_cfg = false;
 }
 
 /*

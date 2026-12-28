@@ -1543,8 +1543,8 @@ static inline void nvme_bb_rd_flush(FemuCtrl *n, NvmeBbRd *tile,
 }
 
 static __attribute__((noinline)) uint32_t
-nvme_bbssd_submit_burst(FemuCtrl *n, NvmeSQueue *sq, int index_poller,
-                        uint32_t burst, int64_t sweep_now)
+nvme_ssd_submit_burst(FemuCtrl *n, NvmeSQueue *sq, int index_poller,
+                      uint32_t burst, int64_t sweep_now)
 {
     const NvmeCmd *sqes = (const NvmeCmd *)sq->dma_addr_hva;
     uint32_t sq_head = sq->head;
@@ -1553,7 +1553,9 @@ nvme_bbssd_submit_burst(FemuCtrl *n, NvmeSQueue *sq, int index_poller,
     uint32_t sq_avail = sq_tail >= sq_head ? sq_tail - sq_head :
                         sq_size - sq_head + sq_tail;
     uint32_t limit = MIN(burst, sq_avail);
-    bool reads_only = n->slow_path_mask & (FEMU_SLOW_EOL | FEMU_SLOW_SUBSYS);
+    bool zoned = ZNSSD(n);
+    bool reads_only = zoned ||
+                      (n->slow_path_mask & (FEMU_SLOW_EOL | FEMU_SLOW_SUBSYS));
     uint32_t cached_nsid = 0;
     NvmeNamespace *cached_ns = NULL;
     uint64_t cached_nsze = 0;
@@ -1621,7 +1623,8 @@ nvme_bbssd_submit_burst(FemuCtrl *n, NvmeSQueue *sq, int index_poller,
             NvmeNamespace *ns = nvme_ns(n, nsid);
             uint8_t lba_idx;
 
-            if (!ns || !NS_BBSSD(ns) || ns->id_ns.nsze == 0 ||
+            if (!ns || (zoned ? !NS_ZNSSD(ns) : !NS_BBSSD(ns)) ||
+                ns->id_ns.nsze == 0 ||
                 unlikely(qatomic_read(&ns->san_busy))) {
                 break;
             }
@@ -1659,6 +1662,10 @@ nvme_bbssd_submit_burst(FemuCtrl *n, NvmeSQueue *sq, int index_poller,
         data_size = nlb << cached_shift;
         if (unlikely(slba > cached_nsze || nlb > cached_nsze - slba ||
                      data_size > mdts_max)) {
+            break;
+        }
+        /* Fall back before consuming the SQE to report zone errors. */
+        if (zoned && zns_check_zone_read(cached_ns, slba, nlb)) {
             break;
         }
         data_offset = cached_be_off + (slba << cached_shift);
@@ -1727,6 +1734,10 @@ nvme_bbssd_submit_burst(FemuCtrl *n, NvmeSQueue *sq, int index_poller,
         req->cmd_opcode = cmd->opcode;
         req->wz_deac = false;
         req->eol_ro = false;
+        if (zoned) {
+            req->zone_resets.nr = 0;
+            req->zone_finishes.nr = 0;
+        }
         req->cancel = false;
         req->t_submit = sweep_now;
         req->xfer_bytes = 0;
@@ -2030,12 +2041,12 @@ static uint32_t nvme_process_sq_io(NvmeSQueue *sq, int index_poller,
                 nvme_ic_account(n, cq, fast_taken, false);
             }
         }
-    } else if (n->fast_bbssd_cfg && batch_clock && !n->print_log &&
+    } else if (n->fast_ssd_cfg && batch_clock && !n->print_log &&
                !qatomic_read(&n->iotrace_on) &&
                !qatomic_read(&n->test_copy_hold) &&
                !unlikely(nvme_sanitize_busy(n)) &&
                !sq->nr_aborts && !left && sq->phys_contig) {
-        taken = nvme_bbssd_submit_burst(n, sq, index_poller, burst, sweep_now);
+        taken = nvme_ssd_submit_burst(n, sq, index_poller, burst, sweep_now);
     }
 
     inline_mode = NOSSD(n) && n->hiops_inline;

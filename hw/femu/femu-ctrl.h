@@ -352,7 +352,7 @@ typedef struct FemuPollerAck {
 /*
  * Named slow-path feature bits on FemuCtrl.slow_path_mask. Any feature that
  * hooks the I/O path sets its bit in femu_compute_slow_path_mask(), replacing
- * ad-hoc multi-flag conjunctions across fast_nossd_cfg / fast_bbssd_cfg.
+ * ad-hoc multi-flag conjunctions across fast_nossd_cfg / fast_ssd_cfg.
  */
 enum {
     FEMU_SLOW_STAGE_SETS    = 1ULL << 0,
@@ -1535,7 +1535,7 @@ typedef struct FemuCtrl {
     bool            fast_skip_clock_cfg;
     bool            fast_batch_clock_cfg;
     bool            fast_nossd_cfg;
-    bool            fast_bbssd_cfg;
+    bool            fast_ssd_cfg;
     bool            fast_cpl_cfg;
     int             hiops_nram;
     uint64_t        mdts_max_bytes;
