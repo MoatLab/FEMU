@@ -43,6 +43,12 @@ void femu_test_zoned_format_index(void *obj, void *data,
     qtest_memread(femu->dev.bus->qts, buf + 2816 + 16, &zsze, sizeof(zsze));
     g_assert_cmpint(le64_to_cpu(zsze), >, 0);
 
+    /* No single-sector split hint for ordinary reads within a zone. */
+    g_assert_cmpint(femu_identify(&c, 1, NVME_ID_CNS_NS, 0, buf), ==,
+                    NVME_SUCCESS);
+    g_assert_cmpuint(qtest_readw(femu->dev.bus->qts,
+                                 buf + offsetof(NvmeIdNs, noiob)), ==, 0);
+
     guest_free(alloc, buf);
     femu_disable(&c);
 }

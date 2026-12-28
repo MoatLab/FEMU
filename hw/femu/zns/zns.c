@@ -365,8 +365,12 @@ static void zns_init_zone_identify(FemuCtrl *n, NvmeNamespace *ns, int lba_index
     ns->id_ns.ncap = ns->id_ns.nsze;
     ns->id_ns.nuse = ns->id_ns.ncap;
 
-    ns->id_ns.noiob = 1;
-    /* NvmeIdNs */
+    /*
+     * There is no optimal boundary within a zone. Advertising one LBA
+     * causes hosts to split a page into sector-sized commands, each of
+     * which would pay the full array latency. Zone limits still apply.
+     */
+    ns->id_ns.noiob = 0;
     /*
      * The device uses the BDRV_BLOCK_ZERO flag to determine the "deallocated"
      * status of logical blocks. Since the spec defines that logical blocks
