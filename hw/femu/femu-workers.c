@@ -343,6 +343,8 @@ typedef struct FemuDomainWorker {
 
 void femu_domain_pause_others(FemuCtrl *n)
 {
+    unsigned spins = 0;
+
     if (!n->ftl_w_in_sweep || n->n_ftl_workers <= 1) {
         return;
     }
@@ -360,7 +362,13 @@ void femu_domain_pause_others(FemuCtrl *n)
         if (!active) {
             break;
         }
-        g_usleep(50);
+        /* A normal worker only has the rest of its current burst to run. */
+        if (spins < 512) {
+            spins++;
+            cpu_relax();
+        } else {
+            g_usleep(50);
+        }
     }
     /* and wait out each inline step a poller is running */
     if (n->ns_ftl_spin) {
@@ -493,6 +501,7 @@ static void *femu_domain_worker_fn(void *opaque)
     FemuDomainWorker *w = opaque;
     FemuCtrl *n = w->n;
     unsigned s = w->slot;
+    unsigned pause_spins = 0;
     FemuPollSleep *ps = (n->poll_adaptive && n->ftl_w_sleep) ?
                         &n->ftl_w_sleep[s] : NULL;
     void *batch[FEMU_FTL_DOMAIN_BURST];
@@ -520,6 +529,13 @@ static void *femu_domain_worker_fn(void *opaque)
                 qatomic_set(&n->ftl_w_in_sweep[s].active, false);
                 in_sweep = false;
             }
+            /* Short snapshots should not cost an entire scheduler tick. */
+            if (amortize && pause_spins < 512 &&
+                qatomic_load_acquire(&n->ftl_copy_pause)) {
+                pause_spins++;
+                cpu_relax();
+                continue;
+            }
             if (ps && !qatomic_read(&n->test_ftl_hold) &&
                 !qatomic_load_acquire(&n->ftl_copy_pause)) {
                 uint32_t gen = qatomic_load_acquire(&ps->wake_gen);
@@ -538,6 +554,7 @@ static void *femu_domain_worker_fn(void *opaque)
             continue;
         }
 
+        pause_spins = 0;
         ring = n->to_ftl_w ? n->to_ftl_w[s] : NULL;
         if (!ring || !femu_ring_count(ring)) {
             if (!amortize && in_sweep) {
