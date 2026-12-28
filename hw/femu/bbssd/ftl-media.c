@@ -125,7 +125,7 @@ static inline bool bb_io_meta(int type)
 }
 
 /*
- * The FTL is the only writer. Publish the new stress count to the admin
+ * The worker has exclusive access here. Publish stress to the admin
  * log reader and return the previous count for the read error model.
  */
 static inline uint64_t bb_note_block_read(struct nand_block *blk)
@@ -134,6 +134,74 @@ static inline uint64_t bb_note_block_read(struct nand_block *blk)
 
     qatomic_set(&blk->read_cnt, reads + 1);
     return reads;
+}
+
+/* These settings are fixed for the lifetime of the FTL. */
+bool fdp_inline_supported(struct ssd *ssd)
+{
+    struct ssdparams *sp = &ssd->sp;
+    NandMedia *m = &ssd->media;
+
+    return m->cfg.policy.array_contend == NAND_CONTEND_LUN_ONLY &&
+           m->cfg.policy.channel_mode == NAND_CH_OFF && !m->susp &&
+           !m->cfg.channel_mw && !m->die_stat && !m->cfg.jitter_ppm &&
+           !m->cfg.tail_ppm && !sp->ecc_step_ns && !sp->pd_open_close_sec &&
+           !sp->pd_open_read_limit && !sp->read_reclaim_limit &&
+           !sp->retention_limit_sec && !sp->prog_oneshot &&
+           !sp->prog_pass2_ns && !sp->onfi_cache_read && !sp->rain_parity &&
+           !sp->die_parity && !sp->rber_ppb && !ssd->err_read_unc_period &&
+           !ssd->rcache.capacity && !ssd->cmt.capacity && !ssd->tp_on &&
+           !ssd->tier && !ssd->slc_blk_pgs && !ssd->wc_on &&
+           !ssd->inline_compress_mode && !ssd->inline_dedup &&
+           !strcmp(ssd->mapping->name, "page");
+}
+
+/*
+ * The worker keeps the map stable. The LUN-only rule in nand_media_op
+ * atomically books the same interval as a serialized read. Leave any
+ * read requiring a background collection pass with the worker.
+ */
+bool fdp_try_inline_read(NvmeRequest *req, int poller)
+{
+    struct ssd *ssd = req->ns->ssd;
+    struct ssdparams *sp;
+    struct ppa ppa;
+    uint64_t first, last, *pages, start;
+    NandLoc loc;
+
+    if (!ssd || poller < 1 || poller > ssd->inline_slots || !req->stime ||
+        !req->nlb || ssd->media.owner || ssd->media.cfg.shared_bus ||
+        ssd_offline_die(ssd) >= 0 || ssd->write_buffer_cnt ||
+        ssd->precon_fast || exp_dump_lpn_set) {
+        return false;
+    }
+    sp = &ssd->sp;
+    for (uint64_t g = 0; g < ssd->nrg; g++) {
+        if (ssd->rg[g].ru_mgmt->free_ru_cnt <=
+            ssd->rg[g].ru_mgmt->gc_thres_rus) {
+            return false;
+        }
+    }
+    ssd_lpn_range(ssd, req, req->slba, req->nlb, &first, &last);
+    if (first != last || first >= sp->tt_pgs) {
+        return false;
+    }
+    ppa = get_maptbl_ent(ssd, first);
+    if (!mapped_ppa(&ppa) || !valid_ppa(ssd, &ppa)) {
+        return false;
+    }
+    qatomic_inc(&get_blk(ssd, &ppa)->read_cnt);
+    start = req->stime + sp->l2p_dram_ns;
+    loc = bb_decode_loc(ssd, &ppa, start, true);
+    loc.origin = NAND_ORIGIN_HOST;
+    loc.prio = NVME_CC_AMS(req->ns->ctrl->bar.cc) == 1 && req->sq ?
+               4 - MIN(req->sq->qprio, 3) : 2;
+    req->reqlat = sp->l2p_dram_ns +
+        nand_media_op(&ssd->media, &loc, NAND_MEDIA_READ, start).latency_ns;
+    req->expire_time += req->reqlat;
+    pages = &ssd->inline_reads[poller - 1].pages;
+    qatomic_set(pages, qatomic_read(pages) + 1);
+    return true;
 }
 
 /* timeline-vtable thunks: return pointers into bbssd's own per-resource state */

@@ -682,7 +682,7 @@ typedef struct FemuCtrl {
      */
     bool            ftl_inline;
     bool            ftl_inline_cfg;
-    bool            zns_inline_cfg;
+    bool            lun_inline_cfg;
     struct FemuNsSpin *ns_ftl_spin;
     uint32_t        ftl_inline_steps;   /* qtest: x-ftl-inline-steps */
     /* Controller-wide power budget broker in mW (0 = off). */

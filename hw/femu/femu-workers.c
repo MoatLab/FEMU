@@ -419,7 +419,7 @@ static inline QemuSpin *femu_ns_spin(FemuCtrl *n, NvmeRequest *req)
  */
 static void femu_wait_inline_reads(FemuCtrl *n)
 {
-    if (n->zns_inline_cfg) {
+    if (n->lun_inline_cfg) {
         for (int i = 1; i <= n->nr_pollers; i++) {
             while (qatomic_load_acquire(&n->poller_in_sweep[i].inline_read)) {
                 cpu_relax();
@@ -428,16 +428,16 @@ static void femu_wait_inline_reads(FemuCtrl *n)
     }
 }
 
-static bool femu_inline_zns(FemuCtrl *n, int poller, NvmeRequest *req)
+static bool femu_inline_lun(FemuCtrl *n, int poller, NvmeRequest *req)
 {
     FemuSweep *s = &n->poller_in_sweep[poller];
-    uint64_t lpn;
+    uint64_t lpn = 0;
     bool done;
 
     if (req->cmd_opcode != NVME_CMD_READ || req->cmd.opcode != NVME_CMD_READ ||
         !req->ns || req->status != NVME_SUCCESS || req->fused ||
         req->opal_synth || req->write_data || req->wake_ns ||
-        !zns_inline_candidate(req, &lpn)) {
+        (ZNSSD(n) && !zns_inline_candidate(req, &lpn))) {
         return false;
     }
     /*
@@ -452,7 +452,9 @@ static bool femu_inline_zns(FemuCtrl *n, int poller, NvmeRequest *req)
             smp_mb(); /* publish the reader before sampling the worker */
             if (!qatomic_load_acquire(&n->ftl_in_sweep)) {
                 done = !qatomic_read(&n->test_ftl_hold) &&
-                       n->dataplane_started && zns_try_inline_read(req, lpn);
+                       n->dataplane_started &&
+                       (ZNSSD(n) ? zns_try_inline_read(req, lpn) :
+                                   fdp_try_inline_read(req, poller));
                 qatomic_store_release(&s->inline_read, false);
                 break;
             }
@@ -486,8 +488,8 @@ bool femu_ftl_try_inline(FemuCtrl *n, int poller, NvmeRequest *req)
 {
     QemuSpin *l;
 
-    if (n->zns_inline_cfg) {
-        return femu_inline_zns(n, poller, req);
+    if (n->lun_inline_cfg) {
+        return femu_inline_lun(n, poller, req);
     }
     l = femu_ns_spin(n, req);
     if (!l || qemu_spin_trylock(l)) {

@@ -301,9 +301,9 @@ static const FemuPropDesc femu_ctrl_descs[] = {
       "(power of two from 4 to 4096, multiple of NAND page size; default 64)" },
     { "ftl_inline",
       "Let pollers time eligible reads (default off). Multiple FTL "
-      "workers use namespace locks. A single private ZNS namespace "
-      "can use LUN locks for mapped single-page reads with independent "
-      "dies. Mixed loads may slow down" },
+      "workers use namespace locks. A single private ZNS or FDP "
+      "namespace can time mapped single-page reads on independent "
+      "LUNs. Mixed loads may slow down" },
     { "numa_local_memory",
       "Bind the private backend and large anonymous FTL tables to "
       "io_numa_node before first touch. Requires a host NUMA node" },

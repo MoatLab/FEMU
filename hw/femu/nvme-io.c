@@ -647,7 +647,7 @@ static inline void nvme_req_start(FemuCtrl *n, NvmeRequest *req,
 static inline bool nvme_ftl_inline(FemuCtrl *n, NvmeRequest *req,
                                    int index_poller)
 {
-    if ((!n->ftl_inline_cfg && !n->zns_inline_cfg) || req->is_write ||
+    if ((!n->ftl_inline_cfg && !n->lun_inline_cfg) || req->is_write ||
         !femu_ftl_try_inline(n, index_poller, req)) {
         return false;
     }
@@ -770,7 +770,7 @@ static inline void nvme_req_handoff(FemuCtrl *n, NvmeSQueue *sq,
         unsigned slot = 0;
         bool is_domain = false;
 
-        if (n->zns_inline_cfg && req->cmd_opcode == NVME_CMD_READ) {
+        if (n->lun_inline_cfg && req->cmd_opcode == NVME_CMD_READ) {
             /*
              * Publish predecessors before testing the worker ring. A
              * single fallback must not send the whole read burst there.

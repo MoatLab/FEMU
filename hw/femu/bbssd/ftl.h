@@ -757,7 +757,15 @@ struct ssd_precon {
     char state_digest[104]; /* 6x16-hex state fingerprint after precon */
 };
 
+/* One writer per poller. Separate counters by a cache line. */
+struct fdp_read_count {
+    uint64_t pages;
+    uint8_t padding[56];
+};
+
 struct ssd {
+    struct fdp_read_count *inline_reads;
+    uint32_t inline_slots;
     char *ssdname;
     struct ssdparams sp;
     NandMedia media;    /* uniform NAND media-layer timing handle */

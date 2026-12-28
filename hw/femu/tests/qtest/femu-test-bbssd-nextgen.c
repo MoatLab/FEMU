@@ -1416,6 +1416,64 @@ void femu_test_rber_vth_and_ldpc(void *obj, void *data,
     }
 }
 
+/* Mapped reads pay the same NAND time and count once in either path. */
+void femu_test_fdp_inline(void *obj, void *data, QGuestAllocator *alloc)
+{
+    const char *opts[] = {
+        "ftl_inline=off", "ftl_inline=on", "ftl_inline=on,ch_xfer_lat=1000",
+        "ftl_inline=on,gc_thres_pcent=1,gc_thres_pcent_high=100",
+    };
+
+    for (int pass = 0; pass < ARRAY_SIZE(opts); pass++) {
+        QOSState *qs = qtest_pc_boot(
+            "-device femu-subsys,id=sub0,nqn=sub0,fdp=on,fdp.nruh=4,"
+            "fdp.runs=262144 "
+            "-device femu,id=fi,subsys=sub0,femu_mode=1,devsz_mb=4,"
+            "secsz=512,secs_per_pg=8,pgs_per_blk=16,blks_per_pl=40,"
+            "pls_per_lun=1,luns_per_ch=2,nchs=2,pg_rd_lat=10000000,%s",
+            opts[pass]);
+        QPCIDevice *pdev = qpci_device_find(qs->pcibus, QPCI_DEVFN(4, 0));
+        FemuCtrlState c = { 0 };
+        uint64_t buf = guest_alloc(&qs->alloc, FEMU_DATA_SIZE);
+        uint8_t want[FEMU_DATA_SIZE], got[FEMU_DATA_SIZE];
+        uint64_t reads, steps;
+        int64_t start;
+
+        g_assert_nonnull(pdev);
+        femu_enable(&c, pdev, &qs->alloc);
+        femu_create_io_queues(&c);
+        for (int gen = 0; gen < 2; gen++) {
+            memset(want, 0x31 + gen, sizeof(want));
+            qtest_memwrite(qs->qts, buf, want, sizeof(want));
+            g_assert_cmphex(femu_rw(&c, NVME_CMD_WRITE, 0, buf), ==,
+                            NVME_SUCCESS);
+            reads = femu_ftl_trace_id(qs->qts, "fi", 6);
+            start = g_get_monotonic_time();
+            for (int i = 0; i < 4; i++) {
+                qtest_memset(qs->qts, buf, 0, sizeof(got));
+                g_assert_cmphex(femu_rw(&c, NVME_CMD_READ, 0, buf), ==,
+                                NVME_SUCCESS);
+                qtest_memread(qs->qts, buf, got, sizeof(got));
+                g_assert_cmpmem(got, sizeof(got), want, sizeof(want));
+            }
+            g_assert_cmpint(g_get_monotonic_time() - start, >=, 40000);
+            g_assert_cmpuint(femu_ftl_trace_id(qs->qts, "fi", 6), ==,
+                             reads + 4);
+        }
+        steps = femu_g1_qom_get(qs->qts, "fi", "x-ftl-inline-steps");
+        if (pass == 1) {
+            g_assert_cmpuint(steps, >, 0);
+        } else {
+            g_assert_cmpuint(steps, ==, 0);
+        }
+        femu_queue_free(&c, &c.io);
+        femu_disable(&c);
+        guest_free(&qs->alloc, buf);
+        g_free(pdev);
+        qtest_pc_shutdown(qs);
+    }
+}
+
 /*
  * Phase 6A: FDP same-RUH vs cross-RUH overwrite interference counters.
  */

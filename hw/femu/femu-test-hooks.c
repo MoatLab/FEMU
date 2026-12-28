@@ -616,7 +616,8 @@ char *femu_test_ftl_trace(Object *obj, Error **errp)
                           " %" PRIu64 " %" PRIu64, ios, model_ns,
                           ssd->host_write_pages, ssd->nand_write_pages,
                           ssd->gc_write_pages, ssd->total_erases,
-                          ssd->media_ops[NAND_MEDIA_READ],
+                          ssd->media_ops[NAND_MEDIA_READ] +
+                          ssd_inline_reads(ssd),
                           ssd->media_ops[NAND_MEDIA_PROGRAM],
                           ssd->media_ops[NAND_MEDIA_ERASE],
                           ssd->victim_digest);

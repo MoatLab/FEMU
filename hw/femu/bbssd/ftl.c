@@ -934,7 +934,6 @@ bool ssd_init(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
 
     if (ssd->fdp_enabled) {
         ssd_init_fdp_params(spp, n);
-
         ftl_log("FDP: initializing reclaim groups\n");
         if (!femu_fdp_ssd_init_reclaim_group(n, ssd)) {
             return ssd_init_fail(ssd, errp);
@@ -959,6 +958,20 @@ bool ssd_init(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
     }
 
     if (ssd->fdp_enabled) {
+        if (n->ftl_inline && n->ftl_workers <= 1 && BBSSD(n) &&
+            !n->namespace_modes && n->num_namespaces == 1 &&
+            !n->migratable && fdp_inline_supported(ssd) &&
+            !n->persist_ftl && !nvme_ns_shared(n) && !n->ns_mgmt) {
+            ssd->inline_slots = n->nr_io_queues;
+            ssd->inline_reads = ssd_alloc(ssd, FEMU_MEM_MEDIA,
+                                          ssd->inline_slots,
+                                          sizeof(*ssd->inline_reads),
+                                          "FDP inline read counts");
+            if (!ssd->inline_reads) {
+                return ssd_init_fail(ssd, errp);
+            }
+        }
+
         /* the last step that can fail is done: now the subsystem sees it */
         femu_fdp_ssd_publish(n, ssd);
         femu_fdp_ssd_mem_charge(ssd);
@@ -1044,7 +1057,7 @@ uint64_t ssd_map_read_pages(struct ssd *ssd)
  */
 uint64_t ssd_media_read_pages(struct ssd *ssd)
 {
-    return qatomic_read(&ssd->media_plane_ops[NAND_MEDIA_READ]) +
+    return ssd_plane_ops(ssd, NAND_MEDIA_READ) +
            qatomic_read(&ssd->gc_untimed_reads);
 }
 
@@ -1434,10 +1447,27 @@ void ssd_stall_stats(struct ssd *ssd, uint64_t *writes, uint64_t *passes,
     *destages = ssd->buffer_full_destages;
 }
 
+bool ssd_inline_enabled(const struct ssd *ssd)
+{
+    return ssd && ssd->inline_reads;
+}
+
+/* Each inline command reads exactly one host page and one media page. */
+uint64_t ssd_inline_reads(struct ssd *ssd)
+{
+    uint64_t sum = 0;
+
+    for (uint32_t i = 0; i < ssd->inline_slots; i++) {
+        sum += qatomic_read(&ssd->inline_reads[i].pages);
+    }
+    return sum;
+}
+
 /* @op is a NandMediaOp: read, program or erase */
 uint64_t ssd_plane_ops(struct ssd *ssd, int op)
 {
-    return qatomic_read(&ssd->media_plane_ops[op]);
+    return qatomic_read(&ssd->media_plane_ops[op]) +
+           (op == NAND_MEDIA_READ ? ssd_inline_reads(ssd) : 0);
 }
 
 /*
@@ -1551,7 +1581,7 @@ uint64_t ssd_retention_refreshes(struct ssd *ssd)
  */
 uint64_t ssd_buffer_reads(struct ssd *ssd)
 {
-    return ssd->sp.read_cnt;
+    return ssd->sp.read_cnt + ssd_inline_reads(ssd);
 }
 
 uint64_t ssd_buffer_read_hits(struct ssd *ssd)
@@ -2411,6 +2441,10 @@ void ssd_free(struct ssd *ssd)
         return;
     }
     QEMU_BUILD_BUG_ON(sizeof(struct nand_block) > 48);
+    ssd_release(ssd, FEMU_MEM_MEDIA, ssd->inline_reads, ssd->inline_slots,
+                sizeof(*ssd->inline_reads));
+    ssd->inline_reads = NULL;
+    ssd->inline_slots = 0;
     free(ssd->plugin_vcands);
     free(ssd->plugin_vptrs);
     ssd->plugin_vcands = NULL;
