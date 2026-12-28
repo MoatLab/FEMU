@@ -1553,6 +1553,7 @@ nvme_bbssd_submit_burst(FemuCtrl *n, NvmeSQueue *sq, int index_poller,
     uint32_t sq_avail = sq_tail >= sq_head ? sq_tail - sq_head :
                         sq_size - sq_head + sq_tail;
     uint32_t limit = MIN(burst, sq_avail);
+    bool reads_only = n->slow_path_mask & (FEMU_SLOW_EOL | FEMU_SLOW_SUBSYS);
     uint32_t cached_nsid = 0;
     NvmeNamespace *cached_ns = NULL;
     uint64_t cached_nsze = 0;
@@ -1611,7 +1612,8 @@ nvme_bbssd_submit_burst(FemuCtrl *n, NvmeSQueue *sq, int index_poller,
 
         is_write = (cmd->opcode == NVME_CMD_WRITE);
         if ((cmd->opcode != NVME_CMD_READ && !is_write) ||
-            cmd->psdt || cmd->fuse) {
+            cmd->psdt || cmd->fuse ||
+            (reads_only && (is_write || rw->control || cmd->cdw13))) {
             break;
         }
         nsid = le32_to_cpu(cmd->nsid);
@@ -1724,6 +1726,7 @@ nvme_bbssd_submit_burst(FemuCtrl *n, NvmeSQueue *sq, int index_poller,
         req->poller_idx = (uint16_t)index_poller;
         req->cmd_opcode = cmd->opcode;
         req->wz_deac = false;
+        req->eol_ro = false;
         req->cancel = false;
         req->t_submit = sweep_now;
         req->xfer_bytes = 0;

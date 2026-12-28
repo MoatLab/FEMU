@@ -217,6 +217,14 @@ static void hiops_rammap_scan(FemuCtrl *n)
                         !n->zns_params.zns_refresh_media && !n->test_fuzz &&
                         !n->ns_mgmt && !n->durable_at_done &&
                         !n->replay_clock && !n->replay_queued;
+    /*
+     * End-of-life write protection and FDP placement do not affect
+     * ordinary reads on a private inline namespace. The burst stops
+     * before writes so they still go through admission and placement.
+     */
+    if (bb_inline && n->lun_inline_cfg && n->hiops_nram > 0 && has_mbe) {
+        n->fast_bbssd_cfg = true;
+    }
     n->ftl_inline_cfg = n->ftl_inline && n->n_ftl_workers > 1 &&
                         n->ns_ftl_spin && !n->device_mw &&
                         !n->power_states && !n->eol_admit &&
