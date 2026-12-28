@@ -1056,9 +1056,11 @@ static uint64_t zns_read(NvmeNamespace *ns, NvmeRequest *req)
     struct zns_ssd *zns = ns->zns;
     uint64_t lba = req->slba;
     uint32_t nlb = req->nlb;
-    uint64_t secs_per_pg = LOGICAL_PAGE_SIZE/zns->lbasz;
-    uint64_t start_lpn = lba / secs_per_pg;
-    uint64_t end_lpn = (lba + nlb - 1) / secs_per_pg;
+    /* Realize limits the power-of-two LBA size to one logical page. */
+    unsigned shift = ctz64(LOGICAL_PAGE_SIZE) - ctz32(zns->lbasz);
+    uint64_t secs_per_pg = 1ULL << shift;
+    uint64_t start_lpn = lba >> shift;
+    uint64_t end_lpn = (lba + nlb - 1) >> shift;
     struct ppa ppa;
     uint64_t lpn;
     uint64_t sublat, maxlat = 0;
