@@ -693,6 +693,22 @@ static void nvme_ftl_batch_flush(FemuCtrl *n, NvmeFtlBatch *fb,
     fb->count = 0;
 }
 
+static inline bool nvme_lun_inline(FemuCtrl *n, NvmeFtlBatch *fb,
+                                   NvmeRequest *req, int index_poller)
+{
+    if (!n->lun_inline_cfg || req->cmd_opcode != NVME_CMD_READ) {
+        return false;
+    }
+    /*
+     * Publish predecessors before testing the worker ring. A single
+     * fallback must not send the whole read burst there.
+     */
+    if (fb && fb->count) {
+        nvme_ftl_batch_flush(n, fb, index_poller);
+    }
+    return nvme_ftl_inline(n, req, index_poller);
+}
+
 static inline void nvme_ftl_batch_push(FemuCtrl *n, NvmeFtlBatch *fb,
                                        struct rte_ring *ring, unsigned slot,
                                        bool is_domain, NvmeRequest *req,
@@ -770,17 +786,8 @@ static inline void nvme_req_handoff(FemuCtrl *n, NvmeSQueue *sq,
         unsigned slot = 0;
         bool is_domain = false;
 
-        if (n->lun_inline_cfg && req->cmd_opcode == NVME_CMD_READ) {
-            /*
-             * Publish predecessors before testing the worker ring. A
-             * single fallback must not send the whole read burst there.
-             */
-            if (fb && fb->count) {
-                nvme_ftl_batch_flush(n, fb, index_poller);
-            }
-            if (nvme_ftl_inline(n, req, index_poller)) {
-                return;
-            }
+        if (nvme_lun_inline(n, fb, req, index_poller)) {
+            return;
         }
         if (n->stage_sets) {
             req->t_handoff = femu_io_now(n);
@@ -1505,7 +1512,9 @@ static inline void nvme_bb_dom_push(FemuCtrl *n, NvmeBbDomBatch *db,
         }
         return;
     }
-    nvme_ftl_batch_push(n, fb, ring, slot, is_domain, req, index_poller);
+    if (!nvme_lun_inline(n, fb, req, index_poller)) {
+        nvme_ftl_batch_push(n, fb, ring, slot, is_domain, req, index_poller);
+    }
 }
 
 static inline void nvme_bb_rd_flush(FemuCtrl *n, NvmeBbRd *tile,

@@ -1417,7 +1417,7 @@ void femu_test_rber_vth_and_ldpc(void *obj, void *data,
 }
 
 /* Mapped reads pay the same NAND time and count once in either path. */
-void femu_test_fdp_inline(void *obj, void *data, QGuestAllocator *alloc)
+void femu_test_lun_inline(void *obj, void *data, QGuestAllocator *alloc)
 {
     const char *opts[] = {
         "ftl_inline=off", "ftl_inline=on", "ftl_inline=on,ch_xfer_lat=1000",
@@ -1426,12 +1426,12 @@ void femu_test_fdp_inline(void *obj, void *data, QGuestAllocator *alloc)
 
     for (int pass = 0; pass < ARRAY_SIZE(opts); pass++) {
         QOSState *qs = qtest_pc_boot(
-            "-device femu-subsys,id=sub0,nqn=sub0,fdp=on,fdp.nruh=4,"
-            "fdp.runs=262144 "
-            "-device femu,id=fi,subsys=sub0,femu_mode=1,devsz_mb=4,"
+            "%s-device femu,id=fi,%sfemu_mode=1,devsz_mb=4,"
             "secsz=512,secs_per_pg=8,pgs_per_blk=16,blks_per_pl=40,"
             "pls_per_lun=1,luns_per_ch=2,nchs=2,pg_rd_lat=10000000,%s",
-            opts[pass]);
+            data ? "-device femu-subsys,id=sub0,nqn=sub0,fdp=on,"
+                   "fdp.nruh=4,fdp.runs=262144 " : "",
+            data ? "subsys=sub0," : "", opts[pass]);
         QPCIDevice *pdev = qpci_device_find(qs->pcibus, QPCI_DEVFN(4, 0));
         FemuCtrlState c = { 0 };
         uint64_t buf = guest_alloc(&qs->alloc, FEMU_DATA_SIZE);

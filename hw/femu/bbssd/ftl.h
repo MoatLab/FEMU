@@ -758,13 +758,13 @@ struct ssd_precon {
 };
 
 /* One writer per poller. Separate counters by a cache line. */
-struct fdp_read_count {
+struct bb_read_count {
     uint64_t pages;
     uint8_t padding[56];
 };
 
 struct ssd {
-    struct fdp_read_count *inline_reads;
+    struct bb_read_count *inline_reads;
     uint32_t inline_slots;
     char *ssdname;
     struct ssdparams sp;

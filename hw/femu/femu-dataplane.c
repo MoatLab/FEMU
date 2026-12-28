@@ -131,7 +131,7 @@ static void hiops_rammap_scan(FemuCtrl *n)
     uint64_t gpa = 0;
     const uint64_t gpa_max = 1ULL << 46;
     uint64_t slow, allowed;
-    bool fdp;
+    bool bb_inline;
     bool has_mbe = n->mbe && n->mbe->logical_space;
 
     n->hiops_nram = 0;
@@ -202,11 +202,13 @@ static void hiops_rammap_scan(FemuCtrl *n)
      * the power broker, power states, end-of-life credits, SR-IOV, and
      * the idle work the FTL thread runs over every namespace.
      */
-    fdp = n->ftl_inline && BBSSD(n) && n->subsys && !n->shared_ftl &&
-          !n->tier_idle && !n->gc_idle && !n->buffer_bg && !n->oneshot_idle &&
-          !n->tier_upkeep && !n->cxl_media && ssd_inline_enabled(n->ssd);
-    allowed = FEMU_SLOW_EOL | (fdp ? FEMU_SLOW_SUBSYS : 0);
-    n->lun_inline_cfg = n->ftl_inline && (ZNSSD(n) || fdp) &&
+    bb_inline = n->ftl_inline && BBSSD(n) && !n->shared_ftl &&
+                (!n->subsys || n->subsys->params.fdp.enabled) &&
+                !n->tier_idle && !n->gc_idle && !n->buffer_bg &&
+                !n->oneshot_idle && !n->tier_upkeep && !n->cxl_media &&
+                ssd_inline_enabled(n->ssd);
+    allowed = FEMU_SLOW_EOL | (bb_inline ? FEMU_SLOW_SUBSYS : 0);
+    n->lun_inline_cfg = n->ftl_inline && (ZNSSD(n) || bb_inline) &&
                         n->use_ftl_thread &&
                         n->n_ftl_workers <= 1 && n->num_namespaces == 1 &&
                         !n->namespace_modes && !(slow & ~allowed) &&

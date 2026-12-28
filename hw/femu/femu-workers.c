@@ -454,7 +454,7 @@ static bool femu_inline_lun(FemuCtrl *n, int poller, NvmeRequest *req)
                 done = !qatomic_read(&n->test_ftl_hold) &&
                        n->dataplane_started &&
                        (ZNSSD(n) ? zns_try_inline_read(req, lpn) :
-                                   fdp_try_inline_read(req, poller));
+                                   bb_try_inline_read(req, poller));
                 qatomic_store_release(&s->inline_read, false);
                 break;
             }

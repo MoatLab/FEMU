@@ -2125,7 +2125,7 @@ void femu_test_pass2_staging_and_cut(void *obj, void *data,
                                      QGuestAllocator *alloc);
 void femu_test_rber_vth_and_ldpc(void *obj, void *data,
                                  QGuestAllocator *alloc);
-void femu_test_fdp_inline(void *obj, void *data, QGuestAllocator *alloc);
+void femu_test_lun_inline(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_fdp_interference(void *obj, void *data,
                                 QGuestAllocator *alloc);
 void femu_test_cxl_dcd_lifecycle(void *obj, void *data,

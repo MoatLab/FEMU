@@ -957,21 +957,21 @@ bool ssd_init(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
         }
     }
 
-    if (ssd->fdp_enabled) {
-        if (n->ftl_inline && n->ftl_workers <= 1 && BBSSD(n) &&
-            !n->namespace_modes && n->num_namespaces == 1 &&
-            !n->migratable && fdp_inline_supported(ssd) &&
-            !n->persist_ftl && !nvme_ns_shared(n) && !n->ns_mgmt) {
-            ssd->inline_slots = n->nr_io_queues;
-            ssd->inline_reads = ssd_alloc(ssd, FEMU_MEM_MEDIA,
-                                          ssd->inline_slots,
-                                          sizeof(*ssd->inline_reads),
-                                          "FDP inline read counts");
-            if (!ssd->inline_reads) {
-                return ssd_init_fail(ssd, errp);
-            }
+    if (n->ftl_inline && n->ftl_workers <= 1 && BBSSD(n) &&
+        !n->namespace_modes && n->num_namespaces == 1 &&
+        !n->migratable && bb_inline_supported(ssd) &&
+        !n->persist_ftl && !nvme_ns_shared(n) && !n->ns_mgmt) {
+        ssd->inline_slots = n->nr_io_queues;
+        ssd->inline_reads = ssd_alloc(ssd, FEMU_MEM_MEDIA,
+                                      ssd->inline_slots,
+                                      sizeof(*ssd->inline_reads),
+                                      "BBSSD inline read counts");
+        if (!ssd->inline_reads) {
+            return ssd_init_fail(ssd, errp);
         }
+    }
 
+    if (ssd->fdp_enabled) {
         /* the last step that can fail is done: now the subsystem sees it */
         femu_fdp_ssd_publish(n, ssd);
         femu_fdp_ssd_mem_charge(ssd);

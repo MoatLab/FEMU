@@ -2274,7 +2274,9 @@ void femu_register_tests_modes(void)
     });
     qos_add_test("ftl-workers-power-broker", "femu",
                  femu_test_ftl_workers_and_power_broker, NULL);
-    qos_add_test("fdp-inline", "femu", femu_test_fdp_inline, NULL);
+    qos_add_test("fdp-inline", "femu", femu_test_lun_inline,
+                 &(QOSGraphTestOptions) { .arg = (void *)"fdp" });
+    qos_add_test("bbssd-inline", "femu", femu_test_lun_inline, NULL);
     qos_add_test("ftl-inline", "femu", femu_test_ftl_inline, NULL);
     qos_add_test("pass2-staging-and-cut", "femu",
                  femu_test_pass2_staging_and_cut, NULL);

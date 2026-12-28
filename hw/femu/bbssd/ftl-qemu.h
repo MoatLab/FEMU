@@ -245,8 +245,8 @@ static inline void ssd_count_partial_pages(struct ssd *ssd, NvmeRequest *req,
 }
 
 uint64_t ssd_read(struct ssd *ssd, NvmeRequest *req);
-bool fdp_inline_supported(struct ssd *ssd);
-bool fdp_try_inline_read(NvmeRequest *req, int poller);
+bool bb_inline_supported(struct ssd *ssd);
+bool bb_try_inline_read(NvmeRequest *req, int poller);
 uint64_t ssd_write(struct ssd *ssd, NvmeRequest *req);
 uint64_t ssd_trim(struct ssd *ssd, NvmeRequest *req);
 

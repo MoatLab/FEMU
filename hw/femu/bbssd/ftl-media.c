@@ -137,12 +137,13 @@ static inline uint64_t bb_note_block_read(struct nand_block *blk)
 }
 
 /* These settings are fixed for the lifetime of the FTL. */
-bool fdp_inline_supported(struct ssd *ssd)
+bool bb_inline_supported(struct ssd *ssd)
 {
     struct ssdparams *sp = &ssd->sp;
     NandMedia *m = &ssd->media;
 
-    return m->cfg.policy.array_contend == NAND_CONTEND_LUN_ONLY &&
+    return !sp->gc_pace && !sp->mp_read && ssd->nr_shards <= 1 &&
+           m->cfg.policy.array_contend == NAND_CONTEND_LUN_ONLY &&
            m->cfg.policy.channel_mode == NAND_CH_OFF && !m->susp &&
            !m->cfg.channel_mw && !m->die_stat && !m->cfg.jitter_ppm &&
            !m->cfg.tail_ppm && !sp->ecc_step_ns && !sp->pd_open_close_sec &&
@@ -161,7 +162,7 @@ bool fdp_inline_supported(struct ssd *ssd)
  * atomically books the same interval as a serialized read. Leave any
  * read requiring a background collection pass with the worker.
  */
-bool fdp_try_inline_read(NvmeRequest *req, int poller)
+bool bb_try_inline_read(NvmeRequest *req, int poller)
 {
     struct ssd *ssd = req->ns->ssd;
     struct ssdparams *sp;
@@ -176,11 +177,15 @@ bool fdp_try_inline_read(NvmeRequest *req, int poller)
         return false;
     }
     sp = &ssd->sp;
-    for (uint64_t g = 0; g < ssd->nrg; g++) {
-        if (ssd->rg[g].ru_mgmt->free_ru_cnt <=
-            ssd->rg[g].ru_mgmt->gc_thres_rus) {
-            return false;
+    if (ssd->fdp_enabled) {
+        for (uint64_t g = 0; g < ssd->nrg; g++) {
+            if (ssd->rg[g].ru_mgmt->free_ru_cnt <=
+                ssd->rg[g].ru_mgmt->gc_thres_rus) {
+                return false;
+            }
         }
+    } else if (should_gc(ssd)) {
+        return false;
     }
     ssd_lpn_range(ssd, req, req->slba, req->nlb, &first, &last);
     if (first != last || first >= sp->tt_pgs) {
