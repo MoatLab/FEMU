@@ -1916,7 +1916,6 @@ static uint16_t zns_nvme_rw(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
         }
     }
 
-    ns->zns->active_zone = zns_zone_idx(ns,slba);
     return NVME_SUCCESS;
 unmap:
     femu_unmap_blocks(&map);
@@ -2494,9 +2493,6 @@ static bool zns_init_params(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
     for (i =0; i < id_zns->num_ch; i++) {
         zns_init_ch(&id_zns->ch[i], id_zns->num_lun,id_zns->num_plane,id_zns->num_blk,id_zns->flash_type);
     }
-
-    id_zns->wp.ch = 0;
-    id_zns->wp.lun = 0;
 
     /* init the SRAM */
     /* one program covers every plane of a die; the flush walks the same set */

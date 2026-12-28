@@ -743,13 +743,8 @@ static struct ppa get_new_page(struct zns_ssd *zns, uint32_t zone_idx)
 }
 
 /*
- * Look up the write cache bound to a specific zone. Caches are keyed by the
- * zone a request actually targets: the previous key, the global active_zone,
- * is updated by the NVMe I/O thread on every write and read here by the FTL
- * thread, so under concurrent writers a request could be matched with (and
- * its LPNs appended to) a cache bound to a different zone, and any request
- * arriving while active_zone pointed at another zone evicted a cache on
- * nearly every command.
+ * Key the cache by the zone this request targets. Other pollers may
+ * have submitted I/O for different zones since this request arrived.
  */
 static int zns_get_wcidx(struct zns_ssd *zns, uint64_t sblk)
 {
@@ -1515,11 +1510,6 @@ static uint64_t zns_zone_reset_gen(NvmeNamespace *ns, struct zns_ssd *zns,
     zns->ftl_lbas[zone_idx] = 0;
     zns->ftl_lbas_gen[zone_idx] = gen;
 
-    /* the allocator restarts this zone from the first channel and LUN */
-    if (zns->active_zone == zone_idx) {
-        zns->wp.ch = 0;
-        zns->wp.lun = 0;
-    }
     return lat;
 }
 

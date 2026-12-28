@@ -82,11 +82,6 @@ struct ppa {
     };
 };
 
-struct write_pointer {
-    uint64_t ch;
-    uint64_t lun;
-};
-
 struct nand_cmd {
     int cmd;
     int type;
@@ -188,7 +183,6 @@ struct zns_ssd {
     uint64_t num_page;
 
     struct zns_ch *ch;
-    struct write_pointer wp;
 
     SSDNandFlashTiming timing; /* accurate timing emulation for ZNS SSD */
     NandMedia media;           /* shared NAND op timing (hw/femu/nand) */
@@ -275,7 +269,6 @@ struct zns_ssd {
     QemuThread ftl_thread;
 
     uint32_t lbasz;
-    uint32_t active_zone;
 
     /*
      * Zone-to-parallelism mapping. A zone spans chnls_per_zone channels;
