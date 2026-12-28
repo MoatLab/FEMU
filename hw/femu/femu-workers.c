@@ -411,6 +411,45 @@ static inline QemuSpin *femu_ns_spin(FemuCtrl *n, NvmeRequest *req)
     return &n->ns_ftl_spin[req->ns->id - 1].lock;
 }
 
+/*
+ * A poller publishes its reader flag before checking the worker's sweep.
+ * The worker publishes the sweep before scanning readers, so either the
+ * poller backs off or the worker waits before removing anything from the
+ * input rings. A queued write on this poller must precede its next read.
+ */
+static void femu_wait_inline_reads(FemuCtrl *n)
+{
+    if (n->zns_inline_cfg) {
+        for (int i = 1; i <= n->nr_pollers; i++) {
+            while (qatomic_load_acquire(&n->poller_in_sweep[i].inline_read)) {
+                cpu_relax();
+            }
+        }
+    }
+}
+
+static bool femu_inline_zns(FemuCtrl *n, int poller, NvmeRequest *req)
+{
+    FemuSweep *s = &n->poller_in_sweep[poller];
+    bool done;
+
+    if (req->cmd_opcode != NVME_CMD_READ || req->cmd.opcode != NVME_CMD_READ ||
+        !req->ns || req->status != NVME_SUCCESS || req->fused ||
+        req->opal_synth || req->write_data || req->wake_ns) {
+        return false;
+    }
+    qatomic_set(&s->inline_read, true);
+    smp_mb(); /* publish the reader before sampling the worker */
+    done = !qatomic_load_acquire(&n->ftl_in_sweep) &&
+           !qatomic_read(&n->test_ftl_hold) && n->dataplane_started &&
+           !femu_ring_count(n->to_ftl[poller]) && zns_try_inline_read(req);
+    qatomic_store_release(&s->inline_read, false);
+    if (done && unlikely(qtest_enabled())) {
+        qatomic_inc(&n->ftl_inline_steps);
+    }
+    return done;
+}
+
 /**
  * femu_ftl_try_inline - time @req on the calling poller
  * @n: the controller
@@ -425,8 +464,12 @@ static inline QemuSpin *femu_ns_spin(FemuCtrl *n, NvmeRequest *req)
  */
 bool femu_ftl_try_inline(FemuCtrl *n, int poller, NvmeRequest *req)
 {
-    QemuSpin *l = femu_ns_spin(n, req);
+    QemuSpin *l;
 
+    if (n->zns_inline_cfg) {
+        return femu_inline_zns(n, poller, req);
+    }
+    l = femu_ns_spin(n, req);
     if (!l || qemu_spin_trylock(l)) {
         return false;
     }
@@ -776,6 +819,7 @@ void *femu_ftl_thread(void *arg)
                 FemuQueryReq *q = qatomic_xchg(&n->query_req, NULL);
 
                 if (q) {
+                    femu_wait_inline_reads(n);
                     if (n_dworkers > 1) {
                         femu_domain_pause_others(n);
                     }
@@ -803,6 +847,8 @@ void *femu_ftl_thread(void *arg)
         hold_req = qatomic_load_acquire(&n->test_ftl_hold_req);
         hold = qatomic_read(&n->test_ftl_hold);
         if (unlikely(hold_req != qatomic_read(&n->test_ftl_hold_seen))) {
+            smp_mb(); /* observe the hold before checking readers */
+            femu_wait_inline_reads(n);
             qatomic_store_release(&n->test_ftl_hold_seen, hold_req);
         }
         if (unlikely(hold)) {
@@ -859,6 +905,7 @@ void *femu_ftl_thread(void *arg)
              * drain, Cancel and a pause find it.
              */
             /* a fused pair returns two requests (nvme-fused.c) */
+            femu_wait_inline_reads(n);
             room = femu_ftl_ring_room(n, i, n->fused_cw ? 2 : 1);
             if (unlikely(!room)) {
                 stalled = true;

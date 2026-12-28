@@ -2417,6 +2417,7 @@ static void zns_init_plane(struct zns_plane *plane,int num_blk,int flash_type)
 
 static void zns_init_fc(struct zns_fc *fc,uint8_t num_plane,uint8_t num_blk,int flash_type)
 {
+    qemu_spin_init(&fc->read_lock);
     fc->plane = g_malloc0(sizeof(struct zns_plane) * num_plane);
     for(int i = 0;i < num_plane;i++)
     {

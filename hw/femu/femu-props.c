@@ -300,10 +300,10 @@ static const FemuPropDesc femu_ctrl_descs[] = {
       "Stripe granularity in KiB across FTL shards when ftl_shards > 1 "
       "(power of two from 4 to 4096, multiple of NAND page size; default 64)" },
     { "ftl_inline",
-      "With ftl_workers above 1, a poller runs the FTL step of a read "
-      "itself when no worker holds its namespace (default off). Helps "
-      "read-only loads; mixed loads contend with the workers for the "
-      "namespace and can run slower" },
+      "Let pollers time eligible reads (default off). Multiple FTL "
+      "workers use namespace locks. A single private ZNS namespace "
+      "can use LUN locks for mapped single-page reads with independent "
+      "dies. Mixed loads may slow down" },
     { "numa_local_memory",
       "Bind the private backend and large anonymous FTL tables to "
       "io_numa_node before first touch. Requires a host NUMA node" },

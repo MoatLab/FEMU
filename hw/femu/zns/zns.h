@@ -104,6 +104,7 @@ struct zns_plane{
 };
 
 struct zns_fc {
+    QemuSpin read_lock;
     struct zns_plane *plane;
     uint64_t next_fc_avail_time;
 };

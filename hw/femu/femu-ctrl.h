@@ -340,6 +340,7 @@ typedef struct FemuNsSpin {
 
 typedef struct FemuSweep {
     bool active;
+    bool inline_read;
 } QEMU_ALIGNED(64) FemuSweep;
 
 /* Per-poller ack slot (adm_freeze_ack, fs_fence_ack), cacheline-isolated. */
@@ -681,6 +682,7 @@ typedef struct FemuCtrl {
      */
     bool            ftl_inline;
     bool            ftl_inline_cfg;
+    bool            zns_inline_cfg;
     struct FemuNsSpin *ns_ftl_spin;
     uint32_t        ftl_inline_steps;   /* qtest: x-ftl-inline-steps */
     /* Controller-wide power budget broker in mW (0 = off). */

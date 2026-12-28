@@ -9,6 +9,7 @@
 
 #include "qemu/osdep.h"
 #include "femu-test.h"
+#include "femu-test-bbssd.h"
 
 #define FEMU_ZONE_ACTION_RESET  0x04
 
@@ -618,6 +619,36 @@ static int64_t femu_zns_fill_wordline(FemuCtrlState *c, uint64_t buf)
                                         buf)), ==, NVME_SUCCESS);
     }
     return (g_get_monotonic_time() - t0) / 1000;
+}
+
+void femu_test_zns_inline(void *obj, void *data, QGuestAllocator *alloc)
+{
+    QFemu *femu = obj;
+    QTestState *qts = femu->dev.bus->qts;
+    FemuCtrlState c = { 0 };
+    uint64_t buf;
+    int64_t start, steps;
+
+    femu_enable(&c, &femu->dev, alloc);
+    femu_create_io_queues(&c);
+    buf = guest_alloc(alloc, FEMU_DATA_SIZE);
+    qtest_memset(qts, buf, 0x3c, FEMU_DATA_SIZE);
+    femu_zns_fill_wordline(&c, buf);
+    start = g_get_monotonic_time();
+    for (int i = 0; i < 4; i++) {
+        femu_zns_check_page(&c, buf, 0, 0x3c);
+    }
+    /* Each read still pays the 10 ms array latency. */
+    g_assert_cmpint(g_get_monotonic_time() - start, >=, 40000);
+    steps = femu_g1_qom_get(qts, "zi", "x-ftl-inline-steps");
+    if (data) {
+        g_assert_cmpint(steps, >, 0);
+    } else {
+        g_assert_cmpint(steps, ==, 0);
+    }
+    guest_free(alloc, buf);
+    femu_queue_free(&c, &c.io);
+    femu_disable(&c);
 }
 
 /*

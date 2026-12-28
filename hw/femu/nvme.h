@@ -1768,6 +1768,7 @@ uint64_t femu_ctrl_dram_access(FemuCtrl *n, uint64_t addr, uint64_t bytes,
 bool femu_precon_check(FemuCtrl *n, Error **errp);
 bool femu_precon_run(FemuCtrl *n, Error **errp);
 void zns_refresh_service(FemuCtrl *n);
+bool zns_try_inline_read(NvmeRequest *req);
 uint64_t zns_ftl_process_req(NvmeNamespace *ns, NvmeRequest *req);
 
 #define NVME_NSATTR_CWP 0x01

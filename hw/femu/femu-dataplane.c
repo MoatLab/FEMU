@@ -201,6 +201,14 @@ static void hiops_rammap_scan(FemuCtrl *n)
      * the power broker, power states, end-of-life credits, SR-IOV, and
      * the idle work the FTL thread runs over every namespace.
      */
+    n->zns_inline_cfg = n->ftl_inline && ZNSSD(n) && n->use_ftl_thread &&
+                        n->n_ftl_workers <= 1 && n->num_namespaces == 1 &&
+                        !n->namespace_modes && !(slow & ~FEMU_SLOW_EOL) &&
+                        !n->eol_admit && !n->device_mw && !n->plm &&
+                        !n->policy_plugin_inst && !n->shared_nand_bus &&
+                        !n->zns_params.zns_refresh_media && !n->test_fuzz &&
+                        !n->ns_mgmt && !n->durable_at_done &&
+                        !n->replay_clock && !n->replay_queued;
     n->ftl_inline_cfg = n->ftl_inline && n->n_ftl_workers > 1 &&
                         n->ns_ftl_spin && !n->device_mw &&
                         !n->power_states && !n->eol_admit &&

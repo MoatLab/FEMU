@@ -1390,6 +1390,21 @@ void femu_register_tests_core(void)
             "devsz_mb=32,femu_mode=3,secsz=512,zns_num_ch=1,zns_num_lun=1,"
             "zns_num_plane=2,zns_num_blk=32,zns_flash_type=1,pe_cycles_rated=1"
     });
+    qos_add_test("zns-inline", "femu", femu_test_zns_inline,
+                 &(QOSGraphTestOptions) {
+        .arg = (void *)"inline",
+        .edge.extra_device_opts =
+            "id=zi,devsz_mb=32,femu_mode=3,secsz=512,zns_num_ch=1,"
+            "zns_num_lun=1,zns_num_plane=1,zns_num_blk=32,zns_num_wc=1,"
+            "zns_pg_rd_lat=10000000,zns_lun_contention=1,ftl_inline=on"
+    });
+    qos_add_test("zns-inline-staged", "femu", femu_test_zns_inline,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts =
+            "id=zi,devsz_mb=32,femu_mode=3,secsz=512,zns_num_ch=1,"
+            "zns_num_lun=1,zns_num_plane=1,zns_num_blk=32,zns_num_wc=1,"
+            "zns_pg_rd_lat=10000000,zns_cmd_addr_lat=1000,ftl_inline=on"
+    });
     qos_add_test("zns-page-types-off", "femu", femu_test_zns_page_types,
                  &(QOSGraphTestOptions) {
         .arg = (void *)"off",

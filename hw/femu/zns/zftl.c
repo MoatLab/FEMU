@@ -1099,6 +1099,37 @@ static uint64_t zns_read(NvmeNamespace *ns, NvmeRequest *req)
     return maxlat;
 }
 
+/* The caller holds the map stable until the LUN timeline is updated. */
+bool zns_try_inline_read(NvmeRequest *req)
+{
+    struct zns_ssd *zns = req->ns->zns;
+    struct zns_fc *fc;
+    struct ppa ppa;
+    unsigned shift;
+
+    if (!zns || qatomic_read(&zns->fin_any) || req->zone_finishes.nr ||
+        req->zone_resets.nr || zns->media.cfg.shared_bus ||
+        zns->media.cfg.policy.channel_mode != NAND_CH_OFF ||
+        zns->media.cfg.policy.pe_suspend || zns->timing.ecc_disturb_reads) {
+        return false;
+    }
+    shift = ctz64(LOGICAL_PAGE_SIZE) - ctz32(zns->lbasz);
+    if (!req->nlb || (req->slba >> shift) !=
+        ((req->slba + req->nlb - 1) >> shift)) {
+        return false;
+    }
+    ppa = get_maptbl_ent(zns, req->slba >> shift);
+    if (!mapped_ppa(&ppa) || !valid_ppa(zns, &ppa)) {
+        return false;
+    }
+    fc = get_fc(zns, &ppa);
+    qemu_spin_lock(&fc->read_lock);
+    req->reqlat = zns_read(req->ns, req);
+    qemu_spin_unlock(&fc->read_lock);
+    req->expire_time += req->reqlat;
+    return true;
+}
+
 static uint64_t zns_wc_flush(struct zns_ssd* zns, int wcidx, int type,uint64_t stime)
 {
     struct zns_write_cache *wc = &zns->cache.write_cache[wcidx];

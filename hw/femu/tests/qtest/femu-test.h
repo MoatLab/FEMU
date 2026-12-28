@@ -1637,6 +1637,7 @@ void femu_test_zns_cache_cap(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_zns_lpz_refused(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_zns_flush_plane(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_zns_wear(void *obj, void *data, QGuestAllocator *alloc);
+void femu_test_zns_inline(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_zns_page_types(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_zns_page_types_plc(void *obj, void *data,
                                   QGuestAllocator *alloc);
