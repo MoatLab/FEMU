@@ -773,6 +773,28 @@ void backend_sync_range(SsdDramBackend *b, uint64_t off, uint64_t len)
 }
 
 /*
+ * Two unrelated 4 KiB pages can hash to the same lock. A short copy
+ * often finishes before parking and waking the waiter would. Count the
+ * collision once, then fall back to the blocking mutex for long holds.
+ */
+static void backend_lock_contended(SsdDramBackend *b, QemuMutex *lock,
+                                   uint64_t len)
+{
+    qatomic_inc(&b->range_waits);
+    if (len <= (1ULL << BACKEND_RANGE_SHIFT)) {
+        for (int retry = 0; retry < 6; retry++) {
+            for (int pause = 0; pause < 8; pause++) {
+                cpu_relax();
+            }
+            if (!qemu_mutex_trylock(lock)) {
+                return;
+            }
+        }
+    }
+    qemu_mutex_lock(lock);
+}
+
+/*
  * Make an access to [off, off + len) of the backing store atomic with
  * respect to every other access that takes the locks of its range.
  */
@@ -788,8 +810,7 @@ static void lock_range(SsdDramBackend *b, uint64_t off, uint64_t len)
     for (r = 0; r < nr; r++) {
         for (i = run[r][0]; i <= run[r][1]; i++) {
             if (qemu_mutex_trylock(&b->range_locks[i].lock)) {
-                qatomic_inc(&b->range_waits);
-                qemu_mutex_lock(&b->range_locks[i].lock);
+                backend_lock_contended(b, &b->range_locks[i].lock, len);
             }
         }
     }
