@@ -101,7 +101,7 @@ def stage(build, dest):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("build", type=Path, help="trusted local build directory")
+    parser.add_argument("build", type=Path, help="trusted build directory")
     parser.add_argument("dest", type=Path, help="new staging directory")
     args = parser.parse_args()
     try:

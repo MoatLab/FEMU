@@ -189,7 +189,7 @@ uint16_t nvme_del_cq(FemuCtrl *n, NvmeCmd *cmd)
 
     cq = n->cq[qid];
     assert(cq->is_active == true);
-    /* refused while a submission queue still uses it, and then left as it was */
+    /* Leave the CQ intact while a submission queue still uses it. */
     if (!QTAILQ_EMPTY(&cq->sq_list)) {
         return NVME_INVALID_QUEUE_DEL;
     }

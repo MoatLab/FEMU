@@ -693,7 +693,7 @@ def main() -> int:
     )
     backend.add_argument(
         "--metaonly", action="store_true",
-        help="measure FTL mappings and TRIM only, without payload or persistence",
+        help="measure FTL mappings and TRIM without payload or persistence",
     )
     backend.add_argument(
         "--use-memdev",
