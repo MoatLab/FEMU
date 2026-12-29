@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Build the small Linux kernel of the FEMU guest boot test.
 #
-#   build-guest-kernel.sh OUTDIR
+#   build-guest-kernel.sh OUTDIR [--transports]
 #
 # Inputs are pinned: the kernel.org tarball (version and SHA-256 below)
 # and hw/femu/tests/functional/guest.config. The result is
@@ -14,11 +14,20 @@ KVER=6.12.117
 KSHA=74e99aa5e60e242e0a165fed8cb2ea0d054bf7a401f01861d403d75733456613
 URL=https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-$KVER.tar.xz
 
-out=${1:?usage: build-guest-kernel.sh OUTDIR}
+out=${1:?usage: build-guest-kernel.sh OUTDIR [--transports]}
 here=$(cd "$(dirname "$0")" && pwd)
 frag=$here/../tests/functional/guest.config
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
+case ${2:-} in
+    --transports)
+        cat "$frag" "$here/../tools/femu-transports/transport.config" \
+            > "$out/transport-guest.config"
+        frag=$out/transport-guest.config
+        ;;
+    "") ;;
+    *) echo "unknown guest kernel option: $2" >&2; exit 2 ;;
+esac
 tar=$out/linux-$KVER.tar.xz
 src=$out/linux-$KVER
 

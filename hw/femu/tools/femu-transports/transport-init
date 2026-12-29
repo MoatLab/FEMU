@@ -1,0 +1,37 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# PID 1 of a diskless test VM. Never run against host block devices.
+[ "$$" = 1 ] || exit 1
+export PATH=/bin
+/bin/busybox mount -t proc proc /proc || exit 1
+/bin/busybox grep -qw femu.transport=1 /proc/cmdline || exit 1
+/bin/busybox mount -t sysfs sysfs /sys || exit 1
+/bin/busybox mount -t devtmpfs devtmpfs /dev || exit 1
+/bin/busybox --install -s /bin
+ip link set lo up || exit 1
+
+check_disk() {
+    dev=$1
+    for _ in $(seq 1 100); do
+        test -b "$dev" && break
+        usleep 100000
+    done
+    test -b "$dev" || return 1
+    dd if=/dev/urandom of=/tmp/payload bs=4096 count=8 || return 1
+    test "$(wc -c < /tmp/payload)" = 32768 || return 1
+    dd if=/tmp/payload of="$dev" bs=4096 seek=8 conv=fsync || return 1
+    sync || return 1
+    echo 3 > /proc/sys/vm/drop_caches || return 1
+    dd if="$dev" of=/tmp/returned bs=4096 skip=8 count=8 || return 1
+    cmp /tmp/payload /tmp/returned && echo "PASS $dev"
+}
+
+femu-hostd -t ublk &
+femu-nvmf &
+check_disk /dev/ublkb0 || echo UBLK-FAIL
+target="transport=tcp,traddr=127.0.0.1,trsvcid=4420"
+nqn=nqn.2019-08.org.qemu:femu-nvmf
+printf %s "$target,nqn=$nqn,nr_io_queues=2" > /dev/nvme-fabrics &&
+    check_disk /dev/nvme0n1 || echo TCP-FAIL
+echo END-TEST
+poweroff -f
