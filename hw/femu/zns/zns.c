@@ -459,9 +459,11 @@ static void zns_free_ch(struct zns_ch *ch, uint64_t num_lun, uint64_t num_plane)
         for (pl = 0; pl < num_plane; pl++) {
             g_free(fc->plane[pl].blk);
         }
-        g_free(fc->plane);
+        if (fc->plane != &fc->single) {
+            g_free(fc->plane);
+        }
     }
-    g_free(ch->fc);
+    qemu_vfree(ch->fc);
 }
 
 /* mirrors zns_init_params() */
@@ -2422,7 +2424,8 @@ static void zns_init_plane(struct zns_plane *plane,int num_blk,int flash_type)
 static void zns_init_fc(struct zns_fc *fc,uint8_t num_plane,uint8_t num_blk,int flash_type)
 {
     qemu_spin_init(&fc->read_lock);
-    fc->plane = g_malloc0(sizeof(struct zns_plane) * num_plane);
+    fc->plane = num_plane == 1 ? &fc->single :
+                g_new0(struct zns_plane, num_plane);
     for(int i = 0;i < num_plane;i++)
     {
         zns_init_plane(&fc->plane[i],num_blk,flash_type);
@@ -2432,7 +2435,10 @@ static void zns_init_fc(struct zns_fc *fc,uint8_t num_plane,uint8_t num_blk,int 
 
 static void zns_init_ch(struct zns_ch *ch, uint8_t num_lun,uint8_t num_plane, uint8_t num_blk,int flash_type)
 {
-    ch->fc = g_malloc0(sizeof(struct zns_fc) * num_lun);
+    size_t bytes = sizeof(*ch->fc) * num_lun;
+
+    ch->fc = qemu_memalign(64, bytes);
+    memset(ch->fc, 0, bytes);
     for (int i = 0; i < num_lun; i++) {
         zns_init_fc(&ch->fc[i],num_plane,num_blk,flash_type);
     }
@@ -2808,7 +2814,8 @@ static void zns_mem_charge(NvmeNamespace *ns)
     now[FEMU_MEM_MAPPING] = sizeof(*zns->maptbl) * zns->l2p_sz;
     now[FEMU_MEM_MEDIA] = sizeof(*zns) + zns->num_ch * sizeof(struct zns_ch) +
                           dies * sizeof(struct zns_fc) +
-                          planes * sizeof(struct zns_plane) +
+                          (zns->num_plane == 1 ? 0 :
+                           planes * sizeof(struct zns_plane)) +
                           planes * zns->num_blk * sizeof(struct zns_blk);
     now[FEMU_MEM_MEDIA] += nand_media_bytes(&zns->media);
     /* the zone descriptors and the arrays zns_init_zoned_state() sizes */

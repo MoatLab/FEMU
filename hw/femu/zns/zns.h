@@ -107,7 +107,9 @@ struct zns_fc {
     QemuSpin read_lock;
     struct zns_plane *plane;
     uint64_t next_fc_avail_time;
-};
+    /* Keep both timelines under the same lock on single-plane dies. */
+    struct zns_plane single;
+} QEMU_ALIGNED(64);
 
 struct zns_ch {
     struct zns_fc *fc;
