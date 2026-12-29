@@ -4058,6 +4058,7 @@ static const Property femu_props[] = {
     DEFINE_PROP_UINT16("sriov_vi_flexible", FemuCtrl, sriov_vi_flexible, 0),
     DEFINE_PROP_UINT32("sriov_vf_bw_mbps", FemuCtrl, sriov_vf_bw_mbps, 0),
     DEFINE_PROP_BOOL("migratable", FemuCtrl, migratable, false),
+    DEFINE_PROP_BOOL("mig_file_staging", FemuCtrl, mig_file_staging, false),
     DEFINE_PROP_BOOL("nvme_live_mig", FemuCtrl, nvme_live_mig, false),
     DEFINE_PROP_UINT8("dpc", FemuCtrl, dpc, 0),
     DEFINE_PROP_UINT8("dps", FemuCtrl, dps, 0),

@@ -256,7 +256,8 @@ static struct ppa ftlp_idx_ppa(struct ssd *ssd, uint64_t idx)
 }
 
 /* CRC-32C of a section, which can be longer than crc32c() takes at once */
-static uint32_t ftlp_crc(const uint8_t *b, size_t len)
+static uint32_t ftlp_section_crc(const uint8_t *b, size_t len,
+                                  const SsdPersistKey *key)
 {
     uint32_t crc = 0xffffffff;
 
@@ -264,11 +265,22 @@ static uint32_t ftlp_crc(const uint8_t *b, size_t len)
     while (len) {
         unsigned int n = MIN(len, (size_t)1 << 30);
 
+        if (key && key->release) {
+            n = MIN(n, 1024 * 1024);
+        }
         crc = crc32c(crc, b, n) ^ 0xffffffff;
+        if (key && key->release) {
+            key->release(key->opaque);
+        }
         b += n;
         len -= n;
     }
     return crc ^ 0xffffffff;
+}
+
+static uint32_t ftlp_crc(const uint8_t *b, size_t len)
+{
+    return ftlp_section_crc(b, len, NULL);
 }
 
 static uint32_t ftlp_gf2_times(const uint32_t *mat, uint32_t vec)
@@ -780,6 +792,12 @@ GByteArray *ssd_persist_save(struct ssd *ssd, uint64_t digest, int schema,
     return buf;
 }
 
+bool ssd_persist_matches(const uint8_t *buf, size_t len, bool sparse)
+{
+    return len >= FTLP_HDR + 4 && !memcmp(buf, FTLP_MAGIC, 8) &&
+           ldl_le_p(buf + 8) == (sparse ? FTLP_SCHEMA_SPARSE : FTLP_SCHEMA);
+}
+
 bool ssd_persist_plan(struct ssd *ssd, bool sparse, SsdPersistPlan *plan)
 {
     struct line_mgmt *lm = &ssd->lm;
@@ -860,6 +878,7 @@ typedef struct FtlpLine {
 
 /* the decoded section, owned by ssd_persist_load() */
 typedef struct FtlpState {
+    const SsdPersistKey *key;
     uint32_t schema;
     /* Borrow the immutable section through validation and commit. */
     const uint8_t *map;
@@ -903,7 +922,7 @@ static bool ftlp_decode(struct ssd *ssd, const uint8_t *buf, size_t len,
     uint32_t naging;
 
     if (len < FTLP_HDR + 4 ||
-        ldl_le_p(buf + len - 4) != ftlp_crc(buf, len - 4)) {
+        ldl_le_p(buf + len - 4) != ftlp_section_crc(buf, len - 4, key)) {
         error_setg(errp, "the FTL section is short or its CRC is wrong");
         return false;
     }
@@ -939,6 +958,7 @@ static bool ftlp_decode(struct ssd *ssd, const uint8_t *buf, size_t len,
         error_setg(errp, "the FTL section is short");
         return false;
     }
+    s->key = key;
     s->map = ftlp_take(&c, tt_pgs * sizeof(uint64_t));
     s->rmap = ftlp_take(&c, tt_pgs * sizeof(uint64_t));
     s->st = ftlp_take(&c, tt_pgs);
@@ -1121,6 +1141,14 @@ static uint64_t ftlp_entry(const uint8_t *table, uint64_t index)
     return ldq_le_p(table + index * sizeof(uint64_t));
 }
 
+/* A cross-check may touch both sequential and random table pages. */
+static inline void ftlp_release_batch(FtlpState *s, uint64_t index)
+{
+    if (!(index & 0xffff) && s->key->release) {
+        s->key->release(s->key->opaque);
+    }
+}
+
 static bool ftlp_check(struct ssd *ssd, FtlpState *s, Error **errp)
 {
     struct ssdparams *spp = &ssd->sp;
@@ -1147,6 +1175,7 @@ static bool ftlp_check(struct ssd *ssd, FtlpState *s, Error **errp)
     for (uint64_t l = 0; l < tt_pgs && !why; l++) {
         uint64_t i = ftlp_entry(s->map, l);
 
+        ftlp_release_batch(s, l);
         if (i == FTLP_NONE) {
             continue;
         }
@@ -1161,6 +1190,7 @@ static bool ftlp_check(struct ssd *ssd, FtlpState *s, Error **errp)
     for (uint64_t i = 0; i < tt_pgs && !why; i++) {
         uint64_t l = ftlp_entry(s->rmap, i);
 
+        ftlp_release_batch(s, i);
         if (s->st[i] > PG_VALID) {
             why = "a page status is out of range";
         } else if (s->st[i] == PG_VALID &&
@@ -1176,6 +1206,7 @@ static bool ftlp_check(struct ssd *ssd, FtlpState *s, Error **errp)
         const uint8_t *st = s->st + b * spp->pgs_per_blk;
         uint32_t v = 0, inv = 0;
 
+        ftlp_release_batch(s, b * spp->pgs_per_blk);
         if (bk->wp > (uint32_t)spp->pgs_per_blk) {
             why = "a block write pointer is out of range";
             break;
@@ -1370,6 +1401,7 @@ static void ftlp_commit(struct ssd *ssd, FtlpState *s)
         uint64_t idx = ftlp_entry(s->map, l);
         uint64_t reverse = ftlp_entry(s->rmap, l);
 
+        ftlp_release_batch(s, l);
         if (idx != FTLP_NONE) {
             want = ftlp_idx_ppa(ssd, idx);
         }
@@ -1383,6 +1415,7 @@ static void ftlp_commit(struct ssd *ssd, FtlpState *s)
     for (uint64_t b = 0; b < (uint64_t)spp->tt_blks; b++) {
         struct nand_block *blk = ftlp_blk(ssd, b);
 
+        ftlp_release_batch(s, b * spp->pgs_per_blk);
         for (int pg = 0; pg < spp->pgs_per_blk; pg++) {
             uint8_t st = s->st[b * spp->pgs_per_blk + pg];
 
@@ -1521,7 +1554,12 @@ bool ssd_persist_load(struct ssd *ssd, const uint8_t *buf, size_t len,
     if (ok && commit) {
         ftlp_commit(ssd, &s);
         ssd->rber_const_ready = false;
-        if (ssd->persist_incremental_cache) {
+        if (key->release) {
+            /* Rebuild lazily from the installed FTL on the next save. */
+            g_clear_pointer(&ssd->map_dirty, g_free);
+            g_clear_pointer(&ssd->saved_maps, g_free);
+            g_clear_pointer(&ssd->map_crc, g_free);
+        } else if (ssd->persist_incremental_cache) {
             ftlp_cache_maps(ssd, buf + FTLP_HDR);
         }
         /* realize: no FTL thread runs yet, so this thread may publish */
@@ -1881,7 +1919,7 @@ static bool ftlp_decode_sparse(struct ssd *ssd, const uint8_t *buf, size_t len,
     uint64_t rec_sz;
 
     if (len < FTLP_HDR + 24 + 4 ||
-        ldl_le_p(buf + len - 4) != ftlp_crc(buf, len - 4)) {
+        ldl_le_p(buf + len - 4) != ftlp_section_crc(buf, len - 4, key)) {
         error_setg(errp, "the FTL section is short or its CRC is wrong");
         return false;
     }

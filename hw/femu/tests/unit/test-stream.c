@@ -104,11 +104,47 @@ static void test_stream_corruption_and_truncation(void)
     g_free(buf);
 }
 
+static void count_releases(void *opaque)
+{
+    unsigned *calls = opaque;
+
+    (*calls)++;
+}
+
+static void test_stream_staged(void)
+{
+    const size_t bytes = 2 * 1024 * 1024 + 17;
+    g_autofree uint8_t *payload = g_malloc(bytes);
+    g_autofree uint8_t *buf = NULL;
+    FemuStreamWriter w;
+    FemuStreamReader r;
+    unsigned calls = 0;
+    size_t len;
+
+    for (size_t i = 0; i < bytes; i++) {
+        payload[i] = i * 37;
+    }
+    femu_stream_writer_init(&w);
+    g_assert_true(femu_stream_write_chunk(&w, FEMU_CHUNK_FTL_SHARD, 0,
+                                          payload, bytes));
+    buf = femu_stream_writer_finish(&w, &len);
+    g_assert_nonnull(buf);
+    g_assert_true(femu_stream_reader_init_staged(&r, buf, len,
+                                                 count_releases, &calls));
+    g_assert_true(femu_stream_read_next(&r, NULL, NULL, NULL, NULL));
+    g_assert_cmpuint(calls, ==, 3);
+    buf[len - 1] ^= 1;
+    g_assert_true(femu_stream_reader_init_staged(&r, buf, len,
+                                                 count_releases, &calls));
+    g_assert_false(femu_stream_read_next(&r, NULL, NULL, NULL, NULL));
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/femu/stream/roundtrip", test_stream_roundtrip);
     g_test_add_func("/femu/stream/corruption-and-truncation",
                     test_stream_corruption_and_truncation);
+    g_test_add_func("/femu/stream/staged", test_stream_staged);
     return g_test_run();
 }

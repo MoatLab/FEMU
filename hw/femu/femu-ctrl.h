@@ -588,6 +588,8 @@ typedef struct FemuCtrl {
     bool            sriov_vf_resume[64];
     int64_t         sriov_bw_next_ns;
     bool            migratable;
+    bool            mig_file_staging;
+    GMappedFile     *mig_ftl_file;
     bool            nvme_live_mig;
     FemuNvmeMigState nvme_mig;
     QemuMutex       nvme_mig_lock;
@@ -603,8 +605,6 @@ typedef struct FemuCtrl {
     FemuMigQueue    mig_cq[FEMU_MIG_MAX_Q];
     uint32_t        mig_ftl_len;
     uint8_t         *mig_ftl_buf;
-    uint32_t        mig_data_len;
-    uint8_t         *mig_data_buf;
     uint64_t        mig_saves;
     uint64_t        mig_loads;
     uint32_t        mig_last_ftl_bytes;

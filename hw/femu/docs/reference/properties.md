@@ -22,7 +22,7 @@ Devices:
 
 ## `femu`: NVMe controller
 
-`-device femu` has 473 properties of its own and 6 QOM properties listed in [runtime-properties.md](runtime-properties.md).
+`-device femu` has 474 properties of its own and 6 QOM properties listed in [runtime-properties.md](runtime-properties.md).
 
 ### Mode, capacity and namespaces
 
@@ -105,6 +105,7 @@ Devices:
 | `sriov_vi_flexible` | `uint16` | `0` | SR-IOV flexible MSI-X interrupt vector pool available for Secondary Controller assignment; 0 (default) auto-sizes to sriov_max_vfs * 2 |
 | `sriov_vf_bw_mbps` | `uint32` | `0` | SR-IOV optional per-VF bandwidth cap in MB/s; 0 (default) is unlimited |
 | `migratable` | `bool` | `off` | Allow QEMU VMState live migration and savevm/loadvm of this FEMU controller (transfers BAR0, queues, backing store, and BBSSD FTL state with config-digest verification); off (default) installs a migration blocker |
+| `mig_file_staging` | `bool` | `off` | Stage incoming FTL metadata in a temporary file on Linux. Enable on both peers for VMState payloads larger than 64 MiB. Requires migratable=on |
 | `nvme_live_mig` | `bool` | `off` | Enable NVMe 2.1/2.2 TP4159/TP4118 hardware live migration Admin opcodes: Controller Data Queue (45h, UDMQ dirty-LBA tracking), Migration Send (41h) and Migration Receive (42h) |
 | `acl` | `uint8` | `3` | Abort Command Limit reported in Identify Controller (0's based); an Abort run with more than acl others queued behind it fails |
 | `cqr` | `uint8` | `1` | CAP.CQR: 1 requires physically contiguous queues, 0 allows PRP-list queues |

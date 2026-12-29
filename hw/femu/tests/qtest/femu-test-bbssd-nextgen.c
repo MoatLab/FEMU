@@ -1873,11 +1873,17 @@ static void vmstate_roundtrip(bool multi, bool sparse, bool cancel)
     g_autofree char *dir = g_dir_make_tmp("femu-vmstate-mig-XXXXXX", NULL);
     g_autofree char *sock = g_build_filename(dir, "mig.sock", NULL);
     g_autofree char *uri = g_strdup_printf("unix:%s", sock);
+#ifdef CONFIG_LINUX
+    bool staged = multi;
+#else
+    bool staged = false;
+#endif
     g_autofree char *dev = g_strdup_printf(
         "-device femu,id=mig0,addr=04.0,femu_mode=1,devsz_mb=4,secsz=512,"
         "secs_per_pg=8,pgs_per_blk=16,blks_per_pl=40,pls_per_lun=1,"
-        "luns_per_ch=2,nchs=2,migratable=on,namespaces=%u,sparse_maps=%s",
-        multi ? 2 : 1, sparse ? "on" : "off");
+        "luns_per_ch=2,nchs=2,migratable=on,namespaces=%u,sparse_maps=%s,"
+        "mig_file_staging=%s",
+        multi ? 2 : 1, sparse ? "on" : "off", staged ? "on" : "off");
     QOSState *src = qtest_pc_boot("%s", dev);
     QOSState *dst = qtest_pc_boot("%s -incoming %s", dev, uri);
     QPCIDevice *spdev = qpci_device_find(src->pcibus, QPCI_DEVFN(4, 0));

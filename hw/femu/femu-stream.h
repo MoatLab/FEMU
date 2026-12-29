@@ -47,7 +47,12 @@ typedef struct FemuStreamWriter {
     uint32_t nr_chunks;
 } FemuStreamWriter;
 
+/* A caller that owns an immutable file mapping may evict read pages. */
+typedef void (*FemuStreamRelease)(void *opaque);
+
 typedef struct FemuStreamReader {
+    FemuStreamRelease release;
+    void *opaque;
     const uint8_t *buf;
     size_t         len;
     size_t         pos;
@@ -62,6 +67,9 @@ bool femu_stream_write_chunk(FemuStreamWriter *w, uint16_t type,
                              size_t len);
 uint8_t *femu_stream_writer_finish(FemuStreamWriter *w, size_t *out_len);
 
+bool femu_stream_reader_init_staged(FemuStreamReader *r, const uint8_t *buf,
+                                    size_t len, FemuStreamRelease release,
+                                    void *opaque);
 bool femu_stream_reader_init(FemuStreamReader *r, const uint8_t *buf,
                              size_t len);
 bool femu_stream_read_next(FemuStreamReader *r, uint16_t *type,

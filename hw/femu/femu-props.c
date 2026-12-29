@@ -700,6 +700,10 @@ static const FemuPropDesc femu_ctrl_descs[] = {
       "controller (transfers BAR0, queues, backing store, and BBSSD FTL "
       "state with config-digest verification); off (default) installs a "
       "migration blocker" },
+    { "mig_file_staging",
+      "Stage incoming FTL metadata in a temporary file on Linux. Enable "
+      "on both peers for VMState payloads larger than 64 MiB. Requires "
+      "migratable=on" },
     { "nvme_live_mig",
       "Enable NVMe 2.1/2.2 TP4159/TP4118 hardware live migration Admin "
       "opcodes: Controller Data Queue (45h, UDMQ dirty-LBA tracking), "

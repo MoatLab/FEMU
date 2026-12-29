@@ -62,7 +62,7 @@ Realize refuses `migratable=on` in the following cases:
 
 Additional limits:
 
-- **FTL payload size.** The entire encoded payload must fit in 64 MiB.
+- **FTL payload size.** By default the encoded payload must fit in 64 MiB.
   With `sparse_maps=on` the sender uses schema 3 to encode populated
   mapping records. The backing store still travels in the RAM stream.
   Dense FTLs use schema 2. A single FTL retains the original representation.
@@ -70,11 +70,35 @@ Additional limits:
   The receiver validates every section before applying any of them.
   The sender plans section sizes while quiesced and writes at most 64 KiB
   at a time. Sparse maps use a counting pass before emission. The receiver
-  retains the encoded payload through validation and commit. It reads dense
+  keeps the payload in RAM by default through validation and commit.
+  It reads dense
   page tables directly from those bytes without allocating a second copy.
 - **CXL SSD:** `femu-cxl-ssd` has its own live migration support
   (`live-migration=on`, `ftl-precopy=on`); see
   [CXL SSD design](../design/cxl-ssd.md#pre-copy-the-ftl).
+
+## File-backed FTL staging on Linux
+
+Set `mig_file_staging=on` with `migratable=on` on both peers to allow
+larger dense FTL images. The VMState v2 length field permits at most
+4 GiB minus one byte for the complete encoded image. The dense section
+limit also depends on the configured NAND geometry. Each sparse section
+still has a 64 MiB limit because decoding allocates records for populated
+pages. Older peers only support the original aggregate limit.
+
+The destination needs temporary filesystem space for the encoded FTL,
+in addition to the normal RAMBlock backing store. It writes 64 KiB batches
+to a private temporary file, maps it read-only and releases pages during
+CRC and table scans. This trades disk I/O for lower resident memory.
+The kernel may retain file cache and a temporary filesystem backed by RAM
+still consumes memory. Decoded block and line metadata also consume RAM.
+No user data is moved out of the RAMBlock migration path.
+
+A failed temporary write, short transfer, invalid section or incompatible
+queue layout prevents installation of the FTL. A successful transfer
+installs the validated state after queue and doorbell mapping and before
+workers resume. Cancellation at pre-switchover lets the source resume on
+the existing queues and retry.
 
 ## Related pages
 

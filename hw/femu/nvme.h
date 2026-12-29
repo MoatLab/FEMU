@@ -1688,6 +1688,8 @@ uint64_t ssd_degraded_reads(struct ssd *ssd);
                                  (1u << NVME_RRL_FAST_FAIL))
 /* what an FTL section must match to load */
 typedef struct SsdPersistKey {
+    void (*release)(void *opaque);
+    void *opaque;
     uint64_t digest;        /* schema 2: FTL and aging properties */
     uint64_t digest1;       /* schema 1: the FTL properties of that schema */
     bool aging;             /* an aging model is on: schema 1 cannot load */
@@ -1705,6 +1707,7 @@ typedef struct SsdPersistPlan {
 } SsdPersistPlan;
 
 typedef bool (*SsdPersistEmit)(void *opaque, const uint8_t *data, size_t len);
+bool ssd_persist_matches(const uint8_t *buf, size_t len, bool sparse);
 bool ssd_persist_plan(struct ssd *ssd, bool sparse, SsdPersistPlan *plan);
 bool ssd_persist_emit(struct ssd *ssd, uint64_t digest,
                       const SsdPersistPlan *plan, SsdPersistEmit emit,

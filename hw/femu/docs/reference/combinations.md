@@ -1093,11 +1093,17 @@ own description allows. A message keeps its format directives (`%s`,
 - meta: protection information (dpc, dps) is not supported
 - pif is 0, 1 or 2; 1 and 2 need pi=on and meta of 16 or more
 
+## `mig_file_staging`
+
+- femu: mig_file_staging requires Linux
+- femu: mig_file_staging requires migratable=on
+
 ## `migratable`
 
 - femu: backend_mode=metaonly is not supported with memdev, migratable, cxl_ssd, persist_file, shared namespaces, meta, power_loss, durable_at_done, pi, x-opal, kpio, sdc or OCSSD
 - femu: backend_mode=sparse-file is not supported with memdev, migratable, cxl_ssd, persist_file, shared namespaces, meta, power_loss, durable_at_done, pi, x-opal, kpio, sdc or OCSSD
 - femu: cannot allocate migratable population bitmap
+- femu: mig_file_staging requires migratable=on
 - femu: migratable=on is not supported with SR-IOV, shared storage, femu-subsys, or cxl_ssd
 - femu: migratable=on is not supported with volatile write cache or power_loss
 - femu: migratable=on requires bbssd mode

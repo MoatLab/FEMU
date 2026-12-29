@@ -1036,6 +1036,11 @@
     "kind": "static",
     "type": "uint8"
    },
+   "mig_file_staging": {
+    "default": false,
+    "kind": "static",
+    "type": "bool"
+   },
    "migratable": {
     "default": false,
     "kind": "static",

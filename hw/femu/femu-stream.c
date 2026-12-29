@@ -105,10 +105,18 @@ uint8_t *femu_stream_writer_finish(FemuStreamWriter *w, size_t *out_len)
 bool femu_stream_reader_init(FemuStreamReader *r, const uint8_t *buf,
                              size_t len)
 {
+    return femu_stream_reader_init_staged(r, buf, len, NULL, NULL);
+}
+
+bool femu_stream_reader_init_staged(FemuStreamReader *r, const uint8_t *buf,
+                                    size_t len, FemuStreamRelease release,
+                                    void *opaque)
+{
     FemuStreamHdr hdr;
 
     memset(r, 0, sizeof(*r));
-    if (!buf || len < sizeof(hdr) || len > FEMU_STREAM_MAX_BYTES) {
+    if (!buf || len < sizeof(hdr) ||
+        len > (release ? UINT32_MAX : FEMU_STREAM_MAX_BYTES)) {
         return false;
     }
     memcpy(&hdr, buf, sizeof(hdr));
@@ -116,6 +124,8 @@ bool femu_stream_reader_init(FemuStreamReader *r, const uint8_t *buf,
         le16_to_cpu(hdr.version) != FEMU_STREAM_VERSION) {
         return false;
     }
+    r->release = release;
+    r->opaque = opaque;
     r->buf = buf;
     r->len = len;
     r->pos = sizeof(hdr);
@@ -148,8 +158,17 @@ bool femu_stream_read_next(FemuStreamReader *r, uint16_t *type,
         return false;
     }
     expected_crc = le32_to_cpu(ch.crc32c);
-    actual_crc = clen ? crc32c(0xffffffffU, r->buf + r->pos, clen)
-                      : 0xffffffffU;
+    actual_crc = UINT32_MAX;
+    for (size_t off = 0; off < clen; ) {
+        size_t n = r->release ? MIN(clen - off, 1024 * 1024) : clen;
+
+        actual_crc = crc32c(off ? ~actual_crc : UINT32_MAX,
+                            r->buf + r->pos + off, n);
+        off += n;
+        if (r->release) {
+            r->release(r->opaque);
+        }
+    }
     if (actual_crc != expected_crc) {
         return false;
     }
