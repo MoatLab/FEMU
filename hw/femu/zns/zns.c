@@ -463,7 +463,11 @@ static void zns_free_ch(struct zns_ch *ch, uint64_t num_lun, uint64_t num_plane)
             g_free(fc->plane);
         }
     }
-    qemu_vfree(ch->fc);
+    if (num_lun * sizeof(*ch->fc) >= qemu_real_host_page_size()) {
+        munmap(ch->fc, num_lun * sizeof(*ch->fc));
+    } else {
+        qemu_vfree(ch->fc);
+    }
 }
 
 /* mirrors zns_init_params() */
@@ -2437,8 +2441,14 @@ static void zns_init_ch(struct zns_ch *ch, uint8_t num_lun,uint8_t num_plane, ui
 {
     size_t bytes = sizeof(*ch->fc) * num_lun;
 
-    ch->fc = qemu_memalign(64, bytes);
-    memset(ch->fc, 0, bytes);
+    if (bytes >= qemu_real_host_page_size()) {
+        ch->fc = mmap(NULL, bytes, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        g_assert(ch->fc != MAP_FAILED);
+    } else {
+        ch->fc = qemu_memalign(64, bytes);
+        memset(ch->fc, 0, bytes);
+    }
     for (int i = 0; i < num_lun; i++) {
         zns_init_fc(&ch->fc[i],num_plane,num_blk,flash_type);
     }
