@@ -36,9 +36,17 @@ The script builds the two daemons and packages them and their runtime
 libraries into an initramfs. A diskless VM uses Linux ublk and two
 NVMe/TCP I/O queues over guest loopback. Each path must return two
 concurrently written 32 KiB random payloads after fsync and cache eviction.
-The TCP client
-also removes the controller, reconnects and verifies both ranges again.
-The host checks all three markers and retains the console log in the
-output directory. TCG is the default. Set FEMU_GUEST_ACCEL=kvm to use KVM.
-This checks client
-interoperability and data integrity on a single machine.
+A second Linux TCP client uses a distinct host ID and NQN. The clients
+write disjoint ranges and verify each other's data with multipath disabled.
+After deleting the second controller, the first reads both original ranges,
+reconnects and verifies them again. The host checks all four markers and
+retains the console log in the output directory. TCG is the default. Set
+`FEMU_GUEST_ACCEL=kvm` to use KVM.
+
+The TCP target allocates a controller ID per admin connection and keeps it
+until its I/O queues drain. All controllers access one namespace. The daemon
+accepts up to 64 simultaneous connections including admin and I/O queues.
+The socket self-test interrupts a write halfway through its data transfer,
+checks continued progress on another queue and compares the original data
+byte for byte. These tests exercise a single machine. Multi-host performance
+and recovery across target process restarts require separate tests.

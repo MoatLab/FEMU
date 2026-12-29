@@ -184,6 +184,16 @@ typedef struct NvmfDsmRange {
     uint64_t slba;
 } __attribute__((packed)) NvmfDsmRange;
 
+/* Keep an ID reserved until the last queue of its controller drains. */
+#define NVMF_MAX_CTRLS 64
+
+typedef struct NvmfController {
+    uint8_t hostid[16];
+    char hostnqn[256];
+    struct NvmfConn *queues[NVMF_MAX_IO_QUEUES + 1];
+    unsigned active;
+} NvmfController;
+
 typedef struct NvmfTarget {
     pthread_mutex_t  lock;
     pthread_cond_t   conns_done;
@@ -194,8 +204,7 @@ typedef struct NvmfTarget {
     uint32_t         dpu_cores;
     uint32_t         dpu_page_ns;
     uint64_t         dpu_avail[32];
-    uint32_t         cc;
-    uint32_t         csts;
+    NvmfController   controllers[NVMF_MAX_CTRLS];
     uint64_t         sim_ns;
     uint64_t         seq;
     uint64_t         tcp_cmds;
@@ -209,6 +218,9 @@ typedef struct NvmfConn {
     NvmfTarget *tgt;
     int         fd;
     uint16_t    qid;
+    uint16_t    cntlid;
+    uint32_t    cc;
+    uint32_t    csts;
     uint16_t    sq_head;
     uint32_t    sq_size;
     bool        connected;
@@ -496,7 +508,8 @@ static void nvmf_fill_id_ctrl(const NvmfConn *c, uint8_t *buf)
     buf[74] = 0x02;
     buf[75] = 0xb3;                 /* IEEE */
     buf[77] = 5;                    /* MDTS: 2^5 * 4 KiB = 128 KiB */
-    put_le16(buf + 78, 1U);         /* CNTLID */
+    buf[76] = c->is_discovery ? 0 : 2; /* CMIC, multiple controllers */
+    put_le16(buf + 78, c->cntlid);  /* CNTLID */
     put_le32(buf + 80, 0x00010400U); /* VER: NVMe 1.4 */
     buf[111] = c->is_discovery ? 2U : 1U; /* CNTRLTYPE: 2=Discovery, 1=IO */
     put_le16(buf + 256, 0U);        /* OACS */
@@ -538,8 +551,65 @@ static void nvmf_fill_id_ns(const NvmfTarget *t, uint8_t *buf)
     put_le64(buf + 16, nsze);       /* NUSE */
     buf[25] = 0;                    /* NLBAF: 1 format */
     buf[26] = 0;                    /* FLBAS: format 0 */
+    buf[30] = 1;                    /* NMIC, shared namespace */
     /* LBAF[0] at offset 128: ms=0, lbads, rp=0 */
     buf[128 + 2] = lbads;
+}
+
+/* Called under the target lock. Discovery has no associated I/O queues. */
+static bool nvmf_attach_queue(NvmfConn *c, const NvmfConnectData *data)
+{
+    NvmfController *ctrl;
+    unsigned id = rd_le16(data->cntlid);
+
+    if (c->is_discovery) {
+        c->cntlid = 1;
+        return true;
+    }
+    if (!c->qid) {
+        for (id = 1; id <= NVMF_MAX_CTRLS; id++) {
+            if (!c->tgt->controllers[id - 1].active) {
+                break;
+            }
+        }
+    }
+    if (!id || id > NVMF_MAX_CTRLS) {
+        return false;
+    }
+    ctrl = &c->tgt->controllers[id - 1];
+    if (!c->qid) {
+        memcpy(ctrl->hostid, data->hostid, sizeof(ctrl->hostid));
+        memcpy(ctrl->hostnqn, data->hostnqn, sizeof(ctrl->hostnqn));
+    } else if (!ctrl->queues[0] || ctrl->queues[c->qid] ||
+               memcmp(ctrl->hostid, data->hostid, sizeof(ctrl->hostid)) ||
+               strncmp(ctrl->hostnqn, data->hostnqn, sizeof(ctrl->hostnqn))) {
+        return false;
+    }
+    c->cntlid = id;
+    ctrl->queues[c->qid] = c;
+    ctrl->active++;
+    return true;
+}
+
+static void nvmf_detach_queue(NvmfConn *c)
+{
+    NvmfController *ctrl;
+
+    if (!c->connected || c->is_discovery) {
+        return;
+    }
+    pthread_mutex_lock(&c->tgt->lock);
+    ctrl = &c->tgt->controllers[c->cntlid - 1];
+    ctrl->queues[c->qid] = NULL;
+    ctrl->active--;
+    if (!c->qid) {
+        for (unsigned i = 1; i <= NVMF_MAX_IO_QUEUES; i++) {
+            if (ctrl->queues[i]) {
+                shutdown(ctrl->queues[i]->fd, SHUT_RDWR);
+            }
+        }
+    }
+    pthread_mutex_unlock(&c->tgt->lock);
 }
 
 static bool nvmf_handle_fabrics(NvmfConn *c, const NvmfCmd *cmd,
@@ -569,7 +639,7 @@ static bool nvmf_handle_fabrics(NvmfConn *c, const NvmfCmd *cmd,
         memset(&cdata, 0, sizeof(cdata));
         memcpy(&cdata, io_buf, sizeof(cdata));
         cdata.subnqn[sizeof(cdata.subnqn) - 1] = '\0';
-        if (qid > t->max_io_queues || sqsize > 127U) {
+        if (c->connected || qid > t->max_io_queues || sqsize > 127U) {
             return nvmf_send_rsp(c, cid, 0x0002, 0);
         }
         if (!strcmp(cdata.subnqn, NVME_DISC_SUBSYS_NAME)) {
@@ -583,23 +653,29 @@ static bool nvmf_handle_fabrics(NvmfConn *c, const NvmfCmd *cmd,
         }
         c->qid = qid;
         c->sq_size = (uint32_t)sqsize + 1U;
-        c->connected = true;
-        return nvmf_send_rsp(c, cid, 0, 1U); /* cntlid = 1 */
+        pthread_mutex_lock(&t->lock);
+        c->connected = nvmf_attach_queue(c, &cdata);
+        pthread_mutex_unlock(&t->lock);
+        if (!c->connected) {
+            return nvmf_send_rsp(c, cid, 0x0182, 0);
+        }
+        return nvmf_send_rsp(c, cid, 0, c->cntlid);
     }
 
+    if (!c->connected || c->qid) {
+        return nvmf_send_rsp(c, cid, 0x000c, 0);
+    }
     if (fctype == NVME_FCTYPE_PROP_SET) {
         uint32_t off = rd_le32(cmd->cdw11);
         uint32_t val = rd_le32(cmd->cdw12);
 
-        pthread_mutex_lock(&t->lock);
         if (off == 0x14U) { /* CC */
-            t->cc = val;
-            t->csts = (val & 1U) ? 1U : 0U;
+            c->cc = val;
+            c->csts = (val & 1U) ? 1U : 0U;
             if (((val >> 14) & 3U) != 0U) {
-                t->csts |= (2U << 2); /* SHST = complete */
+                c->csts |= (2U << 2); /* SHST = complete */
             }
         }
-        pthread_mutex_unlock(&t->lock);
         return nvmf_send_rsp(c, cid, 0, 0);
     }
 
@@ -608,7 +684,6 @@ static bool nvmf_handle_fabrics(NvmfConn *c, const NvmfCmd *cmd,
         uint32_t dw0 = 0;
         uint32_t dw1 = 0;
 
-        pthread_mutex_lock(&t->lock);
         if (off == 0x00U) { /* CAP (64-bit) */
             /* MQES=127 (0x7f), CQR=1, TO=30 (0x1e), CSS=NVM (bit 37) */
             uint64_t cap = 0x007fULL | (1ULL << 16) | (30ULL << 24) |
@@ -619,11 +694,10 @@ static bool nvmf_handle_fabrics(NvmfConn *c, const NvmfCmd *cmd,
         } else if (off == 0x08U) { /* VS */
             dw0 = 0x00010400U;
         } else if (off == 0x14U) { /* CC */
-            dw0 = t->cc;
+            dw0 = c->cc;
         } else if (off == 0x1cU) { /* CSTS */
-            dw0 = t->csts;
+            dw0 = c->csts;
         }
-        pthread_mutex_unlock(&t->lock);
         return nvmf_send_rsp64(c, cid, 0, dw0, dw1);
     }
 
@@ -970,6 +1044,7 @@ static void nvmf_serve_conn(NvmfTarget *t, int fd)
             break;
         }
     }
+    nvmf_detach_queue(&conn);
     free(io_buf);
 }
 
@@ -1351,9 +1426,15 @@ static int run_self_test(void)
         assert((rsp.cqe.status >> 1) == 0);
     }
 
-    close(io_fd);
+    /* Losing the admin connection must also release its live I/O queue. */
     close(adm_fd);
+    assert(recv(io_fd, &rsp, sizeof(rsp), 0) == 0);
+    close(io_fd);
     pthread_join(th, NULL);
+    assert(tgt.active_conns == 0);
+    for (unsigned i = 0; i < NVMF_MAX_CTRLS; i++) {
+        assert(tgt.controllers[i].active == 0);
+    }
     close(lfd);
 
     ftl_engine_stats(tgt.eng, &st);

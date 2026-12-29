@@ -38,9 +38,10 @@ done
 timeout 90 "$qemu" -accel "${FEMU_GUEST_ACCEL:-tcg}" -smp 2 -m 768 \
     -nodefaults -display none -serial stdio -no-reboot \
     -kernel "$kernel" -initrd "$work/initrd.gz" \
-    -append 'console=ttyS0 panic=1 femu.transport=1' |
+    -append 'console=ttyS0 panic=1 nvme_core.multipath=N femu.transport=1' |
     stdbuf -oL tr -d '\r' | tee "$work/console"
 grep -qx 'PASS /dev/ublkb0' "$work/console"
 grep -qx 'PASS /dev/nvme0n1' "$work/console"
+grep -qx 'PASS clients' "$work/console"
 grep -qx 'PASS reconnect' "$work/console"
 grep -qx 'END-TEST' "$work/console"

@@ -56,7 +56,34 @@ check_disk() {
 connect_tcp() {
     target="transport=tcp,traddr=127.0.0.1,trsvcid=4420"
     nqn=nqn.2019-08.org.qemu:femu-nvmf
-    printf %s "$target,nqn=$nqn,nr_io_queues=2" > /dev/nvme-fabrics
+    printf %s "$target,nqn=$nqn,nr_io_queues=2${1:-}" > /dev/nvme-fabrics
+}
+
+second_client() {
+    id=7f7717f8-3695-47d5-b59a-89f7d7454610
+    connect_tcp ",hostid=$id,hostnqn=nqn.2014-08.org.nvmexpress:uuid:$id" ||
+        return 1
+    wait_disk /dev/nvme1n1 || return 1
+    primary=$(cat /sys/class/nvme/nvme0/cntlid) || return 1
+    secondary=$(cat /sys/class/nvme/nvme1/cntlid) || return 1
+    test "$primary" != "$secondary" || return 1
+    write_range /dev/nvme0n1 256 &
+    first=$!
+    write_range /dev/nvme1n1 384 &
+    second=$!
+    rc=0
+    wait "$first" || rc=1
+    wait "$second" || rc=1
+    test "$rc" = 0 && sync || return 1
+    echo 3 > /proc/sys/vm/drop_caches || return 1
+    read_range /dev/nvme1n1 256 && read_range /dev/nvme0n1 384 || return 1
+    echo 1 > /sys/class/nvme/nvme1/delete_controller || return 1
+    for _ in $(seq 1 100); do
+        test -e /sys/class/nvme/nvme1 || break
+        usleep 100000
+    done
+    test ! -e /sys/class/nvme/nvme1 && verify /dev/nvme0n1 &&
+        read_range /dev/nvme0n1 384 && echo "PASS clients"
 }
 
 reconnect_tcp() {
@@ -73,7 +100,8 @@ reconnect_tcp() {
 femu-hostd -t ublk &
 femu-nvmf &
 check_disk /dev/ublkb0 || echo UBLK-FAIL
-connect_tcp && check_disk /dev/nvme0n1 && reconnect_tcp || echo TCP-FAIL
+connect_tcp && check_disk /dev/nvme0n1 && second_client &&
+    reconnect_tcp || echo TCP-FAIL
 if dmesg | grep -q "starting error recovery"; then
     echo TCP-RECOVERY
     poweroff -f
