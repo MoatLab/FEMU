@@ -1893,7 +1893,8 @@ static void vmstate_roundtrip(bool multi, bool sparse, bool cancel)
     uint64_t sbuf = guest_alloc(&src->alloc, FEMU_DATA_SIZE);
     uint8_t pg[FEMU_DATA_SIZE];
     g_autofree char *st = NULL;
-    uint32_t mig_on = 0, ftl_b = 0, data_b = 0;
+    uint32_t mig_on = 0, ftl_b = 0;
+    uint64_t data_b = 0;
     uint64_t epoch = 0, saves = 0, loads = 0;
     int64_t deadline;
 
@@ -1946,7 +1947,8 @@ static void vmstate_roundtrip(bool multi, bool sparse, bool cancel)
 
     /* Verify destination VMState load metrics. */
     st = femu_get_ftl_prop_str(dst->qts, "mig0", "x-mig-stats");
-    g_assert_cmpint(sscanf(st, "%u %" SCNu64 " %" SCNu64 " %" SCNu64 " %u %u",
+    g_assert_cmpint(sscanf(st, "%u %" SCNu64 " %" SCNu64 " %" SCNu64
+                           " %u %" SCNu64,
                            &mig_on, &epoch, &saves, &loads, &ftl_b,
                            &data_b), ==, 6);
     g_assert_cmpuint(mig_on, ==, 1);
@@ -3705,7 +3707,8 @@ void femu_test_bbssd_ftl_shards_migrate(void *obj, void *data,
     uint64_t sbuf = guest_alloc(&src->alloc, FEMU_DATA_SIZE);
     uint8_t pg[FEMU_DATA_SIZE];
     g_autofree char *st = NULL;
-    uint32_t mig_on = 0, ftl_b = 0, data_b = 0;
+    uint32_t mig_on = 0, ftl_b = 0;
+    uint64_t data_b = 0;
     uint64_t epoch = 0, saves = 0, loads = 0;
     uint64_t mapped = 0, lost = 1, orphans = 1;
     QDict *rsp;
@@ -3760,7 +3763,8 @@ void femu_test_bbssd_ftl_shards_migrate(void *obj, void *data,
     }
 
     st = femu_get_ftl_prop_str(dst->qts, "shm0", "x-mig-stats");
-    g_assert_cmpint(sscanf(st, "%u %" SCNu64 " %" SCNu64 " %" SCNu64 " %u %u",
+    g_assert_cmpint(sscanf(st, "%u %" SCNu64 " %" SCNu64 " %" SCNu64
+                           " %u %" SCNu64,
                            &mig_on, &epoch, &saves, &loads, &ftl_b,
                            &data_b), ==, 6);
     g_assert_cmpuint(mig_on, ==, 1);

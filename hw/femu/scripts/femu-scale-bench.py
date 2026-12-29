@@ -505,7 +505,8 @@ def run_migration(qemu: Path, gib: int, sparse: bool, stage: bool) -> dict:
             "qom-get", {"path": "/machine/peripheral/scale0",
                         "property": "x-mig-stats"}
         ).split()
-        if int(stats[3]) != 1 or int(stats[4]) <= 0:
+        if (len(stats) != 6 or int(stats[3]) != 1 or int(stats[4]) <= 0 or
+                int(stats[5]) != gib * 1024 ** 3):
             raise RuntimeError(f"unexpected migration statistics: {stats}")
         b.qmp_client.execute("cont")
         for i in range(8):
@@ -517,7 +518,7 @@ def run_migration(qemu: Path, gib: int, sparse: bool, stage: bool) -> dict:
         row = {
             "capacity_gib": gib, "sparse": sparse, "file_staging": stage,
             "ftl_bytes": int(stats[4]), "elapsed_s": round(elapsed, 3),
-            "verified_pages": 64,
+            "verified_pages": 64, "backing_bytes": int(stats[5]),
         }
         for name, old, new in zip(("source", "destination"), before, after):
             row[name] = {

@@ -644,7 +644,7 @@ static int femu_vmstate_pre_save(void *opaque)
      * on the wire and record the logical capacity in mig_last_data_bytes.
      */
     n->mig_last_data_bytes = (n->mbe && n->mbe->size > 0) ?
-        (uint32_t)MIN((uint64_t)n->mbe->size, (uint64_t)UINT32_MAX) : 0;
+        (uint64_t)n->mbe->size : 0;
     return 0;
 }
 
@@ -950,7 +950,7 @@ static int femu_vmstate_post_load(void *opaque, int version_id)
 
     n->mig_last_ftl_bytes = n->mig_ftl_len;
     n->mig_last_data_bytes = (n->mbe && n->mbe->size > 0) ?
-        (uint32_t)MIN((uint64_t)n->mbe->size, (uint64_t)UINT32_MAX) : 0;
+        (uint64_t)n->mbe->size : 0;
     n->mig_loads++;
     goto out;
 

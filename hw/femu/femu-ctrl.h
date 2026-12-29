@@ -608,7 +608,7 @@ typedef struct FemuCtrl {
     uint64_t        mig_saves;
     uint64_t        mig_loads;
     uint32_t        mig_last_ftl_bytes;
-    uint32_t        mig_last_data_bytes;
+    uint64_t        mig_last_data_bytes;
     MemoryRegion    ctrl_mem;
     NvmeBar         bar;
 
