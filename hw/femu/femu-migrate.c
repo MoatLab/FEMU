@@ -628,6 +628,38 @@ static bool femu_mig_remap_dbbuf(FemuCtrl *n)
     return true;
 }
 
+/* The sender records one slot per queue, indexed by the queue ID. */
+static bool mig_queues_match(const FemuCtrl *n, uint32_t qmax)
+{
+    if (n->mig_n_sq != qmax || n->mig_n_cq != qmax ||
+        n->mig_was_enabled != !!NVME_CC_EN(n->bar.cc)) {
+        return false;
+    }
+    for (uint32_t i = 0; i < qmax; i++) {
+        const FemuMigQueue *sq = &n->mig_sq[i];
+        const FemuMigQueue *cq = &n->mig_cq[i];
+        bool has_sq = sq->flags & FEMU_MIG_Q_ACTIVE;
+        bool has_cq = cq->flags & FEMU_MIG_Q_ACTIVE;
+
+        if (!i && (has_sq != n->mig_was_enabled ||
+                   has_cq != n->mig_was_enabled)) {
+            return false;
+        }
+        if ((has_sq || has_cq) && !n->mig_was_enabled) {
+            return false;
+        }
+        if (has_cq && (cq->qid != i || !cq->size ||
+                       cq->phase_or_prio > 1)) {
+            return false;
+        }
+        if (has_sq && (sq->qid != i || !sq->size ||
+                       sq->phase_or_prio > 3)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static int femu_vmstate_post_load(void *opaque, int version_id)
 {
     FemuCtrl *n = opaque;
@@ -639,7 +671,7 @@ static int femu_vmstate_post_load(void *opaque, int version_id)
         .digest1 = expected_digest,
         .aging = false,
     };
-    bool mutated = false;
+    bool resume = false;
     int ret = 0;
 
     /* 1. Validate header and FTL payload BEFORE mutating live state. */
@@ -649,19 +681,13 @@ static int femu_vmstate_post_load(void *opaque, int version_id)
         ret = -EINVAL;
         goto out;
     }
-    if (!n->ssd || !mig_load_ftls(n, &key, false)) {
+    if (!mig_queues_match(n, qmax) || !n->ssd ||
+        !mig_load_ftls(n, &key, false)) {
         ret = -EINVAL;
         goto out;
     }
 
-    /* 2. Commit only after all FTL sections passed validation. */
-    mutated = true;
-    if (!mig_load_ftls(n, &key, true)) {
-        ret = -EINVAL;
-        goto fail_unwind;
-    }
-
-    /* 3. Restore derived page/queue entry sizes when CC.EN is active. */
+    /* 2. Restore derived page/queue entry sizes when CC.EN is active. */
     if (NVME_CC_EN(n->bar.cc)) {
         n->page_bits = NVME_CC_MPS(n->bar.cc) + 12;
         n->page_size = 1u << n->page_bits;
@@ -671,7 +697,7 @@ static int femu_vmstate_post_load(void *opaque, int version_id)
     }
 
     /*
-     * 4. Reconstruct Admin CQ/SQ first, then start dataplane (so nr_pollers
+     * 3. Reconstruct Admin CQ/SQ first, then start dataplane (so nr_pollers
      * is initialized before I/O SQs attach), then pause pollers and restore
      * I/O queues + shadow doorbell mappings. Validate every untrusted field
      * (head/tail, vector/cqid bounds, duplicate qid) before calling init.
@@ -721,9 +747,9 @@ static int femu_vmstate_post_load(void *opaque, int version_id)
     }
 
     if (n->dataplane_started) {
-        bool resume = nvme_pause_pollers(n);
         uint32_t msix_nr = n->parent_obj.msix_entries_nr;
 
+        resume = nvme_pause_pollers(n);
         for (uint32_t i = 1; i < qmax && i < n->mig_n_cq; i++) {
             FemuMigQueue *mq = &n->mig_cq[i];
             NvmeCQueue *cq;
@@ -785,7 +811,17 @@ static int femu_vmstate_post_load(void *opaque, int version_id)
             ret = -EINVAL;
             goto fail_unwind;
         }
+    }
 
+    /*
+     * 4. Only publish FTL state after every fallible queue and doorbell
+     * setup step. Keep workers paused across the entire commit.
+     */
+    if (!mig_load_ftls(n, &key, true)) {
+        ret = -EINVAL;
+        goto fail_unwind;
+    }
+    if (resume) {
         if (runstate_is_running()) {
             nvme_resume_pollers(n, resume);
         } else {
@@ -801,9 +837,7 @@ static int femu_vmstate_post_load(void *opaque, int version_id)
     goto out;
 
 fail_unwind:
-    if (mutated) {
-        nvme_clear_ctrl(n, false, FEMU_FS_WHY_RESET);
-    }
+    nvme_clear_ctrl(n, false, FEMU_FS_WHY_RESET);
 
 out:
     g_clear_pointer(&n->mig_ftl_buf, g_free);
