@@ -734,9 +734,10 @@ typedef struct FtlpLine {
 /* the decoded section, owned by ssd_persist_load() */
 typedef struct FtlpState {
     uint32_t schema;
-    uint64_t *map;
-    uint64_t *rmap;
-    uint8_t *st;
+    /* Borrow the immutable section through validation and commit. */
+    const uint8_t *map;
+    const uint8_t *rmap;
+    const uint8_t *st;
     FtlpBlk *blk;
     uint32_t *spares;       /* per plane; schema 2 */
     FtlpLine *line;
@@ -753,9 +754,6 @@ typedef struct FtlpState {
 
 static void ftlp_free(FtlpState *s)
 {
-    g_free(s->map);
-    g_free(s->rmap);
-    g_free(s->st);
     g_free(s->blk);
     g_free(s->spares);
     g_free(s->line);
@@ -814,21 +812,16 @@ static bool ftlp_decode(struct ssd *ssd, const uint8_t *buf, size_t len,
         error_setg(errp, "the FTL section is short");
         return false;
     }
-    s->map = g_new(uint64_t, tt_pgs);
-    s->rmap = g_new(uint64_t, tt_pgs);
-    s->st = g_new(uint8_t, tt_pgs);
+    s->map = ftlp_take(&c, tt_pgs * sizeof(uint64_t));
+    s->rmap = ftlp_take(&c, tt_pgs * sizeof(uint64_t));
+    s->st = ftlp_take(&c, tt_pgs);
+    if (c.bad) {
+        error_setg(errp, "the FTL page tables are truncated");
+        return false;
+    }
     s->blk = g_new0(FtlpBlk, tt_blks);
     s->spares = g_new0(uint32_t, tt_pls);
     s->line = g_new(FtlpLine, tt_lines);
-    for (uint64_t i = 0; i < tt_pgs; i++) {
-        s->map[i] = ftlp_u64(&c);
-    }
-    for (uint64_t i = 0; i < tt_pgs; i++) {
-        s->rmap[i] = ftlp_u64(&c);
-    }
-    for (uint64_t i = 0; i < tt_pgs; i++) {
-        s->st[i] = ftlp_u8(&c);
-    }
     for (uint64_t b = 0; b < tt_blks; b++) {
         s->blk[b].erase_cnt = ftlp_u32(&c);
         s->blk[b].ipc = ftlp_u32(&c);
@@ -995,6 +988,12 @@ static const char *ftlp_check_aging(struct ssd *ssd, FtlpState *s)
     return NULL;
 }
 
+/* A section may start at an unaligned offset inside a shard stream. */
+static uint64_t ftlp_entry(const uint8_t *table, uint64_t index)
+{
+    return ldq_le_p(table + index * sizeof(uint64_t));
+}
+
 static bool ftlp_check(struct ssd *ssd, FtlpState *s, Error **errp)
 {
     struct ssdparams *spp = &ssd->sp;
@@ -1003,7 +1002,6 @@ static bool ftlp_check(struct ssd *ssd, FtlpState *s, Error **errp)
     uint64_t pk = 0;
     int active = 0;
     g_autofree uint8_t *seen = g_new0(uint8_t, lm->tt_lines);
-    g_autofree uint8_t *owned = g_new0(uint8_t, tt_pgs);
     uint64_t pgsz = (uint64_t)spp->secsz * spp->secs_per_pg;
     uint64_t lpn_lo = ssd_ns_byte_base(ssd, ssd_ns(ssd)) / pgsz;
     uint64_t lpn_hi = ssd_ns(ssd) ?
@@ -1020,26 +1018,28 @@ static bool ftlp_check(struct ssd *ssd, FtlpState *s, Error **errp)
      * slice of the backend, as ssd_lpn_range() numbers them.
      */
     for (uint64_t l = 0; l < tt_pgs && !why; l++) {
-        uint64_t i = s->map[l];
+        uint64_t i = ftlp_entry(s->map, l);
 
         if (i == FTLP_NONE) {
             continue;
         }
         if (l < lpn_lo || l >= lpn_hi) {
             why = "a mapped LPN is outside the namespace";
-        } else if (i >= tt_pgs || s->st[i] != PG_VALID || s->rmap[i] != l ||
-            owned[i]) {
+        } else if (i >= tt_pgs || s->st[i] != PG_VALID ||
+                   ftlp_entry(s->rmap, i) != l) {
             why = "a mapped LPN names a page that is not its own";
-        } else {
-            owned[i] = 1;
         }
     }
+    /* Checking both directions proves unique ownership without a bitmap. */
     for (uint64_t i = 0; i < tt_pgs && !why; i++) {
+        uint64_t l = ftlp_entry(s->rmap, i);
+
         if (s->st[i] > PG_VALID) {
             why = "a page status is out of range";
-        } else if (s->st[i] == PG_VALID && !owned[i]) {
+        } else if (s->st[i] == PG_VALID &&
+                   (l >= tt_pgs || ftlp_entry(s->map, l) != i)) {
             why = "a valid page has no LPN that maps to it";
-        } else if (s->st[i] != PG_VALID && s->rmap[i] != INVALID_LPN) {
+        } else if (s->st[i] != PG_VALID && l != INVALID_LPN) {
             why = "a free or invalid page names an LPN";
         }
     }
@@ -1240,15 +1240,17 @@ static void ftlp_commit(struct ssd *ssd, FtlpState *s)
         struct ppa want = { .ppa = UNMAPPED_PPA };
         struct ppa have = get_maptbl_ent(ssd, l);
         struct ppa at = ftlp_idx_ppa(ssd, l);
+        uint64_t idx = ftlp_entry(s->map, l);
+        uint64_t reverse = ftlp_entry(s->rmap, l);
 
-        if (s->map[l] != FTLP_NONE) {
-            want = ftlp_idx_ppa(ssd, s->map[l]);
+        if (idx != FTLP_NONE) {
+            want = ftlp_idx_ppa(ssd, idx);
         }
         if (have.ppa != want.ppa) {
             set_maptbl_ent(ssd, l, &want);
         }
-        if (get_rmap_ent(ssd, &at) != s->rmap[l]) {
-            set_rmap_ent(ssd, s->rmap[l], &at);
+        if (get_rmap_ent(ssd, &at) != reverse) {
+            set_rmap_ent(ssd, reverse, &at);
         }
     }
     for (uint64_t b = 0; b < (uint64_t)spp->tt_blks; b++) {
