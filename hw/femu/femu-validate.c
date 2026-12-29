@@ -146,8 +146,7 @@ bool nvme_check_constraints(FemuCtrl *n, Error **errp)
         return false;
     }
     /* one poller arbitrates all queues: the count dataplane start uses */
-    if (n->wrr && n->multipoller_enabled && n->nr_io_queues &&
-        1 + (n->nr_io_queues - 1) / MAX(n->poller_ratio, 1) != 1) {
+    if (n->wrr && femu_poller_count(n) != 1) {
         error_setg(errp, "wrr needs one poller: multipoller_enabled=0, or "
                    "poller_ratio of at least queues");
         return false;

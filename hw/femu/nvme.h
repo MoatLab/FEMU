@@ -1295,6 +1295,22 @@ void femu_domain_pause_others(FemuCtrl *n);
 void femu_domain_resume_others(FemuCtrl *n);
 void femu_wake_ftl_slot(FemuCtrl *n, unsigned slot, bool bump_topo);
 void nvme_wake_all_workers(FemuCtrl *n, bool bump_topo);
+/*
+ * A PF reserves array slots for flexible resources at realize. Keep its
+ * thread count tied to the configured queues across allocation and FLR.
+ * Extra queues use the same round-robin ownership as private queues.
+ */
+static inline uint32_t femu_poller_count(const FemuCtrl *n)
+{
+    uint32_t queues = n->sriov_private_io ?
+                      n->sriov_private_io : n->nr_io_queues;
+
+    if (!n->multipoller_enabled || !queues) {
+        return 1;
+    }
+    return 1 + (queues - 1) / MAX(1u, n->poller_ratio);
+}
+
 void nvme_start_dataplane(FemuCtrl *n);
 void hiops_rammap_build(FemuCtrl *n);
 void hiops_rammap_rescan(FemuCtrl *n);

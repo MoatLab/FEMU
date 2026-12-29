@@ -90,6 +90,8 @@ new limits and releases any decrease. Disabling CC.EN alone leaves the
 assignment unchanged. Identify CNS 14h reports active primary and secondary
 assignments separately. The device provisions queue and MSI-X storage at
 realization for the larger flexible pool, subject to the controller limit.
+With multiple pollers enabled, the private queue count determines the
+number of threads. Flexible queues share those threads round-robin.
 
 ## Limits
 

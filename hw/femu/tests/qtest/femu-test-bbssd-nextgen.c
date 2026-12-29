@@ -1521,6 +1521,7 @@ void femu_test_sriov_pf_vf(void *obj, void *data, QGuestAllocator *alloc)
         "secs_per_pg=8,pgs_per_blk=16,blks_per_pl=40,pls_per_lun=1,"
         "luns_per_ch=2,nchs=2,sriov_max_vfs=2,sriov_vq_flexible=8,"
         "sriov_vi_flexible=4,sriov_vf_bw_mbps=500,mdts=7,"
+        "wrr=on,multipoller_enabled=1,poller_ratio=8,"
         "poll_mode=adaptive");
     QPCIDevice *pdev = qpci_device_find(qs->pcibus, QPCI_DEVFN(4, 0));
     FemuCtrlState c = { 0 };
