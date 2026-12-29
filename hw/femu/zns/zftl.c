@@ -1051,52 +1051,68 @@ uint64_t zns_zone_reset(struct zns_ssd *zns, uint32_t zone_idx,
     return maxlat;
 }
 
+static uint64_t zns_read_page(NvmeNamespace *ns, NvmeRequest *req,
+                              uint64_t lpn, struct ppa ppa)
+{
+    struct zns_ssd *zns = ns->zns;
+    struct nand_cmd srd = {
+        .type = USER_IO,
+        .cmd = NAND_READ,
+        .stime = req->stime,
+    };
+    uint64_t lat;
+
+    if (zns->plane_base) {
+        uint32_t zone = lpn * (LOGICAL_PAGE_SIZE / zns->lbasz) / ns->zone_size;
+
+        ppa.g.pl = (ppa.g.pl + zns->plane_base[zone]) % zns->num_plane;
+    }
+    if (!valid_ppa(zns, &ppa)) {
+        return 0;
+    }
+    /* A suspended restore cannot serve the data it is rewriting. */
+    if (ns->ctrl->zns_params.zns_refresh_media) {
+        uint32_t zone = lpn * (LOGICAL_PAGE_SIZE / zns->lbasz) / ns->zone_size;
+
+        if (test_bit(zone, zns->ftl_fin)) {
+            srd.stime = MAX(srd.stime, zns->fin_done[zone]);
+        }
+    }
+    lat = zns_advance_status(zns, &ppa, &srd);
+    lat += srd.stime - req->stime;
+    ftl_debug("[R] lpn:\t%lu\t<--ch:\t%u\tlun:\t%u\tpl:\t%u\tblk:\t%u"
+              "\tpg:\t%u\tsubpg:\t%u\tlat\t%lu\n", lpn, ppa.g.ch, ppa.g.fc,
+              ppa.g.pl, ppa.g.blk, ppa.g.pg, ppa.g.spg, lat);
+    return lat;
+}
+
 static uint64_t zns_read(NvmeNamespace *ns, NvmeRequest *req)
 {
     struct zns_ssd *zns = ns->zns;
-    uint64_t lba = req->slba;
-    uint32_t nlb = req->nlb;
-    /* Realize limits the power-of-two LBA size to one logical page. */
     unsigned shift = ctz64(LOGICAL_PAGE_SIZE) - ctz32(zns->lbasz);
-    uint64_t secs_per_pg = 1ULL << shift;
-    uint64_t start_lpn = lba >> shift;
-    uint64_t end_lpn = (lba + nlb - 1) >> shift;
-    struct ppa ppa;
-    uint64_t lpn;
-    uint64_t sublat, maxlat = 0;
+    uint64_t end_lpn = (req->slba + req->nlb - 1) >> shift;
+    uint64_t maxlat = 0;
 
-    /* normal IO read path */
-    for (lpn = start_lpn; lpn <= end_lpn; lpn++) {
-        ppa = get_maptbl_ent(zns, lpn);
-        if (zns->plane_base && mapped_ppa(&ppa)) {
-            uint32_t zone = lpn * secs_per_pg / ns->zone_size;
+    for (uint64_t lpn = req->slba >> shift; lpn <= end_lpn; lpn++) {
+        struct ppa ppa = get_maptbl_ent(zns, lpn);
 
-            ppa.g.pl = (ppa.g.pl + zns->plane_base[zone]) % zns->num_plane;
+        if (mapped_ppa(&ppa)) {
+            uint64_t lat = zns_read_page(ns, req, lpn, ppa);
+
+            maxlat = MAX(maxlat, lat);
         }
-        if (!mapped_ppa(&ppa) || !valid_ppa(zns, &ppa)) {
-            continue;
-        }
-
-        struct nand_cmd srd = { 0 };
-        srd.type = USER_IO;
-        srd.cmd = NAND_READ;
-        srd.stime = req->stime;
-
-        /* A suspended restore cannot serve the data it is rewriting. */
-        if (ns->ctrl->zns_params.zns_refresh_media) {
-            uint32_t zone = lpn * secs_per_pg / ns->zone_size;
-
-            if (test_bit(zone, zns->ftl_fin)) {
-                srd.stime = MAX(srd.stime, zns->fin_done[zone]);
-            }
-        }
-        sublat = zns_advance_status(zns, &ppa, &srd);
-        sublat += srd.stime - req->stime;
-        ftl_debug("[R] lpn:\t%lu\t<--ch:\t%u\tlun:\t%u\tpl:\t%u\tblk:\t%u\tpg:\t%u\tsubpg:\t%u\tlat\t%lu\n",lpn,ppa.g.ch,ppa.g.fc,ppa.g.pl,ppa.g.blk,ppa.g.pg,ppa.g.spg,sublat);
-        maxlat = (sublat > maxlat) ? sublat : maxlat;
     }
-
     return maxlat;
+}
+
+void zns_prefetch_inline_map(NvmeNamespace *ns, uint64_t offset)
+{
+    struct zns_ssd *zns = ns->zns;
+    uint64_t lpn = offset / LOGICAL_PAGE_SIZE;
+
+    if (zns && lpn < zns->l2p_sz) {
+        __builtin_prefetch(&zns->maptbl[lpn], 0, 3);
+    }
 }
 
 /* Check only fixed geometry and policy before joining the readers. */
@@ -1132,7 +1148,7 @@ bool zns_try_inline_read(NvmeRequest *req, uint64_t lpn)
     }
     fc = get_fc(zns, &ppa);
     qemu_spin_lock(&fc->read_lock);
-    req->reqlat = zns_read(req->ns, req);
+    req->reqlat = zns_read_page(req->ns, req, lpn, ppa);
     qemu_spin_unlock(&fc->read_lock);
     req->expire_time += req->reqlat;
     return true;

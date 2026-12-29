@@ -766,6 +766,7 @@ struct bb_read_count {
 struct ssd {
     struct bb_read_count *inline_reads;
     uint32_t inline_slots;
+    struct nand_block **inline_blocks; /* block array of each physical plane */
     char *ssdname;
     struct ssdparams sp;
     NandMedia media;    /* uniform NAND media-layer timing handle */

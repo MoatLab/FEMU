@@ -1770,6 +1770,7 @@ uint64_t femu_ctrl_dram_access(FemuCtrl *n, uint64_t addr, uint64_t bytes,
 bool femu_precon_check(FemuCtrl *n, Error **errp);
 bool femu_precon_run(FemuCtrl *n, Error **errp);
 void zns_refresh_service(FemuCtrl *n);
+void zns_prefetch_inline_map(NvmeNamespace *ns, uint64_t offset);
 bool zns_inline_candidate(NvmeRequest *req, uint64_t *lpn);
 bool zns_try_inline_read(NvmeRequest *req, uint64_t lpn);
 uint64_t zns_ftl_process_req(NvmeNamespace *ns, NvmeRequest *req);
@@ -1955,6 +1956,7 @@ void ssd_pace_stats(struct ssd *ssd, uint64_t *copies, uint64_t *lines,
                     uint64_t *takeovers);
 uint64_t ssd_partial_page_writes(struct ssd *ssd);
 uint64_t ssd_unaligned_writes(struct ssd *ssd);
+void ssd_prefetch_inline_map(const struct ssd *ssd, uint64_t offset);
 bool ssd_inline_enabled(const struct ssd *ssd);
 uint64_t ssd_inline_reads(struct ssd *ssd);
 uint64_t ssd_plane_ops(struct ssd *ssd, int op);

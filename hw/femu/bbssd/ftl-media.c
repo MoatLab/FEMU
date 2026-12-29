@@ -158,6 +158,21 @@ bool bb_inline_supported(struct ssd *ssd)
 }
 
 /*
+ * The allocation is stable while pollers are live. Only issue a hint here.
+ * Read the mapping itself inside the worker exclusion protocol below.
+ */
+void ssd_prefetch_inline_map(const struct ssd *ssd, uint64_t offset)
+{
+    if (ssd && ssd->inline_blocks && ssd->sp.pg_shift) {
+        uint64_t lpn = offset >> ssd->sp.pg_shift;
+
+        if (lpn < ssd->sp.tt_pgs && ssd->maptbl) {
+            __builtin_prefetch(&ssd->maptbl[lpn], 0, 3);
+        }
+    }
+}
+
+/*
  * The worker keeps the map stable. The LUN-only rule in nand_media_op
  * atomically books the same interval as a serialized read. Leave any
  * read requiring a background collection pass with the worker.
@@ -213,11 +228,14 @@ bool bb_try_inline_read(NvmeRequest *req, int poller)
      * pollers. With several queues sharing a poller, retire the
      * counter first to avoid delaying the next queue in the sweep.
      */
-    blk = get_blk(ssd, &ppa);
-    if (req->ns->ctrl->nr_pollers == ssd->inline_slots) {
+    if (ssd->inline_blocks) {
+        unsigned die = ppa.g.ch * sp->luns_per_ch + ppa.g.lun;
+        unsigned plane = die * sp->pls_per_lun + ppa.g.pl;
+
+        blk = &ssd->inline_blocks[plane][ppa.g.blk];
         __builtin_prefetch(&blk->read_cnt, 1, 3);
     } else {
-        qatomic_inc(&blk->read_cnt);
+        qatomic_inc(&get_blk(ssd, &ppa)->read_cnt);
         blk = NULL;
     }
     start = req->stime + sp->l2p_dram_ns;

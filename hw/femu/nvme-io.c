@@ -1706,6 +1706,13 @@ nvme_ssd_submit_burst(FemuCtrl *n, NvmeSQueue *sq, int index_poller,
                      data_size > mbe_size - data_offset)) {
             break;
         }
+        if (n->lun_inline_cfg && !is_write) {
+            if (zoned) {
+                zns_prefetch_inline_map(cached_ns, slba << cached_shift);
+            } else {
+                ssd_prefetch_inline_map(cached_ns->ssd, slba << cached_shift);
+            }
+        }
         prp1 = le64_to_cpu(cmd->dptr.prp1);
         prp2 = le64_to_cpu(cmd->dptr.prp2);
         off1 = prp1 & page_mask;

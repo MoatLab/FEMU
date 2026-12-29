@@ -1424,16 +1424,18 @@ void femu_test_lun_inline(void *obj, void *data, QGuestAllocator *alloc)
         "ftl_inline=on,gc_thres_pcent=1,gc_thres_pcent_high=100",
         "ftl_inline=on,gc_thres_pcent=1,gc_thres_pcent_high=100,"
         "gc_policy=random",
+        "ftl_inline=on,queues=2,multipoller_enabled=1,poller_ratio=1",
     };
 
     for (int pass = 0; pass < ARRAY_SIZE(opts); pass++) {
         QOSState *qs = qtest_pc_boot(
             "%s-device femu,id=fi,%sfemu_mode=1,devsz_mb=4,"
             "secsz=512,secs_per_pg=8,pgs_per_blk=16,blks_per_pl=40,"
-            "pls_per_lun=1,luns_per_ch=2,nchs=2,pg_rd_lat=10000000,%s",
+            "pls_per_lun=%d,luns_per_ch=2,nchs=2,pg_rd_lat=10000000,%s",
             data ? "-device femu-subsys,id=sub0,nqn=sub0,fdp=on,"
                    "fdp.nruh=4,fdp.runs=262144 " : "",
-            data ? "subsys=sub0," : "", opts[pass]);
+            data ? "subsys=sub0," : "", pass == 5 && !data ? 2 : 1,
+            opts[pass]);
         QPCIDevice *pdev = qpci_device_find(qs->pcibus, QPCI_DEVFN(4, 0));
         FemuCtrlState c = { 0 };
         uint64_t buf = guest_alloc(&qs->alloc, FEMU_DATA_SIZE);
@@ -1462,9 +1464,29 @@ void femu_test_lun_inline(void *obj, void *data, QGuestAllocator *alloc)
             g_assert_cmpuint(femu_ftl_trace_id(qs->qts, "fi", 6), ==,
                              reads + 4);
         }
+        if (pass == 5) {
+            /* Walk past the first plane and verify each page separately. */
+            for (int i = 1; i <= 8; i++) {
+                memset(want, 0x80 + i, sizeof(want));
+                qtest_memwrite(qs->qts, buf, want, sizeof(want));
+                g_assert_cmphex(femu_rw(&c, NVME_CMD_WRITE, 8 * i, buf),
+                                ==, NVME_SUCCESS);
+            }
+            reads = femu_ftl_trace_id(qs->qts, "fi", 6);
+            for (int i = 8; i > 0; i--) {
+                memset(want, 0x80 + i, sizeof(want));
+                qtest_memset(qs->qts, buf, 0, sizeof(got));
+                g_assert_cmphex(femu_rw(&c, NVME_CMD_READ, 8 * i, buf),
+                                ==, NVME_SUCCESS);
+                qtest_memread(qs->qts, buf, got, sizeof(got));
+                g_assert_cmpmem(got, sizeof(got), want, sizeof(want));
+            }
+            g_assert_cmpuint(femu_ftl_trace_id(qs->qts, "fi", 6), ==,
+                             reads + 8);
+        }
         steps = femu_g1_qom_get(qs->qts, "fi", "x-ftl-inline-steps");
         /* Only ordinary greedy collection can skip the empty heap. */
-        if (pass == 1 || pass == 3) {
+        if (pass == 1 || pass == 3 || pass == 5) {
             g_assert_cmpuint(steps, >, 0);
         } else {
             g_assert_cmpuint(steps, ==, 0);

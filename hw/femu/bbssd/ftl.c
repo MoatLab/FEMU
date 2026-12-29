@@ -969,6 +969,23 @@ bool ssd_init(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
         if (!ssd->inline_reads) {
             return ssd_init_fail(ssd, errp);
         }
+        /* The plane arrays stay in place until all pollers stop. */
+        if (femu_poller_count(n) == ssd->inline_slots) {
+            ssd->inline_blocks = ssd_alloc(ssd, FEMU_MEM_MEDIA, spp->tt_pls,
+                                           sizeof(*ssd->inline_blocks),
+                                           "inline block pointers");
+            if (!ssd->inline_blocks) {
+                return ssd_init_fail(ssd, errp);
+            }
+            for (int i = 0; i < spp->tt_pls; i++) {
+                int die = i / spp->pls_per_lun;
+                int ch = die / spp->luns_per_ch;
+                int lun = die % spp->luns_per_ch;
+                int pl = i % spp->pls_per_lun;
+
+                ssd->inline_blocks[i] = ssd->ch[ch].lun[lun].pl[pl].blk;
+            }
+        }
     }
 
     if (ssd->fdp_enabled) {
@@ -2441,6 +2458,9 @@ void ssd_free(struct ssd *ssd)
         return;
     }
     QEMU_BUILD_BUG_ON(sizeof(struct nand_block) > 48);
+    ssd_release(ssd, FEMU_MEM_MEDIA, ssd->inline_blocks, ssd->sp.tt_pls,
+                sizeof(*ssd->inline_blocks));
+    ssd->inline_blocks = NULL;
     ssd_release(ssd, FEMU_MEM_MEDIA, ssd->inline_reads, ssd->inline_slots,
                 sizeof(*ssd->inline_reads));
     ssd->inline_reads = NULL;
