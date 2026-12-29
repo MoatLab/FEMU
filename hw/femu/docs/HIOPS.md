@@ -90,6 +90,21 @@ to the other socket, and 48 SPDK reactors at QD128.
 Driving the device from the guest **kernel** (no SPDK) works too but is far
 slower — the kernel I/O stack, not FEMU, becomes the wall.
 
+### Completion batching for inline NAND reads
+
+For BBSSD, FDP and ZNS with a dedicated poller per queue, try adding
+`-C 16` to the guest **spdk_nvme_perf** command. In this application
+`-C` limits completions per poll. Queue depth is still set by `-q`.
+Keep the queue count, placement and depth fixed when comparing with
+the default. Check tail latency as well as throughput.
+
+On a dual-socket host with separate guest and device sockets, the extra
+option raised BBSSD and FDP throughput by about 1% in one run each.
+This used one controller, a prefilled 1 GiB namespace, 4,096 LUNs, 40 µs
+reads, `ftl_inline=on`, 62 reactors and 62 busy pollers. The guest ran
+`-w randread -o 4096 -A 4096 -q 72 -a 5 -t 30 -L`. Per-core p99 latency
+did not consistently improve.
+
 ## Reproduce
 
 A complete, parameterized harness lives in `femu-scripts/hiops/` — host check,
