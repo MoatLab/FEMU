@@ -625,9 +625,71 @@ static int run_block_engine(const FemuBlockConfig *cfg, TraceRow *rows,
     return 0;
 }
 
-static int run_zns_engine(const FemuZnsConfig *zcfg, TraceRow *rows,
-                          size_t nrows, int depth, const char *out_path)
+/*
+ * Stripe 4 KiB appends across the zones. Drain outstanding I/O and reset
+ * the device only when the next append would exceed zone capacity.
+ * Maintenance resets do not consume the requested host operation count.
+ */
+static bool bench_zns(FemuZnsEngine *eng, const SynthWorkload *sw,
+                      uint64_t *slots, int depth)
 {
+    const FemuZnsConfig *cfg = zftl_engine_config(eng);
+    uint64_t zones = (cfg->devsz_mb << 20) / cfg->zone_size_bytes;
+    uint64_t stride = cfg->zone_size_bytes / cfg->lba_bytes;
+    uint64_t pages = cfg->zone_cap_bytes / 4096;
+    uint64_t rng = sw->seed ? sw->seed : 0x517cc1b727220a95ULL;
+    uint64_t writes = 0, now = 0, drained = 0, seq = 0;
+    FemuIssue issue = { .domain_id = 1 };
+
+    if (!pages || !zones || sw->read_pct > 100 ||
+        cfg->lba_bytes > 4096 || 4096 % cfg->lba_bytes) {
+        return false;
+    }
+    for (uint64_t i = 0; i < sw->ops; i++) {
+        size_t slot = i % depth;
+        ZftlIo io = { .nsid = 1, .nlb = 4096 / cfg->lba_bytes };
+        ZftlResult res;
+
+        now = u64_max(now, slots[slot]);
+        if (synth_next_rng(&rng) % 100 < sw->read_pct) {
+            uint64_t p = synth_pick_lpn(&rng, pages * zones, sw->zipf_alpha);
+
+            io.op = ZFTL_OP_READ;
+            io.slba = (p / pages) * stride + (p % pages) * io.nlb;
+        } else {
+            if (writes == pages * zones) {
+                ZftlIo reset = { .op = ZFTL_OP_RESET_ALL, .nsid = 1 };
+
+                issue.id = issue.sequence = ++seq;
+                issue.arrival_ns = u64_max(now, drained);
+                res = zftl_submit(eng, &issue, &reset);
+                if (res.status != FEMU_MODEL_OK) {
+                    return false;
+                }
+                now = res.completion_ns;
+                writes = 0;
+            }
+            io.op = ZFTL_OP_APPEND;
+            io.slba = (writes++ % zones) * stride;
+        }
+        issue.id = issue.sequence = ++seq;
+        issue.arrival_ns = now;
+        res = zftl_submit(eng, &issue, &io);
+        if (res.status != FEMU_MODEL_OK) {
+            return false;
+        }
+        slots[slot] = res.completion_ns;
+        drained = u64_max(drained, res.completion_ns);
+        now += 1000;
+    }
+    return true;
+}
+
+static int run_zns_engine(const FemuZnsConfig *zcfg, TraceRow *rows,
+                          size_t nrows, int depth, const char *out_path,
+                          const SynthWorkload *sw)
+{
+    uint64_t count = rows ? nrows : sw->ops;
     char *err = NULL;
     FemuZnsEngine *zeng = zftl_engine_create(zcfg, &err);
     uint64_t *slot_free;
@@ -650,6 +712,12 @@ static int run_zns_engine(const FemuZnsConfig *zcfg, TraceRow *rows,
     }
 
     t0 = monotonic_ns();
+    if (!rows && !bench_zns(zeng, sw, slot_free, depth)) {
+        fprintf(stderr, "femu-model: ZNS synthetic workload failed\n");
+        free(slot_free);
+        zftl_engine_destroy(zeng);
+        return 1;
+    }
     for (size_t i = 0; i < nrows; i++) {
         TraceRow *r = &rows[i];
         size_t slot = i % (size_t)depth;
@@ -700,13 +768,15 @@ static int run_zns_engine(const FemuZnsConfig *zcfg, TraceRow *rows,
     }
     {
         uint64_t dt = t1 > t0 ? t1 - t0 : 1;
-        uint64_t ops_sec = nrows ? ((uint64_t)nrows * 1000000000ULL) / dt : 0;
+        uint64_t ops_sec = (uint64_t)((double)count * 1e9 / dt);
         FemuZnsStats zst;
 
         zftl_engine_stats(zeng, &zst);
         printf("{\n"
                "  \"mode\": \"znssd\",\n"
-               "  \"commands\": %zu,\n"
+               "  \"commands\": %" PRIu64 ",\n"
+               "  \"read_ops\": %" PRIu64 ",\n"
+               "  \"write_ops\": %" PRIu64 ",\n"
                "  \"elapsed_wall_ns\": %" PRIu64 ",\n"
                "  \"ops_per_sec\": %" PRIu64 ",\n"
                "  \"reset_ops\": %" PRIu64 ",\n"
@@ -716,7 +786,8 @@ static int run_zns_engine(const FemuZnsConfig *zcfg, TraceRow *rows,
                "  \"erase_max\": %u,\n"
                "  \"physical_digest\": \"sha256:%s\"\n"
                "}\n",
-               nrows, dt, ops_sec, zst.reset_ops, zst.async_resets,
+               count, zst.read_ops, zst.write_ops, dt, ops_sec,
+               zst.reset_ops, zst.async_resets,
                zst.wear_remaps, zst.erase_min, zst.erase_max,
                zst.physical_digest);
     }
@@ -1252,7 +1323,7 @@ int main(int argc, char **argv)
     }
 
     if (!strcmp(mode, "znssd")) {
-        rc = run_zns_engine(&zcfg, rows, nrows, depth, out_path);
+        rc = run_zns_engine(&zcfg, rows, nrows, depth, out_path, &sw);
     } else if (!strcmp(mode, "fdp")) {
         bcfg.fdp_enabled = true;
         rc = run_block_engine(&bcfg, rows, nrows, &sw, depth,

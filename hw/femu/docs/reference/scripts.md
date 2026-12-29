@@ -312,6 +312,11 @@ media engines with `qemuutil` alone (no QEMU system emulation). Both
 files (`--mode bbssd|fdp|znssd --trace IN.csv --output OUT.csv`), saves and
 restores BBSSD checkpoints (`--save-checkpoint` / `--from-checkpoint`), and
 runs synthetic throughput sweeps (`--bench-ops N`), printing JSON summary
+counters. For `--mode znssd`, reads sample the configured address range and
+writes append 4 KiB round-robin across zones. The next append after a full
+device drains outstanding work and resets all zones. The host command count
+excludes maintenance resets. Check `read_ops`, `write_ops` and `reset_ops`.
+The reported rate measures model execution on the host. Block modes include
 counters (`host_write_pages`, `nand_write_pages`, `gc_write_pages`,
 `total_erases`, `waf_x1000`, `victim_digest`). See
 [trace replay](../guides/trace-replay.md#standalone-model-replay-and-differential-oracle).

@@ -251,6 +251,13 @@ test-femu-opal: unit/test-opal.c ../femu-opal.c ../femu-opal.h \
 	    unit/test-opal.c ../femu-opal.c ../femu-hpke.c ../femu-kmip.c \
 	    aes.o $(GLIB_LIBS)
 
+ifeq ($(HAVE_GLIB),1)
+check-model-cli: femu-model
+	python3 check-model-cli.py ./femu-model
+
+check: check-model-cli
+endif
+
 check: $(UNIT_TESTS)
 	@for t in $(UNIT_TESTS); do ./$$t || exit 1; done
 ifneq ($(HAVE_GLIB),1)
@@ -295,4 +302,4 @@ clean:
 	      femu-model libfemu-core.a \
 	      $(CORE_OBJS) nand-media.o onfi.o aes.o crc32c.o
 
-.PHONY: check check-docs check-tools clean
+.PHONY: check check-model-cli check-docs check-tools clean

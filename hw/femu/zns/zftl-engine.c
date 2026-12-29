@@ -308,6 +308,12 @@ FemuZnsEngine *zftl_engine_create(const FemuZnsConfig *cfg, char **err_out)
     return e;
 }
 
+/* Resolved geometry, including the default zone size and capacity. */
+const FemuZnsConfig *zftl_engine_config(const FemuZnsEngine *eng)
+{
+    return &eng->cfg;
+}
+
 void zftl_engine_destroy(FemuZnsEngine *eng)
 {
     if (!eng) {

@@ -391,6 +391,7 @@ typedef struct FemuZnsEngine FemuZnsEngine;
 
 void femu_zns_config_default(FemuZnsConfig *cfg);
 FemuZnsEngine *zftl_engine_create(const FemuZnsConfig *cfg, char **err_out);
+const FemuZnsConfig *zftl_engine_config(const FemuZnsEngine *eng);
 void zftl_engine_destroy(FemuZnsEngine *eng);
 ZftlResult zftl_submit(FemuZnsEngine *eng, const FemuIssue *issue,
                        const ZftlIo *io);
