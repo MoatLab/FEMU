@@ -1153,7 +1153,7 @@ static int run_self_test(void)
 
     ts.tgt = &tgt;
     ts.lfd = lfd;
-    ts.nconns = 3; /* Discovery + Admin QID 0 + I/O QID 1 */
+    ts.nconns = 4; /* Discovery, admin and two I/O queues */
     assert(pthread_create(&th, NULL, nvmf_test_srv_fn, &ts) == 0);
 
     /* 1. Discovery controller session: Get Log Page LID=70h */
@@ -1278,6 +1278,35 @@ static int run_self_test(void)
         }
     }
 
+    /* Interrupt an overwrite after half of H2CData. Queue 1 stays live. */
+    {
+        int peer = nvmf_cli_connect_queue(&sin, 2, tgt.nqn);
+        NvmfCmd write = { .opcode = 1, .cid = 90, .nsid = 1, .cdw12 = 7 };
+        NvmfCmd flush = { .cid = 91, .nsid = 1 };
+        NvmeTcpDataPdu h2c = { 0 };
+
+        nvmf_cli_cmd(peer, &write, NULL, 0);
+        assert(io_all(peer, &r2t, sizeof(r2t), false));
+        assert(r2t.hdr.type == NVME_TCP_R2T && r2t.r2t_length == sizeof(buf));
+        nvmf_cli_cmd(peer, &flush, NULL, 0);
+        h2c.hdr.type = NVME_TCP_H2C_DATA;
+        h2c.hdr.flags = NVME_TCP_F_DATA_LAST;
+        h2c.hdr.hlen = sizeof(h2c);
+        h2c.hdr.pdo = sizeof(h2c);
+        h2c.hdr.plen = sizeof(h2c) + sizeof(buf);
+        h2c.cid = write.cid;
+        h2c.ttag = r2t.ttag;
+        h2c.data_length = sizeof(buf);
+        assert(io_all(peer, &h2c, sizeof(h2c), true));
+        assert(io_all(peer, buf, sizeof(buf) / 2, true));
+        nvmf_cli_cmd(io_fd, &flush, NULL, 0);
+        assert(io_all(io_fd, &rsp, sizeof(rsp), false));
+        assert(rsp.cqe.cid == flush.cid && (rsp.cqe.status >> 1) == 0);
+        assert(shutdown(peer, SHUT_WR) == 0);
+        assert(recv(peer, &rsp, sizeof(rsp), 0) == 0);
+        close(peer);
+    }
+
     for (uint32_t i = 0; i < 32; i++) {
         NvmfCmd cmd;
 
@@ -1294,8 +1323,8 @@ static int run_self_test(void)
         assert(io_all(io_fd, &rsp, sizeof(rsp), false));
         assert((rsp.cqe.status >> 1) == 0);
         assert(rsp.cqe.dw0 >= (uint32_t)tgt.cfg.pg_rd_lat);
-        assert(rbuf[0] == (uint8_t)(0x40 + i) &&
-               rbuf[4095] == (uint8_t)(0x40 + i));
+        memset(buf, 0x40 + i, sizeof(buf));
+        assert(memcmp(buf, rbuf, sizeof(buf)) == 0);
     }
 
     /* 4. Spec-compliant 16-byte DSM Deallocate + Flush */
