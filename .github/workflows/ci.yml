@@ -367,7 +367,8 @@ jobs:
   debug-qtests:
     runs-on: ubuntu-24.04
     needs: debug-compile
-    timeout-minutes: 30
+    # Nightly main0 runs all three non-fuzz shards in one process.
+    timeout-minutes: ${{ github.event_name == 'schedule' && matrix.part == 'main0' && 90 || 30 }}
     strategy:
       fail-fast: false
       matrix:
@@ -394,6 +395,7 @@ jobs:
           uuid-dev libcap-dev libxml2-dev libmount-dev liburing-dev
 
     - name: Run the FEMU qtests under the sanitizers
+      shell: bash
       env:
         ASAN_OPTIONS: detect_leaks=0:abort_on_error=1
         UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
@@ -415,20 +417,22 @@ jobs:
             fi
             i=$((i + 1))
           done
-        elif [ "${{ github.event_name }}" = schedule ]; then
-          [ "$part" = main0 ] || exit 0
-          ./tests/qtest/qos-test -m quick -p "$B" $(printf -- '-s %s ' $fuzz)
         else
           i="${part#main}"
+          count=3
+          if [ "${{ github.event_name }}" = schedule ]; then
+            [ "$i" = 0 ] || exit 0
+            count=1
+          fi
           shard=../hw/femu/scripts/qtest-shard.py
           ./tests/qtest/qos-test -l > qos.list
           if [ "$i" = 0 ]; then
-            python3 "$shard" --shards 3 --check --skip fuzz < qos.list
+            python3 "$shard" --shards "$count" --check --skip fuzz < qos.list
           fi
-          args=$(python3 "$shard" --shards 3 --index "$i" --skip fuzz < qos.list)
+          args=$(python3 "$shard" --shards "$count" --index "$i" --skip fuzz < qos.list)
           # shellcheck disable=SC2086
           ./tests/qtest/qos-test -m quick --tap -p "$B" $args | tee shard.tap
-          python3 "$shard" --shards 3 --index "$i" --skip fuzz \
+          python3 "$shard" --shards "$count" --index "$i" --skip fuzz \
             --ran shard.tap < qos.list
         fi
 

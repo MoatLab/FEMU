@@ -79,7 +79,8 @@ def check(all_paths, chosen, k):
     for i, part in enumerate(parts):
         if not part:
             problems.append(f"shard {i} is empty")
-        run = [p for p in all_paths if p not in set(skip_args(all_paths, part))]
+        skipped = set(skip_args(all_paths, part))
+        run = [p for p in all_paths if p not in skipped]
         if run != part:
             problems.append(f"shard {i}: the skip list does not leave the shard")
         for p in part:
@@ -106,8 +107,9 @@ def ran_problems(tap, part):
                 continue
             results[path] = words[0] == "ok"
     problems = [f"{p}: no result" for p in part if p not in results]
+    expected = set(part)
     problems += [f"{p}: ran outside the shard" for p in results
-                 if p.startswith(BASE + "/") and p not in set(part)]
+                 if p.startswith(BASE + "/") and p not in expected]
     problems += [f"{p}: failed" for p, good in results.items() if not good]
     return problems
 
@@ -130,6 +132,8 @@ def self_test():
     plain = select(paths, None, "fuzz")
     expect("--skip drops the fuzz tests", len(plain) == 10)
     expect("--only keeps the fuzz tests", len(select(paths, "fuzz", None)) == 3)
+    expect("nightly runs every non-fuzz test in order",
+           check(paths, plain, 1) == [] and shards(plain, 1) == [plain])
     parts = shards(plain, 3)
     expect("shard sizes 4 3 3", [len(p) for p in parts] == [4, 3, 3])
     expect("shards keep list order", sum(parts, []) == plain)
@@ -150,7 +154,7 @@ def self_test():
                         parts[1]) != [])
     expect("a test outside the shard fails",
            ran_problems(tap + f"\nok 10 {names[0]}", parts[1]) != [])
-    print(f"qtest-shard self-test: {14 - bad} of 14 passed")
+    print(f"qtest-shard self-test: {15 - bad} of 15 passed")
     return 1 if bad else 0
 
 
