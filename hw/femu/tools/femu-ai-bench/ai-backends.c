@@ -12,6 +12,8 @@
 #include <fcntl.h>
 #include <linux/fs.h>
 #include <linux/io_uring.h>
+#include <linux/nvme_ioctl.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
@@ -20,60 +22,11 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
-/* Self-contained Linux NVMe passthrough ioctl ABI */
-struct ai_nvme_passthru_cmd {
-    uint8_t  opcode;
-    uint8_t  flags;
-    uint16_t rsvd1;
-    uint32_t nsid;
-    uint32_t cdw2;
-    uint32_t cdw3;
-    uint64_t metadata;
-    uint64_t addr;
-    uint32_t metadata_len;
-    uint32_t data_len;
-    uint32_t cdw10;
-    uint32_t cdw11;
-    uint32_t cdw12;
-    uint32_t cdw13;
-    uint32_t cdw14;
-    uint32_t cdw15;
-    uint32_t timeout_ms;
-    uint32_t result;
-};
-
-struct ai_nvme_passthru_cmd64 {
-    uint8_t  opcode;
-    uint8_t  flags;
-    uint16_t rsvd1;
-    uint32_t nsid;
-    uint32_t cdw2;
-    uint32_t cdw3;
-    uint64_t metadata;
-    uint64_t addr;
-    uint32_t metadata_len;
-    uint32_t data_len;
-    uint32_t cdw10;
-    uint32_t cdw11;
-    uint32_t cdw12;
-    uint32_t cdw13;
-    uint32_t cdw14;
-    uint32_t cdw15;
-    uint32_t timeout_ms;
-    uint32_t rsvd2;
-    uint64_t result;
-};
-
 typedef struct AiNvmeDsmRange {
     uint32_t cattr;
     uint32_t nlb;
     uint64_t slba;
 } AiNvmeDsmRange;
-
-#define AI_NVME_IOCTL_IO_CMD \
-    _IOWR('N', 0x43, struct ai_nvme_passthru_cmd)
-#define AI_NVME_IOCTL_IO64_CMD \
-    _IOWR('N', 0x47, struct ai_nvme_passthru_cmd64)
 
 enum {
     AI_NVME_OP_WRITE      = 0x01,
@@ -196,6 +149,10 @@ static int posix_open_file(const AiBackendConfig *cfg, bool *is_blk_out,
         return err;
     }
     *is_blk_out = S_ISBLK(st.st_mode);
+    if (*is_blk_out && cfg->use_o_direct && !*direct_out) {
+        close(fd);
+        return -EOPNOTSUPP;
+    }
     if (S_ISREG(st.st_mode)) {
         uint64_t bytes = (uint64_t)cfg->capacity_slots * cfg->chunk_bytes;
 
@@ -612,14 +569,19 @@ static void nvme_close_dev(AiBackend *b)
     b->priv = NULL;
 }
 
-static int nvme_io32(int fd, struct ai_nvme_passthru_cmd *cmd)
+static int nvme_io32(int fd, struct nvme_passthru_cmd *cmd)
 {
-    int rc = ioctl(fd, AI_NVME_IOCTL_IO_CMD, cmd);
+    int rc = ioctl(fd, NVME_IOCTL_IO_CMD, cmd);
 
     if (rc < 0) {
         return -errno;
     }
-    return rc == 0 ? 0 : -EIO;
+    if (rc) {
+        fprintf(stderr, "NVMe opcode 0x%x returned status 0x%x\n",
+                cmd->opcode, rc);
+        return -EIO;
+    }
+    return 0;
 }
 
 static int ai_fdp_put(AiBackend *b, AiObjSlot *slot, const void *buf,
@@ -629,7 +591,7 @@ static int ai_fdp_put(AiBackend *b, AiObjSlot *slot, const void *buf,
     uint64_t byte_off = slot->slot_idx * (uint64_t)b->cfg.chunk_bytes;
     uint64_t slba = byte_off / lba_sz;
     uint32_t nlb;
-    struct ai_nvme_passthru_cmd cmd;
+    struct nvme_passthru_cmd cmd;
     int rc;
 
     if (len == 0 || (len % lba_sz) != 0) {
@@ -667,7 +629,7 @@ static int ai_nvme_block_get(AiBackend *b, const AiObjSlot *slot, void *buf,
     size_t xfer = ((lead + len + lba_sz - 1u) / lba_sz) * lba_sz;
     uint8_t *bounce = NULL;
     void *dst = buf;
-    struct ai_nvme_passthru_cmd cmd;
+    struct nvme_passthru_cmd cmd;
     uint64_t slba = aligned_off / lba_sz;
     int rc;
 
@@ -707,7 +669,7 @@ static int ai_fdp_trim(AiBackend *b, const AiTrimRange *ranges, size_t nr)
 
     while (pos < nr) {
         size_t batch = nr - pos;
-        struct ai_nvme_passthru_cmd cmd;
+        struct nvme_passthru_cmd cmd;
         uint64_t batch_bytes = 0;
         size_t i;
         int rc;
@@ -775,7 +737,7 @@ static int ai_zns_open(AiBackend *b, const AiBackendConfig *cfg)
 {
     uint8_t *rep = NULL;
     size_t rep_bytes = 64u + 1024u * 64u;
-    struct ai_nvme_passthru_cmd cmd;
+    struct nvme_passthru_cmd cmd;
     AiZnsPriv *zp;
     uint64_t nzones;
     uint32_t i;
@@ -851,7 +813,7 @@ static void ai_zns_close(AiBackend *b)
 
 static int ai_zns_reset_zone(AiBackend *b, AiZnsZone *z)
 {
-    struct ai_nvme_passthru_cmd cmd;
+    struct nvme_passthru_cmd cmd;
     int rc;
 
     memset(&cmd, 0, sizeof(cmd));
@@ -919,7 +881,7 @@ static int ai_zns_put(AiBackend *b, AiObjSlot *slot, const void *buf,
     uint32_t nlbs;
     uint32_t zidx = 0;
     AiZnsZone *z;
-    struct ai_nvme_passthru_cmd64 cmd64;
+    struct nvme_passthru_cmd64 cmd64;
     uint64_t assigned_slba = 0;
     int rc;
 
@@ -941,11 +903,11 @@ static int ai_zns_put(AiBackend *b, AiObjSlot *slot, const void *buf,
     cmd64.cdw12 = (nlbs - 1u) & 0xffffu;
     cmd64.timeout_ms = 10000u;
 
-    rc = ioctl(b->fd, AI_NVME_IOCTL_IO64_CMD, &cmd64);
+    rc = ioctl(b->fd, NVME_IOCTL_IO64_CMD, &cmd64);
     if (rc == 0) {
         assigned_slba = cmd64.result;
     } else if (rc < 0 && errno == ENOTTY) {
-        struct ai_nvme_passthru_cmd cmd32;
+        struct nvme_passthru_cmd cmd32;
 
         memset(&cmd32, 0, sizeof(cmd32));
         cmd32.opcode = AI_NVME_OP_ZAPPEND;
@@ -962,6 +924,9 @@ static int ai_zns_put(AiBackend *b, AiObjSlot *slot, const void *buf,
         }
         assigned_slba = cmd32.result;
     } else {
+        if (rc > 0) {
+            fprintf(stderr, "Zone Append returned status 0x%x\n", rc);
+        }
         return rc < 0 ? -errno : -EIO;
     }
 
@@ -1007,7 +972,7 @@ static int ai_zns_trim(AiBackend *b, const AiTrimRange *ranges, size_t nr)
 
 /* --- 5. NVMe-KV 1.3 Passthrough Backend --- */
 
-static void ai_kv_pack_key(struct ai_nvme_passthru_cmd *cmd,
+static void ai_kv_pack_key(struct nvme_passthru_cmd *cmd,
                            uint64_t obj_id, uint32_t layer_id, uint32_t gen)
 {
     uint8_t k[16];
@@ -1030,7 +995,7 @@ static void ai_kv_pack_key(struct ai_nvme_passthru_cmd *cmd,
 static int ai_kv_put(AiBackend *b, AiObjSlot *slot, const void *buf,
                      size_t len)
 {
-    struct ai_nvme_passthru_cmd cmd;
+    struct nvme_passthru_cmd cmd;
     int rc;
 
     memset(&cmd, 0, sizeof(cmd));
@@ -1054,7 +1019,7 @@ static int ai_kv_put(AiBackend *b, AiObjSlot *slot, const void *buf,
 static int ai_kv_get(AiBackend *b, const AiObjSlot *slot, void *buf,
                      size_t len, size_t slice_off)
 {
-    struct ai_nvme_passthru_cmd cmd;
+    struct nvme_passthru_cmd cmd;
     uint8_t *full = NULL;
     void *dst = buf;
     size_t xfer = slot->byte_len;
@@ -1092,7 +1057,7 @@ static int ai_kv_trim(AiBackend *b, const AiTrimRange *ranges, size_t nr)
     size_t i;
 
     for (i = 0; i < nr; i++) {
-        struct ai_nvme_passthru_cmd cmd;
+        struct nvme_passthru_cmd cmd;
         int rc;
 
         memset(&cmd, 0, sizeof(cmd));
@@ -1157,12 +1122,23 @@ static int ai_cxl_open(AiBackend *b, const AiBackendConfig *cfg)
         return err;
     }
     if (cfg->cca_dev_name && cfg->cca_dev_name[0] != '\0') {
-        if (cca_open(cfg->cca_dev_name, &c->cca) == 0) {
-            if (cca_attach_dax(c->cca, cfg->target_path, c->base,
-                               c->map_len) == 0) {
-                c->cca_attached = true;
-            }
+        const char *dax = strrchr(cfg->target_path, '/');
+        int rc = cca_open(cfg->cca_dev_name, &c->cca);
+
+        if (!rc) {
+            rc = cca_attach_dax(c->cca, dax ? dax + 1 : cfg->target_path,
+                                c->base, c->map_len);
         }
+        if (rc) {
+            if (c->cca) {
+                cca_close(c->cca);
+            }
+            munmap(c->base, c->map_len);
+            close(fd);
+            free(c);
+            return rc;
+        }
+        c->cca_attached = true;
     }
     b->fd = fd;
     b->priv = c;
@@ -1301,7 +1277,7 @@ static int ai_csd_open(AiBackend *b, const AiBackendConfig *cfg)
     }
     if (stat(cfg->target_path, &st) == 0 &&
         (S_ISCHR(st.st_mode) || S_ISBLK(st.st_mode))) {
-        struct ai_nvme_passthru_cmd cmd;
+        struct nvme_passthru_cmd cmd;
         int rc = nvme_open_dev(b, cfg);
 
         if (rc < 0) {
@@ -1314,7 +1290,7 @@ static int ai_csd_open(AiBackend *b, const AiBackendConfig *cfg)
         cmd.nsid = b->cfg.nsid;
         cmd.cdw10 = cfg->chunk_bytes;
         cmd.timeout_ms = 10000u;
-        if (ioctl(b->fd, AI_NVME_IOCTL_IO_CMD, &cmd) == 0) {
+        if (ioctl(b->fd, NVME_IOCTL_IO_CMD, &cmd) == 0) {
             cp->afdm_id = cmd.result;
             cp->afdm_live = true;
         }
@@ -1342,14 +1318,14 @@ static void ai_csd_close(AiBackend *b)
     AiCsdPriv *cp = (AiCsdPriv *)b->priv;
 
     if (cp && cp->afdm_live && b->fd >= 0) {
-        struct ai_nvme_passthru_cmd cmd;
+        struct nvme_passthru_cmd cmd;
 
         memset(&cmd, 0, sizeof(cmd));
         cmd.opcode = AI_NVME_CSD_DEALLOC;
         cmd.nsid = b->cfg.nsid;
         cmd.cdw10 = cp->afdm_id;
         cmd.timeout_ms = 10000u;
-        (void)ioctl(b->fd, AI_NVME_IOCTL_IO_CMD, &cmd);
+        (void)ioctl(b->fd, NVME_IOCTL_IO_CMD, &cmd);
     }
     ai_posix_close(b);
 }
@@ -1379,7 +1355,7 @@ static int ai_csd_get(AiBackend *b, const AiObjSlot *slot, void *buf,
         return rc;
     }
     if (cp->afdm_live && slice_off == 0 && len == b->cfg.chunk_bytes) {
-        struct ai_nvme_passthru_cmd cmd;
+        struct nvme_passthru_cmd cmd;
         uint32_t lba_sz = b->cfg.lba_bytes;
         uint64_t slba = slot->backend_loc / lba_sz;
 
