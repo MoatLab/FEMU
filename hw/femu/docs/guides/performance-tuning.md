@@ -147,6 +147,16 @@ not test this setup.
 preallocated hugetlb backend; see the
 [CXL SSD guide](../modes/cxl-ssd.md#dercylon).
 
+## I/O buffer alignment
+
+For 4 KiB reads with 4 KiB NVMe memory pages, compare the default
+payload alignment with `-A 4096` in SPDK's `spdk_nvme_perf`. An aligned
+transfer fits in one page and uses one PRP. An unaligned transfer can
+require two translations and two copies. Keep queue depth, working set,
+thread placement and the media model fixed when comparing runs. Record
+the alignment with the results. This setting controls the guest I/O
+buffers independently of the host hugepage size.
+
 ## NUMA
 
 On a host with more than one NUMA node, a thread that reads memory on the
