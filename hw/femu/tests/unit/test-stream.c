@@ -78,6 +78,12 @@ static void test_stream_corruption_and_truncation(void)
     g_assert_true(femu_stream_reader_init(&r, buf, len - 1));
     g_assert_false(femu_stream_read_next(&r, NULL, NULL, NULL, NULL));
 
+    /* No unframed bytes may follow the final declared chunk. */
+    buf = g_realloc(buf, len + 1);
+    buf[len] = 0;
+    g_assert_true(femu_stream_reader_init(&r, buf, len + 1));
+    g_assert_false(femu_stream_read_next(&r, NULL, NULL, NULL, NULL));
+
     /* Reject bad magic and bad version. */
     buf[0] ^= 0xff;
     g_assert_false(femu_stream_reader_init(&r, buf, len));

@@ -2,8 +2,7 @@
 
 By default, a `femu` NVMe controller installs a QEMU migration blocker.
 Setting `migratable=on` removes that blocker and enables QEMU VMState live
-migration (`migrate`, `savevm`/`loadvm`) for single-namespace BlackBox SSD
-controllers.
+migration (`migrate`, `savevm`/`loadvm`) for BlackBox SSD controllers.
 
 ## How it works
 
@@ -55,18 +54,21 @@ Realize refuses `migratable=on` in the following cases:
 
 - Mode other than BlackBox SSD (`femu_mode=1`).
 - More than 64 I/O queues (`FEMU_MIG_MAX_Q` is Admin queue plus 64 I/O queues).
-- Multiple namespaces (`namespaces > 1`), metadata/PI (`meta > 0`), Controller
+- Dynamic, mixed, unequal or shared namespaces, multiple FTL workers,
+  metadata/PI (`meta > 0`), Controller
   Memory Buffer (`cmbsz > 0`), or `events_file`.
 - Volatile write cache (`vwc=on`) or `power_loss=on`.
 - SR-IOV (`sriov_max_vfs > 0`), shared storage, `femu-subsys`, or `cxl_ssd`.
 
 Additional limits:
 
-- **FTL blob size:** BBSSD FTL state is currently serialized into a single
-  in-memory buffer (`uint32_t mig_ftl_len`) at switchover. Very large dense
-  FTLs (roughly above ~1 TiB with 4 KiB pages) can exceed the 32-bit buffer
-  limit or add noticeable switchover time; streaming/sparse FTL migration is
-  not yet implemented.
+- **FTL payload size.** The entire encoded payload must fit in 64 MiB.
+  With `sparse_maps=on` the sender uses schema 3 to encode populated
+  mapping records. The backing store still travels in the RAM stream.
+  Dense FTLs use schema 2. A single FTL retains the original representation.
+  Equal independent namespaces or shards use ordered, checksummed sections.
+  The receiver validates every section before applying any of them.
+  Switchover still buffers the encoded payload in memory.
 - **CXL SSD:** `femu-cxl-ssd` has its own live migration support
   (`live-migration=on`, `ftl-precopy=on`); see
   [CXL SSD design](../design/cxl-ssd.md#pre-copy-the-ftl).

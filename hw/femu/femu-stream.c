@@ -58,7 +58,8 @@ bool femu_stream_write_chunk(FemuStreamWriter *w, uint16_t type,
     FemuStreamChunkHdr ch;
     uint32_t crc;
 
-    if (!w->buf || len > UINT32_MAX || (len > 0 && !data)) {
+    if (!w->buf || len > FEMU_STREAM_MAX_BYTES - sizeof(ch) ||
+        (len > 0 && !data)) {
         return false;
     }
     if (!femu_stream_reserve(w, sizeof(ch) + len)) {
@@ -142,7 +143,8 @@ bool femu_stream_read_next(FemuStreamReader *r, uint16_t *type,
     r->pos += sizeof(ch);
 
     clen = le32_to_cpu(ch.len);
-    if (r->len - r->pos < clen) {
+    if (r->len - r->pos < clen ||
+        (r->read_chunks + 1 == r->nr_chunks && r->len - r->pos != clen)) {
         return false;
     }
     expected_crc = le32_to_cpu(ch.crc32c);

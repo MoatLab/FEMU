@@ -1803,16 +1803,16 @@ void femu_test_sriov_pf_vf(void *obj, void *data, QGuestAllocator *alloc)
  * controller over a UNIX socket, preserving payload bytes, FTL mapping,
  * BAR0 state, and active I/O queues on the destination.
  */
-void femu_test_vmstate_live_migrate(void *obj, void *data,
-                                    QGuestAllocator *alloc)
+static void vmstate_roundtrip(bool multi, bool sparse)
 {
     g_autofree char *dir = g_dir_make_tmp("femu-vmstate-mig-XXXXXX", NULL);
     g_autofree char *sock = g_build_filename(dir, "mig.sock", NULL);
     g_autofree char *uri = g_strdup_printf("unix:%s", sock);
-    const char *dev =
+    g_autofree char *dev = g_strdup_printf(
         "-device femu,id=mig0,addr=04.0,femu_mode=1,devsz_mb=4,secsz=512,"
         "secs_per_pg=8,pgs_per_blk=16,blks_per_pl=40,pls_per_lun=1,"
-        "luns_per_ch=2,nchs=2,migratable=on";
+        "luns_per_ch=2,nchs=2,migratable=on,namespaces=%u,sparse_maps=%s",
+        multi ? 2 : 1, sparse ? "on" : "off");
     QOSState *src = qtest_pc_boot("%s", dev);
     QOSState *dst = qtest_pc_boot("%s -incoming %s", dev, uri);
     QPCIDevice *spdev = qpci_device_find(src->pcibus, QPCI_DEVFN(4, 0));
@@ -1838,7 +1838,8 @@ void femu_test_vmstate_live_migrate(void *obj, void *data,
                     NVME_SUCCESS);
     memset(pg, 0xcd, sizeof(pg));
     qtest_memwrite(src->qts, sbuf, pg, sizeof(pg));
-    g_assert_cmphex(FEMU_SC(femu_rw(&sc, NVME_CMD_WRITE, 8, sbuf)), ==,
+    g_assert_cmphex(FEMU_SC(femu_rw_ns(&sc, NVME_CMD_WRITE,
+                                      multi ? 2 : 1, 8, sbuf)), ==,
                     NVME_SUCCESS);
 
     /* Live migrate from src to dst over UNIX socket. */
@@ -1887,10 +1888,30 @@ void femu_test_vmstate_live_migrate(void *obj, void *data,
     qtest_memread(dst->qts, sbuf, pg, sizeof(pg));
     g_assert_cmpuint(pg[0], ==, 0xab);
 
-    g_assert_cmphex(FEMU_SC(femu_rw(&dc, NVME_CMD_READ, 8, sbuf)), ==,
+    g_assert_cmphex(FEMU_SC(femu_rw_ns(&dc, NVME_CMD_READ,
+                                      multi ? 2 : 1, 8, sbuf)), ==,
                     NVME_SUCCESS);
     qtest_memread(dst->qts, sbuf, pg, sizeof(pg));
     g_assert_cmpuint(pg[0], ==, 0xcd);
+
+    /* RAM readback alone cannot establish that the FTL was restored. */
+    {
+        QDict *rsp = qtest_qmp(dst->qts, "{'execute':'query-femu',"
+                               "'arguments':{'path':'/machine/peripheral/mig0'}}");
+        QDict *ret = qdict_get_qdict(rsp, "return");
+        QList *nss = qdict_get_qlist(ret, "namespaces");
+        QListEntry *entry;
+
+        g_assert_cmpuint(qlist_size(nss), ==, multi ? 2 : 1);
+        QLIST_FOREACH_ENTRY(nss, entry) {
+            QDict *ns = qobject_to(QDict, qlist_entry_obj(entry));
+            QDict *ctr = qdict_get_qdict(ns, "counters");
+
+            g_assert_cmpint(qdict_get_int(ctr, "host-write-pages"), ==,
+                            multi ? 1 : 2);
+        }
+        qobject_unref(rsp);
+    }
 
     /* Issue a new write on destination after migration and read it back. */
     memset(pg, 0xef, sizeof(pg));
@@ -1915,6 +1936,15 @@ void femu_test_vmstate_live_migrate(void *obj, void *data,
     qtest_pc_shutdown(src);
     unlink(sock);
     rmdir(dir);
+}
+
+void femu_test_vmstate_live_migrate(void *obj, void *data,
+                                    QGuestAllocator *alloc)
+{
+    vmstate_roundtrip(false, false);
+    vmstate_roundtrip(true, false);
+    vmstate_roundtrip(false, true);
+    vmstate_roundtrip(true, true);
 }
 
 /*
@@ -1957,7 +1987,8 @@ void femu_test_milestone_a_safety(void *obj, void *data,
             "ftl_workers=2,x-opal=on", sgeo);
         g_autofree char *e6 = qtest_hmp(
             qts,
-            "device_add femu,id=ma-m3,addr=6,%s,namespaces=2,migratable=on",
+            "device_add femu,id=ma-m3,addr=6,%s,namespaces=2,"
+            "migratable=on,shared_ftl=on",
             sgeo);
         g_autofree char *e7 = qtest_hmp(
             qts,
@@ -1969,8 +2000,8 @@ void femu_test_milestone_a_safety(void *obj, void *data,
         g_assert_nonnull(strstr(e3, "ftl_workers > 1"));
         g_assert_nonnull(strstr(e4, "ftl_workers > 1"));
         g_assert_nonnull(strstr(e5, "ftl_workers > 1"));
-        g_assert_nonnull(strstr(e6, "single namespace"));
-        g_assert_nonnull(strstr(e7, "single namespace"));
+        g_assert_nonnull(strstr(e6, "independent bbssd"));
+        g_assert_nonnull(strstr(e7, "metadata/PI"));
     }
 
     /* 2. SR-IOV PF teardown with active VFs (P0-4). */
