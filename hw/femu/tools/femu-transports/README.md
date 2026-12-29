@@ -39,7 +39,12 @@ concurrently written 32 KiB random payloads after fsync and cache eviction.
 A second Linux TCP client uses a distinct host ID and NQN. The clients
 write disjoint ranges and verify each other's data with multipath disabled.
 After deleting the second controller, the first reads both original ranges,
-reconnects and verifies them again. The host checks all four markers and
+reconnects and verifies them again. The guest stops the ublk daemon,
+requires both device nodes to disappear and restarts it on the same ID.
+It suspends the new daemon, waits for a direct read to appear in the kernel
+inflight count and kills the daemon. The read must fail, the block device
+must disappear and TCP data must still match. The restarted ublk device has
+fresh volatile storage. The host checks all six markers and
 retains the console log in the output directory. TCG is the default. Set
 `FEMU_GUEST_ACCEL=kvm` to use KVM.
 
