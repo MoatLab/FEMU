@@ -18,6 +18,7 @@ is in [architecture](../concepts/architecture.md).
 | [`femu-props.c`](../../femu-props.c) | Help text for every `femu` and `femu-subsys` property (what `-device femu,help` prints) |
 | [`nvme.h`](../../nvme.h), [`femu-ctrl.h`](../../femu-ctrl.h), [`femu-ns.h`](../../femu-ns.h), [`femu-req.h`](../../femu-req.h) | Modular controller (`FemuCtrl`), namespace (`NvmeNamespace`), and cacheline-aligned request/queue (`NvmeRequest`, `NvmeSQueue`, `NvmeCQueue`) headers |
 | [`femu-ext-ops.h`](../../femu-ext-ops.h) | `FemuExtCtrlOps`: the handler table each mode exports, and its rules ([extension interface](extension-interface.md)) |
+| [`admin-queues.c`](../../admin-queues.c) | I/O queue creation, resource checks and deletion |
 | [`nvme-admin.c`](../../nvme-admin.c), [`admin-identify.c`](../../admin-identify.c), [`admin-features.c`](../../admin-features.c), [`admin-logs.c`](../../admin-logs.c) | Admin command dispatch, Identify builders, Get/Set Features, SMART/OCP/telemetry logs, `hiops_rammap_build()` + `MemoryListener` |
 | [`nvme-caps.c`](../../nvme-caps.c) | What the controller advertises: the Commands Supported and Effects and Supported Log Pages entries, and the Identify bits derived from them |
 | [`nvme-io.c`](../../nvme-io.c) | I/O commands and the poller loop that fetches submissions and posts completions |

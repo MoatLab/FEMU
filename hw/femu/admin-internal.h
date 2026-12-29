@@ -3,6 +3,11 @@
 #define ADMIN_INTERNAL_H
 
 
+uint16_t nvme_del_sq(FemuCtrl *n, NvmeCmd *cmd);
+uint16_t nvme_create_sq(FemuCtrl *n, NvmeCmd *cmd);
+uint16_t nvme_del_cq(FemuCtrl *n, NvmeCmd *cmd);
+uint16_t nvme_create_cq(FemuCtrl *n, NvmeCmd *cmd);
+
 #define NVME_IDENTIFY_DATA_SIZE 4096
 
 typedef struct NvmeOcpValFeat {
