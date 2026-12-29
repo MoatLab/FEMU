@@ -195,6 +195,15 @@ void nvme_clear_ctrl(FemuCtrl *n, bool shutdown, uint8_t why)
     n->dbbuf_map_len = 0;
     if (nvme_ns_shared(n)) {
         n->subsys->ns_resume[n->cntlid] = false;
+    }
+    /* A reset drops only this controller's queues. Restart its peers. */
+    if (n->sriov_is_vf) {
+        n->sriov_pf->sriov_vf_resume[pcie_sriov_vf_number(&n->parent_obj)] =
+            false;
+    } else if (n->sriov_max_vfs && !nvme_ns_shared(n)) {
+        n->sriov_pf_resume = false;
+    }
+    if (nvme_ns_shared(n) || n->sriov_is_vf || n->sriov_max_vfs) {
         nvme_resume_pollers(n, resume);
     }
 }

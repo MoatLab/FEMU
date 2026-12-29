@@ -552,7 +552,6 @@ bool nvme_pause_pollers(FemuCtrl *n)
             return false;
         }
         nvfs = pcie_sriov_num_vfs(&n->parent_obj);
-        n->sriov_vf_paused = true;
         n->sriov_pf_resume = pf_resumed;
         for (uint16_t i = 0; i < nvfs && i < ARRAY_SIZE(n->sriov_vf_resume);
              i++) {
@@ -565,7 +564,9 @@ bool nvme_pause_pollers(FemuCtrl *n)
                 n->sriov_vf_resume[i] = false;
             }
         }
-        return pf_resumed || any_vf;
+        /* An idle group has no matching resume call to clear this flag. */
+        n->sriov_vf_paused = pf_resumed || any_vf;
+        return n->sriov_vf_paused;
     }
     return pf_resumed;
 }

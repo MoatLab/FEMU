@@ -1789,6 +1789,11 @@ void femu_test_sriov_pf_vf(void *obj, void *data, QGuestAllocator *alloc)
         femu_queue_free(&vc, &vc.admin);
     }
 
+    /* Taking a VF offline must leave the primary queues running. */
+    g_assert_cmphex(femu_rw(&c, NVME_CMD_READ, 8, buf), ==, 0);
+    qtest_memread(qs->qts, buf, page, sizeof(page));
+    g_assert_cmpuint(page[0], ==, 0x77);
+
     /* Disable VFs cleanly. */
     qtest_writew(qs->qts, cfg + 0x108 + 0x08, 0);
 
