@@ -10,6 +10,7 @@ Drives QEMU over QTest + QMP UNIX sockets to measure:
 
 Usage:
   femu-scale-bench.py --self-test
+  femu-scale-bench.py --qemu QEMU --migrate-gib 1,4,8,16 --stage-ftl
   femu-scale-bench.py --qemu BUILD/qemu-system-x86_64 [--sizes-tb 8,32,100]
                       [--mappings page,coarse-iu] [--out FILE]
                       [--use-memdev | --sparse-file | --metaonly]
@@ -19,6 +20,7 @@ Set TMPDIR to a filesystem supporting the full logical file length for
 """
 
 import argparse
+from contextlib import ExitStack
 import json
 import math
 import os
@@ -339,15 +341,6 @@ def launch_qemu_case(
     sparse_file: bool = False,
 ) -> Tuple[subprocess.Popen, socket.socket, socket.socket]:
     geo = scale_geometry(tb)
-    qt_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    qmp_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    qt_srv.bind(str(qt_sock_path))
-    qmp_srv.bind(str(qmp_sock_path))
-    qt_srv.listen(1)
-    qmp_srv.listen(1)
-    qt_srv.settimeout(30.0)
-    qmp_srv.settimeout(30.0)
-
     dev_props = [
         "femu",
         "id=scale0",
@@ -401,10 +394,24 @@ def launch_qemu_case(
     elif ckpt_path is not None:
         dev_props.append("backend_reserve=off")
 
+    cmd.extend(["-device", ",".join(dev_props)])
+    return launch_qtest(cmd, qt_sock_path, qmp_sock_path)
+
+
+def launch_qtest(
+    cmd: List[str], qt_sock_path: Path, qmp_sock_path: Path
+) -> Tuple[subprocess.Popen, socket.socket, socket.socket]:
+    qt_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    qmp_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    qt_srv.bind(str(qt_sock_path))
+    qmp_srv.bind(str(qmp_sock_path))
+    qt_srv.listen(1)
+    qmp_srv.listen(1)
+    qt_srv.settimeout(30.0)
+    qmp_srv.settimeout(30.0)
+
     cmd.extend(
         [
-            "-device",
-            ",".join(dev_props),
             "-qtest",
             f"unix:{qt_sock_path}",
             "-qtest-log",
@@ -428,11 +435,96 @@ def launch_qemu_case(
             proc.kill()
         _, err = proc.communicate()
         raise RuntimeError(
-            f"QEMU failed to start ({tb}TB {mapping}): {err.strip()}"
+            f"QEMU failed to start: {err.strip()}"
         )
     finally:
         qt_srv.close()
         qmp_srv.close()
+
+
+def run_migration(qemu: Path, gib: int, sparse: bool, stage: bool) -> dict:
+    """Transfer a fixed 64 populated pages across a pair of QTest VMs."""
+    device = (
+        "femu,id=scale0,bus=pci.0,addr=4,femu_mode=1,"
+        f"devsz_mb={gib * 1024},secsz=512,secs_per_pg=8,lba_index=3,"
+        "nchs=4,luns_per_ch=4,pls_per_lun=1,pgs_per_blk=256,"
+        f"blks_per_pl={gib * 80},sparse_maps={'on' if sparse else 'off'},"
+        "migratable=on,backend_reserve=off"
+    )
+    if stage:
+        device += ",mig_file_staging=on"
+
+    with ExitStack() as stack:
+        tmp = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+
+        def launch(name):
+            cmd = [
+                str(qemu), "-machine", "pc,accel=qtest", "-nodefaults",
+                "-display", "none", "-m", "64M", "-device", device,
+            ]
+            if name == "dst":
+                cmd.extend(["-incoming", "defer"])
+            proc, qt, qmp = launch_qtest(
+                cmd, tmp / (name + ".qt"), tmp / (name + ".qmp")
+            )
+            stack.enter_context(proc)
+            stack.callback(proc.terminate)
+            stack.enter_context(qt)
+            stack.enter_context(qmp)
+            drv = MiniQtestNvme(qt, qmp)
+            stack.callback(drv.qt_r.close)
+            stack.callback(drv.qmp_client.close)
+            return proc, drv
+
+        src, a = launch("src")
+        dst, b = launch("dst")
+        a.enable_and_create_ioq()
+        for i in range(8):
+            a.write_32k(i * 1024, 0x39 + i)
+        # The migrated queue already contains eight consumed completions.
+        b.ip, b.it, b.ih, b.cid = a.ip, a.it, a.ih, a.cid
+        uri = {"uri": "unix:" + str(tmp / "mig")}
+        b.qmp_client.execute("migrate-incoming", uri)
+        before = [read_proc_rss_kib(p.pid) for p in (src, dst)]
+        start = time.monotonic()
+        a.qmp_client.execute("migrate", uri)
+        for driver in (a, b):
+            while True:
+                result = driver.qmp_client.execute("query-migrate")
+                status = result.get("status")
+                if status == "completed":
+                    break
+                if (status in ("failed", "cancelled") or
+                        time.monotonic() - start > 120):
+                    raise RuntimeError(f"migration failed: {result}")
+                time.sleep(0.01)
+
+        elapsed = time.monotonic() - start
+        after = [read_proc_rss_kib(p.pid) for p in (src, dst)]
+        stats = b.qmp_client.execute(
+            "qom-get", {"path": "/machine/peripheral/scale0",
+                        "property": "x-mig-stats"}
+        ).split()
+        if int(stats[3]) != 1 or int(stats[4]) <= 0:
+            raise RuntimeError(f"unexpected migration statistics: {stats}")
+        b.qmp_client.execute("cont")
+        for i in range(8):
+            if b.read_32k(i * 1024) != bytes([0x39 + i]) * (8 * PAGE):
+                raise RuntimeError(f"migrated extent {i} differs")
+        if b.ftl_check() != (64, 0, 0):
+            raise RuntimeError("migrated FTL failed consistency check")
+
+        row = {
+            "capacity_gib": gib, "sparse": sparse, "file_staging": stage,
+            "ftl_bytes": int(stats[4]), "elapsed_s": round(elapsed, 3),
+            "verified_pages": 64,
+        }
+        for name, old, new in zip(("source", "destination"), before, after):
+            row[name] = {
+                "before_kib": old, "after_kib": new,
+                "hwm_over_baseline_kib": max(0, new["VmHWM"] - old["VmRSS"]),
+            }
+        return row
 
 
 def run_single_benchmark(
@@ -686,6 +778,10 @@ def main() -> int:
         default="page,coarse-iu",
         help="comma-separated mappings (page,coarse-iu)",
     )
+    ap.add_argument("--migrate-gib", help="compare dense and sparse migration "
+                    "at the given comma-separated GiB capacities")
+    ap.add_argument("--stage-ftl", action="store_true",
+                    help="use file-backed FTL staging with --migrate-gib")
     backend = ap.add_mutually_exclusive_group()
     backend.add_argument(
         "--sparse-file", action="store_true",
@@ -716,23 +812,34 @@ def main() -> int:
         print("--qemu must point to qemu-system-x86_64", file=sys.stderr)
         return 2
 
-    sizes = [int(x) for x in args.sizes_tb.split(",") if x.strip()]
-    mappings = [x.strip() for x in args.mappings.split(",") if x.strip()]
-    if not sizes or any(tb <= 0 for tb in sizes):
-        ap.error("select positive TiB capacities")
-    if not mappings or any(m not in ("page", "coarse-iu") for m in mappings):
-        ap.error("select page or coarse-iu mappings")
-    stores = [False, True] if args.use_memdev else [False]
+    if args.stage_ftl and args.migrate_gib is None:
+        ap.error("--stage-ftl requires --migrate-gib")
+    if args.migrate_gib is not None:
+        if args.metaonly or args.sparse_file or args.use_memdev:
+            ap.error("--migrate-gib uses the RAMBlock backend")
+        sizes = [int(x) for x in args.migrate_gib.split(",") if x.strip()]
+        if not sizes or min(sizes) <= 0:
+            ap.error("select positive GiB capacities")
+        runs = [run_migration(args.qemu, gib, sparse, args.stage_ftl)
+                for gib in sizes for sparse in (False, True)]
+    else:
+        sizes = [int(x) for x in args.sizes_tb.split(",") if x.strip()]
+        mappings = [x.strip() for x in args.mappings.split(",") if x.strip()]
+        if not sizes or any(tb <= 0 for tb in sizes):
+            ap.error("select positive TiB capacities")
+        if not mappings or set(mappings) - {"page", "coarse-iu"}:
+            ap.error("select page or coarse-iu mappings")
+        stores = [False, True] if args.use_memdev else [False]
 
-    runs: List[Dict[str, object]] = []
-    for tb in sizes:
-        for mapping in mappings:
-            for memdev_flag in stores:
-                res = run_single_benchmark(
-                    args.qemu, tb, mapping, memdev_flag, args.extents,
-                    args.metaonly, args.sparse_file
-                )
-                runs.append(res)
+        runs: List[Dict[str, object]] = []
+        for tb in sizes:
+            for mapping in mappings:
+                for memdev_flag in stores:
+                    res = run_single_benchmark(
+                        args.qemu, tb, mapping, memdev_flag, args.extents,
+                        args.metaonly, args.sparse_file
+                    )
+                    runs.append(res)
 
     summary = {"format": "femu-scale-bench-v1", "runs": runs}
     text = json.dumps(summary, indent=2, sort_keys=True)

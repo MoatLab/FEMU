@@ -105,3 +105,17 @@ the existing queues and retry.
 - [Architecture](../concepts/architecture.md)
 - [SR-IOV](sr-iov.md)
 - [BlackBox FTL design](../design/ftl.md)
+
+## Measuring migration
+
+From the repository root, run
+`python3 hw/femu/scripts/femu-scale-bench.py --qemu "$QEMU" --migrate-gib 1,4,8,16,32 --stage-ftl`.
+Use the path of the built x86-64 system emulator for QEMU. For a default
+receiver comparison omit `--stage-ftl` and limit the sweep to 1,4,8 GiB.
+
+Each size runs once with dense maps and once with sparse maps. The
+benchmark verifies all 64 written pages on the restored queue and checks
+FTL accounting. It reports the process high-water RSS after migration
+minus the pre-migration RSS. This includes earlier startup peaks and
+excludes the kernel file cache. The elapsed time includes transfer of
+guest RAM and the FEMU backing store.
