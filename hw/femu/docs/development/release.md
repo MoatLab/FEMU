@@ -101,3 +101,22 @@ The release check enforces steps 4 and 5.
 - [Scripts](../reference/scripts.md)
 - [Testing](../guides/testing.md)
 - [Keeping the documentation correct](docs-maintenance.md)
+
+## Local Linux candidate
+
+On a clean, committed checkout, stage the emulator from its trusted local
+build directory in a new directory. The helper runs Ninja and inspects the
+binary with `ldd`. Use only a local build you trust.
+
+```sh
+python3 hw/femu/scripts/release-artifacts.py build-femu candidate
+(cd candidate && sha256sum --check SHA256SUMS)
+```
+
+The output includes the emulator, a CycloneDX runtime library inventory,
+and an unsigned record of the revision, compiler, configuration and binary
+digest. The inventory covers shared libraries resolved on the build host.
+It excludes static dependencies, firmware, dynamically loaded modules and
+guest images. Supply the matching QEMU data directory when running the
+binary. Rebuild and verify on the release runner before signing. A local
+checksum alone cannot authenticate the publisher.
