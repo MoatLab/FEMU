@@ -2437,14 +2437,18 @@ static void zns_init_fc(struct zns_fc *fc,uint8_t num_plane,uint8_t num_blk,int 
     fc->next_fc_avail_time = 0;
 }
 
-static void zns_init_ch(struct zns_ch *ch, uint8_t num_lun,uint8_t num_plane, uint8_t num_blk,int flash_type)
+static bool zns_init_ch(struct zns_ch *ch, uint8_t num_lun, uint8_t num_plane,
+                        uint8_t num_blk, int flash_type)
 {
     size_t bytes = sizeof(*ch->fc) * num_lun;
 
     if (bytes >= qemu_real_host_page_size()) {
         ch->fc = mmap(NULL, bytes, PROT_READ | PROT_WRITE,
                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        g_assert(ch->fc != MAP_FAILED);
+        if (ch->fc == MAP_FAILED) {
+            ch->fc = NULL;
+            return false;
+        }
     } else {
         ch->fc = qemu_memalign(64, bytes);
         memset(ch->fc, 0, bytes);
@@ -2453,6 +2457,7 @@ static void zns_init_ch(struct zns_ch *ch, uint8_t num_lun,uint8_t num_plane, ui
         zns_init_fc(&ch->fc[i],num_plane,num_blk,flash_type);
     }
     ch->next_ch_avail_time = 0;
+    return true;
 }
 
 static bool zns_init_params(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
@@ -2511,8 +2516,21 @@ static bool zns_init_params(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
     id_zns->zone_order_lun = ns->zns_zone_order_lun;
 
     id_zns->ch = g_malloc0(sizeof(struct zns_ch) * id_zns->num_ch);
-    for (i =0; i < id_zns->num_ch; i++) {
-        zns_init_ch(&id_zns->ch[i], id_zns->num_lun,id_zns->num_plane,id_zns->num_blk,id_zns->flash_type);
+    for (i = 0; i < id_zns->num_ch; i++) {
+        if (!zns_init_ch(&id_zns->ch[i], id_zns->num_lun, id_zns->num_plane,
+                         id_zns->num_blk, id_zns->flash_type)) {
+            error_setg_errno(errp, errno,
+                             "FEMU ZNS: cannot map dies for channel %d", i);
+            /* Namespace locks are still uninitialized. */
+            while (i > 0) {
+                zns_free_ch(&id_zns->ch[--i], id_zns->num_lun,
+                            id_zns->num_plane);
+            }
+            g_free(id_zns->ch);
+            munmap(id_zns->maptbl, id_zns->l2p_sz * sizeof(*id_zns->maptbl));
+            g_free(id_zns);
+            return false;
+        }
     }
 
     /* init the SRAM */
