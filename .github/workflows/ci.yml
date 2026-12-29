@@ -463,8 +463,10 @@ jobs:
         make -C hw/femu/tools/femu-cxl-fabricd all check
         make -C hw/femu/tools/femu-plugin-sdk all check
         make -C hw/femu/tools/femu-transports all check
-        python3 hw/femu/tools/femu-calib/femu-probe.py --self-test
-        python3 hw/femu/tools/femu-calib/femu-calibrate.py --self-test
+        python3 hw/femu/tools/femu-calib/femu-probe.py --self-test \
+          --model-bin hw/femu/tests/femu-model
+        python3 hw/femu/tools/femu-calib/femu-calibrate.py --self-test \
+          --model-bin hw/femu/tests/femu-model
         python3 hw/femu/tools/femu-ui/femu-ui.py --self-test
 
     - name: Run pyfemu and standalone script self-tests

@@ -169,6 +169,8 @@ def probe_model_binary(
     buffer_size: int,
     fw_submit_ns: int,
     ops: int = 2000,
+    mix_qd: int = 8,
+    training_only: bool = False,
 ) -> Dict[str, Any]:
     """Run preconditioned femu-model binary to gather real libfemu-core curves."""
     with tempfile.NamedTemporaryFile(suffix=".ckpt", delete=False) as tf:
@@ -189,17 +191,33 @@ def probe_model_binary(
         "--seed", "42",
     ]
 
-    def run_case(read_pct: int, depth: int, from_ckpt: bool) -> Dict[str, Any]:
+    def latencies(result):
+        # Missing percentiles cannot be replaced by the input NAND timings.
+        pair = []
+        for key in ("p50", "p99"):
+            if key + "_us" in result:
+                us = float(result[key + "_us"])
+            else:
+                us = float(result["lat_" + key + "_ns"]) / 1000.0
+            pair.append(us)
+        if (not all(math.isfinite(v) for v in pair) or
+                not 0 < pair[0] <= pair[1]):
+            raise ValueError("invalid model percentiles")
+        return pair
+
+    def run_case(read_pct: int, depth: int) -> Dict[str, Any]:
         cmd = list(base_args) + [
             "--bench-ops", str(ops),
             "--mix-read-pct", str(read_pct),
             "--depth", str(depth),
             "--latency-pct",
         ]
-        if from_ckpt:
-            cmd += ["--from-checkpoint", ckpt_path]
+        cmd += ["--from-checkpoint", ckpt_path]
         out = subprocess.check_output(cmd, text=True, timeout=60)
-        return json.loads(out)
+        result = json.loads(out)
+        if result.get("commands") != ops:
+            raise ValueError("incomplete femu-model workload")
+        return result
 
     try:
         # Precondition the 64 MiB logical space first so reads hit real NAND.
@@ -208,42 +226,28 @@ def probe_model_binary(
             "--save-checkpoint", ckpt_path,
         ]
         subprocess.check_output(precon_cmd, text=True, timeout=60)
-        r1 = run_case(100, 1, True)
-        r16 = run_case(100, 16, True)
-        w1 = run_case(0, 1, True)
-        mix = run_case(70, 8, True)
+        r1 = run_case(100, 1)
+        w1 = run_case(0, 1)
+        if training_only:
+            keys = ("p50_us", "p99_us")
+            return {"curves": {
+                "qd1_randread_4k": dict(zip(keys, latencies(r1))),
+                "qd1_randwrite_4k": dict(zip(keys, latencies(w1))),
+            }}
+        reads = {qd: run_case(100, qd) for qd in (4, 16, 64)}
+        mix = run_case(70, mix_qd)
     finally:
         if os.path.exists(ckpt_path):
             os.unlink(ckpt_path)
 
-    qd1_rd_p50 = round(
-        float(r1.get("p50_us", r1.get("lat_p50_ns", pg_rd_lat) / 1000.0)), 2
-    )
-    qd1_rd_p99 = round(
-        float(r1.get("p99_us", r1.get("lat_p99_ns", pg_rd_lat) / 1000.0)), 2
-    )
-    qd16_rd_p50 = round(
-        float(r16.get("p50_us", r16.get("lat_p50_ns", pg_rd_lat) / 1000.0)),
-        2,
-    )
-    qd16_rd_p99 = round(
-        float(r16.get("p99_us", r16.get("lat_p99_ns", pg_rd_lat) / 1000.0)),
-        2,
-    )
-    qd1_wr_p50 = round(
-        float(w1.get("p50_us", w1.get("lat_p50_ns", pg_wr_lat) / 1000.0)), 2
-    )
-    qd1_wr_p99 = round(
-        float(w1.get("p99_us", w1.get("lat_p99_ns", pg_wr_lat) / 1000.0)), 2
-    )
-    mix_p50 = round(
-        float(mix.get("p50_us", mix.get("lat_p50_ns", pg_rd_lat) / 1000.0)),
-        2,
-    )
-    mix_p99 = round(
-        float(mix.get("p99_us", mix.get("lat_p99_ns", pg_wr_lat) / 1000.0)),
-        2,
-    )
+    sweep = []
+    for qd, result in {1: r1, **reads}.items():
+        p50, p99 = latencies(result)
+        sweep.append({"qd": qd, "p50_us": p50, "p99_us": p99,
+                      "iops": round(qd * 1e6 / max(1.0, p50), 1)})
+    qd1_rd_p50, qd1_rd_p99 = latencies(r1)
+    qd1_wr_p50, qd1_wr_p99 = latencies(w1)
+    mix_p50, mix_p99 = latencies(mix)
 
     doc: Dict[str, Any] = {
         "schema": SCHEMA_VERSION,
@@ -254,21 +258,17 @@ def probe_model_binary(
         "source": "femu-model",
         "curves": {
             "qd1_randread_4k": {"p50_us": qd1_rd_p50, "p99_us": qd1_rd_p99},
-            "qd_sweep_randread_4k": [
-                {"qd": 1, "p50_us": qd1_rd_p50, "p99_us": qd1_rd_p99,
-                 "iops": round(1e6 / max(1.0, qd1_rd_p50), 1)},
-                {"qd": 16, "p50_us": qd16_rd_p50, "p99_us": qd16_rd_p99,
-                 "iops": round(16e6 / max(1.0, qd16_rd_p50), 1)},
-            ],
+            "qd_sweep_randread_4k": sweep,
             "qd1_randwrite_4k": {"p50_us": qd1_wr_p50, "p99_us": qd1_wr_p99},
             "seq_fill_slc_knee": {
-                "knee_mb": round(max(1.0, buffer_size * 4.0 / 1024.0), 2),
+                "knee_mb": buffer_size / 256.0,
                 "slc_bw_mbps": round(4000.0 / max(1.0, qd1_wr_p50), 1),
                 "steady_bw_mbps": round(
                     4000.0 / max(1.0, pg_wr_lat / 1000.0), 1
                 ),
             },
-            "mix_70_30_rw": {"p50_us": mix_p50, "p99_us": mix_p99},
+            "mix_70_30_rw": {"qd": mix_qd, "p50_us": mix_p50,
+                             "p99_us": mix_p99},
             "iu_rmw_probe": {
                 "randwrite_4k_p50_us": qd1_wr_p50,
                 "randwrite_16k_p50_us": qd1_wr_p50,
@@ -277,6 +277,9 @@ def probe_model_binary(
             },
         },
         "model_summary": {
+            "ops_per_case": ops,
+            "knee_source": "configured buffer capacity",
+            "iu_source": "4 KiB estimate",
             "qd1_read_digest": r1.get("physical_digest", ""),
             "mix_digest": mix.get("physical_digest", ""),
             "waf_x1000": mix.get("waf_x1000", 1000),
@@ -291,11 +294,13 @@ def _aligned_buf(size: int) -> mmap.mmap:
 
 
 def _direct_pread(fd: int, buf: mmap.mmap, off: int) -> None:
-    os.preadv(fd, [memoryview(buf)], off)
+    if os.preadv(fd, [memoryview(buf)], off) != len(buf):
+        raise OSError("short calibration read")
 
 
 def _direct_pwrite(fd: int, buf: mmap.mmap, off: int) -> None:
-    os.pwritev(fd, [memoryview(buf)], off)
+    if os.pwritev(fd, [memoryview(buf)], off) != len(buf):
+        raise OSError("short calibration write")
 
 
 def probe_file_or_device(
@@ -453,7 +458,7 @@ def probe_file_or_device(
                 "slc_bw_mbps": round(4000.0 / wr_p50, 1),
                 "steady_bw_mbps": round(4000.0 / wr_p99, 1),
             },
-            "mix_70_30_rw": {"p50_us": mix_p50, "p99_us": mix_p99},
+            "mix_70_30_rw": {"qd": 1, "p50_us": mix_p50, "p99_us": mix_p99},
             "iu_rmw_probe": {
                 "randwrite_4k_p50_us": wr_p50,
                 "randwrite_16k_p50_us": w16_p50,
@@ -467,21 +472,37 @@ def probe_file_or_device(
 
 
 def validate_probe_doc(doc: Dict[str, Any]) -> None:
-    assert doc.get("schema") == SCHEMA_VERSION, "bad probe schema"
-    assert str(doc.get("probe_digest", "")).startswith("sha256:")
+    if not isinstance(doc, dict) or doc.get("schema") != SCHEMA_VERSION:
+        raise ValueError("bad probe schema")
+    if canonical_digest(doc) != doc.get("probe_digest"):
+        raise ValueError("probe digest mismatch")
     curves = doc["curves"]
-    for key in (
-        "qd1_randread_4k",
-        "qd_sweep_randread_4k",
-        "qd1_randwrite_4k",
-        "seq_fill_slc_knee",
-        "mix_70_30_rw",
-        "iu_rmw_probe",
-    ):
-        assert key in curves, f"missing curve {key}"
-    assert curves["qd1_randread_4k"]["p50_us"] > 0
-    assert curves["qd1_randwrite_4k"]["p50_us"] > 0
-    assert canonical_digest(doc) == doc["probe_digest"], "digest mismatch"
+    if not isinstance(curves, dict):
+        raise ValueError("missing curves")
+    mix_qd = curves["mix_70_30_rw"].get("qd", 1)
+    if type(mix_qd) is not int or not 1 <= mix_qd <= 64:
+        raise ValueError("invalid mixed workload depth")
+    for key in ("seq_fill_slc_knee", "iu_rmw_probe"):
+        if not isinstance(curves.get(key), dict):
+            raise ValueError(f"missing curve {key}")
+
+    def check_pair(row):
+        p50, p99 = row["p50_us"], row["p99_us"]
+        if not all(type(v) in (float, int) and math.isfinite(v)
+                   for v in (p50, p99)) or not 0 < p50 <= p99:
+            raise ValueError("invalid probe percentiles")
+
+    for key in ("qd1_randread_4k", "qd1_randwrite_4k", "mix_70_30_rw"):
+        check_pair(curves[key])
+    seen = set()
+    for row in curves["qd_sweep_randread_4k"]:
+        qd = row["qd"]
+        if type(qd) is not int or qd < 1 or qd in seen:
+            raise ValueError("invalid or duplicate queue depth")
+        check_pair(row)
+        seen.add(qd)
+    if 1 not in seen:
+        raise ValueError("missing QD1 probe")
 
 
 def run_self_test(model_bin: Optional[str]) -> int:
@@ -508,7 +529,7 @@ def run_self_test(model_bin: Optional[str]) -> int:
         os.unlink(tpath)
 
     extra = ""
-    if model_bin and os.path.isfile(model_bin):
+    if model_bin:
         mp = probe_model_binary(model_bin, 4, 4, 45000, 300000, 3000000,
                                 64, 2000, ops=500)
         validate_probe_doc(mp)

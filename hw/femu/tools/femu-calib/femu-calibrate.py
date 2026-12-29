@@ -2,12 +2,9 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """femu-calibrate.py - Automated Digital-Twin SSD Calibrator for FEMU.
 
-Fits FEMU timing, geometry, write-buffer and firmware parameters against a
-``femu.probe.v1`` characterization JSON using coordinate-descent / Nelder-Mead
-optimization (backed by ``femu-model`` when available or FEMU's analytical
-timing response), enforces a strict held-out p50/p99 relative error gate
-(default < 5.0%), and emits a verified SSD-DSL ``.toml`` preset plus
-``femu.calibration.v1`` provenance JSON.
+Fit QD1 timing by coordinate descent with the analytical predictor.
+Evaluate mixed I/O and an exact non-training read depth separately,
+optionally running femu-model. Emit a preset and provenance report.
 """
 
 from __future__ import annotations
@@ -20,6 +17,7 @@ import json
 import math
 import os
 import pathlib
+import subprocess
 import sys
 import tempfile
 from typing import Any, Dict, List, Optional, Tuple
@@ -59,12 +57,14 @@ def evaluate_candidate(
 
     When ``model_bin`` is provided, executes preconditioned ``femu-model``;
     otherwise uses FEMU's analytical response for fast warm-start search.
-    ``split`` may be ``train`` (QD=1 read/write + QD=16 read), ``held_out``
+    ``split`` may be ``train`` (QD=1 read/write), ``held_out``
     (70/30 mixed R/W + high-QD tail), or ``all``.
     """
     c = _enforce_physical_order(cand)
-    if model_bin and os.path.isfile(model_bin):
-        pred = PROBE_MOD.probe_model_binary(
+    if model_bin:
+        # Earlier direct probes used synchronous mixed I/O, model probes QD8.
+        default_qd = 8 if target.get("source") == "femu-model" else 1
+        prediction = PROBE_MOD.probe_model_binary(
             model_bin,
             int(round(c["nchs"])),
             int(round(c["luns_per_ch"])),
@@ -73,8 +73,13 @@ def evaluate_candidate(
             int(round(c["blk_er_lat_ns"])),
             int(round(c["buffer_size"])),
             int(round(c["fw_submit_ns"])),
-            ops=800,
-        )["curves"]
+            ops=2000,
+            training_only=(split == "train"),
+            mix_qd=target["curves"]["mix_70_30_rw"].get("qd", default_qd),
+        )
+        if split != "train":
+            PROBE_MOD.validate_probe_doc(prediction)
+        pred = prediction["curves"]
     else:
         pred = PROBE_MOD.probe_analytical_target(c)["curves"]
     tc = target["curves"]
@@ -89,21 +94,22 @@ def evaluate_candidate(
         ("qd1_wr_p99", pred["qd1_randwrite_4k"]["p99_us"],
          tc["qd1_randwrite_4k"]["p99_us"]),
     ]
-    held_checks = [
-        ("mix_p50", pred["mix_70_30_rw"]["p50_us"],
-         tc["mix_70_30_rw"]["p50_us"]),
-        ("mix_p99", pred["mix_70_30_rw"]["p99_us"],
-         tc["mix_70_30_rw"]["p99_us"]),
-    ]
-
-    # Match QD=16 or highest QD sweep point when available
-    t_sweep = tc.get("qd_sweep_randread_4k", [])
-    p_sweep = pred.get("qd_sweep_randread_4k", [])
-    if t_sweep and p_sweep:
-        t_hi = t_sweep[-1]
-        p_match = min(p_sweep, key=lambda x: abs(x["qd"] - t_hi["qd"]))
-        held_checks.append(("qd_hi_p50", p_match["p50_us"], t_hi["p50_us"]))
-        held_checks.append(("qd_hi_p99", p_match["p99_us"], t_hi["p99_us"]))
+    held_checks = []
+    if split != "train":
+        for key in ("p50", "p99"):
+            held_checks.append(("mix_" + key,
+                                pred["mix_70_30_rw"][key + "_us"],
+                                tc["mix_70_30_rw"][key + "_us"]))
+        sweep = tc["qd_sweep_randread_4k"]
+        t_hi = max(sweep, key=lambda row: row["qd"])
+        if t_hi["qd"] > 1:
+            depths = {r["qd"]: r for r in pred["qd_sweep_randread_4k"]}
+            if t_hi["qd"] not in depths:
+                raise ValueError(f"no prediction for QD {t_hi['qd']}")
+            match = depths[t_hi["qd"]]
+            for key in ("p50", "p99"):
+                held_checks.append(("qd_hi_" + key, match[key + "_us"],
+                                    t_hi[key + "_us"]))
 
     if split == "train":
         checks = train_checks
@@ -116,7 +122,7 @@ def evaluate_candidate(
     sq_sum = 0.0
     for name, pv, tv in checks:
         rel = abs(pv - tv) / max(1e-6, abs(tv)) * 100.0
-        errors[name] = round(rel, 3)
+        errors[name] = rel
         sq_sum += rel * rel
     rmse = math.sqrt(sq_sum / max(1, len(checks)))
     return rmse, errors
@@ -219,8 +225,41 @@ def fit_parameters(
             cand, best_rmse, best_errs = trial, rmse, errs
 
     cand = _enforce_physical_order(cand)
-    full_rmse, full_errs = evaluate_candidate(cand, target, split="all")
-    return cand, round(full_rmse, 3), full_errs
+    return cand, best_rmse, best_errs
+
+
+def refine_model_fit(target, initial, model_bin):
+    """Rank model-specific timing candidates using only QD1 errors."""
+    curves = target["curves"]
+    read = curves["qd1_randread_4k"]["p50_us"] * 1000
+    writes = curves["qd1_randwrite_4k"]
+    hit = writes["p50_us"] * 1000
+    tail = writes["p99_us"] * 1000
+    candidates = [initial]
+    # The standalone engine falls back to a read time / 16 buffer hit.
+    # A periodic destage can dominate the write tail. The knee is in MiB.
+    if tail > 2 * hit and hit * 16 <= read:
+        pages = round(curves["seq_fill_slc_knee"]["knee_mb"] * 256)
+        for latency in (min(read, hit * 16), max(1, read - 3000)):
+            candidates.append(dict(
+                initial, pg_rd_lat_ns=latency, fw_submit_ns=read - latency,
+                pg_wr_lat_ns=tail, buffer_size=max(1, min(pages, 16384)),
+            ))
+    else:
+        fw = min(3000, read / 2)
+        candidates.append(dict(
+            initial, pg_rd_lat_ns=read - fw, fw_submit_ns=fw,
+            pg_wr_lat_ns=max(1, hit - fw), buffer_size=0,
+        ))
+
+    ranked = []
+    for candidate in candidates:
+        candidate = _enforce_physical_order(candidate)
+        score, errors = evaluate_candidate(
+            candidate, target, model_bin, "train"
+        )
+        ranked.append((candidate, score, errors))
+    return min(ranked, key=lambda trial: trial[1])
 
 
 def render_toml_preset(
@@ -286,20 +325,21 @@ def calibrate(
     model_bin: Optional[str] = None,
 ) -> Tuple[bool, str, Dict[str, Any]]:
     PROBE_MOD.validate_probe_doc(probe_doc)
-    cand, rmse, errs = fit_parameters(probe_doc)
-    if model_bin and os.path.isfile(model_bin):
-        # Validate fitted parameters directly against preconditioned femu-model
-        m_rmse, m_errs = evaluate_candidate(
-            cand, probe_doc, model_bin=model_bin, split="held_out"
+    if not math.isfinite(max_error_gate_pct) or max_error_gate_pct < 0:
+        raise ValueError("expected a finite nonnegative error limit")
+    if model_bin is not None and not (
+        os.path.isfile(model_bin) and os.access(model_bin, os.X_OK)
+    ):
+        raise ValueError(f"cannot execute requested model {model_bin}")
+    cand, train_rmse, train_errors = fit_parameters(probe_doc)
+    if model_bin:
+        cand, train_rmse, train_errors = refine_model_fit(
+            probe_doc, cand, model_bin
         )
-        errs = dict(errs)
-        for k, v in m_errs.items():
-            errs[f"model_{k}"] = v
-        rmse = round(m_rmse, 3)
-        worst = max(m_errs.values()) if m_errs else 0.0
-    else:
-        worst = max(errs.values()) if errs else 0.0
-    passed = worst <= max_error_gate_pct
+    rmse, errs = evaluate_candidate(cand, probe_doc, model_bin, "held_out")
+    worst = max(errs.values())
+    depth = max(r["qd"] for r in probe_doc["curves"]["qd_sweep_randread_4k"])
+    passed = depth > 1 and worst <= max_error_gate_pct
     toml_text = render_toml_preset(
         preset_name, cand, probe_doc["probe_digest"], rmse, worst
     )
@@ -314,8 +354,13 @@ def calibrate(
         "probe_digest": probe_doc["probe_digest"],
         "toml_digest": toml_digest,
         "gate_max_error_pct": max_error_gate_pct,
+        "probe_source": probe_doc.get("source"),
+        "training_rmse_pct": train_rmse,
+        "training_errors_pct": train_errors,
+        "held_out_predictor": "femu-model" if model_bin else "analytical",
+        "held_out_read_qd": depth if depth > 1 else None,
         "held_out_rmse_pct": rmse,
-        "held_out_max_error_pct": round(worst, 3),
+        "held_out_max_error_pct": worst,
         "held_out_errors_pct": errs,
         "gate_passed": passed,
         "fitted_params": {
@@ -328,10 +373,16 @@ def calibrate(
             "buffer_size": int(round(cand["buffer_size"])),
         },
     }
+    if model_bin:
+        with open(model_bin, "rb") as fp:
+            digest = hashlib.sha256()
+            for block in iter(lambda: fp.read(65536), b""):
+                digest.update(block)
+        report["model_digest"] = "sha256:" + digest.hexdigest()
     return passed, toml_text, report
 
 
-def run_self_test() -> int:
+def run_self_test(model_bin=None) -> int:
     # 1) Fit a synthetic TLC SSD curve and assert < 5% held-out error.
     target = PROBE_MOD.probe_analytical_target({
         "target_name": "synthetic-pm9d3a",
@@ -352,6 +403,14 @@ def run_self_test() -> int:
             f"femu-calibrate: self-test fit failed gate: {report}\n"
         )
         return 1
+
+    if model_bin:
+        live = PROBE_MOD.probe_model_binary(
+            model_bin, 8, 4, 52000, 390000, 3800000, 128, 2800
+        )
+        live_pass, _, live_report = calibrate(live, model_bin=model_bin)
+        if not live_pass or live_report["held_out_read_qd"] != 64:
+            raise ValueError(f"live model calibration failed {live_report}")
 
     # Verify generated TOML compiles via hw/femu/scripts/femu-profile.py.
     repo_root = os.path.abspath(
@@ -378,15 +437,33 @@ def run_self_test() -> int:
         finally:
             os.unlink(tpath)
 
+    held = report["held_out_errors_pct"]
+    assert set(held) == {"mix_p50", "mix_p99", "qd_hi_p50", "qd_hi_p99"}
+    assert report["held_out_read_qd"] == 64
+    assert not set(held).intersection(report["training_errors_pct"])
+    incomplete = json.loads(json.dumps(target))
+    sweep = incomplete["curves"]["qd_sweep_randread_4k"]
+    del sweep[1:]
+    incomplete["probe_digest"] = PROBE_MOD.canonical_digest(incomplete)
+    assert not calibrate(incomplete)[0]
+    try:
+        calibrate(target, model_bin=__file__ + ".missing")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("missing live model silently ignored")
+
     # 2) Plant an impossible mismatch curve and verify the 5% gate rejects it.
     bad = json.loads(json.dumps(target))
-    bad["curves"]["qd1_randread_4k"]["p99_us"] = (
-        bad["curves"]["qd1_randread_4k"]["p50_us"] * 12.0
+    bad["curves"]["mix_70_30_rw"]["p99_us"] = (
+        bad["curves"]["mix_70_30_rw"]["p50_us"] * 12.0
     )
     bad["probe_digest"] = PROBE_MOD.canonical_digest(bad)
     bad_passed, _, bad_report = calibrate(
         bad, preset_name="bad-plant", max_error_gate_pct=5.0
     )
+    assert bad_report["fitted_params"] == report["fitted_params"]
+    assert bad_report["training_errors_pct"] == report["training_errors_pct"]
     if bad_passed:
         sys.stderr.write(
             f"femu-calibrate: gate failed to reject planted mismatch: "
@@ -421,17 +498,21 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = ap.parse_args(argv)
 
     if args.self_test:
-        return run_self_test()
+        return run_self_test(args.model_bin)
     if not args.probe:
         ap.error("--probe is required unless --self-test is set")
 
-    with open(args.probe, "r", encoding="utf-8") as fp:
-        probe_doc = json.load(fp)
-    passed, toml_text, report = calibrate(
-        probe_doc, preset_name=args.name,
-        max_error_gate_pct=args.max_error_pct,
-        model_bin=args.model_bin,
-    )
+    try:
+        with open(args.probe, "r", encoding="utf-8") as fp:
+            probe_doc = json.load(fp)
+        passed, toml_text, report = calibrate(
+            probe_doc, preset_name=args.name,
+            max_error_gate_pct=args.max_error_pct,
+            model_bin=args.model_bin,
+        )
+    except (OSError, KeyError, TypeError, ValueError,
+            subprocess.SubprocessError) as exc:
+        ap.error(str(exc))
     if args.out_toml:
         with open(args.out_toml, "w", encoding="utf-8") as fp:
             fp.write(toml_text)
@@ -441,6 +522,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             fp.write("\n")
     else:
         print(json.dumps(report, indent=2))
+    if report["held_out_read_qd"] is None:
+        sys.stderr.write("femu-calibrate: missing high-QD holdout\n")
+        return 1
     if not passed:
         sys.stderr.write(
             f"femu-calibrate: FAILED held-out gate "
