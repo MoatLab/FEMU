@@ -19,3 +19,10 @@ pool across multiple QEMU VMs or host clients:
 ```bash
 make -C hw/femu/tools/femu-cxl-fabricd check
 ```
+
+The Linux qtest `cxl-hbf-and-hdmdb-uffd` also starts two QEMU instances.
+Set `FEMU_CXL_FABRICD` to the absolute path of the built daemon to require
+that part of the test from an out-of-tree build. Release CI sets it.
+The peers write adjacent words in the same page, disconnect one VM and
+reuse its host ID. The new VM must observe the surviving VM's writes
+and acknowledge a fresh invalidation.

@@ -6686,6 +6686,82 @@ static uint64_t cxl_qom_u64(QTestState *qts, const char *prop)
     return val;
 }
 
+#ifdef CONFIG_LINUX
+static QTestState *fabric_peer(const char *sock, int id)
+{
+    QTestState *qts = qtest_initf(FEMU_CXL_MACHINE
+        "-device femu-cxl-ssd,id=ssd,bus=rp0,volatile-memdev=mem,"
+        "cache-pages=16,cache-ways=4,ftl=on,fast-load=on,"
+        "x-256b-flit=on,hdm-db=on,fabric-socket=%s,fabric-host-id=%d",
+        sock, id);
+
+    femu_cxl_decode(qts);
+    return qts;
+}
+
+static void fabric_reconnect(void)
+{
+    const char *bin = g_getenv("FEMU_CXL_FABRICD");
+    g_autofree char *dir = g_dir_make_tmp("femu-cxl-fab-XXXXXX", NULL);
+    g_autofree char *sock = g_build_filename(dir, "fabric.sock", NULL);
+    gchar *argv[] = {
+        NULL, (gchar *)"--socket", sock, (gchar *)"--pool-mb",
+        (gchar *)"4", NULL
+    };
+    const uint64_t addr = FEMU_CXL_WINDOW + 2 * 4096;
+    QTestState *vm0, *vm1;
+    GPid pid;
+    int status;
+
+    g_assert_nonnull(dir);
+    if (!bin) {
+        bin = "hw/femu/tools/femu-cxl-fabricd/femu-cxl-fabricd";
+        if (!g_file_test(bin, G_FILE_TEST_IS_EXECUTABLE)) {
+            g_test_message("Set FEMU_CXL_FABRICD for two-VM fabric coverage");
+            rmdir(dir);
+            return;
+        }
+    }
+    argv[0] = (gchar *)bin;
+    g_assert_true(g_spawn_async(NULL, argv, NULL,
+                                G_SPAWN_DO_NOT_REAP_CHILD |
+                                G_SPAWN_STDOUT_TO_DEV_NULL,
+                                NULL, NULL, &pid, NULL));
+    for (int i = 0; i < 200 && !g_file_test(sock, G_FILE_TEST_EXISTS); i++) {
+        g_usleep(10000);
+    }
+    g_assert_true(g_file_test(sock, G_FILE_TEST_EXISTS));
+    vm0 = fabric_peer(sock, 0);
+    vm1 = fabric_peer(sock, 1);
+
+    /* Warm the remote cache, then alternate writers on the same page. */
+    g_assert_cmphex(qtest_readq(vm1, addr), ==, 0);
+    qtest_writeq(vm0, addr, 0xcafe12345678beefULL);
+    g_assert_cmphex(qtest_readq(vm1, addr), ==, 0xcafe12345678beefULL);
+    g_assert_cmpuint(cxl_qom_u64(vm0, "hdm-db-bi-sent"), >, 0);
+    g_assert_cmpuint(cxl_qom_u64(vm1, "hdm-db-bi-acked"), >, 0);
+    qtest_writeq(vm1, addr + 8, 0x1234);
+    g_assert_cmphex(qtest_readq(vm0, addr + 8), ==, 0x1234);
+    qtest_quit(vm1);
+
+    /* The surviving VM retains the extent while the peer ID is reused. */
+    qtest_writeq(vm0, addr, 0x5678);
+    vm1 = fabric_peer(sock, 1);
+    g_assert_cmphex(qtest_readq(vm1, addr), ==, 0x5678);
+    g_assert_cmphex(qtest_readq(vm1, addr + 8), ==, 0x1234);
+    qtest_writeq(vm0, addr, 0x9abc);
+    g_assert_cmphex(qtest_readq(vm1, addr), ==, 0x9abc);
+    g_assert_cmpuint(cxl_qom_u64(vm1, "hdm-db-bi-acked"), >, 0);
+    qtest_quit(vm1);
+    qtest_quit(vm0);
+    kill(pid, SIGTERM);
+    g_assert_cmpint(waitpid(pid, &status, 0), ==, pid);
+    g_spawn_close_pid(pid);
+    unlink(sock);
+    rmdir(dir);
+}
+#endif
+
 void femu_test_cxl_hbf_and_hdmdb_uffd(void *obj, void *data,
                                       QGuestAllocator *alloc)
 {
@@ -6755,65 +6831,6 @@ void femu_test_cxl_hbf_and_hdmdb_uffd(void *obj, void *data,
     }
 
 #ifdef CONFIG_LINUX
-    /* Part C: 2-VM CXL 3.2 shared memfd + wire BI_SNOOP/BI_ACK coherence. */
-    {
-        g_autofree char *dir = g_dir_make_tmp("femu-cxl-fab-XXXXXX", NULL);
-        g_autofree char *sock = g_build_filename(dir, "fabric.sock", NULL);
-        const char *bin = "hw/femu/tools/femu-cxl-fabricd/femu-cxl-fabricd";
-
-        if (g_file_test(bin, G_FILE_TEST_IS_EXECUTABLE)) {
-            GPid pid = 0;
-            gchar *argv[] = {
-                (gchar *)bin, (gchar *)"--socket", sock,
-                (gchar *)"--pool-mb", (gchar *)"4", NULL
-            };
-
-            if (g_spawn_async(NULL, argv, NULL,
-                              G_SPAWN_DO_NOT_REAP_CHILD |
-                              G_SPAWN_STDOUT_TO_DEV_NULL |
-                              G_SPAWN_STDERR_TO_DEV_NULL,
-                              NULL, NULL, &pid, NULL)) {
-                QTestState *vm0, *vm1;
-                uint64_t bi0, bi1;
-
-                for (int i = 0; i < 50 && !g_file_test(sock, G_FILE_TEST_EXISTS);
-                     i++) {
-                    g_usleep(20000);
-                }
-                vm0 = qtest_initf(FEMU_CXL_MACHINE
-                    "-device femu-cxl-ssd,id=ssd,bus=rp0,volatile-memdev=mem,"
-                    "cache-pages=16,cache-ways=4,ftl=on,fast-load=on,"
-                    "x-256b-flit=on,hdm-db=on,"
-                    "fabric-socket=%s,fabric-host-id=0", sock);
-                vm1 = qtest_initf(FEMU_CXL_MACHINE
-                    "-device femu-cxl-ssd,id=ssd,bus=rp0,volatile-memdev=mem,"
-                    "cache-pages=16,cache-ways=4,ftl=on,fast-load=on,"
-                    "x-256b-flit=on,hdm-db=on,"
-                    "fabric-socket=%s,fabric-host-id=1", sock);
-                femu_cxl_decode(vm0);
-                femu_cxl_decode(vm1);
-
-                /* VM1 warms page 2, VM0 writes page 2 -> wire BI_SNOOP -> VM1! */
-                (void)qtest_readq(vm1, FEMU_CXL_WINDOW + 2 * 4096);
-                qtest_writeq(vm0, FEMU_CXL_WINDOW + 2 * 4096,
-                             0xcafe12345678beefULL);
-                /* VM1 reads back VM0's coherent write through shared memfd. */
-                g_assert_cmphex(qtest_readq(vm1, FEMU_CXL_WINDOW + 2 * 4096),
-                                ==, 0xcafe12345678beefULL);
-
-                bi0 = cxl_qom_u64(vm0, "hdm-db-bi-sent");
-                bi1 = cxl_qom_u64(vm1, "hdm-db-bi-acked");
-                g_assert_cmpuint(bi0, >=, 1);
-                g_assert_cmpuint(bi1, >=, 1);
-
-                qtest_quit(vm1);
-                qtest_quit(vm0);
-                kill(pid, SIGTERM);
-                g_spawn_close_pid(pid);
-            }
-        }
-        unlink(sock);
-        rmdir(dir);
-    }
+    fabric_reconnect();
 #endif
 }

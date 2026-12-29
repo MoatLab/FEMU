@@ -194,6 +194,8 @@ jobs:
 
     - name: Run release FEMU qtest shard
       run: |
+        make -C hw/femu/tools/femu-cxl-fabricd all
+        export FEMU_CXL_FABRICD="$PWD/hw/femu/tools/femu-cxl-fabricd/femu-cxl-fabricd"
         chmod +x build-femu/qemu-system-x86_64 build-femu/tests/qtest/qos-test
         mkdir -p build-femu/qemu-bundle/usr/local/share
         ln -sfn "$PWD/pc-bios" build-femu/qemu-bundle/usr/local/share/qemu
