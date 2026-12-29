@@ -14,6 +14,401 @@
 #include "trace.h"
 #include "admin-internal.h"
 
+/*
+ * Which features the controller answers, and what a host may do with each.
+ * Nothing is saveable: there is no persistent store behind Set Features, so
+ * Select = Saved reads the defaults, as it does in hw/nvme.
+ */
+static const bool nvme_feature_support[NVME_FID_MAX] = {
+    [NVME_ARBITRATION]              = true,
+    [NVME_POWER_MANAGEMENT]         = true,
+    [NVME_LBA_RANGE_TYPE]           = true,
+    [NVME_TEMPERATURE_THRESHOLD]    = true,
+    [NVME_ERROR_RECOVERY]           = true,
+    [NVME_VOLATILE_WRITE_CACHE]     = true,
+    [NVME_NUMBER_OF_QUEUES]         = true,
+    [NVME_INTERRUPT_COALESCING]     = true,
+    [NVME_INTERRUPT_VECTOR_CONF]    = true,
+    [NVME_WRITE_ATOMICITY]          = true,
+    [NVME_ASYNCHRONOUS_EVENT_CONF]  = true,
+    [NVME_FDP_MODE]                 = true,
+    [NVME_FDP_EVENTS]               = true,
+    [NVME_POWER_MEAS]               = true,
+    [NVME_POWER_LIMIT]              = true,
+    [NVME_NS_WRITE_PROTECT]         = true,
+    [NVME_KV_FEAT_CONFIG]           = true,
+    [NVME_COMMAND_SET_PROFILE]      = true,
+    [NVME_SOFTWARE_PROGRESS_MARKER] = true,
+    [NVME_HOST_BEHAVIOR_SUPPORT]    = true,
+    [NVME_LBA_STATUS_ATTR]          = true,
+    [NVME_TIMESTAMP]                = true,
+    [NVME_HOST_MEM_BUFFER]          = true,
+    [NVME_SPINUP_CONTROL]           = true,
+    [NVME_READ_RECOVERY]            = true,
+    [NVME_PLM_CONFIG]               = true,
+    [NVME_PLM_WINDOW]               = true,
+    [NVME_HCTM]                     = true,
+    [NVME_OCP_DSSD_AEN_CONFIG]      = true,
+    [NVME_OCP_LATENCY_MONITOR]      = true,
+    [NVME_OCP_DSSD_POWER_STATE]     = true,
+    [NVME_OCP_EVENT_INJECTION]      = true,
+    [NVME_OCP_CLEAR_PCIE_ERRORS]    = true,
+    [NVME_OCP_PLP_FAIL_MODE]        = true,
+    [NVME_OCP_PLP_HEALTH_INTERVAL]  = true,
+    [NVME_OCP_TELEMETRY_PROFILE]    = true,
+    [NVME_OCP_IDLE_WAKE_UP]         = true,
+    [NVME_HOST_IDENTIFIER]          = true,
+    [NVME_AUTO_PST]                 = true,
+    [NVME_RESV_NOTIFY_MASK]         = true,
+    [NVME_RESV_PERSISTENCE]         = true,
+};
+
+static const uint32_t nvme_feature_cap[NVME_FID_MAX] = {
+    [NVME_ARBITRATION]              = NVME_FEAT_CAP_CHANGE,
+    [NVME_POWER_MANAGEMENT]         = NVME_FEAT_CAP_CHANGE,
+    [NVME_LBA_RANGE_TYPE]           = NVME_FEAT_CAP_CHANGE | NVME_FEAT_CAP_NS,
+    [NVME_TEMPERATURE_THRESHOLD]    = NVME_FEAT_CAP_CHANGE,
+    [NVME_ERROR_RECOVERY]           = NVME_FEAT_CAP_CHANGE | NVME_FEAT_CAP_NS,
+    [NVME_VOLATILE_WRITE_CACHE]     = NVME_FEAT_CAP_CHANGE,
+    [NVME_COMMAND_SET_PROFILE]      = NVME_FEAT_CAP_CHANGE,
+    [NVME_NUMBER_OF_QUEUES]         = NVME_FEAT_CAP_CHANGE,
+    [NVME_INTERRUPT_COALESCING]     = NVME_FEAT_CAP_CHANGE,
+    [NVME_INTERRUPT_VECTOR_CONF]    = NVME_FEAT_CAP_CHANGE,
+    [NVME_WRITE_ATOMICITY]          = NVME_FEAT_CAP_CHANGE,
+    [NVME_HOST_BEHAVIOR_SUPPORT]    = NVME_FEAT_CAP_CHANGE,
+    [NVME_LBA_STATUS_ATTR]          = NVME_FEAT_CAP_CHANGE,
+    [NVME_TIMESTAMP]                = NVME_FEAT_CAP_CHANGE,
+    [NVME_HOST_MEM_BUFFER]          = NVME_FEAT_CAP_CHANGE,
+    [NVME_HCTM]                     = NVME_FEAT_CAP_CHANGE,
+    [NVME_HOST_IDENTIFIER]          = NVME_FEAT_CAP_CHANGE,
+    [NVME_AUTO_PST]                 = NVME_FEAT_CAP_CHANGE,
+    [NVME_RESV_NOTIFY_MASK]         = NVME_FEAT_CAP_CHANGE | NVME_FEAT_CAP_NS,
+    [NVME_RESV_PERSISTENCE]         = NVME_FEAT_CAP_CHANGE | NVME_FEAT_CAP_NS,
+    [NVME_ASYNCHRONOUS_EVENT_CONF]  = NVME_FEAT_CAP_CHANGE,
+    [NVME_POWER_MEAS]               = NVME_FEAT_CAP_CHANGE,
+    [NVME_POWER_LIMIT]              = NVME_FEAT_CAP_SAVE | NVME_FEAT_CAP_CHANGE,
+    [NVME_NS_WRITE_PROTECT]         = NVME_FEAT_CAP_NS | NVME_FEAT_CAP_CHANGE,
+    /* configured at realize, which makes it the saved value as well */
+    [NVME_FDP_MODE]                 = NVME_FEAT_CAP_SAVE | NVME_FEAT_CAP_CHANGE,
+    [NVME_FDP_EVENTS]               = NVME_FEAT_CAP_SAVE | NVME_FEAT_CAP_CHANGE,
+    [NVME_KV_FEAT_CONFIG]           = NVME_FEAT_CAP_CHANGE | NVME_FEAT_CAP_NS,
+    [NVME_SOFTWARE_PROGRESS_MARKER] = NVME_FEAT_CAP_CHANGE,
+    /* OCP GETF-5: changeable, controller scope, not saveable */
+    [NVME_OCP_DSSD_AEN_CONFIG]      = NVME_FEAT_CAP_CHANGE,
+    /* OCP GETF-5: changeable, saveable, controller scope */
+    [NVME_OCP_LATENCY_MONITOR]      = NVME_FEAT_CAP_CHANGE |
+                                      NVME_FEAT_CAP_SAVE,
+    /* OCP GDSSDPS-2: changeable, saveable, NVM subsystem scope */
+    [NVME_OCP_DSSD_POWER_STATE]     = NVME_FEAT_CAP_CHANGE |
+                                      NVME_FEAT_CAP_SAVE,
+    /*
+     * OCP 4.15: C3h is not saveable; the others are saveable values.
+     * C2h exists with DP-CFG-6 A only; DP-CFG-13 prohibits CBh.
+     */
+    [NVME_OCP_PLP_FAIL_MODE]        = NVME_FEAT_CAP_CHANGE |
+                                      NVME_FEAT_CAP_SAVE,
+    [NVME_OCP_CLEAR_PCIE_ERRORS]    = NVME_FEAT_CAP_CHANGE,
+    /* Read Recovery Level: changeable, not saveable here */
+    [NVME_READ_RECOVERY]            = NVME_FEAT_CAP_CHANGE,
+    /* PLM Config and Window: not kept over a reset (Figure 403) */
+    [NVME_PLM_CONFIG]               = NVME_FEAT_CAP_CHANGE,
+    [NVME_PLM_WINDOW]               = NVME_FEAT_CAP_CHANGE,
+    /* SERRI-10: Event Injection is not saveable */
+    [NVME_OCP_EVENT_INJECTION]      = NVME_FEAT_CAP_CHANGE,
+    [NVME_OCP_PLP_HEALTH_INTERVAL]  = NVME_FEAT_CAP_CHANGE |
+                                      NVME_FEAT_CAP_SAVE,
+    [NVME_OCP_TELEMETRY_PROFILE]    = NVME_FEAT_CAP_CHANGE |
+                                      NVME_FEAT_CAP_SAVE,
+    [NVME_OCP_IDLE_WAKE_UP]         = NVME_FEAT_CAP_CHANGE |
+                                      NVME_FEAT_CAP_SAVE,
+};
+
+/*
+ * OCP 2.7 features that hold one value (4.15.13 to 4.15.22): the Set
+ * Features CDW11 bits that carry it, where Get Features returns it, and
+ * the factory default in that layout.
+ *
+ *   C2h  set 31:30 -> get 2:0    PLP failure mode, 1 ROM to 3 normal
+ *   C6h  set 31:16 -> get 15:0   PLP health check interval, minutes
+ *   C8h  set  7:0  -> get 7:0    telemetry profile, saved always
+ *   CAh  set 15:0  -> get 15:0   idle wake up time, ms
+ */
+static const NvmeOcpValFeat nvme_ocp_val_feats[] = {
+    { NVME_OCP_PLP_FAIL_MODE,       30, 0x3,    1 },
+    { NVME_OCP_PLP_HEALTH_INTERVAL, 16, 0xffff, 0 },
+    { NVME_OCP_TELEMETRY_PROFILE,    0, 0xff,   0 },
+    { NVME_OCP_IDLE_WAKE_UP,         0, 0xffff, 0 },
+};
+
+const NvmeOcpValFeat *nvme_ocp_val_feat(uint8_t fid)
+{
+    for (int i = 0; i < ARRAY_SIZE(nvme_ocp_val_feats); i++) {
+        if (nvme_ocp_val_feats[i].fid == fid) {
+            return &nvme_ocp_val_feats[i];
+        }
+    }
+    return NULL;
+}
+
+/* the OCP features of NVM subsystem scope (OCP 4.15, the feature table) */
+bool nvme_ocp_subsys_fid(uint8_t fid)
+{
+    return fid == NVME_OCP_DSSD_POWER_STATE ||
+           fid == NVME_OCP_EVENT_INJECTION || nvme_ocp_val_feat(fid);
+}
+
+/*
+ * The factory value: plp_fail_mode picks C2h's (ROWTM-1 makes it ROM), and
+ * with plp the check runs every 15 minutes (PLP-7).
+ */
+uint32_t nvme_ocp_val_def(FemuCtrl *n, const NvmeOcpValFeat *f)
+{
+    if (f->fid == NVME_OCP_PLP_FAIL_MODE) {
+        return n->plp_mode_def;
+    }
+    if (f->fid == NVME_OCP_PLP_HEALTH_INTERVAL && n->plp) {
+        return 15;
+    }
+    return f->def;
+}
+
+/* back to the factory defaults: realize; a reset restores the saved ones */
+void nvme_ocp_val_init(FemuCtrl *n)
+{
+    for (int i = 0; i < ARRAY_SIZE(nvme_ocp_val_feats); i++) {
+        const NvmeOcpValFeat *f = &nvme_ocp_val_feats[i];
+
+        n->ocp_val[f->fid - 0xc0] = nvme_ocp_val_def(n, f);
+        n->ocp_val_saved[f->fid - 0xc0] = nvme_ocp_val_def(n, f);
+    }
+}
+
+void nvme_ocp_val_reset(FemuCtrl *n)
+{
+    memcpy(n->ocp_val, n->ocp_val_saved, sizeof(n->ocp_val));
+}
+
+/*
+ * Set Features for a value feature: reserved bits are an invalid field.
+ * C8h is saved as if SV were set (TEL-CFG-SF-10).
+ */
+uint16_t nvme_ocp_val_set(FemuCtrl *n, const NvmeOcpValFeat *f,
+                                 uint32_t dw11, bool save)
+{
+    uint32_t v = (dw11 >> f->shift) & f->mask;
+
+    /* C2h: 00b is reserved (SROWTM-13) */
+    if ((dw11 & ~(f->mask << f->shift)) ||
+        (f->fid == NVME_OCP_PLP_FAIL_MODE && !v)) {
+        return NVME_INVALID_FIELD | NVME_DNR;
+    }
+    n->ocp_val[f->fid - 0xc0] = v;
+    if (save || f->fid == NVME_OCP_TELEMETRY_PROFILE) {
+        n->ocp_val_saved[f->fid - 0xc0] = v;
+    }
+    return NVME_SUCCESS;
+}
+
+/* the capabilities of @fid here: with ocp, Power Management saves (PWR-5) */
+uint32_t nvme_feat_cap(FemuCtrl *n, uint8_t fid)
+{
+    if (fid == NVME_POWER_MANAGEMENT && n->ocp) {
+        return nvme_feature_cap[fid] | NVME_FEAT_CAP_SAVE;
+    }
+    return nvme_feature_cap[fid];
+}
+
+/*
+ * Base 2.1, Figures 195 and 385. NSID and PH select a reclaim unit
+ * handle for FDP Events. This routing need does not set NSSPEC.
+ */
+bool nvme_feat_uses_nsid(FemuCtrl *n, uint8_t fid)
+{
+    return fid == NVME_FDP_EVENTS || (nvme_feat_cap(n, fid) & NVME_FEAT_CAP_NS);
+}
+
+/*
+ * Whether the controller answers Get and Set Features for @fid: the table says
+ * which identifiers are implemented, and some only exist alongside what they
+ * configure. Both commands and the FID Supported and Effects log ask here, so
+ * the log cannot claim a feature the commands refuse.
+ */
+/*
+ * OCP UUID-2 and UUID-3: with ocp=on, Get and Set Features take a UUID
+ * index. Index 0 or 1 (the OCP UUID) reaches the OCP features; the FEMU
+ * UUID (index 2) has no features, and an index past the list is invalid.
+ * With ocp off there is no UUID selection, and the index is ignored.
+ */
+bool nvme_feature_uidx_ok(FemuCtrl *n, NvmeCmd *cmd, uint8_t fid)
+{
+    uint8_t uidx = le32_to_cpu(cmd->cdw14) & 0x7f;
+
+    /* Host Memory Buffer: CDW14 holds the descriptor list address */
+    if (fid == NVME_HOST_MEM_BUFFER) {
+        return true;
+    }
+
+    if (!n->ocp || !uidx) {
+        return true;
+    }
+    return uidx == 1 && fid >= 0xc0 && fid <= 0xcb;
+}
+
+/*
+ * Host Memory Buffer (Base 2.3, 5.2.26.2.4). With hmb_mb the controller
+ * is DRAM-less: while the host has the buffer enabled, the mapping table
+ * lives there, and a lookup costs one PCIe round trip (hmb_ns) instead of
+ * translation page reads. The buffer must hold HMMIN, the whole table.
+ *
+ *   Set 0Dh EHM=1, HSIZE, descriptor list --> hmb_active, lookups in host
+ *   Set 0Dh EHM=0, or a reset              --> lookups through the CMT
+ */
+#define NVME_HMB_MAX_DESC 4096
+
+uint16_t nvme_hmb_set(FemuCtrl *n, NvmeCmd *cmd)
+{
+    uint32_t dw11 = le32_to_cpu(cmd->cdw11);
+    uint32_t hsize = le32_to_cpu(cmd->cdw12);
+    uint64_t dla = (uint64_t)le32_to_cpu(cmd->cdw14) << 32 |
+                   (le32_to_cpu(cmd->cdw13) & ~0xfu);
+    uint32_t dlec = le32_to_cpu(cmd->cdw15);
+    uint64_t mps = 1ull << (12 + NVME_CC_MPS(n->bar.cc));
+    uint64_t total = 0;
+    g_autofree uint8_t *list = NULL;
+
+    /* HMNARE needs CTRATT.HMBR, which FEMU leaves clear; bits 31:3 reserved */
+    if (dw11 & ~0x3u) {
+        return NVME_INVALID_FIELD | NVME_DNR;
+    }
+    if (!(dw11 & 0x1)) {
+        /*
+         * Disabling a disabled buffer succeeds and does nothing. Otherwise
+         * the FTL thread takes the table back at its next request.
+         */
+        femu_hmb_off(n);
+        return NVME_SUCCESS;
+    }
+    if (qatomic_read(&n->hmb_active)) {
+        return NVME_CMD_SEQ_ERROR;
+    }
+    if (!dlec || dlec > NVME_HMB_MAX_DESC) {
+        return NVME_INVALID_FIELD | NVME_DNR;
+    }
+    list = g_malloc((size_t)dlec * 16);
+    /* memory only: a list address on a device's registers reads nothing */
+    if (femu_dma_read(n, dla, list, (size_t)dlec * 16)) {
+        return NVME_DATA_TRAS_ERROR;
+    }
+    for (uint32_t i = 0; i < dlec; i++) {
+        uint64_t badd = ldq_le_p(list + i * 16);
+        uint32_t bsize = ldl_le_p(list + i * 16 + 8);
+
+        /* a descriptor of size 0 is ignored (Figure 482) */
+        if (!bsize) {
+            continue;
+        }
+        if (badd & (mps - 1)) {
+            return NVME_INVALID_FIELD | NVME_DNR;
+        }
+        total += bsize;
+    }
+    /* the descriptors hold HSIZE pages, and HSIZE holds HMMIN */
+    if (total != hsize || (uint64_t)hsize * mps <
+        (uint64_t)le32_to_cpu(n->id_ctrl.hmmin) * 4096) {
+        return NVME_INVALID_FIELD | NVME_DNR;
+    }
+    n->hmb_hsize = hsize;
+    n->hmb_dla = dla;
+    n->hmb_dlec = dlec;
+    qatomic_set(&n->hmb_active, true);
+    return NVME_SUCCESS;
+}
+
+/*
+ * Get Features 0Dh: EHM in Dword 0, the attributes (Figure 484) as data.
+ * The default (and saved, as nothing is saveable) is a disabled buffer.
+ */
+uint16_t nvme_hmb_get(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe,
+                             bool current)
+{
+    uint8_t attr[4096] = { 0 };
+
+    if (current) {
+        stl_le_p(attr, n->hmb_hsize);
+        stl_le_p(attr + 4, (uint32_t)n->hmb_dla);
+        stl_le_p(attr + 8, (uint32_t)(n->hmb_dla >> 32));
+        stl_le_p(attr + 12, n->hmb_dlec);
+    }
+    cqe->n.result = cpu_to_le32(current && qatomic_read(&n->hmb_active));
+    return dma_read_prp(n, attr, sizeof(attr), le64_to_cpu(cmd->dptr.prp1),
+                        le64_to_cpu(cmd->dptr.prp2));
+}
+
+bool nvme_fid_supported(FemuCtrl *n, uint8_t fid)
+{
+    if (!nvme_feature_support[fid]) {
+        return false;
+    }
+
+    switch (fid) {
+    case NVME_VOLATILE_WRITE_CACHE:
+        return n->vwc;
+    case NVME_FDP_MODE:
+    case NVME_FDP_EVENTS:
+        /*
+         * FDP is fixed at realize, so a subsystem with FDP off has no FDP
+         * capability (CTRATT.FDPS clear) and no FDP features.
+         */
+        return n->subsys && n->subsys->endgrp.fdp.enabled;
+    case NVME_HCTM:
+        return femu_hctm_supported(n);
+    case NVME_POWER_MEAS:
+        return n->power_meas;
+    case NVME_POWER_LIMIT:
+        return n->power_limit;
+    case NVME_NS_WRITE_PROTECT:
+        return n->ns_wp;
+    case NVME_HOST_IDENTIFIER:
+    case NVME_RESV_NOTIFY_MASK:
+    case NVME_RESV_PERSISTENCE:
+        return n->reservations;
+    case NVME_AUTO_PST:
+        return n->power_states;
+    case NVME_HOST_MEM_BUFFER:
+        return n->hmb_mb != 0;
+    case NVME_READ_RECOVERY:
+        return n->rrl;
+    case NVME_PLM_CONFIG:
+    case NVME_PLM_WINDOW:
+        return n->plm;
+    case NVME_LBA_STATUS_ATTR:
+        return nvme_admin_effects(n, NVME_ADM_CMD_GET_LBA_STATUS);
+    case NVME_SPINUP_CONTROL:
+        /* mandatory with rotational media (Base 2.1, 8.1.23), and only then */
+        return nvme_subsys_rotational(n->subsys);
+    case NVME_OCP_DSSD_AEN_CONFIG:
+    case NVME_OCP_LATENCY_MONITOR:
+    case NVME_OCP_DSSD_POWER_STATE:
+    case NVME_OCP_EVENT_INJECTION:
+    case NVME_OCP_CLEAR_PCIE_ERRORS:
+    case NVME_OCP_PLP_HEALTH_INTERVAL:
+    case NVME_OCP_TELEMETRY_PROFILE:
+    case NVME_OCP_IDLE_WAKE_UP:
+        return n->ocp;
+    case NVME_OCP_PLP_FAIL_MODE:
+        return n->ocp && nvme_ocp_choice(n->ocp_profile, 6) == 'A';
+    case NVME_KV_FEAT_CONFIG:
+        for (int i = 0; n->namespaces && i < n->namespace_limit; i++) {
+            if (n->namespaces[i].allocated && NS_KVSSD(&n->namespaces[i])) {
+                return true;
+            }
+        }
+        return false;
+    default:
+        return true;
+    }
+}
+
 static uint32_t femu_queue_feature(FemuCtrl *n)
 {
     uint32_t last = MAX(1u, femu_io_queue_limit(n)) - 1;

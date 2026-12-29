@@ -36,6 +36,8 @@ bool nvme_ns_init_fdp(NvmeNamespace *ns, Error **errp);
 int nvme_init_subsys(FemuCtrl *n, Error **errp);
 void nvme_reset_features(FemuCtrl *n);
 void nvme_write_bar(FemuCtrl *n, hwaddr offset, uint64_t data, unsigned size);
+void femu_stop_pollers(FemuCtrl *n);
+void nvme_destroy_poller(FemuCtrl *n);
 void femu_ctrl_timers_init(FemuCtrl *n);
 void femu_ctrl_timers_free(FemuCtrl *n);
 void femu_ctrl_exit_modes(FemuCtrl *n);

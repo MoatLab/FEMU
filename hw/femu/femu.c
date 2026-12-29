@@ -3067,95 +3067,6 @@ static void femu_stop_ftl_thread(FemuCtrl *n)
 }
 
 /*
- * Stop and join the poller threads. Everything they reach -- the queues, the
- * rings, and each namespace's mode state -- is freed during teardown, so they
- * must be gone before any of it is released.
- */
-static void femu_stop_pollers(FemuCtrl *n)
-{
-    int i;
-
-    if (!n->poller) {
-        return;   /* the host never enabled the controller */
-    }
-
-    qatomic_store_release(&n->poller_stopping, true);
-    smp_mb();   /* publish the flag before waiting on the threads to see it */
-    nvme_wake_all_pollers(n, true);
-    for (i = 1; i <= n->nr_pollers; i++) {
-        qemu_thread_join(&n->poller[i]);
-    }
-    g_free(n->poller);
-    n->poller = NULL;
-}
-
-static void nvme_destroy_poller(FemuCtrl *n)
-{
-    int i;
-    femu_debug("Destroying NVMe poller !!\n");
-
-    for (i = 1; i <= n->nr_pollers; i++) {
-        femu_cplq_free(n->pq[i]);
-        femu_ring_free(n->to_poller[i]);
-        femu_ring_free(n->to_ftl[i]);
-    }
-    if (n->to_ftl_w) {
-        for (uint32_t s = 0; s < n->n_ftl_workers; s++) {
-            femu_ring_free(n->to_ftl_w[s]);
-        }
-        g_free(n->to_ftl_w);
-        n->to_ftl_w = NULL;
-    }
-
-    g_free(n->pq);
-    n->pq = NULL;
-    g_free(n->to_poller);
-    n->to_poller = NULL;
-    g_free(n->to_ftl);
-    n->to_ftl = NULL;
-    /* the threads are joined by now, so what they were reading can go */
-    g_free(n->poller_args);
-    n->poller_args = NULL;
-    g_free(n->cpl_backlog);
-    g_clear_pointer(&n->ic_held, g_free);
-    /* unplug gave back every hung request in femu_events_free() */
-    g_clear_pointer(&n->fs_hung, g_free);
-    qemu_vfree(n->fs_fence_ack);
-    n->fs_fence_ack = NULL;
-    qemu_vfree(n->poller_in_sweep);
-    n->poller_in_sweep = NULL;
-    if (n->poller_sleep) {
-        for (i = 0; i <= n->nr_pollers; i++) {
-            femu_poll_sleep_destroy(&n->poller_sleep[i]);
-        }
-        qemu_vfree(n->poller_sleep);
-        n->poller_sleep = NULL;
-    }
-    qemu_vfree(n->adm_freeze_ack);
-    n->adm_freeze_ack = NULL;
-    if (n->dsa_ctx) {
-        for (i = 1; i <= n->nr_pollers; i++) {
-            if (n->dsa_ctx[i]) {
-                dsa_copy_close(n->dsa_ctx[i]);
-                n->dsa_ctx[i] = NULL;
-            }
-        }
-        g_free(n->dsa_ctx);
-        n->dsa_ctx = NULL;
-    }
-    qemu_vfree(n->poller_ctr);   /* allocated with qemu_memalign */
-    n->poller_ctr = NULL;
-    g_free(n->stage_sets);
-    n->stage_sets = NULL;
-    g_clear_pointer(&n->stage_ns_sets, g_free);
-    g_clear_pointer(&n->stage_cleared, g_free);
-    femu_dep_ring_free(&n->dep_ring);
-    g_free(n->nand_profile_name);
-    n->nand_profile_name = NULL;
-    g_clear_pointer(&n->nand_profile_data, g_free);
-}
-
-/*
  * The allocation map and the uncorrectable-block map of every namespace. They
  * are sized from the block count, so a large device leaks tens of megabytes per
  * add and remove without this.
@@ -3281,6 +3192,9 @@ static void femu_exit(PCIDevice *pci_dev)
     nvme_clear_ctrl(n, true, FEMU_FS_WHY_UNPLUG);
     femu_nvme_mig_reset(n);
     nvme_destroy_poller(n);
+    g_free(n->nand_profile_name);
+    n->nand_profile_name = NULL;
+    g_clear_pointer(&n->nand_profile_data, g_free);
     /* the pollers are gone: no grant can read it any more */
     femu_opal_stop(n);
     /* the pollers are gone, so nothing can wake the bottom half any more */
