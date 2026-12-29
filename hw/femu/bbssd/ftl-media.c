@@ -172,6 +172,44 @@ void ssd_prefetch_inline_map(const struct ssd *ssd, uint64_t offset)
     }
 }
 
+static inline struct nand_block *bb_prefetch_read_state(struct ssd *ssd,
+                                                        struct ppa ppa)
+{
+    struct ssdparams *sp = &ssd->sp;
+    unsigned die = ppa.g.ch * sp->luns_per_ch + ppa.g.lun;
+    unsigned plane = die * sp->pls_per_lun + ppa.g.pl;
+    struct nand_block *blk = &ssd->inline_blocks[plane][ppa.g.blk];
+
+    __builtin_prefetch(
+        &ssd->ch[ppa.g.ch].lun[ppa.g.lun].next_lun_avail_time, 1, 3);
+    __builtin_prefetch(&blk->read_cnt, 1, 3);
+    return blk;
+}
+
+/*
+ * Called with the worker excluded. The mapping may change during the
+ * payload copy, so use it only for cache hints and resolve it again
+ * when actually booking the read.
+ */
+void ssd_prefetch_inline_lun(NvmeRequest *req)
+{
+    struct ssd *ssd = req->ns->ssd;
+    uint64_t first, last;
+    struct ppa ppa;
+
+    if (!ssd || !ssd->inline_blocks || !ssd->maptbl) {
+        return;
+    }
+    ssd_lpn_range(ssd, req, req->slba, req->nlb, &first, &last);
+    if (first != last || first >= ssd->sp.tt_pgs) {
+        return;
+    }
+    ppa = get_maptbl_ent(ssd, first);
+    if (mapped_ppa(&ppa) && valid_ppa(ssd, &ppa)) {
+        bb_prefetch_read_state(ssd, ppa);
+    }
+}
+
 /*
  * The worker keeps the map stable. The LUN-only rule in nand_media_op
  * atomically books the same interval as a serialized read. Leave any
@@ -229,14 +267,7 @@ bool bb_try_inline_read(NvmeRequest *req, int poller)
      * counter first to avoid delaying the next queue in the sweep.
      */
     if (ssd->inline_blocks) {
-        unsigned die = ppa.g.ch * sp->luns_per_ch + ppa.g.lun;
-        unsigned plane = die * sp->pls_per_lun + ppa.g.pl;
-
-        /* Fetch the LUN timeline before decoding the media operation. */
-        __builtin_prefetch(
-            &ssd->ch[ppa.g.ch].lun[ppa.g.lun].next_lun_avail_time, 1, 3);
-        blk = &ssd->inline_blocks[plane][ppa.g.blk];
-        __builtin_prefetch(&blk->read_cnt, 1, 3);
+        blk = bb_prefetch_read_state(ssd, ppa);
     } else {
         qatomic_inc(&get_blk(ssd, &ppa)->read_cnt);
         blk = NULL;
