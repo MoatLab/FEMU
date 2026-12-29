@@ -232,6 +232,9 @@ bool bb_try_inline_read(NvmeRequest *req, int poller)
         unsigned die = ppa.g.ch * sp->luns_per_ch + ppa.g.lun;
         unsigned plane = die * sp->pls_per_lun + ppa.g.pl;
 
+        /* Fetch the LUN timeline before decoding the media operation. */
+        __builtin_prefetch(
+            &ssd->ch[ppa.g.ch].lun[ppa.g.lun].next_lun_avail_time, 1, 3);
         blk = &ssd->inline_blocks[plane][ppa.g.blk];
         __builtin_prefetch(&blk->read_cnt, 1, 3);
     } else {
