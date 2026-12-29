@@ -457,6 +457,7 @@ static void usage(const char *prog)
             "  --bypass-cpu-cache             clflush+mfence on CXL mmap\n"
             "  --identity prefix-chain|content-hash\n"
             "  --layout monolithic|layerwise\n"
+            "  --reject-all                   Roll back every draft chunk\n"
             "  --sessions N                   KV sessions (default 8)\n"
             "  --turns N                      KV turns/session (default 4)\n"
             "  --layers N                     Transformer layers (default 8)\n"
@@ -492,6 +493,7 @@ int main(int argc, char **argv)
         OPT_BYPASS_CACHE,
         OPT_IDENTITY,
         OPT_LAYOUT,
+        OPT_REJECT_ALL,
         OPT_SESSIONS,
         OPT_TURNS,
         OPT_LAYERS,
@@ -523,6 +525,7 @@ int main(int argc, char **argv)
         { "bypass-cpu-cache", no_argument,       NULL, OPT_BYPASS_CACHE },
         { "identity",         required_argument, NULL, OPT_IDENTITY },
         { "layout",           required_argument, NULL, OPT_LAYOUT },
+        { "reject-all",       no_argument, NULL, OPT_REJECT_ALL },
         { "sessions",         required_argument, NULL, OPT_SESSIONS },
         { "turns",            required_argument, NULL, OPT_TURNS },
         { "layers",           required_argument, NULL, OPT_LAYERS },
@@ -659,6 +662,9 @@ int main(int argc, char **argv)
             } else {
                 return 2;
             }
+            break;
+        case OPT_REJECT_ALL:
+            kcfg.spec_accept_chunks = 0;
             break;
         case OPT_SESSIONS:
             kcfg.sessions = must_u32(optarg);

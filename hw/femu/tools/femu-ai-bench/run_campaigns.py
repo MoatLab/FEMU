@@ -182,6 +182,7 @@ CAMPAIGNS: List[CampaignSpec] = [
         bench_args=[
             "--engine", "kv", "--backend", "nvme-zns",
             "--sessions", "8", "--turns", "6", "--chunk-bytes", "16384",
+            "--reject-all",
         ],
         metric="ttft_stall_mean_us",
         hypothesis="lower",
@@ -333,7 +334,7 @@ CAMPAIGNS: List[CampaignSpec] = [
             "--engine", "moe", "--backend", "io-uring",
             "--layers", "8", "--experts", "12", "--top-k", "2",
         ],
-        metric="get_p99_us",
+        metric="ssd_fetch_p99_us",
         hypothesis="lower",
     ),
     CampaignSpec(
@@ -344,10 +345,10 @@ CAMPAIGNS: List[CampaignSpec] = [
             "femu-cxl-ssd,id=cxl0,hbf=on,hbf-stacks=8,hbf-dies-per-stack=8,"
             "hbf-planes-per-die=4,hbf-read-gbps=1600,hbf-write-gbps=200,"
             "hbf-tile-bytes=16384,hbf-pe-limit=1000,hbf-hbm-cache-mb=64,"
-            "cache-pages=4096,cache-policy=clock",
+            "cache-pages=256,cache-policy=clock",
         ],
         control_devices=[
-            "femu-cxl-ssd,id=cxl0,hbf=off,cache-pages=4096,cache-policy=clock",
+            "femu-cxl-ssd,id=cxl0,hbf=off,cache-pages=256,cache-policy=clock",
         ],
         bench_args=[
             "--engine", "moe", "--backend", "cxl-mmap",
@@ -424,8 +425,8 @@ def build_manifest(
     }
 
 
-def verify_level1(manifest: Dict[str, Any]) -> Tuple[bool, List[str]]:
-    """Level-1 deterministic semantic, CRC-32C, and provenance verifier."""
+def workload_errors(manifest: Dict[str, Any]) -> List[str]:
+    """Check the common workload fields for NVMe and DAX."""
     errors: List[str] = []
 
     if manifest.get("schema_version") != SCHEMA_VERSION:
@@ -445,6 +446,12 @@ def verify_level1(manifest: Dict[str, Any]) -> Tuple[bool, List[str]]:
     if lifecycle.get("crc_checks", 0) <= 0:
         errors.append("crc_checks must be > 0")
 
+    return errors
+
+
+def verify_level1(manifest: Dict[str, Any]) -> Tuple[bool, List[str]]:
+    """Check workload integrity and the matching controller snapshots."""
+    errors = workload_errors(manifest)
     b_ret = manifest.get("qmp_before", {}).get("return", {})
     a_ret = manifest.get("qmp_after", {}).get("return", {})
     bp = b_ret.get("provenance", {})

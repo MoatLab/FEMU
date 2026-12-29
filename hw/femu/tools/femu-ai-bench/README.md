@@ -56,7 +56,7 @@ make -C hw/femu/tools/femu-ai-bench check
 
 ## Reproducible Campaign Runner (`run_campaigns.py`)
 
-`run_campaigns.py` defines 13 paper-analog and AI-storage campaigns (`C01`..`C13`),
+`run_campaigns.py` defines 14 paper-analog and AI-storage campaigns (`C01`..`C14`),
 pairs QMP `query-femu` provenance digests (`physical-digest`, `input-digest`) with
 `femu-ai-bench --json` into an Experiment Manifest (`femu.experiment.manifest.v1`),
 and runs Level-1 (deterministic CRC-32C, lifecycle, digest, and FTL/FDP/ZNS
@@ -66,3 +66,42 @@ conservation) and Level-2 (paired 95% confidence interval) verifiers:
 python3 hw/femu/tools/femu-ai-bench/run_campaigns.py --list
 python3 hw/femu/tools/femu-ai-bench/run_campaigns.py --self-test
 ```
+
+## Paired Linux workloads
+
+Build the benchmark on an x86-64 Linux host with Python 3.10+, cpio, ldd,
+static BusyBox and KVM. Use a trusted kernel with a serial console,
+initramfs, devtmpfs, sysfs, NVMe, zoned block support and io_uring built in.
+For C12 and C14 use the VM-only options in the CXL SSD guest requirements,
+with DEV_DAX_CXL, FS_DAX and FILE_LOCKING enabled and DEV_DAX_KMEM
+disabled. The guest sets up one
+256 MiB RAM region on the only endpoint. No host disks are attached.
+
+```sh
+make -C hw/femu/tools/femu-ai-bench
+python3 hw/femu/tools/femu-ai-bench/guest_campaigns.py \
+    --qemu "$QEMU" --kernel "$KERNEL" --out "$NEW_DIRECTORY" \
+    --campaign C01 C02 C03 C04 C05 C06 C07 C08 C09 C10 C11 C12 C13 C14
+```
+
+Each pair uses the same seed and fresh guests. Arm order alternates. The
+default is three pairs. Each campaign summary includes the raw samples and
+a paired 95% interval for treatment minus control. A failed hypothesis is
+a valid result. Missing reports, invalid data or failed guest runs produce
+a nonzero exit. Keep the entire output directory for the input hashes,
+initramfs, serial consoles, QEMU logs and per-device manifests.
+
+C06 rejects all draft chunks to force zone resets. C09 averages the two
+concurrent device samples within each arm. C11 measures logical bytes and
+cannot establish physical packing savings. C12 combines adaptive replacement
+and CCA pins against FIFO without pins. C14 uses a 256-page cache to put
+pressure on HBF. Both CXL cases use live QOM counters instead of NVMe
+namespace snapshots. C13 measures MoE fetch latency with one slow LUN,
+then issues a direct write and cuts power through QMP. The controller's
+cut evidence covers buffered rollback independently of latency. A partial
+control record can omit pending one-shot latches. The runner requires the
+LBA 0 rollback range in control and a complete zero-loss treatment record. Guest recovery
+and post-reboot data verification require a separate experiment.
+
+Short trials may end before GC. Check activity counters and use matched,
+isolated hosts for performance claims. Use --accel tcg for functional runs.

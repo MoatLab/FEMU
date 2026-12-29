@@ -1,0 +1,109 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Only the diskless campaign runner can supply these devices.
+[ "$$" = 1 ] || exit 1
+export PATH=/bin
+/bin/busybox mount -t proc proc /proc || exit 1
+/bin/busybox grep -qw femu.campaign=1 /proc/cmdline || exit 1
+/bin/busybox mount -t sysfs sysfs /sys || exit 1
+/bin/busybox mount -t devtmpfs devtmpfs /dev || exit 1
+/bin/busybox --install -s /bin
+echo 1 > /proc/sys/kernel/printk
+
+# One volatile endpoint, one root window, no interleave.
+setup_dax() {
+    cd /sys/bus/cxl/devices || return 1
+    for _ in $(seq 1 100); do
+        test -e decoder2.0/dpa_size && break
+        usleep 50000
+    done
+    root=decoder0.0
+    endpoint=decoder2.0
+    region=$(cat "$root/create_ram_region") || return 1
+    echo "$region" > "$root/create_ram_region" || return 1
+    echo 1 > "$region/interleave_ways" || return 1
+    cat "$root/interleave_granularity" > "$region/interleave_granularity" || return 1
+    echo 268435456 > "$region/size" || return 1
+    echo ram > "$endpoint/mode" || return 1
+    echo 268435456 > "$endpoint/dpa_size" || return 1
+    echo "$endpoint" > "$region/target0" || return 1
+    echo 1 > "$region/commit" || return 1
+    echo "$region" > ../drivers/cxl_region/bind || return 1
+    cd / || return 1
+    for _ in $(seq 1 100); do
+        test -c /dev/dax0.0 && return 0
+        usleep 50000
+    done
+    return 1
+}
+
+run_disk() {
+    index=$1
+    shift
+    if [ "$kind" = cxl-mmap ]; then
+        femu-ai-bench --target /dev/dax0.0 --json "$@" > /tmp/report-0
+        return $?
+    fi
+    disk=nvme${index}n1
+    if [ "$kind" = nvme-kv ]; then
+        femu-ai-bench --target "/dev/ng${index}n1" --json "$@" \
+            > "/tmp/report-$index"
+        return $?
+    fi
+    lba=$(cat "/sys/block/$disk/queue/logical_block_size") || return 1
+    femu-ai-bench --target "/dev/$disk" --lba-bytes "$lba" --json "$@" \
+        > "/tmp/report-$index"
+}
+
+count=$1
+kind=$2
+cut=$3
+shift 3
+for index in $(seq 0 $((count - 1))); do
+    if [ "$kind" = cxl-mmap ]; then
+        setup_dax || { dmesg | tail -50; exit 1; }
+        break
+    fi
+    disk=nvme${index}n1
+    if [ "$kind" = nvme-kv ]; then
+        disk=ng${index}n1
+    fi
+    for _ in $(seq 1 100); do
+        test -e "/dev/$disk" && break
+        usleep 50000
+    done
+    test -e "/dev/$disk" || exit 1
+    grep -q '^FEMU' "/sys/class/nvme/nvme$index/model" || exit 1
+done
+echo READY-FEMU
+read -r start < /dev/ttyS0 || exit 1
+test "$start" = GO || exit 1
+rc=0
+if [ "$count" = 2 ]; then
+    run_disk 1 "$@" &
+    peer=$!
+fi
+run_disk 0 "$@" || rc=1
+if [ "$count" = 2 ]; then
+    wait "$peer" || rc=1
+fi
+if [ "$cut" = yes ]; then
+    # Keep the block device open through the cut. No sync or FUA.
+    exec 3<>/dev/nvme0n1 || exit 1
+    dd if=/dev/zero of=/dev/nvme0n1 bs=4096 count=1 oflag=direct || exit 1
+else
+    sync
+fi
+if [ "$rc" = 0 ]; then
+    echo BEGIN-FEMU
+    cat /tmp/report-0
+    if [ "$count" = 2 ]; then
+        cat /tmp/report-1
+    fi
+    echo END-FEMU
+else
+    dmesg | tail -20
+    echo FAIL-FEMU
+fi
+# The runner collects the final QMP counters before quitting.
+while :; do sleep 60; done
