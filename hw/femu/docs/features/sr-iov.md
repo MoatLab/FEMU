@@ -64,7 +64,7 @@ Properties: [SR-IOV](../reference/properties.md).
 
 - `sriov_max_vfs`: maximum VFs exposed by the PF (`0` to `64`; `0` disables
   SR-IOV).
-- `sriov_vq_flexible`: flexible queue pool for secondary assignment; `0`
+- `sriov_vq_flexible`: flexible queue pool shared by the PF and VFs; `0`
   auto-sizes to `sriov_max_vfs * 4` (minimum `sriov_max_vfs * 2`).
 - `sriov_vi_flexible`: flexible MSI-X vector pool; `0` auto-sizes to
   `sriov_max_vfs * 2` (minimum `sriov_max_vfs`).
@@ -77,10 +77,22 @@ copies the PF's mode, geometry, backend, `mdts`, `poll_mode`, `idle_backoff`,
 `fr`, `subnqn`) and shared namespace pointers are refreshed when the VF is
 enabled (`CC.EN=1`).
 
+## Primary allocation
+
+Use Virtualization Management action `0x01` with the primary controller
+ID. Resource type 0 selects queues and 1 selects interrupts. The requested
+count replaces the previous flexible allocation for that type. Zero returns
+all flexible resources of that type. The private allocation includes the
+admin queue and vector in addition to the configured I/O queue count.
+
+The PF reserves an increase immediately. A PCI function reset applies the
+new limits and releases any decrease. Disabling CC.EN alone leaves the
+assignment unchanged. Identify CNS 14h reports active primary and secondary
+assignments separately. The device provisions queue and MSI-X storage at
+realization for the larger flexible pool, subject to the controller limit.
+
 ## Limits
 
-- Primary Flexible Resource Allocation (`PRM_ALLOC`, action `0x01`) is not
-  implemented and returns Invalid Field in Command.
 - All VFs share the PF's namespaces and single FTL; there is no per-VF
   namespace attachment or per-VF FTL instance.
 - `migratable=on` cannot be combined with `sriov_max_vfs > 0`.

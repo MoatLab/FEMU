@@ -2060,8 +2060,10 @@ static bool nvme_init_pci(FemuCtrl *n, Error **errp)
      *
      *   0x100  AER (PCI_ERR_SIZEOF)    0x148  Device Serial Number
      */
-    if (n->ocp) {
+    if (n->ocp || n->sriov_max_vfs) {
         pcie_cap_flr_init(&n->parent_obj);
+    }
+    if (n->ocp) {
         pcie_cap_deverr_init(&n->parent_obj);
         pcie_aer_init(&n->parent_obj, PCI_ERR_VER, 0x100, PCI_ERR_SIZEOF,
                       &error_abort);
@@ -4853,7 +4855,8 @@ static void femu_pci_reset(DeviceState *dev)
     if (n->sriov_is_vf && n->sriov_pf) {
         n->sriov_pf->sriov_vf_flr_resets++;
     }
-    if (!n->ocp && !n->power_limit && !n->test_fuzz && !n->sriov_is_vf) {
+    if (!n->ocp && !n->power_limit && !n->test_fuzz &&
+        !n->sriov_is_vf && !n->sriov_max_vfs) {
         /*
          * The controller keeps its state, but a start under way ends: its
          * queued admin commands would post into memory the host took back.
@@ -4882,6 +4885,9 @@ static void femu_pci_reset(DeviceState *dev)
         nvme_write_bar(n, 0x14, 0, 4);
     }
     n->bar.cc = 0;
+    if (n->sriov_max_vfs && !n->sriov_is_vf) {
+        femu_sriov_apply_primary(n);
+    }
     /* the host's memory is its own again after any reset */
     femu_hmb_off(n);
     /* a device reset ends a shutdown, whatever EN and ocp are */

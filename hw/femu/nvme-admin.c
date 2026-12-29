@@ -759,15 +759,8 @@ static uint16_t nvme_create_sq(FemuCtrl *n, NvmeCmd *cmd)
      * itself reject an out-of-range id here; bound sqid explicitly before it is
      * used to index n->sq in nvme_init_sq().
      */
-    if (!sqid || sqid > n->nr_io_queues || !nvme_check_sqid(n, sqid)) {
+    if (!sqid || sqid > femu_io_queue_limit(n) || !nvme_check_sqid(n, sqid)) {
         return NVME_INVALID_QID | NVME_DNR;
-    }
-    if (n->sriov_is_vf) {
-        FemuSriovSecState *sec = femu_sriov_vf_sec(n);
-
-        if (!sec || sec->nvq < 2 || sqid >= sec->nvq) {
-            return NVME_INVALID_QID | NVME_DNR;
-        }
     }
     /* also before the host has set the entry size (Base 2.3, Figure 510) */
     if (!qsize || qsize > NVME_CAP_MQES(n->bar.cap) ||
@@ -814,18 +807,8 @@ static uint16_t nvme_create_cq(FemuCtrl *n, NvmeCmd *cmd)
      * queue already exists, so this also rejects a duplicate identifier, and
      * the slot is guaranteed free below.
      */
-    if (!cqid || cqid > n->nr_io_queues || !nvme_check_cqid(n, cqid)) {
+    if (!cqid || cqid > femu_io_queue_limit(n) || !nvme_check_cqid(n, cqid)) {
         return NVME_INVALID_QID | NVME_DNR;
-    }
-    if (n->sriov_is_vf) {
-        FemuSriovSecState *sec = femu_sriov_vf_sec(n);
-
-        if (!sec || sec->nvq < 2 || cqid >= sec->nvq) {
-            return NVME_INVALID_QID | NVME_DNR;
-        }
-        if (vector >= sec->nvi) {
-            return NVME_INVALID_IRQ_VECTOR | NVME_DNR;
-        }
     }
     if (!qsize || qsize > NVME_CAP_MQES(n->bar.cap) ||
         !NVME_CC_IOCQES(n->bar.cc)) {
@@ -837,7 +820,7 @@ static uint16_t nvme_create_cq(FemuCtrl *n, NvmeCmd *cmd)
     if (prp1 & (n->page_size - 1)) {
         return NVME_INVALID_PRP_OFFSET | NVME_DNR;
     }
-    if (vector > n->nr_io_queues) {
+    if (vector >= femu_vector_limit(n)) {
         return NVME_INVALID_IRQ_VECTOR | NVME_DNR;
     }
     /*

@@ -14,6 +14,13 @@
 #include "trace.h"
 #include "admin-internal.h"
 
+static uint32_t femu_queue_feature(FemuCtrl *n)
+{
+    uint32_t last = MAX(1u, femu_io_queue_limit(n)) - 1;
+
+    return last | (last << 16);
+}
+
 /*
  * Flexible Data Placement Events (1Eh): the reclaim unit handle behind a
  * namespace's placement handle (Base 2.3, 5.2.26.1.21).
@@ -151,7 +158,7 @@ static uint16_t nvme_get_feature_default(FemuCtrl *n, NvmeCmd *cmd,
         result = n->vwc;
         break;
     case NVME_NUMBER_OF_QUEUES:
-        result = (n->nr_io_queues - 1) | ((n->nr_io_queues - 1) << 16);
+        result = femu_queue_feature(n);
         break;
     case NVME_LBA_STATUS_ATTR:
         result = NVME_LSIPI << 16 | NVME_LSIPI;
@@ -160,7 +167,7 @@ static uint16_t nvme_get_feature_default(FemuCtrl *n, NvmeCmd *cmd,
         result = n->intc_thresh | (n->intc_time << 8);
         break;
     case NVME_INTERRUPT_VECTOR_CONF:
-        if ((dw11 & 0xffff) > n->nr_io_queues) {
+        if ((dw11 & 0xffff) >= femu_vector_limit(n)) {
             return NVME_INVALID_FIELD | NVME_DNR;
         }
         result = (dw11 & 0xffff) | (n->intc << 16);
@@ -358,8 +365,7 @@ uint16_t nvme_get_feature(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe)
                 prp1, prp2);
     }
     case NVME_NUMBER_OF_QUEUES:
-        cqe->n.result = cpu_to_le32((n->nr_io_queues - 1) |
-                ((n->nr_io_queues - 1) << 16));
+        cqe->n.result = cpu_to_le32(femu_queue_feature(n));
         break;
     case NVME_TEMPERATURE_THRESHOLD:
         /* one composite sensor; THSEL picks the over or under threshold */
@@ -383,7 +389,7 @@ uint16_t nvme_get_feature(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe)
         cqe->n.result = cpu_to_le32(n->features.int_coalescing);
         break;
     case NVME_INTERRUPT_VECTOR_CONF:
-        if ((dw11 & 0xffff) > n->nr_io_queues) {
+        if ((dw11 & 0xffff) >= femu_vector_limit(n)) {
             return NVME_INVALID_FIELD | NVME_DNR;
         }
         cqe->n.result = cpu_to_le32(n->features.int_vector_config[dw11 & 0xffff]);
@@ -650,8 +656,7 @@ uint16_t nvme_set_feature(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe)
             }
         }
         /* nr_io_queues is 0-based in the result */
-        cqe->n.result = cpu_to_le32((n->nr_io_queues - 1) |
-                ((n->nr_io_queues - 1) << 16));
+        cqe->n.result = cpu_to_le32(femu_queue_feature(n));
         break;
     }
     case NVME_TEMPERATURE_THRESHOLD:
@@ -789,7 +794,7 @@ uint16_t nvme_set_feature(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe)
     case NVME_INTERRUPT_VECTOR_CONF: {
         bool resume;
 
-        if ((dw11 & 0xffff) > n->nr_io_queues) {
+        if ((dw11 & 0xffff) >= femu_vector_limit(n)) {
             return NVME_INVALID_FIELD | NVME_DNR;
         }
         resume = nvme_pause_pollers(n);

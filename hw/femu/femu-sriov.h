@@ -30,6 +30,9 @@ uint64_t femu_sriov_vf_bar_size(const FemuCtrl *pf, uint32_t *msix_tbl_off,
                                 uint32_t *msix_pba_off);
 bool femu_sriov_init_pf_state(FemuCtrl *n, Error **errp);
 bool femu_sriov_init_pf_cap(FemuCtrl *n, Error **errp);
+void femu_sriov_apply_primary(FemuCtrl *n);
+uint32_t femu_io_queue_limit(FemuCtrl *n);
+uint32_t femu_vector_limit(FemuCtrl *n);
 void femu_sriov_exit_pf(FemuCtrl *n);
 void femu_sriov_inherit_vf(FemuCtrl *vf, FemuCtrl *pf);
 void femu_sriov_detach_vf(FemuCtrl *vf);

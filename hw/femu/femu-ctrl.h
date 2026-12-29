@@ -568,6 +568,9 @@ typedef struct FemuCtrl {
     uint16_t        sriov_vq_flexible;
     uint16_t        sriov_vi_flexible;
     uint32_t        sriov_vf_bw_mbps;
+    uint16_t        sriov_private_io;
+    uint16_t        sriov_primary[2];
+    uint16_t        sriov_pending[2];
     uint32_t        sriov_vq_total;
     uint32_t        sriov_vq_avail;
     uint32_t        sriov_vi_total;

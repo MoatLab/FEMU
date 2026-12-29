@@ -1474,6 +1474,45 @@ void femu_test_fdp_interference(void *obj, void *data,
  * Phase 7A: Zero-base-edit PCIe SR-IOV (PF/VF capability, Identify CNS 14h/15h,
  * Virtualization Management 1Ch resource assign/online/offline, and VF enable).
  */
+static void sriov_request(FemuCtrlState *c, uint32_t action,
+                          uint16_t nr, uint16_t status)
+{
+    NvmeCmd cmd = { .opcode = NVME_ADM_CMD_VIRT_MNGMT };
+    uint32_t result;
+
+    cmd.cdw10 = cpu_to_le32(action);
+    cmd.cdw11 = cpu_to_le32(nr);
+    femu_submit(c, &c->admin, &cmd);
+    g_assert_cmphex(FEMU_SC(femu_complete(c, &c->admin, NULL, &result)),
+                    ==, status);
+    if (!status) {
+        g_assert_cmpuint(result, ==, nr);
+    }
+}
+
+static void sriov_primary_caps(FemuCtrlState *c, QTestState *qts,
+                               uint64_t buf, uint16_t vq, uint16_t vi)
+{
+    NvmeCmd cmd = { .opcode = NVME_ADM_CMD_IDENTIFY };
+    uint8_t page[4096];
+    uint32_t queues;
+
+    cmd.dptr.prp1 = cpu_to_le64(buf);
+    cmd.cdw10 = cpu_to_le32(NVME_ID_CNS_PRIMARY_CTRL_CAP);
+    femu_submit(c, &c->admin, &cmd);
+    g_assert_cmphex(femu_complete(c, &c->admin, NULL, NULL), ==, 0);
+    qtest_memread(qts, buf, page, sizeof(page));
+    g_assert_cmpuint(ldl_le_p(page + 36), ==, 0);
+    g_assert_cmpuint(lduw_le_p(page + 40), ==, vq);
+    g_assert_cmpuint(lduw_le_p(page + 42), ==, 9);
+    g_assert_cmpuint(ldl_le_p(page + 68), ==, 0);
+    g_assert_cmpuint(lduw_le_p(page + 72), ==, vi);
+    g_assert_cmpuint(lduw_le_p(page + 74), ==, 9);
+    g_assert_cmphex(femu_get_feature(c, NVME_NUMBER_OF_QUEUES, 0,
+                                    0, 0, &queues), ==, 0);
+    g_assert_cmphex(queues, ==, (7 + vq) * 0x10001u);
+}
+
 void femu_test_sriov_pf_vf(void *obj, void *data, QGuestAllocator *alloc)
 {
     QOSState *qs = qtest_pc_boot(
@@ -1499,6 +1538,26 @@ void femu_test_sriov_pf_vf(void *obj, void *data, QGuestAllocator *alloc)
     qtest_outl(qs->qts, 0xcf8, 0x80000000 | 0x60);
     qtest_outl(qs->qts, 0xcfc, 0xb0000001);
     femu_enable(&c, pdev, &qs->alloc);
+    /* Pending increases reserve capacity. Only PF FLR changes limits. */
+    sriov_request(&c, 0x10001, 1, NVME_INVALID_CTRL_ID);
+    sriov_request(&c, 0x201, 1, NVME_INVALID_FIELD);
+    sriov_request(&c, 1, 9, NVME_INVALID_NUM_RESOURCES);
+    sriov_request(&c, 1, 8, 0);
+    sriov_request(&c, 1, 8, 0);
+    sriov_request(&c, 0x101, 3, 0);
+    sriov_request(&c, 0x10008, 1, NVME_INVALID_FIELD);
+    sriov_request(&c, 0x10108, 2, NVME_INVALID_FIELD);
+    sriov_primary_caps(&c, qs->qts, buf, 0, 0);
+    femu_flr_reenable(&c, true);
+    sriov_primary_caps(&c, qs->qts, buf, 8, 3);
+    sriov_request(&c, 1, 0, 0);
+    sriov_request(&c, 0x101, 0, 0);
+    sriov_request(&c, 0x10008, 1, NVME_INVALID_FIELD);
+    femu_flr_reenable(&c, true);
+    sriov_primary_caps(&c, qs->qts, buf, 0, 0);
+    sriov_request(&c, 0x10008, 2, 0);
+    sriov_request(&c, 1, 7, NVME_INVALID_RESOURCE_ID);
+    sriov_request(&c, 0x10008, 0, 0);
     femu_create_io_queues(&c);
 
     /* Identify Controller (CNS 01h): NVME_OACS_VIRT_MGMT must be set. */
@@ -1525,15 +1584,9 @@ void femu_test_sriov_pf_vf(void *obj, void *data, QGuestAllocator *alloc)
     g_assert_cmpuint(ldl_le_p(page + 32), ==, 8); /* VQFRT = 8 */
     g_assert_cmpuint(ldl_le_p(page + 64), ==, 4); /* VIFRT = 4 */
 
-    /* Virt Mgmt (1Ch): PRM_ALLOC rejected; Secondary Online needs nvq >= 2. */
+    /* Secondary Online needs nvq >= 2. */
     memset(&cmd, 0, sizeof(cmd));
     cmd.opcode = NVME_ADM_CMD_VIRT_MNGMT;
-    cmd.cdw10 = cpu_to_le32((0u << 8) | 0x1);             /* PRM_ALLOC */
-    cmd.cdw11 = cpu_to_le32(1);
-    femu_submit(&c, &c.admin, &cmd);
-    g_assert_cmphex(FEMU_SC(femu_complete(&c, &c.admin, NULL, NULL)), ==,
-                    NVME_INVALID_FIELD);
-
     cmd.cdw10 = cpu_to_le32((1u << 16) | (0u << 8) | 0x8); /* Assign 1 VQ */
     cmd.cdw11 = cpu_to_le32(1);
     femu_submit(&c, &c.admin, &cmd);

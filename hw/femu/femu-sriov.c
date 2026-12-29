@@ -144,6 +144,17 @@ bool femu_sriov_init_pf_state(FemuCtrl *n, Error **errp)
     n->sriov_vi_max_per_vf = MIN((uint16_t)(n->nr_io_queues + 1),
                                  (uint16_t)MAX(2u, vi_flex / max_vfs));
 
+    /*
+     * PCI BARs and queue arrays cannot grow at reset. Provision the
+     * larger dimension once, then gate queues and vectors independently.
+     */
+    if (n->nr_io_queues > NVME_MAX_QS) {
+        error_setg(errp, "femu: too many private queues");
+        return false;
+    }
+    n->sriov_private_io = n->nr_io_queues;
+    n->nr_io_queues = MIN(NVME_MAX_QS,
+                          n->nr_io_queues + MAX(vq_flex, vi_flex));
     n->sriov_sec = g_new0(FemuSriovSecState, max_vfs);
     for (uint16_t i = 0; i < max_vfs; i++) {
         n->sriov_sec[i].scid = i + 1;
@@ -255,6 +266,75 @@ void femu_sriov_detach_vf(FemuCtrl *vf)
     }
 }
 
+uint32_t femu_io_queue_limit(FemuCtrl *n)
+{
+    if (n->sriov_is_vf) {
+        FemuSriovSecState *sec = femu_sriov_vf_sec(n);
+
+        return sec && sec->nvq >= 2 ? sec->nvq - 1 : 0;
+    }
+    return n->sriov_private_io ?
+        n->sriov_private_io + n->sriov_primary[FEMU_VM_RT_VQ] :
+        n->nr_io_queues;
+}
+
+uint32_t femu_vector_limit(FemuCtrl *n)
+{
+    if (n->sriov_is_vf) {
+        FemuSriovSecState *sec = femu_sriov_vf_sec(n);
+
+        return sec ? sec->nvi : 0;
+    }
+    return n->sriov_private_io ?
+        n->sriov_private_io + 1 + n->sriov_primary[FEMU_VM_RT_VI] :
+        n->nr_io_queues + 1;
+}
+
+/* Keep both the active and the requested allocation covered until FLR. */
+static uint16_t primary_reserved(FemuCtrl *n, unsigned rt)
+{
+    return MAX(n->sriov_primary[rt], n->sriov_pending[rt]);
+}
+
+void femu_sriov_apply_primary(FemuCtrl *n)
+{
+    n->sriov_vq_avail += primary_reserved(n, FEMU_VM_RT_VQ) -
+                         n->sriov_pending[FEMU_VM_RT_VQ];
+    n->sriov_vi_avail += primary_reserved(n, FEMU_VM_RT_VI) -
+                         n->sriov_pending[FEMU_VM_RT_VI];
+    memcpy(n->sriov_primary, n->sriov_pending, sizeof(n->sriov_primary));
+}
+
+static uint16_t primary_alloc(FemuCtrl *n, uint16_t cntlid, uint8_t rt,
+                              uint16_t nr, NvmeCqe *cqe)
+{
+    uint32_t *avail, pool, total;
+
+    if (cntlid != n->cntlid) {
+        return NVME_INVALID_CTRL_ID | NVME_DNR;
+    }
+    if (rt == FEMU_VM_RT_VQ) {
+        avail = &n->sriov_vq_avail;
+        total = n->sriov_vq_total;
+    } else if (rt == FEMU_VM_RT_VI) {
+        avail = &n->sriov_vi_avail;
+        total = n->sriov_vi_total;
+    } else {
+        return NVME_INVALID_FIELD | NVME_DNR;
+    }
+    if (nr > total || nr > n->nr_io_queues - n->sriov_private_io) {
+        return NVME_INVALID_NUM_RESOURCES | NVME_DNR;
+    }
+    pool = *avail + primary_reserved(n, rt);
+    if (nr > pool) {
+        return NVME_INVALID_RESOURCE_ID | NVME_DNR;
+    }
+    n->sriov_pending[rt] = nr;
+    *avail = pool - primary_reserved(n, rt);
+    cqe->n.result = cpu_to_le32(nr);
+    return NVME_SUCCESS;
+}
+
 uint16_t femu_sriov_identify_pri_cap(FemuCtrl *n, NvmeCmd *cmd)
 {
     FemuPriCtrlCap cap = { 0 };
@@ -269,15 +349,17 @@ uint16_t femu_sriov_identify_pri_cap(FemuCtrl *n, NvmeCmd *cmd)
     cap.portid = cpu_to_le16(0);
     cap.crt = FEMU_CRT_VQ | FEMU_CRT_VI;
     cap.vqfrt = cpu_to_le32(n->sriov_vq_total);
-    cap.vqrfa = cpu_to_le32(n->sriov_vq_total - n->sriov_vq_avail);
-    cap.vqrfap = cpu_to_le16(0);
-    cap.vqprt = cpu_to_le16(n->nr_io_queues);
+    cap.vqrfa = cpu_to_le32(n->sriov_vq_total - n->sriov_vq_avail -
+                            primary_reserved(n, FEMU_VM_RT_VQ));
+    cap.vqrfap = cpu_to_le16(n->sriov_primary[FEMU_VM_RT_VQ]);
+    cap.vqprt = cpu_to_le16(n->sriov_private_io + 1);
     cap.vqfrsm = cpu_to_le16(n->sriov_vq_max_per_vf);
     cap.vqgran = cpu_to_le16(1);
     cap.vifrt = cpu_to_le32(n->sriov_vi_total);
-    cap.virfa = cpu_to_le32(n->sriov_vi_total - n->sriov_vi_avail);
-    cap.virfap = cpu_to_le16(0);
-    cap.viprt = cpu_to_le16(n->nr_io_queues + 1);
+    cap.virfa = cpu_to_le32(n->sriov_vi_total - n->sriov_vi_avail -
+                            primary_reserved(n, FEMU_VM_RT_VI));
+    cap.virfap = cpu_to_le16(n->sriov_primary[FEMU_VM_RT_VI]);
+    cap.viprt = cpu_to_le16(n->sriov_private_io + 1);
     cap.vifrsm = cpu_to_le16(n->sriov_vi_max_per_vf);
     cap.vigran = cpu_to_le16(1);
 
@@ -329,8 +411,7 @@ uint16_t femu_sriov_virt_mgmt(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe)
         return NVME_INVALID_OPCODE | NVME_DNR;
     }
     if (act == FEMU_VM_ACT_PRM_ALLOC) {
-        /* Primary flexible allocation ledger is not yet implemented. */
-        return NVME_INVALID_FIELD | NVME_DNR;
+        return primary_alloc(n, cntlid, rt, nr, cqe);
     }
     if (!cntlid || cntlid > n->sriov_max_vfs) {
         return NVME_INVALID_FIELD | NVME_DNR;
