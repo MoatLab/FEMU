@@ -2309,6 +2309,7 @@ static const TypeInfo femu_info = {
     .name          = "femu",
     .parent        = TYPE_PCI_DEVICE,
     .instance_size = sizeof(FemuCtrl),
+    .instance_align = __alignof__(FemuCtrl),
     .class_init    = femu_class_init,
     .instance_init = femu_instance_init,
     .instance_finalize = femu_instance_finalize,
