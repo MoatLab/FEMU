@@ -984,10 +984,10 @@ has the exact list.
 | A counter | A QOM property in `cxl_init()` in `qemu-adapter.c` and its description in `cxl_runtime_descs` in `props.c` | `gen-property-docs.py --check` fails until the description exists and `reference/runtime-properties.md` is regenerated |
 | A control command | `cxl_command()` in `qemu-adapter.c`; add it to `cxl_lsa_inline()` only if it never drops the locks (no media wait, flush or way change) | qtests `cxl-control-qom` and `cxl-control-lsa` run the same table both ways |
 | A caching API command | The command enum in `cca-abi.h` (raise `CCA_LAYOUT_VERSION` if the layout changes), `cca_validate()`, `cca_prepare()` and the per-page handler table in `cca_exec()` in `cca.c`, the guest library in `hw/femu/tools/cca/` | `test-cxl-cca-ring.c` and the `cxl-cca-*` qtests |
-| A direct mapping mode | The `der` check in `cxl_realize()`, `femu_cxl_der_init()`, and the map, remove, sample and clear entry points in `qemu-adapter.c` | Every invalidation trigger in the table above must reach it |
+| A direct mapping mode | The `der` check in `cxl_realize()`, `femu_cxl_der_init()`, and the map, remove, sample and clear entry points in `cxl-der.c` | Every invalidation trigger in the table above must reach it |
 | Another media model | `cxl_worker()` calls `bb_ftl_process_req()`; replace the call and the FTL construction in `femu_cxl_start()` | Keep the worker free of guest memory: payload copies stay on the vCPU thread, and any future worker-side copy must use `femu_dma_rw()` |
 
-Keep new QEMU or KVM dependencies in `qemu-adapter.c`, so `cache.c`,
+Keep new QEMU or KVM dependencies in the adapter modules, so `cache.c`,
 `cca-ring.c`, `spte.h` and `spt.h` stay testable without QEMU and
 `cxlssd.c` stays free of CXL and KVM details.
 
@@ -995,7 +995,9 @@ Keep new QEMU or KVM dependencies in `qemu-adapter.c`, so `cache.c`,
 
 | File | Contents |
 | --- | --- |
-| `hw/femu/cxlssd/qemu-adapter.c` | QOM type `femu-cxl-ssd`, realize and exit, window overlay and routing, invalidation hooks, reset chain, LSA control channel and logs, QOM properties, DER (memslot aliases, budget, replacement, ratios; Cylon prepare, install, SPTE map and revoke, listener), NVMe link ops |
+| `hw/femu/cxlssd/qemu-adapter.c` | QOM type `femu-cxl-ssd`, realize and exit, window overlay and routing, invalidation hooks, reset chain, LSA control channel and logs, QOM properties, media migration and NVMe link ops |
+| `hw/femu/cxlssd/cxl-der.c` | Direct mapping, alias budget, replacement and Cylon mapping lifetime |
+| `hw/femu/cxlssd/cxl-type3-state.c` | Type 3 PCI and mailbox state, event log encoding and ordered restore |
 | `hw/femu/cxlssd/qemu-adapter.h` | `FemuCxlMedia`, `FemuCxlOp`, `FemuCxlWork`, guard and access API |
 | `hw/femu/cxlssd/cxlssd.c` | Guard, media delay, FTL worker, `femu_cxl_access()`, eviction callback, geometry checks, FTL start and stop, NVMe link side (`femu_cxl_nvme_ftl()`, drop BH, flips) |
 | `hw/femu/cxlssd/cache.c`, `cache.h` | Set-associative cache and the five policies, pinning |

@@ -33,7 +33,7 @@ namespace with `znssd` in `namespace_modes` (see
    |
    | NVMe queues (Read, Write, Zone Append, Zone Mgmt Send/Receive)
    v
- poller thread  -- nvme-io.c: nvme_io_cmd() --> ns->ext_ops.io_cmd = zns_io_cmd()
+ poller thread  -- io-commands.c: nvme_io_cmd() --> ns->ext_ops.io_cmd = zns_io_cmd()
    |               zns.c: zone checks, write pointer, state machine,
    |                      data copy to the DRAM backend (backend_rw)
    | to_ftl ring
@@ -307,7 +307,7 @@ closed throughout and checks its data at the end.
 
 `zns_io_cmd()` handles Read, Write, Zone Append, Zone Management Send and
 Zone Management Receive. Other I/O opcodes go through the common path in
-`nvme-io.c`, with these zoned rules:
+`io-commands.c`, with these zoned rules:
 
 - Compare is checked like a Read (`zns_check_compare()`). Compare and
   Verify take the NAND read time of a Read, also after a miscompare.
@@ -680,7 +680,8 @@ math has unit tests in `hw/femu/tests/unit/test-nand-media.c`.
 | `hw/femu/inc/femu-model.h` | Tier-1 public model types shared with the standalone `femu-model` runner |
 | `hw/femu/zns/zftl.h` | `zns_zone_reset()`, debug and assert macros |
 | `hw/femu/femu.c` | `zns_` property definitions, per-namespace copies of the zone limits, FTL thread dispatch |
-| `hw/femu/nvme-io.c` | opcode filtering for zoned namespaces, host counters |
+| `hw/femu/nvme-io.c` | host counters |
+| `hw/femu/io-commands.c` | opcode filtering for zoned namespaces |
 | `hw/femu/nvme-admin.c` | Identify Controller CSI 2 (ZASL), OAES.ZDCN, supported log pages, SMART media errors |
 | `hw/femu/nand/` | shared NAND media timing |
 

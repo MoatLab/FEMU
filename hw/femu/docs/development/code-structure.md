@@ -19,9 +19,12 @@ is in [architecture](../concepts/architecture.md).
 | [`nvme.h`](../../nvme.h), [`femu-ctrl.h`](../../femu-ctrl.h), [`femu-ns.h`](../../femu-ns.h), [`femu-req.h`](../../femu-req.h) | Modular controller (`FemuCtrl`), namespace (`NvmeNamespace`), and cacheline-aligned request/queue (`NvmeRequest`, `NvmeSQueue`, `NvmeCQueue`) headers |
 | [`femu-ext-ops.h`](../../femu-ext-ops.h) | `FemuExtCtrlOps`: the handler table each mode exports, and its rules ([extension interface](extension-interface.md)) |
 | [`admin-queues.c`](../../admin-queues.c) | I/O queue creation, resource checks and deletion |
-| [`nvme-admin.c`](../../nvme-admin.c), [`admin-identify.c`](../../admin-identify.c), [`admin-features.c`](../../admin-features.c), [`admin-logs.c`](../../admin-logs.c) | Admin command dispatch, Identify builders, Get/Set Features, SMART/OCP/telemetry logs, `hiops_rammap_build()` + `MemoryListener` |
+| [`nvme-admin.c`](../../nvme-admin.c), [`admin-identify.c`](../../admin-identify.c), [`admin-features.c`](../../admin-features.c), [`admin-logs.c`](../../admin-logs.c) | Admin command dispatch, Identify builders, Get/Set Features, SMART/OCP/telemetry logs |
 | [`nvme-caps.c`](../../nvme-caps.c) | What the controller advertises: the Commands Supported and Effects and Supported Log Pages entries, and the Identify bits derived from them |
-| [`nvme-io.c`](../../nvme-io.c) | I/O commands and the poller loop that fetches submissions and posts completions |
+| [`nvme-io.c`](../../nvme-io.c) | Poller loop, submission fetch and completion posting |
+| [`io-commands.c`](../../io-commands.c) | Namespace admission, command dispatch, mapping and execution |
+| [`femu-controller.c`](../../femu-controller.c) | Register writes, enable, shutdown, reset and controller timers |
+| [`femu-dataplane.c`](../../femu-dataplane.c) | Poller lifetime, rings and RAM mapping listeners |
 | [`nvme-util.c`](../../nvme-util.c) | Deallocation state per LBA (TRIM, Write Zeroes with deallocate, DULBE), queue head and tail and completion posting helpers, poller pause and resume, the Timestamp feature |
 | [`nvme-pel.c`](../../nvme-pel.c) | Persistent Event log and its `pel_file` |
 | [`femu-stream.c`](../../femu-stream.c), [`femu-stream.h`](../../femu-stream.h) | Unified `FemuStateStream v2` TLV + CRC-32C binary state codec shared by live migration, TP4159, and checkpoints |

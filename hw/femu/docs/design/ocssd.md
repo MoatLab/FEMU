@@ -44,7 +44,7 @@ appears, and SPDK can drive it from user space.
                          |
           +--------------v---------------+
           | poller thread                |   nvme_process_sq_io()
-          |   nvme_io_cmd()              |   nvme-io.c
+          |   nvme_io_cmd()              |   io-commands.c
           |     default: ns io_cmd hook  |
           +--------------+---------------+
                          |
@@ -563,7 +563,8 @@ Refusals at realize are listed in the
 | [`hw/femu/nand/nand-media.c`](../../nand/nand-media.c) | chip and channel busy-until times for both versions |
 | [`hw/femu/nand/nand.h`](../../nand/nand.h), [`nand.c`](../../nand/nand.c) | per-cell-type latency tables and page-type tables |
 | [`hw/femu/femu.c`](../../femu.c) | `nvme_register_extensions()`, realize-time checks |
-| [`hw/femu/nvme-io.c`](../../nvme-io.c) | `nvme_io_cmd()` dispatch, completion queue |
+| [`hw/femu/io-commands.c`](../../io-commands.c) | `nvme_io_cmd()` dispatch |
+| [`hw/femu/nvme-io.c`](../../nvme-io.c) | Completion queue |
 
 ## Related pages
 

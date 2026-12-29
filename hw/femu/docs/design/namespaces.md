@@ -124,7 +124,7 @@ namespace runs `femu_mode`. `nvme_resolve_ns_modes()` parses the list.
 
 At run time the mode is chosen per command, not per controller:
 
-- I/O commands that the common path in `nvme-io.c` does not handle itself
+- I/O commands that the common path in `io-commands.c` does not handle itself
   go to `ns->ext_ops.io_cmd` of the namespace the command names.
 - The controller's single FTL thread routes each request by
   `req->ns`: ZNS namespaces to `zns_ftl_process_req()`, bbssd and CSD
@@ -456,7 +456,7 @@ is also started under qtest and moves one block on namespace 1.
 | `hw/femu/femu.c` | `femu-subsys` device, CNTLID registration, namespace sizing, packing and per-namespace mode setup (`nvme_init_namespaces()`), `nvme_ns_create()`, extent search, shared storage (`nvme_subsys_take_storage()`), capacity reporting |
 | `hw/femu/nvme.h` | `NvmeSubsystem`, `NvmeNamespace`, `nvme_ns()` and attachment helpers |
 | `hw/femu/nvme-admin.c` | Namespace Management and Attachment, Identify lists, Format NVM |
-| `hw/femu/nvme-io.c` | per-namespace dispatch, backend offsets, metadata transfer |
+| `hw/femu/io-commands.c` | per-namespace dispatch, backend offsets, metadata transfer |
 | `hw/femu/nvme-pi.c`, `hw/femu/nvme-pi.h` | protection information generation and checks |
 
 ## Related pages

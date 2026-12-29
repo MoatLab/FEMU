@@ -74,7 +74,7 @@ goes straight to the memory backend.
 | Layer | Main source files | Threads |
 | --- | --- | --- |
 | 1. Guest-visible interface | `hw/femu/femu.c`, `hw/femu/femu-props.c`, `hw/femu/femu-sriov.c`, `hw/femu/femu-migrate.c`, `hw/femu/intr.c`, `hw/femu/cxlssd/qemu-adapter.c`, `hw/femu/cxlssd/dcd.c` | vCPU threads, QEMU main loop |
-| 2. Frontend | `hw/femu/nvme-io.c`, `hw/femu/nvme-admin.c`, `hw/femu/dma.c`, `hw/femu/lib/`, `hw/femu/cxlssd/cxlssd.c`, `hw/femu/cxlssd/cache.c` | `femu-poller`, vCPU threads |
+| 2. Frontend | `hw/femu/nvme-io.c`, `hw/femu/io-commands.c`, `hw/femu/femu-controller.c`, `hw/femu/femu-dataplane.c`, `hw/femu/nvme-admin.c`, `hw/femu/dma.c`, `hw/femu/lib/`, `hw/femu/cxlssd/cxlssd.c`, `hw/femu/cxlssd/cache.c` | `femu-poller`, vCPU threads |
 | 3. Mode backends | `hw/femu/nossd/`, `hw/femu/bbssd/bb.c`, `hw/femu/zns/zns.c`, `hw/femu/ocssd/`, `hw/femu/kvssd/`, `hw/femu/csd/` | `femu-poller` |
 | 4. FTL | `hw/femu/bbssd/` (`ftl-engine.c`, `ftl-map-coarse.c`), `hw/femu/zns/` (`zftl.c`, `zftl-engine.c`), `hw/femu/kvssd/kvssd-ftl.c`, `hw/femu/femu-causal.c` | `FEMU-FTL-Thread`, `femu-ftl-wN`, `femu-read`, `femu-poller` (KV), `femu-cxl-ftl` |
 | 5. NAND media timing | `hw/femu/nand/`, `hw/femu/ocssd/oc-timing.c` | the caller's thread |

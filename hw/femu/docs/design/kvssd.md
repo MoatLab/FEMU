@@ -30,7 +30,7 @@ namespace through NVMe passthrough on the generic character device
                          |
           +--------------v---------------+
           | poller thread                |
-          |   nvme_io_cmd()              |   nvme-io.c
+          |   nvme_io_cmd()              |   io-commands.c
           |     default: ns io_cmd hook  |
           +--------------+---------------+
                          |

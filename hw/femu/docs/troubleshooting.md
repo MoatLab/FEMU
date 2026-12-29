@@ -350,14 +350,14 @@ Related issues: #69, #77, #101.
 
 All FEMU code is under `hw/femu/`.
 [Architecture](concepts/architecture.md) maps each layer to its files:
-`femu.c` creates the device, `nvme-admin.c` and `nvme-io.c` handle NVMe
+`femu.c` creates the device, `nvme-admin.c` and `io-commands.c` handle NVMe
 commands, and each mode has its own directory (`bbssd/`, `zns/`, `ocssd/`,
 `nossd/`, `kvssd/`, `csd/`, `cxlssd/`).
 
 **To add a command:**
 
 - An I/O command for every mode: add a `case` to `nvme_io_cmd()` in
-  `nvme-io.c`. Opcodes it does not handle go to the namespace's mode, for
+  `io-commands.c`. Opcodes it does not handle go to the namespace's mode, for
   example `bb_io_cmd()` in `bbssd/bb.c`.
 - An admin command: add it to `nvme_admin_cmd()` in `nvme-admin.c`, or to
   the mode's `admin_cmd` hook, as `bb_admin_cmd()` does for the vendor

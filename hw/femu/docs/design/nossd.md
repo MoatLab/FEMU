@@ -196,7 +196,7 @@ Refusal messages are listed in the
   `nop_io_cmd()` and run with `hiops_inline=off`; the completion step
   then holds the request until it is due.
 - **Another I/O command.** Add a case to `nop_io_cmd()` for a NoSSD-only
-  command, or to `nvme_io_cmd()` in `hw/femu/nvme-io.c` when every block mode
+  command, or to `nvme_io_cmd()` in `hw/femu/io-commands.c` when every block mode
   should get it.
 - **Starting point for a new mode.** `hw/femu/nossd/nop.c` is the smallest
   complete mode. Copy it, declare its table in `hw/femu/femu-ext-ops.h`, and
@@ -211,7 +211,8 @@ Refusal messages are listed in the
 | File | Contents |
 | --- | --- |
 | [`hw/femu/nossd/nop.c`](../../nossd/nop.c) | the mode: handler table, Read and Write dispatch, model string |
-| [`hw/femu/nvme-io.c`](../../nvme-io.c) | `nvme_process_sq_io()`, `nvme_io_cmd()`, `nvme_rw()`, `nvme_process_cq_cpl()`, `nvme_poller()` |
+| [`hw/femu/io-commands.c`](../../io-commands.c) | `nvme_io_cmd()`, `nvme_rw()` |
+| [`hw/femu/nvme-io.c`](../../nvme-io.c) | `nvme_process_sq_io()`, `nvme_process_cq_cpl()`, `nvme_poller()` |
 | [`hw/femu/backend/dram.c`](../../backend/dram.c) | the memory backend and `backend_rw()` |
 | [`hw/femu/femu.c`](../../femu.c) | mode registration, FTL thread decision |
 

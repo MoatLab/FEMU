@@ -60,7 +60,7 @@ write path updates both.
 
 ## Configuration
 
-`nvme_subsys_setup_fdp()` in `femu.c` builds one endurance group (ID 1)
+`nvme_subsys_setup_fdp()` in `femu-subsys.c` builds one endurance group (ID 1)
 with a single FDP configuration when the subsystem is realized:
 
 | Item | Value | Property |
@@ -980,9 +980,9 @@ last:
 
 | File | What is there |
 | --- | --- |
-| `hw/femu/femu.c` | `femu-subsys` properties, `nvme_subsys_setup_fdp()`, `nvme_ns_init_fdp()`, `nvme_ns_refresh_fdp()`, `namespace_phls`, single-controller and multi-namespace checks, CTRATT |
+| `hw/femu/femu-subsys.c`, `hw/femu/femu.c` | `femu-subsys` properties, `nvme_subsys_setup_fdp()`, `nvme_ns_init_fdp()`, `nvme_ns_refresh_fdp()`, `namespace_phls`, single-controller and multi-namespace checks, CTRATT |
 | `hw/femu/nvme.h` | FDP wire structures (configuration, usage, statistics, events, RUH status), endurance group and handle state, event tables |
-| `hw/femu/nvme-io.c` | DTYPE and DSPEC parsing, PID helpers, event recording, I/O Management Send and Receive |
+| `hw/femu/io-commands.c` | DTYPE and DSPEC parsing, PID helpers, event recording, I/O Management Send and Receive |
 | `hw/femu/nvme-admin.c` | log pages 20h to 23h, Features 1Dh and 1Eh, supported logs, effects log |
 | `hw/femu/bbssd/ftl-fdp.c` | reclaim group, unit and handle setup, placed write, RU rotation, RUH Update, GC, deallocate |
 | `hw/femu/bbssd/bb.c` | FDP checks on the bbssd geometry and refused knobs, RUNS |
