@@ -2517,6 +2517,7 @@ void femu_test_eol_limits(void *obj, void *data, QGuestAllocator *alloc)
     bool ro;
     uint64_t cap, pages, reqs;
     uint64_t mapped, lost, orphans;
+    bool seen[FEMU_QSIZE - 1] = { false };
     uint16_t want, got;
     int i;
 
@@ -2576,9 +2577,15 @@ void femu_test_eol_limits(void *obj, void *data, QGuestAllocator *alloc)
         femu_submit(&c, &c.io, (NvmeCmd *)&rw);
     }
     for (i = 0; i < FEMU_QSIZE - 1; i++) {
+        uint16_t slot;
+
+        /* Independent writes can finish in a different order. */
         g_assert_cmphex(FEMU_SC(femu_complete(&c, &c.io, &got, NULL)), ==,
                         NVME_SUCCESS);
-        g_assert_cmpuint(got, ==, (uint16_t)(want + i));
+        slot = (uint16_t)(got - want);
+        g_assert_cmpuint(slot, <, ARRAY_SIZE(seen));
+        g_assert_false(seen[slot]);
+        seen[slot] = true;
     }
     if (on) {
         g_assert_true(femu_eol_state(qts, &ro, &cap, &pages, &reqs));
