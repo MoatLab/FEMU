@@ -2293,6 +2293,8 @@ void femu_register_tests_modes(void)
                  femu_test_vmstate_migrate_128mb, NULL);
     qos_add_test("vmstate-migrate-dirty-precopy", "femu",
                  femu_test_vmstate_migrate_dirty_precopy, NULL);
+    qos_add_test("vmstate-cancel-retry", "femu",
+                 femu_test_vmstate_cancel_retry, NULL);
     qos_add_test("vmstate-migrate-cq-backlog", "femu",
                  femu_test_vmstate_migrate_cq_backlog, NULL);
     qos_add_test("dsa-fallback", "femu",

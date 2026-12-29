@@ -2138,6 +2138,8 @@ void femu_test_vmstate_migrate_128mb(void *obj, void *data,
                                      QGuestAllocator *alloc);
 void femu_test_vmstate_migrate_dirty_precopy(void *obj, void *data,
                                              QGuestAllocator *alloc);
+void femu_test_vmstate_cancel_retry(void *obj, void *data,
+                                    QGuestAllocator *alloc);
 void femu_test_vmstate_migrate_cq_backlog(void *obj, void *data,
                                           QGuestAllocator *alloc);
 void femu_test_dsa_fallback(void *obj, void *data, QGuestAllocator *alloc);

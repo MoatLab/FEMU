@@ -1799,12 +1799,76 @@ void femu_test_sriov_pf_vf(void *obj, void *data, QGuestAllocator *alloc)
     qtest_pc_shutdown(qs);
 }
 
+/* The migration status of @qts and, when asked, its bitmap sync count. */
+static char *femu_mig_query(QTestState *qts, int64_t *syncs)
+{
+    QDict *rsp = qtest_qmp(qts, "{'execute':'query-migrate'}");
+    QDict *ret = qdict_get_qdict(rsp, "return");
+    char *status = g_strdup(qdict_haskey(ret, "status") ?
+                            qdict_get_str(ret, "status") : "none");
+
+    if (syncs) {
+        QDict *ram = qdict_haskey(ret, "ram") ?
+                     qdict_get_qdict(ret, "ram") : NULL;
+
+        *syncs = ram && qdict_haskey(ram, "dirty-sync-count") ?
+                 qdict_get_int(ram, "dirty-sync-count") : 0;
+    }
+    qobject_unref(rsp);
+    return status;
+}
+
+static void femu_mig_wait(QTestState *qts, const char *want, int sec)
+{
+    int64_t deadline = g_get_monotonic_time() + sec * G_USEC_PER_SEC;
+
+    for (;;) {
+        g_autofree char *st = femu_mig_query(qts, NULL);
+
+        if (!strcmp(st, want)) {
+            return;
+        }
+        if (strcmp(want, "failed")) {
+            g_assert_cmpstr(st, !=, "failed");
+        }
+        g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+        g_usleep(10 * 1000);
+    }
+}
+
+/* Cancel after VM stop, when the pollers have already been quiesced. */
+static void vmstate_cancel(QTestState *qts, const char *dir)
+{
+    g_autofree char *file = g_build_filename(dir, "cancel.mig", NULL);
+    g_autofree char *uri = g_strdup_printf("file:%s", file);
+    QDict *rsp;
+
+    qtest_qmp_assert_success(qts, "{'execute':'migrate-set-capabilities',"
+                             "'arguments':{'capabilities':[{'capability':"
+                             "'pause-before-switchover','state':true}]}}");
+    qtest_qmp_assert_success(qts, "{'execute':'migrate',"
+                             "'arguments':{'uri':%s}}", uri);
+    femu_mig_wait(qts, "pre-switchover", 30);
+    rsp = qtest_qmp(qts, "{'execute':'query-status'}");
+    g_assert_false(qdict_get_bool(qdict_get_qdict(rsp, "return"), "running"));
+    qobject_unref(rsp);
+    qtest_qmp_assert_success(qts, "{'execute':'migrate_cancel'}");
+    femu_mig_wait(qts, "cancelled", 30);
+    rsp = qtest_qmp(qts, "{'execute':'query-status'}");
+    g_assert_true(qdict_get_bool(qdict_get_qdict(rsp, "return"), "running"));
+    qobject_unref(rsp);
+    qtest_qmp_assert_success(qts, "{'execute':'migrate-set-capabilities',"
+                             "'arguments':{'capabilities':[{'capability':"
+                             "'pause-before-switchover','state':false}]}}");
+    unlink(file);
+}
+
 /*
  * Phase 7B: QEMU VMState live migration (M0-M2) of an enabled BBSSD
  * controller over a UNIX socket, preserving payload bytes, FTL mapping,
  * BAR0 state, and active I/O queues on the destination.
  */
-static void vmstate_roundtrip(bool multi, bool sparse)
+static void vmstate_roundtrip(bool multi, bool sparse, bool cancel)
 {
     g_autofree char *dir = g_dir_make_tmp("femu-vmstate-mig-XXXXXX", NULL);
     g_autofree char *sock = g_build_filename(dir, "mig.sock", NULL);
@@ -1837,6 +1901,17 @@ static void vmstate_roundtrip(bool multi, bool sparse)
     qtest_memwrite(src->qts, sbuf, pg, sizeof(pg));
     g_assert_cmphex(FEMU_SC(femu_rw(&sc, NVME_CMD_WRITE, 0, sbuf)), ==,
                     NVME_SUCCESS);
+    if (cancel) {
+        uint8_t expected[FEMU_DATA_SIZE];
+
+        vmstate_cancel(src->qts, dir);
+        memset(expected, 0xab, sizeof(expected));
+        qtest_memset(src->qts, sbuf, 0, sizeof(pg));
+        g_assert_cmphex(FEMU_SC(femu_rw(&sc, NVME_CMD_READ, 0, sbuf)), ==,
+                        NVME_SUCCESS);
+        qtest_memread(src->qts, sbuf, pg, sizeof(pg));
+        g_assert_cmpmem(pg, sizeof(pg), expected, sizeof(expected));
+    }
     memset(pg, 0xcd, sizeof(pg));
     qtest_memwrite(src->qts, sbuf, pg, sizeof(pg));
     g_assert_cmphex(FEMU_SC(femu_rw_ns(&sc, NVME_CMD_WRITE,
@@ -1942,10 +2017,16 @@ static void vmstate_roundtrip(bool multi, bool sparse)
 void femu_test_vmstate_live_migrate(void *obj, void *data,
                                     QGuestAllocator *alloc)
 {
-    vmstate_roundtrip(false, false);
-    vmstate_roundtrip(true, false);
-    vmstate_roundtrip(false, true);
-    vmstate_roundtrip(true, true);
+    vmstate_roundtrip(false, false, false);
+    vmstate_roundtrip(true, false, false);
+    vmstate_roundtrip(false, true, false);
+    vmstate_roundtrip(true, true, false);
+}
+
+void femu_test_vmstate_cancel_retry(void *obj, void *data,
+                                    QGuestAllocator *alloc)
+{
+    vmstate_roundtrip(true, true, true);
 }
 
 /*
@@ -2223,43 +2304,6 @@ void femu_test_vmstate_migrate_128mb(void *obj, void *data,
     rmdir(dir);
 }
 
-
-/* The migration status of @qts and, when asked, its bitmap sync count. */
-static char *femu_mig_query(QTestState *qts, int64_t *syncs)
-{
-    QDict *rsp = qtest_qmp(qts, "{'execute':'query-migrate'}");
-    QDict *ret = qdict_get_qdict(rsp, "return");
-    char *status = g_strdup(qdict_haskey(ret, "status") ?
-                            qdict_get_str(ret, "status") : "none");
-
-    if (syncs) {
-        QDict *ram = qdict_haskey(ret, "ram") ?
-                     qdict_get_qdict(ret, "ram") : NULL;
-
-        *syncs = ram && qdict_haskey(ram, "dirty-sync-count") ?
-                 qdict_get_int(ram, "dirty-sync-count") : 0;
-    }
-    qobject_unref(rsp);
-    return status;
-}
-
-static void femu_mig_wait(QTestState *qts, const char *want, int sec)
-{
-    int64_t deadline = g_get_monotonic_time() + sec * G_USEC_PER_SEC;
-
-    for (;;) {
-        g_autofree char *st = femu_mig_query(qts, NULL);
-
-        if (!strcmp(st, want)) {
-            return;
-        }
-        if (strcmp(want, "failed")) {
-            g_assert_cmpstr(st, !=, "failed");
-        }
-        g_assert_cmpint(g_get_monotonic_time(), <, deadline);
-        g_usleep(10 * 1000);
-    }
-}
 
 /* A page that names its generation, so a torn or stale copy shows. */
 static void femu_mig_pattern(uint8_t *pg, uint32_t gen)
