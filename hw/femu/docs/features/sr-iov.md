@@ -93,10 +93,28 @@ realization for the larger flexible pool, subject to the controller limit.
 With multiple pollers enabled, the private queue count determines the
 number of threads. Flexible queues share those threads round-robin.
 
+## Fixed namespace assignment
+
+By default every VF can access all PF namespaces. To assign one namespace
+per VF, add `namespaces=2,sriov_max_vfs=2,sriov_vf_nsids=2:1` to the PF
+configuration, specifying each property once. VF 0 sees NSID 2 and VF 1
+sees NSID 1. The PF retains both. The list must contain one distinct
+decimal ID per VF, in function order. Omitted namespaces remain PF-only.
+This option requires fixed namespaces with no subsystem or namespace
+management.
+
+Identify lists preserve PF IDs. Reads and writes to other namespaces fail
+with Invalid Namespace. Assigned VFs support queue management, Identify,
+Get Log Page, Get and Set Features, Abort, asynchronous events and doorbell
+buffers. Use the PF for Format, Sanitize and vendor management. VF reset or
+removal leaves peer queues running. Recreating a VF restores its assignment
+from the PF configuration. Include the same assignment when restarting
+QEMU with persistent storage.
+
 ## Limits
 
-- All VFs share the PF's namespaces and single FTL; there is no per-VF
-  namespace attachment or per-VF FTL instance.
+- The PF owns the backend and FTLs. Namespace assignment provides no
+  independent resource or timing guarantees.
 - `migratable=on` cannot be combined with `sriov_max_vfs > 0`.
 
 ## Related pages

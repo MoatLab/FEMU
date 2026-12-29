@@ -5,6 +5,7 @@
  * Capabilities, Identify CNS 0x15 Secondary Controller List).
  */
 #include "qemu/osdep.h"
+#include "qemu/cutils.h"
 #include "hw/pci/pcie.h"
 #include "hw/pci/pcie_sriov.h"
 #include "hw/pci/msix.h"
@@ -92,18 +93,56 @@ uint64_t femu_sriov_vf_bar_size(const FemuCtrl *pf, uint32_t *msix_tbl_off,
     return pow2ceil((uint64_t)pba_off + pba_sz);
 }
 
+static bool sriov_parse_nsids(FemuCtrl *n, uint32_t *ids, Error **errp)
+{
+    const char *p = n->sriov_vf_nsids;
+
+    if (!p) {
+        return true;
+    }
+    if (!n->sriov_max_vfs || n->ns_mgmt || n->subsys) {
+        error_setg(errp, "femu: sriov_vf_nsids requires VFs and fixed "
+                   "namespaces without a subsystem");
+        return false;
+    }
+    for (unsigned i = 0; i < n->sriov_max_vfs; i++) {
+        const char *end;
+
+        if (!g_ascii_isdigit(*p) || qemu_strtoui(p, &end, 10, &ids[i]) ||
+            !ids[i] || ids[i] > n->num_namespaces ||
+            *end != (i + 1 == n->sriov_max_vfs ? 0 : ':')) {
+            error_setg(errp, "femu: sriov_vf_nsids requires one valid "
+                       "namespace ID per VF separated by colons");
+            return false;
+        }
+        for (unsigned j = 0; j < i; j++) {
+            if (ids[j] == ids[i]) {
+                error_setg(errp, "femu: duplicate sriov_vf_nsids entry %u",
+                           ids[i]);
+                return false;
+            }
+        }
+        p = end + 1;
+    }
+    return true;
+}
+
 bool femu_sriov_init_pf_state(FemuCtrl *n, Error **errp)
 {
     uint16_t max_vfs = n->sriov_max_vfs;
     uint32_t vq_flex, vi_flex;
+    uint32_t ids[FEMU_SRIOV_MAX_VFS] = { 0 };
 
-    if (!max_vfs) {
-        return true;
-    }
     if (max_vfs > FEMU_SRIOV_MAX_VFS) {
         error_setg(errp, "femu: sriov_max_vfs must be 0 to %u",
                    FEMU_SRIOV_MAX_VFS);
         return false;
+    }
+    if (!sriov_parse_nsids(n, ids, errp)) {
+        return false;
+    }
+    if (!max_vfs) {
+        return true;
     }
     if (!pci_is_express(&n->parent_obj)) {
         error_setg(errp, "femu: sriov_max_vfs requires a PCIe bus/root port");
@@ -157,6 +196,7 @@ bool femu_sriov_init_pf_state(FemuCtrl *n, Error **errp)
                           n->nr_io_queues + MAX(vq_flex, vi_flex));
     n->sriov_sec = g_new0(FemuSriovSecState, max_vfs);
     for (uint16_t i = 0; i < max_vfs; i++) {
+        n->sriov_sec[i].nsid = ids[i];
         n->sriov_sec[i].scid = i + 1;
         n->sriov_sec[i].vfn = i + 1;
         n->sriov_sec[i].online = false;
@@ -253,6 +293,10 @@ void femu_sriov_inherit_vf(FemuCtrl *vf, FemuCtrl *pf)
     vf->adaptive_batch = pf->adaptive_batch;
     vf->io_numa_node = pf->io_numa_node;
     if (pf->sriov_sec && vfn < pf->sriov_max_vfs) {
+        vf->sriov_vf_nsid = pf->sriov_sec[vfn].nsid;
+        if (vf->sriov_vf_nsid) {
+            vf->oacs = 0;
+        }
         pf->sriov_sec[vfn].vf = vf;
     }
 }

@@ -182,7 +182,7 @@ bool nvme_can_sanitize(FemuCtrl *n)
      * takes choice b) of KPIO SSC 5.9: Sanitize fails while the SP is
      * owned (femu_opal_owned()).
      */
-    if (n->cxl_dev) {
+    if (n->cxl_dev || n->sriov_vf_nsid) {
         return false;
     }
     for (int i = 0; i < n->namespace_limit; i++) {

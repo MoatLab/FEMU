@@ -692,6 +692,9 @@ static const FemuPropDesc femu_ctrl_descs[] = {
     { "sriov_vi_flexible",
       "SR-IOV flexible MSI-X interrupt vector pool available for Secondary "
       "Controller assignment; 0 (default) auto-sizes to sriov_max_vfs * 2" },
+    { "sriov_vf_nsids",
+      "Colon-separated distinct PF namespace IDs, one per VF in order. "
+      "Requires fixed namespaces without a subsystem. Omit to share all" },
     { "sriov_vf_bw_mbps",
       "SR-IOV optional per-VF bandwidth cap in MB/s; 0 (default) is "
       "unlimited" },

@@ -1931,6 +1931,11 @@
     "kind": "static",
     "type": "uint32"
    },
+   "sriov_vf_nsids": {
+    "default": null,
+    "kind": "static",
+    "type": "str"
+   },
    "sriov_vi_flexible": {
     "default": 0,
     "kind": "static",

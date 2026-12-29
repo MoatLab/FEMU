@@ -1227,6 +1227,7 @@ own description allows. A message keeps its format directives (`%s`,
 - femu: pd_open_read_limit and pd_open_close_sec need bbssd or CSD namespaces; namespace %u is KV
 - femu: prog_mode is supported on bbssd and CSD namespaces only
 - femu: secondary controller on shared namespaces cannot attach its own memdev
+- femu: sriov_vf_nsids requires VFs and fixed namespaces without a subsystem
 - femu: the pd_* program disturb properties need bbssd, CSD or KV namespaces; namespace %u is not one
 - femu: the pd_* properties are not supported with ns_mgmt or shared namespaces
 - femu: throttle works with bbssd or CSD namespaces only
@@ -2093,6 +2094,12 @@ own description allows. A message keeps its format directives (`%s`,
 - femu: sriov_max_vfs requires a PCIe bus/root port
 - femu: sriov_max_vfs requires bbssd or nossd mode with single-worker FTL (no namespace_modes, ftl_workers > 1, ftl_shards > 1, or cxl_ssd)
 - femu: sriov_max_vfs requires queues >= 2
+
+## `sriov_vf_nsids`
+
+- femu: duplicate sriov_vf_nsids entry %u
+- femu: sriov_vf_nsids requires VFs and fixed namespaces without a subsystem
+- femu: sriov_vf_nsids requires one valid namespace ID per VF separated by colons
 
 ## `sriov_vi_flexible`
 

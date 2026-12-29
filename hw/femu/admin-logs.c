@@ -312,7 +312,7 @@ static void nvme_collect_media_stats(FemuCtrl *n, FemuMediaStats *st,
         FemuWearHealth wh;
         uint8_t used;
 
-        if (!ns->allocated) {
+        if (!nvme_ns_allocated(n, i + 1)) {
             continue;
         }
         if (view != FEMU_MEDIA_DETAIL) {
@@ -525,7 +525,7 @@ static void nvme_stats_block_reads(FemuCtrl *n, FemuStatsLog *ctrl,
         NvmeNamespace *ns = &n->namespaces[i];
         uint64_t reads;
 
-        if (!ns->allocated || !ns->ssd || ns->ssd_shared ||
+        if (!nvme_ns_allocated(n, i + 1) || !ns->ssd || ns->ssd_shared ||
             !(NS_BBSSD(ns) || NS_CSD(ns) || NS_KVSSD(ns))) {
             continue;
         }
@@ -562,7 +562,7 @@ static uint32_t nvme_tel_capture(FemuCtrl *n, FemuStatsLog *ctrl,
         nn = MIN(le32_to_cpu(n->id_ctrl.nn), n->namespace_limit);
         slots = g_new0(FemuStatsLog, nn);
         for (uint32_t i = 0; i < nn; i++) {
-            if (n->namespaces[i].allocated) {
+            if (nvme_ns_allocated(n, i + 1)) {
                 nvme_femu_stats_fill_ns(n, &slots[i], i);
             }
         }
@@ -682,7 +682,7 @@ uint16_t nvme_ocp_smart_log(FemuCtrl *n, NvmeCmd *cmd, uint32_t buf_len,
         uint64_t r, pads, cl, rr;
         FemuOcpBlocks ob;
 
-        if (!ns->allocated) {
+        if (!nvme_ns_allocated(n, i + 1)) {
             continue;
         }
         nuse += nvme_ns_nuse(n, ns);

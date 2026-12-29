@@ -14,6 +14,7 @@
 #define FEMU_SRIOV_CAP_OFFSET   0x220
 
 typedef struct FemuSriovSecState {
+    uint32_t nsid;
     uint16_t scid;
     uint16_t vfn;
     uint16_t nvq;

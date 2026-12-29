@@ -715,7 +715,7 @@ uint16_t nvme_set_feature(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe)
 
         if (nsid == NVME_NSID_BROADCAST) {
             for (uint32_t i = 0; i < n->namespace_limit; i++) {
-                if (n->namespaces[i].allocated &&
+                if (nvme_ns_allocated(n, i + 1) &&
                     (!nvme_ns_shared(n) ||
                      nvme_ns_attached(n, &n->namespaces[i]))) {
                     n->namespaces[i].err_rec = dw11;

@@ -22,7 +22,7 @@ Devices:
 
 ## `femu`: NVMe controller
 
-`-device femu` has 474 properties of its own and 6 QOM properties listed in [runtime-properties.md](runtime-properties.md).
+`-device femu` has 475 properties of its own and 6 QOM properties listed in [runtime-properties.md](runtime-properties.md).
 
 ### Mode, capacity and namespaces
 
@@ -103,6 +103,7 @@ Devices:
 | `sriov_max_vfs` | `uint16` | `0` | PCIe SR-IOV maximum Virtual Functions exposed by this PF (0 to 64); 0 (default) disables SR-IOV. Requires a PCIe root port |
 | `sriov_vq_flexible` | `uint16` | `0` | SR-IOV flexible I/O queue pool available for Secondary Controller assignment; 0 (default) auto-sizes to sriov_max_vfs * 4 |
 | `sriov_vi_flexible` | `uint16` | `0` | SR-IOV flexible MSI-X interrupt vector pool available for Secondary Controller assignment; 0 (default) auto-sizes to sriov_max_vfs * 2 |
+| `sriov_vf_nsids` | `str` | unset | Colon-separated distinct PF namespace IDs, one per VF in order. Requires fixed namespaces without a subsystem. Omit to share all |
 | `sriov_vf_bw_mbps` | `uint32` | `0` | SR-IOV optional per-VF bandwidth cap in MB/s; 0 (default) is unlimited |
 | `migratable` | `bool` | `off` | Allow QEMU VMState live migration and savevm/loadvm of this FEMU controller (transfers BAR0, queues, backing store, and BBSSD FTL state with config-digest verification); off (default) installs a migration blocker |
 | `mig_file_staging` | `bool` | `off` | Stage incoming FTL metadata in a temporary file on Linux. Enable on both peers for VMState payloads larger than 64 MiB. Requires migratable=on |

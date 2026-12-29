@@ -106,7 +106,8 @@ DEVICES = [
                 "props": [
                     "vid", "did", "pci_pm", "sriov_max_vfs",
                     "sriov_vq_flexible", "sriov_vi_flexible",
-                    "sriov_vf_bw_mbps", "migratable", "mig_file_staging",
+                    "sriov_vf_nsids", "sriov_vf_bw_mbps",
+                    "migratable", "mig_file_staging",
                     "nvme_live_mig",
                     "acl", "cqr", "vwc",
                     "temperature", "mpsmin",

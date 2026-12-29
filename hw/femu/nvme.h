@@ -646,6 +646,7 @@ void nvme_ocp_val_reset(FemuCtrl *n);
  * and Effects or LID Supported and Effects entry for one identifier, zero
  * when it is not handled.
  */
+bool nvme_vf_admin_allowed(uint8_t opc);
 uint32_t nvme_admin_effects(FemuCtrl *n, uint8_t opc);
 uint32_t nvme_io_effects(FemuCtrl *n, uint8_t csi, uint8_t opc);
 uint32_t nvme_ns_io_effects(FemuCtrl *n, NvmeNamespace *ns, uint8_t opc);
@@ -664,6 +665,9 @@ static inline bool nvme_nsid_valid(FemuCtrl *n, uint32_t nsid)
 
 static inline NvmeNamespace *nvme_ns_allocated(FemuCtrl *n, uint32_t nsid)
 {
+    if (unlikely(n->sriov_vf_nsid && n->sriov_vf_nsid != nsid)) {
+        return NULL;
+    }
     if (!n->namespaces || !nsid || nsid > n->namespace_limit ||
         !n->namespaces[nsid - 1].allocated) {
         return NULL;

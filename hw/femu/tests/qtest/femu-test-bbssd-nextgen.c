@@ -1513,6 +1513,110 @@ static void sriov_primary_caps(FemuCtrlState *c, QTestState *qts,
     g_assert_cmphex(queues, ==, (7 + vq) * 0x10001u);
 }
 
+static void sriov_enable_vf(FemuCtrlState *pf, FemuCtrlState *vc,
+                            QPCIDevice *vf, unsigned index)
+{
+    vc->pdev = vf;
+    vc->alloc = pf->alloc;
+    vc->bar.addr = 0xe0100000 + index * 32768;
+    vc->lba_size = pf->lba_size;
+    femu_queue_init(vc, &vc->admin, 0);
+    qpci_io_writel(vf, vc->bar, 0x24,
+                   ((FEMU_QSIZE - 1) << 16) | (FEMU_QSIZE - 1));
+    qpci_io_writeq(vf, vc->bar, 0x28, vc->admin.sq_addr);
+    qpci_io_writeq(vf, vc->bar, 0x30, vc->admin.cq_addr);
+    qpci_io_writel(vf, vc->bar, 0x14, (6u << 16) | (4u << 20) | 1u);
+    g_assert_cmpuint(qpci_io_readl(vf, vc->bar, 0x1c) & NVME_CSTS_READY,
+                     !=, 0);
+}
+
+void femu_test_sriov_namespaces(void *obj, void *data, QGuestAllocator *alloc)
+{
+    QOSState *qs = qtest_pc_boot(
+        "-machine q35 "
+        "-device femu,id=pf0,addr=04.0,femu_mode=1,devsz_mb=4,secsz=512,"
+        "secs_per_pg=8,pgs_per_blk=16,blks_per_pl=40,pls_per_lun=1,"
+        "luns_per_ch=2,nchs=2,sriov_max_vfs=2,sriov_vq_flexible=8,"
+        "sriov_vi_flexible=4,namespaces=2,sriov_vf_nsids=2:1");
+    QPCIDevice *pdev = qpci_device_find(qs->pcibus, QPCI_DEVFN(4, 0));
+    FemuCtrlState pf = { 0 }, vc[2] = { 0 };
+    QPCIDevice vf[2] = { 0 };
+    uint64_t buf = guest_alloc(&qs->alloc, 4096);
+    uint64_t cap = 0xb0000000ULL + (4ULL << 15) + 0x108;
+    uint8_t page[4096];
+
+    qtest_outl(qs->qts, 0xcf8, 0x80000060);
+    qtest_outl(qs->qts, 0xcfc, 0xb0000001);
+    femu_enable(&pf, pdev, &qs->alloc);
+    femu_create_io_queues(&pf);
+    for (unsigned i = 1; i <= 2; i++) {
+        sriov_request(&pf, (i << 16) | 8, 3, 0);
+        sriov_request(&pf, (i << 16) | 0x108, 2, 0);
+        sriov_request(&pf, (i << 16) | 9, 0, 0);
+    }
+    qtest_writel(qs->qts, cap + 0x24, 0xe0100000);
+    qtest_writel(qs->qts, cap + 0x28, 0);
+    qtest_writew(qs->qts, cap + 0x10, 2);
+    qtest_writew(qs->qts, cap + 0x08, 9);
+    for (unsigned i = 0; i < 2; i++) {
+        FemuCtrlState *v = &vc[i];
+        NvmeCmd cmd = { .opcode = NVME_ADM_CMD_IDENTIFY };
+        unsigned own = 2 - i, other = i + 1;
+
+        vf[i].bus = qs->pcibus;
+        vf[i].devfn = QPCI_DEVFN(4, i + 1);
+        qpci_config_writew(&vf[i], PCI_COMMAND,
+                           PCI_COMMAND_MASTER | PCI_COMMAND_MEMORY);
+        sriov_enable_vf(&pf, v, &vf[i], i);
+        femu_create_io_queues(v);
+        cmd.dptr.prp1 = cpu_to_le64(buf);
+        /* Active and allocated lists retain the original PF namespace ID. */
+        for (unsigned cns = 2; cns <= 0x10; cns += 14) {
+            cmd.cdw10 = cpu_to_le32(cns);
+            femu_submit(v, &v->admin, &cmd);
+            g_assert_cmphex(femu_complete(v, &v->admin, NULL, NULL), ==, 0);
+            qtest_memread(qs->qts, buf, page, sizeof(page));
+            g_assert_cmpuint(ldq_le_p(page), ==, own);
+        }
+        cmd.cdw10 = 0;
+        cmd.nsid = cpu_to_le32(other);
+        femu_submit(v, &v->admin, &cmd);
+        g_assert_cmphex(femu_complete(v, &v->admin, NULL, NULL), ==, 0);
+        qtest_memread(qs->qts, buf, page, sizeof(page));
+        g_assert_cmpuint(ldq_le_p(page), ==, 0);
+        cmd.opcode = NVME_ADM_CMD_FORMAT_NVM;
+        cmd.nsid = cpu_to_le32(NVME_NSID_BROADCAST);
+        femu_submit(v, &v->admin, &cmd);
+        g_assert_cmphex(FEMU_SC(femu_complete(v, &v->admin, NULL, NULL)),
+                        ==, NVME_INVALID_OPCODE);
+        memset(page, 0x51 + i, sizeof(page));
+        qtest_memwrite(qs->qts, buf, page, sizeof(page));
+        g_assert_cmphex(FEMU_SC(femu_rw_ns(v, NVME_CMD_WRITE, own, 0, buf)),
+                        ==, NVME_SUCCESS);
+        g_assert_cmphex(FEMU_SC(femu_rw_ns(v, NVME_CMD_WRITE, other, 0, buf)),
+                        ==, NVME_INVALID_NSID);
+        g_assert_cmphex(FEMU_SC(femu_rw_ns(v, NVME_CMD_READ, other, 0, buf)),
+                        ==, NVME_INVALID_NSID);
+    }
+    for (unsigned i = 0; i < 2; i++) {
+        sriov_request(&pf, ((i + 1) << 16) | 7, 0, 0);
+        femu_queue_free(&vc[i], &vc[i].io);
+        femu_queue_free(&vc[i], &vc[i].admin);
+    }
+    qtest_writew(qs->qts, cap + 0x08, 0);
+    for (unsigned i = 0; i < 2; i++) {
+        qtest_memset(qs->qts, buf, 0, sizeof(page));
+        g_assert_cmphex(femu_rw_ns(&pf, NVME_CMD_READ, 2 - i, 0, buf), ==, 0);
+        qtest_memread(qs->qts, buf, page, sizeof(page));
+        g_assert_cmpuint(page[0], ==, 0x51 + i);
+    }
+    femu_queue_free(&pf, &pf.io);
+    femu_disable(&pf);
+    guest_free(&qs->alloc, buf);
+    g_free(pdev);
+    qtest_pc_shutdown(qs);
+}
+
 void femu_test_sriov_pf_vf(void *obj, void *data, QGuestAllocator *alloc)
 {
     QOSState *qs = qtest_pc_boot(
@@ -1689,18 +1793,7 @@ void femu_test_sriov_pf_vf(void *obj, void *data, QGuestAllocator *alloc)
         guest_free(&qs->alloc, vf_acq);
 
         /* Online VF 0: bring up Admin + I/O queues on its real BAR0. */
-        vc.pdev = vf0;
-        vc.alloc = &qs->alloc;
-        vc.bar.addr = 0xe0100000;
-        vc.lba_size = c.lba_size;
-        femu_queue_init(&vc, &vc.admin, 0);
-        qpci_io_writel(vf0, vc.bar, 0x24,
-                       ((FEMU_QSIZE - 1) << 16) | (FEMU_QSIZE - 1));
-        qpci_io_writeq(vf0, vc.bar, 0x28, vc.admin.sq_addr);
-        qpci_io_writeq(vf0, vc.bar, 0x30, vc.admin.cq_addr);
-        qpci_io_writel(vf0, vc.bar, 0x14, (6u << 16) | (4u << 20) | 1u);
-        g_assert_cmpuint(qpci_io_readl(vf0, vc.bar, 0x1c) & NVME_CSTS_READY,
-                         !=, 0);
+        sriov_enable_vf(&c, &vc, vf0, 0);
 
         /* VF 0 Identify Controller reports cntlid == 1. */
         memset(&cmd, 0, sizeof(cmd));
@@ -2090,6 +2183,17 @@ void femu_test_milestone_a_safety(void *obj, void *data,
             "device_add femu,id=ma-m4,addr=6,%s,meta=8,mc=3,migratable=on",
             sgeo);
 
+        static const char *const invalid[] = {
+            "1", "1:1", "1:0", "1:3", "1:2:3", "1:2x", "1:2,ns_mgmt=on",
+        };
+
+        for (size_t i = 0; i < ARRAY_SIZE(invalid); i++) {
+            g_autofree char *err = qtest_hmp(
+                qts, "device_add femu,id=bad-vf,addr=6,%s,namespaces=2,"
+                "sriov_max_vfs=2,sriov_vf_nsids=%s", sgeo, invalid[i]);
+
+            g_assert_nonnull(strstr(err, "sriov_vf_nsids"));
+        }
         g_assert_nonnull(strstr(e1, "bbssd mode"));
         g_assert_nonnull(strstr(e2, "volatile write cache"));
         g_assert_nonnull(strstr(e3, "ftl_workers > 1"));

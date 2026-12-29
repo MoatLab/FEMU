@@ -170,8 +170,32 @@ static uint32_t nvme_mode_admin_effects(FemuCtrl *n, uint8_t opc)
     }
 }
 
+/* Restricted VFs cannot run media-wide or vendor management commands. */
+bool nvme_vf_admin_allowed(uint8_t opc)
+{
+    switch (opc) {
+    case NVME_ADM_CMD_DELETE_SQ:
+    case NVME_ADM_CMD_CREATE_SQ:
+    case NVME_ADM_CMD_DELETE_CQ:
+    case NVME_ADM_CMD_CREATE_CQ:
+    case NVME_ADM_CMD_IDENTIFY:
+    case NVME_ADM_CMD_SET_FEATURES:
+    case NVME_ADM_CMD_GET_FEATURES:
+    case NVME_ADM_CMD_GET_LOG_PAGE:
+    case NVME_ADM_CMD_ABORT:
+    case NVME_ADM_CMD_SET_DB_MEMORY:
+    case NVME_ADM_CMD_ASYNC_EV_REQ:
+        return true;
+    default:
+        return false;
+    }
+}
+
 uint32_t nvme_admin_effects(FemuCtrl *n, uint8_t opc)
 {
+    if (n->sriov_vf_nsid && !nvme_vf_admin_allowed(opc)) {
+        return 0;
+    }
     switch (opc) {
     case NVME_ADM_CMD_FORMAT_NVM:
         return n->oacs & NVME_OACS_FORMAT ?

@@ -3475,6 +3475,9 @@ static uint16_t nvme_admin_cmd(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe)
     if (unlikely(n->fuzz_control_buf)) {
         nvme_fuzz_control(n, cmd);
     }
+    if (n->sriov_vf_nsid && !nvme_vf_admin_allowed(cmd->opcode)) {
+        return NVME_INVALID_OPCODE | NVME_DNR;
+    }
     /* admin data is always moved by PRP over PCIe */
     if (cmd->psdt != NVME_PSDT_PRP) {
         return NVME_INVALID_FIELD | NVME_DNR;
