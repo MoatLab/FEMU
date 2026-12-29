@@ -194,8 +194,16 @@ the variable on the launcher's `sudo` line:
 sudo FEMU_MBE_INTERLEAVE=1 ./qemu-system-x86_64 \
 ```
 
-FEMU prints `backend: N MB bound via FEMU_MBE_INTERLEAVE=1` when the binding
-worked. One layout that keeps the guest and the emulator from competing for
+FEMU prints `backend: N MB bound via FEMU_MBE_INTERLEAVE=1` when Linux
+accepts the policy. Confirm actual placement in `/proc/<pid>/numa_maps`
+after the backend has been populated. For example, a 1 GiB backend on
+2 MiB huge pages with `on` should show `N0=256 N1=256` if both pools have
+enough free pages. A kernel without `MADV_POPULATE_WRITE` may populate
+those pages before the policy takes effect. To test placement without a
+guest, run `python3 hw/femu/tests/check-hugetlb-numa.py --help` for host
+requirements and usage.
+
+One layout that keeps the guest and the emulator from competing for
 memory bandwidth puts the vCPUs and guest RAM on one node, and the pollers,
 the FTL thread and the device memory on the other.
 

@@ -142,6 +142,41 @@ static void mbe_numa_bind(void *addr, int64_t len)
 #endif
 }
 
+#ifdef MAP_HUGETLB
+static void *mbe_map_hugetlb(size_t len)
+{
+    int flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB;
+    void *hp;
+
+#if defined(CONFIG_LINUX) && defined(SYS_mbind) && defined(MADV_POPULATE_WRITE)
+    const char *il = getenv("FEMU_MBE_INTERLEAVE");
+
+    /*
+     * MAP_POPULATE faults pages before mbind. MPOL_MF_MOVE can leave
+     * them all on one allowed node for interleaving. Set the policy
+     * first and prefault explicitly to keep faults out of guest I/O.
+     */
+    if (il && (!strcmp(il, "on") || !strcmp(il, "0") || !strcmp(il, "1"))) {
+        hp = mmap(NULL, len, PROT_READ | PROT_WRITE, flags, -1, 0);
+        if (hp == MAP_FAILED) {
+            return MAP_FAILED;
+        }
+        mbe_numa_bind(hp, len);
+        if (!madvise(hp, len, MADV_POPULATE_WRITE)) {
+            return hp;
+        }
+        /* Older kernels may lack MADV_POPULATE_WRITE. */
+        munmap(hp, len);
+    }
+#endif
+    hp = mmap(NULL, len, PROT_READ | PROT_WRITE, flags | MAP_POPULATE, -1, 0);
+    if (hp != MAP_FAILED) {
+        mbe_numa_bind(hp, len);
+    }
+    return hp;
+}
+#endif
+
 static bool backend_init_populated(SsdDramBackend *b, bool prefilled)
 {
     uint64_t l1_bits;
@@ -212,9 +247,8 @@ int init_dram_backend(SsdDramBackend **mbe, int64_t nbytes, int node,
 #ifdef MAP_HUGETLB
         if (nbytes >= (2 * MiB)) {
             int64_t hlen = QEMU_ALIGN_UP(nbytes, 2 * MiB);
-            void *hp = mmap(NULL, hlen, PROT_READ | PROT_WRITE,
-                            MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB |
-                            MAP_POPULATE, -1, 0);
+            void *hp = mbe_map_hugetlb(hlen);
+
             if (hp != MAP_FAILED) {
                 b->logical_space = hp;
                 b->map_len = hlen;
@@ -254,8 +288,8 @@ int init_dram_backend(SsdDramBackend **mbe, int64_t nbytes, int node,
     *mbe = b;
 
     /* bind to the requested NUMA node before mlock faults the pages in */
-    if (!b->mapped || b->is_hugetlb) {
-        mbe_numa_bind(b->logical_space, b->is_hugetlb ? b->map_len : nbytes);
+    if (!b->mapped) {
+        mbe_numa_bind(b->logical_space, nbytes);
     }
 
     /*
