@@ -2,6 +2,8 @@
 #ifndef FEMU_INTERNAL_H
 #define FEMU_INTERNAL_H
 
+#include "nand/nand-media.h"
+#include "femu-opal.h"
 
 /*
  * Namespace devices may be rebuilt on Format. The controller owns the
@@ -33,6 +35,10 @@ bool nvme_check_phls(FemuCtrl *n, Error **errp);
 bool nvme_ns_init_fdp(NvmeNamespace *ns, Error **errp);
 int nvme_init_subsys(FemuCtrl *n, Error **errp);
 void nvme_reset_features(FemuCtrl *n);
+void nvme_write_bar(FemuCtrl *n, hwaddr offset, uint64_t data, unsigned size);
+void femu_ctrl_timers_init(FemuCtrl *n);
+void femu_ctrl_timers_free(FemuCtrl *n);
+void femu_ctrl_exit_modes(FemuCtrl *n);
 void femu_shut_clear(FemuCtrl *n);
 bool nvme_check_constraints(FemuCtrl *n, Error **errp);
 void nvme_ns_init_identify(FemuCtrl *n, NvmeIdNs *id_ns);
