@@ -4,6 +4,22 @@ By default, a `femu` NVMe controller installs a QEMU migration blocker.
 Setting `migratable=on` removes that blocker and enables QEMU VMState live
 migration (`migrate`, `savevm`/`loadvm`) for BlackBox SSD controllers.
 
+## Guest-admin state transfer
+
+The separate `nvme_live_mig=on` interface exposes CDQ (45h), Migration
+Send (41h) and Migration Receive (42h). Get State with NUMD zero returns
+the fixed controller summary. A larger buffer can also carry a v2 FTL
+stream. Check the completion byte count and bit 1 of the summary flags.
+A summary alone contains no FTL state. The entire transfer must fit in
+64 MiB and a whole number of dwords. The controller plans each section
+while paused and emits directly into one DMA buffer.
+
+Set State requires the exact returned length. A stream contains an optional
+source clock followed by one section per independent namespace or shard,
+in order. All sections are validated before installation. An older snapshot
+that only covered the first of several namespaces cannot restore the full
+device. This path does not transfer user payloads or guest RAM.
+
 ## How it works
 
 1. **Dirty-tracked backing store.** When `migratable=on`, the controller's

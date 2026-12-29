@@ -2,6 +2,7 @@
 #include "qemu/osdep.h"
 #include "femu-test-bbssd.h"
 #include "hw/femu/femu-nvme-mig.h"
+#include "hw/femu/femu-stream.h"
 
 #define FEMU_FABRIC_GEO \
     "femu_mode=1,devsz_mb=2,secsz=512,secs_per_pg=8,pgs_per_blk=16," \
@@ -4266,7 +4267,7 @@ void femu_test_nvme_tp4159_cdq_migration(void *obj, void *data,
         "-M q35 -device femu,id=mig0,addr=4,femu_mode=1,devsz_mb=4,"
         "secsz=512,secs_per_pg=8,pgs_per_blk=16,blks_per_pl=40,"
         "pls_per_lun=1,luns_per_ch=2,nchs=2,pg_rd_lat=500,pg_wr_lat=1000,"
-        "blk_er_lat=2000,nvme_live_mig=on");
+        "blk_er_lat=2000,nvme_live_mig=on,namespaces=2");
     qts = qs->qts;
     pdev = qpci_device_find(qs->pcibus, QPCI_DEVFN(4, 0));
     g_assert_nonnull(pdev);
@@ -4358,7 +4359,7 @@ void femu_test_nvme_tp4159_cdq_migration(void *obj, void *data,
     g_assert_cmpuint(le64_to_cpu(blob.udmq_posted), ==, 4);
     g_assert_cmpuint(le32_to_cpu(blob.active_cdqs), ==, 1);
 
-    /* Get Controller Queue State (22h SEL=1). */
+    /* Get Controller Queue State (42h SEL=1). */
     memset(&cmd, 0, sizeof(cmd));
     cmd.opcode = NVME_ADM_CMD_MIG_RECV;
     cmd.dptr.prp1 = cpu_to_le64(qst_buf);
@@ -4371,7 +4372,56 @@ void femu_test_nvme_tp4159_cdq_migration(void *obj, void *data,
     g_assert_cmpuint(le16_to_cpu(mqs.suspended), ==, 1);
     g_assert_cmpuint(le64_to_cpu(mqs.udmq_posted), ==, 4);
 
-    /* Set Controller State (21h SEL=2) + Resume (21h SEL=1). */
+    /* Exercise a full stream across a PRP list, including a failed retry. */
+    {
+        const uint32_t capacity = 128 * 1024;
+        uint64_t stream = guest_alloc(&qs->alloc, capacity);
+        uint64_t list = guest_alloc(&qs->alloc, 4096);
+        uint32_t bytes;
+        uint8_t last;
+
+        for (int i = 1; i < capacity / 4096; i++) {
+            qtest_writeq(qts, list + (i - 1) * 8, stream + i * 4096);
+        }
+        memset(&cmd, 0, sizeof(cmd));
+        cmd.opcode = NVME_ADM_CMD_MIG_RECV;
+        cmd.dptr.prp1 = cpu_to_le64(stream);
+        cmd.dptr.prp2 = cpu_to_le64(list);
+        cmd.cdw10 = cpu_to_le32(NVME_MIG_RECV_GET_STATE);
+        cmd.cdw11 = cpu_to_le32(capacity / 4 - 1);
+        femu_submit(&c, &c.admin, &cmd);
+        g_assert_cmphex(FEMU_SC(femu_complete(&c, &c.admin, &cid, &res)), ==,
+                        NVME_SUCCESS);
+        bytes = res;
+        g_assert_cmpuint(bytes, >, 8192);
+        g_assert_cmpuint(bytes, <=, capacity);
+        g_assert_cmpuint(bytes % 4, ==, 0);
+        /* Source clock followed by both independent FTLs. */
+        g_assert_cmpuint(qtest_readl(qts, stream + sizeof(blob) +
+                                     offsetof(FemuStreamHdr, nr_chunks)),
+                         ==, 3);
+
+        cmd.opcode = NVME_ADM_CMD_MIG_SEND;
+        cmd.cdw10 = cpu_to_le32(NVME_MIG_SEND_SET_STATE);
+        cmd.cdw11 = cpu_to_le32(sizeof(blob) / 4 - 1);
+        femu_submit(&c, &c.admin, &cmd);
+        g_assert_cmphex(FEMU_SC(femu_complete(&c, &c.admin, &cid, &res)), ==,
+                        NVME_INVALID_FIELD);
+        cmd.cdw11 = cpu_to_le32(bytes / 4 - 1);
+        last = qtest_readb(qts, stream + bytes - 1);
+        qtest_writeb(qts, stream + bytes - 1, last ^ 1);
+        femu_submit(&c, &c.admin, &cmd);
+        g_assert_cmphex(FEMU_SC(femu_complete(&c, &c.admin, &cid, &res)), ==,
+                        NVME_INVALID_FIELD);
+        qtest_writeb(qts, stream + bytes - 1, last);
+        femu_submit(&c, &c.admin, &cmd);
+        g_assert_cmphex(FEMU_SC(femu_complete(&c, &c.admin, &cid, &res)), ==,
+                        NVME_SUCCESS);
+        guest_free(&qs->alloc, list);
+        guest_free(&qs->alloc, stream);
+    }
+
+    /* Set Controller State (41h SEL=2) + Resume (41h SEL=1). */
     memset(&cmd, 0, sizeof(cmd));
     cmd.opcode = NVME_ADM_CMD_MIG_SEND;
     cmd.dptr.prp1 = cpu_to_le64(state_buf);

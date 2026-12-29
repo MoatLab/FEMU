@@ -545,7 +545,7 @@ FEMU separates its reusable media and FTL engine from QEMU's PCIe transport:
   LDPC RBER (`rber_write_temp_c`, `rber_read_temp_c`) with progressive
   soft-decision RVC sensing (`ldpc_soft_steps`, `ldpc_soft_step_ns`), and
   NVMe 2.4 TP4159/TP4188 hardware live migration (`nvme_live_mig=on`, Admin
-  opcodes `0x26` CDQ/UDMQ, `0x21` Migration Send, `0x22` Migration Receive).
+  opcodes `0x45` CDQ/UDMQ, `0x41` Migration Send, `0x42` Migration Receive).
 
 ## Related pages
 

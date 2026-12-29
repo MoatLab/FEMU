@@ -1730,6 +1730,15 @@ typedef struct SsdPersistPlan {
 } SsdPersistPlan;
 
 typedef bool (*SsdPersistEmit)(void *opaque, const uint8_t *data, size_t len);
+struct FemuStreamReader;
+bool femu_mig_load_sections(FemuCtrl *n, const SsdPersistKey *key,
+                            struct FemuStreamReader *reader, bool commit,
+                            int64_t delta);
+uint32_t femu_mig_ftl_count(FemuCtrl *n);
+struct ssd *femu_mig_ftl_at(FemuCtrl *n, uint32_t i);
+bool femu_mig_emit_section(FemuCtrl *n, uint32_t index, bool framed,
+                           uint64_t digest, const SsdPersistPlan *plan,
+                           SsdPersistEmit emit, void *opaque);
 bool ssd_persist_matches(const uint8_t *buf, size_t len, bool sparse);
 bool ssd_persist_plan(struct ssd *ssd, bool sparse, SsdPersistPlan *plan);
 bool ssd_persist_emit(struct ssd *ssd, uint64_t digest,

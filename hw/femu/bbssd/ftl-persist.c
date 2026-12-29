@@ -769,6 +769,38 @@ static void ftlp_seal_oneshot_for_save(struct ssd *ssd)
     }
 }
 
+/*
+ * Traverse the same quiesced section for checkpoints and migration.
+ * Sparse streams need counts up front. A seekable buffer patches them
+ * in place, while a streaming writer checks them against its sizing pass.
+ */
+static bool ftlp_section(struct ssd *ssd, FtlpWriter *out, uint64_t digest,
+                         int schema, bool incremental,
+                         const SsdPersistPlan *plan)
+{
+    if (schema == FTLP_SCHEMA_SPARSE) {
+        SsdPersistPlan counts = { 0 };
+
+        if (plan) {
+            counts = *plan;
+        }
+        ftlp_save_sparse(ssd, digest, out, &counts);
+        if (plan && (counts.records != plan->records ||
+                     counts.blocks != plan->blocks ||
+                     counts.implicit_runs != plan->implicit_runs)) {
+            return false;
+        }
+    } else {
+        ftlp_save_hdr(ssd, out, digest, schema);
+        ftlp_save_maps(ssd, out, incremental);
+        if (out->failed) {
+            return false;
+        }
+        ftlp_save_tail(ssd, out, schema);
+    }
+    return !out->failed;
+}
+
 GByteArray *ssd_persist_save(struct ssd *ssd, uint64_t digest, int schema,
                              bool incremental)
 {
@@ -776,15 +808,7 @@ GByteArray *ssd_persist_save(struct ssd *ssd, uint64_t digest, int schema,
     FtlpWriter out = { .buf = buf };
 
     ftlp_seal_oneshot_for_save(ssd);
-    if (schema == FTLP_SCHEMA_SPARSE) {
-        SsdPersistPlan counts = { 0 };
-
-        ftlp_save_sparse(ssd, digest, &out, &counts);
-    } else {
-        ftlp_save_hdr(ssd, &out, digest, schema);
-        ftlp_save_maps(ssd, &out, incremental);
-        ftlp_save_tail(ssd, &out, schema);
-    }
+    ftlp_section(ssd, &out, digest, schema, incremental, NULL);
     ftlp_put32(&out, ftlp_crc(buf->data, buf->len));
     assert(buf->len <= (schema == FTLP_SCHEMA_SPARSE ?
                         ssd_persist_sparse_max_len(ssd) :
@@ -833,22 +857,10 @@ bool ssd_persist_emit(struct ssd *ssd, uint64_t digest,
         .buf = buf, .emit = emit, .opaque = opaque, .crc = UINT32_MAX,
     };
     uint8_t trailer[4];
+    int schema = plan->sparse ? FTLP_SCHEMA_SPARSE : FTLP_SCHEMA;
 
-    if (plan->sparse) {
-        SsdPersistPlan counts = *plan;
-
-        ftlp_save_sparse(ssd, digest, &out, &counts);
-        if (counts.records != plan->records || counts.blocks != plan->blocks ||
-            counts.implicit_runs != plan->implicit_runs) {
-            return false;
-        }
-    } else {
-        ftlp_save_hdr(ssd, &out, digest, FTLP_SCHEMA);
-        ftlp_save_maps(ssd, &out, false);
-        if (out.failed) {
-            return false;
-        }
-        ftlp_save_tail(ssd, &out, FTLP_SCHEMA);
+    if (!ftlp_section(ssd, &out, digest, schema, false, plan)) {
+        return false;
     }
     ftlp_flush(&out);
     stl_le_p(trailer, out.crc ^ UINT32_MAX);

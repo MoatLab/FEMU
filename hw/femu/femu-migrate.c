@@ -326,12 +326,12 @@ void femu_migrate_exit(FemuCtrl *n)
 }
 
 /* Shards and independent namespaces are mutually exclusive at realize. */
-static uint32_t mig_ftl_count(FemuCtrl *n)
+uint32_t femu_mig_ftl_count(FemuCtrl *n)
 {
     return MAX(n->num_namespaces, n->namespaces[0].nr_ssd_shards);
 }
 
-static struct ssd *mig_ftl_at(FemuCtrl *n, uint32_t i)
+struct ssd *femu_mig_ftl_at(FemuCtrl *n, uint32_t i)
 {
     NvmeNamespace *ns = n->namespaces;
 
@@ -349,14 +349,14 @@ static uint64_t mig_section_limit(FemuCtrl *n, struct ssd *ssd)
 
 static uint64_t mig_total_limit(FemuCtrl *n)
 {
-    uint32_t count = mig_ftl_count(n);
+    uint32_t count = femu_mig_ftl_count(n);
     uint64_t limit = count > 1 ? sizeof(FemuStreamHdr) : 0;
 
     if (!n->mig_file_staging) {
         return FEMU_STREAM_MAX_BYTES;
     }
     for (uint32_t i = 0; i < count; i++) {
-        struct ssd *ssd = mig_ftl_at(n, i);
+        struct ssd *ssd = femu_mig_ftl_at(n, i);
 
         if (!ssd) {
             return 0;
@@ -370,6 +370,32 @@ static uint64_t mig_total_limit(FemuCtrl *n)
         }
     }
     return limit;
+}
+
+bool femu_mig_emit_section(FemuCtrl *n, uint32_t index, bool framed,
+                           uint64_t digest, const SsdPersistPlan *plan,
+                           SsdPersistEmit emit, void *opaque)
+{
+    if (framed) {
+        /*
+         * Every section ends in its little-endian CRC-32C, so the outer
+         * CRC is the fixed residue of an empty message and its zero CRC.
+         */
+        const uint8_t zero[4] = { 0 };
+        FemuStreamChunkHdr ch = {
+            .type = cpu_to_le16(FEMU_CHUNK_FTL_SHARD),
+            .instance = cpu_to_le16(index),
+            .len = cpu_to_le32(plan->bytes),
+            .crc32c = cpu_to_le32(crc32c(UINT32_MAX, zero, 4)),
+        };
+
+        if (index > UINT16_MAX || plan->bytes > UINT32_MAX ||
+            !emit(opaque, (const uint8_t *)&ch, sizeof(ch))) {
+            return false;
+        }
+    }
+    return ssd_persist_emit(femu_mig_ftl_at(n, index), digest, plan,
+                            emit, opaque);
 }
 
 static bool mig_emit(void *opaque, const uint8_t *data, size_t len)
@@ -389,13 +415,13 @@ static bool mig_save_ftls(QEMUFile *f, void *opaque, size_t size,
                           Error **errp)
 {
     FemuCtrl *n = opaque;
-    uint32_t count = mig_ftl_count(n);
+    uint32_t count = femu_mig_ftl_count(n);
     g_autofree SsdPersistPlan *plans = g_new0(SsdPersistPlan, count);
     uint64_t len = count > 1 ? sizeof(FemuStreamHdr) : 0;
     uint64_t limit = mig_total_limit(n);
 
     for (uint32_t i = 0; i < count; i++) {
-        struct ssd *ssd = mig_ftl_at(n, i);
+        struct ssd *ssd = femu_mig_ftl_at(n, i);
 
         if (!ssd || !ssd_persist_plan(ssd, n->sparse_maps, &plans[i])) {
             error_setg(errp, "femu: cannot size FTL section %u", i);
@@ -423,24 +449,8 @@ static bool mig_save_ftls(QEMUFile *f, void *opaque, size_t size,
         qemu_put_buffer(f, (const uint8_t *)&hdr, sizeof(hdr));
     }
     for (uint32_t i = 0; i < count; i++) {
-        if (count > 1) {
-            /*
-             * Each section ends in its own little-endian CRC-32C.
-             * Its outer CRC is therefore the fixed CRC-32C residue,
-             * also obtained from the empty message and its zero CRC.
-             */
-            const uint8_t zero[4] = { 0 };
-            FemuStreamChunkHdr ch = {
-                .type = cpu_to_le16(FEMU_CHUNK_FTL_SHARD),
-                .instance = cpu_to_le16(i),
-                .len = cpu_to_le32(plans[i].bytes),
-                .crc32c = cpu_to_le32(crc32c(UINT32_MAX, zero, 4)),
-            };
-
-            qemu_put_buffer(f, (const uint8_t *)&ch, sizeof(ch));
-        }
-        if (!ssd_persist_emit(mig_ftl_at(n, i), n->mig_hdr.config_digest,
-                              &plans[i], mig_emit, f)) {
+        if (!femu_mig_emit_section(n, i, count > 1, n->mig_hdr.config_digest,
+                                   &plans[i], mig_emit, f)) {
             error_setg(errp, "femu: failed writing FTL section %u", i);
             return false;
         }
@@ -542,29 +552,26 @@ static const VMStateInfo mig_ftl_info = {
     .load = mig_receive_ftls,
 };
 
-/* Use identical ordering and section checks during validation and commit. */
-static bool mig_load_ftls(FemuCtrl *n, const SsdPersistKey *key, bool commit)
+/* Only single-FTL VMState v2 snapshots omit the TLV framing. */
+bool femu_mig_load_sections(FemuCtrl *n, const SsdPersistKey *key,
+                            FemuStreamReader *reader, bool commit,
+                            int64_t delta)
 {
-    uint32_t count = mig_ftl_count(n);
-    FemuStreamReader sr;
-    int64_t delta = commit ? femu_dev_now(n) - n->mig_hdr.model_now_ns : 0;
+    uint32_t count = femu_mig_ftl_count(n);
 
-    if (count > 1 &&
-        (!femu_stream_reader_init_staged(&sr, n->mig_ftl_buf, n->mig_ftl_len,
-                                         key->release, key->opaque) ||
-         sr.nr_chunks != count)) {
-        return false;
-    }
     for (uint32_t i = 0; i < count; i++) {
-        struct ssd *ssd = mig_ftl_at(n, i);
-        const uint8_t *data = n->mig_ftl_buf;
-        size_t len = n->mig_ftl_len;
+        struct ssd *ssd = femu_mig_ftl_at(n, i);
+        const uint8_t *data = NULL;
+        size_t len = 0;
         uint16_t type, instance;
         Error *err = NULL;
 
-        if (count > 1 &&
-            (!femu_stream_read_next(&sr, &type, &instance, &data, &len) ||
-             type != FEMU_CHUNK_FTL_SHARD || instance != i)) {
+        if (!reader) {
+            data = n->mig_ftl_buf;
+            len = n->mig_ftl_len;
+        } else if (!femu_stream_read_next(reader, &type, &instance,
+                                           &data, &len) ||
+                   type != FEMU_CHUNK_FTL_SHARD || instance != i) {
             return false;
         }
         if (!ssd || len > mig_section_limit(n, ssd) ||
@@ -578,6 +585,30 @@ static bool mig_load_ftls(FemuCtrl *n, const SsdPersistKey *key, bool commit)
         }
     }
     return true;
+}
+
+/* Use identical ordering and section checks during validation and commit. */
+static bool mig_load_ftls(FemuCtrl *n, const SsdPersistKey *key, bool commit)
+{
+    uint32_t count = femu_mig_ftl_count(n);
+    FemuStreamReader sr;
+    int64_t delta = 0;
+
+    if (n->mig_hdr.model_now_ns < 0) {
+        return false;
+    }
+    if (commit) {
+        delta = femu_dev_now(n) - n->mig_hdr.model_now_ns;
+    }
+
+    if (count > 1 &&
+        (!femu_stream_reader_init_staged(&sr, n->mig_ftl_buf, n->mig_ftl_len,
+                                         key->release, key->opaque) ||
+         sr.nr_chunks != count)) {
+        return false;
+    }
+    return femu_mig_load_sections(n, key, count > 1 ? &sr : NULL,
+                                  commit, delta);
 }
 
 static int femu_vmstate_pre_save(void *opaque)
