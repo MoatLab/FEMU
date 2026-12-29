@@ -69,6 +69,8 @@ struct DsaCopyCtx {
     int nb;                 /* batches in the ring (= this poller's slots) */
     int head, tail;         /* busy batches: [head, tail) mod nb */
     int n_busy;
+    unsigned ratio;
+    unsigned credit;
     DsaBatch *open;         /* batch being filled, NULL if none */
     DsaBatch batch[DSA_BATCH_RING];
     void *slab;             /* one allocation backing descs/comps */
@@ -559,6 +561,7 @@ DsaCopyCtx *dsa_copy_open(int index, int nr_pollers)
     DsaWqPortal *pw;
     DsaCopyCtx *c;
     int sharers, budget;
+    const char *ratio = getenv("FEMU_DSA_RATIO");
 
     pthread_mutex_lock(&dsa_portal_mutex);
     if (dsa_nportals < 0) {
@@ -608,6 +611,7 @@ DsaCopyCtx *dsa_copy_open(int index, int nr_pollers)
 
     c = qemu_memalign(64, sizeof(*c));
     memset(c, 0, sizeof(*c));
+    c->ratio = ratio ? CLAMP(atoi(ratio), 0, 100) : 100;
     c->pw = pw;
     c->nb = budget;
     c->batch_cap = MIN(DSA_BATCH_MAX, pw->max_batch);
@@ -690,9 +694,18 @@ void dsa_copy_close(DsaCopyCtx *c)
     qemu_vfree(c);
 }
 
-bool dsa_copy_avail(DsaCopyCtx *c)
+bool dsa_copy_take(DsaCopyCtx *c)
 {
-    return c && !c->failed;
+    if (!c || c->failed) {
+        return false;
+    }
+    /* Poller numbers repeat across controllers, so credit belongs here. */
+    c->credit += c->ratio;
+    if (c->credit < 100) {
+        return false;
+    }
+    c->credit -= 100;
+    return true;
 }
 
 void *dsa_copy_gpa_hva(DsaCopyCtx *c, void *as_, uint64_t gpa, uint32_t len)
@@ -957,7 +970,7 @@ const DsaCopyStats *dsa_copy_stats(DsaCopyCtx *c)
 
 DsaCopyCtx *dsa_copy_open(int index, int nr_pollers) { return NULL; }
 void dsa_copy_close(DsaCopyCtx *c) {}
-bool dsa_copy_avail(DsaCopyCtx *c) { return false; }
+bool dsa_copy_take(DsaCopyCtx *c) { return false; }
 bool dsa_copy_map_region(void *va, uint64_t len) { return true; }
 void *dsa_copy_gpa_hva(DsaCopyCtx *c, void *as, uint64_t gpa, uint32_t len)
 {

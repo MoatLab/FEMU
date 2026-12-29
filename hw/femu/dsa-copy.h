@@ -32,7 +32,7 @@
  *
  * Failure model: any descriptor failure is repaired with a CPU memcpy and
  * the context is permanently disabled (fallback-and-disable); callers must
- * route new requests through the CPU path when dsa_copy_avail() is false.
+ * route new requests through the CPU path when dsa_copy_take() is false.
  * If /dev/dsa has no usable WQs, dsa_copy_open() returns NULL and the
  * device runs unchanged on the CPU path.
  */
@@ -72,7 +72,8 @@ typedef struct DsaCopyCtx DsaCopyCtx;
 DsaCopyCtx *dsa_copy_open(int index, int nr_pollers);
 void dsa_copy_close(DsaCopyCtx *c);
 
-bool dsa_copy_avail(DsaCopyCtx *c);
+/* Call once per eligible read to apply this poller's FEMU_DSA_RATIO. */
+bool dsa_copy_take(DsaCopyCtx *c);
 
 /*
  * vfio mode only: pin a host region into the device's IOMMU container at

@@ -14,41 +14,6 @@
 #include "femu-plugin-loader.h"
 #include "trace.h"
 
-/*
- * Hybrid DSA/CPU copy split (Copier-style additive capacity).
- * FEMU_DSA_RATIO = percent of qualifying reads offloaded to Intel DSA
- * (default 100); the remainder use the CPU copy path so CPU cores and
- * DSA engines execute in parallel.
- */
-static int hiops_dsa_ratio = -1;
-static int hiops_dsa_acc[NVME_MAX_QS + 1];
-
-static inline bool hiops_dsa_take(int index_poller)
-{
-    int *acc;
-
-    if (unlikely(hiops_dsa_ratio < 0)) {
-        const char *e = getenv("FEMU_DSA_RATIO");
-        int r = e ? atoi(e) : 100;
-
-        hiops_dsa_ratio = (r < 0) ? 0 : (r > 100) ? 100 : r;
-    }
-    if (hiops_dsa_ratio == 100) {
-        return true;
-    }
-    if (hiops_dsa_ratio == 0 || index_poller <= 0 ||
-        index_poller > NVME_MAX_QS) {
-        return false;
-    }
-    acc = &hiops_dsa_acc[index_poller];
-    *acc += hiops_dsa_ratio;
-    if (*acc >= 100) {
-        *acc -= 100;
-        return true;
-    }
-    return false;
-}
-
 static void nvme_dsa_reap(DsaCopyCtx *dc)
 {
     void *done[DSA_BATCH_RING * DSA_BATCH_MAX];
@@ -4218,8 +4183,7 @@ static bool nvme_rw_rawmap(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
         DsaCopyCtx *dc = n->dsa_ctx[pidx];
         int nseg = rem ? 2 : 1;
 
-        if (dc && dsa_copy_avail(dc) && hiops_dsa_take(pidx) &&
-            dsa_copy_begin(dc, nseg)) {
+        if (dsa_copy_take(dc) && dsa_copy_begin(dc, nseg)) {
             uint8_t *mb = (uint8_t *)n->mbe->logical_space + data_offset;
 
             qatomic_set(&req->dsa_pending, true);
