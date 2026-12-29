@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Benchmark 8/32/100 TB sparse FEMU realization, I/O, TRIM, and checkpoints.
+"""Benchmark multi-TiB sparse FEMU realization, I/O, TRIM, and checkpoints.
 
 Drives QEMU over QTest + QMP UNIX sockets to measure:
   1. Realize + NVMe controller enable VmSize / VmRSS / VmHWM
@@ -11,7 +11,11 @@ Drives QEMU over QTest + QMP UNIX sockets to measure:
 Usage:
   femu-scale-bench.py --self-test
   femu-scale-bench.py --qemu BUILD/qemu-system-x86_64 [--sizes-tb 8,32,100]
-                      [--mappings page,coarse-iu] [--use-memdev] [--out FILE]
+                      [--mappings page,coarse-iu] [--out FILE]
+                      [--use-memdev | --sparse-file | --metaonly]
+
+Set TMPDIR to a filesystem supporting the full logical file length for
+--sparse-file. Both alternate backends omit checkpoint and restore metrics.
 """
 
 import argparse
@@ -329,9 +333,10 @@ def launch_qemu_case(
     tb: int,
     mapping: str,
     use_memdev: bool,
-    ckpt_path: Path,
+    ckpt_path: Optional[Path],
     qt_sock_path: Path,
     qmp_sock_path: Path,
+    sparse_file: bool = False,
 ) -> Tuple[subprocess.Popen, socket.socket, socket.socket]:
     geo = scale_geometry(tb)
     qt_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -361,9 +366,14 @@ def launch_qemu_case(
         "sparse_maps=on",
         "oncs=0x1f",
         "dlfeat=1",
-        "persist_ftl=on",
-        f"persist_file={ckpt_path}",
     ]
+    if sparse_file:
+        store = qt_sock_path.with_name("payload.bin")
+        dev_props.extend(["backend_mode=sparse-file", f"backend_file={store}"])
+    elif ckpt_path is None:
+        dev_props.append("backend_mode=metaonly")
+    else:
+        dev_props.extend(["persist_ftl=on", f"persist_file={ckpt_path}"])
     if mapping == "coarse-iu":
         dev_props.extend(["mapping=coarse-iu", "iu_pages=8"])
     else:
@@ -388,7 +398,7 @@ def launch_qemu_case(
             ]
         )
         dev_props.append("memdev=mb0")
-    else:
+    elif ckpt_path is not None:
         dev_props.append("backend_reserve=off")
 
     cmd.extend(
@@ -431,6 +441,8 @@ def run_single_benchmark(
     mapping: str,
     use_memdev: bool,
     extents_count: int,
+    metaonly: bool = False,
+    sparse_file: bool = False,
 ) -> Dict[str, object]:
     geo = scale_geometry(tb)
     total_lbas_4k = (geo["devsz_mb"] * 1024 * 1024) // PAGE
@@ -448,9 +460,10 @@ def run_single_benchmark(
             tb,
             mapping,
             use_memdev,
-            ckpt,
+            None if metaonly or sparse_file else ckpt,
             tmp / "qt1.sock",
             tmp / "qmp1.sock",
+            sparse_file,
         )
         try:
             drv = MiniQtestNvme(qt_conn, qmp_conn)
@@ -465,7 +478,7 @@ def run_single_benchmark(
             for idx, slba in enumerate(extents):
                 fill = (0x5A ^ (idx & 0xFF)) or 0xA5
                 got = drv.read_32k(slba)
-                if got != bytes([fill]) * (8 * PAGE):
+                if got != bytes([0 if metaonly else fill]) * (8 * PAGE):
                     raise RuntimeError(
                         f"read mismatch at slba {slba} before TRIM"
                     )
@@ -491,7 +504,7 @@ def run_single_benchmark(
                         )
                 else:
                     fill = (0x5A ^ (idx & 0xFF)) or 0xA5
-                    if got != bytes([fill]) * (8 * PAGE):
+                    if got != bytes([0 if metaonly else fill]) * (8 * PAGE):
                         raise RuntimeError(
                             f"surviving slba {slba} corrupted by TRIM"
                         )
@@ -512,9 +525,10 @@ def run_single_benchmark(
                 _, err = proc.communicate()
                 raise RuntimeError(f"QEMU save exited rc={rc}: {err}")
         except Exception as exc:
-            err_tail = ""
-            if proc.poll() is not None and proc.stderr is not None:
-                err_tail = proc.stderr.read().strip()
+            if proc.poll() is None:
+                proc.kill()
+            _, err = proc.communicate()
+            err_tail = err.strip()
             raise RuntimeError(
                 f"{tb}TB {mapping} (memdev={use_memdev}) failed: {exc}"
                 + (f" [stderr: {err_tail}]" if err_tail else "")
@@ -523,6 +537,34 @@ def run_single_benchmark(
             if proc.poll() is None:
                 proc.kill()
                 proc.wait()
+
+        if (mapped_pop != len(extents) * 8 or
+                mapped_trim != (len(extents) - half) * 8):
+            raise RuntimeError(
+                f"unexpected map counts: {mapped_pop}/{mapped_trim}"
+            )
+        result = {
+            "capacity_tb": tb,
+            "mapping": mapping,
+            "geometry": geo,
+            "extents_written": len(extents),
+            "extents_trimmed": half,
+            "max_slba_4k": extents[-1],
+            "realize_elapsed_s": realize_elapsed_s,
+            "rss_realize_kib": rss_realize,
+            "rss_populated_kib": rss_populated,
+            "rss_post_trim_kib": rss_post_trim,
+            "mapped_populated_pages": mapped_pop,
+            "mapped_post_trim_pages": mapped_trim,
+        }
+        if metaonly or sparse_file:
+            # Neither backend supports persist_file. Only sparse-file
+            # preserves guest payloads, which the reads above verify.
+            result["store"] = "metaonly" if metaonly else "sparse-file"
+            if sparse_file:
+                blocks = (tmp / "payload.bin").stat().st_blocks
+                result["allocated_bytes"] = blocks * 512
+            return result
 
         ckpt_bytes = ckpt.stat().st_size
 
@@ -582,26 +624,20 @@ def run_single_benchmark(
                 proc2.wait()
 
     return {
-        "capacity_tb": tb,
-        "mapping": mapping,
+        **result,
         "store": "memdev" if use_memdev else "backend_reserve_off",
-        "geometry": geo,
-        "extents_written": len(extents),
-        "extents_trimmed": half,
-        "max_slba_4k": extents[-1],
-        "realize_elapsed_s": realize_elapsed_s,
         "restore_elapsed_s": restore_elapsed_s,
-        "rss_realize_kib": rss_realize,
-        "rss_populated_kib": rss_populated,
-        "rss_post_trim_kib": rss_post_trim,
         "rss_restore_kib": rss_restore,
-        "mapped_populated_pages": mapped_pop,
-        "mapped_post_trim_pages": mapped_trim,
         "checkpoint_bytes": ckpt_bytes,
     }
 
 
 def run_self_test() -> int:
+    large = scale_geometry(256)
+    if large["devsz_mb"] != 268435456 or large["blks_per_pl"] != 40960:
+        print(f"unexpected 256 TiB geometry: {large}", file=sys.stderr)
+        return 1
+
     # 1. Geometry calculation for 8/32/100 TiB
     g100 = scale_geometry(100)
     if g100["devsz_mb"] != 104_857_600 or g100["blks_per_pl"] != 16000:
@@ -650,7 +686,16 @@ def main() -> int:
         default="page,coarse-iu",
         help="comma-separated mappings (page,coarse-iu)",
     )
-    ap.add_argument(
+    backend = ap.add_mutually_exclusive_group()
+    backend.add_argument(
+        "--sparse-file", action="store_true",
+        help="verify payloads in a temporary sparse file, without checkpoints",
+    )
+    backend.add_argument(
+        "--metaonly", action="store_true",
+        help="measure FTL mappings and TRIM only, without payload or persistence",
+    )
+    backend.add_argument(
         "--use-memdev",
         action="store_true",
         help="also test memory-backend-ram,reserve=off via memdev=",
@@ -673,6 +718,10 @@ def main() -> int:
 
     sizes = [int(x) for x in args.sizes_tb.split(",") if x.strip()]
     mappings = [x.strip() for x in args.mappings.split(",") if x.strip()]
+    if not sizes or any(tb <= 0 for tb in sizes):
+        ap.error("select positive TiB capacities")
+    if not mappings or any(m not in ("page", "coarse-iu") for m in mappings):
+        ap.error("select page or coarse-iu mappings")
     stores = [False, True] if args.use_memdev else [False]
 
     runs: List[Dict[str, object]] = []
@@ -680,7 +729,8 @@ def main() -> int:
         for mapping in mappings:
             for memdev_flag in stores:
                 res = run_single_benchmark(
-                    args.qemu, tb, mapping, memdev_flag, args.extents
+                    args.qemu, tb, mapping, memdev_flag, args.extents,
+                    args.metaonly, args.sparse_file
                 )
                 runs.append(res)
 
