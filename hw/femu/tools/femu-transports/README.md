@@ -34,8 +34,11 @@ hw/femu/tools/femu-transports/transport-test.sh "$QEMU" "$OUT/bzImage" "$OUT"
 
 The script builds the two daemons and packages them and their runtime
 libraries into an initramfs. A diskless VM uses Linux ublk and two
-NVMe/TCP I/O queues over guest loopback. Each path must return the same
-32 KiB of random data after fsync and cache eviction. The host checks both
-markers and retains the console log in the output directory. TCG is the
-default. Set FEMU_GUEST_ACCEL=kvm to use KVM. This checks client
+NVMe/TCP I/O queues over guest loopback. Each path must return two
+concurrently written 32 KiB random payloads after fsync and cache eviction.
+The TCP client
+also removes the controller, reconnects and verifies both ranges again.
+The host checks all three markers and retains the console log in the
+output directory. TCG is the default. Set FEMU_GUEST_ACCEL=kvm to use KVM.
+This checks client
 interoperability and data integrity on a single machine.

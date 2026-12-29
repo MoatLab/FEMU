@@ -55,6 +55,7 @@
 #define NVME_FCTYPE_PROP_GET  0x04U
 
 #define NVME_DISC_SUBSYS_NAME "nqn.2014-08.org.nvmexpress.discovery"
+#define NVMF_MAX_CMDS         128U
 #define NVMF_MAX_IO_BYTES     (128U * 1024U)
 #define NVMF_MAX_IO_QUEUES    16U
 
@@ -213,6 +214,9 @@ typedef struct NvmfConn {
     bool        connected;
     bool        is_discovery;
     uint16_t    next_ttag;
+    NvmeTcpCmdPdu pending[NVMF_MAX_CMDS];
+    unsigned    first;
+    unsigned    count;
 } NvmfConn;
 
 static volatile sig_atomic_t g_stop;
@@ -417,7 +421,32 @@ static bool nvmf_fetch_h2c(NvmfConn *c, uint16_t cid, uint8_t *buf,
         uint32_t doff;
         uint32_t pad;
 
-        if (!io_all(c->fd, &dp, sizeof(dp), false)) {
+        if (!io_all(c->fd, &dp.hdr, sizeof(dp.hdr), false)) {
+            return false;
+        }
+        /*
+         * Linux can pipeline more capsules before answering the R2T.
+         * We advertise IOCCSZ=4 (command only). Hold those capsules in
+         * SQ order and issue only one R2T at a time on this connection.
+         */
+        if (dp.hdr.type == NVME_TCP_CMD) {
+            NvmeTcpCmdPdu *next;
+
+            if (!c->connected || c->count + 1 >= c->sq_size ||
+                c->count + 1 >= NVMF_MAX_CMDS ||
+                dp.hdr.hlen != sizeof(*next) || dp.hdr.plen != sizeof(*next)) {
+                return false;
+            }
+            next = &c->pending[(c->first + c->count) % NVMF_MAX_CMDS];
+            next->hdr = dp.hdr;
+            if (!io_all(c->fd, &next->cmd, sizeof(next->cmd), false)) {
+                return false;
+            }
+            c->count++;
+            continue;
+        }
+        if (!io_all(c->fd, (uint8_t *)&dp + sizeof(dp.hdr),
+                    sizeof(dp) - sizeof(dp.hdr), false)) {
             return false;
         }
         if (dp.hdr.type != NVME_TCP_H2C_DATA || dp.hdr.hlen != sizeof(dp) ||
@@ -479,7 +508,7 @@ static void nvmf_fill_id_ctrl(const NvmfConn *c, uint8_t *buf)
     put_le16(buf + 320, 120U);      /* KAS: 100ms units */
     buf[512] = 0x66;                /* SQES: 64B min/max */
     buf[513] = 0x44;                /* CQES: 16B min/max */
-    put_le16(buf + 514, 128U);      /* MAXCMD */
+    put_le16(buf + 514, NVMF_MAX_CMDS);      /* MAXCMD */
     put_le32(buf + 516, c->is_discovery ? 0U : 1U); /* NN */
     put_le16(buf + 520, 0x0004U);   /* ONCS: DSM */
     buf[525] = 0x01;                /* VWC: present */
@@ -897,7 +926,11 @@ static void nvmf_serve_conn(NvmfTarget *t, int fd)
         uint32_t inline_len;
         bool ok;
 
-        if (!io_all(fd, &pdu, sizeof(pdu), false)) {
+        if (conn.count) {
+            pdu = conn.pending[conn.first];
+            conn.first = (conn.first + 1) % NVMF_MAX_CMDS;
+            conn.count--;
+        } else if (!io_all(fd, &pdu, sizeof(pdu), false)) {
             break;
         }
         if (pdu.hdr.type != NVME_TCP_CMD || pdu.hdr.plen < sizeof(pdu)) {
@@ -1210,11 +1243,15 @@ static int run_self_test(void)
         if (i == 31) {
             /* Exercise R2T -> H2CData path (0 inline bytes) */
             NvmeTcpDataPdu h2c;
+            NvmfCmd flush = { .opcode = 0, .cid = 77, .nsid = 1 };
 
             nvmf_cli_cmd(io_fd, &cmd, NULL, 0);
             assert(io_all(io_fd, &r2t, sizeof(r2t), false));
             assert(r2t.hdr.type == NVME_TCP_R2T &&
                    r2t.r2t_length == sizeof(buf));
+            nvmf_cli_cmd(io_fd, &flush, NULL, 0);
+            flush.cid++;
+            nvmf_cli_cmd(io_fd, &flush, NULL, 0);
             memset(&h2c, 0, sizeof(h2c));
             h2c.hdr.type = NVME_TCP_H2C_DATA;
             h2c.hdr.flags = NVME_TCP_F_DATA_LAST;
@@ -1232,6 +1269,13 @@ static int run_self_test(void)
         }
         assert(io_all(io_fd, &rsp, sizeof(rsp), false));
         assert((rsp.cqe.status >> 1) == 0);
+        assert(rsp.cqe.cid == cmd.cid);
+        if (i == 31) {
+            for (unsigned id = 77; id <= 78; id++) {
+                assert(io_all(io_fd, &rsp, sizeof(rsp), false));
+                assert(rsp.cqe.cid == id && (rsp.cqe.status >> 1) == 0);
+            }
+        }
     }
 
     for (uint32_t i = 0; i < 32; i++) {
