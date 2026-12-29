@@ -7,8 +7,7 @@ Serves a single-file HTML5/SVG dashboard + JSON/SSE API over Python's stdlib
   - Live QMP polling (``--qmp PATH``) via QEMU's ``query-femu`` command
   - Offline replay of ``femu.experiment.manifest.v1`` JSON & ``io_trace`` CSV
   - Side-by-side A/B manifest diff (``--manifest A.json --compare B.json``)
-  - Channel/Die/Plane Gantt chart, block/RUH wear heatmap, ``io_stages``
-    causal waterfall, and HBF/CXL 4-tier memory flow
+  - Submission queue traces, mean I/O stage times and HBF/CXL counters
 """
 
 from __future__ import annotations
@@ -83,11 +82,11 @@ INDEX_HTML = """<!doctype html>
       <div class="kpi-row" id="kpis"></div>
     </div>
     <div class="card">
-      <h2>I/O Stages Causal Waterfall (ns)</h2>
+      <h2>Mean I/O Stage Time (ns)</h2>
       <svg id="waterfall" viewBox="0 0 420 150"></svg>
     </div>
     <div class="card">
-      <h2>Channel / Die Gantt Timeline</h2>
+      <h2>I/O Timeline</h2>
       <svg id="gantt" viewBox="0 0 420 160"></svg>
     </div>
     <div class="card">
@@ -123,7 +122,7 @@ function addKpi(parent, label, val) {
   lbl.textContent = String(label);
   const v = document.createElement("div");
   v.className = "val";
-  v.textContent = String(val);
+  v.textContent = String(val ?? "n/a");
   card.appendChild(lbl);
   card.appendChild(v);
   parent.appendChild(card);
@@ -137,10 +136,10 @@ function render(snap) {
   const cards = [
     ["Host Writes (pg)", snap.host_write_pages],
     ["NAND Writes (pg)", snap.nand_write_pages],
-    ["WAF", (snap.waf || 1.0).toFixed(3)],
+    ["WAF", snap.waf?.toFixed(3)],
     ["Total Erases", snap.total_erases],
-    ["Comp Saved", snap.comp_pages_saved || 0],
-    ["Dedup Hits", snap.dedup_hits || 0]
+    ["Comp Saved", snap.comp_pages_saved],
+    ["Dedup Hits", snap.dedup_hits]
   ];
   for (const [l, v] of cards) {
     addKpi(kpis, l, v);
@@ -149,13 +148,13 @@ function render(snap) {
   wf.innerHTML = "";
   const stages = snap.io_stages_ns || {};
   const names = Object.keys(stages);
-  const tot = Math.max(1, names.reduce((a, k) => a + stages[k], 0));
+  const tot = Math.max(1, ...Object.values(stages));
   const cols = [
     "#38bdf8", "#818cf8", "#fbbf24", "#4ade80", "#f472b6", "#f87171"
   ];
-  let x = 10;
+  const x = 10;
   names.forEach((k, i) => {
-    const w = Math.max(4, (stages[k] / tot) * 390);
+    const w = (stages[k] / tot) * 390;
     wf.appendChild(el("rect", {
       x, y: 18 + i * 20, width: w, height: 14,
       fill: cols[i % cols.length], rx: 3
@@ -165,7 +164,6 @@ function render(snap) {
       {x: 12, y: 29 + i * 20, fill: "#e2e8f0", "font-size": "10"},
       `${k}: ${stages[k]} ns`
     ));
-    x += w * 0.4;
   });
   const gn = document.getElementById("gantt");
   gn.innerHTML = "";
@@ -176,8 +174,11 @@ function render(snap) {
   const opCol = {
     read: "#38bdf8", write: "#fbbf24", erase: "#f87171", gc: "#c084fc"
   };
+  const lane = ev => ev.sqid == null ? `D${ev.ch * 2 + ev.lun}` : `Q${ev.sqid}`;
+  const lanes = [...new Set(events.map(lane))].slice(0, 8);
   events.slice(0, 64).forEach(ev => {
-    const row = (ev.ch * 2 + ev.lun) % 8;
+    const row = lanes.indexOf(lane(ev));
+    if (row < 0) return;
     const bx = 42 + ((ev.start_ns - tmin) / span) * 365;
     const bw = Math.max(3, ((ev.end_ns - ev.start_ns) / span) * 365);
     gn.appendChild(el("rect", {
@@ -185,11 +186,11 @@ function render(snap) {
       fill: opCol[ev.op] || "#4ade80", rx: 2
     }));
   });
-  for (let r = 0; r < 8; r++) {
+  for (let r = 0; r < lanes.length; r++) {
     gn.appendChild(el(
       "text",
       {x: 4, y: 18 + r * 18, fill: "#94a3b8", "font-size": "10"},
-      `D${r}`
+      lanes[r]
     ));
   }
   const hm = document.getElementById("heatmap");
@@ -220,7 +221,8 @@ async function refresh() {
   tb.replaceChildren();
   for (const row of (d.rows || [])) {
     const tr = document.createElement("tr");
-    for (const cell of [row.metric, row.a, row.b, `${row.delta_pct}%`]) {
+    const pct = row.delta_pct == null ? "n/a" : `${row.delta_pct}%`;
+    for (const cell of [row.metric, row.a, row.b, pct]) {
       const td = document.createElement("td");
       td.textContent = String(cell);
       tr.appendChild(td);
@@ -239,10 +241,10 @@ es.onmessage = (e) => { try { render(JSON.parse(e.data)); } catch (_) {} };
 
 def qmp_query_femu(sock_path: str, timeout: float = 3.0) -> Dict[str, Any]:
     with QmpClient.connect(sock_path, timeout=timeout) as client:
-        femu_ret = client.execute("query-femu") or []
-        stages_ret: Any = []
+        femu_ret = client.execute("query-femu") or {}
+        stages_ret: Any = {}
         try:
-            stages_ret = client.execute("query-femu-stages") or []
+            stages_ret = client.execute("query-femu-stages") or {}
         except QmpError:
             pass
         return {
@@ -264,15 +266,15 @@ def load_trace_gantt(
             if len(row) < 8:
                 continue
             t_sub = int(row[0])
-            t_cqe = int(row[1]) if row[1] else t_sub + 50000
+            if not row[1] or int(row[1]) < t_sub:
+                continue
+            t_cqe = int(row[1])
             opcode = int(row[5], 0)
-            slba = int(row[6]) if row[6] else 0
-            op = "read" if opcode == 2 else ("write" if opcode == 1 else "gc")
+            op = {1: "write", 2: "read"}.get(opcode, "other")
             events.append({
                 "start_ns": t_sub,
-                "end_ns": max(t_sub + 1000, t_cqe),
-                "ch": (slba // 8) % 4,
-                "lun": (slba // 32) % 2,
+                "end_ns": t_cqe,
+                "sqid": int(row[2]),
                 "op": op,
             })
             if len(events) >= max_rows:
@@ -332,28 +334,80 @@ def make_demo_snapshot(tick: int = 0) -> Dict[str, Any]:
     }
 
 
+def measured_snapshot(source: str, info: Dict[str, Any]) -> Dict[str, Any]:
+    """Keep missing measurements distinct from measured zeros."""
+    counters = [ns.get("counters", {}) for ns in info.get("namespaces", [])]
+
+    def total(key: str) -> Optional[int]:
+        if counters and all(key in c for c in counters):
+            return sum(c[key] for c in counters)
+        return None
+
+    host = total("host-write-pages")
+    nand = total("nand-write-pages")
+    gc = total("gc-write-pages")
+    waf = None
+    if host and nand is not None and gc is not None:
+        waf = (nand + gc) / host
+    if len(counters) == 1:
+        waf = counters[0].get("waf-data", waf)
+    return {
+        "source": source,
+        "mode": info.get("mode", "unknown"),
+        "physical_digest": info.get("provenance", {}).get("physical-digest"),
+        "host_write_pages": host,
+        "nand_write_pages": nand,
+        "waf": waf,
+        "total_erases": total("block-erases"),
+        "io_stages_ns": {},
+        "gantt": [],
+        "blocks": [],
+        "tiers": {},
+    }
+
+
+def numeric_fields(data: Dict[str, Any], prefix: str = "") -> Dict[str, Any]:
+    result = {}
+    for key, value in data.items():
+        if isinstance(value, dict):
+            result.update(numeric_fields(value, prefix + key + "."))
+        elif isinstance(value, (int, float)) and not isinstance(value, bool):
+            result[prefix + key] = value
+    return result
+
+
 def snapshot_from_manifest(
     path: str, trace_csv: Optional[str]
 ) -> Dict[str, Any]:
     with open(path, "r", encoding="utf-8") as fp:
         m = json.load(fp)
-    metrics = m.get("metrics", m.get("workload", {}))
-    snap = make_demo_snapshot(0)
-    snap["source"] = f"manifest:{os.path.basename(path)}"
-    snap["mode"] = m.get("mode", "manifest")
-    snap["physical_digest"] = m.get("physical_digest",
-                                    m.get("manifest_digest", "n/a"))
-    if "host_write_pages" in metrics:
-        snap["host_write_pages"] = metrics["host_write_pages"]
-    if "nand_write_pages" in metrics:
-        snap["nand_write_pages"] = metrics["nand_write_pages"]
-    if "waf_data" in metrics:
-        snap["waf"] = float(metrics["waf_data"])
-    if "io_stages_ns" in m:
-        snap["io_stages_ns"] = m["io_stages_ns"]
-    if trace_csv and os.path.isfile(trace_csv):
+    workload = m.get("workload", {})
+    metrics = m.get("metrics", workload.get("metrics", workload))
+    after = m.get("qmp_after", {})
+    snap = measured_snapshot(f"manifest:{os.path.basename(path)}",
+                             after.get("return", {}))
+    snap["timestamp_s"] = m.get("created_utc")
+    snap["mode"] = m.get("mode", snap["mode"])
+    snap["physical_digest"] = (snap["physical_digest"] or
+                               m.get("physical_digest") or
+                               m.get("manifest_digest"))
+    fields = numeric_fields(metrics)
+    fields.update(numeric_fields(workload.get("backend", {}), "backend."))
+    if m.get("snapshot_kind") == "cxl-qom":
+        snap["mode"] = "cxl-ssd"
+        snap["tiers"] = numeric_fields(after)
+        fields.update(numeric_fields(after, "cxl."))
+    for key in ("host_write_pages", "nand_write_pages", "total_erases",
+                "comp_pages_saved", "dedup_hits", "waf_data"):
+        field = "waf" if key == "waf_data" else key
+        if key in fields:
+            snap[field] = fields[key]
+        elif snap.get(field) is not None:
+            fields[key] = snap[field]
+    snap["io_stages_ns"] = m.get("io_stages_ns", {})
+    if trace_csv:
         snap["gantt"] = load_trace_gantt(trace_csv)
-    snap["raw_metrics"] = metrics
+    snap["raw_metrics"] = fields
     return snap
 
 
@@ -372,15 +426,15 @@ def compute_manifest_diff(
         is_num = (
             isinstance(va, (int, float))
             and isinstance(vb, (int, float))
-            and not isinstance(va, bool)
+            and not isinstance(va, bool) and not isinstance(vb, bool)
         )
         if is_num:
-            delta = ((vb - va) / va * 100.0) if va != 0 else 0.0
+            delta = ((vb - va) / va * 100.0) if va != 0 else None
             rows.append({
                 "metric": k,
                 "a": round(float(va), 4),
                 "b": round(float(vb), 4),
-                "delta_pct": round(delta, 2),
+                "delta_pct": round(delta, 2) if delta is not None else None,
             })
     return {
         "compared": True,
@@ -418,60 +472,21 @@ class MicroscopeContext:
         if self.qmp_sock:
             try:
                 raw = qmp_query_femu(self.qmp_sock)
-                devs = raw.get("femu", [])
-                hwp = 0
-                nwp = 0
-                gwp = 0
-                erases = 0
-                mode = "qmp"
-                if isinstance(devs, list) and devs:
-                    d0 = devs[0]
-                    mode = str(d0.get("mode", "qmp"))
-                    for ns in d0.get("namespaces", []):
-                        hwp += int(ns.get("host-write-pages", 0))
-                        nwp += int(ns.get("nand-write-pages", 0))
-                        gwp += int(ns.get("gc-write-pages", 0))
-                        erases += int(ns.get("erases", 0))
-                io_stages: Dict[str, Any] = {}
-                st_list = raw.get("stages", [])
-                if isinstance(st_list, list) and st_list:
-                    for k, v in st_list[0].items():
-                        if isinstance(v, (int, float)):
-                            io_stages[str(k)] = v
-                return {
-                    "source": f"qmp:{self.qmp_sock}",
-                    "mode": mode,
-                    "timestamp_s": round(time.time(), 3),
-                    "physical_digest": "live-qmp",
-                    "host_write_pages": hwp,
-                    "nand_write_pages": nwp,
-                    "waf": round((nwp + gwp) / max(1, hwp), 3) if hwp else 0.0,
-                    "total_erases": erases,
-                    "comp_pages_saved": 0,
-                    "dedup_hits": 0,
-                    "io_stages_ns": io_stages,
-                    "gantt": [],
-                    "blocks": [],
-                    "tiers": {},
-                    "qmp_raw": devs,
+                info = raw["femu"]
+                snap = measured_snapshot(f"qmp:{self.qmp_sock}", info)
+                snap["qmp_raw"] = info
+                snap["io_stages_ns"] = {
+                    s["stage"]: round(s["sum-ns"] / s["count"], 2)
+                    for s in raw["stages"].get("stages", []) if s["count"]
                 }
-            except OSError as exc:
-                return {
-                    "source": f"qmp-error:{exc}",
-                    "mode": "error",
-                    "timestamp_s": round(time.time(), 3),
-                    "physical_digest": "error",
-                    "host_write_pages": 0,
-                    "nand_write_pages": 0,
-                    "waf": 0.0,
-                    "total_erases": 0,
-                    "comp_pages_saved": 0,
-                    "dedup_hits": 0,
-                    "io_stages_ns": {},
-                    "gantt": [],
-                    "blocks": [],
-                    "tiers": {},
-                }
+            except (OSError, QmpError) as exc:
+                snap = measured_snapshot(f"qmp-error:{exc}", {"mode": "error"})
+            snap["timestamp_s"] = round(time.time(), 3)
+            return snap
+        if self.trace_csv and not self.snap_a:
+            snap = measured_snapshot("io_trace", {"mode": "trace"})
+            snap["gantt"] = load_trace_gantt(self.trace_csv)
+            return snap
         if self.snap_a:
             return self.snap_a
         return make_demo_snapshot(cur_tick)
@@ -554,6 +569,27 @@ def run_self_test() -> int:
             fp.write("1000,55000,1,1,1,2,0,8,0\n")
             fp.write("60000,410000,1,2,1,1,16,8,0\n")
 
+        sample = {
+            "mode": "bbssd",
+            "provenance": {"physical-digest": "sha256:test"},
+            "namespaces": [{"counters": {
+                "host-write-pages": 8, "nand-write-pages": 10,
+                "gc-write-pages": 2, "block-erases": 3,
+            }}],
+        }
+        trial = os.path.join(td, "trial.json")
+        with open(trial, "w", encoding="utf-8") as fp:
+            json.dump({"qmp_after": {"return": sample},
+                       "workload": {"metrics": {"get_lat": {"p99_us": 7}}}},
+                      fp)
+        measured = snapshot_from_manifest(trial, None)
+        assert measured["physical_digest"] == "sha256:test"
+        assert measured["total_erases"] == 3 and measured["waf"] == 1.5
+        assert measured["raw_metrics"]["get_lat.p99_us"] == 7
+        assert not measured["gantt"]
+        diff = compute_manifest_diff({"a": 0}, {"a": 2})
+        assert diff["rows"][0]["delta_pct"] is None
+
         ctx = MicroscopeContext(manifest=ma, compare=mb, trace_csv=tr)
         srv = http.server.ThreadingHTTPServer(
             ("127.0.0.1", 0), make_handler(ctx, interval_ms=50)
@@ -572,6 +608,10 @@ def run_self_test() -> int:
             )
             assert snap["waf"] == 2.5
             assert len(snap["gantt"]) == 2
+            assert snap["gantt"][0]["sqid"] == 1
+            assert snap["blocks"] == [] and snap["tiers"] == {}
+            assert snap["total_erases"] is None
+            assert not snap["io_stages_ns"]
 
             diff = json.loads(
                 urllib.request.urlopen(base + "/api/diff", timeout=5).read()
@@ -608,6 +648,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--interval-ms", type=int, default=500)
     args = ap.parse_args(argv)
 
+    if args.compare and not args.manifest:
+        ap.error("--compare requires --manifest")
+    if args.qmp and (args.manifest or args.trace):
+        ap.error("choose live QMP or offline inputs")
     if args.self_test:
         return run_self_test()
 
