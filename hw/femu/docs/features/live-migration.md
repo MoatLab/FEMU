@@ -8,8 +8,10 @@ migration (`migrate`, `savevm`/`loadvm`) for BlackBox SSD controllers.
 
 1. **Dirty-tracked backing store.** When `migratable=on`, the controller's
    DRAM backing store is allocated as a QEMU RAMBlock
-   (`memory_region_init_ram`), so guest data migrates iteratively during
-   pre-copy alongside guest RAM.
+   registered with VMState, so guest data migrates iteratively during
+   pre-copy alongside guest RAM. For an internal backing store,
+   `backend_reserve=off` requests demand allocation via `RAM_NORESERVE`.
+   Make sure the host can supply memory for pages the guest actually uses.
 2. **Switchover quiesce.** When the VM stops for switchover,
    `femu_mig_quiesce()` freezes SQ admission, drains `to_ftl`, `to_poller` and
    `pq[]` to zero (up to a 10 s deadline), pauses pollers and the FTL thread,

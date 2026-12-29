@@ -3140,7 +3140,7 @@ void femu_realize_steps(PCIDevice *pci_dev, Error **errp)
             }
         } else if (n->migratable) {
             if (init_dram_backend_migratable(&n->mbe, OBJECT(n), bs_size,
-                                             errp)) {
+                                             n->backend_reserve, errp)) {
                 return;
             }
         } else if (init_dram_backend(&n->mbe, bs_size,

@@ -6,6 +6,7 @@
 #include "../dma.h"
 #include "qemu/memalign.h"
 #include "qapi/error.h"
+#include "migration/vmstate.h"
 #include "system/hostmem.h"
 #include "system/ramblock.h"
 
@@ -349,19 +350,23 @@ int init_dram_backend_memdev(SsdDramBackend **mbe,
 }
 
 int init_dram_backend_migratable(SsdDramBackend **mbe, Object *owner,
-                                 int64_t nbytes, Error **errp)
+                                 int64_t nbytes, bool reserve, Error **errp)
 {
     SsdDramBackend *b = g_malloc0(sizeof(*b));
     MemoryRegion *mr = g_new0(MemoryRegion, 1);
 
     b->fd = -1;
     *mbe = NULL;
-    if (!memory_region_init_ram(mr, owner, "femu.backend",
-                                (uint64_t)nbytes, errp)) {
+    if (!memory_region_init_ram_flags_nomigrate(mr, owner, "femu.backend",
+                                                nbytes,
+                                                reserve ? 0 : RAM_NORESERVE,
+                                                errp)) {
         g_free(mr);
         g_free(b);
         return -1;
     }
+    /* Preserve the device-scoped RAMBlock ID used by memory_region_init_ram. */
+    vmstate_register_ram(mr, DEVICE(owner));
     b->mig_mr = mr;
     b->logical_space = memory_region_get_ram_ptr(mr);
     b->size = nbytes;

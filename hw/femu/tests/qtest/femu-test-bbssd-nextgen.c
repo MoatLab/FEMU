@@ -2212,7 +2212,8 @@ void femu_test_vmstate_migrate_128mb(void *obj, void *data,
     const char *dev =
         "-device femu,id=mig128,addr=04.0,femu_mode=1,devsz_mb=128,"
         "secsz=512,secs_per_pg=8,pgs_per_blk=64,blks_per_pl=160,"
-        "pls_per_lun=1,luns_per_ch=2,nchs=2,migratable=on";
+        "pls_per_lun=1,luns_per_ch=2,nchs=2,migratable=on,"
+        "backend_reserve=off";
     QOSState *src = qtest_pc_boot("%s", dev);
     QOSState *dst = qtest_pc_boot("%s -incoming %s", dev, uri);
     QPCIDevice *spdev = qpci_device_find(src->pcibus, QPCI_DEVFN(4, 0));

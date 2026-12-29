@@ -72,7 +72,7 @@ int init_dram_backend_memdev(SsdDramBackend **mbe,
                              struct HostMemoryBackend *hostmem,
                              int64_t nbytes, Error **errp);
 int init_dram_backend_migratable(SsdDramBackend **mbe, Object *owner,
-                                 int64_t nbytes, Error **errp);
+                                 int64_t nbytes, bool reserve, Error **errp);
 int init_dram_backend_sparse_file(SsdDramBackend **mbe, const char *path,
                                   int64_t nbytes, Error **errp);
 int init_dram_backend_metaonly(SsdDramBackend **mbe, int64_t nbytes,
