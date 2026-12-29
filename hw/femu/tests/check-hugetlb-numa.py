@@ -33,6 +33,10 @@ def check(binary, policy, expected):
                           stdout=subprocess.DEVNULL) as proc:
         try:
             maps = Path(f'/proc/{proc.pid}/numa_maps')
+            # A populated mapping may briefly retain the process policy
+            # while a legacy backend is still executing mbind.
+            target = {'1': 'bind:1', 'on': 'interleave:0-1'}
+            wanted = target.get(policy, 'bind:0')
             deadline = time.monotonic() + 10
             while time.monotonic() < deadline:
                 if proc.poll() is not None:
@@ -40,11 +44,11 @@ def check(binary, policy, expected):
                 rows = [line for line in maps.read_text().splitlines()
                         if ' huge anon=512 ' in line and
                         'kernelpagesize_kB=2048' in line]
-                if len(rows) == 1:
+                if len(rows) == 1 and rows[0].split()[1] == wanted:
                     break
                 time.sleep(0.05)
             else:
-                raise RuntimeError('expected one 1 GiB hugetlb mapping')
+                raise RuntimeError(f'expected mapping with {wanted}')
             proc.communicate(b'quit\n', timeout=10)
             if proc.returncode:
                 raise RuntimeError(f'QEMU exited with {proc.returncode}')
