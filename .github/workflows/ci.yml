@@ -267,7 +267,7 @@ jobs:
           > guest-boot.log 2>&1 || rc=$?
         cat guest-boot.log
         test "$rc" -eq 0
-        test "$(grep -c '^ok ' guest-boot.log)" -eq 5
+        test "$(grep -c '^ok ' guest-boot.log)" -eq 8
         ! grep -q '# SKIP' guest-boot.log
 
   # Build once with FTL asserts + ASan + UBSan, run sanitizer unit/config

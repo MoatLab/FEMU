@@ -30,6 +30,21 @@ MODES = {
     'nossd': dict(dev='femu_mode=2,devsz_mb=64', serial='vNoSSD0',
                   checks=['dev', 'serial', 'queues', 'data', 'buffered'],
                   size=64 * MIB),
+    'csd': dict(dev='femu_mode=4,fdm_size=16,devsz_mb=4,' + BBSSD_GEOMETRY,
+                serial='vCSD0', checks=['dev', 'serial', 'queues', 'data'],
+                size=4 * MIB),
+    'sriov': dict(dev='femu_mode=1,devsz_mb=4,sriov_max_vfs=1,' +
+                  BBSSD_GEOMETRY,
+                  serial='vSSD0',
+                  checks=['dev', 'serial', 'queues', 'data', 'vf'],
+                  size=4 * MIB),
+    'cxl': dict(dev='bus=rp0,volatile-memdev=mem', serial='none',
+                pre=('-machine', 'cxl=on,cxl-fmw.0.targets.0=cxl.0,'
+                     'cxl-fmw.0.size=256M',
+                     '-device', 'pxb-cxl,id=cxl.0,bus=pcie.0,bus_nr=52',
+                     '-device', 'cxl-rp,id=rp0,bus=cxl.0,chassis=0,slot=0',
+                     '-object', 'memory-backend-ram,id=mem,size=256M'),
+                checks=['cxl-pci']),
     'bbssd': dict(dev='femu_mode=1,devsz_mb=4,' + BBSSD_GEOMETRY,
                   serial='vSSD0',
                   checks=['dev', 'serial', 'queues', 'data'],
@@ -143,18 +158,21 @@ class FemuGuest(QemuSystemTest):
         vm = self.get_vm(name=name)
         vm.set_console()
         # each mode sets its own Identify serial; the serial property is unused
-        dev = f'femu,id=fd,{m["dev"]}'
+        driver = 'femu-cxl-ssd' if name == 'cxl' else 'femu'
+        dev = f'{driver},id=fd,{m["dev"]}'
         if extra_dev:
             dev += ',' + extra_dev
         view = os.environ.get('FEMU_VIEW_OUT')
         vm.add_args('-accel', acc, '-cpu', os.environ.get('FEMU_CPU', 'max'),
                     '-m', '512',
-                    # no ACPI: the MP table lists one CPU per socket
+                    # Keep the original MP layout for legacy cases.
                     '-smp', '2,sockets=2,cores=1,threads=1',
                     '-nodefaults', '-kernel', self.kernel,
                     '-initrd', self.initrd,
                     '-append', f'console=ttyS0 femu.mode={name} '
                                f'femu.serial={m["serial"]} panic=-1'
+                               + ('' if name in ('cxl', 'sriov')
+                                  else ' acpi=off')
                                + (' femu.view=1' if view else ''),
                     '-no-reboot', *m.get('pre', ()), '-device', dev)
         if mopts:
@@ -320,6 +338,15 @@ class FemuGuest(QemuSystemTest):
         self.check_mode('zns')
         self.check_mode('zns-cap-512')
         self.check_mode('zns-cap-4096')
+
+    def test_csd(self):
+        self.check_mode('csd')
+
+    def test_sriov(self):
+        self.check_mode('sriov')
+
+    def test_cxl(self):
+        self.check_mode('cxl')
 
     def test_kv(self):
         self.check_mode('kv')

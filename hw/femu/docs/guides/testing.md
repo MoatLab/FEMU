@@ -260,15 +260,15 @@ Set `QEMU=` for a build elsewhere. CI runs the same self-tests.
 
 ## Guest boot test
 
-CI boots a small Linux guest on NoSSD, bbssd, FDP, ZNS and KV under TCG. The
-guest uses the real NVMe driver, so it covers what qtests skip: probe,
-MSI-X queues, and block-layer I/O.
+CI boots a small Linux guest under TCG. Linux probes the NVMe devices,
+creates MSI-X queues and exercises block I/O. The CXL case checks PCI
+enumeration without requiring a guest CXL memory driver.
 
 ```
  build-guest-kernel.sh     pinned 6.12 tinyconfig + tests/functional/guest.config
  build-guest-initramfs.sh  busybox, femu-guest-check (static), /init
         |
- test_x86_64_femu_guest.py  seven boots across five modes, -smp 2, 512 MiB
+ test_x86_64_femu_guest.py  ten boots across eight cases, -smp 2, 512 MiB
         |
  guest: FEMU-READY, FEMU-CHECK <name> ok|fail, FEMU-DMESG <NVMe error>,
         FEMU-DONE rc=N
@@ -286,6 +286,9 @@ The checks of each mode:
 | Mode | Checks |
 | --- | --- |
 | NoSSD, bbssd | namespace size, serial, one I/O queue per CPU, three passes of patterned `O_DIRECT` writes read back, interrupts on both queues |
+| CSD | patterned block writes and reads through the computational storage controller |
+| SR-IOV | PF data I/O, Virtualization Management, VF enable and Linux controller discovery with a physical-function link |
+| CXL-SSD | one Type 3 PCI endpoint behind a CXL root port |
 | FDP | as NoSSD, after the FDP check: Identify FDP support, the FDP feature on, RUH Status with 4 handles, and one write placed on handle 1 that lowers only that handle's RUAMW |
 | ZNS | as above, then zone 0: reset, write, write pointer, read back, reset, rewrite; then zone 1 written to its capacity: Full, read back, a write into it fails |
 | KV | generic node `/dev/ng0n1`, serial, MSI-X, Store, Retrieve, Delete, then Retrieve gives 87h |

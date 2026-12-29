@@ -1137,6 +1137,43 @@ static int check_kv(void)
     return ok("kv");
 }
 
+/* Assign three queues and two vectors to SC 1 before exposing its VF. */
+static int check_vf(void)
+{
+    static const char path[] = "/sys/class/nvme/nvme0/device/sriov_numvfs";
+    struct nvme_admin_cmd cmds[] = {
+        { .opcode = 0x1c, .cdw10 = 0x10008, .cdw11 = 3 },
+        { .opcode = 0x1c, .cdw10 = 0x10108, .cdw11 = 2 },
+        { .opcode = 0x1c, .cdw10 = 0x10009 },
+    };
+    int fd = open("/dev/nvme0", O_RDWR);
+
+    if (fd < 0) {
+        return fail("vf", "open-pf");
+    }
+    for (size_t i = 0; i < sizeof(cmds) / sizeof(cmds[0]); i++) {
+        if (ioctl(fd, NVME_IOCTL_ADMIN_CMD, &cmds[i])) {
+            close(fd);
+            return fail("vf", "virt-mgmt");
+        }
+    }
+    close(fd);
+    fd = open(path, O_WRONLY);
+    if (fd < 0) {
+        return fail("vf", "sriov-numvfs");
+    }
+    if (write(fd, "1", 1) != 1) {
+        close(fd);
+        return fail("vf", "enable");
+    }
+    close(fd);
+    if (!wait_node("/dev/nvme1", S_IFCHR) ||
+        !wait_node("/sys/class/nvme/nvme1/device/physfn", S_IFDIR)) {
+        return fail("vf", "missing-controller");
+    }
+    return ok("vf");
+}
+
 int main(int argc, char **argv)
 {
     bool kv;
@@ -1169,6 +1206,9 @@ int main(int argc, char **argv)
     }
     if (check_data()) {
         return 1;
+    }
+    if (!strcmp(g_mode, "sriov")) {
+        return check_vf();
     }
     return !strcmp(g_mode, "nossd") && check_buffered();
 }

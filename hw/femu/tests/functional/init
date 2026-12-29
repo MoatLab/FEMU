@@ -15,7 +15,7 @@ mode=$(arg femu.mode)
 serial=$(arg femu.serial)
 # the controller probes in the background: wait up to 30 s for its node
 n=0
-while [ ! -e /dev/nvme0 ] && [ $n -lt 300 ]; do
+while [ "$mode" != cxl ] && [ ! -e /dev/nvme0 ] && [ $n -lt 300 ]; do
 	/bin/busybox usleep 100000
 	n=$((n + 1))
 done
@@ -37,8 +37,19 @@ if [ "$(arg femu.view)" = 1 ]; then
 	$bb dmesg | $bb grep -E 'BIOS-e820|DMI:' | $bb sed 's/^\[[^]]*\] //; s/^/FEMU-VIEW boot /'
 fi
 echo "FEMU-READY mode=$mode"
-/bin/femu-guest-check "$mode" "$serial"
-rc=$?
+if [ "$mode" = cxl ]; then
+	# Linux PCI enumeration of a CXL Type 3 memory device.
+	rc=1
+	for d in /sys/bus/pci/devices/*; do
+		if [ "$(/bin/busybox cat "$d/class")" = 0x050210 ]; then
+			echo "FEMU-CHECK cxl-pci ok ${d##*/}"
+			rc=0
+		fi
+	done
+else
+	/bin/femu-guest-check "$mode" "$serial"
+	rc=$?
+fi
 # the console level hides NVMe warnings, so print them here for the host;
 # the device name comes before or after the error words
 /bin/busybox dmesg | /bin/busybox grep -i nvme |
