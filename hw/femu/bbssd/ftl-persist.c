@@ -157,25 +157,70 @@ static uint8_t ftlp_u8(FtlpCursor *c)
     return p ? *p : 0;
 }
 
-static void ftlp_put64(GByteArray *g, uint64_t v)
+/*
+ * Normal checkpoints append to the caller's array. Migration counts sparse
+ * records first, then drains a bounded array while updating the section CRC.
+ */
+#define FTLP_BATCH 65536U
+
+typedef struct FtlpWriter {
+    GByteArray *buf;
+    SsdPersistEmit emit;
+    void *opaque;
+    uint64_t bytes;
+    uint32_t crc;
+    bool failed;
+} FtlpWriter;
+
+static void ftlp_flush(FtlpWriter *g)
+{
+    GByteArray *buf = g->buf;
+
+    if (!g->failed && buf->len) {
+        g->crc = crc32c(g->crc, buf->data, buf->len) ^ UINT32_MAX;
+        g->failed = !g->emit(g->opaque, buf->data, buf->len);
+        g_byte_array_set_size(buf, 0);
+    }
+}
+
+static inline void ftlp_append(FtlpWriter *g, const uint8_t *p, size_t n)
+{
+    g->bytes += n;
+    if (!g->buf || g->failed) {
+        return;
+    }
+    if (g->emit && n > FTLP_BATCH - g->buf->len) {
+        ftlp_flush(g);
+        if (g->failed) {
+            return;
+        }
+        if (n > FTLP_BATCH) {
+            g->failed = true;
+            return;
+        }
+    }
+    g_byte_array_append(g->buf, p, n);
+}
+
+static void ftlp_put64(FtlpWriter *g, uint64_t v)
 {
     uint8_t b[8];
 
     stq_le_p(b, v);
-    g_byte_array_append(g, b, 8);
+    ftlp_append(g, b, 8);
 }
 
-static void ftlp_put32(GByteArray *g, uint32_t v)
+static void ftlp_put32(FtlpWriter *g, uint32_t v)
 {
     uint8_t b[4];
 
     stl_le_p(b, v);
-    g_byte_array_append(g, b, 4);
+    ftlp_append(g, b, 4);
 }
 
-static void ftlp_put8(GByteArray *g, uint8_t v)
+static void ftlp_put8(FtlpWriter *g, uint8_t v)
 {
-    g_byte_array_append(g, &v, 1);
+    ftlp_append(g, &v, 1);
 }
 
 static struct nand_block *ftlp_blk(struct ssd *ssd, uint64_t b)
@@ -428,13 +473,13 @@ static bool ftlp_sync_maps(struct ssd *ssd, bool clear_dirty,
     return true;
 }
 
-static void ftlp_save_hdr(struct ssd *ssd, GByteArray *g, uint64_t digest,
+static void ftlp_save_hdr(struct ssd *ssd, FtlpWriter *g, uint64_t digest,
                           int schema)
 {
     struct ssdparams *spp = &ssd->sp;
     struct line_mgmt *lm = &ssd->lm;
 
-    g_byte_array_append(g, (const uint8_t *)FTLP_MAGIC, 8);
+    ftlp_append(g, (const uint8_t *)FTLP_MAGIC, 8);
     ftlp_put32(g, schema);
     ftlp_put32(g, schema == 1 ? 0 : FTLP_NAGING);
     ftlp_put64(g, digest);
@@ -444,7 +489,7 @@ static void ftlp_save_hdr(struct ssd *ssd, GByteArray *g, uint64_t digest,
     ftlp_put64(g, FTLP_NSCALARS);
 }
 
-static void ftlp_save_tail(struct ssd *ssd, GByteArray *g, int schema)
+static void ftlp_save_tail(struct ssd *ssd, FtlpWriter *g, int schema)
 {
     struct ssdparams *spp = &ssd->sp;
     struct line_mgmt *lm = &ssd->lm;
@@ -536,30 +581,45 @@ static void ftlp_save_tail(struct ssd *ssd, GByteArray *g, int schema)
  * quiescent here. Keep a private copy independent of the destination file
  * and of any background writer holding an older image.
  */
-static void ftlp_save_maps(struct ssd *ssd, GByteArray *g, bool incremental)
+static void ftlp_save_maps(struct ssd *ssd, FtlpWriter *g, bool incremental)
 {
     uint64_t pages = ssd->sp.tt_pgs;
     uint64_t entries = pages * 2;
-    size_t start = g->len;
 
     if (incremental && ftlp_sync_maps(ssd, true, NULL)) {
-        g_byte_array_append(g, ssd->saved_maps, entries * sizeof(uint64_t));
+        ftlp_append(g, ssd->saved_maps, entries * sizeof(uint64_t));
         return;
     }
-    g_byte_array_set_size(g, start + entries * sizeof(uint64_t));
-    for (uint64_t i = 0; i < entries; i++) {
-        uint64_t value;
+    for (uint64_t i = 0; i < entries && !g->failed; ) {
+        uint64_t count = MIN(entries - i, FTLP_BATCH / sizeof(uint64_t));
+        size_t bytes = count * sizeof(uint64_t);
+        size_t start;
+        uint8_t *dst;
 
-        if (i < pages) {
-            struct ppa ppa = get_maptbl_ent(ssd, i);
-
-            value = mapped_ppa(&ppa) ? ppa2pgidx(ssd, &ppa) : FTLP_NONE;
-        } else {
-            struct ppa ppa = ftlp_idx_ppa(ssd, i - pages);
-
-            value = get_rmap_ent(ssd, &ppa);
+        if (g->emit && g->buf->len) {
+            ftlp_flush(g);
+            if (g->failed) {
+                return;
+            }
         }
-        stq_le_p(g->data + start + i * sizeof(uint64_t), value);
+        start = g->buf->len;
+        g_byte_array_set_size(g->buf, start + bytes);
+        g->bytes += bytes;
+        dst = g->buf->data + start;
+        for (uint64_t j = 0; j < count; j++, i++) {
+            uint64_t value;
+
+            if (i < pages) {
+                struct ppa ppa = get_maptbl_ent(ssd, i);
+
+                value = mapped_ppa(&ppa) ? ppa2pgidx(ssd, &ppa) : FTLP_NONE;
+            } else {
+                struct ppa ppa = ftlp_idx_ppa(ssd, i - pages);
+
+                value = get_rmap_ent(ssd, &ppa);
+            }
+            stq_le_p(dst + j * sizeof(uint64_t), value);
+        }
     }
 }
 
@@ -579,6 +639,7 @@ bool ssd_persist_save_parts(struct ssd *ssd, uint64_t digest, int schema,
     uint32_t crc;
     GByteArray *hdr;
     GByteArray *tail;
+    FtlpWriter out = { 0 };
 
     if (schema == FTLP_SCHEMA_SPARSE) {
         return false;
@@ -588,13 +649,15 @@ bool ssd_persist_save_parts(struct ssd *ssd, uint64_t digest, int schema,
         return false;
     }
     hdr = g_byte_array_new();
-    ftlp_save_hdr(ssd, hdr, digest, schema);
+    out.buf = hdr;
+    ftlp_save_hdr(ssd, &out, digest, schema);
     tail = g_byte_array_new();
-    ftlp_save_tail(ssd, tail, schema);
+    out.buf = tail;
+    ftlp_save_tail(ssd, &out, schema);
     crc = ftlp_crc(hdr->data, hdr->len);
     crc = ftlp_crc_combine(crc, maps_crc, maps_len);
     crc = ftlp_crc_combine(crc, ftlp_crc(tail->data, tail->len), tail->len);
-    ftlp_put32(tail, crc);
+    ftlp_put32(&out, crc);
     assert(hdr->len + maps_len + tail->len <= ssd_persist_max_len(ssd));
     *hdr_out = hdr;
     *maps_out = ssd->saved_maps;
@@ -616,7 +679,8 @@ void ssd_persist_finish_dirty(struct ssd *ssd, bool ok)
     memset(ssd->map_dirty, ok ? 0 : 1, chunks);
 }
 
-static GByteArray *ftlp_save_sparse(struct ssd *ssd, uint64_t digest);
+static void ftlp_save_sparse(struct ssd *ssd, uint64_t digest, FtlpWriter *g,
+                             SsdPersistPlan *counts);
 static bool ftlp_load_sparse(struct ssd *ssd, const uint8_t *buf, size_t len,
                              const SsdPersistKey *key, bool commit,
                              Error **errp);
@@ -696,19 +760,82 @@ static void ftlp_seal_oneshot_for_save(struct ssd *ssd)
 GByteArray *ssd_persist_save(struct ssd *ssd, uint64_t digest, int schema,
                              bool incremental)
 {
-    GByteArray *g;
+    GByteArray *buf = g_byte_array_new();
+    FtlpWriter out = { .buf = buf };
 
     ftlp_seal_oneshot_for_save(ssd);
     if (schema == FTLP_SCHEMA_SPARSE) {
-        return ftlp_save_sparse(ssd, digest);
+        SsdPersistPlan counts = { 0 };
+
+        ftlp_save_sparse(ssd, digest, &out, &counts);
+    } else {
+        ftlp_save_hdr(ssd, &out, digest, schema);
+        ftlp_save_maps(ssd, &out, incremental);
+        ftlp_save_tail(ssd, &out, schema);
     }
-    g = g_byte_array_new();
-    ftlp_save_hdr(ssd, g, digest, schema);
-    ftlp_save_maps(ssd, g, incremental);
-    ftlp_save_tail(ssd, g, schema);
-    ftlp_put32(g, ftlp_crc(g->data, g->len));
-    assert(g->len <= ssd_persist_max_len(ssd));
-    return g;
+    ftlp_put32(&out, ftlp_crc(buf->data, buf->len));
+    assert(buf->len <= (schema == FTLP_SCHEMA_SPARSE ?
+                        ssd_persist_sparse_max_len(ssd) :
+                        ssd_persist_max_len(ssd)));
+    return buf;
+}
+
+bool ssd_persist_plan(struct ssd *ssd, bool sparse, SsdPersistPlan *plan)
+{
+    struct line_mgmt *lm = &ssd->lm;
+
+    *plan = (SsdPersistPlan) { .sparse = sparse };
+    ftlp_seal_oneshot_for_save(ssd);
+    if (sparse) {
+        FtlpWriter counter = { 0 };
+
+        ftlp_save_sparse(ssd, 0, &counter, plan);
+        plan->bytes = counter.bytes + sizeof(uint32_t);
+        return plan->bytes <= ssd_persist_sparse_max_len(ssd);
+    } else {
+        uint64_t listed = (uint64_t)lm->free_line_cnt + lm->full_line_cnt +
+                          pqueue_size(lm->victim_line_pq);
+
+        if (listed > lm->tt_lines) {
+            return false;
+        }
+        /* Only listed lines contribute an ID to the three order lists. */
+        plan->bytes = ssd_persist_max_len(ssd) -
+                      (lm->tt_lines - listed) * sizeof(uint32_t);
+        return true;
+    }
+}
+
+bool ssd_persist_emit(struct ssd *ssd, uint64_t digest,
+                      const SsdPersistPlan *plan, SsdPersistEmit emit,
+                      void *opaque)
+{
+    g_autoptr(GByteArray) buf = g_byte_array_sized_new(FTLP_BATCH);
+    FtlpWriter out = {
+        .buf = buf, .emit = emit, .opaque = opaque, .crc = UINT32_MAX,
+    };
+    uint8_t trailer[4];
+
+    if (plan->sparse) {
+        SsdPersistPlan counts = *plan;
+
+        ftlp_save_sparse(ssd, digest, &out, &counts);
+        if (counts.records != plan->records || counts.blocks != plan->blocks ||
+            counts.implicit_runs != plan->implicit_runs) {
+            return false;
+        }
+    } else {
+        ftlp_save_hdr(ssd, &out, digest, FTLP_SCHEMA);
+        ftlp_save_maps(ssd, &out, false);
+        if (out.failed) {
+            return false;
+        }
+        ftlp_save_tail(ssd, &out, FTLP_SCHEMA);
+    }
+    ftlp_flush(&out);
+    stl_le_p(trailer, out.crc ^ UINT32_MAX);
+    return !out.failed && out.bytes + sizeof(trailer) == plan->bytes &&
+           emit(opaque, trailer, sizeof(trailer));
 }
 
 typedef struct FtlpBlk {
@@ -1462,11 +1589,11 @@ static void ftlp_sparse_free(FtlpSparseState *s)
     }
 }
 
-static GByteArray *ftlp_save_sparse(struct ssd *ssd, uint64_t digest)
+static void ftlp_save_sparse(struct ssd *ssd, uint64_t digest, FtlpWriter *g,
+                             SsdPersistPlan *counts)
 {
     struct ssdparams *spp = &ssd->sp;
     struct line_mgmt *lm = &ssd->lm;
-    GByteArray *g = g_byte_array_new();
     bool is_coarse = ssd_is_coarse_iu(ssd);
     uint64_t now = ssd_age_now(ssd);
     uint64_t *sv[FTLP_NSCALARS];
@@ -1485,8 +1612,8 @@ static GByteArray *ftlp_save_sparse(struct ssd *ssd, uint64_t digest)
     ftlp_put32(g, (uint32_t)spp->iu_pages);
     ftlp_put64(g, is_coarse ? 0 : ssd->seq_fill_lpns);
 
-    nimp_off = g->len;
-    ftlp_put64(g, 0);
+    nimp_off = g->bytes;
+    ftlp_put64(g, counts->implicit_runs);
     if (!is_coarse && ssd->map_live) {
         uint64_t leaf = 0;
 
@@ -1507,10 +1634,10 @@ static GByteArray *ftlp_save_sparse(struct ssd *ssd, uint64_t digest)
             nimp++;
         }
     }
-    stq_le_p(g->data + nimp_off, nimp);
+    counts->implicit_runs = nimp;
 
-    nrecs_off = g->len;
-    ftlp_put64(g, 0);
+    nrecs_off = g->bytes;
+    ftlp_put64(g, counts->records);
     if (!is_coarse) {
         if (ssd->map_live) {
             for (uint64_t leaf = 0; leaf < ssd->map_leaves; leaf++) {
@@ -1572,10 +1699,10 @@ static GByteArray *ftlp_save_sparse(struct ssd *ssd, uint64_t digest)
             }
         }
     }
-    stq_le_p(g->data + nrecs_off, nrecs);
+    counts->records = nrecs;
 
-    nblks_off = g->len;
-    ftlp_put64(g, 0);
+    nblks_off = g->bytes;
+    ftlp_put64(g, counts->blocks);
     for (uint64_t b = 0; b < (uint64_t)spp->tt_blks; b++) {
         struct nand_block *blk = ftlp_blk(ssd, b);
         uint8_t has_bits;
@@ -1598,19 +1725,23 @@ static GByteArray *ftlp_save_sparse(struct ssd *ssd, uint64_t digest)
         ftlp_put8(g, 0);
         if (has_bits) {
             size_t bbytes = DIV_ROUND_UP((uint32_t)blk->wp, 8);
-            size_t boff = g->len;
 
-            g_byte_array_set_size(g, boff + bbytes);
-            memset(g->data + boff, 0, bbytes);
-            for (int pg = 0; pg < blk->wp; pg++) {
-                if (blk->pg[pg].status == PG_VALID) {
-                    g->data[boff + (pg / 8)] |= (uint8_t)(1U << (pg % 8));
+            for (size_t byte = 0; byte < bbytes; byte++) {
+                uint8_t bits = 0;
+
+                for (int bit = 0; bit < 8; bit++) {
+                    size_t pg = byte * 8 + bit;
+
+                    if (pg < blk->wp && blk->pg[pg].status == PG_VALID) {
+                        bits |= 1U << bit;
+                    }
                 }
+                ftlp_put8(g, bits);
             }
         }
         nblks++;
     }
-    stq_le_p(g->data + nblks_off, nblks);
+    counts->blocks = nblks;
 
     for (uint64_t i = 0; i < (uint64_t)spp->tt_pls; i++) {
         ftlp_put32(g, ftlp_pl(ssd, i)->spares_used);
@@ -1662,9 +1793,11 @@ static GByteArray *ftlp_save_sparse(struct ssd *ssd, uint64_t digest)
     ftlp_put64(g, ssd->read_reclaim_line ?
                   (uint64_t)ssd->read_reclaim_line->id : FTLP_NONE);
     ftlp_put64(g, ssd->reclaim_why);
-    ftlp_put32(g, ftlp_crc(g->data, g->len));
-    assert(g->len <= ssd_persist_sparse_max_len(ssd));
-    return g;
+    if (g->buf && !g->emit) {
+        stq_le_p(g->buf->data + nimp_off, nimp);
+        stq_le_p(g->buf->data + nrecs_off, nrecs);
+        stq_le_p(g->buf->data + nblks_off, nblks);
+    }
 }
 
 static int ftlp_cmp_u64(const void *a, const void *b)

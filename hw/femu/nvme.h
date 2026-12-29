@@ -1695,6 +1695,20 @@ typedef struct SsdPersistKey {
 
 uint64_t ssd_persist_max_len(struct ssd *ssd);
 uint64_t ssd_persist_sparse_max_len(struct ssd *ssd);
+/* Stable while the controller and all of its workers are quiescent. */
+typedef struct SsdPersistPlan {
+    uint64_t bytes;
+    uint64_t implicit_runs;
+    uint64_t records;
+    uint64_t blocks;
+    bool sparse;
+} SsdPersistPlan;
+
+typedef bool (*SsdPersistEmit)(void *opaque, const uint8_t *data, size_t len);
+bool ssd_persist_plan(struct ssd *ssd, bool sparse, SsdPersistPlan *plan);
+bool ssd_persist_emit(struct ssd *ssd, uint64_t digest,
+                      const SsdPersistPlan *plan, SsdPersistEmit emit,
+                      void *opaque);
 GByteArray *ssd_persist_save(struct ssd *ssd, uint64_t digest, int schema,
                              bool incremental);
 bool ssd_persist_save_parts(struct ssd *ssd, uint64_t digest, int schema,

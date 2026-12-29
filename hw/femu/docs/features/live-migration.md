@@ -68,7 +68,10 @@ Additional limits:
   Dense FTLs use schema 2. A single FTL retains the original representation.
   Equal independent namespaces or shards use ordered, checksummed sections.
   The receiver validates every section before applying any of them.
-  Switchover still buffers the encoded payload in memory.
+  The sender plans section sizes while quiesced and writes at most 64 KiB
+  at a time. Sparse maps use a counting pass before emission. The receiver
+  retains the encoded payload through validation and commit. It reads dense
+  page tables directly from those bytes without allocating a second copy.
 - **CXL SSD:** `femu-cxl-ssd` has its own live migration support
   (`live-migration=on`, `ftl-precopy=on`); see
   [CXL SSD design](../design/cxl-ssd.md#pre-copy-the-ftl).

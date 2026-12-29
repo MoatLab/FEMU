@@ -13,6 +13,8 @@
 #include "qemu/osdep.h"
 #include "hw/pci/msix.h"
 #include "migration/blocker.h"
+#include "migration/qemu-file-types.h"
+#include "qemu/crc32c.h"
 #include "migration/vmstate.h"
 #include "qapi/error.h"
 #include "system/runstate.h"
@@ -309,59 +311,109 @@ static struct ssd *mig_ftl_at(FemuCtrl *n, uint32_t i)
     return ns->nr_ssd_shards > 1 ? ns->ssd_shards[i] : ns[i].ssd;
 }
 
-/* Keep the original unframed single-FTL representation on the wire. */
-static int mig_save_ftls(FemuCtrl *n)
+static bool mig_emit(void *opaque, const uint8_t *data, size_t len)
 {
-    uint32_t count = mig_ftl_count(n);
-    FemuStreamWriter sw = { 0 };
-    size_t len;
+    QEMUFile *f = opaque;
 
-    if (count > 1) {
-        femu_stream_writer_init(&sw);
-    }
+    qemu_put_buffer(f, data, len);
+    return !qemu_file_get_error(f);
+}
+
+/*
+ * Keep VMState v2 byte-compatible. Plan the lengths under quiesce so the
+ * sender never needs a contiguous image, even for the nested TLV format.
+ */
+static bool mig_save_ftls(QEMUFile *f, void *opaque, size_t size,
+                          const VMStateField *field, JSONWriter *vmdesc,
+                          Error **errp)
+{
+    FemuCtrl *n = opaque;
+    uint32_t count = mig_ftl_count(n);
+    g_autofree SsdPersistPlan *plans = g_new0(SsdPersistPlan, count);
+    uint64_t len = count > 1 ? sizeof(FemuStreamHdr) : 0;
+
     for (uint32_t i = 0; i < count; i++) {
         struct ssd *ssd = mig_ftl_at(n, i);
-        GByteArray *arr;
-        bool ok;
 
-        if (!ssd) {
-            femu_stream_writer_destroy(&sw);
-            return -EINVAL;
+        if (!ssd || !ssd_persist_plan(ssd, n->sparse_maps, &plans[i])) {
+            error_setg(errp, "femu: cannot size FTL section %u", i);
+            return false;
         }
-        /* Avoid materializing dense maps beyond the wire budget. */
-        if (!n->sparse_maps && ssd_persist_max_len(ssd) >
-            FEMU_STREAM_MAX_BYTES - sw.len) {
-            femu_stream_writer_destroy(&sw);
-            return -E2BIG;
+        if (count > 1) {
+            len += sizeof(FemuStreamChunkHdr);
         }
-        arr = ssd_persist_save(ssd, n->mig_hdr.config_digest,
-                               n->sparse_maps ? 3 : 2, false);
-        if (!arr || arr->len > FEMU_STREAM_MAX_BYTES) {
-            g_clear_pointer(&arr, g_byte_array_unref);
-            femu_stream_writer_destroy(&sw);
-            return -EIO;
+        if (len > FEMU_STREAM_MAX_BYTES ||
+            plans[i].bytes > FEMU_STREAM_MAX_BYTES - len) {
+            error_setg(errp, "femu: FTL exceeds VMState v2 size limit");
+            return false;
         }
-        if (count == 1) {
-            n->mig_ftl_len = arr->len;
-            n->mig_ftl_buf = g_byte_array_free(arr, false);
-            return 0;
+        len += plans[i].bytes;
+    }
+
+    qemu_put_be32(f, len);
+    if (count > 1) {
+        FemuStreamHdr hdr = {
+            .magic = cpu_to_le32(FEMU_STREAM_MAGIC),
+            .version = cpu_to_le16(FEMU_STREAM_VERSION),
+            .nr_chunks = cpu_to_le32(count),
+        };
+
+        qemu_put_buffer(f, (const uint8_t *)&hdr, sizeof(hdr));
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        if (count > 1) {
+            /*
+             * Each section ends in its own little-endian CRC-32C.
+             * Its outer CRC is therefore the fixed CRC-32C residue,
+             * also obtained from the empty message and its zero CRC.
+             */
+            const uint8_t zero[4] = { 0 };
+            FemuStreamChunkHdr ch = {
+                .type = cpu_to_le16(FEMU_CHUNK_FTL_SHARD),
+                .instance = cpu_to_le16(i),
+                .len = cpu_to_le32(plans[i].bytes),
+                .crc32c = cpu_to_le32(crc32c(UINT32_MAX, zero, 4)),
+            };
+
+            qemu_put_buffer(f, (const uint8_t *)&ch, sizeof(ch));
         }
-        ok = femu_stream_write_chunk(&sw, FEMU_CHUNK_FTL_SHARD, i,
-                                     arr->data, arr->len);
-        g_byte_array_unref(arr);
-        if (!ok) {
-            femu_stream_writer_destroy(&sw);
-            return -E2BIG;
+        if (!ssd_persist_emit(mig_ftl_at(n, i), n->mig_hdr.config_digest,
+                              &plans[i], mig_emit, f)) {
+            error_setg(errp, "femu: failed writing FTL section %u", i);
+            return false;
         }
     }
-    n->mig_ftl_buf = femu_stream_writer_finish(&sw, &len);
-    if (!n->mig_ftl_buf) {
-        femu_stream_writer_destroy(&sw);
-        return -EIO;
+    n->mig_last_ftl_bytes = len;
+    n->mig_saves++;
+    return true;
+}
+
+static bool mig_receive_ftls(QEMUFile *f, void *opaque, size_t size,
+                             const VMStateField *field, Error **errp)
+{
+    FemuCtrl *n = opaque;
+    uint32_t len = qemu_get_be32(f);
+
+    if (!len || len > FEMU_STREAM_MAX_BYTES || qemu_file_get_error(f)) {
+        error_setg(errp, "femu: invalid VMState FTL length");
+        return false;
+    }
+    n->mig_ftl_buf = g_try_malloc(len);
+    if (!n->mig_ftl_buf ||
+        qemu_get_buffer(f, n->mig_ftl_buf, len) != len) {
+        g_clear_pointer(&n->mig_ftl_buf, g_free);
+        error_setg(errp, "femu: cannot receive %u FTL bytes", len);
+        return false;
     }
     n->mig_ftl_len = len;
-    return 0;
+    return true;
 }
+
+static const VMStateInfo mig_ftl_info = {
+    .name = "femu-ftl",
+    .save = mig_save_ftls,
+    .load = mig_receive_ftls,
+};
 
 /* Use identical ordering and section checks during validation and commit. */
 static bool mig_load_ftls(FemuCtrl *n, const SsdPersistKey *key, bool commit)
@@ -456,17 +508,6 @@ static int femu_vmstate_pre_save(void *opaque)
         }
     }
 
-    /* Serialize BBSSD FTL state (single or sharded via FemuStateStream v2). */
-    g_clear_pointer(&n->mig_ftl_buf, g_free);
-    n->mig_ftl_len = 0;
-    if (BBSSD(n) && n->ssd) {
-        int ret = mig_save_ftls(n);
-
-        if (ret) {
-            return ret;
-        }
-    }
-
     /*
      * Backing-store DRAM is migrated natively via QEMU's dirty-tracked RAM
      * migration stream (b->mig_mr or private hostmem). Keep mig_data_len=0
@@ -474,10 +515,8 @@ static int femu_vmstate_pre_save(void *opaque)
      */
     g_clear_pointer(&n->mig_data_buf, g_free);
     n->mig_data_len = 0;
-    n->mig_last_ftl_bytes = n->mig_ftl_len;
     n->mig_last_data_bytes = (n->mbe && n->mbe->size > 0) ?
         (uint32_t)MIN((uint64_t)n->mbe->size, (uint64_t)UINT32_MAX) : 0;
-    n->mig_saves++;
     return 0;
 }
 
@@ -806,14 +845,6 @@ static const VMStateDescription vmstate_femu_queue = {
     }
 };
 
-/* Validate lengths before VMSTATE_VBUFFER_ALLOC_UINT32 allocates. */
-static bool mig_ftl_size_valid(void *opaque, int version_id)
-{
-    FemuCtrl *n = opaque;
-
-    return n->mig_ftl_len && n->mig_ftl_len <= FEMU_STREAM_MAX_BYTES;
-}
-
 static bool mig_data_size_valid(void *opaque, int version_id)
 {
     FemuCtrl *n = opaque;
@@ -865,10 +896,11 @@ const VMStateDescription femu_vmstate = {
                              vmstate_femu_queue, FemuMigQueue),
         VMSTATE_STRUCT_ARRAY(mig_cq, FemuCtrl, FEMU_MIG_MAX_Q, 1,
                              vmstate_femu_queue, FemuMigQueue),
-        VMSTATE_UINT32(mig_ftl_len, FemuCtrl),
-        VMSTATE_VALIDATE("ftl length", mig_ftl_size_valid),
-        VMSTATE_VBUFFER_ALLOC_UINT32(mig_ftl_buf, FemuCtrl, 0, NULL,
-                                     mig_ftl_len),
+        {
+            .name = "mig_ftl_buf",
+            .info = &mig_ftl_info,
+            .flags = VMS_SINGLE,
+        },
         VMSTATE_UINT32(mig_data_len, FemuCtrl),
         VMSTATE_VALIDATE("data length", mig_data_size_valid),
         VMSTATE_VBUFFER_ALLOC_UINT32(mig_data_buf, FemuCtrl, 0, NULL,
