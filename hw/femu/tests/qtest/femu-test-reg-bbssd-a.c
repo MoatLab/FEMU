@@ -654,6 +654,15 @@ void femu_register_tests_bbssd_a(void)
             "zns_num_plane=2,zns_num_blk=32,zns_flash_type=4,"
             "zns_slc_zones=2,zns_pg_rd_lat=100000000"
     });
+    qos_add_test("zns-slc-zones-inline", "femu", femu_test_zns_slc_zones,
+                 &(QOSGraphTestOptions) {
+        .arg = (void *)"inline",
+        .edge.extra_device_opts =
+            "id=mixed,devsz_mb=32,femu_mode=3,secsz=512,zns_num_ch=1,"
+            "zns_num_lun=1,zns_num_plane=2,zns_num_blk=32,zns_flash_type=4,"
+            "zns_slc_zones=2,zns_pg_rd_lat=100000000,zns_lun_contention=1,"
+            "ftl_inline=on"
+    });
     qos_add_test("zns-slc-zones-types", "femu", femu_test_zns_slc_zones,
                  &(QOSGraphTestOptions) {
         .arg = (void *)"types",

@@ -4817,6 +4817,8 @@ void femu_test_zns_slc_zones(void *obj, void *data,
     QTestState *qts = femu->dev.bus->qts;
     FemuCtrlState c = { 0 };
     bool types = data && !strcmp(data, "types");
+    bool inline_io = data && !strcmp(data, "inline");
+    int64_t steps = 0;
     uint64_t buf = guest_alloc(alloc, FEMU_DATA_SIZE);
     uint64_t lpb;
     uint64_t zsze;
@@ -4865,7 +4867,16 @@ void femu_test_zns_slc_zones(void *obj, void *data,
                                         2 * zsze + i * lpb, buf)), ==,
                         NVME_SUCCESS);
     }
+    if (inline_io) {
+        steps = femu_g1_qom_get(qts, "mixed", "x-ftl-inline-steps");
+    }
     ms = femu_zns_ms(&c, NVME_CMD_READ, 2 * zsze, buf);
+    if (inline_io) {
+        int64_t after = femu_g1_qom_get(qts, "mixed", "x-ftl-inline-steps");
+
+        g_assert_cmpint(after, >, steps);
+        steps = after;
+    }
     g_test_message("native read %" PRId64 " ms", ms);
     g_assert_cmpint(ms, >=, types ? 20 : 95);
     /*
@@ -4880,6 +4891,12 @@ void femu_test_zns_slc_zones(void *obj, void *data,
         }
         g_test_message("SLC read %" PRId64 " ms", ms);
         g_assert_cmpint(ms, <, 15);
+    }
+
+    if (inline_io) {
+        /* Both sets of five SLC reads must take the inline path. */
+        g_assert_cmpint(femu_g1_qom_get(qts, "mixed", "x-ftl-inline-steps"),
+                        >=, steps + 10);
     }
 
     err = femu_ckpt_try_add(qts, "s1", 7, ",'femu_mode':3,'zns_flash_type':1,"
