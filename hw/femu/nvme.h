@@ -693,6 +693,24 @@ static inline NvmeNamespace *nvme_ns(FemuCtrl *n, uint32_t nsid)
     return ns && nvme_ns_attached(n, ns) ? ns : NULL;
 }
 
+/* Translate a contiguous guest range and optionally cache its RAM slot. */
+static inline uint8_t *hiops_gpa_hva(const FemuCtrl *n, uint64_t gpa,
+                                     uint64_t len, uint8_t *hint)
+{
+    for (int i = 0; i < n->hiops_nram; i++) {
+        const struct HiopsRamEnt *e = &n->hiops_ram[i];
+
+        if (gpa >= e->gpa_base && len <= e->size &&
+            gpa - e->gpa_base <= e->size - len) {
+            if (hint) {
+                *hint = i;
+            }
+            return e->hva_base + (gpa - e->gpa_base);
+        }
+    }
+    return NULL;
+}
+
 /* Return the poller that owns this I/O SQ in the strided sweep. */
 static inline int nvme_sq_poller(FemuCtrl *n, const NvmeSQueue *sq)
 {
@@ -1574,6 +1592,7 @@ void bbssd_fs_fail(NvmeNamespace *ns, NvmeRequest *req, bool read,
                    uint64_t slba);
 uint16_t bbssd_flush_all(FemuCtrl *n);
 uint16_t bbssd_drain_namespace(NvmeNamespace *ns, uint64_t stime, int64_t *lat);
+uint16_t nvme_io_cmd(FemuCtrl *n, NvmeCmd *cmd, NvmeRequest *req);
 uint16_t nvme_power_io(FemuCtrl *n, NvmeRequest *req);
 
 /* Misc */
