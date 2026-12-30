@@ -1554,7 +1554,7 @@ static inline void nvme_ssd_read(FemuCtrl *n, const uint8_t *mb,
             }
             qatomic_store_release(&s->inline_read, false);
         }
-        if (!qatomic_load_acquire(&b->range_locks[stripe].writing)) {
+        if (!qatomic_load_acquire(&b->writing[stripe])) {
             memcpy(h0, mb, len0);
             if (rem) {
                 memcpy(h1, mb + len0, rem);

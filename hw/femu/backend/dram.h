@@ -35,7 +35,6 @@ typedef enum FemuStoreMode {
 /* Cacheline-isolated striped backend range lock. */
 typedef struct FemuRangeLock {
     QemuMutex lock;
-    bool writing;
 } QEMU_ALIGNED(64) FemuRangeLock;
 
 /* Single writer per slot. Zero means idle, otherwise stripe index + 1. */
@@ -66,6 +65,7 @@ typedef struct SsdDramBackend {
     struct MemoryRegion *mig_mr; /* QEMU migratable RAMBlock (migratable=on) */
     FemuRangeLock *range_locks; /* NULL: accesses take no lock */
     FemuRangeReader *readers;
+    bool *writing;          /* per-stripe flags after the reader slots */
     unsigned nr_readers;
     uint64_t range_waits;   /* lock takes that found the lock held */
 } SsdDramBackend;

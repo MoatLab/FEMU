@@ -492,9 +492,15 @@ void backend_init_range_locks(SsdDramBackend *b)
 void backend_init_readers(SsdDramBackend *b, unsigned count)
 {
     size_t bytes = sizeof(*b->readers) * count;
+    size_t total = bytes + sizeof(*b->writing) * BACKEND_RANGE_LOCKS;
 
-    b->readers = qemu_memalign(64, bytes);
-    memset(b->readers, 0, bytes);
+    /*
+     * Keep the flags read by every poller together, off the mutex lines.
+     * The aligned reader slots leave the flags on their own cache lines.
+     */
+    b->readers = qemu_memalign(64, total);
+    memset(b->readers, 0, total);
+    b->writing = (bool *)(b->readers + count);
     b->nr_readers = count;
 }
 
@@ -509,6 +515,7 @@ void backend_free_range_locks(SsdDramBackend *b)
     if (b->readers) {
         qemu_vfree(b->readers);
         b->readers = NULL;
+        b->writing = NULL;
         b->nr_readers = 0;
     }
     qemu_vfree(b->range_locks);
@@ -852,7 +859,7 @@ static void backend_wait_readers(SsdDramBackend *b, int run[2][2], int nr)
 {
     for (int r = 0; r < nr; r++) {
         for (int i = run[r][0]; i <= run[r][1]; i++) {
-            qatomic_set(&b->range_locks[i].writing, true);
+            qatomic_set(&b->writing[i], true);
         }
     }
     smp_mb(); /* publish the closed stripes before scanning readers */
@@ -937,8 +944,8 @@ static void unlock_range(SsdDramBackend *b, uint64_t off, uint64_t len)
     nr = backend_range_runs(off, len, run);
     for (r = 0; r < nr; r++) {
         for (i = run[r][0]; i <= run[r][1]; i++) {
-            if (b->readers && qatomic_read(&b->range_locks[i].writing)) {
-                qatomic_store_release(&b->range_locks[i].writing, false);
+            if (b->readers && qatomic_read(&b->writing[i])) {
+                qatomic_store_release(&b->writing[i], false);
             }
             qemu_mutex_unlock(&b->range_locks[i].lock);
         }
