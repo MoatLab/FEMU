@@ -304,8 +304,12 @@ bool femu_migrate_init(FemuCtrl *n, Error **errp)
     return true;
 }
 
-static void mig_free_ftls(FemuCtrl *n)
+static void mig_free_incoming(FemuCtrl *n)
 {
+    for (unsigned i = 0; i < FEMU_MIG_MAX_Q; i++) {
+        g_clear_pointer(&n->mig_sq[i].pages, g_free);
+        g_clear_pointer(&n->mig_cq[i].pages, g_free);
+    }
     if (n->mig_ftl_file) {
         g_clear_pointer(&n->mig_ftl_file, g_mapped_file_unref);
         n->mig_ftl_buf = NULL;
@@ -333,7 +337,7 @@ void femu_migrate_exit(FemuCtrl *n)
     }
     g_clear_pointer(&n->mig_peer, qapi_free_FemuMigrationCaps);
     migrate_del_blocker(&n->migration_blocker);
-    mig_free_ftls(n);
+    mig_free_incoming(n);
 }
 
 /* Shards and independent namespaces are mutually exclusive at realize. */
@@ -393,9 +397,15 @@ static uint64_t mig_total_limit(FemuCtrl *n, bool batches)
  * opens. Keep the wire digest unchanged for existing receivers. */
 static char *mig_config_id(FemuCtrl *n)
 {
+    uint64_t id = femu_migrate_config_digest(n);
+
+    id = fnv1a_u64(id, n->db_stride);
+    id = fnv1a_u64(id, n->cqr);
+    id = fnv1a_u64(id, n->max_q_ents);
+    id = fnv1a_u64(id, n->mpsmin);
+    id = fnv1a_u64(id, n->mpsmax);
     return g_strdup_printf("%016" PRIx64 "-%016" PRIx64,
-                           femu_migrate_config_digest(n),
-                           femu_persist_digest(n, true));
+                           id, femu_persist_digest(n, true));
 }
 
 static bool mig_select_output(FemuCtrl *n, const FemuMigrationCaps *peer,
@@ -758,6 +768,61 @@ static bool mig_stage_ftls(QEMUFile *f, FemuCtrl *n, uint64_t len,
     return true;
 }
 
+/* The sender records one slot per queue, indexed by the queue ID. */
+static bool mig_slot_valid(const FemuCtrl *n, const FemuMigQueue *mq,
+                           uint32_t i, bool sq, uint32_t page_size)
+{
+    uint8_t allowed = FEMU_MIG_Q_ACTIVE | FEMU_MIG_Q_DISCONTIG |
+                      (sq ? 0 : FEMU_MIG_Q_IRQ);
+    bool split = mq->flags & FEMU_MIG_Q_DISCONTIG;
+
+    if (!(mq->flags & FEMU_MIG_Q_ACTIVE)) {
+        return !mq->flags && (i || !n->mig_was_enabled);
+    }
+    if (!n->mig_was_enabled || (mq->flags & ~allowed) || mq->qid != i ||
+        mq->size < 2 || mq->head >= mq->size || mq->tail >= mq->size ||
+        mq->phase_or_prio > (sq ? 3 : 1) ||
+        (split ? (!i || n->cqr) :
+         (!mq->dma_addr || (mq->dma_addr & (page_size - 1))))) {
+        return false;
+    }
+    if (!i) {
+        return !mq->peer_or_vec && mq->size <= 4096;
+    }
+    if (mq->size - 1U > n->max_q_ents) {
+        return false;
+    }
+    if (sq) {
+        return mq->peer_or_vec && mq->peer_or_vec <= n->nr_io_queues &&
+               (n->mig_cq[mq->peer_or_vec].flags & FEMU_MIG_Q_ACTIVE);
+    }
+    return mq->peer_or_vec <= n->nr_io_queues &&
+           (!n->parent_obj.msix_entries_nr ||
+            mq->peer_or_vec < n->parent_obj.msix_entries_nr);
+}
+
+static bool mig_queues_match(const FemuCtrl *n, uint32_t qmax)
+{
+    uint32_t mps = NVME_CC_MPS(n->bar.cc);
+    uint32_t page_size = 1u << (12 + mps);
+
+    if (!n->migratable || n->nr_io_queues >= FEMU_MIG_MAX_Q ||
+        !!n->dbs_addr != !!n->eis_addr ||
+        (n->dbs_addr && !n->mig_was_enabled) ||
+        (n->mig_was_enabled && (mps < n->mpsmin || mps > n->mpsmax)) ||
+        n->mig_n_sq != qmax || n->mig_n_cq != qmax ||
+        n->mig_was_enabled != !!NVME_CC_EN(n->bar.cc)) {
+        return false;
+    }
+    for (uint32_t i = 0; i < qmax; i++) {
+        if (!mig_slot_valid(n, &n->mig_sq[i], i, true, page_size) ||
+            !mig_slot_valid(n, &n->mig_cq[i], i, false, page_size)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool mig_receive_ftls(QEMUFile *f, void *opaque, size_t size,
                              const VMStateField *field, Error **errp)
 {
@@ -765,6 +830,10 @@ static bool mig_receive_ftls(QEMUFile *f, void *opaque, size_t size,
     bool batches = n->mig_hdr.version == FEMU_MIG_BATCH_VERSION;
     uint64_t len;
 
+    if (!mig_queues_match(n, n->nr_io_queues + 1)) {
+        error_setg(errp, "femu: invalid migration queue layout");
+        return false;
+    }
     if (n->mig_hdr.magic != FEMU_MIG_MAGIC ||
         (n->mig_hdr.version != FEMU_MIG_VERSION &&
          !(n->mig_stream_v3 && batches)) ||
@@ -780,21 +849,21 @@ static bool mig_receive_ftls(QEMUFile *f, void *opaque, size_t size,
     }
     if (n->mig_file_staging) {
         if (!mig_stage_ftls(f, n, len, errp)) {
-            mig_free_ftls(n);
+            mig_free_incoming(n);
             return false;
         }
     } else {
         n->mig_ftl_buf = g_try_malloc(len);
         if (!n->mig_ftl_buf ||
             qemu_get_buffer(f, n->mig_ftl_buf, len) != len) {
-            mig_free_ftls(n);
+            mig_free_incoming(n);
             error_setg(errp, "femu: cannot receive %" PRIu64 " FTL bytes", len);
             return false;
         }
         n->mig_ftl_len = len;
     }
     if (qemu_get_be32(f) != 0 || qemu_file_get_error(f)) {
-        mig_free_ftls(n);
+        mig_free_incoming(n);
         error_setg(errp, "femu: invalid FTL trailer");
         return false;
     }
@@ -896,6 +965,7 @@ static int femu_vmstate_pre_save(void *opaque)
     n->mig_hdr.epoch++;
     n->mig_hdr.model_now_ns = femu_dev_now(n);
 
+    mig_free_incoming(n);
     memset(n->mig_sq, 0, sizeof(n->mig_sq));
     memset(n->mig_cq, 0, sizeof(n->mig_cq));
     n->mig_n_sq = qmax;
@@ -931,6 +1001,12 @@ static int femu_vmstate_pre_save(void *opaque)
         }
     }
 
+    if (!mig_queues_match(n, qmax) ||
+        (n->mig_was_enabled &&
+         n->page_size != (1u << (12 + NVME_CC_MPS(n->bar.cc))))) {
+        return -EINVAL;
+    }
+
     /*
      * Backing-store DRAM is migrated natively via QEMU's dirty-tracked RAM
      * migration stream (b->mig_mr or private hostmem). Keep mig_data_len=0
@@ -945,7 +1021,7 @@ static void femu_vmstate_post_save(void *opaque)
 {
     FemuCtrl *n = opaque;
 
-    mig_free_ftls(n);
+    mig_free_incoming(n);
     /*
      * Leave pollers quiesced here: if migration completes the source stays
      * stopped; if migration is cancelled or fails, QEMU's VM state change
@@ -965,43 +1041,116 @@ static int femu_vmstate_pre_load(void *opaque)
     if (n->dataplane_started || (n->sq && n->sq[0]) || (n->cq && n->cq[0])) {
         nvme_clear_ctrl(n, false, FEMU_FS_WHY_RESET);
     }
-    mig_free_ftls(n);
+    mig_free_incoming(n);
     return 0;
 }
 
-/* The sender records one slot per queue, indexed by the queue ID. */
-static bool mig_queues_match(const FemuCtrl *n, uint32_t qmax)
+static bool mig_pages_needed(void *opaque)
 {
-    if (!!n->dbs_addr != !!n->eis_addr ||
-        (n->dbs_addr && !n->mig_was_enabled) ||
-        n->mig_n_sq != qmax || n->mig_n_cq != qmax ||
-        n->mig_was_enabled != !!NVME_CC_EN(n->bar.cc)) {
+    FemuCtrl *n = opaque;
+
+    for (uint32_t i = 1; i < FEMU_MIG_MAX_Q; i++) {
+        if ((n->mig_sq[i].flags | n->mig_cq[i].flags) & FEMU_MIG_Q_DISCONTIG) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* The guest may have reused its Create Queue PRP list. Transfer the
+ * decoded addresses in slot order, SQ then CQ, without chasing guest RAM.
+ * The validated queue depth and entry size bound every allocation. */
+static bool mig_queue_pages(QEMUFile *f, FemuCtrl *n, bool load, Error **errp)
+{
+    uint32_t page_size = 1u << (12 + NVME_CC_MPS(n->bar.cc));
+
+    if (!mig_queues_match(n, n->nr_io_queues + 1) || !mig_pages_needed(n)) {
+        error_setg(errp, "femu: invalid queue page subsection");
         return false;
     }
-    for (uint32_t i = 0; i < qmax; i++) {
-        const FemuMigQueue *sq = &n->mig_sq[i];
-        const FemuMigQueue *cq = &n->mig_cq[i];
-        bool has_sq = sq->flags & FEMU_MIG_Q_ACTIVE;
-        bool has_cq = cq->flags & FEMU_MIG_Q_ACTIVE;
+    for (uint32_t i = 1; i <= n->nr_io_queues; i++) {
+        for (unsigned kind = 0; kind < 2; kind++) {
+            FemuMigQueue *mq = kind ? &n->mig_cq[i] : &n->mig_sq[i];
+            unsigned shift = kind ? NVME_MIN_CQUEUE_ES : NVME_MIN_SQUEUE_ES;
+            uint32_t count = DIV_ROUND_UP((uint64_t)mq->size << shift,
+                                          page_size);
+            uint64_t *pages;
 
-        if (!i && (has_sq != n->mig_was_enabled ||
-                   has_cq != n->mig_was_enabled)) {
-            return false;
+            if (!(mq->flags & FEMU_MIG_Q_DISCONTIG)) {
+                continue;
+            }
+            if (load) {
+                if (mq->pages || qemu_get_be32(f) != count) {
+                    error_setg(errp, "femu: invalid queue page count");
+                    return false;
+                }
+                pages = mq->pages = g_new(uint64_t, count);
+            } else {
+                pages = kind ? n->cq[i]->prp_list : n->sq[i]->prp_list;
+                if (!pages) {
+                    error_setg(errp, "femu: missing queue page list");
+                    return false;
+                }
+                qemu_put_be32(f, count);
+            }
+            for (uint32_t j = 0; j < count; j++) {
+                if (load) {
+                    pages[j] = qemu_get_be64(f);
+                }
+                if (!pages[j] || (pages[j] & (page_size - 1))) {
+                    error_setg(errp, "femu: invalid page %u of queue %u", j, i);
+                    return false;
+                }
+                if (!load) {
+                    qemu_put_be64(f, pages[j]);
+                }
+            }
         }
-        if ((has_sq || has_cq) && !n->mig_was_enabled) {
-            return false;
-        }
-        if (has_cq && (cq->qid != i || !cq->size ||
-                       cq->phase_or_prio > 1)) {
-            return false;
-        }
-        if (has_sq && (sq->qid != i || !sq->size ||
-                       sq->phase_or_prio > 3)) {
-            return false;
-        }
+    }
+    if (qemu_file_get_error(f)) {
+        error_setg(errp, "femu: incomplete queue page subsection");
+        return false;
     }
     return true;
 }
+
+static bool mig_save_pages(QEMUFile *f, void *pv, size_t size,
+                           const VMStateField *field, JSONWriter *vmdesc,
+                           Error **errp)
+{
+    return mig_queue_pages(f, pv, false, errp);
+}
+
+static bool mig_load_pages(QEMUFile *f, void *pv, size_t size,
+                           const VMStateField *field, Error **errp)
+{
+    if (!mig_queue_pages(f, pv, true, errp)) {
+        mig_free_incoming(pv);
+        return false;
+    }
+    return true;
+}
+
+static const VMStateInfo mig_pages_info = {
+    .name = "femu-queue-pages",
+    .save = mig_save_pages,
+    .load = mig_load_pages,
+};
+
+static const VMStateDescription vmstate_femu_pages = {
+    .name = "femu/queue-pages",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = mig_pages_needed,
+    .fields = (const VMStateField[]) {
+        {
+            .name = "pages",
+            .info = &mig_pages_info,
+            .flags = VMS_SINGLE,
+        },
+        VMSTATE_END_OF_LIST()
+    }
+};
 
 static int femu_vmstate_post_load(void *opaque, int version_id)
 {
@@ -1021,8 +1170,16 @@ static int femu_vmstate_post_load(void *opaque, int version_id)
     int ret = 0;
 
     /* 1. Check queue slots and all FTL sections before installation. */
-    if (!mig_queues_match(n, qmax) || !n->ssd ||
-        !mig_prepare_ftls(n, &key, restore)) {
+    for (uint32_t i = 1; i < qmax; i++) {
+        if (!!(n->mig_sq[i].flags & FEMU_MIG_Q_DISCONTIG) !=
+            !!n->mig_sq[i].pages ||
+            !!(n->mig_cq[i].flags & FEMU_MIG_Q_DISCONTIG) !=
+            !!n->mig_cq[i].pages) {
+            ret = -EINVAL;
+            goto out;
+        }
+    }
+    if (!n->ssd || !mig_prepare_ftls(n, &key, restore)) {
         ret = -EINVAL;
         goto out;
     }
@@ -1042,16 +1199,9 @@ static int femu_vmstate_post_load(void *opaque, int version_id)
      * I/O queues + shadow doorbell mappings. Validate every untrusted field
      * (head/tail, vector/cqid bounds, duplicate qid) before calling init.
      */
-    if (n->mig_n_cq > 0 && (n->mig_cq[0].flags & FEMU_MIG_Q_ACTIVE) &&
-        n->mig_cq[0].size) {
+    if (n->mig_was_enabled) {
         FemuMigQueue *mq = &n->mig_cq[0];
-        uint32_t msix_nr = n->parent_obj.msix_entries_nr;
 
-        if (mq->head >= mq->size || mq->tail >= mq->size ||
-            (msix_nr && mq->peer_or_vec >= msix_nr)) {
-            ret = -EINVAL;
-            goto fail_unwind;
-        }
         if (nvme_init_cq(&n->admin_cq, n, mq->dma_addr, 0, mq->peer_or_vec,
                          mq->size, (mq->flags & FEMU_MIG_Q_IRQ) != 0,
                          !(mq->flags & FEMU_MIG_Q_DISCONTIG))) {
@@ -1063,15 +1213,9 @@ static int femu_vmstate_post_load(void *opaque, int version_id)
         n->admin_cq.phase = mq->phase_or_prio;
         n->admin_cq.is_active = 1;
     }
-    if (n->mig_n_sq > 0 && (n->mig_sq[0].flags & FEMU_MIG_Q_ACTIVE) &&
-        n->mig_sq[0].size) {
+    if (n->mig_was_enabled) {
         FemuMigQueue *mq = &n->mig_sq[0];
 
-        if (mq->head >= mq->size || mq->tail >= mq->size ||
-            mq->peer_or_vec != 0 || !n->cq[0]) {
-            ret = -EINVAL;
-            goto fail_unwind;
-        }
         if (nvme_init_sq(&n->admin_sq, n, mq->dma_addr, 0, 0,
                          mq->size, mq->phase_or_prio,
                          !(mq->flags & FEMU_MIG_Q_DISCONTIG))) {
@@ -1087,25 +1231,21 @@ static int femu_vmstate_post_load(void *opaque, int version_id)
     }
 
     if (n->dataplane_started) {
-        uint32_t msix_nr = n->parent_obj.msix_entries_nr;
-
         resume = nvme_pause_pollers(n);
-        for (uint32_t i = 1; i < qmax && i < n->mig_n_cq; i++) {
+        for (uint32_t i = 1; i < qmax; i++) {
             FemuMigQueue *mq = &n->mig_cq[i];
             NvmeCQueue *cq;
 
             if (!(mq->flags & FEMU_MIG_Q_ACTIVE) || !mq->size) {
                 continue;
             }
-            if (!mq->qid || mq->qid >= qmax || n->cq[mq->qid] ||
-                mq->head >= mq->size || mq->tail >= mq->size ||
-                mq->peer_or_vec > n->nr_io_queues ||
-                (msix_nr && mq->peer_or_vec >= msix_nr)) {
+            if (n->cq[i]) {
                 ret = -EINVAL;
                 goto fail_unwind;
             }
             cq = qemu_memalign(64, sizeof(*cq));
             memset(cq, 0, sizeof(*cq));
+            cq->prp_list = mq->pages;
             if (nvme_init_cq(cq, n, mq->dma_addr, mq->qid, mq->peer_or_vec,
                              mq->size, (mq->flags & FEMU_MIG_Q_IRQ) != 0,
                              !(mq->flags & FEMU_MIG_Q_DISCONTIG))) {
@@ -1113,6 +1253,7 @@ static int femu_vmstate_post_load(void *opaque, int version_id)
                 ret = -EINVAL;
                 goto fail_unwind;
             }
+            mq->pages = NULL; /* queue now owns the decoded list */
             nvme_setup_virq(n, cq);
             cq->head = mq->head;
             cq->tail = mq->tail;
@@ -1120,22 +1261,20 @@ static int femu_vmstate_post_load(void *opaque, int version_id)
             cq->is_active = 1;
         }
 
-        for (uint32_t i = 1; i < qmax && i < n->mig_n_sq; i++) {
+        for (uint32_t i = 1; i < qmax; i++) {
             FemuMigQueue *mq = &n->mig_sq[i];
             NvmeSQueue *sq;
 
             if (!(mq->flags & FEMU_MIG_Q_ACTIVE) || !mq->size) {
                 continue;
             }
-            if (!mq->qid || mq->qid >= qmax || n->sq[mq->qid] ||
-                mq->head >= mq->size || mq->tail >= mq->size ||
-                !mq->peer_or_vec || mq->peer_or_vec >= qmax ||
-                !n->cq[mq->peer_or_vec]) {
+            if (n->sq[i] || !n->cq[mq->peer_or_vec]) {
                 ret = -EINVAL;
                 goto fail_unwind;
             }
             sq = qemu_memalign(64, sizeof(*sq));
             memset(sq, 0, sizeof(*sq));
+            sq->prp_list = mq->pages;
             if (nvme_init_sq(sq, n, mq->dma_addr, mq->qid, mq->peer_or_vec,
                              mq->size, mq->phase_or_prio,
                              !(mq->flags & FEMU_MIG_Q_DISCONTIG))) {
@@ -1143,6 +1282,7 @@ static int femu_vmstate_post_load(void *opaque, int version_id)
                 ret = -EINVAL;
                 goto fail_unwind;
             }
+            mq->pages = NULL; /* queue now owns the decoded list */
             sq->head = mq->head;
             sq->tail = mq->tail;
         }
@@ -1179,7 +1319,7 @@ fail_unwind:
 
 out:
     g_clear_pointer(&restore, ssd_restore_free);
-    mig_free_ftls(n);
+    mig_free_incoming(n);
     return ret;
 }
 
@@ -1264,5 +1404,9 @@ const VMStateDescription femu_vmstate = {
             .flags = VMS_SINGLE,
         },
         VMSTATE_END_OF_LIST()
-    }
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_femu_pages,
+        NULL,
+    },
 };

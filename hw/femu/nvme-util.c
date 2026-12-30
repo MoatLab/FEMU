@@ -1057,54 +1057,41 @@ uint8_t nvme_cq_full(NvmeCQueue *cq)
 uint64_t *nvme_setup_discontig(FemuCtrl *n, uint64_t prp_addr, uint16_t
                                queue_depth, uint16_t entry_size)
 {
-    uint32_t prps_per_page = n->page_size >> 3;
-    uint64_t *prp;
-    uint64_t total_prps;
-    uint64_t *prp_list;
-    uint64_t i;
+    uint32_t per_page = n->page_size / sizeof(uint64_t);
+    uint32_t total, done = 0;
+    g_autofree uint64_t *prp = NULL;
+    g_autofree uint64_t *pages = NULL;
 
-    /* nvme_discontig() divides by the entries per page */
-    if (!entry_size || entry_size > n->page_size) {
+    if (!queue_depth || !entry_size || entry_size > n->page_size ||
+        per_page < 2) {
         return NULL;
     }
-    total_prps = DIV_ROUND_UP((uint64_t)queue_depth * entry_size,
-                              n->page_size);
-    prp = g_malloc0(sizeof(uint64_t) * prps_per_page);
-    prp_list = g_malloc0(total_prps * sizeof(*prp_list));
+    total = DIV_ROUND_UP((uint64_t)queue_depth * entry_size, n->page_size);
+    prp = g_new(uint64_t, MIN(total, per_page));
+    pages = g_new(uint64_t, total);
+    while (done < total) {
+        bool chained = total - done > per_page;
+        uint32_t count = chained ? per_page - 1 : total - done;
+        size_t bytes = (count + chained) * sizeof(*prp);
 
-    /*
-     * Each page of the list is read from guest memory and its entries are the
-     * queue's pages. This wrote instead of read, and wrote the address of the
-     * local pointer rather than the buffer behind it, so it put a host heap
-     * address into guest memory and left the buffer empty -- which then failed
-     * every entry's validity check, so a discontiguous queue never came up at
-     * all. It also skipped the load for the final page, so a queue whose list
-     * fits in one page never read anything.
-     *
-     * A list longer than one page chains through the last entry of each full
-     * page. Reaching that needs a queue of more than prps_per_page pages, which
-     * the entries property cannot currently reach, and it is not exercised.
-     */
-    for (i = 0; i < total_prps; i++) {
-        if (i % prps_per_page == 0) {
-            if (!prp_addr || prp_addr & (n->page_size - 1)) {
-                g_free(prp);
-                g_free(prp_list);
-                return NULL;
-            }
-            nvme_addr_read(n, prp_addr, (uint8_t *)prp, n->page_size);
-            prp_addr = le64_to_cpu(prp[prps_per_page - 1]);
-        }
-        prp_list[i] = le64_to_cpu(prp[i % prps_per_page]);
-        if (!prp_list[i] || prp_list[i] & (n->page_size - 1)) {
-            g_free(prp);
-            g_free(prp_list);
+        if (!prp_addr || (prp_addr & (n->page_size - 1)) ||
+            nvme_addr_read(n, prp_addr, prp, bytes) != MEMTX_OK) {
             return NULL;
         }
-    }
+        for (uint32_t i = 0; i < count; i++) {
+            uint64_t page = le64_to_cpu(prp[i]);
 
-    g_free(prp);
-    return prp_list;
+            if (!page || (page & (n->page_size - 1))) {
+                return NULL;
+            }
+            pages[done++] = page;
+        }
+        /* Only a non-final list page reserves its last entry for a link. */
+        if (chained) {
+            prp_addr = le64_to_cpu(prp[count]);
+        }
+    }
+    return g_steal_pointer(&pages);
 }
 
 /*
@@ -1729,7 +1716,8 @@ uint16_t nvme_init_sq(NvmeSQueue *sq, FemuCtrl *n, uint64_t dma_addr, uint16_t
         }
         sq->dma_addr_hva = (uint64_t)hva;
         sq->dma_map_len = want;
-    } else {
+    } else if (!sq->prp_list) {
+        /* Restore supplies the original decoded list before queue init. */
         sq->prp_list = nvme_setup_discontig(n, dma_addr, size, n->sqe_size);
         if (!sq->prp_list) {
             return NVME_INVALID_FIELD | NVME_DNR;
@@ -1815,7 +1803,8 @@ uint16_t nvme_init_cq(NvmeCQueue *cq, FemuCtrl *n, uint64_t dma_addr, uint16_t
         }
         cq->dma_addr_hva = (uint64_t)hva;
         cq->dma_map_len = want;
-    } else {
+    } else if (!cq->prp_list) {
+        /* Restore supplies the original decoded list before queue init. */
         cq->prp_list = nvme_setup_discontig(n, dma_addr, size, n->cqe_size);
         if (!cq->prp_list) {
             return NVME_INVALID_FIELD | NVME_DNR;

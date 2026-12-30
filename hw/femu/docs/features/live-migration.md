@@ -46,6 +46,25 @@ device. This path does not transfer user payloads or guest RAM.
    reconstructs the queues, then commits the FTLs and rebases NAND timestamps
    to the destination clock before resuming the dataplane.
 
+### Queue memory and doorbells
+
+Configure both endpoints with the same page size range, maximum queue
+depth, doorbell stride and contiguous queue requirement. The QMP manager
+includes these in its compatibility identifier. Restore checks queue
+slots, ring positions and SQ-to-CQ links before reading the FTL. Mapping
+shadow doorbells uses the same page checks as Doorbell Buffer Config.
+Restore keeps guest RAM contents intact instead of seeding fresh entries.
+
+When any active I/O ring is noncontiguous (`cqr=0`), both endpoints need
+the `femu/queue-pages` VMState subsection. The guest can reuse the PRP
+list after Create Queue. The source therefore sends its decoded page
+addresses, in ascending queue ID order with SQ before CQ. Each such ring
+has a big-endian 32-bit page count and big-endian 64-bit addresses.
+The receiver derives the required count from the queue geometry and
+rejects missing lists, misaligned pages and duplicate sections. Contiguous
+rings require no subsection. Old images missing the decoded addresses
+cannot recover noncontiguous queues.
+
 ## Launch
 
 Both source and destination must use the same device geometry and options

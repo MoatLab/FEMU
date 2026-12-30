@@ -32,6 +32,8 @@ typedef struct FemuMigQueue {
     uint8_t  phase_or_prio; /* phase for CQ, arb_prio for SQ */
     uint8_t  flags;         /* bit 0: active, bit 1: irq_enabled */
     uint64_t dma_addr;
+    /* Load-only ownership, transferred to the live queue during init. */
+    uint64_t *pages;
 } FemuMigQueue;
 
 typedef struct FemuCtrl FemuCtrl;
