@@ -2369,6 +2369,11 @@ static void vmstate_roundtrip(bool multi, bool sparse, bool cancel, bool v3)
 
     g_assert_nonnull(spdev);
     g_assert_nonnull(dpdev);
+    if (staged && !cancel) {
+        qtest_qmp_assert_success(dst->qts,
+            "{'execute':'qom-set','arguments':{'path':'/machine/peripheral/"
+            "mig0','property':'x-mig-measure','value':1}}");
+    }
     femu_enable(&sc, spdev, &src->alloc);
     femu_create_io_queues(&sc);
 
@@ -2480,6 +2485,27 @@ static void vmstate_roundtrip(bool multi, bool sparse, bool cancel, bool v3)
     g_assert_cmpuint(loads, ==, 1);
     g_assert_cmpuint(ftl_b, >, 0);
     g_assert_cmpuint(data_b, ==, 4 * 1024 * 1024);
+
+    g_autofree char *stage = femu_get_ftl_prop_str(dst->qts, "mig0",
+                                                  "x-mig-stage");
+    if (staged && !cancel) {
+        int64_t allocated, received, restored;
+        int64_t page = qemu_real_host_page_size();
+        int64_t bound = ROUND_UP(ftl_b, page);
+
+        g_assert_cmpint(sscanf(stage, "%" SCNd64 " %" SCNd64 " %" SCNd64,
+                              &allocated, &received, &restored), ==, 3);
+        g_assert_cmpint(allocated, >=, 0);
+        g_assert_cmpint(allocated % 512, ==, 0);
+        g_assert_cmpint(received, >=, 0);
+        g_assert_cmpint(received, <=, bound);
+        g_assert_cmpint(received % page, ==, 0);
+        g_assert_cmpint(restored, >=, 0);
+        g_assert_cmpint(restored, <=, bound);
+        g_assert_cmpint(restored % page, ==, 0);
+    } else {
+        g_assert_cmpstr(stage, ==, "-1 -1 -1");
+    }
 
     /* Resume destination and verify migrated data + post-migration writes. */
     qtest_qmp_assert_success(dst->qts, "{'execute':'cont'}");

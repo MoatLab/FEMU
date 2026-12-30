@@ -1814,7 +1814,7 @@ def update_during_precopy(driver, extents, stride, count, deadline):
 def run_migration(qemu: Path, gib: int, sparse: bool, stage: bool,
                   batches: bool = False, extents: int = 8,
                   raw_gib: int = 0, recovery: bool = False,
-                  live_updates: int = 0) -> dict:
+                  live_updates: int = 0, stage_stats: bool = False) -> dict:
     """Vary populated data, raw NAND and exported capacity independently."""
     blocks = raw_gib * 64 if raw_gib else gib * 80
     if blocks > 65536 or blocks < gib * 64:
@@ -1866,6 +1866,11 @@ def run_migration(qemu: Path, gib: int, sparse: bool, stage: bool,
 
         src, a = launch("src")
         dst, b = launch("dst")
+        if stage_stats:
+            b.qmp_client.execute("qom-set", {
+                "path": "/machine/peripheral/scale0",
+                "property": "x-mig-measure", "value": 1,
+            })
         a.enable_and_create_ioq()
         fill_start = time.monotonic()
         for i in range(extents):
@@ -1936,6 +1941,23 @@ def run_migration(qemu: Path, gib: int, sparse: bool, stage: bool,
             "verify_s": round(verify_elapsed, 6),
             "verified_pages": pages, "backing_bytes": int(stats[5]),
         }
+        if stage_stats:
+            values = b.qmp_client.execute("qom-get", {
+                "path": "/machine/peripheral/scale0", "property": "x-mig-stage",
+            }).split()
+            alloc, received, restored = map(int, values)
+            page = os.sysconf("SC_PAGE_SIZE")
+            limit = (int(stats[4]) + page - 1) // page * page
+            if (alloc < 0 or alloc % 512 or
+                    any(x < 0 or x > limit or x % page
+                        for x in (received, restored))):
+                raise RuntimeError(f"invalid stage measurements: {values}")
+            row["stage"] = {
+                "host_page_bytes": page,
+                "allocated_bytes": alloc,
+                "cached_received_bytes": received,
+                "cached_restored_bytes": restored,
+            }
         if live_updates:
             row.update(overwritten_extents=(live_updates + 1) // 2,
                        trimmed_extents=live_updates // 2, mapped_pages=mapped,
@@ -2223,6 +2245,9 @@ def main() -> int:
                     help="number of 32 KiB extents written before migration")
     ap.add_argument("--live-updates", type=int, default=0,
                     help="alternate overwrites and trims during pre-copy")
+    ap.add_argument("--stage-stats", action="store_true",
+                    help="measure receiver temporary file allocation and "
+                    "page cache residency on Linux")
     ap.add_argument("--stage-ftl", action="store_true",
                     help="use file-backed FTL staging with --migrate-gib")
     backend = ap.add_mutually_exclusive_group()
@@ -2247,6 +2272,13 @@ def main() -> int:
     )
     ap.add_argument("--out", type=Path, help="optional JSON output file")
     args = ap.parse_args()
+
+    if args.stage_stats and (
+            not sys.platform.startswith("linux") or not args.migrate_gib or
+            not (args.stage_ftl or args.stream_v3) or args.self_test or
+            args.check_recovery or args.check_enospc or args.check_stream_v3):
+        ap.error("--stage-stats requires a Linux --migrate-gib run with "
+                 "--stage-ftl or --stream-v3")
 
     if args.live_updates and (
             args.migrate_gib is None or args.self_test or args.check_recovery or
@@ -2321,7 +2353,8 @@ def main() -> int:
             ap.error("select positive GiB capacities")
         runs = [run_migration(args.qemu, gib, sparse, args.stage_ftl,
                               args.stream_v3, args.migration_extents,
-                              args.raw_gib, live_updates=args.live_updates)
+                              args.raw_gib, live_updates=args.live_updates,
+                              stage_stats=args.stage_stats)
                 for gib in sizes for sparse in (False, True)]
     else:
         sizes = [int(x) for x in args.sizes_tb.split(",") if x.strip()]

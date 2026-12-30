@@ -150,6 +150,7 @@ bool femu_test_fetch_hold_get(Object *obj, Error **errp);
 void femu_test_cpl_count_get(Object *obj, Visitor *v, const char *name,
                              void *opaque, Error **errp);
 char *femu_test_mig_stats_get(Object *obj, Error **errp);
+char *femu_test_mig_stage_get(Object *obj, Error **errp);
 char *femu_test_sriov_stats_get(Object *obj, Error **errp);
 char *femu_test_fdp_interference_get(Object *obj, Error **errp);
 char *femu_test_pass2_stats_get(Object *obj, Error **errp);

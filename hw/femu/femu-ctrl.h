@@ -639,6 +639,11 @@ typedef struct FemuCtrl {
     uint64_t        mig_loads;
     uint64_t        mig_last_ftl_bytes;
     uint64_t        mig_last_data_bytes;
+    /* QTest only, local to the receiver and outside VMState. */
+    uint32_t        test_mig_measure;
+    int64_t         test_mig_allocated;
+    int64_t         test_mig_cached;
+    int64_t         test_mig_restored_cached;
     MemoryRegion    ctrl_mem;
     NvmeBar         bar;
 

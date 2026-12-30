@@ -801,7 +801,8 @@ typedef struct MigIncoming {
     FemuCtrl *ctrl;
 } MigIncoming;
 
-static bool mig_write_incoming(int fd, void *opaque, uint64_t len, Error **errp)
+static bool mig_write_incoming_data(int fd, void *opaque, uint64_t len,
+                                    Error **errp)
 {
     MigIncoming *in = opaque;
     g_autofree uint8_t *batch = g_malloc(FEMU_MIG_BATCH);
@@ -825,6 +826,52 @@ static bool mig_write_incoming(int fd, void *opaque, uint64_t len, Error **errp)
     return true;
 }
 
+static bool mig_write_incoming(int fd, void *opaque, uint64_t len, Error **errp)
+{
+    if (!mig_write_incoming_data(fd, opaque, len, errp)) {
+        return false;
+    }
+#ifdef CONFIG_LINUX
+    MigIncoming *in = opaque;
+    struct stat st;
+
+    /* tmpfile() has no name, and the descriptor closes after mapping. */
+    if (qatomic_read(&in->ctrl->test_mig_measure) && fstat(fd, &st) == 0) {
+        in->ctrl->test_mig_allocated = (int64_t)st.st_blocks * 512;
+    }
+#endif
+    return true;
+}
+
+/* A cache snapshot in host pages, including a partial last page. */
+static int64_t mig_cached_bytes(FemuCtrl *n)
+{
+#ifdef CONFIG_LINUX
+    size_t page = qemu_real_host_page_size();
+    uint8_t *base = n->mig_ftl_buf;
+    size_t left = n->mig_ftl_len;
+    unsigned char vec[1024];
+    int64_t cached = 0;
+
+    while (left) {
+        size_t bytes = MIN(left, sizeof(vec) * page);
+        size_t pages = DIV_ROUND_UP(bytes, page);
+
+        if (mincore(base, bytes, vec)) {
+            return -1;
+        }
+        for (size_t i = 0; i < pages; i++) {
+            cached += vec[i] & 1;
+        }
+        base += bytes;
+        left -= bytes;
+    }
+    return cached * page;
+#else
+    return -1;
+#endif
+}
+
 static bool mig_stage_ftls(QEMUFile *f, FemuCtrl *n, uint64_t len,
                            Error **errp)
 {
@@ -836,6 +883,9 @@ static bool mig_stage_ftls(QEMUFile *f, FemuCtrl *n, uint64_t len,
     }
     n->mig_ftl_buf = (uint8_t *)g_mapped_file_get_contents(n->mig_ftl_file);
     n->mig_ftl_len = len;
+    if (qatomic_read(&n->test_mig_measure)) {
+        n->test_mig_cached = mig_cached_bytes(n);
+    }
     return true;
 }
 
@@ -1170,6 +1220,9 @@ static bool femu_vmstate_pre_load(void *opaque, Error **errp)
         return false;
     }
     mig_clear_transfer(n);
+    n->test_mig_allocated = -1;
+    n->test_mig_cached = -1;
+    n->test_mig_restored_cached = -1;
     return true;
 }
 
@@ -1470,6 +1523,9 @@ static bool femu_vmstate_post_load(void *opaque, int version_id, Error **errp)
     }
     if (runstate_is_running()) {
         femu_mig_vm_state_change(n, true, runstate_get());
+    }
+    if (qatomic_read(&n->test_mig_measure) && n->mig_ftl_file) {
+        n->test_mig_restored_cached = mig_cached_bytes(n);
     }
     n->mig_last_ftl_bytes = n->mig_ftl_len;
     n->mig_last_data_bytes = (n->mbe && n->mbe->size > 0) ?

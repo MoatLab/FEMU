@@ -48,6 +48,7 @@ DEVICES = [
                       "x-poll-arm-hold", "x-poll-stats", "x-power-broker",
                       "x-fdp-interference", "x-pass2-stats", "x-rber-research",
                       "x-comp-stats", "x-sriov-stats", "x-mig-stats",
+                      "x-mig-measure", "x-mig-stage",
                       "x-plm-after-copy", "x-plm-dtwwt", "x-plm-event",
                       "x-plm-ftl", "x-plm-gc-us", "x-plm-hold-cap",
                       "x-plm-lines", "x-plm-pace",

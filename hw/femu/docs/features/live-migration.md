@@ -471,6 +471,24 @@ readback separately from `elapsed_s`, which measures migration. Both I/O
 phases include QTest transport and Python processing. Transfers of at
 least 4 KiB use QTest base64 commands. Short queue entries use hexadecimal.
 
+On Linux, add `--stage-stats` to a migration run with `--stage-ftl`
+or `--stream-v3`. The receiver records these values under `stage` in
+each JSON result.
+
+| Field | Measurement |
+| --- | --- |
+| `allocated_bytes` | Blocks allocated to the completed temporary file, from `fstat` in units of 512 bytes. |
+| `cached_received_bytes` | Bytes resident in the page cache when the completed file is mapped, before restore. |
+| `cached_restored_bytes` | Bytes resident in the page cache after successful restore, before unmapping. |
+| `host_page_bytes` | Host page size used to count both cache snapshots. |
+
+The cache counts use `mincore` and include the final partial page.
+They can overlap process RSS. Do not add them to RSS. These snapshots
+can miss changes during restore. The filesystem may allocate extra space
+or compress the file. Compare against `ftl_bytes` for the logical length.
+The optional measurements take time inside the migration interval.
+The driver reports an error if a requested measurement is unavailable.
+
 To exercise writes and trims during active pre-copy, run
 
 ```sh

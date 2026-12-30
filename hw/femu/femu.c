@@ -2108,6 +2108,10 @@ static void femu_instance_init(Object *obj)
                                 femu_test_comp_stats_get, NULL);
         object_property_add_str(obj, "x-sriov-stats",
                                 femu_test_sriov_stats_get, NULL);
+        femu_test_add_u32(obj, "x-mig-measure", &FEMU(obj)->test_mig_measure,
+                          true);
+        object_property_add_str(obj, "x-mig-stage",
+                                femu_test_mig_stage_get, NULL);
         object_property_add_str(obj, "x-mig-stats",
                                 femu_test_mig_stats_get, NULL);
         object_property_add_bool(obj, "x-poll-arm-hold",

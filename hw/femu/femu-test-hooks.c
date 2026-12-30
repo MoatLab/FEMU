@@ -994,6 +994,18 @@ void femu_test_cpl_count_get(Object *obj, Visitor *v, const char *name,
     visit_type_uint32(v, name, &value, errp);
 }
 
+char *femu_test_mig_stage_get(Object *obj, Error **errp)
+{
+    FemuCtrl *n = FEMU(obj);
+
+    if (!n->mig_loads) {
+        return g_strdup("-1 -1 -1");
+    }
+    return g_strdup_printf("%" PRId64 " %" PRId64 " %" PRId64,
+                           n->test_mig_allocated, n->test_mig_cached,
+                           n->test_mig_restored_cached);
+}
+
 char *femu_test_mig_stats_get(Object *obj, Error **errp)
 {
     FemuCtrl *n = FEMU(obj);
