@@ -17,6 +17,7 @@ import csv
 import http.server
 import json
 import os
+import runpy
 import socket
 import sys
 import tempfile
@@ -31,6 +32,7 @@ _FEMU_DIR = Path(__file__).resolve().parents[2]
 if str(_FEMU_DIR) not in sys.path:
     sys.path.insert(0, str(_FEMU_DIR))
 
+from pyfemu.config import profile_registry  # noqa: E402
 from pyfemu.qmp import QmpClient, QmpError  # noqa: E402
 
 
@@ -52,7 +54,7 @@ INDEX_HTML = """<!doctype html>
   .sub { color: var(--muted); font-size: 13px; margin-bottom: 16px; }
   .grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr));
     gap: 14px;
   }
   .card { background: var(--card); border: 1px solid var(--border);
@@ -70,12 +72,31 @@ INDEX_HTML = """<!doctype html>
     padding: 5px 6px;
     text-align: left;
   }
+  [hidden] { display: none !important; }
+  .sub { overflow-wrap: anywhere; }
+  .sheet { overflow: auto; margin-bottom: 14px; }
+  .sheet td { font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .pass { color: var(--green); }
+  .fail { color: var(--red); font-weight: bold; }
+  .sheet summary { cursor: pointer; color: var(--blue); }
   svg { width: 100%; height: auto; display: block; }
 </style>
 </head>
 <body>
   <h1>FEMU Live SSD Microscope</h1>
   <div class="sub" id="status">Loading snapshot...</div>
+  <section class="card sheet" id="holdout" hidden>
+    <h2>Held-out command latency</h2>
+    <div class="sub" id="verdict"></div>
+    <table>
+      <thead><tr>
+        <th>Drive</th><th>Preset</th><th>Fit</th><th>Workload</th>
+        <th>Commands</th><th>p50 drive / FEMU (ns)</th><th>p50 error</th>
+        <th>p99 drive / FEMU (ns)</th><th>p99 error</th><th>Result</th>
+      </tr></thead>
+      <tbody></tbody>
+    </table>
+  </section>
   <div class="grid">
     <div class="card">
       <h2>Overview &amp; Provenance</h2>
@@ -107,6 +128,17 @@ INDEX_HTML = """<!doctype html>
       </table>
     </div>
   </div>
+  <section class="card sheet" id="registry" hidden>
+    <h2>Profile registry</h2>
+    <div class="sub" id="evidence"></div>
+    <table>
+      <thead><tr>
+        <th>Preset</th><th>Files</th><th>Device</th><th>Model</th>
+        <th>Model omissions</th><th>File SHA-256</th>
+      </tr></thead>
+      <tbody></tbody>
+    </table>
+  </section>
 <script>
 function el(tag, attrs, text) {
   const e = document.createElementNS("http://www.w3.org/2000/svg", tag);
@@ -127,7 +159,68 @@ function addKpi(parent, label, val) {
   card.appendChild(v);
   parent.appendChild(card);
 }
+function resultCell(row, passed) {
+  const cell = row.insertCell();
+  cell.textContent = passed ? "Pass" : "Fail";
+  cell.className = passed ? "pass" : "fail";
+}
+function renderRegistry(data) {
+  if (!data) return;
+  const report = data.holdout;
+  const note = document.getElementById("evidence");
+  note.textContent = report
+    ? "Saved campaign. Registry entries do not identify the live controller."
+    : "No held-out campaign supplied. Profile names do not verify accuracy.";
+  const body = document.querySelector("#registry tbody");
+  body.replaceChildren();
+  for (const p of Object.values(data.profiles)) {
+    const row = body.insertRow();
+    for (const v of [p.name, p.files.join(", "), p.device_type,
+                     p.model_mode || "Unavailable",
+                     p.model_omissions.join(", ") || "None"]) {
+      row.insertCell().textContent = v;
+    }
+    const details = document.createElement("details");
+    const label = document.createElement("summary");
+    label.textContent = p.toml_digest.slice(7, 19);
+    details.append(label, p.toml_digest);
+    row.insertCell().append(details);
+  }
+  document.getElementById("registry").hidden = false;
+  if (!report) return;
+  const verdict = document.getElementById("verdict");
+  verdict.className = report.passed ? "sub pass" : "sub fail";
+  verdict.textContent = (report.passed ? "Pass" : "Fail") +
+    " · " + report.devices.length + " declared devices · " +
+    report.limit_pct + "% per percentile · Hardware identity is unverified";
+  const rows = document.querySelector("#holdout tbody");
+  rows.replaceChildren();
+  for (const d of report.devices) {
+    for (const [work, pair] of Object.entries(d.workloads)) {
+      const row = rows.insertRow();
+      row.insertCell().textContent = d.id;
+      row.insertCell().textContent = d.preset_digest.slice(7, 19);
+      resultCell(row, d.calibration_gate_passed);
+      row.insertCell().textContent = work;
+      row.insertCell().textContent = pair.drive.count;
+      for (const pct of ["p50", "p99"]) {
+        const key = pct + "_ns";
+        row.insertCell().textContent = pair.drive[key] + " / " + pair.femu[key];
+        const error = pair[pct + "_error_pct"];
+        const cell = row.insertCell();
+        const rounded = error.toFixed(3);
+        cell.textContent = error > report.limit_pct &&
+          Number(rounded) === report.limit_pct
+          ? ">" + report.limit_pct + "%" : rounded + "%";
+        if (error > report.limit_pct) cell.className = "fail";
+      }
+      resultCell(row, pair.passed);
+    }
+  }
+  document.getElementById("holdout").hidden = false;
+}
 function render(snap) {
+  document.querySelector(".grid").hidden = snap.source === "registry";
   const dig = snap.physical_digest || "n/a";
   document.getElementById("status").textContent =
     `Source: ${snap.source} | Mode: ${snap.mode} | Digest: ${dig}`;
@@ -216,6 +309,14 @@ function render(snap) {
 async function refresh() {
   const s = await (await fetch("/api/snapshot")).json();
   render(s);
+  if (s.source !== "registry") {
+    const es = new EventSource("/api/events");
+    es.onmessage = e => render(JSON.parse(e.data));
+    es.onerror = () => {
+      document.getElementById("status").textContent =
+        "Updates interrupted. Showing last sample while reconnecting.";
+    };
+  }
   const d = await (await fetch("/api/diff")).json();
   const tb = document.querySelector("#diff-tbl tbody");
   tb.replaceChildren();
@@ -230,9 +331,12 @@ async function refresh() {
     tb.appendChild(tr);
   }
 }
+fetch("/api/registry").then(r => r.json()).then(renderRegistry)
+  .catch(() => {
+    document.getElementById("registry").hidden = false;
+    document.getElementById("evidence").textContent = "Registry unavailable";
+  });
 refresh();
-const es = new EventSource("/api/events");
-es.onmessage = (e) => { try { render(JSON.parse(e.data)); } catch (_) {} };
 </script>
 </body>
 </html>
@@ -444,6 +548,18 @@ def compute_manifest_diff(
     }
 
 
+def load_registry(directory: Path, campaign: Optional[Path]):
+    registry = profile_registry(directory)
+    if campaign:
+        checker = _FEMU_DIR / "tools" / "femu-calib" / "femu-holdout.py"
+        report = runpy.run_path(str(checker))["evaluate"](campaign)
+        for device in report["devices"]:
+            if device["preset_digest"] not in registry["profiles"]:
+                raise ValueError(f"{device['id']}: preset absent from registry")
+        registry["holdout"] = report
+    return registry
+
+
 class MicroscopeContext:
     def __init__(
         self,
@@ -451,7 +567,12 @@ class MicroscopeContext:
         manifest: Optional[str] = None,
         compare: Optional[str] = None,
         trace_csv: Optional[str] = None,
+        registry: Optional[Path] = None,
+        holdout: Optional[Path] = None,
     ) -> None:
+        if holdout and not registry:
+            raise ValueError("--holdout requires --registry")
+        self.registry = load_registry(registry, holdout) if registry else None
         self.qmp_sock = qmp_sock
         self.manifest = manifest
         self.compare = compare
@@ -489,6 +610,8 @@ class MicroscopeContext:
             return snap
         if self.snap_a:
             return self.snap_a
+        if self.registry:
+            return measured_snapshot("registry", {"mode": "offline"})
         return make_demo_snapshot(cur_tick)
 
     def current_diff(self) -> Dict[str, Any]:
@@ -496,6 +619,23 @@ class MicroscopeContext:
 
 
 def make_handler(ctx: MicroscopeContext, interval_ms: int):
+    interval = max(0.05, interval_ms / 1000.0)
+    poll_lock = threading.Lock()
+    latest = None
+    expires = 0.0
+
+    def snapshot():
+        nonlocal latest, expires
+        if not ctx.qmp_sock:
+            return ctx.current_snapshot()
+        # Serialize QMP access across HTTP threads. Poll only on demand,
+        # including during outages, so viewers share one retry interval.
+        with poll_lock:
+            if latest is None or time.monotonic() >= expires:
+                latest = ctx.current_snapshot()
+                expires = time.monotonic() + interval
+            return latest
+
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:
             return
@@ -513,8 +653,12 @@ def make_handler(ctx: MicroscopeContext, interval_ms: int):
                 self._send(200, "text/html; charset=utf-8",
                            INDEX_HTML.encode("utf-8"))
                 return
+            if parsed.path == "/api/registry":
+                body = json.dumps(ctx.registry, allow_nan=False).encode()
+                self._send(200, "application/json", body)
+                return
             if parsed.path == "/api/snapshot":
-                body = json.dumps(ctx.current_snapshot()).encode("utf-8")
+                body = json.dumps(snapshot()).encode("utf-8")
                 self._send(200, "application/json", body)
                 return
             if parsed.path == "/api/diff":
@@ -522,7 +666,7 @@ def make_handler(ctx: MicroscopeContext, interval_ms: int):
                 self._send(200, "application/json", body)
                 return
             if parsed.path == "/api/trace":
-                snap = ctx.current_snapshot()
+                snap = snapshot()
                 body = json.dumps({"events": snap.get("gantt", [])}).encode()
                 self._send(200, "application/json", body)
                 return
@@ -532,17 +676,46 @@ def make_handler(ctx: MicroscopeContext, interval_ms: int):
                 self.send_header("Cache-Control", "no-cache")
                 self.end_headers()
                 try:
-                    for _ in range(3):
-                        msg = json.dumps(ctx.current_snapshot())
+                    while True:
+                        msg = json.dumps(snapshot())
                         self.wfile.write(f"data: {msg}\n\n".encode("utf-8"))
                         self.wfile.flush()
-                        time.sleep(max(0.05, interval_ms / 1000.0))
+                        time.sleep(interval)
                 except OSError:
                     pass
                 return
             self._send(404, "text/plain", b"not found\n")
 
     return Handler
+
+
+def check_campaign_view():
+    checker = _FEMU_DIR / "tools" / "femu-calib" / "femu-holdout.py"
+    fixture = runpy.run_path(str(checker))["test_campaign"]
+    with fixture() as (campaign, devices, _, capture):
+        root = campaign.parent
+        first = root / devices[0]["preset"]
+        alias = root / "alias.toml"
+        alias.write_bytes(first.read_bytes())
+        ctx = MicroscopeContext(registry=root, holdout=campaign)
+        assert ctx.current_snapshot()["source"] == "registry"
+        assert ctx.registry["holdout"]["passed"]
+        profiles = ctx.registry["profiles"]
+        assert len(profiles) == 3
+        key = devices[0]["workloads"]["fio"]["preset_digest"]
+        assert profiles[key]["files"] == [alias.name, first.name]
+        capture(devices[-1]["workloads"]["ai"]["femu"], 2048, 2, 2101)
+        report = load_registry(root, campaign)["holdout"]
+        assert not report["passed"]
+        assert not report["devices"][-1]["workloads"]["ai"]["passed"]
+        try:
+            load_registry(_FEMU_DIR / "profiles", campaign)
+        except ValueError as exc:
+            if "absent from registry" not in str(exc):
+                raise
+        else:
+            raise AssertionError("accepted wrong preset directory")
+        return ctx
 
 
 def run_self_test() -> int:
@@ -590,7 +763,9 @@ def run_self_test() -> int:
         diff = compute_manifest_diff({"a": 0}, {"a": 2})
         assert diff["rows"][0]["delta_pct"] is None
 
+        registry_ctx = check_campaign_view()
         ctx = MicroscopeContext(manifest=ma, compare=mb, trace_csv=tr)
+        ctx.registry = registry_ctx.registry
         srv = http.server.ThreadingHTTPServer(
             ("127.0.0.1", 0), make_handler(ctx, interval_ms=50)
         )
@@ -602,6 +777,9 @@ def run_self_test() -> int:
             html = urllib.request.urlopen(base + "/", timeout=5).read().decode()
             assert "FEMU Live SSD Microscope" in html
             assert "<svg" in html
+            with urllib.request.urlopen(base + "/api/registry",
+                                        timeout=5) as response:
+                assert json.load(response) == ctx.registry
 
             snap = json.loads(
                 urllib.request.urlopen(base + "/api/snapshot", timeout=5).read()
@@ -624,12 +802,36 @@ def run_self_test() -> int:
                 urllib.request.urlopen(base + "/api/trace", timeout=5).read()
             )
             assert len(trace["events"]) == 2
+            with urllib.request.urlopen(base + "/api/events",
+                                        timeout=5) as stream:
+                for _ in range(5):
+                    event = stream.readline()
+                    assert event.startswith(b"data: ")
+                    assert json.loads(event[6:])["waf"] == 2.5
+                    assert stream.readline() == b"\n"
         finally:
             srv.shutdown()
             srv.server_close()
             th.join(timeout=2)
 
-    print("femu-ui: self-test ok (/, /api/snapshot, /api/diff, /api/trace)")
+    # Two clients observing an outage should cause a single QMP attempt.
+    offline = MicroscopeContext(qmp_sock=os.path.join(td, "absent.sock"))
+    with http.server.ThreadingHTTPServer(
+        ("127.0.0.1", 0), make_handler(offline, interval_ms=30000)
+    ) as srv:
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            base = f"http://127.0.0.1:{srv.server_address[1]}"
+            for _ in range(2):
+                with urllib.request.urlopen(base + "/api/snapshot",
+                                            timeout=5) as response:
+                    assert json.load(response)["mode"] == "error"
+            assert offline.tick == 1
+        finally:
+            srv.shutdown()
+            th.join(timeout=2)
+    print("femu-ui: self-test ok (registry, snapshots, events, diff, trace)")
     return 0
 
 
@@ -645,6 +847,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--manifest", help="Experiment manifest JSON (A)")
     ap.add_argument("--compare", help="Optional comparison manifest JSON (B)")
     ap.add_argument("--trace", help="Optional io_trace CSV for Gantt chart")
+    ap.add_argument("--registry", type=Path, help="TOML profile directory")
+    ap.add_argument("--holdout", type=Path, help="Holdout campaign manifest")
     ap.add_argument("--interval-ms", type=int, default=500)
     args = ap.parse_args(argv)
 
@@ -655,12 +859,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.self_test:
         return run_self_test()
 
-    ctx = MicroscopeContext(
-        qmp_sock=args.qmp,
-        manifest=args.manifest,
-        compare=args.compare,
-        trace_csv=args.trace,
-    )
+    try:
+        ctx = MicroscopeContext(
+            qmp_sock=args.qmp, manifest=args.manifest, compare=args.compare,
+            trace_csv=args.trace, registry=args.registry, holdout=args.holdout,
+        )
+    except (KeyError, OSError, OverflowError, TypeError, ValueError,
+            csv.Error) as exc:
+        ap.error(str(exc))
     srv = http.server.ThreadingHTTPServer(
         (args.host, args.port), make_handler(ctx, args.interval_ms)
     )

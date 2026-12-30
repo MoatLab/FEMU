@@ -394,6 +394,9 @@ and 4-tier HBM/CXL/HBF/NVMe experiments across `posix`, `io-uring`, `nvme-fdp`,
   `dell-cd8p-e3s-1.6t.toml`, `zns-enterprise-wearpool.toml`,
   `cxl-cmm-h-adaptive.toml`, `skhynix-hbf-512g.toml`) into QEMU `-device`
   arguments and verifies realization with `--self-test --qemu BINARY`.
+  Use `--registry DIR` to index TOML files by their exact SHA-256 digest.
+  Identical files share an entry. The registry reports model omissions
+  and does not start QEMU.
   The standalone target accepts structured sections and flattened legacy
   options. It maps sector and NAND geometry, controller DRAM settings,
   staged bus timing, GC seed and buffer thresholds. FDP subsystem settings
@@ -439,9 +442,9 @@ and 4-tier HBM/CXL/HBF/NVMe experiments across `posix`, `io-uring`, `nvme-fdp`,
   and emitting signed SSD-DSL `.toml` presets). See the
   [calibration README](../../tools/femu-calib/README.md).
 - `hw/femu/tools/femu-ui/`: zero-dependency `femu-ui.py` live HTTP/SSE
-  microscope serving interactive SVG Channel/Die Gantt charts, block/RUH wear
-  heatmaps, `io_stages` causal waterfalls, HBF/CXL 4-tier telemetry, and A/B
-  manifest diffs. See the [UI README](../../tools/femu-ui/README.md).
+  microscope showing submission queue timelines, mean I/O stage times,
+  HBF/CXL telemetry, A/B manifest differences and saved calibration
+  comparisons matched to a TOML registry. See the [UI README](../../tools/femu-ui/README.md).
 
 ## Related pages
 

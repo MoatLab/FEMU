@@ -3,6 +3,7 @@
 """Compare held-out drive and FEMU command latencies across SSDs."""
 
 import argparse
+from contextlib import contextmanager
 import csv
 import hashlib
 import io
@@ -161,7 +162,8 @@ def evaluate(manifest):
     return report
 
 
-def self_test():
+@contextmanager
+def test_campaign():
     """Temporary fixtures exercise decisions only. No device is accessed."""
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
@@ -204,6 +206,16 @@ def self_test():
                                 preset=preset.name, workloads=pairs,
                                 calibration=store(name + ".fit", calibration)))
         store(campaign.name, dict(schema="femu.holdout.v1", devices=devices))
+        yield campaign, devices, store, capture
+
+
+def self_test():
+    with test_campaign() as (campaign, devices, store, capture):
+        def read(key):
+            return json.loads((campaign.parent / devices[-1][key]).read_bytes())
+
+        calibration = read("calibration")
+        probe = read("probe")
         if not evaluate(campaign)["passed"]:
             raise AssertionError("rejected exact 5% boundary")
         last = devices[-1]["workloads"]["ai"]
