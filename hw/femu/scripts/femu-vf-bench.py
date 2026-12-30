@@ -35,7 +35,7 @@ wait_device() {
 }
 wait_device 0
 echo READY-pf
-read side seed depth rate stats coal polling
+read side seed depth rr mix wr burst stats coal polling
 if [ "$polling" != default ]; then
     idle=/sys/devices/system/cpu/cpuidle
     driver=$($bb cat "$idle/current_driver")
@@ -64,21 +64,36 @@ case $side in
     vf) dev=/dev/nvme1n1 ;;
     *) exit 1 ;;
 esac
+if [ "$mix" != 0 ]; then
+    trace=/tmp/m$mix-b$burst
+    for worker in 0 1 2; do
+        /enable --mixed-trace "$seed" "$worker" "$mix" "$burst" > $trace-$worker
+    done
+fi
 for phase in fill randread randrw randwrite; do
     echo READY-$phase
     read ack
     if [ "$phase" = fill ]; then
-        set -- --rw=write --size=384m --bs=128k --iodepth=32
+        set -- --filename=$dev --rw=write --size=384m --bs=128k --iodepth=32
+    elif [ "$phase" = randrw ] && [ "$mix" != 0 ]; then
+        set -- --read_iolog=$trace-0:$trace-1:$trace-2 \
+            --replay_redirect=$dev --bs=4k --numjobs=3 --cpus_allowed=0-2 \
+            --cpus_allowed_policy=split --randseed=$seed --iodepth=$depth
     else
-        set -- --rw=$phase --bs=4k --size=128m --offset_increment=128m \
-            --io_size=512m --numjobs=3 --cpus_allowed=0-2 \
-            --cpus_allowed_policy=split --rwmixread=70 --randseed=$seed \
-            --iodepth=$depth
-        if [ "$phase" = randread ] && [ "$rate" -gt 0 ]; then
+        set -- --filename=$dev --rw=$phase --bs=4k --size=128m \
+            --offset_increment=128m --io_size=512m --numjobs=3 \
+            --cpus_allowed=0-2 --cpus_allowed_policy=split --rwmixread=70 \
+            --randseed=$seed --iodepth=$depth
+        case $phase in
+            randread) rate=$rr ;;
+            randrw) rate=$mix ;;
+            randwrite) rate=$wr ;;
+        esac
+        if [ "$rate" != 0 ]; then
             set -- "$@" --rate_iops=$rate
         fi
     fi
-    /bin/fio --filename=$dev --direct=1 --thread=1 --name=$phase \
+    /bin/fio --direct=1 --thread=1 --name=$phase \
         --ioengine=io_uring --eta=never --output-format=json \
         --output=/tmp/result "$@" || { $bb cat /tmp/result; exit 1; }
     echo DONE-$phase
@@ -187,16 +202,27 @@ def kvm_summary(sample, total):
     return result
 
 
+WORKER_IOS = 512 * 1024**2 // 4096
+RATE_KEYS = {'randread': 'read_rate', 'randrw': 'mixed_rate',
+             'randwrite': 'write_rate'}
+
+
 def trial(proc, log, stream, side, seed, depth, cpus, args):
-    rate = args.read_rate
+    rates = {key: getattr(args, key) for key in RATE_KEYS.values()}
+    if any(rates.values()):
+        # Keep the usual watchdog allowance in addition to paced I/O.
+        signal.alarm(180 + sum((WORKER_IOS + r - 1) // r
+                               for r in rates.values() if r))
+    limits = ' '.join(map(str, rates.values()))
     pf = {(t.tid, t.start) for t in PIN['snapshot'](proc.pid)}
-    flags = f'{int(args.kvm_stats)} {int(args.coalesce8)}'
+    flags = f'{args.mixed_burst} {int(args.kvm_stats)} {int(args.coalesce8)}'
     flags += ' ' + args.host_halt_poll
-    proc.stdin.write(f'{side} {seed} {depth} {rate} {flags}\n'.encode())
+    proc.stdin.write(f'{side} {seed} {depth} {limits} {flags}\n'.encode())
     proc.stdin.flush()
     until, resume = BENCH['until'], BENCH['resume']
     until(proc, log, 'READY-fill')
-    result = dict(command=proc.args, read_rate=rate, gc_pace=args.gc_pace,
+    result = dict(command=proc.args, gc_pace=args.gc_pace, **rates,
+                  mixed_burst=args.mixed_burst,
                   io_causes=args.io_causes, kvm_stats=args.kvm_stats,
                   coalesce8=args.coalesce8, host_halt_poll=args.host_halt_poll)
     for phase in BENCH['PHASES']:
@@ -415,7 +441,13 @@ def summarize(data, side, seed, depth):
         jobs = sample['fio']['jobs']
         if len(jobs) != 3:
             raise ValueError('expected three fio workers')
-        rate = data.get('read_rate', 0) if phase == 'randread' else 0
+        rate = data.get(RATE_KEYS[phase], 0)
+        if type(rate) is not int or rate < 0:
+            raise ValueError('invalid offered load')
+        replay = phase == 'randrw' and rate > 0
+        burst = data.get('mixed_burst', 1)
+        traces = ':'.join(f'/tmp/m{rate}-b{burst}-{i}' for i in range(3))
+        dev = '/dev/nvme0n1' if side == 'pf' else '/dev/nvme1n1'
         counts = []
         for job in jobs:
             opts = job.get('job options', {})
@@ -423,8 +455,12 @@ def summarize(data, side, seed, depth):
             if (job['error'] or job['jobname'] != phase or
                     int(opts['randseed']) != seed or
                     int(opts['iodepth']) != depth or
-                    int(opts.get('rate_iops', 0)) != rate or
-                    job['job_runtime'] <= 0 or reads + writes != 131072 or
+                    int(opts.get('rate_iops', 0)) != (0 if replay else rate) or
+                    ('read_iolog' in opts) != replay or
+                    (replay and (opts.get('read_iolog') != traces or
+                                 opts.get('replay_redirect') != dev or
+                                 reads != 91750)) or
+                    job['job_runtime'] <= 0 or reads + writes != WORKER_IOS or
                     (phase == 'randread' and writes) or
                     (phase == 'randwrite' and reads) or
                     (phase == 'randrw' and not (reads and writes))):
@@ -488,11 +524,25 @@ def summarize(data, side, seed, depth):
     return rows
 
 
+def rate_errors(data):
+    """Return each capped worker's signed percentage error after validation."""
+    errors = {}
+    for phase, key in RATE_KEYS.items():
+        rate = data.get(key, 0)
+        if rate:
+            errors[phase] = []
+            for job in data[phase]['fio']['jobs']:
+                target = job['job_runtime'] * rate
+                error = 100 * (WORKER_IOS * 1000 - target) / target
+                errors[phase].append(error)
+    return errors
+
+
 def report(out, pairs, depths):
-    result = {'warnings': [], 'depths': {}}
+    result = {'warnings': [], 'depths': {}, 'worker_rate_error_pct': {}}
     policy = None
     placement = None
-    rate = None
+    rates = None
     for depth in depths:
         trials = []
         for seed in range(1, pairs + 1):
@@ -504,13 +554,15 @@ def report(out, pairs, depths):
                             data.get('io_causes', False),
                             data.get('kvm_stats', False),
                             data.get('coalesce8', False),
-                            data.get('host_halt_poll', 'default'))
+                            data.get('host_halt_poll', 'default'),
+                            data.get('mixed_burst', 1))
                 if policy is not None and settings != policy:
                     raise ValueError('policy or instrumentation changed')
                 policy = settings
-                if rate is not None and data.get('read_rate', 0) != rate:
-                    raise ValueError('read rate changed between trials')
-                rate = data.get('read_rate', 0)
+                limits = {k: data.get(k, 0) for k in RATE_KEYS.values()}
+                if rates is not None and limits != rates:
+                    raise ValueError('offered load changed between trials')
+                rates = limits
                 peer = 'pf' if side == 'vf' else 'vf'
                 roles = ['cpu0', 'cpu1', 'cpu2', side + '-femu-poller',
                          side + '-FEMU-FTL-Thread', peer + '-femu-poller',
@@ -523,6 +575,9 @@ def report(out, pairs, depths):
                 if b'cannot pin' in log:
                     result['warnings'].append(path.name + ': unlocked backend')
                 pair[side] = summarize(data, side, seed, depth)
+                if any(limits.values()):
+                    errors = result['worker_rate_error_pct']
+                    errors[path.name] = rate_errors(data)
             trials.append(pair)
         summary = {}
         for phase in BENCH['PHASES'][1:]:
@@ -541,7 +596,12 @@ def report(out, pairs, depths):
             summary[phase] = row
         result['depths'][depth] = dict(trials=trials, summary=summary)
     (result['gc_pace'], result['io_causes'], result['kvm_stats'],
-     result['coalesce8'], result['host_halt_poll']) = policy
+     result['coalesce8'], result['host_halt_poll'],
+     result['mixed_burst']) = policy
+    result.update(rates)
+    result['max_rate_error_pct'] = max(
+        (abs(error) for trial in result['worker_rate_error_pct'].values()
+         for errors in trial.values() for error in errors), default=None)
     if result['io_causes']:
         result['slow_threshold_ns'] = 1 << SLOW_BUCKET
     return result
@@ -554,6 +614,15 @@ def main():
     parser.add_argument('--cpus', type=int, nargs=8, required=True)
     parser.add_argument('--read-rate', type=int, default=0,
                         help='randread IOPS per worker, zero for uncapped')
+    parser.add_argument('--mixed-rate', type=int, default=0,
+                        help='timed 70/30 replay IOPS per worker')
+    parser.add_argument('--mixed-burst', type=int, default=1,
+                        help='mixed I/Os sharing a replay timestamp')
+    parser.add_argument('--write-rate', type=int, default=0,
+                        help='randwrite IOPS per worker, zero for uncapped')
+    parser.add_argument('--max-rate-error-pct', type=float,
+                        help='fail after reporting if any worker misses a cap '
+                             'by more than this percentage in either direction')
     parser.add_argument('--gc-pace', action='store_true',
                         help='pace GC copies with host writes')
     parser.add_argument('--coalesce8', action='store_true',
@@ -570,14 +639,25 @@ def main():
     args = parser.parse_args()
     if args.host_halt_poll != 'default' and not args.kvm_stats:
         parser.error('--host-halt-poll needs --kvm-stats')
-    if args.read_rate < 0:
-        parser.error("negative read rate")
+    if any(not 0 <= getattr(args, k) <= 2147483647 for k in RATE_KEYS.values()):
+        parser.error('rates must be between zero and 2147483647')
+    if (not 1 <= args.mixed_burst <= WORKER_IOS or
+            (args.mixed_burst != 1 and not args.mixed_rate)):
+        parser.error('need a mixed rate for bursts of 2 to 131072 requests')
+    if args.max_rate_error_pct is not None:
+        if (not 0 <= args.max_rate_error_pct <= 100 or
+                not any(getattr(args, key) for key in RATE_KEYS.values())):
+            parser.error('need a capped phase and tolerance from 0 to 100')
     if (args.pairs < 1 or len(set(args.depths)) != len(args.depths) or
             not all(1 <= d <= 1024 for d in args.depths)):
         parser.error('need positive pairs and unique depths from 1 to 1024')
     run(args)
     result = report(args.out, args.pairs, args.depths)
+    result['rate_tolerance_pct'] = args.max_rate_error_pct
     (args.out / 'report.json').write_text(json.dumps(result, indent=2))
+    error = result['max_rate_error_pct']
+    if args.max_rate_error_pct is not None and error > args.max_rate_error_pct:
+        raise SystemExit(f'worker rate error {error:.3f}% exceeds tolerance')
 
 
 if __name__ == '__main__':

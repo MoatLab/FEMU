@@ -1197,11 +1197,56 @@ static int coalesce_eight(void)
     return ok("coalesce");
 }
 
+/*
+ * fio can switch directions to enforce per-direction rate limits.
+ * Replay a fixed sequence instead, with four shuffled passes per worker.
+ */
+static int mixed_trace(unsigned seed, unsigned worker, unsigned rate,
+                       unsigned burst)
+{
+    enum { blocks = 32768, requests = 4 * blocks };
+    unsigned order[blocks];
+    unsigned reads = 91750;
+
+    if (worker >= 3 || !rate || !burst || burst > requests) {
+        return 1;
+    }
+    srand(seed * 3 + worker);
+    puts("fio version 3 iolog\n0 disk add\n0 disk open");
+    for (unsigned i = 0; i < requests; i++) {
+        unsigned slot = i % blocks;
+        bool read;
+
+        if (!slot) {
+            for (unsigned j = 0; j < blocks; j++) {
+                unsigned k = rand() % (j + 1);
+
+                if (k != j) {
+                    order[j] = order[k];
+                }
+                order[k] = worker * blocks + j;
+            }
+        }
+        read = (unsigned)rand() % (requests - i) < reads;
+        reads -= read;
+        printf("%" PRIu64 " disk %s %u 4096\n",
+               (uint64_t)(i - i % burst) * 1000000 / rate,
+               read ? "read" : "write",
+               order[slot] * 4096);
+    }
+    printf("%" PRIu64 " disk close\n", (uint64_t)requests * 1000000 / rate);
+    return fflush(stdout) || ferror(stdout);
+}
+
 int main(int argc, char **argv)
 {
     bool kv;
 
     /* Benchmark helper. The guest verifies both queue maps after enable. */
+    if (argc == 6 && !strcmp(argv[1], "--mixed-trace")) {
+        return mixed_trace(atoi(argv[2]), atoi(argv[3]), atoi(argv[4]),
+                           atoi(argv[5]));
+    }
     if (argc == 2 && !strcmp(argv[1], "--enable-vf4")) {
         return check_vf(4, 4);
     }

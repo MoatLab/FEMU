@@ -3,8 +3,10 @@
 """Check the mixed benchmark's accounting without KVM."""
 
 from copy import deepcopy
+import json
 from pathlib import Path
 import runpy
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -134,7 +136,7 @@ class TestMixedBench(unittest.TestCase):
 vf = runpy.run_path(str(SCRIPTS / 'femu-vf-bench.py'))
 
 
-def vf_sample():
+def vf_sample(mixed_reads=91000):
     data = {}
     labels = ['cpu0', 'cpu1', 'cpu2', 'pf-femu-poller', 'pf-FEMU-FTL-Thread',
               'vf-femu-poller', 'vf-FEMU-FTL-Thread']
@@ -142,7 +144,7 @@ def vf_sample():
     cpu = {str(i): dict(cpu_s=int(i < 5), wait_s=0) for i in range(7)}
     r, w = 0, 384 * 1024**2
     for index, phase in enumerate(bench['PHASES']):
-        reads = [0, 131072, 91000, 0][index]
+        reads = [0, 131072, mixed_reads, 0][index]
         writes = 131072 - reads
         jobs = []
         if index:
@@ -315,6 +317,57 @@ class TestVfBench(unittest.TestCase):
         rows = vf['summarize'](data, 'pf', 1, 32)
         self.assertEqual(rows['randread']['target_fraction'], 1)
         self.assertNotIn('target_fraction', rows['randrw'])
+
+    def test_mixed_replay(self):
+        data = vf_sample(91750)
+        data['mixed_rate'] = 8000
+        jobs = data['randrw']['fio']['jobs']
+        for job in jobs:
+            job['job options'].update(
+                read_iolog='/tmp/m8000-b1-0:/tmp/m8000-b1-1:/tmp/m8000-b1-2',
+                replay_redirect='/dev/nvme0n1')
+        rows = vf['summarize'](data, 'pf', 1, 32)
+        self.assertEqual(rows['randrw']['target_iops'], 24000)
+        for key, value in [('read_iolog', '/tmp/m8000-b1-0'),
+                           ('replay_redirect', '/dev/nvme1n1'),
+                           ('rate_iops', '8000')]:
+            with patch.dict(jobs[0]['job options'], {key: value}):
+                with self.assertRaisesRegex(ValueError, 'mismatched'):
+                    vf['summarize'](data, 'pf', 1, 32)
+        jobs[1]['read']['total_ios'] -= 1
+        jobs[1]['write']['total_ios'] += 1
+        with self.assertRaisesRegex(ValueError, 'mismatched'):
+            vf['summarize'](data, 'pf', 1, 32)
+
+    def test_write_rate(self):
+        data = vf_sample()
+        data['write_rate'] = 65536
+        with self.assertRaisesRegex(ValueError, 'mismatched'):
+            vf['summarize'](data, 'pf', 1, 32)
+        for job in data['randwrite']['fio']['jobs']:
+            job['job options']['rate_iops'] = '65536'
+        rows = vf['summarize'](data, 'pf', 1, 32)
+        self.assertEqual(rows['randwrite']['target_fraction'], 1)
+        errors = vf['rate_errors'](data)
+        self.assertEqual(list(errors), ['randwrite'])
+        self.assertEqual(errors['randwrite'][0], 100)
+        self.assertEqual(errors['randwrite'][2], 0)
+
+    def test_load_pair(self):
+        data = vf_sample()
+        data['write_rate'] = 65536
+        for job in data['randwrite']['fio']['jobs']:
+            job['job options']['rate_iops'] = '65536'
+        data['placement'] = {v: int(k) for k, v in data['roles'].items()}
+        data['placement']['helper'] = 7
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            (out / 'pf-1-32.json').write_text(json.dumps(data))
+            (out / 'pf-1-32.log').touch()
+            data['write_rate'] += 1
+            (out / 'vf-1-32.json').write_text(json.dumps(data))
+            with self.assertRaisesRegex(ValueError, 'offered load changed'):
+                vf['report'](out, 1, [32])
 
     def test_mismatch(self):
         for args in [('vf', 1, 32), ('pf', 2, 32), ('pf', 1, 171)]:

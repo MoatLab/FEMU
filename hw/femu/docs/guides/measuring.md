@@ -1285,8 +1285,41 @@ Every seed runs on both paths, alternating which goes first. Each of
 three fio workers issues 512 MiB of 4 KiB requests in its own 128 MiB
 region per phase. Random reads precede a 70/30 mix and then random
 writes. Use `--read-rate 100000` for a separate comparison targeting
-300,000 read IOPS across three workers. Check `target_fraction` for
-each run before comparing CPU costs. This cap applies only to randread.
+300,000 read IOPS across three workers. The independent `--write-rate`
+option sets the randwrite IOPS per worker. Zero leaves a phase uncapped.
+
+### Match offered load across PF and VF
+
+For example, add these options to the command above to request 150,000
+read IOPS, 24,000 mixed IOPS and 72,000 write IOPS across three workers.
+
+```sh
+--read-rate 50000 --mixed-rate 8000 --mixed-burst 8 --write-rate 24000 \
+    --max-rate-error-pct 5
+```
+
+A nonzero `--mixed-rate` selects timed fio v3 trace replay. With native
+per-direction rate limits fio can change the number of reads and writes
+even with the same random seed. Before prefill the guest generates four
+shuffled passes over each worker's own 128 MiB region with 91,750 reads
+and 39,322 writes per worker. fio redirects each trace to the selected
+function. Use the same helper binary and seed for comparisons.
+
+By default each request has its own scheduled time. `--mixed-burst 8`
+groups eight requests at each scheduled time, one group per millisecond
+at 8,000 IOPS per worker. This changes the arrival pattern and can
+affect both latency and CPU. Compare like burst sizes only. The measured
+CPU includes the guest's fio trace parsing and replay overhead.
+
+Inspect `target_fraction` per phase and `worker_rate_error_pct` for each
+worker in each trial. Errors are signed percentages of the requested
+IOPS using individual fio job runtimes. The optional tolerance check
+writes the report and exits unsuccessfully if any absolute worker error
+exceeds the limit. Normal completion alone cannot establish matching
+rates when the check is omitted. These are average rates over a job,
+with no guarantee of meeting every scheduled timestamp.
+
+### Interpret the PF and VF results
 
 The script checks each function's byte deltas against fio, verifies
 that the peer stays idle, compares the first 64 KiB across paths and
