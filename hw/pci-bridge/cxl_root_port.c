@@ -170,6 +170,14 @@ static void cxl_rp_realize(DeviceState *dev, Error **errp)
         return;
     }
 
+    /*
+     * Reading Link Status can also change the negotiated FLIT status in
+     * Link Status 2. The incoming port may never have been read. Compare
+     * the static capabilities as usual, but restore this bit as state.
+     */
+    pci_word_test_and_clear_mask(pci_dev->cmask + pci_dev->exp.exp_cap +
+                                 PCI_EXP_LNKSTA2, PCI_EXP_LNKSTA2_FLIT);
+
     if (!crp->res_reserve.io || crp->res_reserve.io == -1) {
         pci_word_test_and_clear_mask(pci_dev->wmask + PCI_COMMAND,
                                      PCI_COMMAND_IO);

@@ -9,8 +9,9 @@
 #include "qemu/osdep.h"
 #include "femu-test.h"
 
-#define FEMU_CXL_MACHINE \
-    "-machine q35,cxl=on -m 128M " \
+#define FEMU_CXL_MACHINE "-machine q35" FEMU_CXL_TOPOLOGY
+#define FEMU_CXL_TOPOLOGY \
+    ",cxl=on -m 128M " \
     "-device pxb-cxl,id=cxl.0,bus=pcie.0,bus_nr=52 " \
     "-M cxl-fmw.0.targets.0=cxl.0,cxl-fmw.0.size=256M " \
     "-device cxl-rp,id=rp0,bus=cxl.0,chassis=0,slot=0 " \
@@ -292,6 +293,19 @@ static void cxl_wait_migration(QTestState *qts, const char *want)
     }
 }
 
+/* Reading Link Status updates the root port to the negotiated FLIT mode. */
+static void cxl_check_link(QTestState *qts, bool negotiate)
+{
+    uint8_t cap = femu_cxl_rp_exp_cap(qts);
+
+    if (negotiate) {
+        qtest_outl(qts, 0xcf8, 0x80340000 | (cap + PCI_EXP_LNKCTL));
+        qtest_inw(qts, 0xcfe);
+    }
+    qtest_outl(qts, 0xcf8, 0x80340000 | (cap + PCI_EXP_LNKCTL2));
+    g_assert_cmphex(qtest_inw(qts, 0xcfe) & PCI_EXP_LNKSTA2_FLIT, ==, 0);
+}
+
 static void cxl_migrate_pair(const char *data, bool stage_src, bool stage_dst)
 {
     bool incremental = data && !strcmp(data, "incremental");
@@ -299,9 +313,14 @@ static void cxl_migrate_pair(const char *data, bool stage_src, bool stage_dst)
     bool flat = data && !incremental && !adaptive;
     g_autofree char *dir = g_dir_make_tmp("femu-cxl-migrate-XXXXXX", NULL);
     g_autofree char *uri = g_strdup_printf("unix:%s/socket", dir);
-    g_autofree char *args = g_strdup_printf(FEMU_CXL_MACHINE
+    /* The q35 alias can resolve to different machines on the two peers. */
+    bool cross = g_getenv("QTEST_QEMU_BINARY_SRC") ||
+                 g_getenv("QTEST_QEMU_BINARY_DST");
+    g_autofree char *args = g_strdup_printf("-machine %s"
+        FEMU_CXL_TOPOLOGY
         "%s-device femu-cxl-ssd,id=ssd,bus=rp0,volatile-memdev=mem,"
         "live-migration=on,cache-pages=16,%s%s",
+        cross ? "pc-q35-11.1" : "q35",
         flat ? "" :
         "-object memory-backend-ram,id=labels,size=1M ",
         adaptive ? "ftl-precopy=on,cache-policy=adaptive,cache-split-page=32,"
@@ -313,9 +332,11 @@ static void cxl_migrate_pair(const char *data, bool stage_src, bool stage_dst)
                "ftl=on,lsa=labels,media-mbps=1000,"
                "media-nvme-pct=25,media-borrow=on");
     const char *stage = ",ftl-file-staging=on";
-    QTestState *src = qtest_initf("%s%s", args, stage_src ? stage : "");
-    QTestState *dst = qtest_initf("%s%s -incoming defer", args,
-                                 stage_dst ? stage : "");
+    g_autofree char *from = g_strconcat(args, stage_src ? stage : "", NULL);
+    g_autofree char *to = g_strconcat(args, stage_dst ? stage : "",
+                                     " -incoming defer", NULL);
+    QTestState *src = qtest_init_ext("QTEST_QEMU_BINARY_SRC", from, NULL, true);
+    QTestState *dst = qtest_init_ext("QTEST_QEMU_BINARY_DST", to, NULL, true);
     uint64_t hits;
     uint64_t writes;
     uint64_t admitted;
@@ -328,6 +349,7 @@ static void cxl_migrate_pair(const char *data, bool stage_src, bool stage_dst)
     g_assert_true(qdict_get_bool(status, "running"));
     qobject_unref(status);
     femu_cxl_decode(src);
+    cxl_check_link(src, true);
     cxl_host_decode(src, 0x200);
     femu_cxl_config(src, 53, 0x18, 0x90010000);
     femu_cxl_config(src, 53, 0x1c, 0);
@@ -375,6 +397,8 @@ static void cxl_migrate_pair(const char *data, bool stage_src, bool stage_dst)
                              "'arguments':{'state':'pre-switchover'}}");
     cxl_wait_migration(src, "completed");
     cxl_wait_migration(dst, "completed");
+    /* Inspect the restored bit before a guest read can recompute it. */
+    cxl_check_link(dst, false);
     status = qtest_qmp_assert_success_ref(dst, "{'execute':'query-status'}");
     g_assert_true(qdict_get_bool(status, "running"));
     qobject_unref(status);

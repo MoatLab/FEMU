@@ -266,6 +266,18 @@ Additional limits:
   (`live-migration=on`, `ftl-precopy=on`); see
   [CXL SSD design](../design/cxl-ssd.md#pre-copy-the-ftl).
 
+### Test CXL migration between builds
+
+The four `cxl-migrate` qtests support `QTEST_QEMU_BINARY_SRC` and
+`QTEST_QEMU_BINARY_DST`. Each defaults to `QTEST_QEMU_BINARY`. Setting
+either override selects `pc-q35-11.1` on both ends so a newer Q35 alias
+cannot silently change the machine. Run the cases in both directions
+with `-m slow` to cover all staging combinations for ordinary and
+incremental FTL migration. The source reads PCIe Link Status as a
+guest would during enumeration. The destination checks the restored
+FLIT status before reading Link Status again. Older receivers can
+reject this negotiated bit as a PCI configuration mismatch.
+
 ## File-backed FTL staging on Linux
 
 Set `mig_file_staging=on` with `migratable=on` on both peers to allow

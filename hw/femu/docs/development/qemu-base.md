@@ -50,7 +50,7 @@ below against the base tag.
 | `hw/cxl/cxl-device-utils.c`, `include/hw/cxl/cxl_device.h` | Atomic memory device status, read outside the BQL | Upstream candidate |
 | `hw/cxl/cxl-mailbox-utils.c`, `include/hw/cxl/cxl_device.h` | Hooks before and after each mailbox command | Upstream candidate |
 | `hw/cxl/cxl-host.c` | Turn off the 11.1 direct mapping of CXL decoders | Report the alias bugs first (below) |
-| `hw/pci-bridge/cxl_root_port.c`, `hw/pci-bridge/pci_expander_bridge.c` | Migrate CXL root port and host bridge component registers | Upstream candidate |
+| `hw/pci-bridge/cxl_root_port.c`, `hw/pci-bridge/pci_expander_bridge.c` | Migrate CXL root port and host bridge component registers and restore negotiated root port FLIT status | Upstream candidate |
 | `qapi/stats.json`, `stats/stats-qmp-cmds.c`, `stats/stats-hmp-cmds.c` | The `query-stats` provider and target `femu`; HMP `info stats` prints the QOM path of each `femu` result | FEMU only; QEMU takes a provider with an in-tree user |
 
 ### Changes that the 11.1 base already holds
