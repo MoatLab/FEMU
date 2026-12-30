@@ -3361,6 +3361,72 @@ void femu_test_flush_without_vwc(void *obj, void *data,
 }
 
 /*
+ * The two submission queues share one completion queue. Hold both requests
+ * at the poller, delete SQ2, then reuse its ID before releasing SQ1.
+ * A stale or missing completion changes the sequence of command IDs.
+ */
+void femu_test_shared_cq_reuse(void *obj, void *data, QGuestAllocator *alloc)
+{
+    QFemu *femu = obj;
+    QTestState *qts = femu->dev.bus->qts;
+    FemuCtrlState c = { 0 };
+    FemuQueue other = { 0 };
+    uint64_t buf = guest_alloc(alloc, FEMU_DATA_SIZE);
+    NvmeRwCmd rw = {
+        .opcode = NVME_CMD_WRITE,
+        .nsid = cpu_to_le32(1),
+        .dptr.prp1 = cpu_to_le64(buf),
+        .nlb = cpu_to_le16(FEMU_DATA_SIZE / 512 - 1),
+    };
+
+    femu_enable(&c, &femu->dev, alloc);
+    femu_create_io_queues(&c);
+    femu_share_cq(&c, &other);
+    qtest_memset(qts, buf, 0x5a, FEMU_DATA_SIZE);
+    for (int i = 0; i < FEMU_QSIZE + 1; i++) {
+        uint16_t want, got;
+
+        femu_cancel_hook(qts, "reuse", "x-cpl-hold", 1);
+        rw.slba = cpu_to_le64(8);
+        femu_submit(&c, &other, (NvmeCmd *)&rw);
+        rw.slba = 0;
+        want = c.cid;
+        femu_submit(&c, &c.io, (NvmeCmd *)&rw);
+        femu_cancel_wait_cpl(qts, "reuse", 2);
+        g_assert_cmpint(femu_delete_sq(&c, other.qid), ==, NVME_SUCCESS);
+        femu_cancel_wait_cpl(qts, "reuse", 1);
+        femu_queue_free(&c, &other);
+        femu_share_cq(&c, &other);
+        femu_cancel_hook(qts, "reuse", "x-cpl-hold", 0);
+        g_assert_cmpint(femu_complete(&c, &c.io, &got, NULL), ==, NVME_SUCCESS);
+        g_assert_cmpuint(got, ==, want);
+
+        want = c.cid;
+        femu_submit(&c, &other, (NvmeCmd *)&rw);
+        g_assert_cmpint(femu_complete(&c, &c.io, &got, NULL), ==, NVME_SUCCESS);
+        g_assert_cmpuint(got, ==, want);
+    }
+
+    /* Reset with both queues pending and issue fresh I/O after enabling. */
+    femu_cancel_hook(qts, "reuse", "x-cpl-hold", 1);
+    femu_submit(&c, &other, (NvmeCmd *)&rw);
+    femu_submit(&c, &c.io, (NvmeCmd *)&rw);
+    femu_cancel_wait_cpl(qts, "reuse", 2);
+    femu_disable(&c);
+    femu_queue_free(&c, &other);
+    femu_queue_free(&c, &c.io);
+    femu_cancel_hook(qts, "reuse", "x-cpl-hold", 0);
+    memset(&c, 0, sizeof(c));
+    femu_enable(&c, &femu->dev, alloc);
+    femu_create_io_queues(&c);
+    femu_cancel_wait_cpl(qts, "reuse", 0);
+    femu_round_trip(&c, 37);
+    femu_disable(&c);
+    femu_queue_free(&c, &c.io);
+    guest_free(alloc, buf);
+}
+
+/*
  * Delete a submission queue while its commands are still in flight.
  *
  * The controller frees the queue's request array as part of the delete. A

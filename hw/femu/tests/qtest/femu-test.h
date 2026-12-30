@@ -1095,6 +1095,7 @@ void femu_test_onfi_cache_refused(void *obj, void *data,
 void femu_test_trim_cost(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_age_scale(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_flush_without_vwc(void *obj, void *data, QGuestAllocator *alloc);
+void femu_test_shared_cq_reuse(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_delete_sq_in_flight(void *obj, void *data,
                                    QGuestAllocator *alloc);
 void femu_test_wide_lba(void *obj, void *data, QGuestAllocator *alloc);

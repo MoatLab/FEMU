@@ -1559,6 +1559,13 @@ void femu_register_tests_core(void)
         /* Open-Channel 2.0, whose state object is far smaller than KV's */
         .edge.extra_device_opts = "femu_mode=0,lver=2,lpgs_per_blk=64"
     });
+    qos_add_test("shared-cq-reuse", "femu", femu_test_shared_cq_reuse,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts =
+            "id=reuse,femu_mode=1,devsz_mb=4,secsz=512,secs_per_pg=8,"
+            "pgs_per_blk=16,blks_per_pl=20,pls_per_lun=1,luns_per_ch=2,"
+            "nchs=2,queues=2,multipoller_enabled=1,poller_ratio=1"
+    });
     qos_add_test("delete-sq-in-flight", "femu",
                  femu_test_delete_sq_in_flight, &(QOSGraphTestOptions) {
         /*
