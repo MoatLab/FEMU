@@ -511,14 +511,14 @@ static void ftlp_save_tail(struct ssd *ssd, FtlpWriter *g, int schema)
     struct line *line;
     uint64_t n;
 
-    for (uint64_t b = 0; b < (uint64_t)spp->tt_blks; b++) {
+    for (uint64_t b = 0; !g->failed && b < (uint64_t)spp->tt_blks; b++) {
         struct nand_block *blk = ftlp_blk(ssd, b);
 
         for (int pg = 0; pg < spp->pgs_per_blk; pg++) {
             ftlp_put8(g, blk->pg[pg].status);
         }
     }
-    for (uint64_t b = 0; b < (uint64_t)spp->tt_blks; b++) {
+    for (uint64_t b = 0; !g->failed && b < (uint64_t)spp->tt_blks; b++) {
         struct nand_block *blk = ftlp_blk(ssd, b);
 
         ftlp_put32(g, blk->erase_cnt);
@@ -534,10 +534,11 @@ static void ftlp_save_tail(struct ssd *ssd, FtlpWriter *g, int schema)
             ftlp_put8(g, 0);
         }
     }
-    for (uint64_t i = 0; schema > 1 && i < (uint64_t)spp->tt_pls; i++) {
+    for (uint64_t i = 0; schema > 1 && !g->failed &&
+                         i < (uint64_t)spp->tt_pls; i++) {
         ftlp_put32(g, ftlp_pl(ssd, i)->spares_used);
     }
-    for (int i = 0; i < lm->tt_lines; i++) {
+    for (int i = 0; !g->failed && i < lm->tt_lines; i++) {
         line = &lm->lines[i];
         ftlp_put32(g, line->ipc);
         ftlp_put32(g, line->vpc);
@@ -553,15 +554,21 @@ static void ftlp_save_tail(struct ssd *ssd, FtlpWriter *g, int schema)
     }
     ftlp_put64(g, lm->free_line_cnt);
     QTAILQ_FOREACH(line, &lm->free_line_list, entry) {
+        if (g->failed) {
+            return;
+        }
         ftlp_put32(g, line->id);
     }
     ftlp_put64(g, lm->full_line_cnt);
     QTAILQ_FOREACH(line, &lm->full_line_list, entry) {
+        if (g->failed) {
+            return;
+        }
         ftlp_put32(g, line->id);
     }
     n = pqueue_size(lm->victim_line_pq);
     ftlp_put64(g, n);
-    for (uint64_t i = 1; i <= n; i++) {
+    for (uint64_t i = 1; !g->failed && i <= n; i++) {
         ftlp_put32(g, ((struct line *)lm->victim_line_pq->d[i])->id);
     }
     ftlp_put32(g, ssd->wp.curline ? (uint32_t)ssd->wp.curline->id :
@@ -896,7 +903,7 @@ typedef struct FtlpState {
     const uint8_t *map;
     const uint8_t *rmap;
     const uint8_t *st;
-    FtlpBlk *blk;
+    const uint8_t *blk;
     uint32_t *spares;       /* per plane; schema 2 */
     FtlpLine *line;
     uint32_t *order[3];     /* free, full, victim heap */
@@ -912,7 +919,6 @@ typedef struct FtlpState {
 
 static void ftlp_free(FtlpState *s)
 {
-    g_free(s->blk);
     g_free(s->spares);
     g_free(s->line);
     for (int i = 0; i < 3; i++) {
@@ -978,21 +984,13 @@ static bool ftlp_decode(struct ssd *ssd, const uint8_t *buf, size_t len,
         error_setg(errp, "the FTL page tables are truncated");
         return false;
     }
-    s->blk = g_new0(FtlpBlk, tt_blks);
+    s->blk = ftlp_take(&c, tt_blks * (s->schema == 1 ? FTLP_BLK1 : FTLP_BLK));
+    if (!s->blk) {
+        error_setg(errp, "the FTL block table is truncated");
+        return false;
+    }
     s->spares = g_new0(uint32_t, tt_pls);
     s->line = g_new(FtlpLine, tt_lines);
-    for (uint64_t b = 0; b < tt_blks; b++) {
-        s->blk[b].erase_cnt = ftlp_u32(&c);
-        s->blk[b].ipc = ftlp_u32(&c);
-        s->blk[b].vpc = ftlp_u32(&c);
-        s->blk[b].wp = ftlp_u32(&c);
-        s->blk[b].read_cnt = ftlp_u64(&c);
-        if (s->schema > 1) {
-            s->blk[b].pe_limit = ftlp_u32(&c);
-            s->blk[b].overworn = ftlp_u8(&c);
-            ftlp_take(&c, 3);
-        }
-    }
     for (uint64_t i = 0; s->schema > 1 && i < tt_pls; i++) {
         s->spares[i] = ftlp_u32(&c);
     }
@@ -1041,13 +1039,39 @@ static uint64_t ftlp_key(struct ssdparams *spp, int c, int l, int p)
     return ((uint64_t)p * spp->luns_per_ch + l) * spp->nchs + c;
 }
 
+/* The block size need not divide 65536. Drop staged pages whenever a
+ * step crosses a batch boundary, even if it never lands on that boundary. */
+static inline void ftlp_release_batch(const SsdPersistKey *key, uint64_t index,
+                                      uint64_t step)
+{
+    if (key->release && (index & 0xffff) < step) {
+        key->release(key->opaque);
+    }
+}
+
 typedef FtlpBlk (*FtlpBlockAt)(const void *state, uint64_t index);
+
+/* Schema 1 ends at read_cnt. Schema 3 stores its bitmap flag in the
+ * padding after the same block fields as schema 2. */
+static FtlpBlk ftlp_block_fields(const uint8_t *p, bool aging)
+{
+    return (FtlpBlk) {
+        .erase_cnt = ldl_le_p(p),
+        .ipc = ldl_le_p(p + 4),
+        .vpc = ldl_le_p(p + 8),
+        .wp = ldl_le_p(p + 12),
+        .read_cnt = ldq_le_p(p + 16),
+        .pe_limit = aging ? ldl_le_p(p + 24) : 0,
+        .overworn = aging ? p[28] : 0,
+    };
+}
 
 static FtlpBlk ftlp_dense_block(const void *state, uint64_t index)
 {
     const FtlpState *s = state;
+    size_t stride = s->schema == 1 ? FTLP_BLK1 : FTLP_BLK;
 
-    return s->blk[index];
+    return ftlp_block_fields(s->blk + index * stride, s->schema > 1);
 }
 
 /* Wear-enabled schemas contain one record per physical block. */
@@ -1065,6 +1089,7 @@ static const char *ftlp_check_aging(struct ssd *ssd, FtlpState *s,
     for (uint64_t b = 0; b < (uint64_t)spp->tt_blks; b++) {
         FtlpBlk bk = block_at(state, b);
 
+        ftlp_release_batch(s->key, b, 1);
         if (bk.overworn > 1 || (!ssd->wear_on && bk.pe_limit) ||
             (ssd->wear_on && !bk.pe_limit) ||
             (bk.overworn && (!bk.pe_limit ||
@@ -1164,19 +1189,18 @@ static uint64_t ftlp_entry(const uint8_t *table, uint64_t index)
     return ldq_le_p(table + index * sizeof(uint64_t));
 }
 
-/* A cross-check may touch both sequential and random table pages. */
-static inline void ftlp_release_batch(FtlpState *s, uint64_t index)
-{
-    if (!(index & 0xffff) && s->key->release) {
-        s->key->release(s->key->opaque);
-    }
-}
+typedef struct FtlpLineUsage {
+    uint64_t valid;
+    uint64_t invalid;
+} FtlpLineUsage;
 
 static bool ftlp_check(struct ssd *ssd, FtlpState *s, Error **errp)
 {
     struct ssdparams *spp = &ssd->sp;
     struct line_mgmt *lm = &ssd->lm;
     uint64_t tt_pgs = spp->tt_pgs;
+    g_autofree FtlpLineUsage *usage = g_new0(FtlpLineUsage, lm->tt_lines);
+    bool front = true;
     uint64_t pk = 0;
     int active = 0;
     g_autofree uint8_t *seen = g_new0(uint8_t, lm->tt_lines);
@@ -1198,7 +1222,7 @@ static bool ftlp_check(struct ssd *ssd, FtlpState *s, Error **errp)
     for (uint64_t l = 0; l < tt_pgs && !why; l++) {
         uint64_t i = ftlp_entry(s->map, l);
 
-        ftlp_release_batch(s, l);
+        ftlp_release_batch(s->key, l, 1);
         if (i == FTLP_NONE) {
             continue;
         }
@@ -1213,7 +1237,7 @@ static bool ftlp_check(struct ssd *ssd, FtlpState *s, Error **errp)
     for (uint64_t i = 0; i < tt_pgs && !why; i++) {
         uint64_t l = ftlp_entry(s->rmap, i);
 
-        ftlp_release_batch(s, i);
+        ftlp_release_batch(s->key, i, 1);
         if (s->st[i] > PG_VALID) {
             why = "a page status is out of range";
         } else if (s->st[i] == PG_VALID &&
@@ -1221,29 +1245,6 @@ static bool ftlp_check(struct ssd *ssd, FtlpState *s, Error **errp)
             why = "a valid page has no LPN that maps to it";
         } else if (s->st[i] != PG_VALID && l != INVALID_LPN) {
             why = "a free or invalid page names an LPN";
-        }
-    }
-    /* blocks: programmed pages first, counts that match them */
-    for (uint64_t b = 0; b < (uint64_t)spp->tt_blks && !why; b++) {
-        FtlpBlk *bk = &s->blk[b];
-        const uint8_t *st = s->st + b * spp->pgs_per_blk;
-        uint32_t v = 0, inv = 0;
-
-        ftlp_release_batch(s, b * spp->pgs_per_blk);
-        if (bk->wp > (uint32_t)spp->pgs_per_blk) {
-            why = "a block write pointer is out of range";
-            break;
-        }
-        for (uint32_t pg = 0; pg < (uint32_t)spp->pgs_per_blk; pg++) {
-            if ((pg < bk->wp) != (st[pg] != PG_FREE)) {
-                why = "a block has a free page before its write pointer";
-                break;
-            }
-            v += st[pg] == PG_VALID;
-            inv += st[pg] == PG_INVALID;
-        }
-        if (!why && (bk->vpc != v || bk->ipc != inv)) {
-            why = "a block count does not match its pages";
         }
     }
     /* the pointer */
@@ -1258,28 +1259,53 @@ static bool ftlp_check(struct ssd *ssd, FtlpState *s, Error **errp)
             pk = ftlp_key(spp, s->wp_ch, s->wp_lun, s->wp_pl);
         }
     }
+    /* blocks: programmed pages first, counts that match them */
+    for (uint64_t b = 0; b < (uint64_t)spp->tt_blks && !why; b++) {
+        FtlpBlk bk = ftlp_dense_block(s, b);
+        uint32_t line = b % spp->blks_per_pl;
+        const uint8_t *st = s->st + b * spp->pgs_per_blk;
+        uint32_t v = 0, inv = 0;
+
+        if (line >= (uint32_t)lm->tt_lines) {
+            why = "a block has no corresponding line";
+            break;
+        }
+        ftlp_release_batch(s->key, b * spp->pgs_per_blk, spp->pgs_per_blk);
+        if (bk.wp > (uint32_t)spp->pgs_per_blk) {
+            why = "a block write pointer is out of range";
+            break;
+        }
+        for (uint32_t pg = 0; pg < (uint32_t)spp->pgs_per_blk; pg++) {
+            if ((pg < bk.wp) != (st[pg] != PG_FREE)) {
+                why = "a block has a free page before its write pointer";
+                break;
+            }
+            v += st[pg] == PG_VALID;
+            inv += st[pg] == PG_INVALID;
+        }
+        if (!why && (bk.vpc != v || bk.ipc != inv)) {
+            why = "a block count does not match its pages";
+        }
+        usage[line].valid += v;
+        usage[line].invalid += inv;
+        if (line == s->wp_line) {
+            struct ppa at = ftlp_idx_ppa(ssd, b * spp->pgs_per_blk);
+            uint64_t order = ftlp_key(spp, at.g.ch, at.g.lun, at.g.pl);
+
+            front &= bk.wp == s->wp_pg + (order < pk);
+        }
+    }
     /* lines: their blocks agree with their state */
     for (int i = 0; i < lm->tt_lines && !why; i++) {
         FtlpLine *ln = &s->line[i];
         struct line *live = &lm->lines[i];
-        uint64_t v = 0, inv = 0;
-        bool erased = true, full = true, front = true;
+        uint64_t v = usage[i].valid, inv = usage[i].invalid;
 
-        for (int c = 0; c < spp->nchs; c++) {
-            for (int l = 0; l < spp->luns_per_ch; l++) {
-                for (int p = 0; p < spp->pls_per_lun; p++) {
-                    FtlpBlk *bk = &s->blk[ftlp_line_blk(spp, c, l, p, i)];
-                    uint32_t want = s->wp_pg +
-                                    (ftlp_key(spp, c, l, p) < pk ? 1 : 0);
+        /* Each block was checked against its page count, so no block can
+         * compensate for a partial peer by exceeding its capacity. */
+        bool erased = v + inv == 0;
+        bool full = v + inv == (uint64_t)spp->pgs_per_line;
 
-                    v += bk->vpc;
-                    inv += bk->ipc;
-                    erased &= bk->wp == 0;
-                    full &= bk->wp == (uint32_t)spp->pgs_per_blk;
-                    front &= bk->wp == want;
-                }
-            }
-        }
         if (ln->flags & ~(FTLP_CLOSE_SET | FTLP_OPEN_SET)) {
             why = "a line has unknown flags";
         } else if (((ln->flags & FTLP_CLOSE_SET) &&
@@ -1424,7 +1450,7 @@ static void ftlp_commit(struct ssd *ssd, FtlpState *s)
         uint64_t idx = ftlp_entry(s->map, l);
         uint64_t reverse = ftlp_entry(s->rmap, l);
 
-        ftlp_release_batch(s, l);
+        ftlp_release_batch(s->key, l, 1);
         if (idx != FTLP_NONE) {
             want = ftlp_idx_ppa(ssd, idx);
         }
@@ -1436,9 +1462,10 @@ static void ftlp_commit(struct ssd *ssd, FtlpState *s)
         }
     }
     for (uint64_t b = 0; b < (uint64_t)spp->tt_blks; b++) {
+        FtlpBlk bk = ftlp_dense_block(s, b);
         struct nand_block *blk = ftlp_blk(ssd, b);
 
-        ftlp_release_batch(s, b * spp->pgs_per_blk);
+        ftlp_release_batch(s->key, b * spp->pgs_per_blk, spp->pgs_per_blk);
         for (int pg = 0; pg < spp->pgs_per_blk; pg++) {
             uint8_t st = s->st[b * spp->pgs_per_blk + pg];
 
@@ -1446,14 +1473,14 @@ static void ftlp_commit(struct ssd *ssd, FtlpState *s)
                 blk->pg[pg].status = st;
             }
         }
-        blk->erase_cnt = s->blk[b].erase_cnt;
-        blk->ipc = s->blk[b].ipc;
-        blk->vpc = s->blk[b].vpc;
-        blk->wp = s->blk[b].wp;
-        blk->read_cnt = s->blk[b].read_cnt;
+        blk->erase_cnt = bk.erase_cnt;
+        blk->ipc = bk.ipc;
+        blk->vpc = bk.vpc;
+        blk->wp = bk.wp;
+        blk->read_cnt = bk.read_cnt;
         if (s->schema > 1) {
-            blk->pe_limit = s->blk[b].pe_limit;
-            blk->overworn = s->blk[b].overworn;
+            blk->pe_limit = bk.pe_limit;
+            blk->overworn = bk.overworn;
         }
     }
     for (uint64_t i = 0; s->schema > 1 && i < (uint64_t)spp->tt_pls; i++) {
@@ -1885,8 +1912,8 @@ static int ftlp_cmp_u64(const void *a, const void *b)
  * from decode through commit, including across file-backed page eviction. */
 static inline void ftlp_sparse_release(const FtlpSparseState *s, uint64_t i)
 {
-    if (s->key->release && i && !(i & 0xffff)) {
-        s->key->release(s->key->opaque);
+    if (i) {
+        ftlp_release_batch(s->key, i, 1);
     }
 }
 
@@ -2015,15 +2042,7 @@ static FtlpSparseBlk ftlp_sblk_read(const uint8_t *p)
 {
     return (FtlpSparseBlk) {
         .blk_idx = ldq_le_p(p),
-        .b = {
-            .erase_cnt = ldl_le_p(p + 8),
-            .ipc = ldl_le_p(p + 12),
-            .vpc = ldl_le_p(p + 16),
-            .wp = ldl_le_p(p + 20),
-            .read_cnt = ldq_le_p(p + 24),
-            .pe_limit = ldl_le_p(p + 32),
-            .overworn = p[36],
-        },
+        .b = ftlp_block_fields(p + 8, true),
         .has_bits = p[37],
         .st_bits = p + FTLP_SBLK_BYTES,
     };
@@ -2034,7 +2053,6 @@ static FtlpBlk ftlp_sparse_wear_block(const void *state, uint64_t index)
     const FtlpSparseState *s = state;
     const uint8_t *p = s->anchors[index / s->stride];
 
-    ftlp_sparse_release(s, index);
     for (uint64_t i = index % s->stride; i; i--) {
         p = ftlp_next_sblk(p);
     }
@@ -2285,6 +2303,7 @@ static bool ftlp_check_sparse(struct ssd *ssd, FtlpSparseState *s,
     /* Validate aging state: wear_on populates all tt_blks records. */
     if (ssd->wear_on) {
         FtlpState dense_aging = {
+            .key = s->key,
             .schema = 2,
             .spares = s->spares,
             .line = s->line,

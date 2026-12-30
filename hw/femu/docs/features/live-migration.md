@@ -142,7 +142,9 @@ in addition to the normal RAMBlock backing store. It writes 64 KiB batches
 to a private temporary file, maps it read-only and releases pages during
 CRC and table scans. This trades disk I/O for lower resident memory.
 The kernel may retain file cache and a temporary filesystem backed by RAM
-still consumes memory. Decoded block and line metadata also consume RAM.
+still consumes memory. Dense restore reads the block table in place and
+accumulates page totals per line. Both paths retain per-line and per-plane
+metadata in RAM.
 No user data is moved out of the RAMBlock migration path.
 
 A failed temporary write, short transfer, invalid section or incompatible
