@@ -3,6 +3,32 @@
 #define ADMIN_INTERNAL_H
 
 
+/* Asynchronous events and changed namespace notices */
+void nvme_ns_changed(FemuCtrl *n, uint32_t nsid, bool notify);
+uint16_t nvme_changed_ns_log(FemuCtrl *n, NvmeCmd *cmd, uint32_t len,
+                             uint64_t off, bool rae);
+
+/* Namespace lifecycle, attachment and format */
+uint16_t nvme_format(FemuCtrl *n, NvmeCmd *cmd);
+uint16_t nvme_ns_mgmt(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe);
+uint16_t nvme_ns_attachment(FemuCtrl *n, NvmeCmd *cmd);
+
+/* Sanitize execution, admission and status logs */
+uint16_t nvme_sanitize(FemuCtrl *n, NvmeCmd *cmd);
+uint16_t nvme_sanitize_log(FemuCtrl *n, NvmeCmd *cmd, uint32_t buf_len,
+                           uint64_t off, bool rae);
+uint16_t nvme_sanns_list_log(FemuCtrl *n, NvmeCmd *cmd,
+                             uint32_t buf_len, uint64_t off);
+bool nvme_sanitize_allows(NvmeCmd *cmd);
+uint16_t nvme_sanns_admin_check(FemuCtrl *n, NvmeCmd *cmd);
+
+/* Command lockdown and Security Send and Receive */
+bool nvme_locked_out(FemuCtrl *n, NvmeCmd *cmd);
+uint16_t nvme_lockdown(FemuCtrl *n, NvmeCmd *cmd);
+uint16_t nvme_lockdown_log(FemuCtrl *n, NvmeCmd *cmd, uint32_t buf_len,
+                           uint64_t off);
+uint16_t nvme_security(FemuCtrl *n, NvmeCmd *cmd, bool send);
+
 uint16_t nvme_del_sq(FemuCtrl *n, NvmeCmd *cmd);
 uint16_t nvme_create_sq(FemuCtrl *n, NvmeCmd *cmd);
 uint16_t nvme_del_cq(FemuCtrl *n, NvmeCmd *cmd);
