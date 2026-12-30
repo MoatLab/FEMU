@@ -1779,7 +1779,7 @@ void ssd_restore_free(SsdRestore *restore);
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(SsdRestore, ssd_restore_free)
 
 bool femu_mig_prepare_sections(FemuCtrl *n, SsdRestore *restore,
-                               struct FemuStreamReader *reader);
+                               struct FemuStreamReader *reader, Error **errp);
 uint32_t femu_mig_ftl_count(FemuCtrl *n);
 struct ssd *femu_mig_ftl_at(FemuCtrl *n, uint32_t i);
 bool femu_mig_emit_section(FemuCtrl *n, uint32_t index, bool framed,

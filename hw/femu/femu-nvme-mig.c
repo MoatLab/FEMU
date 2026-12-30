@@ -306,7 +306,7 @@ static bool nvme_mig_unpack_ftl_stream(FemuCtrl *n, const uint8_t *buf,
     }
     g_autoptr(SsdRestore) restore = ssd_restore_new(&key);
 
-    if (!femu_mig_prepare_sections(n, restore, &sr)) {
+    if (!femu_mig_prepare_sections(n, restore, &sr, NULL)) {
         return false;
     }
     ssd_restore_commit(restore, has_time ? femu_dev_now(n) - src_now_ns : 0);

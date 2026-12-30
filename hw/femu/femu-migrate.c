@@ -898,7 +898,7 @@ static const VMStateInfo mig_ftl_info = {
 
 /* A staged v3 stream has already had its framing checked and removed. */
 bool femu_mig_prepare_sections(FemuCtrl *n, SsdRestore *restore,
-                               FemuStreamReader *reader)
+                               FemuStreamReader *reader, Error **errp)
 {
     uint32_t count = femu_mig_ftl_count(n);
 
@@ -920,13 +920,22 @@ bool femu_mig_prepare_sections(FemuCtrl *n, SsdRestore *restore,
         } else if (!femu_stream_read_next(reader, &type, &instance,
                                            &data, &len) ||
                    type != FEMU_CHUNK_FTL_SHARD || instance != i) {
+            error_setg(errp, "femu: invalid framing for FTL section %u", i);
             return false;
         }
         if (!ssd ||
             len > mig_section_limit(n, ssd, !reader && n->mig_ftl_offsets) ||
-            !ssd_persist_matches(data, len, n->sparse_maps) ||
-            !ssd_restore_add(restore, ssd, data, len, &err)) {
-            error_free(err);
+            !ssd_persist_matches(data, len, n->sparse_maps)) {
+            error_setg(errp, "femu: incompatible FTL section %u (%zu bytes)",
+                       i, len);
+            return false;
+        }
+        if (!ssd_restore_add(restore, ssd, data, len, &err)) {
+            if (err) {
+                error_propagate_prepend(errp, err, "femu: FTL section %u: ", i);
+            } else {
+                error_setg(errp, "femu: cannot prepare FTL section %u", i);
+            }
             return false;
         }
     }
@@ -934,24 +943,27 @@ bool femu_mig_prepare_sections(FemuCtrl *n, SsdRestore *restore,
 }
 
 static bool mig_prepare_ftls(FemuCtrl *n, const SsdPersistKey *key,
-                             SsdRestore *restore)
+                             SsdRestore *restore, Error **errp)
 {
     uint32_t count = femu_mig_ftl_count(n);
     FemuStreamReader sr;
 
     if (n->mig_hdr.model_now_ns < 0) {
+        error_setg(errp, "femu: invalid source model time");
         return false;
     }
     if (n->mig_ftl_offsets) {
-        return femu_mig_prepare_sections(n, restore, NULL);
+        return femu_mig_prepare_sections(n, restore, NULL, errp);
     }
     if (count > 1 &&
         (!femu_stream_reader_init_staged(&sr, n->mig_ftl_buf, n->mig_ftl_len,
                                          key->release, key->opaque) ||
          sr.nr_chunks != count)) {
+        error_setg(errp, "femu: expected %u framed FTL sections", count);
         return false;
     }
-    return femu_mig_prepare_sections(n, restore, count > 1 ? &sr : NULL);
+    return femu_mig_prepare_sections(n, restore, count > 1 ? &sr : NULL,
+                                     errp);
 }
 
 static int femu_vmstate_pre_save(void *opaque)
@@ -1062,17 +1074,22 @@ static void femu_vmstate_post_save(void *opaque)
      */
 }
 
-static int femu_vmstate_pre_load(void *opaque)
+static bool femu_vmstate_pre_load(void *opaque, Error **errp)
 {
     FemuCtrl *n = opaque;
 
     /* The PCI core loads its own state. Leave FEMU queues, features and
      * mappings untouched until the entire device payload is accepted. */
-    if (!n->migratable || !femu_mig_quiesce(n)) {
-        return -EBUSY;
+    if (!n->migratable) {
+        error_setg(errp, "femu: destination requires migratable=on");
+        return false;
+    }
+    if (!femu_mig_quiesce(n)) {
+        error_setg(errp, "femu: destination queues did not drain");
+        return false;
     }
     mig_clear_transfer(n);
-    return 0;
+    return true;
 }
 
 static bool mig_pages_needed(void *opaque)
@@ -1199,35 +1216,49 @@ static void mig_drop_queues(FemuCtrl *n, MigQueueSet *set)
 }
 
 static bool mig_prepare_ring(FemuCtrl *n, FemuMigQueue *mq,
-                             NvmeQueueMemory *mem, bool sq)
+                             NvmeQueueMemory *mem, bool sq, Error **errp)
 {
+    const char *kind = sq ? "SQ" : "CQ";
+    unsigned shift = sq ? NVME_MIN_SQUEUE_ES : NVME_MIN_CQUEUE_ES;
+
     if (!(mq->flags & FEMU_MIG_Q_ACTIVE)) {
         return true;
     }
     if (mq->flags & FEMU_MIG_Q_DISCONTIG) {
+        if (!mq->pages) {
+            error_setg(errp, "femu: missing page list for %s %u", kind, mq->qid);
+            return false;
+        }
         mem->pages = g_steal_pointer(&mq->pages);
-        return mem->pages != NULL;
+    } else if (!nvme_map_queue_memory(n, mem, mq->dma_addr,
+                                      (dma_addr_t)mq->size << shift,
+                                      sq ? DMA_DIRECTION_TO_DEVICE :
+                                           DMA_DIRECTION_FROM_DEVICE)) {
+        error_setg(errp, "femu: cannot map %s %u (%u entries)",
+                   kind, mq->qid, mq->size);
+        return false;
     }
-    return nvme_map_queue_memory(n, mem, mq->dma_addr,
-                                 (dma_addr_t)mq->size <<
-                                 (sq ? NVME_MIN_SQUEUE_ES : NVME_MIN_CQUEUE_ES),
-                                 sq ? DMA_DIRECTION_TO_DEVICE :
-                                      DMA_DIRECTION_FROM_DEVICE);
+    return true;
 }
 
-static bool mig_prepare_queues(FemuCtrl *n, MigQueueSet *set)
+static bool mig_prepare_queues(FemuCtrl *n, MigQueueSet *set, Error **errp)
 {
     uint32_t page_size = 1u << (12 + NVME_CC_MPS(n->mig_bar.cc));
 
     for (uint32_t i = 0; i <= n->nr_io_queues; i++) {
-        if (!mig_prepare_ring(n, &n->mig_cq[i], &set->cq[i], false) ||
-            !mig_prepare_ring(n, &n->mig_sq[i], &set->sq[i], true)) {
+        if (!mig_prepare_ring(n, &n->mig_cq[i], &set->cq[i], false, errp) ||
+            !mig_prepare_ring(n, &n->mig_sq[i], &set->sq[i], true, errp)) {
             return false;
         }
     }
-    return !n->mig_dbs_addr ||
-           nvme_prepare_dbbuf(n, &set->db, n->mig_dbs_addr,
-                              n->mig_eis_addr, page_size);
+    if (n->mig_dbs_addr &&
+        !nvme_prepare_dbbuf(n, &set->db, n->mig_dbs_addr,
+                            n->mig_eis_addr, page_size)) {
+        error_setg(errp, "femu: cannot map shadow doorbells and EventIdx "
+                   "(page size %u, stride %u)", page_size, n->db_stride);
+        return false;
+    }
+    return true;
 }
 
 /* No guest memory lookup or parsing remains. Install completion queues
@@ -1283,7 +1314,7 @@ static void mig_install_queues(FemuCtrl *n, MigQueueSet *set)
     }
 }
 
-static int femu_vmstate_post_load(void *opaque, int version_id)
+static bool femu_vmstate_post_load(void *opaque, int version_id, Error **errp)
 {
     FemuCtrl *n = opaque;
     uint64_t expected_digest = femu_migrate_config_digest(n);
@@ -1296,12 +1327,19 @@ static int femu_vmstate_post_load(void *opaque, int version_id)
     };
     g_autoptr(SsdRestore) restore = ssd_restore_new(&key);
     g_autofree MigQueueSet *set = g_new0(MigQueueSet, 1);
-    int ret = -EINVAL;
+    bool ok = false;
 
     if (!!(n->mig_hdr.feature_mask & FEMU_MIG_ASYNC_EVENTS) !=
-        !!n->mig_events ||
-        !n->ssd || !mig_prepare_ftls(n, &key, restore) ||
-        !mig_prepare_queues(n, set)) {
+        !!n->mig_events) {
+        error_setg(errp, "femu: missing asynchronous event subsection");
+        goto out;
+    }
+    if (!n->ssd) {
+        error_setg(errp, "femu: destination has no initialized FTL");
+        goto out;
+    }
+    if (!mig_prepare_ftls(n, &key, restore, errp) ||
+        !mig_prepare_queues(n, set, errp)) {
         goto out;
     }
 
@@ -1334,13 +1372,13 @@ static int femu_vmstate_post_load(void *opaque, int version_id)
     n->mig_last_data_bytes = (n->mbe && n->mbe->size > 0) ?
         (uint64_t)n->mbe->size : 0;
     n->mig_loads++;
-    ret = 0;
+    ok = true;
 
 out:
     mig_drop_queues(n, set);
     g_clear_pointer(&restore, ssd_restore_free);
     mig_clear_transfer(n);
-    return ret;
+    return ok;
 }
 
 static const VMStateDescription vmstate_femu_hdr = {
@@ -1381,8 +1419,8 @@ const VMStateDescription femu_vmstate = {
     .minimum_version_id = 2,
     .pre_save = femu_vmstate_pre_save,
     .post_save = femu_vmstate_post_save,
-    .pre_load = femu_vmstate_pre_load,
-    .post_load = femu_vmstate_post_load,
+    .pre_load_errp = femu_vmstate_pre_load,
+    .post_load_errp = femu_vmstate_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_PCI_DEVICE(parent_obj, FemuCtrl),
         VMSTATE_MSIX(parent_obj, FemuCtrl),
