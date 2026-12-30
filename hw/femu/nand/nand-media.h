@@ -333,6 +333,13 @@ typedef struct NandMediaConfig {
     struct NandMedia      *shared_bus;
 } NandMediaConfig;
 
+/* Keep the metadata dependency in sync with ECC and timing variation. */
+static inline bool nand_media_needs_pe_cycles(const NandMediaConfig *cfg)
+{
+    return cfg->timing.ecc_step_ns || cfg->wear_ppm_per_pe ||
+           cfg->jitter_ppm || cfg->tail_ppm;
+}
+
 /*
  * A read's data-out is booked on the channel for the window in which it will
  * happen, [array done, +xfer), not from the moment the read was issued. The

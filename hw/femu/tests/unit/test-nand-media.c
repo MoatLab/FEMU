@@ -122,6 +122,24 @@ static uint64_t read_lat(const NandMediaConfig *cfg, uint32_t pe, uint32_t age)
     return read_lat_x(cfg, pe, age, 0);
 }
 
+static void test_wear_dependency(void)
+{
+    NandMediaConfig cfg = {0};
+
+    check("fixed latency skips wear", nand_media_needs_pe_cycles(&cfg), 0);
+    cfg.timing.ecc_step_ns = 1;
+    check("ECC needs wear", nand_media_needs_pe_cycles(&cfg), 1);
+    cfg.timing.ecc_step_ns = 0;
+    cfg.wear_ppm_per_pe = 1;
+    check("wear scaling needs wear", nand_media_needs_pe_cycles(&cfg), 1);
+    cfg.wear_ppm_per_pe = 0;
+    cfg.jitter_ppm = 1;
+    check("jitter seed needs wear", nand_media_needs_pe_cycles(&cfg), 1);
+    cfg.jitter_ppm = 0;
+    cfg.tail_ppm = 1;
+    check("tail seed needs wear", nand_media_needs_pe_cycles(&cfg), 1);
+}
+
 static void test_ecc(void)
 {
     NandMediaConfig cfg;
@@ -3166,6 +3184,7 @@ int main(void)
      */
     setvbuf(stdout, NULL, _IOLBF, 0);
 
+    test_wear_dependency();
     test_ecc();
     test_mixed_channels();
     test_shared_bus();

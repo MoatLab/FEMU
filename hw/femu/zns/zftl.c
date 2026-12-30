@@ -67,8 +67,8 @@ static uint64_t *zns_tl_plane_avail(void *opaque, const NandLoc *loc)
 
 /*
  * lun_avail is consulted only with zns_lun_contention, which adds the LUN to
- * the plane accumulator. lock_lun and unlock_lun stay unset because a single
- * FTL thread drives the ZNS media.
+ * the plane accumulator. The worker runs exclusively and inline readers
+ * take the die lock around the entire media operation.
  */
 static uint64_t *zns_tl_lun_avail(void *opaque, const NandLoc *loc)
 {
@@ -185,6 +185,8 @@ static uint64_t zns_advance_status(struct zns_ssd *zns, struct ppa *ppa,
                      (uint64_t)qemu_clock_get_ns(QEMU_CLOCK_REALTIME)) :
         ncmd->stime;
     struct zns_blk *blk = get_blk(zns, ppa);
+    /* Only namespaces with SLC zones can mix block densities. */
+    uint8_t type = zns->slc_blocks ? blk->nand_type : zns->flash_type;
     NandMediaOp op;
     NandLoc loc;
 
@@ -202,10 +204,11 @@ static uint64_t zns_advance_status(struct zns_ssd *zns, struct ppa *ppa,
         .pl = ppa->g.pl,
         .blk = ppa->g.blk,
         .pg = ppa->g.pg,
-        .flash_type = blk->nand_type,
+        .flash_type = type,
         .page_type = zns->timing.page_types && ncmd->cmd == NAND_READ ?
-                     ppa->g.pg % blk->nand_type : 0,
-        .pe_cycles = blk->erase_cnt,
+                     ppa->g.pg % type : 0,
+        .pe_cycles = nand_media_needs_pe_cycles(&zns->media.cfg) ?
+                     blk->erase_cnt : 0,
     };
     if (op == NAND_MEDIA_PROGRAM) {
         zns_program_span(&loc, ncmd->xfer_pages, zns->media.cfg.secs_per_page);

@@ -66,8 +66,7 @@ static NandLoc bb_decode_loc(struct ssd *ssd, struct ppa *ppa, uint64_t stime,
                      (uint8_t)(ppa->g.pg % (ssd->sp.cell_pages ?
                                             ssd->sp.cell_pages : 3)),
         /* Avoid a block lookup when timing is independent of wear. */
-        .pe_cycles = (ssd->sp.ecc_step_ns || ssd->media.cfg.wear_ppm_per_pe ||
-                      ssd->media.cfg.jitter_ppm || ssd->media.cfg.tail_ppm) ?
+        .pe_cycles = nand_media_needs_pe_cycles(&ssd->media.cfg) ?
                      (uint32_t)get_blk(ssd, ppa)->erase_cnt : 0,
         .age_sec = 0,
     };
