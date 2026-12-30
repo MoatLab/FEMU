@@ -785,8 +785,9 @@ static const FemuPropDesc femu_ctrl_descs[] = {
       "power cut and enable simulate-power-loss; needs buffer_size > 0, "
       "page-aligned namespaces and whole LBAs per NAND page. "
       "Use vwc=1 for volatile buffering. "
-      "Restores metadata and PI with the data. Excludes ns_mgmt, subsys, "
-      "namespace_modes and cxl_ssd" },
+      "Restores metadata and PI with the data. Excludes ns_mgmt, "
+      "namespace_modes and cxl_ssd. A subsystem requires single-namespace "
+      "FDP without durable_at_done, awupf_lbas, plp, sdc or events_file" },
     { "plp",
       "with power_loss: power-loss protection; a cut writes the buffer "
       "back, FUA and Flush complete without the media, and vwc=0 keeps the "

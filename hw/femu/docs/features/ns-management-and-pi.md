@@ -284,7 +284,7 @@ page must contain a whole number of LBAs.
 | `meta: not supported with placement (fdp)` | Metadata and FDP do not combine. |
 | `meta: protection information (dpc, dps) is not supported` | `dpc` or `dps` with `meta`; use `pi`. |
 | `dps needs 8 bytes of metadata and a matching dpc` | Use `pi=on` instead of `dps`. |
-| `power_loss requires bbssd, buffer_size > 0, and no namespace management or subsystem` | Use BBSSD with a positive buffer size and static namespaces outside a subsystem. |
+| `power_loss requires bbssd, buffer_size > 0, no namespace management and no non-FDP subsystem` | Use BBSSD with a positive buffer size and static namespaces. Only single-namespace FDP can use a subsystem. |
 
 At run time, a Format NVM that asks for a PI type when `pi` is off, a PI
 type with less than 8 bytes of metadata, or a layout `mc` does not allow

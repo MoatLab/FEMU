@@ -255,6 +255,8 @@ void ssd_init_fdp_params(struct ssdparams *spp, FemuCtrl *n);
 bool femu_fdp_ssd_init_reclaim_group(FemuCtrl *n, struct ssd *ssd);
 bool femu_fdp_ssd_init_ru_handles(FemuCtrl *n, struct ssd *ssd);
 void femu_fdp_ssd_publish(FemuCtrl *n, struct ssd *ssd);
+void ssd_buffer_write_data(struct ssd *ssd, NvmeRequest *req, uint64_t lpn,
+                           struct buffer_entry *entry);
 uint64_t ssd_write_fdp(struct ssd *ssd, NvmeRequest *req);
 uint64_t ssd_write_zeroes_fdp_style(FemuCtrl *n, NvmeRequest *req);
 void ssd_fdp_count_unprogrammed(FemuCtrl *n, NvmeRequest *req, uint64_t nlb);

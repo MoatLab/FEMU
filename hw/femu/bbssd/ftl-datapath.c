@@ -534,8 +534,8 @@ static void buffer_misdirect(NvmeNamespace *ns, NvmeRequest *req,
 }
 
 /* Save the last durable bytes once, then apply only this write's LBAs. */
-static void buffer_write_data(struct ssd *ssd, NvmeRequest *req, uint64_t lpn,
-                              struct buffer_entry *entry)
+void ssd_buffer_write_data(struct ssd *ssd, NvmeRequest *req, uint64_t lpn,
+                           struct buffer_entry *entry)
 {
     NvmeNamespace *ns = req->ns;
     uint32_t page_size = ssd_page_size(ssd);
@@ -2211,7 +2211,7 @@ static uint64_t ssd_write_direct_coarse(struct ssd *ssd, NvmeRequest *req,
         }
         for (uint64_t p = lpn; p <= iu_end; p++) {
             wmask |= (1ULL << (p - iu_base));
-            buffer_write_data(ssd, req, p, NULL);
+            ssd_buffer_write_data(ssd, req, p, NULL);
         }
         curlat = ssd_coarse_program_iu(ssd, liu, wmask, req->stime, &placed);
         wc_max(ssd, maxlat, best, curlat, &ssd->wc_last);
@@ -2383,7 +2383,7 @@ uint64_t ssd_write(struct ssd *ssd, NvmeRequest *req)
             }
 
             entry = ssd_buffer_accept(ssd, lpn, entry, 0, req->stime);
-            buffer_write_data(ssd, req, lpn, entry);
+            ssd_buffer_write_data(ssd, req, lpn, entry);
             if (unlikely(ssd->wbf_marks || req->fs_wbf)) {
                 buffer_wbf_mark(ssd, req, entry);
             }
@@ -2496,7 +2496,7 @@ uint64_t ssd_write(struct ssd *ssd, NvmeRequest *req)
                 ssd_page_snapshot(ssd, req->ns, lpn, &snap, &snap_state);
                 wait = ssd_durable_start(ssd, req->stime, &book);
             }
-            buffer_write_data(ssd, req, lpn, NULL);
+            ssd_buffer_write_data(ssd, req, lpn, NULL);
             if (ssd_is_coarse_iu(ssd)) {
                 uint32_t iu_sh = (uint32_t)ctz32((uint32_t)spp->iu_pages);
                 uint64_t liu = lpn >> iu_sh;

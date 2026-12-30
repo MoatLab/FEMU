@@ -924,6 +924,27 @@ void femu_register_tests_bbssd_b(void)
             "pgs_per_blk=4,blks_per_pl=25,pls_per_lun=1,luns_per_ch=2,nchs=2,"
             "subsys=fdpsub",
     });
+    qos_add_test("power-fdp-placement", "femu", femu_test_fdp_power,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts =
+            "id=power,devsz_mb=1,femu_mode=1,secsz=512,secs_per_pg=8,"
+            "pgs_per_blk=4,blks_per_pl=25,pls_per_lun=1,luns_per_ch=2,nchs=2,"
+            "subsys=fdpsub,buffer_size=4,vwc=1,power_loss=on",
+    });
+    qos_add_test("power-fdp-rollback", "femu", femu_test_power_loss,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts =
+            "id=power,devsz_mb=1,femu_mode=1,secsz=512,secs_per_pg=8,"
+            "pgs_per_blk=4,blks_per_pl=25,pls_per_lun=1,luns_per_ch=2,nchs=2,"
+            "subsys=fdpsub,buffer_size=4,vwc=1,power_loss=on",
+    });
+    qos_add_test("power-fdp-destage", "femu", femu_test_power_destage,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts =
+            "id=power,devsz_mb=1,femu_mode=1,secsz=512,secs_per_pg=8,"
+            "pgs_per_blk=4,blks_per_pl=25,pls_per_lun=1,luns_per_ch=2,nchs=2,"
+            "subsys=fdpsub,buffer_size=1,vwc=1,power_loss=on",
+    });
     qos_add_test("fdp-hbmw-blocks-buffer", "femu", femu_test_fdp_hbmw_blocks,
                  &(QOSGraphTestOptions) {
         .arg = (void *)"buffer",

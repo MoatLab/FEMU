@@ -214,6 +214,16 @@ static uint16_t nvme_rw_transfer(FemuCtrl *n, NvmeNamespace *ns,
         return err;
     }
 
+    /*
+     * Extract FDP placement information from write commands.
+     * DTYPE is in CDW12 bits [23:20] = control bits [7:4] (fio: dtype<<20).
+     * DSPEC is in CDW13 bits [31:16] = rw->dspec (fio: dspec<<16).
+     */
+    if (req->is_write && n->subsys && n->subsys->endgrp.fdp.enabled) {
+        req->fdp_dspec = le16_to_cpu(rw->dspec);
+        req->fdp_dtype = (le16_to_cpu(rw->control) >> 4) & 0xF;
+    }
+
     if (n->power_loss && !ms && req->is_write) {
         uint8_t *data = g_malloc(data_size);
 
@@ -296,16 +306,6 @@ static uint16_t nvme_rw_transfer(FemuCtrl *n, NvmeNamespace *ns,
     req->slba = slba;
     req->status = NVME_SUCCESS;
     req->nlb = nlb;
-
-    /*
-     * Extract FDP placement information from write commands.
-     * DTYPE is in CDW12 bits [23:20] = control bits [7:4] (fio: dtype<<20).
-     * DSPEC is in CDW13 bits [31:16] = rw->dspec (fio: dspec<<16).
-     */
-    if (req->is_write && n->subsys && n->subsys->endgrp.fdp.enabled) {
-        req->fdp_dspec = le16_to_cpu(rw->dspec);
-        req->fdp_dtype = (le16_to_cpu(rw->control) >> 4) & 0xF;
-    }
 
     /* a read takes a block's data and metadata as one snapshot */
     if (meta_size) {

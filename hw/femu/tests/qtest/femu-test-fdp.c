@@ -1632,6 +1632,48 @@ static void femu_fdp_handle_bytes(QTestState *qts, int h, uint64_t *host,
     qobject_unref(rsp);
 }
 
+/* A cut loses buffered data and its placement, but still counts host I/O. */
+void femu_test_fdp_power(void *obj, void *data, QGuestAllocator *alloc)
+{
+    QFemu *femu = obj;
+    QTestState *qts = femu->dev.bus->qts;
+    FemuCtrlState c = { 0 };
+    uint64_t buf = guest_alloc(alloc, 4096);
+    uint64_t list = guest_alloc(alloc, 4096);
+    uint64_t host = 0, media = 0;
+
+    femu_enable(&c, &femu->dev, alloc);
+    femu_create_io_queues(&c);
+    qtest_memset(qts, buf, 0x31, 4096);
+    g_assert_cmphex(femu_fdp_wb_write(&c, 0, 1, buf, list, 1, true), ==,
+                    NVME_SUCCESS);
+    qtest_memset(qts, buf, 0x57, 4096);
+    g_assert_cmphex(femu_fdp_wb_block(&c, 2, buf, 0), ==, NVME_SUCCESS);
+    femu_power_read(&c, buf, 1, 2, 0x57);
+    femu_power_cut(&c);
+    femu_power_read(&c, buf, 1, 2, 0x31);
+    g_assert_cmpuint(femu_fdp_handle_vpc(qts, 1), ==, 1);
+    femu_fdp_handle_bytes(qts, 0, &host, &media);
+    g_assert_cmpuint(host, ==, 512);
+    g_assert_cmpuint(media, ==, 0);
+
+    qtest_memset(qts, buf, 0xa6, 4096);
+    g_assert_cmphex(femu_fdp_wb_block(&c, 2, buf, 0), ==, NVME_SUCCESS);
+    femu_power_flush(&c, 1);
+    femu_power_cut(&c);
+    femu_power_read(&c, buf, 1, 2, 0xa6);
+    femu_power_read(&c, buf, 1, 3, 0x31);
+    g_assert_cmpuint(femu_fdp_handle_vpc(qts, 1), ==, 0);
+    g_assert_cmpuint(femu_fdp_handle_vpc(qts, 0), ==, 1);
+    femu_fdp_handle_bytes(qts, 0, &host, &media);
+    g_assert_cmpuint(host, ==, 1024);
+    g_assert_cmpuint(media, ==, 4096);
+    femu_queue_free(&c, &c.io);
+    femu_disable(&c);
+    guest_free(alloc, list);
+    guest_free(alloc, buf);
+}
+
 /* mapped pages, after checking that no mapping or unit is broken */
 static uint64_t femu_fdp_wb_mapped(QTestState *qts)
 {
@@ -3739,6 +3781,10 @@ void femu_test_fdp_ns_refused(void *obj, void *data,
         const char *props;
         const char *want;
     } cases[] = {
+        { "'devsz_mb':1,'femu_mode':1,'namespaces':2,'subsys':'fdpsub',"
+          "'power_loss':true,'buffer_size':4", "power_loss with FDP" },
+        { "'devsz_mb':1,'femu_mode':1,'subsys':'fdpsub','power_loss':true,"
+          "'buffer_size':4,'durable_at_done':true", "power_loss with FDP" },
         { "'devsz_mb':1,'femu_mode':1,'namespaces':2,'subsys':'fdpsub',"
           "'namespace_modes':'bbssd,nossd'", "every namespace in bbssd" },
         { "'devsz_mb':1,'femu_mode':3,'namespaces':2,'subsys':'fdpsub'",

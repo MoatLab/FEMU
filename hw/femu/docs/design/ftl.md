@@ -1201,20 +1201,28 @@ buffer change together. The first time a page enters the buffer, the FTL
 saves the page's previous data, metadata and per-LBA state as an undo
 record. Metadata adds `LBAs per page × metadata bytes per LBA` bytes per
 record, including any protection tags. A partial-page cut applies the
-same sector mask to all three parts of the record. When
-the page is programmed the record is dropped. Setting the QOM property
+same sector mask to all three parts of the record. Programming the page
+releases the record. Setting the QOM property
 `simulate-power-loss` ([runtime properties](../reference/runtime-properties.md#power-loss-trigger))
 resets the controller, restores every buffered page from its undo record,
 empties the buffer and counts an unsafe shutdown, unless a shutdown had
 completed (SHST 10b) before the cut.
 
-In this mode a shutdown of any kind, turning the cache off and Sanitize first
-write back every namespace's buffer; Flush, Format, Dataset Management,
-Copy, Write Zeroes and Write
-Uncorrectable write back their own namespace's. If the device has no
-line to write to, they fail with Capacity Exceeded (a shutdown sets
-Controller Fatal Status instead) rather than claim the data is durable. An FUA write programs a whole NAND page, so buffered
-neighbours in that page become durable with it.
+A shutdown of any kind, disabling the cache and Sanitize first write back
+all namespace buffers. Flush, Format, Dataset Management, Copy, Write
+Zeroes and Write Uncorrectable drain the affected namespace. If the device
+runs out of space, these commands return Capacity Exceeded. A shutdown
+sets Controller Fatal Status in that case. An FUA write programs a whole
+NAND page, so buffered neighbours in that page become durable with it.
+
+FDP supports simulated power loss with one static BBSSD namespace. Each
+buffered page keeps its original undo record across changes of placement
+handle. A cut drops the pending placement and restores the original
+bytes. Host write counters include acknowledged writes lost in the cut.
+Media counters charge only pages that reached a reclaim unit. Flush
+programs each page through its last selected handle. FUA programs the
+page directly. This configuration excludes `durable_at_done`,
+`awupf_lbas`, `plp`, `sdc` and `events_file`.
 
 With `durable_at_done=on` a page is durable when its program ends, not
 when the program is booked. Each booked host program keeps a generation:

@@ -38,6 +38,7 @@ own description allows. A message keeps its format directives (`%s`,
 ## `awupf_lbas`
 
 - awupf_lbas: %s
+- power_loss with FDP requires one namespace and excludes durable_at_done, awupf_lbas, plp, sdc and events_file
 
 ## `backend_file`
 
@@ -110,7 +111,7 @@ own description allows. A message keeps its format directives (`%s`,
 - FEMU bbssd: buffer_size must not be negative
 - FEMU bbssd: iu_pages is 0 to 64, and above 1 not with buffer_size (unless mapping=coarse-iu), streams, mp_program, end-of-life read-only or FDP
 - buffer_reuse and shared_data_cache require standalone BBSSD with buffer_size
-- power_loss requires bbssd, buffer_size > 0, and no namespace management or subsystem
+- power_loss requires bbssd, buffer_size > 0, no namespace management and no non-FDP subsystem
 - shared_data_cache needs cache_evict=lru or arc and read_cache_mb covering buffer_size
 
 ## `buffer_thres_pcent`
@@ -409,6 +410,7 @@ own description allows. A message keeps its format directives (`%s`,
 - femu: backend_mode=metaonly is not supported with memdev, migratable, cxl_ssd, persist_file, shared namespaces, meta, power_loss, durable_at_done, pi, x-opal, kpio, sdc or OCSSD
 - femu: backend_mode=sparse-file is not supported with memdev, migratable, cxl_ssd, persist_file, shared namespaces, meta, power_loss, durable_at_done, pi, x-opal, kpio, sdc or OCSSD
 - femu: shared memdev (share=on) is not supported with power_loss, durable_at_done or persist_file
+- power_loss with FDP requires one namespace and excludes durable_at_done, awupf_lbas, plp, sdc and events_file
 
 ## `ecc_retention_sec`
 
@@ -467,6 +469,7 @@ own description allows. A message keeps its format directives (`%s`,
 - ftl_workers > 1 requires static multi-namespace bbssd with independent FTL domains (no shared_ftl, shared_nand_bus, ns_mgmt, subsys/FDP, events_file, power_loss, fused_cw, parallel_read_kib, x-replay-clock, csd_pause, gc_idle, plm, opal or kpio)
 - parallel_read_kib needs at least two private channel groups, one per namespace, without plm, power_loss, events_file, streams, fused_cw, power_states or idle GC
 - poll_mode=adaptive is not supported with events_file
+- power_loss with FDP requires one namespace and excludes durable_at_done, awupf_lbas, plp, sdc and events_file
 - test clock does not work with events_file
 - the events_file schedule has not started
 - the events_file schedule is stopped already
@@ -1762,6 +1765,7 @@ own description allows. A message keeps its format directives (`%s`,
 - plp with ocp=on needs vwc=0
 - plp-health needs plp=on and 0 to 65534
 - plp_fail_mode needs plp=on
+- power_loss with FDP requires one namespace and excludes durable_at_done, awupf_lbas, plp, sdc and events_file
 
 ## `plp-health`
 
@@ -1817,8 +1821,9 @@ own description allows. A message keeps its format directives (`%s`,
 - inline_compress and inline_dedup are not supported with power_loss, persist_ftl, migratable or ftl_shards > 1
 - parallel_read_kib needs at least two private channel groups, one per namespace, without plm, power_loss, events_file, streams, fused_cw, power_states or idle GC
 - plp needs power_loss=on
-- power_loss requires bbssd, buffer_size > 0, and no namespace management or subsystem
+- power_loss requires bbssd, buffer_size > 0, no namespace management and no non-FDP subsystem
 - power_loss requires page-aligned namespaces and whole LBAs per NAND page
+- power_loss with FDP requires one namespace and excludes durable_at_done, awupf_lbas, plp, sdc and events_file
 - sanitize_ms and sanitize_ops do not work with power_loss yet
 - sdc needs power_loss=on
 - simulated power loss requires a realized power_loss device
@@ -2059,6 +2064,7 @@ own description allows. A message keeps its format directives (`%s`,
 
 - femu: backend_mode=metaonly is not supported with memdev, migratable, cxl_ssd, persist_file, shared namespaces, meta, power_loss, durable_at_done, pi, x-opal, kpio, sdc or OCSSD
 - femu: backend_mode=sparse-file is not supported with memdev, migratable, cxl_ssd, persist_file, shared namespaces, meta, power_loss, durable_at_done, pi, x-opal, kpio, sdc or OCSSD
+- power_loss with FDP requires one namespace and excludes durable_at_done, awupf_lbas, plp, sdc and events_file
 - sdc is not supported with %s
 - sdc needs power_loss=on
 - sdc_ppm and sdc_kind need sdc=on

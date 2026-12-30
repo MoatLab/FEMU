@@ -2377,6 +2377,9 @@ static uint64_t ssd_stream_write_lpns(struct ssd *ssd, NvmeRequest *req,
         curlat = fdp_program_page(ssd, rg, ruh, lpn, req->stime, req, slba,
                                   nlb, held ? held->written : NULL);
         maxlat = MAX(maxlat, curlat);
+        if (req->write_data) {
+            ssd_buffer_write_data(ssd, req, lpn, NULL);
+        }
         /* pe_suspend: the program holds a buffered write; a Flush seals it */
         if (held) {
             ssd_buffer_remove(ssd, held);
@@ -2580,6 +2583,9 @@ static uint64_t fdp_buffered_write(struct ssd *ssd, NvmeRequest *req)
                                       lpn, req->stime, req, req->slba,
                                       req->nlb, NULL);
             maxlat = MAX(maxlat, curlat);
+            if (req->write_data) {
+                ssd_buffer_write_data(ssd, req, lpn, NULL);
+            }
             direct++;
             accepted++;
             continue;
@@ -2587,6 +2593,9 @@ static uint64_t fdp_buffered_write(struct ssd *ssd, NvmeRequest *req)
 
         e = ssd_buffer_accept(ssd, lpn, e, mask_words, req->stime);
         rcache_invalidate(ssd, lpn);
+        if (req->write_data) {
+            ssd_buffer_write_data(ssd, req, lpn, e);
+        }
         e->ruhid = ruhid;
         e->rgid = rgid;
         if (ssd->fdp_written) {
@@ -2728,7 +2737,8 @@ uint64_t ssd_write_fdp(struct ssd *ssd, NvmeRequest *req)
     uint64_t start_lpn, end_lpn;
 
     req->xfer_bytes = 0;
-    if (ssd_buffer_enabled(ssd) && !(le16_to_cpu(rw->control) & NVME_RW_FUA)) {
+    if (ssd_buffer_enabled(ssd) && !(le16_to_cpu(rw->control) & NVME_RW_FUA) &&
+        (!ssd_ctrl(ssd)->power_loss || req->write_data)) {
         return fdp_buffered_write(ssd, req);
     }
 
