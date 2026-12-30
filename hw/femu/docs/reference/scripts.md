@@ -321,6 +321,26 @@ counters (`host_write_pages`, `nand_write_pages`, `gc_write_pages`,
 `total_erases`, `waf_x1000`, `victim_digest`). See
 [trace replay](../guides/trace-replay.md#standalone-model-replay-and-differential-oracle).
 
+### Standalone power cuts
+
+For BBSSD and FDP, `--power-cut-after N` inserts one unprotected cut after
+the first N trace commands or synthetic operations. N starts at 1 and counts
+failed commands too. Outstanding queue slots drain without a flush. Replay
+resumes at or after the latest completion time. JSON records `power_cut_after`
+and `power_cut_ns`. Compression and thin provisioning have separate accounting
+that cannot yet be restored at a cut, so these combinations are rejected.
+
+The engine first undoes volatile cache updates. It then drops mappings and
+zeroes bytes for pages in its unconfirmed one-shot group. The counter
+`oneshot_cut_lost_pages` counts distinct mapped pages lost at the cut.
+`oneshot_pending` counts staged components at the end of the run and
+`oneshot_seals` counts partial groups confirmed by a barrier. Saving a
+checkpoint seals pending pages before statistics are collected.
+
+This is a command-boundary model with one group per engine. It cannot
+describe power loss during an individual NAND program, independent die
+latches, guest recovery, or persistence of protection information.
+
 ## CXL caching API tools: `hw/femu/tools/cca/`
 
 Guest code for `femu-cxl-ssd,cca=on`. `make -C hw/femu/tools/cca` in the

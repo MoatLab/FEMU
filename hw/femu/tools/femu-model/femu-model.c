@@ -363,12 +363,30 @@ static uint64_t synth_pick_lpn(uint64_t *rng, uint64_t max_pgs, double alpha)
     }
 }
 
+/* Retire outstanding commands without sending a flush. All queue slots
+ * restart at the same cut boundary, including a slot with no prior I/O. */
+static uint64_t block_cut(FemuBlockEngine *eng, uint64_t *slots, int depth,
+                          uint64_t issue_ns)
+{
+    uint64_t cut = issue_ns;
+
+    for (int i = 0; i < depth; i++) {
+        cut = u64_max(cut, slots[i]);
+    }
+    ftl_power_cut(eng, cut);
+    for (int i = 0; i < depth; i++) {
+        slots[i] = cut;
+    }
+    return cut;
+}
+
 static int run_block_engine(const FemuBlockConfig *cfg, TraceRow *rows,
                             size_t nrows, const SynthWorkload *sw, int depth,
                             const char *from_ckpt, const char *save_ckpt,
                             const char *out_path, double compress_ratio,
-                            uint32_t thin_limit_pct)
+                            uint32_t thin_limit_pct, uint64_t cut_after)
 {
+    uint64_t cut_ns = 0;
     char *err = NULL;
     FemuBlockEngine *eng = ftl_engine_create(cfg, &err);
     FtlEngineStats st;
@@ -479,6 +497,9 @@ static int run_block_engine(const FemuBlockConfig *cfg, TraceRow *rows,
             r->t_cqe = res.completion_ns;
             r->status = res.status;
             slot_free[slot] = res.completion_ns;
+            if (cut_after && i + 1 == cut_after) {
+                cut_ns = block_cut(eng, slot_free, depth, issue_ns);
+            }
             if (lat_samples && lat_cap) {
                 if (lat_cnt < lat_cap) {
                     lat_samples[lat_cnt++] = res.latency_ns;
@@ -519,6 +540,9 @@ static int run_block_engine(const FemuBlockConfig *cfg, TraceRow *rows,
             FtlResult res = comp_submit_io(eng, &iss, &io, &cs);
 
             slot_free[slot] = res.completion_ns;
+            if (cut_after && i + 1 == cut_after) {
+                cut_ns = block_cut(eng, slot_free, depth, issue_ns);
+            }
             cur_ns = issue_ns + 1000ULL;
             if (lat_samples && lat_cap) {
                 if (lat_cnt < lat_cap) {
@@ -593,6 +617,11 @@ static int run_block_engine(const FemuBlockConfig *cfg, TraceRow *rows,
                st.oneshot_groups, st.oneshot_seals, st.oneshot_pending,
                st.oneshot_cut_lost, st.dram_row_hits, st.dram_row_conflicts,
                st.physical_digest, st.victim_digest);
+        if (cut_after) {
+            printf(",\n"
+                   "  \"power_cut_after\": %" PRIu64 ",\n"
+                   "  \"power_cut_ns\": %" PRIu64, cut_after, cut_ns);
+        }
         if (lat_samples && lat_cnt > 0) {
             printf(",\n"
                    "  \"p50_us\": %.3f,\n"
@@ -834,6 +863,7 @@ enum {
     OPT_ZNS_RD,
     OPT_ZNS_WR,
     OPT_ZNS_ER,
+    OPT_POWER_CUT_AFTER,
     OPT_FROM_CKPT,
     OPT_SAVE_CKPT,
     OPT_BENCH_OPS,
@@ -873,6 +903,7 @@ int main(int argc, char **argv)
     static const struct option long_opts[] = {
         { "mode", required_argument, NULL, OPT_MODE },
         { "trace", required_argument, NULL, OPT_TRACE },
+        { "power-cut-after", required_argument, NULL, OPT_POWER_CUT_AFTER },
         { "output", required_argument, NULL, OPT_OUTPUT },
         { "size-mb", required_argument, NULL, OPT_SIZE_MB },
         { "block-size", required_argument, NULL, OPT_BLOCK_SIZE },
@@ -940,6 +971,7 @@ int main(int argc, char **argv)
     FemuBlockConfig bcfg;
     FemuZnsConfig zcfg;
     const char *mode = "bbssd";
+    uint64_t cut_after = 0;
     const char *trace_path = NULL;
     const char *out_path = NULL;
     const char *from_ckpt = NULL;
@@ -971,6 +1003,13 @@ int main(int argc, char **argv)
         switch (opt) {
         case OPT_MODE:
             mode = optarg;
+            break;
+        case OPT_POWER_CUT_AFTER:
+            if (cut_after || !g_ascii_isdigit(optarg[0]) ||
+                !parse_u64_tok(optarg, 10, &cut_after) || !cut_after) {
+                fprintf(stderr, "femu-model: specify one positive cut index\n");
+                return 2;
+            }
             break;
         case OPT_TRACE:
             trace_path = optarg;
@@ -1271,7 +1310,7 @@ int main(int argc, char **argv)
             fprintf(stderr,
                     "usage: femu-model [--mode bbssd|fdp|znssd] "
                     "[--payload-mode metadata-only|bytes] "
-                    "[--trace IN.csv] [--output OUT.csv] [--bench-ops N]\n");
+                    "[--trace IN.csv] [--output OUT.csv] [--bench-ops N] [--power-cut-after N]\n");
             return 2;
         }
     }
@@ -1326,17 +1365,27 @@ int main(int argc, char **argv)
         }
     }
 
+    if (cut_after && (cut_after > (nrows ? nrows : sw.ops) ||
+                      (strcmp(mode, "bbssd") && strcmp(mode, "fdp")) ||
+                      compress_ratio > 1.0 || thin_limit_pct ||
+                      want_payload_compress)) {
+        fprintf(stderr, "femu-model: cut requires an existing command in "
+                "BBSSD or FDP without compression or thin provisioning\n");
+        free(rows);
+        return 2;
+    }
+
     if (!strcmp(mode, "znssd")) {
         rc = run_zns_engine(&zcfg, rows, nrows, depth, out_path, &sw);
     } else if (!strcmp(mode, "fdp")) {
         bcfg.fdp_enabled = true;
         rc = run_block_engine(&bcfg, rows, nrows, &sw, depth,
                               from_ckpt, save_ckpt, out_path,
-                              compress_ratio, thin_limit_pct);
+                              compress_ratio, thin_limit_pct, cut_after);
     } else if (!strcmp(mode, "bbssd")) {
         rc = run_block_engine(&bcfg, rows, nrows, &sw, depth,
                               from_ckpt, save_ckpt, out_path,
-                              compress_ratio, thin_limit_pct);
+                              compress_ratio, thin_limit_pct, cut_after);
     } else {
         fprintf(stderr, "femu-model: unknown mode '%s'\n", mode);
         rc = 2;
