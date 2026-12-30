@@ -99,7 +99,10 @@ commands so the nearest-rank p99 can differ from the maximum.
 t_submit_ns,t_cqe_ns,sqid,cid,nsid,opcode,slba,nlb,status
 ```
 
-Use block counts for nlb. The checker sorts by submission time in memory,
+Use block counts for nlb. The checker sorts up to 65,536 commands in memory.
+Larger captures use a temporary SQLite database and disk sorting.
+Provide temporary space for one capture and its sort files. Both
+paths sort by submission time,
 preserving ties, and compares namespace, opcode, starting LBA and count
 in order. Queue IDs, command IDs and interarrival times may differ.
 It rejects identical capture files and repeated command sequences under

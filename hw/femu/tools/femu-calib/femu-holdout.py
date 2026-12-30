@@ -3,13 +3,15 @@
 """Compare held-out drive and FEMU command latencies across SSDs."""
 
 import argparse
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import csv
 import hashlib
-import io
+from itertools import chain, islice
 import json
+from operator import itemgetter
 from pathlib import Path
 import runpy
+import sqlite3
 import sys
 import tempfile
 
@@ -25,42 +27,84 @@ def digest(data):
     return "sha256:" + hashlib.sha256(data).hexdigest()
 
 
-def trace(path):
-    """Read native nine-column captures, which may be in completion order."""
-    data = path.read_bytes()
-    rows = csv.reader(io.StringIO(data.decode("ascii")), strict=True)
+def records(path, stream, checksum):
+    def lines():
+        for raw in stream:
+            checksum.update(raw)
+            yield raw.decode("ascii")
+
+    rows = csv.reader(lines(), strict=True)
     if next(rows, None) != HEADER:
         raise ValueError(f"{path}: expected FEMU io_trace header")
-    commands = []
-    latency = []
     for i, row in enumerate(rows, 2):
         if len(row) != len(HEADER):
             raise ValueError(f"{path}:{i}: incomplete record")
-        start, end, sq, cid, ns, op, lba, count, status = [
-            int(field, 0 if col in (5, 8) else 10)
-            for col, field in enumerate(row)]
+        start, end = int(row[0]), int(row[1])
+        sq, cid, ns = int(row[2]), int(row[3]), int(row[4])
+        op, lba, count = int(row[5], 0), int(row[6]), int(row[7])
+        status = int(row[8], 0)
         if (not 0 <= start < end < 2**63 or status or op not in (1, 2)
                 or not 0 < sq < 2**16 or not 0 <= cid < 2**16
                 or not 0 < ns < 2**32 or not 0 < count <= 65536
                 or lba < 0 or lba + count > 2**64):
             raise ValueError(f"{path}:{i}: invalid or failed read/write")
-        commands.append((start, ns, op, lba, count))
-        latency.append(end - start)
-    if len(latency) < 100:
+        # Keep the full unsigned LBA range outside SQLite's signed integers.
+        yield start, end - start, f"{ns},{op},{lba},{count}\n"
+
+
+def ranks(path, count):
+    if count < 100:
         raise ValueError(f"{path}: need at least 100 completions for p99")
-    # CIDs and queue assignments can change between hosts. Keep the
-    # original order for ties, as in the standalone model's trace reader.
-    commands.sort(key=lambda row: row[0])
+    return (count * 50 - 1) // 100, (count * 99 - 1) // 100
+
+
+def disk_order(path, rows, signature):
+    """Use private temporary storage for large completion-order captures."""
+    try:
+        # SQLite removes the temporary file on close, including on error.
+        with closing(sqlite3.connect("")) as db:
+            db.execute("PRAGMA temp_store = FILE")
+            db.execute("CREATE TABLE io (start INTEGER, latency INTEGER,"
+                       " cmd TEXT)")
+            db.executemany("INSERT INTO io VALUES (?, ?, ?)", rows)
+            count = db.total_changes
+            p50, p99 = ranks(path, count)
+            # Preserve file order on tied submissions, including across runs.
+            for cmd, in db.execute("SELECT cmd FROM io ORDER BY start, rowid"):
+                signature.update(cmd.encode("ascii"))
+            times = db.execute("SELECT latency FROM io ORDER BY latency")
+            median, = next(islice(times, p50, None))
+            tail, = next(islice(times, p99 - p50 - 1, None))
+            return count, median, tail
+    except sqlite3.Error as exc:
+        raise ValueError(f"{path}: temporary trace sort failed: {exc}") from exc
+
+
+def trace(path, memory_rows=65536):
+    """Sort by submission time without retaining every I/O in RAM."""
+    checksum = hashlib.sha256()
     signature = hashlib.sha256()
-    for _, ns, op, lba, count in commands:
-        signature.update(f"{ns},{op},{lba},{count}\n".encode("ascii"))
-    latency.sort()
+    with path.open("rb") as stream:
+        rows = records(path, stream, checksum)
+        prefix = list(islice(rows, memory_rows + 1))
+        if len(prefix) > memory_rows:
+            count, median, tail = disk_order(
+                path, chain(prefix, rows), signature)
+        else:
+            count = len(prefix)
+            p50, p99 = ranks(path, count)
+            prefix.sort(key=itemgetter(0))
+            for _, _, cmd in prefix:
+                signature.update(cmd.encode("ascii"))
+            times = sorted(row[1] for row in prefix)
+            median = times[p50]
+            tail = times[p99]
     return {
-        "digest": digest(data),
+        "digest": "sha256:" + checksum.hexdigest(),
         "commands_digest": "sha256:" + signature.hexdigest(),
-        "count": len(latency),
-        "p50_ns": latency[(len(latency) * 50 - 1) // 100],
-        "p99_ns": latency[(len(latency) * 99 - 1) // 100],
+        "count": count,
+        "p50_ns": median,
+        "p99_ns": tail,
     }
 
 
@@ -213,6 +257,35 @@ def self_test():
     with test_campaign() as (campaign, devices, store, capture):
         def read(key):
             return json.loads((campaign.parent / devices[-1][key]).read_bytes())
+
+        # Exercise both sorting paths, including ties at the spill boundary.
+        sample = campaign.parent / "ordering.csv"
+        data = [",".join(HEADER)]
+        expected = []
+        for i in range(101):
+            lba = 2**64 - 1 - i
+            t = 99 - i // 2
+            data.append(f"{t},{t + i + 1},1,{i},1,0x2,{lba},1,0")
+            expected.append((t, f"1,2,{lba},1\n"))
+        raw = ("\r\n".join(data) + "\r\n").encode("ascii")
+        sample.write_bytes(raw)
+        ordered = "".join(cmd for _, cmd in sorted(expected, key=itemgetter(0)))
+        want = dict(digest=digest(raw),
+                    commands_digest=digest(ordered.encode()),
+                    count=101, p50_ns=51, p99_ns=100)
+        for limit in (101, 51):
+            if trace(sample, limit) != want:
+                raise AssertionError("changed capture ordering or percentiles")
+
+        with sample.open("ab") as stream:
+            stream.write(b"0,1,1,0,1,2,0,1,1\n")
+        try:
+            trace(sample, 51)
+        except ValueError as exc:
+            if "failed read/write" not in str(exc):
+                raise
+        else:
+            raise AssertionError("accepted failed command after disk spill")
 
         calibration = read("calibration")
         probe = read("probe")
