@@ -253,64 +253,121 @@ def compile_qemu_args(
     return dtype, argv
 
 
-def compile_model_args(prof: Dict[str, Any]) -> List[str]:
-    """Compile a loaded profile dict into standalone ``femu-model`` flags."""
-    dev = prof.get("device", {})
-    mode = dev.get("mode", "bbssd")
-    if dev.get("type", "femu") == "femu-cxl-ssd":
-        mode = "bbssd"
-    args = ["--mode", str(mode)]
-    if "devsz_mb" in dev:
-        args += ["--size-mb", str(dev["devsz_mb"])]
-    nand = prof.get("nand", {})
-    ftl = prof.get("ftl", {})
-    ctrl = prof.get("controller", {})
-    zns = prof.get("zns", {})
-    plug = prof.get("plugin", {})
+def _model_switch(value: Any) -> bool:
+    # Legacy INI values are strings, including "off" and "0".
+    text = str(value).strip().lower()
+    if text in ("1", "true", "on", "yes"):
+        return True
+    if text in ("0", "false", "off", "no"):
+        return False
+    raise ValueError(f"invalid boolean setting {value!r}")
 
-    mapping = [
-        (nand, "nchs", "--nchs"),
-        (nand, "luns_per_ch", "--luns-per-ch"),
-        (nand, "pls_per_lun", "--pls-per-lun"),
-        (nand, "pgs_per_blk", "--pgs-per-blk"),
-        (nand, "blks_per_pl", "--blks-per-pl"),
-        (nand, "pg_rd_lat", "--pg-rd-lat"),
-        (nand, "pg_wr_lat", "--pg-wr-lat"),
-        (nand, "blk_er_lat", "--blk-er-lat"),
-        (nand, "prog_mode", "--prog-mode"),
-        (nand, "oneshot_prog_ns", "--oneshot-prog-ns"),
-        (nand, "oneshot_latch_ns", "--oneshot-latch-ns"),
-        (nand, "cell_pages", "--cell-pages"),
-        (ftl, "gc_thres_pcent", "--gc-thres-pcent"),
-        (ftl, "gc_thres_pcent_high", "--gc-thres-pcent-high"),
-        (ftl, "gc_policy", "--gc-policy"),
-        (ftl, "buffer_size", "--buffer-size"),
-        (ctrl, "dram_banks", "--dram-banks"),
-        (ctrl, "dram_mbps", "--dram-mbps"),
-        (ctrl, "fw_cores", "--fw-cores"),
-        (ctrl, "fw_submit_ns", "--fw-submit-ns"),
-        (ctrl, "fw_complete_ns", "--fw-complete-ns"),
-        (zns, "zns_num_ch", "--zns-num-ch"),
-        (zns, "zns_num_lun", "--zns-num-lun"),
-        (zns, "zns_num_plane", "--zns-num-plane"),
-        (zns, "zns_num_blk", "--zns-num-blk"),
-        (zns, "zns_flash_type", "--zns-flash-type"),
-        (zns, "zns_pg_rd_lat", "--zns-pg-rd-lat"),
-        (zns, "zns_pg_wr_lat", "--zns-pg-wr-lat"),
-        (zns, "zns_blk_er_lat", "--zns-blk-er-lat"),
-        (plug, "path", "--policy-plugin"),
-        (plug, "arg", "--policy-plugin-arg"),
-    ]
-    for sec, key, flag in mapping:
-        if key in sec:
-            args += [flag, str(sec[key])]
-    if nand.get("onfi_bus_guards"):
-        args.append("--onfi-bus-guards")
-    if zns.get("zns_async_reset"):
-        args.append("--zns-async-reset")
-    if zns.get("zns_wear_level"):
-        args.append("--zns-wear-level")
-    return args
+
+def _model_size(value: Any) -> int:
+    match = re.fullmatch(r"(\d+)([kKmMgGtT]?)(?:[iI]?[bB])?", str(value))
+    if not match:
+        raise ValueError(f"invalid byte size {value!r}")
+    shift = {"": 0, "k": 10, "m": 20, "g": 30, "t": 40}
+    return int(match[1]) << shift[match[2].lower()]
+
+
+def model_projection(prof: Dict[str, Any]) -> Tuple[List[str], List[str]]:
+    """Return model arguments and settings without a standalone equivalent."""
+    dev = prof.get("device", {})
+    cxl = dev.get("type") == "femu-cxl-ssd"
+    mode = str(dev.get("femu_mode", dev.get("mode", "bbssd"))).lower()
+    mode = {"1": "bbssd", "3": "znssd", "zns": "znssd"}.get(mode, mode)
+    sub = prof.get("subsys") or prof.get("subsystem") or {}
+    if cxl:
+        mode = "bbssd"
+    elif mode == "bbssd" and _model_switch(sub.get("fdp", False)):
+        mode = "fdp"
+    if mode not in ("bbssd", "fdp", "znssd"):
+        raise ValueError(f"standalone model does not support mode {mode!r}")
+
+    # Match QEMU's override order. Legacy INI flattens the sections into
+    # device. Keep source names for diagnostics, including aliased keys.
+    args = ["--mode", mode]
+    props: Dict[str, Tuple[str, Any]] = {}
+    aliases = {
+        "plugin": {"path": "policy_plugin", "arg": "policy_plugin_arg"},
+        "cxl": {"channels": "nchs", "luns-per-channel": "luns_per_ch",
+                "read-ns": "pg_rd_lat", "program-ns": "pg_wr_lat",
+                "erase-ns": "blk_er_lat"},
+    }
+    sections = ("device", "cxl", "geometry", "nand", "controller",
+                "ftl", "fabric", "zns", "plugin")
+    for section in sections:
+        for key, value in prof.get(section, {}).items():
+            if section == "device" and key in (
+                "name", "type", "mode", "femu_mode", "description", "id"
+            ):
+                continue
+            name = aliases.get(section, {}).get(key, key)
+            props[name] = (f"{section}.{key}", value)
+
+    size = "mem_size_mb" if cxl and "mem_size_mb" in props else "devsz_mb"
+    if size in props:
+        args += ["--size-mb", str(props.pop(size)[1])]
+    if "lba_index" in props:
+        index = int(props.pop("lba_index")[1])
+        if index not in (0, 3):
+            raise ValueError("standalone lba_index must be 0 or 3")
+        args += ["--block-size", str(512 << index)]
+
+    if mode == "znssd":
+        values = (
+            "zns_num_ch", "zns_num_lun", "zns_num_plane", "zns_num_blk",
+            "zns_flash_type", "zns_pg_rd_lat", "zns_pg_wr_lat",
+            "zns_blk_er_lat", "zns_cmd_addr_lat", "zns_pg_xfer_lat",
+            "zns_status_lat", "zns_reset_cmd_ns", "zns_zone_cap",
+        )
+        switches = ("zns_page_types", "zns_async_reset", "zns_wear_level")
+    else:
+        values = (
+            "secsz", "secs_per_pg", "nchs", "luns_per_ch", "pls_per_lun",
+            "pgs_per_blk", "blks_per_pl", "pg_rd_lat", "pg_wr_lat",
+            "blk_er_lat", "ch_xfer_lat", "cmd_addr_lat", "pg_xfer_lat",
+            "status_lat", "prog_mode", "oneshot_prog_ns", "oneshot_latch_ns",
+            "cell_pages", "gc_thres_pcent", "gc_thres_pcent_high", "gc_seed",
+            "gc_policy", "buffer_size", "buffer_thres_pcent", "trim_lat_ns",
+            "l2p_dram_ns", "dram_hit_ns", "dram_banks", "dram_mbps",
+            "dram_row_bytes", "dram_trp_ns", "dram_trcd_ns", "dram_tcl_ns",
+            "fw_cores", "fw_submit_ns", "fw_complete_ns", "policy_plugin",
+            "policy_plugin_arg",
+        )
+        switches = ("onfi_bus_guards", "sparse_maps")
+    for name in values:
+        if name in props:
+            _, value = props.pop(name)
+            if name == "zns_zone_cap":
+                value = _model_size(value)
+            args += ["--" + name.replace("_", "-"), str(value)]
+    for name in switches:
+        if name in props and _model_switch(props.pop(name)[1]):
+            args.append("--" + name.replace("_", "-"))
+
+    ignored = [source for source, _ in props.values()]
+    ignored.extend(key for key in prof
+                   if key not in sections and key not in ("subsys", "subsystem"))
+    if cxl:
+        ignored.append("device.type")
+    if mode != "fdp" and _model_switch(sub.get("fdp", False)):
+        ignored.append("subsys.fdp")
+    for key, value in sub.items():
+        if key in ("id", "nqn", "fdp"):
+            continue
+        if mode == "fdp" and key in ("fdp.nrg", "fdp.nruh"):
+            flag = "--fdp-nrg" if key == "fdp.nrg" else "--fdp-nruhs"
+            args += [flag, str(value)]
+        else:
+            ignored.append("subsys." + key)
+    return args, sorted(ignored)
+
+
+def compile_model_args(prof: Dict[str, Any]) -> List[str]:
+    """Compile a loaded profile dict into standalone femu-model flags."""
+    return model_projection(prof)[0]
 
 
 def profile_digest(prof: Dict[str, Any]) -> str:

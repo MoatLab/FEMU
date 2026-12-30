@@ -8,6 +8,7 @@ Thin CLI wrapper around ``hw/femu/pyfemu/config.py``.
 import argparse
 import json
 import os
+import shlex
 import sys
 from pathlib import Path
 
@@ -19,6 +20,7 @@ from pyfemu.config import (  # noqa: E402
     compile_model_args,
     compile_qemu_args,
     load_profile,
+    model_projection,
     profile_digest,
     verify_qemu_realize,
 )
@@ -62,6 +64,8 @@ def main() -> int:
     )
     ap.add_argument("--target", choices=("qemu", "femu-model", "json"),
                     default="qemu")
+    ap.add_argument("--strict-model", action="store_true",
+                    help="reject settings outside the standalone model")
     ap.add_argument("--id", default="femu0", help="QEMU device id")
     ap.add_argument("--qemu", default="",
                     help="QEMU binary to validate realization against")
@@ -77,10 +81,25 @@ def main() -> int:
     if args.qemu:
         verify_qemu_realize(args.qemu, p, prof)
     if args.target == "qemu":
+        if args.strict_model:
+            ap.error("--strict-model requires --target femu-model or json")
         _, qargs = compile_qemu_args(prof, dev_id=args.id)
-        print(" ".join(qargs))
-    elif args.target == "femu-model":
-        print(" ".join(compile_model_args(prof)))
+        print(shlex.join(qargs))
+        return 0
+    try:
+        model_args, ignored = model_projection(prof)
+    except (TypeError, ValueError) as exc:
+        if args.target != "json" or args.strict_model:
+            ap.error(str(exc))
+        model_args, ignored = [], [str(exc)]
+    if ignored:
+        msg = "settings omitted from standalone model: " + ", ".join(ignored)
+        if args.strict_model:
+            ap.error(msg)
+        if args.target == "femu-model":
+            print("femu-profile: " + msg, file=sys.stderr)
+    if args.target == "femu-model":
+        print(shlex.join(model_args))
     else:
         dtype, qargs = compile_qemu_args(prof, dev_id=args.id)
         print(json.dumps({
@@ -88,7 +107,8 @@ def main() -> int:
             "device_type": dtype,
             "digest": profile_digest(prof),
             "qemu_args": qargs,
-            "model_args": compile_model_args(prof),
+            "model_args": model_args,
+            "model_omissions": ignored,
         }, indent=2))
     return 0
 

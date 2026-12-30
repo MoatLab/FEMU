@@ -393,6 +393,17 @@ and 4-tier HBM/CXL/HBF/NVMe experiments across `posix`, `io-uring`, `nvme-fdp`,
   `dell-cd8p-e3s-1.6t.toml`, `zns-enterprise-wearpool.toml`,
   `cxl-cmm-h-adaptive.toml`, `skhynix-hbf-512g.toml`) into QEMU `-device`
   arguments and verifies realization with `--self-test --qemu BINARY`.
+  The standalone target accepts structured sections and flattened legacy
+  options. It maps sector and NAND geometry, controller DRAM settings,
+  staged bus timing, GC seed and buffer thresholds. FDP subsystem settings
+  select FDP and supply group and handle counts. ZNS accepts LBA format
+  indices 0 and 3, zone capacity, bus timing and reset command cost.
+  CXL profiles supply capacity, channel geometry and media latencies to a
+  BBSSD approximation. The standalone engine cannot reproduce the CXL cache,
+  HBF topology or fabric. See stderr for omitted options with
+  `--target femu-model`, or `model_omissions` with `--target json`.
+  Use `--strict-model` to reject omissions. The check covers option
+  translation only. It does not establish runtime equivalence.
 - `hw/femu/tools/femu-plugin-sdk/`: versioned `FemuPolicyOps` v1 C plugin ABI
   example (`example-policy-plugin.c`) and project scaffolder
   (`femu-plugin-init.py`) loaded via `policy_plugin=` / `policy_plugin_arg=`.

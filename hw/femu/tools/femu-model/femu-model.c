@@ -890,6 +890,12 @@ enum {
     OPT_ZNS_PLANE,
     OPT_ZNS_BLK,
     OPT_ZNS_FT,
+    OPT_ZNS_CMD_ADDR_LAT,
+    OPT_ZNS_PG_XFER_LAT,
+    OPT_ZNS_STATUS_LAT,
+    OPT_ZNS_RESET_CMD_NS,
+    OPT_ZNS_ZONE_CAP,
+    OPT_ZNS_PAGE_TYPES,
     OPT_ZNS_RD,
     OPT_ZNS_WR,
     OPT_ZNS_ER,
@@ -974,6 +980,12 @@ int main(int argc, char **argv)
         { "zns-num-plane", required_argument, NULL, OPT_ZNS_PLANE },
         { "zns-num-blk", required_argument, NULL, OPT_ZNS_BLK },
         { "zns-flash-type", required_argument, NULL, OPT_ZNS_FT },
+        { "zns-cmd-addr-lat", required_argument, NULL, OPT_ZNS_CMD_ADDR_LAT },
+        { "zns-pg-xfer-lat", required_argument, NULL, OPT_ZNS_PG_XFER_LAT },
+        { "zns-status-lat", required_argument, NULL, OPT_ZNS_STATUS_LAT },
+        { "zns-reset-cmd-ns", required_argument, NULL, OPT_ZNS_RESET_CMD_NS },
+        { "zns-zone-cap", required_argument, NULL, OPT_ZNS_ZONE_CAP },
+        { "zns-page-types", no_argument, NULL, OPT_ZNS_PAGE_TYPES },
         { "zns-pg-rd-lat", required_argument, NULL, OPT_ZNS_RD },
         { "zns-pg-wr-lat", required_argument, NULL, OPT_ZNS_WR },
         { "zns-blk-er-lat", required_argument, NULL, OPT_ZNS_ER },
@@ -1256,6 +1268,24 @@ int main(int argc, char **argv)
             zcfg.flash_type = (uint8_t)v;
             break;
         }
+        case OPT_ZNS_CMD_ADDR_LAT:
+            READ_UINT(zcfg.cmd_addr_lat_ns, 0, 0, INT64_MAX);
+            break;
+        case OPT_ZNS_PG_XFER_LAT:
+            READ_UINT(zcfg.pg_xfer_lat_ns, 0, 0, INT64_MAX);
+            break;
+        case OPT_ZNS_STATUS_LAT:
+            READ_UINT(zcfg.status_lat_ns, 0, 0, INT64_MAX);
+            break;
+        case OPT_ZNS_RESET_CMD_NS:
+            READ_UINT(zcfg.reset_cmd_ns, 0, 0, INT64_MAX);
+            break;
+        case OPT_ZNS_ZONE_CAP:
+            READ_UINT(zcfg.zone_cap_bytes, 0, 0, INT64_MAX);
+            break;
+        case OPT_ZNS_PAGE_TYPES:
+            zcfg.page_types = true;
+            break;
         case OPT_ZNS_RD:
             READ_UINT(zcfg.pg_rd_lat_ns, 0, 0, INT64_MAX);
             break;
