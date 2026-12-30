@@ -49,3 +49,17 @@ FemuMemory *qmp_query_femu_memory(const char *path, Error **errp)
     error_setg(errp, "this QEMU is built without the femu device");
     return NULL;
 }
+
+FemuMigrationInfo *qmp_query_femu_migration(const char *path, Error **errp)
+{
+    error_setg(errp, "this QEMU is built without the femu device");
+    return NULL;
+}
+
+FemuMigrationInfo *qmp_femu_set_migration_peer(const char *path,
+                                                FemuMigrationCaps *peer,
+                                                Error **errp)
+{
+    error_setg(errp, "this QEMU is built without the femu device");
+    return NULL;
+}

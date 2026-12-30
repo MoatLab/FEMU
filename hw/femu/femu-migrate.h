@@ -38,6 +38,11 @@ typedef struct FemuCtrl FemuCtrl;
 
 extern const VMStateDescription femu_vmstate;
 
+struct FemuMigrationInfo;
+struct FemuMigrationCaps;
+struct FemuMigrationInfo *femu_migrate_info(FemuCtrl *n, Error **errp);
+struct FemuMigrationInfo *femu_migrate_set_peer(
+    FemuCtrl *n, const struct FemuMigrationCaps *peer, Error **errp);
 uint64_t femu_migrate_config_digest(const FemuCtrl *n);
 bool femu_migrate_init(FemuCtrl *n, Error **errp);
 void femu_migrate_exit(FemuCtrl *n);

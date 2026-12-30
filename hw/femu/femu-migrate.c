@@ -11,13 +11,17 @@
  * via VMState, with VM-stop quiesce/drain and transactional post_load.
  */
 #include "qemu/osdep.h"
+#include "qemu/error-report.h"
 #include "hw/pci/msix.h"
 #include "migration/blocker.h"
+#include "migration/misc.h"
 #include "migration/qemu-file-types.h"
 #include "qemu/crc32c.h"
 #include "qemu/madvise.h"
 #include "migration/vmstate.h"
 #include "qapi/error.h"
+#include "qapi/clone-visitor.h"
+#include "qapi/qapi-visit-femu.h"
 #include "system/runstate.h"
 #include "nvme.h"
 #include "femu-fsched.h"
@@ -326,6 +330,7 @@ void femu_migrate_exit(FemuCtrl *n)
         qemu_del_vm_change_state_handler(n->mig_vmstate_cb);
         n->mig_vmstate_cb = NULL;
     }
+    g_clear_pointer(&n->mig_peer, qapi_free_FemuMigrationCaps);
     migrate_del_blocker(&n->migration_blocker);
     mig_free_ftls(n);
 }
@@ -381,6 +386,98 @@ static uint64_t mig_total_limit(FemuCtrl *n, bool batches)
         limit += bytes;
     }
     return limit;
+}
+
+/* Management exchanges receive capabilities before the VMState stream
+ * opens. Keep the wire digest unchanged for existing receivers. */
+static char *mig_config_id(FemuCtrl *n)
+{
+    return g_strdup_printf("%016" PRIx64 "-%016" PRIx64,
+                           femu_migrate_config_digest(n),
+                           femu_persist_digest(n, true));
+}
+
+static bool mig_select_output(FemuCtrl *n, const FemuMigrationCaps *peer,
+                              uint32_t *version, uint64_t *limit, Error **errp)
+{
+    bool batches = n->mig_stream_v3;
+
+    if (peer) {
+        g_autofree char *id = mig_config_id(n);
+
+        if (strcmp(id, peer->config_id) ||
+            peer->sections != femu_mig_ftl_count(n) ||
+            peer->sparse != n->sparse_maps) {
+            error_setg(errp, "femu: incompatible migration peer configuration");
+            return false;
+        }
+        if (peer->v2_limit > UINT32_MAX || peer->v3_limit > INT64_MAX) {
+            error_setg(errp, "femu: invalid peer migration size limit");
+            return false;
+        }
+        batches = batches && peer->v3_limit;
+        if (!batches && !peer->v2_limit) {
+            error_setg(errp, "femu: no common migration stream version");
+            return false;
+        }
+    }
+    *version = batches ? FEMU_MIG_BATCH_VERSION : FEMU_MIG_VERSION;
+    *limit = mig_total_limit(n, batches);
+    if (peer) {
+        *limit = MIN(*limit, batches ? peer->v3_limit : peer->v2_limit);
+    }
+    if (!*limit) {
+        error_setg(errp, "femu: no transferable FTL state");
+        return false;
+    }
+    return true;
+}
+
+static FemuMigrationInfo *mig_describe(FemuCtrl *n,
+                                       const FemuMigrationCaps *peer,
+                                       Error **errp)
+{
+    g_autoptr(FemuMigrationInfo) info = g_new0(FemuMigrationInfo, 1);
+
+    if (!n->migratable || !n->namespaces || !n->ssd) {
+        error_setg(errp, "femu: negotiation requires a migratable controller");
+        return NULL;
+    }
+    if (!mig_select_output(n, peer, &info->send_version, &info->send_limit,
+                           errp)) {
+        return NULL;
+    }
+    info->receive = g_new0(FemuMigrationCaps, 1);
+    info->receive->config_id = mig_config_id(n);
+    info->receive->sections = femu_mig_ftl_count(n);
+    info->receive->sparse = n->sparse_maps;
+    info->receive->v2_limit = mig_total_limit(n, false);
+    info->receive->v3_limit = n->mig_stream_v3 ? mig_total_limit(n, true) : 0;
+    info->peer = QAPI_CLONE(FemuMigrationCaps, peer);
+    return g_steal_pointer(&info);
+}
+
+FemuMigrationInfo *femu_migrate_info(FemuCtrl *n, Error **errp)
+{
+    return mig_describe(n, n->mig_peer, errp);
+}
+
+FemuMigrationInfo *femu_migrate_set_peer(FemuCtrl *n,
+                                         const FemuMigrationCaps *peer,
+                                         Error **errp)
+{
+    FemuMigrationInfo *info;
+
+    if (migration_is_running()) {
+        error_setg(errp, "femu: cannot change peer during migration");
+        return NULL;
+    }
+    info = mig_describe(n, peer, errp);
+    if (info) {
+        g_clear_pointer(&n->mig_peer, qapi_free_FemuMigrationCaps);
+        n->mig_peer = QAPI_CLONE(FemuMigrationCaps, info->peer);
+    }
+    return info;
 }
 
 bool femu_mig_emit_section(FemuCtrl *n, uint32_t index, bool framed,
@@ -476,9 +573,10 @@ static bool mig_save_ftls(QEMUFile *f, void *opaque, size_t size,
     FemuCtrl *n = opaque;
     uint32_t count = femu_mig_ftl_count(n);
     g_autofree SsdPersistPlan *plans = g_new0(SsdPersistPlan, count);
-    bool framed = count > 1 && !n->mig_stream_v3;
+    bool batches = n->mig_hdr.version == FEMU_MIG_BATCH_VERSION;
+    bool framed = count > 1 && !batches;
     uint64_t len = framed ? sizeof(FemuStreamHdr) : 0;
-    uint64_t limit = mig_total_limit(n, n->mig_stream_v3);
+    uint64_t limit = n->mig_send_limit;
 
     for (uint32_t i = 0; i < count; i++) {
         struct ssd *ssd = femu_mig_ftl_at(n, i);
@@ -491,14 +589,17 @@ static bool mig_save_ftls(QEMUFile *f, void *opaque, size_t size,
             len += sizeof(FemuStreamChunkHdr);
         }
         if (len > limit || plans[i].bytes > limit - len ||
-            plans[i].bytes > mig_section_limit(n, ssd, n->mig_stream_v3)) {
-            error_setg(errp, "femu: FTL exceeds VMState size limit");
+            plans[i].bytes > mig_section_limit(n, ssd, batches)) {
+            error_setg(errp, "femu: FTL exceeds VMState size limit "
+                       "(version %u, section %u, %" PRIu64 " bytes, "
+                       "aggregate limit %" PRIu64 ")", n->mig_hdr.version,
+                       i, plans[i].bytes, limit);
             return false;
         }
         len += plans[i].bytes;
     }
 
-    if (n->mig_stream_v3) {
+    if (batches) {
         if (!mig_save_v3(f, n, plans, len, errp)) {
             return false;
         }
@@ -744,6 +845,15 @@ static int femu_vmstate_pre_save(void *opaque)
     uint32_t qmax = MIN((uint32_t)(n->nr_io_queues + 1),
                         (uint32_t)FEMU_MIG_MAX_Q);
 
+    Error *local_err = NULL;
+
+    /* Snapshot the version and byte budget together. A peer selection
+     * affects only output, never what this controller accepts on load. */
+    if (!mig_select_output(n, n->mig_peer, &n->mig_hdr.version,
+                           &n->mig_send_limit, &local_err)) {
+        error_report_err(local_err);
+        return -EINVAL;
+    }
     if (!femu_mig_quiesce(n)) {
         return -EBUSY;
     }
@@ -753,8 +863,6 @@ static int femu_vmstate_pre_save(void *opaque)
     n->mig_was_enabled = NVME_CC_EN(n->bar.cc) != 0;
 
     n->mig_hdr.magic = FEMU_MIG_MAGIC;
-    n->mig_hdr.version = n->mig_stream_v3 ? FEMU_MIG_BATCH_VERSION :
-                                           FEMU_MIG_VERSION;
     n->mig_hdr.config_digest = femu_migrate_config_digest(n);
     n->mig_hdr.feature_mask = (n->cmbsz ? 1ULL : 0ULL) |
                               (BBSSD(n) ? 2ULL : 0ULL) |

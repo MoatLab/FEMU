@@ -943,6 +943,7 @@ static inline int64_t nvme_power_on_ms(FemuCtrl *n)
 
 typedef struct FemuPel FemuPel;
 bool femu_pel_init(FemuCtrl *n, Error **errp);
+uint64_t femu_persist_digest(FemuCtrl *n, bool aging);
 bool femu_persist_init(FemuCtrl *n, Error **errp);
 void femu_persist_quiesce(FemuCtrl *n);
 bool femu_iotrace_init(FemuCtrl *n, Error **errp);

@@ -2499,6 +2499,86 @@
   'returns': 'FemuMemory' }
 
 ##
+# @FemuMigrationCaps:
+#
+# Receive capabilities of one realized, migratable FEMU controller.
+# The limits count encoded FTL bytes, excluding guest RAM and v3 frame
+# headers.  They do not measure available temporary storage.
+#
+# @config-id: compatibility identifier for the VMState geometry and
+#     checkpoint FTL properties
+#
+# @sections: number of ordered namespace or shard sections
+#
+# @sparse: whether the controller uses sparse FTL encoding
+#
+# @v2-limit: maximum version 2 bytes, or zero if unsupported.
+#     Each sparse section is also limited to 64 MiB.
+#
+# @v3-limit: maximum version 3 bytes, or zero if unsupported.
+#     A nonzero value includes large sparse section support.
+#
+# Since: 11.1
+##
+{ 'struct': 'FemuMigrationCaps',
+  'data': { 'config-id': 'str', 'sections': 'uint32', 'sparse': 'bool',
+            'v2-limit': 'uint64', 'v3-limit': 'uint64' } }
+
+##
+# @FemuMigrationInfo:
+#
+# Receive capabilities and effective outgoing FTL stream settings.
+#
+# @receive: receive capabilities, independent of the selected peer
+#
+# @peer: peer capabilities supplied by the migration manager, if set
+#
+# @send-version: selected outgoing FEMU stream version
+#
+# @send-limit: maximum outgoing encoded FTL bytes for this version
+#
+# Since: 11.1
+##
+{ 'struct': 'FemuMigrationInfo',
+  'data': { 'receive': 'FemuMigrationCaps', '*peer': 'FemuMigrationCaps',
+            'send-version': 'uint32', 'send-limit': 'uint64' } }
+
+##
+# @query-femu-migration:
+#
+# Report stream settings without pausing I/O or capturing FTL state.
+#
+# @path: QOM path of the FEMU device.  Optional for a single device.
+#
+# Returns: the receiver capabilities and current send settings
+#
+# Since: 11.1
+##
+{ 'command': 'query-femu-migration',
+  'data': { '*path': 'str' }, 'returns': 'FemuMigrationInfo' }
+
+##
+# @femu-set-migration-peer:
+#
+# Select the highest mutually enabled stream version before migration.
+# An incompatible peer leaves the previous settings unchanged.  The
+# selection affects outgoing saves until replaced or cleared.  It is
+# local to this process and does not travel in VMState.
+#
+# @path: QOM path of the FEMU device.  Optional for a single device.
+#
+# @peer: the destination's @FemuMigrationInfo receive object.  Omit to
+#     return to the launch settings.
+#
+# Returns: the resulting stream settings
+#
+# Since: 11.1
+##
+{ 'command': 'femu-set-migration-peer',
+  'data': { '*path': 'str', '*peer': 'FemuMigrationCaps' },
+  'returns': 'FemuMigrationInfo' }
+
+##
 # @femu-save-data:
 #
 # Write a checkpoint of a femu device's data in the persist_file

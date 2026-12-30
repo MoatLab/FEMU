@@ -592,6 +592,8 @@ typedef struct FemuCtrl {
     bool            migratable;
     bool            mig_file_staging;
     bool            mig_stream_v3;
+    struct FemuMigrationCaps *mig_peer; /* local outgoing policy only */
+    uint64_t        mig_send_limit;
     uint64_t        *mig_ftl_offsets;
     GMappedFile     *mig_ftl_file;
     bool            nvme_live_mig;

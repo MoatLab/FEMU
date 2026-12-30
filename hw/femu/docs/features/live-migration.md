@@ -42,9 +42,9 @@ device. This path does not transfer user payloads or guest RAM.
    registers, NVMe features, shadow-doorbell GPAs, Admin and I/O queue
    descriptors, and serialized BBSSD FTL state travel in `femu_vmstate`. On
    the destination, `femu_vmstate_post_load()` verifies the magic, version,
-   configuration digest and FTL payload before mutating live state, then
-   rebases NAND media timestamps to the destination clock and reconstructs
-   the queues and dataplane.
+   configuration digest and all FTL sections. It prepares the FTLs together,
+   reconstructs the queues, then commits the FTLs and rebases NAND timestamps
+   to the destination clock before resuming the dataplane.
 
 ## Launch
 
@@ -104,13 +104,46 @@ limit also depends on the configured NAND geometry. For compatibility,
 v2 retains a 64 MiB limit per sparse section. Peers without file staging
 only support the original aggregate limit.
 
+### Negotiate the stream before migration
+
+With both QMP sockets available, run the manager before issuing QEMU's
+migration command. It selects settings and prints JSON without starting
+migration or pausing guest I/O.
+
+<!-- femu-untested: requires two live QMP monitors -->
+```sh
+python3 hw/femu/scripts/femu-migrate-peer.py --source /run/src.qmp --destination /run/dst.qmp
+python3 hw/femu/scripts/femu-migrate-peer.py --source /run/src.qmp --clear
+```
+
+The second command restores launch settings. Run it after migration ends
+or before an unrelated save. For multiple controllers, repeat
+`--device SRC=DST` with paired QOM paths for every controller. A single
+path uses the same path on each side. Use source paths alone for clearing.
+The manager queries all devices first and attempts to undo acknowledged
+changes on failure. Serialize management operations. After a lost reply
+or rollback failure, query each source again before proceeding.
+
+A manager can also pass the destination's `query-femu-migration` result
+field `receive` as `peer` to `femu-set-migration-peer` on the source.
+Omitting `peer` clears the selection. The source checks geometry, FTL
+properties, section count and sparse mode. It chooses v3 when both peers
+enable it, otherwise v2 if supported, and applies the smaller byte limit.
+This limit excludes guest RAM and v3 framing. Actual encoded sizes are
+checked while quiesced before sending FTL data. Reserve staging space
+separately. There is no retry with another format midstream.
+
+The selection survives subsequent saves in this process. It does not
+change receive capabilities or travel with the VM. A peer without these
+commands requires manual version selection at launch.
+
 ### Opt-in 64-bit FTL stream
 
 For dense or sparse metadata beyond the v2 limits, set `mig_stream_v3=on` and
 `mig_file_staging=on` on both Linux peers. The destination accepts both
 versions. A v2-only destination rejects v3. Configure the receiver first
-and keep v2 output when migrating to an older peer. Version selection is
-explicit. There is no automatic capability negotiation or downgrade.
+and keep v2 output when migrating to an older peer. Without a manager, the
+source sends the version selected at launch.
 The outer QEMU VMState descriptor and RAMBlock path are unchanged.
 
 The FEMU header selects version 3. All framing integers use big endian.

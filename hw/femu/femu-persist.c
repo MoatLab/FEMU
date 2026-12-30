@@ -159,7 +159,7 @@ static const char *const persist_aging_models[] = {
 };
 
 /* the digest of schema 1, or with @aging the digest of schema 2 */
-static uint64_t persist_digest(FemuCtrl *n, bool aging)
+uint64_t femu_persist_digest(FemuCtrl *n, bool aging)
 {
     uint64_t h = 0xcbf29ce484222325ULL;
     size_t n1 = ARRAY_SIZE(persist_ftl_props);
@@ -670,7 +670,7 @@ static GArray *persist_segs(FemuCtrl *n, void **pre, bool in_place,
     for (uint32_t i = 0; n->persist_ftl && i < n->num_namespaces; i++) {
         NvmeNamespace *ns = &n->namespaces[i];
         int schema = sparse ? 3 : (n->test_persist_schema == 1 ? 1 : 2);
-        uint64_t digest = persist_digest(n, schema > 1);
+        uint64_t digest = femu_persist_digest(n, schema > 1);
         GByteArray *sec;
 
         if (!persist_ftl_ns(ns)) {
@@ -1366,8 +1366,8 @@ static bool persist_load_ftl(FemuCtrl *n, FemuCheckpoint *cp,
                              off_t off, bool sparse_file, Error **errp)
 {
     SsdPersistKey key = {
-        .digest = persist_digest(n, true),
-        .digest1 = persist_digest(n, false),
+        .digest = femu_persist_digest(n, true),
+        .digest1 = femu_persist_digest(n, false),
         .aging = persist_aging(n),
     };
     g_autoptr(GPtrArray) secs = g_ptr_array_new_with_free_func(

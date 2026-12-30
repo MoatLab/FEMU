@@ -1619,6 +1619,22 @@ void qmp_femu_reload_nand(const char *path, const char *file, Error **errp)
     }
 }
 
+FemuMigrationInfo *qmp_query_femu_migration(const char *path, Error **errp)
+{
+    FemuCtrl *n = femu_query_find(path, errp);
+
+    return n ? femu_migrate_info(n, errp) : NULL;
+}
+
+FemuMigrationInfo *qmp_femu_set_migration_peer(const char *path,
+                                                FemuMigrationCaps *peer,
+                                                Error **errp)
+{
+    FemuCtrl *n = femu_query_find(path, errp);
+
+    return n ? femu_migrate_set_peer(n, peer, errp) : NULL;
+}
+
 void qmp_femu_save_data(const char *path, const char *file,
                         bool has_background, bool background, Error **errp)
 {
