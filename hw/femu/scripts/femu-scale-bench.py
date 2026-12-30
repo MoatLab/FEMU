@@ -350,12 +350,23 @@ class MiniQtestNvme:
         self._io_cmd(sqe)
         return self.qt_read(self.rbuf, 8 * PAGE)
 
-    def dealloc_32k(self, slba_4k: int) -> None:
+    def dealloc_32k(self, slba_4k: int, nsid: int = 1) -> None:
         rng = struct.pack("<IIQ", 0, 8, slba_4k)
         self.qt_write(self.dsm_buf, rng)
         # Opcode 0x09 DSM: NR=0 (1 range), AD=bit 2 (0x4)
-        sqe = nvme_sqe(0x09, self._next_cid(), 1, self.dsm_buf, 0, 0, 0x4, 0)
+        sqe = nvme_sqe(0x09, self._next_cid(), nsid, self.dsm_buf,
+                       0, 0, 0x4, 0)
         self._io_cmd(sqe)
+
+    def check_namespace_maps(self, counts):
+        rows = self.qmp_client.execute("qom-get", {
+            "path": "/machine/peripheral/scale0",
+            "property": "x-ftl-check-all"})
+        actual = [tuple(map(int, row.split())) for row in rows.splitlines()]
+        wanted = [(nsid, count, 0, 0) for nsid, count in counts.items()]
+        if (any(len(row) != 8 or row[5] for row in actual) or
+                [row[:4] for row in actual] != wanted):
+            raise RuntimeError(f"mappings {actual} != {wanted}")
 
     def ftl_check(self) -> Tuple[int, int, int]:
         rsp = self.qmp_call(
@@ -936,13 +947,8 @@ def check_populated_restore(qemu: Path, sparse: bool, namespaces=1,
             raise RuntimeError(f"unexpected FTL capabilities {caps}")
 
         def check_mappings(extra):
-            rows = execute("qom-get", {"path": "/machine/peripheral/scale0",
-                                       "property": "x-ftl-check-all"})
-            actual = [tuple(map(int, row.split())) for row in rows.splitlines()]
-            expected = [(nsid, 8 * (nsid + extra), 0, 0) for nsid in ids]
-            if (any(len(row) != 8 or row[5] for row in actual) or
-                    [row[:4] for row in actual] != expected):
-                raise RuntimeError(f"mappings {actual} != {expected}")
+            drv.check_namespace_maps({nsid: 8 * (nsid + extra)
+                                      for nsid in ids})
 
         # Give each namespace a distinct mapped count even before saving.
         for nsid in ids:
@@ -1661,9 +1667,76 @@ def relay_sections(stream, receiver, batches, count):
             offset += length
 
 
-def check_section_loss(qemu: Path, sparse: bool, batches: bool):
+class RecoveryWorkload:
+    """Keep an independent page oracle across failures, retry and reset."""
+
+    def __init__(self, churn):
+        # Cover both entire 4 MiB namespaces in the GC fixture, including
+        # never-written and trimmed ranges. Keep the original smoke case.
+        pages = 1024 if churn else 8
+        self.expected = {nsid: dict.fromkeys(range(0, pages, 8))
+                         for nsid in (1, 2)}
+
+    @staticmethod
+    def collection(drv):
+        namespaces = drv.qmp_client.execute("query-femu")["namespaces"]
+        return {ns["nsid"]: (ns["counters"]["block-erases"],
+                             ns["counters"]["gc-write-pages"])
+                for ns in namespaces}
+
+    def churn(self, drv, generation):
+        # A line holds eight extents. Leave one cold and overwrite the
+        # other seven so GC must copy data, even at low initial occupancy.
+        # Generations 1-3 fill distinct banks. Reuse bank 0 after transfer.
+        before = self.collection(drv)
+        bank = 40 * ((generation - 1) % 3)
+        for line in range(40):
+            cold = bank + line
+            for nsid, expected in self.expected.items():
+                for extent in (cold, *range(120, 127)):
+                    lba = 8 * extent
+                    tag = (generation << 48) | (nsid << 40) | (line << 32)
+                    payload = migration_payload(tag | lba)
+                    drv.write_payload_32k(lba, payload, nsid)
+                    expected[lba] = payload
+        # Leave different holes in each namespace. The fourth pass
+        # rewrites bank 0, including holes left before the first failure.
+        for nsid, expected in self.expected.items():
+            for index in range(nsid):
+                lba = 8 * (bank + nsid + index + generation)
+                drv.dealloc_32k(lba, nsid)
+                expected[lba] = None
+        after = self.collection(drv)
+        for nsid in self.expected:
+            if any(b <= a for a, b in zip(before[nsid], after[nsid])):
+                raise RuntimeError(f"NS {nsid} did not relocate live pages: "
+                                   f"{before} -> {after}")
+
+    def verify(self, drv):
+        drv.check_namespace_maps({
+            nsid: 8 * sum(v is not None for v in data.values())
+            for nsid, data in self.expected.items()})
+        for nsid, expected in self.expected.items():
+            for lba, payload in expected.items():
+                if payload is None:
+                    payload = bytes(8 * PAGE)
+                if drv.read_32k(lba, nsid) != payload:
+                    raise RuntimeError(f"lost NS {nsid} data at LBA {lba}")
+
+
+def check_section_loss(qemu: Path, sparse: bool, batches: bool, churn=False):
     """Disconnect after each FTL section, then reuse the same live source."""
-    device = recovery_device(sparse, 1, False) + ",namespaces=2"
+    workload = RecoveryWorkload(churn)
+    if churn:
+        device = (
+            "femu,id=scale0,bus=pci.0,addr=4,femu_mode=1,devsz_mb=8,"
+            "secsz=512,secs_per_pg=8,lba_index=3,nchs=2,luns_per_ch=2,"
+            "pls_per_lun=1,pgs_per_blk=16,blks_per_pl=40,migratable=on,"
+            "mig_file_staging=on,backend_reserve=off,namespaces=2,"
+            f"sparse_maps={'on' if sparse else 'off'}"
+        )
+    else:
+        device = recovery_device(sparse, 1, False) + ",namespaces=2"
     if batches:
         device += ",mig_stream_v3=on"
     base = [str(qemu), "-machine", "pc,accel=qtest", "-nodefaults",
@@ -1681,29 +1754,43 @@ def check_section_loss(qemu: Path, sparse: bool, batches: bool):
             })
             return proc, drv
 
-        def verify(drv, generation):
-            for nsid in (1, 2):
-                expected = bytes([16 * generation + nsid]) * (8 * PAGE)
-                if drv.read_32k(0, nsid) != expected:
-                    raise RuntimeError(f"lost NS {nsid} gen {generation}")
-
         _, src = launch(0)
         src.enable_and_create_ioq()
         for i in (1, 2, 3):
-            for nsid in (1, 2):
-                src.write_32k(0, 16 * i + nsid, nsid)
+            if churn:
+                workload.churn(src, i)
+            else:
+                for nsid, expected in workload.expected.items():
+                    expected[0] = bytes([16 * i + nsid]) * (8 * PAGE)
+                    src.write_payload_32k(0, expected[0], nsid)
             proc, dst = launch(i)
             path = str(tmp / f"dst{i}")
             uri = {"uri": "unix:" + path}
             dst.qmp_client.execute("migrate-incoming", uri)
             if i == 3:
+                if churn:
+                    src.qmp_client.execute("stop")
+                    if src.qmp_client.execute("query-status")["running"]:
+                        raise RuntimeError("source did not pause before retry")
                 dst.ip, dst.it = src.ip, src.it
                 dst.ih, dst.cid = src.ih, src.cid
                 src.qmp_client.execute("migrate", uri)
                 for driver in (src, dst):
                     wait_migration(driver, "completed", time.monotonic() + 60)
+                if churn and dst.qmp_client.execute("query-status")["running"]:
+                    raise RuntimeError("paused source resumed on arrival")
                 dst.qmp_client.execute("cont")
-                verify(dst, i)
+                workload.verify(dst)
+                if churn:
+                    workload.churn(dst, 4)
+                    workload.verify(dst)
+                    dst.disable_controller()
+                    for addr in (dst.asq, dst.acq, dst.isq, dst.icq):
+                        dst.qt_write(addr, bytes(PAGE))
+                    dst.at = dst.ah = dst.it = dst.ih = 0
+                    dst.ap = dst.ip = 1
+                    dst.enable_and_create_ioq()
+                    workload.verify(dst)
                 break
 
             # QEMU holds the BQL during device serialization. Interrupt the
@@ -1740,8 +1827,8 @@ def check_section_loss(qemu: Path, sparse: bool, batches: bool):
                 raise RuntimeError(f"unexpected receiver exit {code}: {error}")
             if not src.qmp_client.execute("query-status")["running"]:
                 src.qmp_client.execute("cont")
-            verify(src, i)
-        print(f"section recovery passed: {sparse=} {batches=}")
+            workload.verify(src)
+        print(f"section recovery passed: {sparse=} {batches=} {churn=}")
 
 
 def check_retry(tmp, launch, source, destination, batches):
@@ -2327,7 +2414,9 @@ def main() -> int:
                                     coarse=True)
         for batches in (False, True):
             for sparse in (False, True):
-                check_section_loss(args.qemu.resolve(), sparse, batches)
+                for churn in (False, True):
+                    check_section_loss(args.qemu.resolve(), sparse, batches,
+                                       churn)
                 run_migration(args.qemu.resolve(), 1, sparse, True, batches,
                               recovery=True)
                 print(f"recovery passed: v{3 if batches else 2}"

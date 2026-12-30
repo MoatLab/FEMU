@@ -358,6 +358,21 @@ again. The final transfer must preserve both new values. This exercises
 transport loss during device serialization. QMP cancellation is tested
 separately before switchover, when QEMU releases the main lock.
 
+A second interruption case uses two 4 MiB namespaces. Each pass writes
+one cold 32 KiB extent and rewrites seven hot extents per line for 40
+lines. Each page carries its generation, namespace, line and LBA. The
+driver trims a different set of ranges in each namespace and requires
+both block erases and live-page relocation in each pass. After each
+disconnect it verifies the source's mapping counts and reads every LBA,
+including unwritten ranges and holes.
+
+For the successful retry, the driver pauses the source, checks that the
+destination remains paused, then resumes it and verifies both namespaces
+through the migrated queues. A fourth pass on the destination rewrites
+the first bank of cold data and fills the original holes. The test reads
+both namespaces again before and after an NVMe controller reset with
+fresh queues. This covers dense and sparse maps with v2 and v3 streams.
+
 The same test exercises a populated controller with QEMU's device-only
 save and load commands. It checks the image header, each contiguous admin
 and I/O ring, both doorbell buffers and the FTL sections. Two-namespace
