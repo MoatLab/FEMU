@@ -703,6 +703,9 @@ static const FemuPropDesc femu_ctrl_descs[] = {
       "controller (transfers BAR0, queues, backing store, and BBSSD FTL "
       "state with config-digest verification); off (default) installs a "
       "migration blocker" },
+    { "mig_async_events",
+      "Include NVMe asynchronous event state in outgoing saves. Requires "
+      "migratable=on and an updated receiver" },
     { "mig_stream_v3",
       "Use 64-bit FTL lengths with ordered, checksummed batches. Set on "
       "both peers for sparse sections above 64 MiB or aggregate FTL "

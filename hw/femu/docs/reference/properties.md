@@ -106,8 +106,9 @@ Devices:
 | `sriov_vf_nsids` | `str` | unset | Colon-separated distinct PF namespace IDs, one per VF in order. Requires fixed namespaces without a subsystem. Omit to share all |
 | `sriov_vf_bw_mbps` | `uint32` | `0` | SR-IOV optional per-VF bandwidth cap in MB/s; 0 (default) is unlimited |
 | `migratable` | `bool` | `off` | Allow QEMU VMState live migration and savevm/loadvm of this FEMU controller (transfers BAR0, queues, backing store, and BBSSD FTL state with config-digest verification); off (default) installs a migration blocker |
+| `mig_async_events` | `bool` | `off` | Include NVMe asynchronous event state in outgoing saves. Requires migratable=on and an updated receiver |
 | `mig_file_staging` | `bool` | `off` | Stage incoming FTL metadata in a temporary file on Linux. Enable on both peers for VMState payloads larger than 64 MiB. Requires migratable=on |
-| `mig_stream_v3` | `bool` | `off` | Use 64-bit FTL lengths with ordered, checksummed batches. Set on both peers. Requires mig_file_staging=on |
+| `mig_stream_v3` | `bool` | `off` | Use 64-bit FTL lengths with ordered, checksummed batches. Set on both peers for sparse sections above 64 MiB or aggregate FTL payloads of 4 GiB or larger. Requires mig_file_staging=on |
 | `nvme_live_mig` | `bool` | `off` | Enable NVMe 2.1/2.2 TP4159/TP4118 hardware live migration Admin opcodes: Controller Data Queue (45h, UDMQ dirty-LBA tracking), Migration Send (41h) and Migration Receive (42h) |
 | `acl` | `uint8` | `3` | Abort Command Limit reported in Identify Controller (0's based); an Abort run with more than acl others queued behind it fails |
 | `cqr` | `uint8` | `1` | CAP.CQR: 1 requires physically contiguous queues, 0 allows PRP-list queues |

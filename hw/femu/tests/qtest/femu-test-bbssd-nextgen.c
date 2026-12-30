@@ -1981,9 +1981,9 @@ static void vmstate_roundtrip(bool multi, bool sparse, bool cancel, bool v3)
         "-device femu,id=mig0,addr=04.0,femu_mode=1,devsz_mb=4,secsz=512,"
         "secs_per_pg=8,pgs_per_blk=16,blks_per_pl=40,pls_per_lun=1,"
         "luns_per_ch=2,nchs=2,migratable=on,namespaces=%u,sparse_maps=%s,"
-        "mig_file_staging=%s,mig_stream_v3=%s",
+        "mig_file_staging=%s,mig_stream_v3=%s,mig_async_events=%s",
         multi ? 2 : 1, sparse ? "on" : "off", staged ? "on" : "off",
-        v3 ? "on" : "off");
+        v3 ? "on" : "off", multi ? "on" : "off");
     QOSState *src = qtest_pc_boot("%s", dev);
     QOSState *dst = qtest_pc_boot("%s -incoming %s", dev, uri);
     QPCIDevice *spdev = qpci_device_find(src->pcibus, QPCI_DEVFN(4, 0));

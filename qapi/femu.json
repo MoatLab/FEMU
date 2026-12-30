@@ -2512,6 +2512,8 @@
 #
 # @sparse: whether the controller uses sparse FTL encoding
 #
+# @async-events: supports the optional asynchronous event subsection
+#
 # @v2-limit: maximum version 2 bytes, or zero if unsupported.
 #     Each sparse section is also limited to 64 MiB.
 #
@@ -2522,7 +2524,8 @@
 ##
 { 'struct': 'FemuMigrationCaps',
   'data': { 'config-id': 'str', 'sections': 'uint32', 'sparse': 'bool',
-            'v2-limit': 'uint64', 'v3-limit': 'uint64' } }
+            'async-events': 'bool', 'v2-limit': 'uint64',
+            'v3-limit': 'uint64' } }
 
 ##
 # @FemuMigrationInfo:
@@ -2533,6 +2536,9 @@
 #
 # @peer: peer capabilities supplied by the migration manager, if set
 #
+# @send-events: include pending asynchronous event requests, queued
+#     notifications and log acknowledgement state on outgoing saves
+#
 # @send-version: selected outgoing FEMU stream version
 #
 # @send-limit: maximum outgoing encoded FTL bytes for this version
@@ -2541,7 +2547,8 @@
 ##
 { 'struct': 'FemuMigrationInfo',
   'data': { 'receive': 'FemuMigrationCaps', '*peer': 'FemuMigrationCaps',
-            'send-version': 'uint32', 'send-limit': 'uint64' } }
+            'send-events': 'bool', 'send-version': 'uint32',
+            'send-limit': 'uint64' } }
 
 ##
 # @query-femu-migration:

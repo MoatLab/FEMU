@@ -108,17 +108,6 @@ uint16_t nvme_changed_ns_log(FemuCtrl *n, NvmeCmd *cmd, uint32_t len,
 }
 
 /*
- * Controller events past this many queued are dropped, so the queue stays
- * bounded. An event about a namespace is not counted against it: identical
- * events coalesce, so each namespace holds at most one entry per kind of
- * event, and the only such event today is Zone Descriptor Changed. Dropping
- * one lost that namespace's notice for good, as nothing raises it again.
- * FEMU_AER_MAX_NS_QUEUED still caps the whole queue against a new caller.
- */
-#define FEMU_AER_MAX_QUEUED     16
-#define FEMU_AER_MAX_NS_QUEUED  (FEMU_AER_MAX_QUEUED + NVME_MAX_NAMESPACES)
-
-/*
  * Post one admin completion, with @status, for an entry the controller had
  * been holding.
  */

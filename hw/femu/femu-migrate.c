@@ -242,11 +242,18 @@ static void femu_mig_vm_state_change(void *opaque, bool running,
         n->mig_resume_pollers = false;
         nvme_thaw(n);
         nvme_resume_pollers(n, resume);
+        if (qatomic_read(&n->health_pending) || n->outstanding_aers) {
+            qemu_bh_schedule(n->aer_bh);
+        }
     }
 }
 
 bool femu_migrate_init(FemuCtrl *n, Error **errp)
 {
+    if (n->mig_async_events && !n->migratable) {
+        error_setg(errp, "femu: mig_async_events requires migratable=on");
+        return false;
+    }
     if (n->mig_stream_v3 && !n->mig_file_staging) {
         error_setg(errp, "femu: mig_stream_v3 requires mig_file_staging=on");
         return false;
@@ -304,8 +311,9 @@ bool femu_migrate_init(FemuCtrl *n, Error **errp)
     return true;
 }
 
-static void mig_free_incoming(FemuCtrl *n)
+static void mig_clear_transfer(FemuCtrl *n)
 {
+    g_clear_pointer(&n->mig_events, g_free);
     for (unsigned i = 0; i < FEMU_MIG_MAX_Q; i++) {
         g_clear_pointer(&n->mig_sq[i].pages, g_free);
         g_clear_pointer(&n->mig_cq[i].pages, g_free);
@@ -337,7 +345,7 @@ void femu_migrate_exit(FemuCtrl *n)
     }
     g_clear_pointer(&n->mig_peer, qapi_free_FemuMigrationCaps);
     migrate_del_blocker(&n->migration_blocker);
-    mig_free_incoming(n);
+    mig_clear_transfer(n);
 }
 
 /* Shards and independent namespaces are mutually exclusive at realize. */
@@ -399,6 +407,7 @@ static char *mig_config_id(FemuCtrl *n)
 {
     uint64_t id = femu_migrate_config_digest(n);
 
+    id = fnv1a_u64(id, n->aerl);
     id = fnv1a_u64(id, n->db_stride);
     id = fnv1a_u64(id, n->cqr);
     id = fnv1a_u64(id, n->max_q_ents);
@@ -406,6 +415,11 @@ static char *mig_config_id(FemuCtrl *n)
     id = fnv1a_u64(id, n->mpsmax);
     return g_strdup_printf("%016" PRIx64 "-%016" PRIx64,
                            id, femu_persist_digest(n, true));
+}
+
+static bool mig_send_events(FemuCtrl *n, const FemuMigrationCaps *peer)
+{
+    return n->mig_async_events || (peer && peer->async_events);
 }
 
 static bool mig_select_output(FemuCtrl *n, const FemuMigrationCaps *peer,
@@ -420,6 +434,10 @@ static bool mig_select_output(FemuCtrl *n, const FemuMigrationCaps *peer,
             peer->sections != femu_mig_ftl_count(n) ||
             peer->sparse != n->sparse_maps) {
             error_setg(errp, "femu: incompatible migration peer configuration");
+            return false;
+        }
+        if (n->mig_async_events && !peer->async_events) {
+            error_setg(errp, "femu: peer cannot receive asynchronous events");
             return false;
         }
         if (peer->v2_limit > UINT32_MAX || peer->v3_limit > INT64_MAX) {
@@ -462,6 +480,8 @@ static FemuMigrationInfo *mig_describe(FemuCtrl *n,
     info->receive->config_id = mig_config_id(n);
     info->receive->sections = femu_mig_ftl_count(n);
     info->receive->sparse = n->sparse_maps;
+    info->receive->async_events = true;
+    info->send_events = mig_send_events(n, peer);
     info->receive->v2_limit = mig_total_limit(n, false);
     info->receive->v3_limit = n->mig_stream_v3 ? mig_total_limit(n, true) : 0;
     info->peer = QAPI_CLONE(FemuMigrationCaps, peer);
@@ -849,21 +869,21 @@ static bool mig_receive_ftls(QEMUFile *f, void *opaque, size_t size,
     }
     if (n->mig_file_staging) {
         if (!mig_stage_ftls(f, n, len, errp)) {
-            mig_free_incoming(n);
+            mig_clear_transfer(n);
             return false;
         }
     } else {
         n->mig_ftl_buf = g_try_malloc(len);
         if (!n->mig_ftl_buf ||
             qemu_get_buffer(f, n->mig_ftl_buf, len) != len) {
-            mig_free_incoming(n);
+            mig_clear_transfer(n);
             error_setg(errp, "femu: cannot receive %" PRIu64 " FTL bytes", len);
             return false;
         }
         n->mig_ftl_len = len;
     }
     if (qemu_get_be32(f) != 0 || qemu_file_get_error(f)) {
-        mig_free_incoming(n);
+        mig_clear_transfer(n);
         error_setg(errp, "femu: invalid FTL trailer");
         return false;
     }
@@ -971,7 +991,7 @@ static int femu_vmstate_pre_save(void *opaque)
     n->mig_hdr.epoch++;
     n->mig_hdr.model_now_ns = femu_dev_now(n);
 
-    mig_free_incoming(n);
+    mig_clear_transfer(n);
     memset(n->mig_sq, 0, sizeof(n->mig_sq));
     memset(n->mig_cq, 0, sizeof(n->mig_cq));
     n->mig_n_sq = qmax;
@@ -1013,6 +1033,13 @@ static int femu_vmstate_pre_save(void *opaque)
         return -EINVAL;
     }
 
+    if (mig_send_events(n, n->mig_peer)) {
+        if (!femu_mig_snapshot_events(n)) {
+            return -EINVAL;
+        }
+        n->mig_hdr.feature_mask |= FEMU_MIG_ASYNC_EVENTS;
+    }
+
     /*
      * Backing-store DRAM is migrated natively via QEMU's dirty-tracked RAM
      * migration stream (b->mig_mr or private hostmem). Keep mig_data_len=0
@@ -1027,7 +1054,7 @@ static void femu_vmstate_post_save(void *opaque)
 {
     FemuCtrl *n = opaque;
 
-    mig_free_incoming(n);
+    mig_clear_transfer(n);
     /*
      * Leave pollers quiesced here: if migration completes the source stays
      * stopped; if migration is cancelled or fails, QEMU's VM state change
@@ -1044,7 +1071,7 @@ static int femu_vmstate_pre_load(void *opaque)
     if (!n->migratable || !femu_mig_quiesce(n)) {
         return -EBUSY;
     }
-    mig_free_incoming(n);
+    mig_clear_transfer(n);
     return 0;
 }
 
@@ -1128,7 +1155,7 @@ static bool mig_load_pages(QEMUFile *f, void *pv, size_t size,
                            const VMStateField *field, Error **errp)
 {
     if (!mig_queue_pages(f, pv, true, errp)) {
-        mig_free_incoming(pv);
+        mig_clear_transfer(pv);
         return false;
     }
     return true;
@@ -1271,7 +1298,9 @@ static int femu_vmstate_post_load(void *opaque, int version_id)
     g_autofree MigQueueSet *set = g_new0(MigQueueSet, 1);
     int ret = -EINVAL;
 
-    if (!n->ssd || !mig_prepare_ftls(n, &key, restore) ||
+    if (!!(n->mig_hdr.feature_mask & FEMU_MIG_ASYNC_EVENTS) !=
+        !!n->mig_events ||
+        !n->ssd || !mig_prepare_ftls(n, &key, restore) ||
         !mig_prepare_queues(n, set)) {
         goto out;
     }
@@ -1288,6 +1317,9 @@ static int femu_vmstate_post_load(void *opaque, int version_id)
         mig_install_queues(n, set);
     }
     ssd_restore_commit(restore, femu_dev_now(n) - n->mig_hdr.model_now_ns);
+    if (n->mig_events) {
+        femu_mig_install_events(n);
+    }
     n->mig_resume_pollers = n->mig_was_enabled && !n->test_fuzz;
     if (n->mig_resume_pollers) {
         femu_rate_start(n);
@@ -1307,7 +1339,7 @@ static int femu_vmstate_post_load(void *opaque, int version_id)
 out:
     mig_drop_queues(n, set);
     g_clear_pointer(&restore, ssd_restore_free);
-    mig_free_incoming(n);
+    mig_clear_transfer(n);
     return ret;
 }
 
@@ -1388,6 +1420,7 @@ const VMStateDescription femu_vmstate = {
     },
     .subsections = (const VMStateDescription * const []) {
         &vmstate_femu_pages,
+        &femu_vmstate_events,
         NULL,
     },
 };

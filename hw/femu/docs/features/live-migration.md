@@ -74,6 +74,27 @@ rejects missing lists, misaligned pages and duplicate sections. Contiguous
 rings require no subsection. Old images missing the decoded addresses
 cannot recover noncontiguous queues.
 
+### Asynchronous event requests
+
+The QMP peer manager enables the `femu/async-events` subsection when
+the destination advertises `async-events`. Check `send-events` on the
+source. Without negotiation, select `mig_async_events=on` on the source
+only when the receiver supports this subsection. This applies to either
+FTL version. Both peers should use the same `aerl`. An explicit request
+fails negotiation if the receiver lacks support.
+
+This subsection preserves held admin request IDs in completion order,
+queued notifications in arrival order, log masks and the namespace each
+mask acknowledges, the Changed Namespace List and pending SMART warning
+bits. The destination validates counts and queue references before
+installing state. Event delivery resumes through the normal admin path,
+including full completion queue handling. Devices producing notifications
+can have separate log contents or timers outside this subsection.
+
+Unmanaged saves with the default settings retain the older format.
+They omit pending asynchronous event requests. An older receiver cannot
+load the new subsection.
+
 ## Launch
 
 Both source and destination must use the same device geometry and options

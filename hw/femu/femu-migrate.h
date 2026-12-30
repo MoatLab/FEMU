@@ -57,7 +57,12 @@ typedef struct FemuMigQueue {
 
 typedef struct FemuCtrl FemuCtrl;
 
+#define FEMU_MIG_ASYNC_EVENTS (1ULL << 3)
+typedef struct FemuMigEvents FemuMigEvents;
 extern const VMStateDescription femu_vmstate;
+extern const VMStateDescription femu_vmstate_events;
+bool femu_mig_snapshot_events(FemuCtrl *n);
+void femu_mig_install_events(FemuCtrl *n);
 
 /* Caller validates the image length against device and host limits. */
 void femu_mig_release_pages(void *opaque);

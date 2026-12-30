@@ -558,6 +558,11 @@ typedef struct FemuPlm {
     FemuPlmNd       nd;
 } FemuPlm;
 
+/* Identical events coalesce. Namespace-specific notifications have a
+ * separate admission limit so they cannot crowd out controller events. */
+#define FEMU_AER_MAX_QUEUED     16
+#define FEMU_AER_MAX_NS_QUEUED  (FEMU_AER_MAX_QUEUED + NVME_MAX_NAMESPACES)
+
 typedef QSIMPLEQ_HEAD(aer_queue, NvmeAsyncEvent) NvmeAerQueue;
 
 typedef struct FemuCtrl {
@@ -592,6 +597,8 @@ typedef struct FemuCtrl {
     bool            migratable;
     bool            mig_file_staging;
     bool            mig_stream_v3;
+    bool            mig_async_events;
+    FemuMigEvents   *mig_events;
     struct FemuMigrationCaps *mig_peer; /* local outgoing policy only */
     uint64_t        mig_send_limit;
     uint64_t        *mig_ftl_offsets;
