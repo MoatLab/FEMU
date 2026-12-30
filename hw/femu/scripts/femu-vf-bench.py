@@ -35,7 +35,7 @@ wait_device() {
 }
 wait_device 0
 echo READY-pf
-read side seed depth rr mix wr burst start stats coal polling
+read side seed depth rr mix wr burst start drain stats coal polling
 if [ "$polling" != default ]; then
     idle=/sys/devices/system/cpu/cpuidle
     driver=$($bb cat "$idle/current_driver")
@@ -84,6 +84,10 @@ for phase in fill randread randrw randwrite; do
         set -- --read_iolog=$trace-0:$trace-1:$trace-2 \
             --replay_redirect=$dev --bs=4k --numjobs=3 --cpus_allowed=0-2 \
             --cpus_allowed_policy=split --randseed=$seed --iodepth=$depth
+        if [ "$drain" = 1 ]; then
+            set -- "$@" --thinktime=1us --thinktime_blocks="$burst" \
+                --thinktime_blocks_type=issue
+        fi
     else
         set -- --filename=$dev --rw=$phase --bs=4k --size=128m \
             --offset_increment=128m --io_size=512m --numjobs=3 \
@@ -232,8 +236,8 @@ def trial(proc, log, stream, side, seed, depth, cpus, args):
         signal.alarm(180 + (start_ms + 999) // 1000 + seconds)
     limits = ' '.join(map(str, rates.values()))
     pf = {(t.tid, t.start) for t in PIN['snapshot'](proc.pid)}
-    flags = f'{args.mixed_burst} {start_ms} {int(args.kvm_stats)}'
-    flags += f' {int(args.coalesce8)}'
+    flags = f'{args.mixed_burst} {start_ms} {int(args.drain_mixed_bursts)}'
+    flags += f' {int(args.kvm_stats)} {int(args.coalesce8)}'
     flags += ' ' + args.host_halt_poll
     proc.stdin.write(f'{side} {seed} {depth} {limits} {flags}\n'.encode())
     proc.stdin.flush()
@@ -241,6 +245,7 @@ def trial(proc, log, stream, side, seed, depth, cpus, args):
     until(proc, log, 'READY-fill')
     result = dict(command=proc.args, gc_pace=args.gc_pace, **rates,
                   mixed_burst=args.mixed_burst, mixed_start_ms=start_ms,
+                  drain_mixed_bursts=args.drain_mixed_bursts,
                   io_causes=args.io_causes, kvm_stats=args.kvm_stats,
                   coalesce8=args.coalesce8, host_halt_poll=args.host_halt_poll)
     for phase in BENCH['PHASES']:
@@ -465,6 +470,9 @@ def summarize(data, side, seed, depth):
         replay = phase == 'randrw' and rate > 0
         burst = data.get('mixed_burst', 1)
         start = data.get('mixed_start_ms', 0)
+        drain = data.get('drain_mixed_bursts', False)
+        if type(drain) is not bool or (drain and not start):
+            raise ValueError('burst draining requires absolute deadlines')
         if phase == 'randrw':
             check_schedule(rate, burst, start)
             if start and sample['fio'].get('fio version') != 'fio-3.36':
@@ -473,11 +481,15 @@ def summarize(data, side, seed, depth):
         trace = f'/tmp/m{rate}-b{burst}{suffix}'
         traces = ':'.join(f'{trace}-{i}' for i in range(3))
         dev = '/dev/nvme0n1' if side == 'pf' else '/dev/nvme1n1'
+        pacing = ('thinktime', 'thinktime_blocks', 'thinktime_blocks_type')
+        expected = (('1us', str(burst), 'issue') if replay and drain else
+                    (None, None, None))
         counts = []
         for job in jobs:
             opts = job.get('job options', {})
             reads, writes = (job[d]['total_ios'] for d in ('read', 'write'))
             if (job['error'] or job['jobname'] != phase or
+                    tuple(opts.get(k) for k in pacing) != expected or
                     int(opts['randseed']) != seed or
                     int(opts['iodepth']) != depth or
                     int(opts.get('rate_iops', 0)) != (0 if replay else rate) or
@@ -581,7 +593,8 @@ def report(out, pairs, depths):
                             data.get('coalesce8', False),
                             data.get('host_halt_poll', 'default'),
                             data.get('mixed_burst', 1),
-                            data.get('mixed_start_ms', 0))
+                            data.get('mixed_start_ms', 0),
+                            data.get('drain_mixed_bursts', False))
                 if policy is not None and settings != policy:
                     raise ValueError('policy or instrumentation changed')
                 policy = settings
@@ -623,7 +636,12 @@ def report(out, pairs, depths):
         result['depths'][depth] = dict(trials=trials, summary=summary)
     (result['gc_pace'], result['io_causes'], result['kvm_stats'],
      result['coalesce8'], result['host_halt_poll'],
-     result['mixed_burst'], result['mixed_start_ms']) = policy
+     result['mixed_burst'], result['mixed_start_ms'],
+     result['drain_mixed_bursts']) = policy
+    if result['mixed_start_ms'] and not result['drain_mixed_bursts']:
+        result['warnings'].append(
+            'absolute waits can delay fio completion collection until '
+            'the queue fills; do not interpret clat as device latency')
     result.update(rates)
     result['max_rate_error_pct'] = max(
         (abs(error) for trial in result['worker_rate_error_pct'].values()
@@ -647,6 +665,8 @@ def main():
     parser.add_argument('--mixed-start-ms', type=int, default=0,
                         help='first absolute fio 3.36 burst deadline in ms, '
                              'zero keeps relative replay')
+    parser.add_argument('--drain-mixed-bursts', action='store_true',
+                        help='wait for completions after each absolute burst')
     parser.add_argument('--write-rate', type=int, default=0,
                         help='randwrite IOPS per worker, zero for uncapped')
     parser.add_argument('--max-rate-error-pct', type=float,
@@ -674,6 +694,8 @@ def main():
         check_schedule(args.mixed_rate, args.mixed_burst, args.mixed_start_ms)
     except ValueError as exc:
         parser.error(str(exc))
+    if args.drain_mixed_bursts and not args.mixed_start_ms:
+        parser.error('--drain-mixed-bursts needs --mixed-start-ms')
     if args.max_rate_error_pct is not None:
         if (not 0 <= args.max_rate_error_pct <= 100 or
                 not any(getattr(args, key) for key in RATE_KEYS.values())):

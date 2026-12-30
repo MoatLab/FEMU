@@ -385,6 +385,28 @@ class TestVfBench(unittest.TestCase):
         with self.assertRaises(ValueError):
             vf['summarize'](data, 'pf', 1, 32)
 
+    def test_drain_policy(self):
+        data = vf_sample(91750)
+        data.update(mixed_rate=8000, mixed_burst=8, mixed_start_ms=500,
+                    drain_mixed_bursts=True)
+        fio = data['randrw']['fio']
+        fio['fio version'] = 'fio-3.36'
+        for job in fio['jobs']:
+            job['job options'].update(
+                read_iolog=':'.join(
+                    f'/tmp/m8000-b8-s500-{i}' for i in range(3)),
+                replay_redirect='/dev/nvme0n1', thinktime='1us',
+                thinktime_blocks='8', thinktime_blocks_type='issue')
+        vf['summarize'](data, 'pf', 1, 32)
+        for key, value in [('thinktime', '0'), ('thinktime_blocks', '32'),
+                           ('thinktime_blocks_type', 'complete')]:
+            with patch.dict(fio['jobs'][1]['job options'], {key: value}):
+                with self.assertRaises(ValueError):
+                    vf['summarize'](data, 'pf', 1, 32)
+        data['drain_mixed_bursts'] = False
+        with self.assertRaises(ValueError):
+            vf['summarize'](data, 'pf', 1, 32)
+
     def test_write_rate(self):
         data = vf_sample()
         data['write_rate'] = 65536

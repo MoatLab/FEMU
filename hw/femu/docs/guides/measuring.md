@@ -1329,6 +1329,20 @@ waits also change how fio handles completions between bursts, which
 can affect observed latency and CPU. Keep the same replay mode and
 start time across sides and trials.
 
+With absolute waits, fio can delay collecting completions until the
+queue fills. At a low offered rate and a high queue depth this delay
+can dominate the reported completion latency. Inspect each job's
+`iodepth_level` in the raw JSON.
+
+To drain every burst, use `--drain-mixed-bursts` with
+`--mixed-start-ms`. After issuing each burst, fio collects all its
+completions and requests a one-microsecond pause. At most one burst
+per worker is outstanding, even if the configured queue depth is
+larger. Late bursts can delay subsequent submissions. Check the rate
+errors again and compare only runs with the same drain policy.
+A difference in fio latency between policies includes changes in
+completion collection and concurrency.
+
 Inspect `target_fraction` per phase and `worker_rate_error_pct` for each
 worker in each trial. Errors are signed percentages of the requested
 IOPS using individual fio job runtimes. The optional tolerance check
