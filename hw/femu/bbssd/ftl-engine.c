@@ -596,6 +596,15 @@ static int eng_do_gc_line(struct ssd *ssd, bool force)
     if (!victim) {
         return -1;
     }
+    /* A single free line can hold any victim. With no reserve, only
+     * unused pages in the active line can accept relocations. */
+    if (victim->vpc && (!ssd->wp.curline ||
+        (!ssd->lm.free_line_cnt &&
+         victim->vpc > spp->pgs_per_line - ssd->wp.curline->vpc -
+                       ssd->wp.curline->ipc))) {
+        pqueue_insert(ssd->lm.victim_line_pq, victim);
+        return -1;
+    }
     ftl_note_victim(ssd, (uint64_t)victim->id);
 
     for (int ch = 0; ch < spp->nchs && victim->vpc > 0; ch++) {
@@ -628,13 +637,13 @@ static int eng_do_gc_line(struct ssd *ssd, bool force)
                         eng_media_op(ssd, &old_ppa, NAND_MEDIA_READ, GC_IO,
                                      pass_ns, &rd_done);
                     }
-                    eng_mark_page_invalid(ssd, &old_ppa);
-                    eng_rmap_set(ssd, pgidx, INVALID_LPN);
-
                     if (!ssd->wp.curline) {
+                        pqueue_insert(ssd->lm.victim_line_pq, victim);
                         return -1;
                     }
                     new_ppa = eng_cur_ppa(&ssd->wp);
+                    eng_mark_page_invalid(ssd, &old_ppa);
+                    eng_rmap_set(ssd, pgidx, INVALID_LPN);
                     eng_map_set(ssd, lpn, new_ppa);
                     eng_rmap_set(ssd, ppa2pgidx(ssd, &new_ppa), lpn);
                     eng_mark_page_valid(ssd, &new_ppa);
@@ -676,8 +685,13 @@ static int eng_do_gc_line(struct ssd *ssd, bool force)
     victim->ipc = 0;
     victim->vpc = 0;
     victim->pos = 0;
-    QTAILQ_INSERT_TAIL(&ssd->lm.free_line_list, victim, entry);
-    ssd->lm.free_line_cnt++;
+    if (!ssd->wp.curline) {
+        /* A relocation may have consumed the final writable page. */
+        ssd_wp_reset(&ssd->wp, victim);
+    } else {
+        QTAILQ_INSERT_TAIL(&ssd->lm.free_line_list, victim, entry);
+        ssd->lm.free_line_cnt++;
+    }
     return 0;
 }
 
@@ -763,9 +777,16 @@ static int eng_do_gc_fdp(struct ssd *ssd, uint16_t rgid, bool force)
     if (!force && !ssd_bg_share_ok(ssd, victim->ipc, victim->npages)) {
         return -1;
     }
+    dst_ruhid = victim->ruh ? victim->ruh->ruhid : (uint16_t)(ssd->nruhs - 1);
+    if (victim->vpc && !rm->free_ru_cnt) {
+        FemuReclaimUnit *dst = ssd->ruhs[dst_ruhid].gc_rus[rgid];
+
+        if (!dst || victim->vpc > dst->npages - dst->vpc - dst->ipc) {
+            return -1;
+        }
+    }
     pqueue_pop(rm->victim_ru_pq);
     ftl_note_victim(ssd, (uint64_t)victim->ruidx);
-    dst_ruhid = victim->ruh ? victim->ruh->ruhid : (uint16_t)(ssd->nruhs - 1);
 
     for (int li = 0; li < victim->n_lines && victim->vpc > 0; li++) {
         int blk_id = victim->lines[li]->id;
@@ -800,13 +821,13 @@ static int eng_do_gc_fdp(struct ssd *ssd, uint16_t rgid, bool force)
                             eng_media_op(ssd, &old_ppa, NAND_MEDIA_READ,
                                          GC_IO, pass_ns, &rd_done);
                         }
-                        eng_mark_page_invalid(ssd, &old_ppa);
-                        eng_rmap_set(ssd, pgidx, INVALID_LPN);
-
                         new_ppa = eng_fdp_cur_ppa(ssd, rgid, dst_ruhid, true);
                         if (!mapped_ppa(&new_ppa)) {
+                            pqueue_insert(rm->victim_ru_pq, victim);
                             return -1;
                         }
+                        eng_mark_page_invalid(ssd, &old_ppa);
+                        eng_rmap_set(ssd, pgidx, INVALID_LPN);
                         eng_map_set(ssd, lpn, new_ppa);
                         eng_rmap_set(ssd, ppa2pgidx(ssd, &new_ppa), lpn);
                         eng_mark_page_valid(ssd, &new_ppa);
@@ -864,7 +885,7 @@ static uint64_t eng_program_one_lpn(struct ssd *ssd, uint64_t lpn,
                                     uint16_t rgid, uint16_t ruhid,
                                     uint64_t stime, bool *ok)
 {
-    struct ppa old_ppa = eng_map_get(ssd, lpn);
+    struct ppa old_ppa;
     struct ppa new_ppa;
     uint64_t map_lat = (uint64_t)ssd->sp.l2p_dram_ns;
     uint64_t prog_lat;
@@ -899,11 +920,6 @@ static uint64_t eng_program_one_lpn(struct ssd *ssd, uint64_t lpn,
         }
     }
 
-    if (mapped_ppa(&old_ppa)) {
-        eng_mark_page_invalid(ssd, &old_ppa);
-        eng_rmap_set(ssd, ppa2pgidx(ssd, &old_ppa), INVALID_LPN);
-    }
-
     if (ssd->fdp_enabled) {
         new_ppa = eng_fdp_cur_ppa(ssd, rgid, ruhid, false);
     } else {
@@ -916,6 +932,14 @@ static uint64_t eng_program_one_lpn(struct ssd *ssd, uint64_t lpn,
     if (!mapped_ppa(&new_ppa)) {
         *ok = false;
         return 0;
+    }
+
+    /* Forced GC may have moved this LPN or reused its old block.
+     * Retire only the current mapping, after securing a destination. */
+    old_ppa = eng_map_get(ssd, lpn);
+    if (mapped_ppa(&old_ppa)) {
+        eng_mark_page_invalid(ssd, &old_ppa);
+        eng_rmap_set(ssd, ppa2pgidx(ssd, &old_ppa), INVALID_LPN);
     }
 
     eng_map_set(ssd, lpn, new_ppa);
