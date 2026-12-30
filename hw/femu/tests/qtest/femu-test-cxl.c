@@ -180,6 +180,21 @@ void femu_cxl_decode(QTestState *qts)
     femu_cxl_decode_at(qts, 52, FEMU_CXL_REGS - 0x1000, FEMU_CXL_WINDOW);
 }
 
+/* First host bridge component registers in the q35 CXL aperture. */
+#define FEMU_CXL_HOST_REGS 0x100001000ULL
+
+static void cxl_host_decode(QTestState *qts, uint32_t ctrl)
+{
+    uint64_t host = FEMU_CXL_HOST_REGS;
+
+    qtest_writel(qts, host + A_CXL_HDM_DECODER0_BASE_LO,
+                 FEMU_CXL_WINDOW & 0xffffffff);
+    qtest_writel(qts, host + A_CXL_HDM_DECODER0_BASE_HI, FEMU_CXL_WINDOW >> 32);
+    qtest_writel(qts, host + A_CXL_HDM_DECODER0_SIZE_LO, 0x10000000);
+    qtest_writel(qts, host + A_CXL_HDM_DECODER0_TARGET_LIST_LO, 0);
+    qtest_writel(qts, host + A_CXL_HDM_DECODER0_CTRL, ctrl);
+}
+
 /* The PCI Express capability of the root port on bus 52. */
 static uint8_t femu_cxl_rp_exp_cap(QTestState *qts)
 {
@@ -302,6 +317,7 @@ static void cxl_migrate_pair(const char *data, bool stage_src, bool stage_dst)
     g_assert_true(qdict_get_bool(status, "running"));
     qobject_unref(status);
     femu_cxl_decode(src);
+    cxl_host_decode(src, 0x200);
     femu_cxl_config(src, 53, 0x18, 0x90010000);
     femu_cxl_config(src, 53, 0x1c, 0);
     qtest_qmp_assert_success(src, "{'execute':'cxl-inject-general-media-event',"
@@ -351,6 +367,17 @@ static void cxl_migrate_pair(const char *data, bool stage_src, bool stage_dst)
     status = qtest_qmp_assert_success_ref(dst, "{'execute':'query-status'}");
     g_assert_true(qdict_get_bool(status, "running"));
     qobject_unref(status);
+    /* Single-port routing can work even if the bridge lost its decoder. */
+    g_assert_cmphex(qtest_readl(dst, FEMU_CXL_HOST_REGS +
+                                A_CXL_HDM_DECODER0_BASE_LO), ==,
+                    FEMU_CXL_WINDOW & 0xffffffff);
+    g_assert_cmphex(qtest_readl(dst, FEMU_CXL_HOST_REGS +
+                                A_CXL_HDM_DECODER0_BASE_HI), ==,
+                    FEMU_CXL_WINDOW >> 32);
+    g_assert_cmphex(qtest_readl(dst, FEMU_CXL_HOST_REGS +
+                                A_CXL_HDM_DECODER0_SIZE_LO), ==, 0x10000000);
+    g_assert_cmphex(qtest_readl(dst, FEMU_CXL_HOST_REGS +
+                                A_CXL_HDM_DECODER0_CTRL) & 0x400, ==, 0x400);
     g_assert_cmphex(qtest_readq(dst, payload), ==, 0xabcdef);
     if (!flat) {
         qtest_writeq(dst, payload, 1ULL << 32);
@@ -767,7 +794,7 @@ void femu_test_cxl_forward(void *obj, void *data,
         "-device cxl-rp,id=rp1,bus=cxl.0,chassis=0,slot=1,port=1,addr=1 "
         "-object memory-backend-ram,id=plain,size=256M "
         "-device cxl-type3,id=plain-dev,bus=rp1,volatile-memdev=plain");
-    uint64_t host = 0x100001000ULL;
+    uint64_t host = FEMU_CXL_HOST_REGS;
     uint64_t plain = 0x90201000ULL;
     uint64_t hits;
     uint64_t misses;
@@ -790,12 +817,7 @@ void femu_test_cxl_forward(void *obj, void *data,
                  FEMU_CXL_WINDOW >> 32);
     qtest_writel(qts, plain + A_CXL_HDM_DECODER0_SIZE_LO, 0x10000000);
     qtest_writel(qts, plain + A_CXL_HDM_DECODER0_CTRL, 0x200);
-    qtest_writel(qts, host + A_CXL_HDM_DECODER0_BASE_LO,
-                 FEMU_CXL_WINDOW & 0xffffffff);
-    qtest_writel(qts, host + A_CXL_HDM_DECODER0_BASE_HI, FEMU_CXL_WINDOW >> 32);
-    qtest_writel(qts, host + A_CXL_HDM_DECODER0_SIZE_LO, 0x10000000);
-    qtest_writel(qts, host + A_CXL_HDM_DECODER0_TARGET_LIST_LO, 0);
-    qtest_writel(qts, host + A_CXL_HDM_DECODER0_CTRL, 0x200);
+    cxl_host_decode(qts, 0x200);
     qtest_writeq(qts, FEMU_CXL_WINDOW, 0xfeed);
     g_assert_cmphex(qtest_readq(qts, FEMU_CXL_WINDOW), ==, 0xfeed);
     hits = femu_cxl_stat(qts, "cache-hits");
@@ -826,16 +848,10 @@ void femu_test_cxl_target_bound(void *obj, void *data,
     QTestState *qts = qtest_init(FEMU_CXL_MACHINE
         "-device femu-cxl-ssd,id=ssd,bus=rp0,volatile-memdev=mem "
         "-device cxl-rp,id=rp1,bus=cxl.0,chassis=0,slot=1,port=1,addr=1");
-    uint64_t host = 0x100001000ULL;
 
     femu_cxl_decode(qts);
-    qtest_writel(qts, host + A_CXL_HDM_DECODER0_BASE_LO,
-                 FEMU_CXL_WINDOW & 0xffffffff);
-    qtest_writel(qts, host + A_CXL_HDM_DECODER0_BASE_HI, FEMU_CXL_WINDOW >> 32);
-    qtest_writel(qts, host + A_CXL_HDM_DECODER0_SIZE_LO, 0x10000000);
-    qtest_writel(qts, host + A_CXL_HDM_DECODER0_TARGET_LIST_LO, 0);
     /* Commit with sixteen ways at 256-byte granularity. */
-    qtest_writel(qts, host + A_CXL_HDM_DECODER0_CTRL, 0x240);
+    cxl_host_decode(qts, 0x240);
     qtest_writeq(qts, FEMU_CXL_WINDOW, 0xfeed);
     g_assert_cmphex(qtest_readq(qts, FEMU_CXL_WINDOW), ==, 0xfeed);
     g_assert_cmphex(qtest_readq(qts, FEMU_CXL_WINDOW + 8 * 256), ==, 0);
