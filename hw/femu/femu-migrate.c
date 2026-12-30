@@ -343,13 +343,15 @@ struct ssd *femu_mig_ftl_at(FemuCtrl *n, uint32_t i)
     return ns->nr_ssd_shards > 1 ? ns->ssd_shards[i] : ns[i].ssd;
 }
 
-/* Sparse decoding still needs storage proportional to its record count. */
-static uint64_t mig_section_limit(FemuCtrl *n, struct ssd *ssd)
+/* Keep v2 sparse sections compatible with existing staged receivers.
+ * Only the opt-in, file-backed batch stream has larger sparse sections. */
+static uint64_t mig_section_limit(FemuCtrl *n, struct ssd *ssd, bool batches)
 {
-    if (!n->mig_file_staging || n->sparse_maps) {
+    if (!n->mig_file_staging || (n->sparse_maps && !batches)) {
         return FEMU_STREAM_MAX_BYTES;
     }
-    return ssd_persist_max_len(ssd);
+    return n->sparse_maps ? ssd_persist_sparse_max_len(ssd) :
+                            ssd_persist_max_len(ssd);
 }
 
 static uint64_t mig_total_limit(FemuCtrl *n, bool batches)
@@ -368,7 +370,7 @@ static uint64_t mig_total_limit(FemuCtrl *n, bool batches)
         if (!ssd) {
             return 0;
         }
-        uint64_t bytes = mig_section_limit(n, ssd);
+        uint64_t bytes = mig_section_limit(n, ssd, batches);
 
         if (framed) {
             bytes += sizeof(FemuStreamChunkHdr);
@@ -489,7 +491,7 @@ static bool mig_save_ftls(QEMUFile *f, void *opaque, size_t size,
             len += sizeof(FemuStreamChunkHdr);
         }
         if (len > limit || plans[i].bytes > limit - len ||
-            plans[i].bytes > mig_section_limit(n, ssd)) {
+            plans[i].bytes > mig_section_limit(n, ssd, n->mig_stream_v3)) {
             error_setg(errp, "femu: FTL exceeds VMState size limit");
             return false;
         }
@@ -546,7 +548,7 @@ static bool mig_receive_v3(QEMUFile *f, FemuCtrl *n, int fd, uint8_t *buf,
         uint64_t bytes = qemu_get_be64(f);
 
         if (!ssd || !bytes || bytes > total - offsets[i] ||
-            bytes > mig_section_limit(n, ssd) || qemu_file_get_error(f)) {
+            bytes > mig_section_limit(n, ssd, true) || qemu_file_get_error(f)) {
             error_setg(errp, "femu: invalid FTL section %u length", i);
             return false;
         }
@@ -705,7 +707,8 @@ bool femu_mig_load_sections(FemuCtrl *n, const SsdPersistKey *key,
                    type != FEMU_CHUNK_FTL_SHARD || instance != i) {
             return false;
         }
-        if (!ssd || len > mig_section_limit(n, ssd) ||
+        if (!ssd ||
+            len > mig_section_limit(n, ssd, !reader && n->mig_ftl_offsets) ||
             !ssd_persist_matches(data, len, n->sparse_maps) ||
             !ssd_persist_load(ssd, data, len, key, commit, &err)) {
             error_free(err);

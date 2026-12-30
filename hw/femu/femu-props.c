@@ -705,7 +705,8 @@ static const FemuPropDesc femu_ctrl_descs[] = {
       "migration blocker" },
     { "mig_stream_v3",
       "Use 64-bit FTL lengths with ordered, checksummed batches. Set on "
-      "both peers. Requires mig_file_staging=on" },
+      "both peers for sparse sections above 64 MiB or aggregate FTL "
+      "payloads of 4 GiB or larger. Requires mig_file_staging=on" },
     { "mig_file_staging",
       "Stage incoming FTL metadata in a temporary file on Linux. Enable "
       "on both peers for VMState payloads larger than 64 MiB. Requires "

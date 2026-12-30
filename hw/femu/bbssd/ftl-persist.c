@@ -1679,7 +1679,7 @@ static void ftlp_save_sparse(struct ssd *ssd, uint64_t digest, FtlpWriter *g,
     if (!is_coarse && ssd->map_live) {
         uint64_t leaf = 0;
 
-        while (leaf < ssd->map_leaves) {
+        while (!g->failed && leaf < ssd->map_leaves) {
             uint64_t start;
 
             if (ssd->map_live[leaf] != SSD_LEAF_IMPLICIT_SEQ) {
@@ -1702,7 +1702,8 @@ static void ftlp_save_sparse(struct ssd *ssd, uint64_t digest, FtlpWriter *g,
     ftlp_put64(g, counts->records);
     if (!is_coarse) {
         if (ssd->map_live) {
-            for (uint64_t leaf = 0; leaf < ssd->map_leaves; leaf++) {
+            for (uint64_t leaf = 0; !g->failed && leaf < ssd->map_leaves;
+                 leaf++) {
                 uint16_t st = ssd->map_live[leaf];
                 uint64_t first;
                 uint64_t end;
@@ -1723,7 +1724,8 @@ static void ftlp_save_sparse(struct ssd *ssd, uint64_t digest, FtlpWriter *g,
                 }
             }
         } else {
-            for (uint64_t lpn = 0; lpn < (uint64_t)spp->tt_pgs; lpn++) {
+            for (uint64_t lpn = 0; !g->failed && lpn < (uint64_t)spp->tt_pgs;
+                 lpn++) {
                 struct ppa ppa = get_maptbl_ent(ssd, lpn);
 
                 if (mapped_ppa(&ppa)) {
@@ -1737,7 +1739,7 @@ static void ftlp_save_sparse(struct ssd *ssd, uint64_t digest, FtlpWriter *g,
         uint64_t tt_ius = ssd_coarse_tt_ius(ssd);
         uint32_t iu_sh = (uint32_t)ctz32((uint32_t)spp->iu_pages);
 
-        for (uint64_t liu = 0; liu < tt_ius; liu++) {
+        for (uint64_t liu = 0; !g->failed && liu < tt_ius; liu++) {
             uint64_t next_lpn = 0;
             struct ppa base;
             uint64_t valid;
@@ -1765,7 +1767,7 @@ static void ftlp_save_sparse(struct ssd *ssd, uint64_t digest, FtlpWriter *g,
 
     nblks_off = g->bytes;
     ftlp_put64(g, counts->blocks);
-    for (uint64_t b = 0; b < (uint64_t)spp->tt_blks; b++) {
+    for (uint64_t b = 0; !g->failed && b < (uint64_t)spp->tt_blks; b++) {
         struct nand_block *blk = ftlp_blk(ssd, b);
         uint8_t has_bits;
 
@@ -1803,12 +1805,15 @@ static void ftlp_save_sparse(struct ssd *ssd, uint64_t digest, FtlpWriter *g,
         }
         nblks++;
     }
+    if (g->failed) {
+        return;
+    }
     counts->blocks = nblks;
 
-    for (uint64_t i = 0; i < (uint64_t)spp->tt_pls; i++) {
+    for (uint64_t i = 0; !g->failed && i < (uint64_t)spp->tt_pls; i++) {
         ftlp_put32(g, ftlp_pl(ssd, i)->spares_used);
     }
-    for (int i = 0; i < lm->tt_lines; i++) {
+    for (int i = 0; !g->failed && i < lm->tt_lines; i++) {
         line = &lm->lines[i];
         ftlp_put32(g, line->ipc);
         ftlp_put32(g, line->vpc);
@@ -1824,15 +1829,21 @@ static void ftlp_save_sparse(struct ssd *ssd, uint64_t digest, FtlpWriter *g,
     }
     ftlp_put64(g, lm->free_line_cnt);
     QTAILQ_FOREACH(line, &lm->free_line_list, entry) {
+        if (g->failed) {
+            return;
+        }
         ftlp_put32(g, line->id);
     }
     ftlp_put64(g, lm->full_line_cnt);
     QTAILQ_FOREACH(line, &lm->full_line_list, entry) {
+        if (g->failed) {
+            return;
+        }
         ftlp_put32(g, line->id);
     }
     n = pqueue_size(lm->victim_line_pq);
     ftlp_put64(g, n);
-    for (uint64_t i = 1; i <= n; i++) {
+    for (uint64_t i = 1; !g->failed && i <= n; i++) {
         ftlp_put32(g, ((struct line *)lm->victim_line_pq->d[i])->id);
     }
     ftlp_put32(g, ssd->wp.curline ? (uint32_t)ssd->wp.curline->id :

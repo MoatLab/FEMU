@@ -100,13 +100,13 @@ Additional limits:
 Set `mig_file_staging=on` with `migratable=on` on both peers to allow
 larger dense FTL images. The VMState v2 length field permits at most
 4 GiB minus one byte for the complete encoded image. The dense section
-limit also depends on the configured NAND geometry. Each sparse section
-still has a 64 MiB limit because decoding allocates records for populated
-pages. Older peers only support the original aggregate limit.
+limit also depends on the configured NAND geometry. For compatibility,
+v2 retains a 64 MiB limit per sparse section. Peers without file staging
+only support the original aggregate limit.
 
 ### Opt-in 64-bit FTL stream
 
-For dense metadata beyond the v2 limit, set `mig_stream_v3=on` and
+For dense or sparse metadata beyond the v2 limits, set `mig_stream_v3=on` and
 `mig_file_staging=on` on both Linux peers. The destination accepts both
 versions. A v2-only destination rejects v3. Configure the receiver first
 and keep v2 output when migrating to an older peer. Version selection is
@@ -121,7 +121,19 @@ its zero-based section index (u32), contiguous byte offset in the section
 The section checksum and encoding are unchanged. A four-byte FEND marker
 and a zero legacy data length terminate the stream. The destination checks
 the exact count, geometry limits, order, checksums and terminator before
-installing any FTL. Sparse sections retain the existing 64 MiB limit.
+installing any FTL. The configured NAND geometry bounds each v3 section.
+For sparse sections above 64 MiB both endpoints must include large sparse
+section support. Earlier v3 readers reject those sections. The default
+in-memory path and NVMe admin state transfers retain their original limits.
+
+Sparse restore reads mapping records, implicit runs and variable-length
+block records directly from the immutable staged file. It indexes at most
+1,048,576 block positions and uses up to 8 MiB of explicit workspace for
+physical-key uniqueness. Compact ranges use a bitmap. Scattered ranges use
+a sorted vector. Larger ranges require repeated scans of the mapping table,
+which can increase pause time. These limits exclude the sorting library,
+page cache, line and plane arrays, and final device state. They do not
+bound the total resident memory of either peer.
 
 ### Temporary storage
 
