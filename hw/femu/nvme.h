@@ -911,8 +911,12 @@ static inline void femu_note_cqe_time(FemuCtrl *n, NvmeRequest *req)
 static inline void nvme_track_dirty(FemuCtrl *n, NvmeNamespace *ns,
                                     uint64_t slba, uint32_t nlb)
 {
-    if (unlikely(qatomic_read(&n->nvme_mig.udmq_active)) && nlb) {
-        femu_nvme_mig_record_write(n, ns->id, slba, nlb);
+    /* A VF borrows PF namespace IDs and media. Only the PF owns the
+     * guest migration interface, including the queue's PCI DMA context. */
+    FemuCtrl *owner = n->sriov_pf ? n->sriov_pf : n;
+
+    if (unlikely(qatomic_read(&owner->nvme_mig.udmq_active)) && nlb) {
+        femu_nvme_mig_record_write(owner, ns->id, slba, nlb);
     }
 }
 

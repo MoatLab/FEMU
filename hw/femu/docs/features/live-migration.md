@@ -36,9 +36,13 @@ set. A peer enabled during Suspend starts processing I/O on Resume.
 Resetting the suspending controller releases its peers after discarding
 its own queues. Resetting a peer removes that peer from the resume set.
 
-The guest protocol still tracks writes per controller. Applications must
-coordinate tracking on all writers or quiesce them before copying data.
-These pause rules do not enable QEMU VMState migration of SR-IOV devices.
+For SR-IOV, configure tracking on the PF. Its dirty queue includes ranges
+written by VFs using their original namespace IDs. The PF owns the queue
+memory mapping and the sequence, so a VF reset cannot clear the PF queue.
+Records do not identify the submitting function. For separate controllers
+in a namespace management subsystem, coordinate tracking on all writers
+or quiesce them before copying data. QEMU VMState migration of SR-IOV
+devices remains unsupported.
 
 ### Using dirty ranges
 
