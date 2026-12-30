@@ -264,9 +264,11 @@ class MiniQtestNvme:
                 f"writel {BAR + 0x1008} {self.it}",
             ]
         )
-        return self._poll_cq(self.icq, BAR + 0x100C, False)
+        cid = struct.unpack_from("<H", sqe, 2)[0]
+        return self._poll_cq(self.icq, BAR + 0x100C, False, cid)
 
-    def _poll_cq(self, cq_base: int, cq_db: int, is_admin: bool) -> int:
+    def _poll_cq(self, cq_base: int, cq_db: int, is_admin: bool,
+                 expected_cid: Optional[int] = None) -> int:
         head = self.ah if is_admin else self.ih
         phase = self.ap if is_admin else self.ip
         deadline = time.monotonic() + 30.0
@@ -274,6 +276,13 @@ class MiniQtestNvme:
             cqe = self.qt_read(cq_base + head * 16, 16)
             status_p = struct.unpack_from("<H", cqe, 14)[0]
             if (status_p & 1) == phase:
+                if expected_cid is not None:
+                    sqid, cid = struct.unpack_from("<HH", cqe, 10)
+                    if (sqid, cid) != (1, expected_cid):
+                        raise RuntimeError(
+                            f"expected SQ1 CID {expected_cid}, "
+                            f"got SQ{sqid} CID {cid}"
+                        )
                 head = (head + 1) % 16
                 if head == 0:
                     phase ^= 1
@@ -1764,15 +1773,43 @@ def check_retry(tmp, launch, source, destination, batches):
     source.write_payload_32k(0, migration_payload(0, retry=True))
 
 
+def update_during_precopy(driver, extents, stride, count, deadline):
+    """Mutate populated extents on the original queue during RAM transfer."""
+    execute = driver.qmp_client.execute
+    while True:
+        info = execute("query-migrate")
+        status = info.get("status")
+        sent = info.get("ram", {}).get("normal-bytes", 0)
+        if status == "active" and sent >= extents * 8 * PAGE // 2:
+            break
+        if status not in ("setup", "active") or time.monotonic() >= deadline:
+            raise RuntimeError(f"missed active pre-copy window: {info}")
+        time.sleep(0.01)
+    for i in range(count):
+        slba = i * stride
+        if i % 2:
+            driver.dealloc_32k(slba)
+        else:
+            driver.write_payload_32k(slba, migration_payload(slba, retry=True))
+    info = execute("query-migrate")
+    if info["status"] != "active" or not execute("query-status")["running"]:
+        raise RuntimeError(f"source stopped during live updates: {info}")
+    return sent
+
+
 def run_migration(qemu: Path, gib: int, sparse: bool, stage: bool,
                   batches: bool = False, extents: int = 8,
-                  raw_gib: int = 0, recovery: bool = False) -> dict:
+                  raw_gib: int = 0, recovery: bool = False,
+                  live_updates: int = 0) -> dict:
     """Vary populated data, raw NAND and exported capacity independently."""
     blocks = raw_gib * 64 if raw_gib else gib * 80
     if blocks > 65536 or blocks < gib * 64:
         raise ValueError("raw geometry must cover the device and fit the PPA")
     if not 1 <= extents <= gib * 32768:
         raise ValueError("32 KiB extents must fit the device")
+    if live_updates and (recovery or extents < 1024 or
+                         not 2 <= live_updates <= extents):
+        raise ValueError("invalid live migration workload")
     stride = min(1024, gib * 32768 // extents * 8)
     pages = extents * 8
     device = (
@@ -1816,20 +1853,38 @@ def run_migration(qemu: Path, gib: int, sparse: bool, stage: bool,
         src, a = launch("src")
         dst, b = launch("dst")
         a.enable_and_create_ioq()
+        fill_start = time.monotonic()
         for i in range(extents):
             a.write_payload_32k(i * stride, migration_payload(i * stride))
         if recovery:
             check_retry(tmp, launch, a, b, batches)
-        # Preserve the submission and completion positions across queue wraps.
-        b.ip, b.it, b.ih, b.cid = a.ip, a.it, a.ih, a.cid
+        if live_updates:
+            # Leave time to write before stop-and-copy, even on loopback.
+            estimate = (time.monotonic() - fill_start) * live_updates / extents
+            window = max(2, 2 * estimate)
+            params = a.qmp_client.execute("query-migrate-parameters")
+            a.qmp_client.execute("migrate-set-parameters", {
+                "max-bandwidth": int(extents * PAGE * 4 / window),
+                "downtime-limit": 1,
+            })
         uri = {"uri": "unix:" + str(tmp / "mig")}
         b.qmp_client.execute("migrate-incoming", uri)
         before = [read_proc_rss_kib(p.pid) for p in (src, dst)]
         start = time.monotonic()
         a.qmp_client.execute("migrate", uri)
+        deadline = start + (240 if batches else 120)
+        if live_updates:
+            deadline += 2 * window
+            sent = update_during_precopy(a, extents, stride, live_updates,
+                                         deadline)
+            a.qmp_client.execute("migrate-set-parameters", {
+                "max-bandwidth": params["max-bandwidth"],
+                "downtime-limit": params["downtime-limit"],
+            })
+        # Include all source submissions and phase changes before resuming.
+        b.ip, b.it, b.ih, b.cid = a.ip, a.it, a.ih, a.cid
         for driver in (a, b):
-            wait_migration(driver, "completed",
-                           start + (240 if batches else 120))
+            wait_migration(driver, "completed", deadline)
 
         elapsed = time.monotonic() - start
         after = [read_proc_rss_kib(p.pid) for p in (src, dst)]
@@ -1842,11 +1897,18 @@ def run_migration(qemu: Path, gib: int, sparse: bool, stage: bool,
             raise RuntimeError(f"unexpected migration statistics: {stats}")
         b.qmp_client.execute("cont")
         for i in range(extents):
-            expected = migration_payload(i * stride, retry=recovery and i == 0)
+            if i < live_updates and i % 2:
+                expected = bytes(8 * PAGE)
+            else:
+                expected = migration_payload(
+                    i * stride, retry=i < live_updates or (recovery and i == 0)
+                )
             if b.read_32k(i * stride) != expected:
                 raise RuntimeError(f"migrated extent {i} differs")
-        if b.ftl_check() != (pages, 0, 0):
-            raise RuntimeError("migrated FTL failed consistency check")
+        mapped = pages - (live_updates // 2) * 8
+        state = b.ftl_check()
+        if state != (mapped, 0, 0):
+            raise RuntimeError(f"expected {mapped} mapped pages, got {state}")
 
         row = {
             "capacity_gib": gib, "sparse": sparse,
@@ -1855,6 +1917,10 @@ def run_migration(qemu: Path, gib: int, sparse: bool, stage: bool,
             "ftl_bytes": int(stats[4]), "elapsed_s": round(elapsed, 3),
             "verified_pages": pages, "backing_bytes": int(stats[5]),
         }
+        if live_updates:
+            row.update(overwritten_extents=(live_updates + 1) // 2,
+                       trimmed_extents=live_updates // 2, mapped_pages=mapped,
+                       normal_bytes_before_updates=sent)
         for name, old, new in zip(("source", "destination"), before, after):
             row[name] = {
                 "before_kib": old, "after_kib": new,
@@ -2136,6 +2202,8 @@ def main() -> int:
                     help="override migration raw NAND GiB (default 125%%)")
     ap.add_argument("--migration-extents", type=int, default=8,
                     help="number of 32 KiB extents written before migration")
+    ap.add_argument("--live-updates", type=int, default=0,
+                    help="alternate overwrites and trims during pre-copy")
     ap.add_argument("--stage-ftl", action="store_true",
                     help="use file-backed FTL staging with --migrate-gib")
     backend = ap.add_mutually_exclusive_group()
@@ -2160,6 +2228,14 @@ def main() -> int:
     )
     ap.add_argument("--out", type=Path, help="optional JSON output file")
     args = ap.parse_args()
+
+    if args.live_updates and (
+            args.migrate_gib is None or args.self_test or args.check_recovery or
+            args.check_enospc or args.check_stream_v3 or
+            args.migration_extents < 1024 or
+            not 2 <= args.live_updates <= args.migration_extents):
+        ap.error("--live-updates requires --migrate-gib, at least 1024 "
+                 "extents and 2..extents updates")
 
     if args.self_test:
         return run_self_test()
@@ -2205,6 +2281,9 @@ def main() -> int:
                               recovery=True)
                 print(f"recovery passed: v{3 if batches else 2}"
                       f" sparse={sparse}")
+        run_migration(args.qemu.resolve(), 1, sparse=True, stage=True,
+                      batches=True, extents=1024, live_updates=65)
+        print("recovery passed: live v3 overwrite and trim")
         return 0
 
     if args.check_stream_v3:
@@ -2223,7 +2302,7 @@ def main() -> int:
             ap.error("select positive GiB capacities")
         runs = [run_migration(args.qemu, gib, sparse, args.stage_ftl,
                               args.stream_v3, args.migration_extents,
-                              args.raw_gib)
+                              args.raw_gib, live_updates=args.live_updates)
                 for gib in sizes for sparse in (False, True)]
     else:
         sizes = [int(x) for x in args.sizes_tb.split(",") if x.strip()]

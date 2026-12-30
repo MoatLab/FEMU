@@ -465,3 +465,23 @@ checks every page and the final mapping counts. Use `--raw-gib` to vary
 physical geometry independently of the exported size. A large raw capacity
 can require several GiB of memory on each endpoint even for a small
 exported device.
+
+To exercise writes and trims during active pre-copy, run
+
+```sh
+python3 hw/femu/scripts/femu-scale-bench.py --qemu "$QEMU" \
+    --migrate-gib 1 --stream-v3 --migration-extents 31744 --live-updates 513
+```
+
+This fills 992 MiB of a 1 GiB namespace. The source temporarily limits
+migration bandwidth based on fill time and requests 1 ms downtime. Once
+QEMU reports at least 496 MiB of normal RAM transfers (including guest
+RAM), the driver overwrites 257 extents and trims 256 on the same queue.
+It fails the trial if pre-copy ends during those operations. It restores
+the migration parameters and checks all populated extents, including
+zeroes for trimmed data, and the surviving mapping count on the receiver.
+Use this mode for correctness checks only, since throttling affects timing.
+
+Live updates require at least 1024 populated extents and an update count
+from two through the number of extents. The recovery suite runs a smaller
+sparse v3 case with 65 updates.
