@@ -72,9 +72,9 @@ def add_init(source, tmp):
     return image
 
 
-def command(qemu, kernel, image, sock, mode):
+def command(qemu, kernel, image, sock, mode, poll):
     dev = ('femu,id=pf0,bus=rp1,devsz_mb=1024,queues=4,'
-           'multipoller_enabled=1,poller_ratio=1,poll_mode=adaptive,'
+           f'multipoller_enabled=1,poller_ratio=1,poll_mode={poll},'
            'femu_mode=1,secsz=512,secs_per_pg=8,pgs_per_blk=64,'
            'pls_per_lun=1,luns_per_ch=8,nchs=16,blks_per_pl=48')
     extra = []
@@ -100,8 +100,38 @@ def cpu_seconds(pid):
             name, fields = path.read_text().rsplit(')', 1)
         except FileNotFoundError:
             continue
-        result[name] = sum(map(int, fields.split()[11:13])) / ticks
+        result[name + ')'] = sum(map(int, fields.split()[11:13])) / ticks
     return result
+
+
+def scheduler_snapshot(pid):
+    result = {}
+    for path in Path(f'/proc/{pid}/task').glob('*/schedstat'):
+        try:
+            name = path.with_name('comm').read_text().strip()
+            values = path.read_text().split()
+        except FileNotFoundError:
+            continue
+        result[f'{path.parent.name} ({name})'] = tuple(map(int, values[:3]))
+    return result
+
+
+def scheduler_delta(start, end, threads):
+    delta = {}
+    for key in start.keys() & end.keys():
+        runtime, wait, slices = (b - a for a, b in zip(start[key], end[key]))
+        if min(runtime, wait, slices) < 0:
+            raise ValueError(f'scheduler counter reset for {key}')
+        delta[key] = dict(cpu_s=runtime / 1e9, wait_s=wait / 1e9,
+                          slices=slices)
+    for thread in threads:
+        if thread['role'] != 'helper':
+            key = f"{thread['tid']} ({thread['name']})"
+            if key not in delta:
+                raise ValueError(f'missing scheduler data for {key}')
+    if not any(row['cpu_s'] for row in delta.values()):
+        raise ValueError('Linux task scheduler accounting unavailable')
+    return delta
 
 
 def qmp(stream, name, **args):
@@ -140,23 +170,29 @@ def collect(proc, log, stream):
     if not placement['applied'] or placement['mode'] != 'physical':
         raise ValueError('need separate physical cores for the guest and FEMU')
     result = {'args': proc.args, 'placement': placement}
+    snapshot = scheduler_snapshot if has_schedstat() else cpu_seconds
     for phase in PHASES:
         if phase != 'fill':
             until(proc, log, 'READY-' + phase)
-        start = cpu_seconds(proc.pid)
+        start = snapshot(proc.pid)
         begin = time.monotonic()
         resume(proc)
         until(proc, log, 'DONE-' + phase)
         duration = time.monotonic() - begin
-        end = cpu_seconds(proc.pid)
-        cpu = {k: end[k] - start[k] for k in start.keys() & end.keys()}
+        end = snapshot(proc.pid)
+        if snapshot is scheduler_snapshot:
+            sched = scheduler_delta(start, end, placement['threads'])
+            cpu = {k: v['cpu_s'] for k, v in sched.items()}
+        else:
+            sched = None
+            cpu = {k: end[k] - start[k] for k in start.keys() & end.keys()}
         stats = qmp(stream, 'query-femu')
         pressure = qmp(stream, 'query-stats', target='femu')
         resume(proc)
         until(proc, log, 'BEGIN')
-        result[phase] = dict(cpu=cpu, seconds=duration, stats=stats,
-                             pressure=pressure, fio=json.loads(
-                                 until(proc, log, 'END')))
+        fio = json.loads(until(proc, log, 'END'))
+        result[phase] = dict(cpu=cpu, scheduler=sched, seconds=duration,
+                             stats=stats, pressure=pressure, fio=fio)
     until(proc, log, 'GUEST-EXIT 0')
     if proc.wait(timeout=10):
         raise RuntimeError(f'{log.name}: QEMU failed')
@@ -221,6 +257,10 @@ def summarize(data, mode):
             duration = max(j['job_runtime'] for j in jobs) / 1000
             row = {'counts': counts, 'iops': total / duration,
                    'cpu_us_per_io': sum(sample['cpu'].values()) * 1e6 / total}
+            if sample.get('scheduler'):
+                delays = [v['wait_s'] for v in sample['scheduler'].values()]
+                row['max_thread_wait_ms'] = max(delays) * 1000
+                row['wait_us_per_io'] = sum(delays) * 1e6 / total
             for direction in ('read', 'write'):
                 tails = [job[direction]['clat_ns']['percentile']['99.000000']
                          for job in jobs if job[direction]['total_ios']]
@@ -253,6 +293,32 @@ def compare(pairs):
     return report
 
 
+def has_schedstat():
+    try:
+        return int(Path('/proc/self/schedstat').read_text().split()[2]) > 0
+    except FileNotFoundError:
+        return False
+
+
+def scheduling_report(data, limit):
+    """Keep every phase, including runs that exceed the requested limit."""
+    pinned = {f"{t['tid']} ({t['name']})"
+              for t in data['placement']['threads'] if t['role'] != 'helper'}
+    report = {}
+    for phase in PHASES[1:]:
+        sample = data[phase]
+        if sample['scheduler'] is None:
+            if limit is not None:
+                raise ValueError('scheduler data required for the wait limit')
+            return {}
+        waits = {k: sample['scheduler'][k]['wait_s'] for k in pinned}
+        key = max(sorted(waits), key=waits.get)
+        percent = waits[key] * 100 / sample['seconds']
+        report[phase] = dict(thread=key, wait_pct=percent,
+                             exceeded=limit is not None and percent > limit)
+    return report
+
+
 def timeout(signum, frame):
     raise TimeoutError('guest timed out')
 
@@ -270,7 +336,17 @@ def main():
     for name in ('base', 'next', 'kernel', 'initrd', 'out'):
         parser.add_argument('--' + name, required=True, type=Path)
     parser.add_argument('--pairs', type=int, default=4)
+    for label in ('base', 'next'):
+        parser.add_argument('--' + label + '-poll', default='adaptive',
+                            choices=('adaptive', 'busy'))
+    parser.add_argument('--max-wait-pct', type=float,
+                        help='fail after saving all runs if a pinned thread '
+                             'waited longer than this percentage of a phase')
     args = parser.parse_args()
+    if args.max_wait_pct is not None and not 0 <= args.max_wait_pct <= 100:
+        parser.error('--max-wait-pct must be between 0 and 100')
+    if args.max_wait_pct is not None and not has_schedstat():
+        parser.error('--max-wait-pct requires Linux task scheduler accounting')
     if args.pairs < 1:
         parser.error('--pairs must be positive')
     inputs = [args.base, args.next, args.kernel, args.initrd]
@@ -281,6 +357,9 @@ def main():
     results = {'bbssd': [], 'fdp': []}
     placement = None
     warnings = []
+    scheduling = {}
+    if not has_schedstat():
+        warnings.append('task scheduler accounting unavailable')
     with tempfile.TemporaryDirectory() as directory:
         tmp = Path(directory)
         image = add_init(args.initrd, tmp)
@@ -293,7 +372,8 @@ def main():
                     print(prefix, flush=True)
                     sock = tmp / prefix
                     cmd = command(getattr(args, label).resolve(), args.kernel,
-                                  image, sock, mode)
+                                  image, sock, mode,
+                                  getattr(args, label + '_poll'))
                     with (args.out / (prefix + '.log')).open('wb') as log:
                         data = run(cmd, sock, log)
                     if b'cannot pin the' in Path(log.name).read_bytes():
@@ -307,12 +387,20 @@ def main():
                         raise ValueError('CPU placement changed')
                     placement = layout
                     pair[label] = summarize(data, mode)
+                    scheduling[prefix] = scheduling_report(
+                        data, args.max_wait_pct)
                 pairs.append((pair['base'], pair['next']))
     if hashes != {str(p.resolve()): digest(p) for p in inputs}:
         raise ValueError('benchmark inputs changed during the run')
     report = {mode: compare(pairs) for mode, pairs in results.items()}
     report['warnings'] = warnings
+    report['poll_mode'] = dict(base=args.base_poll, next=args.next_poll)
+    report['scheduling'] = scheduling
+    report['max_wait_pct'] = args.max_wait_pct
     (args.out / 'summary.json').write_text(json.dumps(report, indent=2))
+    if any(row['exceeded'] for phases in scheduling.values()
+           for row in phases.values()):
+        raise SystemExit('scheduler wait limit exceeded, see summary.json')
 
 
 if __name__ == '__main__':

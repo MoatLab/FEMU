@@ -1231,6 +1231,31 @@ transfer of the JSON is outside that interval. The two pressure counters
 are phase deltas. Inspect individual runs and memory pinning warnings
 before interpreting a median. A single pair only checks the harness.
 
+### Separate scheduling delays from changes in the build
+
+To check host variation, supply the same binary twice. Both slots use
+adaptive polling by default. To measure the cost of polling with one
+binary, set `--base-poll adaptive --next-poll busy`. Keep polling modes
+equal when comparing code changes.
+
+On Linux hosts with task scheduler accounting, each phase records the
+CPU time, time runnable but waiting for a CPU, and number of scheduling
+slices for each surviving QEMU thread. The summary records the largest
+wait as a percentage of phase wall time among the pinned vCPUs, pollers
+and FTL thread for every measured phase. The per-build median of
+`wait_us_per_io` includes helper threads. Waits can overlap, so adding
+them does not give the time a guest lost. Sleeping while idle does not
+count as runnable delay.
+
+Choose a maximum acceptable delay before starting a comparison. For
+example, `--max-wait-pct 5` fails the command after saving all results
+if any pinned worker spent more than 5% of a measured phase waiting for
+a CPU. The prefill is excluded. Check `scheduling` in `summary.json`
+for the affected threads. The medians include every pair. Without the
+option, the benchmark reports delays without imposing a limit. On hosts
+without scheduler accounting it falls back to CPU ticks and rejects a
+requested wait limit.
+
 ## Digital-twin calibration and live browser microscope
 
 - **Black-box SSD calibration (`hw/femu/tools/femu-calib/`):**
