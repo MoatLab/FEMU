@@ -2371,7 +2371,12 @@ void femu_test_dma_target_peer_reset(void *obj, void *data,
 
     qtest_qmp_assert_success(t.qts, "{'execute':'system_reset'}");
     qtest_qmp_eventwait(t.qts, "RESET");
-    /* the reset cleared the peer's decoding: map its BARs again */
+    /* Reset clears PCI decoding but libqos still tracks the old mappings. */
+    qpci_iounmap(t.dev_b, t.peer_regs);
+    qpci_iounmap(t.dev_b, t.peer_cmb);
+    qpci_iounmap(t.dev_a, t.a.bar);
+    qpci_iounmap(t.dev_a, t.own_cmb);
+
     qpci_device_enable(t.dev_b);
     t.peer_regs = qpci_iomap(t.dev_b, 0, NULL);
     t.peer_cmb = qpci_iomap(t.dev_b, 2, NULL);
@@ -2384,6 +2389,7 @@ void femu_test_dma_target_peer_reset(void *obj, void *data,
      */
     qpci_device_enable(t.dev_a);
     t.a.bar = qpci_iomap(t.dev_a, 0, NULL);
+    femu_queue_free(&t.a, &t.a.io);
     femu_disable(&t.a);
     femu_enable(&t.a, t.dev_a, &t.qs->alloc);
     femu_create_io_queues(&t.a);
