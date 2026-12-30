@@ -1550,6 +1550,58 @@ void ftl_engine_destroy(FemuBlockEngine *eng)
     free(ssd);
 }
 
+static size_t eng_payload_span(const struct ssd *ssd, uint64_t lpn)
+{
+    uint64_t bytes = ssd->sp.pg_bytes;
+
+    return MIN(bytes, ssd->ns_size_bytes - lpn * bytes);
+}
+
+static void eng_drop_buffer_entry(struct ssd *ssd, struct buffer_entry *be)
+{
+    if (be) {
+        QTAILQ_REMOVE(&ssd->write_buffer, be, b_entry);
+        ssd->write_buffer_cnt--;
+        free(be->undo);
+        free(be);
+    }
+}
+
+/* Zero only the requested bytes. A partial discard must survive rollback
+ * of an unrelated buffered write to the same logical NAND page. */
+static void eng_zero_range(struct ssd *ssd, uint64_t off, uint64_t len)
+{
+    uint64_t bytes = ssd->sp.pg_bytes;
+    uint64_t end = off + len;
+
+    for (uint64_t lpn = off / bytes; lpn <= (end - 1) / bytes; lpn++) {
+        struct buffer_entry *be = eng_wb_find(ssd, lpn);
+        uint64_t base = lpn * bytes;
+        uint64_t limit = base + eng_payload_span(ssd, lpn);
+        struct ppa ppa;
+
+        if (off > base || end < limit) {
+            if (be && be->undo) {
+                uint64_t start = MAX(base, off);
+
+                memset((uint8_t *)be->undo + (start - base), 0,
+                       MIN(limit, end) - start);
+            }
+            continue;
+        }
+        eng_drop_buffer_entry(ssd, be);
+        ppa = eng_map_get(ssd, lpn);
+        if (mapped_ppa(&ppa)) {
+            eng_mark_page_invalid(ssd, &ppa);
+            eng_map_set(ssd, lpn, (struct ppa) { .ppa = UNMAPPED_PPA });
+            eng_rmap_set(ssd, ppa2pgidx(ssd, &ppa), INVALID_LPN);
+        }
+    }
+    if (ssd->payload_space) {
+        memset(ssd->payload_space + off, 0, len);
+    }
+}
+
 FtlResult ftl_submit(FemuBlockEngine *eng, const FemuIssue *issue,
                      const FtlIo *io)
 {
@@ -1575,7 +1627,7 @@ FtlResult ftl_submit(FemuBlockEngine *eng, const FemuIssue *issue,
     page_bytes = (uint64_t)spp->secsz * spp->secs_per_pg;
     byte_off = io->slba << ssd->lba_shift;
     byte_len = (uint64_t)io->nlb << ssd->lba_shift;
-    if (byte_off > ssd->ns_size_bytes ||
+    if (io->slba >= (ssd->ns_size_bytes >> ssd->lba_shift) ||
         byte_len > ssd->ns_size_bytes - byte_off) {
         res.status = FEMU_MODEL_ERR_LBA_RANGE;
         res.visible_ns = issue->arrival_ns;
@@ -1655,25 +1707,7 @@ FtlResult ftl_submit(FemuBlockEngine *eng, const FemuIssue *issue,
             ssd->host_write_pages += end_lpn - start_lpn + 1;
         }
         if (io->op == FTL_OP_WRITE_ZEROES) {
-            for (uint64_t lpn = start_lpn; lpn <= end_lpn; lpn++) {
-                struct ppa old_ppa = eng_map_get(ssd, lpn);
-                struct buffer_entry *be = eng_wb_find(ssd, lpn);
-
-                if (be) {
-                    QTAILQ_REMOVE(&ssd->write_buffer, be, b_entry);
-                    ssd->write_buffer_cnt--;
-                    free(be->undo);
-                    free(be);
-                }
-                if (mapped_ppa(&old_ppa)) {
-                    eng_mark_page_invalid(ssd, &old_ppa);
-                    eng_map_set(ssd, lpn, (struct ppa) { .ppa = UNMAPPED_PPA });
-                    eng_rmap_set(ssd, ppa2pgidx(ssd, &old_ppa), INVALID_LPN);
-                }
-            }
-            if (ssd->payload_space) {
-                memset(ssd->payload_space + byte_off, 0, (size_t)byte_len);
-            }
+            eng_zero_range(ssd, byte_off, byte_len);
         } else if (spp->buffer_size > 0 && !fua) {
             int watermark = (int)(spp->buffer_size * spp->buffer_thres_pcent);
             int batch = spp->buffer_size - watermark;
@@ -1713,12 +1747,16 @@ FtlResult ftl_submit(FemuBlockEngine *eng, const FemuIssue *issue,
                     be->rgid = rgid;
                     be->ruhid = ruhid;
                     if (ssd->payload_space) {
-                        be->undo = malloc((size_t)page_bytes);
-                        if (be->undo) {
-                            memcpy(be->undo,
-                                   ssd->payload_space + lpn * page_bytes,
-                                   (size_t)page_bytes);
+                        size_t span = eng_payload_span(ssd, lpn);
+
+                        be->undo = malloc(span);
+                        if (!be->undo) {
+                            free(be);
+                            res.status = FEMU_MODEL_ERR_CAP_EXCEEDED;
+                            break;
                         }
+                        memcpy(be->undo, ssd->payload_space + lpn * page_bytes,
+                               span);
                     }
                     QTAILQ_INSERT_TAIL(&ssd->write_buffer, be, b_entry);
                     ssd->write_buffer_cnt++;
@@ -1736,12 +1774,6 @@ FtlResult ftl_submit(FemuBlockEngine *eng, const FemuIssue *issue,
                 bool ok = false;
                 uint64_t sublat;
 
-                if (be) {
-                    QTAILQ_REMOVE(&ssd->write_buffer, be, b_entry);
-                    ssd->write_buffer_cnt--;
-                    free(be->undo);
-                    free(be);
-                }
                 if (unlikely(ssd->policy_plugin != NULL) &&
                     ssd->policy_plugin->desc->classify_write) {
                     FemuWriteHint hint = {
@@ -1769,6 +1801,7 @@ FtlResult ftl_submit(FemuBlockEngine *eng, const FemuIssue *issue,
                     res.status = FEMU_MODEL_ERR_CAP_EXCEEDED;
                     break;
                 }
+                eng_drop_buffer_entry(ssd, be);
                 femu_wait_parts_branch(&maxlat, &best, sublat, &ssd->wc_last);
             }
             if (res.status == FEMU_MODEL_OK && ssd->payload_space &&
@@ -1811,7 +1844,6 @@ FtlResult ftl_discard(FemuBlockEngine *eng, const FemuIssue *issue,
 {
     struct ssd *ssd = eng;
     FtlResult res;
-    uint64_t page_bytes;
     uint64_t lat = 0;
 
     (void)nsid;
@@ -1821,41 +1853,17 @@ FtlResult ftl_discard(FemuBlockEngine *eng, const FemuIssue *issue,
         return res;
     }
     ssd->model_now_ns = issue->arrival_ns;
-    page_bytes = (uint64_t)ssd->sp.secsz * ssd->sp.secs_per_pg;
 
     for (uint32_t i = 0; i < nr_ranges; i++) {
-        uint64_t off = ranges[i].slba << ssd->lba_shift;
-        uint64_t len = (uint64_t)ranges[i].nlb << ssd->lba_shift;
-        uint64_t first;
-        uint64_t past;
+        uint64_t off, len;
 
-        if (!len || off >= ssd->ns_size_bytes) {
+        if (!ranges[i].nlb ||
+            ranges[i].slba >= (ssd->ns_size_bytes >> ssd->lba_shift)) {
             continue;
         }
-        if (len > ssd->ns_size_bytes - off) {
-            len = ssd->ns_size_bytes - off;
-        }
-        first = (off + page_bytes - 1) / page_bytes;
-        past = (off + len) / page_bytes;
-        for (uint64_t lpn = first; lpn < past; lpn++) {
-            struct ppa old_ppa = eng_map_get(ssd, lpn);
-            struct buffer_entry *be = eng_wb_find(ssd, lpn);
-
-            if (be) {
-                QTAILQ_REMOVE(&ssd->write_buffer, be, b_entry);
-                ssd->write_buffer_cnt--;
-                free(be->undo);
-                free(be);
-            }
-            if (mapped_ppa(&old_ppa)) {
-                eng_mark_page_invalid(ssd, &old_ppa);
-                eng_map_set(ssd, lpn, (struct ppa) { .ppa = UNMAPPED_PPA });
-                eng_rmap_set(ssd, ppa2pgidx(ssd, &old_ppa), INVALID_LPN);
-            }
-        }
-        if (ssd->payload_space) {
-            memset(ssd->payload_space + off, 0, (size_t)len);
-        }
+        off = ranges[i].slba << ssd->lba_shift;
+        len = (uint64_t)ranges[i].nlb << ssd->lba_shift;
+        eng_zero_range(ssd, off, MIN(len, ssd->ns_size_bytes - off));
         lat += (uint64_t)ssd->sp.trim_lat_ns;
     }
 
@@ -1945,7 +1953,7 @@ bool ftl_power_cut(FemuBlockEngine *eng, uint64_t cut_ns)
         ssd->write_buffer_cnt--;
         if (ssd->payload_space && e->undo) {
             memcpy(ssd->payload_space + e->lpn * page_bytes, e->undo,
-                   (size_t)page_bytes);
+                   eng_payload_span(ssd, e->lpn));
         }
         free(e->undo);
         free(e);
