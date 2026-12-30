@@ -274,6 +274,21 @@ static inline void ssd_count_partial_pages(struct ssd *ssd, NvmeRequest *req,
 uint64_t ssd_read(struct ssd *ssd, NvmeRequest *req);
 bool bb_inline_supported(struct ssd *ssd);
 bool bb_try_inline_read(NvmeRequest *req, int poller);
+
+/* Short writes spanning multiple pages must bypass the page buffer. */
+static inline bool ssd_write_snap_all(struct ssd *ssd, NvmeRequest *req,
+                                      uint32_t nlb)
+{
+    return ssd_ctrl(ssd)->awupf_lbas && req->write_data &&
+           nlb <= ssd_ctrl(ssd)->awupf_lbas;
+}
+
+static inline bool ssd_write_txn(struct ssd *ssd, NvmeRequest *req,
+                                 uint32_t nlb, uint64_t first, uint64_t last)
+{
+    return first != last && ssd_write_snap_all(ssd, req, nlb);
+}
+
 uint64_t ssd_write(struct ssd *ssd, NvmeRequest *req);
 uint64_t ssd_trim(struct ssd *ssd, NvmeRequest *req);
 

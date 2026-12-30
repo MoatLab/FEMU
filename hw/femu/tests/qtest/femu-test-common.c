@@ -1920,8 +1920,8 @@ uint64_t femu_fdp_check(QTestState *qts)
 uint64_t femu_fdp_handle_vpc(QTestState *qts, int h)
 {
     QDict *rsp;
-    QDict *ns = femu_query_ns(qts, "'kind':'reclaim-units','limit':4096",
-                              &rsp);
+    QDict *ns = femu_query_ns(qts, "'kind':'reclaim-units','nsid':1,"
+                              "'limit':4096", &rsp);
     QList *rus = qdict_get_qlist(qdict_get_qdict(ns, "fdp"), "reclaim-units");
     uint64_t vpc = 0;
     QListEntry *e;

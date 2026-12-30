@@ -787,7 +787,7 @@ static const FemuPropDesc femu_ctrl_descs[] = {
       "Use vwc=1 for volatile buffering. "
       "Restores metadata and PI with the data. Excludes ns_mgmt, "
       "namespace_modes and cxl_ssd. A subsystem requires "
-      "FDP without awupf_lbas or events_file" },
+      "FDP without events_file" },
     { "plp",
       "with power_loss: power-loss protection; a cut writes the buffer "
       "back, FUA and Flush complete without the media, and vwc=0 keeps the "

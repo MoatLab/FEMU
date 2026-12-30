@@ -1616,8 +1616,8 @@ static void femu_fdp_handle_bytes(QTestState *qts, int h, uint64_t *host,
                                   uint64_t *media)
 {
     QDict *rsp;
-    QDict *ns = femu_query_ns(qts, "'kind':'reclaim-units','limit':4096",
-                              &rsp);
+    QDict *ns = femu_query_ns(qts, "'kind':'reclaim-units','nsid':1,"
+                              "'limit':4096", &rsp);
     QList *handles = qdict_get_qlist(qdict_get_qdict(ns, "fdp"), "handles");
     QListEntry *e;
 
@@ -1630,6 +1630,102 @@ static void femu_fdp_handle_bytes(QTestState *qts, int h, uint64_t *host,
         }
     }
     qobject_unref(rsp);
+}
+
+static void fdp_fail_after(QTestState *qts, uint32_t pages)
+{
+    femu_cancel_hook(qts, "power", "x-place-skip", pages);
+    femu_place_fail_id(qts, "power", 1);
+}
+
+void femu_test_fdp_atomic(void *obj, void *data, QGuestAllocator *alloc)
+{
+    QFemu *femu = obj;
+    QTestState *qts = femu->dev.bus->qts;
+    FemuCtrlState c = { 0 };
+    uint64_t buf = guest_alloc(alloc, 8192);
+    uint64_t host = 0, media = 0;
+    uint64_t src = 16;
+    uint16_t nlb = 2;
+    NvmeRwCmd rw = {
+        .opcode = NVME_CMD_WRITE,
+        .nsid = cpu_to_le32(1),
+        .slba = cpu_to_le64(7),
+        .nlb = cpu_to_le16(1),
+        .dptr.prp1 = cpu_to_le64(buf),
+    };
+
+    femu_enable(&c, &femu->dev, alloc);
+    femu_create_io_queues(&c);
+    /* A failed placement must leave the old dirty page volatile. */
+    femu_power_write(&c, buf, 1, 7, 1, 0x11, false);
+    fdp_fail_after(qts, 1);
+    qtest_memset(qts, buf, 0x22, 1024);
+    g_assert_cmphex(FEMU_SC(femu_io(&c, (NvmeCmd *)&rw)), ==,
+                    FEMU_SC(NVME_CAP_EXCEEDED));
+    femu_power_read(&c, buf, 1, 7, 0x11);
+    femu_power_read(&c, buf, 1, 8, 0);
+    femu_fdp_handle_bytes(qts, 0, &host, &media);
+    g_assert_cmpuint(host, ==, 512);
+    g_assert_cmpuint(media, ==, 4096);
+    g_assert_cmpuint(femu_fdp_handle_vpc(qts, 0), ==, 0);
+    femu_power_cut(&c);
+    femu_power_read(&c, buf, 1, 7, 0);
+
+    /* Cover both staged command paths on the same unaligned range. */
+    femu_power_write(&c, buf, 1, src, nlb, 0x33, true);
+    fdp_fail_after(qts, 1);
+    g_assert_cmphex(FEMU_SC(femu_copy(&c, buf, 7, &src, &nlb, 1, 1, 0)), ==,
+                    FEMU_SC(NVME_CAP_EXCEEDED));
+    femu_power_read(&c, buf, 1, 7, 0);
+    femu_power_read(&c, buf, 1, 8, 0);
+    g_assert_cmphex(femu_copy(&c, buf, 7, &src, &nlb, 1, 1, 0), ==,
+                    NVME_SUCCESS);
+    femu_power_cut(&c);
+    femu_power_read(&c, buf, 1, 7, 0x33);
+    femu_power_read(&c, buf, 1, 8, 0x33);
+    rw.opcode = NVME_CMD_WRITE_ZEROES;
+    rw.dptr.prp1 = 0;
+    fdp_fail_after(qts, 1);
+    g_assert_cmphex(FEMU_SC(femu_io(&c, (NvmeCmd *)&rw)), ==,
+                    FEMU_SC(NVME_CAP_EXCEEDED));
+    femu_power_cut(&c);
+    femu_power_read(&c, buf, 1, 7, 0x33);
+    femu_power_read(&c, buf, 1, 8, 0x33);
+    g_assert_cmphex(femu_io(&c, (NvmeCmd *)&rw), ==, NVME_SUCCESS);
+    femu_power_cut(&c);
+    femu_power_read(&c, buf, 1, 7, 0);
+    femu_power_read(&c, buf, 1, 8, 0);
+
+    /* Three pages in NS2. The first and last have dirty neighbours. */
+    rw.opcode = NVME_CMD_WRITE;
+    rw.nsid = cpu_to_le32(2);
+    rw.nlb = cpu_to_le16(9);
+    rw.dptr.prp1 = cpu_to_le64(buf);
+    rw.dptr.prp2 = cpu_to_le64(buf + 4096);
+    femu_power_write(&c, buf, 2, 6, 1, 0x44, false);
+    femu_power_write(&c, buf, 2, 17, 1, 0x55, false);
+    fdp_fail_after(qts, 2);
+    qtest_memset(qts, buf, 0x66, 5120);
+    g_assert_cmphex(FEMU_SC(femu_io(&c, (NvmeCmd *)&rw)), ==,
+                    FEMU_SC(NVME_CAP_EXCEEDED));
+    for (int i = 7; i <= 16; i++) {
+        femu_power_read(&c, buf, 2, i, 0);
+    }
+    femu_power_read(&c, buf, 2, 6, 0x44);
+    femu_power_read(&c, buf, 2, 17, 0x55);
+    qtest_memset(qts, buf, 0x77, 5120);
+    g_assert_cmphex(femu_io(&c, (NvmeCmd *)&rw), ==, NVME_SUCCESS);
+    femu_power_cut(&c);
+    for (int i = 7; i <= 16; i++) {
+        femu_power_read(&c, buf, 2, i, 0x77);
+    }
+    femu_power_read(&c, buf, 2, 6, 0x44);
+    femu_power_read(&c, buf, 2, 17, 0x55);
+    femu_power_read(&c, buf, 1, 16, 0x33);
+    femu_queue_free(&c, &c.io);
+    femu_disable(&c);
+    guest_free(alloc, buf);
 }
 
 /* A cut loses buffered data and its placement, but still counts host I/O. */
@@ -3785,7 +3881,8 @@ void femu_test_fdp_ns_refused(void *obj, void *data,
           "'power_loss':true,'buffer_size':4,'sdc':true,"
           "'durable_at_done':true", "sdc with durable_at_done" },
         { "'devsz_mb':1,'femu_mode':1,'subsys':'fdpsub','power_loss':true,"
-          "'buffer_size':4,'awupf_lbas':2", "power_loss with FDP" },
+          "'buffer_size':4,'awupf_lbas':2,'durable_at_done':true",
+          "not supported with durable_at_done" },
         { "'devsz_mb':1,'femu_mode':1,'namespaces':2,'subsys':'fdpsub',"
           "'namespace_modes':'bbssd,nossd'", "every namespace in bbssd" },
         { "'devsz_mb':1,'femu_mode':3,'namespaces':2,'subsys':'fdpsub'",

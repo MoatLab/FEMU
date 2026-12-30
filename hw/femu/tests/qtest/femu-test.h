@@ -1631,6 +1631,7 @@ void femu_test_fdp_rg_place(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_fdp_rg_gc(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_fdp_rg_format_mode(void *obj, void *data,
                                   QGuestAllocator *alloc);
+void femu_test_fdp_atomic(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_fdp_power(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_fdp_rg_buffer(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_fdp_invalid_pid(void *obj, void *data, QGuestAllocator *alloc);

@@ -2281,18 +2281,22 @@ static void fdp_account_write(struct ssd *ssd, NvmeRequest *req,
     uint64_t beg, host;
 
     req->xfer_bytes = accepted * pg;
-    if (!accepted) {
+    if (!accepted && !programmed) {
         return;
     }
-    beg = ssd_lba_byte_offset(ssd, req, slba);
-    host = MIN(nlb << req->ns->lbaf.lbads, req->xfer_bytes - beg % pg);
-    ssd->host_write_pages += accepted;
-    if (unlikely(ssd->nr_ns_slices)) {
-        ssd_ns_ctr_of(ssd, beg / pg)->host_write_pages += accepted;
-    }
-    /* C0h tracks Write and Copy pages that passed the configured buffer. */
-    if (ssd->sp.buffer_size > 0 && req->cmd.opcode != NVME_CMD_WRITE_ZEROES) {
-        ssd->sp.write_cnt += accepted;
+    host = 0;
+    if (accepted) {
+        beg = ssd_lba_byte_offset(ssd, req, slba);
+        host = MIN(nlb << req->ns->lbaf.lbads, req->xfer_bytes - beg % pg);
+        ssd->host_write_pages += accepted;
+        if (unlikely(ssd->nr_ns_slices)) {
+            ssd_ns_ctr_of(ssd, beg / pg)->host_write_pages += accepted;
+        }
+        /* C0h tracks Write and Copy pages that passed the buffer. */
+        if (ssd->sp.buffer_size > 0 &&
+            req->cmd.opcode != NVME_CMD_WRITE_ZEROES) {
+            ssd->sp.write_cnt += accepted;
+        }
     }
 
     qemu_mutex_lock(&eg->fdp.stats_lock);
@@ -2310,6 +2314,41 @@ static void fdp_account_write(struct ssd *ssd, NvmeRequest *req,
 }
 
 /*
+ * Power cuts occur between FTL steps. Until all pages have space, leave
+ * the payload, written pieces and any dirty buffer entries untouched.
+ * After a failure a replacement mapping still holds the previous data.
+ * Release mappings that had no predecessor. Physical programs still count.
+ */
+static void fdp_atomic_finish(struct ssd *ssd, NvmeRequest *req,
+                              uint64_t first, uint64_t written,
+                              const bool *fresh, bool commit)
+{
+    uint64_t per = ssd_page_size(ssd) >> FDP_WRITTEN_SHIFT;
+
+    for (uint64_t i = 0; i < written; i++) {
+        uint64_t lpn = first + i;
+        struct buffer_entry *held;
+
+        if (!commit) {
+            if (fresh[i]) {
+                fdp_unmap_page(ssd, lpn);
+            }
+            continue;
+        }
+        ssd_buffer_write_data(ssd, req, lpn, NULL);
+        fdp_mark_written(ssd, req, req->slba, req->nlb, lpn);
+        held = ssd->write_buffer_cnt ? ssd_buffer_lookup(ssd, lpn) : NULL;
+        if (held) {
+            if (ssd->fdp_written) {
+                fdp_merge_written(ssd, lpn * per, per, held->written);
+            }
+            ssd_buffer_remove(ssd, held);
+            ssd->buffer_unsealed = true;
+        }
+    }
+}
+
+/*
  * Program [start_lpn, end_lpn], the pages of blocks [slba, slba + nlb), into
  * the reclaim unit the request places into. Write and Write Zeroes both land
  * here: the second hands over no data, but the pages it leaves holding zeros
@@ -2319,8 +2358,10 @@ static void fdp_account_write(struct ssd *ssd, NvmeRequest *req,
  */
 static uint64_t ssd_stream_write_lpns(struct ssd *ssd, NvmeRequest *req,
                                       uint64_t slba, uint64_t nlb,
-                                      uint64_t start_lpn, uint64_t end_lpn)
+                                      uint64_t start_lpn, uint64_t end_lpn,
+                                      bool txn)
 {
+    g_autofree bool *fresh = NULL;
     uint64_t passes;
     struct ssdparams *spp = &ssd->sp;
     FemuReclaimGroup *rg;
@@ -2376,6 +2417,9 @@ static uint64_t ssd_stream_write_lpns(struct ssd *ssd, NvmeRequest *req,
         maxlat = MAX(maxlat, curlat);
     }
 
+    if (txn) {
+        fresh = g_new(bool, end_lpn - start_lpn + 1);
+    }
     for (lpn = start_lpn; lpn <= end_lpn; lpn++) {
         struct buffer_entry *held;
 
@@ -2404,9 +2448,16 @@ static uint64_t ssd_stream_write_lpns(struct ssd *ssd, NvmeRequest *req,
             maxlat = MAX(maxlat, curlat);
         }
 
-        held = ssd->write_buffer_cnt ? ssd_buffer_lookup(ssd, lpn) : NULL;
-        if (!fdp_program_page(ssd, rg, ruh, lpn, req->stime, req, slba,
-                              nlb, held, &curlat)) {
+        held = NULL;
+        if (txn) {
+            struct ppa old = get_maptbl_ent(ssd, lpn);
+
+            fresh[written] = !mapped_ppa(&old);
+        } else if (ssd->write_buffer_cnt) {
+            held = ssd_buffer_lookup(ssd, lpn);
+        }
+        if (!fdp_program_page(ssd, rg, ruh, lpn, req->stime, txn ? NULL : req,
+                              slba, nlb, held, &curlat)) {
             req->status = NVME_CAP_EXCEEDED | NVME_DNR;
             break;
         }
@@ -2419,7 +2470,15 @@ static uint64_t ssd_stream_write_lpns(struct ssd *ssd, NvmeRequest *req,
         written++;
     }
 
-    fdp_account_write(ssd, req, ruh, slba, nlb, written, written);
+    if (txn) {
+        bool commit = written == end_lpn - start_lpn + 1;
+
+        fdp_atomic_finish(ssd, req, start_lpn, written, fresh, commit);
+        fdp_account_write(ssd, req, ruh, slba, nlb, commit ? written : 0,
+                          written);
+    } else {
+        fdp_account_write(ssd, req, ruh, slba, nlb, written, written);
+    }
     if (unlikely(spp->prog_oneshot) && written &&
         (((le16_to_cpu(((const NvmeRwCmd *)&req->cmd)->control) &
            NVME_RW_FUA) && !femu_plp_ok(ssd_ctrl(ssd))) ||
@@ -2588,13 +2647,14 @@ uint64_t fdp_buffer_destage_update(struct ssd *ssd, NvmeRequest *req,
  * write back a batch of the oldest ones, as without FDP. Host bytes count
  * here, media bytes when the page reaches the media.
  */
-static uint64_t fdp_buffered_write(struct ssd *ssd, NvmeRequest *req)
+static uint64_t fdp_buffered_write(struct ssd *ssd, NvmeRequest *req,
+                                   uint64_t start_lpn, uint64_t end_lpn)
 {
     struct ssdparams *spp = &ssd->sp;
     uint64_t pg = (uint64_t)spp->secsz * spp->secs_per_pg;
     uint64_t per = pg >> FDP_WRITTEN_SHIFT;
     size_t mask_words = ssd->fdp_written ? BITS_TO_LONGS(per) : 0;
-    uint64_t start_lpn, end_lpn, lpn;
+    uint64_t lpn;
     uint64_t curlat, maxlat = 0;
     uint64_t passes, accepted = 0, direct = 0;
     uint16_t rgid, ruhid;
@@ -2602,8 +2662,6 @@ static uint64_t fdp_buffered_write(struct ssd *ssd, NvmeRequest *req)
     int watermark, batch;
 
     ssd_buffer_limits(ssd, &watermark, &batch);
-    ssd_lpn_range(ssd, req, req->slba, req->nlb, &start_lpn, &end_lpn);
-    ssd_count_partial_pages(ssd, req, req->slba, req->nlb);
     fdp_place(ssd, req, &rgid, &ruhid);
     if (end_lpn >= spp->tt_pgs) {
         ftl_err("write past device geometry: end_lpn=%" PRIu64 " tt_pgs=%"
@@ -2802,19 +2860,20 @@ uint64_t ssd_write_fdp(struct ssd *ssd, NvmeRequest *req)
 {
     const NvmeRwCmd *rw = (const NvmeRwCmd *)&req->cmd;
     uint64_t start_lpn, end_lpn;
+    bool txn;
 
     req->xfer_bytes = 0;
-    if (ssd_buffer_enabled(ssd) &&
+    ssd_lpn_range(ssd, req, req->slba, req->nlb, &start_lpn, &end_lpn);
+    ssd_count_partial_pages(ssd, req, req->slba, req->nlb);
+    txn = ssd_write_txn(ssd, req, req->nlb, start_lpn, end_lpn);
+    if (!txn && ssd_buffer_enabled(ssd) &&
         (!(le16_to_cpu(rw->control) & NVME_RW_FUA) ||
          femu_plp_ok(ssd_ctrl(ssd))) &&
         (!ssd_ctrl(ssd)->power_loss || req->write_data)) {
-        return fdp_buffered_write(ssd, req);
+        return fdp_buffered_write(ssd, req, start_lpn, end_lpn);
     }
-
-    ssd_lpn_range(ssd, req, req->slba, req->nlb, &start_lpn, &end_lpn);
-    ssd_count_partial_pages(ssd, req, req->slba, req->nlb);
     return ssd_stream_write_lpns(ssd, req, req->slba, req->nlb, start_lpn,
-                                 end_lpn);
+                                 end_lpn, txn);
 }
 
 /* ========== FDP Init Functions ========== */
@@ -3480,7 +3539,7 @@ uint64_t ssd_write_zeroes_fdp_style(FemuCtrl *n, NvmeRequest *req)
                                 le16_to_cpu(rw->nlb) + 1);
         return ssd_stream_write_lpns(ssd, req, le64_to_cpu(rw->slba),
                                      le16_to_cpu(rw->nlb) + 1, start_lpn,
-                                     end_lpn);
+                                     end_lpn, false);
     }
 
     fdp_clear_partial_pages(ssd, req, le64_to_cpu(rw->slba),

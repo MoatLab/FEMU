@@ -1231,8 +1231,8 @@ an FUA program restores the version from before the first buffered
 write to that page. Physical placement and media accounting remain
 as booked. With `plp=on`, a protected cut writes each dirty page to
 its selected handle. As in ordinary BBSSD, `plp` and `durable_at_done`
-cannot be combined. FDP power loss excludes `awupf_lbas` and
-`events_file`. With `sdc=on`, faults apply when the write payload enters
+cannot be combined. FDP power loss excludes `events_file`.
+With `sdc=on`, faults apply when the write payload enters
 the store. Flushing a buffered page does not draw another fault.
 A misdirected write at the end of a namespace wraps to its first page.
 The corruption mark belongs to the affected LBA regardless of placement
@@ -1301,8 +1301,13 @@ write-back can make one page durable while the other waits.
 
 `awupf_lbas=N` (with `power_loss`) runs a Write, Write Zeroes or Copy
 of at most N blocks that spans pages as one transaction. It skips the
-buffer and keeps each page's before-image until every page is placed.
-If one page finds no room, every page goes back and the command fails.
+buffer. Ordinary BBSSD keeps each page's before-image until every page
+is placed. FDP defers changes to the payload and written blocks until
+all placements succeed. On failure FDP retains dirty buffer entries,
+drops newly allocated mappings for previously unmapped pages and counts
+the media programs already issued. Replacements of existing mappings
+can change physical placement but retain the old bytes. The failed
+transaction contributes no host bytes.
 The FTL runs the whole command in one step, and a cut comes only
 between steps. AWUN and AWUPF report N - 1. Not with `durable_at_done`
 or `err_write_fail_ppm`.

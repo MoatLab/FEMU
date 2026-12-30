@@ -698,6 +698,32 @@ void femu_register_tests_modes(void)
             "femu_mode=1,buffer_size=16,vwc=1,power_loss=on,sdc=on,"
             "e2e_check=off,sdc_kind=mix,sdc_seed=7,ocp=on"
     });
+    qos_add_test("awupf-fdp-commands", "femu", femu_test_fdp_atomic,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts =
+            "id=power,devsz_mb=1,secsz=512,secs_per_pg=8,pgs_per_blk=4,"
+            "blks_per_pl=25,pls_per_lun=1,luns_per_ch=2,nchs=2,"
+            "subsys=fdpsub,femu_mode=1,buffer_size=16,vwc=1,power_loss=on,"
+            "oncs=415,awupf_lbas=16,namespaces=2,namespace_phls=0:1,,1:2"
+    });
+    qos_add_test("awupf-fdp-control", "femu", femu_test_awupf,
+                 &(QOSGraphTestOptions) {
+        .arg = (void *)"off",
+        .edge.extra_device_opts =
+            "id=power,devsz_mb=1,secsz=512,secs_per_pg=8,pgs_per_blk=4,"
+            "blks_per_pl=25,pls_per_lun=1,luns_per_ch=2,nchs=2,"
+            "subsys=fdpsub,femu_mode=1,buffer_size=16,vwc=1,power_loss=on,"
+            "oncs=415,awupf_lbas=0"
+    });
+    qos_add_test("awupf-fdp", "femu", femu_test_awupf,
+                 &(QOSGraphTestOptions) {
+        .arg = (void *)"on",
+        .edge.extra_device_opts =
+            "id=power,devsz_mb=1,secsz=512,secs_per_pg=8,pgs_per_blk=4,"
+            "blks_per_pl=25,pls_per_lun=1,luns_per_ch=2,nchs=2,"
+            "subsys=fdpsub,femu_mode=1,buffer_size=16,vwc=1,power_loss=on,"
+            "oncs=415,awupf_lbas=8"
+    });
     qos_add_test("awupf-control", "femu", femu_test_awupf,
                  &(QOSGraphTestOptions) {
         .arg = (void *)"off",

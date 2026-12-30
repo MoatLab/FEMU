@@ -911,24 +911,6 @@ bool bbssd_power_loss(NvmeNamespace *ns, struct FemuFsCut *cut)
     return lost;
 }
 
-/*
- * awupf_lbas: a write of at most N blocks keeps the before-image of each
- * page it changes (see ssd_write()).
- */
-static bool ssd_write_snap_all(struct ssd *ssd, NvmeRequest *req,
-                               uint32_t nlb)
-{
-    return ssd_ctrl(ssd)->awupf_lbas && req->write_data &&
-           nlb <= ssd_ctrl(ssd)->awupf_lbas;
-}
-
-/* such a write over more than one page is one transaction off the buffer */
-static bool ssd_write_txn(struct ssd *ssd, NvmeRequest *req, uint32_t nlb,
-                          uint64_t start_lpn, uint64_t end_lpn)
-{
-    return ssd_write_snap_all(ssd, req, nlb) && start_lpn != end_lpn;
-}
-
 /* the facts of a lie in this FTL step, before the FUA pages count */
 static void ssd_lie_facts(NvmeNamespace *ns, uint8_t act, bool failed,
                           FemuFsLie *s)
