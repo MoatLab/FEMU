@@ -1,4 +1,5 @@
 #include "qemu/osdep.h"
+#include "qemu/cutils.h"
 #ifdef HAVE_FEMU_LZ4
 #include <lz4.h>
 #endif
@@ -385,6 +386,29 @@ void *ssd_alloc_lazy(struct ssd *ssd, FemuMemCat cat, uint64_t nmemb,
     }
     femu_mem_charge(&ssd->mem, cat, bytes);
     return p;
+}
+
+/* Reset an entire ssd_alloc_lazy allocation without replacing it or
+ * changing NUMA policy. Only private anonymous mappings on Linux provide
+ * zero-fill after discard. Locked mappings can refuse MADV_DONTNEED. */
+void ssd_zero_lazy(void *p, size_t bytes)
+{
+    uint8_t *data = p;
+
+#ifdef CONFIG_LINUX
+    if (bytes >= SSD_LAZY_MIN && madvise(p, bytes, MADV_DONTNEED) == 0) {
+        return;
+    }
+#endif
+    while (bytes) {
+        size_t part = MIN(bytes, SSD_LEAF_BYTES);
+
+        if (!buffer_is_zero(data, part)) {
+            memset(data, 0, part);
+        }
+        data += part;
+        bytes -= part;
+    }
 }
 
 void ssd_release_lazy(struct ssd *ssd, FemuMemCat cat, void *p,

@@ -1034,6 +1034,9 @@ static bool ftlp_decode(struct ssd *ssd, const uint8_t *buf, size_t len,
 /* the order key of a die position in the pointer's traversal */
 static uint64_t ftlp_key(struct ssdparams *spp, int c, int l, int p)
 {
+    if (spp->plane_first) {
+        return ((uint64_t)l * spp->nchs + c) * spp->pls_per_lun + p;
+    }
     return ((uint64_t)p * spp->luns_per_ch + l) * spp->nchs + c;
 }
 
@@ -2675,6 +2678,40 @@ static bool ftlp_check_sparse(struct ssd *ssd, FtlpSparseState *s,
     return true;
 }
 
+/* An admin import may replace a populated FTL. Sparse records describe
+ * the complete state, so omitted maps, blocks and page suffixes must be
+ * empty even if the destination previously held unrelated data. */
+static void ftlp_clear_sparse(struct ssd *ssd)
+{
+    const struct ssdparams *spp = &ssd->sp;
+
+    ssd->seq_fill_lpns = 0;
+    if (ssd_is_coarse_iu(ssd)) {
+        ssd_coarse_reset_maps(ssd);
+    } else {
+        ssd_zero_lazy(ssd->maptbl, spp->tt_pgs * sizeof(*ssd->maptbl));
+        ssd_zero_lazy(ssd->rmap, spp->tt_pgs * sizeof(*ssd->rmap));
+        if (ssd->map_live) {
+            memset(ssd->map_live, 0,
+                   2 * ssd->map_leaves * sizeof(*ssd->map_live));
+        }
+    }
+    ssd_zero_lazy(ssd->pg_states, spp->tt_pgs * sizeof(*ssd->pg_states));
+    for (uint64_t i = 0; i < (uint64_t)spp->tt_blks; i++) {
+        struct nand_block *blk = ftlp_blk(ssd, i);
+
+        /* Keep the block's page storage and physical identity. */
+        if (blk->wp || blk->ipc || blk->vpc || blk->erase_cnt ||
+            blk->read_cnt || blk->pe_limit || blk->overworn) {
+            blk->wp = blk->ipc = blk->vpc = 0;
+            blk->erase_cnt = 0;
+            blk->read_cnt = 0;
+            blk->pe_limit = 0;
+            blk->overworn = false;
+        }
+    }
+}
+
 static void ftlp_commit_sparse(struct ssd *ssd, FtlpSparseState *s)
 {
     struct ssdparams *spp = &ssd->sp;
@@ -2960,7 +2997,13 @@ void ssd_restore_commit(SsdRestore *restore, int64_t delta)
         FtlpPrepared *section = g_ptr_array_index(restore->sections, i);
         struct ssd *ssd = section->ssd;
 
+        /* These transient entries refer to the old mappings. Drop them
+         * only after every incoming namespace has passed preparation. */
+        ssd_buffer_discard_range(ssd, 0, UINT64_MAX);
+        rcache_drop_all(ssd);
+        ssd_oneshot_drop_all(ssd);
         if (section->sparse) {
+            ftlp_clear_sparse(ssd);
             ftlp_commit_sparse(ssd, &section->sparse_state);
         } else {
             ftlp_commit(ssd, &section->dense);

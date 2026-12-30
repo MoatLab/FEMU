@@ -527,6 +527,7 @@ void ssd_release(struct ssd *ssd, FemuMemCat cat, void *p, uint64_t nmemb,
                  size_t size);
 void *ssd_alloc_lazy(struct ssd *ssd, FemuMemCat cat, uint64_t nmemb,
                      size_t size, const char *what);
+void ssd_zero_lazy(void *p, size_t bytes);
 void ssd_release_lazy(struct ssd *ssd, FemuMemCat cat, void *p,
                       uint64_t nmemb, size_t size);
 pqueue_t *ssd_pqueue_new(struct ssd *ssd, size_t n, pqueue_cmp_pri_f cmppri,
@@ -781,6 +782,7 @@ uint64_t ssd_coarse_ppa_to_piu(const struct ssd *ssd, const struct ppa *base);
 struct ppa ssd_coarse_piu_to_ppa(const struct ssd *ssd, uint64_t piu);
 bool ssd_coarse_leaf_empty(const struct ssd *ssd, uint64_t lpn,
                            uint64_t *next_lpn);
+void ssd_coarse_reset_maps(struct ssd *ssd);
 void ssd_coarse_restore_iu(struct ssd *ssd, uint64_t liu,
                            const struct ppa *base_ppa, uint64_t sub_valid);
 uint64_t ssd_coarse_program_iu(struct ssd *ssd, uint64_t liu,

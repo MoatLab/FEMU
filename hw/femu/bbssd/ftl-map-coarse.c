@@ -246,6 +246,18 @@ static void coarse_rmap_store(struct femu_map_coarse *cm, uint64_t piu,
     *slot = raw;
 }
 
+void ssd_coarse_reset_maps(struct ssd *ssd)
+{
+    struct femu_map_coarse *cm = coarse_priv(ssd);
+
+    ssd_zero_lazy(cm->l2p, cm->tt_ius * sizeof(*cm->l2p));
+    ssd_zero_lazy(cm->rmap, cm->tt_ius * sizeof(*cm->rmap));
+    ssd_zero_lazy(cm->sub_valid, cm->tt_ius * cm->sub_bytes);
+    if (cm->leaf_live) {
+        memset(cm->leaf_live, 0, 2 * cm->iu_leaves * sizeof(*cm->leaf_live));
+    }
+}
+
 void ssd_coarse_restore_iu(struct ssd *ssd, uint64_t liu,
                            const struct ppa *base_ppa, uint64_t sub_valid)
 {
