@@ -730,6 +730,41 @@ void femu_register_tests_modes(void)
             "plp_fail_mode=normal,plp_health=0,ocp=on,"
             "ocp_profile=BAABAAAAAABAB"
     });
+    qos_add_test("plp-fdp-keep", "femu", femu_test_plp_fdp,
+                 &(QOSGraphTestOptions) {
+        .arg = (void *)"keep",
+        .edge.extra_device_opts =
+            "id=power,devsz_mb=8,secsz=512,secs_per_pg=8,pgs_per_blk=8,"
+            "blks_per_pl=80,pls_per_lun=1,luns_per_ch=2,nchs=2,"
+            "subsys=fdpsub,femu_mode=1,buffer_size=16,vwc=0,power_loss=on,"
+            "plp=on,pg_wr_lat=2000000000"
+    });
+    qos_add_test("plp-fdp-fail-rom", "femu", femu_test_plp_fdp,
+                 &(QOSGraphTestOptions) {
+        .arg = (void *)"rom",
+        .edge.extra_device_opts =
+            "id=power,devsz_mb=8,secsz=512,secs_per_pg=8,pgs_per_blk=8,"
+            "blks_per_pl=80,pls_per_lun=1,luns_per_ch=2,nchs=2,"
+            "subsys=fdpsub,femu_mode=1,buffer_size=16,vwc=0,power_loss=on,"
+            "plp=on,plp_fail_mode=rom,plp_health=0"
+    });
+    qos_add_test("plp-fdp-fail-wtm", "femu", femu_test_plp_fail_wtm,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts =
+            "id=power,devsz_mb=8,secsz=512,secs_per_pg=8,pgs_per_blk=8,"
+            "blks_per_pl=80,pls_per_lun=1,luns_per_ch=2,nchs=2,"
+            "subsys=fdpsub,femu_mode=1,buffer_size=16,vwc=1,power_loss=on,plp=on,"
+            "plp_fail_mode=wtm,pg_wr_lat=2000000000"
+    });
+    qos_add_test("plp-fdp-fail-normal", "femu", femu_test_plp_fdp,
+                 &(QOSGraphTestOptions) {
+        .arg = (void *)"normal",
+        .edge.extra_device_opts =
+            "id=power,devsz_mb=8,secsz=512,secs_per_pg=8,pgs_per_blk=8,"
+            "blks_per_pl=80,pls_per_lun=1,luns_per_ch=2,nchs=2,"
+            "subsys=fdpsub,femu_mode=1,buffer_size=16,vwc=0,power_loss=on,"
+            "plp=on,plp_fail_mode=normal,plp_health=0"
+    });
     qos_add_test("io-stages-ns", "femu", femu_test_io_stages_ns,
                  &(QOSGraphTestOptions) {
         .edge.extra_device_opts = "id=stns,femu_mode=1,devsz_mb=16,"

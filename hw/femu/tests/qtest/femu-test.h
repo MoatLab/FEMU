@@ -1365,6 +1365,7 @@ void femu_test_durable_partial2(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_durable_stall(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_durable_wz_copy(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_durable_refused(void *obj, void *data, QGuestAllocator *alloc);
+void femu_test_plp_fdp(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_plp_keep(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_plp_fail_rom(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_plp_fail_wtm(void *obj, void *data, QGuestAllocator *alloc);

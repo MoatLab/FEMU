@@ -2232,6 +2232,48 @@ static uint8_t femu_plp_cw(FemuCtrlState *c, uint64_t buf)
     return qtest_readb(c->pdev->bus->qts, buf);
 }
 
+/* Check protected and failed FUA placement without an OCP profile. */
+void femu_test_plp_fdp(void *obj, void *data, QGuestAllocator *alloc)
+{
+    QFemu *femu = obj;
+    QTestState *qts = femu->dev.bus->qts;
+    FemuCtrlState c = { 0 };
+    uint64_t buf = guest_alloc(alloc, 4096);
+    uint64_t list = guest_alloc(alloc, 4096);
+    bool rom = !strcmp(data, "rom");
+    bool healthy = !strcmp(data, "keep");
+
+    femu_enable(&c, &femu->dev, alloc);
+    femu_create_io_queues(&c);
+    g_assert_cmpuint(femu_plp_cw(&c, buf), ==,
+                     healthy ? 0 : (rom ? 0x18 : 0x10));
+    qtest_memset(qts, buf, 0xa1, 4096);
+    g_assert_cmphex(femu_fdp_wb_write(&c, 0, 1, buf, list, 1, true), ==,
+                    rom ? FEMU_SC(NVME_WRITE_TO_RO) : NVME_SUCCESS);
+    g_assert_cmpuint(femu_fdp_handle_vpc(qts, 1), ==, !healthy && !rom);
+    if (!rom) {
+        qtest_memset(qts, buf, 0xb2, 4096);
+        g_assert_cmphex(femu_fdp_wb_write(&c, 1, 1, buf, list, 2, false), ==,
+                        NVME_SUCCESS);
+        femu_power_flush(&c, 1);
+        g_assert_cmpuint(femu_fdp_handle_vpc(qts, 2), ==, !healthy);
+        qtest_memset(qts, buf, 0xc3, 4096);
+        g_assert_cmphex(femu_fdp_wb_write(&c, 1, 1, buf, list, 3, false), ==,
+                        NVME_SUCCESS);
+    }
+    femu_power_cut(&c);
+    femu_power_read(&c, buf, 1, 0, rom ? 0 : 0xa1);
+    femu_power_read(&c, buf, 1, 8, rom ? 0 : (healthy ? 0xc3 : 0xb2));
+    g_assert_cmpuint(femu_fdp_handle_vpc(qts, 1), ==, !rom);
+    g_assert_cmpuint(femu_fdp_handle_vpc(qts, 2), ==, !healthy && !rom);
+    g_assert_cmpuint(femu_fdp_handle_vpc(qts, 3), ==, healthy);
+    femu_queue_free(&c, &c.io);
+    femu_disable(&c);
+    guest_free(alloc, list);
+    guest_free(alloc, buf);
+    qos_invalidate_command_line();
+}
+
 /* the microseconds a write takes */
 static int64_t femu_plp_write_us(FemuCtrlState *c, uint64_t buf,
                                  uint8_t pattern, bool fua)

@@ -1221,11 +1221,14 @@ handle. A cut drops the pending placement and restores the original
 bytes. Host write counters include acknowledged writes lost in the cut.
 Media counters charge only pages that reached a reclaim unit. Flush
 programs each page through its last selected handle. FUA programs the
-page directly. With `durable_at_done=on`, direct writes and buffer
+page directly unless healthy power-loss protection covers the buffer.
+With `durable_at_done=on`, direct writes and buffer
 write-back use the same journal slots as ordinary BBSSD. A cut during
 an FUA program restores the version from before the first buffered
 write to that page. Physical placement and media accounting remain
-as booked. FDP power loss excludes `awupf_lbas`, `plp`, `sdc` and
+as booked. With `plp=on`, a protected cut writes each dirty page to
+its selected handle. As in ordinary BBSSD, `plp` and `durable_at_done`
+cannot be combined. FDP power loss excludes `awupf_lbas`, `sdc` and
 `events_file`.
 
 With `durable_at_done=on` a page is durable when its program ends, not

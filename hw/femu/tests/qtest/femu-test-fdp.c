@@ -8,7 +8,7 @@
  */
 
 #include "qemu/osdep.h"
-#include "femu-test.h"
+#include "femu-test-bbssd.h"
 
 #define FEMU_FDP_EVT_RU_NOT_FULLY_WRITTEN 0x00
 
@@ -3784,7 +3784,7 @@ void femu_test_fdp_ns_refused(void *obj, void *data,
         { "'devsz_mb':1,'femu_mode':1,'namespaces':2,'subsys':'fdpsub',"
           "'power_loss':true,'buffer_size':4", "power_loss with FDP" },
         { "'devsz_mb':1,'femu_mode':1,'subsys':'fdpsub','power_loss':true,"
-          "'buffer_size':4,'plp':true", "power_loss with FDP" },
+          "'buffer_size':4,'awupf_lbas':2", "power_loss with FDP" },
         { "'devsz_mb':1,'femu_mode':1,'namespaces':2,'subsys':'fdpsub',"
           "'namespace_modes':'bbssd,nossd'", "every namespace in bbssd" },
         { "'devsz_mb':1,'femu_mode':3,'namespaces':2,'subsys':'fdpsub'",

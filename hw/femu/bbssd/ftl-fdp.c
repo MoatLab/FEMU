@@ -2769,7 +2769,9 @@ uint64_t ssd_write_fdp(struct ssd *ssd, NvmeRequest *req)
     uint64_t start_lpn, end_lpn;
 
     req->xfer_bytes = 0;
-    if (ssd_buffer_enabled(ssd) && !(le16_to_cpu(rw->control) & NVME_RW_FUA) &&
+    if (ssd_buffer_enabled(ssd) &&
+        (!(le16_to_cpu(rw->control) & NVME_RW_FUA) ||
+         femu_plp_ok(ssd_ctrl(ssd))) &&
         (!ssd_ctrl(ssd)->power_loss || req->write_data)) {
         return fdp_buffered_write(ssd, req);
     }
