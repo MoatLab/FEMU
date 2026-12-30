@@ -155,6 +155,7 @@ struct FemuCxlMedia {
     uint64_t snapshot[8];
     bool live_migration;
     bool ftl_precopy;
+    bool ftl_file_staging;
     MemoryRegion *migration_ram;
     MemoryRegion *migration_map;
     Error *migration_blocker;

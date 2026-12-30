@@ -2192,6 +2192,12 @@ static void cxl_realize(PCIDevice *dev, Error **errp)
         error_setg(errp, "ftl-precopy requires live-migration and ftl");
         return;
     }
+    if (s->ftl_file_staging &&
+        (!s->live_migration || !s->ftl || s->ftl_precopy)) {
+        error_setg(errp, "ftl-file-staging requires live-migration and ftl "
+                   "with ftl-precopy disabled");
+        return;
+    }
     if (s->live_migration &&
         (s->cca_enabled || (s->der && strcmp(s->der, "off")) ||
          !pci_get_bus(dev)->parent_dev ||
@@ -3205,6 +3211,8 @@ static void cxl_init(Object *obj)
 }
 
 static const Property cxl_props[] = {
+    DEFINE_PROP_BOOL("ftl-file-staging", FemuCxlSsd, media.ftl_file_staging,
+                     false),
     DEFINE_PROP_BOOL("ftl-precopy", FemuCxlSsd, media.ftl_precopy, false),
     DEFINE_PROP_BOOL("live-migration", FemuCxlSsd, media.live_migration, false),
     DEFINE_PROP_STRING("checkpoint-in", FemuCxlSsd, media.checkpoint_in),
@@ -3607,12 +3615,14 @@ static bool cxl_media_load(QEMUFile *f, void *pv, size_t size,
                 goto fail;
             }
         }
-        if (len > G_MAXUINT) {
+        if (s->ftl_file_staging || len > G_MAXUINT) {
             staged = femu_mig_stage_raw(f, len, errp);
             if (!staged) {
                 goto fail;
             }
             image = (const uint8_t *)g_mapped_file_get_contents(staged);
+            key.release = femu_mig_release_pages;
+            key.opaque = staged;
         } else {
             buf = g_try_malloc(len);
             if (!buf || (s->ftl_precopy ? !cxl_ftl_get(f, s, buf, len) :

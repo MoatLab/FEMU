@@ -885,7 +885,12 @@ Ordinary live migration streams dense FTL records with the existing
 64-bit length and checksum. At 4 GiB and above the destination stages
 the FTL in a temporary file and maps it for restore. Reserve space for
 the whole section on the temporary filesystem and use an updated
-receiver. Smaller sections still use memory. The written-sector bitmap,
+receiver. Smaller sections use memory by default. Set
+`ftl-file-staging=on` on the destination to stage all ordinary FTL
+sections. This requires `live-migration=on,ftl=on,ftl-precopy=off`.
+The option is local to the receiver and leaves the wire format unchanged.
+Restore can discard clean mapped pages between passes. This can increase
+disk reads and pause time. The written-sector bitmap,
 cache and labels have separate memory costs. Incoming labels are installed
 after the FTL is accepted. Pre-copy still requires an FTL below 4 GiB.
 

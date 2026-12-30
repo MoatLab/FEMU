@@ -39,6 +39,7 @@ typedef struct FemuCtrl FemuCtrl;
 extern const VMStateDescription femu_vmstate;
 
 /* Caller validates the image length against device and host limits. */
+void femu_mig_release_pages(void *opaque);
 GMappedFile *femu_mig_stage_raw(QEMUFile *f, uint64_t len, Error **errp);
 
 struct FemuMigrationInfo;

@@ -316,12 +316,13 @@ static void mig_free_ftls(FemuCtrl *n)
     n->mig_ftl_len = 0;
 }
 
-static void mig_release_pages(void *opaque)
+void femu_mig_release_pages(void *opaque)
 {
-    FemuCtrl *n = opaque;
+    GMappedFile *image = opaque;
 
     /* Only discard read-only pages backed by a completed scratch file. */
-    qemu_madvise(n->mig_ftl_buf, n->mig_ftl_len, QEMU_MADV_DONTNEED);
+    qemu_madvise(g_mapped_file_get_contents(image),
+                 g_mapped_file_get_length(image), QEMU_MADV_DONTNEED);
 }
 
 void femu_migrate_exit(FemuCtrl *n)
@@ -1074,8 +1075,8 @@ static int femu_vmstate_post_load(void *opaque, int version_id)
     uint32_t qmax = MIN((uint32_t)(n->nr_io_queues + 1),
                         (uint32_t)FEMU_MIG_MAX_Q);
     SsdPersistKey key = {
-        .release = n->mig_ftl_file ? mig_release_pages : NULL,
-        .opaque = n,
+        .release = n->mig_ftl_file ? femu_mig_release_pages : NULL,
+        .opaque = n->mig_ftl_file,
         .digest = expected_digest,
         .digest1 = expected_digest,
         .aging = false,
