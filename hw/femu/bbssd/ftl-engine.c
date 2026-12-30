@@ -413,9 +413,6 @@ static uint64_t eng_fw_book(struct ssd *ssd, uint64_t stime, uint32_t cost_ns)
     if (!ncores || !cost_ns) {
         return stime;
     }
-    if (ncores > 64) {
-        ncores = 64;
-    }
     avail = ssd->eng_fw_avail_ns[0];
     for (uint32_t c = 1; c < ncores; c++) {
         if (ssd->eng_fw_avail_ns[c] < avail) {
@@ -1306,6 +1303,54 @@ FemuBlockEngine *ftl_engine_create(const FemuBlockConfig *cfg, char **err_out)
         return NULL;
     }
 
+    const struct femu_ftl_policy_ops *policy = NULL;
+    uint64_t page_size = (uint64_t)geometry.secsz * geometry.secs_per_pg;
+
+    if (page_size % c->lba_bytes || page_size > (c->devsz_mb << 20)) {
+        if (err_out) {
+            *err_out = strdup("NAND page must hold whole LBAs and fit the namespace");
+        }
+        return NULL;
+    }
+    if (c->pg_rd_lat < 0 || c->pg_wr_lat < 0 || c->blk_er_lat < 0 ||
+        c->ch_xfer_lat < 0 || c->cmd_addr_lat < 0 || c->pg_xfer_lat < 0 ||
+        c->status_lat < 0 || c->trim_lat_ns < 0 || c->l2p_dram_ns < 0 ||
+        c->dram_hit_ns < 0 || c->fw_gc_page_ns < 0 ||
+        c->oneshot_prog_ns > INT64_MAX || c->oneshot_latch_ns > INT64_MAX) {
+        if (err_out) {
+            *err_out = strdup("latencies must be nonnegative signed nanoseconds");
+        }
+        return NULL;
+    }
+    if (c->fw_cores > G_N_ELEMENTS(ssd->eng_fw_avail_ns) ||
+        c->buffer_size < 0 || c->buffer_thres_pcent < 0 ||
+        c->buffer_thres_pcent > 100 || c->cell_pages < 0 ||
+        (uint32_t)c->cell_pages > G_N_ELEMENTS(ssd->eng_oneshot_lpns) ||
+        c->preempt_policy > NAND_PREEMPT_SQ_PRIO ||
+        (c->prog_mode != FEMU_PROG_PAGE &&
+         c->prog_mode != FEMU_PROG_ONESHOT_BUF &&
+         c->prog_mode != FEMU_PROG_ONESHOT_LATCH) ||
+        (unsigned)c->dep_mode > FEMU_DEP_DETAILED ||
+        (unsigned)c->payload_mode > FEMU_PAYLOAD_METADATA_ONLY) {
+        if (err_out) {
+            *err_out = strdup("invalid buffer, firmware, media or dependency settings");
+        }
+        return NULL;
+    }
+    for (size_t i = 0; i < G_N_ELEMENTS(builtin_policies); i++) {
+        if (!c->gc_policy[0] ||
+            !strncmp(c->gc_policy, builtin_policies[i].name, sizeof(c->gc_policy))) {
+            policy = &builtin_policies[i];
+            break;
+        }
+    }
+    if (!policy) {
+        if (err_out) {
+            *err_out = strdup("unknown standalone GC policy");
+        }
+        return NULL;
+    }
+
     ssd = calloc(1, sizeof(*ssd));
     if (!ssd) {
         return NULL;
@@ -1357,14 +1402,6 @@ FemuBlockEngine *ftl_engine_create(const FemuBlockConfig *cfg, char **err_out)
     spp->oneshot_latch_ns = c->oneshot_latch_ns;
     spp->preempt_policy = c->preempt_policy;
     spp->onfi_bus_guards = c->onfi_bus_guards;
-    if (spp->prog_oneshot &&
-        (uint32_t)spp->cell_pages > G_N_ELEMENTS(ssd->eng_oneshot_lpns)) {
-        if (err_out) {
-            *err_out = strdup("one-shot programming supports up to five pages per cell");
-        }
-        ftl_engine_destroy(ssd);
-        return NULL;
-    }
     ssd->eng_oneshot_wl_pages = (uint32_t)spp->cell_pages;
     ssd->eng_fw_cores = c->fw_cores;
     ssd->eng_fw_submit_ns = c->fw_submit_ns;
@@ -1397,15 +1434,7 @@ FemuBlockEngine *ftl_engine_create(const FemuBlockConfig *cfg, char **err_out)
         return NULL;
     }
 
-    ssd->policy = &builtin_policies[0];
-    for (size_t i = 0; i < sizeof(builtin_policies) /
-                           sizeof(builtin_policies[0]); i++) {
-        if (c->gc_policy[0] &&
-            !strcmp(c->gc_policy, builtin_policies[i].name)) {
-            ssd->policy = &builtin_policies[i];
-            break;
-        }
-    }
+    ssd->policy = policy;
 
     ssd->ch = calloc((size_t)spp->nchs, sizeof(struct ssd_channel));
     ssd->pg_states = eng_alloc_lazy((uint64_t)spp->tt_pgs,

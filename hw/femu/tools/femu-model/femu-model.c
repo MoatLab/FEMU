@@ -43,7 +43,7 @@ static bool parse_u64_tok(const char *s, int base, uint64_t *out)
     gchar *end = NULL;
     guint64 v;
 
-    if (!s || !*s) {
+    if (!s || !g_ascii_isdigit(*s)) {
         return false;
     }
     errno = 0;
@@ -53,6 +53,21 @@ static bool parse_u64_tok(const char *s, int base, uint64_t *out)
     }
     *out = (uint64_t)v;
     return true;
+}
+
+static bool parse_bounded(const char *text, int base, uint64_t min,
+                          uint64_t max, uint64_t *value)
+{
+    return parse_u64_tok(text, base, value) && *value >= min && *value <= max;
+}
+
+static bool parse_nonnegative(const char *text, double *value)
+{
+    char *end = NULL;
+
+    errno = 0;
+    *value = g_ascii_strtod(text, &end);
+    return !errno && end != text && !*end && isfinite(*value) && *value >= 0;
 }
 
 static int split_csv(char *line, char **cols, int max_cols)
@@ -840,6 +855,18 @@ enum {
     OPT_SIZE_MB,
     OPT_BLOCK_SIZE,
     OPT_DEPTH,
+    OPT_SECSZ,
+    OPT_SECS_PER_PG,
+    OPT_CH_XFER_LAT,
+    OPT_GC_SEED,
+    OPT_BUFFER_THRES_PCENT,
+    OPT_TRIM_LAT_NS,
+    OPT_L2P_DRAM_NS,
+    OPT_DRAM_HIT_NS,
+    OPT_DRAM_ROW_BYTES,
+    OPT_DRAM_TRP_NS,
+    OPT_DRAM_TRCD_NS,
+    OPT_DRAM_TCL_NS,
     OPT_NCHS,
     OPT_LUNS,
     OPT_PLS,
@@ -912,6 +939,18 @@ int main(int argc, char **argv)
         { "size-mb", required_argument, NULL, OPT_SIZE_MB },
         { "block-size", required_argument, NULL, OPT_BLOCK_SIZE },
         { "depth", required_argument, NULL, OPT_DEPTH },
+        { "secsz", required_argument, NULL, OPT_SECSZ },
+        { "secs-per-pg", required_argument, NULL, OPT_SECS_PER_PG },
+        { "ch-xfer-lat", required_argument, NULL, OPT_CH_XFER_LAT },
+        { "gc-seed", required_argument, NULL, OPT_GC_SEED },
+        { "buffer-thres-pcent", required_argument, NULL, OPT_BUFFER_THRES_PCENT },
+        { "trim-lat-ns", required_argument, NULL, OPT_TRIM_LAT_NS },
+        { "l2p-dram-ns", required_argument, NULL, OPT_L2P_DRAM_NS },
+        { "dram-hit-ns", required_argument, NULL, OPT_DRAM_HIT_NS },
+        { "dram-row-bytes", required_argument, NULL, OPT_DRAM_ROW_BYTES },
+        { "dram-trp-ns", required_argument, NULL, OPT_DRAM_TRP_NS },
+        { "dram-trcd-ns", required_argument, NULL, OPT_DRAM_TRCD_NS },
+        { "dram-tcl-ns", required_argument, NULL, OPT_DRAM_TCL_NS },
         { "nchs", required_argument, NULL, OPT_NCHS },
         { "luns-per-ch", required_argument, NULL, OPT_LUNS },
         { "pls-per-lun", required_argument, NULL, OPT_PLS },
@@ -992,7 +1031,7 @@ int main(int argc, char **argv)
     double age_gb = 0.0;
     bool read_pct_set = false;
     int depth = 1;
-    int opt;
+    int opt, option_index = 0;
     bool want_pi = false;
     bool want_opal = false;
     bool want_payload_compress = false;
@@ -1005,7 +1044,18 @@ int main(int argc, char **argv)
     femu_block_config_default(&bcfg);
     femu_zns_config_default(&zcfg);
 
-    while ((opt = getopt_long(argc, argv, "", long_opts, NULL)) != -1) {
+    /* Check the full token before narrowing to the destination field. */
+#define READ_UINT(field, base, low, high) do {                              \
+        uint64_t parsed;                                                    \
+        if (!parse_bounded(optarg, base, low, high, &parsed)) {              \
+            fprintf(stderr, "femu-model: invalid --%s value '%s'\n",         \
+                    long_opts[option_index].name, optarg);                  \
+            return 2;                                                       \
+        }                                                                   \
+        (field) = parsed;                                                   \
+    } while (0)
+
+    while ((opt = getopt_long(argc, argv, "", long_opts, &option_index)) != -1) {
         switch (opt) {
         case OPT_MODE:
             mode = optarg;
@@ -1024,7 +1074,7 @@ int main(int argc, char **argv)
             out_path = optarg;
             break;
         case OPT_SIZE_MB:
-            bcfg.devsz_mb = (uint64_t)g_ascii_strtoull(optarg, NULL, 0);
+            READ_UINT(bcfg.devsz_mb, 0, 1, UINT64_MAX >> 20);
             zcfg.devsz_mb = bcfg.devsz_mb;
             break;
         case OPT_BLOCK_SIZE: {
@@ -1040,52 +1090,92 @@ int main(int argc, char **argv)
             break;
         }
         case OPT_DEPTH:
-            depth = atoi(optarg);
+            READ_UINT(depth, 10, 1, INT_MAX);
+            break;
+        case OPT_SECSZ:
+            READ_UINT(bcfg.secsz, 0, 1, INT32_MAX);
+            break;
+        case OPT_SECS_PER_PG:
+            READ_UINT(bcfg.secs_per_pg, 0, 1, INT32_MAX);
+            break;
+        case OPT_CH_XFER_LAT:
+            READ_UINT(bcfg.ch_xfer_lat, 0, 0, INT32_MAX);
+            break;
+        case OPT_GC_SEED:
+            READ_UINT(bcfg.gc_seed, 0, 0, UINT64_MAX);
+            break;
+        case OPT_BUFFER_THRES_PCENT:
+            READ_UINT(bcfg.buffer_thres_pcent, 0, 0, 100);
+            break;
+        case OPT_TRIM_LAT_NS:
+            READ_UINT(bcfg.trim_lat_ns, 0, 0, INT32_MAX);
+            break;
+        case OPT_L2P_DRAM_NS:
+            READ_UINT(bcfg.l2p_dram_ns, 0, 0, INT32_MAX);
+            break;
+        case OPT_DRAM_HIT_NS:
+            READ_UINT(bcfg.dram_hit_ns, 0, 0, INT32_MAX);
+            break;
+        case OPT_DRAM_ROW_BYTES:
+            READ_UINT(bcfg.dram_row_bytes, 0, 0, UINT32_MAX);
+            break;
+        case OPT_DRAM_TRP_NS:
+            READ_UINT(bcfg.dram_trp_ns, 0, 0, UINT32_MAX);
+            break;
+        case OPT_DRAM_TRCD_NS:
+            READ_UINT(bcfg.dram_trcd_ns, 0, 0, UINT32_MAX);
+            break;
+        case OPT_DRAM_TCL_NS:
+            READ_UINT(bcfg.dram_tcl_ns, 0, 0, UINT32_MAX);
             break;
         case OPT_NCHS:
-            bcfg.nchs = atoi(optarg);
+            READ_UINT(bcfg.nchs, 10, 1, INT32_MAX);
             break;
         case OPT_LUNS:
-            bcfg.luns_per_ch = atoi(optarg);
+            READ_UINT(bcfg.luns_per_ch, 10, 1, INT32_MAX);
             break;
         case OPT_PLS:
-            bcfg.pls_per_lun = atoi(optarg);
+            READ_UINT(bcfg.pls_per_lun, 10, 1, INT32_MAX);
             break;
         case OPT_PGS:
-            bcfg.pgs_per_blk = atoi(optarg);
+            READ_UINT(bcfg.pgs_per_blk, 10, 1, INT32_MAX);
             break;
         case OPT_BLKS:
-            bcfg.blks_per_pl = atoi(optarg);
+            READ_UINT(bcfg.blks_per_pl, 10, 1, INT32_MAX);
             break;
         case OPT_PG_RD:
-            bcfg.pg_rd_lat = atoi(optarg);
+            READ_UINT(bcfg.pg_rd_lat, 10, 0, INT32_MAX);
             break;
         case OPT_PG_WR:
-            bcfg.pg_wr_lat = atoi(optarg);
+            READ_UINT(bcfg.pg_wr_lat, 10, 0, INT32_MAX);
             break;
         case OPT_BLK_ER:
-            bcfg.blk_er_lat = atoi(optarg);
+            READ_UINT(bcfg.blk_er_lat, 10, 0, INT32_MAX);
             break;
         case OPT_CMD_ADDR:
-            bcfg.cmd_addr_lat = atoi(optarg);
+            READ_UINT(bcfg.cmd_addr_lat, 10, 0, INT32_MAX);
             break;
         case OPT_PG_XFER:
-            bcfg.pg_xfer_lat = atoi(optarg);
+            READ_UINT(bcfg.pg_xfer_lat, 10, 0, INT32_MAX);
             break;
         case OPT_STATUS_LAT:
-            bcfg.status_lat = atoi(optarg);
+            READ_UINT(bcfg.status_lat, 10, 0, INT32_MAX);
             break;
         case OPT_GC_THRES:
-            bcfg.gc_thres_pcent = atoi(optarg);
+            READ_UINT(bcfg.gc_thres_pcent, 10, 0, 100);
             break;
         case OPT_GC_HIGH:
-            bcfg.gc_thres_pcent_high = atoi(optarg);
+            READ_UINT(bcfg.gc_thres_pcent_high, 10, 0, 100);
             break;
         case OPT_GC_POLICY:
-            snprintf(bcfg.gc_policy, sizeof(bcfg.gc_policy), "%s", optarg);
+            if (!*optarg || g_strlcpy(bcfg.gc_policy, optarg,
+                                     sizeof(bcfg.gc_policy)) >= sizeof(bcfg.gc_policy)) {
+                fprintf(stderr, "femu-model: invalid GC policy name\n");
+                return 2;
+            }
             break;
         case OPT_BUF_SZ:
-            bcfg.buffer_size = atoi(optarg);
+            READ_UINT(bcfg.buffer_size, 10, 0, INT32_MAX);
             break;
         case OPT_FDP_NRG: {
             uint64_t v = 0;
@@ -1109,7 +1199,7 @@ int main(int argc, char **argv)
             break;
         }
         case OPT_FDP_LPR:
-            bcfg.fdp_lines_per_ru = atoi(optarg);
+            READ_UINT(bcfg.fdp_lines_per_ru, 10, 1, INT32_MAX);
             break;
         case OPT_ZNS_CH: {
             uint64_t v = 0;
@@ -1167,13 +1257,13 @@ int main(int argc, char **argv)
             break;
         }
         case OPT_ZNS_RD:
-            zcfg.pg_rd_lat_ns = (int64_t)g_ascii_strtoll(optarg, NULL, 0);
+            READ_UINT(zcfg.pg_rd_lat_ns, 0, 0, INT64_MAX);
             break;
         case OPT_ZNS_WR:
-            zcfg.pg_wr_lat_ns = (int64_t)g_ascii_strtoll(optarg, NULL, 0);
+            READ_UINT(zcfg.pg_wr_lat_ns, 0, 0, INT64_MAX);
             break;
         case OPT_ZNS_ER:
-            zcfg.blk_er_lat_ns = (int64_t)g_ascii_strtoll(optarg, NULL, 0);
+            READ_UINT(zcfg.blk_er_lat_ns, 0, 0, INT64_MAX);
             break;
         case OPT_FROM_CKPT:
             from_ckpt = optarg;
@@ -1185,15 +1275,19 @@ int main(int argc, char **argv)
             save_ckpt = optarg;
             break;
         case OPT_BENCH_OPS:
-            sw.ops = (uint64_t)g_ascii_strtoull(optarg, NULL, 0);
+            READ_UINT(sw.ops, 0, 0, UINT64_MAX);
             break;
         case OPT_DEP_MODE:
             if (!strcmp(optarg, "detailed")) {
                 bcfg.dep_mode = FEMU_DEP_DETAILED;
             } else if (!strcmp(optarg, "aggregate")) {
                 bcfg.dep_mode = FEMU_DEP_AGGREGATE;
-            } else {
+            } else if (!strcmp(optarg, "off")) {
                 bcfg.dep_mode = FEMU_DEP_OFF;
+            } else {
+                fprintf(stderr, "femu-model: unknown dependency mode '%s'\n",
+                        optarg);
+                return 2;
             }
             break;
         case OPT_PAYLOAD_MODE:
@@ -1220,20 +1314,15 @@ int main(int argc, char **argv)
             want_payload_compress = true;
             break;
         case OPT_COMPRESS_RATIO:
-            compress_ratio = g_ascii_strtod(optarg, NULL);
-            if (compress_ratio < 1.0) {
+            if (!parse_nonnegative(optarg, &compress_ratio) ||
+                compress_ratio < 1.0) {
                 fprintf(stderr,
                         "femu-model: --compress-ratio must be >= 1.0\n");
                 return 2;
             }
             break;
         case OPT_THIN_LIMIT_PCT:
-            thin_limit_pct = (uint32_t)g_ascii_strtoull(optarg, NULL, 0);
-            if (thin_limit_pct > 100) {
-                fprintf(stderr,
-                        "femu-model: --thin-limit-pct must be 0..100\n");
-                return 2;
-            }
+            READ_UINT(thin_limit_pct, 0, 0, 100);
             break;
         case OPT_PROG_MODE:
             if (!strcmp(optarg, "page")) {
@@ -1249,36 +1338,41 @@ int main(int argc, char **argv)
             }
             break;
         case OPT_ONESHOT_PROG_NS:
-            bcfg.oneshot_prog_ns = (uint64_t)g_ascii_strtoull(optarg, NULL, 0);
+            READ_UINT(bcfg.oneshot_prog_ns, 0, 0, INT64_MAX);
             break;
         case OPT_ONESHOT_LATCH_NS:
-            bcfg.oneshot_latch_ns = (uint64_t)g_ascii_strtoull(optarg, NULL, 0);
+            READ_UINT(bcfg.oneshot_latch_ns, 0, 0, INT64_MAX);
             break;
         case OPT_CELL_PAGES:
-            bcfg.cell_pages = atoi(optarg);
+            READ_UINT(bcfg.cell_pages, 10, 1, 5);
             break;
         case OPT_DRAM_BANKS:
-            bcfg.dram_banks = (uint32_t)g_ascii_strtoull(optarg, NULL, 0);
+            READ_UINT(bcfg.dram_banks, 0, 0, 64);
             break;
         case OPT_DRAM_MBPS:
-            bcfg.dram_mbps = (uint32_t)g_ascii_strtoull(optarg, NULL, 0);
+            READ_UINT(bcfg.dram_mbps, 0, 0, UINT32_MAX);
             break;
         case OPT_FW_CORES:
-            bcfg.fw_cores = (uint32_t)g_ascii_strtoull(optarg, NULL, 0);
+            READ_UINT(bcfg.fw_cores, 0, 0, 64);
             break;
         case OPT_FW_SUBMIT_NS:
-            bcfg.fw_submit_ns = (uint32_t)g_ascii_strtoull(optarg, NULL, 0);
+            READ_UINT(bcfg.fw_submit_ns, 0, 0, UINT32_MAX);
             break;
         case OPT_FW_COMPLETE_NS:
-            bcfg.fw_complete_ns = (uint32_t)g_ascii_strtoull(optarg, NULL, 0);
+            READ_UINT(bcfg.fw_complete_ns, 0, 0, UINT32_MAX);
             break;
         case OPT_PREEMPT_POLICY:
-            if (!strcmp(optarg, "fair")) {
+            if (!strcmp(optarg, "host") || !strcmp(optarg, "fair")) {
                 bcfg.preempt_policy = 1;
-            } else if (!strcmp(optarg, "deadline")) {
+            } else if (!strcmp(optarg, "sq-priority") || !strcmp(optarg, "deadline")) {
                 bcfg.preempt_policy = 2;
-            } else {
+            } else if (!strcmp(optarg, "legacy") ||
+                       !strcmp(optarg, "read-first")) {
                 bcfg.preempt_policy = 0;
+            } else {
+                fprintf(stderr, "femu-model: unknown preemption policy '%s'\n",
+                        optarg);
+                return 2;
             }
             break;
         case OPT_ONFI_BUS_GUARDS:
@@ -1297,20 +1391,27 @@ int main(int argc, char **argv)
             bcfg.policy_plugin_arg = optarg;
             break;
         case OPT_AGE_GB:
-            age_gb = g_ascii_strtod(optarg, NULL);
-            break;
         case OPT_AGE_TBW:
-            age_gb = g_ascii_strtod(optarg, NULL) * 1024.0;
+            if (!parse_nonnegative(optarg, &age_gb)) {
+                fprintf(stderr, "femu-model: invalid aging amount\n");
+                return 2;
+            }
+            if (opt == OPT_AGE_TBW) {
+                age_gb *= 1024.0;
+            }
             break;
         case OPT_MIX_READ_PCT:
-            sw.read_pct = (uint32_t)g_ascii_strtoull(optarg, NULL, 0);
+            READ_UINT(sw.read_pct, 0, 0, 100);
             read_pct_set = true;
             break;
         case OPT_ZIPF:
-            sw.zipf_alpha = g_ascii_strtod(optarg, NULL);
+            if (!parse_nonnegative(optarg, &sw.zipf_alpha)) {
+                fprintf(stderr, "femu-model: invalid Zipf exponent\n");
+                return 2;
+            }
             break;
         case OPT_SEED:
-            sw.seed = (uint64_t)g_ascii_strtoull(optarg, NULL, 0);
+            READ_UINT(sw.seed, 0, 0, UINT64_MAX);
             break;
         case OPT_LATENCY_PCT:
             sw.latency_pct = true;
@@ -1325,6 +1426,11 @@ int main(int argc, char **argv)
         }
     }
 
+#undef READ_UINT
+    if (optind < argc) {
+        fprintf(stderr, "femu-model: unexpected argument '%s'\n", argv[optind]);
+        return 2;
+    }
     if (checked && (strcmp(mode, "bbssd") || (!from_ckpt && !save_ckpt) ||
                     compress_ratio > 1.0 || thin_limit_pct ||
                     want_payload_compress)) {
@@ -1349,8 +1455,13 @@ int main(int argc, char **argv)
 
     if (age_gb > 0.0) {
         uint64_t pg_sz = (uint64_t)bcfg.secsz * bcfg.secs_per_pg;
-        uint64_t pages = (uint64_t)((age_gb * 1024.0 * 1024.0 * 1024.0) /
-                                    (double)(pg_sz ? pg_sz : 4096ULL));
+        double requested = age_gb * 1073741824.0 / pg_sz;
+
+        if (!isfinite(requested) || requested >= 0x1p64) {
+            fprintf(stderr, "femu-model: aging page count out of range\n");
+            return 2;
+        }
+        uint64_t pages = (uint64_t)requested;
 
         if (!sw.ops) {
             sw.ops = pages > 0 ? pages : 1;

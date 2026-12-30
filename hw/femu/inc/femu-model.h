@@ -210,7 +210,7 @@ typedef struct FemuBlockConfig {
     char     mapping_scheme[32];
     /* Phase 1-3 physics parity knobs (0 / false preserves legacy default) */
     uint8_t  prog_mode;          /* 0=page, 2=oneshot-buffered, 3=latched */
-    uint8_t  preempt_policy;     /* 0=read-first, 1=fair, 2=deadline */
+    uint8_t  preempt_policy;     /* 0=legacy, 1=host, 2=sq-priority */
     bool     onfi_bus_guards;
     int32_t  cell_pages;         /* bits/cell for one-shot grouping (1..5) */
     uint64_t oneshot_prog_ns;
