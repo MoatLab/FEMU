@@ -319,6 +319,15 @@ void ftl_advance(FemuBlockEngine *eng, uint64_t model_ns);
 bool ftl_power_cut(FemuBlockEngine *eng, uint64_t cut_ns);
 void ftl_engine_stats(FemuBlockEngine *eng, FtlEngineStats *out);
 bool ftl_engine_check_invariants(FemuBlockEngine *eng, char **err_out);
+/*
+ * Standalone v1 checkpoints require a quiescent non-FDP engine and matching
+ * native layout, geometry, policy and payload mode. Save drains buffered
+ * writes and replaces the destination with a private file by rename. This
+ * provides atomic publication, without a crash durability guarantee.
+ * Load requires an immutable regular file for the duration of the call.
+ * Rejected inputs leave the engine unchanged. The format has no checksum
+ * or full configuration identity. Use trusted checkpoints only.
+ */
 bool ftl_engine_save(FemuBlockEngine *eng, const char *path, char **err_out);
 bool ftl_engine_load(FemuBlockEngine *eng, const char *path, char **err_out);
 bool ftl_engine_vendor_cmd(FemuBlockEngine *eng, const FemuIssue *issue,

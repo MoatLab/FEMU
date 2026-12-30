@@ -7,6 +7,7 @@
  */
 
 #include "qemu/osdep.h"
+#include <glib/gstdio.h>
 #if defined(CONFIG_LINUX) || defined(FEMU_UNIT_STANDALONE)
 #include <sys/mman.h>
 #endif
@@ -2062,24 +2063,9 @@ static bool write_exact(FILE *fp, const void *buf, size_t len)
     return len == 0 || fwrite(buf, 1, len, fp) == len;
 }
 
-static bool read_exact(FILE *fp, void *buf, size_t len)
+static bool eng_write_checkpoint(struct ssd *ssd, FILE *fp)
 {
-    return len == 0 || fread(buf, 1, len, fp) == len;
-}
-
-bool ftl_engine_save(FemuBlockEngine *eng, const char *path, char **err_out)
-{
-    struct ssd *ssd = eng;
     FtlEngCkptHdr hdr;
-    FILE *fp;
-
-    if (!ssd || !path || ssd->fdp_enabled) {
-        if (err_out) {
-            *err_out = strdup("invalid engine or unsupported mode for save");
-        }
-        return false;
-    }
-    eng_wb_destage(ssd, 0, ssd->model_now_ns);
 
     memset(&hdr, 0, sizeof(hdr));
     hdr.magic = FTL_ENG_CKPT_MAGIC;
@@ -2101,13 +2087,6 @@ bool ftl_engine_save(FemuBlockEngine *eng, const char *path, char **err_out)
     hdr.wp_blk = ssd->wp.blk;
     hdr.wp_pg = ssd->wp.pg;
 
-    fp = fopen(path, "wb");
-    if (!fp) {
-        if (err_out) {
-            *err_out = strdup("cannot open checkpoint path for write");
-        }
-        return false;
-    }
     if (!write_exact(fp, &hdr, sizeof(hdr)) ||
         !write_exact(fp, ssd->maptbl,
                      (size_t)ssd->sp.tt_pgs * sizeof(struct ppa)) ||
@@ -2115,7 +2094,6 @@ bool ftl_engine_save(FemuBlockEngine *eng, const char *path, char **err_out)
                      (size_t)ssd->sp.tt_pgs * sizeof(uint64_t)) ||
         !write_exact(fp, ssd->pg_states,
                      (size_t)ssd->sp.tt_pgs * sizeof(struct nand_page))) {
-        fclose(fp);
         return false;
     }
     for (int i = 0; i < ssd->sp.tt_lines; i++) {
@@ -2125,7 +2103,6 @@ bool ftl_engine_save(FemuBlockEngine *eng, const char *path, char **err_out)
 
         if (!write_exact(fp, pair, sizeof(pair)) ||
             !write_exact(fp, times, sizeof(times))) {
-            fclose(fp);
             return false;
         }
     }
@@ -2138,14 +2115,12 @@ bool ftl_engine_save(FemuBlockEngine *eng, const char *path, char **err_out)
         struct line *ln;
 
         if (!write_exact(fp, counts, sizeof(counts))) {
-            fclose(fp);
             return false;
         }
         QTAILQ_FOREACH(ln, &ssd->lm.free_line_list, entry) {
             int32_t id = ln->id;
 
             if (!write_exact(fp, &id, sizeof(id))) {
-                fclose(fp);
                 return false;
             }
         }
@@ -2153,7 +2128,6 @@ bool ftl_engine_save(FemuBlockEngine *eng, const char *path, char **err_out)
             int32_t id = ln->id;
 
             if (!write_exact(fp, &id, sizeof(id))) {
-                fclose(fp);
                 return false;
             }
         }
@@ -2162,130 +2136,301 @@ bool ftl_engine_save(FemuBlockEngine *eng, const char *path, char **err_out)
             int32_t id = v->id;
 
             if (!write_exact(fp, &id, sizeof(id))) {
-                fclose(fp);
                 return false;
             }
         }
     }
     if (ssd->payload_space &&
         !write_exact(fp, ssd->payload_space, (size_t)ssd->ns_size_bytes)) {
-        fclose(fp);
         return false;
     }
-    fclose(fp);
     return true;
 }
 
-bool ftl_engine_load(FemuBlockEngine *eng, const char *path, char **err_out)
+bool ftl_engine_save(FemuBlockEngine *eng, const char *path, char **err_out)
 {
     struct ssd *ssd = eng;
-    struct ssdparams *spp;
-    FtlEngCkptHdr hdr;
+    g_autofree char *tmp = NULL;
     FILE *fp;
+    int fd;
+    bool ok = false;
 
-    if (!ssd || !path || ssd->fdp_enabled) {
-        return false;
-    }
-    spp = &ssd->sp;
-    fp = fopen(path, "rb");
-    if (!fp) {
+    if (!ssd || !path || !*path || ssd->fdp_enabled) {
         if (err_out) {
-            *err_out = strdup("cannot open checkpoint path for read");
+            *err_out = strdup("invalid engine or unsupported mode for save");
         }
         return false;
     }
-    if (!read_exact(fp, &hdr, sizeof(hdr)) ||
-        hdr.magic != FTL_ENG_CKPT_MAGIC ||
-        hdr.version != FTL_ENG_CKPT_VER ||
-        hdr.tt_pgs != (uint64_t)spp->tt_pgs ||
-        hdr.tt_lines != (uint64_t)spp->tt_lines) {
-        if (err_out) {
-            *err_out = strdup("checkpoint header mismatch");
+    tmp = g_strdup_printf("%s.XXXXXX", path);
+    fd = g_mkstemp(tmp);
+    if (fd >= 0) {
+        fp = fdopen(fd, "wb");
+        if (fp) {
+            eng_wb_destage(ssd, 0, ssd->model_now_ns);
+            ok = QTAILQ_EMPTY(&ssd->write_buffer) &&
+                 eng_write_checkpoint(ssd, fp);
+            if (fclose(fp) != 0) {
+                ok = false;
+            }
+            if (ok && g_rename(tmp, path) == 0) {
+                return true;
+            }
+        } else {
+            close(fd);
         }
-        fclose(fp);
+        g_unlink(tmp);
+    }
+    if (err_out) {
+        *err_out = strdup("could not publish standalone checkpoint");
+    }
+    return false;
+}
+
+/* v1 uses native layout. Line records need not be naturally aligned after
+ * the single-byte page states, so copy them before accessing their fields. */
+typedef struct EngLineRecord {
+    int32_t ipc, vpc;
+    uint64_t close_time, close_seq;
+} EngLineRecord;
+
+G_STATIC_ASSERT(sizeof(EngLineRecord) == 24);
+
+typedef struct EngCheckpoint {
+    FtlEngCkptHdr hdr;
+    const uint8_t *map, *reverse, *pages, *lines, *ids, *payload;
+    uint32_t counts[3];
+} EngCheckpoint;
+
+static const uint8_t *eng_take(const uint8_t **next, size_t *left,
+                               uint64_t count, size_t width)
+{
+    const uint8_t *start = *next;
+
+    if (count > *left / width) {
+        return NULL;
+    }
+    *left -= count * width;
+    *next += count * width;
+    return start;
+}
+
+static int32_t eng_line_id(const EngCheckpoint *cp, size_t index)
+{
+    int32_t id;
+
+    memcpy(&id, cp->ids + index * sizeof(id), sizeof(id));
+    return id;
+}
+
+typedef struct EngLineUsage {
+    uint64_t valid, invalid;
+    bool listed;
+} EngLineUsage;
+
+static uint64_t eng_decode_entry(const uint8_t *table, uint64_t index)
+{
+    uint64_t value;
+
+    memcpy(&value, table + index * sizeof(value), sizeof(value));
+    return ~value;
+}
+
+/* Matching every forward entry to a unique reverse entry and counting all
+ * valid pages establishes the inverse without allocating a per-page bitmap. */
+static bool eng_check_checkpoint_maps(struct ssd *ssd, const EngCheckpoint *cp,
+                                      EngLineUsage *usage)
+{
+    const struct ssdparams *sp = &ssd->sp;
+    uint64_t mapped = 0, valid = 0;
+
+    for (uint64_t i = 0; i < cp->hdr.tt_pgs; i++) {
+        struct ppa ppa = { .ppa = eng_decode_entry(cp->map, i) };
+        size_t line = (i / sp->pgs_per_blk) % sp->blks_per_pl;
+        uint64_t index;
+
+        if (cp->pages[i] == PG_VALID) {
+            usage[line].valid++;
+            valid++;
+        } else {
+            if (eng_decode_entry(cp->reverse, i) != INVALID_LPN) {
+                return false;
+            }
+            if (cp->pages[i] == PG_INVALID) {
+                usage[line].invalid++;
+            } else if (cp->pages[i] != PG_FREE) {
+                return false;
+            }
+        }
+        if (!mapped_ppa(&ppa)) {
+            continue;
+        }
+        if (ppa.g.rsv || ppa.g.sec || ppa.g.ch >= (unsigned)sp->nchs ||
+            ppa.g.lun >= (unsigned)sp->luns_per_ch ||
+            ppa.g.pl >= (unsigned)sp->pls_per_lun ||
+            ppa.g.blk >= (unsigned)sp->blks_per_pl ||
+            ppa.g.pg >= (unsigned)sp->pgs_per_blk) {
+            return false;
+        }
+        index = ppa2pgidx(ssd, &ppa);
+        if (cp->pages[index] != PG_VALID ||
+            eng_decode_entry(cp->reverse, index) != i) {
+            return false;
+        }
+        mapped++;
+    }
+    return mapped == valid;
+}
+
+static bool eng_decode_checkpoint(struct ssd *ssd, GMappedFile *file,
+                                  EngCheckpoint *cp)
+{
+    const uint8_t *next = (const uint8_t *)g_mapped_file_get_contents(file);
+    size_t left = g_mapped_file_get_length(file);
+    const struct ssdparams *sp = &ssd->sp;
+    FtlEngCkptHdr *h = &cp->hdr;
+    const uint8_t *part;
+    uint64_t total;
+    g_autofree EngLineUsage *usage = NULL;
+
+    part = eng_take(&next, &left, 1, sizeof(*h));
+    if (!part) {
         return false;
     }
-    if (!read_exact(fp, ssd->maptbl,
-                    (size_t)spp->tt_pgs * sizeof(struct ppa)) ||
-        !read_exact(fp, ssd->rmap,
-                    (size_t)spp->tt_pgs * sizeof(uint64_t)) ||
-        !read_exact(fp, ssd->pg_states,
-                    (size_t)spp->tt_pgs * sizeof(struct nand_page))) {
-        fclose(fp);
+    memcpy(h, part, sizeof(*h));
+    if (h->magic != FTL_ENG_CKPT_MAGIC || h->version != FTL_ENG_CKPT_VER ||
+        h->fdp_enabled || h->tt_pgs != (uint64_t)sp->tt_pgs ||
+        h->tt_lines != (uint64_t)sp->tt_lines ||
+        h->wp_line_id < -1 || h->wp_line_id >= sp->tt_lines ||
+        h->wp_ch < 0 || h->wp_ch >= sp->nchs ||
+        h->wp_lun < 0 || h->wp_lun >= sp->luns_per_ch ||
+        h->wp_pl < 0 || h->wp_pl >= sp->pls_per_lun ||
+        h->wp_pg < 0 || h->wp_pg >= sp->pgs_per_blk ||
+        h->wp_blk < 0 || h->wp_blk >= sp->blks_per_pl ||
+        (h->wp_line_id >= 0 && h->wp_line_id != h->wp_blk)) {
+        return false;
+    }
+    cp->map = eng_take(&next, &left, h->tt_pgs, sizeof(struct ppa));
+    cp->reverse = eng_take(&next, &left, h->tt_pgs, sizeof(uint64_t));
+    cp->pages = eng_take(&next, &left, h->tt_pgs, sizeof(struct nand_page));
+    cp->lines = eng_take(&next, &left, h->tt_lines, sizeof(EngLineRecord));
+    part = eng_take(&next, &left, 1, sizeof(cp->counts));
+    if (!cp->map || !cp->reverse || !cp->pages || !cp->lines || !part) {
+        return false;
+    }
+    memcpy(cp->counts, part, sizeof(cp->counts));
+    total = (uint64_t)cp->counts[0] + cp->counts[1] + cp->counts[2];
+    if (total + (h->wp_line_id >= 0) != h->tt_lines) {
+        return false;
+    }
+    cp->ids = eng_take(&next, &left, total, sizeof(int32_t));
+    cp->payload = eng_take(&next, &left,
+                           ssd->payload_space ? ssd->ns_size_bytes : 0, 1);
+    if (!cp->ids || !cp->payload || left) {
         return false;
     }
 
+    usage = g_try_new0(EngLineUsage, h->tt_lines);
+    if (!usage || !eng_check_checkpoint_maps(ssd, cp, usage)) {
+        return false;
+    }
+    for (size_t i = 0; i < h->tt_lines; i++) {
+        EngLineRecord record;
+
+        memcpy(&record, cp->lines + i * sizeof(record), sizeof(record));
+        if (record.ipc < 0 || record.vpc < 0 ||
+            (uint64_t)record.ipc != usage[i].invalid ||
+            (uint64_t)record.vpc != usage[i].valid) {
+            return false;
+        }
+    }
+    for (size_t i = 0; i < total; i++) {
+        int32_t id = eng_line_id(cp, i);
+        uint64_t used;
+
+        if (id < 0 || id >= sp->tt_lines || usage[id].listed ||
+            id == h->wp_line_id) {
+            return false;
+        }
+        usage[id].listed = true;
+        used = usage[id].valid + usage[id].invalid;
+        if (i < cp->counts[0]) {
+            if (used) {
+                return false;
+            }
+        } else if (used != (uint64_t)sp->pgs_per_line ||
+                   (i < cp->counts[0] + cp->counts[1]) !=
+                   (usage[id].invalid == 0)) {
+            return false;
+        }
+    }
+    if (h->wp_line_id >= 0) {
+        struct write_pointer wp = { 0 };
+        uint64_t used = usage[h->wp_line_id].valid +
+                        usage[h->wp_line_id].invalid;
+
+        ssd_wp_reset(&wp, &ssd->lm.lines[h->wp_line_id]);
+        for (uint64_t i = 0; i < used; i++) {
+            struct ppa ppa = eng_cur_ppa(&wp);
+
+            if (cp->pages[ppa2pgidx(ssd, &ppa)] == PG_FREE ||
+                ssd_wp_step_raw(&ssd->sp, &wp, sp->pgs_per_blk)) {
+                return false;
+            }
+        }
+        if (wp.ch != h->wp_ch || wp.lun != h->wp_lun ||
+            wp.pl != h->wp_pl || wp.pg != h->wp_pg) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void eng_install_checkpoint(struct ssd *ssd, const EngCheckpoint *cp)
+{
+    struct ssdparams *spp = &ssd->sp;
+    FtlEngCkptHdr hdr = cp->hdr;
+    size_t index = 0;
+
+    /* Discard old buffered writes only once the full input is accepted. */
+    ftl_power_cut(ssd, ssd->model_now_ns);
+    memcpy(ssd->maptbl, cp->map, hdr.tt_pgs * sizeof(struct ppa));
+    memcpy(ssd->rmap, cp->reverse, hdr.tt_pgs * sizeof(uint64_t));
+    memcpy(ssd->pg_states, cp->pages, hdr.tt_pgs * sizeof(struct nand_page));
+    if (ssd->payload_space) {
+        memcpy(ssd->payload_space, cp->payload, ssd->ns_size_bytes);
+    }
     QTAILQ_INIT(&ssd->lm.free_line_list);
     QTAILQ_INIT(&ssd->lm.full_line_list);
-    ssd->lm.free_line_cnt = 0;
-    ssd->lm.full_line_cnt = 0;
-    while (pqueue_size(ssd->lm.victim_line_pq) > 0) {
-        pqueue_pop(ssd->lm.victim_line_pq);
-    }
-
+    ssd->lm.free_line_cnt = cp->counts[0];
+    ssd->lm.full_line_cnt = cp->counts[1];
     for (int i = 0; i < spp->tt_lines; i++) {
         struct line *ln = &ssd->lm.lines[i];
-        int32_t pair[2];
-        uint64_t times[2];
+        EngLineRecord record;
 
-        if (!read_exact(fp, pair, sizeof(pair)) ||
-            !read_exact(fp, times, sizeof(times))) {
-            fclose(fp);
-            return false;
-        }
-        ln->ipc = pair[0];
-        ln->vpc = pair[1];
-        ln->close_time = times[0];
-        ln->close_seq = times[1];
+        memcpy(&record, cp->lines + i * sizeof(record), sizeof(record));
+        ln->ipc = record.ipc;
+        ln->vpc = record.vpc;
+        ln->close_time = record.close_time;
+        ln->close_seq = record.close_seq;
         ln->pos = 0;
     }
-    {
-        uint32_t counts[3];
+    for (uint32_t i = 0; i < cp->counts[0]; i++) {
+        struct line *ln = &ssd->lm.lines[eng_line_id(cp, index++)];
 
-        if (!read_exact(fp, counts, sizeof(counts)) ||
-            counts[0] + counts[1] + counts[2] > (uint32_t)spp->tt_lines) {
-            fclose(fp);
-            return false;
-        }
-        for (uint32_t k = 0; k < counts[0]; k++) {
-            int32_t id = -1;
+        QTAILQ_INSERT_TAIL(&ssd->lm.free_line_list, ln, entry);
+    }
+    for (uint32_t i = 0; i < cp->counts[1]; i++) {
+        struct line *ln = &ssd->lm.lines[eng_line_id(cp, index++)];
 
-            if (!read_exact(fp, &id, sizeof(id)) ||
-                id < 0 || id >= spp->tt_lines) {
-                fclose(fp);
-                return false;
-            }
-            QTAILQ_INSERT_TAIL(&ssd->lm.free_line_list, &ssd->lm.lines[id],
-                               entry);
-            ssd->lm.free_line_cnt++;
-        }
-        for (uint32_t k = 0; k < counts[1]; k++) {
-            int32_t id = -1;
+        QTAILQ_INSERT_TAIL(&ssd->lm.full_line_list, ln, entry);
+    }
+    ssd->lm.victim_line_pq->size = 1 + (size_t)cp->counts[2];
+    for (size_t k = 1; k <= cp->counts[2]; k++) {
+        struct line *ln = &ssd->lm.lines[eng_line_id(cp, index++)];
 
-            if (!read_exact(fp, &id, sizeof(id)) ||
-                id < 0 || id >= spp->tt_lines) {
-                fclose(fp);
-                return false;
-            }
-            QTAILQ_INSERT_TAIL(&ssd->lm.full_line_list, &ssd->lm.lines[id],
-                               entry);
-            ssd->lm.full_line_cnt++;
-        }
-        ssd->lm.victim_line_pq->size = 1 + (size_t)counts[2];
-        for (uint32_t k = 0; k < counts[2]; k++) {
-            int32_t id = -1;
-
-            if (!read_exact(fp, &id, sizeof(id)) ||
-                id < 0 || id >= spp->tt_lines) {
-                ssd->lm.victim_line_pq->size = 1;
-                fclose(fp);
-                return false;
-            }
-            ssd->lm.victim_line_pq->d[k + 1] = &ssd->lm.lines[id];
-            ssd->lm.victim_line_pq->pri[k + 1] =
-                ssd->lm.victim_line_pq->getpri(&ssd->lm.lines[id]);
-            ssd->lm.lines[id].pos = k + 1;
-        }
+        ssd->lm.victim_line_pq->d[k] = ln;
+        ssd->lm.victim_line_pq->pri[k] = ssd->lm.victim_line_pq->getpri(ln);
+        ln->pos = k;
     }
 
     /* Rebuild per-block ipc/vpc/wp and clear transient NAND timelines. */
@@ -2316,13 +2461,6 @@ bool ftl_engine_load(FemuBlockEngine *eng, const char *path, char **err_out)
         }
     }
 
-    if (ssd->payload_space &&
-        !read_exact(fp, ssd->payload_space, (size_t)ssd->ns_size_bytes)) {
-        fclose(fp);
-        return false;
-    }
-    fclose(fp);
-
     ssd->model_now_ns = hdr.model_now_ns;
     ssd->host_write_pages = hdr.host_write_pages;
     ssd->nand_write_pages = hdr.nand_write_pages;
@@ -2338,6 +2476,24 @@ bool ftl_engine_load(FemuBlockEngine *eng, const char *path, char **err_out)
     ssd->wp.pl = hdr.wp_pl;
     ssd->wp.blk = hdr.wp_blk;
     ssd->wp.pg = hdr.wp_pg;
+}
+
+bool ftl_engine_load(FemuBlockEngine *eng, const char *path, char **err_out)
+{
+    struct ssd *ssd = eng;
+    EngCheckpoint cp;
+    g_autoptr(GMappedFile) file = NULL;
+
+    if (ssd && path && *path && !ssd->fdp_enabled) {
+        file = g_mapped_file_new(path, false, NULL);
+    }
+    if (!file || !eng_decode_checkpoint(ssd, file, &cp)) {
+        if (err_out) {
+            *err_out = strdup("unreadable or incompatible standalone checkpoint");
+        }
+        return false;
+    }
+    eng_install_checkpoint(ssd, &cp);
     return true;
 }
 
