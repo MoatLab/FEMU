@@ -14,8 +14,9 @@ typedef struct FemuCxlWork {
     uint64_t latency;
     bool done;
     /*
-     * Signalled by the worker alone when this request is done. NULL for a
-     * posted request, which nobody waits for and the worker frees.
+     * On the worker queue, a waiter supplies its own condition variable.
+     * Posted work has none and is freed by the worker. Inline requests
+     * never enter the queue and need no condition variable.
      */
     QemuCond *done_cond;
     QSIMPLEQ_ENTRY(FemuCxlWork) next;

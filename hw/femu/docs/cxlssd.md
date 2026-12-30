@@ -211,14 +211,13 @@ page mapped by the read, where KVM exchanges and retries, and none were lost
 either way (`der=cylon` needs a host kernel whose emulated exchange does not
 use the slot's backing; see "Host kernel"). Eviction leaves a held page
 resident, and the access that needed the room goes uncached; a dirty victim
-is held while its write-back drops the locks. The worker mutex protects the
-queue of stack-owned requests and their completions, and is released before
-reacquiring the locks. Each request carries its own condition variable on the
-caller's stack: enqueue wakes the worker on an event that no request
-waits on, and the worker wakes only the waiter whose request it finished, so
-a waiter never wakes for another request. The worker alone modifies FTL/NAND state and takes
-requests in arrival order; the NAND model overlaps them where they reach
-different LUNs. Each access, flush, way change and CCA chunk accumulates its
+is held while its write-back drops the locks. The FTL mutex serializes
+the caller, worker and linked NVMe thread. A synchronous caller can run the request itself
+when both queues are empty and no fast-load drain is pending. Otherwise
+it queues the request, signals the worker and waits on a private condition
+variable. Both paths release the FTL mutex before taking the other locks
+again. NAND operations on different LUNs can overlap in modeled time.
+Each access, flush, way change and CCA chunk accumulates its
 own media time. Cache iterators, entries and payload stay stable because
 flush waits for the guard, teardown defers freeing them to the last holder,
 and invalidation touches only DER mappings. The FEMU-owned fixed-window overlay disables its own I/O recursion guard.
@@ -257,7 +256,7 @@ The lock order is:
 
 1. The BQL.
 2. The CXL lock.
-3. A medium's FTL mutex (`lock`), which the FTL worker holds for each whole
+3. A medium's FTL mutex (`lock`), held for each whole
    request, garbage collection included.
 4. A medium's queue of device DMA operations (`post_lock`), or a caching API
    mutex.
@@ -502,10 +501,10 @@ that device's guard stays engaged, whatever FEMU does.
 #### Waits for garbage collection
 
 A write that finds the free lines at the forced threshold waits for
-collection (see "Full NAND"). The FTL worker runs the collection inside the
-request, under the FTL mutex only. The access that waits for the request
-holds no lock: it released the CXL lock and the BQL before it queued the
-request. The request returns its media time, which includes the wait for
+collection (see "Full NAND"). The caller or worker runs collection
+inside the request under the FTL mutex alone. The caller releases the
+CXL lock and BQL before either submitting or running the request.
+The request returns its media time, which includes the wait for
 the collection, and the access sleeps that time without locks: in the media
 delay, or, for a one-page fill, inside its media read. No modelled delay is
 slept under the CXL lock or the BQL, and a vCPU access or fault exit never

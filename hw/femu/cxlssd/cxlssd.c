@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 #include "qemu/osdep.h"
 #include "qemu/main-loop.h"
+#include "qemu/coroutine-core.h"
 #include "qapi/error.h"
 #include "qemu/error-report.h"
 #include "hw/core/cpu.h"
@@ -668,6 +669,17 @@ static void cxl_drain_settle(FemuCxlMedia *s)
     qemu_mutex_unlock(&s->post_lock);
 }
 
+/* Both paths own the FTL mutex and hold neither the CXL lock nor BQL. */
+static void cxl_run_work(FemuCxlMedia *s, FemuCxlWork *work)
+{
+    if (s->first_touch_program &&
+        work->req.cmd.opcode == NVME_CMD_READ &&
+        !ssd_lpn_mapped(s->ns.ssd, work->req.slba / 8)) {
+        work->req.cmd.opcode = NVME_CMD_WRITE;
+    }
+    work->latency = cxl_ftl_request(s, s->ctrl, &s->ns, &work->req);
+}
+
 /*
  * Only metadata reaches the worker; the vCPU owns all payload access.
  * Device DMA operations queued before fast load last went off run first,
@@ -716,13 +728,8 @@ static void *cxl_worker(void *opaque)
             }
             continue;
         }
-        if (s->first_touch_program &&
-            work->req.cmd.opcode == NVME_CMD_READ &&
-            !ssd_lpn_mapped(ssd, work->req.slba / 8)) {
-            work->req.cmd.opcode = NVME_CMD_WRITE;
-        }
         cxl_test_hold(s, work);
-        work->latency = cxl_ftl_request(s, s->ctrl, &s->ns, &work->req);
+        cxl_run_work(s, work);
         if (!work->done_cond) {
             qatomic_set(&s->dma_media_ns, s->dma_media_ns + work->latency);
             qatomic_set(&s->posted_failures, s->posted_failures +
@@ -763,10 +770,6 @@ static void cxl_media_full(FemuCxlMedia *s)
     }
 }
 
-/*
- * Requests from different accesses queue for the worker in arrival order; the
- * NAND model overlaps them where they reach different LUNs.
- */
 /*
  * High Bandwidth Flash (HBF) 3D-stacked (stack, die, plane) scheduler and
  * 4-way set-associative dirty-tracked LRU HBM front-cache.
@@ -919,23 +922,34 @@ bool femu_cxl_media(FemuCxlOp *op, uint64_t lpn, bool write)
     if (!s->ftl) {
         return true;
     }
-    work.done_cond = &done_cond;
-    qemu_cond_init(&done_cond);
     femu_cxl_drop(&held);
     cxl_ftl_lock(s);
-    QSIMPLEQ_INSERT_TAIL(&s->work, &work, next);
-    qemu_event_set(&s->worker_event);
-    while (!work.done) {
-        qemu_cond_wait(&done_cond, &s->lock);
+    /*
+     * An idle worker would take this request next under the same mutex.
+     * Keep queued work and fast-load barriers on the worker, and avoid
+     * running the FTL on a coroutine stack.
+     */
+    if (QSIMPLEQ_EMPTY(&s->work) && !cxl_posted_pending(s) &&
+        !qatomic_read(&s->drain_from) && !qemu_in_coroutine() &&
+        !qatomic_read(&s->test_ftl_hold_ms)) {
+        cxl_run_work(s, &work);
+    } else {
+        qemu_cond_init(&done_cond);
+        work.done_cond = &done_cond;
+        QSIMPLEQ_INSERT_TAIL(&s->work, &work, next);
+        qemu_event_set(&s->worker_event);
+        while (!work.done) {
+            qemu_cond_wait(&done_cond, &s->lock);
+        }
+        qatomic_set(&s->done_unclaimed, s->done_unclaimed - 1);
+        qemu_cond_destroy(&done_cond);
     }
-    qatomic_set(&s->done_unclaimed, s->done_unclaimed - 1);
     /* A linked controller's FTL thread updates this under @lock. */
     writes = ssd_nand_write_pages(s->ns.ssd);
     stalls = s->ftl_gc_stalls;
     stall_ns = s->ftl_gc_stall_ns;
     stall_max_ns = s->ftl_gc_stall_max_ns;
     qemu_mutex_unlock(&s->lock);
-    qemu_cond_destroy(&done_cond);
     /*
      * A fill's last media read: check the frame it will map and wait out its
      * media time here, so the fill takes the locks once more instead of

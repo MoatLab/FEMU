@@ -84,7 +84,7 @@ programs when it creates a region.
    |   BAR5: caching API (cca=on only)                                  |
    |   mailbox / CCI: Get LSA control channel (lsa-control=on only)     |
    |                                                                    |
-   |   DRAM page cache -> femu-cxl-ftl worker -> BBSSD FTL + NAND model |
+   |   DRAM page cache -> caller or worker    -> BBSSD FTL + NAND model |
    |   payload: host memory backend named by volatile-memdev            |
    +--------------------------------------------------------------------+
 ```
@@ -211,7 +211,7 @@ page boundary:
 1. Hold each page it touches, in ascending order, in `s->pages`. A second
    access to a held page waits. This keeps accesses to one page ordered and
    makes a second miss wait for the first fill instead of repeating it.
-2. Look up each page in the cache. On a miss, ask the FTL worker for a page
+2. Look up each page in the cache. On a miss, ask the FTL for a page
    read (or a program, when the page is not cacheable and the access is a
    write), then insert the page. Insertion may evict a victim; a dirty
    victim costs a program. A write marks the entry dirty.
@@ -456,18 +456,20 @@ reaches QEMU:
 - `der=cylon`: revocation samples the EPT dirty bit. A page read but never
   written through the direct entry is evicted clean, with no program.
 
-The FTL worker (`cxl_worker()` in `cxlssd.c`, thread `femu-cxl-ftl`) is the
-only thread of the device itself that changes FTL and NAND state; with a
-linked NVMe controller, that controller's FTL thread is the other one, and
-both run under `s->lock`. Callers queue a
-`FemuCxlWork` on `s->work` under `s->lock`, wake the worker on
-`s->worker_cond` and wait for `done` on the request's own `done_cond`, which
-lives on the caller's stack. The worker signals only that condition, so each
-request is woken individually and no waiter wakes for another request. The
-worker
-calls `bb_ftl_process_req()` with an 8-sector request (one 4 KiB page of
-512-byte sectors) and returns its latency. Requests are served in arrival
-order, and the NAND model overlaps them where they reach different LUNs.
+The caller drops the CXL lock and BQL before taking the FTL mutex
+(`s->lock`). If the request and posted DMA queues are empty and no
+fast-load drain is in progress, the caller can run the request directly.
+Coroutines and tests that need to hold the worker use the queued path.
+This avoids a thread handoff for an idle FTL while keeping the entire
+request, including collection, under the same mutex as the linked NVMe
+controller.
+
+On the queued path the caller appends a stack-owned `FemuCxlWork` to
+`s->work`, signals `s->worker_event` and waits on its own `done_cond`.
+The worker (`cxl_worker()`, thread `femu-cxl-ftl`) handles pre-switch
+device DMA first and signals each waiter individually. Both paths use
+`cxl_run_work()` to submit eight 512-byte sectors to `bb_ftl_process_req()`.
+The NAND model can overlap work on different LUNs.
 `cylon-first-touch-program=on` turns a read of an unmapped page into a
 program.
 
@@ -817,7 +819,7 @@ bytes and one mapping table.
                     |   payload: one host memory backend   |
                     +----------------+---------------------+
                                      |
-     femu-cxl-ftl worker             |        NVMe FTL thread
+     CXL caller or worker            |        NVMe FTL thread
      (CXL fills, write-backs)        |        (femu_cxl_nvme_ftl())
                     \                |               /
                      +--- s->lock (worker mutex) ---+
@@ -872,9 +874,9 @@ case and the realize messages.
 
 | Thread | Runs | Takes |
 | --- | --- | --- |
-| vCPU, MMIO exit | MMIO overlay callback, the whole access path, Get LSA | BQL, CXL lock, guard, page holds; drops both locks to wait for the worker and for the media delay |
+| vCPU, MMIO exit | MMIO overlay callback, the whole access path, Get LSA | BQL, CXL lock, guard, page holds; drops both locks for FTL work and the media delay |
 | vCPU, Cylon fault exit | The fault service and its fill | CXL lock, guard, page holds; drops it to wait; takes the BQL first only when a step needs it (`der-fault-bql`) |
-| `femu-cxl-ftl` | `cxl_worker()`: every FTL request of the medium, device DMA work queued before the last `fast-load=false` first | `s->lock`, then `post_lock` briefly; never the BQL or the CXL lock, never guest memory |
+| `femu-cxl-ftl` | `cxl_worker()`: queued FTL requests, device DMA work queued before the last `fast-load=false` first | `s->lock`, then `post_lock` briefly; never the BQL or the CXL lock, never guest memory |
 | `femu-cxl-cca` | Caching API commands | BQL, CXL lock, guard per chunk, `cca->lock` for the doorbell flag |
 | QEMU main loop | QMP `qom-set` (flush, way change, control commands), queued LSA commands, NVMe drop BH, Cylon install BH, teardown and reference BHs left by fault exits | BQL, CXL lock; the guard, except the Cylon install BH, which pauses all vCPUs before it takes the CXL lock |
 | QEMU main loop, device DMA | Copies of other devices into the window, guarded or not (block layer completions), except qtest commands; identified by the thread that realized the device, so an IOThread's or another non-vCPU thread's copy, which also holds the BQL, keeps the full model | BQL, CXL lock, `post_lock`; never the guard or `s->lock`, never waits (`femu_cxl_access_nowait()`) |

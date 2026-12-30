@@ -1671,7 +1671,7 @@ static bool adapter_media_enabled(FemuCxlMedia *s)
 
 /*
  * Seed a device-owned RAM block before the migration thread starts.
- * Only the FTL worker changes the standalone map, under the media lock.
+ * The caller and worker change the standalone map under the media lock.
  * The image is a compression dictionary, never authoritative on its own.
  */
 static int cxl_ftl_setup(NotifierWithReturn *notify, MigrationEvent *event,
