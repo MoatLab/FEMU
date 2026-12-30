@@ -170,6 +170,21 @@ reset cycles. The checkpoint continuation and queued replay checks keep
 their original lengths. Both serial traces must follow the same command
 ID sequence. Queued replay assigns its own IDs.
 
+Use `--timings --min-commands 320000` for longer comparisons. Each result
+includes three wall-clock measurements in nanoseconds for its main trace.
+The optional checkpoint, queued replay and FDP pressure checks are excluded.
+
+| Field | Measured interval |
+| --- | --- |
+| `qtest_serial_ns` | Serial QTest commands including socket traffic, clock steps and completion polling, after controller initialization and before state probes |
+| `model_process_ns` | Standalone process including startup, CSV input and output, state digests where applicable, and shutdown |
+| `model_loop_ns` | Execution loop inside the standalone process, excluding CSV parsing and writing |
+
+Compare repeated trials on the same CPUs and report the trace length.
+The ratio of serial QTest time to model process time measures the cost
+of these two replay paths. QTest transport contributes to this ratio.
+It cannot establish guest IOPS or an engine-only speedup.
+
 ## Convert the trace
 
 ```sh

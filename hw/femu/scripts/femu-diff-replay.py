@@ -14,6 +14,7 @@ Usage:
   femu-diff-replay.py --qemu build/qemu-system-x86_64 \
                       --femu-model build/hw/femu/tests/femu-model \
                       [--modes bbssd,fdp,znssd] [--check-checkpoint]
+                      [--min-commands N] [--timings]
 """
 
 import argparse
@@ -340,6 +341,7 @@ def run_qemu_workload(
     trace_name: str = "qemu.csv",
     blocks_per_plane: Optional[int] = None,
     extended: bool = False,
+    timings: Optional[Dict[str, int]] = None,
 ) -> Tuple[List[Tuple], Optional[Dict[str, object]]]:
     host, peer = socket.socketpair()
     qmp_host, qmp_peer = socket.socketpair()
@@ -380,7 +382,10 @@ def run_qemu_workload(
             try:
                 drv = QtestNvme(host, qmp_host)
                 iosq, iocq, buf = drv.init_ctrl_and_ioq()
+                start = time.monotonic_ns()
                 drv.run_serial_commands(iosq, iocq, buf, cmds, block_size)
+                if timings is not None:
+                    timings["qtest_serial_ns"] = time.monotonic_ns() - start
                 if blocks_per_plane is not None:
                     resp = drv.qmp(
                         "qom-get",
@@ -495,9 +500,21 @@ def verify_queued_replay(qemu: Path, model: Path, tmp: Path) -> List[int]:
     return depths
 
 
+def run_model_trace(args: List[str], timings: Optional[Dict[str, int]]) -> dict:
+    start = time.monotonic_ns()
+    proc = subprocess.run(args, capture_output=True, text=True, check=True)
+    elapsed = time.monotonic_ns() - start
+    result = json.loads(proc.stdout)
+    if timings is not None:
+        timings["model_process_ns"] = elapsed
+        timings["model_loop_ns"] = result["elapsed_wall_ns"]
+    return result
+
+
 def verify_bbssd(
     qemu_bin: Path, model_bin: Path, check_ckpt: bool,
     min_commands: int = 0,
+    timings: Optional[Dict[str, int]] = None,
 ) -> Dict[str, object]:
     with tempfile.TemporaryDirectory(prefix="femu-diff-bb-") as td:
         tmp = Path(td)
@@ -513,10 +530,11 @@ def verify_bbssd(
             "gc_thres_pcent=70,gc_thres_pcent_high=85,x-replay-clock=on"
         )
         q_rows, q_stats = run_qemu_workload(
-            qemu_bin, [], femu_opts, cmds, 512, tmp, blocks_per_plane=16
+            qemu_bin, [], femu_opts, cmds, 512, tmp, blocks_per_plane=16,
+            timings=timings,
         )
 
-        proc = subprocess.run(
+        m_json = run_model_trace(
             [
                 str(model_bin), "--mapping-digest",
                 "--mode", "bbssd",
@@ -535,11 +553,8 @@ def verify_bbssd(
                 "--trace", str(in_csv),
                 "--output", str(out_csv),
             ],
-            capture_output=True,
-            text=True,
-            check=True,
+            timings,
         )
-        m_json = json.loads(proc.stdout)
         m_stats = {
             "host_write_pages": m_json["host_write_pages"],
             "nand_write_pages": m_json["nand_write_pages"],
@@ -676,6 +691,7 @@ def verify_bbssd(
 
 def verify_fdp(
     qemu_bin: Path, model_bin: Path, min_commands: int = 0,
+    timings: Optional[Dict[str, int]] = None,
 ) -> Dict[str, object]:
     cmds: List[dict] = []
     t = 0
@@ -709,7 +725,7 @@ def verify_fdp(
                 "nlb": 8,
                 "dspec": 1,
             })
-    result = replay_fdp(qemu_bin, model_bin, cmds, 16, 70, 85, 0)
+    result = replay_fdp(qemu_bin, model_bin, cmds, 16, 70, 85, 0, timings)
 
     # Nine units leave room for the namespace and its five reserved
     # units. Both collection thresholds round to one. Rewrite a hot
@@ -734,9 +750,11 @@ def verify_fdp(
     return result
 
 
-def replay_fdp(qemu_bin: Path, model_bin: Path, cmds: List[dict],
-               blocks: int, bg: int, high: int,
-               buffer: int) -> Dict[str, object]:
+def replay_fdp(
+    qemu_bin: Path, model_bin: Path, cmds: List[dict],
+    blocks: int, bg: int, high: int, buffer: int,
+    timings: Optional[Dict[str, int]] = None,
+) -> Dict[str, object]:
     with tempfile.TemporaryDirectory(prefix="femu-diff-fdp-") as td:
         tmp = Path(td)
         in_csv = tmp / "fdp_in.csv"
@@ -755,10 +773,10 @@ def replay_fdp(qemu_bin: Path, model_bin: Path, cmds: List[dict],
         )
         q_rows, q_stats = run_qemu_workload(
             qemu_bin, [subsys], femu_opts, cmds, 512, tmp,
-            blocks_per_plane=blocks, extended=True,
+            blocks_per_plane=blocks, extended=True, timings=timings,
         )
 
-        proc = subprocess.run(
+        m_json = run_model_trace(
             [
                 str(model_bin), "--mapping-digest",
                 "--mode", "fdp", "--extended-trace",
@@ -781,11 +799,8 @@ def replay_fdp(qemu_bin: Path, model_bin: Path, cmds: List[dict],
                 "--trace", str(in_csv),
                 "--output", str(out_csv),
             ],
-            capture_output=True,
-            text=True,
-            check=True,
+            timings,
         )
-        m_json = json.loads(proc.stdout)
         m_stats = {
             "host_write_pages": m_json["host_write_pages"],
             "nand_write_pages": m_json["nand_write_pages"],
@@ -820,6 +835,7 @@ def replay_fdp(qemu_bin: Path, model_bin: Path, cmds: List[dict],
 
 def verify_znssd(
     qemu_bin: Path, model_bin: Path, min_commands: int = 0,
+    timings: Optional[Dict[str, int]] = None,
 ) -> Dict[str, object]:
     with tempfile.TemporaryDirectory(prefix="femu-diff-zns-") as td:
         tmp = Path(td)
@@ -881,9 +897,10 @@ def verify_znssd(
             cmds,
             4096,
             tmp,
+            timings=timings,
         )
 
-        subprocess.run(
+        run_model_trace(
             [
                 str(model_bin),
                 "--mode", "znssd",
@@ -896,9 +913,7 @@ def verify_znssd(
                 "--trace", str(in_csv),
                 "--output", str(out_csv),
             ],
-            capture_output=True,
-            text=True,
-            check=True,
+            timings,
         )
         m_rows = parse_csv_rows(out_csv)
 
@@ -1004,6 +1019,8 @@ def main() -> int:
         help="extend each main trace to at least this many commands "
              "(ZNS completes whole reset cycles)",
     )
+    ap.add_argument("--timings", action="store_true",
+                    help="include main trace QTest and model wall times")
     args = ap.parse_args()
     if args.min_commands < 0:
         ap.error("--min-commands cannot be negative")
@@ -1017,21 +1034,26 @@ def main() -> int:
     modes = [m.strip() for m in args.modes.split(",") if m.strip()]
     results = []
     for m in modes:
+        timings = {} if args.timings else None
         if m == "bbssd":
             results.append(
                 verify_bbssd(args.qemu, args.femu_model, args.check_checkpoint,
-                             args.min_commands)
+                             args.min_commands, timings)
             )
         elif m == "fdp":
             results.append(
-                verify_fdp(args.qemu, args.femu_model, args.min_commands)
+                verify_fdp(args.qemu, args.femu_model,
+                           args.min_commands, timings)
             )
         elif m == "znssd":
             results.append(
-                verify_znssd(args.qemu, args.femu_model, args.min_commands)
+                verify_znssd(args.qemu, args.femu_model,
+                             args.min_commands, timings)
             )
         else:
             ap.error(f"unknown mode '{m}'")
+        if timings is not None:
+            results[-1]["timings"] = timings
 
     out = {"differential_replay": "PASS", "results": results}
     print(json.dumps(out, indent=2))
