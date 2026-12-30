@@ -35,7 +35,12 @@ wait_device() {
 }
 wait_device 0
 echo READY-pf
-read side seed depth rr mix wr burst start drain stats coal polling
+read side seed depth rr mix wr burst start drain stats coal polling workers
+case $workers in
+    1) allowed=0 ;;
+    2|3) allowed=0-$((workers - 1)) ;;
+    *) exit 1 ;;
+esac
 if [ "$polling" != default ]; then
     idle=/sys/devices/system/cpu/cpuidle
     driver=$($bb cat "$idle/current_driver")
@@ -54,6 +59,7 @@ for d in 0 1; do
     map=""
     for q in "$@"; do map="$map $($bb cat "$q/cpu_list")"; done
     echo queue-map "$map"
+    if [ "$workers" -lt 3 ]; then [ "$map" = " 0 1 2" ]; fi
     if [ "$d" = 0 ]; then pfmap=$map; else [ "$map" = "$pfmap" ]; fi
     set -- /sys/class/nvme/nvme$d/device/msi_irqs/*
     echo nvme$d vectors $#
@@ -70,9 +76,13 @@ if [ "$mix" != 0 ]; then
         [ "$(/bin/fio --version)" = fio-3.36 ]
         trace=$trace-s$start
     fi
-    for worker in 0 1 2; do
+    traces=
+    worker=0
+    while [ "$worker" -lt "$workers" ]; do
         /enable --mixed-trace "$seed" "$worker" "$mix" "$burst" \
             "$start" > $trace-$worker
+        traces=${traces:+$traces:}$trace-$worker
+        worker=$((worker + 1))
     done
 fi
 for phase in fill randread randrw randwrite; do
@@ -81,18 +91,19 @@ for phase in fill randread randrw randwrite; do
     if [ "$phase" = fill ]; then
         set -- --filename=$dev --rw=write --size=384m --bs=128k --iodepth=32
     elif [ "$phase" = randrw ] && [ "$mix" != 0 ]; then
-        set -- --read_iolog=$trace-0:$trace-1:$trace-2 \
-            --replay_redirect=$dev --bs=4k --numjobs=3 --cpus_allowed=0-2 \
-            --cpus_allowed_policy=split --randseed=$seed --iodepth=$depth
+        set -- --read_iolog="$traces" \
+            --replay_redirect=$dev --bs=4k --numjobs="$workers" \
+            --cpus_allowed="$allowed" --cpus_allowed_policy=split \
+            --randseed=$seed --iodepth=$depth
         if [ "$drain" = 1 ]; then
             set -- "$@" --thinktime=1us --thinktime_blocks="$burst" \
                 --thinktime_blocks_type=issue
         fi
     else
         set -- --filename=$dev --rw=$phase --bs=4k --size=128m \
-            --offset_increment=128m --io_size=512m --numjobs=3 \
-            --cpus_allowed=0-2 --cpus_allowed_policy=split --rwmixread=70 \
-            --randseed=$seed --iodepth=$depth
+            --offset_increment=128m --io_size=512m --numjobs="$workers" \
+            --cpus_allowed="$allowed" --cpus_allowed_policy=split \
+            --rwmixread=70 --randseed=$seed --iodepth=$depth
         case $phase in
             randread) rate=$rr ;;
             randrw) rate=$mix ;;
@@ -160,20 +171,23 @@ def irq_snapshot(lines):
     return irqs
 
 
-def irq_count(before, after, side):
+def irq_count(before, after, side, workers=3):
     if (not before or not after or len(before) != 6 or
             before.keys() != after.keys()):
         raise ValueError('missing guest queue interrupts')
     active = 'nvme0q' if side == 'pf' else 'nvme1q'
+    assigned = {active + str(i + 1) for i in range(workers)}
+    if not assigned <= before.keys():
+        raise ValueError('missing assigned queues')
     count = 0
     for key, value in before.items():
         delta = after[key] - value
-        if key.startswith(active):
+        if key in assigned:
             if delta <= 0:
                 raise ValueError('inactive or reset guest queue')
             count += delta
         elif delta:
-            raise ValueError('unexpected peer interrupts')
+            raise ValueError('unexpected peer or idle queue interrupts')
     return count
 
 
@@ -238,12 +252,13 @@ def trial(proc, log, stream, side, seed, depth, cpus, args):
     pf = {(t.tid, t.start) for t in PIN['snapshot'](proc.pid)}
     flags = f'{args.mixed_burst} {start_ms} {int(args.drain_mixed_bursts)}'
     flags += f' {int(args.kvm_stats)} {int(args.coalesce8)}'
-    flags += ' ' + args.host_halt_poll
+    flags += f' {args.host_halt_poll} {args.workers}'
     proc.stdin.write(f'{side} {seed} {depth} {limits} {flags}\n'.encode())
     proc.stdin.flush()
     until, resume = BENCH['until'], BENCH['resume']
     until(proc, log, 'READY-fill')
     result = dict(command=proc.args, gc_pace=args.gc_pace, **rates,
+                  workers=args.workers,
                   mixed_burst=args.mixed_burst, mixed_start_ms=start_ms,
                   drain_mixed_bursts=args.drain_mixed_bursts,
                   io_causes=args.io_causes, kvm_stats=args.kvm_stats,
@@ -448,6 +463,10 @@ def stage_summary(snapshot, path, reads, writes):
 
 
 def summarize(data, side, seed, depth):
+    workers = data.get('workers', 3)
+    if type(workers) is not int or not 1 <= workers <= 3:
+        raise ValueError('expected one to three fio workers')
+    allowed = '0' if workers == 1 else f'0-{workers - 1}'
     polling = data.get('host_halt_poll', 'default')
     if polling != 'default' and not data.get('kvm_stats'):
         raise ValueError('halt polling requires KVM statistics')
@@ -462,8 +481,8 @@ def summarize(data, side, seed, depth):
     for phase in BENCH['PHASES'][1:]:
         sample = data[phase]
         jobs = sample['fio']['jobs']
-        if len(jobs) != 3:
-            raise ValueError('expected three fio workers')
+        if len(jobs) != workers:
+            raise ValueError(f'expected {workers} fio workers')
         rate = data.get(RATE_KEYS[phase], 0)
         if type(rate) is not int or rate < 0:
             raise ValueError('invalid offered load')
@@ -479,7 +498,7 @@ def summarize(data, side, seed, depth):
                 raise ValueError('absolute waits require fio 3.36')
         suffix = f'-s{start}' if start else ''
         trace = f'/tmp/m{rate}-b{burst}{suffix}'
-        traces = ':'.join(f'{trace}-{i}' for i in range(3))
+        traces = ':'.join(f'{trace}-{i}' for i in range(workers))
         dev = '/dev/nvme0n1' if side == 'pf' else '/dev/nvme1n1'
         pacing = ('thinktime', 'thinktime_blocks', 'thinktime_blocks_type')
         expected = (('1us', str(burst), 'issue') if replay and drain else
@@ -488,6 +507,10 @@ def summarize(data, side, seed, depth):
         for job in jobs:
             opts = job.get('job options', {})
             reads, writes = (job[d]['total_ios'] for d in ('read', 'write'))
+            if (opts.get('numjobs') != str(workers) or
+                    opts.get('cpus_allowed') != allowed or
+                    opts.get('cpus_allowed_policy') != 'split'):
+                raise ValueError(f'{phase}: wrong worker count or CPU binding')
             if (job['error'] or job['jobname'] != phase or
                     tuple(opts.get(k) for k in pacing) != expected or
                     int(opts['randseed']) != seed or
@@ -507,7 +530,7 @@ def summarize(data, side, seed, depth):
         seconds = max(j['job_runtime'] for j in jobs) / 1000
         row = dict(counts=counts, iops=total / seconds)
         if rate:
-            row['target_iops'] = 3 * rate
+            row['target_iops'] = workers * rate
             row['target_fraction'] = row['iops'] / row['target_iops']
         if data.get('kvm_stats'):
             row.update(kvm_summary(sample, total))
@@ -516,7 +539,8 @@ def summarize(data, side, seed, depth):
                 if observed != polling:
                     raise ValueError(f'{phase}: host polling {observed}')
             irqs = sample.get('irqs')
-            row['nvme_irqs_per_io'] = irq_count(prior_irqs, irqs, side) / total
+            row['nvme_irqs_per_io'] = irq_count(
+                prior_irqs, irqs, side, workers) / total
             prior_irqs = irqs
         if data.get('io_causes'):
             path = controllers(sample['pressure'])[side][0]
@@ -594,7 +618,8 @@ def report(out, pairs, depths):
                             data.get('host_halt_poll', 'default'),
                             data.get('mixed_burst', 1),
                             data.get('mixed_start_ms', 0),
-                            data.get('drain_mixed_bursts', False))
+                            data.get('drain_mixed_bursts', False),
+                            data.get('workers', 3))
                 if policy is not None and settings != policy:
                     raise ValueError('policy or instrumentation changed')
                 policy = settings
@@ -637,7 +662,7 @@ def report(out, pairs, depths):
     (result['gc_pace'], result['io_causes'], result['kvm_stats'],
      result['coalesce8'], result['host_halt_poll'],
      result['mixed_burst'], result['mixed_start_ms'],
-     result['drain_mixed_bursts']) = policy
+     result['drain_mixed_bursts'], result['workers']) = policy
     if result['mixed_start_ms'] and not result['drain_mixed_bursts']:
         result['warnings'].append(
             'absolute waits can delay fio completion collection until '
@@ -656,6 +681,8 @@ def main():
     for name in ('qemu', 'kernel', 'initrd', 'out'):
         parser.add_argument('--' + name, type=Path, required=True)
     parser.add_argument('--cpus', type=int, nargs=8, required=True)
+    parser.add_argument('--workers', type=int, choices=(1, 2, 3), default=3,
+                        help='active fio jobs on the fixed three-vCPU guest')
     parser.add_argument('--read-rate', type=int, default=0,
                         help='randread IOPS per worker, zero for uncapped')
     parser.add_argument('--mixed-rate', type=int, default=0,

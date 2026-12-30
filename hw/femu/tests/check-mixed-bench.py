@@ -138,8 +138,8 @@ class TestMixedBench(unittest.TestCase):
 vf = runpy.run_path(str(SCRIPTS / 'femu-vf-bench.py'))
 
 
-def vf_sample(mixed_reads=91000):
-    data = {}
+def vf_sample(mixed_reads=91000, workers=3):
+    data = dict(workers=workers)
     labels = ['cpu0', 'cpu1', 'cpu2', 'pf-femu-poller', 'pf-FEMU-FTL-Thread',
               'vf-femu-poller', 'vf-FEMU-FTL-Thread']
     data['roles'] = {str(i): name for i, name in enumerate(labels)}
@@ -150,16 +150,19 @@ def vf_sample(mixed_reads=91000):
         writes = 131072 - reads
         jobs = []
         if index:
-            for i in range(3):
+            for i in range(workers):
                 job = dict(error=0, jobname=phase, job_runtime=1000 + 500 * i,
                            read=direction(reads, 10),
                            write=direction(writes, 20))
-                job['job options'] = dict(randseed='1', iodepth='32')
+                job['job options'] = dict(
+                    randseed='1', iodepth='32', numjobs=str(workers),
+                    cpus_allowed='0' if workers == 1 else f'0-{workers - 1}',
+                    cpus_allowed_policy='split')
                 for key in ('read', 'write'):
                     job[key]['clat_ns']['percentile']['50.000000'] = 1000
                 jobs.append(job)
-            r += reads * 3 * 4096
-            w += writes * 3 * 4096
+            r += reads * workers * 4096
+            w += writes * workers * 4096
         pressure = []
         for path in ('/machine/peripheral/pf0', '/machine/unattached/dev'):
             pf = path.endswith('pf0')
@@ -265,6 +268,16 @@ class TestVfBench(unittest.TestCase):
         self.assertEqual(vf['irq_count'](before, after, 'vf'), 3)
         with self.assertRaises(ValueError):
             vf['irq_count'](before, after, 'pf')
+        for workers in (1, 2):
+            partial = dict(before)
+            for i in range(workers):
+                partial[f'nvme1q{i + 1}'] += 2
+            self.assertEqual(vf['irq_count'](before, partial, 'vf', workers),
+                             2 * workers)
+            with self.assertRaisesRegex(ValueError, 'idle'):
+                vf['irq_count'](before, after, 'vf', workers)
+            with self.assertRaisesRegex(ValueError, 'inactive'):
+                vf['irq_count'](before, partial, 'vf', workers + 1)
         after['nvme0q3'] += 1
         with self.assertRaisesRegex(ValueError, 'peer'):
             vf['irq_count'](before, after, 'vf')
@@ -319,6 +332,34 @@ class TestVfBench(unittest.TestCase):
         rows = vf['summarize'](data, 'pf', 1, 32)
         self.assertEqual(rows['randread']['target_fraction'], 1)
         self.assertNotIn('target_fraction', rows['randrw'])
+
+    def test_worker_scaling(self):
+        for workers in (1, 2, 3):
+            data = vf_sample(91750, workers)
+            data['mixed_rate'] = 8000
+            jobs = data['randrw']['fio']['jobs']
+            traces = ':'.join(f'/tmp/m8000-b1-{i}' for i in range(workers))
+            for job in jobs:
+                job['job options'].update(
+                    read_iolog=traces, replay_redirect='/dev/nvme0n1')
+            rows = vf['summarize'](data, 'pf', 1, 32)
+            self.assertEqual(rows['randrw']['target_iops'], 8000 * workers)
+            opts = jobs[0]['job options']
+            for key in ('numjobs', 'cpus_allowed', 'cpus_allowed_policy',
+                        'read_iolog'):
+                with patch.dict(opts, {key: 'wrong'}), self.assertRaises(
+                        ValueError):
+                    vf['summarize'](data, 'pf', 1, 32)
+            jobs.pop()
+            with self.assertRaises(ValueError):
+                vf['summarize'](data, 'pf', 1, 32)
+        data = vf_sample()
+        for invalid in (0, 4, 3.0, True):
+            data['workers'] = invalid
+            with self.assertRaisesRegex(ValueError, 'fio workers'):
+                vf['summarize'](data, 'pf', 1, 32)
+        del data['workers']
+        vf['summarize'](data, 'pf', 1, 32)
 
     def test_mixed_replay(self):
         data = vf_sample(91750)
@@ -432,6 +473,11 @@ class TestVfBench(unittest.TestCase):
             out = Path(tmp)
             (out / 'pf-1-32.json').write_text(json.dumps(data))
             (out / 'pf-1-32.log').touch()
+            data['workers'] = 2
+            (out / 'vf-1-32.json').write_text(json.dumps(data))
+            with self.assertRaisesRegex(ValueError, 'policy'):
+                vf['report'](out, 1, [32])
+            data['workers'] = 3
             data['write_rate'] += 1
             (out / 'vf-1-32.json').write_text(json.dumps(data))
             with self.assertRaisesRegex(ValueError, 'offered load changed'):

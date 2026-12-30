@@ -1281,12 +1281,26 @@ function has one adaptive poller and one FTL thread. A 384 MiB prefill
 identifies the active FTL by CPU time before pinning. Ambiguous thread
 assignments stop the comparison.
 
-Every seed runs on both paths, alternating which goes first. Each of
-three fio workers issues 512 MiB of 4 KiB requests in its own 128 MiB
-region per phase. Random reads precede a 70/30 mix and then random
-writes. Use `--read-rate 100000` for a separate comparison targeting
+Every seed runs on both paths, alternating which goes first. The default
+is three workers. Each fio worker issues 512 MiB of 4 KiB requests in
+its own 128 MiB region per phase. Random reads precede a 70/30 mix and
+then random writes. Use `--read-rate 100000` for a separate comparison targeting
 300,000 read IOPS across three workers. The independent `--write-rate`
 option sets the randwrite IOPS per worker. Zero leaves a phase uncapped.
+
+Use `--workers 1`, `--workers 2` or `--workers 3` with separate output
+directories to vary active jobs while keeping the three vCPUs, prefill,
+controller geometry and host placement fixed. Workers use consecutive
+CPUs starting at CPU 0. For fewer than three workers, both functions
+must map their queues to CPUs 0, 1 and 2 in that order. With
+`--kvm-stats`, every assigned queue must interrupt and all unused queues
+must stay idle during each measured phase.
+
+Depth, region size, work and rate limits are per worker. Adding workers
+also increases total depth, address coverage and data transferred. For a
+fixed aggregate rate, divide it by the number of workers and choose a
+compatible burst interval. The report checks the worker count and CPU
+binding in the fio records and rejects changes within a comparison.
 
 ### Match offered load across PF and VF
 
