@@ -6,6 +6,8 @@ from copy import deepcopy
 import json
 from pathlib import Path
 import runpy
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -337,6 +339,50 @@ class TestVfBench(unittest.TestCase):
         jobs[1]['read']['total_ios'] -= 1
         jobs[1]['write']['total_ios'] += 1
         with self.assertRaisesRegex(ValueError, 'mismatched'):
+            vf['summarize'](data, 'pf', 1, 32)
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux NVMe guest helper')
+    def test_trace_deadlines(self):
+        src = Path(__file__).parent / 'functional/femu-guest-check.c'
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / 'enable'
+            subprocess.run(['cc', '-O2', '-pthread', src, '-o', exe],
+                           check=True)
+            cmd = [exe, '--mixed-trace', '2', '1', '8000', '8']
+            relative = subprocess.check_output(cmd).splitlines()
+            actual = subprocess.check_output(cmd + ['500']).splitlines()
+            self.assertEqual(relative[0], b'fio version 3 iolog')
+            self.assertEqual(actual[:3], [b'fio version 2 iolog',
+                                          b'disk add', b'disk open'])
+            self.assertEqual(actual[-1], b'disk close')
+            steps = iter(actual[3:-1])
+            self.assertEqual(len(relative), 131072 + 4)
+            for i, row in enumerate(relative[3:-1]):
+                if not i % 8:
+                    wait = f'disk wait {500 + i // 8} 0'
+                    self.assertEqual(next(steps), wait.encode())
+                self.assertEqual(next(steps), row.split(b' ', 1)[1])
+            self.assertIsNone(next(steps, None))
+            bad = cmd[:-1] + ['7', '500']
+            self.assertNotEqual(subprocess.run(bad).returncode, 0)
+
+    def test_mixed_deadlines(self):
+        data = vf_sample(91750)
+        data.update(mixed_rate=8000, mixed_burst=8, mixed_start_ms=500)
+        fio = data['randrw']['fio']
+        fio['fio version'] = 'fio-3.36'
+        trace = ':'.join(f'/tmp/m8000-b8-s500-{i}' for i in range(3))
+        for job in fio['jobs']:
+            job['job options'].update(read_iolog=trace,
+                                      replay_redirect='/dev/nvme0n1')
+        vf['summarize'](data, 'pf', 1, 32)
+        for key, value in [('mixed_start_ms', 0), ('mixed_start_ms', -1),
+                           ('mixed_burst', 7), ('mixed_rate', 0)]:
+            with patch.dict(data, {key: value}):
+                with self.assertRaises(ValueError):
+                    vf['summarize'](data, 'pf', 1, 32)
+        fio['fio version'] = 'fio-unknown'
+        with self.assertRaises(ValueError):
             vf['summarize'](data, 'pf', 1, 32)
 
     def test_write_rate(self):

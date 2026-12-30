@@ -35,7 +35,7 @@ wait_device() {
 }
 wait_device 0
 echo READY-pf
-read side seed depth rr mix wr burst stats coal polling
+read side seed depth rr mix wr burst start stats coal polling
 if [ "$polling" != default ]; then
     idle=/sys/devices/system/cpu/cpuidle
     driver=$($bb cat "$idle/current_driver")
@@ -66,8 +66,13 @@ case $side in
 esac
 if [ "$mix" != 0 ]; then
     trace=/tmp/m$mix-b$burst
+    if [ "$start" != 0 ]; then
+        [ "$(/bin/fio --version)" = fio-3.36 ]
+        trace=$trace-s$start
+    fi
     for worker in 0 1 2; do
-        /enable --mixed-trace "$seed" "$worker" "$mix" "$burst" > $trace-$worker
+        /enable --mixed-trace "$seed" "$worker" "$mix" "$burst" \
+            "$start" > $trace-$worker
     done
 fi
 for phase in fill randread randrw randwrite; do
@@ -207,22 +212,35 @@ RATE_KEYS = {'randread': 'read_rate', 'randrw': 'mixed_rate',
              'randwrite': 'write_rate'}
 
 
+def check_schedule(rate, burst, start):
+    if (type(start) is not int or not 0 <= start <= 60000 or
+            type(burst) is not int or not 1 <= burst <= WORKER_IOS or
+            (burst != 1 and not rate)):
+        raise ValueError('invalid mixed rate, burst or start time')
+    if start and (not rate or burst * 1000 % rate or
+                  WORKER_IOS % burst or burst == WORKER_IOS):
+        raise ValueError('deadlines need multiple equal bursts with a '
+                         'whole number of milliseconds between them')
+
+
 def trial(proc, log, stream, side, seed, depth, cpus, args):
+    start_ms = args.mixed_start_ms
     rates = {key: getattr(args, key) for key in RATE_KEYS.values()}
     if any(rates.values()):
         # Keep the usual watchdog allowance in addition to paced I/O.
-        signal.alarm(180 + sum((WORKER_IOS + r - 1) // r
-                               for r in rates.values() if r))
+        seconds = sum((WORKER_IOS + r - 1) // r for r in rates.values() if r)
+        signal.alarm(180 + (start_ms + 999) // 1000 + seconds)
     limits = ' '.join(map(str, rates.values()))
     pf = {(t.tid, t.start) for t in PIN['snapshot'](proc.pid)}
-    flags = f'{args.mixed_burst} {int(args.kvm_stats)} {int(args.coalesce8)}'
+    flags = f'{args.mixed_burst} {start_ms} {int(args.kvm_stats)}'
+    flags += f' {int(args.coalesce8)}'
     flags += ' ' + args.host_halt_poll
     proc.stdin.write(f'{side} {seed} {depth} {limits} {flags}\n'.encode())
     proc.stdin.flush()
     until, resume = BENCH['until'], BENCH['resume']
     until(proc, log, 'READY-fill')
     result = dict(command=proc.args, gc_pace=args.gc_pace, **rates,
-                  mixed_burst=args.mixed_burst,
+                  mixed_burst=args.mixed_burst, mixed_start_ms=start_ms,
                   io_causes=args.io_causes, kvm_stats=args.kvm_stats,
                   coalesce8=args.coalesce8, host_halt_poll=args.host_halt_poll)
     for phase in BENCH['PHASES']:
@@ -446,7 +464,14 @@ def summarize(data, side, seed, depth):
             raise ValueError('invalid offered load')
         replay = phase == 'randrw' and rate > 0
         burst = data.get('mixed_burst', 1)
-        traces = ':'.join(f'/tmp/m{rate}-b{burst}-{i}' for i in range(3))
+        start = data.get('mixed_start_ms', 0)
+        if phase == 'randrw':
+            check_schedule(rate, burst, start)
+            if start and sample['fio'].get('fio version') != 'fio-3.36':
+                raise ValueError('absolute waits require fio 3.36')
+        suffix = f'-s{start}' if start else ''
+        trace = f'/tmp/m{rate}-b{burst}{suffix}'
+        traces = ':'.join(f'{trace}-{i}' for i in range(3))
         dev = '/dev/nvme0n1' if side == 'pf' else '/dev/nvme1n1'
         counts = []
         for job in jobs:
@@ -555,7 +580,8 @@ def report(out, pairs, depths):
                             data.get('kvm_stats', False),
                             data.get('coalesce8', False),
                             data.get('host_halt_poll', 'default'),
-                            data.get('mixed_burst', 1))
+                            data.get('mixed_burst', 1),
+                            data.get('mixed_start_ms', 0))
                 if policy is not None and settings != policy:
                     raise ValueError('policy or instrumentation changed')
                 policy = settings
@@ -597,7 +623,7 @@ def report(out, pairs, depths):
         result['depths'][depth] = dict(trials=trials, summary=summary)
     (result['gc_pace'], result['io_causes'], result['kvm_stats'],
      result['coalesce8'], result['host_halt_poll'],
-     result['mixed_burst']) = policy
+     result['mixed_burst'], result['mixed_start_ms']) = policy
     result.update(rates)
     result['max_rate_error_pct'] = max(
         (abs(error) for trial in result['worker_rate_error_pct'].values()
@@ -618,6 +644,9 @@ def main():
                         help='timed 70/30 replay IOPS per worker')
     parser.add_argument('--mixed-burst', type=int, default=1,
                         help='mixed I/Os sharing a replay timestamp')
+    parser.add_argument('--mixed-start-ms', type=int, default=0,
+                        help='first absolute fio 3.36 burst deadline in ms, '
+                             'zero keeps relative replay')
     parser.add_argument('--write-rate', type=int, default=0,
                         help='randwrite IOPS per worker, zero for uncapped')
     parser.add_argument('--max-rate-error-pct', type=float,
@@ -641,9 +670,10 @@ def main():
         parser.error('--host-halt-poll needs --kvm-stats')
     if any(not 0 <= getattr(args, k) <= 2147483647 for k in RATE_KEYS.values()):
         parser.error('rates must be between zero and 2147483647')
-    if (not 1 <= args.mixed_burst <= WORKER_IOS or
-            (args.mixed_burst != 1 and not args.mixed_rate)):
-        parser.error('need a mixed rate for bursts of 2 to 131072 requests')
+    try:
+        check_schedule(args.mixed_rate, args.mixed_burst, args.mixed_start_ms)
+    except ValueError as exc:
+        parser.error(str(exc))
     if args.max_rate_error_pct is not None:
         if (not 0 <= args.max_rate_error_pct <= 100 or
                 not any(getattr(args, key) for key in RATE_KEYS.values())):
