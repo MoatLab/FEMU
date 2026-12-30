@@ -1041,8 +1041,18 @@ static uint64_t ftlp_key(struct ssdparams *spp, int c, int l, int p)
     return ((uint64_t)p * spp->luns_per_ch + l) * spp->nchs + c;
 }
 
-/* the schema 2 records that do not need the line states; NULL when good */
-static const char *ftlp_check_aging(struct ssd *ssd, FtlpState *s)
+typedef FtlpBlk (*FtlpBlockAt)(const void *state, uint64_t index);
+
+static FtlpBlk ftlp_dense_block(const void *state, uint64_t index)
+{
+    const FtlpState *s = state;
+
+    return s->blk[index];
+}
+
+/* Wear-enabled schemas contain one record per physical block. */
+static const char *ftlp_check_aging(struct ssd *ssd, FtlpState *s,
+                                    FtlpBlockAt block_at, const void *state)
 {
     struct ssdparams *spp = &ssd->sp;
     struct line_mgmt *lm = &ssd->lm;
@@ -1053,16 +1063,16 @@ static const char *ftlp_check_aging(struct ssd *ssd, FtlpState *s)
     uint64_t rl = a[FTLP_A_RECLAIM_LINE];
 
     for (uint64_t b = 0; b < (uint64_t)spp->tt_blks; b++) {
-        FtlpBlk *bk = &s->blk[b];
+        FtlpBlk bk = block_at(state, b);
 
-        if (bk->overworn > 1 || (!ssd->wear_on && bk->pe_limit) ||
-            (ssd->wear_on && !bk->pe_limit) ||
-            (bk->overworn && (!bk->pe_limit ||
-                              bk->erase_cnt < bk->pe_limit))) {
+        if (bk.overworn > 1 || (!ssd->wear_on && bk.pe_limit) ||
+            (ssd->wear_on && !bk.pe_limit) ||
+            (bk.overworn && (!bk.pe_limit ||
+                              bk.erase_cnt < bk.pe_limit))) {
             return "a block erase limit or overworn mark is wrong";
         }
-        pe_total += bk->pe_limit;
-        overworn += bk->overworn;
+        pe_total += bk.pe_limit;
+        overworn += bk.overworn;
     }
     for (uint64_t i = 0; i < (uint64_t)spp->tt_pls; i++) {
         if (s->spares[i] > (uint32_t)ssd->spare_lines) {
@@ -1074,12 +1084,13 @@ static const char *ftlp_check_aging(struct ssd *ssd, FtlpState *s)
          * the next swap takes.
          */
         for (uint32_t k = 0; k < (uint32_t)ssd->spare_lines; k++) {
-            FtlpBlk *bk = &s->blk[i * spp->blks_per_pl + lm->tt_lines -
-                                  ssd->spare_lines + k];
+            uint64_t idx = i * spp->blks_per_pl + lm->tt_lines -
+                           ssd->spare_lines + k;
+            FtlpBlk bk = block_at(state, idx);
 
-            if (bk->overworn ||
-                (k < s->spares[i]) != (bk->erase_cnt >= bk->pe_limit) ||
-                (k >= s->spares[i] && bk->erase_cnt)) {
+            if (bk.overworn ||
+                (k < s->spares[i]) != (bk.erase_cnt >= bk.pe_limit) ||
+                (k >= s->spares[i] && bk.erase_cnt)) {
                 return "a spare slot does not match the spares used";
             }
         }
@@ -1098,12 +1109,12 @@ static const char *ftlp_check_aging(struct ssd *ssd, FtlpState *s)
         retired++;
         /* a retirement counts each block worn out or sacrificed */
         for (uint64_t p = 0; p < (uint64_t)spp->tt_pls; p++) {
-            FtlpBlk *bk = &s->blk[p * spp->blks_per_pl + i];
+            FtlpBlk bk = block_at(state, p * spp->blks_per_pl + i);
 
-            if (bk->overworn) {
+            if (bk.overworn) {
                 return "a retired line holds an overworn block";
             }
-            worn += bk->erase_cnt >= bk->pe_limit;
+            worn += bk.erase_cnt >= bk.pe_limit;
         }
         /* a line retires only for a worn block */
         if (!worn) {
@@ -1178,7 +1189,7 @@ static bool ftlp_check(struct ssd *ssd, FtlpState *s, Error **errp)
     const char *why = NULL;
 
     if (s->schema > 1) {
-        why = ftlp_check_aging(ssd, s);
+        why = ftlp_check_aging(ssd, s, ftlp_dense_block, s);
     }
     /*
      * Forward and reverse mapping. The LPNs of a namespace count from its
@@ -1583,8 +1594,8 @@ bool ssd_persist_load(struct ssd *ssd, const uint8_t *buf, size_t len,
 
 /*
  * Schema 3: Streaming sparse FTL persistence for sparse_maps and coarse-iu.
- * Avoids dense 17 B/page wire encoding and dense O(tt_pgs) temporary restore
- * allocations so 100 TB sparse checkpoints save and restore in O(populated).
+ * Borrow map and block records from the section. Validation can rescan
+ * records to bound scratch memory independently of the populated pages.
  */
 typedef struct FtlpImpRun {
     uint64_t start_leaf;
@@ -1609,11 +1620,14 @@ typedef struct FtlpSparseState {
     uint32_t iu_pages;
     uint64_t seq_fill_lpns;
     uint64_t nimp;
-    FtlpImpRun *imp;
+    const SsdPersistKey *key;
+    const uint8_t *imp;
     uint64_t nrecs;
-    FtlpMapRec *recs;
+    const uint8_t *recs;
     uint64_t nblks;
-    FtlpSparseBlk *sblks;
+    const uint8_t **anchors;
+    uint64_t stride;
+    uint64_t nanchors;
     uint32_t *spares;
     FtlpLine *line;
     uint32_t *order[3];
@@ -1629,9 +1643,7 @@ typedef struct FtlpSparseState {
 
 static void ftlp_sparse_free(FtlpSparseState *s)
 {
-    g_free(s->imp);
-    g_free(s->recs);
-    g_free(s->sblks);
+    g_free(s->anchors);
     g_free(s->spares);
     g_free(s->line);
     for (int i = 0; i < 3; i++) {
@@ -1858,23 +1870,193 @@ static int ftlp_cmp_u64(const void *a, const void *b)
     return (x > y) - (x < y);
 }
 
-static const FtlpSparseBlk *ftlp_sblk_find(const FtlpSparseState *s,
-                                           uint64_t blk_idx)
+/* Borrow fixed-width little-endian records. The section remains immutable
+ * from decode through commit, including across file-backed page eviction. */
+static inline void ftlp_sparse_release(const FtlpSparseState *s, uint64_t i)
 {
-    uint64_t lo = 0;
-    uint64_t hi = s->nblks;
+    if (s->key->release && i && !(i & 0xffff)) {
+        s->key->release(s->key->opaque);
+    }
+}
+
+static FtlpImpRun ftlp_imp_run(const FtlpSparseState *s, uint64_t i)
+{
+    const uint8_t *p = s->imp + 16 * i;
+
+    return (FtlpImpRun) { ldq_le_p(p), ldq_le_p(p + 8) };
+}
+
+static FtlpMapRec ftlp_map_record(const FtlpSparseState *s, uint64_t i)
+{
+    const uint8_t *p = s->recs + (s->is_coarse ? 24 : 16) * i;
+
+    return (FtlpMapRec) {
+        .lkey = ldq_le_p(p),
+        .pkey = ldq_le_p(p + 8),
+        .mask = s->is_coarse ? ldq_le_p(p + 16) : 1,
+    };
+}
+
+/* Check exact physical ownership with one reusable work area. A dense
+ * range fits in a bitmap. Scattered keys fit in a sorted vector. If
+ * neither fits, partition the key space into disjoint ranges, counting
+ * each before deciding its representation. Geometry bounds recursion.
+ * The input remains in logical order and is never modified. */
+#define FTLP_UNIQUE_BYTES (8U * 1024 * 1024)
+
+static bool ftlp_unique_range(const FtlpSparseState *s, uint64_t low,
+                              uint64_t high, uint64_t count, uint8_t *work)
+{
+    uint64_t width = high - low;
+    bool bitmap = width <= FTLP_UNIQUE_BYTES * 8;
+    uint64_t *keys = (uint64_t *)work;
+    uint64_t used = 0;
+
+    if (count > width) {
+        return false;
+    }
+    if (count < 2) {
+        return true;
+    }
+    if (!bitmap && count > FTLP_UNIQUE_BYTES / sizeof(*keys)) {
+        uint64_t mid = low + width / 2;
+        uint64_t left = 0;
+
+        for (uint64_t i = 0; i < s->nrecs; i++) {
+            uint64_t unit = ftlp_map_record(s, i).pkey;
+
+            ftlp_sparse_release(s, i);
+            left += unit >= low && unit < mid;
+        }
+        return ftlp_unique_range(s, low, mid, left, work) &&
+               ftlp_unique_range(s, mid, high, count - left, work);
+    }
+
+    if (bitmap) {
+        memset(work, 0, DIV_ROUND_UP(width, 8));
+    }
+    for (uint64_t i = 0; i < s->nrecs; i++) {
+        uint64_t unit = ftlp_map_record(s, i).pkey;
+
+        ftlp_sparse_release(s, i);
+        if (unit < low || unit >= high) {
+            continue;
+        }
+        if (bitmap) {
+            uint64_t bit = unit - low;
+            uint8_t mask = 1U << (bit % 8);
+
+            if (work[bit / 8] & mask) {
+                return false;
+            }
+            work[bit / 8] |= mask;
+        } else {
+            if (used >= count) {
+                return false;
+            }
+            keys[used++] = unit;
+        }
+    }
+    if (!bitmap) {
+        if (used != count) {
+            return false;
+        }
+        qsort(keys, used, sizeof(*keys), ftlp_cmp_u64);
+        for (uint64_t i = 1; i < used; i++) {
+            if (keys[i] == keys[i - 1]) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static bool ftlp_unique_physical(const FtlpSparseState *s, uint64_t first,
+                                 uint64_t last)
+{
+    uint64_t width = last - first + 1;
+    size_t bytes = width <= FTLP_UNIQUE_BYTES * 8 ?
+                   DIV_ROUND_UP(width, 8) :
+                   MIN(s->nrecs * sizeof(uint64_t), FTLP_UNIQUE_BYTES);
+    g_autofree uint8_t *work = g_malloc(bytes);
+
+    return ftlp_unique_range(s, first, last + 1, s->nrecs, work);
+}
+
+/* Sparse block records have a 40-byte prefix and optional validity bits.
+ * Index at most one million prefixes. Larger sections trade short scans
+ * between anchors for bounded scratch memory. Decode verifies the entire
+ * variable-width layout before any unchecked lookups. */
+#define FTLP_SBLK_BYTES 40U
+#define FTLP_MAX_ANCHORS (1U << 20)
+
+static size_t ftlp_sblk_bits(const uint8_t *p)
+{
+    return p[37] ? DIV_ROUND_UP(ldl_le_p(p + 20), 8) : 0;
+}
+
+static const uint8_t *ftlp_next_sblk(const uint8_t *p)
+{
+    return p + FTLP_SBLK_BYTES + ftlp_sblk_bits(p);
+}
+
+static FtlpSparseBlk ftlp_sblk_read(const uint8_t *p)
+{
+    return (FtlpSparseBlk) {
+        .blk_idx = ldq_le_p(p),
+        .b = {
+            .erase_cnt = ldl_le_p(p + 8),
+            .ipc = ldl_le_p(p + 12),
+            .vpc = ldl_le_p(p + 16),
+            .wp = ldl_le_p(p + 20),
+            .read_cnt = ldq_le_p(p + 24),
+            .pe_limit = ldl_le_p(p + 32),
+            .overworn = p[36],
+        },
+        .has_bits = p[37],
+        .st_bits = p + FTLP_SBLK_BYTES,
+    };
+}
+
+static FtlpBlk ftlp_sparse_wear_block(const void *state, uint64_t index)
+{
+    const FtlpSparseState *s = state;
+    const uint8_t *p = s->anchors[index / s->stride];
+
+    ftlp_sparse_release(s, index);
+    for (uint64_t i = index % s->stride; i; i--) {
+        p = ftlp_next_sblk(p);
+    }
+    return ftlp_sblk_read(p).b;
+}
+
+static const uint8_t *ftlp_sblk_find(const FtlpSparseState *s, uint64_t blk_idx)
+{
+    uint64_t lo = 0, hi = s->nanchors;
+    const uint8_t *p;
+    uint64_t count;
 
     while (lo < hi) {
         uint64_t mid = lo + (hi - lo) / 2;
 
-        if (s->sblks[mid].blk_idx == blk_idx) {
-            return &s->sblks[mid];
-        }
-        if (s->sblks[mid].blk_idx < blk_idx) {
+        if (ldq_le_p(s->anchors[mid]) <= blk_idx) {
             lo = mid + 1;
         } else {
             hi = mid;
         }
+    }
+    if (!lo) {
+        return NULL;
+    }
+    p = s->anchors[lo - 1];
+    count = MIN(s->stride, s->nblks - (lo - 1) * s->stride);
+    for (uint64_t i = 0; i < count; i++) {
+        uint64_t id = ldq_le_p(p);
+
+        if (id >= blk_idx) {
+            return id == blk_idx ? p : NULL;
+        }
+        p = ftlp_next_sblk(p);
     }
     return NULL;
 }
@@ -1882,15 +2064,10 @@ static const FtlpSparseBlk *ftlp_sblk_find(const FtlpSparseState *s,
 static bool ftlp_sblk_pg_valid(const FtlpSparseState *s, uint64_t blk_idx,
                                uint32_t pg)
 {
-    const FtlpSparseBlk *sb = ftlp_sblk_find(s, blk_idx);
+    const uint8_t *p = ftlp_sblk_find(s, blk_idx);
 
-    if (!sb || pg >= sb->b.wp) {
-        return false;
-    }
-    if (!sb->has_bits) {
-        return true;
-    }
-    return (sb->st_bits[pg / 8] & (uint8_t)(1U << (pg % 8))) != 0;
+    return p && pg < ldl_le_p(p + 20) &&
+           (!p[37] || (p[FTLP_SBLK_BYTES + pg / 8] & (1U << (pg % 8))));
 }
 
 static bool ftlp_leaf_is_imp(const FtlpSparseState *s, uint64_t leaf)
@@ -1900,8 +2077,9 @@ static bool ftlp_leaf_is_imp(const FtlpSparseState *s, uint64_t leaf)
 
     while (lo < hi) {
         uint64_t mid = lo + (hi - lo) / 2;
-        uint64_t start = s->imp[mid].start_leaf;
-        uint64_t end = start + s->imp[mid].leaf_cnt;
+        FtlpImpRun run = ftlp_imp_run(s, mid);
+        uint64_t start = run.start_leaf;
+        uint64_t end = start + run.leaf_cnt;
 
         if (leaf >= start && leaf < end) {
             return true;
@@ -1972,13 +2150,8 @@ static bool ftlp_decode_sparse(struct ssd *ssd, const uint8_t *buf, size_t len,
         error_setg(errp, "the FTL section has invalid implicit leaf runs");
         return false;
     }
-    if (s->nimp) {
-        s->imp = g_new(FtlpImpRun, s->nimp);
-        for (uint64_t i = 0; i < s->nimp; i++) {
-            s->imp[i].start_leaf = ftlp_u64(&c);
-            s->imp[i].leaf_cnt = ftlp_u64(&c);
-        }
-    }
+    s->key = key;
+    s->imp = ftlp_take(&c, 16 * s->nimp);
 
     s->nrecs = ftlp_u64(&c);
     rec_sz = s->is_coarse ? 24 : 16;
@@ -1988,47 +2161,39 @@ static bool ftlp_decode_sparse(struct ssd *ssd, const uint8_t *buf, size_t len,
         error_setg(errp, "the FTL section has invalid sparse map count");
         return false;
     }
-    if (s->nrecs) {
-        s->recs = g_new(FtlpMapRec, s->nrecs);
-        for (uint64_t i = 0; i < s->nrecs; i++) {
-            s->recs[i].lkey = ftlp_u64(&c);
-            s->recs[i].pkey = ftlp_u64(&c);
-            s->recs[i].mask = s->is_coarse ? ftlp_u64(&c) : 1ULL;
-        }
-    }
+    s->recs = ftlp_take(&c, rec_sz * s->nrecs);
 
     s->nblks = ftlp_u64(&c);
-    if (c.bad || s->nblks > tt_blks || s->nblks > (c.len - c.off) / 40) {
+    if (c.bad || s->nblks > tt_blks ||
+        s->nblks > (c.len - c.off) / FTLP_SBLK_BYTES) {
         error_setg(errp, "the FTL section has invalid sparse block count");
         return false;
     }
     if (s->nblks) {
-        s->sblks = g_new0(FtlpSparseBlk, s->nblks);
-        for (uint64_t i = 0; i < s->nblks; i++) {
-            FtlpSparseBlk *sb = &s->sblks[i];
+        uint64_t previous = 0;
 
-            sb->blk_idx = ftlp_u64(&c);
-            sb->b.erase_cnt = ftlp_u32(&c);
-            sb->b.ipc = ftlp_u32(&c);
-            sb->b.vpc = ftlp_u32(&c);
-            sb->b.wp = ftlp_u32(&c);
-            sb->b.read_cnt = ftlp_u64(&c);
-            sb->b.pe_limit = ftlp_u32(&c);
-            sb->b.overworn = ftlp_u8(&c);
-            sb->has_bits = ftlp_u8(&c);
-            ftlp_take(&c, 2);
-            if (c.bad || sb->b.wp > (uint32_t)spp->pgs_per_blk) {
+        s->stride = DIV_ROUND_UP(s->nblks, FTLP_MAX_ANCHORS);
+        s->nanchors = DIV_ROUND_UP(s->nblks, s->stride);
+        s->anchors = g_new(const uint8_t *, s->nanchors);
+        for (uint64_t i = 0; i < s->nblks; i++) {
+            uint64_t id;
+
+            ftlp_sparse_release(s, i);
+            p = ftlp_take(&c, FTLP_SBLK_BYTES);
+            if (!p || ldl_le_p(p + 20) > (uint32_t)spp->pgs_per_blk ||
+                p[37] > 1 || !ftlp_take(&c, ftlp_sblk_bits(p))) {
                 error_setg(errp, "the FTL section has a bad sparse block");
                 return false;
             }
-            if (sb->has_bits) {
-                size_t bbytes = DIV_ROUND_UP(sb->b.wp, 8);
-
-                sb->st_bits = ftlp_take(&c, bbytes);
-                if (!sb->st_bits) {
-                    error_setg(errp, "the FTL section is short in block bits");
-                    return false;
-                }
+            id = ldq_le_p(p);
+            if (id >= tt_blks || (i && id <= previous)) {
+                error_setg(errp, "sparse block indices are out of range "
+                           "or unsorted");
+                return false;
+            }
+            previous = id;
+            if (!(i % s->stride)) {
+                s->anchors[i / s->stride] = p;
             }
         }
     }
@@ -2104,7 +2269,6 @@ static bool ftlp_check_sparse(struct ssd *ssd, FtlpSparseState *s,
     g_autofree uint64_t *line_inv = g_new0(uint64_t, lm->tt_lines);
     g_autofree uint64_t *line_erased = g_new0(uint64_t, lm->tt_lines);
     g_autofree uint64_t *line_full = g_new0(uint64_t, lm->tt_lines);
-    g_autofree uint64_t *phys_keys = NULL;
     const char *why = NULL;
 
     /* Validate aging state: wear_on populates all tt_blks records. */
@@ -2118,19 +2282,9 @@ static bool ftlp_check_sparse(struct ssd *ssd, FtlpSparseState *s,
         if (s->nblks != tt_blks) {
             why = "wear state is missing block pe_limit records";
         } else {
-            dense_aging.blk = g_new(FtlpBlk, tt_blks);
+            /* Sorted, distinct IDs in [0, tt_blks) imply index == ID. */
             memcpy(dense_aging.aging, s->aging, sizeof(s->aging));
-            for (uint64_t i = 0; i < tt_blks; i++) {
-                if (s->sblks[i].blk_idx != i) {
-                    why = "sparse blocks are out of order";
-                    break;
-                }
-                dense_aging.blk[i] = s->sblks[i].b;
-            }
-            if (!why) {
-                why = ftlp_check_aging(ssd, &dense_aging);
-            }
-            g_free(dense_aging.blk);
+            why = ftlp_check_aging(ssd, &dense_aging, ftlp_sparse_wear_block, s);
         }
     } else {
         uint64_t *a = s->aging;
@@ -2161,15 +2315,15 @@ static bool ftlp_check_sparse(struct ssd *ssd, FtlpSparseState *s,
     for (int i = 0; i < lm->tt_lines; i++) {
         line_erased[i] = (uint64_t)spp->tt_pls;
     }
+    const uint8_t *pos = s->nblks ? s->anchors[0] : NULL;
+
     for (uint64_t i = 0; i < s->nblks && !why; i++) {
-        FtlpSparseBlk *sb = &s->sblks[i];
+        FtlpSparseBlk block = ftlp_sblk_read(pos);
+        const FtlpSparseBlk *sb = &block;
         uint32_t lid;
 
-        if (sb->blk_idx >= tt_blks ||
-            (i > 0 && sb->blk_idx <= s->sblks[i - 1].blk_idx)) {
-            why = "sparse block indices are out of range or unsorted";
-            break;
-        }
+        pos = ftlp_next_sblk(pos);
+        ftlp_sparse_release(s, i);
         if (!ssd->wear_on && (sb->b.pe_limit || sb->b.overworn > 0)) {
             why = "a block erase limit or overworn mark is wrong";
             break;
@@ -2226,18 +2380,21 @@ static bool ftlp_check_sparse(struct ssd *ssd, FtlpSparseState *s,
     if (!why && s->nimp > 0) {
         uint64_t max_leaf = DIV_ROUND_UP(s->seq_fill_lpns, SSD_LEAF_ENTRIES);
         uint64_t saved_seq = ssd->seq_fill_lpns;
+        uint64_t prev_end = 0;
 
         ssd->seq_fill_lpns = s->seq_fill_lpns;
         for (uint64_t r = 0; r < s->nimp && !why; r++) {
-            uint64_t st = s->imp[r].start_leaf;
-            uint64_t cnt = s->imp[r].leaf_cnt;
+            FtlpImpRun run = ftlp_imp_run(s, r);
+            uint64_t st = run.start_leaf;
+            uint64_t cnt = run.leaf_cnt;
 
+            ftlp_sparse_release(s, r);
             if (!cnt || st >= max_leaf || cnt > max_leaf - st ||
-                (r > 0 && st <= s->imp[r - 1].start_leaf +
-                                s->imp[r - 1].leaf_cnt)) {
+                (r && st <= prev_end)) {
                 why = "implicit leaf runs overlap or exceed seq_fill_lpns";
                 break;
             }
+            prev_end = st + cnt;
             for (uint64_t lf = st; lf < st + cnt && !why; lf++) {
                 uint64_t l0 = lf * SSD_LEAF_ENTRIES;
                 uint64_t l1 = MIN(l0 + SSD_LEAF_ENTRIES, s->seq_fill_lpns);
@@ -2304,33 +2461,36 @@ static bool ftlp_check_sparse(struct ssd *ssd, FtlpSparseState *s,
     /* Validate explicit mapping records and physical uniqueness. */
     if (!why && s->nrecs > 0) {
         uint64_t saved_seq = ssd->seq_fill_lpns;
+        uint64_t prev = 0, first = UINT64_MAX, last = 0;
 
         ssd->seq_fill_lpns = s->seq_fill_lpns;
-        phys_keys = g_new(uint64_t, s->nrecs);
         for (uint64_t i = 0; i < s->nrecs && !why; i++) {
-            FtlpMapRec *rec = &s->recs[i];
+            FtlpMapRec rec = ftlp_map_record(s, i);
 
-            if (i > 0 && rec->lkey <= s->recs[i - 1].lkey) {
+            ftlp_sparse_release(s, i);
+            if (i && rec.lkey <= prev) {
                 why = "sparse map records are not strictly ordered";
                 break;
             }
-            phys_keys[i] = rec->pkey;
+            prev = rec.lkey;
+            first = MIN(first, rec.pkey);
+            last = MAX(last, rec.pkey);
 
             if (!s->is_coarse) {
                 struct ppa ppa;
                 uint64_t bidx;
                 uint64_t imp_owner;
 
-                if (rec->lkey < lpn_lo || rec->lkey >= lpn_hi ||
-                    rec->pkey >= tt_pgs) {
+                if (rec.lkey < lpn_lo || rec.lkey >= lpn_hi ||
+                    rec.pkey >= tt_pgs) {
                     why = "a mapped LPN or physical page is out of range";
                     break;
                 }
-                if (ftlp_leaf_is_imp(s, rec->lkey / SSD_LEAF_ENTRIES)) {
+                if (ftlp_leaf_is_imp(s, rec.lkey / SSD_LEAF_ENTRIES)) {
                     why = "an explicit map record overlaps an implicit leaf";
                     break;
                 }
-                ppa = ftlp_idx_ppa(ssd, rec->pkey);
+                ppa = ftlp_idx_ppa(ssd, rec.pkey);
                 bidx = ftlp_line_blk(spp, ppa.g.ch, ppa.g.lun, ppa.g.pl,
                                      ppa.g.blk);
                 if (!ftlp_sblk_pg_valid(s, bidx, (uint32_t)ppa.g.pg)) {
@@ -2352,17 +2512,17 @@ static bool ftlp_check_sparse(struct ssd *ssd, FtlpSparseState *s,
                 struct ppa base;
                 uint64_t bidx;
 
-                if (rec->lkey >= tt_ius || rec->pkey >= tt_ius ||
-                    !rec->mask || (rec->mask & ~full_mask)) {
+                if (rec.lkey >= tt_ius || rec.pkey >= tt_ius ||
+                    !rec.mask || (rec.mask & ~full_mask)) {
                     why = "a coarse-iu map record is out of range";
                     break;
                 }
-                base = ssd_coarse_piu_to_ppa(ssd, rec->pkey);
+                base = ssd_coarse_piu_to_ppa(ssd, rec.pkey);
                 bidx = ftlp_line_blk(spp, base.g.ch, base.g.lun, base.g.pl,
                                      base.g.blk);
                 for (uint32_t sub = 0; sub < iu_pgs; sub++) {
-                    bool bit = ((rec->mask >> sub) & 1ULL) != 0;
-                    uint64_t lpn = rec->lkey * iu_pgs + sub;
+                    bool bit = ((rec.mask >> sub) & 1ULL) != 0;
+                    uint64_t lpn = rec.lkey * iu_pgs + sub;
                     bool pv = ftlp_sblk_pg_valid(s, bidx,
                                                  (uint32_t)base.g.pg + sub);
 
@@ -2379,14 +2539,8 @@ static bool ftlp_check_sparse(struct ssd *ssd, FtlpSparseState *s,
             }
         }
         ssd->seq_fill_lpns = saved_seq;
-        if (!why && s->nrecs > 1) {
-            qsort(phys_keys, s->nrecs, sizeof(uint64_t), ftlp_cmp_u64);
-            for (uint64_t i = 1; i < s->nrecs; i++) {
-                if (phys_keys[i] == phys_keys[i - 1]) {
-                    why = "two logical entries claim the same physical unit";
-                    break;
-                }
-            }
+        if (!why && s->nrecs > 1 && !ftlp_unique_physical(s, first, last)) {
+            why = "two logical entries claim the same physical unit";
         }
     }
 
@@ -2461,8 +2615,8 @@ static bool ftlp_check_sparse(struct ssd *ssd, FtlpSparseState *s,
                 for (int l = 0; front && l < spp->luns_per_ch; l++) {
                     for (int p = 0; front && p < spp->pls_per_lun; p++) {
                         uint64_t bidx = ftlp_line_blk(spp, c, l, p, i);
-                        const FtlpSparseBlk *sb = ftlp_sblk_find(s, bidx);
-                        uint32_t wp = sb ? sb->b.wp : 0;
+                        const uint8_t *sb = ftlp_sblk_find(s, bidx);
+                        uint32_t wp = sb ? ldl_le_p(sb + 20) : 0;
                         uint32_t want = s->wp_pg +
                                         (ftlp_key(spp, c, l, p) < pk ?
                                          step : 0);
@@ -2552,8 +2706,11 @@ static void ftlp_commit_sparse(struct ssd *ssd, FtlpSparseState *s)
                                              SSD_LEAF_ENTRIES);
 
             for (uint64_t r = 0; r < s->nimp; r++) {
-                for (uint64_t lf = 0; lf < s->imp[r].leaf_cnt; lf++) {
-                    ssd->map_live[s->imp[r].start_leaf + lf] =
+                FtlpImpRun run = ftlp_imp_run(s, r);
+
+                ftlp_sparse_release(s, r);
+                for (uint64_t lf = 0; lf < run.leaf_cnt; lf++) {
+                    ssd->map_live[run.start_leaf + lf] =
                         SSD_LEAF_IMPLICIT_SEQ;
                 }
             }
@@ -2576,24 +2733,32 @@ static void ftlp_commit_sparse(struct ssd *ssd, FtlpSparseState *s)
                 }
             }
         }
-        for (uint64_t i = 0; i < s->nrecs; i++) {
-            struct ppa ppa = ftlp_idx_ppa(ssd, s->recs[i].pkey);
+    }
+    for (uint64_t i = 0; i < s->nrecs; i++) {
+        FtlpMapRec rec = ftlp_map_record(s, i);
 
-            set_maptbl_ent(ssd, s->recs[i].lkey, &ppa);
-            set_rmap_ent(ssd, s->recs[i].lkey, &ppa);
-        }
-    } else {
-        for (uint64_t i = 0; i < s->nrecs; i++) {
-            struct ppa base = ssd_coarse_piu_to_ppa(ssd, s->recs[i].pkey);
+        ftlp_sparse_release(s, i);
+        if (s->is_coarse) {
+            struct ppa base = ssd_coarse_piu_to_ppa(ssd, rec.pkey);
 
-            ssd_coarse_restore_iu(ssd, s->recs[i].lkey, &base,
-                                  s->recs[i].mask);
+            ssd_coarse_restore_iu(ssd, rec.lkey, &base, rec.mask);
+        } else {
+            struct ppa ppa = ftlp_idx_ppa(ssd, rec.pkey);
+
+            set_maptbl_ent(ssd, rec.lkey, &ppa);
+            set_rmap_ent(ssd, rec.lkey, &ppa);
         }
     }
 
+    const uint8_t *pos = s->nblks ? s->anchors[0] : NULL;
+
     for (uint64_t i = 0; i < s->nblks; i++) {
-        FtlpSparseBlk *sb = &s->sblks[i];
+        FtlpSparseBlk block = ftlp_sblk_read(pos);
+        const FtlpSparseBlk *sb = &block;
         struct nand_block *blk = ftlp_blk(ssd, sb->blk_idx);
+
+        pos = ftlp_next_sblk(pos);
+        ftlp_sparse_release(s, i);
 
         if (sb->b.wp > 0) {
             if (!sb->has_bits) {
