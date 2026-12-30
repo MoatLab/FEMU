@@ -4628,9 +4628,9 @@ subdir('pyvenv')
 # Tests are disabled on emscripten because they rely on host features that aren't
 # supported by emscripten (e.g. fork and unix socket).
 if host_os != 'emscripten'
-  subdir('tests')
-  # FEMU keeps its own tests under hw/femu/; see hw/femu/tests/meson.build
+  # Declare the policy module before qos-test takes a build dependency on it.
   subdir('hw/femu/tests')
+  subdir('tests')
 endif
 if gtk.found()
   subdir('po')

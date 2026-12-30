@@ -90,6 +90,10 @@ femu_unit_extra_deps = {
   'test-femu-plugin-abi': [femu_core_dep],
 }
 
+femu_unit_env = environment()
+femu_unit_env.set('G_TEST_SRCDIR', meson.current_source_dir())
+femu_unit_env.set('G_TEST_BUILDDIR', meson.current_build_dir())
+
 foreach test_name, test_src : femu_unit_tests
   exe = executable(test_name, test_src, genh,
                    include_directories: femu_unit_inc,
@@ -100,7 +104,7 @@ foreach test_name, test_src : femu_unit_tests
                                  femu_unit_extra_deps.get(test_name, []))
   test(test_name, exe,
        depends: test_name == 'test-femu-plugin-abi' ? [femu_example_plugin] : [],
-       env: test_env,
+       env: femu_unit_env,
        args: ['--tap', '-k'],
        protocol: 'tap',
        timeout: test_name == 'test-femu-cxl-cache' ? 120 : 30,

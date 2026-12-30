@@ -486,7 +486,8 @@ foreach dir : target_dirs
         deps += test_ss.all_dependencies()
       endif
       qtest_executables += {
-        test: executable(test, src, dependencies: deps)
+        test: executable(test, src, dependencies: deps,
+                         link_depends: test == 'qos-test' ? [femu_example_plugin] : [])
       }
     endif
 
