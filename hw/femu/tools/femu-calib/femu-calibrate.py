@@ -238,14 +238,22 @@ def refine_model_fit(target, initial, model_bin):
     candidates = [initial]
     # The standalone engine falls back to a read time / 16 buffer hit.
     # A periodic destage can dominate the write tail. The knee is in MiB.
-    if tail > 2 * hit and hit * 16 <= read:
+    if tail > 2 * hit and hit < read:
         pages = round(curves["seq_fill_slc_knee"]["knee_mb"] * 256)
-        for latency in (min(read, hit * 16), max(1, read - 3000)):
-            candidates.append(dict(
-                initial, pg_rd_lat_ns=latency, fw_submit_ns=read - latency,
-                pg_wr_lat_ns=tail, buffer_size=max(1, min(pages, 16384)),
-            ))
-    else:
+        # Both QD1 paths pay submission time. Read minus hit leaves
+        # 15/16 of a NAND read. A destage adds a program to the hit.
+        latency = round((read - hit) * 16 / 15)
+        timings = [(latency, tail - hit)]
+        if hit * 16 <= read:
+            # Also consider probes that excluded submission from hits.
+            timings.extend([(hit * 16, tail), (max(1, read - 3000), tail)])
+        for latency, program in timings:
+            if 0 < latency <= read:
+                candidates.append(dict(
+                    initial, pg_rd_lat_ns=latency, fw_submit_ns=read - latency,
+                    pg_wr_lat_ns=program, buffer_size=max(1, min(pages, 16384)),
+                ))
+    if tail <= 2 * hit or hit * 16 > read:
         fw = min(3000, read / 2)
         candidates.append(dict(
             initial, pg_rd_lat_ns=read - fw, fw_submit_ns=fw,
