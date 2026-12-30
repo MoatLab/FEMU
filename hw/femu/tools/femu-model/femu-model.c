@@ -1018,6 +1018,8 @@ enum {
     OPT_BUF_SZ,
     OPT_FDP_NRG,
     OPT_FDP_NRUHS,
+    OPT_FDP_RUNS,
+    OPT_FDP_NRU,
     OPT_FDP_LPR,
     OPT_ZNS_CH,
     OPT_ZNS_LUN,
@@ -1109,6 +1111,8 @@ int main(int argc, char **argv)
         { "buffer-size", required_argument, NULL, OPT_BUF_SZ },
         { "fdp-nrg", required_argument, NULL, OPT_FDP_NRG },
         { "fdp-nruhs", required_argument, NULL, OPT_FDP_NRUHS },
+        { "fdp-runs", required_argument, NULL, OPT_FDP_RUNS },
+        { "fdp-nru", required_argument, NULL, OPT_FDP_NRU },
         { "fdp-lines-per-ru", required_argument, NULL, OPT_FDP_LPR },
         { "zns-num-ch", required_argument, NULL, OPT_ZNS_CH },
         { "zns-num-lun", required_argument, NULL, OPT_ZNS_LUN },
@@ -1168,6 +1172,7 @@ int main(int argc, char **argv)
     const char *from_ckpt = NULL;
     const char *save_ckpt = NULL;
     bool checked = false;
+    bool explicit_lpr = false;
     SynthWorkload sw = {
         .ops = 0,
         .read_pct = 75,
@@ -1348,7 +1353,14 @@ int main(int argc, char **argv)
             bcfg.fdp_nruhs = (uint16_t)v;
             break;
         }
+        case OPT_FDP_RUNS:
+            READ_UINT(bcfg.fdp_runs, 10, 0, UINT64_MAX);
+            break;
+        case OPT_FDP_NRU:
+            READ_UINT(bcfg.fdp_nru, 10, 1, 65536);
+            break;
         case OPT_FDP_LPR:
+            explicit_lpr = true;
             READ_UINT(bcfg.fdp_lines_per_ru, 10, 1, INT32_MAX);
             break;
         case OPT_ZNS_CH: {
@@ -1595,6 +1607,10 @@ int main(int argc, char **argv)
     }
 
 #undef READ_UINT
+    if (explicit_lpr && bcfg.fdp_runs) {
+        fprintf(stderr, "femu-model: choose --fdp-runs or --fdp-lines-per-ru\n");
+        return 2;
+    }
     if (optind < argc) {
         fprintf(stderr, "femu-model: unexpected argument '%s'\n", argv[optind]);
         return 2;

@@ -275,12 +275,11 @@ uint32_t bb_fdp_lines_per_ru(FemuCtrl *n)
 {
     const BbCtrlParams *p = &n->bb_params;
     uint64_t runs = n->subsys->params.fdp.runs;
-    uint64_t bytes = (uint64_t)p->nchs * p->luns_per_ch * p->pls_per_lun *
-                     p->pgs_per_blk * p->secs_per_pg * p->secsz /
-                     MAX(n->subsys->endgrp.fdp.nrg, 1);
-    uint64_t lines = bytes ? runs / bytes : 0;
 
-    return lines && lines <= p->blks_per_pl ? lines : 1;
+    return femu_fdp_unit_lines(runs, n->subsys->endgrp.fdp.nrg,
+                               p->blks_per_pl, p->nchs, p->luns_per_ch,
+                               p->pls_per_lun, p->pgs_per_blk,
+                               p->secs_per_pg, p->secsz);
 }
 
 /*

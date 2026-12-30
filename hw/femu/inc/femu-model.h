@@ -228,6 +228,8 @@ typedef struct FemuBlockConfig {
     const char *policy_plugin_arg;
     FemuPayloadMode payload_mode;
     FemuDepMode     dep_mode;
+    uint64_t fdp_runs; /* requested bytes, zero uses fdp_lines_per_ru */
+    uint32_t fdp_nru;  /* optional cap per reclaim group */
 } FemuBlockConfig;
 
 typedef enum FtlOp {

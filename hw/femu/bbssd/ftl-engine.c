@@ -1078,13 +1078,24 @@ static bool eng_init_fdp(struct ssd *ssd, const FemuBlockConfig *cfg)
     uint16_t nruhs = cfg->fdp_nruhs ? cfg->fdp_nruhs : 4;
     int lpr = cfg->fdp_lines_per_ru > 0 ? cfg->fdp_lines_per_ru : 1;
     int dies = spp->nchs * spp->luns_per_ch;
-
     unsigned rgif = femu_fdp_rgif(nrg);
+    int tt_nru;
 
-    if (rgif >= 16 || nruhs > (1U << (16 - rgif)) ||
+    if (cfg->fdp_runs) {
+        lpr = femu_fdp_unit_lines(cfg->fdp_runs, nrg, spp->blks_per_pl,
+                                  spp->nchs, spp->luns_per_ch,
+                                  spp->pls_per_lun, spp->pgs_per_blk,
+                                  spp->secs_per_pg, spp->secsz);
+    }
+    tt_nru = spp->blks_per_pl / lpr;
+    if (cfg->fdp_nru && cfg->fdp_nru < (uint32_t)tt_nru) {
+        tt_nru = cfg->fdp_nru;
+    }
+    if (cfg->fdp_nru > 65536 || tt_nru > 65536 ||
+        (cfg->fdp_runs && cfg->fdp_runs < cfg->lba_bytes) ||
+        rgif >= 16 || nruhs > (1U << (16 - rgif)) ||
         !femu_fdp_groups_fit(spp->nchs, spp->luns_per_ch, nrg) ||
-        cfg->fdp_lines_per_ru < 0 || spp->blks_per_pl % lpr ||
-        spp->blks_per_pl / lpr < nruhs ||
+        cfg->fdp_lines_per_ru < 0 || tt_nru < nruhs ||
         (uint64_t)lpr * (dies / nrg) * spp->pls_per_lun *
         spp->pgs_per_blk > INT_MAX) {
         return false;
@@ -1112,7 +1123,6 @@ static bool eng_init_fdp(struct ssd *ssd, const FemuBlockConfig *cfg)
     for (uint16_t g = 0; g < nrg; g++) {
         FemuReclaimGroup *rg = &ssd->rg[g];
         struct ru_mgmt *rm = calloc(1, sizeof(*rm));
-        int tt_nru = spp->blks_per_pl / lpr;
 
         if (!rm) {
             return false;

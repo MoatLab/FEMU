@@ -545,6 +545,18 @@ the guest 8 CPUs or more and the device `queues=8` or more for the small
 read job. Add `cpus_allowed_policy=split` with `cpus_allowed=0-7` to the
 job when each job must keep one queue.
 
+## FDP reclaim units
+
+Profile projection converts `fdp.runs` to bytes for `--fdp-runs` and
+passes `fdp.nru` to `--fdp-nru`, defaulting to the controller limit of
+128 units per group. Direct standalone runs without a limit can use all
+complete units in the geometry. Each unit consists of whole group lines.
+A size smaller than one line or larger than the group selects one line.
+Incomplete trailing units stay outside the pool. Use either a nonzero
+byte size or `--fdp-lines-per-ru`. Each group needs at least one unit per
+handle. Page placement in standalone replay follows the last write to
+that page, including for partial writes.
+
 ## Block replay latency statistics
 
 The JSON summary counts all submitted commands and reports

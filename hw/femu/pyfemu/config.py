@@ -354,12 +354,19 @@ def model_projection(prof: Dict[str, Any]) -> Tuple[List[str], List[str]]:
         ignored.append("device.type")
     if mode != "fdp" and _model_switch(sub.get("fdp", False)):
         ignored.append("subsys.fdp")
+    fdp_flags = {
+        "fdp.nrg": "--fdp-nrg", "fdp.nruh": "--fdp-nruhs",
+        "fdp.nru": "--fdp-nru", "fdp.runs": "--fdp-runs",
+    }
+    if mode == "fdp" and "fdp.nru" not in sub:
+        args += ["--fdp-nru", "128"]
     for key, value in sub.items():
         if key in ("id", "nqn", "fdp"):
             continue
-        if mode == "fdp" and key in ("fdp.nrg", "fdp.nruh"):
-            flag = "--fdp-nrg" if key == "fdp.nrg" else "--fdp-nruhs"
-            args += [flag, str(value)]
+        if mode == "fdp" and key in fdp_flags:
+            if key == "fdp.runs":
+                value = _model_size(value)
+            args += [fdp_flags[key], str(value)]
         else:
             ignored.append("subsys." + key)
     return args, sorted(ignored)

@@ -15,6 +15,19 @@ typedef struct FtlGeometry {
     int nchs;
 } FtlGeometry;
 
+static inline uint32_t femu_fdp_unit_lines(uint64_t runs, uint32_t groups,
+                                           uint32_t blocks, uint32_t channels,
+                                           uint32_t luns, uint32_t planes,
+                                           uint32_t pages, uint32_t sectors,
+                                           uint32_t sector_size)
+{
+    __uint128_t bytes = (__uint128_t)channels * luns * planes * pages *
+                        sectors * sector_size / MAX(groups, 1U);
+    uint64_t lines = bytes ? runs / bytes : 0;
+
+    return lines && lines <= blocks ? lines : 1;
+}
+
 static inline void ftl_geometry_apply(struct ssdparams *spp,
                                       const FtlGeometry *geometry)
 {
