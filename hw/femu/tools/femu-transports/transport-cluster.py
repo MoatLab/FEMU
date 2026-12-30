@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Coordinate two Linux initiators and one volatile NVMe/TCP target."""
 
+import hashlib
 import os
 import queue
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -13,9 +15,56 @@ from contextlib import ExitStack
 from pathlib import Path
 
 
-def network(node, directory):
+def placement():
+    hosts = os.getenv("FEMU_TRANSPORT_CLIENTS", "").split()
+    taps = os.getenv("FEMU_TRANSPORT_TAPS", "").split()
+    if not hosts and not taps:
+        return None
+    if (len(hosts) != 2 or hosts[0].casefold() == hosts[1].casefold() or
+            not all(re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9._-]*", h)
+                    for h in hosts)):
+        raise ValueError("specify two distinct SSH client host aliases")
+    if len(taps) != 3 or not all(re.fullmatch(r"[a-zA-Z0-9_.-]{1,15}", t)
+                                 for t in taps):
+        raise ValueError("specify a target TAP and two client TAPs")
+    return [(None, taps[0]), *zip(hosts, taps[1:])]
+
+
+def remote(host, command):
+    return ["ssh", "-T", "-oBatchMode=yes", "-oConnectTimeout=10",
+            host, shlex.join(command)]
+
+
+def preflight(nodes, files):
+    # All guests must boot the same artifacts from shared absolute paths.
+    expected = []
+    for path in files:
+        digest = hashlib.sha256()
+        with open(path, "rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+        expected.append(digest.hexdigest())
+    machines = {Path("/proc/sys/kernel/random/boot_id").read_text().strip()}
+    for host, _ in nodes[1:]:
+        boot = subprocess.check_output(remote(host, [
+            "cat", "/proc/sys/kernel/random/boot_id"]), timeout=20,
+            text=True).strip()
+        if not boot or boot in machines:
+            raise ValueError("cluster needs three distinct running hosts")
+        machines.add(boot)
+        command = remote(host, ["sha256sum", "--", *files])
+        sums = subprocess.check_output(command,
+                                       timeout=120, text=True)
+        if [line[:64] for line in sums.splitlines()] != expected:
+            raise ValueError(f"guest artifacts differ on {host}")
+
+
+def network(node, directory, tap=None):
     args = []
-    if node == 1:
+    if tap:
+        args.extend(["-netdev", f"tap,id=nic,ifname={tap},"
+                     "script=no,downscript=no"])
+    elif node == 1:
         args.extend(["-netdev", "hubport,id=nic,hubid=0"])
         for i in (2, 3):
             args.extend([
@@ -31,7 +80,9 @@ def network(node, directory):
 
 
 class Guest:
-    def __init__(self, stack, node, directory, qemu, kernel, work, args):
+    def __init__(self, stack, node, directory, nodes, qemu, kernel, work, args):
+        host, tap = nodes[node - 1] if nodes else (None, None)
+        self.host = host
         self.log = Path(work) / f"guest{node}.log"
         self.lines = queue.Queue()
         command = [
@@ -41,7 +92,10 @@ class Guest:
             "-serial", "stdio", "-no-reboot", "-kernel", kernel,
             "-initrd", str(Path(work) / "initrd.gz"),
             "-append", f"{args} quiet net.ifnames=0 femu_node={node}",
-        ] + network(node, directory)
+        ] + network(node, directory, tap)
+        if host:
+            command = remote(host, ["exec", "timeout", "-k", "5", "320",
+                                    *command])
         self.proc = subprocess.Popen(command, stdin=subprocess.PIPE,
                                      stdout=subprocess.PIPE,
                                      stderr=subprocess.STDOUT,
@@ -60,6 +114,12 @@ class Guest:
             self.lines.put(None)
 
     def close(self):
+        if self.host and self.proc.poll() is None:
+            try:
+                self.send("shutdown")
+                self.proc.wait(timeout=5)
+            except (BrokenPipeError, subprocess.TimeoutExpired):
+                pass
         self.proc.terminate()
         try:
             self.proc.wait(timeout=5)
@@ -108,10 +168,13 @@ def verify(clients, writes):
 
 
 def main(*args):
+    nodes = placement()
+    if nodes:
+        preflight(nodes, [args[0], args[1], str(Path(args[2]) / "initrd.gz")])
     with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
-        target = Guest(stack, 1, directory, *args)
+        target = Guest(stack, 1, directory, nodes, *args)
         target.expect("READY")
-        clients = [Guest(stack, i, directory, *args) for i in (2, 3)]
+        clients = [Guest(stack, i, directory, nodes, *args) for i in (2, 3)]
         for client in clients:
             client.expect("READY")
         run([target], "start")
@@ -119,11 +182,14 @@ def main(*args):
         run(clients, "ublk")
         writes = run(clients, "write")
         verify(clients, writes)
-        run(clients[:1], "detach")
-        if run(clients[1:], "check") != writes[:1]:
-            raise RuntimeError("Peer data lost on disconnect")
-        run(clients[:1], "attach")
-        verify(clients, writes)
+        for i in range(2):
+            run([clients[i]], "detach")
+            survivor = [clients[1 - i]]
+            if run(survivor, "check") != [writes[i]]:
+                raise RuntimeError("Peer data lost on disconnect")
+            writes[1 - i], = run(survivor, "write")
+            run([clients[i]], "attach")
+            verify(clients, writes)
         for cycle, action in enumerate(("stop", "stop", "stop", "crash"), 1):
             run([target], action)
             verify(clients, run(clients, "outage", restart=target))

@@ -180,13 +180,33 @@ sha256sum and direct I/O support in dd. For modular drivers set
 these files with insmod. The output directory retains all three consoles.
 
 The initiators check independent ublk devices and share a volatile TCP
-namespace. The test detaches one client, verifies the other can still
-read both ranges, then reconnects the first. The test stops the target cleanly
+namespace. The test detaches each client in turn. Its peer reads both
+ranges and writes fresh data before the disconnected client returns. The test stops the target cleanly
 three times and kills the target process once. During each outage,
 both clients must enter reconnect and block on new direct writes.
 Each client writes and reads back a separate local ublk device while
 the TCP writer is blocked. Both writers must still be blocked before
 the target restarts. Each client then verifies its own data and the other
 client's digest after dropping caches. The target starts with fresh
-storage each time. This covers process restart on one physical host.
-Multi-host recovery and performance require separate measurements.
+storage each time. By default all three guests run on one physical host.
+
+For a physical cluster, provide two SSH aliases for the initiator hosts
+and three existing TAP interfaces in target, first client, second client
+order. Connect these TAPs to the same isolated test LAN with addresses
+192.0.2.1 through 192.0.2.3 reserved for the guests. Use a shared output
+directory and identical absolute paths for QEMU and the kernel. The
+remote hosts need noninteractive SSH, sha256sum and GNU timeout.
+
+```sh
+FEMU_TRANSPORT_CLIENTS="client-a client-b" \
+FEMU_TRANSPORT_TAPS="tap-target tap-a tap-b" \
+FEMU_GUEST_ACCEL=kvm FEMU_TRANSPORT_CLUSTER=1 \
+    bash transport-test.sh "$QEMU" "$KERNEL" "$OUT"
+```
+
+The coordinator compares Linux boot IDs and checks both clients' binary,
+kernel and initramfs hashes before launching any VM. The operator verifies
+physical machine placement. QEMU never runs network setup scripts. Remote
+VMs have a 320 second lifetime limit in case the coordinator disconnects.
+This exercise tests target process loss. Host power loss, RDMA and GPU
+data paths need separate validation.

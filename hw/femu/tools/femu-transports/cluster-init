@@ -66,6 +66,7 @@ check_peer() {
 
 run_step() {
     case "$femu_node:$1" in
+    *:shutdown) poweroff -f ;;
     1:start)
         femu-nvmf --listen "$peer" --size-mb 64 &
         pid=$!

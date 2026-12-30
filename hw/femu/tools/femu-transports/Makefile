@@ -21,6 +21,7 @@ femu-nvmf: femu-nvmf.c $(CORE_LIB) ../../inc/femu-model.h nvme-block.h
 check: femu-hostd femu-nvmf
 	./femu-hostd --self-test
 	./femu-nvmf --self-test
+	python3 -I test-cluster.py
 
 clean:
 	rm -f femu-hostd femu-nvmf
