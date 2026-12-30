@@ -373,7 +373,21 @@ the first bank of cold data and fills the original holes. The test reads
 both namespaces again before and after an NVMe controller reset with
 fresh queues. This covers dense and sparse maps with v2 and v3 streams.
 
-The same test exercises a populated controller with QEMU's device-only
+To repeat the garbage collection and interruption cases between two
+builds, run the following command separately. Both executables must
+support the `pc-i440fx-10.1` machine, QTest, file staging, both stream
+versions, the FTL checks and the GC counters used by the test.
+
+```sh
+python3 hw/femu/scripts/femu-scale-bench.py --qemu "$CURRENT_QEMU" \
+    --check-recovery-peer "$PREVIOUS_QEMU"
+```
+
+The driver runs all four layout and stream combinations in each
+direction. A receiver that fails in the wrong section fails the test.
+Use the same-build recovery suite for the remaining cases.
+
+The same-build test exercises a populated controller with QEMU's device-only
 save and load commands. It checks the image header, each contiguous admin
 and I/O ring, both doorbell buffers and the FTL sections. Two-namespace
 tests include a repeated section ID and a damaged second payload after

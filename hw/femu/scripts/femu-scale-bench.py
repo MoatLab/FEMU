@@ -10,6 +10,7 @@ Drives QEMU over QTest + QMP UNIX sockets to measure:
 
 Usage:
   femu-scale-bench.py --self-test
+  femu-scale-bench.py --qemu QEMU --check-recovery-peer OTHER_QEMU
   femu-scale-bench.py --qemu QEMU --check-enospc
   femu-scale-bench.py --qemu QEMU --migrate-gib 1,4,8,16 --stage-ftl
   femu-scale-bench.py --qemu BUILD/qemu-system-x86_64 [--sizes-tb 8,32,100]
@@ -1724,7 +1725,8 @@ class RecoveryWorkload:
                     raise RuntimeError(f"lost NS {nsid} data at LBA {lba}")
 
 
-def check_section_loss(qemu: Path, sparse: bool, batches: bool, churn=False):
+def check_section_loss(qemu: Path, sparse: bool, batches: bool, churn=False,
+                       peer: Optional[Path] = None):
     """Disconnect after each FTL section, then reuse the same live source."""
     workload = RecoveryWorkload(churn)
     if churn:
@@ -1739,7 +1741,9 @@ def check_section_loss(qemu: Path, sparse: bool, batches: bool, churn=False):
         device = recovery_device(sparse, 1, False) + ",namespaces=2"
     if batches:
         device += ",mig_stream_v3=on"
-    base = [str(qemu), "-machine", "pc,accel=qtest", "-nodefaults",
+    # Keep the machine type fixed across builds with different pc aliases.
+    machine = "pc-i440fx-10.1" if peer is not None else "pc"
+    base = [str(qemu), "-machine", f"{machine},accel=qtest", "-nodefaults",
             "-display", "none", "-m", "64M", "-device", device]
     with ExitStack() as stack:
         tmp = Path(stack.enter_context(tempfile.TemporaryDirectory()))
@@ -1747,6 +1751,8 @@ def check_section_loss(qemu: Path, sparse: bool, batches: bool, churn=False):
         def launch(i):
             cmd = base.copy()
             if i:
+                if peer is not None:
+                    cmd[0] = str(peer)
                 cmd.extend(["-incoming", "defer"])
             proc, drv = open_nvme(stack, cmd, tmp / f"qt{i}", tmp / f"qmp{i}")
             drv.qmp_client.execute("migrate-set-capabilities", {
@@ -2322,6 +2328,9 @@ def main() -> int:
                     help="test checkpoint retry on a private Linux tmpfs")
     ap.add_argument("--check-recovery", action="store_true",
                     help="test cancellation, receiver staging errors and retry")
+    ap.add_argument("--check-recovery-peer", type=Path, metavar="OTHER_QEMU",
+                    help="test interrupted migration in both directions "
+                    "between two builds")
     ap.add_argument("--check-stream-v3", action="store_true",
                     help="check rejection of damaged file migrations")
     ap.add_argument("--stream-v3", action="store_true",
@@ -2360,6 +2369,17 @@ def main() -> int:
     ap.add_argument("--out", type=Path, help="optional JSON output file")
     args = ap.parse_args()
 
+    if args.check_recovery_peer:
+        if (args.self_test or args.check_recovery or args.check_enospc or
+                args.check_stream_v3 or args.migrate_gib is not None or
+                args.stage_ftl or args.stream_v3 or args.raw_gib or
+                args.migration_extents != 8 or args.sparse_file or
+                args.use_memdev or args.metaonly or args.out):
+            ap.error("--check-recovery-peer runs a separate migration matrix")
+        for path in (args.qemu, args.check_recovery_peer):
+            if not path or not path.is_file() or not os.access(path, os.X_OK):
+                ap.error("--check-recovery-peer needs two QEMU executables")
+
     if args.stage_stats and (
             not sys.platform.startswith("linux") or not args.migrate_gib or
             not (args.stage_ftl or args.stream_v3) or args.self_test or
@@ -2381,6 +2401,19 @@ def main() -> int:
     if not args.qemu or not args.qemu.is_file():
         print("--qemu must point to qemu-system-x86_64", file=sys.stderr)
         return 2
+
+    if args.check_recovery_peer:
+        current = args.qemu.resolve()
+        other = args.check_recovery_peer.resolve()
+        if current.samefile(other):
+            ap.error("--check-recovery-peer requires distinct executables")
+        for src, dst in ((current, other), (other, current)):
+            print(f"migration source {src}, destination {dst}", flush=True)
+            for batches in (False, True):
+                for sparse in (False, True):
+                    check_section_loss(src, sparse, batches, churn=True,
+                                       peer=dst)
+        return 0
 
     if args.check_enospc:
         if args.check_recovery or args.check_stream_v3 or args.migrate_gib:
