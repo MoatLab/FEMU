@@ -1416,6 +1416,96 @@ void femu_test_rber_vth_and_ldpc(void *obj, void *data,
     }
 }
 
+/*
+ * Race a read against a write or deallocation of the same page. Each
+ * iteration waits for both completions, so the only legal values are
+ * the old page and the new one. Overwrite beyond raw capacity to force
+ * collection, then check every page against the last completed mutation.
+ */
+void femu_test_inline_mixed(void *obj, void *data, QGuestAllocator *alloc)
+{
+    QFemu *femu = obj;
+    QTestState *qts = femu->dev.bus->qts;
+    FemuCtrlState c = { 0 };
+    FemuQueue writer = { 0 };
+    uint64_t wr = guest_alloc(alloc, FEMU_DATA_SIZE);
+    uint64_t rd = guest_alloc(alloc, FEMU_DATA_SIZE);
+    uint8_t expected[128] = { 0 };
+    uint8_t page[FEMU_DATA_SIZE];
+    uint32_t seed = 983;
+
+    femu_enable(&c, &femu->dev, alloc);
+    femu_create_io_queues(&c);
+    femu_zap_create_queue(&c, &writer, 2);
+    for (unsigned i = 0; i < 2048; i++) {
+        NvmeRwCmd rw = {
+            .opcode = NVME_CMD_READ,
+            .nsid = cpu_to_le32(1),
+            .dptr.prp1 = cpu_to_le64(rd),
+            .nlb = cpu_to_le16(7),
+        };
+        unsigned index;
+        uint8_t next;
+
+        seed = seed * 1664525 + 1013904223;
+        index = seed >> 25;
+        next = i % 5 ? 1 + (i % 254) : 0;
+        rw.slba = cpu_to_le64(index * 8);
+        qtest_memset(qts, rd, 0xff, sizeof(page));
+        femu_stage_cmd(&c, &c.io, (NvmeCmd *)&rw);
+        if (next) {
+            rw.opcode = NVME_CMD_WRITE;
+            rw.dptr.prp1 = cpu_to_le64(wr);
+            qtest_memset(qts, wr, next, sizeof(page));
+            femu_zap_queue(&c, &writer, (NvmeCmd *)&rw);
+        } else {
+            uint8_t range[16] = { 0 };
+            NvmeCmd dsm = {
+                .opcode = NVME_CMD_DSM,
+                .nsid = cpu_to_le32(1),
+                .dptr.prp1 = cpu_to_le64(wr),
+                .cdw11 = cpu_to_le32(FEMU_DSM_AD),
+            };
+
+            stl_le_p(range + 4, 8);
+            stq_le_p(range + 8, index * 8);
+            qtest_memwrite(qts, wr, range, sizeof(range));
+            femu_zap_queue(&c, &writer, &dsm);
+        }
+        if (i & 1) {
+            femu_zap_ring(&c, &writer);
+        }
+        qpci_io_writel(c.pdev, c.bar, femu_sq_doorbell(&c, c.io.qid),
+                       c.io.sq_tail);
+        if (!(i & 1)) {
+            femu_zap_ring(&c, &writer);
+        }
+        g_assert_cmpint(femu_complete(&c, &c.io, NULL, NULL), ==, NVME_SUCCESS);
+        g_assert_cmpint(femu_zap_complete(&c, &writer, NULL), ==, NVME_SUCCESS);
+        qtest_memread(qts, rd, page, sizeof(page));
+        g_assert_true(page[0] == expected[index] || page[0] == next);
+        for (unsigned j = 1; j < sizeof(page); j++) {
+            g_assert_cmpuint(page[j], ==, page[0]);
+        }
+        expected[index] = next;
+    }
+    g_assert_cmpuint(femu_ftl_trace_id(qts, "mix", 5), >, 0);
+    for (unsigned i = 0; i < ARRAY_SIZE(expected); i++) {
+        g_assert_cmpint(femu_rw(&c, NVME_CMD_READ, i * 8, rd), ==,
+                        NVME_SUCCESS);
+        qtest_memread(qts, rd, page, sizeof(page));
+        for (unsigned j = 0; j < sizeof(page); j++) {
+            g_assert_cmpuint(page[j], ==, expected[i]);
+        }
+    }
+    g_assert_cmpuint(femu_g1_qom_get(qts, "mix", "x-ftl-inline-steps"), >, 0);
+    femu_disable(&c);
+    femu_queue_free(&c, &writer);
+    femu_queue_free(&c, &c.io);
+    guest_free(alloc, rd);
+    guest_free(alloc, wr);
+}
+
 /* Mapped reads pay the same NAND time and count once in either path. */
 void femu_test_lun_inline(void *obj, void *data, QGuestAllocator *alloc)
 {

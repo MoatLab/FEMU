@@ -2276,6 +2276,21 @@ void femu_register_tests_modes(void)
                  femu_test_ftl_workers_and_power_broker, NULL);
     qos_add_test("fdp-inline", "femu", femu_test_lun_inline,
                  &(QOSGraphTestOptions) { .arg = (void *)"fdp" });
+    qos_add_test("fdp-inline-mixed", "femu", femu_test_inline_mixed,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts =
+            "id=mix,femu_mode=1,devsz_mb=1,secsz=512,secs_per_pg=8,"
+            "pgs_per_blk=16,blks_per_pl=16,pls_per_lun=1,luns_per_ch=2,"
+            "nchs=2,queues=2,multipoller_enabled=1,poller_ratio=1,"
+            "ftl_inline=on,subsys=fdpsub"
+    });
+    qos_add_test("bbssd-inline-mixed", "femu", femu_test_inline_mixed,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts =
+            "id=mix,femu_mode=1,devsz_mb=1,secsz=512,secs_per_pg=8,"
+            "pgs_per_blk=16,blks_per_pl=16,pls_per_lun=1,luns_per_ch=2,"
+            "nchs=2,queues=2,multipoller_enabled=1,poller_ratio=1,ftl_inline=on"
+    });
     qos_add_test("bbssd-inline", "femu", femu_test_lun_inline, NULL);
     qos_add_test("ftl-inline", "femu", femu_test_ftl_inline, NULL);
     qos_add_test("pass2-staging-and-cut", "femu",
