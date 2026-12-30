@@ -106,13 +106,15 @@ def place(pid, pf, side, cpus):
     return names, plan
 
 
-def trial(proc, log, stream, side, seed, depth, cpus, rate):
+def trial(proc, log, stream, side, seed, depth, cpus, args):
+    rate = args.read_rate
     pf = {(t.tid, t.start) for t in PIN['snapshot'](proc.pid)}
     proc.stdin.write(f'{side} {seed} {depth} {rate}\n'.encode())
     proc.stdin.flush()
     until, resume = BENCH['until'], BENCH['resume']
     until(proc, log, 'READY-fill')
-    result = dict(command=proc.args, read_rate=rate)
+    result = dict(command=proc.args, read_rate=rate, gc_pace=args.gc_pace,
+                  io_causes=args.io_causes)
     for phase in BENCH['PHASES']:
         if phase != 'fill':
             until(proc, log, 'READY-' + phase)
@@ -137,20 +139,27 @@ def trial(proc, log, stream, side, seed, depth, cpus, rate):
         stats = BENCH['qmp'](stream, 'query-femu',
                              path='/machine/peripheral/pf0')
         pressure = BENCH['qmp'](stream, 'query-stats', target='femu')
+        if args.io_causes:
+            path = controllers(pressure)[side][0]
+            stages = BENCH['qmp'](stream, 'query-femu-stages',
+                                  path=path, reset=True)
         resume(proc)
         until(proc, log, 'BEGIN')
         fio = json.loads(until(proc, log, 'END'))
         result[phase] = dict(cpu=cpu, elapsed=elapsed, stats=stats,
                              pressure=pressure, fio=fio)
+        if args.io_causes:
+            result[phase]['stages'] = stages
     until(proc, log, 'GUEST-EXIT 0')
     if proc.wait(timeout=10):
         raise RuntimeError('QEMU failed')
     return result
 
 
-def launch(qemu, kernel, initrd, tmp, out, side, seed, depth, cpus, rate):
+def launch(args, initrd, tmp, side, seed, depth):
     sock = tmp / f'{side}-{seed}-{depth}'
-    cmd = BENCH['command'](qemu, kernel, initrd, sock, 'bbssd', 'adaptive')
+    cmd = BENCH['command'](args.qemu.resolve(), args.kernel, initrd, sock,
+                           'bbssd', 'adaptive')
     cmd[cmd.index('-smp') + 1] = '3'
     cmd[-1] = ('femu,id=pf0,bus=rp1,devsz_mb=512,queues=4,'
                'multipoller_enabled=0,poll_mode=adaptive,femu_mode=1,'
@@ -158,10 +167,15 @@ def launch(qemu, kernel, initrd, tmp, out, side, seed, depth, cpus, rate):
                'luns_per_ch=8,nchs=16,blks_per_pl=24,sriov_max_vfs=1,'
                'sriov_vq_flexible=4,sriov_vi_flexible=4')
 
-    def collect(proc, log, stream):
-        return trial(proc, log, stream, side, seed, depth, cpus, rate)
+    if args.io_causes:
+        cmd[-1] += ',io_stages=on,io_causes=on'
+    if args.gc_pace:
+        cmd[-1] += ',gc_pace=on'
 
-    prefix = out / sock.name
+    def collect(proc, log, stream):
+        return trial(proc, log, stream, side, seed, depth, args.cpus, args)
+
+    prefix = args.out / sock.name
     print(prefix, flush=True)
     with prefix.with_suffix('.log').open('wb') as log:
         data = BENCH['run'](cmd, sock, log, collect, 'READY-pf')
@@ -194,13 +208,12 @@ def run(args):
             for seed in range(1, args.pairs + 1):
                 order = ('pf', 'vf') if seed % 2 else ('vf', 'pf')
                 for side in order:
-                    launch(args.qemu.resolve(), args.kernel, image, tmp,
-                           args.out, side, seed, depth, cpus, args.read_rate)
+                    launch(args, image, tmp, side, seed, depth)
 
 
-def counters(sample):
+def controllers(pressure):
     result = {}
-    for entry in sample['pressure']:
+    for entry in pressure:
         if entry['provider'] != 'femu':
             continue
         stats = {s['name']: s['value'] for s in entry['stats']}
@@ -210,10 +223,78 @@ def counters(sample):
         side = 'pf' if path == '/machine/peripheral/pf0' else 'vf'
         if side in result:
             raise ValueError('expected exactly two controller counters')
-        result[side] = stats
+        result[side] = (path, stats)
     if set(result) != {'pf', 'vf'}:
         raise ValueError('missing PF or VF stats')
     return result
+
+
+def counters(sample):
+    return {side: stats for side, (_, stats) in
+            controllers(sample['pressure']).items()}
+
+
+# The QMP total-time histogram uses powers of two in nanoseconds.
+SLOW_BUCKET = 24
+
+
+def stage_summary(snapshot, path, reads, writes):
+    """Reconcile controller time and critical-path waits per latency band."""
+    if snapshot['path'] != path:
+        raise ValueError('stage snapshot came from the wrong function')
+    total = reads + writes
+    stages = {s['stage']: s for s in snapshot['stages']}
+    parts = ('submit', 'ftl', 'hold', 'post-delay')
+    if (set(stages) != {*parts, 'total', 'past-due'} or
+            len(stages) != len(snapshot['stages']) or
+            sum(stages[k]['sum-ns'] for k in parts) !=
+            stages['total']['sum-ns']):
+        raise ValueError('inconsistent controller stages')
+    for stage in stages.values():
+        if stage['count'] != total or sum(stage['buckets']) != total:
+            raise ValueError('incomplete stage counts')
+    # Stage wall time includes queueing. Keep it distinct from thread CPU.
+    row = {s + '_stage_us_per_io': stages[s]['sum-ns'] / (total * 1000)
+           for s in (*parts, 'past-due')}
+    bands = {b['bucket']: b for b in snapshot['bands']}
+    expected = {i: n for i, n in enumerate(stages['total']['buckets']) if n}
+    if (len(bands) != len(snapshot['bands']) or
+            {i: b['count'] for i, b in bands.items()} != expected):
+        raise ValueError('inconsistent stage histogram')
+    for key in ('total', 'past-due'):
+        elapsed = sum(b[key + '-sum-ns'] for b in bands.values())
+        if elapsed != stages[key]['sum-ns']:
+            raise ValueError('inconsistent stage time')
+    pending = expected.copy()
+    modeled = {i: b['total-sum-ns'] - b['past-due-sum-ns']
+               for i, b in bands.items()}
+    waits = {key: 0 for key in ('gc', 'erase', 'host-read', 'host-program')}
+    for direction, count in (('read', reads), ('write', writes)):
+        for band in snapshot['causes'][direction]:
+            i = band['bucket']
+            if i not in bands or band['uncovered']:
+                raise ValueError('missing command causes')
+            critical = band['residual-ns']
+            for cause in band['causes']:
+                count -= cause['count']
+                pending[i] -= cause['count']
+                critical += cause['sum-ns']
+                if i >= SLOW_BUCKET and cause['cause'] in waits:
+                    waits[cause['cause']] += cause['sum-ns']
+            if critical != band['model-ns']:
+                raise ValueError('inconsistent critical-path waits')
+            modeled[i] -= critical
+        if count:
+            raise ValueError(f'{direction} cause counts disagree with fio')
+    if any(pending.values()) or any(modeled.values()):
+        raise ValueError('stage and cause bands disagree')
+    slow = [b for i, b in bands.items() if i >= SLOW_BUCKET]
+    row['slow_ios'] = sum(b['count'] for b in slow)
+    row['slow_total_ns'] = sum(b['total-sum-ns'] for b in slow)
+    row['slow_past_due_ns'] = sum(b['past-due-sum-ns'] for b in slow)
+    for key, value in waits.items():
+        row['slow_' + key + '_wait_ns'] = value
+    return row
 
 
 def summarize(data, side, seed, depth):
@@ -250,6 +331,11 @@ def summarize(data, side, seed, depth):
         if rate:
             row['target_iops'] = 3 * rate
             row['target_fraction'] = row['iops'] / row['target_iops']
+        if data.get('io_causes'):
+            path = controllers(sample['pressure'])[side][0]
+            reads = sum(r for r, _ in counts)
+            row.update(stage_summary(sample['stages'], path, reads,
+                                     total - reads))
         current = counters(sample)
         for i, direction in enumerate(('read', 'write')):
             key = f'host-{direction}-bytes'
@@ -290,6 +376,7 @@ def summarize(data, side, seed, depth):
 
 def report(out, pairs, depths):
     result = {'warnings': [], 'depths': {}}
+    policy = None
     placement = None
     rate = None
     for depth in depths:
@@ -299,6 +386,11 @@ def report(out, pairs, depths):
             for side in ('pf', 'vf'):
                 path = out / f'{side}-{seed}-{depth}'
                 data = json.loads(path.with_suffix('.json').read_bytes())
+                settings = (data.get('gc_pace', False),
+                            data.get('io_causes', False))
+                if policy is not None and settings != policy:
+                    raise ValueError('GC policy or instrumentation changed')
+                policy = settings
                 if rate is not None and data.get('read_rate', 0) != rate:
                     raise ValueError('read rate changed between trials')
                 rate = data.get('read_rate', 0)
@@ -331,6 +423,9 @@ def report(out, pairs, depths):
                 }
             summary[phase] = row
         result['depths'][depth] = dict(trials=trials, summary=summary)
+    result['gc_pace'], result['io_causes'] = policy
+    if result['io_causes']:
+        result['slow_threshold_ns'] = 1 << SLOW_BUCKET
     return result
 
 
@@ -341,6 +436,10 @@ def main():
     parser.add_argument('--cpus', type=int, nargs=8, required=True)
     parser.add_argument('--read-rate', type=int, default=0,
                         help='randread IOPS per worker, zero for uncapped')
+    parser.add_argument('--gc-pace', action='store_true',
+                        help='pace GC copies with host writes')
+    parser.add_argument('--io-causes', action='store_true',
+                        help='record stage histograms and NAND waits per phase')
     parser.add_argument('--pairs', type=int, default=3)
     parser.add_argument('--depths', type=int, nargs='+', default=[32, 171])
     args = parser.parse_args()

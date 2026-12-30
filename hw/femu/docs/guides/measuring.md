@@ -1298,6 +1298,27 @@ paired VF/PF ratios separately from the medians of absolute results.
 Review scheduler delays and unlocked memory warnings before attributing
 differences to the controller.
 
+### Separate controller latency from GC policy effects
+
+Add `--io-causes` to collect each active function's stage histograms
+and critical-path waits. The benchmark reads and clears them after
+prefill and each phase, outside the CPU measurement window. It checks
+read and write counts against fio and reconciles each total-time band
+with modeled time plus past-due time. Stage means include queueing.
+The FTL thread's CPU use appears separately in `ftl_us_per_io`.
+
+The slow group starts at bucket 24 (16,777,216 ns) of controller total
+time. Its count and cumulative nanoseconds cover both reads and writes.
+These are controller measurements, distinct from fio percentiles.
+Wait labels identify the immediately preceding booking. A host program
+can itself have waited for an erase. Parallel waits are excluded.
+The raw snapshots retain every band and cause.
+
+Repeat with `--io-causes --gc-pace` in a new output directory to compare
+paced copying with whole-line collection. Keep instrumentation equal.
+Check median latency, p99, copies, erases, throughput and CPU together.
+Pacing changes simulated media scheduling and can increase the median.
+
 ## Digital-twin calibration and live browser microscope
 
 - **Black-box SSD calibration (`hw/femu/tools/femu-calib/`):**

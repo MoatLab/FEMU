@@ -178,6 +178,46 @@ class TestVfBench(unittest.TestCase):
         self.assertEqual(rows['randrw']['write_p99_us'], 20)
         self.assertEqual(rows['randwrite']['block-erases'], 1)
 
+    def test_stage_accounting(self):
+        hist = [0] * 40
+        hist[23:25] = [1, 1]
+        stages = []
+        for name in ('submit', 'ftl', 'post-delay', 'past-due', 'hold',
+                     'total'):
+            ns = {'hold': 29999900, 'total': 30000000,
+                  'past-due': 100, 'post-delay': 100}.get(name, 0)
+            stages.append(dict(stage=name, count=2, buckets=hist,
+                               **{'sum-ns': ns}))
+        bands, causes = [], []
+        for i, ns in enumerate((10000000, 20000000), 23):
+            bands.append({'bucket': i, 'count': 1, 'total-sum-ns': ns,
+                          'past-due-sum-ns': 50})
+            causes.append({'bucket': i, 'uncovered': 0,
+                           'model-ns': ns - 50, 'residual-ns': 50,
+                           'causes': [{'cause': 'gc', 'count': 1,
+                                       'sum-ns': ns - 100,
+                                       'overlap-ns': 2000}]})
+        snap = dict(path='vf', stages=stages, bands=bands,
+                    causes=dict(read=[], write=causes, flush=[]))
+        check = vf['stage_summary']
+        row = check(snap, 'vf', 0, 2)
+        self.assertEqual(row['slow_ios'], 1)
+        self.assertEqual(row['slow_total_ns'], 20000000)
+        self.assertEqual(row['slow_gc_wait_ns'], 19999900)
+        self.assertEqual(row['slow_past_due_ns'], 50)
+        self.assertNotIn('ftl_us_per_io', row)
+        for args in [('pf', 0, 2), ('vf', 1, 1), ('vf', 0, 1)]:
+            with self.assertRaises(ValueError):
+                check(snap, *args)
+        for key in ('model-ns', 'uncovered', 'residual-ns'):
+            bad = deepcopy(snap)
+            bad['causes']['write'][0][key] += 1
+            with self.assertRaises(ValueError):
+                check(bad, 'vf', 0, 2)
+        bands[0]['count'] += 1
+        with self.assertRaises(ValueError):
+            check(snap, 'vf', 0, 2)
+
     def test_read_rate(self):
         data = vf_sample()
         data['read_rate'] = 65536
