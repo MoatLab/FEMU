@@ -179,6 +179,33 @@ class TestVfBench(unittest.TestCase):
         self.assertEqual(rows['randrw']['write_p99_us'], 20)
         self.assertEqual(rows['randwrite']['block-erases'], 1)
 
+    def test_host_halt_poll(self):
+        data = vf_sample()
+        data['host_halt_poll'] = 'off'
+        with self.assertRaisesRegex(ValueError, 'requires KVM'):
+            vf['summarize'](data, 'pf', 1, 32)
+        data['kvm_stats'] = True
+        for i, phase in enumerate(bench['PHASES']):
+            data[phase]['irqs'] = {f'nvme{d}q{q}': i if d == 0 else 0
+                                   for d in range(2) for q in range(1, 4)}
+            data[phase]['kvm'] = [
+                {c: dict.fromkeys(vf['KVM_COUNTERS'], 0) for c in range(3)}
+                for _ in range(2)]
+        vf['summarize'](data, 'pf', 1, 32)
+        incomplete = deepcopy(data)
+        del incomplete['randwrite']['irqs']
+        with self.assertRaisesRegex(ValueError, 'missing guest queue'):
+            vf['summarize'](incomplete, 'pf', 1, 32)
+        data['host_halt_poll'] = 'on'
+        with self.assertRaisesRegex(ValueError, 'host polling off'):
+            vf['summarize'](data, 'pf', 1, 32)
+        for phase in bench['PHASES'][1:]:
+            data[phase]['kvm'][1][2]['halt_poll_fail_ns'] = 1
+        vf['summarize'](data, 'pf', 1, 32)
+        data['host_halt_poll'] = 'off'
+        with self.assertRaisesRegex(ValueError, 'host polling on'):
+            vf['summarize'](data, 'pf', 1, 32)
+
     def test_kvm_snapshot(self):
         rows = [{'provider': 'kvm', 'qom-path': path,
                  'stats': [dict(name=k, value=0) for k in vf['KVM_COUNTERS']]}

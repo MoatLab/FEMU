@@ -35,7 +35,15 @@ wait_device() {
 }
 wait_device 0
 echo READY-pf
-read side seed depth rate stats coal
+read side seed depth rate stats coal polling
+if [ "$polling" != default ]; then
+    idle=/sys/devices/system/cpu/cpuidle
+    driver=$($bb cat "$idle/current_driver")
+    governor=$($bb cat "$idle/current_governor")
+    limit=$($bb cat /sys/module/haltpoll/parameters/guest_halt_poll_ns)
+    echo "idle driver=$driver governor=$governor guest_halt_poll_ns=$limit"
+    [ "$driver:$governor:$limit" = haltpoll:haltpoll:0 ]
+fi
 /enable --enable-vf4
 wait_device 1
 if [ "$coal" = 1 ]; then /enable --coalesce8; fi
@@ -129,7 +137,8 @@ def irq_snapshot(lines):
 
 
 def irq_count(before, after, side):
-    if not before or before.keys() != after.keys() or len(before) != 6:
+    if (not before or not after or len(before) != 6 or
+            before.keys() != after.keys()):
         raise ValueError('missing guest queue interrupts')
     active = 'nvme0q' if side == 'pf' else 'nvme1q'
     count = 0
@@ -182,13 +191,14 @@ def trial(proc, log, stream, side, seed, depth, cpus, args):
     rate = args.read_rate
     pf = {(t.tid, t.start) for t in PIN['snapshot'](proc.pid)}
     flags = f'{int(args.kvm_stats)} {int(args.coalesce8)}'
+    flags += ' ' + args.host_halt_poll
     proc.stdin.write(f'{side} {seed} {depth} {rate} {flags}\n'.encode())
     proc.stdin.flush()
     until, resume = BENCH['until'], BENCH['resume']
     until(proc, log, 'READY-fill')
     result = dict(command=proc.args, read_rate=rate, gc_pace=args.gc_pace,
                   io_causes=args.io_causes, kvm_stats=args.kvm_stats,
-                  coalesce8=args.coalesce8)
+                  coalesce8=args.coalesce8, host_halt_poll=args.host_halt_poll)
     for phase in BENCH['PHASES']:
         if phase != 'fill':
             until(proc, log, 'READY-' + phase)
@@ -213,7 +223,8 @@ def trial(proc, log, stream, side, seed, depth, cpus, args):
             vf_tid = ftls[int(side == 'vf')][1]
             pf = {t for t in pf if t[0] != vf_tid}
             names, plan = place(proc.pid, pf, side, cpus)
-            result.update(placement=plan, roles=names)
+            result.update(placement=plan,
+                          roles={str(tid): role for tid, role in names.items()})
         stats = BENCH['qmp'](stream, 'query-femu',
                              path='/machine/peripheral/pf0')
         pressure = BENCH['qmp'](stream, 'query-stats', target='femu')
@@ -242,6 +253,12 @@ def launch(args, initrd, tmp, side, seed, depth):
     cmd = BENCH['command'](args.qemu.resolve(), args.kernel, initrd, sock,
                            'bbssd', 'adaptive')
     cmd[cmd.index('-smp') + 1] = '3'
+    if args.host_halt_poll != 'default':
+        # Linux disables host polling when it sees KVM poll control.
+        feature = 'on' if args.host_halt_poll == 'off' else 'off'
+        cmd[cmd.index('-cpu') + 1] += ',kvm-poll-control=' + feature
+        cmd[cmd.index('-append') + 1] += (
+            ' cpuidle_haltpoll.force=1 haltpoll.guest_halt_poll_ns=0')
     cmd[-1] = ('femu,id=pf0,bus=rp1,devsz_mb=512,queues=4,'
                'multipoller_enabled=0,poll_mode=adaptive,femu_mode=1,'
                'secsz=512,secs_per_pg=8,pgs_per_blk=64,pls_per_lun=1,'
@@ -289,7 +306,10 @@ def run(args):
             for seed in range(1, args.pairs + 1):
                 order = ('pf', 'vf') if seed % 2 else ('vf', 'pf')
                 for side in order:
-                    launch(args, image, tmp, side, seed, depth)
+                    data = launch(args, image, tmp, side, seed, depth)
+                    # Reject an ineffective policy before starting another VM.
+                    if args.host_halt_poll != 'default':
+                        summarize(data, side, seed, depth)
 
 
 def controllers(pressure):
@@ -379,6 +399,9 @@ def stage_summary(snapshot, path, reads, writes):
 
 
 def summarize(data, side, seed, depth):
+    polling = data.get('host_halt_poll', 'default')
+    if polling != 'default' and not data.get('kvm_stats'):
+        raise ValueError('halt polling requires KVM statistics')
     previous = counters(data['fill'])
     peer = 'pf' if side == 'vf' else 'vf'
     if (previous[side]['host-write-bytes'] != 384 * 1024**2 or
@@ -415,7 +438,11 @@ def summarize(data, side, seed, depth):
             row['target_fraction'] = row['iops'] / row['target_iops']
         if data.get('kvm_stats'):
             row.update(kvm_summary(sample, total))
-            irqs = sample['irqs']
+            if polling != 'default':
+                observed = 'on' if row['halt_poll_us_per_io'] else 'off'
+                if observed != polling:
+                    raise ValueError(f'{phase}: host polling {observed}')
+            irqs = sample.get('irqs')
             row['nvme_irqs_per_io'] = irq_count(prior_irqs, irqs, side) / total
             prior_irqs = irqs
         if data.get('io_causes'):
@@ -476,7 +503,8 @@ def report(out, pairs, depths):
                 settings = (data.get('gc_pace', False),
                             data.get('io_causes', False),
                             data.get('kvm_stats', False),
-                            data.get('coalesce8', False))
+                            data.get('coalesce8', False),
+                            data.get('host_halt_poll', 'default'))
                 if policy is not None and settings != policy:
                     raise ValueError('policy or instrumentation changed')
                 policy = settings
@@ -513,7 +541,7 @@ def report(out, pairs, depths):
             summary[phase] = row
         result['depths'][depth] = dict(trials=trials, summary=summary)
     (result['gc_pace'], result['io_causes'], result['kvm_stats'],
-     result['coalesce8']) = policy
+     result['coalesce8'], result['host_halt_poll']) = policy
     if result['io_causes']:
         result['slow_threshold_ns'] = 1 << SLOW_BUCKET
     return result
@@ -532,11 +560,16 @@ def main():
                         help='set Feature 08h to 8 entries or 100 us')
     parser.add_argument('--kvm-stats', action='store_true',
                         help='measure KVM exits and halt polling per phase')
+    parser.add_argument('--host-halt-poll', choices=['default', 'on', 'off'],
+                        default='default',
+                        help='compare host polling with guest polling disabled')
     parser.add_argument('--io-causes', action='store_true',
                         help='record stage histograms and NAND waits per phase')
     parser.add_argument('--pairs', type=int, default=3)
     parser.add_argument('--depths', type=int, nargs='+', default=[32, 171])
     args = parser.parse_args()
+    if args.host_halt_poll != 'default' and not args.kvm_stats:
+        parser.error('--host-halt-poll needs --kvm-stats')
     if args.read_rate < 0:
         parser.error("negative read rate")
     if (args.pairs < 1 or len(set(args.depths)) != len(args.depths) or

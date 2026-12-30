@@ -1197,7 +1197,7 @@ sudo fio --name=fdp --filename=/dev/ng0n1 --ioengine=io_uring_cmd --cmd_type=nvm
 
 Run the following on a Linux KVM host from the source tree. Supply two
 x86-64 QEMU executables with their firmware, a Linux kernel with PCI,
-NVMe, devtmpfs, io_uring and initramfs support built in, and a gzip
+NVMe, devtmpfs, io_uring, timerfd and initramfs built in, and a gzip
 initramfs containing /bin/sh, /bin/busybox, /bin/fio and their libraries.
 The host needs Python 3, cpio, and enough physical cores to pin four
 vCPUs, four pollers and one FTL thread with a separate helper placement.
@@ -1259,9 +1259,10 @@ requested wait limit.
 ## Compare an SR-IOV PF and VF
 
 Use the mixed benchmark's guest prerequisites above, plus Linux PCI
-IOV support, BusyBox cmp, host task scheduler accounting and a host
-compiler with static libc. Give eight distinct physical cores on one
-NUMA node. Assign three vCPUs first, then active poller and FTL, idle
+IOV support, at least three CPUs enabled in the guest kernel, BusyBox
+cmp, host task scheduler accounting and a host compiler with static
+libc. Give eight distinct physical cores on one NUMA node.
+Assign three vCPUs first, then active poller and FTL, idle
 poller and FTL, then helper threads. The example CPU numbers must be
 adapted to the host topology. On multiple sockets, bind memory to the
 same node before launching the script.
@@ -1341,6 +1342,29 @@ on both guest controllers before prefill. The threshold is eight
 completions per vector and the timer is 100 us. Compare guest interrupts,
 VM exits, halt polling, CPU per I/O and latency at the same depths and
 seeds. Neither option changes host KVM settings.
+
+### Isolate KVM halt polling for one VM
+
+Run the same PF/VF command twice in separate output directories with
+`--kvm-stats --host-halt-poll on` and `--kvm-stats --host-halt-poll off`.
+Use the same x86 Linux kernel with built-in KVM guest support, CPU idle,
+the haltpoll driver and its governor. Linux 6.12 uses
+`CONFIG_KVM_GUEST=y`, `CONFIG_CPU_IDLE=y`, `CONFIG_HALTPOLL_CPUIDLE=y`
+and `CONFIG_CPU_IDLE_GOV_HALTPOLL=y`. The host must support KVM poll
+control and have a nonzero halt polling budget.
+
+Both settings force the Linux haltpoll driver with a zero guest poll
+budget. The guest checks its driver, governor and budget before I/O.
+With `off`, QEMU exposes KVM poll control so Linux disables host polling
+on each guest vCPU. With `on`, QEMU hides that feature and KVM retains
+its host policy. Linux may log that the host lacks poll control in this
+case. The report rejects a measured phase with any host polling time
+for `off` or no observed polling time for `on`. A workload that never
+halts cannot establish an active polling baseline.
+
+The default leaves the CPU model and guest idle policy unchanged.
+These options never write host module parameters. Compare CPU per I/O
+alongside throughput and latency for each workload and queue depth.
 
 ## Digital-twin calibration and live browser microscope
 
