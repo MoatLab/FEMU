@@ -495,6 +495,7 @@ static void buffer_misdirect(NvmeNamespace *ns, NvmeRequest *req,
     bitmap_set(ns->sdc, off >> shift, (end - first) >> shift);
     backend_unlock_range(ns->ctrl->mbe, ns->backend_offset + y * page_size,
                          page_size);
+    nvme_track_dirty(ns->ctrl, ns, off >> shift, (end - first) >> shift);
 }
 
 /* Save the last durable bytes once, then apply only this write's LBAs. */
@@ -549,6 +550,7 @@ static void buffer_write_data(struct ssd *ssd, NvmeRequest *req, uint64_t lpn,
     }
     backend_unlock_range(ssd_ctrl(ssd)->mbe, ns->backend_offset + page_start,
                          page_size);
+    nvme_track_dirty(ns->ctrl, ns, first >> shift, (end - first) >> shift);
     if (fault == FEMU_SDC_MISDIRECT) {
         buffer_misdirect(ns, req, page_size, first, end);
     }

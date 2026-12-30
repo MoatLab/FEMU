@@ -20,6 +20,21 @@ in order. All sections are validated before installation. An older snapshot
 that only covered the first of several namespaces cannot restore the full
 device. This path does not transfer user payloads or guest RAM.
 
+### Using dirty ranges
+
+Treat each UDMQ entry as a request to refresh the indicated namespace
+range. The record carries a starting LBA, block count and sequence.
+It cannot distinguish a deallocation from a write or certify durability.
+Read the dropped counter as well as the sequence. A full queue can drop a
+range without consuming a sequence number. Resynchronize if drops increase.
+
+Tracking covers NVM writes including the fast paths, metadata and PI,
+key-tagged writes, fused writes, Copy destinations, Write Zeroes,
+Write Uncorrectable, DSM deallocation and zoned writes at their assigned
+LBAs. Deferred writes can produce multiple entries as pages change.
+Ranges may overlap or later be rolled back. Administrative operations,
+zone management and simulated power loss require separate reconciliation.
+
 ### Guest tracking across QEMU migration
 
 When both `nvme_live_mig=on` and `migratable=on` are selected, an enabled

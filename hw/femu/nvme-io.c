@@ -1545,6 +1545,7 @@ nvme_nossd_inline_burst(FemuCtrl *n, NvmeSQueue *sq, NvmeCQueue *cq,
                 memcpy(mb + len0, h1, rem);
             }
             nvme_mark_written(cached_ns, slba, nlb);
+            nvme_track_dirty(n, cached_ns, slba, nlb);
             wr_cmds++;
             wr_bytes += data_size;
             dst = &cqes[cq_tail];
@@ -1923,6 +1924,7 @@ nvme_bbssd_submit_burst(FemuCtrl *n, NvmeSQueue *sq, int index_poller,
                 memcpy(mb + len0, h1, rem);
             }
             nvme_mark_written(cached_ns, slba, nlb);
+            nvme_track_dirty(n, cached_ns, slba, nlb);
             wr_cmds++;
             wr_bytes += data_size;
             nvme_bb_dom_push(n, &db, &fb, cached_ring, cached_slot,

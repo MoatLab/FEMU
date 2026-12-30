@@ -70,9 +70,6 @@ static bool nvme_rw_rawmap(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
     req->status = NVME_SUCCESS;
     if (req->is_write) {
         nvme_mark_written(ns, slba, nlb);
-        if (unlikely(n->nvme_mig.udmq_active)) {
-            femu_nvme_mig_record_write(n, ns->id, slba, nlb);
-        }
         if (n->subsys && n->subsys->endgrp.fdp.enabled) {
             req->fdp_dspec = le16_to_cpu(rw->dspec);
             req->fdp_dtype = (le16_to_cpu(rw->control) >> 4) & 0xF;
@@ -158,7 +155,8 @@ static uint16_t nvme_rw_extended(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
     return NVME_SUCCESS;
 }
 
-uint16_t nvme_rw(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd, NvmeRequest *req)
+static uint16_t nvme_rw_transfer(FemuCtrl *n, NvmeNamespace *ns,
+                                 NvmeCmd *cmd, NvmeRequest *req)
 {
     NvmeRwCmd *rw = (NvmeRwCmd *)cmd;
     FemuBlockMap map;
@@ -314,9 +312,6 @@ uint16_t nvme_rw(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd, NvmeRequest *req)
         qemu_mutex_unlock(&ns->mdata_lock);
     }
     if (!ret && req->is_write) {
-        if (unlikely(n->nvme_mig.udmq_active)) {
-            femu_nvme_mig_record_write(n, ns->id, slba, nlb);
-        }
         nvme_fdp_host_write(n, ns, req->fdp_dtype, req->fdp_dspec, nlb, true);
     }
     if (!ret) {
@@ -325,6 +320,17 @@ uint16_t nvme_rw(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd, NvmeRequest *req)
 
     /* a bare DNR has a status code of zero, which the host reads as success */
     return nvme_backend_status(ret);
+}
+
+uint16_t nvme_rw(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd, NvmeRequest *req)
+{
+    uint16_t status = nvme_rw_transfer(n, ns, cmd, req);
+
+    /* Staged data is recorded as the FTL applies each page. */
+    if (!status && req->is_write && !req->write_data) {
+        nvme_track_dirty(n, ns, req->slba, req->nlb);
+    }
+    return status;
 }
 
 /*
@@ -491,6 +497,7 @@ static uint16_t nvme_dsm(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
 
             nvme_deallocate_range(n, ns, start, blocks);
             bbssd_durable_patch(ns, start, blocks, FEMU_DURABLE_DEALLOC);
+            nvme_track_dirty(n, ns, start, blocks);
             start += blocks;
             left -= blocks;
         }
@@ -909,6 +916,9 @@ write:
         qemu_mutex_unlock(&ns->mdata_lock);
     }
 staged:
+    if (!req->write_data) {
+        nvme_track_dirty(n, ns, sdlba, total);
+    }
     nvme_note_user_write(n);
 
     req->dsm_ranges = g_steal_pointer(&src);
@@ -1238,6 +1248,7 @@ static uint16_t nvme_write_uncor(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
     }
     nvme_mark_uncorrectable(ns, slba, nlb);
     bbssd_durable_patch(ns, slba, nlb, FEMU_DURABLE_UNCOR);
+    nvme_track_dirty(n, ns, slba, nlb);
 
     /* HBMW counts it (NVM 1.2, 4.1.4.6); bbssd counts in the FTL thread */
     req->slba = slba;
@@ -1927,7 +1938,12 @@ uint16_t nvme_io_cmd(FemuCtrl *n, NvmeCmd *cmd, NvmeRequest *req)
         return NVME_INVALID_OPCODE | NVME_DNR;
     case NVME_CMD_WRITE_ZEROES:
         if (nvme_ns_io_effects(n, ns, cmd->opcode)) {
-            return nvme_write_zeros(n, ns, cmd, req);
+            uint16_t status = nvme_write_zeros(n, ns, cmd, req);
+
+            if (!status && !req->write_data) {
+                nvme_track_dirty(n, ns, req->slba, req->nlb);
+            }
+            return status;
         }
         return NVME_INVALID_OPCODE | NVME_DNR;
     case NVME_CMD_COPY:

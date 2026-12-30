@@ -369,6 +369,9 @@ int64_t femu_fused_run(FemuCtrl *n, NvmeRequest *c, bool ftl)
             }
         }
         backend_unlock_range(n->mbe, off, len);
+        if (!status && w->status == NVME_SUCCESS) {
+            nvme_track_dirty(n, ns, slba, c->nlb);
+        }
     }
     c->status = status;
     if (status != NVME_SUCCESS) {

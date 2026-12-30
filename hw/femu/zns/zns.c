@@ -1877,6 +1877,7 @@ static uint16_t zns_nvme_rw(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
     {
         struct zns_ssd *zns = ns->zns;
 
+        nvme_track_dirty(n, ns, slba, nlb);
         WITH_QEMU_LOCK_GUARD(&zns->zone_lock) {
             zns_finalize_zoned_write(ns, req, false);
 

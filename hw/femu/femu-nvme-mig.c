@@ -342,7 +342,7 @@ void femu_nvme_mig_record_write(FemuCtrl *n, uint32_t nsid, uint64_t slba,
     }
     qemu_mutex_lock(&n->nvme_mig_lock);
     q = mig_find_cdq(ms, ms->active_udmq_id);
-    if (!q || !q->cap_entries || !q->pages) {
+    if (!ms->udmq_active || !q || !q->cap_entries || !q->pages) {
         qemu_mutex_unlock(&n->nvme_mig_lock);
         return;
     }

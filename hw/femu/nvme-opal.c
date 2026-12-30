@@ -497,6 +497,7 @@ static uint16_t kpio_write(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
         ns->kpio_kid[slba + i] = kid;
     }
     backend_unlock_range(n->mbe, off, len);
+    nvme_track_dirty(n, ns, slba, nlb);
     return NVME_SUCCESS;
 }
 

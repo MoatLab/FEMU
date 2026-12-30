@@ -907,6 +907,15 @@ static inline void femu_note_cqe_time(FemuCtrl *n, NvmeRequest *req)
     }
 }
 
+/* Tracking may DMA to a guest queue. Release media locks first. */
+static inline void nvme_track_dirty(FemuCtrl *n, NvmeNamespace *ns,
+                                    uint64_t slba, uint32_t nlb)
+{
+    if (unlikely(qatomic_read(&n->nvme_mig.udmq_active)) && nlb) {
+        femu_nvme_mig_record_write(n, ns->id, slba, nlb);
+    }
+}
+
 /* Deallocation-state tracking (TRIM / Write Zeroes / DULBE) from nvme-util.c */
 void nvme_store_with_metadata(NvmeNamespace *ns, uint64_t slba, uint32_t nlb,
                               const uint8_t *data, const uint8_t *meta);
