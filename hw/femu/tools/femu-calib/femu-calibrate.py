@@ -47,6 +47,12 @@ def _enforce_physical_order(cand: Dict[str, float]) -> Dict[str, float]:
     return c
 
 
+def preset_params(cand):
+    """Enforce timing constraints at the integer precision of SSD-DSL."""
+    ordered = _enforce_physical_order({k: round(v) for k, v in cand.items()})
+    return {k: round(v) for k, v in ordered.items()}
+
+
 def evaluate_candidate(
     cand: Dict[str, float],
     target: Dict[str, Any],
@@ -262,7 +268,7 @@ def refine_model_fit(target, initial, model_bin):
 
     ranked = []
     for candidate in candidates:
-        candidate = _enforce_physical_order(candidate)
+        candidate = preset_params(candidate)
         score, errors = evaluate_candidate(
             candidate, target, model_bin, "train"
         )
@@ -284,8 +290,7 @@ def render_toml_preset(
     blk_er = int(round(cand["blk_er_lat_ns"]))
     fw_sub = int(round(cand["fw_submit_ns"]))
     buf_sz = int(round(cand["buffer_size"]))
-    # Size blks_per_pl so a 64 MiB calibration device fits cleanly with OP
-    blks_per_pl = max(32, (64 * 256) // max(1, nchs * luns * 16) + 16)
+    pgs_per_blk, blks_per_pl = PROBE_MOD.calibration_geometry(nchs, luns)
 
     lines = [
         "# SPDX-License-" + "Identifier: GPL-2.0-or-later",
@@ -302,7 +307,7 @@ def render_toml_preset(
         "[nand]",
         "secsz = 512",
         "secs_per_pg = 8",
-        "pgs_per_blk = 16",
+        f"pgs_per_blk = {pgs_per_blk}",
         f"blks_per_pl = {blks_per_pl}",
         "pls_per_lun = 1",
         f"luns_per_ch = {luns}",
@@ -344,6 +349,10 @@ def calibrate(
         cand, train_rmse, train_errors = refine_model_fit(
             probe_doc, cand, model_bin
         )
+    else:
+        cand = preset_params(cand)
+        train_rmse, train_errors = evaluate_candidate(
+            cand, probe_doc, split="train")
     rmse, errs = evaluate_candidate(cand, probe_doc, model_bin, "held_out")
     worst = max(errs.values())
     depth = max(r["qd"] for r in probe_doc["curves"]["qd_sweep_randread_4k"])
@@ -416,7 +425,10 @@ def run_self_test(model_bin=None) -> int:
         live = PROBE_MOD.probe_model_binary(
             model_bin, 8, 4, 52000, 390000, 3800000, 128, 2800
         )
-        live_pass, _, live_report = calibrate(live, model_bin=model_bin)
+        live_pass, preset, live_report = calibrate(live, model_bin=model_bin)
+        for key in ("pgs_per_blk", "blks_per_pl"):
+            if f"{key} = {live['model_summary'][key]}\n" not in preset:
+                raise ValueError("preset differs from measured geometry")
         if not live_pass or live_report["held_out_read_qd"] != 64:
             raise ValueError(f"live model calibration failed {live_report}")
 

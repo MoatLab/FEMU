@@ -674,6 +674,22 @@ static void replay_print_samples(ReplaySamples *samples)
     }
 }
 
+/*
+ * Queue slots are a min-heap. The last command issued need not finish
+ * last. Count from the first admission, excluding the trace time origin
+ * and host work such as loading or writing the checkpoint.
+ */
+static void replay_print_duration(const uint64_t *slots, int depth,
+                                  uint64_t start)
+{
+    uint64_t end = start;
+
+    for (int i = 0; i < depth; i++) {
+        end = u64_max(end, slots[i]);
+    }
+    printf(",\n  \"simulated_elapsed_ns\": %" PRIu64, end - start);
+}
+
 static uint64_t replay_rate(uint64_t commands, uint64_t elapsed_ns)
 {
     __uint128_t rate = (__uint128_t)commands * 1000000000ULL / elapsed_ns;
@@ -1066,6 +1082,7 @@ record_result:
             printf(",\n  \"issue_gap_ns\": %" PRIu64
                    ",\n  \"zipf_alpha\": %.17g", sw->gap, sw->zipf_alpha);
         }
+        replay_print_duration(slot_free, depth, nrows ? rows[0].t_submit : 0);
         replay_print_samples(&samples);
         if (compress_ratio > 1.0 || thin_limit_pct) {
             uint64_t cap_bytes = cs.capacity;
@@ -1320,6 +1337,7 @@ static int run_zns_engine(const FemuZnsConfig *zcfg, TraceRow *rows,
             printf(",\n  \"issue_gap_ns\": %" PRIu64
                    ",\n  \"zipf_alpha\": %.17g", sw->gap, sw->zipf_alpha);
         }
+        replay_print_duration(slot_free, depth, nrows ? rows[0].t_submit : 0);
         replay_print_samples(&samples);
         printf("\n}\n");
     }

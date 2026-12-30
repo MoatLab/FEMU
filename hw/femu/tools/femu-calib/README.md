@@ -16,6 +16,21 @@ curves into validated FEMU SSD-DSL `.toml` presets:
   probe source, predictor and selected read depth. Geometry and erase
   timing can remain at their defaults when QD1 does not constrain them.
 
+## Interpreting the probe
+
+Use a matching build of `femu-model`. The probe and generated preset
+share a 64 MiB geometry with 16 pages per block. A sequential fill maps
+all 16,384 pages once, then each workload restores that checkpoint.
+The sweep sets the issue gap to zero and reports completed reads per
+simulated second. The probe rejects failed commands and missing latency
+samples. Regenerate older model probes before comparing results.
+
+The file and device probes measure reads per elapsed wall second and
+use the model's nearest-rank percentile convention. The parallel sweep
+starts the workers together, after allocating their buffers. The queue
+depth labels count synchronous workers. Host scheduling can limit the
+actual number of outstanding reads.
+
 ## Interpreting the gate
 
 The default limit is 5% absolute relative error for each held-out p50 and

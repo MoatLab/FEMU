@@ -30,6 +30,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any, Dict, List, Optional
 
@@ -39,13 +40,8 @@ SCHEMA_VERSION = "femu.probe.v1"
 def percentile(samples: List[float], pct: float) -> float:
     if not samples:
         return 0.0
-    s = sorted(samples)
-    idx = (len(s) - 1) * (pct / 100.0)
-    lo = int(math.floor(idx))
-    hi = min(len(s) - 1, int(math.ceil(idx)))
-    if lo == hi:
-        return s[lo]
-    return s[lo] + (s[hi] - s[lo]) * (idx - lo)
+    # Match the nearest-rank definition used by femu-model.
+    return sorted(samples)[max(0, math.ceil(len(samples) * pct / 100) - 1)]
 
 
 def canonical_digest(obj: Dict[str, Any]) -> str:
@@ -159,6 +155,25 @@ def _is_mounted_block_device(path: str) -> bool:
     return False
 
 
+def calibration_geometry(nchs: int, luns: int):
+    """Shared 64 MiB geometry for the model and the emitted preset."""
+    if nchs <= 0 or luns <= 0:
+        raise ValueError("expected positive channel and LUN counts")
+    pages = 64 * 256
+    line = nchs * luns * 16
+    return 16, max(32, (pages + line - 1) // line + 16)
+
+
+def check_model_run(result, commands, sampled):
+    if (result.get("commands") != commands or
+            result.get("failed_commands") != 0 or
+            result.get("latency_samples") != (commands if sampled else 0)):
+        raise ValueError("incomplete femu-model workload")
+    elapsed = result.get("simulated_elapsed_ns")
+    if type(elapsed) is not int or elapsed <= 0:
+        raise ValueError("expected a positive femu-model simulated_elapsed_ns")
+
+
 def probe_model_binary(
     model_bin: str,
     nchs: int,
@@ -173,13 +188,15 @@ def probe_model_binary(
     training_only: bool = False,
 ) -> Dict[str, Any]:
     """Run preconditioned femu-model binary to gather real libfemu-core curves."""
-    with tempfile.NamedTemporaryFile(suffix=".ckpt", delete=False) as tf:
-        ckpt_path = tf.name
-
+    pgs, blocks = calibration_geometry(nchs, luns_per_ch)
+    if not 1 <= ops <= 65536:
+        raise ValueError("expected 1..65536 latency samples per case")
     base_args = [
         model_bin,
         "--mode", "bbssd",
         "--size-mb", "64",
+        "--pgs-per-blk", str(pgs),
+        "--blks-per-pl", str(blocks),
         "--nchs", str(nchs),
         "--luns-per-ch", str(luns_per_ch),
         "--pg-rd-lat", str(pg_rd_lat),
@@ -189,6 +206,7 @@ def probe_model_binary(
         "--fw-cores", "4",
         "--fw-submit-ns", str(fw_submit_ns),
         "--seed", "42",
+        "--issue-gap-ns", "0",
     ]
 
     def latencies(result):
@@ -215,17 +233,25 @@ def probe_model_binary(
         cmd += ["--from-checkpoint", ckpt_path]
         out = subprocess.check_output(cmd, text=True, timeout=60)
         result = json.loads(out)
-        if result.get("commands") != ops:
-            raise ValueError("incomplete femu-model workload")
+        check_model_run(result, ops, True)
         return result
 
-    try:
-        # Precondition the 64 MiB logical space first so reads hit real NAND.
-        precon_cmd = list(base_args) + [
-            "--age-gb", "0.065",
-            "--save-checkpoint", ckpt_path,
-        ]
-        subprocess.check_output(precon_cmd, text=True, timeout=60)
+    with tempfile.TemporaryDirectory() as tmp:
+        ckpt_path = os.path.join(tmp, "filled.ckpt")
+        trace = os.path.join(tmp, "fill.csv")
+        # Random aging with replacement does not map every LBA. Issue one
+        # 4 KiB write per page before restoring the same state for each case.
+        pages = 64 * 256
+        with open(trace, "w", encoding="ascii") as fp:
+            for i in range(pages):
+                fp.write(f"{i},,1,{i},1,1,{8 * i},8,0\n")
+        precon_cmd = base_args + ["--trace", trace, "--depth", "1",
+                                  "--save-checkpoint", ckpt_path]
+        fill = json.loads(subprocess.check_output(
+            precon_cmd, text=True, timeout=60))
+        check_model_run(fill, pages, False)
+        if fill.get("run_host_write_pages") != pages:
+            raise ValueError("incomplete femu-model prefill")
         r1 = run_case(100, 1)
         w1 = run_case(0, 1)
         if training_only:
@@ -236,15 +262,14 @@ def probe_model_binary(
             }}
         reads = {qd: run_case(100, qd) for qd in (4, 16, 64)}
         mix = run_case(70, mix_qd)
-    finally:
-        if os.path.exists(ckpt_path):
-            os.unlink(ckpt_path)
 
     sweep = []
     for qd, result in {1: r1, **reads}.items():
         p50, p99 = latencies(result)
         sweep.append({"qd": qd, "p50_us": p50, "p99_us": p99,
-                      "iops": round(qd * 1e6 / max(1.0, p50), 1)})
+                      "elapsed_ns": result["simulated_elapsed_ns"],
+                      "iops": round(ops * 1e9 /
+                                    result["simulated_elapsed_ns"], 1)})
     qd1_rd_p50, qd1_rd_p99 = latencies(r1)
     qd1_wr_p50, qd1_wr_p99 = latencies(w1)
     mix_p50, mix_p99 = latencies(mix)
@@ -278,6 +303,10 @@ def probe_model_binary(
         },
         "model_summary": {
             "ops_per_case": ops,
+            "prefill_pages": pages,
+            "issue_gap_ns": 0,
+            "pgs_per_blk": pgs,
+            "blks_per_pl": blocks,
             "knee_source": "configured buffer capacity",
             "iu_source": "4 KiB estimate",
             "qd1_read_digest": r1.get("physical_digest", ""),
@@ -303,11 +332,44 @@ def _direct_pwrite(fd: int, buf: mmap.mmap, off: int) -> None:
         raise OSError("short calibration write")
 
 
+def read_sweep(fd, max_pg, seed, qd, samples):
+    """Start workers together and exclude thread setup from throughput."""
+    barrier = threading.Barrier(qd, timeout=30)
+    per_thread = max(8, samples // qd)
+
+    def worker(tid):
+        rng = random.Random(seed + qd * 100 + tid)
+        latencies = []
+        with _aligned_buf(4096) as buf:
+            barrier.wait()
+            start = time.perf_counter_ns()
+            for _ in range(per_thread):
+                off = rng.randint(0, max_pg) * 4096
+                issued = time.perf_counter_ns()
+                _direct_pread(fd, buf, off)
+                done = time.perf_counter_ns()
+                latencies.append((done - issued) / 1000.0)
+            return start, done, latencies
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=qd) as pool:
+        jobs = list(pool.map(worker, range(qd)))
+    elapsed = max(j[1] for j in jobs) - min(j[0] for j in jobs)
+    values = [value for _, _, row in jobs for value in row]
+    return {
+        "qd": qd, "elapsed_ns": elapsed, "samples": len(values),
+        "p50_us": round(max(0.1, percentile(values, 50)), 2),
+        "p99_us": round(max(0.1, percentile(values, 99)), 2),
+        "iops": round(len(values) * 1e9 / elapsed, 1),
+    }
+
+
 def probe_file_or_device(
     path: str, samples: int = 256, seed: int = 7, max_mb: int = 256,
     allow_destructive_write: bool = False,
 ) -> Dict[str, Any]:
     """Safe stdlib O_DIRECT preadv/pwritev probe for files or block devices."""
+    if samples <= 0:
+        raise ValueError("expected positive sample count")
     rng = random.Random(seed)
     st = os.stat(path)
     is_blk = stat.S_ISBLK(st.st_mode)
@@ -358,11 +420,13 @@ def probe_file_or_device(
         w16_lat: List[float] = []
         w64_lat: List[float] = []
 
+        read_start = time.perf_counter_ns()
         for _ in range(samples):
             off = rng.randint(0, max_pg) * 4096
             t0 = time.perf_counter_ns()
             _direct_pread(fd, rd_4k, off)
             rd_lat.append((time.perf_counter_ns() - t0) / 1000.0)
+        read_elapsed = time.perf_counter_ns() - read_start
 
         for _ in range(samples):
             off = rng.randint(0, max_pg) * 4096
@@ -392,40 +456,12 @@ def probe_file_or_device(
         rd_p99 = round(max(0.1, percentile(rd_lat, 99.0)), 2)
         qd_sweep: List[Dict[str, Any]] = [
             {"qd": 1, "p50_us": rd_p50, "p99_us": rd_p99,
-             "iops": round(1e6 / rd_p50, 1)},
+             "elapsed_ns": read_elapsed, "samples": samples,
+             "iops": round(samples * 1e9 / read_elapsed, 1)},
         ]
         if is_blk and used_direct:
             for qd in (4, 16, 64):
-                per_thr = max(8, samples // qd)
-
-                def _worker(tid: int) -> List[float]:
-                    trng = random.Random(seed + qd * 100 + tid)
-                    tb = _aligned_buf(4096)
-                    lats: List[float] = []
-                    try:
-                        for _ in range(per_thr):
-                            off = trng.randint(0, max_pg) * 4096
-                            t0 = time.perf_counter_ns()
-                            _direct_pread(fd, tb, off)
-                            lats.append((time.perf_counter_ns() - t0) / 1000.0)
-                    finally:
-                        tb.close()
-                    return lats
-
-                t_start = time.perf_counter()
-                all_lats: List[float] = []
-                with concurrent.futures.ThreadPoolExecutor(
-                    max_workers=qd
-                ) as pool:
-                    for res in pool.map(_worker, range(qd)):
-                        all_lats.extend(res)
-                elapsed = max(1e-6, time.perf_counter() - t_start)
-                qd_sweep.append({
-                    "qd": qd,
-                    "p50_us": round(max(0.1, percentile(all_lats, 50.0)), 2),
-                    "p99_us": round(max(0.1, percentile(all_lats, 99.0)), 2),
-                    "iops": round(len(all_lats) / elapsed, 1),
-                })
+                qd_sweep.append(read_sweep(fd, max_pg, seed, qd, samples))
 
         buf_4k.close()
         buf_16k.close()
@@ -479,12 +515,18 @@ def validate_probe_doc(doc: Dict[str, Any]) -> None:
     curves = doc["curves"]
     if not isinstance(curves, dict):
         raise ValueError("missing curves")
+    if not isinstance(curves.get("mix_70_30_rw"), dict):
+        raise ValueError("missing mixed workload")
     mix_qd = curves["mix_70_30_rw"].get("qd", 1)
     if type(mix_qd) is not int or not 1 <= mix_qd <= 64:
         raise ValueError("invalid mixed workload depth")
     for key in ("seq_fill_slc_knee", "iu_rmw_probe"):
         if not isinstance(curves.get(key), dict):
             raise ValueError(f"missing curve {key}")
+
+    knee = curves["seq_fill_slc_knee"].get("knee_mb", 64.0)
+    if type(knee) not in (float, int) or not math.isfinite(knee) or knee < 0:
+        raise ValueError("invalid fill knee")
 
     def check_pair(row):
         p50, p99 = row["p50_us"], row["p99_us"]
@@ -518,6 +560,17 @@ def run_self_test(model_bin: Optional[str]) -> int:
         "iu_pages": 1.0,
     })
     validate_probe_doc(syn)
+    if percentile([1, 9], 50) != 1 or percentile([1, 9], 99) != 9:
+        raise ValueError("unexpected percentile rank")
+    for bad in ({"latency_samples": 1}, {"failed_commands": 1},
+                {"simulated_elapsed_ns": 0}):
+        stats = dict(commands=2, failed_commands=0, latency_samples=2,
+                     simulated_elapsed_ns=1000)
+        try:
+            check_model_run({**stats, **bad}, 2, True)
+        except ValueError:
+            continue
+        raise ValueError(f"accepted incomplete workload {bad}")
 
     with tempfile.NamedTemporaryFile(delete=False) as tf:
         tf.truncate(2 * 1024 * 1024)
@@ -525,6 +578,11 @@ def run_self_test(model_bin: Optional[str]) -> int:
     try:
         fp = probe_file_or_device(tpath, samples=64)
         validate_probe_doc(fp)
+        with open(tpath, "rb") as f:
+            row = read_sweep(f.fileno(), 100, 42, 4, 64)
+        if row["samples"] != 64 or row["iops"] != round(
+                64e9 / row["elapsed_ns"], 1):
+            raise ValueError("wrong parallel read throughput")
     finally:
         os.unlink(tpath)
 
@@ -533,6 +591,9 @@ def run_self_test(model_bin: Optional[str]) -> int:
         mp = probe_model_binary(model_bin, 4, 4, 45000, 300000, 3000000,
                                 64, 2000, ops=500)
         validate_probe_doc(mp)
+        for row in mp["curves"]["qd_sweep_randread_4k"]:
+            if row["iops"] != round(500e9 / row["elapsed_ns"], 1):
+                raise ValueError("wrong model read throughput")
         extra = " + live femu-model"
 
     print(f"femu-probe: self-test ok (synthetic + direct-file{extra})")

@@ -54,6 +54,15 @@ def replay_checks(binary):
                    "--save-checkpoint", str(image), reject="timestamp overflow")
             if output.exists() or image.exists():
                 raise RuntimeError("overflow published replay artifacts")
+        # The later unmapped read finishes first. The unused queue slots
+        # and the input time origin must not affect the simulated duration.
+        timing = submit(["9000,,1,1,1,1,0,8,0", "9001,,1,2,1,2,512,8,0"],
+                        "--depth", "4", "--output", str(output))
+        rows = output.read_text(encoding="ascii").splitlines()[1:]
+        first, last = [list(map(int, r.split(",")[:2])) for r in rows]
+        if (first[1] <= last[1] or
+                timing["simulated_elapsed_ns"] != first[1] - first[0]):
+            raise RuntimeError((rows, timing))
         # Preserve base-0 input, decimal flags, blank fields and full
         # integer widths when normalizing mixed trace versions.
         submit([

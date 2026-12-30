@@ -631,7 +631,13 @@ as soon as a depth slot becomes available. ZNS starts empty and uses
 because unwritten reads skip media service. No prefill is implied.
 
 `ops_per_sec` counts attempts per wall second. `successful_ops_per_sec`
-excludes failed commands. Block totals are cumulative through the end
+excludes failed commands. `simulated_elapsed_ns` measures time from the
+first admission to the last completion on the simulated clock. It
+includes idle gaps, excludes checkpoint I/O, and can be zero when all
+requests complete immediately. For a nonzero duration, divide successful
+commands by that duration in seconds to obtain modeled IOPS.
+
+Block totals are cumulative through the end
 of replay. The `run_` fields subtract the loaded baseline and exclude
 checkpoint draining. The `checkpoint_` fields isolate publication and
 drain work. `physical_digest` identifies configuration, including FDP
