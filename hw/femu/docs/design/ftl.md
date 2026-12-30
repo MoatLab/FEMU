@@ -1198,7 +1198,10 @@ overwrites makes the write amplification factor drop below 1.
 With `power_loss=on`, the poller no longer touches payload: the FTL thread
 runs the whole I/O command (`nvme_power_io()`), so the data copy and the
 buffer change together. The first time a page enters the buffer, the FTL
-saves the page's previous bytes and per-LBA state as an undo record. When
+saves the page's previous data, metadata and per-LBA state as an undo
+record. Metadata adds `LBAs per page × metadata bytes per LBA` bytes per
+record, including any protection tags. A partial-page cut applies the
+same sector mask to all three parts of the record. When
 the page is programmed the record is dropped. Setting the QOM property
 `simulate-power-loss` ([runtime properties](../reference/runtime-properties.md#power-loss-trigger))
 resets the controller, restores every buffered page from its undo record,
@@ -1207,7 +1210,7 @@ completed (SHST 10b) before the cut.
 
 In this mode a shutdown of any kind, turning the cache off and Sanitize first
 write back every namespace's buffer; Flush, Format, Dataset Management,
-Copy, Write Zeroes (except on a PI-formatted namespace) and Write
+Copy, Write Zeroes and Write
 Uncorrectable write back their own namespace's. If the device has no
 line to write to, they fail with Capacity Exceeded (a shutdown sets
 Controller Fatal Status instead) rather than claim the data is durable. An FUA write programs a whole NAND page, so buffered
@@ -1215,7 +1218,7 @@ neighbours in that page become durable with it.
 
 With `durable_at_done=on` a page is durable when its program ends, not
 when the program is booked. Each booked host program keeps a generation:
-the page's bytes and LBA states before it, and the program's end time.
+the page's data, metadata and LBA states before it, and the program's end time.
 
 ```text
  per page, oldest first:  durable | g1 (end d1) | g2 (end d2)
@@ -1255,8 +1258,9 @@ the page's bytes and LBA states before it, and the program's end time.
 - Copy and Write Zeroes without DEAC hand their bytes to the FTL as a
   write's payload: the gathered source bytes, or zeros. The FTL takes
   each destination page's before-image, then applies the bytes, as for
-  a write. On a namespace with metadata both fail with Invalid Field:
-  the before-image holds data bytes only.
+  a write. The payload includes destination metadata and any generated
+  protection tags. DSM and Write Zeroes with DEAC clear the affected
+  LBAs' metadata in every pending generation.
 - A deallocate unmaps a NAND page when its last allocated LBA goes. A page
   that keeps some of its LBAs keeps its mapping, so a read of those LBAs
   still costs a NAND read and GC still moves the page.

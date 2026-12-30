@@ -231,7 +231,8 @@ typedef struct NvmeRequest {
     struct NvmeCQueue       *cq;
     /* when the CQE was written: one sample for every latency it feeds */
     int64_t                 t_cqe;
-    uint8_t                 *write_data; /* power-loss model, FTL owned */
+    /* Power-loss writes stage all data followed by all metadata. */
+    uint8_t                 *write_data;
     /*
      * fused_cw: a Compare carries the Write of its pair here until the pair
      * runs, with the staged bytes of each (nvme-fused.c)

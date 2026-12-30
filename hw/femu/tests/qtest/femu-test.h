@@ -1168,6 +1168,7 @@ void femu_test_power_dma_pointers(void *obj, void *data,
 void femu_test_power_cmb(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_power_no_drain(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_power_mutation(void *obj, void *data, QGuestAllocator *alloc);
+void femu_test_power_metadata(void *obj, void *arg, QGuestAllocator *alloc);
 void femu_test_power_loss(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_power_durable(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_power_destage(void *obj, void *data, QGuestAllocator *alloc);
@@ -1358,6 +1359,7 @@ void femu_test_io_stages_ns_refused(void *obj, void *data,
                                     QGuestAllocator *alloc);
 void femu_test_durable_at_done(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_durable_vwc_off(void *obj, void *data, QGuestAllocator *alloc);
+void femu_test_durable_metadata(void *obj, void *arg, QGuestAllocator *alloc);
 void femu_test_durable_partial(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_durable_partial2(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_durable_stall(void *obj, void *data, QGuestAllocator *alloc);

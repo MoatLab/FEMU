@@ -565,6 +565,14 @@ void femu_register_tests_modes(void)
             "femu_mode=1,buffer_size=16,vwc=1,power_loss=on,"
             "durable_at_done=on,pg_wr_lat=2000000000"
     });
+    qos_add_test("durable-metadata", "femu", femu_test_durable_metadata,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts =
+            "id=power,devsz_mb=8,secsz=512,secs_per_pg=8,pgs_per_blk=8,"
+            "blks_per_pl=80,pls_per_lun=1,luns_per_ch=2,nchs=2,"
+            "femu_mode=1,buffer_size=16,vwc=1,power_loss=on,oncs=0x19f,"
+            "durable_at_done=on,pg_wr_lat=2000000000,meta=16,pi=on,mc=3"
+    });
     qos_add_test("durable-partial", "femu", femu_test_durable_partial,
                  &(QOSGraphTestOptions) {
         .edge.extra_device_opts =
@@ -1969,6 +1977,14 @@ void femu_register_tests_modes(void)
             "id=power,femu_mode=1,secsz=512,secs_per_pg=8,pgs_per_blk=16,"
             "blks_per_pl=80,pls_per_lun=1,luns_per_ch=4,nchs=4,"
             "buffer_size=4,vwc=1,power_loss=on,oncs=31",
+    });
+    qos_add_test("power-loss-metadata", "femu", femu_test_power_metadata,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts =
+            "id=power,femu_mode=1,secsz=512,secs_per_pg=8,pgs_per_blk=16,"
+            "blks_per_pl=80,pls_per_lun=1,luns_per_ch=4,nchs=4,"
+            "buffer_size=16,vwc=1,power_loss=on,meta=16,pi=on,mc=3,"
+            "oncs=0x19f,mdts=1"
     });
     qos_add_test("power-loss", "femu", femu_test_power_loss,
                  &(QOSGraphTestOptions) {

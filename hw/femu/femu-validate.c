@@ -209,10 +209,10 @@ bool nvme_check_constraints(FemuCtrl *n, Error **errp)
         return false;
     }
     if (n->power_loss && (n->femu_mode != FEMU_BBSSD_MODE ||
-        n->namespace_modes || n->ns_mgmt || n->subsys || n->meta || n->pi ||
+        n->namespace_modes || n->ns_mgmt || n->subsys ||
         n->bb_params.buffer_size <= 0)) {
         error_setg(errp, "power_loss requires bbssd, buffer_size > 0, "
-                   "and no metadata, namespace management or subsystem");
+                   "and no namespace management or subsystem");
         return false;
     }
     /*

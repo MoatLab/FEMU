@@ -266,6 +266,14 @@ cmp blk.bin out.bin
 With `CONFIG_BLK_DEV_INTEGRITY=y`, Linux generates and verifies PI for
 ordinary block I/O on such a namespace by itself.
 
+### Simulated power loss
+
+BBSSD supports separate and extended metadata with `power_loss=on`. A
+power cut restores each LBA's data, metadata and protection tags together.
+A partial-page cut uses the same retained sectors for data and metadata.
+The namespace must start and end on NAND page boundaries, and a NAND
+page must contain a whole number of LBAs.
+
 ### Limits
 
 | Message | Cause and fix |
@@ -276,7 +284,7 @@ ordinary block I/O on such a namespace by itself.
 | `meta: not supported with placement (fdp)` | Metadata and FDP do not combine. |
 | `meta: protection information (dpc, dps) is not supported` | `dpc` or `dps` with `meta`; use `pi`. |
 | `dps needs 8 bytes of metadata and a matching dpc` | Use `pi=on` instead of `dps`. |
-| `power_loss requires bbssd, buffer_size > 0, and no metadata, namespace management or subsystem` | `meta` or `pi` with `power_loss`. |
+| `power_loss requires bbssd, buffer_size > 0, and no namespace management or subsystem` | Use BBSSD with a positive buffer size and static namespaces outside a subsystem. |
 
 At run time, a Format NVM that asks for a PI type when `pi` is off, a PI
 type with less than 8 bytes of metadata, or a layout `mc` does not allow

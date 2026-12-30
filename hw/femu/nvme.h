@@ -933,8 +933,8 @@ static inline void nvme_track_dirty(FemuCtrl *n, NvmeNamespace *ns,
 }
 
 /* Deallocation-state tracking (TRIM / Write Zeroes / DULBE) from nvme-util.c */
-void nvme_store_with_metadata(NvmeNamespace *ns, uint64_t slba, uint32_t nlb,
-                              const uint8_t *data, const uint8_t *meta);
+void nvme_store_with_metadata(NvmeRequest *req, NvmeNamespace *ns,
+                              uint64_t slba, uint32_t nlb, uint8_t **payload);
 void nvme_mark_written(NvmeNamespace *ns, uint64_t slba, uint32_t nlb);
 #define FEMU_ZERO_WRITTEN   (1u << 0)
 #define FEMU_ZERO_CLEAR_LSI (1u << 1)

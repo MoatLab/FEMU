@@ -125,6 +125,15 @@ static uint16_t nvme_rw_extended(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
         if (status) {
             return status;
         }
+        if (n->power_loss) {
+            req->write_data = g_malloc(len);
+            for (i = 0; i < nlb; i++) {
+                memcpy(req->write_data + i * ds, buf + i * unit, ds);
+                memcpy(req->write_data + nlb * ds + i * ms,
+                       buf + i * unit + ds, ms);
+            }
+            goto done;
+        }
         qemu_mutex_lock(&ns->mdata_lock);
         backend_lock_range(n->mbe, data_offset, nlb * ds);
         for (i = 0; i < nlb; i++) {
@@ -149,6 +158,7 @@ static uint16_t nvme_rw_extended(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
         }
     }
 
+done:
     req->slba = slba;
     req->nlb = nlb;
     req->status = NVME_SUCCESS;
@@ -176,7 +186,6 @@ static uint16_t nvme_rw_transfer(FemuCtrl *n, NvmeNamespace *ns,
     /* interleaved metadata counts towards the transfer, and so MDTS */
     bool extended = meta_size && NVME_ID_NS_FLBAS_EXTENDED(ns->id_ns.flbas);
     uint64_t mptr = le64_to_cpu(rw->mptr);
-    g_autofree uint8_t *mbuf = NULL;
     uint64_t elba = slba + nlb;
     uint16_t err;
     int ret;
@@ -205,7 +214,7 @@ static uint16_t nvme_rw_transfer(FemuCtrl *n, NvmeNamespace *ns,
         return err;
     }
 
-    if (n->power_loss && req->is_write) {
+    if (n->power_loss && !ms && req->is_write) {
         uint8_t *data = g_malloc(data_size);
 
         err = dma_write_cmd_exact(n, cmd, data, data_size);
@@ -219,7 +228,7 @@ static uint16_t nvme_rw_transfer(FemuCtrl *n, NvmeNamespace *ns,
         return NVME_SUCCESS;
     }
 
-    if (n->power_loss) {
+    if (n->power_loss && !ms) {
         req->slba = slba;
         req->nlb = nlb;
         backend_lock_range_ro(n->mbe, data_offset, data_size);
@@ -256,17 +265,16 @@ static uint16_t nvme_rw_transfer(FemuCtrl *n, NvmeNamespace *ns,
              * Take all of both before storing either: a transfer that fails
              * part way must leave the blocks as they were, data and metadata.
              */
-            g_autofree uint8_t *dbuf = g_malloc(data_size);
+            g_autofree uint8_t *dbuf = g_malloc(data_size + meta_size);
 
-            mbuf = g_malloc(meta_size);
-            if (femu_dma_read(n, mptr, mbuf, meta_size)) {
+            if (femu_dma_read(n, mptr, dbuf + data_size, meta_size)) {
                 return NVME_DATA_TRAS_ERROR | NVME_DNR;
             }
             err = dma_write_cmd_exact(n, cmd, dbuf, data_size);
             if (err) {
                 return err;
             }
-            nvme_store_with_metadata(ns, slba, nlb, dbuf, mbuf);
+            nvme_store_with_metadata(req, ns, slba, nlb, &dbuf);
             req->slba = slba;
             req->nlb = nlb;
             req->status = NVME_SUCCESS;
@@ -689,10 +697,6 @@ static uint16_t nvme_copy(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
     }
     base = (uint8_t *)n->mbe->logical_space + ns->backend_offset;
     ms = nvme_ns_ms(ns);
-    /* durable_at_done keeps the before-images of data bytes only */
-    if (n->durable_at_done && (ms || femu_pi_type(ns))) {
-        return NVME_INVALID_FIELD | NVME_DNR;
-    }
     /* x-opal: formats 0h only (OCFS), one namespace */
     if (n->opal_tper && fmt) {
         return NVME_INVALID_FIELD | NVME_DNR;
@@ -890,7 +894,14 @@ write:
      * payload, so it takes each destination page's before-image first.
      * awupf_lbas: a short Copy is then one transaction there.
      */
-    if (n->durable_at_done || n->awupf_lbas || n->sdc) {
+    if (n->power_loss && mstage) {
+        size_t len = total << lbads;
+
+        data = g_realloc(data, len + total * ms);
+        memcpy(data + len, mstage, total * ms);
+    }
+    if (n->durable_at_done || n->awupf_lbas || n->sdc ||
+        (n->power_loss && mstage)) {
         req->write_data = g_steal_pointer(&data);
         goto staged;
     }
@@ -1055,7 +1066,7 @@ static uint16_t nvme_compare(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
         }
         return NVME_INTERNAL_DEV_ERROR | NVME_DNR;
     }
-    if (n->power_loss) {
+    if (n->power_loss && !ns->mdata) {
         g_autofree uint8_t *host = g_malloc(data_size);
         uint16_t status;
 
@@ -1170,15 +1181,8 @@ static uint16_t nvme_write_zeros(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
         return NVME_LBA_RANGE | NVME_DNR;
     }
 
-    /*
-     * durable_at_done keeps the before-images of data bytes only, so a
-     * namespace with metadata cannot take a programming Write Zeroes.
-     */
-    if (!deac && n->durable_at_done && (femu_pi_type(ns) || nvme_ns_ms(ns))) {
-        return NVME_INVALID_FIELD | NVME_DNR;
-    }
     if (femu_pi_type(ns)) {
-        return femu_pi_zeroes(n, ns, cmd);
+        return femu_pi_zeroes(n, ns, cmd, req);
     }
 
     status = bbssd_drain_namespace(ns, req->stime, &req->reqlat);
@@ -1206,13 +1210,15 @@ static uint16_t nvme_write_zeros(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
         /* a write of zeros: the namespace no longer reads as erased */
         nvme_note_ns_write(ns);
         bbssd_durable_patch(ns, slba, nlb, FEMU_DURABLE_ZEROES_DEAC);
-    } else if (n->durable_at_done || n->awupf_lbas || n->sdc) {
+    } else if (n->durable_at_done || n->awupf_lbas || n->sdc ||
+               (n->power_loss && ns->mdata)) {
         /*
          * The zeros go to the FTL as a write's payload: it takes each
          * page's before-image there, before the bytes change, and
          * awupf_lbas makes a short one one transaction.
          */
-        req->write_data = g_malloc0((size_t)nlb << ns->lbaf.lbads);
+        req->write_data = g_malloc0(((size_t)nlb << ns->lbaf.lbads) +
+                                    (size_t)nlb * nvme_ns_ms(ns));
         req->slba = slba;
     } else {
         /* kpio: the key id the admission took (femu_kpio_io) */

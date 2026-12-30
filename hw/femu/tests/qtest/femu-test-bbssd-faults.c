@@ -1760,6 +1760,58 @@ static uint16_t femu_durable_cmd(FemuCtrlState *c, uint8_t opc, uint64_t buf,
     return femu_io(c, &cmd);
 }
 
+/* A deallocation inside a pending page must patch its metadata too. */
+void femu_test_durable_metadata(void *obj, void *arg, QGuestAllocator *alloc)
+{
+    QFemu *femu = obj;
+    QTestState *qts = femu->dev.bus->qts;
+    FemuCtrlState c = { 0 };
+    uint64_t buf = guest_alloc(alloc, 4096);
+    uint64_t meta = guest_alloc(alloc, 4096);
+    NvmeCmd flush = { .opcode = NVME_CMD_FLUSH, .nsid = cpu_to_le32(1) };
+    uint64_t lpns, gens, ended;
+    int64_t deadline;
+
+    femu_enable(&c, &femu->dev, alloc);
+    femu_create_io_queues(&c);
+    g_assert_cmphex(femu_format_dw10(&c, FEMU_MD_NLBAF | (1 << 5)), ==,
+                    NVME_SUCCESS);
+    for (int pass = 0; pass < 2; pass++) {
+        qtest_memset(qts, buf, 0xa0 + pass, 4096);
+        qtest_memset(qts, meta, 0xb0 + pass, 128);
+        g_assert_cmphex(femu_pi_io(&c, NVME_CMD_WRITE, 1, 0, 8, buf, meta,
+                                   8, 0, 0x300 + pass, 0xffff), ==,
+                        NVME_SUCCESS);
+        if (!pass) {
+            femu_power_flush(&c, 1);
+        }
+    }
+    femu_submit(&c, &c.io, &flush);
+    deadline = g_get_monotonic_time() + G_USEC_PER_SEC;
+    do {
+        g_usleep(1000);
+        femu_durable_counts(qts, &lpns, &gens, &ended);
+    } while (gens == ended && g_get_monotonic_time() < deadline);
+    g_assert_cmpuint(gens - ended, ==, 1);
+    g_assert_cmphex(femu_durable_cmd(&c, NVME_CMD_DSM, buf, 1, 1, 0), ==,
+                    NVME_SUCCESS);
+    g_assert_cmphex(femu_durable_cmd(&c, NVME_CMD_WRITE_ZEROES, buf, 2, 1,
+                                     1u << 25), ==, NVME_SUCCESS);
+    femu_power_cut(&c);
+    for (int i = 0; i < 8; i++) {
+        bool trimmed = i == 1 || i == 2;
+
+        g_assert_cmphex(femu_pi_io(&c, NVME_CMD_READ, 1, i, 1, buf, meta,
+                                   7, i, 0x300, 0xffff), ==, NVME_SUCCESS);
+        femu_g1_all(qts, buf, 512, trimmed ? 0 : 0xa0);
+        femu_g1_all(qts, meta, 8, trimmed ? 0 : 0xb0);
+    }
+    guest_free(alloc, meta);
+    guest_free(alloc, buf);
+    femu_queue_free(&c, &c.io);
+    femu_disable(&c);
+}
+
 /*
  * durable_at_done, 2 s programs: a change of LBAs with no program is
  * durable at once. A (pages 0 and 1) is durable; B over both pages is

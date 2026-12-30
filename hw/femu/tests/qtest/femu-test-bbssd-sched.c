@@ -2395,6 +2395,56 @@ void femu_test_fsched_cut_keep(void *obj, void *data, QGuestAllocator *alloc)
     femu_lie_end(qs, dir, d, ARRAY_SIZE(d));
 }
 
+/* A torn page keeps the same sectors in both payload and metadata. */
+static void cut_metadata(void)
+{
+    g_autofree char *dir = g_dir_make_tmp("femu-cut-md-XXXXXX", NULL);
+    FemuLieDev d = {
+        "gm", 5, FEMU_LIE_PL ",meta=16,mc=3,pi=on",
+        FEMU_CUT_LINE " keep=500000 grain=lba seed=4\n"
+    };
+    QOSState *qs = femu_lie_boot(dir, &d, 1);
+    QTestState *qts = qs->qts;
+    uint64_t buf = guest_alloc(&qs->alloc, 4096);
+    uint64_t meta = guest_alloc(&qs->alloc, 4096);
+    NvmeRwCmd trigger = {
+        .opcode = NVME_CMD_WRITE,
+        .nsid = cpu_to_le32(1),
+        .slba = cpu_to_le64(1000),
+        .dptr.prp1 = cpu_to_le64(buf),
+        .mptr = cpu_to_le64(meta),
+        .control = cpu_to_le16(8 << 10),
+        .reftag = cpu_to_le32(1000),
+    };
+
+    g_assert_cmphex(femu_format_dw10(&d.c, FEMU_MD_NLBAF | (1 << 5)), ==,
+                    NVME_SUCCESS);
+    for (int pass = 0; pass < 2; pass++) {
+        qtest_memset(qts, buf, 0x30 + pass, 4096);
+        qtest_memset(qts, meta, 0x60 + pass, 128);
+        g_assert_cmphex(femu_pi_io(&d.c, NVME_CMD_WRITE, 1, 0, 8, buf, meta,
+                                   8, 0, 0x80 + pass, 0xffff), ==,
+                        NVME_SUCCESS);
+        if (!pass) {
+            femu_power_flush(&d.c, 1);
+        }
+    }
+    femu_submit(&d.c, &d.c.io, (NvmeCmd *)&trigger);
+    femu_cut_back(&d);
+    for (int i = 0; i < 8; i++) {
+        int keep = (0x72 >> i) & 1;
+
+        g_assert_cmphex(femu_pi_io(&d.c, NVME_CMD_READ, 1, i, 1, buf, meta,
+                                   7, i, 0x80 + keep, 0xffff), ==,
+                        NVME_SUCCESS);
+        femu_g1_all(qts, buf, 512, 0x30 + keep);
+        femu_g1_all(qts, meta, 8, 0x60 + keep);
+    }
+    guest_free(&qs->alloc, meta);
+    guest_free(&qs->alloc, buf);
+    femu_lie_end(qs, dir, &d, 1);
+}
+
 /*
  * grain= on one buffered page, seed 4, keep=500000. With grain=lba the
  * draws go block by block: blocks 1, 4, 5 and 6 keep 0xb0, the others
@@ -2444,6 +2494,7 @@ void femu_test_fsched_cut_grain(void *obj, void *data, QGuestAllocator *alloc)
         g_free(s.ev);
     }
     femu_lie_end(qs, dir, d, ARRAY_SIZE(d));
+    cut_metadata();
 }
 
 /*

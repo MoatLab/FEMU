@@ -438,7 +438,7 @@ uint16_t femu_pi_rw(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
     uint16_t ms = nvme_ns_ms(ns);
     size_t len = (size_t)nlb << NVME_ID_NS_LBADS(ns);
     g_autofree uint8_t *data = NULL;
-    g_autofree uint8_t *meta = NULL;
+    uint8_t *meta;
     uint16_t status;
 
     if (!req->is_write || !(control & NVME_RW_PRINFO_PRACT)) {
@@ -450,8 +450,9 @@ uint16_t femu_pi_rw(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
     if (len > UINT32_MAX) {
         return NVME_INVALID_FIELD | NVME_DNR;
     }
-    data = g_malloc(len);
-    meta = g_malloc0((size_t)nlb * ms);
+    data = g_malloc(len + (size_t)nlb * ms);
+    meta = data + len;
+    memset(meta, 0, (size_t)nlb * ms);
     if (req->is_write) {
         status = femu_pi_transfer(n, ns, cmd, data, meta, false);
         if (status) {
@@ -466,7 +467,7 @@ uint16_t femu_pi_rw(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
                 return status;
             }
         }
-        nvme_store_with_metadata(ns, slba, nlb, data, meta);
+        nvme_store_with_metadata(req, ns, slba, nlb, &data);
     } else {
         femu_pi_snapshot(ns, slba, nlb, data, meta);
         status = femu_pi_check(ns, data, meta, nlb, control, slba,
@@ -550,7 +551,8 @@ uint16_t femu_pi_compare(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd)
     return NVME_SUCCESS;
 }
 
-uint16_t femu_pi_zeroes(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd)
+uint16_t femu_pi_zeroes(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
+                        NvmeRequest *req)
 {
     NvmeRwCmd *rw = (NvmeRwCmd *)cmd;
     uint64_t slba = le64_to_cpu(rw->slba);
@@ -567,11 +569,30 @@ uint16_t femu_pi_zeroes(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd)
                     NVME_RW_PRINFO_PRCHK_REF))) {
         return NVME_INVALID_PROT_INFO | NVME_DNR;
     }
+    if (n->power_loss) {
+        uint16_t status = bbssd_drain_namespace(ns, req->stime, &req->reqlat);
+
+        if (status) {
+            return status;
+        }
+        if (!(control & NVME_WZ_DEAC)) {
+            size_t len = (size_t)nlb * ds;
+
+            req->write_data = g_malloc0(len + (size_t)nlb * ms);
+            if (control & NVME_RW_PRINFO_PRACT) {
+                femu_pi_generate(ns, req->write_data, req->write_data + len,
+                                 nlb, femu_pi_ref(ns, rw),
+                                 le16_to_cpu(rw->apptag));
+            }
+            return NVME_SUCCESS;
+        }
+    }
     if (control & NVME_WZ_DEAC) {
         nvme_deallocate_range(n, ns, slba, nlb);
         nvme_note_ns_write(ns);
         /* they read zeros now, as without PI (OCP NVMe-IO-6) */
         femu_lsi_clear(ns, slba, nlb);
+        bbssd_durable_patch(ns, slba, nlb, FEMU_DURABLE_ZEROES_DEAC);
         return NVME_SUCCESS;
     }
     qemu_mutex_lock(&ns->mdata_lock);

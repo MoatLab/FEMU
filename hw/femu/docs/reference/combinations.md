@@ -110,7 +110,7 @@ own description allows. A message keeps its format directives (`%s`,
 - FEMU bbssd: buffer_size must not be negative
 - FEMU bbssd: iu_pages is 0 to 64, and above 1 not with buffer_size (unless mapping=coarse-iu), streams, mp_program, end-of-life read-only or FDP
 - buffer_reuse and shared_data_cache require standalone BBSSD with buffer_size
-- power_loss requires bbssd, buffer_size > 0, and no metadata, namespace management or subsystem
+- power_loss requires bbssd, buffer_size > 0, and no namespace management or subsystem
 - shared_data_cache needs cache_evict=lru or arc and read_cache_mb covering buffer_size
 
 ## `buffer_thres_pcent`
@@ -1817,7 +1817,7 @@ own description allows. A message keeps its format directives (`%s`,
 - inline_compress and inline_dedup are not supported with power_loss, persist_ftl, migratable or ftl_shards > 1
 - parallel_read_kib needs at least two private channel groups, one per namespace, without plm, power_loss, events_file, streams, fused_cw, power_states or idle GC
 - plp needs power_loss=on
-- power_loss requires bbssd, buffer_size > 0, and no metadata, namespace management or subsystem
+- power_loss requires bbssd, buffer_size > 0, and no namespace management or subsystem
 - power_loss requires page-aligned namespaces and whole LBAs per NAND page
 - sanitize_ms and sanitize_ops do not work with power_loss yet
 - sdc needs power_loss=on

@@ -222,11 +222,12 @@ void nvme_mark_written(NvmeNamespace *ns, uint64_t slba, uint32_t nlb)
 }
 
 /*
- * Both buffers have already been fetched and checked. Publish data,
+ * The caller supplies all data followed by all checked metadata. Transfer
+ * ownership to the FTL for buffered rollback. Otherwise publish data,
  * metadata and allocation state before a competing write can enter.
  */
-void nvme_store_with_metadata(NvmeNamespace *ns, uint64_t slba, uint32_t nlb,
-                              const uint8_t *data, const uint8_t *meta)
+void nvme_store_with_metadata(NvmeRequest *req, NvmeNamespace *ns,
+                              uint64_t slba, uint32_t nlb, uint8_t **payload)
 {
     SsdDramBackend *b = ns->ctrl->mbe;
     uint8_t shift = NVME_ID_NS_LBADS(ns);
@@ -234,10 +235,14 @@ void nvme_store_with_metadata(NvmeNamespace *ns, uint64_t slba, uint32_t nlb,
     uint64_t off = ns->backend_offset + (slba << shift);
     uint64_t len = (uint64_t)nlb << shift;
 
+    if (ns->ctrl->power_loss) {
+        req->write_data = g_steal_pointer(payload);
+        return;
+    }
     qemu_mutex_lock(&ns->mdata_lock);
     backend_lock_range(b, off, len);
-    memcpy((uint8_t *)b->logical_space + off, data, len);
-    memcpy(ns->mdata + slba * ms, meta, (size_t)nlb * ms);
+    memcpy((uint8_t *)b->logical_space + off, *payload, len);
+    memcpy(ns->mdata + slba * ms, *payload + len, (size_t)nlb * ms);
     nvme_mark_written(ns, slba, nlb);
     backend_unlock_range(b, off, len);
     qemu_mutex_unlock(&ns->mdata_lock);

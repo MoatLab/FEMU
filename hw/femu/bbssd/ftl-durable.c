@@ -341,6 +341,11 @@ static void ssd_gen_patch_one(struct ssd *ssd, NvmeNamespace *ns, ssd_gen *g,
     for (uint64_t lba = lo; lba < hi; lba++) {
         uint64_t i = lba - first;
 
+        if (how != FEMU_DURABLE_UNCOR && ns->mdata) {
+            uint16_t ms = nvme_ns_ms(ns);
+
+            memset(g->undo + page_size + i * ms, 0, ms);
+        }
         switch (how) {
         case FEMU_DURABLE_DEALLOC:
             memset(g->undo + (i << shift), 0, 1u << shift);
@@ -421,9 +426,10 @@ int64_t ssd_durable_deadline(struct ssd *ssd)
     return end;
 }
 
-/* put the bytes and LBA states of @undo/@state back into page @lpn */
+/* Restore one generation except for LBAs selected by an optional keep mask. */
 void ssd_page_restore(struct ssd *ssd, NvmeNamespace *ns, uint64_t lpn,
-                      const uint8_t *undo, const uint8_t *state)
+                      const uint8_t *undo, const uint8_t *state,
+                      const uint8_t *keep)
 {
     uint32_t page_size = ssd_page_size(ssd);
     uint8_t shift = ns->lbaf.lbads;
@@ -433,11 +439,33 @@ void ssd_page_restore(struct ssd *ssd, NvmeNamespace *ns, uint64_t lpn,
                     ns->backend_offset;
     uint64_t added = 0;
     uint64_t gone = 0;
+    uint16_t ms = nvme_ns_ms(ns);
+    uint32_t count = page_size >> shift;
 
+    if (ms) {
+        qemu_mutex_lock(&ns->mdata_lock);
+    }
     backend_lock_range(ssd_ctrl(ssd)->mbe, ns->backend_offset + offset,
                        page_size);
-    memcpy(base + offset, undo, page_size);
-    for (uint32_t i = 0; i < page_size >> shift; i++) {
+    if (!keep) {
+        memcpy(base + offset, undo, page_size);
+        if (ms) {
+            memcpy(ns->mdata + slba * ms, undo + page_size, (size_t)count * ms);
+        }
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        if (keep) {
+            size_t pos = (size_t)i << shift;
+
+            if (keep[i]) {
+                continue;
+            }
+            memcpy(base + offset + pos, undo + pos, 1u << shift);
+            if (ms) {
+                memcpy(ns->mdata + (slba + i) * ms,
+                       undo + page_size + (size_t)i * ms, ms);
+            }
+        }
         if (state[i] & 1) {
             set_bit(slba + i, ns->util);
         } else {
@@ -453,6 +481,9 @@ void ssd_page_restore(struct ssd *ssd, NvmeNamespace *ns, uint64_t lpn,
     femu_lsi_changed(ns, added, gone);
     backend_unlock_range(ssd_ctrl(ssd)->mbe, ns->backend_offset + offset,
                          page_size);
+    if (ms) {
+        qemu_mutex_unlock(&ns->mdata_lock);
+    }
     rcache_invalidate(ssd, lpn);
 }
 
@@ -476,7 +507,7 @@ bool ssd_durable_cut(struct ssd *ssd, int64_t c)
             g_hash_table_add(stop, &g->lpn);
             continue;
         }
-        ssd_page_restore(ssd, g->ns, g->lpn, g->undo, g->lba_state);
+        ssd_page_restore(ssd, g->ns, g->lpn, g->undo, g->lba_state, NULL);
         lost = true;
     }
     g_hash_table_destroy(stop);

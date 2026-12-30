@@ -3986,3 +3986,109 @@ void femu_test_streams_churn(void *obj, void *data,
     femu_queue_free(&c, &c.io);
     femu_disable(&c);
 }
+
+/* Two LBAs straddle a NAND page boundary. Check every byte of both pairs. */
+static void power_check_pair(FemuCtrlState *c, uint64_t dbuf, uint64_t mbuf,
+                             unsigned type, bool extended)
+{
+    QTestState *qts = c->pdev->bus->qts;
+    uint8_t data[1024], meta[32];
+
+    for (unsigned i = 0; i < sizeof(data); i++) {
+        data[i] = i;
+    }
+    memset(meta, 0xa5, sizeof(meta));
+    if (type) {
+        /* Known T10 guard for these data and eight application bytes. */
+        femu_pi_tuple(meta + 8, 0xe876, 0x1234, 7);
+        femu_pi_tuple(meta + 24, 0xe876, 0x1234, type == 3 ? 7 : 8);
+    }
+    qtest_memset(qts, dbuf, 0x33, 4096);
+    qtest_memset(qts, mbuf, 0x33, 4096);
+    g_assert_cmphex(femu_pi_io(c, NVME_CMD_READ, 1, 7, 2, dbuf, mbuf,
+                               type ? 7 : 0, 7, 0x1234, 0xffff), ==,
+                    NVME_SUCCESS);
+    femu_pi_result(qts, dbuf, mbuf, data, meta, 16, extended);
+}
+
+void femu_test_power_metadata(void *obj, void *arg, QGuestAllocator *alloc)
+{
+    QFemu *femu = obj;
+    QTestState *qts = femu->dev.bus->qts;
+    FemuCtrlState c = { 0 };
+    uint64_t dbuf = guest_alloc(alloc, 4096);
+    uint64_t mbuf = guest_alloc(alloc, 4096);
+    uint8_t data[1024], meta[32];
+
+    femu_enable(&c, &femu->dev, alloc);
+    femu_create_io_queues(&c);
+    for (unsigned fmt = 0; fmt < 8; fmt++) {
+        unsigned type = fmt >> 1;
+        bool extended = fmt & 1;
+
+        g_test_message("PI type %u, extended %u", type, extended);
+        g_assert_cmphex(femu_format_dw10(&c, FEMU_MD_NLBAF |
+                                        (type << 5) | (extended << 4)), ==,
+                        NVME_SUCCESS);
+        for (unsigned i = 0; i < sizeof(data); i++) {
+            data[i] = i;
+        }
+        memset(meta, 0xa5, sizeof(meta));
+        femu_pi_host(qts, dbuf, mbuf, data, meta, 16, extended);
+        g_assert_cmphex(femu_pi_io(&c, NVME_CMD_WRITE, 1, 7, 2, dbuf, mbuf,
+                                   type ? 8 : 0, 7, 0x1234, 0xffff), ==,
+                        NVME_SUCCESS);
+        femu_power_flush(&c, 1);
+        power_check_pair(&c, dbuf, mbuf, type, extended);
+        /* First change only metadata. The next write changes all bytes. */
+        for (int pass = 0; pass < 2; pass++) {
+            if (pass) {
+                memset(data, 0x87, sizeof(data));
+            }
+            memset(meta, 0x4b, sizeof(meta));
+            femu_pi_host(qts, dbuf, mbuf, data, meta, 16, extended);
+            g_assert_cmphex(femu_pi_io(&c, NVME_CMD_WRITE, 1, 7, 2, dbuf,
+                                       mbuf, type ? 8 : 0, 7, 0x5678, 0xffff),
+                            ==, NVME_SUCCESS);
+            qtest_memset(qts, dbuf, 0, 4096);
+            qtest_memset(qts, mbuf, 0, 4096);
+            g_assert_cmphex(femu_pi_io(&c, NVME_CMD_READ, 1, 7, 2, dbuf,
+                                       mbuf, type ? 7 : 0, 7, 0x5678, 0xffff),
+                            ==, NVME_SUCCESS);
+            g_assert_cmphex(qtest_readb(qts, extended ? dbuf + 512 : mbuf),
+                            ==, 0x4b);
+            g_assert_cmphex(qtest_readb(qts, dbuf), ==, data[0]);
+        }
+        femu_power_cut(&c);
+        power_check_pair(&c, dbuf, mbuf, type, extended);
+        /* Copy regenerates the reference tags for its destination. */
+        femu_pi_range(qts, mbuf, 0, 7, 7);
+        g_assert_cmphex(femu_pi_copy(&c, mbuf, 16, 0, 1, type ? 15 : 0,
+                                     type ? 15 : 0, 16, 0x3456), ==,
+                        NVME_SUCCESS);
+        g_assert_cmphex(femu_pi_io(&c, NVME_CMD_READ, 1, 16, 2, dbuf, mbuf,
+                                   type ? 7 : 0, 16, 0x3456, 0xffff), ==,
+                        NVME_SUCCESS);
+        g_assert_cmphex(qtest_readb(qts, dbuf + 1), ==, 1);
+        g_assert_cmphex(qtest_readb(qts, extended ? dbuf + 512 : mbuf), ==,
+                        0xa5);
+        femu_power_cut(&c);
+        g_assert_cmphex(femu_pi_io(&c, NVME_CMD_READ, 1, 16, 2, dbuf, mbuf,
+                                   0, 16, 0, 0), ==, NVME_SUCCESS);
+        femu_g1_all(qts, dbuf, 512, 0);
+        femu_g1_all(qts, extended ? dbuf + 512 : mbuf, 8, 0);
+        g_assert_cmphex(femu_pi_io(&c, NVME_CMD_WRITE_ZEROES, 1, 7, 2,
+                                   0, 0, type ? 8 : 0, 7, 0x6789, 0xffff),
+                        ==, NVME_SUCCESS);
+        g_assert_cmphex(femu_pi_io(&c, NVME_CMD_READ, 1, 7, 2, dbuf, mbuf,
+                                   type ? 7 : 0, 7, 0x6789, 0xffff), ==,
+                        NVME_SUCCESS);
+        femu_g1_all(qts, dbuf, 512, 0);
+        femu_power_cut(&c);
+        power_check_pair(&c, dbuf, mbuf, type, extended);
+    }
+    guest_free(alloc, dbuf);
+    guest_free(alloc, mbuf);
+    femu_queue_free(&c, &c.io);
+    femu_disable(&c);
+}

@@ -111,7 +111,7 @@ void ssd_buffer_index_init(struct ssd *ssd)
  * access also runs on the FTL thread. Each dirty entry saves the previous
  * durable bytes and per-LBA validity before the backend changes. Removing an
  * entry after programming commits those bytes; a power cut restores them.
- * This undo log consumes at most buffer_size pages plus their LBA state,
+ * It consumes at most buffer_size pages plus metadata and LBA state,
  * instead of duplicating the entire backend. FUA programs a full NAND page,
  * so dirty neighboring LBAs in that page become durable too.
  *
@@ -421,8 +421,8 @@ void ssd_free_write_buffer(struct ssd *ssd)
 }
 
 /* the bytes and LBA states of page @lpn of @ns, as they are now */
-static void ssd_page_snapshot(struct ssd *ssd, NvmeNamespace *ns,
-                              uint64_t lpn, uint8_t **undo, uint8_t **state)
+static void ssd_snapshot_locked(struct ssd *ssd, NvmeNamespace *ns,
+                                uint64_t lpn, uint8_t **undo, uint8_t **state)
 {
     uint32_t page_size = ssd_page_size(ssd);
     uint8_t shift = ns->lbaf.lbads;
@@ -431,13 +431,31 @@ static void ssd_page_snapshot(struct ssd *ssd, NvmeNamespace *ns,
     uint32_t count = page_size >> shift;
     uint8_t *base = (uint8_t *)ssd_ctrl(ssd)->mbe->logical_space +
                     ns->backend_offset;
+    uint16_t ms = nvme_ns_ms(ns);
+    size_t mlen = (size_t)count * ms;
 
-    *undo = g_memdup2(base + offset, page_size);
+    *undo = g_malloc(page_size + mlen);
+    memcpy(*undo, base + offset, page_size);
+    if (ms) {
+        memcpy(*undo + page_size, ns->mdata + slba * ms, mlen);
+    }
     *state = g_malloc(count);
     for (uint32_t i = 0; i < count; i++) {
         (*state)[i] = test_bit(slba + i, ns->util) |
                       (test_bit(slba + i, ns->uncorrectable) << 1) |
                       ((ns->sdc && test_bit(slba + i, ns->sdc)) << 2);
+    }
+}
+
+static void ssd_page_snapshot(struct ssd *ssd, NvmeNamespace *ns,
+                              uint64_t lpn, uint8_t **undo, uint8_t **state)
+{
+    if (ns->mdata) {
+        qemu_mutex_lock(&ns->mdata_lock);
+    }
+    ssd_snapshot_locked(ssd, ns, lpn, undo, state);
+    if (ns->mdata) {
+        qemu_mutex_unlock(&ns->mdata_lock);
     }
 }
 
@@ -465,6 +483,24 @@ static void ssd_durable_direct(struct ssd *ssd, NvmeNamespace *ns,
     *snap_state = NULL;
 }
 
+/* Both staged requests and undo images store data first, then metadata. */
+static void buffer_copy_payload(NvmeNamespace *ns, NvmeRequest *req,
+                                uint8_t *base, uint64_t dst, uint64_t first,
+                                uint64_t bytes)
+{
+    uint8_t shift = ns->lbaf.lbads;
+    uint64_t rel = first - (req->slba << shift);
+    uint16_t ms = nvme_ns_ms(ns);
+
+    memcpy(base + dst, req->write_data + rel, bytes);
+    if (ms) {
+        uint8_t *meta = req->write_data + ((size_t)req->nlb << shift);
+
+        memcpy(ns->mdata + (dst >> shift) * ms, meta + (rel >> shift) * ms,
+               (bytes >> shift) * ms);
+    }
+}
+
 /*
  * sdc misdirect: the bytes of [@first, @end) of this write land at the same
  * offsets of the first page after the command, in this namespace; those
@@ -489,8 +525,7 @@ static void buffer_misdirect(NvmeNamespace *ns, NvmeRequest *req,
     off = y * page_size + first % page_size;
     backend_lock_range(ns->ctrl->mbe, ns->backend_offset + y * page_size,
                        page_size);
-    memcpy(base + off, req->write_data + first - (req->slba << shift),
-           end - first);
+    buffer_copy_payload(ns, req, base, off, first, end - first);
     bitmap_set(ns->util, off >> shift, (end - first) >> shift);
     bitmap_set(ns->sdc, off >> shift, (end - first) >> shift);
     backend_unlock_range(ns->ctrl->mbe, ns->backend_offset + y * page_size,
@@ -518,27 +553,19 @@ static void buffer_write_data(struct ssd *ssd, NvmeRequest *req, uint64_t lpn,
     if (!req->write_data) {
         return;
     }
+    /* Use the same lock order as a metadata read, including PI checks. */
+    if (ns->mdata) {
+        qemu_mutex_lock(&ns->mdata_lock);
+    }
     /* a read on another poller sees the page before or after, never part */
     backend_lock_range(ssd_ctrl(ssd)->mbe, ns->backend_offset + page_start,
                        page_size);
-    if (entry) {
-        uint32_t count = page_size >> shift;
-        uint64_t slba = page_start >> shift;
-
-        if (!entry->undo) {
-            entry->undo = g_memdup2(base + page_start, page_size);
-            entry->lba_state = g_malloc(count);
-            for (uint32_t i = 0; i < count; i++) {
-                entry->lba_state[i] = test_bit(slba + i, ns->util) |
-                    (test_bit(slba + i, ns->uncorrectable) << 1) |
-                    ((ns->sdc && test_bit(slba + i, ns->sdc)) << 2);
-            }
-        }
+    if (entry && !entry->undo) {
+        ssd_snapshot_locked(ssd, ns, lpn, &entry->undo, &entry->lba_state);
     }
     fault = femu_sdc_fault(ns, req, first >> shift, end >> shift, &flip_lba);
     if (fault != FEMU_SDC_LOST && fault != FEMU_SDC_MISDIRECT) {
-        memcpy(base + first, req->write_data + first - (req->slba << shift),
-               end - first);
+        buffer_copy_payload(ns, req, base, first, first, end - first);
     }
     nvme_mark_written(ns, first >> shift, (end - first) >> shift);
     if (fault == FEMU_SDC_FLIP) {
@@ -553,6 +580,9 @@ static void buffer_write_data(struct ssd *ssd, NvmeRequest *req, uint64_t lpn,
     nvme_track_dirty(ns->ctrl, ns, first >> shift, (end - first) >> shift);
     if (fault == FEMU_SDC_MISDIRECT) {
         buffer_misdirect(ns, req, page_size, first, end);
+    }
+    if (ns->mdata) {
+        qemu_mutex_unlock(&ns->mdata_lock);
     }
 }
 
@@ -569,6 +599,7 @@ static void buffer_wbf_fail(struct ssd *ssd, struct buffer_entry *entry)
     NvmeNamespace *ns = ssd_lpn_ns(ssd, entry->lpn);
     uint8_t shift = ns->lbaf.lbads;
     uint32_t lbas = ssd_page_size(ssd) >> shift;
+    uint16_t ms = nvme_ns_ms(ns);
     uint64_t slba = buffer_page_slba(ssd, ns, entry->lpn);
     uint16_t fslot = entry->wbf;
     bool unc = femu_wbf_mode(ssd_ctrl(ssd), fslot) == FEMU_FS_WB_UNC;
@@ -584,10 +615,14 @@ static void buffer_wbf_fail(struct ssd *ssd, struct buffer_entry *entry)
     ssd_ctrl(ssd)->wbf_drained = true;
     if (entry->undo) {
         ssd_page_snapshot(ssd, ns, entry->lpn, &now, &state);
-        ssd_page_restore(ssd, ns, entry->lpn, entry->undo, entry->lba_state);
+        ssd_page_restore(ssd, ns, entry->lpn, entry->undo,
+                         entry->lba_state, NULL);
         for (uint32_t i = 0; i < lbas; i++) {
             if (!femu_wb_lba_lost(now, entry->undo, state, entry->lba_state,
-                                  i, 1u << shift)) {
+                                  i, 1u << shift) &&
+                (!ms || !memcmp(now + ssd_page_size(ssd) + (size_t)i * ms,
+                                entry->undo + ssd_page_size(ssd) +
+                                (size_t)i * ms, ms))) {
                 continue;
             }
             if (!lost++) {
@@ -724,47 +759,6 @@ typedef struct CutPage {
     bool marked;                /* wb-fail: its write-back fails */
 } CutPage;
 
-/* roll back the blocks of @entry that @keep does not keep */
-static void cut_restore_blocks(struct ssd *ssd, NvmeNamespace *ns,
-                               const struct buffer_entry *entry,
-                               const uint8_t *keep)
-{
-    uint32_t page_size = ssd_page_size(ssd);
-    uint8_t shift = ns->lbaf.lbads;
-    uint64_t offset = entry->lpn * page_size - ssd_ns_byte_base(ssd, ns);
-    uint64_t slba = offset >> shift;
-    uint8_t *base = (uint8_t *)ssd_ctrl(ssd)->mbe->logical_space +
-                    ns->backend_offset;
-    const uint8_t *state = entry->lba_state;
-    uint64_t added = 0;
-    uint64_t gone = 0;
-
-    backend_lock_range(ssd_ctrl(ssd)->mbe, ns->backend_offset + offset,
-                       page_size);
-    for (uint32_t i = 0; i < page_size >> shift; i++) {
-        if (keep[i]) {
-            continue;
-        }
-        memcpy(base + offset + ((uint64_t)i << shift),
-               entry->undo + ((uint64_t)i << shift), 1u << shift);
-        if (state[i] & 1) {
-            set_bit(slba + i, ns->util);
-        } else {
-            clear_bit(slba + i, ns->util);
-        }
-        femu_lsi_restore(ns, slba + i, state[i] & 2, &added, &gone);
-        if (ns->sdc && (state[i] & 4)) {
-            set_bit(slba + i, ns->sdc);
-        } else if (ns->sdc) {
-            clear_bit(slba + i, ns->sdc);
-        }
-    }
-    femu_lsi_changed(ns, added, gone);
-    backend_unlock_range(ssd_ctrl(ssd)->mbe, ns->backend_offset + offset,
-                         page_size);
-    rcache_invalidate(ssd, entry->lpn);
-}
-
 /*
  * events_file power-loss keep=: before the rollback, write back the
  * pages and blocks the draws keep. The draws run in buffer order. A page
@@ -813,7 +807,8 @@ static bool bbssd_cut_keep(struct ssd *ssd, struct FemuFsCut *cut)
             continue;
         }
         if (p->kept < lbas) {
-            cut_restore_blocks(ssd, p->ns, entry, p->keep);
+            ssd_page_restore(ssd, p->ns, entry->lpn, entry->undo,
+                             entry->lba_state, p->keep);
         }
         kept[nk++] = entry;
     }
@@ -859,11 +854,6 @@ bool bbssd_power_loss(NvmeNamespace *ns, struct FemuFsCut *cut)
     bool lost = false;
     struct ssd *ssd = ns->ssd;
     struct buffer_entry *entry;
-    uint32_t page_size = ssd_page_size(ssd);
-    uint8_t idx = NVME_ID_NS_FLBAS_INDEX(ns->id_ns.flbas);
-    uint8_t shift = ns->id_ns.lbaf[idx].lbads;
-    uint8_t *base = (uint8_t *)ssd_ctrl(ssd)->mbe->logical_space +
-                    ns->backend_offset;
 
     /* OCP SMART-21 resets on a power cycle */
     qatomic_set(&ssd->unaligned_writes, 0);
@@ -872,11 +862,6 @@ bool bbssd_power_loss(NvmeNamespace *ns, struct FemuFsCut *cut)
         lost |= bbssd_cut_keep(ssd, cut);
     }
     QTAILQ_FOREACH(entry, &ssd->write_buffer, b_entry) {
-        uint64_t offset = entry->lpn * page_size - ssd_ns_byte_base(ssd, ns);
-        uint64_t slba = offset >> shift;
-        uint64_t added = 0;
-        uint64_t gone = 0;
-
         if (!entry->undo) {
             continue;
         }
@@ -885,25 +870,8 @@ bool bbssd_power_loss(NvmeNamespace *ns, struct FemuFsCut *cut)
         if (entry->lie) {
             ssd_ctrl(ssd)->fault_lie_lost++;
         }
-        backend_mark_dirty(ssd_ctrl(ssd)->mbe, ns->backend_offset + offset,
-                           page_size);
-        memcpy(base + offset, entry->undo, page_size);
-        for (uint32_t i = 0; i < page_size >> shift; i++) {
-            if (entry->lba_state[i] & 1) {
-                set_bit(slba + i, ns->util);
-            } else {
-                clear_bit(slba + i, ns->util);
-            }
-            femu_lsi_restore(ns, slba + i, entry->lba_state[i] & 2, &added,
-                             &gone);
-            if (ns->sdc && (entry->lba_state[i] & 4)) {
-                set_bit(slba + i, ns->sdc);
-            } else if (ns->sdc) {
-                clear_bit(slba + i, ns->sdc);
-            }
-        }
-        femu_lsi_changed(ns, added, gone);
-        rcache_invalidate(ssd, entry->lpn);
+        ssd_page_restore(ssd, ns, entry->lpn, entry->undo,
+                         entry->lba_state, NULL);
     }
     /* durable_at_done: programs that had not ended give their pages back */
     if (ssd_durable_on(ssd) && ssd_ns(ssd) == ns &&
@@ -2545,7 +2513,8 @@ uint64_t ssd_write(struct ssd *ssd, NvmeRequest *req)
                 req->status = NVME_CAP_EXCEEDED | NVME_DNR;
                 ssd_host_pages_back(ssd, lpn, end_lpn - lpn + 1);
                 if (snap) {
-                    ssd_page_restore(ssd, req->ns, lpn, snap, snap_state);
+                    ssd_page_restore(ssd, req->ns, lpn, snap, snap_state,
+                                     NULL);
                     g_clear_pointer(&snap, g_free);
                     g_clear_pointer(&snap_state, g_free);
                 }
@@ -2606,7 +2575,7 @@ uint64_t ssd_write(struct ssd *ssd, NvmeRequest *req)
             if (lpn <= end_lpn) {
                 if (start_lpn + i <= lpn) {
                     ssd_page_restore(ssd, req->ns, start_lpn + i,
-                                     txn_undo[i], txn_state[i]);
+                                     txn_undo[i], txn_state[i], NULL);
                 }
             } else if (ssd->write_buffer_cnt) {
                 struct buffer_entry *held =
