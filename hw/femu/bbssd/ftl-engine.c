@@ -12,6 +12,7 @@
 #endif
 #include "ftl.h"
 #include "ftl-internal.h"
+#include "ftl-geometry.h"
 #include "../femu-plugin-loader.h"
 
 #define FTL_ENG_CKPT_MAGIC 0x46454d5542424350ULL /* "FEMUBBCP" */
@@ -1178,10 +1179,26 @@ FemuBlockEngine *ftl_engine_create(const FemuBlockConfig *cfg, char **err_out)
         }
         return NULL;
     }
-    if (c->nchs <= 0 || c->luns_per_ch <= 0 || c->pls_per_lun <= 0 ||
-        c->pgs_per_blk <= 0 || c->blks_per_pl <= 0 || c->devsz_mb == 0) {
+    FtlGeometry geometry = {
+        .secsz = c->secsz ? c->secsz : 512,
+        .secs_per_pg = c->secs_per_pg ? c->secs_per_pg : 8,
+        .pgs_per_blk = c->pgs_per_blk,
+        .blks_per_pl = c->blks_per_pl,
+        .pls_per_lun = c->pls_per_lun,
+        .luns_per_ch = c->luns_per_ch,
+        .nchs = c->nchs,
+    };
+    char error[256];
+
+    if (!ftl_geometry_check(&geometry, error, sizeof(error))) {
         if (err_out) {
-            *err_out = strdup("invalid geometry or zero devsz_mb");
+            *err_out = strdup(error);
+        }
+        return NULL;
+    }
+    if (!c->devsz_mb || c->devsz_mb > (FEMU_MAX_NAND_BYTES >> 20)) {
+        if (err_out) {
+            *err_out = strdup("devsz_mb outside supported NAND range");
         }
         return NULL;
     }
@@ -1208,8 +1225,8 @@ FemuBlockEngine *ftl_engine_create(const FemuBlockConfig *cfg, char **err_out)
     }
 
     spp = &ssd->sp;
-    spp->secsz = c->secsz > 0 ? c->secsz : 512;
-    spp->secs_per_pg = c->secs_per_pg > 0 ? c->secs_per_pg : 8;
+    spp->secsz = geometry.secsz;
+    spp->secs_per_pg = geometry.secs_per_pg;
     spp->pgs_per_blk = c->pgs_per_blk;
     spp->blks_per_pl = c->blks_per_pl;
     spp->pls_per_lun = c->pls_per_lun;
@@ -1262,29 +1279,7 @@ FemuBlockEngine *ftl_engine_create(const FemuBlockConfig *cfg, char **err_out)
         }
     }
 
-    spp->pg_bytes = (uint64_t)spp->secsz * spp->secs_per_pg;
-    spp->pg_shift = (spp->pg_bytes && !(spp->pg_bytes & (spp->pg_bytes - 1))) ?
-                    (uint8_t)__builtin_ctzll(spp->pg_bytes) : 0;
-    spp->secs_per_blk = spp->secs_per_pg * spp->pgs_per_blk;
-    spp->secs_per_pl = (int64_t)spp->secs_per_blk * spp->blks_per_pl;
-    spp->secs_per_lun = spp->secs_per_pl * spp->pls_per_lun;
-    spp->secs_per_ch = spp->secs_per_lun * spp->luns_per_ch;
-    spp->tt_secs = spp->secs_per_ch * spp->nchs;
-    spp->pgs_per_pl = (int64_t)spp->pgs_per_blk * spp->blks_per_pl;
-    spp->pgs_per_lun = spp->pgs_per_pl * spp->pls_per_lun;
-    spp->pgs_per_ch = spp->pgs_per_lun * spp->luns_per_ch;
-    spp->tt_pgs = spp->pgs_per_ch * spp->nchs;
-    spp->blks_per_lun = spp->blks_per_pl * spp->pls_per_lun;
-    spp->blks_per_ch = spp->blks_per_lun * spp->luns_per_ch;
-    spp->tt_blks = (int64_t)spp->blks_per_ch * spp->nchs;
-    spp->pls_per_ch = spp->pls_per_lun * spp->luns_per_ch;
-    spp->tt_pls = spp->pls_per_ch * spp->nchs;
-    spp->tt_luns = spp->luns_per_ch * spp->nchs;
-    spp->blks_per_line = spp->tt_luns * spp->pls_per_lun;
-    spp->pgs_per_line = spp->blks_per_line * spp->pgs_per_blk;
-    spp->line_data_pgs = spp->pgs_per_line;
-    spp->secs_per_line = spp->pgs_per_line * spp->secs_per_pg;
-    spp->tt_lines = spp->blks_per_pl;
+    ftl_geometry_derive(spp);
     spp->gc_thres_pcent = c->gc_thres_pcent / 100.0;
     spp->gc_thres_lines = (int)((1.0 - spp->gc_thres_pcent) * spp->tt_lines);
     spp->gc_idle_lines = spp->gc_thres_lines;
@@ -1292,7 +1287,7 @@ FemuBlockEngine *ftl_engine_create(const FemuBlockConfig *cfg, char **err_out)
     spp->gc_thres_lines_high =
         (int)((1.0 - spp->gc_thres_pcent_high) * spp->tt_lines);
 
-    page_bytes = (uint64_t)spp->secsz * spp->secs_per_pg;
+    page_bytes = spp->pg_bytes;
     if (ssd->ns_size_bytes > (uint64_t)spp->tt_pgs * page_bytes) {
         if (err_out) {
             *err_out = strdup("devsz_mb exceeds physical NAND capacity");

@@ -8,6 +8,40 @@
 #include <unistd.h>
 #include "hw/femu/inc/femu-model.h"
 
+static void reject_geometry(FemuBlockConfig *cfg, const char *reason)
+{
+    char *err = NULL;
+
+    g_assert_null(ftl_engine_create(cfg, &err));
+    g_assert_nonnull(err);
+    g_assert_nonnull(strstr(err, reason));
+    free(err);
+}
+
+static void test_geometry_bounds(void)
+{
+    FemuBlockConfig cfg;
+
+    femu_block_config_default(&cfg);
+    cfg.nchs = 4097;
+    reject_geometry(&cfg, "nchs");
+    cfg.nchs = 4096;
+    cfg.luns_per_ch = 128;
+    cfg.pgs_per_blk = 1024;
+    reject_geometry(&cfg, "a line has");
+    cfg.pgs_per_blk = 16;
+    cfg.blks_per_pl = 4096;
+    reject_geometry(&cfg, "blocks");
+    femu_block_config_default(&cfg);
+    cfg.secsz = INT32_MAX;
+    reject_geometry(&cfg, "a page has");
+    cfg.secsz = -1;
+    reject_geometry(&cfg, "secsz");
+    cfg.secsz = 512;
+    cfg.devsz_mb = (UINT64_C(1) << 44) + 1;
+    reject_geometry(&cfg, "devsz_mb");
+}
+
 static void test_bbssd_write_read_gc(void)
 {
     FemuBlockConfig cfg;
@@ -631,6 +665,7 @@ static void test_phase123_physics_parity(void)
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
+    g_test_add_func("/femu/ftl-engine/geometry-bounds", test_geometry_bounds);
     g_test_add_func("/femu/ftl-engine/bbssd-write-read-gc",
                     test_bbssd_write_read_gc);
     g_test_add_func("/femu/ftl-engine/payload-buffer-power-cut",

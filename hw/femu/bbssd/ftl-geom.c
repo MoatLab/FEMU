@@ -6,6 +6,7 @@
 #include "qemu/osdep.h"
 #include "ftl.h"
 #include "ftl-internal.h"
+#include "ftl-geometry.h"
 #include "ftl-qemu.h"
 
 /*
@@ -484,41 +485,20 @@ int bb_pd_wl_pages(FemuCtrl *n)
 int bb_check_geometry(FemuCtrl *n, Error **errp)
 {
     const BbCtrlParams *p = &n->bb_params;
-    const struct {
-        const char *name;
-        int value;
-        int max;              /* 0 = no PPA field bound, only positivity */
-    } axes[] = {
-        { "secsz",       p->secsz,       0 },
-        { "secs_per_pg", p->secs_per_pg, 1 << SEC_BITS },
-        { "pgs_per_blk", p->pgs_per_blk, 1 << PG_BITS  },
-        { "blks_per_pl", p->blks_per_pl, 1 << BLK_BITS },
-        { "pls_per_lun", p->pls_per_lun, 1 << PL_BITS  },
-        { "luns_per_ch", p->luns_per_ch, 1 << LUN_BITS },
-        { "nchs",        p->nchs,        1 << CH_BITS  },
+    FtlGeometry geometry = {
+        .secsz = p->secsz,
+        .secs_per_pg = p->secs_per_pg,
+        .pgs_per_blk = p->pgs_per_blk,
+        .blks_per_pl = p->blks_per_pl,
+        .pls_per_lun = p->pls_per_lun,
+        .luns_per_ch = p->luns_per_ch,
+        .nchs = p->nchs,
     };
-    uint64_t line_pgs;
-    uint64_t tt_blks;
-    uint64_t pg_bytes;
-    uint64_t tt_secs;
-    int i;
+    char error[256];
 
-    for (i = 0; i < (int)ARRAY_SIZE(axes); i++) {
-        if (axes[i].value <= 0) {
-            error_setg(errp, "FEMU bbssd: %s must be greater than 0, got %d",
-                       axes[i].name, axes[i].value);
-            return -1;
-        }
-        /*
-         * An index runs 0..value-1, so a count equal to the field's capacity
-         * still addresses within the field; only a larger count aliases.
-         */
-        if (axes[i].max && axes[i].value > axes[i].max) {
-            error_setg(errp, "FEMU bbssd: %s value %d exceeds the %d addressable "
-                       "by its PPA field", axes[i].name, axes[i].value,
-                       axes[i].max);
-            return -1;
-        }
+    if (!ftl_geometry_check(&geometry, error, sizeof(error))) {
+        error_setg(errp, "FEMU bbssd: %s", error);
+        return -1;
     }
 
     /*
@@ -849,45 +829,6 @@ int bb_check_geometry(FemuCtrl *n, Error **errp)
         return -1;
     }
 
-    /*
-     * Device-wide counts are 64-bit. Each line, FDP unit and block id stays
-     * 32-bit, so a line, the block count and the page bytes have a limit.
-     * Each product below fits in 64 bits after the per-axis limits above.
-     */
-    line_pgs = (uint64_t)p->nchs * p->luns_per_ch * p->pls_per_lun *
-               p->pgs_per_blk;
-    tt_blks = (uint64_t)p->nchs * p->luns_per_ch * p->pls_per_lun *
-              p->blks_per_pl;
-    pg_bytes = (uint64_t)p->secsz * p->secs_per_pg;
-    tt_secs = line_pgs * p->secs_per_pg * p->blks_per_pl;
-    if (line_pgs * p->secs_per_pg > INT_MAX) {
-        error_setg(errp, "FEMU bbssd: a line has %" PRIu64 " sectors, more "
-                   "than %d; reduce secs_per_pg, pgs_per_blk, "
-                   "pls_per_lun, luns_per_ch or nchs, and raise blks_per_pl "
-                   "to keep the capacity",
-                   line_pgs * p->secs_per_pg, INT_MAX);
-        return -1;
-    }
-    if (tt_blks > INT_MAX) {
-        error_setg(errp, "FEMU bbssd: the geometry has %" PRIu64 " blocks, "
-                   "more than %d; reduce blks_per_pl, pls_per_lun, "
-                   "luns_per_ch or nchs, and raise pgs_per_blk to keep the "
-                   "capacity", tt_blks, INT_MAX);
-        return -1;
-    }
-    if (pg_bytes > FEMU_MAX_PAGE_BYTES) {
-        error_setg(errp, "FEMU bbssd: a page has %" PRIu64 " bytes, more "
-                   "than %d; reduce secsz or secs_per_pg", pg_bytes,
-                   FEMU_MAX_PAGE_BYTES);
-        return -1;
-    }
-    if (tt_secs > FEMU_MAX_NAND_BYTES / p->secsz) {
-        error_setg(errp, "FEMU bbssd: the geometry has more than %" PRIu64
-                   " bytes of NAND; reduce secsz or a geometry axis",
-                   FEMU_MAX_NAND_BYTES);
-        return -1;
-    }
-
     return 0;
 }
 
@@ -1064,43 +1005,7 @@ void ssd_init_params(struct ssdparams *spp, FemuCtrl *n)
     spp->write_hit_cnt = 0;
     spp->write_cnt = 0;
 
-    /* calculated values */
-    spp->pg_bytes = (uint64_t)spp->secsz * spp->secs_per_pg;
-    spp->pg_shift = (spp->pg_bytes && !(spp->pg_bytes & (spp->pg_bytes - 1))) ?
-                    (uint8_t)__builtin_ctzll(spp->pg_bytes) : 0;
-    spp->secs_per_blk = spp->secs_per_pg * spp->pgs_per_blk;
-    spp->secs_per_pl = (int64_t)spp->secs_per_blk * spp->blks_per_pl;
-    spp->secs_per_lun = spp->secs_per_pl * spp->pls_per_lun;
-    spp->secs_per_ch = spp->secs_per_lun * spp->luns_per_ch;
-    spp->tt_secs = spp->secs_per_ch * spp->nchs;
-
-    spp->pgs_per_pl = (int64_t)spp->pgs_per_blk * spp->blks_per_pl;
-    spp->pgs_per_lun = spp->pgs_per_pl * spp->pls_per_lun;
-    spp->pgs_per_ch = spp->pgs_per_lun * spp->luns_per_ch;
-    spp->tt_pgs = spp->pgs_per_ch * spp->nchs;
-
-    spp->blks_per_lun = spp->blks_per_pl * spp->pls_per_lun;
-    spp->blks_per_ch = spp->blks_per_lun * spp->luns_per_ch;
-    spp->tt_blks = (int64_t)spp->blks_per_ch * spp->nchs;
-
-    spp->pls_per_ch =  spp->pls_per_lun * spp->luns_per_ch;
-    spp->tt_pls = spp->pls_per_ch * spp->nchs;
-
-    spp->tt_luns = spp->luns_per_ch * spp->nchs;
-
-    /*
-     * A line is one block index taken across every channel, LUN and plane, so
-     * there are as many lines as a plane has blocks. With one plane per LUN
-     * these are the same numbers as before: blks_per_lun == blks_per_pl.
-     */
-    spp->blks_per_line = spp->tt_luns * spp->pls_per_lun;
-    spp->pgs_per_line = spp->blks_per_line * spp->pgs_per_blk;
-    /* rain_parity: one page of each row of the line holds parity */
-    spp->line_data_pgs = spp->pgs_per_line -
-                         (spp->rain_parity ? spp->pgs_per_line / spp->tt_luns
-                                           : 0);
-    spp->secs_per_line = spp->pgs_per_line * spp->secs_per_pg;
-    spp->tt_lines = spp->blks_per_pl;
+    ftl_geometry_derive(spp);
 
     spp->gc_thres_pcent = n->bb_params.gc_thres_pcent/100.0;
     spp->gc_thres_lines = (int)((1 - spp->gc_thres_pcent) * spp->tt_lines);

@@ -189,7 +189,8 @@ core-plugin-loader.o: ../femu-plugin-loader.c ../femu-plugin-loader.h \
 	$(CC) $(CFLAGS_LIB) $(GLIB_INCLUDES) -DFEMU_UNIT_STANDALONE -c -o $@ $<
 
 core-ftl-engine.o: ../bbssd/ftl-engine.c ../inc/femu-model.h ../bbssd/ftl.h \
-                   ../bbssd/ftl-internal.h ../femu-plugin-loader.h
+                   ../bbssd/ftl-internal.h ../bbssd/ftl-geometry.h \
+                   ../femu-plugin-loader.h
 	$(CC) $(CFLAGS_LIB) $(GLIB_INCLUDES) -DFEMU_UNIT_STANDALONE -c -o $@ $<
 
 core-zftl-engine.o: ../zns/zftl-engine.c ../inc/femu-model.h \

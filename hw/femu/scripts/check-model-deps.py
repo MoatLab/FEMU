@@ -55,6 +55,7 @@ TIER2_ENFORCED_GLOBS = (
     "hw/femu/nand/onfi.h",
     "hw/femu/bbssd/ftl.h",
     "hw/femu/bbssd/ftl-internal.h",
+    "hw/femu/bbssd/ftl-geometry.h",
     "hw/femu/bbssd/ftl-tier.h",
     "hw/femu/bbssd/ftl-cache-index.h",
     "hw/femu/bbssd/ftl-cache.c",
