@@ -1677,6 +1677,8 @@ uint16_t nvme_rw(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd, NvmeRequest *req)
 void femu_test_copy_hold(FemuCtrl *n);
 
 /* FDP helpers */
+uint16_t nvme_io_mgmt_recv(FemuCtrl *n, NvmeRequest *req);
+uint16_t nvme_io_mgmt_send(FemuCtrl *n, NvmeRequest *req);
 uint16_t nvme_pid2ph(NvmeNamespace *ns, uint16_t pid);
 uint16_t nvme_pid2rg(NvmeNamespace *ns, uint16_t pid);
 int nvme_ns_ruh_ph(NvmeNamespace *ns, uint16_t ruhid);

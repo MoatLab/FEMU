@@ -23,6 +23,7 @@ is in [architecture](../concepts/architecture.md).
 | [`nvme-caps.c`](../../nvme-caps.c) | What the controller advertises: the Commands Supported and Effects and Supported Log Pages entries, and the Identify bits derived from them |
 | [`nvme-io.c`](../../nvme-io.c) | Poller loop, submission fetch and completion posting |
 | [`io-commands.c`](../../io-commands.c) | Namespace admission, command dispatch, mapping and execution |
+| [`nvme-fdp.c`](../../nvme-fdp.c) | FDP placement identifiers, host write accounting, events and reclaim unit management |
 | [`femu-controller.c`](../../femu-controller.c) | Register writes, enable, shutdown, reset and controller timers |
 | [`femu-dataplane.c`](../../femu-dataplane.c) | Poller lifetime, rings and RAM mapping listeners |
 | [`nvme-util.c`](../../nvme-util.c) | Deallocation state per LBA (TRIM, Write Zeroes with deallocate, DULBE), queue head and tail and completion posting helpers, poller pause and resume, the Timestamp feature |
