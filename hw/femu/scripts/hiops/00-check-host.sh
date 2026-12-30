@@ -11,7 +11,7 @@ for n in 0 1; do echo "  node$n 1G free: $(hp1g_free $n)"; done
 echo "  2M free: $(cat /sys/kernel/mm/hugepages/hugepages-2048kB/free_hugepages)"
 mount | grep -q /dev/hugepages || { echo "  mounting hugetlbfs"; sudo mount -t hugetlbfs hugetlbfs /dev/hugepages; }
 
-echo "=== NUMA topology (this harness assumes node0=even CPUs, node1=odd) ==="
+echo "=== NUMA topology (guest node $GUEST_NODE, backend node 1) ==="
 for n in 0 1; do echo "  node$n cpus: $(cat /sys/devices/system/node/node$n/cpulist)"; done
 
 echo "=== stale VM? ==="

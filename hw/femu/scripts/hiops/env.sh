@@ -32,7 +32,14 @@ IOSIZE=${IOSIZE:-512}         # bytes (512 or 4096)
 RW=${RW:-randread}
 RUNSEC=${RUNSEC:-20}
 # CPU mask for SPDK reactors: one bit per reactor, SMP bits set.
-CPUMASK=${CPUMASK:-0x$(printf '%x' $(( (1 << SMP) - 1 )))}
+# Shell shifts wrap at the host word size, including SMP=64.
+if [[ -z ${CPUMASK:-} ]]; then
+  CPUMASK=$(python3 -c 'import sys
+n = int(sys.argv[1])
+if not 1 <= n <= 65535:
+    sys.exit("SMP must be in 1..65535")
+print(hex((1 << n) - 1))' "$SMP") || exit 1
+fi
 
 # --- guest ssh ---------------------------------------------------------------
 GSSH="sshpass -p femu ssh -p $SSH_PORT \
@@ -40,11 +47,9 @@ GSSH="sshpass -p femu ssh -p $SSH_PORT \
   -o PreferredAuthentications=password -o PubkeyAuthentication=no \
   -o ConnectTimeout=10 femu@localhost"
 
-# Resolve the live QEMU main process (the one with the full thread tree).
+# Match the launcher's exact first arguments, excluding sudo and wrappers.
 qemu_pid() {
-  pgrep -f "qemu-system-x86_64 -name $VM_NAME" | while read -r p; do
-    [ "$(sudo ls /proc/"$p"/task 2>/dev/null | wc -l)" -gt 10 ] && echo "$p"
-  done | head -1
+  pgrep -f "^([^ ]*/)?qemu-system-x86_64 -name $VM_NAME,"
 }
 # Kill any stale VM WITHOUT matching our own shell (never `pkill -f qemu-system`).
 kill_vm() { for p in $(pgrep -f "name $VM_NAME"); do sudo kill -9 "$p" 2>/dev/null; done; }

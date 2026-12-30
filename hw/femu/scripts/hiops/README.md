@@ -60,17 +60,20 @@ Or step by step (each is standalone):
 | `00-check-host.sh` | hugepage pools, NUMA topology, artifacts, stale-VM check |
 | `01-launch-vm.sh`  | launch QEMU detached; guest RAM -> node0, mbe -> node1 |
 | `02-guest-prep.sh` | bind the device to SPDK in the guest + warm run (spawns pollers) |
-| `03-pin.sh`        | pin vCPUs -> node0, femu-pollers -> node1; print isolation check |
+| `03-pin.sh`        | verify thread counts, apply topology-aware placement and print the JSON plan |
 | `04-measure.sh`    | run the measured bench, print IOPS |
 
 ## Notes
 
-- **The pinning assumes node0 = even logical CPUs, node1 = odd.** Verify with
-  `cat /sys/devices/system/node/node0/cpulist`; adjust `03-pin.sh` if your host
-  enumerates sockets as contiguous ranges instead.
+- Step 3 discovers the host NUMA and SMT layout through Linux sysfs.
+  On isolated runs it places vCPUs on node 0 and FEMU workers on node 1.
+  It uses separate physical cores when possible, then distinct logical
+  CPUs when needed. Inspect the reported mode and CPU lists before
+  comparing runs. A missing poller or insufficient capacity stops the run.
+  The helper requires Python 3.8 or later and the parent scripts directory.
 - The FEMU pollers only exist while the controller is enabled, so always run
   step 2 (which spawns them) before step 3 (which pins them).
 - 4 KiB random read is cross-socket-bandwidth bound on a 2-socket host; the
   high IOPS headline is the 512B number.
-- A non-isolated run (`GUEST_NODE=1`, no pinning) is much slower -- it
-  oversubscribes one socket; that contrast is the point of the split.
+- A non-isolated run (`GUEST_NODE=1`) confines all QEMU threads to node 1
+  with no per-thread isolation. This can oversubscribe the socket.

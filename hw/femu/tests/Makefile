@@ -262,6 +262,7 @@ check-docs:
 # The host tools start QEMU under qtest and plant their own faults, so a
 # check that stopped catching them fails here.
 check-tools:
+	python3 check-placement.py
 	python3 ../scripts/femu-stat.py --self-test --qemu $(QEMU)
 	python3 ../scripts/femu-config-check.py --self-test --qemu $(QEMU)
 

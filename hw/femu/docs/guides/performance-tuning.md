@@ -119,6 +119,29 @@ those. It finds the threads by name, so it stops with an
 error when QEMU runs without `debug-threads=on`. Set `QEMU_PID` when more
 than one QEMU runs ([scripts reference](../reference/scripts.md#host-tuning-helpers)).
 
+### Automatic placement on Linux
+
+After the guest enables its controllers, preview the VM's thread placement
+with `QEMU_PID=$pid ./pin.sh --auto`. Run the same command with `--apply`
+to change and verify the affinities. Use the account running QEMU or an
+account permitted to set its thread affinities. This mode requires Python 3.
+The JSON result lists the selected NUMA nodes, thread IDs and CPU masks.
+
+The planner intersects online CPUs with its own affinity and each thread's
+current mask. It tries to fit the vCPUs and I/O workers on one node, then
+tries separate nodes. Each gets a distinct physical core. The remaining
+QEMU threads share unused cores. Parallel read and FTL domain workers are
+included. Use `--guest-node 0 --io-node 1` to require a particular split.
+Add `--allow-smt` to permit distinct logical CPUs when physical cores run
+out. The result reports `logical` when that fallback was necessary.
+
+Use `--shared-node 1` on a fresh VM for a baseline with no per-thread
+isolation. The planner never expands an existing mask. Start a fresh VM
+to compare placements. A change to the thread list during application
+fails the check and triggers an attempt to restore the previous masks.
+Run the tool again after recreating worker threads. Pinning does not
+relocate guest RAM or device memory. See [NUMA](#numa) for memory policy.
+
 ## Hugepages
 
 FEMU's device memory is ordinary anonymous memory; FEMU does not request

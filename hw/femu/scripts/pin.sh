@@ -13,6 +13,7 @@
 # booted.
 #
 # Usage: ./pin.sh [FIRST_CPU]
+#        ./pin.sh --auto [--guest-node N] [--io-node N] [--apply]
 #   QEMU_PID   process to pin (default: the only qemu-system-x86 process)
 
 set -euo pipefail
@@ -21,12 +22,6 @@ die() {
     echo "pin.sh: $*" >&2
     exit 1
 }
-
-first=${1:-0}
-[[ $first =~ ^[0-9]+$ ]] || die "FIRST_CPU must be a CPU number, not '$first'"
-nrcpus=$(getconf _NPROCESSORS_ONLN)
-sudo=()
-(( EUID == 0 )) || sudo=(sudo)
 
 if [[ -n ${QEMU_PID:-} ]]; then
     pid=$QEMU_PID
@@ -38,12 +33,24 @@ else
 fi
 [[ -d /proc/$pid/task ]] || die "no process $pid"
 
+if [[ ${1:-} == --auto ]]; then
+    shift
+    exec python3 "$(dirname "$0")/femu-placement.py" --pid "$pid" "$@"
+fi
+
+first=${1:-0}
+[[ $first =~ ^[0-9]+$ ]] || die "FIRST_CPU must be a CPU number, not '$first'"
+nrcpus=$(getconf _NPROCESSORS_ONLN)
+sudo=()
+(( EUID == 0 )) || sudo=(sudo)
+
 # Each list holds "tid name" lines; vCPUs are sorted by vCPU index.
 vcpus=$(ps -T -p "$pid" -o tid=,comm= |
         awk '$2 == "CPU" && $3 ~ /^[0-9]+\// {split($3, a, "/"); print a[1], $1}' |
         sort -n | awk '{print $2}')
 femu=$(ps -T -p "$pid" -o tid=,comm= |
        awk '$2 == "femu-poller" || $2 == "FEMU-FTL-Thread" ||
+            $2 == "femu-read" || $2 ~ /^femu-ftl-w[0-9]+$/ ||
             $2 == "femu-cxl-ftl" || $2 == "femu-cxl-cca" {print $1}')
 
 [[ -n $vcpus ]] ||
