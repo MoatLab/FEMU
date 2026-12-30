@@ -17,11 +17,14 @@ static uint16_t nvme_set_db_memory(FemuCtrl *n, const NvmeCmd *cmd)
 {
     uint64_t dbs_addr = le64_to_cpu(cmd->dptr.prp1);
     uint64_t eis_addr = le64_to_cpu(cmd->dptr.prp2);
+    NvmeDoorbellMemory mem = { 0 };
 
     /* Doorbell Buffer Config is valid once per enable. */
-    if (n->dbs_addr || !nvme_map_dbbuf(n, dbs_addr, eis_addr, true)) {
+    if (n->dbs_addr || n->dbbuf_map_len || !n->sq[0] || !n->cq[0] ||
+        !nvme_prepare_dbbuf(n, &mem, dbs_addr, eis_addr, n->page_size)) {
         return NVME_INVALID_FIELD | NVME_DNR;
     }
+    nvme_install_dbbuf(n, &mem, true);
     return NVME_SUCCESS;
 }
 

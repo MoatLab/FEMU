@@ -42,9 +42,18 @@ device. This path does not transfer user payloads or guest RAM.
    registers, NVMe features, shadow-doorbell GPAs, Admin and I/O queue
    descriptors, and serialized BBSSD FTL state travel in `femu_vmstate`. On
    the destination, `femu_vmstate_post_load()` verifies the magic, version,
-   configuration digest and all FTL sections. It prepares the FTLs together,
-   reconstructs the queues, then commits the FTLs and rebases NAND timestamps
-   to the destination clock before resuming the dataplane.
+   configuration digest and all FTL sections. It stages the BAR registers,
+   feature values, queue memory and doorbells before retiring existing
+   queues. It installs the queues with workers paused, commits the FTLs
+   and rebases NAND timestamps to the destination clock before resuming
+   the dataplane.
+
+If FEMU rejects a section or cannot map a ring or doorbell page, it drops
+the incoming resources before replacing the current FEMU queues. During
+an in-place restore both sets of DMA mappings may briefly coexist.
+QEMU loads guest RAM, PCI configuration and MSI-X state independently.
+A failed VM restore can therefore still change the machine. Do not rely
+on the prior VM being resumable after a failed load.
 
 ### Queue memory and doorbells
 

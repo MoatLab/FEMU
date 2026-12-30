@@ -23,6 +23,25 @@ typedef struct FemuStateHeader {
     int64_t  model_now_ns;
 } FemuStateHeader;
 
+/* Fixed wire order. Never copy the runtime vector pointers. */
+#define FEMU_MIG_FEATURES(F, ...) \
+    F(arbitration) __VA_ARGS__ \
+    F(power_mgmt) __VA_ARGS__ \
+    F(temp_thresh) __VA_ARGS__ \
+    F(temp_thresh_under) __VA_ARGS__ \
+    F(volatile_wc) __VA_ARGS__ \
+    F(nr_io_queues) __VA_ARGS__ \
+    F(int_coalescing) __VA_ARGS__ \
+    F(write_atomicity) __VA_ARGS__ \
+    F(async_config) __VA_ARGS__ \
+    F(sw_prog_marker)
+
+typedef struct FemuMigFeatures {
+#define MIG_FEATURE_FIELD(name) uint32_t name
+    FEMU_MIG_FEATURES(MIG_FEATURE_FIELD, ;);
+#undef MIG_FEATURE_FIELD
+} FemuMigFeatures;
+
 typedef struct FemuMigQueue {
     uint16_t qid;
     uint16_t size;

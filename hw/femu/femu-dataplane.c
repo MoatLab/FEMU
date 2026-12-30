@@ -487,19 +487,25 @@ static void nvme_init_poller(FemuCtrl *n)
 }
 
 /*
- * Start serving the I/O queues. Called when the host enables the controller:
+ * Allocate poller resources without admitting commands. Migration installs
+ * queues while the workers remain paused. On a normal controller enable,
  * the shadow doorbell buffer is an optional host optimisation, and a host that
  * never configures one drives the doorbell registers instead. The poller
  * threads are created once and survive a reset, which only clears
  * dataplane_started until the next enable.
  */
-void nvme_start_dataplane(FemuCtrl *n)
+void nvme_prepare_dataplane(FemuCtrl *n)
 {
     if (!n->poller_on) {
         nvme_init_poller(n);
         n->poller_on = true;
     }
     hiops_rammap_build(n);
+}
+
+void nvme_start_dataplane(FemuCtrl *n)
+{
+    nvme_prepare_dataplane(n);
     /* the FTL thread publishes the query-stats copies again */
     qatomic_inc(&n->stats_epoch);
     smp_mb();   /* the epoch lands before the flag */

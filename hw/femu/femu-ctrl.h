@@ -603,6 +603,11 @@ typedef struct FemuCtrl {
     VMChangeStateEntry *mig_vmstate_cb;
     bool            mig_vm_stopped;
     FemuStateHeader mig_hdr;
+    /* Wire scalars stay separate until all incoming buffers are prepared. */
+    NvmeBar         mig_bar;
+    FemuMigFeatures mig_features;
+    uint64_t        mig_dbs_addr;
+    uint64_t        mig_eis_addr;
     bool            mig_resume_pollers;
     bool            mig_was_enabled;
     uint32_t        mig_n_sq;

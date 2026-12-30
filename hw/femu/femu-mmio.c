@@ -247,66 +247,43 @@ void nvme_bind_cq_dbbuf(FemuCtrl *n, NvmeCQueue *cq, bool seed)
     qatomic_store_release(&cq->db_addr_hva, db);
 }
 
-bool nvme_map_dbbuf(FemuCtrl *n, uint64_t dbs_addr, uint64_t eis_addr,
-                    bool seed)
+bool nvme_prepare_dbbuf(FemuCtrl *n, NvmeDoorbellMemory *mem,
+                         uint64_t dbs_addr, uint64_t eis_addr,
+                         uint32_t page_size)
 {
-    uint8_t stride = n->db_stride;
-    uint64_t dbbuf_entry_sz;
-    AddressSpace *as = pci_get_address_space(&n->parent_obj);
-    void *dbs_hva, *eis_hva;
-    dma_addr_t dbs_tlen = n->page_size, eis_tlen = n->page_size;
+    uint64_t stride;
 
-    /* Addresses should not be NULL and should be page aligned. */
-    if (dbs_addr == 0 || dbs_addr & (n->page_size - 1) || eis_addr == 0 ||
-            eis_addr & (n->page_size - 1)) {
+    if (!dbs_addr || !eis_addr || page_size < sizeof(uint32_t) ||
+        ((dbs_addr | eis_addr) & (page_size - 1)) || n->db_stride >= 62) {
         return false;
     }
-    if (n->dbbuf_map_len || !n->sq[0] || !n->cq[0]) {
+    /* Each page holds two entries per queue, including the admin pair. */
+    stride = 1ULL << (2 + n->db_stride);
+    if (2ULL * n->nr_io_queues + 1 > (page_size - sizeof(uint32_t)) / stride) {
         return false;
     }
-    /*
-     * Each buffer is one memory page and holds two entries per queue plus the
-     * admin pair, with a 4-byte entry at the final slot, so a controller with
-     * more queues or a wider stride than fits cannot use them.
-     */
-    if (stride >= 62 || n->page_size < sizeof(uint32_t)) {
+    if (!nvme_map_queue_memory(n, &mem->shadow, dbs_addr, page_size,
+                               DMA_DIRECTION_FROM_DEVICE)) {
         return false;
     }
-    dbbuf_entry_sz = 1ULL << (2 + stride);
-    if (2ULL * n->nr_io_queues + 1 >
-        (n->page_size - sizeof(uint32_t)) / dbbuf_entry_sz) {
+    if (!nvme_map_queue_memory(n, &mem->event, eis_addr, page_size,
+                               DMA_DIRECTION_FROM_DEVICE)) {
+        nvme_drop_queue_memory(n, &mem->shadow);
         return false;
     }
+    return true;
+}
 
-    dbs_hva = dma_memory_map(as, dbs_addr, &dbs_tlen, DMA_DIRECTION_FROM_DEVICE,
-                             MEMTXATTRS_UNSPECIFIED);
-    eis_hva = dma_memory_map(as, eis_addr, &eis_tlen, DMA_DIRECTION_FROM_DEVICE,
-                             MEMTXATTRS_UNSPECIFIED);
-    /*
-     * The host may name an address that cannot be mapped, or one backed by
-     * something that does not hand out a whole page. Refuse the command in
-     * that case: the pollers dereference these pointers on every sweep, so
-     * accepting a short or absent mapping is a wild write from a guest
-     * command. Nothing is recorded until both succeed, so the host can retry.
-     */
-    if (!dbs_hva || !eis_hva || dbs_tlen < n->page_size ||
-        eis_tlen < n->page_size) {
-        if (dbs_hva) {
-            dma_memory_unmap(as, dbs_hva, dbs_tlen,
-                             DMA_DIRECTION_FROM_DEVICE, 0);
-        }
-        if (eis_hva) {
-            dma_memory_unmap(as, eis_hva, eis_tlen,
-                             DMA_DIRECTION_FROM_DEVICE, 0);
-        }
-        return false;
-    }
+void nvme_install_dbbuf(FemuCtrl *n, NvmeDoorbellMemory *mem, bool seed)
+{
+    uint64_t dbbuf_entry_sz = 1ULL << (2 + n->db_stride);
 
-    n->dbs_addr = dbs_addr;
-    n->eis_addr = eis_addr;
-    n->dbs_addr_hva = (uint64_t)dbs_hva;
-    n->eis_addr_hva = (uint64_t)eis_hva;
-    n->dbbuf_map_len = n->page_size;
+    n->dbs_addr = mem->shadow.addr;
+    n->eis_addr = mem->event.addr;
+    n->dbs_addr_hva = (uint64_t)mem->shadow.hva;
+    n->eis_addr_hva = (uint64_t)mem->event.hva;
+    n->dbbuf_map_len = mem->shadow.len;
+    *mem = (NvmeDoorbellMemory) { 0 };
 
     /* Admin doorbells stay on MMIO. Only EventIdx uses the buffer. */
     n->sq[0]->eventidx_addr_hva = n->eis_addr_hva;
@@ -323,7 +300,6 @@ bool nvme_map_dbbuf(FemuCtrl *n, uint64_t dbs_addr, uint64_t eis_addr,
             nvme_bind_cq_dbbuf(n, n->cq[i], seed);
         }
     }
-    return true;
 }
 
 /* Call after queue teardown, with pollers stopped. */

@@ -1677,13 +1677,75 @@ static NvmeCplGroup *nvme_backlog_attach(FemuCtrl *n, NvmeSQueue *sq,
     return group;
 }
 
-uint16_t nvme_init_sq(NvmeSQueue *sq, FemuCtrl *n, uint64_t dma_addr, uint16_t
-                      sqid, uint16_t cqid, uint16_t size, enum NvmeQueueFlags
-                      prio, int contig)
+/* Persistent ring accesses require the whole range in one mapping.
+ * Release short mappings before returning and never write back scratch
+ * bytes from an abandoned restore. */
+bool nvme_map_queue_memory(FemuCtrl *n, NvmeQueueMemory *mem, uint64_t addr,
+                           dma_addr_t len, DMADirection direction)
 {
     AddressSpace *as = pci_get_address_space(&n->parent_obj);
-    dma_addr_t want = (dma_addr_t)size * n->sqe_size;
-    dma_addr_t sqsz = want;
+    dma_addr_t mapped = len;
+    void *hva = dma_memory_map(as, addr, &mapped, direction,
+                               MEMTXATTRS_UNSPECIFIED);
+
+    if (!hva || mapped != len) {
+        if (hva) {
+            dma_memory_unmap(as, hva, mapped, direction, 0);
+        }
+        return false;
+    }
+    *mem = (NvmeQueueMemory) {
+        .addr = addr, .hva = hva, .len = len, .direction = direction,
+    };
+    return true;
+}
+
+void nvme_drop_queue_memory(FemuCtrl *n, NvmeQueueMemory *mem)
+{
+    if (mem->hva) {
+        dma_memory_unmap(pci_get_address_space(&n->parent_obj), mem->hva,
+                         mem->len, mem->direction, 0);
+    }
+    g_free(mem->pages);
+    *mem = (NvmeQueueMemory) { 0 };
+}
+
+static bool nvme_prepare_ring(FemuCtrl *n, NvmeQueueMemory *mem, uint64_t addr,
+                              uint16_t size, uint16_t stride, bool contig,
+                              DMADirection direction)
+{
+    if (!contig) {
+        mem->pages = nvme_setup_discontig(n, addr, size, stride);
+        return mem->pages != NULL;
+    }
+    if (!nvme_map_queue_memory(n, mem, addr, (dma_addr_t)size * stride,
+                               direction)) {
+        return false;
+    }
+    if (unlikely(n->test_fuzz)) {
+        femu_fuzz_touch(n, addr, mem->len);
+    }
+    return true;
+}
+
+uint16_t nvme_init_sq(NvmeSQueue *sq, FemuCtrl *n, uint64_t dma_addr,
+                      uint16_t sqid, uint16_t cqid, uint16_t size,
+                      enum NvmeQueueFlags prio, int contig)
+{
+    NvmeQueueMemory mem = { 0 };
+
+    if (!nvme_prepare_ring(n, &mem, dma_addr, size, n->sqe_size, contig,
+                           DMA_DIRECTION_TO_DEVICE)) {
+        return NVME_INVALID_FIELD | NVME_DNR;
+    }
+    nvme_install_sq(sq, n, &mem, sqid, cqid, size, prio);
+    return NVME_SUCCESS;
+}
+
+void nvme_install_sq(NvmeSQueue *sq, FemuCtrl *n, NvmeQueueMemory *mem,
+                     uint16_t sqid, uint16_t cqid, uint16_t size,
+                     enum NvmeQueueFlags prio)
+{
     NvmeCQueue *cq;
 
     sq->ctrl = n;
@@ -1692,37 +1754,12 @@ uint16_t nvme_init_sq(NvmeSQueue *sq, FemuCtrl *n, uint64_t dma_addr, uint16_t
     sq->cqid = cqid;
     sq->head = sq->tail = 0;
     sq->nr_aborts = 0;
-    sq->phys_contig = contig;
-    if (sq->phys_contig) {
-        void *hva = dma_memory_map(as, dma_addr, &sqsz, 0,
-                                   MEMTXATTRS_UNSPECIFIED);
-
-        /*
-         * The length here is bytes, not entries, and the mapping may cover
-         * less than was asked for -- a queue placed anywhere but plain memory
-         * gets a bounce buffer of exactly what the call could take. Asking for
-         * the entry count meant a queue of 2048 entries was mapped 2048 bytes
-         * and the ring was then indexed by the full entry stride.
-         */
-        if (!hva || sqsz != want) {
-            if (hva) {
-                dma_memory_unmap(as, hva, sqsz, 0, 0);
-            }
-            return NVME_INVALID_FIELD | NVME_DNR;
-        }
-        sq->dma_addr = dma_addr;
-        if (unlikely(n->test_fuzz)) {
-            femu_fuzz_touch(n, dma_addr, want);
-        }
-        sq->dma_addr_hva = (uint64_t)hva;
-        sq->dma_map_len = want;
-    } else if (!sq->prp_list) {
-        /* Restore supplies the original decoded list before queue init. */
-        sq->prp_list = nvme_setup_discontig(n, dma_addr, size, n->sqe_size);
-        if (!sq->prp_list) {
-            return NVME_INVALID_FIELD | NVME_DNR;
-        }
-    }
+    sq->phys_contig = mem->hva != NULL;
+    sq->dma_addr = mem->addr;
+    sq->dma_addr_hva = (uint64_t)mem->hva;
+    sq->dma_map_len = mem->len;
+    sq->prp_list = mem->pages;
+    *mem = (NvmeQueueMemory) { 0 };
 
     {
         size_t req_bytes = (size_t)sq->size * sizeof(*sq->io_req);
@@ -1760,13 +1797,25 @@ uint16_t nvme_init_sq(NvmeSQueue *sq, FemuCtrl *n, uint64_t dma_addr, uint16_t
     /* Publish the complete SQ and its CQ link to nvme_active_sq(). */
     qatomic_store_release(&n->sq[sqid], sq);
     nvme_update_sq_bounds(n, sq, true);
+}
 
+uint16_t nvme_init_cq(NvmeCQueue *cq, FemuCtrl *n, uint64_t dma_addr,
+                      uint16_t cqid, uint16_t vector, uint16_t size,
+                      uint16_t irq_enabled, int contig)
+{
+    NvmeQueueMemory mem = { 0 };
+
+    if (!nvme_prepare_ring(n, &mem, dma_addr, size, n->cqe_size, contig,
+                           DMA_DIRECTION_FROM_DEVICE)) {
+        return NVME_INVALID_FIELD | NVME_DNR;
+    }
+    nvme_install_cq(cq, n, &mem, cqid, vector, size, irq_enabled);
     return NVME_SUCCESS;
 }
 
-uint16_t nvme_init_cq(NvmeCQueue *cq, FemuCtrl *n, uint64_t dma_addr, uint16_t
-                      cqid, uint16_t vector, uint16_t size, uint16_t
-                      irq_enabled, int contig)
+void nvme_install_cq(NvmeCQueue *cq, FemuCtrl *n, NvmeQueueMemory *mem,
+                     uint16_t cqid, uint16_t vector, uint16_t size,
+                     uint16_t irq_enabled)
 {
     cq->ctrl = n;
     cq->cqid = cqid;
@@ -1775,41 +1824,17 @@ uint16_t nvme_init_cq(NvmeCQueue *cq, FemuCtrl *n, uint64_t dma_addr, uint16_t
     cq->irq_enabled = irq_enabled;
     cq->vector = vector;
     cq->head = cq->tail = 0;
-    cq->phys_contig = contig;
+    cq->phys_contig = mem->hva != NULL;
+    cq->dma_addr = mem->addr;
+    cq->dma_addr_hva = (uint64_t)mem->hva;
+    cq->dma_map_len = mem->len;
+    cq->prp_list = mem->pages;
+    *mem = (NvmeQueueMemory) { 0 };
     cq->virq = -1;
     cq->irqfd_on = false;
     cq->irqfd_attached = false;
     cq->irqfd_users = 0;
     qemu_spin_init(&cq->post_lock);
-
-    AddressSpace *as = pci_get_address_space(&n->parent_obj);
-    dma_addr_t want = (dma_addr_t)size * n->cqe_size;
-    dma_addr_t cqsz = want;
-
-    if (cq->phys_contig) {
-        void *hva = dma_memory_map(as, dma_addr, &cqsz, 1,
-                                   MEMTXATTRS_UNSPECIFIED);
-
-        /* bytes, not entries, and the whole ring or nothing -- see the SQ */
-        if (!hva || cqsz != want) {
-            if (hva) {
-                dma_memory_unmap(as, hva, cqsz, 1, 0);
-            }
-            return NVME_INVALID_FIELD | NVME_DNR;
-        }
-        cq->dma_addr = dma_addr;
-        if (unlikely(n->test_fuzz)) {
-            femu_fuzz_touch(n, dma_addr, want);
-        }
-        cq->dma_addr_hva = (uint64_t)hva;
-        cq->dma_map_len = want;
-    } else if (!cq->prp_list) {
-        /* Restore supplies the original decoded list before queue init. */
-        cq->prp_list = nvme_setup_discontig(n, dma_addr, size, n->cqe_size);
-        if (!cq->prp_list) {
-            return NVME_INVALID_FIELD | NVME_DNR;
-        }
-    }
 
     QTAILQ_INIT(&cq->req_list);
     QTAILQ_INIT(&cq->sq_list);
@@ -1823,8 +1848,6 @@ uint16_t nvme_init_cq(NvmeCQueue *cq, FemuCtrl *n, uint64_t dma_addr, uint16_t
         n->features.ic_vec[vector].io_users++;
     }
     n->cq[cqid] = cq;
-
-    return NVME_SUCCESS;
 }
 
 void nvme_free_cq(NvmeCQueue *cq, FemuCtrl *n)

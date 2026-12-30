@@ -1336,6 +1336,7 @@ static inline uint32_t femu_poller_count(const FemuCtrl *n)
     return 1 + (queues - 1) / MAX(1u, n->poller_ratio);
 }
 
+void nvme_prepare_dataplane(FemuCtrl *n);
 void nvme_start_dataplane(FemuCtrl *n);
 void hiops_rammap_build(FemuCtrl *n);
 void hiops_rammap_rescan(FemuCtrl *n);
@@ -1387,8 +1388,33 @@ void nvme_clear_ctrl(FemuCtrl *n, bool shutdown, uint8_t why);
 bool nvme_take_abort(NvmeSQueue *sq, uint16_t cid);
 uint32_t nvme_take_mark(NvmeSQueue *sq, uint16_t cid);
 void nvme_mark_ns_queued(FemuCtrl *n, uint32_t nsid);
-bool nvme_map_dbbuf(FemuCtrl *n, uint64_t dbs_addr, uint64_t eis_addr,
-                    bool seed);
+/* A prepared mapping belongs to the caller until installed. */
+typedef struct NvmeQueueMemory {
+    uint64_t addr;
+    void *hva;
+    dma_addr_t len;
+    uint64_t *pages;
+    DMADirection direction;
+} NvmeQueueMemory;
+
+typedef struct NvmeDoorbellMemory {
+    NvmeQueueMemory shadow;
+    NvmeQueueMemory event;
+} NvmeDoorbellMemory;
+
+bool nvme_map_queue_memory(FemuCtrl *n, NvmeQueueMemory *mem, uint64_t addr,
+                           dma_addr_t len, DMADirection direction);
+void nvme_drop_queue_memory(FemuCtrl *n, NvmeQueueMemory *mem);
+void nvme_install_sq(NvmeSQueue *sq, FemuCtrl *n, NvmeQueueMemory *mem,
+                     uint16_t sqid, uint16_t cqid, uint16_t size,
+                     enum NvmeQueueFlags prio);
+void nvme_install_cq(NvmeCQueue *cq, FemuCtrl *n, NvmeQueueMemory *mem,
+                     uint16_t cqid, uint16_t vector, uint16_t size,
+                     uint16_t irq_enabled);
+bool nvme_prepare_dbbuf(FemuCtrl *n, NvmeDoorbellMemory *mem,
+                         uint64_t dbs_addr, uint64_t eis_addr,
+                         uint32_t page_size);
+void nvme_install_dbbuf(FemuCtrl *n, NvmeDoorbellMemory *mem, bool seed);
 void nvme_bind_sq_dbbuf(FemuCtrl *n, NvmeSQueue *sq, bool seed);
 void nvme_bind_cq_dbbuf(FemuCtrl *n, NvmeCQueue *cq, bool seed);
 void nvme_unmap_dbbuf(FemuCtrl *n);

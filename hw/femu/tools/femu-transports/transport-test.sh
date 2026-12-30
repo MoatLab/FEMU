@@ -35,6 +35,7 @@ for daemon in "$here"/{femu-hostd,femu-nvmf}; do
 done
 (cd "$root" && find . | cpio --quiet -o -H newc -R 0:0) |
     gzip -1 > "$work/initrd.gz"
+args="console=ttyS0 panic=1 nvme_core.multipath=N femu.transport=1"
 timeout 90 "$qemu" -accel "${FEMU_GUEST_ACCEL:-tcg}" -smp 2 -m 768 \
     -nodefaults -display none -serial stdio -no-reboot \
     -kernel "$kernel" -initrd "$work/initrd.gz" \
