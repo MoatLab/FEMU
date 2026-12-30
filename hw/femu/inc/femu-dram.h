@@ -52,19 +52,24 @@ static inline bool femu_dram_is_pow2(uint32_t v)
     return v != 0 && (v & (v - 1u)) == 0;
 }
 
-static inline void femu_dram_reset(FemuDramModel *d)
+static inline void femu_dram_idle(FemuDramModel *d)
 {
     uint32_t i;
 
     d->bus_avail_ns = 0;
-    d->row_hits = 0;
-    d->row_empty = 0;
-    d->row_conflicts = 0;
     for (i = 0; i < FEMU_DRAM_MAX_BANKS; i++) {
         d->banks[i].ready_ns = 0;
         d->banks[i].open_row = 0;
         d->banks[i].row_valid = false;
     }
+}
+
+static inline void femu_dram_reset(FemuDramModel *d)
+{
+    femu_dram_idle(d);
+    d->row_hits = 0;
+    d->row_empty = 0;
+    d->row_conflicts = 0;
 }
 
 static inline bool femu_dram_init(FemuDramModel *d, uint32_t nbanks,

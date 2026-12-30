@@ -15,6 +15,7 @@
 #include "ftl-internal.h"
 #include "ftl-geometry.h"
 #include "../femu-plugin-loader.h"
+#include "../femu-writes.h"
 
 #define FTL_ENG_CKPT_MAGIC 0x46454d5542424350ULL /* "FEMUBBCP" */
 #define FTL_ENG_CKPT_VER   1U
@@ -2015,6 +2016,31 @@ void ftl_advance(FemuBlockEngine *eng, uint64_t model_ns)
     eng_run_bg_gc(ssd);
 }
 
+/* Cold media restart. No outstanding booking belongs to the new timeline.
+ * Keep cumulative accounting separate so a power cut retains past work. */
+static void eng_idle_resources(struct ssd *ssd)
+{
+    const struct ssdparams *sp = &ssd->sp;
+
+    ssd->eng_oneshot_pending = 0;
+    ssd->eng_oneshot_last_latch_ns = 0;
+    memset(ssd->eng_fw_avail_ns, 0, sizeof(ssd->eng_fw_avail_ns));
+    femu_dram_idle(&ssd->eng_dram);
+    nand_media_idle(&ssd->media);
+    memset(&ssd->wc_last, 0, sizeof(ssd->wc_last));
+    for (int ch = 0; ch < sp->nchs; ch++) {
+        ssd->ch[ch].next_ch_avail_time = 0;
+        for (int lun = 0; lun < sp->luns_per_ch; lun++) {
+            struct nand_lun *l = &ssd->ch[ch].lun[lun];
+
+            l->next_lun_avail_time = 0;
+            for (int pl = 0; pl < sp->pls_per_lun; pl++) {
+                l->pl[pl].next_pl_avail_time = 0;
+            }
+        }
+    }
+}
+
 bool ftl_power_cut(FemuBlockEngine *eng, uint64_t cut_ns)
 {
     struct ssd *ssd = eng;
@@ -2051,8 +2077,7 @@ bool ftl_power_cut(FemuBlockEngine *eng, uint64_t cut_ns)
             ssd->oneshot_cut_lost++;
         }
     }
-    ssd->eng_oneshot_pending = 0;
-    ssd->eng_oneshot_last_latch_ns = 0;
+    eng_idle_resources(ssd);
     return true;
 }
 
@@ -2108,11 +2133,10 @@ void ftl_engine_stats(FemuBlockEngine *eng, FtlEngineStats *out)
     out->erase_min = (emin == UINT32_MAX) ? 0 : emin;
     out->erase_max = emax;
     out->waf_x1000 = ssd->host_write_pages ?
-        (uint32_t)(((ssd->nand_write_pages + ssd->gc_write_pages) * 1000ULL) /
-                   ssd->host_write_pages) : 1000U;
+        femu_waf_milli32((__uint128_t)ssd->nand_write_pages +
+                         ssd->gc_write_pages, ssd->host_write_pages) : 1000U;
     out->waf_bus_x1000 = ssd->host_write_pages ?
-        (uint32_t)((ssd->bus_write_pages * 1000ULL) /
-                   ssd->host_write_pages) : 1000U;
+        femu_waf_milli32(ssd->bus_write_pages, ssd->host_write_pages) : 1000U;
     out->free_lines = (uint32_t)ssd->lm.free_line_cnt;
     out->full_lines = (uint32_t)ssd->lm.full_line_cnt;
     out->victim_lines = ssd->lm.victim_line_pq ?
@@ -2202,6 +2226,61 @@ static bool write_exact(FILE *fp, GChecksum *sum, const void *buf, size_t len)
     return true;
 }
 
+/* Optional checked body extension, followed by a native uint32_t erase
+ * count per block in channel, LUN, plane, block order. */
+#define ENG_WEAR_MAGIC UINT64_C(0x46454d5557454152)
+typedef struct EngWearRecord {
+    uint64_t magic;
+    uint64_t blocks;
+    uint64_t bus_write_pages;
+    uint64_t oneshot_groups;
+    uint64_t oneshot_seals;
+    uint64_t oneshot_cut_lost;
+    uint64_t row_hits;
+    uint64_t row_empty;
+    uint64_t row_conflicts;
+} EngWearRecord;
+
+static bool eng_write_wear(struct ssd *ssd, FILE *fp, GChecksum *sum)
+{
+    const struct ssdparams *sp = &ssd->sp;
+    EngWearRecord record = {
+        .magic = ENG_WEAR_MAGIC,
+        .blocks = sp->tt_pgs / sp->pgs_per_blk,
+        .bus_write_pages = ssd->bus_write_pages,
+        .oneshot_groups = ssd->oneshot_groups,
+        .oneshot_seals = ssd->oneshot_seals,
+        .oneshot_cut_lost = ssd->oneshot_cut_lost,
+        .row_hits = ssd->eng_dram.row_hits,
+        .row_empty = ssd->eng_dram.row_empty,
+        .row_conflicts = ssd->eng_dram.row_conflicts,
+    };
+    uint32_t batch[1024];
+    size_t used = 0;
+
+    if (!write_exact(fp, sum, &record, sizeof(record))) {
+        return false;
+    }
+    for (int ch = 0; ch < sp->nchs; ch++) {
+        for (int lun = 0; lun < sp->luns_per_ch; lun++) {
+            struct nand_lun *l = &ssd->ch[ch].lun[lun];
+
+            for (int pl = 0; pl < sp->pls_per_lun; pl++) {
+                for (int b = 0; b < sp->blks_per_pl; b++) {
+                    batch[used++] = l->pl[pl].blk[b].erase_cnt;
+                    if (used == G_N_ELEMENTS(batch)) {
+                        if (!write_exact(fp, sum, batch, sizeof(batch))) {
+                            return false;
+                        }
+                        used = 0;
+                    }
+                }
+            }
+        }
+    }
+    return write_exact(fp, sum, batch, used * sizeof(batch[0]));
+}
+
 static bool eng_write_checkpoint(struct ssd *ssd, FILE *fp, bool checked)
 {
     g_autoptr(GChecksum) sum = checked ? g_checksum_new(G_CHECKSUM_SHA256) : NULL;
@@ -2288,7 +2367,8 @@ static bool eng_write_checkpoint(struct ssd *ssd, FILE *fp, bool checked)
         uint8_t digest[32];
         gsize len = sizeof(digest);
 
-        if (!write_exact(fp, sum, ssd->engine_config_sha256,
+        if (!eng_write_wear(ssd, fp, sum) ||
+            !write_exact(fp, sum, ssd->engine_config_sha256,
                          sizeof(ssd->engine_config_sha256))) {
             return false;
         }
@@ -2362,6 +2442,8 @@ G_STATIC_ASSERT(sizeof(EngLineRecord) == 24);
 
 typedef struct EngCheckpoint {
     FtlEngCkptHdr hdr;
+    EngWearRecord wear;
+    const uint8_t *erases;
     const uint8_t *map, *reverse, *pages, *lines, *ids, *payload;
     uint32_t counts[3];
 } EngCheckpoint;
@@ -2501,6 +2583,22 @@ static bool eng_decode_checkpoint(struct ssd *ssd, GMappedFile *file,
         gsize len = sizeof(digest);
         size_t identity = sizeof(ssd->engine_config_sha256);
 
+        if (left > identity + len) {
+            part = eng_take(&next, &left, 1, sizeof(cp->wear));
+            if (!part) {
+                return false;
+            }
+            memcpy(&cp->wear, part, sizeof(cp->wear));
+            if (cp->wear.magic != ENG_WEAR_MAGIC ||
+                cp->wear.blocks != h->tt_pgs / sp->pgs_per_blk) {
+                return false;
+            }
+            cp->erases = eng_take(&next, &left, cp->wear.blocks,
+                                  sizeof(uint32_t));
+            if (!cp->erases) {
+                return false;
+            }
+        }
         if (left != identity + len ||
             memcmp(next, ssd->engine_config_sha256, identity)) {
             return false;
@@ -2576,15 +2674,16 @@ static void eng_install_checkpoint(struct ssd *ssd, const EngCheckpoint *cp)
     struct ssdparams *spp = &ssd->sp;
     FtlEngCkptHdr hdr = cp->hdr;
     size_t index = 0;
+    const uint8_t *erases = cp->erases;
 
     /* Discard old buffered writes only once the full input is accepted. */
     while (!QTAILQ_EMPTY(&ssd->write_buffer)) {
         eng_drop_buffer_entry(ssd, QTAILQ_FIRST(&ssd->write_buffer));
     }
-    ssd->eng_oneshot_pending = 0;
-    ssd->eng_oneshot_last_latch_ns = 0;
-    memset(ssd->eng_fw_avail_ns, 0, sizeof(ssd->eng_fw_avail_ns));
-    femu_dram_reset(&ssd->eng_dram);
+    eng_idle_resources(ssd);
+    femu_dep_ring_reset(&ssd->model_dep_ring);
+    memset(ssd->media_ops, 0, sizeof(ssd->media_ops));
+    memset(ssd->media_plane_ops, 0, sizeof(ssd->media_plane_ops));
     memcpy(ssd->maptbl, cp->map, hdr.tt_pgs * sizeof(struct ppa));
     memcpy(ssd->rmap, cp->reverse, hdr.tt_pgs * sizeof(uint64_t));
     memcpy(ssd->pg_states, cp->pages, hdr.tt_pgs * sizeof(struct nand_page));
@@ -2625,17 +2724,20 @@ static void eng_install_checkpoint(struct ssd *ssd, const EngCheckpoint *cp)
         ln->pos = k;
     }
 
-    /* Rebuild per-block ipc/vpc/wp and clear transient NAND timelines. */
+    /* Rebuild per-block ipc/vpc/wp. */
     for (int ch = 0; ch < spp->nchs; ch++) {
-        ssd->ch[ch].next_ch_avail_time = 0;
         for (int lun = 0; lun < spp->luns_per_ch; lun++) {
-            ssd->ch[ch].lun[lun].next_lun_avail_time = 0;
             for (int pl = 0; pl < spp->pls_per_lun; pl++) {
-                ssd->ch[ch].lun[lun].pl[pl].next_pl_avail_time = 0;
                 for (int b = 0; b < spp->blks_per_pl; b++) {
                     struct nand_block *blk =
                         &ssd->ch[ch].lun[lun].pl[pl].blk[b];
 
+                    if (erases) {
+                        memcpy(&blk->erase_cnt, erases, sizeof(blk->erase_cnt));
+                        erases += sizeof(blk->erase_cnt);
+                    } else {
+                        blk->erase_cnt = 0;
+                    }
                     blk->ipc = 0;
                     blk->vpc = 0;
                     blk->wp = 0;
@@ -2653,6 +2755,16 @@ static void eng_install_checkpoint(struct ssd *ssd, const EngCheckpoint *cp)
         }
     }
 
+    /* Older bodies lack wear history. The engine counts one bus write
+     * per user page program, so this counter is recoverable from v1. */
+    ssd->bus_write_pages = cp->erases ? cp->wear.bus_write_pages :
+                                       hdr.nand_write_pages;
+    ssd->oneshot_groups = cp->wear.oneshot_groups;
+    ssd->oneshot_seals = cp->wear.oneshot_seals;
+    ssd->oneshot_cut_lost = cp->wear.oneshot_cut_lost;
+    ssd->eng_dram.row_hits = cp->wear.row_hits;
+    ssd->eng_dram.row_empty = cp->wear.row_empty;
+    ssd->eng_dram.row_conflicts = cp->wear.row_conflicts;
     ssd->model_now_ns = hdr.model_now_ns;
     ssd->host_write_pages = hdr.host_write_pages;
     ssd->nand_write_pages = hdr.nand_write_pages;
@@ -2674,7 +2786,7 @@ static bool eng_load(FemuBlockEngine *eng, const char *path, bool checked,
                      char **err_out)
 {
     struct ssd *ssd = eng;
-    EngCheckpoint cp;
+    EngCheckpoint cp = { 0 };
     g_autoptr(GMappedFile) file = NULL;
 
     if (ssd && path && *path && !ssd->fdp_enabled) {

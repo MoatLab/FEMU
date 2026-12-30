@@ -327,6 +327,14 @@ default reader accepts both versions and checks v2 automatically. Use the
 flag on both save and restore to reject unchecked v1 inputs. Checked mode
 excludes the runner's separate compression and thin provisioning state.
 
+Checked writers include per-block erase counts and cumulative NAND bus,
+one-shot and DRAM row counters before the trailer. This reader also accepts
+early v2 files without the wear record. Use updated readers for new files.
+For v1 and early v2, total erases survive but block wear and unrecorded
+one-shot and DRAM statistics restart at zero. A checkpoint load clears
+old scheduling reservations and dependency history. A simulated power cut
+clears outstanding reservations while keeping the cumulative statistics.
+
 The v2 trailer contains a 32-byte SHA-256 digest of the block configuration
 and a 32-byte SHA-256 digest covering the file through that identity.
 All explicit settings must match, including geometry, timing, seed, payload
