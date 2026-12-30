@@ -2146,6 +2146,7 @@ void femu_test_inline_mixed(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_lun_inline(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_fdp_interference(void *obj, void *data,
                                 QGuestAllocator *alloc);
+void femu_test_cxl_dcd_full(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_cxl_dcd_lifecycle(void *obj, void *data,
                                  QGuestAllocator *alloc);
 void femu_test_sriov_pf_vf(void *obj, void *data, QGuestAllocator *alloc);

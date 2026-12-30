@@ -657,6 +657,27 @@ touches only DER state, which is safe under the CXL lock alone. Warm reset keeps
 the volatile payload and the cache and FTL contents; only mappings, pins and
 uncached ranges go. Pages map again on their next access.
 
+## Dynamic capacity releases
+
+With `dcd-regions` enabled, the mailbox handles each Release Dynamic
+Capacity command (4803h) as one transaction. Each record must fit within
+a single active extent. Records may arrive in any order. For instance,
+a full table can accept a release that splits one extent into two when
+another record in the same command releases a whole extent.
+
+After draining in-flight accesses, the device copies its extent table
+under the CXL lock and processes the records from highest to lowest
+device address. Each cut leaves its lower fragment available for the
+next cut. An overlapping record can no longer fit. The device assigns
+slots to upper fragments only after processing all cuts, so adjacent
+releases do not consume temporary slots. Pending offers keep their slots.
+
+If the resulting layout cannot fit, the device rejects the entire request
+before changing mappings, cached data or media. Otherwise it purges
+the released ranges, publishes the new layout and advances the list
+generation once per input record. The `cxl-dcd-full` test fills all 64
+slots and checks rollback, reuse, reallocation and reset.
+
 ## The LSA control channel
 
 With `lsa-control=on` the device serves an internal, zero-filled 128 MiB

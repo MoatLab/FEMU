@@ -2460,6 +2460,7 @@ void femu_register_tests_modes(void)
                  femu_test_rber_vth_and_ldpc, NULL);
     qos_add_test("fdp-interference", "femu",
                  femu_test_fdp_interference, NULL);
+    qos_add_test("cxl-dcd-full", "femu", femu_test_cxl_dcd_full, NULL);
     qos_add_test("cxl-dcd-lifecycle", "femu",
                  femu_test_cxl_dcd_lifecycle, NULL);
     qos_add_test("sriov-pf-vf-io", "femu",

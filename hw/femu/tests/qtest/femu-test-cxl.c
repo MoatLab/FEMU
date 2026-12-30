@@ -6608,18 +6608,47 @@ static void dcd_update(QTestState *qts, uint64_t mbox, uint16_t cmd,
                     ==, expected);
 }
 
+static void dcd_offer(QTestState *qts, uint64_t start, uint64_t length)
+{
+    g_autofree char *offer = g_strdup_printf("%" PRIu64 ":%" PRIu64,
+                                             start, length);
+    QDict *rsp = qtest_qmp(qts, "{ 'execute': 'qom-set', 'arguments': "
+                           "{ 'path': '/machine/peripheral/ssd', "
+                           "'property': 'x-dcd-offer', 'value': %s } }", offer);
+
+    g_assert_true(qdict_haskey(rsp, "return"));
+    qobject_unref(rsp);
+}
+
+static void dcd_accept(QTestState *qts, uint64_t mbox,
+                       uint64_t start, uint64_t length)
+{
+    uint64_t payload = mbox + CXL_MAILBOX_REGISTERS_SIZE;
+
+    dcd_offer(qts, start, length);
+    qtest_writel(qts, payload, 1);
+    qtest_writel(qts, payload + 4, 0);
+    qtest_writeq(qts, payload + 8, start);
+    qtest_writeq(qts, payload + 16, length);
+    qtest_writeq(qts, payload + 24, 0);
+    qtest_writeq(qts, mbox + A_CXL_DEV_MAILBOX_CMD, (32ULL << 16) | 0x4802);
+    qtest_writel(qts, mbox + A_CXL_DEV_MAILBOX_CTRL, 1);
+    g_assert_cmphex(qtest_readq(qts, mbox + A_CXL_DEV_MAILBOX_STS) >> 32,
+                    ==, 0);
+}
+
 static void dcd_check_generation(QTestState *qts, uint64_t mbox,
                                  uint32_t active, uint32_t generation)
 {
     uint64_t payload = mbox + CXL_MAILBOX_REGISTERS_SIZE;
 
     qtest_writel(qts, payload, 1);
-    qtest_writel(qts, payload + 4, active - 1);
+    qtest_writel(qts, payload + 4, active ? active - 1 : 0);
     qtest_writeq(qts, mbox + A_CXL_DEV_MAILBOX_CMD, (8ULL << 16) | 0x4801);
     qtest_writel(qts, mbox + A_CXL_DEV_MAILBOX_CTRL, 1);
     g_assert_cmphex(qtest_readq(qts, mbox + A_CXL_DEV_MAILBOX_STS) >> 32,
                     ==, 0);
-    g_assert_cmpuint(qtest_readl(qts, payload), ==, 1);
+    g_assert_cmpuint(qtest_readl(qts, payload), ==, !!active);
     g_assert_cmpuint(qtest_readl(qts, payload + 4), ==, active);
     g_assert_cmpuint(qtest_readl(qts, payload + 8), ==, generation);
 }
@@ -6672,21 +6701,7 @@ void femu_test_cxl_dcd_lifecycle(void *obj, void *data,
     qobject_unref(rsp);
 
     /* Offer [0, 4 MiB) via Fabric Manager hook and accept via 4802h. */
-    rsp = qtest_qmp(qts, "{ 'execute': 'qom-set', 'arguments': "
-                    "{ 'path': '/machine/peripheral/ssd', "
-                    "'property': 'x-dcd-offer', 'value': '0:0x400000' } }");
-    g_assert_true(qdict_haskey(rsp, "return"));
-    qobject_unref(rsp);
-
-    qtest_writel(qts, payload, 1);             /* updated_extent_cnt = 1 */
-    qtest_writel(qts, payload + 4, 0);         /* flags/reserved */
-    qtest_writeq(qts, payload + 8, 0);         /* start_dpa = 0 */
-    qtest_writeq(qts, payload + 16, 0x400000); /* len = 4 MiB */
-    qtest_writeq(qts, payload + 24, 0);
-    qtest_writeq(qts, mbox + A_CXL_DEV_MAILBOX_CMD, (32ULL << 16) | 0x4802);
-    qtest_writel(qts, mbox + A_CXL_DEV_MAILBOX_CTRL, 1);
-    g_assert_cmphex(qtest_readq(qts, mbox + A_CXL_DEV_MAILBOX_STS) >> 32,
-                    ==, 0);
+    dcd_accept(qts, mbox, 0, 0x400000);
 
     /* 4801h: Get Dynamic Capacity Extent List reports 1 active 4 MiB extent. */
     qtest_writel(qts, payload, 4);     /* extent_cnt = 4 */
@@ -6724,21 +6739,7 @@ void femu_test_cxl_dcd_lifecycle(void *obj, void *data,
     (void)qtest_readq(qts, FEMU_CXL_WINDOW);
 
     /* Re-offer and re-accept [0, 2 MiB): security zeroing must read back 0. */
-    rsp = qtest_qmp(qts, "{ 'execute': 'qom-set', 'arguments': "
-                    "{ 'path': '/machine/peripheral/ssd', "
-                    "'property': 'x-dcd-offer', 'value': '0:0x200000' } }");
-    g_assert_true(qdict_haskey(rsp, "return"));
-    qobject_unref(rsp);
-
-    qtest_writel(qts, payload, 1);
-    qtest_writel(qts, payload + 4, 0);
-    qtest_writeq(qts, payload + 8, 0);
-    qtest_writeq(qts, payload + 16, 0x200000);
-    qtest_writeq(qts, payload + 24, 0);
-    qtest_writeq(qts, mbox + A_CXL_DEV_MAILBOX_CMD, (32ULL << 16) | 0x4802);
-    qtest_writel(qts, mbox + A_CXL_DEV_MAILBOX_CTRL, 1);
-    g_assert_cmphex(qtest_readq(qts, mbox + A_CXL_DEV_MAILBOX_STS) >> 32,
-                    ==, 0);
+    dcd_accept(qts, mbox, 0, 0x200000);
     g_assert_cmphex(qtest_readq(qts, FEMU_CXL_WINDOW), ==, 0ULL);
 
     rsp = qtest_qmp(qts, "{ 'execute': 'qom-get', 'arguments': "
@@ -6781,6 +6782,86 @@ void femu_test_cxl_dcd_lifecycle(void *obj, void *data,
     dcd_update(qts, mbox, 0x4803, false, 0x400000, 0x600000, 0);
     dcd_check_generation(qts, mbox, 2, gen + 4);
 
+    qtest_quit(qts);
+}
+
+void femu_test_cxl_dcd_full(void *obj, void *data, QGuestAllocator *alloc)
+{
+    QTestState *qts = qtest_init(FEMU_CXL_MACHINE
+        "-device femu-cxl-ssd,id=ssd,bus=rp0,volatile-memdev=mem,"
+        "cache-pages=64,cache-ways=4,ftl=on,dcd-regions=2");
+    const uint64_t mbox = 0x90010000 + CXL_MAILBOX_REGISTERS_OFFSET;
+    const uint64_t block = 0x200000;
+
+    femu_cxl_decode(qts);
+    femu_cxl_config(qts, 53, 0x18, 0x90010000);
+    femu_cxl_config(qts, 53, 0x1c, 0);
+    dcd_accept(qts, mbox, 0, 8 * block);
+    for (unsigned i = 8; i < 71; i++) {
+        dcd_accept(qts, mbox, i * block, block);
+    }
+    dcd_check_generation(qts, mbox, 64, 64);
+    for (unsigned i = 0; i <= 10; i++) {
+        qtest_writeq(qts, FEMU_CXL_WINDOW + i * block, 0xa500 + i);
+    }
+
+    /* Two holes without spare slots must leave every byte intact. */
+    dcd_update(qts, mbox, 0x4803, false, block, 3 * block, 0x1e);
+    dcd_check_generation(qts, mbox, 64, 64);
+    for (unsigned i = 0; i <= 10; i++) {
+        g_assert_cmphex(qtest_readq(qts, FEMU_CXL_WINDOW + i * block),
+                        ==, 0xa500 + i);
+    }
+
+    /* Each split can reuse the slot freed in the same command. */
+    dcd_update(qts, mbox, 0x4803, false, block, 8 * block, 0);
+    dcd_check_generation(qts, mbox, 64, 66);
+    dcd_update(qts, mbox, 0x4803, false, 9 * block, 3 * block, 0);
+    dcd_check_generation(qts, mbox, 64, 68);
+    /* Reverse-order adjacent releases remove a prefix, with no split. */
+    dcd_update(qts, mbox, 0x4803, false, 5 * block, 4 * block, 0);
+    dcd_check_generation(qts, mbox, 64, 70);
+    for (unsigned i = 0; i <= 10; i++) {
+        if (i == 0 || i == 2 || i == 6 || i == 7 || i == 10) {
+            g_assert_cmphex(qtest_readq(qts, FEMU_CXL_WINDOW + i * block),
+                            ==, 0xa500 + i);
+        }
+    }
+    /* A duplicate must not purge the first record or free its slot. */
+    dcd_update(qts, mbox, 0x4803, false, 10 * block, 10 * block, 0x1e);
+    dcd_check_generation(qts, mbox, 64, 70);
+    g_assert_cmphex(qtest_readq(qts, FEMU_CXL_WINDOW + 10 * block),
+                    ==, 0xa50a);
+
+    /* Re-offer all released blocks and check the cache and backing data. */
+    dcd_update(qts, mbox, 0x4803, false, 10 * block, 11 * block, 0);
+    dcd_update(qts, mbox, 0x4803, false, 12 * block, 0, 0);
+    dcd_accept(qts, mbox, block, block);
+    dcd_accept(qts, mbox, 3 * block, 3 * block);
+    dcd_accept(qts, mbox, 8 * block, 5 * block);
+    dcd_check_generation(qts, mbox, 64, 76);
+    for (unsigned i = 0; i <= 12; i++) {
+        bool kept = i == 0 || i == 2 || i == 6 || i == 7;
+
+        g_assert_cmphex(qtest_readq(qts, FEMU_CXL_WINDOW + i * block),
+                        ==, kept ? 0xa500 + i : 0);
+    }
+
+    /* A pending offer occupies the last slot until reset. */
+    dcd_update(qts, mbox, 0x4803, false, 13 * block, 0, 0);
+    dcd_offer(qts, 13 * block, block);
+    dcd_update(qts, mbox, 0x4803, false, 4 * block, 0, 0x1e);
+    dcd_check_generation(qts, mbox, 63, 77);
+    qtest_qmp_assert_success(qts, "{'execute':'system_reset'}");
+    qtest_qmp_eventwait(qts, "RESET");
+    femu_cxl_decode(qts);
+    femu_cxl_config(qts, 53, 0x18, 0x90010000);
+    femu_cxl_config(qts, 53, 0x1c, 0);
+    dcd_check_generation(qts, mbox, 0, 0);
+    dcd_update(qts, mbox, 0x4802, false, 13 * block, 0, 0x1e);
+    dcd_accept(qts, mbox, 0, block);
+    dcd_check_generation(qts, mbox, 1, 1);
+    g_assert_cmphex(qtest_readq(qts, FEMU_CXL_WINDOW), ==, 0);
     qtest_quit(qts);
 }
 

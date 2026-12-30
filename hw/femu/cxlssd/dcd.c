@@ -116,19 +116,6 @@ static FemuCxlDcdExtent *dcd_alloc_slot(FemuCxlDcd *dcd)
     return NULL;
 }
 
-static uint32_t dcd_free_slots(const FemuCxlDcd *dcd)
-{
-    uint32_t n = 0;
-
-    for (uint32_t i = 0; i < FEMU_CXL_DCD_MAX_EXTENTS; i++) {
-        if (dcd->extents[i].state == FEMU_CXL_DCD_FREE ||
-            dcd->extents[i].state == FEMU_CXL_DCD_RELEASED) {
-            n++;
-        }
-    }
-    return n;
-}
-
 bool femu_cxl_dcd_dpa_active(const FemuCxlDcd *dcd, uint64_t dpa,
                              unsigned size)
 {
@@ -362,6 +349,7 @@ static CXLRetCode femu_dcd_add_rsp(const struct cxl_cmd *cmd,
     const FemuDcdUpdExt *exts = (const FemuDcdUpdExt *)(hdr + 1);
     FemuCxlDcdExtent *matched[FEMU_CXL_DCD_MAX_EXTENTS];
     uint32_t cnt, i, j;
+    FEMU_CXL_LOCK_GUARD();
 
     if (len_in < sizeof(*hdr)) {
         return CXL_MBOX_INVALID_PAYLOAD_LENGTH;
@@ -421,6 +409,81 @@ static CXLRetCode femu_dcd_add_rsp(const struct cxl_cmd *cmd,
     return CXL_MBOX_SUCCESS;
 }
 
+/*
+ * Apply cuts from high to low DPA. Each remaining cut must still fit
+ * entirely in the left fragment of one active extent. This also rejects
+ * overlapping records, without modifying the live table. Defer placing
+ * right fragments until every slot freed by this request is available.
+ */
+static bool dcd_plan_release(FemuCxlMedia *s, FemuCxlDcd *next,
+                             const FemuDcdUpdExt *exts, uint32_t cnt)
+{
+    uint32_t order[FEMU_CXL_DCD_MAX_EXTENTS];
+    g_autofree FemuCxlDcdExtent *right = g_new(FemuCxlDcdExtent, cnt);
+    uint32_t nr = 0;
+
+    for (uint32_t i = 0; i < cnt; i++) {
+        uint64_t start = le64_to_cpu(exts[i].start_dpa);
+        uint32_t pos = i;
+
+        if (!dcd_range_valid(s, start, le64_to_cpu(exts[i].len))) {
+            return false;
+        }
+        while (pos && le64_to_cpu(exts[order[pos - 1]].start_dpa) < start) {
+            order[pos] = order[pos - 1];
+            pos--;
+        }
+        order[pos] = i;
+    }
+
+    for (uint32_t i = 0; i < cnt; i++) {
+        uint64_t start = le64_to_cpu(exts[order[i]].start_dpa);
+        uint64_t end = start + le64_to_cpu(exts[order[i]].len);
+        FemuCxlDcdExtent *owner = NULL;
+        uint64_t limit;
+
+        for (uint32_t j = 0; j < FEMU_CXL_DCD_MAX_EXTENTS; j++) {
+            FemuCxlDcdExtent *e = &next->extents[j];
+
+            if (e->state == FEMU_CXL_DCD_ACTIVE && start >= e->start_dpa &&
+                end <= e->start_dpa + e->len) {
+                owner = e;
+                break;
+            }
+        }
+        if (!owner) {
+            return false;
+        }
+        limit = owner->start_dpa + owner->len;
+        owner->generation++;
+        if (start == owner->start_dpa) {
+            if (end == limit) {
+                owner->state = FEMU_CXL_DCD_RELEASED;
+            } else {
+                owner->start_dpa = end;
+                owner->len = limit - end;
+            }
+        } else {
+            owner->len = start - owner->start_dpa;
+            if (end < limit) {
+                right[nr] = *owner;
+                right[nr].start_dpa = end;
+                right[nr].len = limit - end;
+                nr++;
+            }
+        }
+    }
+    while (nr) {
+        FemuCxlDcdExtent *slot = dcd_alloc_slot(next);
+
+        if (!slot) {
+            return false;
+        }
+        *slot = right[--nr];
+    }
+    return true;
+}
+
 /* CXL r3.1 Section 8.2.9.9.9.4: Release Dynamic Capacity (4803h) */
 static CXLRetCode femu_dcd_release(const struct cxl_cmd *cmd,
                                    uint8_t *payload_in, size_t len_in,
@@ -431,7 +494,8 @@ static CXLRetCode femu_dcd_release(const struct cxl_cmd *cmd,
     FemuCxlDcd *dcd = &s->dcd;
     const FemuDcdUpdHdr *hdr = (const FemuDcdUpdHdr *)payload_in;
     const FemuDcdUpdExt *exts = (const FemuDcdUpdExt *)(hdr + 1);
-    uint32_t cnt, i, j, needed_splits = 0;
+    g_autofree FemuCxlDcd *next = NULL;
+    uint32_t cnt;
 
     if (len_in < sizeof(*hdr)) {
         return CXL_MBOX_INVALID_PAYLOAD_LENGTH;
@@ -442,105 +506,24 @@ static CXLRetCode femu_dcd_release(const struct cxl_cmd *cmd,
         return CXL_MBOX_INVALID_PAYLOAD_LENGTH;
     }
 
-    /* Transactional validation: check all release ranges before mutating. */
-    for (i = 0; i < cnt; i++) {
-        uint64_t r0 = le64_to_cpu(exts[i].start_dpa);
-        uint64_t rlen = le64_to_cpu(exts[i].len);
-        FemuCxlDcdExtent *owner = NULL;
-
-        if (!dcd_range_valid(s, r0, rlen)) {
-            return CXL_MBOX_INVALID_EXTENT_LIST;
-        }
-        for (j = 0; j < i; j++) {
-            uint64_t p0 = le64_to_cpu(exts[j].start_dpa);
-            uint64_t plen = le64_to_cpu(exts[j].len);
-
-            if (dcd_ranges_overlap(r0, rlen, p0, plen)) {
-                return CXL_MBOX_INVALID_EXTENT_LIST;
-            }
-        }
-        for (j = 0; j < FEMU_CXL_DCD_MAX_EXTENTS; j++) {
-            FemuCxlDcdExtent *e = &dcd->extents[j];
-
-            if (e->state == FEMU_CXL_DCD_ACTIVE &&
-                r0 >= e->start_dpa &&
-                r0 - e->start_dpa <= e->len &&
-                rlen <= e->len - (r0 - e->start_dpa)) {
-                owner = e;
-                break;
-            }
-        }
-        if (!owner) {
-            return CXL_MBOX_INVALID_EXTENT_LIST;
-        }
-        if (r0 > owner->start_dpa &&
-            r0 + rlen < owner->start_dpa + owner->len) {
-            needed_splits++;
-        }
-    }
-    if (needed_splits > dcd_free_slots(dcd)) {
-        return CXL_MBOX_INVALID_EXTENT_LIST;
-    }
-
     {
         FEMU_CXL_LOCK_GUARD();
 
+        /* The wait for exclusive access can drop the CXL lock. */
         femu_cxl_enter(s);
-        /* Commit releases (supporting exact, prefix, suffix, middle splits). */
-        for (i = 0; i < cnt; i++) {
-            uint64_t r0 = le64_to_cpu(exts[i].start_dpa);
-            uint64_t rlen = le64_to_cpu(exts[i].len);
-            uint64_t r1 = r0 + rlen;
-            FemuCxlDcdExtent *e = NULL;
-
-            for (j = 0; j < FEMU_CXL_DCD_MAX_EXTENTS; j++) {
-                FemuCxlDcdExtent *cand = &dcd->extents[j];
-
-                if (cand->state == FEMU_CXL_DCD_ACTIVE &&
-                    r0 >= cand->start_dpa &&
-                    r0 - cand->start_dpa <= cand->len &&
-                    rlen <= cand->len - (r0 - cand->start_dpa)) {
-                    e = cand;
-                    break;
-                }
-            }
-            g_assert(e != NULL);
-
-            if (r0 == e->start_dpa && rlen == e->len) {
-                e->state = FEMU_CXL_DCD_REVOKING;
-                e->state = FEMU_CXL_DCD_DRAINING;
-                dcd_purge_range_coherent(s, r0, rlen);
-                e->generation++;
-                e->state = FEMU_CXL_DCD_RELEASED;
-            } else if (r0 == e->start_dpa) {
-                /* Prefix release: shrink active extent from the front. */
-                e->start_dpa = r1;
-                e->len -= rlen;
-                e->generation++;
-                dcd_purge_range_coherent(s, r0, rlen);
-            } else if (r1 == e->start_dpa + e->len) {
-                /* Suffix release: shrink active extent from the tail. */
-                e->len -= rlen;
-                e->generation++;
-                dcd_purge_range_coherent(s, r0, rlen);
-            } else {
-                /* Middle split: keep [e->start_dpa, r0) and add [r1, e_end). */
-                uint64_t e_end = e->start_dpa + e->len;
-                FemuCxlDcdExtent *right = dcd_alloc_slot(dcd);
-
-                g_assert(right != NULL);
-                e->len = r0 - e->start_dpa;
-                e->generation++;
-                right->start_dpa = r1;
-                right->len = e_end - r1;
-                right->region_id = e->region_id;
-                right->generation = e->generation;
-                right->state = FEMU_CXL_DCD_ACTIVE;
-                dcd_purge_range_coherent(s, r0, rlen);
-            }
-            dcd->releases++;
-            dcd->extent_list_gen++;
+        next = g_memdup2(dcd, sizeof(*dcd));
+        if (!dcd_plan_release(s, next, exts, cnt)) {
+            femu_cxl_leave(s);
+            return CXL_MBOX_INVALID_EXTENT_LIST;
         }
+        for (uint32_t i = 0; i < cnt; i++) {
+            dcd_purge_range_coherent(s, le64_to_cpu(exts[i].start_dpa),
+                                     le64_to_cpu(exts[i].len));
+        }
+        /* Keep the cache and TRIM counters updated by the purge. */
+        memcpy(dcd->extents, next->extents, sizeof(dcd->extents));
+        dcd->releases += cnt;
+        dcd->extent_list_gen += cnt;
         femu_cxl_leave(s);
     }
     *len_out = 0;
