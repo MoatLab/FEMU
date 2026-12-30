@@ -1993,6 +1993,22 @@ void femu_register_tests_modes(void)
                 .arg = GINT_TO_POINTER(i),
             });
         }
+        for (int i = 0; i < ARRAY_SIZE(mutations); i++) {
+            g_autofree char *name =
+                g_strdup_printf("power-fdp-mutate-%s", mutations[i]);
+            g_autofree char *device_opts = g_strdup_printf(
+                "serial=%s,id=power,devsz_mb=1,femu_mode=1,secsz=512,"
+                "secs_per_pg=8,pgs_per_blk=4,blks_per_pl=25,pls_per_lun=1,"
+                "luns_per_ch=2,nchs=2,buffer_size=4,vwc=1,power_loss=on,"
+                "subsys=fdpsub,oncs=415,namespaces=2,namespace_phls=0:1,,1:2",
+                name);
+
+            qos_add_test(name, "femu", femu_test_power_mutation,
+                         &(QOSGraphTestOptions) {
+                .edge.extra_device_opts = device_opts,
+                .arg = GINT_TO_POINTER(i),
+            });
+        }
     }
     qos_add_test("power-loss-pel", "femu", femu_test_power_log,
                  &(QOSGraphTestOptions) {
@@ -2128,7 +2144,7 @@ void femu_register_tests_modes(void)
             "serial=power14,"
             "id=power,femu_mode=1,secsz=512,secs_per_pg=8,pgs_per_blk=16,"
             "blks_per_pl=80,pls_per_lun=1,luns_per_ch=4,nchs=4,"
-            "buffer_size=4,vwc=1,power_loss=on,namespaces=2",
+            "buffer_size=4,vwc=1,power_loss=on,namespaces=2,oncs=415",
     });
     qos_add_test("buffer-counters", "femu", femu_test_buffer_counters,
                  &(QOSGraphTestOptions) {

@@ -1538,6 +1538,37 @@ static void femu_durable_counts(QTestState *qts, uint64_t *lpns,
     qobject_unref(rsp);
 }
 
+void femu_test_fdp_ns_durable(void *obj, void *data, QGuestAllocator *alloc)
+{
+    QFemu *femu = obj;
+    QTestState *qts = femu->dev.bus->qts;
+    FemuCtrlState c = { 0 };
+    uint64_t buf = guest_alloc(alloc, 4096);
+    NvmeCmd flush = { .opcode = NVME_CMD_FLUSH, .nsid = cpu_to_le32(2) };
+    uint64_t lpns, gens, ended;
+    int64_t t0;
+
+    femu_enable(&c, &femu->dev, alloc);
+    femu_create_io_queues(&c);
+    femu_power_write(&c, buf, 1, 0, 8, 0x31, false);
+    femu_power_write(&c, buf, 2, 0, 8, 0x42, false);
+    femu_submit(&c, &c.io, &flush);
+    t0 = g_get_monotonic_time();
+    do {
+        g_usleep(1000);
+        femu_durable_counts(qts, &lpns, &gens, &ended);
+    } while (gens == ended && g_get_monotonic_time() - t0 < G_USEC_PER_SEC);
+    /* Only NS2 entered the journal. NS1 still lives in the buffer. */
+    g_assert_cmpuint(gens - ended, ==, 1);
+    femu_power_cut(&c);
+    femu_power_read(&c, buf, 1, 0, 0);
+    femu_power_read(&c, buf, 2, 0, 0);
+    femu_queue_free(&c, &c.io);
+    femu_disable(&c);
+    guest_free(alloc, buf);
+    qos_invalidate_command_line();
+}
+
 /*
  * durable_at_done with 2 s programs:
  * - A is flushed: its program has ended;

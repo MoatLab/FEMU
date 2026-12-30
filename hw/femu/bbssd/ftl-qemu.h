@@ -101,6 +101,9 @@ void ssd_durable_push(struct ssd *ssd, NvmeNamespace *ns, uint64_t lpn,
 void ssd_page_restore(struct ssd *ssd, NvmeNamespace *ns, uint64_t lpn,
                       const uint8_t *undo, const uint8_t *state,
                       const uint8_t *keep);
+uint64_t ssd_buffer_flush_ns(struct ssd *ssd, NvmeNamespace *ns,
+                             uint64_t stime, bool *held);
+int64_t ssd_durable_deadline_ns(struct ssd *ssd, NvmeNamespace *ns);
 void ssd_durable_drop_ns(struct ssd *ssd, NvmeNamespace *ns);
 uint64_t ssd_write_zeroes(struct ssd *ssd, NvmeRequest *req);
 void ssd_deallocate_fdp_ns(struct ssd *ssd, NvmeNamespace *ns);

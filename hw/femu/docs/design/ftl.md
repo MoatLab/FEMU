@@ -1215,7 +1215,10 @@ runs out of space, these commands return Capacity Exceeded. A shutdown
 sets Controller Fatal Status in that case. An FUA write programs a whole
 NAND page, so buffered neighbours in that page become durable with it.
 
-FDP supports simulated power loss with one static BBSSD namespace. Each
+FDP supports simulated power loss with static BBSSD namespaces. A Flush
+writes back the target namespace's pages in the shared buffer. A protected
+cut drains all namespaces. On an unprotected cut, the global NAND page
+number identifies the namespace whose data and LBA state to restore. Each
 buffered page keeps its original undo record across changes of placement
 handle. A cut drops the pending placement and restores the original
 bytes. Host write counters include acknowledged writes lost in the cut.

@@ -681,11 +681,12 @@ static void buffer_wbf_mark(struct ssd *ssd, NvmeRequest *req,
 uint16_t bbssd_drain_namespace(NvmeNamespace *ns, uint64_t stime, int64_t *lat)
 {
     int64_t elapsed;
+    bool held;
 
     if (!ns->ctrl->power_loss || !ns->ssd) {
         return NVME_SUCCESS;
     }
-    elapsed = ssd_buffer_destage(ns->ssd, 0, stime);
+    elapsed = ssd_buffer_flush_ns(ns->ssd, ns, stime, &held);
     if (unlikely(ns->ssd->sp.prog_oneshot)) {
         uint64_t os_lat = ssd_oneshot_seal_all(ns->ssd, stime);
 
@@ -698,8 +699,7 @@ uint16_t bbssd_drain_namespace(NvmeNamespace *ns, uint64_t stime, int64_t *lat)
     if (unlikely(ns->ctrl->wbf) && femu_wbf_pending(ns->ctrl, ns->id)) {
         return NVME_WRITE_FAULT;
     }
-    return ns->ssd->write_buffer_cnt ? NVME_CAP_EXCEEDED | NVME_DNR :
-                                      NVME_SUCCESS;
+    return held ? NVME_CAP_EXCEEDED | NVME_DNR : NVME_SUCCESS;
 }
 
 /*
@@ -728,6 +728,11 @@ uint16_t bbssd_flush_all(FemuCtrl *n)
                 uint64_t lat;
 
                 if (!ssd || (!ssd->sp.buffer_size && !ssd->sp.prog_oneshot)) {
+                    continue;
+                }
+                /* A controller-wide drain visits the shared FDP buffer once. */
+                if (ssd->fdp_enabled && ssd->nr_ns_slices &&
+                    ssd_ns(ssd) != ns) {
                     continue;
                 }
                 lat = ssd_buffer_destage(ssd, 0, now);
@@ -855,6 +860,9 @@ bool bbssd_power_loss(NvmeNamespace *ns, struct FemuFsCut *cut)
     struct ssd *ssd = ns->ssd;
     struct buffer_entry *entry;
 
+    if (ssd->fdp_enabled && ssd->nr_ns_slices && ssd_ns(ssd) != ns) {
+        return false;
+    }
     /* OCP SMART-21 resets on a power cycle */
     qatomic_set(&ssd->unaligned_writes, 0);
     /* the buffer is the ssd's: the first namespace that has it takes all */
@@ -870,8 +878,8 @@ bool bbssd_power_loss(NvmeNamespace *ns, struct FemuFsCut *cut)
         if (entry->lie) {
             ssd_ctrl(ssd)->fault_lie_lost++;
         }
-        ssd_page_restore(ssd, ns, entry->lpn, entry->undo,
-                         entry->lba_state, NULL);
+        ssd_page_restore(ssd, ssd_lpn_ns(ssd, entry->lpn), entry->lpn,
+                         entry->undo, entry->lba_state, NULL);
     }
     /* durable_at_done: programs that had not ended give their pages back */
     if (ssd_durable_on(ssd) && ssd_ns(ssd) == ns &&

@@ -575,10 +575,38 @@ void femu_test_power_namespaces(void *obj, void *data,
     femu_create_io_queues(&c);
     femu_power_write(&c, buf, 1, 0, 8, 0x31, false);
     femu_power_write(&c, buf, 2, 0, 8, 0x42, false);
-    femu_power_flush(&c, 2);
-    femu_power_cut(&c);
-    femu_power_read(&c, buf, 1, 0, 0);
-    femu_power_read(&c, buf, 2, 0, 0x42);
+    if (data) {
+        /* Protected cut drains both namespaces without a host Flush. */
+        femu_power_cut(&c);
+        femu_power_read(&c, buf, 1, 0, 0x31);
+        femu_power_read(&c, buf, 2, 0, 0x42);
+    } else {
+        NvmeRwCmd rw = { .opcode = NVME_CMD_WRITE_UNCOR,
+                         .nsid = cpu_to_le32(2) };
+
+        femu_power_flush(&c, 2);
+        femu_power_cut(&c);
+        femu_power_read(&c, buf, 1, 0, 0);
+        femu_power_read(&c, buf, 2, 0, 0x42);
+
+        /* Reverse the roles and roll back a partial overwrite. */
+        femu_power_write(&c, buf, 2, 7, 1, 0x53, false);
+        femu_power_write(&c, buf, 1, 0, 8, 0x64, false);
+        femu_power_flush(&c, 1);
+        femu_power_cut(&c);
+        femu_power_read(&c, buf, 1, 7, 0x64);
+        femu_power_read(&c, buf, 2, 7, 0x42);
+
+        /* Restore the error bit in NS2 only. */
+        g_assert_cmphex(femu_io(&c, (NvmeCmd *)&rw), ==, NVME_SUCCESS);
+        femu_power_write(&c, buf, 2, 0, 1, 0x75, false);
+        femu_power_cut(&c);
+        femu_power_read(&c, buf, 1, 0, 0x64);
+        rw.opcode = NVME_CMD_READ;
+        rw.dptr.prp1 = cpu_to_le64(buf);
+        g_assert_cmphex(FEMU_SC(femu_io(&c, (NvmeCmd *)&rw)), ==,
+                       NVME_UNRECOVERED_READ);
+    }
     guest_free(alloc, buf);
     femu_queue_free(&c, &c.io);
     femu_disable(&c);

@@ -217,10 +217,9 @@ bool nvme_check_constraints(FemuCtrl *n, Error **errp)
     }
     /* FDP has a single controller but shares one buffer across namespaces. */
     if (n->power_loss && n->subsys &&
-        (n->num_namespaces != 1 || n->awupf_lbas ||
-         n->sdc || n->events_file)) {
-        error_setg(errp, "power_loss with FDP requires one namespace and "
-                   "excludes awupf_lbas, sdc and events_file");
+        (n->awupf_lbas || n->sdc || n->events_file)) {
+        error_setg(errp, "power_loss with FDP excludes awupf_lbas, sdc "
+                   "and events_file");
         return false;
     }
     /*

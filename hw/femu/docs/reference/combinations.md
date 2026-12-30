@@ -38,7 +38,7 @@ own description allows. A message keeps its format directives (`%s`,
 ## `awupf_lbas`
 
 - awupf_lbas: %s
-- power_loss with FDP requires one namespace and excludes awupf_lbas, sdc and events_file
+- power_loss with FDP excludes awupf_lbas, sdc and events_file
 
 ## `backend_file`
 
@@ -468,7 +468,7 @@ own description allows. A message keeps its format directives (`%s`,
 - ftl_workers > 1 requires static multi-namespace bbssd with independent FTL domains (no shared_ftl, shared_nand_bus, ns_mgmt, subsys/FDP, events_file, power_loss, fused_cw, parallel_read_kib, x-replay-clock, csd_pause, gc_idle, plm, opal or kpio)
 - parallel_read_kib needs at least two private channel groups, one per namespace, without plm, power_loss, events_file, streams, fused_cw, power_states or idle GC
 - poll_mode=adaptive is not supported with events_file
-- power_loss with FDP requires one namespace and excludes awupf_lbas, sdc and events_file
+- power_loss with FDP excludes awupf_lbas, sdc and events_file
 - test clock does not work with events_file
 - the events_file schedule has not started
 - the events_file schedule is stopped already
@@ -1821,7 +1821,7 @@ own description allows. A message keeps its format directives (`%s`,
 - plp needs power_loss=on
 - power_loss requires bbssd, buffer_size > 0, no namespace management and no non-FDP subsystem
 - power_loss requires page-aligned namespaces and whole LBAs per NAND page
-- power_loss with FDP requires one namespace and excludes awupf_lbas, sdc and events_file
+- power_loss with FDP excludes awupf_lbas, sdc and events_file
 - sanitize_ms and sanitize_ops do not work with power_loss yet
 - sdc needs power_loss=on
 - simulated power loss requires a realized power_loss device
@@ -2062,7 +2062,7 @@ own description allows. A message keeps its format directives (`%s`,
 
 - femu: backend_mode=metaonly is not supported with memdev, migratable, cxl_ssd, persist_file, shared namespaces, meta, power_loss, durable_at_done, pi, x-opal, kpio, sdc or OCSSD
 - femu: backend_mode=sparse-file is not supported with memdev, migratable, cxl_ssd, persist_file, shared namespaces, meta, power_loss, durable_at_done, pi, x-opal, kpio, sdc or OCSSD
-- power_loss with FDP requires one namespace and excludes awupf_lbas, sdc and events_file
+- power_loss with FDP excludes awupf_lbas, sdc and events_file
 - sdc is not supported with %s
 - sdc needs power_loss=on
 - sdc_ppm and sdc_kind need sdc=on

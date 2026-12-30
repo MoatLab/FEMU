@@ -1921,6 +1921,7 @@ static uint64_t bb_ftl_process_req_ssd(FemuCtrl *n, NvmeNamespace *ns,
 {
     uint64_t lat = 0;
     uint16_t status0;
+    bool flush_held;
 
     if (!ssd) {
         return 0;
@@ -2001,7 +2002,7 @@ static uint64_t bb_ftl_process_req_ssd(FemuCtrl *n, NvmeNamespace *ns,
         if (femu_plp_ok(n)) {
             break;
         }
-        lat = ssd_buffer_destage(ssd, 0, req->stime);
+        lat = ssd_buffer_flush_ns(ssd, ns, req->stime, &flush_held);
         if (unlikely(ssd->sp.prog_oneshot)) {
             uint64_t os_lat = ssd_oneshot_seal_all(
                 ssd, req->stime ? req->stime : ssd_now(ssd));
@@ -2030,7 +2031,7 @@ static uint64_t bb_ftl_process_req_ssd(FemuCtrl *n, NvmeNamespace *ns,
          * one, also with an empty buffer. Later writes do not move it.
          */
         if (ssd_durable_on(ssd)) {
-            int64_t end = ssd_durable_deadline(ssd);
+            int64_t end = ssd_durable_deadline_ns(ssd, ns);
 
             if (end > (int64_t)req->stime) {
                 lat = MAX(lat, end - (int64_t)req->stime);
@@ -2041,7 +2042,7 @@ static uint64_t bb_ftl_process_req_ssd(FemuCtrl *n, NvmeNamespace *ns,
             ssd->flush_done = MAX(ssd->flush_done, req->stime + lat);
         }
         /* pages still held had no room on the media: say so */
-        if (ssd->write_buffer_cnt) {
+        if (flush_held) {
             req->status = NVME_CAP_EXCEEDED | NVME_DNR;
         }
         break;

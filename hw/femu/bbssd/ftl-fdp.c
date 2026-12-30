@@ -2446,17 +2446,25 @@ static bool fdp_buffer_wanted(struct ssd *ssd, const bool *want,
     return !want || want[e->ruhid * ssd->nrg + e->rgid];
 }
 
+typedef struct FdpFlushRange {
+    uint64_t first;
+    uint64_t past;
+    bool held;
+} FdpFlushRange;
+
 /*
  * Write the oldest pages of the write buffer to the media, at most @budget
  * of them, or all with 0, of the (handle, group) pairs @want names, or of
- * all with NULL. Each goes to the active unit of the handle and group its
+ * all with NULL. An optional @range limits a namespace drain to its pages
+ * and records any failed write-back. Each page goes to the unit its
  * last write placed it with, so no unit takes another handle's pages. A
  * page whose handle has no unit in its group, and no free one, stays held;
  * the write-back goes on with the pages of the other groups. Returns the
  * modelled time of the programs.
  */
 static uint64_t fdp_buffer_destage_some(struct ssd *ssd, int budget,
-                                        uint64_t stime, const bool *want)
+                                        uint64_t stime, const bool *want,
+                                        FdpFlushRange *range)
 {
     struct ssdparams *spp = &ssd->sp;
     uint64_t pg = (uint64_t)spp->secsz * spp->secs_per_pg;
@@ -2469,7 +2477,9 @@ static uint64_t fdp_buffer_destage_some(struct ssd *ssd, int budget,
          e && (budget <= 0 || done < budget); e = next) {
         FemuRuHandle *ruh;
 
-        if (blocked[e->rgid] || !fdp_buffer_wanted(ssd, want, e)) {
+        if (!fdp_buffer_wanted(ssd, want, e) ||
+            (range && (e->lpn < range->first || e->lpn >= range->past)) ||
+            blocked[e->rgid]) {
             next = QTAILQ_NEXT(e, b_entry);
             continue;
         }
@@ -2479,6 +2489,9 @@ static uint64_t fdp_buffer_destage_some(struct ssd *ssd, int budget,
         next = QTAILQ_NEXT(e, b_entry);
         if (!fdp_ruh_ready(ssd, ruh, e->rgid)) {
             /* the group is out of room; later pages of it wait too */
+            if (range) {
+                range->held = true;
+            }
             blocked[e->rgid] = true;
             continue;
         }
@@ -2492,6 +2505,9 @@ static uint64_t fdp_buffer_destage_some(struct ssd *ssd, int budget,
             }
             if (!fdp_program_page(ssd, &ssd->rg[e->rgid], ruh, e->lpn,
                                   book, NULL, 0, 0, e, &curlat)) {
+                if (range) {
+                    range->held = true;
+                }
                 break;
             }
             maxlat = MAX(maxlat, wait + curlat);
@@ -2512,7 +2528,26 @@ static uint64_t fdp_buffer_destage_some(struct ssd *ssd, int budget,
 
 uint64_t fdp_buffer_destage(struct ssd *ssd, int budget, uint64_t stime)
 {
-    return fdp_buffer_destage_some(ssd, budget, stime, NULL);
+    return fdp_buffer_destage_some(ssd, budget, stime, NULL, NULL);
+}
+
+/* A peer's dirty pages neither participate in nor fail a namespace Flush. */
+uint64_t ssd_buffer_flush_ns(struct ssd *ssd, NvmeNamespace *ns,
+                             uint64_t stime, bool *held)
+{
+    FdpFlushRange range = { 0 };
+    uint64_t lat;
+
+    if (!ssd->fdp_enabled || !ssd->nr_ns_slices || !ns->ctrl->power_loss) {
+        lat = ssd_buffer_destage(ssd, 0, stime);
+        *held = ssd->write_buffer_cnt != 0;
+        return lat;
+    }
+    range.first = ssd->ns_slice_lo[ns->id - 1];
+    range.past = range.first + ns->size / ssd_page_size(ssd);
+    lat = fdp_buffer_destage_some(ssd, 0, stime, NULL, &range);
+    *held = range.held;
+    return lat;
 }
 
 /*
@@ -2538,7 +2573,7 @@ uint64_t fdp_buffer_destage_update(struct ssd *ssd, NvmeRequest *req,
             want[ns->fdp.phs[ph] * ssd->nrg + rg] = true;
         }
     }
-    lat = fdp_buffer_destage_some(ssd, 0, req->stime, want);
+    lat = fdp_buffer_destage_some(ssd, 0, req->stime, want, NULL);
     *held = false;
     QTAILQ_FOREACH(e, &ssd->write_buffer, b_entry) {
         *held |= fdp_buffer_wanted(ssd, want, e);

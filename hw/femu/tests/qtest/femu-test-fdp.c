@@ -3782,7 +3782,8 @@ void femu_test_fdp_ns_refused(void *obj, void *data,
         const char *want;
     } cases[] = {
         { "'devsz_mb':1,'femu_mode':1,'namespaces':2,'subsys':'fdpsub',"
-          "'power_loss':true,'buffer_size':4", "power_loss with FDP" },
+          "'power_loss':true,'buffer_size':4,'sdc':true",
+          "power_loss with FDP" },
         { "'devsz_mb':1,'femu_mode':1,'subsys':'fdpsub','power_loss':true,"
           "'buffer_size':4,'awupf_lbas':2", "power_loss with FDP" },
         { "'devsz_mb':1,'femu_mode':1,'namespaces':2,'subsys':'fdpsub',"

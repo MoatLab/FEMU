@@ -1173,6 +1173,7 @@ void femu_test_power_loss(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_power_durable(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_power_destage(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_power_cache_off(void *obj, void *data, QGuestAllocator *alloc);
+void femu_test_fdp_ns_durable(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_power_namespaces(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_power_lifecycle(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_power_validity(void *obj, void *data, QGuestAllocator *alloc);

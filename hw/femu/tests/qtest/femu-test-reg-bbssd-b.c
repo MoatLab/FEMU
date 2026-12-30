@@ -924,6 +924,31 @@ void femu_register_tests_bbssd_b(void)
             "pgs_per_blk=4,blks_per_pl=25,pls_per_lun=1,luns_per_ch=2,nchs=2,"
             "subsys=fdpsub",
     });
+    qos_add_test("power-fdp-ns-plp", "femu", femu_test_power_namespaces,
+                 &(QOSGraphTestOptions) {
+        .arg = GINT_TO_POINTER(1),
+        .edge.extra_device_opts =
+            "id=power,devsz_mb=1,femu_mode=1,secsz=512,secs_per_pg=8,"
+            "pgs_per_blk=4,blks_per_pl=25,pls_per_lun=1,luns_per_ch=2,nchs=2,"
+            "subsys=fdpsub,namespaces=2,namespace_phls=0:1,,1:2,"
+            "buffer_size=4,power_loss=on,vwc=0,plp=on",
+    });
+    qos_add_test("power-fdp-ns-durable", "femu", femu_test_fdp_ns_durable,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts =
+            "id=power,devsz_mb=1,femu_mode=1,secsz=512,secs_per_pg=8,"
+            "pgs_per_blk=4,blks_per_pl=25,pls_per_lun=1,luns_per_ch=2,nchs=2,"
+            "subsys=fdpsub,namespaces=2,namespace_phls=0:1,,1:2,"
+            "buffer_size=4,power_loss=on,vwc=1,durable_at_done=on,pg_wr_lat=2000000000",
+    });
+    qos_add_test("power-fdp-namespaces", "femu", femu_test_power_namespaces,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts =
+            "id=power,devsz_mb=1,femu_mode=1,secsz=512,secs_per_pg=8,"
+            "pgs_per_blk=4,blks_per_pl=25,pls_per_lun=1,luns_per_ch=2,nchs=2,"
+            "subsys=fdpsub,namespaces=2,namespace_phls=0:1,,1:2,"
+            "buffer_size=4,power_loss=on,vwc=1,oncs=415",
+    });
     qos_add_test("power-fdp-placement", "femu", femu_test_fdp_power,
                  &(QOSGraphTestOptions) {
         .edge.extra_device_opts =

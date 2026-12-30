@@ -786,7 +786,7 @@ static const FemuPropDesc femu_ctrl_descs[] = {
       "page-aligned namespaces and whole LBAs per NAND page. "
       "Use vwc=1 for volatile buffering. "
       "Restores metadata and PI with the data. Excludes ns_mgmt, "
-      "namespace_modes and cxl_ssd. A subsystem requires single-namespace "
+      "namespace_modes and cxl_ssd. A subsystem requires "
       "FDP without awupf_lbas, sdc or events_file" },
     { "plp",
       "with power_loss: power-loss protection; a cut writes the buffer "

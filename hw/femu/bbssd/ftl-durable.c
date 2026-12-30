@@ -417,11 +417,18 @@ void ssd_durable_drop_ns(struct ssd *ssd, NvmeNamespace *ns)
 /* the latest end of a pending program; 0 when none is pending */
 int64_t ssd_durable_deadline(struct ssd *ssd)
 {
+    return ssd_durable_deadline_ns(ssd, NULL);
+}
+
+int64_t ssd_durable_deadline_ns(struct ssd *ssd, NvmeNamespace *ns)
+{
     int64_t end = 0;
     ssd_gen *g;
 
     QTAILQ_FOREACH(g, &ssd->gens, link) {
-        end = MAX(end, g->done);
+        if (!ns || g->ns == ns) {
+            end = MAX(end, g->done);
+        }
     }
     return end;
 }
