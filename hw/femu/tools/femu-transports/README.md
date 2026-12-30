@@ -13,6 +13,27 @@ exact same Tier-2 `libfemu-core.a` FTL and NAND media engine as QEMU FEMU:
   `Connect`/`Property Get`/`Property Set`, `Identify`, FDP `Write`
   (`DTYPE=2`/`DSPEC`), `Read`, `Flush`, `DSM Deallocate`, and JBOF DPU pacing.
 
+## Experimental vfio-user mapped doorbells
+
+The default endpoint processes doorbell writes through the socket. For a
+polling client that requires a direct mapping, start the daemon with
+`--transport vfio-user --mapped-doorbells --socket /run/user/1000/femu/cntrl`.
+Use a private directory owned by the daemon user and substitute the actual
+runtime directory. SPDK expects the parent directory as its transport address
+and appends the final component itself.
+
+The Linux daemon offers one sparse BAR0 area at offset 4096, length 4096.
+The shared file has a fixed size. Its first page contains padding. Controller
+registers remain socket operations. The socket thread polls shared SQ tails
+and CQ heads while the controller is ready, which can occupy a CPU even at
+idle. Clients must advance CQ heads to release space. A partial socket frame
+can stall polling. Use a trusted local peer on a little-endian Linux system
+with 4 KiB pages. One connection owns the daemon and its DMA mappings.
+
+This path is unbuilt and untested. SPDK attachment, queue bring-up, reset
+and workload interoperability remain open. The endpoint has 16 DMA regions,
+16 I/O queue pairs, a limited admin command set and no interrupt delivery.
+
 ## Build & Self-Test
 
 ```bash

@@ -20,6 +20,7 @@
 #include <fcntl.h>
 #include <getopt.h>
 #include <inttypes.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -38,6 +39,7 @@
 #include <unistd.h>
 #ifdef __linux__
 #include <linux/io_uring.h>
+#include <linux/vfio.h>
 #endif
 #include "femu-model.h"
 
@@ -61,6 +63,9 @@
 #define VFIO_REGION_BAR0             0U
 #define VFIO_REGION_PCI_CFG          7U
 #define HOST_MAX_IO_QS               16U
+#define HOST_DB_OFFSET           4096U
+#define HOST_DB_BYTES            4096U
+#define HOST_DB_SLOTS            (2U * (HOST_MAX_IO_QS + 1U))
 #define HOST_MAX_DMA_REGIONS         16U
 
 typedef struct VfuHdr {
@@ -302,6 +307,8 @@ typedef struct HostServer {
     HostDmaRegion    dma[HOST_MAX_DMA_REGIONS];
     size_t           ndma;
     uint8_t          pci_cfg[256];
+    int              db_fd;
+    uint32_t         *db;
     uint32_t         cc;
     uint32_t         csts;
     uint32_t         aqa;
@@ -367,8 +374,44 @@ static void host_init_pci_cfg(HostServer *s)
     s->pci_cfg[0x0b] = 0x01;
 }
 
+/* Keep the register page private. The fd contains only padding and
+ * doorbells, and the peer cannot truncate the mapping underneath us. */
+static bool host_map_doorbells(HostServer *s)
+{
+    int fd = memfd_create("femu-doorbells", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    void *page;
+
+    if (fd < 0) {
+        return false;
+    }
+    if (ftruncate(fd, HOST_DB_OFFSET + HOST_DB_BYTES) == 0 &&
+        fcntl(fd, F_ADD_SEALS, F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL) == 0) {
+        page = mmap(NULL, HOST_DB_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED,
+                    fd, HOST_DB_OFFSET);
+        if (page != MAP_FAILED) {
+            s->db = page;
+            s->db_fd = fd;
+            return true;
+        }
+    }
+    int saved = errno;
+    close(fd);
+    errno = saved;
+    return false;
+}
+
+static void host_store_db(HostServer *s, unsigned slot, uint32_t value)
+{
+    if (s->db) {
+        __atomic_store_n(&s->db[slot], value, __ATOMIC_RELEASE);
+    }
+}
+
 static void host_reset_ctrl(HostServer *s)
 {
+    for (unsigned i = 0; i < HOST_DB_SLOTS; i++) {
+        host_store_db(s, i, 0);
+    }
     s->cc = 0;
     s->csts = 0;
     memset(&s->asq, 0, sizeof(s->asq));
@@ -483,12 +526,24 @@ static void host_post_cqe(HostServer *s, HostNvmeQueue *cq, uint16_t sqid,
     cqe.sq_id = sqid;
     cqe.cid = cid;
     cqe.status = (uint16_t)((status << 1) | (cq->phase & 1U));
-    ring[cq->tail] = cqe;
+    /* Publish the phase bit only after all data and CQE fields are visible.
+     * Use bytes so even a misaligned DMA base needs no atomic word access. */
+    uint8_t *entry = (uint8_t *)&ring[cq->tail];
+    memcpy(entry, &cqe, 14);
+    entry[15] = (uint8_t)(cqe.status >> 8);
+    __atomic_store_n(entry + 14, (uint8_t)cqe.status, __ATOMIC_RELEASE);
     cq->tail++;
     if (cq->tail >= cq->size) {
         cq->tail = 0;
         cq->phase ^= 1U;
     }
+}
+
+/* The mapped path can observe submissions before the client advances
+ * its CQ head. Leave one slot empty and retry from the SQ head next poll. */
+static bool host_cq_full(HostServer *s, HostNvmeQueue *cq)
+{
+    return !cq->size || (s->db && (cq->tail + 1U) % cq->size == cq->head);
 }
 
 static void host_process_admin_sq(HostServer *s, uint16_t new_tail)
@@ -499,7 +554,7 @@ static void host_process_admin_sq(HostServer *s, uint16_t new_tail)
     if (!ring || !s->asq.size || new_tail >= s->asq.size) {
         return;
     }
-    while (s->asq.head != new_tail) {
+    while (s->asq.head != new_tail && !host_cq_full(s, &s->acq)) {
         HostNvmeCmd cmd = ring[s->asq.head];
         uint16_t status = 0;
         uint32_t dw0 = 0;
@@ -527,7 +582,8 @@ static void host_process_admin_sq(HostServer *s, uint16_t new_tail)
                 memcpy(idbuf + 16, &nsze, sizeof(nsze));
                 idbuf[128 + 2] = 9; /* 512 B LBA */
             } else if (cns == 2U) {
-                uint32_t one = 1;
+                /* Return only active IDs strictly above the starting NSID. */
+                uint32_t one = cmd.nsid == 0 ? 1 : 0;
 
                 memcpy(idbuf, &one, sizeof(one));
             } else {
@@ -545,6 +601,7 @@ static void host_process_admin_sq(HostServer *s, uint16_t new_tail)
             if (!qid || qid > HOST_MAX_IO_QS || qsz < 2) {
                 status = 0x0101;
             } else {
+                host_store_db(s, 2U * qid + 1U, 0);
                 s->iocq[qid].gpa = cmd.prp1;
                 s->iocq[qid].size = qsz;
                 s->iocq[qid].head = 0;
@@ -561,6 +618,7 @@ static void host_process_admin_sq(HostServer *s, uint16_t new_tail)
                 !cqid || cqid > HOST_MAX_IO_QS || !s->iocq[cqid].active) {
                 status = 0x0101;
             } else {
+                host_store_db(s, 2U * qid, 0);
                 s->iosq[qid].gpa = cmd.prp1;
                 s->iosq[qid].size = qsz;
                 s->iosq[qid].head = 0;
@@ -616,7 +674,7 @@ static void host_process_io_sq(HostServer *s, uint16_t sqid, uint16_t new_tail)
         return;
     }
 
-    while (sq->head != new_tail) {
+    while (sq->head != new_tail && !host_cq_full(s, cq)) {
         HostNvmeCmd cmd = ring[sq->head];
         FemuIssue iss;
         FtlResult res;
@@ -809,6 +867,132 @@ static bool recv_vfu_msg(int fd, VfuHdr *hdr, uint8_t *payload, size_t cap,
     return true;
 }
 
+static size_t host_region_info(HostServer *s, VfuRegInfo ri, uint8_t *out,
+                               int *reply_fd)
+{
+    uint32_t available = ri.argsz;
+    size_t len = sizeof(ri);
+
+    ri.size = ri.index == VFIO_REGION_BAR0 ? 16384 :
+              ri.index == VFIO_REGION_PCI_CFG ? sizeof(s->pci_cfg) : 0;
+    ri.flags = ri.size ? VFIO_REGION_INFO_FLAG_READ |
+                         VFIO_REGION_INFO_FLAG_WRITE : 0;
+    ri.offset = 0;
+    ri.argsz = sizeof(ri);
+    ri.cap_offset = 0;
+    if (ri.index == VFIO_REGION_BAR0 && s->db) {
+        struct vfio_region_info_cap_sparse_mmap cap = {
+            .header = { .id = VFIO_REGION_INFO_CAP_SPARSE_MMAP, .version = 1 },
+            .nr_areas = 1,
+        };
+        struct vfio_region_sparse_mmap_area area = {
+            .offset = HOST_DB_OFFSET, .size = HOST_DB_BYTES,
+        };
+
+        ri.argsz += sizeof(cap) + sizeof(area);
+        ri.flags |= VFIO_REGION_INFO_FLAG_CAPS | VFIO_REGION_INFO_FLAG_MMAP;
+        if (available >= ri.argsz) {
+            ri.cap_offset = sizeof(ri);
+            memcpy(out + len, &cap, sizeof(cap));
+            len += sizeof(cap);
+            memcpy(out + len, &area, sizeof(area));
+            len += sizeof(area);
+            *reply_fd = s->db_fd;
+        }
+    }
+    memcpy(out, &ri, sizeof(ri));
+    return len;
+}
+
+/* DMA unmap, reset and queue dispatch all run on the socket owner. */
+static void host_poll_doorbells(HostServer *s)
+{
+    for (unsigned i = 0; i <= HOST_MAX_IO_QS; i++) {
+        HostNvmeQueue *cq = i ? &s->iocq[i] : &s->acq;
+        if (!i || cq->active) {
+            uint32_t head = __atomic_load_n(&s->db[2 * i + 1], __ATOMIC_ACQUIRE);
+            if (head < cq->size) {
+                cq->head = head;
+            }
+        }
+    }
+    for (unsigned i = 0; i <= HOST_MAX_IO_QS; i++) {
+        HostNvmeQueue *sq = i ? &s->iosq[i] : &s->asq;
+        if (i && !sq->active) {
+            continue;
+        }
+        uint32_t tail = __atomic_load_n(&s->db[2 * i], __ATOMIC_ACQUIRE);
+        if (tail >= sq->size || tail == sq->head) {
+            continue;
+        }
+        if (i) {
+            if (!host_cq_full(s, &s->iocq[sq->cqid])) {
+                host_process_io_sq(s, i, tail);
+            }
+        } else {
+            host_process_admin_sq(s, tail);
+        }
+    }
+}
+
+static bool host_wait_request(HostServer *s, int fd)
+{
+    struct pollfd pfd = { .fd = fd, .events = POLLIN };
+
+    while (s->db && s->csts == 1U) {
+        host_poll_doorbells(s);
+        int ret = poll(&pfd, 1, 0);
+        if (ret > 0) {
+            return (pfd.revents & POLLIN) != 0;
+        }
+        if (ret < 0 && errno != EINTR) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void host_read_regs(HostServer *s, uint64_t offset, uint8_t *out,
+                           uint32_t count)
+{
+    /* The caller zero-fills reserved bytes. Support split reads of CAP,
+     * ASQ and ACQ as well as naturally aligned 64-bit requests. */
+    uint8_t regs[0x38] = { 0 };
+    uint64_t cap = 0x000000200101003fULL; /* NVM, TO=1, CQR, 64 entries */
+    uint32_t vs = 0x00020100U;
+
+    if (offset >= sizeof(regs)) {
+        return;
+    }
+    memcpy(regs, &cap, sizeof(cap));
+    memcpy(regs + 0x08, &vs, sizeof(vs));
+    memcpy(regs + 0x14, &s->cc, sizeof(s->cc));
+    memcpy(regs + 0x1c, &s->csts, sizeof(s->csts));
+    memcpy(regs + 0x24, &s->aqa, sizeof(s->aqa));
+    memcpy(regs + 0x28, &s->asq_gpa, sizeof(s->asq_gpa));
+    memcpy(regs + 0x30, &s->acq_gpa, sizeof(s->acq_gpa));
+    if (count > sizeof(regs) - offset) {
+        count = sizeof(regs) - offset;
+    }
+    memcpy(out, regs + offset, count);
+}
+
+static void host_write_cc(HostServer *s, uint32_t cc)
+{
+    if (!(cc & 1U)) {
+        host_reset_ctrl(s);
+    } else if (!(s->cc & 1U)) {
+        s->asq.gpa = s->asq_gpa;
+        s->asq.size = (s->aqa & 0xfffU) + 1U;
+        s->acq.gpa = s->acq_gpa;
+        s->acq.size = ((s->aqa >> 16) & 0xfffU) + 1U;
+        s->acq.phase = 1;
+    }
+    s->cc = cc;
+    /* All issued I/O completes synchronously before this register write. */
+    s->csts = (cc & 1U) ? ((cc & (3U << 14)) ? 9U : 1U) : 0;
+}
+
 static void host_serve_vfu_conn(HostServer *s, int conn_fd)
 {
     uint8_t inbuf[4096];
@@ -817,8 +1001,10 @@ static void host_serve_vfu_conn(HostServer *s, int conn_fd)
     size_t plen = 0;
     int got_fd = -1;
 
-    while (recv_vfu_msg(conn_fd, &hdr, inbuf, sizeof(inbuf), &plen, &got_fd)) {
+    while (host_wait_request(s, conn_fd) &&
+           recv_vfu_msg(conn_fd, &hdr, inbuf, sizeof(inbuf), &plen, &got_fd)) {
         VfuHdr rep = hdr;
+        int reply_fd = -1;
         size_t rlen = 0;
 
         rep.flags = VFIO_USER_F_TYPE_REPLY;
@@ -836,7 +1022,7 @@ static void host_serve_vfu_conn(HostServer *s, int conn_fd)
         } else if (hdr.cmd == VFIO_USER_DEVICE_GET_INFO) {
             VfuDevInfo di = {
                 .argsz = sizeof(di),
-                .flags = 1,
+                .flags = VFIO_DEVICE_FLAGS_RESET | VFIO_DEVICE_FLAGS_PCI,
                 .num_regions = 8,
                 .num_irqs = 5,
             };
@@ -848,11 +1034,12 @@ static void host_serve_vfu_conn(HostServer *s, int conn_fd)
             VfuRegInfo ri;
 
             memcpy(&ri, inbuf, sizeof(ri));
-            ri.flags = 3; /* READ | WRITE */
-            ri.size = (ri.index == VFIO_REGION_PCI_CFG) ? 256 : 16384;
-            ri.offset = 0;
-            memcpy(outbuf, &ri, sizeof(ri));
-            rlen = sizeof(ri);
+            if (ri.index >= 8 || ri.argsz < sizeof(ri)) {
+                rep.flags |= VFIO_USER_F_ERROR;
+                rep.error_no = EINVAL;
+            } else {
+                rlen = host_region_info(s, ri, outbuf, &reply_fd);
+            }
         } else if (hdr.cmd == VFIO_USER_DEVICE_GET_IRQINFO &&
                    plen >= sizeof(VfuIrqInfo)) {
             VfuIrqInfo ii;
@@ -940,17 +1127,7 @@ static void host_serve_vfu_conn(HostServer *s, int conn_fd)
                     memcpy(outbuf + sizeof(ra), s->pci_cfg + ra.offset,
                            ra.count);
                 } else if (ra.region == VFIO_REGION_BAR0) {
-                    if (ra.offset == 0x00 && ra.count == 8) {
-                        uint64_t cap = 0x000000200001003fULL;
-
-                        memcpy(outbuf + sizeof(ra), &cap, 8);
-                    } else if (ra.offset == 0x08 && ra.count == 4) {
-                        uint32_t vs = 0x00020100U;
-
-                        memcpy(outbuf + sizeof(ra), &vs, 4);
-                    } else if (ra.offset == 0x1c && ra.count == 4) {
-                        memcpy(outbuf + sizeof(ra), &s->csts, 4);
-                    }
+                    host_read_regs(s, ra.offset, outbuf + sizeof(ra), ra.count);
                 }
             }
         } else if (hdr.cmd == VFIO_USER_REGION_WRITE &&
@@ -962,40 +1139,37 @@ static void host_serve_vfu_conn(HostServer *s, int conn_fd)
             if (ra.count > plen - sizeof(ra)) {
                 rep.flags |= VFIO_USER_F_ERROR;
                 rep.error_no = EINVAL;
+            } else if (ra.region == VFIO_REGION_PCI_CFG &&
+                       ra.offset == 4 && ra.count == 2) {
+                memcpy(s->pci_cfg + 4, wdata, 2);
             } else if (ra.region == VFIO_REGION_BAR0) {
                 if (ra.offset == 0x14 && ra.count == 4) {
-                    memcpy(&s->cc, wdata, 4);
-                    if (s->cc & 1U) {
-                        s->csts = 1U;
-                        s->asq.gpa = s->asq_gpa;
-                        s->asq.size = (uint16_t)((s->aqa & 0xfffU) + 1U);
-                        s->asq.head = 0;
-                        s->acq.gpa = s->acq_gpa;
-                        s->acq.size = (uint16_t)(((s->aqa >> 16) & 0xfffU) + 1U);
-                        s->acq.head = 0;
-                        s->acq.tail = 0;
-                        s->acq.phase = 1;
-                    } else {
-                        host_reset_ctrl(s);
-                    }
+                    uint32_t cc;
+
+                    memcpy(&cc, wdata, sizeof(cc));
+                    host_write_cc(s, cc);
                 } else if (ra.offset == 0x24 && ra.count == 4) {
                     memcpy(&s->aqa, wdata, 4);
                 } else if (ra.offset == 0x28 && ra.count == 8) {
                     memcpy(&s->asq_gpa, wdata, 8);
                 } else if (ra.offset == 0x30 && ra.count == 8) {
                     memcpy(&s->acq_gpa, wdata, 8);
-                } else if (ra.offset == 0x1000 && ra.count == 4) {
-                    uint32_t db = 0;
+                } else if (ra.offset >= HOST_DB_OFFSET && ra.count == 4 &&
+                           ra.offset < HOST_DB_OFFSET + HOST_DB_SLOTS * 4U &&
+                           ra.offset % 4U == 0) {
+                    unsigned slot = (ra.offset - HOST_DB_OFFSET) / 4U;
+                    uint32_t db;
 
-                    memcpy(&db, wdata, 4);
-                    host_process_admin_sq(s, (uint16_t)db);
-                } else if (ra.offset >= 0x1008 && ra.count == 4 &&
-                           ((ra.offset - 0x1000) % 8U) == 0U) {
-                    uint16_t sqid = (uint16_t)((ra.offset - 0x1000) / 8U);
-                    uint32_t db = 0;
-
-                    memcpy(&db, wdata, 4);
-                    host_process_io_sq(s, sqid, (uint16_t)db);
+                    memcpy(&db, wdata, sizeof(db));
+                    if (s->db) {
+                        host_store_db(s, slot, db);
+                    } else if (db <= UINT16_MAX && !(slot & 1U)) {
+                        if (slot == 0) {
+                            host_process_admin_sq(s, db);
+                        } else {
+                            host_process_io_sq(s, slot / 2U, db);
+                        }
+                    }
                 }
             }
             if (!(rep.flags & VFIO_USER_F_ERROR)) {
@@ -1014,7 +1188,7 @@ static void host_serve_vfu_conn(HostServer *s, int conn_fd)
             continue;
         }
         rep.msg_size = (uint32_t)(sizeof(rep) + rlen);
-        if (!send_vfu_msg(conn_fd, &rep, rlen ? outbuf : NULL, rlen, -1)) {
+        if (!send_vfu_msg(conn_fd, &rep, rlen ? outbuf : NULL, rlen, reply_fd)) {
             break;
         }
     }
@@ -1805,6 +1979,7 @@ int main(int argc, char **argv)
         { "transport", required_argument, NULL, 't' },
         { "socket", required_argument, NULL, 's' },
         { "size-mb", required_argument, NULL, 'm' },
+        { "mapped-doorbells", no_argument, NULL, 'd' },
         { "self-test", no_argument, NULL, 'T' },
         { NULL, 0, NULL, 0 },
     };
@@ -1813,9 +1988,10 @@ int main(int argc, char **argv)
     char default_sock[104];
     uint64_t size_mb = 64;
     bool self_test = false;
+    bool mapped = false;
     int opt;
 
-    while ((opt = getopt_long(argc, argv, "t:s:m:T", opts, NULL)) != -1) {
+    while ((opt = getopt_long(argc, argv, "t:s:m:Td", opts, NULL)) != -1) {
         if (opt == 't') {
             transport = optarg;
         } else if (opt == 's') {
@@ -1825,6 +2001,8 @@ int main(int argc, char **argv)
                 fprintf(stderr, "femu-hostd: bad --size-mb\n");
                 return 2;
             }
+        } else if (opt == 'd') {
+            mapped = true;
         } else if (opt == 'T') {
             self_test = true;
         } else {
@@ -1832,6 +2010,10 @@ int main(int argc, char **argv)
         }
     }
 
+    if (mapped && (self_test || strcmp(transport, "vfio-user"))) {
+        fprintf(stderr, "femu-hostd: --mapped-doorbells requires vfio-user\n");
+        return 2;
+    }
     if (self_test) {
         return run_self_test();
     }
@@ -1884,6 +2066,13 @@ int main(int argc, char **argv)
             ftl_engine_destroy(srv.eng);
             return 1;
         }
+        if (mapped && !host_map_doorbells(&srv)) {
+            perror("femu-hostd: map doorbells");
+            close(lfd);
+            unlink(sock_path);
+            ftl_engine_destroy(srv.eng);
+            return 1;
+        }
         fprintf(stderr, "femu-hostd: vfio-user (SOCK_STREAM) listening on %s\n",
                 sock_path);
         cfd = accept(lfd, NULL, NULL);
@@ -1893,6 +2082,10 @@ int main(int argc, char **argv)
         }
         close(lfd);
         unlink(sock_path);
+        if (srv.db) {
+            munmap(srv.db, HOST_DB_BYTES);
+            close(srv.db_fd);
+        }
         host_cleanup_dma(&srv);
         ftl_engine_destroy(srv.eng);
         return 0;
