@@ -28,13 +28,13 @@ def replay_checks(binary):
         path = Path(tmp) / "commands.csv"
         image = Path(tmp) / "state"
 
-        def submit(rows, *args, reject=None):
+        def submit(rows, *args, reject=None, exit_code=2):
             path.write_text("\n".join(rows) + "\n", encoding="ascii")
             proc = subprocess.run([binary, "--mode", "bbssd", "--trace",
                                    str(path), *args], capture_output=True,
                                   text=True, timeout=30)
             if reject:
-                if proc.returncode != 2 or reject not in proc.stderr:
+                if proc.returncode != exit_code or reject not in proc.stderr:
                     raise RuntimeError((proc.returncode, proc.stderr))
                 return None
             proc.check_returncode()
@@ -54,6 +54,32 @@ def replay_checks(binary):
                    "--save-checkpoint", str(image), reject="timestamp overflow")
             if output.exists() or image.exists():
                 raise RuntimeError("overflow published replay artifacts")
+        # Preserve base-0 input, decimal flags, blank fields and full
+        # integer widths when normalizing mixed trace versions.
+        submit([
+            "010,18446744073709551615,4294967295,4294967295,1,0x01,"
+            "0,010,0xffff,,01,00",
+            "12,,1,0,1,0x00,,,",
+            "15,,1,1,1,0x02,18446744073709551615,4294967295,0",
+        ], "--output", str(output), "--extended-trace")
+        emitted = output.read_text(encoding="ascii").splitlines()[1:]
+        if (len(emitted) != 3 or not emitted[0].startswith("8,") or
+                [line.split(",", 2)[2] for line in emitted] != [
+                    "4294967295,4294967295,1,0x01,0,8,0x0000,,1,0",
+                    "1,0,1,0x00,,,0x0000,,0,0",
+                    "1,1,1,0x02,18446744073709551615,4294967295,0x0080,,0,0",
+                ]):
+            raise RuntimeError(emitted)
+        for invalid in ("18446744073709551616" + write[1:],
+                        "08" + write[1:], "1x" + write[1:],
+                        "1,,1,4294967296,1,1,0,8,0",
+                        "1,,1,1,1,256,0,8,0", "1,,1,1,1,1,0,,0",
+                        "1,,1,1,1,1,,8,0", write[:-1] + "65536",
+                        write + ",65536", write + ",,",
+                        write + ",,0x1", write + ",,0,1",
+                        write + ",,0,0,"):
+            submit([invalid], reject="malformed trace", exit_code=1)
+
         # At 2:1 a page fills half a container. Flush seals that tail.
         # FUA must also seal its own page in a separate container.
         for extra, flush_extra in (("", ""), (",0", ","), (",0,0", ",,0")):

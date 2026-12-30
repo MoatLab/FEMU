@@ -82,24 +82,6 @@ static bool parse_nonnegative(const char *text, double *value)
     return !errno && end != text && !*end && isfinite(*value) && *value >= 0;
 }
 
-static int split_csv(char *line, char **cols, int max_cols)
-{
-    int n = 0;
-    char *p = line;
-
-    while (n < max_cols) {
-        char *comma = strchr(p, ',');
-
-        cols[n++] = p;
-        if (!comma) {
-            break;
-        }
-        *comma = '\0';
-        p = comma + 1;
-    }
-    return n;
-}
-
 static void trim_crlf(char *s)
 {
     size_t len = strlen(s);
@@ -120,48 +102,95 @@ static int trace_submit_order(const void *a, const void *b)
     return (x->ordinal > y->ordinal) - (x->ordinal < y->ordinal);
 }
 
-static bool parse_trace_row(char *line, TraceRow *row)
+/* Stop at the delimiter without splitting or copying the input row. */
+static bool trace_number(const char **cursor, bool decimal, uint64_t *out)
 {
-    char *cols[13];
-    int nc = split_csv(line, cols, G_N_ELEMENTS(cols));
-    uint64_t sq, cid, ns, op, nlb, status = 0, dspec = 0, fua = 0, deac = 0;
+    const char *s = *cursor;
+    uint64_t value = 0;
 
-    if (nc < 9 || nc > 12 ||
-        !parse_u64_tok(cols[0], 0, &row->t_submit) ||
-        (*cols[1] && !parse_u64_tok(cols[1], 0, &row->t_cqe)) ||
-        !parse_bounded(cols[2], 0, 0, UINT32_MAX, &sq) ||
-        !parse_bounded(cols[3], 0, 0, UINT32_MAX, &cid) ||
-        !parse_bounded(cols[4], 0, 0, UINT32_MAX, &ns) ||
-        !parse_bounded(cols[5], 0, 0, UINT8_MAX, &op) ||
-        (!!*cols[6] != !!*cols[7]) ||
-        (*cols[8] && !parse_bounded(cols[8], 0, 0, UINT16_MAX, &status)) ||
-        (nc >= 10 && *cols[9] &&
-         !parse_bounded(cols[9], 0, 0, UINT16_MAX, &dspec)) ||
-        (nc >= 11 && (!parse_bounded(cols[10], 10, 0, 1, &fua) ||
-                      (fua && op != 0x01 && op != 0x08))) ||
-        (nc == 12 && (!parse_bounded(cols[11], 10, 0, 1, &deac) ||
-                      (deac && op != 0x08)))) {
+    if (*s < '0' || *s > '9') {
         return false;
     }
-    row->sqid = sq;
-    row->cid = cid;
-    row->nsid = ns;
-    row->opcode = op;
-    row->status = status;
-    row->dspec = dspec;
-    row->has_fua = nc >= 11;
-    row->has_deac = nc == 12;
-    row->deac = deac;
-    row->fua = fua;
-    row->has_placement = nc >= 10 && *cols[9];
-    if (*cols[6]) {
-        if (!parse_u64_tok(cols[6], 0, &row->slba) ||
-            !parse_bounded(cols[7], 0, 0, UINT32_MAX, &nlb)) {
+    if (!decimal && *s == '0' && s[1] && s[1] != ',') {
+        char *end;
+
+        /* Preserve base-0 parsing of octal and hexadecimal input. */
+        errno = 0;
+        value = g_ascii_strtoull(s, &end, 0);
+        if (errno) {
             return false;
         }
-        row->nlb = nlb;
-        row->has_range = true;
+        s = end;
+    } else {
+        do {
+            unsigned digit = *s++ - '0';
+
+            if (value > UINT64_MAX / 10 ||
+                (value == UINT64_MAX / 10 && digit > UINT64_MAX % 10)) {
+                return false;
+            }
+            value = value * 10 + digit;
+        } while (*s >= '0' && *s <= '9');
     }
+    *cursor = s;
+    *out = value;
+    return true;
+}
+
+static bool parse_trace_row(const char *line, TraceRow *row)
+{
+    enum {
+        SUBMIT, CQE, SQ, CID, NS, OP, SLBA, NLB, STATUS, DSPEC, FUA, DEAC, NCOLS
+    };
+    static const uint64_t max_value[NCOLS] = {
+        UINT64_MAX, UINT64_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT8_MAX,
+        UINT64_MAX, UINT32_MAX, UINT16_MAX, UINT16_MAX, 1, 1
+    };
+    uint64_t v[NCOLS] = { 0 };
+    bool present[NCOLS] = { false };
+    unsigned col = 0;
+
+    for (;;) {
+        if (*line == ',' || !*line) {
+            if (col != CQE && col != SLBA && col != NLB &&
+                col != STATUS && col != DSPEC) {
+                return false;
+            }
+        } else {
+            if (!trace_number(&line, col >= FUA, &v[col]) ||
+                v[col] > max_value[col]) {
+                return false;
+            }
+            present[col] = true;
+        }
+        if (!*line) {
+            break;
+        }
+        if (*line++ != ',' || ++col == NCOLS) {
+            return false;
+        }
+    }
+    if (col < STATUS || present[SLBA] != present[NLB] ||
+        (v[FUA] && v[OP] != 0x01 && v[OP] != 0x08) ||
+        (v[DEAC] && v[OP] != 0x08)) {
+        return false;
+    }
+    row->t_submit = v[SUBMIT];
+    row->t_cqe = v[CQE];
+    row->sqid = v[SQ];
+    row->cid = v[CID];
+    row->nsid = v[NS];
+    row->opcode = v[OP];
+    row->slba = v[SLBA];
+    row->nlb = v[NLB];
+    row->status = v[STATUS];
+    row->dspec = v[DSPEC];
+    row->has_range = present[SLBA];
+    row->has_placement = present[DSPEC];
+    row->has_fua = present[FUA];
+    row->has_deac = present[DEAC];
+    row->deac = v[DEAC];
+    row->fua = v[FUA];
     return true;
 }
 
@@ -279,12 +308,40 @@ static bool replay_outputs_distinct(const char *trace, const char *csv,
     return true;
 }
 
+/* Append unpadded decimal digits without a terminating NUL. */
+static inline char *trace_decimal(char *dst, uint64_t value)
+{
+    char digits[20];
+    char *end = digits + sizeof(digits);
+    char *p = end;
+
+    if (value < 10) {
+        *dst++ = '0' + value;
+        return dst;
+    }
+    do {
+        *--p = '0' + value % 10;
+        value /= 10;
+    } while (value);
+    memcpy(dst, p, end - p);
+    return dst + (end - p);
+}
+
+static inline char *trace_hex_byte(char *dst, uint8_t value)
+{
+    static const char hex[] = "0123456789abcdef";
+
+    *dst++ = hex[value >> 4];
+    *dst++ = hex[value & 15];
+    return dst;
+}
+
 static bool write_trace_csv(const char *path, const TraceRow *rows, size_t cnt,
                             bool extended)
 {
     FILE *fp = fopen(path, "w");
     bool with_fua = false, with_deac = false;
-    bool ok;
+    bool ok = true;
 
     if (!fp) {
         fprintf(stderr, "femu-model: cannot open output '%s'\n", path);
@@ -304,29 +361,59 @@ static bool write_trace_csv(const char *path, const TraceRow *rows, size_t cnt,
                            r->opcode == 0x05 || r->opcode == 0x08 ||
                            r->opcode == 0x0c || r->opcode == 0x7d);
 
-        fprintf(fp, "%" PRIu64 ",%" PRIu64 ",%u,%u,%u,0x%02x,",
-                r->t_submit, r->t_cqe, r->sqid, r->cid, r->nsid, r->opcode);
+        /*
+         * Three u64, four u32, opcode, status, placement, two flags,
+         * eleven separators and newline, at most 129 bytes.
+         */
+        char line[3 * 20 + 4 * 10 + 4 + 6 + 5 + 2 + 12];
+        char *p = trace_decimal(line, r->t_submit);
+
+        *p++ = ',';
+        p = trace_decimal(p, r->t_cqe);
+        *p++ = ',';
+        p = trace_decimal(p, r->sqid);
+        *p++ = ',';
+        p = trace_decimal(p, r->cid);
+        *p++ = ',';
+        p = trace_decimal(p, r->nsid);
+        *p++ = ',';
+        *p++ = '0';
+        *p++ = 'x';
+        p = trace_hex_byte(p, r->opcode);
+        *p++ = ',';
         if (emit_range) {
-            fprintf(fp, "%" PRIu64 ",%u", r->slba, r->nlb);
+            p = trace_decimal(p, r->slba);
+            *p++ = ',';
+            p = trace_decimal(p, r->nlb);
         } else {
-            fputc(',', fp);
+            *p++ = ',';
         }
-        fprintf(fp, ",0x%04x", r->status);
+        *p++ = ',';
+        *p++ = '0';
+        *p++ = 'x';
+        p = trace_hex_byte(p, r->status >> 8);
+        p = trace_hex_byte(p, r->status);
         if (extended) {
-            fputc(',', fp);
+            *p++ = ',';
             if (r->has_placement) {
-                fprintf(fp, "%u", r->dspec);
+                p = trace_decimal(p, r->dspec);
             }
             if (with_fua) {
-                fputs(r->fua ? ",1" : ",0", fp);
+                *p++ = ',';
+                *p++ = '0' + r->fua;
             }
             if (with_deac) {
-                fputs(r->deac ? ",1" : ",0", fp);
+                *p++ = ',';
+                *p++ = '0' + r->deac;
             }
         }
-        fputc('\n', fp);
+        *p++ = '\n';
+        if (fwrite(line, 1, p - line, fp) != (size_t)(p - line)) {
+            ok = false;
+            break;
+        }
     }
-    ok = !ferror(fp);
+    ok = ok && !ferror(fp);
     if (fclose(fp) || !ok) {
         fprintf(stderr, "femu-model: failed writing trace '%s'\n", path);
         return false;
