@@ -325,16 +325,22 @@ bool ftl_power_cut(FemuBlockEngine *eng, uint64_t cut_ns);
 void ftl_engine_stats(FemuBlockEngine *eng, FtlEngineStats *out);
 bool ftl_engine_check_invariants(FemuBlockEngine *eng, char **err_out);
 /*
- * Standalone v1 checkpoints require a quiescent non-FDP engine and matching
+ * Standalone checkpoints require a quiescent non-FDP engine and matching
  * native layout, geometry, policy and payload mode. Save drains buffered
  * writes and replaces the destination with a private file by rename. This
  * provides atomic publication, without a crash durability guarantee.
  * Load requires an immutable regular file for the duration of the call.
- * Rejected inputs leave the engine unchanged. The format has no checksum
- * or full configuration identity. Use trusted checkpoints only.
+ * Rejected inputs leave the engine unchanged. Legacy save writes v1.
+ * Load accepts v1 or v2. Checked save and load require v2, with SHA-256
+ * over the native body and an identity derived from FemuBlockConfig.
+ * This detects corruption only. Use trusted checkpoints and plugins.
  */
 bool ftl_engine_save(FemuBlockEngine *eng, const char *path, char **err_out);
 bool ftl_engine_load(FemuBlockEngine *eng, const char *path, char **err_out);
+bool ftl_engine_save_checked(FemuBlockEngine *eng, const char *path,
+                             char **err_out);
+bool ftl_engine_load_checked(FemuBlockEngine *eng, const char *path,
+                             char **err_out);
 bool ftl_engine_vendor_cmd(FemuBlockEngine *eng, const FemuIssue *issue,
                            uint8_t opcode, uint32_t nsid, uint32_t cdw10,
                            uint32_t cdw11, void *data, uint32_t data_len,

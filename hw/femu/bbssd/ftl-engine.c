@@ -18,6 +18,7 @@
 
 #define FTL_ENG_CKPT_MAGIC 0x46454d5542424350ULL /* "FEMUBBCP" */
 #define FTL_ENG_CKPT_VER   1U
+#define FTL_ENG_CKPT_CHECKED 2U
 
 static void *eng_alloc_lazy(uint64_t nmemb, size_t size)
 {
@@ -1200,6 +1201,58 @@ static bool eng_init_fdp(struct ssd *ssd, const FemuBlockConfig *cfg)
     return true;
 }
 
+/* Hash explicit configuration values, never struct padding or addresses.
+ * String lengths distinguish missing plugin options from empty strings. */
+static void eng_hash_value(GChecksum *sum, uint64_t value)
+{
+    uint64_t le = GUINT64_TO_LE(value);
+
+    g_checksum_update(sum, (const guchar *)&le, sizeof(le));
+}
+
+static void eng_hash_text(GChecksum *sum, const char *text, size_t len)
+{
+    eng_hash_value(sum, text ? len : UINT64_MAX);
+    if (text) {
+        g_checksum_update(sum, (const guchar *)text, len);
+    }
+}
+
+static void eng_config_digest(struct ssd *ssd, const FemuBlockConfig *c)
+{
+    g_autoptr(GChecksum) sum = g_checksum_new(G_CHECKSUM_SHA256);
+    gsize len = sizeof(ssd->engine_config_sha256);
+    const uint64_t fields[] = {
+        c->devsz_mb, c->lba_bytes, c->secsz, c->secs_per_pg, c->pgs_per_blk,
+        c->blks_per_pl, c->pls_per_lun, c->luns_per_ch, c->nchs,
+        c->pg_rd_lat, c->pg_wr_lat, c->blk_er_lat, c->ch_xfer_lat,
+        c->cmd_addr_lat, c->pg_xfer_lat, c->status_lat, c->gc_thres_pcent,
+        c->gc_thres_pcent_high, c->buffer_size, c->buffer_thres_pcent,
+        c->iu_pages, c->l2p_dram_ns, c->dram_hit_ns, c->fw_gc_page_ns,
+        c->trim_lat_ns, c->mapping_cache_mb, c->read_cache_mb, c->op_pcent,
+        c->gc_seed, c->enable_gc_delay, c->gc_erase_order, c->sparse_maps,
+        c->shared_data_cache, c->fdp_enabled, c->fdp_nrg, c->fdp_nruhs,
+        c->fdp_lines_per_ru, c->prog_mode, c->preempt_policy,
+        c->onfi_bus_guards, c->cell_pages, c->oneshot_prog_ns,
+        c->oneshot_latch_ns, c->dram_banks, c->dram_row_bytes,
+        c->dram_trp_ns, c->dram_trcd_ns, c->dram_tcl_ns, c->dram_mbps,
+        c->fw_cores, c->fw_submit_ns, c->fw_complete_ns,
+        c->payload_mode, c->dep_mode,
+    };
+
+    for (size_t i = 0; i < G_N_ELEMENTS(fields); i++) {
+        eng_hash_value(sum, fields[i]);
+    }
+    eng_hash_text(sum, c->gc_policy, strnlen(c->gc_policy, sizeof(c->gc_policy)));
+    eng_hash_text(sum, c->mapping_scheme,
+                  strnlen(c->mapping_scheme, sizeof(c->mapping_scheme)));
+    eng_hash_text(sum, c->policy_plugin,
+                  c->policy_plugin ? strlen(c->policy_plugin) : 0);
+    eng_hash_text(sum, c->policy_plugin_arg,
+                  c->policy_plugin_arg ? strlen(c->policy_plugin_arg) : 0);
+    g_checksum_get_digest(sum, ssd->engine_config_sha256, &len);
+}
+
 FemuBlockEngine *ftl_engine_create(const FemuBlockConfig *cfg, char **err_out)
 {
     static const struct femu_ftl_policy_ops builtin_policies[] = {
@@ -1256,6 +1309,7 @@ FemuBlockEngine *ftl_engine_create(const FemuBlockConfig *cfg, char **err_out)
     if (!ssd) {
         return NULL;
     }
+    eng_config_digest(ssd, c);
     ssd->ssdname = strdup("femu-model-bbssd");
     ssd->explicit_clock = true;
     ssd->model_now_ns = 0;
@@ -2124,18 +2178,38 @@ typedef struct FtlEngCkptHdr {
     int32_t  wp_pg;
 } FtlEngCkptHdr;
 
-static bool write_exact(FILE *fp, const void *buf, size_t len)
+/* v2 keeps the native body and appends the configuration identity, then
+ * SHA-256 of the body and identity. Keep update lengths within gssize. */
+static void eng_checksum_bytes(GChecksum *sum, const uint8_t *data, size_t len)
 {
-    return len == 0 || fwrite(buf, 1, len, fp) == len;
+    while (len) {
+        size_t chunk = MIN(len, 1024U * 1024U);
+
+        g_checksum_update(sum, data, chunk);
+        data += chunk;
+        len -= chunk;
+    }
 }
 
-static bool eng_write_checkpoint(struct ssd *ssd, FILE *fp)
+static bool write_exact(FILE *fp, GChecksum *sum, const void *buf, size_t len)
 {
+    if (len && fwrite(buf, 1, len, fp) != len) {
+        return false;
+    }
+    if (sum) {
+        eng_checksum_bytes(sum, buf, len);
+    }
+    return true;
+}
+
+static bool eng_write_checkpoint(struct ssd *ssd, FILE *fp, bool checked)
+{
+    g_autoptr(GChecksum) sum = checked ? g_checksum_new(G_CHECKSUM_SHA256) : NULL;
     FtlEngCkptHdr hdr;
 
     memset(&hdr, 0, sizeof(hdr));
     hdr.magic = FTL_ENG_CKPT_MAGIC;
-    hdr.version = FTL_ENG_CKPT_VER;
+    hdr.version = checked ? FTL_ENG_CKPT_CHECKED : FTL_ENG_CKPT_VER;
     hdr.tt_pgs = (uint64_t)ssd->sp.tt_pgs;
     hdr.tt_lines = (uint64_t)ssd->sp.tt_lines;
     hdr.model_now_ns = ssd->model_now_ns;
@@ -2153,12 +2227,12 @@ static bool eng_write_checkpoint(struct ssd *ssd, FILE *fp)
     hdr.wp_blk = ssd->wp.blk;
     hdr.wp_pg = ssd->wp.pg;
 
-    if (!write_exact(fp, &hdr, sizeof(hdr)) ||
-        !write_exact(fp, ssd->maptbl,
+    if (!write_exact(fp, sum, &hdr, sizeof(hdr)) ||
+        !write_exact(fp, sum, ssd->maptbl,
                      (size_t)ssd->sp.tt_pgs * sizeof(struct ppa)) ||
-        !write_exact(fp, ssd->rmap,
+        !write_exact(fp, sum, ssd->rmap,
                      (size_t)ssd->sp.tt_pgs * sizeof(uint64_t)) ||
-        !write_exact(fp, ssd->pg_states,
+        !write_exact(fp, sum, ssd->pg_states,
                      (size_t)ssd->sp.tt_pgs * sizeof(struct nand_page))) {
         return false;
     }
@@ -2167,8 +2241,8 @@ static bool eng_write_checkpoint(struct ssd *ssd, FILE *fp)
         int32_t pair[2] = { ln->ipc, ln->vpc };
         uint64_t times[2] = { ln->close_time, ln->close_seq };
 
-        if (!write_exact(fp, pair, sizeof(pair)) ||
-            !write_exact(fp, times, sizeof(times))) {
+        if (!write_exact(fp, sum, pair, sizeof(pair)) ||
+            !write_exact(fp, sum, times, sizeof(times))) {
             return false;
         }
     }
@@ -2180,20 +2254,20 @@ static bool eng_write_checkpoint(struct ssd *ssd, FILE *fp)
         };
         struct line *ln;
 
-        if (!write_exact(fp, counts, sizeof(counts))) {
+        if (!write_exact(fp, sum, counts, sizeof(counts))) {
             return false;
         }
         QTAILQ_FOREACH(ln, &ssd->lm.free_line_list, entry) {
             int32_t id = ln->id;
 
-            if (!write_exact(fp, &id, sizeof(id))) {
+            if (!write_exact(fp, sum, &id, sizeof(id))) {
                 return false;
             }
         }
         QTAILQ_FOREACH(ln, &ssd->lm.full_line_list, entry) {
             int32_t id = ln->id;
 
-            if (!write_exact(fp, &id, sizeof(id))) {
+            if (!write_exact(fp, sum, &id, sizeof(id))) {
                 return false;
             }
         }
@@ -2201,19 +2275,31 @@ static bool eng_write_checkpoint(struct ssd *ssd, FILE *fp)
             const struct line *v = ssd->lm.victim_line_pq->d[k];
             int32_t id = v->id;
 
-            if (!write_exact(fp, &id, sizeof(id))) {
+            if (!write_exact(fp, sum, &id, sizeof(id))) {
                 return false;
             }
         }
     }
     if (ssd->payload_space &&
-        !write_exact(fp, ssd->payload_space, (size_t)ssd->ns_size_bytes)) {
+        !write_exact(fp, sum, ssd->payload_space, (size_t)ssd->ns_size_bytes)) {
         return false;
+    }
+    if (checked) {
+        uint8_t digest[32];
+        gsize len = sizeof(digest);
+
+        if (!write_exact(fp, sum, ssd->engine_config_sha256,
+                         sizeof(ssd->engine_config_sha256))) {
+            return false;
+        }
+        g_checksum_get_digest(sum, digest, &len);
+        return write_exact(fp, NULL, digest, len);
     }
     return true;
 }
 
-bool ftl_engine_save(FemuBlockEngine *eng, const char *path, char **err_out)
+static bool eng_save(FemuBlockEngine *eng, const char *path, bool checked,
+                     char **err_out)
 {
     struct ssd *ssd = eng;
     g_autofree char *tmp = NULL;
@@ -2236,7 +2322,7 @@ bool ftl_engine_save(FemuBlockEngine *eng, const char *path, char **err_out)
 
             eng_seal_oneshot(ssd, ssd->model_now_ns + lat);
             ok = QTAILQ_EMPTY(&ssd->write_buffer) &&
-                 eng_write_checkpoint(ssd, fp);
+                 eng_write_checkpoint(ssd, fp, checked);
             if (fclose(fp) != 0) {
                 ok = false;
             }
@@ -2254,7 +2340,18 @@ bool ftl_engine_save(FemuBlockEngine *eng, const char *path, char **err_out)
     return false;
 }
 
-/* v1 uses native layout. Line records need not be naturally aligned after
+bool ftl_engine_save(FemuBlockEngine *eng, const char *path, char **err_out)
+{
+    return eng_save(eng, path, false, err_out);
+}
+
+bool ftl_engine_save_checked(FemuBlockEngine *eng, const char *path,
+                             char **err_out)
+{
+    return eng_save(eng, path, true, err_out);
+}
+
+/* Both versions use native layout. Line records can be unaligned after
  * the single-byte page states, so copy them before accessing their fields. */
 typedef struct EngLineRecord {
     int32_t ipc, vpc;
@@ -2350,7 +2447,7 @@ static bool eng_check_checkpoint_maps(struct ssd *ssd, const EngCheckpoint *cp,
 }
 
 static bool eng_decode_checkpoint(struct ssd *ssd, GMappedFile *file,
-                                  EngCheckpoint *cp)
+                                  EngCheckpoint *cp, bool require_checked)
 {
     const uint8_t *next = (const uint8_t *)g_mapped_file_get_contents(file);
     size_t left = g_mapped_file_get_length(file);
@@ -2365,7 +2462,9 @@ static bool eng_decode_checkpoint(struct ssd *ssd, GMappedFile *file,
         return false;
     }
     memcpy(h, part, sizeof(*h));
-    if (h->magic != FTL_ENG_CKPT_MAGIC || h->version != FTL_ENG_CKPT_VER ||
+    if (h->magic != FTL_ENG_CKPT_MAGIC ||
+        (h->version != FTL_ENG_CKPT_CHECKED &&
+         (require_checked || h->version != FTL_ENG_CKPT_VER)) ||
         h->fdp_enabled || h->tt_pgs != (uint64_t)sp->tt_pgs ||
         h->tt_lines != (uint64_t)sp->tt_lines ||
         h->wp_line_id < -1 || h->wp_line_id >= sp->tt_lines ||
@@ -2393,7 +2492,26 @@ static bool eng_decode_checkpoint(struct ssd *ssd, GMappedFile *file,
     cp->ids = eng_take(&next, &left, total, sizeof(int32_t));
     cp->payload = eng_take(&next, &left,
                            ssd->payload_space ? ssd->ns_size_bytes : 0, 1);
-    if (!cp->ids || !cp->payload || left) {
+    if (!cp->ids || !cp->payload) {
+        return false;
+    }
+    if (h->version == FTL_ENG_CKPT_CHECKED) {
+        g_autoptr(GChecksum) sum = g_checksum_new(G_CHECKSUM_SHA256);
+        uint8_t digest[32];
+        gsize len = sizeof(digest);
+        size_t identity = sizeof(ssd->engine_config_sha256);
+
+        if (left != identity + len ||
+            memcmp(next, ssd->engine_config_sha256, identity)) {
+            return false;
+        }
+        eng_checksum_bytes(sum, (const uint8_t *)g_mapped_file_get_contents(file),
+                           g_mapped_file_get_length(file) - len);
+        g_checksum_get_digest(sum, digest, &len);
+        if (memcmp(next + identity, digest, len)) {
+            return false;
+        }
+    } else if (left) {
         return false;
     }
 
@@ -2552,7 +2670,8 @@ static void eng_install_checkpoint(struct ssd *ssd, const EngCheckpoint *cp)
     ssd->wp.pg = hdr.wp_pg;
 }
 
-bool ftl_engine_load(FemuBlockEngine *eng, const char *path, char **err_out)
+static bool eng_load(FemuBlockEngine *eng, const char *path, bool checked,
+                     char **err_out)
 {
     struct ssd *ssd = eng;
     EngCheckpoint cp;
@@ -2561,7 +2680,7 @@ bool ftl_engine_load(FemuBlockEngine *eng, const char *path, char **err_out)
     if (ssd && path && *path && !ssd->fdp_enabled) {
         file = g_mapped_file_new(path, false, NULL);
     }
-    if (!file || !eng_decode_checkpoint(ssd, file, &cp)) {
+    if (!file || !eng_decode_checkpoint(ssd, file, &cp, checked)) {
         if (err_out) {
             *err_out = strdup("unreadable or incompatible standalone checkpoint");
         }
@@ -2569,6 +2688,17 @@ bool ftl_engine_load(FemuBlockEngine *eng, const char *path, char **err_out)
     }
     eng_install_checkpoint(ssd, &cp);
     return true;
+}
+
+bool ftl_engine_load(FemuBlockEngine *eng, const char *path, char **err_out)
+{
+    return eng_load(eng, path, false, err_out);
+}
+
+bool ftl_engine_load_checked(FemuBlockEngine *eng, const char *path,
+                             char **err_out)
+{
+    return eng_load(eng, path, true, err_out);
 }
 
 static bool eng_inv_fail(char **err_out, const char *fmt, ...)

@@ -321,6 +321,21 @@ counters (`host_write_pages`, `nand_write_pages`, `gc_write_pages`,
 `total_erases`, `waf_x1000`, `victim_digest`). See
 [trace replay](../guides/trace-replay.md#standalone-model-replay-and-differential-oracle).
 
+For standalone BBSSD, add `--checked-checkpoint` to write or require
+native v2 checkpoints. The default writer keeps v1 compatibility. The
+default reader accepts both versions and checks v2 automatically. Use the
+flag on both save and restore to reject unchecked v1 inputs. Checked mode
+excludes the runner's separate compression and thin provisioning state.
+
+The v2 trailer contains a 32-byte SHA-256 digest of the block configuration
+and a 32-byte SHA-256 digest covering the file through that identity.
+All explicit settings must match, including geometry, timing, seed, payload
+mode, plugin path and arguments. The check does not authenticate the file,
+identify the plugin binary or save plugin-private state. Use trusted,
+immutable inputs on matching native builds. Save seals open one-shot groups,
+drains buffered writes and publishes by rename. This is a media checkpoint
+without a guarantee of crash durability or identical warm caches.
+
 ### Standalone power cuts
 
 For BBSSD and FDP, `--power-cut-after N` inserts one unprotected cut after

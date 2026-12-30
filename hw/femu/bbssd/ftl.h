@@ -1386,6 +1386,7 @@ struct ssd {
     uint32_t test_cmt_slots;
     uint8_t lba_shift;
     uint64_t ns_size_bytes;
+    uint8_t engine_config_sha256[32]; /* standalone checkpoint identity */
     uint8_t *payload_space;
     bool payload_owned;
     FemuPayloadMode payload_mode;

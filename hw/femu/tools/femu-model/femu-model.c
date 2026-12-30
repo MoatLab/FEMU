@@ -383,7 +383,8 @@ static uint64_t block_cut(FemuBlockEngine *eng, uint64_t *slots, int depth,
 static int run_block_engine(const FemuBlockConfig *cfg, TraceRow *rows,
                             size_t nrows, const SynthWorkload *sw, int depth,
                             const char *from_ckpt, const char *save_ckpt,
-                            const char *out_path, double compress_ratio,
+                            bool checked, const char *out_path,
+                            double compress_ratio,
                             uint32_t thin_limit_pct, uint64_t cut_after)
 {
     uint64_t cut_ns = 0;
@@ -421,7 +422,8 @@ static int run_block_engine(const FemuBlockConfig *cfg, TraceRow *rows,
             return 1;
         }
     }
-    if (from_ckpt && !ftl_engine_load(eng, from_ckpt, &err)) {
+    if (from_ckpt && !(checked ? ftl_engine_load_checked : ftl_engine_load)(
+            eng, from_ckpt, &err)) {
         fprintf(stderr, "femu-model: load checkpoint failed: %s\n",
                 err ? err : "unknown");
         free(err);
@@ -555,7 +557,8 @@ static int run_block_engine(const FemuBlockConfig *cfg, TraceRow *rows,
     }
     t1 = monotonic_ns();
 
-    if (save_ckpt && !ftl_engine_save(eng, save_ckpt, &err)) {
+    if (save_ckpt && !(checked ? ftl_engine_save_checked : ftl_engine_save)(
+            eng, save_ckpt, &err)) {
         fprintf(stderr, "femu-model: save checkpoint failed: %s\n",
                 err ? err : "unknown");
         free(err);
@@ -866,6 +869,7 @@ enum {
     OPT_POWER_CUT_AFTER,
     OPT_FROM_CKPT,
     OPT_SAVE_CKPT,
+    OPT_CHECKED_CKPT,
     OPT_BENCH_OPS,
     OPT_DEP_MODE,
     OPT_PAYLOAD_MODE,
@@ -936,6 +940,7 @@ int main(int argc, char **argv)
         { "zns-blk-er-lat", required_argument, NULL, OPT_ZNS_ER },
         { "from-checkpoint", required_argument, NULL, OPT_FROM_CKPT },
         { "save-checkpoint", required_argument, NULL, OPT_SAVE_CKPT },
+        { "checked-checkpoint", no_argument, NULL, OPT_CHECKED_CKPT },
         { "bench-ops", required_argument, NULL, OPT_BENCH_OPS },
         { "dep-mode", required_argument, NULL, OPT_DEP_MODE },
         { "payload-mode", required_argument, NULL, OPT_PAYLOAD_MODE },
@@ -976,6 +981,7 @@ int main(int argc, char **argv)
     const char *out_path = NULL;
     const char *from_ckpt = NULL;
     const char *save_ckpt = NULL;
+    bool checked = false;
     SynthWorkload sw = {
         .ops = 0,
         .read_pct = 75,
@@ -1172,6 +1178,9 @@ int main(int argc, char **argv)
         case OPT_FROM_CKPT:
             from_ckpt = optarg;
             break;
+        case OPT_CHECKED_CKPT:
+            checked = true;
+            break;
         case OPT_SAVE_CKPT:
             save_ckpt = optarg;
             break;
@@ -1310,9 +1319,18 @@ int main(int argc, char **argv)
             fprintf(stderr,
                     "usage: femu-model [--mode bbssd|fdp|znssd] "
                     "[--payload-mode metadata-only|bytes] "
-                    "[--trace IN.csv] [--output OUT.csv] [--bench-ops N] [--power-cut-after N]\n");
+                    "[--from-checkpoint FILE] [--save-checkpoint FILE] "
+                    "[--checked-checkpoint] [--trace IN.csv] [--output OUT.csv] [--bench-ops N] [--power-cut-after N]\n");
             return 2;
         }
+    }
+
+    if (checked && (strcmp(mode, "bbssd") || (!from_ckpt && !save_ckpt) ||
+                    compress_ratio > 1.0 || thin_limit_pct ||
+                    want_payload_compress)) {
+        fprintf(stderr, "femu-model: --checked-checkpoint requires a BBSSD "
+                "checkpoint path without compression or thin provisioning\n");
+        return 2;
     }
 
     if (bcfg.lba_bytes > (uint64_t)bcfg.secsz * bcfg.secs_per_pg) {
@@ -1380,11 +1398,11 @@ int main(int argc, char **argv)
     } else if (!strcmp(mode, "fdp")) {
         bcfg.fdp_enabled = true;
         rc = run_block_engine(&bcfg, rows, nrows, &sw, depth,
-                              from_ckpt, save_ckpt, out_path,
+                              from_ckpt, save_ckpt, checked, out_path,
                               compress_ratio, thin_limit_pct, cut_after);
     } else if (!strcmp(mode, "bbssd")) {
         rc = run_block_engine(&bcfg, rows, nrows, &sw, depth,
-                              from_ckpt, save_ckpt, out_path,
+                              from_ckpt, save_ckpt, checked, out_path,
                               compress_ratio, thin_limit_pct, cut_after);
     } else {
         fprintf(stderr, "femu-model: unknown mode '%s'\n", mode);
