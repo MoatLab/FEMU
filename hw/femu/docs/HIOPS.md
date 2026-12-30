@@ -152,3 +152,54 @@ eliminated on the I/O hot path:
 - The dbbuf eventidx is a pure MMIO-suppression hint and is correct only because
   FEMU sweeps every active queue unconditionally; a future move to adaptive/halt
   polling would have to revert it (documented in-code).
+
+## Compare verified SPDK guest runs
+
+For a single PCIe namespace under a closed-loop workload, capture a separate
+guest transcript for each repetition. Alternate builds on the same host.
+Emit `VERIFIED` after checking the payload, `READY` before running SPDK,
+`DONE` after the workload, and `GUEST-EXIT 0` only after successful exit.
+Each marker occupies its own line. Include one-second IOPS reports, warmup
+lines, per-core throughput, the SPDK total and per-core latency histograms.
+
+Prepare one JSON manifest per build. Use at least three independent runs
+per build. Paths are relative to the manifest. For example, a baseline
+manifest might contain
+
+```json
+{
+  "config": {
+    "host": "lab-a",
+    "mode": "bbssd",
+    "workload": "prefilled-1GiB-randread",
+    "placement": "same-socket-sibling-pairs",
+    "geometry": "8ch-16lun-40us",
+    "workers": 8,
+    "block_bytes": 4096,
+    "depth": 32,
+    "seconds": 30,
+    "warmup": 5
+  },
+  "logs": ["run1.log", "run2.log", "run3.log"]
+}
+```
+
+Use identical configuration fields in both manifests. Include any extra
+settings that affect comparability, such as guest driver revision, seed,
+power policy and huge page size. Record build revisions separately. The
+tool checks the worker IDs and rates, implied I/O size, elapsed samples
+and approximate depth per worker from IOPS and mean latency. It relies
+on the operator for placement, prefill and other declared settings.
+
+```sh
+python3 hw/femu/scripts/check-spdk-perf.py baseline.json candidate.json \
+    --max-iops-drop-pct 5 --max-latency-rise-pct 10
+```
+
+The thresholds above are examples. Set them from repeatability measurements
+on the target host. The command compares medians of run-level IOPS, mean
+latency and the highest worker p99 in each run. That last metric describes
+the worst worker. It cannot estimate a pooled p99. Exit status 0 means all
+three metrics stayed within bounds, 1 signals a regression, and 2 signals
+invalid or unmatched evidence. This is a screening test. Inspect the
+individual trials before attributing a change to a patch.
