@@ -93,20 +93,25 @@ def check(all_paths, chosen, k):
     return problems
 
 
-def ran_problems(tap, part):
+def ran_problems(tap, part, skipped=None):
     """Problems with the TAP output of one shard's run. qos-test ignores the
     test result, so its exit status alone does not show that tests ran."""
     results = {}
+    problems = []
     for line in tap.split("\n"):
         words = line.split(" ", 3)
         if len(words) >= 3 and words[0] in ("ok", "not") and \
                 (words[0] == "ok" or words[1] == "ok"):
             rest = line.split(" ", 3 if words[0] == "not" else 2)[-1]
             path = rest.split(" ", 1)[0]
-            if "# SKIP by request" in line:
+            if words[0] == "ok" and "# SKIP by request" in line:
                 continue
-            results[path] = words[0] == "ok"
-    problems = [f"{p}: no result" for p in part if p not in results]
+            if skipped is not None and words[0] == "ok" and "# SKIP" in line:
+                skipped.add(path)
+            if path in results:
+                problems.append(f"{path}: duplicate result")
+            results[path] = words[0] == "ok" and results.get(path, True)
+    problems += [f"{p}: no result" for p in part if p not in results]
     expected = set(part)
     problems += [f"{p}: ran outside the shard" for p in results
                  if p.startswith(BASE + "/") and p not in expected]
@@ -154,7 +159,19 @@ def self_test():
                         parts[1]) != [])
     expect("a test outside the shard fails",
            ran_problems(tap + f"\nok 10 {names[0]}", parts[1]) != [])
-    print(f"qtest-shard self-test: {15 - bad} of 15 passed")
+    expect("a repeated pass fails",
+           ran_problems(tap + f"\nok 10 {parts[1][0]}", parts[1]) != [])
+    failed = f"not ok 1 {parts[1][0]}\n" + tap
+    expect("a later pass cannot hide a failure",
+           f"{parts[1][0]}: failed" in ran_problems(failed, parts[1]))
+    expect("a failed test cannot claim a requested skip",
+           ran_problems(tap.replace("ok 9 ", "not ok 9 "), parts[1]) != [])
+    skipped = set()
+    partial = tap.replace(parts[1][0], parts[1][0] + " # SKIP needs KVM")
+    expect("runtime skips exclude shard selection",
+           not ran_problems(partial, parts[1], skipped) and
+           skipped == {parts[1][0]})
+    print(f"qtest-shard self-test: {19 - bad} of 19 passed")
     return 1 if bad else 0
 
 
@@ -187,8 +204,12 @@ def main():
         ap.error("--index must be in 0 to K-1")
     part = shards(chosen, a.shards)[a.index]
     if a.ran:
+        skipped = set()
         with open(a.ran) as f:
-            problems = ran_problems(f.read(), part)
+            problems = ran_problems(f.read(), part, skipped)
+        if not problems:
+            print(f"qtest-shard: {len(part) - len(skipped)} passed, "
+                  f"{len(skipped)} skipped at runtime")
         for p in problems:
             print(f"qtest-shard: {p}", file=sys.stderr)
         print(f"qtest-shard: shard {a.index}: {len(part)} tests, "
