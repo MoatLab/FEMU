@@ -125,7 +125,19 @@ publishes `SHA256SUMS` by rename after checking the staged files against
 the pending manifest. A directory missing `SHA256SUMS` is incomplete. Keep partial
 files for diagnosis and use a fresh destination for the next attempt.
 
-The inventory excludes static dependencies, firmware, dynamically loaded
-modules and guest images. Supply the matching QEMU data directory when running the
-binary. Rebuild and verify on the release runner before signing. A local
-checksum alone cannot authenticate the publisher.
+The default inventory excludes firmware. Supply the matching QEMU data
+directory with `-L` when running that binary. For a relocatable local PC
+candidate, add `--pc-firmware` when staging. This option requires the
+qtest accelerator and includes the two PC BIOS images, KVM virtual APIC,
+Linux DMA boot, standard VGA and virtio, e1000 and e1000e network ROMs
+from the recorded commit. It records their paths and checksums, adds them
+to the inventory and verifies a paused PC with a FEMU controller through
+QMP. Move the entire directory together so QEMU finds `qemu-bundle`.
+Other machines and devices may require additional firmware.
+Run `python3 hw/femu/tests/check-release-artifacts.py build-femu` to check
+both variants, relocation and refusal to overwrite an existing candidate.
+
+Both variants exclude static dependencies, dynamically loaded modules and
+guest images. Review firmware redistribution requirements before publishing.
+Rebuild and verify on the release runner before signing. A local checksum
+alone cannot authenticate the publisher.
