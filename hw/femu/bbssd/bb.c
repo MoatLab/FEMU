@@ -3,6 +3,7 @@
 #include "qemu/error-report.h"
 #include "ftl-qemu.h"
 #include "ftl-tier.h"
+#include "ftl-geometry.h"
 
 static void bb_init_ctrl_str(FemuCtrl *n, NvmeNamespace *ns)
 {
@@ -46,11 +47,7 @@ static int bb_check_fdp_groups(FemuCtrl *n, Error **errp)
     uint32_t dies = (p->nchs > 0 && p->luns_per_ch > 0) ?
                     (uint32_t)p->nchs * p->luns_per_ch : 0;
 
-    if (nrg == 1 ||
-        (nrg > 1 && p->nchs > 0 &&
-         ((p->nchs % nrg) == 0 ||
-          (p->luns_per_ch > 0 && (nrg % p->nchs) == 0 &&
-           (p->luns_per_ch % (nrg / p->nchs)) == 0)))) {
+    if (femu_fdp_groups_fit(p->nchs, p->luns_per_ch, nrg)) {
         return 0;
     }
     error_setg(errp, "FEMU bbssd: fdp.nrg (%u) must divide nchs (%d), or be "

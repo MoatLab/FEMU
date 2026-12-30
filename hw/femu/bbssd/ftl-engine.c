@@ -785,7 +785,7 @@ static int eng_do_gc_fdp(struct ssd *ssd, uint16_t rgid, bool force)
         }
     }
     pqueue_pop(rm->victim_ru_pq);
-    ftl_note_victim(ssd, (uint64_t)victim->ruidx);
+    ftl_note_victim(ssd, (uint64_t)victim->rgidx << 16 | victim->ruidx);
 
     for (int li = 0; li < victim->n_lines && victim->vpc > 0; li++) {
         int blk_id = victim->lines[li]->id;
@@ -1079,8 +1079,11 @@ static bool eng_init_fdp(struct ssd *ssd, const FemuBlockConfig *cfg)
     int lpr = cfg->fdp_lines_per_ru > 0 ? cfg->fdp_lines_per_ru : 1;
     int dies = spp->nchs * spp->luns_per_ch;
 
-    if (nrg > (uint16_t)dies || (dies % nrg) != 0 ||
-        (spp->blks_per_pl % lpr) != 0) {
+    if (!femu_fdp_groups_fit(spp->nchs, spp->luns_per_ch, nrg) ||
+        cfg->fdp_lines_per_ru < 0 || spp->blks_per_pl % lpr ||
+        spp->blks_per_pl / lpr < nruhs ||
+        (uint64_t)lpr * (dies / nrg) * spp->pls_per_lun *
+        spp->pgs_per_blk > INT_MAX) {
         return false;
     }
     ssd->fdp_enabled = true;
@@ -1106,7 +1109,6 @@ static bool eng_init_fdp(struct ssd *ssd, const FemuBlockConfig *cfg)
         FemuReclaimGroup *rg = &ssd->rg[g];
         struct ru_mgmt *rm = calloc(1, sizeof(*rm));
         int tt_nru = spp->blks_per_pl / lpr;
-        int d0 = g * ssd->rg_dies;
 
         if (!rm) {
             return false;
@@ -1114,17 +1116,7 @@ static bool eng_init_fdp(struct ssd *ssd, const FemuBlockConfig *cfg)
         rg->rgidx = g;
         rg->ru_mgmt = rm;
         rg->tt_nru = tt_nru;
-        if (spp->nchs >= nrg && (spp->nchs % nrg) == 0) {
-            rg->ch0 = g * (spp->nchs / nrg);
-            rg->nch = spp->nchs / nrg;
-            rg->lun0 = 0;
-            rg->nlun = spp->luns_per_ch;
-        } else {
-            rg->ch0 = d0 / spp->luns_per_ch;
-            rg->nch = 1;
-            rg->lun0 = d0 % spp->luns_per_ch;
-            rg->nlun = ssd->rg_dies;
-        }
+        femu_fdp_rg_window(spp, nrg, g, rg);
         QTAILQ_INIT(&rm->free_ru_list);
         QTAILQ_INIT(&rm->full_ru_list);
         rm->tt_rus = (uint64_t)tt_nru;
@@ -1150,7 +1142,7 @@ static bool eng_init_fdp(struct ssd *ssd, const FemuBlockConfig *cfg)
         for (int r = 0; r < tt_nru; r++) {
             FemuReclaimUnit *ru = &rg->rus[r];
 
-            ru->ruidx = (uint16_t)(g * tt_nru + r);
+            ru->ruidx = r;
             ru->rgidx = g;
             ru->n_lines = lpr;
             ru->blk_pgs = spp->pgs_per_blk;
@@ -3098,11 +3090,20 @@ bool ftl_engine_check_invariants(FemuBlockEngine *eng, char **err_out)
             for (uint16_t h = 0; h < ssd->nruhs; h++) {
                 FemuRuHandle *ruh = &ssd->ruhs[h];
 
-                if (ruh->rus && ruh->rus[g]) {
-                    seen[ruh->rus[g]->ruidx]++;
-                }
-                if (ruh->gc_rus && ruh->gc_rus[g]) {
-                    seen[ruh->gc_rus[g]->ruidx]++;
+                FemuReclaimUnit *open[] = {
+                    ruh->rus ? ruh->rus[g] : NULL,
+                    ruh->gc_rus ? ruh->gc_rus[g] : NULL,
+                };
+
+                for (size_t j = 0; j < G_N_ELEMENTS(open); j++) {
+                    ru = open[j];
+                    if (ru && (ru->rgidx != g || ru->ruidx >= rg->tt_nru ||
+                               ru != &rg->rus[ru->ruidx] || ru->ruh != ruh ||
+                               seen[ru->ruidx]++)) {
+                        return eng_inv_fail(err_out,
+                                            "RG %u handle %u invalid open RU",
+                                            g, h);
+                    }
                 }
             }
             if (free_cnt != rm->free_ru_cnt) {

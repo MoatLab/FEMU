@@ -27,6 +27,36 @@ static inline void ftl_geometry_apply(struct ssdparams *spp,
     spp->nchs = geometry->nchs;
 }
 
+/* A flat run of dies must fit the rectangular write pointer window. */
+static inline bool femu_fdp_groups_fit(int nchs, int luns, uint32_t nrg)
+{
+    return nchs > 0 && luns > 0 && nrg &&
+           (nchs % nrg == 0 ||
+            (nrg % nchs == 0 && luns % (nrg / nchs) == 0));
+}
+
+/*
+ * The dies of reclaim group @g of @nrg: in the flat order ch x luns_per_ch +
+ * lun, the dies [g x D / nrg, (g + 1) x D / nrg). Realize checked that they
+ * form whole channels, or LUNs of one channel.
+ */
+static inline void femu_fdp_rg_window(const struct ssdparams *spp, int nrg,
+                                      int g, FemuReclaimGroup *rg)
+{
+    int per = spp->nchs * spp->luns_per_ch / nrg;
+    int d0 = g * per;
+
+    rg->ch0 = d0 / spp->luns_per_ch;
+    rg->lun0 = d0 % spp->luns_per_ch;
+    if (per >= spp->luns_per_ch) {
+        rg->nch = per / spp->luns_per_ch;
+        rg->nlun = spp->luns_per_ch;
+    } else {
+        rg->nch = 1;
+        rg->nlun = per;
+    }
+}
+
 /* Check before converting occupancy percentages to unsigned free counts. */
 static inline bool ftl_gc_check_thresholds(int background, int forced,
                                            char *err, size_t size)

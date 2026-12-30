@@ -8,6 +8,7 @@
 #include "qemu/osdep.h"
 #include "ftl.h"
 #include "ftl-internal.h"
+#include "ftl-geometry.h"
 #include "ftl-qemu.h"
 
 /* internal FDP forward declarations (the exported ones live in ftl-internal.h) */
@@ -2820,28 +2821,6 @@ static bool femu_fdp_init_ssd_reclaim_unit(struct ssd *ssd,
     wpp->nlun = rg->nlun;
     fdp_set_ru_write_pointer(ssd, femu_ru);
     return true;
-}
-
-/*
- * The dies of reclaim group @g of @nrg: in the flat order ch x luns_per_ch +
- * lun, the dies [g x D / nrg, (g + 1) x D / nrg). Realize checked that they
- * form whole channels, or LUNs of one channel.
- */
-static void femu_fdp_rg_window(struct ssdparams *spp, int nrg, int g,
-                               FemuReclaimGroup *rg)
-{
-    int per = spp->nchs * spp->luns_per_ch / nrg;
-    int d0 = g * per;
-
-    rg->ch0 = d0 / spp->luns_per_ch;
-    rg->lun0 = d0 % spp->luns_per_ch;
-    if (per >= spp->luns_per_ch) {
-        rg->nch = per / spp->luns_per_ch;
-        rg->nlun = spp->luns_per_ch;
-    } else {
-        rg->nch = 1;
-        rg->nlun = per;
-    }
 }
 
 /*
