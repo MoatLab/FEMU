@@ -1384,6 +1384,8 @@ void femu_test_rw_atomic_split(void *obj, void *data,
     g_assert_cmpint(femu_zap_complete(&c, &q2, NULL), ==, NVME_SUCCESS);
     g_assert_cmpint(femu_zap_complete(&c, &q1, NULL), ==, NVME_SUCCESS);
 
+    g_assert_cmpuint(femu_qstats_ctrl_value(qts, "/machine/peripheral/rwa",
+                                            "backend-range-waits"), >, waits);
     qtest_bufread(qts, rd, got, RWA_MAX_BS);
     for (k = 0; k < RWA_MAX_BS && got[k] == RWA_B; k++) {
     }

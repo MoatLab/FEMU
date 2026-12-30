@@ -50,6 +50,8 @@ enum {
     FEMU_STAT_HOST_WRITE_COMMANDS,
     FEMU_STAT_HOST_READ_BYTES,
     FEMU_STAT_HOST_WRITE_BYTES,
+    FEMU_STAT_CQ_FULL,
+    FEMU_STAT_RANGE_WAITS,
     FEMU_STAT_STAGE,            /* FEMU_STAGE_NR groups of 4 */
     FEMU_STAT_RETURNED_AFTER_DUE = FEMU_STAT_STAGE + FEMU_STAGE_NR * 4,
     /* bbssd namespace */
@@ -117,6 +119,8 @@ static FemuStatDef femu_stat_defs[FEMU_STAT_NR] = {
     [FEMU_STAT_HOST_WRITE_BYTES] = FEMU_BYTES("host-write-bytes",
                                               STATS_TYPE_CUMULATIVE),
     [FEMU_STAT_RETURNED_AFTER_DUE] = FEMU_COUNT("returned-after-due"),
+    [FEMU_STAT_CQ_FULL] = FEMU_COUNT("cq-full-completions"),
+    [FEMU_STAT_RANGE_WAITS] = FEMU_COUNT("backend-range-waits"),
     [FEMU_STAT_GENERATION] = FEMU_LEVEL("generation"),
     [FEMU_STAT_PAGE_SIZE] = FEMU_BYTES("page-size", STATS_TYPE_INSTANT),
     [FEMU_STAT_FTL_NSID] = FEMU_LEVEL("ftl-nsid"),
@@ -221,6 +225,14 @@ static void femu_stats_ctrl(FemuCtrl *n, FemuStatVals *sv, strList *names,
     femu_stat_set(sv, FEMU_STAT_HOST_WRITE_COMMANDS, femu_count64(t.wr_cmds));
     femu_stat_set(sv, FEMU_STAT_HOST_READ_BYTES, femu_count64(t.rd_bytes));
     femu_stat_set(sv, FEMU_STAT_HOST_WRITE_BYTES, femu_count64(t.wr_bytes));
+
+    if (femu_stats_wanted(names, FEMU_STAT_CQ_FULL, FEMU_STAT_CQ_FULL + 1)) {
+        femu_stat_set(sv, FEMU_STAT_CQ_FULL, femu_cq_full_total(n));
+    }
+    if (n->mbe) {
+        femu_stat_set(sv, FEMU_STAT_RANGE_WAITS,
+                      qatomic_read(&n->mbe->range_waits));
+    }
 
     /* copy the stage sets only when a stage stat is asked for */
     if (!n->io_stages ||

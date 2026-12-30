@@ -468,6 +468,7 @@ typedef struct FemuRgWant {
 typedef struct FemuG1CqfSize {
     uint32_t sq;
     uint32_t cq;
+    const char *path;
 } FemuG1CqfSize;
 
 /* defined in femu-test-common.c */
@@ -835,6 +836,10 @@ void femu_test_shared_cq_wrap(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_shared_cq(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_poller_burst(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_config_refused(void *obj, void *data, QGuestAllocator *alloc);
+void femu_qstats_wait_ctrl(QTestState *qts, const char *path,
+                           const char *name, uint64_t want);
+uint64_t femu_qstats_ctrl_value(QTestState *qts, const char *path,
+                                const char *name);
 void femu_test_cq_full(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_io_interrupts(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_intc_msix(void *obj, void *data, QGuestAllocator *alloc);

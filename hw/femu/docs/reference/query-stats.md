@@ -87,11 +87,21 @@ result in this release. Use `query-femu` for them.
 | `host-write-commands` | cumulative | | Write and Zone Append commands the pollers counted, as for SMART |
 | `host-read-bytes` | cumulative | bytes | Bytes those reads moved |
 | `host-write-bytes` | cumulative | bytes | Bytes those writes moved |
+| `cq-full-completions` | cumulative | | I/O completions held behind a full completion queue |
+| `backend-range-waits` | cumulative | | Contended stripe locks and waits for overlapping readers, when a backend exists |
 | `STAGE-commands` | cumulative | | Commands timed in the stage |
 | `STAGE-time` | log2-histogram | seconds, 10^-9 | 40 buckets of the stage time |
 | `STAGE-time-sum` | cumulative | seconds, 10^-9 | Sum of the stage times |
 | `STAGE-time-max` | peak | seconds, 10^-9 | Longest stage time |
 | `returned-after-due` | cumulative | | Commands that completed after their due time |
+
+Sample the two pressure counters across a workload interval, even with
+`io_stages=off`. A rising `cq-full-completions` counts delayed completions
+once each, including those queued behind a blocked completion.
+`backend-range-waits` counts contention events, so one command can
+contribute several waits. Controllers sharing a backend report its
+same total. Count that backend only once. Neither counter measures
+elapsed time. Start a new interval after a controller or backend restart.
 
 STAGE is `submit`, `ftl`, `hold`, `post-delay`, `total` or `past-due`,
 as in [`query-femu-stages`](query-femu.md#io-stage-times-query-femu-stages).

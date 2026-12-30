@@ -597,6 +597,16 @@ static inline FemuHostTotals femu_host_totals(FemuCtrl *n)
     return t;
 }
 
+static inline uint64_t femu_cq_full_total(FemuCtrl *n)
+{
+    uint64_t total = 0;
+
+    for (uint32_t p = 1; n->poller_ctr && p <= n->nr_pollers; p++) {
+        total += qatomic_read(&n->poller_ctr[p].nr_cq_full);
+    }
+    return total;
+}
+
 typedef struct NvmePollerThreadArgument {
     FemuCtrl        *n;
     int             index;

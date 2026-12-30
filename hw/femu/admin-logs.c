@@ -283,7 +283,6 @@ typedef enum FemuMediaView {
 static void nvme_collect_media_stats(FemuCtrl *n, FemuMediaStats *st,
                                      int only, FemuMediaView view)
 {
-    uint32_t p;
     /* DA4 requests one slot at a time. Avoid rescanning its siblings. */
     int first = only < 0 ? 0 : only;
     int end = only < 0 ? n->namespace_limit : only + 1;
@@ -293,10 +292,8 @@ static void nvme_collect_media_stats(FemuCtrl *n, FemuMediaStats *st,
 
     if (only < 0 && view != FEMU_MEDIA_DETAIL) {
         st->host = femu_host_totals(n);
-    } else if (only < 0 && n->poller_ctr) {
-        for (p = 1; p <= n->nr_pollers; p++) {
-            st->cq_full += qatomic_read(&n->poller_ctr[p].nr_cq_full);
-        }
+    } else if (only < 0) {
+        st->cq_full = femu_cq_full_total(n);
     }
 
     for (int i = first; n->namespaces && i < end; i++) {

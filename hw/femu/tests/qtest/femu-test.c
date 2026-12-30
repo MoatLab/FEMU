@@ -423,8 +423,12 @@ const char *const femu_tier_gc_policies[] = {
     "greedy", "random", "cost-benefit", "fifo", "d-choice",
 };
 
-const FemuG1CqfSize femu_g1_cqf_pow2 = { 64, 4 };
-const FemuG1CqfSize femu_g1_cqf_odd = { 100, 5 };
+const FemuG1CqfSize femu_g1_cqf_pow2 = {
+    64, 4, "/machine/peripheral/g1-cqfull",
+};
+const FemuG1CqfSize femu_g1_cqf_odd = {
+    100, 5, "/machine/peripheral/g1-cqodd",
+};
 static void femu_register_nodes(void)
 {
     QOSGraphEdgeOptions opts = {

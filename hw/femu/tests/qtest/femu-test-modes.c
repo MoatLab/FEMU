@@ -6300,7 +6300,8 @@ void femu_test_g1_cq_backlog(void *obj, void *data,
     for (e = 0; e < room; e++) {
         femu_g1_cqe_wait(qts, &q, e, 1, &held[e]);
     }
-    g_usleep(50 * 1000);
+    /* Every fetched command beyond the available slots must wait once. */
+    femu_qstats_wait_ctrl(qts, sz->path, "cq-full-completions", count - room);
     /* the controller fetched all commands before it posted the first */
     g_assert_cmpuint(le16_to_cpu(held[0].sq_head), ==, count);
     qtest_memread(qts, q.cq_addr + room * sizeof(cqe), &cqe, sizeof(cqe));

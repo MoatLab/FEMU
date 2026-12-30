@@ -1831,9 +1831,22 @@ static void femu_qstats_settle(QTestState *qts, const char *path,
     }
 }
 
+uint64_t femu_qstats_ctrl_value(QTestState *qts, const char *path,
+                                const char *name)
+{
+    QDict *rsp;
+    QList *results = femu_qstats(qts, "femu", NULL, &rsp);
+    QList *stats = femu_qstats_of(results, path, 0);
+    uint64_t value = 0;
+
+    g_assert_true(femu_qstat(stats, name, &value));
+    qobject_unref(rsp);
+    return value;
+}
+
 /* wait until the controller result of @path has @name equal to @want */
-static void femu_qstats_wait_ctrl(QTestState *qts, const char *path,
-                                  const char *name, uint64_t want)
+void femu_qstats_wait_ctrl(QTestState *qts, const char *path,
+                           const char *name, uint64_t want)
 {
     gint64 end = g_get_monotonic_time() + FEMU_QSTATS_WAIT_US;
     uint64_t v = 0;
@@ -2026,8 +2039,12 @@ static void femu_qstats_check_schema(QTestState *qts, GHashTable *order)
         g_assert_true(g_hash_table_insert(order, g_strdup(name),
                                           GUINT_TO_POINTER(++pos)));
     }
-    /* nsid, 4 host, 6 stages of 4, returned-after-due, 27 namespace */
-    g_assert_cmpuint(qlist_size(stats), ==, 57);
+    /* nsid, 6 controller, 6 stages of 4, returned-after-due, 27 namespace */
+    g_assert_cmpuint(qlist_size(stats), ==, 59);
+    femu_qstats_check_entry(stats, "cq-full-completions", "cumulative",
+                            NULL, 0);
+    femu_qstats_check_entry(stats, "backend-range-waits", "cumulative",
+                            NULL, 0);
     femu_qstats_check_entry(stats, "nsid", "instant", NULL, 0);
     femu_qstats_check_entry(stats, "generation", "instant", NULL, 0);
     femu_qstats_check_entry(stats, "host-write-bytes", "cumulative", "bytes",
@@ -2254,6 +2271,9 @@ void femu_test_query_stats(void *obj, void *data,
     g_assert_cmpuint(v, ==, 8);
     g_assert_true(femu_qstat(stats, "host-read-bytes", &v));
     g_assert_cmpuint(v, ==, 8 * 4096);
+    g_assert_true(femu_qstat(stats, "cq-full-completions", &v));
+    g_assert_cmpuint(v, ==, 0);
+    g_assert_true(femu_qstat(stats, "backend-range-waits", &v));
     g_assert_true(femu_qstat(stats, "total-commands", &v));
     g_assert_cmpuint(v, ==, wr_cmds + 8);
     total_before = v;
