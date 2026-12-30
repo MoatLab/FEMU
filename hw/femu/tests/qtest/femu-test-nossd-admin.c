@@ -779,6 +779,11 @@ void femu_test_pi_copy_no_pi(void *obj, void *data,
 
     femu_enable(&c, &femu->dev, alloc);
     femu_create_io_queues(&c);
+    /* A previous test can leave PI enabled on the same QOS machine. */
+    for (i = 1; i <= 2; i++) {
+        g_assert_cmpint(femu_pi_format_ns(&c, i, FEMU_MD_NLBAF), ==,
+                        NVME_SUCCESS);
+    }
     qtest_memset(qts, list, 0, 512);
     qtest_writeb(qts, list + 4, 1 << 2);
     g_assert_cmpint(femu_hbs(&c, true, list), ==, NVME_SUCCESS);
