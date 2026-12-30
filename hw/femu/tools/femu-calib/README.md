@@ -56,3 +56,56 @@ make -C hw/femu/tests femu-model
 python3 hw/femu/tools/femu-calib/femu-probe.py --self-test --model-bin hw/femu/tests/femu-model
 python3 hw/femu/tools/femu-calib/femu-calibrate.py --self-test --model-bin hw/femu/tests/femu-model
 ```
+
+## Independent workload validation
+
+Freeze the preset before collecting the held-out workloads. Do not tune it
+on these traces. Keep a record of drive identity, workload generation,
+block size, queue depth, timing boundaries, and the preset actually loaded
+for each replay. Use comparable submission and completion timestamps.
+The metric is command latency across reads and writes combined. It does
+not measure application response time.
+
+Run `python3 hw/femu/tools/femu-calib/femu-holdout.py campaign.json`.
+Paths resolve relative to the campaign file. The JSON below illustrates
+one entry. Supply at least three distinct physical devices in the array.
+Replace each placeholder with the full TOML digest recorded at replay.
+
+```json
+{
+  "schema": "femu.holdout.v1",
+  "devices": [{
+    "id": "drive-A",
+    "probe": "A/probe.json",
+    "calibration": "A/report.json",
+    "preset": "A/profile.toml",
+    "workloads": {
+      "fio": {"drive": "A/fio.csv", "femu": "A/fio-replay.csv", "preset_digest": "sha256:..."},
+      "rocksdb": {"drive": "A/db.csv", "femu": "A/db-replay.csv", "preset_digest": "sha256:..."},
+      "ai": {"drive": "A/ai.csv", "femu": "A/ai-replay.csv", "preset_digest": "sha256:..."}
+    }
+  }]
+}
+```
+
+Use a direct block probe and its matching calibration report and preset.
+Each CSV must have this header and at least 100 successful read or write
+commands so the nearest-rank p99 can differ from the maximum.
+
+```text
+t_submit_ns,t_cqe_ns,sqid,cid,nsid,opcode,slba,nlb,status
+```
+
+Use block counts for nlb. The checker sorts by submission time in memory,
+preserving ties, and compares namespace, opcode, starting LBA and count
+in order. Queue IDs, command IDs and interarrival times may differ.
+It rejects identical capture files and repeated command sequences under
+different workload labels on one drive. Digests check file consistency.
+The operator must verify hardware identity, capture provenance and
+workload independence separately.
+
+Exit 0 requires the calibration check and every device and workload to
+pass. Both p50 and p99 must be within 5% of the corresponding drive
+latency. Exit 1 reports a failed comparison. Both write JSON to stdout.
+Exit 2 indicates missing or invalid evidence. The self-test uses temporary
+fixtures only.

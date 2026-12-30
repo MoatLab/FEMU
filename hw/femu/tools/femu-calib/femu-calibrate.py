@@ -518,6 +518,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = ap.parse_args(argv)
 
     if args.self_test:
+        holdout = pathlib.Path(__file__).with_name("femu-holdout.py")
+        subprocess.run([sys.executable, str(holdout), "--self-test"],
+                       check=True)
         return run_self_test(args.model_bin)
     if not args.probe:
         ap.error("--probe is required unless --self-test is set")
