@@ -1079,7 +1079,10 @@ static bool eng_init_fdp(struct ssd *ssd, const FemuBlockConfig *cfg)
     int lpr = cfg->fdp_lines_per_ru > 0 ? cfg->fdp_lines_per_ru : 1;
     int dies = spp->nchs * spp->luns_per_ch;
 
-    if (!femu_fdp_groups_fit(spp->nchs, spp->luns_per_ch, nrg) ||
+    unsigned rgif = femu_fdp_rgif(nrg);
+
+    if (rgif >= 16 || nruhs > (1U << (16 - rgif)) ||
+        !femu_fdp_groups_fit(spp->nchs, spp->luns_per_ch, nrg) ||
         cfg->fdp_lines_per_ru < 0 || spp->blks_per_pl % lpr ||
         spp->blks_per_pl / lpr < nruhs ||
         (uint64_t)lpr * (dies / nrg) * spp->pls_per_lun *
@@ -1088,6 +1091,7 @@ static bool eng_init_fdp(struct ssd *ssd, const FemuBlockConfig *cfg)
     }
     ssd->fdp_enabled = true;
     ssd->nrg = nrg;
+    ssd->eng_rgif = rgif;
     ssd->nruhs = nruhs;
     ssd->rg_dies = dies / nrg;
     spp->lines_per_ru = lpr;
@@ -1708,6 +1712,34 @@ static void eng_zero_range(struct ssd *ssd, uint64_t off, uint64_t len)
     }
 }
 
+/* Standalone handles map directly to RUHs. Match the controller fallback
+ * for absent or invalid PIDs, rotating ties among the least full groups. */
+static void eng_place_write(struct ssd *ssd, const FtlIo *io,
+                            uint16_t *group, uint16_t *handle)
+{
+    uint16_t rg = femu_fdp_pid_group(io->placement_id, ssd->eng_rgif);
+    uint16_t ph = femu_fdp_pid_handle(io->placement_id, ssd->eng_rgif);
+
+    if (!(io->flags & FTL_IO_F_NO_PLACEMENT) &&
+        rg < ssd->nrg && ph < ssd->nruhs) {
+        *group = rg;
+        *handle = ph;
+        return;
+    }
+    rg = ssd->rg_next;
+    for (uint32_t i = 1; i < ssd->nrg; i++) {
+        uint16_t g = (ssd->rg_next + i) % ssd->nrg;
+
+        if (ssd->rg[g].ru_mgmt->free_ru_cnt >
+            ssd->rg[rg].ru_mgmt->free_ru_cnt) {
+            rg = g;
+        }
+    }
+    ssd->rg_next = (rg + 1) % ssd->nrg;
+    *group = rg;
+    *handle = 0;
+}
+
 FtlResult ftl_submit(FemuBlockEngine *eng, const FemuIssue *issue,
                      const FtlIo *io)
 {
@@ -1803,13 +1835,12 @@ FtlResult ftl_submit(FemuBlockEngine *eng, const FemuIssue *issue,
         }
     } else if (io->op == FTL_OP_WRITE || io->op == FTL_OP_WRITE_ZEROES) {
         bool fua = (io->flags & FTL_IO_F_FUA) != 0;
-        uint16_t rgid = ssd->fdp_enabled ?
-                        (uint16_t)((io->placement_id >> 8) % ssd->nrg) : 0;
-        uint16_t ruhid = ssd->fdp_enabled ?
-                         (uint16_t)((io->placement_id & 0xff) % ssd->nruhs) :
-                         0;
+        uint16_t rgid = 0, ruhid = 0;
 
         if (io->op == FTL_OP_WRITE) {
+            if (ssd->fdp_enabled) {
+                eng_place_write(ssd, io, &rgid, &ruhid);
+            }
             ssd->host_write_pages += end_lpn - start_lpn + 1;
         }
         if (io->op == FTL_OP_WRITE_ZEROES) {
@@ -1850,8 +1881,6 @@ FtlResult ftl_submit(FemuBlockEngine *eng, const FemuIssue *issue,
                         break;
                     }
                     be->lpn = lpn;
-                    be->rgid = rgid;
-                    be->ruhid = ruhid;
                     if (ssd->payload_space) {
                         size_t span = eng_payload_span(ssd, lpn);
 
@@ -1867,6 +1896,9 @@ FtlResult ftl_submit(FemuBlockEngine *eng, const FemuIssue *issue,
                     QTAILQ_INSERT_TAIL(&ssd->write_buffer, be, b_entry);
                     ssd->write_buffer_cnt++;
                 }
+                /* A coalesced overwrite carries the newest placement. */
+                be->rgid = rgid;
+                be->ruhid = ruhid;
             }
             if (res.status == FEMU_MODEL_OK && ssd->payload_space &&
                 io->write_buf) {

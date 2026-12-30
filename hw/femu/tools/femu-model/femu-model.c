@@ -24,6 +24,7 @@ typedef struct TraceRow {
     uint16_t status;
     uint16_t dspec;
     bool     has_range;
+    bool     has_placement;
 } TraceRow;
 
 static uint64_t monotonic_ns(void)
@@ -134,6 +135,7 @@ static bool parse_trace_row(char *line, TraceRow *row)
     row->opcode = op;
     row->status = status;
     row->dspec = dspec;
+    row->has_placement = nc == 10 && *cols[9];
     if (*cols[6]) {
         if (!parse_u64_tok(cols[6], 0, &row->slba) ||
             !parse_bounded(cols[7], 0, 0, UINT32_MAX, &nlb)) {
@@ -236,7 +238,10 @@ static bool write_trace_csv(const char *path, const TraceRow *rows, size_t cnt,
         }
         fprintf(fp, ",0x%04x", r->status);
         if (extended) {
-            fprintf(fp, ",%u", r->dspec);
+            fputc(',', fp);
+            if (r->has_placement) {
+                fprintf(fp, "%u", r->dspec);
+            }
         }
         fputc('\n', fp);
     }
@@ -535,6 +540,9 @@ static int run_block_engine(const FemuBlockConfig *cfg, TraceRow *rows,
                 io.slba = r->slba;
                 io.nlb = r->nlb;
                 io.placement_id = r->dspec;
+                if (!r->has_placement) {
+                    io.flags |= FTL_IO_F_NO_PLACEMENT;
+                }
                 if (r->opcode == 0x01) {
                     io.op = FTL_OP_WRITE;
                 } else if (r->opcode == 0x02) {
@@ -575,6 +583,7 @@ static int run_block_engine(const FemuBlockConfig *cfg, TraceRow *rows,
         uint64_t rng = (sw && sw->seed) ? sw->seed : 0x517cc1b727220a95ULL;
         uint32_t read_pct = sw ? sw->read_pct : 75;
         double alpha = sw ? sw->zipf_alpha : 0.0;
+        unsigned rgif = femu_fdp_rgif(cfg->fdp_nrg);
 
         for (uint64_t i = 0; i < bench_ops; i++) {
             uint64_t lpn = synth_pick_lpn(&rng, max_pgs, alpha);
@@ -592,7 +601,8 @@ static int run_block_engine(const FemuBlockConfig *cfg, TraceRow *rows,
                 .slba = lpn * lbas_per_pg,
                 .nlb = (uint32_t)lbas_per_pg,
                 .placement_id = cfg->fdp_enabled ?
-                                (uint16_t)(i % cfg->fdp_nruhs) : 0,
+                    femu_fdp_pid((i / cfg->fdp_nruhs) % cfg->fdp_nrg,
+                                 i % cfg->fdp_nruhs, rgif) : 0,
             };
             FtlResult res = comp_submit_io(eng, &iss, &io, &cs);
 

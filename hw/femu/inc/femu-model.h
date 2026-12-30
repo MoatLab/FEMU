@@ -239,7 +239,37 @@ typedef enum FtlOp {
 
 enum {
     FTL_IO_F_FUA = 1u << 0,
+    /* Without a placement directive, let the controller choose a group. */
+    FTL_IO_F_NO_PLACEMENT = 1u << 1,
 };
+
+/* NVMe placement identifiers carry the group in the high RGIF bits.
+ * Callers validate that at least one handle bit remains. */
+static inline unsigned femu_fdp_rgif(uint32_t groups)
+{
+    unsigned bits = 0;
+
+    for (uint32_t top = groups ? groups - 1 : 0; top; top >>= 1) {
+        bits++;
+    }
+    return bits;
+}
+
+static inline uint16_t femu_fdp_pid_group(uint16_t pid, unsigned rgif)
+{
+    return (uint32_t)pid >> (16 - rgif);
+}
+
+static inline uint16_t femu_fdp_pid_handle(uint16_t pid, unsigned rgif)
+{
+    return pid & ((1U << (16 - rgif)) - 1);
+}
+
+static inline uint16_t femu_fdp_pid(uint16_t group, uint16_t handle,
+                                    unsigned rgif)
+{
+    return ((uint32_t)group << (16 - rgif)) | handle;
+}
 
 typedef struct FtlIo {
     FtlOp       op;

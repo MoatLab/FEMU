@@ -229,7 +229,7 @@ void femu_subsys_unregister_ctrl(NvmeSubsystem *subsys, FemuCtrl *n)
  */
 static bool nvme_calc_rgif(uint16_t nruh, uint32_t nrg, uint8_t *rgif)
 {
-    unsigned int bits = nrg > 1 ? 32 - clz32(nrg - 1) : 0;
+    unsigned int bits = femu_fdp_rgif(nrg);
 
     *rgif = bits;
     return bits < 16 &&

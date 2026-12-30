@@ -908,6 +908,7 @@ struct ssd {
     bool fdp_published; /* the subsystem handles point at this FTL */
     int rg_dies;        /* dies in each group */
     uint16_t rg_next;   /* where the selection of a group starts next */
+    uint8_t eng_rgif;   /* standalone placement identifier group bits */
     FemuReclaimUnit **rus;
     uint64_t nrus;
     FemuRuHandle *ruhs;

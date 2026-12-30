@@ -148,15 +148,14 @@ void femu_iotrace_note(FemuCtrl *n, NvmeRequest *req, int64_t now)
     int ret;
 
     if (n->io_trace_extended) {
-        uint16_t pid = 0;
+        placement[0] = ',';
 
         if (req->ns && req->ns->csi == NVME_CSI_NVM &&
             (req->cmd.opcode == NVME_CMD_WRITE ||
              req->cmd.opcode == NVME_CMD_WRITE_ZEROES) &&
             req->fdp_dtype == NVME_DIRECTIVE_DATA_PLACEMENT) {
-            pid = req->fdp_dspec;
+            snprintf(placement, sizeof(placement), ",%u", req->fdp_dspec);
         }
-        snprintf(placement, sizeof(placement), ",%u", pid);
     }
 
     switch (req->cmd.opcode) {

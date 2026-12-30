@@ -112,7 +112,16 @@ input order for ties. The earliest free slot determines admission at the
 requested depth. The default output has the original nine columns.
 
 Set `io_trace_extended=on` alongside `io_trace` to capture a tenth column,
-`dspec`, for FDP placement. This also retains the range of a single DSM
+`dspec`, for FDP placement. An empty field means controller-selected
+placement. A numeric zero explicitly selects group and handle zero.
+The high bits encode the group using the width of the largest group ID.
+The remaining bits select the handle. For two groups, `0x8001` selects
+group one and handle one. The standalone engine assumes an identity
+mapping between namespace handles and reclaim unit handles. A missing or
+invalid placement uses handle zero in the group with the most free units,
+rotating ties. The original nine-column input has no placement field.
+
+The extended format also retains the range of a single DSM
 deallocation and the starting LBA of a single zone reset (block count
 zero). Use `--extended-trace` on the model to preserve these fields in
 its output. Multi-range DSM and operations selecting all zones cannot

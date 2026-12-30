@@ -6,24 +6,12 @@
 /* PHNDL is bits (15 - RGIF):0 of a placement identifier (Base 2.3, Fig 290) */
 uint16_t nvme_pid2ph(NvmeNamespace *ns, uint16_t pid)
 {
-    uint16_t rgif = ns->endgrp->fdp.rgif;
-
-    if (!rgif) {
-        return pid;
-    }
-
-    return pid & ((1 << (16 - rgif)) - 1);
+    return femu_fdp_pid_handle(pid, ns->endgrp->fdp.rgif);
 }
 
 uint16_t nvme_pid2rg(NvmeNamespace *ns, uint16_t pid)
 {
-    uint16_t rgif = ns->endgrp->fdp.rgif;
-
-    if (!rgif) {
-        return 0;
-    }
-
-    return pid >> (16 - rgif);
+    return femu_fdp_pid_group(pid, ns->endgrp->fdp.rgif);
 }
 
 static inline bool nvme_ph_valid(NvmeNamespace *ns, uint16_t ph)
@@ -39,13 +27,7 @@ static inline bool nvme_rg_valid(NvmeEnduranceGroup *endgrp, uint16_t rg)
 static inline uint16_t nvme_make_pid(NvmeNamespace *ns, uint16_t rg,
                                      uint16_t ph)
 {
-    uint16_t rgif = ns->endgrp->fdp.rgif;
-
-    if (!rgif) {
-        return ph;
-    }
-
-    return (rg << (16 - rgif)) | ph;
+    return femu_fdp_pid(rg, ph, ns->endgrp->fdp.rgif);
 }
 
 bool nvme_parse_pid(NvmeNamespace *ns, uint16_t pid,
