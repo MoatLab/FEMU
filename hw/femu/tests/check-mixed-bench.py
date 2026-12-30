@@ -6,6 +6,7 @@ from copy import deepcopy
 from pathlib import Path
 import runpy
 import unittest
+from unittest.mock import patch
 
 
 SCRIPTS = Path(__file__).resolve().parents[1] / 'scripts'
@@ -177,6 +178,65 @@ class TestVfBench(unittest.TestCase):
         self.assertEqual(rows['randrw']['read_p50_us'], 1)
         self.assertEqual(rows['randrw']['write_p99_us'], 20)
         self.assertEqual(rows['randwrite']['block-erases'], 1)
+
+    def test_kvm_snapshot(self):
+        rows = [{'provider': 'kvm', 'qom-path': path,
+                 'stats': [dict(name=k, value=0) for k in vf['KVM_COUNTERS']]}
+                for path in ('cpu0', 'cpu1', 'cpu2')]
+
+        def sample(data):
+            def query(stream, name, **options):
+                self.assertEqual(name, 'query-stats')
+                self.assertEqual(options['target'], 'vcpu')
+                return data
+
+            with patch.dict(vf['BENCH'], qmp=query):
+                return vf['kvm_snapshot'](None)
+
+        self.assertEqual(list(sample(rows)), ['cpu0', 'cpu1', 'cpu2'])
+        for bad in (rows[:2], rows + rows[:1]):
+            with self.assertRaises(ValueError):
+                sample(bad)
+        rows[0]['stats'][0]['value'] = False
+        with self.assertRaises(ValueError):
+            sample(rows)
+        rows[0]['stats'].pop(0)
+        with self.assertRaises(ValueError):
+            sample(rows)
+
+    def test_kvm_counters(self):
+        start = {c: dict.fromkeys(vf['KVM_COUNTERS'], 10) for c in 'abc'}
+        end = deepcopy(start)
+        end['a']['halt_poll_success_ns'] += 5000
+        end['b']['halt_poll_fail_ns'] += 2000
+        end['c']['exits'] += 4
+        sample = {'kvm': [start, end]}
+        row = vf['kvm_summary'](sample, 10)
+        self.assertEqual(row['halt_poll_us_per_io'], 0.7)
+        self.assertEqual(row['exits_per_io'], 0.4)
+        end['b']['exits'] -= 1
+        with self.assertRaisesRegex(ValueError, 'counter reset'):
+            vf['kvm_summary'](sample, 10)
+        del end['c']
+        with self.assertRaisesRegex(ValueError, 'vCPUs changed'):
+            vf['kvm_summary'](sample, 10)
+
+    def test_guest_irqs(self):
+        lines = [f' 25: 10 20 30 PCI-MSIX 0-edge nvme{d}q{q}\r\n'.encode()
+                 for d in range(2) for q in range(4)]
+        before = vf['irq_snapshot'](b''.join(lines))
+        self.assertEqual(len(before), 6)
+        self.assertEqual(before['nvme1q2'], 60)
+        for bad in (lines[:-1], lines + lines):
+            with self.assertRaises(ValueError):
+                vf['irq_snapshot'](b''.join(bad))
+        after = {k: v + int(k.startswith('nvme1')) for k, v in before.items()}
+        self.assertEqual(vf['irq_count'](before, after, 'vf'), 3)
+        with self.assertRaises(ValueError):
+            vf['irq_count'](before, after, 'pf')
+        after['nvme0q3'] += 1
+        with self.assertRaisesRegex(ValueError, 'peer'):
+            vf['irq_count'](before, after, 'vf')
 
     def test_stage_accounting(self):
         hist = [0] * 40

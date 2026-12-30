@@ -35,9 +35,10 @@ wait_device() {
 }
 wait_device 0
 echo READY-pf
-read side seed depth rate
+read side seed depth rate stats coal
 /enable --enable-vf4
 wait_device 1
+if [ "$coal" = 1 ]; then /enable --coalesce8; fi
 for d in 0 1; do
     set -- /sys/block/nvme${d}n1/mq/*
     echo nvme$d queues $#
@@ -74,6 +75,9 @@ for phase in fill randread randrw randwrite; do
         --output=/tmp/result "$@" || { $bb cat /tmp/result; exit 1; }
     echo DONE-$phase
     read ack
+    if [ "$stats" = 1 ]; then
+        $bb grep nvme /proc/interrupts
+    fi
     echo BEGIN
     $bb cat /tmp/result
     echo END
@@ -106,24 +110,98 @@ def place(pid, pf, side, cpus):
     return names, plan
 
 
+KVM_COUNTERS = ('exits', 'mmio_exits', 'halt_exits', 'irq_injections',
+                'halt_poll_success_ns', 'halt_poll_fail_ns', 'halt_wait_ns')
+
+
+def irq_snapshot(lines):
+    expected = {f'nvme{d}q{q}' for d in range(2) for q in range(1, 4)}
+    irqs = {}
+    for line in lines.decode().splitlines():
+        fields = line.split()
+        if fields and fields[-1] in expected:
+            if fields[-1] in irqs or len(fields) < 5:
+                raise ValueError('invalid guest interrupt row')
+            irqs[fields[-1]] = sum(int(n) for n in fields[1:4])
+    if set(irqs) != expected:
+        raise ValueError('missing guest queue interrupts')
+    return irqs
+
+
+def irq_count(before, after, side):
+    if not before or before.keys() != after.keys() or len(before) != 6:
+        raise ValueError('missing guest queue interrupts')
+    active = 'nvme0q' if side == 'pf' else 'nvme1q'
+    count = 0
+    for key, value in before.items():
+        delta = after[key] - value
+        if key.startswith(active):
+            if delta <= 0:
+                raise ValueError('inactive or reset guest queue')
+            count += delta
+        elif delta:
+            raise ValueError('unexpected peer interrupts')
+    return count
+
+
+def kvm_snapshot(stream):
+    rows = BENCH['qmp'](stream, 'query-stats', target='vcpu',
+                        providers=[dict(provider='kvm', names=KVM_COUNTERS)])
+    snapshot = {}
+    for row in rows:
+        path = row['qom-path']
+        values = {item['name']: item['value'] for item in row['stats']}
+        if (path in snapshot or row['provider'] != 'kvm' or
+                len(row['stats']) != len(KVM_COUNTERS) or
+                set(values) != set(KVM_COUNTERS) or
+                any(type(n) is not int or n < 0 for n in values.values())):
+            raise ValueError(f'incomplete KVM vCPU stats for {path}')
+        snapshot[path] = values
+    if len(snapshot) != 3:
+        raise ValueError('need KVM statistics for all three vCPUs')
+    return snapshot
+
+
+def kvm_summary(sample, total):
+    start, end = sample['kvm']
+    if len(start) != 3 or start.keys() != end.keys():
+        raise ValueError('vCPUs changed during measurement')
+    result = {}
+    for key in KVM_COUNTERS:
+        delta = [end[c][key] - start[c][key] for c in start]
+        if min(delta) < 0:
+            raise ValueError(f'KVM counter reset for {key}')
+        result[key + '_per_io'] = sum(delta) / total
+    result['halt_poll_us_per_io'] = (
+        result['halt_poll_success_ns_per_io'] +
+        result['halt_poll_fail_ns_per_io']) / 1000
+    return result
+
+
 def trial(proc, log, stream, side, seed, depth, cpus, args):
     rate = args.read_rate
     pf = {(t.tid, t.start) for t in PIN['snapshot'](proc.pid)}
-    proc.stdin.write(f'{side} {seed} {depth} {rate}\n'.encode())
+    flags = f'{int(args.kvm_stats)} {int(args.coalesce8)}'
+    proc.stdin.write(f'{side} {seed} {depth} {rate} {flags}\n'.encode())
     proc.stdin.flush()
     until, resume = BENCH['until'], BENCH['resume']
     until(proc, log, 'READY-fill')
     result = dict(command=proc.args, read_rate=rate, gc_pace=args.gc_pace,
-                  io_causes=args.io_causes)
+                  io_causes=args.io_causes, kvm_stats=args.kvm_stats,
+                  coalesce8=args.coalesce8)
     for phase in BENCH['PHASES']:
         if phase != 'fill':
             until(proc, log, 'READY-' + phase)
+        if args.kvm_stats:
+            before = kvm_snapshot(stream)
         start = BENCH['scheduler_snapshot'](proc.pid)
         begin = time.monotonic()
         resume(proc)
         until(proc, log, 'DONE-' + phase)
         elapsed = time.monotonic() - begin
         end = BENCH['scheduler_snapshot'](proc.pid)
+        if args.kvm_stats:
+            after = kvm_snapshot(stream)
         cpu = BENCH['scheduler_delta'](start, end, [])
         if phase == 'fill':
             # Both FTL threads exist before VF enable. Use the isolated
@@ -144,12 +222,15 @@ def trial(proc, log, stream, side, seed, depth, cpus, args):
             stages = BENCH['qmp'](stream, 'query-femu-stages',
                                   path=path, reset=True)
         resume(proc)
-        until(proc, log, 'BEGIN')
+        irq_lines = until(proc, log, 'BEGIN')
         fio = json.loads(until(proc, log, 'END'))
         result[phase] = dict(cpu=cpu, elapsed=elapsed, stats=stats,
                              pressure=pressure, fio=fio)
         if args.io_causes:
             result[phase]['stages'] = stages
+        if args.kvm_stats:
+            result[phase]['kvm'] = [before, after]
+            result[phase]['irqs'] = irq_snapshot(irq_lines)
     until(proc, log, 'GUEST-EXIT 0')
     if proc.wait(timeout=10):
         raise RuntimeError('QEMU failed')
@@ -303,6 +384,7 @@ def summarize(data, side, seed, depth):
     if (previous[side]['host-write-bytes'] != 384 * 1024**2 or
             previous[peer]['host-write-bytes']):
         raise ValueError('prefill used wrong device or size')
+    prior_irqs = data['fill'].get('irqs')
     prior = data['fill']['stats']['namespaces'][0]['counters']
     rows = {}
     for phase in BENCH['PHASES'][1:]:
@@ -331,6 +413,11 @@ def summarize(data, side, seed, depth):
         if rate:
             row['target_iops'] = 3 * rate
             row['target_fraction'] = row['iops'] / row['target_iops']
+        if data.get('kvm_stats'):
+            row.update(kvm_summary(sample, total))
+            irqs = sample['irqs']
+            row['nvme_irqs_per_io'] = irq_count(prior_irqs, irqs, side) / total
+            prior_irqs = irqs
         if data.get('io_causes'):
             path = controllers(sample['pressure'])[side][0]
             reads = sum(r for r, _ in counts)
@@ -387,9 +474,11 @@ def report(out, pairs, depths):
                 path = out / f'{side}-{seed}-{depth}'
                 data = json.loads(path.with_suffix('.json').read_bytes())
                 settings = (data.get('gc_pace', False),
-                            data.get('io_causes', False))
+                            data.get('io_causes', False),
+                            data.get('kvm_stats', False),
+                            data.get('coalesce8', False))
                 if policy is not None and settings != policy:
-                    raise ValueError('GC policy or instrumentation changed')
+                    raise ValueError('policy or instrumentation changed')
                 policy = settings
                 if rate is not None and data.get('read_rate', 0) != rate:
                     raise ValueError('read rate changed between trials')
@@ -423,7 +512,8 @@ def report(out, pairs, depths):
                 }
             summary[phase] = row
         result['depths'][depth] = dict(trials=trials, summary=summary)
-    result['gc_pace'], result['io_causes'] = policy
+    (result['gc_pace'], result['io_causes'], result['kvm_stats'],
+     result['coalesce8']) = policy
     if result['io_causes']:
         result['slow_threshold_ns'] = 1 << SLOW_BUCKET
     return result
@@ -438,6 +528,10 @@ def main():
                         help='randread IOPS per worker, zero for uncapped')
     parser.add_argument('--gc-pace', action='store_true',
                         help='pace GC copies with host writes')
+    parser.add_argument('--coalesce8', action='store_true',
+                        help='set Feature 08h to 8 entries or 100 us')
+    parser.add_argument('--kvm-stats', action='store_true',
+                        help='measure KVM exits and halt polling per phase')
     parser.add_argument('--io-causes', action='store_true',
                         help='record stage histograms and NAND waits per phase')
     parser.add_argument('--pairs', type=int, default=3)

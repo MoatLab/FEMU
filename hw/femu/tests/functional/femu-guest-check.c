@@ -1174,6 +1174,29 @@ static int check_vf(unsigned vq, unsigned vi)
     return ok("vf");
 }
 
+/* Feature 08h is per controller. Program both paths in the benchmark VM. */
+static int coalesce_eight(void)
+{
+    const char *paths[] = { "/dev/nvme0", "/dev/nvme1" };
+    const uint32_t value = (1u << 8) | 7u;
+
+    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+        uint32_t got;
+        int fd = open(paths[i], O_RDWR);
+
+        if (fd < 0) {
+            return fail("coalesce", "open");
+        }
+        if (admin(fd, 0x09, 0, 0x08, value, NULL, 0, NULL) ||
+            admin(fd, 0x0a, 0, 0x08, 0, NULL, 0, &got) || got != value) {
+            close(fd);
+            return fail("coalesce", "feature-08");
+        }
+        close(fd);
+    }
+    return ok("coalesce");
+}
+
 int main(int argc, char **argv)
 {
     bool kv;
@@ -1181,6 +1204,9 @@ int main(int argc, char **argv)
     /* Benchmark helper. The guest verifies both queue maps after enable. */
     if (argc == 2 && !strcmp(argv[1], "--enable-vf4")) {
         return check_vf(4, 4);
+    }
+    if (argc == 2 && !strcmp(argv[1], "--coalesce8")) {
+        return coalesce_eight();
     }
     if (argc != 3) {
         errno = EINVAL;

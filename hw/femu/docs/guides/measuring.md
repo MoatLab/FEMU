@@ -1319,6 +1319,29 @@ paced copying with whole-line collection. Keep instrumentation equal.
 Check median latency, p99, copies, erases, throughput and CPU together.
 Pacing changes simulated media scheduling and can increase the median.
 
+### Measure VM exits and interrupt batching
+
+Use `--kvm-stats` on an x86 KVM host that exports vCPU statistics via
+QMP. The guest needs a mounted procfs with separate NVMe queue IRQs.
+The benchmark samples all three vCPUs before and after each fio phase,
+outside the scheduler measurements. It reports exits, MMIO exits, halt
+exits and interrupt injections per I/O. Guest queue interrupt counts
+come from Linux and exclude the admin queues. KVM interrupt injections
+can be zero even when the guest receives MSI-X interrupts.
+
+`halt_poll_us_per_io` sums elapsed successful and unsuccessful halt
+polling across vCPUs. It can overlap the scheduler CPU measurements
+and includes elapsed time during preemption. Do not add it to CPU
+time or subtract it to estimate guest execution time. The separate
+`halt_wait_ns_per_io` counter includes time spent blocked.
+
+For a paired experiment, repeat the same command in a new output
+directory with `--coalesce8`. This sets and reads back NVMe Feature 08h
+on both guest controllers before prefill. The threshold is eight
+completions per vector and the timer is 100 us. Compare guest interrupts,
+VM exits, halt polling, CPU per I/O and latency at the same depths and
+seeds. Neither option changes host KVM settings.
+
 ## Digital-twin calibration and live browser microscope
 
 - **Black-box SSD calibration (`hw/femu/tools/femu-calib/`):**
