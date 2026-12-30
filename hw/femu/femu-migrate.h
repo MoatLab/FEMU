@@ -58,6 +58,12 @@ typedef struct FemuMigQueue {
 typedef struct FemuCtrl FemuCtrl;
 
 #define FEMU_MIG_ASYNC_EVENTS (1ULL << 3)
+#define FEMU_MIG_TRACKING     (1ULL << 4)
+extern const VMStateDescription femu_vmstate_tracking;
+void femu_mig_capture_tracking(FemuCtrl *n);
+void femu_mig_install_tracking(FemuCtrl *n);
+void femu_mig_discard_tracking(FemuCtrl *n);
+
 typedef struct FemuMigEvents FemuMigEvents;
 extern const VMStateDescription femu_vmstate;
 extern const VMStateDescription femu_vmstate_events;

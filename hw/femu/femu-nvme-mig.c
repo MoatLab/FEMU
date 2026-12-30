@@ -388,7 +388,7 @@ uint16_t femu_nvme_cmd_cdq(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe)
         FemuCdq *free_q = NULL;
 
         if (!prp1 || size_dw < (sizeof(FemuUdmqEntry) / 4U) ||
-            size_dw > (1U << 20)) {
+            size_dw > FEMU_CDQ_MAX_BYTES / 4U) {
             return NVME_INVALID_FIELD | NVME_DNR;
         }
         size_bytes = size_dw * 4U;
@@ -407,8 +407,10 @@ uint16_t femu_nvme_cmd_cdq(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe)
             g_free(pages);
             return NVME_INTERNAL_DEV_ERROR | NVME_DNR;
         }
-        if (!ms->next_cdq_id) {
-            ms->next_cdq_id = 1;
+        /* A long-lived queue can survive a full cycle of the 16-bit
+         * allocator. Skip its ID and the reserved zero on wrap. */
+        while (!ms->next_cdq_id || mig_find_cdq(ms, ms->next_cdq_id)) {
+            ms->next_cdq_id++;
         }
         cdq_free_pages(free_q);
         memset(free_q, 0, sizeof(*free_q));

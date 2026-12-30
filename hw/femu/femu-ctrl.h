@@ -606,6 +606,7 @@ typedef struct FemuCtrl {
     GMappedFile     *mig_ftl_file;
     bool            nvme_live_mig;
     FemuNvmeMigState nvme_mig;
+    FemuNvmeMigState *mig_tracking;
     QemuMutex       nvme_mig_lock;
     Error           *migration_blocker;
     VMChangeStateEntry *mig_vmstate_cb;

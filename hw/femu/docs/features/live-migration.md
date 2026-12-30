@@ -20,6 +20,27 @@ in order. All sections are validated before installation. An older snapshot
 that only covered the first of several namespaces cannot restore the full
 device. This path does not transfer user payloads or guest RAM.
 
+### Guest tracking across QEMU migration
+
+When both `nvme_live_mig=on` and `migratable=on` are selected, an enabled
+controller includes the `femu/tracking` subsection in QEMU VMState. Use
+updated endpoints with matching settings. The QMP peer manager compares
+the guest migration setting before starting the transfer. A receiver
+without support for the subsection cannot load it.
+
+Guest RAM carries the queued dirty-write records. FEMU saves each queue's
+ID, type, resolved page addresses, size, head, tail and posted and dropped
+counts. It also preserves the next ID, active tracking queue, record
+sequence, guest suspension and migration counters. Restore validates the
+queue geometry, IDs and addresses before replacing the current queues.
+The original guest PRP list can be reused after queue creation.
+
+An idle controller suspended by Migration Send stays suspended after
+the VM resumes. The guest must issue Migration Send Resume. If a suspended
+controller still has pending I/O, resume and drain it before saving the VM.
+This subsection belongs to QEMU migration. Guest Get State and Set State
+continue to use the separate summary and optional FTL format above.
+
 ## How it works
 
 1. **Dirty-tracked backing store.** When `migratable=on`, the controller's

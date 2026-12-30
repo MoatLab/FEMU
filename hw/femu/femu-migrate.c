@@ -297,6 +297,7 @@ bool femu_migrate_init(FemuCtrl *n, Error **errp)
 
 static void mig_clear_transfer(FemuCtrl *n)
 {
+    femu_mig_discard_tracking(n);
     g_clear_pointer(&n->mig_events, g_free);
     for (unsigned i = 0; i < FEMU_MIG_MAX_Q; i++) {
         g_clear_pointer(&n->mig_sq[i].pages, g_free);
@@ -391,6 +392,7 @@ static char *mig_config_id(FemuCtrl *n)
 {
     uint64_t id = femu_migrate_config_digest(n);
 
+    id = fnv1a_u64(id, n->nvme_live_mig);
     id = fnv1a_u64(id, n->aerl);
     id = fnv1a_u64(id, n->db_stride);
     id = fnv1a_u64(id, n->cqr);
@@ -956,10 +958,7 @@ static bool femu_vmstate_pre_save(void *opaque, Error **errp)
     uint32_t qmax = MIN((uint32_t)(n->nr_io_queues + 1),
                         (uint32_t)FEMU_MIG_MAX_Q);
 
-    /* Admin suspension is a separate owner. Its eventual Resume must
-     * never be replaced by a VM run-state transition. */
-    if (n->nvme_mig.suspended || n->starting || n->plm_st.held ||
-        n->vwc_held) {
+    if (n->starting || n->plm_st.held || n->vwc_held) {
         error_setg(errp, "femu: controller transition or held admin command "
                    "must finish before VMState save");
         return false;
@@ -1034,6 +1033,11 @@ static bool femu_vmstate_pre_save(void *opaque, Error **errp)
             return false;
         }
         n->mig_hdr.feature_mask |= FEMU_MIG_ASYNC_EVENTS;
+    }
+
+    if (n->nvme_live_mig && n->mig_was_enabled) {
+        femu_mig_capture_tracking(n);
+        n->mig_hdr.feature_mask |= FEMU_MIG_TRACKING;
     }
 
     /*
@@ -1317,6 +1321,11 @@ static bool femu_vmstate_post_load(void *opaque, int version_id, Error **errp)
         error_setg(errp, "femu: missing asynchronous event subsection");
         goto out;
     }
+    if (!!(n->mig_hdr.feature_mask & FEMU_MIG_TRACKING) !=
+        !!n->mig_tracking) {
+        error_setg(errp, "femu: missing guest migration queue subsection");
+        goto out;
+    }
     if (!n->ssd) {
         error_setg(errp, "femu: destination has no initialized FTL");
         goto out;
@@ -1341,8 +1350,14 @@ static bool femu_vmstate_post_load(void *opaque, int version_id, Error **errp)
     if (n->mig_events) {
         femu_mig_install_events(n);
     }
-    n->mig_resume_pollers = n->mig_was_enabled && !n->test_fuzz;
-    if (n->mig_resume_pollers) {
+    if (n->mig_tracking) {
+        femu_mig_install_tracking(n);
+    }
+    /* VM resume releases only its own stop. A guest-issued Suspend is
+     * held until the guest submits Migration Send Resume. */
+    n->mig_resume_pollers = n->mig_was_enabled && !n->test_fuzz &&
+                            !n->nvme_mig.suspended;
+    if (n->mig_was_enabled && !n->test_fuzz) {
         femu_rate_start(n);
         if (n->ftl_thread_running) {
             qemu_event_set(&n->ftl_start);
@@ -1442,6 +1457,7 @@ const VMStateDescription femu_vmstate = {
     .subsections = (const VMStateDescription * const []) {
         &vmstate_femu_pages,
         &femu_vmstate_events,
+        &femu_vmstate_tracking,
         NULL,
     },
 };

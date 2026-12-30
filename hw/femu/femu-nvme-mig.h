@@ -45,6 +45,7 @@ typedef struct NvmeCqe NvmeCqe;
 #define NVME_CTRATT_LIVE_MIG     (1U << 21)
 
 #define FEMU_NVME_MAX_CDQ        8
+#define FEMU_CDQ_MAX_BYTES       (4U << 20)
 #define FEMU_NVME_MIG_MAGIC      0x47494d46U /* "FMIG" */
 #define FEMU_NVME_MIG_VERSION    1U
 
