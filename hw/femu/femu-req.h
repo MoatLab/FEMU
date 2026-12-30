@@ -257,6 +257,9 @@ typedef struct NvmeRequest {
     uint64_t                cxl_seq;
     /* DSM (Dataset Management) related fields */
     NvmeDsmRange            *dsm_ranges;
+    /* The FTL can consume the descriptor before the poller logs its CQE. */
+    uint64_t                trace_slba;
+    uint32_t                trace_nlb;
     /*
      * Placement identifiers a Reclaim Unit Handle Update named, in host order,
      * for the FTL thread, which owns the units behind them.

@@ -2974,6 +2974,7 @@ static const Property femu_props[] = {
     DEFINE_PROP_UINT8("femu_mode", FemuCtrl, femu_mode, FEMU_NOSSD_MODE),
     DEFINE_PROP_STRING("mode", FemuCtrl, mode_name),
     DEFINE_PROP_STRING("io_trace", FemuCtrl, io_trace),
+    DEFINE_PROP_BOOL("io_trace_extended", FemuCtrl, io_trace_extended, false),
     DEFINE_PROP_STRING("events_file", FemuCtrl, events_file),
     DEFINE_PROP_STRING("events_start", FemuCtrl, events_start),
     DEFINE_PROP_STRING("events_log", FemuCtrl, events_log),

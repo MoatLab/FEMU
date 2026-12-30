@@ -107,7 +107,20 @@ models directly on `io_trace` CSV files without starting QEMU:
     --block-size 512 --trace input.csv --output model.csv
 ```
 
-`femu-diff-replay.py` verifies bit-exact completion timestamps, status
+The model reorders completed commands by submission timestamp, preserving
+input order for ties. The earliest free slot determines admission at the
+requested depth. The default output has the original nine columns.
+
+Set `io_trace_extended=on` alongside `io_trace` to capture a tenth column,
+`dspec`, for FDP placement. This also retains the range of a single DSM
+deallocation and the starting LBA of a single zone reset (block count
+zero). Use `--extended-trace` on the model to preserve these fields in
+its output. Multi-range DSM and operations selecting all zones cannot
+be represented by one range. A Zone Management Send without a recorded
+range is unsupported and leaves zone zero unchanged. Use the default
+format for consumers that require exactly nine columns.
+
+`femu-diff-replay.py` compares completion timestamps, status
 codes, page/erase counters and `victim_digest` between QEMU
 `x-replay-clock=on` and `femu-model` across BBSSD (including checkpoint
 save/load continuation), multi-handle FDP and ZNS:

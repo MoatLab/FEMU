@@ -2115,6 +2115,9 @@ static uint16_t zns_zone_mgmt_send(FemuCtrl *n, NvmeRequest *req)
         status = zns_do_zone_op(ns, zone, proc_mask, zns_finish_zone, req);
         break;
     case NVME_ZONE_ACTION_RESET:
+        if (unlikely(n->io_trace_extended) && !all) {
+            req->trace_slba = slba;
+        }
         resets = (uintptr_t *)&req->opaque;
 
         if (all) {

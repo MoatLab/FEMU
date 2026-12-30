@@ -1013,6 +1013,7 @@ typedef struct FemuCtrl {
     char            *mode_name;      /* mode=NAME, resolved into femu_mode */
     /* io_trace: one CSV line per posted I/O completion (femu-iotrace.c) */
     char            *io_trace;
+    bool            io_trace_extended;
     /* a timed list of actions on the controller (femu-events.c) */
     char            *events_file;
     char            *events_start;      /* "enable" (unset) or "qmp" */

@@ -1208,7 +1208,7 @@ void femu_test_pel_file_quit(void *obj, void *data,
  * opcode, the range and status 0; the admin commands are not in it. A
  * second device cannot take the file: the first one traces to it.
  */
-void femu_test_io_trace(void *obj, void *data, QGuestAllocator *alloc)
+static void check_io_trace(bool extended)
 {
     g_autofree char *dir = g_dir_make_tmp("femu-iotrace-XXXXXX", NULL);
     g_autofree char *path = g_build_filename(dir, "trace.csv", NULL);
@@ -1216,7 +1216,8 @@ void femu_test_io_trace(void *obj, void *data, QGuestAllocator *alloc)
     g_auto(GStrv) lines = NULL;
     QOSState *qs = qtest_pc_boot(
         "-machine pc -nodefaults -device femu,id=pd,addr=5,devsz_mb=16,"
-        "femu_mode=2,io_trace=%s", path);
+        "femu_mode=2,io_trace=%s%s", path,
+        extended ? ",io_trace_extended=on" : "");
     QTestState *qts = qs->qts;
     QPCIDevice *pdev = qpci_device_find(qs->pcibus, QPCI_DEVFN(5, 0));
     FemuCtrlState c = { 0 };
@@ -1253,8 +1254,10 @@ void femu_test_io_trace(void *obj, void *data, QGuestAllocator *alloc)
         g_test_message("io_trace: %s", lines[i]);
     }
     g_assert_cmpuint(g_strv_length(lines), ==, 5);    /* 4 lines, then "" */
-    g_assert_cmpstr(lines[0], ==, "t_submit_ns,t_cqe_ns,sqid,cid,nsid,"
-                    "opcode,slba,nlb,status");
+    g_assert_cmpstr(lines[0], ==, extended ?
+                    "t_submit_ns,t_cqe_ns,sqid,cid,nsid,opcode,"
+                    "slba,nlb,status,dspec" :
+                    "t_submit_ns,t_cqe_ns,sqid,cid,nsid,opcode,slba,nlb,status");
     for (int i = 1; i <= 3; i++) {
         g_auto(GStrv) f = g_strsplit(lines[i], ",", 0);
         static const char *const want[4][3] = {
@@ -1262,7 +1265,7 @@ void femu_test_io_trace(void *obj, void *data, QGuestAllocator *alloc)
             { "0x02", "16", "8" },
         };
 
-        g_assert_cmpuint(g_strv_length(f), ==, 9);
+        g_assert_cmpuint(g_strv_length(f), ==, extended ? 10 : 9);
         g_assert_cmpuint(g_ascii_strtoull(f[1], NULL, 10), >=,
                          g_ascii_strtoull(f[0], NULL, 10));
         g_assert_cmpstr(f[2], ==, "1");
@@ -1274,6 +1277,12 @@ void femu_test_io_trace(void *obj, void *data, QGuestAllocator *alloc)
     }
     unlink(path);
     rmdir(dir);
+}
+
+void femu_test_io_trace(void *obj, void *data, QGuestAllocator *alloc)
+{
+    check_io_trace(false);
+    check_io_trace(true);
 }
 
 /* Set Features 01h, Arbitration */

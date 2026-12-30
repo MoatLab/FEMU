@@ -505,6 +505,10 @@ static uint16_t nvme_dsm(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
 
     femu_debug("DSM: Total blocks to deallocate: %lu\n", total_blocks);
 
+    if (unlikely(n->io_trace_extended) && nr_ranges == 1) {
+        req->trace_slba = le64_to_cpu(ranges[0].slba);
+        req->trace_nlb = le32_to_cpu(ranges[0].nlb);
+    }
     /* Store ranges in request for FTL processing */
     req->dsm_ranges = ranges;
     req->dsm_nr_ranges = nr_ranges;

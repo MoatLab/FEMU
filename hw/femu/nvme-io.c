@@ -803,6 +803,10 @@ static inline void nvme_req_start(FemuCtrl *n, NvmeRequest *req,
     req->dsm_ranges = NULL;
     req->dsm_nr_ranges = 0;
     req->dsm_attributes = 0;
+    if (unlikely(n->io_trace_extended)) {
+        req->trace_slba = UINT64_MAX;
+        req->trace_nlb = 0;
+    }
     req->zone_resets.nr = 0;
     req->zone_finishes.nr = 0;
     req->fdp_pids = NULL;

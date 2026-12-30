@@ -80,6 +80,10 @@ bool femu_iotrace_init(FemuCtrl *n, Error **errp)
     int fd;
 
     if (!n->io_trace) {
+        if (n->io_trace_extended) {
+            error_setg(errp, "io_trace_extended requires io_trace");
+            return false;
+        }
         return true;
     }
     if (!*n->io_trace) {
@@ -118,8 +122,9 @@ bool femu_iotrace_init(FemuCtrl *n, Error **errp)
     }
     n->iotrace_buf = g_malloc(IOTRACE_BUF);
     if (setvbuf(n->iotrace_f, n->iotrace_buf, _IOFBF, IOTRACE_BUF) != 0 ||
-        fputs("t_submit_ns,t_cqe_ns,sqid,cid,nsid,opcode,slba,nlb,status\n",
-              n->iotrace_f) < 0) {
+        fprintf(n->iotrace_f,
+                "t_submit_ns,t_cqe_ns,sqid,cid,nsid,opcode,slba,nlb,status%s\n",
+                n->io_trace_extended ? ",dspec" : "") < 0) {
         error_setg(errp, "io_trace: cannot write '%s'", n->iotrace_path);
         fclose(n->iotrace_f);
         n->iotrace_f = NULL;
@@ -139,9 +144,29 @@ void femu_iotrace_note(FemuCtrl *n, NvmeRequest *req, int64_t now)
 {
     const NvmeRwCmd *rw = (const NvmeRwCmd *)&req->cmd;
     char range[48] = ",";
+    char placement[8] = "";
     int ret;
 
+    if (n->io_trace_extended) {
+        uint16_t pid = 0;
+
+        if (req->ns && req->ns->csi == NVME_CSI_NVM &&
+            (req->cmd.opcode == NVME_CMD_WRITE ||
+             req->cmd.opcode == NVME_CMD_WRITE_ZEROES) &&
+            req->fdp_dtype == NVME_DIRECTIVE_DATA_PLACEMENT) {
+            pid = req->fdp_dspec;
+        }
+        snprintf(placement, sizeof(placement), ",%u", pid);
+    }
+
     switch (req->cmd.opcode) {
+    case NVME_CMD_DSM:
+    case NVME_CMD_ZONE_MGMT_SEND:
+        if (n->io_trace_extended && req->trace_slba != UINT64_MAX) {
+            snprintf(range, sizeof(range), "%" PRIu64 ",%u",
+                     req->trace_slba, req->trace_nlb);
+        }
+        break;
     case NVME_CMD_READ:
     case NVME_CMD_WRITE:
     case NVME_CMD_COMPARE:
@@ -184,9 +209,9 @@ void femu_iotrace_note(FemuCtrl *n, NvmeRequest *req, int64_t now)
         return;
     }
     ret = fprintf(n->iotrace_f, "%" PRId64 ",%" PRId64 ",%u,%u,%u,0x%02x,%s,"
-                  "0x%x\n", req->t_submit, now, req->sq ? req->sq->sqid : 0,
+                  "0x%x%s\n", req->t_submit, now, req->sq ? req->sq->sqid : 0,
                   le16_to_cpu(req->cqe.cid), le32_to_cpu(req->cmd.nsid),
-                  req->cmd.opcode, range, req->status);
+                  req->cmd.opcode, range, req->status, placement);
     if (ret < 0) {
         /* the disk is full or gone */
         n->iotrace_dropped++;

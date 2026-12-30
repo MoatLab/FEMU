@@ -12,6 +12,7 @@
 #include <time.h>
 
 typedef struct TraceRow {
+    size_t ordinal;
     uint64_t t_submit;
     uint64_t t_cqe;
     uint32_t sqid;
@@ -97,138 +98,175 @@ static void trim_crlf(char *s)
     }
 }
 
+/* QEMU logs completions, which can arrive out of submission order. */
+static int trace_submit_order(const void *a, const void *b)
+{
+    const TraceRow *x = a, *y = b;
+
+    if (x->t_submit != y->t_submit) {
+        return x->t_submit < y->t_submit ? -1 : 1;
+    }
+    return (x->ordinal > y->ordinal) - (x->ordinal < y->ordinal);
+}
+
+static bool parse_trace_row(char *line, TraceRow *row)
+{
+    char *cols[11];
+    int nc = split_csv(line, cols, G_N_ELEMENTS(cols));
+    uint64_t sq, cid, ns, op, nlb, status = 0, dspec = 0;
+
+    if ((nc != 9 && nc != 10) ||
+        !parse_u64_tok(cols[0], 0, &row->t_submit) ||
+        (*cols[1] && !parse_u64_tok(cols[1], 0, &row->t_cqe)) ||
+        !parse_bounded(cols[2], 0, 0, UINT32_MAX, &sq) ||
+        !parse_bounded(cols[3], 0, 0, UINT32_MAX, &cid) ||
+        !parse_bounded(cols[4], 0, 0, UINT32_MAX, &ns) ||
+        !parse_bounded(cols[5], 0, 0, UINT8_MAX, &op) ||
+        (!!*cols[6] != !!*cols[7]) ||
+        (*cols[8] && !parse_bounded(cols[8], 0, 0, UINT16_MAX, &status)) ||
+        (nc == 10 && *cols[9] &&
+         !parse_bounded(cols[9], 0, 0, UINT16_MAX, &dspec))) {
+        return false;
+    }
+    row->sqid = sq;
+    row->cid = cid;
+    row->nsid = ns;
+    row->opcode = op;
+    row->status = status;
+    row->dspec = dspec;
+    if (*cols[6]) {
+        if (!parse_u64_tok(cols[6], 0, &row->slba) ||
+            !parse_bounded(cols[7], 0, 0, UINT32_MAX, &nlb)) {
+            return false;
+        }
+        row->nlb = nlb;
+        row->has_range = true;
+    }
+    return true;
+}
+
 static TraceRow *load_trace_csv(const char *path, size_t *count_out)
 {
     FILE *fp = fopen(path, "r");
     TraceRow *rows = NULL;
-    size_t cap = 0;
-    size_t cnt = 0;
+    size_t cap = 0, cnt = 0, lineno = 0;
     char buf[512];
-    int lineno = 0;
+    bool ordered = true;
 
     if (!fp) {
         fprintf(stderr, "femu-model: cannot open trace '%s'\n", path);
         return NULL;
     }
     while (fgets(buf, sizeof(buf), fp)) {
-        char *cols[12];
-        int nc;
-        TraceRow r;
-        uint64_t v = 0;
+        TraceRow row = { .ordinal = cnt };
 
         lineno++;
+        if (!strchr(buf, '\n') && !feof(fp)) {
+            goto malformed;
+        }
         trim_crlf(buf);
-        if (!buf[0] || buf[0] == '#') {
+        if (!buf[0] || buf[0] == '#' ||
+            (!cnt && !strncmp(buf, "t_submit", 8))) {
             continue;
         }
-        if (lineno == 1 && strncmp(buf, "t_submit", 8) == 0) {
-            continue;
+        if (!parse_trace_row(buf, &row)) {
+            goto malformed;
         }
-        nc = split_csv(buf, cols, 12);
-        if (nc < 9) {
-            fprintf(stderr, "femu-model: malformed CSV at line %d\n", lineno);
-            free(rows);
-            fclose(fp);
-            return NULL;
-        }
-        memset(&r, 0, sizeof(r));
-        if (!parse_u64_tok(cols[0], 0, &r.t_submit) ||
-            !parse_u64_tok(cols[2], 0, &v)) {
-            free(rows);
-            fclose(fp);
-            return NULL;
-        }
-        r.sqid = (uint32_t)v;
-        if (!parse_u64_tok(cols[3], 0, &v)) {
-            free(rows);
-            fclose(fp);
-            return NULL;
-        }
-        r.cid = (uint32_t)v;
-        if (!parse_u64_tok(cols[4], 0, &v)) {
-            free(rows);
-            fclose(fp);
-            return NULL;
-        }
-        r.nsid = (uint32_t)v;
-        if (!parse_u64_tok(cols[5], 0, &v)) {
-            free(rows);
-            fclose(fp);
-            return NULL;
-        }
-        r.opcode = (uint32_t)v;
-        if (cols[6][0] && cols[7][0]) {
-            uint64_t slba = 0;
-            uint64_t nlb = 0;
-
-            if (!parse_u64_tok(cols[6], 0, &slba) ||
-                !parse_u64_tok(cols[7], 0, &nlb)) {
-                free(rows);
-                fclose(fp);
-                return NULL;
-            }
-            r.slba = slba;
-            r.nlb = (uint32_t)nlb;
-            r.has_range = true;
-        }
-        if (cols[8][0] && parse_u64_tok(cols[8], 0, &v)) {
-            r.status = (uint16_t)v;
-        }
-        if (nc >= 10 && cols[9][0] && parse_u64_tok(cols[9], 0, &v)) {
-            r.dspec = (uint16_t)v;
-        }
-
         if (cnt == cap) {
             size_t ncap = cap ? cap * 2 : 1024;
-            TraceRow *tmp = realloc(rows, ncap * sizeof(*rows));
+            TraceRow *tmp = g_try_realloc_n(rows, ncap, sizeof(*rows));
 
             if (!tmp) {
-                free(rows);
-                fclose(fp);
-                return NULL;
+                fprintf(stderr, "femu-model: trace allocation failed\n");
+                goto fail;
             }
             rows = tmp;
             cap = ncap;
         }
-        rows[cnt++] = r;
+        if (cnt && row.t_submit < rows[cnt - 1].t_submit) {
+            ordered = false;
+        }
+        rows[cnt++] = row;
+    }
+    if (ferror(fp) || !cnt) {
+        fprintf(stderr, "femu-model: unreadable or empty trace '%s'\n", path);
+        goto fail;
     }
     fclose(fp);
+    if (!ordered) {
+        qsort(rows, cnt, sizeof(*rows), trace_submit_order);
+    }
     *count_out = cnt;
     return rows;
+
+malformed:
+    fprintf(stderr, "femu-model: malformed trace '%s' at line %zu\n",
+            path, lineno);
+fail:
+    fclose(fp);
+    g_free(rows);
+    return NULL;
 }
 
-static bool write_trace_csv(const char *path, const TraceRow *rows, size_t cnt)
+static bool write_trace_csv(const char *path, const TraceRow *rows, size_t cnt,
+                            bool extended)
 {
     FILE *fp = fopen(path, "w");
+    bool ok;
 
     if (!fp) {
         fprintf(stderr, "femu-model: cannot open output '%s'\n", path);
         return false;
     }
-    fprintf(fp,
-            "t_submit_ns,t_cqe_ns,sqid,cid,nsid,opcode,slba,nlb,status\n");
-    for (size_t i = 0; i < cnt; i++) {
+    fprintf(fp, "t_submit_ns,t_cqe_ns,sqid,cid,nsid,opcode,slba,nlb,status%s\n",
+            extended ? ",dspec" : "");
+    for (size_t i = 0; i < cnt && !ferror(fp); i++) {
         const TraceRow *r = &rows[i];
         bool emit_range = r->has_range &&
-                          (r->opcode == 0x01 || r->opcode == 0x02 ||
+                          (extended || r->opcode == 0x01 || r->opcode == 0x02 ||
                            r->opcode == 0x05 || r->opcode == 0x08 ||
                            r->opcode == 0x0c || r->opcode == 0x7d);
 
+        fprintf(fp, "%" PRIu64 ",%" PRIu64 ",%u,%u,%u,0x%02x,",
+                r->t_submit, r->t_cqe, r->sqid, r->cid, r->nsid, r->opcode);
         if (emit_range) {
-            fprintf(fp,
-                    "%" PRIu64 ",%" PRIu64 ",%u,%u,%u,0x%02x,%" PRIu64
-                    ",%u,0x%04x\n",
-                    r->t_submit, r->t_cqe, r->sqid, r->cid, r->nsid,
-                    r->opcode, r->slba, r->nlb, r->status);
+            fprintf(fp, "%" PRIu64 ",%u", r->slba, r->nlb);
         } else {
-            fprintf(fp,
-                    "%" PRIu64 ",%" PRIu64 ",%u,%u,%u,0x%02x,,,0x%04x\n",
-                    r->t_submit, r->t_cqe, r->sqid, r->cid, r->nsid,
-                    r->opcode, r->status);
+            fputc(',', fp);
         }
+        fprintf(fp, ",0x%04x", r->status);
+        if (extended) {
+            fprintf(fp, ",%u", r->dspec);
+        }
+        fputc('\n', fp);
     }
-    fclose(fp);
+    ok = !ferror(fp);
+    if (fclose(fp) || !ok) {
+        fprintf(stderr, "femu-model: failed writing trace '%s'\n", path);
+        return false;
+    }
     return true;
+}
+
+/* Slots form a min-heap of completion times. Consuming the earliest free
+ * slot keeps the issue clock monotonic even when latency varies by die. */
+static void slot_complete(uint64_t *slots, size_t depth, uint64_t done)
+{
+    size_t i = 0;
+
+    while (i < depth / 2) {
+        size_t child = 2 * i + 1;
+
+        if (child + 1 < depth && slots[child + 1] < slots[child]) {
+            child++;
+        }
+        if (slots[child] >= done) {
+            break;
+        }
+        slots[i] = slots[child];
+        i = child;
+    }
+    slots[i] = done;
 }
 
 typedef struct FemuCompState {
@@ -331,6 +369,7 @@ static void comp_note_discard(FemuCompState *cs, uint64_t slba, uint32_t nlb)
 }
 
 typedef struct SynthWorkload {
+    bool extended_trace;
     uint64_t ops;
     uint32_t read_pct;
     double   zipf_alpha;
@@ -466,9 +505,8 @@ static int run_block_engine(const FemuBlockConfig *cfg, TraceRow *rows,
     if (nrows > 0) {
         for (size_t i = 0; i < nrows; i++) {
             TraceRow *r = &rows[i];
-            size_t slot = i % (size_t)depth;
             uint64_t due = r->t_submit;
-            uint64_t issue_ns = u64_max(due, slot_free[slot]);
+            uint64_t issue_ns = u64_max(due, slot_free[0]);
             FemuIssue iss = {
                 .id = i + 1,
                 .arrival_ns = issue_ns,
@@ -481,6 +519,9 @@ static int run_block_engine(const FemuBlockConfig *cfg, TraceRow *rows,
             memset(&res, 0, sizeof(res));
             if (r->opcode == 0x00) {
                 res = ftl_flush(eng, &iss, r->nsid);
+            } else if (!r->has_range || !r->nlb) {
+                res.status = FEMU_MODEL_ERR_INVALID;
+                res.completion_ns = issue_ns;
             } else if (r->opcode == 0x09) {
                 FtlDiscardRange dr = { .slba = r->slba, .nlb = r->nlb };
 
@@ -513,7 +554,7 @@ static int run_block_engine(const FemuBlockConfig *cfg, TraceRow *rows,
             r->t_submit = issue_ns;
             r->t_cqe = res.completion_ns;
             r->status = res.status;
-            slot_free[slot] = res.completion_ns;
+            slot_complete(slot_free, depth, MAX(issue_ns, res.completion_ns));
             if (cut_after && i + 1 == cut_after) {
                 cut_ns = block_cut(eng, slot_free, depth, issue_ns);
             }
@@ -536,10 +577,9 @@ static int run_block_engine(const FemuBlockConfig *cfg, TraceRow *rows,
         double alpha = sw ? sw->zipf_alpha : 0.0;
 
         for (uint64_t i = 0; i < bench_ops; i++) {
-            size_t slot = (size_t)(i % (uint64_t)depth);
             uint64_t lpn = synth_pick_lpn(&rng, max_pgs, alpha);
             bool is_rd = (synth_next_rng(&rng) % 100ULL) < read_pct;
-            uint64_t issue_ns = u64_max(cur_ns, slot_free[slot]);
+            uint64_t issue_ns = u64_max(cur_ns, slot_free[0]);
             FemuIssue iss = {
                 .id = i + 1,
                 .arrival_ns = issue_ns,
@@ -556,7 +596,7 @@ static int run_block_engine(const FemuBlockConfig *cfg, TraceRow *rows,
             };
             FtlResult res = comp_submit_io(eng, &iss, &io, &cs);
 
-            slot_free[slot] = res.completion_ns;
+            slot_complete(slot_free, depth, MAX(issue_ns, res.completion_ns));
             if (cut_after && i + 1 == cut_after) {
                 cut_ns = block_cut(eng, slot_free, depth, issue_ns);
             }
@@ -583,7 +623,8 @@ static int run_block_engine(const FemuBlockConfig *cfg, TraceRow *rows,
         ftl_engine_destroy(eng);
         return 1;
     }
-    if (out_path && nrows > 0 && !write_trace_csv(out_path, rows, nrows)) {
+    if (out_path && nrows > 0 && !write_trace_csv(out_path, rows, nrows,
+                                                  sw->extended_trace)) {
         free(lat_samples);
         free(cs.lpn_bytes);
         free(slot_free);
@@ -697,11 +738,10 @@ static bool bench_zns(FemuZnsEngine *eng, const SynthWorkload *sw,
         return false;
     }
     for (uint64_t i = 0; i < sw->ops; i++) {
-        size_t slot = i % depth;
         ZftlIo io = { .nsid = 1, .nlb = 4096 / cfg->lba_bytes };
         ZftlResult res;
 
-        now = u64_max(now, slots[slot]);
+        now = u64_max(now, slots[0]);
         if (synth_next_rng(&rng) % 100 < sw->read_pct) {
             uint64_t p = synth_pick_lpn(&rng, pages * zones, sw->zipf_alpha);
 
@@ -729,7 +769,7 @@ static bool bench_zns(FemuZnsEngine *eng, const SynthWorkload *sw,
         if (res.status != FEMU_MODEL_OK) {
             return false;
         }
-        slots[slot] = res.completion_ns;
+        slot_complete(slots, depth, res.completion_ns);
         drained = u64_max(drained, res.completion_ns);
         now += 1000;
     }
@@ -771,9 +811,8 @@ static int run_zns_engine(const FemuZnsConfig *zcfg, TraceRow *rows,
     }
     for (size_t i = 0; i < nrows; i++) {
         TraceRow *r = &rows[i];
-        size_t slot = i % (size_t)depth;
         uint64_t due = r->t_submit;
-        uint64_t issue_ns = u64_max(due, slot_free[slot]);
+        uint64_t issue_ns = u64_max(due, slot_free[0]);
         FemuIssue iss = {
             .id = i + 1,
             .arrival_ns = issue_ns,
@@ -787,6 +826,12 @@ static int run_zns_engine(const FemuZnsConfig *zcfg, TraceRow *rows,
         zio.nsid = r->nsid;
         zio.slba = r->slba;
         zio.nlb = r->nlb;
+        if (!r->has_range) {
+            /* A bare Zone Management Send carries neither action nor SLBA. */
+            r->t_submit = r->t_cqe = issue_ns;
+            r->status = FEMU_MODEL_ERR_UNSUPPORTED;
+            continue;
+        }
         if (r->opcode == 0x01) {
             zio.op = ZFTL_OP_WRITE;
         } else if (r->opcode == 0x7d) {
@@ -808,11 +853,12 @@ static int run_zns_engine(const FemuZnsConfig *zcfg, TraceRow *rows,
         if (zio.op == ZFTL_OP_APPEND && zres.status == FEMU_MODEL_OK) {
             r->slba = zres.appended_slba;
         }
-        slot_free[slot] = zres.completion_ns;
+        slot_complete(slot_free, depth, MAX(issue_ns, zres.completion_ns));
     }
     t1 = monotonic_ns();
 
-    if (out_path && nrows > 0 && !write_trace_csv(out_path, rows, nrows)) {
+    if (out_path && nrows > 0 && !write_trace_csv(out_path, rows, nrows,
+                                                  sw->extended_trace)) {
         free(slot_free);
         zftl_engine_destroy(zeng);
         return 1;
@@ -852,6 +898,7 @@ enum {
     OPT_MODE = 1000,
     OPT_TRACE,
     OPT_OUTPUT,
+    OPT_EXTENDED_TRACE,
     OPT_SIZE_MB,
     OPT_BLOCK_SIZE,
     OPT_DEPTH,
@@ -942,6 +989,7 @@ int main(int argc, char **argv)
         { "trace", required_argument, NULL, OPT_TRACE },
         { "power-cut-after", required_argument, NULL, OPT_POWER_CUT_AFTER },
         { "output", required_argument, NULL, OPT_OUTPUT },
+        { "extended-trace", no_argument, NULL, OPT_EXTENDED_TRACE },
         { "size-mb", required_argument, NULL, OPT_SIZE_MB },
         { "block-size", required_argument, NULL, OPT_BLOCK_SIZE },
         { "depth", required_argument, NULL, OPT_DEPTH },
@@ -1081,6 +1129,9 @@ int main(int argc, char **argv)
             break;
         case OPT_TRACE:
             trace_path = optarg;
+            break;
+        case OPT_EXTENDED_TRACE:
+            sw.extended_trace = true;
             break;
         case OPT_OUTPUT:
             out_path = optarg;
@@ -1517,7 +1568,7 @@ int main(int argc, char **argv)
                     fprintf(stderr, "femu-model: payload-mode=metadata-only "
                             "refuses Compare (opcode 0x05 at row %zu)\n",
                             i + 1);
-                    free(rows);
+                    g_free(rows);
                     return 2;
                 }
             }
@@ -1530,7 +1581,7 @@ int main(int argc, char **argv)
                       want_payload_compress)) {
         fprintf(stderr, "femu-model: cut requires an existing command in "
                 "BBSSD or FDP without compression or thin provisioning\n");
-        free(rows);
+        g_free(rows);
         return 2;
     }
 
@@ -1550,6 +1601,6 @@ int main(int argc, char **argv)
         rc = 2;
     }
 
-    free(rows);
+    g_free(rows);
     return rc;
 }
