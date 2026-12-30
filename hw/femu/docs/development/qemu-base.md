@@ -122,6 +122,15 @@ hold the conflicts that follow FEMU policy:
 Any other conflict makes the run red, and `report.txt` names the path. A
 red run shows work for the next base move. It does not block a push.
 
+Both `.github/workflows/ci.yml` and `.github/workflows/qemu-canary.yml`
+call `hw/femu/scripts/check-guest-boot.py` on the guest TAP log. Keep
+the required modes there when changing the guest suite. Each mode must
+pass once. The canary also builds the fabric daemon and exports its
+absolute path before running qtests from the build directory. Without
+that path, the two-VM reconnect check can return without running.
+The report counts tests excluded by request separately from runtime
+skips and successful tests.
+
 ## Move to a new QEMU base
 
 Do a base move about twice a year, after a QEMU release.

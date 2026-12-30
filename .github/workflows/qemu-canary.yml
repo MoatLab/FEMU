@@ -83,6 +83,7 @@ jobs:
       if: steps.configure.outcome == 'success'
       run: |
         cd "$OUT/src/build-femu"
+        make -C ../hw/femu/tools/femu-cxl-fabricd all
         ninja -k 0 qemu-system-x86_64 tests/qtest/qos-test \
           > "$OUT/build.log" 2>&1 ||
           { grep -m 40 'error' "$OUT/build.log"; exit 1; }
@@ -95,6 +96,8 @@ jobs:
         QTEST_QEMU_BINARY: ./qemu-system-x86_64
       run: |
         cd "$OUT/src/build-femu"
+        export FEMU_CXL_FABRICD="$OUT/src/hw/femu/tools/femu-cxl-fabricd/femu-cxl-fabricd"
+        test -x "$FEMU_CXL_FABRICD"
         B=/x86_64/pc/i440FX-pcihost/pci-bus-pc/pci-bus/femu/femu-tests
         shard=../hw/femu/scripts/qtest-shard.py
         ./tests/qtest/qos-test -l > "$OUT/qos.list"
@@ -105,14 +108,21 @@ jobs:
         # shellcheck disable=SC2086
         timeout 5400 ./tests/qtest/qos-test -m quick --tap -p "$B" $args \
           > "$OUT/qtest.tap" 2> "$OUT/qtest-stderr.log" || rc=$?
+        awk '
+          /^not ok / { failed++; next }
+          /^ok .*# SKIP by request/ { excluded++; next }
+          /^ok .*# SKIP/ { skipped++; next }
+          /^ok / { passed++ }
+          END {
+            print "QTEST_OK=" passed+0
+            print "QTEST_SKIP=" skipped+0
+            print "QTEST_EXCLUDED=" excluded+0
+            print "QTEST_NOT_OK=" failed+0
+          }
+        ' "$OUT/qtest.tap" >> "$OUT/run.txt"
         # each test must have a result and none may fail
         python3 "$shard" --shards 1 --index 0 --skip fuzz \
           --ran "$OUT/qtest.tap" < "$OUT/qos.list"
-        {
-          echo "QTEST_OK=$(grep -c '^ok ' "$OUT/qtest.tap")"
-          echo "QTEST_SKIP=$(grep -c '^ok .*# SKIP' "$OUT/qtest.tap")"
-          echo "QTEST_NOT_OK=$(grep -c '^not ok ' "$OUT/qtest.tap")"
-        } >> "$OUT/run.txt"
         exit "$rc"
 
     - name: Restore the guest kernel source
@@ -127,8 +137,7 @@ jobs:
       id: guest
       if: ${{ !cancelled() && steps.build.outcome == 'success' }}
       run: |
-        # The guest boot test of ci.yml, on the merged tree: five modes
-        # under TCG, each must pass, none may skip.
+        # Require the same guest suite as ci.yml on the merged tree.
         # keep the guest build and test logs in the artifact
         trap 'mkdir -p "$OUT/guest"; cp "$HOME"/femu-guest/*.log "$OUT/guest/" 2>/dev/null; cp -r "$OUT/src/build-femu/tests/functional" "$OUT/guest/" 2>/dev/null; true' EXIT
         sudo apt install -y libelf-dev busybox-static cpio bc
@@ -147,8 +156,7 @@ jobs:
           > "$OUT/guest-boot.log" 2>&1 || rc=$?
         cat "$OUT/guest-boot.log"
         test "$rc" -eq 0
-        test "$(grep -c '^ok ' "$OUT/guest-boot.log")" -eq 5
-        ! grep -q '# SKIP' "$OUT/guest-boot.log"
+        python3 "$OUT/src/hw/femu/scripts/check-guest-boot.py" "$OUT/guest-boot.log"
 
     - name: Record the stage results
       if: always()

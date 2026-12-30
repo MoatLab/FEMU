@@ -233,8 +233,7 @@ jobs:
         ./tests/qtest/qos-test -m quick --tap -p "$B" $args | tee shard.tap
         python3 "$shard" "${split[@]}" --ran shard.tap < qos.list
 
-  # Boot a real Linux guest on NoSSD, BBSSD, FDP, ZNS and KV under TCG in
-  # parallel with release-qtests.
+  # Run the Linux guest suite under TCG in parallel with release-qtests.
   guest-boot:
     runs-on: ubuntu-24.04
     needs: build
@@ -289,8 +288,7 @@ jobs:
           > guest-boot.log 2>&1 || rc=$?
         cat guest-boot.log
         test "$rc" -eq 0
-        test "$(grep -c '^ok ' guest-boot.log)" -eq 8
-        ! grep -q '# SKIP' guest-boot.log
+        python3 hw/femu/scripts/check-guest-boot.py guest-boot.log
 
   # Build once with FTL asserts + ASan + UBSan, run sanitizer unit/config
   # checks, then fan out the sanitizer qtest shards in debug-qtests.
@@ -508,6 +506,7 @@ jobs:
         python3 hw/femu/scripts/femu-profile.py --self-test
         python3 hw/femu/scripts/femu-scale-bench.py --self-test
         python3 hw/femu/scripts/qtest-shard.py --self-test
+        python3 hw/femu/scripts/check-guest-boot.py --self-test
         python3 hw/femu/scripts/check-model-deps.py --self-test
         python3 hw/femu/scripts/femu-dev.py --self-test
 
