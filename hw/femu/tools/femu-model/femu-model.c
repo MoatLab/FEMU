@@ -435,6 +435,33 @@ static uint64_t synth_next_rng(uint64_t *st)
     return x * 0x2545f4914f6cdd1dULL;
 }
 
+typedef struct ReplaySamples {
+    uint64_t *values;
+    size_t capacity;
+    uint64_t seen;
+    uint64_t failed;
+    uint64_t rng;
+} ReplaySamples;
+
+static void replay_record(ReplaySamples *samples, const FtlResult *res)
+{
+    if (res->status != FEMU_MODEL_OK) {
+        samples->failed++;
+        return;
+    }
+    if (samples->capacity) {
+        /* Algorithm R, with a separate stream from workload generation. */
+        uint64_t slot = samples->seen++;
+
+        if (slot >= samples->capacity) {
+            slot = synth_next_rng(&samples->rng) % samples->seen;
+        }
+        if (slot < samples->capacity) {
+            samples->values[slot] = res->latency_ns;
+        }
+    }
+}
+
 static uint64_t synth_pick_lpn(uint64_t *rng, uint64_t max_pgs, double alpha)
 {
     uint64_t r = synth_next_rng(rng);
@@ -487,9 +514,7 @@ static int run_block_engine(const FemuBlockConfig *cfg, TraceRow *rows,
     uint64_t t0;
     uint64_t t1;
     uint64_t *slot_free = NULL;
-    uint64_t *lat_samples = NULL;
-    size_t lat_cap = 0;
-    size_t lat_cnt = 0;
+    ReplaySamples samples = { .rng = 0x8918be1728db92d5ULL };
     uint64_t bench_ops = sw ? sw->ops : 0;
     size_t total_ops = nrows ? nrows : (size_t)bench_ops;
     FemuCompState cs = {
@@ -536,9 +561,13 @@ static int run_block_engine(const FemuBlockConfig *cfg, TraceRow *rows,
         return 1;
     }
     if (sw && sw->latency_pct) {
-        lat_cap = total_ops < 65536 ? total_ops : 65536;
-        if (lat_cap > 0) {
-            lat_samples = calloc(lat_cap, sizeof(uint64_t));
+        samples.capacity = MIN(total_ops, 65536U);
+        samples.values = calloc(samples.capacity, sizeof(uint64_t));
+        if (samples.capacity && !samples.values) {
+            free(slot_free);
+            free(cs.live);
+            ftl_engine_destroy(eng);
+            return 1;
         }
     }
 
@@ -616,13 +645,7 @@ record_result:
             if (cut_after && i + 1 == cut_after) {
                 cut_ns = block_cut(eng, slot_free, depth, issue_ns);
             }
-            if (lat_samples && lat_cap) {
-                if (lat_cnt < lat_cap) {
-                    lat_samples[lat_cnt++] = res.latency_ns;
-                } else {
-                    lat_samples[i % lat_cap] = res.latency_ns;
-                }
-            }
+            replay_record(&samples, &res);
         }
     } else {
         uint64_t lbas_per_pg =
@@ -661,13 +684,7 @@ record_result:
                 cut_ns = block_cut(eng, slot_free, depth, issue_ns);
             }
             cur_ns = issue_ns + 1000ULL;
-            if (lat_samples && lat_cap) {
-                if (lat_cnt < lat_cap) {
-                    lat_samples[lat_cnt++] = res.latency_ns;
-                } else {
-                    lat_samples[i % lat_cap] = res.latency_ns;
-                }
-            }
+            replay_record(&samples, &res);
         }
     }
     t1 = monotonic_ns();
@@ -677,7 +694,7 @@ record_result:
         fprintf(stderr, "femu-model: save checkpoint failed: %s\n",
                 err ? err : "unknown");
         free(err);
-        free(lat_samples);
+        free(samples.values);
         free(cs.live);
         free(slot_free);
         ftl_engine_destroy(eng);
@@ -685,7 +702,7 @@ record_result:
     }
     if (out_path && nrows > 0 && !write_trace_csv(out_path, rows, nrows,
                                                   sw->extended_trace)) {
-        free(lat_samples);
+        free(samples.values);
         free(cs.live);
         free(slot_free);
         ftl_engine_destroy(eng);
@@ -695,21 +712,29 @@ record_result:
     ftl_engine_stats(eng, &st);
     {
         uint64_t dt = t1 > t0 ? t1 - t0 : 1;
-        uint64_t ops_sec = ((uint64_t)total_ops * 1000000000ULL) / dt;
+        __uint128_t rate = (__uint128_t)total_ops * 1000000000ULL / dt;
+        uint64_t ops_sec = MIN(rate, UINT64_MAX);
+        size_t lat_cnt = MIN(samples.seen, samples.capacity);
+        uint64_t *lat_samples = samples.values;
         double p50_us = 0.0;
         double p99_us = 0.0;
         double p999_us = 0.0;
 
         if (lat_samples && lat_cnt > 0) {
             qsort(lat_samples, lat_cnt, sizeof(uint64_t), cmp_u64_asc);
-            p50_us = (double)lat_samples[(lat_cnt * 50) / 100] / 1000.0;
-            p99_us = (double)lat_samples[(lat_cnt * 99) / 100] / 1000.0;
-            p999_us = (double)lat_samples[(lat_cnt * 999) / 1000] / 1000.0;
+            p50_us = (double)lat_samples[
+                (lat_cnt * 50 - 1) / 100] / 1000.0;
+            p99_us = (double)lat_samples[
+                (lat_cnt * 99 - 1) / 100] / 1000.0;
+            p999_us = (double)lat_samples[
+                (lat_cnt * 999 - 1) / 1000] / 1000.0;
         }
 
         printf("{\n"
                "  \"mode\": \"%s\",\n"
                "  \"commands\": %zu,\n"
+               "  \"failed_commands\": %" PRIu64 ",\n"
+               "  \"latency_samples\": %zu,\n"
                "  \"elapsed_wall_ns\": %" PRIu64 ",\n"
                "  \"ops_per_sec\": %" PRIu64 ",\n"
                "  \"host_write_pages\": %" PRIu64 ",\n"
@@ -729,7 +754,8 @@ record_result:
                "  \"dram_row_conflicts\": %" PRIu64 ",\n"
                "  \"physical_digest\": \"sha256:%s\",\n"
                "  \"victim_digest\": \"0x%016" PRIx64 "\"",
-               cfg->fdp_enabled ? "fdp" : "bbssd", total_ops, dt, ops_sec,
+               cfg->fdp_enabled ? "fdp" : "bbssd", total_ops,
+               samples.failed, lat_cnt, dt, ops_sec,
                st.host_write_pages, st.nand_write_pages, st.gc_write_pages,
                st.bus_write_pages, st.total_erases, st.erase_min,
                st.erase_max, st.waf_x1000, st.waf_bus_x1000,
@@ -771,7 +797,7 @@ record_result:
         }
     }
 
-    free(lat_samples);
+    free(samples.values);
     free(cs.live);
     free(slot_free);
     ftl_engine_destroy(eng);

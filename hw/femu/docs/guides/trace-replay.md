@@ -545,6 +545,16 @@ the guest 8 CPUs or more and the device `queues=8` or more for the small
 read job. Add `cpus_allowed_policy=split` with `cpus_allowed=0-7` to the
 job when each job must keep one queue.
 
+## Block replay latency statistics
+
+The JSON summary counts all submitted commands and reports
+`failed_commands` separately. With `--latency-pct`, p50, p99 and p99.9
+use nearest ranks over successful commands. Above 65,536 successes a
+deterministic reservoir samples the whole run. Its random stream is
+independent of workload generation. See `latency_samples` for the sample
+size. No percentiles appear when the sample is empty. Wall throughput
+counts attempts, including failures.
+
 ## Compression and thin provisioning in block replay
 
 Use `--compress-ratio R` to estimate packed write traffic at a fixed ratio
