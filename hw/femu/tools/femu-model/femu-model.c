@@ -530,8 +530,10 @@ static int run_block_engine(const FemuBlockConfig *cfg, TraceRow *rows,
             } else if (r->opcode == 0x09) {
                 FtlDiscardRange dr = { .slba = r->slba, .nlb = r->nlb };
 
-                comp_note_discard(&cs, r->slba, r->nlb);
                 res = ftl_discard(eng, &iss, r->nsid, &dr, 1);
+                if (res.status == FEMU_MODEL_OK) {
+                    comp_note_discard(&cs, r->slba, r->nlb);
+                }
             } else {
                 FtlIo io;
 

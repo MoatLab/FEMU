@@ -2010,18 +2010,32 @@ FtlResult ftl_discard(FemuBlockEngine *eng, const FemuIssue *issue,
         res.status = FEMU_MODEL_ERR_INVALID;
         return res;
     }
-    ssd->model_now_ns = issue->arrival_ns;
+    uint64_t capacity = ssd->ns_size_bytes >> ssd->lba_shift;
+    bool nonempty = false;
 
+    res.visible_ns = res.completion_ns = res.durable_ns = issue->arrival_ns;
+    /* Validate the complete DSM list before touching data or write buffers. */
+    for (uint32_t i = 0; i < nr_ranges; i++) {
+        if (ranges[i].slba >= capacity ||
+            ranges[i].nlb > capacity - ranges[i].slba) {
+            res.status = FEMU_MODEL_ERR_LBA_RANGE;
+            return res;
+        }
+        nonempty |= ranges[i].nlb != 0;
+    }
+    if (!nonempty) {
+        return res;
+    }
+    ssd->model_now_ns = issue->arrival_ns;
     for (uint32_t i = 0; i < nr_ranges; i++) {
         uint64_t off, len;
 
-        if (!ranges[i].nlb ||
-            ranges[i].slba >= (ssd->ns_size_bytes >> ssd->lba_shift)) {
+        if (!ranges[i].nlb) {
             continue;
         }
         off = ranges[i].slba << ssd->lba_shift;
         len = (uint64_t)ranges[i].nlb << ssd->lba_shift;
-        eng_zero_range(ssd, off, MIN(len, ssd->ns_size_bytes - off));
+        eng_zero_range(ssd, off, len);
         lat += (uint64_t)ssd->sp.trim_lat_ns;
     }
 
