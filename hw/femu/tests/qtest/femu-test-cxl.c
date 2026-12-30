@@ -280,7 +280,7 @@ void femu_test_cxl_migrate(void *obj, void *data, QGuestAllocator *alloc)
         "-object memory-backend-ram,id=labels,size=1M ",
         adaptive ? "ftl-precopy=on,cache-policy=adaptive,cache-split-page=32,"
                    "cold-hit-ns=11," :
-        incremental ? "ftl-precopy=on,cache-policy=s3-fifo," :
+        incremental ? "ftl-precopy=on,ftl-file-staging=on,cache-policy=s3-fifo," :
         flat ? "" : "cache-policy=s3-fifo,",
         flat ? "ftl=off,cache-policy=clock,lsa-control=on,"
                "adaptive-prefetch=on,prefetch-degree=3" :

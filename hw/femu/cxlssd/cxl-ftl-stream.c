@@ -37,15 +37,56 @@ static bool cxl_seed_write(void *opaque, const uint8_t *data, size_t len)
     return true;
 }
 
-bool cxl_ftl_seed(struct ssd *ssd, MemoryRegion *ram, Error **errp)
+static bool cxl_stage_required(struct ssd *ssd, bool stage)
+{
+    return stage || ssd_persist_max_len(ssd) > G_MAXUINT;
+}
+
+/* Reuse encoded map chunks when the incremental cache is available.
+ * On allocation failure, seed directly from the quiescent model. */
+static bool cxl_seed_cached(struct ssd *ssd, MemoryRegion *ram)
+{
+    g_autoptr(GByteArray) hdr = NULL;
+    g_autoptr(GByteArray) tail = NULL;
+    const uint8_t *maps, *dirty;
+    size_t maps_len, unit;
+    uint8_t *data = memory_region_get_ram_ptr(ram);
+
+    if (!ssd_persist_save_parts(ssd, 0, 2, &hdr, &maps, &maps_len,
+                                &dirty, &unit, &tail)) {
+        return false;
+    }
+    memcpy(data, hdr->data, hdr->len);
+    memory_region_set_dirty(ram, 0, hdr->len);
+    for (size_t off = 0; off < maps_len; off += unit) {
+        size_t len = MIN(unit, maps_len - off);
+
+        if (!dirty || dirty[off / unit]) {
+            memcpy(data + hdr->len + off, maps + off, len);
+            memory_region_set_dirty(ram, hdr->len + off, len);
+        }
+    }
+    memcpy(data + hdr->len + maps_len, tail->data, tail->len);
+    memory_region_set_dirty(ram, hdr->len + maps_len, tail->len);
+    ssd_persist_finish_dirty(ssd, true);
+    return true;
+}
+
+bool cxl_ftl_seed(struct ssd *ssd, MemoryRegion *ram, bool stage,
+                  Error **errp)
 {
     CxlBaseline base = {
         .data = memory_region_get_ram_ptr(ram),
         .capacity = memory_region_size(ram),
     };
     SsdPersistPlan plan;
-    bool ok = ssd_persist_plan(ssd, false, &plan) &&
-              ssd_persist_emit(ssd, 0, &plan, cxl_seed_write, &base);
+    bool ok;
+
+    if (!cxl_stage_required(ssd, stage) && cxl_seed_cached(ssd, ram)) {
+        return true;
+    }
+    ok = ssd_persist_plan(ssd, false, &plan) &&
+         ssd_persist_emit(ssd, 0, &plan, cxl_seed_write, &base);
 
     /* A failed setup can be retried with this RAM block as its baseline. */
     if (base.used) {
@@ -81,11 +122,12 @@ static bool cxl_capture_file(int fd, void *opaque, uint64_t len, Error **errp)
     return true;
 }
 
-bool cxl_ftl_capture(struct ssd *ssd, CxlFtlImage *image, Error **errp)
+bool cxl_ftl_capture(struct ssd *ssd, bool stage, CxlFtlImage *image,
+                     Error **errp)
 {
     CxlCapture capture = { .ssd = ssd };
 
-    if (ssd_persist_max_len(ssd) <= G_MAXUINT) {
+    if (!cxl_stage_required(ssd, stage)) {
         image->encoded = ssd_persist_save(ssd, 0, 2, true);
         image->data = image->encoded->data;
         image->len = image->encoded->len;

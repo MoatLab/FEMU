@@ -888,7 +888,7 @@ the whole section on the temporary filesystem and use an updated
 receiver. Smaller sections use memory by default. Set
 `ftl-file-staging=on` on the destination to stage all incoming FTL
 sections. This requires `live-migration=on,ftl=on`.
-The option is local to the receiver and leaves the wire format unchanged.
+Each endpoint can select staging independently. The wire format is unchanged.
 Restore can discard clean mapped pages between passes. This can increase
 disk reads and pause time. The written-sector bitmap,
 cache and labels have separate memory costs. Incoming labels are installed
@@ -902,7 +902,7 @@ to capture a baseline. A dedicated RAM block the size of the maximum FTL
 image carries that baseline during pre-copy. If setup finds the device
 busy, the existing RAM block still provides a common baseline.
 
-For FTLs whose maximum size fits below 4 GiB, the source reuses clean
+By default, for maximum FTL sizes below 4 GiB, the source reuses clean
 encoded mapping chunks at switchover as described
 in the [FTL snapshot design](ftl.md#incremental-mapping-snapshots). It
 sends one bit per 4 KiB chunk followed by only the changed
@@ -911,8 +911,10 @@ checksum and geometry checks. The trace event `femu_cxl_ftl_delta`
 reports the full serialized size and final bitmap plus changed bytes.
 It excludes the earlier RAM transfer.
 
-When the maximum encoded size reaches 4 GiB, setup streams the baseline
-directly into the RAM block. At switchover the source captures one dense
+When the maximum encoded size reaches 4 GiB or the source enables
+`ftl-file-staging=on`, setup streams the baseline
+directly into the RAM block without creating a cached copy of the maps.
+At switchover the source captures one dense
 snapshot in a temporary file. The bitmap comparison and payload transfer
 use this same snapshot, including the encoded aging timestamps. Reserve
 space for a full section on the source. The receiver also needs this much
