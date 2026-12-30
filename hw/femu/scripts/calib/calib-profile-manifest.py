@@ -70,11 +70,13 @@ def verify_manifest(
     manifest_path: Path, matrix_path: Path
 ) -> Dict[str, Any]:
     doc = json.loads(manifest_path.read_text(encoding="utf-8"))
-    if doc.get("femu_profile_manifest") != 1:
+    if (not isinstance(doc, dict) or
+            type(doc.get("femu_profile_manifest")) is not int or
+            doc["femu_profile_manifest"] != 1):
         raise ManifestError("expected femu_profile_manifest = 1")
 
     cls = doc.get("profile_class")
-    if cls not in CLASSES:
+    if not isinstance(cls, str) or cls not in CLASSES:
         raise ManifestError(f"unknown profile_class '{cls}'")
 
     prof_rel = doc.get("profile_path")
@@ -90,7 +92,7 @@ def verify_manifest(
         )
 
     want_sha = doc.get("profile_sha256", "")
-    if not HEX64.match(str(want_sha)):
+    if not isinstance(want_sha, str) or not HEX64.fullmatch(want_sha):
         raise ManifestError("invalid profile_sha256")
     got_sha = sha256_file(prof_path)
     if got_sha != want_sha:
@@ -107,18 +109,18 @@ def verify_manifest(
         mat_sha = sha256_file(matrix_path)
         if doc.get("matrix_sha256") != mat_sha:
             raise ManifestError("matrix_sha256 does not match calib-matrix")
-        fit_sha = str(doc.get("fit_dataset_sha256", ""))
-        if not HEX64.match(fit_sha):
+        fit_sha = doc.get("fit_dataset_sha256", "")
+        if not isinstance(fit_sha, str) or not HEX64.fullmatch(fit_sha):
             raise ManifestError(f"{cls} profile requires fit_dataset_sha256")
         metrics = doc.get("fit_max_rel_error_pct")
-        if not isinstance(metrics, (int, float)) or metrics < 0 or metrics > 30:
+        if type(metrics) not in (int, float) or not 0 <= metrics <= 30:
             raise ManifestError(
                 "fit_max_rel_error_pct must be within [0, 30]"
             )
 
     if cls == "validated":
-        val_sha = str(doc.get("validation_dataset_sha256", ""))
-        if not HEX64.match(val_sha):
+        val_sha = doc.get("validation_dataset_sha256", "")
+        if not isinstance(val_sha, str) or not HEX64.fullmatch(val_sha):
             raise ManifestError(
                 "validated profile requires validation_dataset_sha256"
             )
@@ -126,9 +128,11 @@ def verify_manifest(
             raise ManifestError(
                 "validation_dataset_sha256 must be distinct from fit split"
             )
-        if not HEX40.match(str(doc.get("commit_sha", ""))):
+        commit = doc.get("commit_sha", "")
+        if not isinstance(commit, str) or not HEX40.fullmatch(commit):
             raise ManifestError("validated profile requires commit_sha")
-        if not HEX64.match(str(doc.get("config_digest", ""))):
+        config = doc.get("config_digest", "")
+        if not isinstance(config, str) or not HEX64.fullmatch(config):
             raise ManifestError("validated profile requires config_digest")
 
     return {"name": nprof["name"], "profile_class": cls, "sha256": got_sha}
@@ -178,6 +182,20 @@ def run_self_test() -> int:
             "config_digest": cfg_sha,
         }
         write_and_check(valid_doc)
+        for key, value in [
+            ("femu_profile_manifest", True),
+            ("fit_dataset_sha256", int("1" * 64)),
+            ("validation_dataset_sha256", val_sha + "\n"),
+            ("commit_sha", 1234567),
+            ("config_digest", int("2" * 64)),
+            ("fit_max_rel_error_pct", True),
+            ("fit_max_rel_error_pct", float("nan")),
+        ]:
+            try:
+                write_and_check({**valid_doc, key: value})
+            except ManifestError:
+                continue
+            raise AssertionError(f"accepted malformed {key}")
 
         # 2. Planted fault: validated reusing fit dataset as validation -> fail.
         bad_leak = dict(valid_doc, validation_dataset_sha256=fit_sha)
@@ -218,7 +236,7 @@ def run_self_test() -> int:
             print("self-test missed profile_sha256 mismatch", file=sys.stderr)
             return 1
 
-    print("calib-profile-manifest: self-test ok (4 cases)")
+    print("calib-profile-manifest: self-test ok (11 cases)")
     return 0
 
 
