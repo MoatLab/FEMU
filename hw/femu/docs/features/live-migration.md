@@ -22,6 +22,11 @@ device. This path does not transfer user payloads or guest RAM.
 
 ### Using dirty ranges
 
+Allocate at least two 24-byte entries. One slot stays empty. Both CDQ
+Set Head and Track Send Head accept the current head or an advance through
+published records up to the tail, including across wraparound. An advance
+past the tail fails without consuming records.
+
 Treat each UDMQ entry as a request to refresh the indicated namespace
 range. The record carries a starting LBA, block count and sequence.
 It cannot distinguish a deallocation from a write or certify durability.

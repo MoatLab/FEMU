@@ -99,6 +99,12 @@ typedef struct FemuCdq {
     uint64_t dropped;
 } FemuCdq;
 
+/* One slot stays empty to distinguish full from empty. */
+static inline uint32_t femu_cdq_pending(const FemuCdq *q)
+{
+    return (q->tail + q->cap_entries - q->head) % q->cap_entries;
+}
+
 typedef struct FemuNvmeMigState {
     bool suspended;
     bool suspended_resume_pollers;

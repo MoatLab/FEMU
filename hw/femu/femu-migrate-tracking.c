@@ -141,7 +141,8 @@ static bool tracking_load(QEMUFile *f, void *pv, size_t size,
         q->page_size = page_size;
         q->cap_entries = q->size_bytes / sizeof(FemuUdmqEntry);
         if (q->size_bytes % 4 || q->size_bytes > FEMU_CDQ_MAX_BYTES ||
-            q->head >= q->cap_entries || q->tail >= q->cap_entries ||
+            q->cap_entries < 2 || q->head >= q->cap_entries ||
+            q->tail >= q->cap_entries || femu_cdq_pending(q) > q->posted ||
             q->nr_pages != DIV_ROUND_UP(q->size_bytes, page_size)) {
             goto invalid;
         }

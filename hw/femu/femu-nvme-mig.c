@@ -367,6 +367,18 @@ void femu_nvme_mig_record_write(FemuCtrl *n, uint32_t nsid, uint64_t slba,
     qemu_mutex_unlock(&n->nvme_mig_lock);
 }
 
+/* Both head update commands acknowledge a prefix of the pending records. */
+static bool cdq_acknowledge(FemuCdq *q, uint32_t head)
+{
+    if (!q || head >= q->cap_entries ||
+        (head + q->cap_entries - q->head) % q->cap_entries >
+        femu_cdq_pending(q)) {
+        return false;
+    }
+    q->head = head;
+    return true;
+}
+
 uint16_t femu_nvme_cmd_cdq(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe)
 {
     FemuNvmeMigState *ms = &n->nvme_mig;
@@ -387,7 +399,7 @@ uint16_t femu_nvme_cmd_cdq(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe)
         uint32_t nr_pages = 0;
         FemuCdq *free_q = NULL;
 
-        if (!prp1 || size_dw < (sizeof(FemuUdmqEntry) / 4U) ||
+        if (!prp1 || size_dw < 2 * sizeof(FemuUdmqEntry) / 4U ||
             size_dw > FEMU_CDQ_MAX_BYTES / 4U) {
             return NVME_INVALID_FIELD | NVME_DNR;
         }
@@ -453,11 +465,10 @@ uint16_t femu_nvme_cmd_cdq(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe)
 
         qemu_mutex_lock(&n->nvme_mig_lock);
         q = mig_find_cdq(ms, cdqid);
-        if (!q || new_head >= q->cap_entries) {
+        if (!cdq_acknowledge(q, new_head)) {
             qemu_mutex_unlock(&n->nvme_mig_lock);
             return NVME_INVALID_FIELD | NVME_DNR;
         }
-        q->head = new_head;
         cqe->n.result = cpu_to_le32(q->tail);
         qemu_mutex_unlock(&n->nvme_mig_lock);
         return NVME_SUCCESS;
@@ -495,11 +506,10 @@ uint16_t femu_nvme_cmd_track_send(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe)
         FemuCdq *q = mig_find_cdq(ms, cdqid);
         uint32_t new_head = le32_to_cpu(cmd->cdw12);
 
-        if (!q || new_head >= q->cap_entries) {
+        if (!cdq_acknowledge(q, new_head)) {
             qemu_mutex_unlock(&n->nvme_mig_lock);
             return NVME_INVALID_FIELD | NVME_DNR;
         }
-        q->head = new_head;
         cqe->n.result = cpu_to_le32(q->tail);
     } else {
         qemu_mutex_unlock(&n->nvme_mig_lock);
