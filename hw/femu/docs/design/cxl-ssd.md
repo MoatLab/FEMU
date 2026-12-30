@@ -886,13 +886,13 @@ Ordinary live migration streams dense FTL records with the existing
 the FTL in a temporary file and maps it for restore. Reserve space for
 the whole section on the temporary filesystem and use an updated
 receiver. Smaller sections use memory by default. Set
-`ftl-file-staging=on` on the destination to stage all ordinary FTL
-sections. This requires `live-migration=on,ftl=on,ftl-precopy=off`.
+`ftl-file-staging=on` on the destination to stage all incoming FTL
+sections. This requires `live-migration=on,ftl=on`.
 The option is local to the receiver and leaves the wire format unchanged.
 Restore can discard clean mapped pages between passes. This can increase
 disk reads and pause time. The written-sector bitmap,
 cache and labels have separate memory costs. Incoming labels are installed
-after the FTL is accepted. Pre-copy still requires an FTL below 4 GiB.
+after the FTL is accepted.
 
 ### Pre-copy the FTL
 
@@ -902,13 +902,28 @@ to capture a baseline. A dedicated RAM block the size of the maximum FTL
 image carries that baseline during pre-copy. If setup finds the device
 busy, the existing RAM block still provides a common baseline.
 
-At switchover the source reuses clean encoded mapping chunks as described
+For FTLs whose maximum size fits below 4 GiB, the source reuses clean
+encoded mapping chunks at switchover as described
 in the [FTL snapshot design](ftl.md#incremental-mapping-snapshots). It
 sends one bit per 4 KiB chunk followed by only the changed
 chunks. The receiver reconstructs the exact image and runs the normal
 checksum and geometry checks. The trace event `femu_cxl_ftl_delta`
 reports the full serialized size and final bitmap plus changed bytes.
-It excludes the earlier RAM transfer. Serialization and comparison still
+It excludes the earlier RAM transfer.
+
+When the maximum encoded size reaches 4 GiB, setup streams the baseline
+directly into the RAM block. At switchover the source captures one dense
+snapshot in a temporary file. The bitmap comparison and payload transfer
+use this same snapshot, including the encoded aging timestamps. Reserve
+space for a full section on the source. The receiver also needs this much
+temporary space for sections of 4 GiB or more, or for any section with
+`ftl-file-staging=on`. It reconstructs the image in order from the
+unchanged baseline and incoming chunks, then checks the FTL before
+installing it. Staging does not eliminate the baseline RAM requirement.
+Use updated endpoints for large sections. The device capacity limits
+still apply.
+
+Serialization and comparison still
 take place at switchover. A heavily changing workload can transfer more
 data overall. The default stream and cold checkpoints are unchanged.
 

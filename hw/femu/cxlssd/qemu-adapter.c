@@ -20,6 +20,7 @@
 #include "qemu-adapter.h"
 #include "../femu-props.h"
 #include "../femu-migrate.h"
+#include "cxl-ftl-stream.h"
 #include "../trace.h"
 
 #include "qemu/error-report.h"
@@ -1991,6 +1992,9 @@ static int cxl_ftl_setup(NotifierWithReturn *notify, MigrationEvent *event,
             return 0;
         }
         QEMU_LOCK_GUARD(&s->lock);
+        if (ssd_persist_max_len(s->ns.ssd) > G_MAXUINT) {
+            return cxl_ftl_seed(s->ns.ssd, &dev->ftl_ram, errp) ? 0 : -EIO;
+        }
         if (s->ftl_precopy) {
             g_autoptr(GByteArray) hdr = NULL;
             g_autoptr(GByteArray) tail = NULL;
@@ -2192,10 +2196,8 @@ static void cxl_realize(PCIDevice *dev, Error **errp)
         error_setg(errp, "ftl-precopy requires live-migration and ftl");
         return;
     }
-    if (s->ftl_file_staging &&
-        (!s->live_migration || !s->ftl || s->ftl_precopy)) {
-        error_setg(errp, "ftl-file-staging requires live-migration and ftl "
-                   "with ftl-precopy disabled");
+    if (s->ftl_file_staging && (!s->live_migration || !s->ftl)) {
+        error_setg(errp, "ftl-file-staging requires live-migration and ftl");
         return;
     }
     if (s->live_migration &&
@@ -2232,8 +2234,8 @@ static void cxl_realize(PCIDevice *dev, Error **errp)
     if (s->ftl_precopy) {
         uint64_t len = ssd_persist_max_len(s->ns.ssd);
 
-        if (len > G_MAXUINT) {
-            error_setg(errp, "ftl-precopy requires an FTL below 4 GiB");
+        if (!len || len > MIN(SIZE_MAX, (uint64_t)INT64_MAX)) {
+            error_setg(errp, "ftl-precopy baseline exceeds host limits");
             femu_cxl_free_ftl(s);
             femu_cxl_fabric_disconnect(s);
             return;
@@ -3338,61 +3340,11 @@ static uint32_t cxl_live_flags(FemuCxlMedia *s)
            (s->ftl_precopy << 6);
 }
 
-/* One bit per 4 KiB chunk followed by changed chunks in offset order. */
-#define CXL_FTL_STEP 4096
-
-static void cxl_ftl_put(QEMUFile *f, FemuCxlMedia *s, GByteArray *image)
+static const uint8_t *cxl_ftl_baseline(FemuCxlMedia *s)
 {
     FemuCxlSsd *dev = FEMU_CXL_SSD(s->owner);
-    const uint8_t *base = memory_region_get_ram_ptr(&dev->ftl_ram);
-    size_t count = DIV_ROUND_UP((uint64_t)image->len, CXL_FTL_STEP);
-    size_t bytes = DIV_ROUND_UP(count, 8);
-    size_t sent = bytes;
-    g_autofree uint8_t *bits = g_malloc0(bytes);
 
-    for (size_t i = 0; i < count; i++) {
-        size_t off = i * CXL_FTL_STEP;
-        size_t len = MIN(CXL_FTL_STEP, image->len - off);
-
-        if (memcmp(base + off, image->data + off, len)) {
-            sent += len;
-            bits[i / 8] |= 1u << (i % 8);
-        }
-    }
-    qemu_put_buffer(f, bits, bytes);
-    for (size_t i = 0; i < count; i++) {
-        size_t off = i * CXL_FTL_STEP;
-
-        if (bits[i / 8] & (1u << (i % 8))) {
-            qemu_put_buffer(f, image->data + off,
-                            MIN(CXL_FTL_STEP, image->len - off));
-        }
-    }
-    trace_femu_cxl_ftl_delta(image->len, sent);
-}
-
-static bool cxl_ftl_get(QEMUFile *f, FemuCxlMedia *s, uint8_t *buf,
-                        uint64_t len)
-{
-    FemuCxlSsd *dev = FEMU_CXL_SSD(s->owner);
-    size_t count = DIV_ROUND_UP(len, CXL_FTL_STEP);
-    size_t bytes = DIV_ROUND_UP(count, 8);
-    g_autofree uint8_t *bits = g_malloc(bytes);
-
-    if (qemu_get_buffer(f, bits, bytes) != bytes) {
-        return false;
-    }
-    memcpy(buf, memory_region_get_ram_ptr(&dev->ftl_ram), len);
-    for (size_t i = 0; i < count; i++) {
-        size_t off = i * CXL_FTL_STEP;
-        size_t take = MIN(CXL_FTL_STEP, len - off);
-
-        if ((bits[i / 8] & (1u << (i % 8))) &&
-            qemu_get_buffer(f, buf + off, take) != take) {
-            return false;
-        }
-    }
-    return true;
+    return s->ftl_precopy ? memory_region_get_ram_ptr(&dev->ftl_ram) : NULL;
 }
 
 static bool cxl_live_emit(void *opaque, const uint8_t *data, size_t len)
@@ -3409,7 +3361,7 @@ static bool cxl_media_save(QEMUFile *f, void *pv, size_t size,
 {
     FemuCxlMedia *s = pv;
     SsdPersistPlan plan = { 0 };
-    g_autoptr(GByteArray) ftl = NULL;
+    g_auto(CxlFtlImage) ftl = { 0 };
     g_autoptr(GArray) cache = NULL;
     g_autofree unsigned long *map = NULL;
     uint64_t bytes = s->backend.size;
@@ -3428,8 +3380,9 @@ static bool cxl_media_save(QEMUFile *f, void *pv, size_t size,
                 return false;
             }
             if (s->ftl_precopy) {
-                /* Realize bounds the baseline RAMBlock below 4 GiB. */
-                ftl = ssd_persist_save(s->ns.ssd, 0, 2, true);
+                if (!cxl_ftl_capture(s->ns.ssd, &ftl, errp)) {
+                    return false;
+                }
             } else if (!ssd_persist_plan(s->ns.ssd, false, &plan) ||
                        plan.bytes > MIN(SIZE_MAX, (uint64_t)INT64_MAX)) {
                 error_setg(errp, "cannot size CXL migration FTL");
@@ -3443,7 +3396,7 @@ static bool cxl_media_save(QEMUFile *f, void *pv, size_t size,
         }
         cache = femu_cxl_cache_save(&s->cache);
     }
-    h = cxl_header(s, bytes, ftl ? ftl->len : plan.bytes);
+    h = cxl_header(s, bytes, s->ftl_precopy ? ftl.len : plan.bytes);
     qemu_put_buffer(f, (uint8_t *)&h, sizeof(h));
     qemu_put_be64(f, label_size);
     qemu_put_be32(f, cxl_live_flags(s));
@@ -3483,7 +3436,9 @@ static bool cxl_media_save(QEMUFile *f, void *pv, size_t size,
             qemu_put_buffer(f, (uint8_t *)map, bytes / 4096);
         }
         if (s->ftl_precopy) {
-            cxl_ftl_put(f, s, ftl);
+            if (!cxl_ftl_send_delta(f, cxl_ftl_baseline(s), &ftl, errp)) {
+                return false;
+            }
         } else {
             /* The VM remains stopped under the BQL since planning. */
             FEMU_CXL_LOCK_GUARD();
@@ -3525,7 +3480,6 @@ static bool cxl_media_load(QEMUFile *f, void *pv, size_t size,
     expected = cxl_header(s, bytes, len);
     if (memcmp(&h, &expected, sizeof(h)) ||
         len > MIN(SIZE_MAX, (uint64_t)INT64_MAX) ||
-        (s->ftl_precopy && len > G_MAXUINT) ||
         (s->ftl ? (!len || len > ssd_persist_max_len(s->ns.ssd)) : len) ||
         qemu_get_be64(f) != label_size ||
         qemu_get_be32(f) != cxl_live_flags(s) ||
@@ -3604,9 +3558,7 @@ static bool cxl_media_load(QEMUFile *f, void *pv, size_t size,
     }
     if (s->ftl) {
         g_autofree unsigned long *map = NULL;
-        g_autofree uint8_t *buf = NULL;
-        g_autoptr(GMappedFile) staged = NULL;
-        const uint8_t *image;
+        g_auto(CxlFtlImage) image = { 0 };
 
         if (!s->migration_map) {
             map = g_try_malloc(pages);
@@ -3615,25 +3567,17 @@ static bool cxl_media_load(QEMUFile *f, void *pv, size_t size,
                 goto fail;
             }
         }
-        if (s->ftl_file_staging || len > G_MAXUINT) {
-            staged = femu_mig_stage_raw(f, len, errp);
-            if (!staged) {
-                goto fail;
-            }
-            image = (const uint8_t *)g_mapped_file_get_contents(staged);
+        if (!cxl_ftl_receive(f, cxl_ftl_baseline(s), len, s->ftl_file_staging,
+                             &image, errp)) {
+            goto fail;
+        }
+        if (image.staged) {
             key.release = femu_mig_release_pages;
-            key.opaque = staged;
-        } else {
-            buf = g_try_malloc(len);
-            if (!buf || (s->ftl_precopy ? !cxl_ftl_get(f, s, buf, len) :
-                         qemu_get_buffer(f, buf, len) != len)) {
-                error_setg(errp, "cannot read CXL FTL state");
-                goto fail;
-            }
-            image = buf;
+            key.opaque = image.staged;
         }
         QEMU_LOCK_GUARD(&s->lock);
-        if (!ssd_persist_load(s->ns.ssd, image, len, &key, true, errp)) {
+        if (!ssd_persist_load(s->ns.ssd, image.data, image.len,
+                              &key, true, errp)) {
             goto fail;
         }
         if (map) {

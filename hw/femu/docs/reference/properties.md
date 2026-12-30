@@ -620,7 +620,7 @@ QEMU's internal compatibility properties (`x-max-bounce-buffer-size`, `x-pcie-ar
 | `checkpoint-in` | `str` | unset | Cold CXL media checkpoint to restore before starting the worker |
 | `checkpoint-cache` | `bool` | `off` | Include cache residency, adaptive demand, and read-stream state in cold CXL checkpoints instead of requiring an empty cache |
 | `live-migration` | `bool` | `off` | Enable RAM pre-copy and CXL state migration on a root port with DER and CCA disabled |
-| `ftl-file-staging` | `bool` | `off` | Stage incoming live FTL state in a temporary file with ftl-precopy disabled |
+| `ftl-file-staging` | `bool` | `off` | Stage incoming live FTL state in a temporary file, including pre-copy deltas |
 | `ftl-precopy` | `bool` | `off` | With live-migration and ftl, pre-copy a RAM baseline and transfer only changed FTL chunks at switchover |
 | `cache-pages` | `uint32` | `1024` | Number of 4 KiB pages the device cache holds; 0 sends every access to the media, otherwise at most the media page count and divisible by cache-ways |
 | `cache-policy` | `str` | unset | Cache replacement policy, one of fifo, lifo, clock, s3-fifo or adaptive (share ways across two address ranges by demand). unset is fifo |
