@@ -1193,6 +1193,44 @@ sudo fio --name=fdp --filename=/dev/ng0n1 --ioengine=io_uring_cmd --cmd_type=nvm
    ([timing model](../concepts/timing-model.md#changing-timing-at-run-time)).
    Restart QEMU after using them.
 
+## Compare mixed workloads across builds
+
+Run the following on a Linux KVM host from the source tree. Supply two
+x86-64 QEMU executables with their firmware, a Linux kernel with PCI,
+NVMe, devtmpfs, io_uring and initramfs support built in, and a gzip
+initramfs containing /bin/sh, /bin/busybox, /bin/fio and their libraries.
+The host needs Python 3, cpio, and enough physical cores to pin four
+vCPUs, four pollers and one FTL thread with a separate helper placement.
+Use an empty machine where possible. Check the memory lock limit before
+comparing latency.
+
+```sh
+python3 hw/femu/scripts/femu-mixed-bench.py \
+    --base "$BASE_QEMU" --next "$NEXT_QEMU" --kernel "$KERNEL" \
+    --initrd "$INITRD" --pairs 4 --out "$NEW_RESULT_DIR"
+```
+
+Choose a new output directory. Each trial boots a fresh 1 GiB emulated
+device with a temporary initramfs overlay. The script alternates build
+order and runs both BBSSD and FDP. FDP uses the default placement handle.
+The guest prewrites 256 MiB and then runs random reads, a 70/30 random
+mix and random writes in order on that same device. Each phase issues
+8 GiB at 4 KiB across four disjoint 64 MiB regions with depth 32 per
+worker. Later phases inherit earlier media state. Locks can still collide
+because ranges 4 MiB apart share a stripe.
+
+The script checks worker counts, matching I/O counts per worker,
+controller byte deltas, placement and guest exit status. Keep the serial
+logs and per-run JSON alongside the input hashes. In `summary.json`,
+each mode has per-phase IOPS for every run, paired candidate/baseline
+ratios and medians. IOPS uses the longest fio worker runtime as an
+estimate of elapsed I/O time. Tail latency is the worst worker's p99
+completion latency for each direction. CPU time covers surviving QEMU
+threads including vCPUs during fio startup, execution and exit. Serial
+transfer of the JSON is outside that interval. The two pressure counters
+are phase deltas. Inspect individual runs and memory pinning warnings
+before interpreting a median. A single pair only checks the harness.
+
 ## Digital-twin calibration and live browser microscope
 
 - **Black-box SSD calibration (`hw/femu/tools/femu-calib/`):**

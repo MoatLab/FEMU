@@ -239,6 +239,7 @@ endif
 
 check: $(UNIT_TESTS)
 	python3 check-spdk-perf.py
+	python3 check-mixed-bench.py
 	@for t in $(UNIT_TESTS); do ./$$t || exit 1; done
 ifneq ($(HAVE_GLIB),1)
 	@echo "SKIP test-femu-cxl-cache: glib-2.0 not found"
