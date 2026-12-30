@@ -128,7 +128,7 @@ test-femu-pqueue: unit/test-pqueue.c ../lib/pqueue.c ../inc/pqueue.h
 	    unit/test-pqueue.c ../lib/pqueue.c $(GLIB_LIBS)
 
 test-femu-cpl-queue: unit/test-cpl-queue.c ../lib/pqueue.c \
-                     ../inc/cpl-queue.h ../inc/pqueue.h
+                     ../inc/cpl-queue.h ../inc/pqueue.h ../inc/nvme-spec.h
 	$(CC) $(CFLAGS_GLIB_TEST) $(GLIB_INCLUDES) -o $@ \
 	    unit/test-cpl-queue.c ../lib/pqueue.c $(GLIB_LIBS)
 
