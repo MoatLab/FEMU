@@ -1387,6 +1387,11 @@ void nvme_clear_ctrl(FemuCtrl *n, bool shutdown, uint8_t why);
 bool nvme_take_abort(NvmeSQueue *sq, uint16_t cid);
 uint32_t nvme_take_mark(NvmeSQueue *sq, uint16_t cid);
 void nvme_mark_ns_queued(FemuCtrl *n, uint32_t nsid);
+bool nvme_map_dbbuf(FemuCtrl *n, uint64_t dbs_addr, uint64_t eis_addr,
+                    bool seed);
+void nvme_bind_sq_dbbuf(FemuCtrl *n, NvmeSQueue *sq, bool seed);
+void nvme_bind_cq_dbbuf(FemuCtrl *n, NvmeCQueue *cq, bool seed);
+void nvme_unmap_dbbuf(FemuCtrl *n);
 uint16_t nvme_init_sq(NvmeSQueue *sq, FemuCtrl *n, uint64_t dma_addr, uint16_t
                       sqid, uint16_t cqid, uint16_t size, enum NvmeQueueFlags
                       prio, int contig);

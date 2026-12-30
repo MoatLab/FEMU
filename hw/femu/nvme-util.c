@@ -1694,8 +1694,6 @@ uint16_t nvme_init_sq(NvmeSQueue *sq, FemuCtrl *n, uint64_t dma_addr, uint16_t
                       sqid, uint16_t cqid, uint16_t size, enum NvmeQueueFlags
                       prio, int contig)
 {
-    uint8_t stride = n->db_stride;
-    int dbbuf_entry_sz = 1 << (2 + stride);
     AddressSpace *as = pci_get_address_space(&n->parent_obj);
     dma_addr_t want = (dma_addr_t)size * n->sqe_size;
     dma_addr_t sqsz = want;
@@ -1763,14 +1761,7 @@ uint16_t nvme_init_sq(NvmeSQueue *sq, FemuCtrl *n, uint64_t dma_addr, uint16_t
     sq->db_addr = sq->db_addr_hva = 0;
     sq->eventidx_addr = sq->eventidx_addr_hva = 0;
     sq->last_eventidx = UINT32_MAX;
-    if (sqid && n->dbs_addr && n->eis_addr) {
-        sq->db_addr = n->dbs_addr + 2 * sqid * dbbuf_entry_sz;
-        sq->db_addr_hva = n->dbs_addr_hva + 2 * sqid * dbbuf_entry_sz;
-        sq->eventidx_addr = n->eis_addr + 2 * sqid * dbbuf_entry_sz;
-        sq->eventidx_addr_hva = n->eis_addr_hva + 2 * sqid * dbbuf_entry_sz;
-        femu_debug("SQ[%d],db=%" PRIu64 ",ei=%" PRIu64 "\n", sqid, sq->db_addr,
-                sq->eventidx_addr);
-    }
+    nvme_bind_sq_dbbuf(n, sq, false);
 
     assert(n->cq[cqid]);
     cq = n->cq[cqid];
@@ -1803,8 +1794,6 @@ uint16_t nvme_init_cq(NvmeCQueue *cq, FemuCtrl *n, uint64_t dma_addr, uint16_t
     cq->irqfd_users = 0;
     qemu_spin_init(&cq->post_lock);
 
-    uint8_t stride = n->db_stride;
-    int dbbuf_entry_sz = 1 << (2 + stride);
     AddressSpace *as = pci_get_address_space(&n->parent_obj);
     dma_addr_t want = (dma_addr_t)size * n->cqe_size;
     dma_addr_t cqsz = want;
@@ -1838,14 +1827,7 @@ uint16_t nvme_init_cq(NvmeCQueue *cq, FemuCtrl *n, uint64_t dma_addr, uint16_t
     cq->db_addr = cq->db_addr_hva = 0;
     cq->eventidx_addr = cq->eventidx_addr_hva = 0;
     cq->last_eventidx = UINT32_MAX;
-    if (cqid && n->dbs_addr && n->eis_addr) {
-        cq->db_addr = n->dbs_addr + (2 * cqid + 1) * dbbuf_entry_sz;
-        cq->db_addr_hva = n->dbs_addr_hva + (2 * cqid + 1) * dbbuf_entry_sz;
-        cq->eventidx_addr = n->eis_addr + (2 * cqid + 1) * dbbuf_entry_sz;
-        cq->eventidx_addr_hva = n->eis_addr_hva + (2 * cqid + 1) * dbbuf_entry_sz;
-        femu_debug("CQ, db_addr=%" PRIu64 ", eventidx_addr=%" PRIu64 "\n",
-                    cq->db_addr, cq->eventidx_addr);
-    }
+    nvme_bind_cq_dbbuf(n, cq, false);
     msix_vector_use(&n->parent_obj, cq->vector);
     nvme_cq_irq_init(cq);
     if (cqid && irq_enabled && vector <= n->nr_io_queues) {

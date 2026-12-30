@@ -130,24 +130,7 @@ void nvme_clear_ctrl(FemuCtrl *n, bool shutdown, uint8_t why)
     nvme_reset_features(n);
     n->temp_warn_issued = 0;
     n->temp_cond_prev = false;
-    /*
-     * Release the doorbell buffers as well as forgetting them: each enable and
-     * configure took a mapping reference that only the device going away gave
-     * back, so a guest that resets repeatedly kept one reference per cycle.
-     */
-    if (n->dbs_addr_hva) {
-        AddressSpace *as = pci_get_address_space(&n->parent_obj);
-
-        dma_memory_unmap(as, (void *)n->dbs_addr_hva, n->dbbuf_map_len,
-                         DMA_DIRECTION_FROM_DEVICE, 0);
-        dma_memory_unmap(as, (void *)n->eis_addr_hva, n->dbbuf_map_len,
-                         DMA_DIRECTION_FROM_DEVICE, 0);
-    }
-    n->dbs_addr = 0;
-    n->dbs_addr_hva = 0;
-    n->eis_addr = 0;
-    n->eis_addr_hva = 0;
-    n->dbbuf_map_len = 0;
+    nvme_unmap_dbbuf(n);
     if (nvme_ns_shared(n)) {
         n->subsys->ns_resume[n->cntlid] = false;
     }

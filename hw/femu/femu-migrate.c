@@ -969,84 +969,12 @@ static int femu_vmstate_pre_load(void *opaque)
     return 0;
 }
 
-static bool femu_mig_remap_dbbuf(FemuCtrl *n)
-{
-    AddressSpace *as = pci_get_address_space(&n->parent_obj);
-    uint64_t dbs_addr = n->dbs_addr;
-    uint64_t eis_addr = n->eis_addr;
-    dma_addr_t dbs_tlen = n->page_size;
-    dma_addr_t eis_tlen = n->page_size;
-    void *dbs_hva, *eis_hva;
-    uint32_t dbbuf_entry_sz = 1u << (2 + n->db_stride);
-
-    if (n->dbs_addr_hva) {
-        dma_memory_unmap(as, (void *)n->dbs_addr_hva, n->dbbuf_map_len,
-                         DMA_DIRECTION_FROM_DEVICE, 0);
-        n->dbs_addr_hva = 0;
-    }
-    if (n->eis_addr_hva) {
-        dma_memory_unmap(as, (void *)n->eis_addr_hva, n->dbbuf_map_len,
-                         DMA_DIRECTION_FROM_DEVICE, 0);
-        n->eis_addr_hva = 0;
-    }
-    if (!dbs_addr || !eis_addr) {
-        return true;
-    }
-    dbs_hva = dma_memory_map(as, dbs_addr, &dbs_tlen,
-                             DMA_DIRECTION_FROM_DEVICE,
-                             MEMTXATTRS_UNSPECIFIED);
-    eis_hva = dma_memory_map(as, eis_addr, &eis_tlen,
-                             DMA_DIRECTION_FROM_DEVICE,
-                             MEMTXATTRS_UNSPECIFIED);
-    if (!dbs_hva || !eis_hva || dbs_tlen < n->page_size ||
-        eis_tlen < n->page_size) {
-        if (dbs_hva) {
-            dma_memory_unmap(as, dbs_hva, dbs_tlen,
-                             DMA_DIRECTION_FROM_DEVICE, 0);
-        }
-        if (eis_hva) {
-            dma_memory_unmap(as, eis_hva, eis_tlen,
-                             DMA_DIRECTION_FROM_DEVICE, 0);
-        }
-        return false;
-    }
-
-    n->dbs_addr_hva = (uint64_t)dbs_hva;
-    n->eis_addr_hva = (uint64_t)eis_hva;
-    n->dbbuf_map_len = n->page_size;
-
-    if (n->sq && n->sq[0]) {
-        n->sq[0]->eventidx_addr_hva = n->eis_addr_hva;
-    }
-    if (n->cq && n->cq[0]) {
-        n->cq[0]->eventidx_addr_hva = n->eis_addr_hva + dbbuf_entry_sz;
-    }
-    for (uint32_t i = 1; i <= n->nr_io_queues; i++) {
-        uint64_t sq_off = (uint64_t)(2 * i) * dbbuf_entry_sz;
-        uint64_t cq_off = (uint64_t)(2 * i + 1) * dbbuf_entry_sz;
-
-        if (n->sq && n->sq[i]) {
-            n->sq[i]->db_addr = dbs_addr + sq_off;
-            n->sq[i]->db_addr_hva = n->dbs_addr_hva + sq_off;
-            n->sq[i]->eventidx_addr = eis_addr + sq_off;
-            n->sq[i]->eventidx_addr_hva = n->eis_addr_hva + sq_off;
-            n->sq[i]->last_eventidx = UINT32_MAX;
-        }
-        if (n->cq && n->cq[i]) {
-            n->cq[i]->db_addr = dbs_addr + cq_off;
-            n->cq[i]->db_addr_hva = n->dbs_addr_hva + cq_off;
-            n->cq[i]->eventidx_addr = eis_addr + cq_off;
-            n->cq[i]->eventidx_addr_hva = n->eis_addr_hva + cq_off;
-            n->cq[i]->last_eventidx = UINT32_MAX;
-        }
-    }
-    return true;
-}
-
 /* The sender records one slot per queue, indexed by the queue ID. */
 static bool mig_queues_match(const FemuCtrl *n, uint32_t qmax)
 {
-    if (n->mig_n_sq != qmax || n->mig_n_cq != qmax ||
+    if (!!n->dbs_addr != !!n->eis_addr ||
+        (n->dbs_addr && !n->mig_was_enabled) ||
+        n->mig_n_sq != qmax || n->mig_n_cq != qmax ||
         n->mig_was_enabled != !!NVME_CC_EN(n->bar.cc)) {
         return false;
     }
@@ -1219,7 +1147,8 @@ static int femu_vmstate_post_load(void *opaque, int version_id)
             sq->tail = mq->tail;
         }
 
-        if (!femu_mig_remap_dbbuf(n)) {
+        if (n->dbs_addr &&
+            !nvme_map_dbbuf(n, n->dbs_addr, n->eis_addr, false)) {
             ret = -EINVAL;
             goto fail_unwind;
         }

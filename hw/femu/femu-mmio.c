@@ -197,3 +197,149 @@ const MemoryRegionOps femu_mmio_ops = {
         .max_access_size = 8,
     },
 };
+
+/*
+ * New buffers need current queue positions before pollers see pointers.
+ * Restore and later queue creation preserve the host's existing entries.
+ * A guest address alone during VMState load is not a usable mapping.
+ */
+void nvme_bind_sq_dbbuf(FemuCtrl *n, NvmeSQueue *sq, bool seed)
+{
+    uint64_t off;
+    uint64_t db, ei;
+
+    if (!sq->sqid || !n->dbbuf_map_len) {
+        return;
+    }
+    off = (2ULL * sq->sqid) << (2 + n->db_stride);
+    db = n->dbs_addr_hva + off;
+    ei = n->eis_addr_hva + off;
+    if (seed) {
+        stl_le_p((void *)db, sq->tail);
+        stl_le_p((void *)ei, sq->tail);
+    }
+    qatomic_set(&sq->last_eventidx, UINT32_MAX);
+    qatomic_store_release(&sq->eventidx_addr, n->eis_addr + off);
+    qatomic_store_release(&sq->eventidx_addr_hva, ei);
+    sq->db_addr = n->dbs_addr + off;
+    qatomic_store_release(&sq->db_addr_hva, db);
+}
+
+void nvme_bind_cq_dbbuf(FemuCtrl *n, NvmeCQueue *cq, bool seed)
+{
+    uint64_t off;
+    uint64_t db, ei;
+
+    if (!cq->cqid || !n->dbbuf_map_len) {
+        return;
+    }
+    off = (2ULL * cq->cqid + 1) << (2 + n->db_stride);
+    db = n->dbs_addr_hva + off;
+    ei = n->eis_addr_hva + off;
+    if (seed) {
+        stl_le_p((void *)db, cq->head);
+        stl_le_p((void *)ei, cq->head);
+    }
+    qatomic_set(&cq->last_eventidx, UINT32_MAX);
+    qatomic_store_release(&cq->eventidx_addr, n->eis_addr + off);
+    qatomic_store_release(&cq->eventidx_addr_hva, ei);
+    cq->db_addr = n->dbs_addr + off;
+    qatomic_store_release(&cq->db_addr_hva, db);
+}
+
+bool nvme_map_dbbuf(FemuCtrl *n, uint64_t dbs_addr, uint64_t eis_addr,
+                    bool seed)
+{
+    uint8_t stride = n->db_stride;
+    uint64_t dbbuf_entry_sz;
+    AddressSpace *as = pci_get_address_space(&n->parent_obj);
+    void *dbs_hva, *eis_hva;
+    dma_addr_t dbs_tlen = n->page_size, eis_tlen = n->page_size;
+
+    /* Addresses should not be NULL and should be page aligned. */
+    if (dbs_addr == 0 || dbs_addr & (n->page_size - 1) || eis_addr == 0 ||
+            eis_addr & (n->page_size - 1)) {
+        return false;
+    }
+    if (n->dbbuf_map_len || !n->sq[0] || !n->cq[0]) {
+        return false;
+    }
+    /*
+     * Each buffer is one memory page and holds two entries per queue plus the
+     * admin pair, with a 4-byte entry at the final slot, so a controller with
+     * more queues or a wider stride than fits cannot use them.
+     */
+    if (stride >= 62 || n->page_size < sizeof(uint32_t)) {
+        return false;
+    }
+    dbbuf_entry_sz = 1ULL << (2 + stride);
+    if (2ULL * n->nr_io_queues + 1 >
+        (n->page_size - sizeof(uint32_t)) / dbbuf_entry_sz) {
+        return false;
+    }
+
+    dbs_hva = dma_memory_map(as, dbs_addr, &dbs_tlen, DMA_DIRECTION_FROM_DEVICE,
+                             MEMTXATTRS_UNSPECIFIED);
+    eis_hva = dma_memory_map(as, eis_addr, &eis_tlen, DMA_DIRECTION_FROM_DEVICE,
+                             MEMTXATTRS_UNSPECIFIED);
+    /*
+     * The host may name an address that cannot be mapped, or one backed by
+     * something that does not hand out a whole page. Refuse the command in
+     * that case: the pollers dereference these pointers on every sweep, so
+     * accepting a short or absent mapping is a wild write from a guest
+     * command. Nothing is recorded until both succeed, so the host can retry.
+     */
+    if (!dbs_hva || !eis_hva || dbs_tlen < n->page_size ||
+        eis_tlen < n->page_size) {
+        if (dbs_hva) {
+            dma_memory_unmap(as, dbs_hva, dbs_tlen,
+                             DMA_DIRECTION_FROM_DEVICE, 0);
+        }
+        if (eis_hva) {
+            dma_memory_unmap(as, eis_hva, eis_tlen,
+                             DMA_DIRECTION_FROM_DEVICE, 0);
+        }
+        return false;
+    }
+
+    n->dbs_addr = dbs_addr;
+    n->eis_addr = eis_addr;
+    n->dbs_addr_hva = (uint64_t)dbs_hva;
+    n->eis_addr_hva = (uint64_t)eis_hva;
+    n->dbbuf_map_len = n->page_size;
+
+    /* Admin doorbells stay on MMIO. Only EventIdx uses the buffer. */
+    n->sq[0]->eventidx_addr_hva = n->eis_addr_hva;
+    n->cq[0]->eventidx_addr_hva = n->eis_addr_hva + dbbuf_entry_sz;
+    if (seed) {
+        stl_le_p((void *)n->sq[0]->eventidx_addr_hva, n->sq[0]->tail);
+        stl_le_p((void *)n->cq[0]->eventidx_addr_hva, n->cq[0]->head);
+    }
+    for (uint32_t i = 1; i <= n->nr_io_queues; i++) {
+        if (n->sq[i]) {
+            nvme_bind_sq_dbbuf(n, n->sq[i], seed);
+        }
+        if (n->cq[i]) {
+            nvme_bind_cq_dbbuf(n, n->cq[i], seed);
+        }
+    }
+    return true;
+}
+
+/* Call after queue teardown, with pollers stopped. */
+void nvme_unmap_dbbuf(FemuCtrl *n)
+{
+    if (n->dbs_addr_hva) {
+        AddressSpace *as = pci_get_address_space(&n->parent_obj);
+
+        dma_memory_unmap(as, (void *)n->dbs_addr_hva, n->dbbuf_map_len,
+                         DMA_DIRECTION_FROM_DEVICE, 0);
+        dma_memory_unmap(as, (void *)n->eis_addr_hva, n->dbbuf_map_len,
+                         DMA_DIRECTION_FROM_DEVICE, 0);
+    }
+    n->dbs_addr = 0;
+    n->dbs_addr_hva = 0;
+    n->eis_addr = 0;
+    n->eis_addr_hva = 0;
+    n->dbbuf_map_len = 0;
+}
