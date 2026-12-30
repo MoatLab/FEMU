@@ -965,12 +965,16 @@ static uint64_t eng_program_one_lpn(struct ssd *ssd, uint64_t lpn,
                 ldone = ssd->eng_oneshot_last_latch_ns;
             }
             ldone += latch_ns;
-            ssd->eng_oneshot_last_latch_ns = ldone;
         } else {
             ldone = eng_dram_book(ssd, FEMU_DRAM_TAG_STAGE |
                                   (lpn * ssd->sp.pg_bytes),
                                   ssd->sp.pg_bytes, stime);
         }
+        /* Buffered DRAM accesses to different banks can finish out of
+         * order. The program must wait for every page in this group. */
+        ldone = MAX(ldone, ssd->eng_oneshot_last_latch_ns);
+        ssd->eng_oneshot_last_latch_ns = ldone;
+        ssd->eng_oneshot_last_ppa = new_ppa;
         ssd->eng_oneshot_pending++;
         if (ssd->eng_oneshot_pending >= wl) {
             uint64_t pdone = ldone;
@@ -989,6 +993,24 @@ static uint64_t eng_program_one_lpn(struct ssd *ssd, uint64_t lpn,
     }
     *ok = true;
     return prog_lat > map_lat ? prog_lat : map_lat;
+}
+
+/* Seal a partial group on the last staged page's media resource. The
+ * write pointer may already name a different die, line or reclaim unit. */
+static uint64_t eng_seal_oneshot(struct ssd *ssd, uint64_t earliest)
+{
+    uint64_t start, done;
+
+    if (!ssd->eng_oneshot_pending) {
+        return earliest;
+    }
+    start = MAX(earliest, ssd->eng_oneshot_last_latch_ns);
+    done = start;
+    eng_media_op(ssd, &ssd->eng_oneshot_last_ppa, NAND_MEDIA_PROGRAM,
+                 USER_IO, start, &done);
+    ssd->eng_oneshot_pending = 0;
+    ssd->oneshot_seals++;
+    return MAX(done, start);
 }
 
 static struct buffer_entry *eng_wb_find(struct ssd *ssd, uint64_t lpn)
@@ -1812,6 +1834,12 @@ FtlResult ftl_submit(FemuBlockEngine *eng, const FemuIssue *issue,
         }
     }
 
+    if (res.status == FEMU_MODEL_OK && io->op == FTL_OP_WRITE &&
+        (io->flags & FTL_IO_F_FUA) && ssd->eng_oneshot_pending) {
+        uint64_t done = eng_seal_oneshot(ssd, issue->arrival_ns + maxlat);
+
+        maxlat = done - issue->arrival_ns;
+    }
     if (res.status == FEMU_MODEL_OK) {
         eng_run_bg_gc(ssd);
         if (ssd->eng_fw_cores && ssd->eng_fw_complete_ns) {
@@ -1825,8 +1853,10 @@ FtlResult ftl_submit(FemuBlockEngine *eng, const FemuIssue *issue,
     res.latency_ns = maxlat;
     res.visible_ns = issue->arrival_ns + maxlat;
     res.completion_ns = issue->arrival_ns + maxlat;
-    res.durable_ns = (io->op == FTL_OP_WRITE && spp->buffer_size > 0 &&
-                      !(io->flags & FTL_IO_F_FUA)) ?
+    res.durable_ns = (io->op == FTL_OP_WRITE &&
+                      (res.status != FEMU_MODEL_OK ||
+                       (spp->buffer_size > 0 && !(io->flags & FTL_IO_F_FUA)) ||
+                       ssd->eng_oneshot_pending)) ?
                      UINT64_MAX : issue->arrival_ns + maxlat;
     if (ssd->wc_on && res.status == FEMU_MODEL_OK) {
         femu_wait_parts_finalize(&best, maxlat, issue, ssd->dep_mode,
@@ -1891,19 +1921,7 @@ FtlResult ftl_flush(FemuBlockEngine *eng, const FemuIssue *issue,
     }
     ssd->model_now_ns = issue->arrival_ns;
     lat = eng_wb_destage(ssd, 0, issue->arrival_ns);
-    if (ssd->sp.prog_oneshot && ssd->eng_oneshot_pending > 0) {
-        uint64_t start = MAX(issue->arrival_ns + lat,
-                             ssd->eng_oneshot_last_latch_ns);
-        uint64_t pdone = start;
-        struct ppa ppa = eng_cur_ppa(&ssd->wp);
-
-        ssd->eng_oneshot_pending = 0;
-        ssd->oneshot_seals++;
-        eng_media_op(ssd, &ppa, NAND_MEDIA_PROGRAM, USER_IO, start, &pdone);
-        if (pdone > issue->arrival_ns + lat) {
-            lat = pdone - issue->arrival_ns;
-        }
-    }
+    lat = eng_seal_oneshot(ssd, issue->arrival_ns + lat) - issue->arrival_ns;
     if (ssd->write_buffer_cnt > 0) {
         res.status = FEMU_MODEL_ERR_CAP_EXCEEDED;
     }
@@ -1912,7 +1930,8 @@ FtlResult ftl_flush(FemuBlockEngine *eng, const FemuIssue *issue,
     res.latency_ns = lat;
     res.visible_ns = issue->arrival_ns + lat;
     res.completion_ns = issue->arrival_ns + lat;
-    res.durable_ns = issue->arrival_ns + lat;
+    res.durable_ns = res.status == FEMU_MODEL_OK ?
+                     issue->arrival_ns + lat : UINT64_MAX;
     if (ssd->wc_on && res.status == FEMU_MODEL_OK) {
         res.causes.ns[FEMU_WAIT_BUFFER] = lat;
         femu_wait_parts_finalize(&res.causes, lat, issue, ssd->dep_mode,
@@ -2189,7 +2208,9 @@ bool ftl_engine_save(FemuBlockEngine *eng, const char *path, char **err_out)
     if (fd >= 0) {
         fp = fdopen(fd, "wb");
         if (fp) {
-            eng_wb_destage(ssd, 0, ssd->model_now_ns);
+            uint64_t lat = eng_wb_destage(ssd, 0, ssd->model_now_ns);
+
+            eng_seal_oneshot(ssd, ssd->model_now_ns + lat);
             ok = QTAILQ_EMPTY(&ssd->write_buffer) &&
                  eng_write_checkpoint(ssd, fp);
             if (fclose(fp) != 0) {
@@ -2416,6 +2437,10 @@ static void eng_install_checkpoint(struct ssd *ssd, const EngCheckpoint *cp)
 
     /* Discard old buffered writes only once the full input is accepted. */
     ftl_power_cut(ssd, ssd->model_now_ns);
+    ssd->eng_oneshot_pending = 0;
+    ssd->eng_oneshot_last_latch_ns = 0;
+    memset(ssd->eng_fw_avail_ns, 0, sizeof(ssd->eng_fw_avail_ns));
+    femu_dram_reset(&ssd->eng_dram);
     memcpy(ssd->maptbl, cp->map, hdr.tt_pgs * sizeof(struct ppa));
     memcpy(ssd->rmap, cp->reverse, hdr.tt_pgs * sizeof(uint64_t));
     memcpy(ssd->pg_states, cp->pages, hdr.tt_pgs * sizeof(struct nand_page));
