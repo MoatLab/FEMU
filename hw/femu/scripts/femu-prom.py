@@ -11,10 +11,12 @@ Prometheus text format:
 
 Each scrape reads the device again, so the values are as fresh as the
 scrape. Counters (pages, erases) are monotonic; WAF and the line counts are
-gauges. Each series has the labels device (the QOM path) and nsid.
+gauges. Namespace series have the labels device (the QOM path) and nsid.
+Controller pressure counters have only the device label. Shared backends
+report the same range waits on each attached controller.
 
 With --source query-stats, one QMP query-stats call (target femu) gives
-the same series for every device, and femu_namespace_generation. That
+namespace series, femu_namespace_generation and pressure counters. That
 call does not wait for the FTL thread. It reads a copy that the FTL
 thread makes between two requests: about once a millisecond while the
 device is busy, and at once when it goes quiet.
@@ -49,6 +51,11 @@ import sys
 import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
+
+CONTROLLER_COUNTERS = {
+    "cq-full-completions": "I/O completions delayed by full completion queues",
+    "backend-range-waits": "range contention events on the backing store",
+}
 
 COUNTERS = {
     "host-write-pages": "pages the host wrote",
@@ -86,6 +93,10 @@ def render(replies, errors=0):
            "femu_scrape_errors %d" % errors]
     rows = {}
     for path, reply in replies:
+        for key, value in reply.get("controller", {}).items():
+            name = _name(key) + "_total"
+            rows.setdefault(name, []).append(
+                '%s{device="%s"} %d' % (name, path, value))
         for ns in reply.get("namespaces", []):
             labels = 'device="%s",nsid="%s"' % (path, ns.get("nsid"))
             ctr = ns.get("counters", {})
@@ -106,7 +117,7 @@ def render(replies, errors=0):
                     rows.setdefault("femu_lines", []).append(
                         'femu_lines{%s,state="%s"} %d' %
                         (labels, key, ns["line-counts"][key]))
-    for key, help_text in COUNTERS.items():
+    for key, help_text in {**CONTROLLER_COUNTERS, **COUNTERS}.items():
         name = _name(key) + "_total"
         if name in rows:
             out.append("# HELP %s %s" % (name, help_text))
@@ -138,13 +149,19 @@ def from_stats(results):
     comes from the raw page counts with the query-femu formula, so both
     sources give the same text."""
     devices = {}
+    controllers = {}
     for res in results:
         if res.get("provider") != "femu":
             continue
         vals = {st["name"]: st["value"] for st in res.get("stats", [])}
         nsid = vals.get("nsid", 0)
         if not nsid:
-            continue        # the controller: no namespace series
+            pressure = {k: vals[k] for k in CONTROLLER_COUNTERS if k in vals}
+            if pressure:
+                path = res["qom-path"]
+                controllers[path] = pressure
+                devices.setdefault(path, {})
+            continue
         ctr = {k: vals[k] for k in COUNTERS if k in vals}
         host = vals.get("host-write-pages", 0)
         if host:
@@ -167,7 +184,10 @@ def from_stats(results):
                 if "line-counts" in owner:
                     ns["line-counts"] = owner["line-counts"]
             out.append(ns)
-        replies.append((path, {"namespaces": out}))
+        reply = {"namespaces": out}
+        if path in controllers:
+            reply["controller"] = controllers[path]
+        replies.append((path, reply))
     return replies
 
 
@@ -276,6 +296,19 @@ def self_test():
         {"name": "ns-host-write-pages", "value": 5}]})
     got = render(from_stats(results))
     assert strip(got) == text2, (got, text2)
+    # Controller totals occur once even when two namespaces share an FTL.
+    results[0]["stats"].extend([
+        {"name": "cq-full-completions", "value": 7},
+        {"name": "backend-range-waits", "value": 0}])
+    results.append({"provider": "femu", "qom-path": path + "b", "stats": [
+        {"name": "nsid", "value": 0},
+        {"name": "cq-full-completions", "value": 3}]})
+    got = render(from_stats(results))
+    full = 'femu_cq_full_completions_total{device="%s"} 7' % path
+    assert got.count(full) == 1
+    assert 'femu_cq_full_completions_total{device="%sb"} 3' % path in got
+    assert 'femu_backend_range_waits_total{device="%s"} 0' % path in got
+    assert got.count("femu_backend_range_waits_total{") == 1
     for idle in (24, 0):
         reply["namespaces"][0]["counters"]["idle-write-back-pages"] = idle
         text = render([("/machine/peripheral/femu0", reply)])

@@ -229,7 +229,10 @@ device. HMP numbers the histogram buckets from 1.
 `query-femu`. See [scripts](scripts.md). It reads every device in one
 call and does not wait for the FTL thread. It reports the same series:
 the page counters, WAF from the raw page counts, and the line counts.
-It also reports `femu_namespace_generation`.
+It also reports `femu_namespace_generation`. The controller series
+`femu_cq_full_completions_total` and `femu_backend_range_waits_total`
+carry just the `device` label. They remain available when no namespace
+series is present. Count range waits once per shared backend.
 
 - A namespace with `ftl-nsid` gets the series of the FTL it shares.
   `query-femu` does the same. A sum over its namespaces counts that FTL more than

@@ -131,6 +131,17 @@ python3 hw/femu/scripts/femu-stat.py /tmp/femu-qmp.sock --once
 python3 hw/femu/scripts/femu-stat.py localhost:4444 --json --count 60 > stat.jsonl
 ```
 
+Use `--pressure --phases` to correlate the controller read/write mix with
+completions delayed by full queues and contention on backend ranges.
+Both options share one `query-stats` request per sample. They work without
+stage histograms and cover the whole controller even with `--ns`.
+The JSON `pressure` object reports each counter's total, interval change
+and events per second. A missing or decreasing counter starts a new
+baseline for that counter. Missing values appear as unavailable in text
+and are omitted from JSON. The counters measure events. They do not
+record wait duration.
+When controllers share storage, count the backend range waits only once.
+
 Use `--memory` to include `query-femu-memory` in every sample. Text totals
 are per controller and count reserved bytes including lazy tables.
 The JSON view includes individual owners. Deduplicate owner IDs across

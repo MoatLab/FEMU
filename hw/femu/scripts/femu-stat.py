@@ -149,6 +149,10 @@ def is_controller_abort_error(desc: str) -> bool:
             and not is_per_ns_fallback_error(desc))
 
 
+PRESSURE = ("cq-full-completions", "backend-range-waits")
+RW_COMMANDS = ("host-read-commands", "host-write-commands")
+
+
 class Sampler:
     """Reads one sample of every device. A device whose whole query fails
     for an unsupported namespace mode (or a mixed-mode device whose FTL is
@@ -160,7 +164,8 @@ class Sampler:
 
     def __init__(self, qmp: QmpClient, paths: List[str],
                  nsids: Optional[List[int]] = None, memory: bool = False,
-                 phases: bool = False):
+                 phases: bool = False, pressure: bool = False):
+        self.pressure = pressure
         self.phases = phases
         self.memory = memory
         self.qmp = qmp
@@ -263,19 +268,25 @@ class Sampler:
     def sample(self) -> Dict[str, Any]:
         devices = {}
         totals = {}
-        if self.phases:
-            names = ["host-read-commands", "host-write-commands"]
+        names = list(RW_COMMANDS) if self.phases else []
+        if self.pressure:
+            names.extend(PRESSURE)
+        if names:
             results = self.qmp.execute("query-stats", {
                 "target": "femu",
                 "providers": [{"provider": "femu", "names": names}]})
             for result in results:
                 vals = {s["name"]: s["value"] for s in result["stats"]}
-                if all(k in vals for k in names):
-                    totals[result["qom-path"]] = [vals[k] for k in names]
+                if any(k in vals for k in names):
+                    totals[result["qom-path"]] = vals
         for path in self.paths:
             dev = self._device(path)
-            if path in totals:
-                dev["rw"] = totals[path]
+            values = totals.get(path, {})
+            if self.phases and all(k in values for k in RW_COMMANDS):
+                dev["rw"] = [values[k] for k in RW_COMMANDS]
+            if self.pressure:
+                dev["pressure"] = {k: values[k] for k in PRESSURE
+                                   if k in values}
             try:
                 dev["stages"] = self.qmp.execute("query-femu-stages",
                                                  {"path": path})
@@ -681,6 +692,18 @@ def build_report(cur: Dict[str, Any],
         pns = {ns.get("nsid"): ns for ns in (pdev or {}).get("namespaces", [])}
         d["namespaces"] = [namespace_report(ns, pns.get(ns.get("nsid")), elapsed)
                            for ns in dev.get("namespaces", [])]
+        if "pressure" in dev:
+            old = (pdev or {}).get("pressure", {})
+            pressure = {}
+            for key, value in dev["pressure"].items():
+                delta = None
+                if key in old and value >= old[key]:
+                    delta = value - old[key]
+                item = {"total": value, "interval": delta}
+                if delta is not None and elapsed is not None and elapsed > 0:
+                    item["per-s"] = delta / elapsed
+                pressure[key] = item
+            d["pressure"] = pressure
         if "rw" in dev and pdev and "rw" in pdev:
             reads, writes = (a - b for a, b in zip(dev["rw"], pdev["rw"]))
             if min(reads, writes) >= 0:
@@ -904,6 +927,18 @@ def report_text(report: Dict[str, Any], source: str) -> str:
             phase = d["phase"]
             lines.append(f"  controller {phase['label']}  "
                          f"reads {phase['reads']}  writes {phase['writes']}")
+        if "pressure" in d:
+            for key in PRESSURE:
+                item = d["pressure"].get(key)
+                if item is None:
+                    lines.append(f"  {key} unavailable")
+                    continue
+                line = f"  {key} {item['total']}"
+                if item["interval"] is not None:
+                    line += f"  +{item['interval']}"
+                if "per-s" in item:
+                    line += f"  {item['per-s']:.2f}/s"
+                lines.append(line)
         if "memory" in d:
             mem = d["memory"]
             fields = ("backend", "mapping", "media", "values", "index", "other")
@@ -1192,6 +1227,26 @@ class NvmeController:
         if status & 0x7ff:
             raise NvmeError(f"Create I/O SQ failed with status 0x{status:x}")
 
+    def fill_short_cq(self) -> None:
+        """Submit eight reads and leave a four-entry CQ full until teardown."""
+        self._new_queue(2)
+        q = self.queues[2]
+        status, _ = self.admin(0x05, prp1=q["cq"], cdw10=(3 << 16) | 2,
+                               cdw11=1)
+        if status:
+            raise NvmeError(f"short CQ failed with status 0x{status:x}")
+        status, _ = self.admin(0x01, prp1=q["sq"],
+                               cdw10=((QSIZE - 1) << 16) | 2,
+                               cdw11=(2 << 16) | 1)
+        if status:
+            raise NvmeError(f"second SQ failed with status 0x{status:x}")
+        for i in range(8):
+            buf = self.mem.alloc(4096, self.page)
+            cmd = self.command(0x02, nsid=1, prp1=buf, cdw10=i * 8, cdw12=7)
+            struct.pack_into("<H", cmd, 2, i + 1)
+            self.qt.memwrite(q["sq"] + i * 64, bytes(cmd))
+        self.qt.writel(self._doorbell(2, False), 8)
+
     def write(self, nsid: int, slba: int, nlb: int, buf: int,
               qid: int = 1) -> int:
         status, _ = self.submit(qid, self.command(0x01, nsid=nsid, prp1=buf,
@@ -1439,7 +1494,8 @@ def selftest_bbssd(t: SelfTest, tmp: str) -> None:
         ctrls, _ = enable_bus0(q.qmp, q.qt, GuestMemory.of(q.qmp))
         ctrl = ctrls["/machine/peripheral/femu0"]
         ctrl.create_io_queues()
-        sampler = Sampler(q.qmp, find_devices(q.qmp), phases=True)
+        sampler = Sampler(q.qmp, find_devices(q.qmp), phases=True,
+                          pressure=True)
         prop = {"path": "/machine/peripheral/femu0", "property": "grant-bytes"}
         q.qmp.execute("qom-set", {**prop, "value": 8192})
         t.check("bbssd: live grant", q.qmp.execute("qom-get", prop) == 8192)
@@ -1453,6 +1509,35 @@ def selftest_bbssd(t: SelfTest, tmp: str) -> None:
         t.check("bbssd: live write phase",
                 build_report(s1, s0)["devices"][0].get("phase") ==
                 {"label": "write", "reads": 0, "writes": 48})
+
+        pressure = build_report(s1, s0)["devices"][0]["pressure"]
+        t.check("bbssd: controller pressure with phases",
+                set(pressure) == set(PRESSURE) and
+                all(v["interval"] == 0 for v in pressure.values()))
+        first = build_report(s0, None)["devices"][0]["pressure"]
+        t.check("bbssd: first pressure sample has no rate",
+                all(v["interval"] is None and "per-s" not in v
+                    for v in first.values()))
+
+        def sample(at, values):
+            return {"time": at, "mono": at,
+                    "devices": {"a": {"pressure": values}}}
+
+        before = sample(1, dict(zip(PRESSURE, [8, 4])))
+        after = sample(3, dict(zip(PRESSURE, [1, 9])))
+        report = build_report(after, before)
+        t.check("pressure: independent resets and rates",
+                report["devices"][0]["pressure"] == {
+                    PRESSURE[0]: {"total": 1, "interval": None},
+                    PRESSURE[1]: {"total": 9, "interval": 5, "per-s": 2.5}}
+                and "backend-range-waits 9  +5  2.50/s" in
+                report_text(report, "self-test"))
+        gap = sample(2, {PRESSURE[0]: 1})
+        resumed = build_report(after, gap)["devices"][0]["pressure"]
+        t.check("pressure: missing counter breaks interval",
+                "backend-range-waits unavailable" in
+                report_text(build_report(gap, before), "self-test") and
+                resumed[PRESSURE[1]]["interval"] is None)
 
         def counters_ok() -> bool:
             ns = one_ns(build_report(s1, s0))
@@ -1514,6 +1599,30 @@ def selftest_bbssd(t: SelfTest, tmp: str) -> None:
                 and re.search(r"interval \d+\.\d\d s", proc.stdout)
                 and "interval: host +0" in proc.stdout,
                 f"exit {proc.returncode}: {proc.stdout[-400:]}{proc.stderr}")
+
+        # Three usable CQ slots leave exactly five delayed completions.
+        before_full = sampler.sample()
+        ctrl.fill_short_cq()
+        deadline = time.monotonic() + 5
+        while True:
+            dev = build_report(sampler.sample(), before_full)["devices"][0]
+            delayed = dev["pressure"].get("cq-full-completions", {})
+            if delayed.get("interval") == 5 or time.monotonic() >= deadline:
+                break
+            time.sleep(0.01)
+        t.check("bbssd: five completions blocked on a full CQ",
+                delayed.get("interval") == 5, str(delayed))
+        proc = subprocess.run([sys.executable, "-I", script, "--pressure",
+                               "--json", "--once", q.server_path],
+                              capture_output=True, text=True, timeout=60)
+        try:
+            dev = json.loads(proc.stdout)["devices"][0]
+            ok = ("phase" not in dev and
+                  dev["pressure"]["cq-full-completions"]["total"] == 5)
+        except (ValueError, KeyError, IndexError):
+            ok = False
+        t.check("bbssd: CLI reports pressure without phases",
+                proc.returncode == 0 and ok, proc.stderr[:300])
     finally:
         q.close()
 
@@ -1562,7 +1671,8 @@ def selftest_modes(t: SelfTest, tmp: str) -> None:
             ctrls, _ = enable_bus0(q.qmp, q.qt, GuestMemory.of(q.qmp))
             ctrl = ctrls["/machine/peripheral/femu0"]
             ctrl.create_io_queues()
-            sampler = Sampler(q.qmp, find_devices(q.qmp))
+            sampler = Sampler(q.qmp, find_devices(q.qmp),
+                              pressure=name == "fdp")
             s0 = sampler.sample()
             nsid = 2 if name in ("mixed", "fdp2") else 1
             if not name.startswith("kvssd"):
@@ -1574,6 +1684,9 @@ def selftest_modes(t: SelfTest, tmp: str) -> None:
             ns = one_ns(rep, nsid)
             text = report_text(rep, "self-test")
             if name == "fdp":
+                t.check("fdp: pressure without phases or stage histograms",
+                        set(rep["devices"][0]["pressure"]) == set(PRESSURE)
+                        and "phase" not in rep["devices"][0])
                 h0 = ns.get("fdp", {}).get("handles", [{}])[0]
                 t.check("fdp: unit counts and handle 0 bytes over the interval",
                         ns["fdp"].get("unit-counts", {}).get("total", 0) > 0
@@ -1886,6 +1999,8 @@ def main() -> int:
                          "default every femu device)")
     ap.add_argument("--memory", action="store_true",
                     help="include allocated bytes by memory category")
+    ap.add_argument("--pressure", action="store_true",
+                    help="show controller CQ delays and backend range waits")
     ap.add_argument("--phases", action="store_true",
                     help="classify controller read/write mix per interval")
     ap.add_argument("--grant-bytes", type=int, metavar="N",
@@ -1932,7 +2047,8 @@ def main() -> int:
             qmp.execute("qom-set", {**prop, "value": args.grant_bytes})
             if qmp.execute("qom-get", prop) != args.grant_bytes:
                 raise ToolError("grant changed during readback")
-        sampler = Sampler(qmp, paths, args.ns, args.memory, args.phases)
+        sampler = Sampler(qmp, paths, args.ns, args.memory, args.phases,
+                          args.pressure)
         prev = None
         n = 0
         tty = sys.stdout.isatty() and not args.json and count != 1
