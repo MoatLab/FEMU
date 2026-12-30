@@ -26,7 +26,8 @@ is in [architecture](../concepts/architecture.md).
 | [`nvme-fdp.c`](../../nvme-fdp.c) | FDP placement identifiers, host write accounting, events and reclaim unit management |
 | [`femu-controller.c`](../../femu-controller.c) | Register writes, enable, shutdown, reset and controller timers |
 | [`femu-dataplane.c`](../../femu-dataplane.c) | Poller lifetime, rings and RAM mapping listeners |
-| [`nvme-util.c`](../../nvme-util.c) | Deallocation state per LBA (TRIM, Write Zeroes with deallocate, DULBE), queue head and tail and completion posting helpers, poller pause and resume, the Timestamp feature |
+| [`nvme-util.c`](../../nvme-util.c) | Deallocation state per LBA (TRIM, Write Zeroes with deallocate, DULBE), queue head and tail and completion posting helpers, the Timestamp feature |
+| [`nvme-quiesce.c`](../../nvme-quiesce.c) | Group admission freeze, FTL drain, worker pause and resume for independent controllers, shared namespaces and SR-IOV |
 | [`nvme-pel.c`](../../nvme-pel.c) | Persistent Event log and its `pel_file` |
 | [`femu-stream.c`](../../femu-stream.c), [`femu-stream.h`](../../femu-stream.h) | Unified `FemuStateStream v2` TLV + CRC-32C binary state codec shared by live migration, TP4159, and checkpoints |
 | [`femu-checkpoint.c`](../../femu-checkpoint.c) | Incremental persistence, chunk checksums, generation indexes and recovery |

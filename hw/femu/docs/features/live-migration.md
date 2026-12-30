@@ -26,6 +26,20 @@ in order. All sections are validated before installation. An older snapshot
 that only covered the first of several namespaces cannot restore the full
 device. This path does not transfer user payloads or guest RAM.
 
+### Pausing a controller group
+
+Guest Suspend stops admission for the controller and its storage peers.
+A PF includes its enabled VFs. Shared namespaces include controllers in
+the same namespace management subsystem. The drain uses one deadline for
+the group. A timeout releases admission and restores the previous running
+set. A peer enabled during Suspend starts processing I/O on Resume.
+Resetting the suspending controller releases its peers after discarding
+its own queues. Resetting a peer removes that peer from the resume set.
+
+The guest protocol still tracks writes per controller. Applications must
+coordinate tracking on all writers or quiesce them before copying data.
+These pause rules do not enable QEMU VMState migration of SR-IOV devices.
+
 ### Using dirty ranges
 
 Allocate at least two 24-byte entries. One slot stays empty. Both CDQ

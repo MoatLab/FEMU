@@ -511,10 +511,13 @@ void nvme_start_dataplane(FemuCtrl *n)
     smp_mb();   /* the epoch lands before the flag */
     /* x-fuzz: no poller runs, so the I/O path stays stopped */
     if (!n->test_fuzz) {
-        n->dataplane_started = true;
         if (n->ftl_thread_running) {
             qemu_event_set(&n->ftl_start);
         }
+        if (nvme_defer_start(n)) {
+            return;
+        }
+        n->dataplane_started = true;
         nvme_wake_all_workers(n, true);
     }
 }

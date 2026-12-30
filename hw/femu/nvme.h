@@ -1351,6 +1351,7 @@ void hiops_rammap_build(FemuCtrl *n);
 void hiops_rammap_rescan(FemuCtrl *n);
 void hiops_rammap_teardown(FemuCtrl *n);
 void nvme_wrr_reset(FemuCtrl *n);
+bool nvme_defer_start(FemuCtrl *n);
 bool nvme_pause_pollers(FemuCtrl *n);
 bool nvme_pause_by(FemuCtrl *n, int64_t deadline, bool *resume);
 uint32_t nvme_freeze_begin(FemuCtrl *n);
