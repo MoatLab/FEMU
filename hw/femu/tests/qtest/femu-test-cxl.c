@@ -2146,6 +2146,19 @@ void femu_test_cxl_gc_reserve_stall(void *obj, void *data,
             qtest_writeq(qts, FEMU_CXL_WINDOW + lpn * 4096, lpn | pass << 32);
         }
     }
+    /*
+     * Flush waits for the modeled NAND backlog even during fast load.
+     * Evict the final 16 dirty FIFO entries by reading the first 16 pages
+     * of the permutation. This still programs all three passes and checks
+     * the resulting data without sleeping through the queued programs.
+     */
+    for (i = 0; i < 16; i++) {
+        uint64_t lpn = i * 4099 % pages;
+
+        g_assert_cmphex(qtest_readq(qts, FEMU_CXL_WINDOW + lpn * 4096), ==,
+                        lpn | 2ULL << 32);
+    }
+    g_assert_cmpuint(femu_cxl_stat(qts, "media-writes"), ==, 3 * pages);
     femu_cxl_set(qts, "flush-cache", true);
     g_test_message("gc-stalls %" PRIu64 " gc-stall-max-ns %" PRIu64,
                    femu_cxl_stat(qts, "gc-stalls"),
