@@ -1231,7 +1231,9 @@ an FUA program restores the version from before the first buffered
 write to that page. Physical placement and media accounting remain
 as booked. With `plp=on`, a protected cut writes each dirty page to
 its selected handle. As in ordinary BBSSD, `plp` and `durable_at_done`
-cannot be combined. FDP power loss excludes `events_file`.
+cannot be combined. With `events_file`, scheduled cuts draw from the
+shared buffer in queue order. Each retained page uses its own placement.
+A faulty Flush marks only buffered pages in its target namespace.
 With `sdc=on`, faults apply when the write payload enters
 the store. Flushing a buffered page does not draw another fault.
 A misdirected write at the end of a namespace wraps to its first page.

@@ -296,6 +296,11 @@ void ssd_init_fdp_params(struct ssdparams *spp, FemuCtrl *n);
 bool femu_fdp_ssd_init_reclaim_group(FemuCtrl *n, struct ssd *ssd);
 bool femu_fdp_ssd_init_ru_handles(FemuCtrl *n, struct ssd *ssd);
 void femu_fdp_ssd_publish(FemuCtrl *n, struct ssd *ssd);
+void ssd_buffer_wbf_range(struct ssd *ssd, uint64_t first, uint64_t last);
+void ssd_buffer_wbf_mark(struct ssd *ssd, NvmeRequest *req,
+                         struct buffer_entry *entry);
+void ssd_buffer_wbf_fail(struct ssd *ssd, struct buffer_entry *entry);
+void fdp_buffer_destage_cut(struct ssd *ssd, uint32_t count, uint64_t stime);
 void ssd_buffer_write_data(struct ssd *ssd, NvmeRequest *req, uint64_t lpn,
                            struct buffer_entry *entry);
 uint64_t ssd_write_fdp(struct ssd *ssd, NvmeRequest *req);

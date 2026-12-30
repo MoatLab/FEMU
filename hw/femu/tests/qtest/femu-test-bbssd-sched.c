@@ -779,7 +779,7 @@ void femu_test_fsched_wbf_fua(void *obj, void *data, QGuestAllocator *alloc)
         { "ff", 7, FEMU_LIE_PL, FEMU_WBF_SEL " report=once\n" },
         { "fc", 8, FEMU_LIE_PL, FEMU_WBF_NONE },
     };
-    QOSState *qs = femu_lie_boot(dir, d, ARRAY_SIZE(d));
+    QOSState *qs = femu_lie_boot_mode(dir, d, ARRAY_SIZE(d), data != NULL);
     QTestState *qts = qs->qts;
     uint64_t buf = guest_alloc(&qs->alloc, 4096);
 
@@ -2352,7 +2352,7 @@ void femu_test_fsched_cut_keep(void *obj, void *data, QGuestAllocator *alloc)
         { 0x72, "R 0+8 16+16 56+8|K 8+8 32+24" },
         { 0x4b, "R 16+8 32+16 56+8|K 0+16 24+8 48+8" },
     };
-    QOSState *qs = femu_lie_boot(dir, d, ARRAY_SIZE(d));
+    QOSState *qs = femu_lie_boot_mode(dir, d, ARRAY_SIZE(d), data != NULL);
     QTestState *qts = qs->qts;
     uint64_t buf = guest_alloc(&qs->alloc, 4096);
 
@@ -2468,7 +2468,7 @@ void femu_test_fsched_cut_grain(void *obj, void *data, QGuestAllocator *alloc)
     static const char *const ev[] = {
         "R 0+1 2+2 7+1|K 1+1 4+3", "R 0+8",
     };
-    QOSState *qs = femu_lie_boot(dir, d, ARRAY_SIZE(d));
+    QOSState *qs = femu_lie_boot_mode(dir, d, ARRAY_SIZE(d), data != NULL);
     QTestState *qts = qs->qts;
     uint64_t buf = guest_alloc(&qs->alloc, 4096);
 
@@ -2703,7 +2703,7 @@ void femu_test_fsched_cut_lie(void *obj, void *data, QGuestAllocator *alloc)
         { "lk", 6, FEMU_LIE_PL, FEMU_WBF_SEL " mode=old\n@flush#2 flush-lie\n"
                                 FEMU_CUT_LINE " keep=0\n" },
     };
-    QOSState *qs = femu_lie_boot(dir, d, ARRAY_SIZE(d));
+    QOSState *qs = femu_lie_boot_mode(dir, d, ARRAY_SIZE(d), data != NULL);
     QTestState *qts = qs->qts;
     uint64_t buf = guest_alloc(&qs->alloc, 4096);
 
@@ -3332,13 +3332,123 @@ void femu_test_fsched_cut_media(void *obj, void *data, QGuestAllocator *alloc)
                         "pgs_per_blk=16,blks_per_pl=80,pls_per_lun=1," \
                         "luns_per_ch=4,nchs=4"
 
+/*
+ * Seed 3 selects the first two pages and rejects the third. Group 0 has
+ * no space for the first. Counting successful programs instead of pages
+ * examined would incorrectly commit the third page through group 1.
+ */
+void femu_test_fsched_fdp_full(void *obj, void *data, QGuestAllocator *alloc)
+{
+    g_autofree char *dir = g_dir_make_tmp("femu-fdp-XXXXXX", NULL);
+    FemuLieDev d = {
+        "fg", 5, FEMU_LIE_PL ",secsz=512,secs_per_pg=8,pgs_per_blk=64,"
+        "blks_per_pl=40,pls_per_lun=1,luns_per_ch=2,nchs=2,lba_index=3,"
+        "gc_thres_pcent=100,gc_thres_pcent_high=100",
+        "@flush#1 power-loss keep=500000 seed=3\n"
+    };
+    QOSState *qs = femu_lie_boot_mode(dir, &d, 1, 2);
+    QTestState *qts = qs->qts;
+    FemuCtrlState *c = &d.c;
+    uint64_t buf = guest_alloc(&qs->alloc, 4096);
+    uint64_t list = guest_alloc(&qs->alloc, 4096);
+    FemuCutSum sum;
+    uint16_t sc = NVME_SUCCESS;
+
+    c->lba_size = 4096;
+    qtest_memset(qts, buf, 0x75, 4096);
+    /* Retire nonempty units until the last active unit cannot rotate. */
+    for (int i = 0; i < 64 && sc == NVME_SUCCESS; i++) {
+        g_assert_cmphex(femu_fdp_wb_write(c, i, 1, buf, list, 0, true), ==,
+                        NVME_SUCCESS);
+        qtest_writew(qts, list, 0);
+        sc = femu_ruh_update(c, list, 1);
+    }
+    g_assert_cmphex(sc, ==, NVME_CAP_EXCEEDED);
+    /* Fill the remaining pages without leaving any buffered writes. */
+    for (int i = 0; i < 512; i++) {
+        sc = femu_fdp_wb_write(c, 64 + i, 1, buf, list, 0, true);
+        if (sc == NVME_CAP_EXCEEDED) {
+            break;
+        }
+        g_assert_cmphex(sc, ==, NVME_SUCCESS);
+    }
+    g_assert_cmphex(sc, ==, NVME_CAP_EXCEEDED);
+    for (int i = 0; i < 3; i++) {
+        uint16_t pid = i ? 1 << 15 : 0;
+
+        g_assert_cmphex(femu_fdp_wb_write(c, 600 + i, 1, buf, list, pid,
+                                         false), ==, NVME_SUCCESS);
+    }
+    femu_hang_submit(c, &c->io, NVME_CMD_FLUSH, 0, buf);
+    femu_cut_back(&d);
+    for (int i = 0; i < 3; i++) {
+        uint8_t bytes[4096];
+
+        g_assert_cmphex(femu_wbf_ns_io(c, NVME_CMD_READ, 1, 600 + i, buf),
+                        ==, 0);
+        qtest_memread(qts, buf, bytes, sizeof(bytes));
+        for (int b = 0; b < sizeof(bytes); b++) {
+            g_assert_cmphex(bytes[b], ==, i == 1 ? 0x75 : 0);
+        }
+    }
+    femu_cut_sum(qts, d.id, &sum);
+    g_assert_cmpint(sum.kept, ==, 1);
+    g_assert_cmpint(sum.rolled, ==, 2);
+    g_assert_cmpstr(sum.ev, ==, "R 600+1 602+1|K 601+1");
+    g_free(sum.ev);
+    femu_lie_end(qs, dir, &d, 1);
+}
+
+/* The buffer is shared, but the lies and pending reports belong to an NS. */
+void femu_test_fsched_fdp_ns(void *obj, void *data, QGuestAllocator *alloc)
+{
+    g_autofree char *dir = g_dir_make_tmp("femu-fdp-XXXXXX", NULL);
+    FemuLieDev d = {
+        "fn", 5, FEMU_CUT_NS,
+        "@flush,ns=2#1 flush-lie\n"
+        "@fua,ns=1#1 fua-lie\n"
+        "@write,ns=2,lba=16-23#1 wb-fail mode=old report=once\n"
+    };
+    QOSState *qs = femu_lie_boot_mode(dir, &d, 1, 1);
+    QTestState *qts = qs->qts;
+    uint64_t buf = guest_alloc(&qs->alloc, 4096);
+    FemuCtrlState *c = &d.c;
+
+    femu_power_write(c, buf, 1, 0, 8, 0x11, false);
+    femu_power_write(c, buf, 2, 0, 8, 0x22, false);
+    femu_power_flush(c, 2);
+    femu_lie_cut(&d);
+    femu_power_read(c, buf, 1, 0, 0);
+    femu_power_read(c, buf, 2, 0, 0);
+    g_assert_cmpint(femu_hang_prop(qts, d.id, "x-fault-lie-lost"), ==, 1);
+
+    femu_power_write(c, buf, 1, 8, 8, 0x33, true);
+    femu_power_write(c, buf, 2, 8, 8, 0x44, true);
+    femu_lie_cut(&d);
+    femu_power_read(c, buf, 1, 8, 0);
+    femu_power_read(c, buf, 2, 8, 0x44);
+    g_assert_cmpint(femu_hang_prop(qts, d.id, "x-fault-lie-lost"), ==, 2);
+
+    femu_power_write(c, buf, 2, 16, 8, 0x55, false);
+    femu_power_write(c, buf, 1, 16, 8, 0x66, false);
+    femu_power_flush(c, 1);
+    femu_power_read(c, buf, 2, 16, 0x55);
+    g_assert_cmphex(femu_wbf_ns_io(c, NVME_CMD_FLUSH, 2, 0, buf), ==,
+                    FEMU_WBF_WF);
+    femu_power_flush(c, 2);
+    femu_lie_cut(&d);
+    femu_power_read(c, buf, 1, 16, 0x66);
+    femu_power_read(c, buf, 2, 16, 0);
+    femu_lie_end(qs, dir, &d, 1);
+}
+
 void femu_test_fsched_cut_ns(void *obj, void *data, QGuestAllocator *alloc)
 {
     g_autofree char *dir = g_dir_make_tmp("femu-cut-XXXXXX", NULL);
     FemuLieDev d[] = {
         { "n2", 5, FEMU_CUT_NS, FEMU_CUT_LINE "\n" },
     };
-    QOSState *qs = femu_lie_boot(dir, d, ARRAY_SIZE(d));
+    QOSState *qs = femu_lie_boot_mode(dir, d, ARRAY_SIZE(d), data != NULL);
     QTestState *qts = qs->qts;
     uint64_t buf = guest_alloc(&qs->alloc, 4096);
     FemuCtrlState *c = &d[0].c;
@@ -3969,7 +4079,7 @@ void femu_test_fsched_sdc(void *obj, void *data, QGuestAllocator *alloc)
         { "sq", 7, FEMU_CMD_SDC ",sdc_ppm=200000,sdc_kind=flip,sdc_seed=7",
           NULL },
     };
-    QOSState *qs = femu_lie_boot(dir, d, ARRAY_SIZE(d));
+    QOSState *qs = femu_lie_boot_mode(dir, d, ARRAY_SIZE(d), data != NULL);
     QTestState *qts = qs->qts;
     uint64_t buf = guest_alloc(&qs->alloc, 4096);
     FemuCtrlState *c = &d[0].c;
@@ -4096,7 +4206,7 @@ void femu_test_fsched_sdc_span(void *obj, void *data, QGuestAllocator *alloc)
           "@write#1 sdc kind=flip lba=27\n"
           "@write,ns=2#1 sdc kind=flip lba=13\n" },
     };
-    QOSState *qs = femu_lie_boot(dir, d, ARRAY_SIZE(d));
+    QOSState *qs = femu_lie_boot_mode(dir, d, ARRAY_SIZE(d), data != NULL);
     QTestState *qts = qs->qts;
     uint64_t buf = guest_alloc(&qs->alloc, 8192);
 

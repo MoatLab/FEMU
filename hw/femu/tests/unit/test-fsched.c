@@ -285,12 +285,13 @@ static void test_device(void)
     x.buffer_low = true;
     refused(&x, "@write#1 wb-fail", "not supported with buffer_low_pcent");
     x = d;
+    x.subsys = true;
     x.fdp = true;
-    refused(&x, "@write#1 wb-fail", "not supported with FDP");
-    /* the FDP destage could program a page the draw rolled back */
-    refused(&x, "@any#1 power-loss keep=1", "keep= is not supported with FDP");
+    accepted(&x, "@write#1 wb-fail");
+    accepted(&x, "@any#1 power-loss keep=1");
     accepted(&x, "@any#1 power-loss keep=0 seed=3");
     accepted(&x, "@any#1 power-loss");
+    x.subsys = false;
     x.fdp = false;
     accepted(&x, "@any#1 power-loss keep=1");
 
@@ -1944,7 +1945,7 @@ static void test_fail_json(void)
                   "\"cmd-failed\"}\n"));
 }
 
-/* sdc needs sdc=on, and FDP power loss excludes the scheduler */
+/* sdc needs sdc=on, including on FDP */
 static void test_sdc_device(void)
 {
     FemuFsDev d = dev_full();
@@ -1955,7 +1956,7 @@ static void test_sdc_device(void)
     refused(&d, "@write,ns=2#1 sdc kind=lost lba=512", "lba= of sdc");
     refused(&d, "@write#1 sdc", "action sdc needs kind=");
     d.fdp = true;
-    refused(&d, "@write#1 sdc kind=flip", "sdc is not supported with FDP");
+    accepted(&d, "@write#1 sdc kind=flip");
     d.fdp = false;
     d.durable_at_done = true;
     accepted(&d, "@write#1 sdc kind=flip");

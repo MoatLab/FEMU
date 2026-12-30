@@ -215,10 +215,6 @@ bool nvme_check_constraints(FemuCtrl *n, Error **errp)
                    "no namespace management and no non-FDP subsystem");
         return false;
     }
-    if (n->power_loss && n->subsys && n->events_file) {
-        error_setg(errp, "power_loss with FDP excludes events_file");
-        return false;
-    }
     /*
      * Each namespace has its own FTL and dies, and "<ch>:<lun>" names no
      * namespace, so the table serves one namespace only.

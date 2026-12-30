@@ -10,6 +10,7 @@
 #include "ftl-internal.h"
 #include "ftl-geometry.h"
 #include "ftl-qemu.h"
+#include "../femu-fsched.h"
 
 /* internal FDP forward declarations (the exported ones live in ftl-internal.h) */
 static void mark_page_valid_fdp(struct ssd *ssd, struct ppa *ppa,
@@ -2411,6 +2412,10 @@ static uint64_t ssd_stream_write_lpns(struct ssd *ssd, NvmeRequest *req,
     /* refresh at most one read-stressed or aged unit per write */
     fdp_do_read_reclaim(ssd);
 
+    /* A direct program must resolve any pending write-back failure first. */
+    if (unlikely(ssd->wbf_marks)) {
+        ssd_buffer_wbf_range(ssd, start_lpn, end_lpn);
+    }
     /* a disabled write cache may not keep pages back: write them out first */
     if (ssd->write_buffer_cnt && !ssd_buffer_enabled(ssd)) {
         curlat = fdp_buffer_destage(ssd, 0, req->stime);
@@ -2523,7 +2528,7 @@ typedef struct FdpFlushRange {
  */
 static uint64_t fdp_buffer_destage_some(struct ssd *ssd, int budget,
                                         uint64_t stime, const bool *want,
-                                        FdpFlushRange *range)
+                                        FdpFlushRange *range, uint32_t scan)
 {
     struct ssdparams *spp = &ssd->sp;
     uint64_t pg = (uint64_t)spp->secsz * spp->secs_per_pg;
@@ -2532,14 +2537,23 @@ static uint64_t fdp_buffer_destage_some(struct ssd *ssd, int budget,
     struct buffer_entry *e, *next;
     int done = 0;
 
+    if (unlikely(ssd_ctrl(ssd)->wbf)) {
+        ssd_ctrl(ssd)->wbf_drained = true;
+    }
     for (e = QTAILQ_FIRST(&ssd->write_buffer);
-         e && (budget <= 0 || done < budget); e = next) {
+         e && scan && (budget <= 0 || done < budget); e = next, scan--) {
         FemuRuHandle *ruh;
 
         if (!fdp_buffer_wanted(ssd, want, e) ||
             (range && (e->lpn < range->first || e->lpn >= range->past)) ||
             blocked[e->rgid]) {
             next = QTAILQ_NEXT(e, b_entry);
+            continue;
+        }
+        if (unlikely(e->wbf)) {
+            next = QTAILQ_NEXT(e, b_entry);
+            ssd_buffer_wbf_fail(ssd, e);
+            done++;
             continue;
         }
         ruh = &ssd->ruhs[e->ruhid];
@@ -2587,7 +2601,16 @@ static uint64_t fdp_buffer_destage_some(struct ssd *ssd, int budget,
 
 uint64_t fdp_buffer_destage(struct ssd *ssd, int budget, uint64_t stime)
 {
-    return fdp_buffer_destage_some(ssd, budget, stime, NULL, NULL);
+    return fdp_buffer_destage_some(ssd, budget, stime, NULL, NULL, UINT32_MAX);
+}
+
+/*
+ * Only the first @count pages were selected to survive this cut. A blocked
+ * group must not let the scan continue into pages selected for rollback.
+ */
+void fdp_buffer_destage_cut(struct ssd *ssd, uint32_t count, uint64_t stime)
+{
+    fdp_buffer_destage_some(ssd, 0, stime, NULL, NULL, count);
 }
 
 /* A peer's dirty pages neither participate in nor fail a namespace Flush. */
@@ -2604,7 +2627,7 @@ uint64_t ssd_buffer_flush_ns(struct ssd *ssd, NvmeNamespace *ns,
     }
     range.first = ssd->ns_slice_lo[ns->id - 1];
     range.past = range.first + ns->size / ssd_page_size(ssd);
-    lat = fdp_buffer_destage_some(ssd, 0, stime, NULL, &range);
+    lat = fdp_buffer_destage_some(ssd, 0, stime, NULL, &range, UINT32_MAX);
     *held = range.held;
     return lat;
 }
@@ -2632,7 +2655,7 @@ uint64_t fdp_buffer_destage_update(struct ssd *ssd, NvmeRequest *req,
             want[ns->fdp.phs[ph] * ssd->nrg + rg] = true;
         }
     }
-    lat = fdp_buffer_destage_some(ssd, 0, req->stime, want, NULL);
+    lat = fdp_buffer_destage_some(ssd, 0, req->stime, want, NULL, UINT32_MAX);
     *held = false;
     QTAILQ_FOREACH(e, &ssd->write_buffer, b_entry) {
         *held |= fdp_buffer_wanted(ssd, want, e);
@@ -2720,6 +2743,9 @@ static uint64_t fdp_buffered_write(struct ssd *ssd, NvmeRequest *req,
         rcache_invalidate(ssd, lpn);
         if (req->write_data) {
             ssd_buffer_write_data(ssd, req, lpn, e);
+        }
+        if (unlikely(ssd->wbf_marks || req->fs_wbf)) {
+            ssd_buffer_wbf_mark(ssd, req, e);
         }
         e->ruhid = ruhid;
         e->rgid = rgid;
@@ -2868,7 +2894,7 @@ uint64_t ssd_write_fdp(struct ssd *ssd, NvmeRequest *req)
     txn = ssd_write_txn(ssd, req, req->nlb, start_lpn, end_lpn);
     if (!txn && ssd_buffer_enabled(ssd) &&
         (!(le16_to_cpu(rw->control) & NVME_RW_FUA) ||
-         femu_plp_ok(ssd_ctrl(ssd))) &&
+         req->fs_lie == FEMU_FS_ACT_FUA_LIE || femu_plp_ok(ssd_ctrl(ssd))) &&
         (!ssd_ctrl(ssd)->power_loss || req->write_data)) {
         return fdp_buffered_write(ssd, req, start_lpn, end_lpn);
     }

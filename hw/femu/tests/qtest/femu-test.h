@@ -1257,6 +1257,8 @@ void femu_test_fsched_cut_paths(void *obj, void *data,
                                 QGuestAllocator *alloc);
 void femu_test_fsched_cut_miss(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_fsched_cut_media(void *obj, void *data, QGuestAllocator *alloc);
+void femu_test_fsched_fdp_full(void *obj, void *data, QGuestAllocator *alloc);
+void femu_test_fsched_fdp_ns(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_fsched_cut_ns(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_fsched_cut_again(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_fsched_cut_origin(void *obj, void *data,

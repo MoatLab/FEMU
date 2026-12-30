@@ -417,11 +417,11 @@ can mix time lines and command lines. Command lines work on bbssd only.
 
 | Action | Options | Op | Group | Needs |
 | --- | --- | --- | --- | --- |
-| `power-loss` | `at=pre`, `keep=PPM`, `grain=page\|lba`, `seed=S` | any | terminal | `power_loss=on`; no `durable_at_done`; `grain=lba` needs `awupf_lbas` 0 or 1; `keep=` above 0 not with FDP |
+| `power-loss` | `at=pre`, `keep=PPM`, `grain=page\|lba`, `seed=S` | any | terminal | `power_loss=on`; no `durable_at_done`; `grain=lba` needs `awupf_lbas` 0 or 1 |
 | `cfs` | `at=pre` | any | terminal | `power_loss=on` |
 | `hang` | none | any | terminal | |
 | `write-fail` | none | `write`, `fua`, `wzero` | data | |
-| `wb-fail` | `mode=unc\|old`, `report=sticky\|once`, `aer=off\|on` | `write` | data | `power_loss=on`, `vwc=1`; no `durable_at_done`, `buffer_low_pcent` or FDP |
+| `wb-fail` | `mode=unc\|old`, `report=sticky\|once`, `aer=off\|on` | `write` | data | `power_loss=on`, `vwc=1`; no `durable_at_done` or `buffer_low_pcent` |
 | `fua-lie` | none | `fua` | data | `power_loss=on`; no `durable_at_done` |
 | `read-unc` | none | `read` | data | |
 | `flush-lie` | none | `flush` | data | `power_loss=on`, `vwc=1`; no `durable_at_done` |
@@ -437,7 +437,7 @@ can mix time lines and command lines. Command lines work on bbssd only.
   use the command as the host sent it, never as another action changes
   it.
 - Realize refuses command lines with `ns_mgmt`, `namespace_modes`, a
-  `femu-subsys`, `shared_ftl`, `cxl_ssd` and modes other than bbssd. An
+  non-FDP subsystem, `shared_ftl`, `cxl_ssd` and modes other than bbssd. An
   unknown, repeated or out-of-range op, key or option fails realize, and
   the error names the line. A time line keeps its grammar: one action of
   `ana=`, `power-loss` or `slow=`, with no option.
@@ -492,9 +492,10 @@ saw acknowledged.
 ```
 
 - `flush-lie`: the Flush skips the write-back of the buffer and the
-  waits after it, and completes with success. Each buffered page gets
-  the lie mark; `buffered_at_flush_lie` counts the buffered pages. With
-  an empty buffer the Flush runs as usual, and the lie has no effect.
+  waits after it, and completes with success. The controller marks and
+  counts only the target namespace's pages in `buffered_at_flush_lie`,
+  even in a shared FDP buffer. If that namespace has no buffered pages,
+  the Flush runs as usual and the lie has no effect.
 - `fua-lie`: the FUA Write takes the buffered path, as a Write without
   FUA does. Each buffered page of the write gets the lie mark when the
   write completes; `lie_pages` counts these buffered pages.
@@ -680,10 +681,10 @@ main loop cuts the power as `simulate-power-loss` does.
 - `keep=PPM` (0 to 1000000, default 0) writes back each buffered page
   with odds PPM before the rollback. `grain=page` (the default) draws
   once a page, `grain=lba` once a block, so a page can tear; realize
-  refuses `grain=lba` when `awupf_lbas` is over 1. Realize refuses a
-  `keep=` above 0 with FDP: its write-back skips a blocked page and
-  programs later ones, so a page the draw rolled back could stay. The
-  draws run in buffer order, from a splitmix64 state of the line that
+  refuses `grain=lba` when `awupf_lbas` is over 1. With FDP the controller
+  attempts only the selected pages. If a reclaim group has no space,
+  a page in another group can survive only if the draw selected it.
+  The draws run in buffer order, from a splitmix64 state of the line that
   starts at `seed=S` (default 0) and goes on from cut to cut. The same
   file and the same buffer give the same pages.
 - A kept page with a `wb-fail` mark fails its write-back, as at a PLP
@@ -803,9 +804,9 @@ These actions change one command and nothing after it. Each writes an
   `outside`, at the selection. An `sdc` whose Write fails before it
   installs the block has no effect, reason `cmd-failed`. One that
   installed the block is `done`, even if the Write fails later: the
-  stored bytes are wrong. FDP supports `sdc=on` with fault draws and
-  `x-sdc`. Scheduled `sdc` actions require `events_file`, which FDP
-  power loss excludes.
+  stored bytes are wrong. FDP supports scheduled `sdc` actions as well as
+  fault draws and `x-sdc`. With `durable_at_done`, use `flip` or `lost`.
+  The journal cannot restore the destination of a misdirected write.
 
 | Action | `apply` outcome | Fields |
 | --- | --- | --- |

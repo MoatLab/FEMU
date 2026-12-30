@@ -399,16 +399,9 @@ static bool fs_needs(const FemuFsDev *dev, const FsAction *a,
         return fs_fail(err, errlen, "action %s is not supported with "
                        "durable_at_done", a->name);
     }
-    if (a->act == FEMU_FS_ACT_WB_FAIL && (dev->buffer_low || dev->fdp)) {
-        return fs_fail(err, errlen, "action wb-fail is not supported with %s",
-                       dev->buffer_low ? "buffer_low_pcent" : "FDP");
-    }
-    /*
-     * The FDP destage skips a blocked page and programs later ones, so
-     * a page the draw rolled back could still become durable.
-     */
-    if (l->keep && dev->fdp) {
-        return fs_fail(err, errlen, "keep= is not supported with FDP");
+    if (a->act == FEMU_FS_ACT_WB_FAIL && dev->buffer_low) {
+        return fs_fail(err, errlen, "action wb-fail is not supported with "
+                       "buffer_low_pcent");
     }
     /* a short atomic write in one page buffers, so a block tear breaks it */
     if (l->grain == FEMU_FS_GRAIN_LBA && dev->awupf_lbas > 1) {
@@ -421,10 +414,6 @@ static bool fs_needs(const FemuFsDev *dev, const FsAction *a,
         l->sdc_kind == FEMU_FS_SDC_MISDIRECT) {
         return fs_fail(err, errlen, "sdc misdirect cannot use durable_at_done");
     }
-    /* FDP power loss excludes the event scheduler */
-    if (a->act == FEMU_FS_ACT_SDC && dev->fdp) {
-        return fs_fail(err, errlen, "action sdc is not supported with FDP");
-    }
     return true;
 }
 
@@ -434,7 +423,7 @@ static bool fs_device(const FemuFsDev *dev, char *err, size_t errlen)
     const char *why = !dev->bbssd ? "a mode other than bbssd" :
                       dev->ns_mgmt ? "ns_mgmt" :
                       dev->namespace_modes ? "namespace_modes" :
-                      dev->subsys ? "subsys" :
+                      dev->subsys && !dev->fdp ? "subsys" :
                       dev->shared_ftl ? "shared_ftl" :
                       dev->cxl_ssd ? "cxl_ssd" : NULL;
 

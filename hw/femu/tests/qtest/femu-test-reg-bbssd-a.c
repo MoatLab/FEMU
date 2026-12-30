@@ -611,6 +611,29 @@ void femu_register_tests_bbssd_a(void)
     qos_add_test("fsched-start", "femu", femu_test_fsched_start, NULL);
     qos_add_test("fsched-start-early", "femu", femu_test_fsched_start_early,
                  NULL);
+    qos_add_test("fsched-fdp-full", "femu", femu_test_fsched_fdp_full, NULL);
+    qos_add_test("fsched-fdp-ns", "femu", femu_test_fsched_fdp_ns, NULL);
+    qos_add_test("fsched-fdp-wbf-fua", "femu",
+                 femu_test_fsched_wbf_fua,
+                 &(QOSGraphTestOptions) { .arg = GINT_TO_POINTER(1) });
+    qos_add_test("fsched-fdp-sdc-span", "femu",
+                 femu_test_fsched_sdc_span,
+                 &(QOSGraphTestOptions) { .arg = GINT_TO_POINTER(1) });
+    qos_add_test("fsched-fdp-sdc", "femu",
+                 femu_test_fsched_sdc,
+                 &(QOSGraphTestOptions) { .arg = GINT_TO_POINTER(1) });
+    qos_add_test("fsched-fdp-cut-lie", "femu",
+                 femu_test_fsched_cut_lie,
+                 &(QOSGraphTestOptions) { .arg = GINT_TO_POINTER(1) });
+    qos_add_test("fsched-fdp-cut-keep", "femu",
+                 femu_test_fsched_cut_keep,
+                 &(QOSGraphTestOptions) { .arg = GINT_TO_POINTER(1) });
+    qos_add_test("fsched-fdp-cut-grain", "femu",
+                 femu_test_fsched_cut_grain,
+                 &(QOSGraphTestOptions) { .arg = GINT_TO_POINTER(1) });
+    qos_add_test("fsched-fdp-cut-ns", "femu",
+                 femu_test_fsched_cut_ns,
+                 &(QOSGraphTestOptions) { .arg = GINT_TO_POINTER(1) });
     qos_add_test("fsched-cut-keep", "femu", femu_test_fsched_cut_keep, NULL);
     qos_add_test("fsched-cut-grain", "femu", femu_test_fsched_cut_grain, NULL);
     qos_add_test("fsched-cut-truncate", "femu", femu_test_fsched_cut_truncate,

@@ -1265,7 +1265,7 @@ int64_t femu_g1_qom_get(QTestState *qts, const char *id,
  * Boot one QEMU with the devices of @d, each enabled with an I/O queue.
  * A device with no lines has no events_file.
  */
-QOSState *femu_lie_boot(const char *dir, FemuLieDev *d, int nr)
+QOSState *femu_lie_boot_mode(const char *dir, FemuLieDev *d, int nr, int nrg)
 {
     GString *cmd = g_string_new("-machine pc -nodefaults");
     QOSState *qs;
@@ -1274,9 +1274,17 @@ QOSState *femu_lie_boot(const char *dir, FemuLieDev *d, int nr)
         g_autofree char *name = g_strdup_printf("%s.txt", d[i].id);
         g_autofree char *path = g_build_filename(dir, name, NULL);
 
+        if (nrg) {
+            g_string_append_printf(cmd, " -device femu-subsys,id=sub%d,"
+                                   "nqn=fdp%d,fdp=on,fdp.nruh=4,fdp.nrg=%d",
+                                   i, i, nrg);
+        }
         g_string_append_printf(cmd, " -device femu,id=%s,addr=0x%x,"
                                "devsz_mb=16,%s", d[i].id, d[i].addr,
                                d[i].props);
+        if (nrg) {
+            g_string_append_printf(cmd, ",subsys=sub%d", i);
+        }
         if (d[i].lines) {
             g_assert_true(g_file_set_contents(path, d[i].lines, -1, NULL));
             g_string_append_printf(cmd, ",events_file=%s", path);
@@ -1292,6 +1300,11 @@ QOSState *femu_lie_boot(const char *dir, FemuLieDev *d, int nr)
         femu_create_io_queues(&d[i].c);
     }
     return qs;
+}
+
+QOSState *femu_lie_boot(const char *dir, FemuLieDev *d, int nr)
+{
+    return femu_lie_boot_mode(dir, d, nr, 0);
 }
 
 void femu_lie_end(QOSState *qs, const char *dir, FemuLieDev *d,

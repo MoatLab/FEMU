@@ -594,7 +594,7 @@ void ssd_buffer_write_data(struct ssd *ssd, NvmeRequest *req, uint64_t lpn,
  * mode=unc makes it read as an error, mode=old leaves the old data. A
  * block no buffered write changed keeps its data.
  */
-static void buffer_wbf_fail(struct ssd *ssd, struct buffer_entry *entry)
+void ssd_buffer_wbf_fail(struct ssd *ssd, struct buffer_entry *entry)
 {
     NvmeNamespace *ns = ssd_lpn_ns(ssd, entry->lpn);
     uint8_t shift = ns->lbaf.lbads;
@@ -645,6 +645,18 @@ static void buffer_wbf_fail(struct ssd *ssd, struct buffer_entry *entry)
     ssd_buffer_remove(ssd, entry);
 }
 
+/* Resolve pending write-back failures before a direct program. */
+void ssd_buffer_wbf_range(struct ssd *ssd, uint64_t first, uint64_t last)
+{
+    for (uint64_t lpn = first; lpn <= last; lpn++) {
+        struct buffer_entry *e = ssd_buffer_lookup(ssd, lpn);
+
+        if (e && e->wbf) {
+            ssd_buffer_wbf_fail(ssd, e);
+        }
+    }
+}
+
 /*
  * events_file wb-fail, as a Write puts page @entry in the buffer. A write
  * of the whole page replaces a marked version, which then never fails;
@@ -652,8 +664,8 @@ static void buffer_wbf_fail(struct ssd *ssd, struct buffer_entry *entry)
  * mark. A Write that a wb-fail line selected marks each page it buffers,
  * so a write-back in this same command meets the mark too.
  */
-static void buffer_wbf_mark(struct ssd *ssd, NvmeRequest *req,
-                            struct buffer_entry *entry)
+void ssd_buffer_wbf_mark(struct ssd *ssd, NvmeRequest *req,
+                         struct buffer_entry *entry)
 {
     NvmeNamespace *ns = req->ns;
     uint8_t shift = ns->lbaf.lbads;
@@ -812,6 +824,15 @@ static bool bbssd_cut_keep(struct ssd *ssd, struct FemuFsCut *cut)
             continue;
         }
         if (p->kept < lbas) {
+            if (ssd->fdp_written) {
+                uint32_t per = 1u << (p->ns->lbaf.lbads - BDRV_SECTOR_BITS);
+
+                for (uint32_t i = 0; i < lbas; i++) {
+                    if (!p->keep[i]) {
+                        bitmap_clear(entry->written, i * per, per);
+                    }
+                }
+            }
             ssd_page_restore(ssd, p->ns, entry->lpn, entry->undo,
                              entry->lba_state, p->keep);
         }
@@ -822,7 +843,13 @@ static bool bbssd_cut_keep(struct ssd *ssd, struct FemuFsCut *cut)
         QTAILQ_INSERT_HEAD(&ssd->write_buffer, kept[i], b_entry);
     }
     if (nk) {
-        buffer_destage(ssd, nk, femu_dev_now(ssd_ctrl(ssd)), false, false);
+        uint64_t now = femu_dev_now(ssd_ctrl(ssd));
+
+        if (ssd->fdp_enabled) {
+            fdp_buffer_destage_cut(ssd, nk, now);
+        } else {
+            buffer_destage(ssd, nk, now, false, false);
+        }
     }
     /* a kept page has left the buffer, unless its write-back failed */
     for (uint32_t i = 0; i < nr; i++) {
@@ -923,7 +950,17 @@ static void ssd_lie_facts(NvmeNamespace *ns, uint8_t act, bool failed,
     };
     /* a Flush exposes what the buffer holds; empty, it claims nothing */
     if (act == FEMU_FS_ACT_FLUSH_LIE) {
-        s->pages = ns->ssd->write_buffer_cnt;
+        struct ssd *ssd = ns->ssd;
+
+        if (ssd->nr_ns_slices) {
+            struct buffer_entry *e;
+
+            QTAILQ_FOREACH(e, &ssd->write_buffer, b_entry) {
+                s->pages += ssd_lpn_ns(ssd, e->lpn) == ns;
+            }
+        } else {
+            s->pages = ssd->write_buffer_cnt;
+        }
     }
 }
 
@@ -951,8 +988,8 @@ bool bbssd_flush_lie(NvmeNamespace *ns)
  * @nlb: its blocks
  * @pages: the buffered pages that took the lie mark
  *
- * A lying Flush skipped its destage, so every page in the buffer is one
- * the host now counts as durable. A lying FUA Write took the buffered
+ * A lying Flush skipped its destage, so the host counts each buffered
+ * page of this namespace as durable. A lying FUA Write took the buffered
  * path, so each of its pages still in the buffer is such a page. A page
  * that a write-back in the command programmed is durable and stays
  * unmarked. With no such page the lie has no effect, reason durable.
@@ -992,7 +1029,9 @@ uint8_t bbssd_lie_apply(NvmeNamespace *ns, NvmeRequest *req, uint8_t act,
     }
     if (act == FEMU_FS_ACT_FLUSH_LIE) {
         QTAILQ_FOREACH(entry, &ssd->write_buffer, b_entry) {
-            entry->lie = true;
+            if (ssd_lpn_ns(ssd, entry->lpn) == ns) {
+                entry->lie = true;
+            }
         }
     }
     *pages = s.pages;
@@ -1685,7 +1724,7 @@ static uint64_t buffer_destage(struct ssd *ssd, int budget, uint64_t stime,
         }
         /* events_file wb-fail: the program of a marked page fails */
         if (unlikely(victim->wbf)) {
-            buffer_wbf_fail(ssd, victim);
+            ssd_buffer_wbf_fail(ssd, victim);
             done++;
             continue;
         }
@@ -2352,7 +2391,7 @@ uint64_t ssd_write(struct ssd *ssd, NvmeRequest *req)
             entry = ssd_buffer_accept(ssd, lpn, entry, 0, req->stime);
             ssd_buffer_write_data(ssd, req, lpn, entry);
             if (unlikely(ssd->wbf_marks || req->fs_wbf)) {
-                buffer_wbf_mark(ssd, req, entry);
+                ssd_buffer_wbf_mark(ssd, req, entry);
             }
         }
 
@@ -2392,13 +2431,7 @@ uint64_t ssd_write(struct ssd *ssd, NvmeRequest *req)
      * Before the snapshots of a transaction, which must see it failed.
      */
     if (unlikely(ssd->wbf_marks)) {
-        for (lpn = start_lpn; lpn <= end_lpn; lpn++) {
-            struct buffer_entry *entry = ssd_buffer_lookup(ssd, lpn);
-
-            if (entry && entry->wbf) {
-                buffer_wbf_fail(ssd, entry);
-            }
-        }
+        ssd_buffer_wbf_range(ssd, start_lpn, end_lpn);
         drain = ssd->write_buffer_cnt && !ssd_buffer_enabled(ssd);
     }
 

@@ -241,6 +241,7 @@ void femu_eol_wait_held(QTestState *qts, uint64_t want);
 uint64_t femu_tier_check_geo(QTestState *qts,  uint64_t *v,  uint64_t lines,
                              uint64_t line_pgs);
 int64_t femu_g1_qom_get(QTestState *qts, const char *id, const char *prop);
+QOSState *femu_lie_boot_mode(const char *dir, FemuLieDev *d, int nr, int nrg);
 QOSState *femu_lie_boot(const char *dir, FemuLieDev *d, int nr);
 void femu_lie_end(QOSState *qs, const char *dir, FemuLieDev *d, int nr);
 void femu_lie_cut(FemuLieDev *d);
