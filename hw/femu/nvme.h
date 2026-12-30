@@ -1182,6 +1182,8 @@ uint16_t femu_fused_stage(FemuCtrl *n, NvmeRequest *c, NvmeRequest *w);
 int64_t femu_fused_run(FemuCtrl *n, NvmeRequest *c, bool ftl);
 NvmeRequest *femu_fused_drop(FemuCtrl *n, NvmeRequest *c);
 int femu_fused_retire(FemuCtrl *n, NvmeNamespace *ns, uint16_t status);
+void nvme_stages_note(FemuCtrl *n, int index_poller, NvmeRequest *req,
+                      int64_t post);
 void nvme_account_host_io(FemuCtrl *n, int index, const NvmeRequest *req);
 void femu_fused_account(FemuCtrl *n, int index_poller, NvmeRequest *w);
 void femu_fused_log(FemuCtrl *n, NvmeRequest *req);

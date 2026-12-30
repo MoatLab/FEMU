@@ -35,6 +35,12 @@ bool nvme_check_phls(FemuCtrl *n, Error **errp);
 bool nvme_ns_init_fdp(NvmeNamespace *ns, Error **errp);
 int nvme_init_subsys(FemuCtrl *n, Error **errp);
 void nvme_reset_features(FemuCtrl *n);
+extern const MemoryRegionOps femu_mmio_ops;
+bool femu_fabric_join(FemuCtrl *n, Error **errp);
+void femu_fabric_leave(FemuCtrl *n);
+bool femu_bus_init(FemuCtrl *n, const uint8_t *modes, Error **errp);
+void femu_bus_free(FemuCtrl *n);
+
 void nvme_write_bar(FemuCtrl *n, hwaddr offset, uint64_t data, unsigned size);
 void femu_stop_pollers(FemuCtrl *n);
 void nvme_destroy_poller(FemuCtrl *n);
