@@ -138,7 +138,7 @@ class TestMixedBench(unittest.TestCase):
 vf = runpy.run_path(str(SCRIPTS / 'femu-vf-bench.py'))
 
 
-def vf_sample(mixed_reads=91000, workers=3):
+def vf_sample(mixed_reads=91000, workers=3, region=128):
     data = dict(workers=workers)
     labels = ['cpu0', 'cpu1', 'cpu2', 'pf-femu-poller', 'pf-FEMU-FTL-Thread',
               'vf-femu-poller', 'vf-FEMU-FTL-Thread']
@@ -146,8 +146,8 @@ def vf_sample(mixed_reads=91000, workers=3):
     cpu = {str(i): dict(cpu_s=int(i < 5), wait_s=0) for i in range(7)}
     r, w = 0, 384 * 1024**2
     for index, phase in enumerate(bench['PHASES']):
-        reads = [0, 131072, mixed_reads, 0][index]
-        writes = 131072 - reads
+        reads = [0, 131072, mixed_reads, 0][index] * region // 128
+        writes = 1024 * region - reads
         jobs = []
         if index:
             for i in range(workers):
@@ -156,6 +156,8 @@ def vf_sample(mixed_reads=91000, workers=3):
                            write=direction(writes, 20))
                 job['job options'] = dict(
                     randseed='1', iodepth='32', numjobs=str(workers),
+                    size=f'{region}m', offset_increment=f'{region}m',
+                    io_size=f'{region * 4}m',
                     cpus_allowed='0' if workers == 1 else f'0-{workers - 1}',
                     cpus_allowed_policy='split')
                 for key in ('read', 'write'):
@@ -333,6 +335,30 @@ class TestVfBench(unittest.TestCase):
         self.assertEqual(rows['randread']['target_fraction'], 1)
         self.assertNotIn('target_fraction', rows['randrw'])
 
+    def test_fixed_work(self):
+        for workers in (1, 2, 3):
+            region = 384 // workers
+            data = vf_sample(91750, workers, region)
+            data.update(fixed_work=True, mixed_rate=24000 // workers,
+                        mixed_burst=24 // workers, mixed_start_ms=100)
+            fio = data['randrw']['fio']
+            fio['fio version'] = 'fio-3.36'
+            trace = f'/tmp/m{24000 // workers}-b{24 // workers}-s100'
+            traces = ':'.join(f'{trace}-{i}' for i in range(workers))
+            for job in fio['jobs']:
+                job['job options'].update(
+                    read_iolog=traces, replay_redirect='/dev/nvme0n1')
+                job['job_runtime'] = 16384
+            row = vf['summarize'](data, 'pf', 1, 32)['randrw']
+            self.assertEqual(row['iops'], 24000)
+            self.assertEqual(sum(r for r, w in row['counts']), 275250)
+            self.assertEqual(vf['rate_errors'](data)['randrw'], [0] * workers)
+            opts = data['randread']['fio']['jobs'][0]['job options']
+            for key in ('size', 'io_size', 'offset_increment'):
+                with patch.dict(opts, {key: '1m'}), self.assertRaises(
+                        ValueError):
+                    vf['summarize'](data, 'pf', 1, 32)
+
     def test_worker_scaling(self):
         for workers in (1, 2, 3):
             data = vf_sample(91750, workers)
@@ -406,6 +432,22 @@ class TestVfBench(unittest.TestCase):
             self.assertIsNone(next(steps, None))
             bad = cmd[:-1] + ['7', '500']
             self.assertNotEqual(subprocess.run(bad).returncode, 0)
+            for region in (192, 384):
+                workers = 384 // region
+                args = cmd[:3] + [str(workers - 1), str(24000 // workers),
+                                  str(24 // workers), '100', str(region)]
+                lines = subprocess.check_output(args).splitlines()[3:-1]
+                offsets = [int(row.split()[2]) for row in lines
+                           if not row.startswith(b'disk wait')]
+                self.assertEqual(len(lines) - len(offsets), 16384)
+                blocks = region * 256
+                self.assertEqual(len(offsets), 4 * blocks)
+                expected = set(range((384 - region) << 20, 384 << 20, 4096))
+                for index in range(0, len(offsets), blocks):
+                    self.assertEqual(set(offsets[index:index + blocks]),
+                                     expected)
+                args[3] = str(workers)
+                self.assertNotEqual(subprocess.run(args).returncode, 0)
 
     def test_mixed_deadlines(self):
         data = vf_sample(91750)

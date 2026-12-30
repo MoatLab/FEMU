@@ -1296,11 +1296,25 @@ must map their queues to CPUs 0, 1 and 2 in that order. With
 `--kvm-stats`, every assigned queue must interrupt and all unused queues
 must stay idle during each measured phase.
 
-Depth, region size, work and rate limits are per worker. Adding workers
+By default depth, region size, work and rate limits are per worker. Adding workers
 also increases total depth, address coverage and data transferred. For a
 fixed aggregate rate, divide it by the number of workers and choose a
 compatible burst interval. The report checks the worker count and CPU
 binding in the fio records and rejects changes within a comparison.
+
+Add `--fixed-work` to divide the 384 MiB address range and 1,536 MiB
+of I/O per phase evenly among workers. Each replay then reads 275,250
+blocks and writes 117,966 across four shuffled passes. Worker count
+changes the partition and access order. Depth, rate and burst size
+remain per worker. For a fixed aggregate depth of 510 and 24,000 mixed
+IOPS, use the following settings with `--mixed-start-ms 100` and
+`--drain-mixed-bursts`.
+
+| Workers | Depth | Read rate | Mixed rate | Mixed burst | Write rate |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 510 | 150000 | 24000 | 24 | 72000 |
+| 2 | 255 | 75000 | 12000 | 12 | 36000 |
+| 3 | 170 | 50000 | 8000 | 8 | 24000 |
 
 ### Match offered load across PF and VF
 

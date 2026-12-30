@@ -1202,13 +1202,19 @@ static int coalesce_eight(void)
  * Replay a fixed sequence instead, with four shuffled passes per worker.
  */
 static int mixed_trace(unsigned seed, unsigned worker, unsigned rate,
-                       unsigned burst, unsigned start_ms)
+                       unsigned burst, unsigned start_ms, unsigned region_mb)
 {
-    enum { blocks = 32768, requests = 4 * blocks };
-    unsigned order[blocks];
-    unsigned reads = 91750;
+    unsigned blocks = region_mb * 256;
+    unsigned requests = 4 * blocks;
+    unsigned order[384 * 256];
+    unsigned reads = 91750 * region_mb / 128;
 
-    if (worker >= 3 || !rate || !burst || burst > requests) {
+    if ((region_mb != 128 && region_mb != 192 && region_mb != 384) ||
+        worker >= 384 / region_mb) {
+        return 1;
+    }
+
+    if (!rate || !burst || burst > requests) {
         return 1;
     }
     if (start_ms && (start_ms > 60000 || burst * 1000 % rate ||
@@ -1258,9 +1264,10 @@ int main(int argc, char **argv)
     bool kv;
 
     /* Benchmark helper. The guest verifies both queue maps after enable. */
-    if ((argc == 6 || argc == 7) && !strcmp(argv[1], "--mixed-trace")) {
+    if (argc >= 6 && argc <= 8 && !strcmp(argv[1], "--mixed-trace")) {
         return mixed_trace(atoi(argv[2]), atoi(argv[3]), atoi(argv[4]),
-                           atoi(argv[5]), argc == 7 ? atoi(argv[6]) : 0);
+                           atoi(argv[5]), argc >= 7 ? atoi(argv[6]) : 0,
+                           argc == 8 ? atoi(argv[7]) : 128);
     }
     if (argc == 2 && !strcmp(argv[1], "--enable-vf4")) {
         return check_vf(4, 4);

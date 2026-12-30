@@ -35,7 +35,8 @@ wait_device() {
 }
 wait_device 0
 echo READY-pf
-read side seed depth rr mix wr burst start drain stats coal polling workers
+read side seed depth rr mix wr burst start drain stats coal polling \
+    workers region
 case $workers in
     1) allowed=0 ;;
     2|3) allowed=0-$((workers - 1)) ;;
@@ -80,7 +81,7 @@ if [ "$mix" != 0 ]; then
     worker=0
     while [ "$worker" -lt "$workers" ]; do
         /enable --mixed-trace "$seed" "$worker" "$mix" "$burst" \
-            "$start" > $trace-$worker
+            "$start" "$region" > $trace-$worker
         traces=${traces:+$traces:}$trace-$worker
         worker=$((worker + 1))
     done
@@ -100,8 +101,9 @@ for phase in fill randread randrw randwrite; do
                 --thinktime_blocks_type=issue
         fi
     else
-        set -- --filename=$dev --rw=$phase --bs=4k --size=128m \
-            --offset_increment=128m --io_size=512m --numjobs="$workers" \
+        set -- --filename=$dev --rw=$phase --bs=4k --size=${region}m \
+            --offset_increment=${region}m --io_size=$((region * 4))m \
+            --numjobs="$workers" \
             --cpus_allowed="$allowed" --cpus_allowed_policy=split \
             --rwmixread=70 --randseed=$seed --iodepth=$depth
         case $phase in
@@ -230,35 +232,43 @@ RATE_KEYS = {'randread': 'read_rate', 'randrw': 'mixed_rate',
              'randwrite': 'write_rate'}
 
 
-def check_schedule(rate, burst, start):
+def region_mb(workers, fixed):
+    if type(fixed) is not bool:
+        raise ValueError('invalid aggregate work setting')
+    return 384 // workers if fixed else 128
+
+
+def check_schedule(rate, burst, start, requests=WORKER_IOS):
     if (type(start) is not int or not 0 <= start <= 60000 or
-            type(burst) is not int or not 1 <= burst <= WORKER_IOS or
+            type(burst) is not int or not 1 <= burst <= requests or
             (burst != 1 and not rate)):
         raise ValueError('invalid mixed rate, burst or start time')
     if start and (not rate or burst * 1000 % rate or
-                  WORKER_IOS % burst or burst == WORKER_IOS):
+                  requests % burst or burst == requests):
         raise ValueError('deadlines need multiple equal bursts with a '
                          'whole number of milliseconds between them')
 
 
 def trial(proc, log, stream, side, seed, depth, cpus, args):
+    region = region_mb(args.workers, args.fixed_work)
     start_ms = args.mixed_start_ms
     rates = {key: getattr(args, key) for key in RATE_KEYS.values()}
     if any(rates.values()):
         # Keep the usual watchdog allowance in addition to paced I/O.
-        seconds = sum((WORKER_IOS + r - 1) // r for r in rates.values() if r)
+        seconds = sum((region * 1024 + r - 1) // r
+                      for r in rates.values() if r)
         signal.alarm(180 + (start_ms + 999) // 1000 + seconds)
     limits = ' '.join(map(str, rates.values()))
     pf = {(t.tid, t.start) for t in PIN['snapshot'](proc.pid)}
     flags = f'{args.mixed_burst} {start_ms} {int(args.drain_mixed_bursts)}'
     flags += f' {int(args.kvm_stats)} {int(args.coalesce8)}'
-    flags += f' {args.host_halt_poll} {args.workers}'
+    flags += f' {args.host_halt_poll} {args.workers} {region}'
     proc.stdin.write(f'{side} {seed} {depth} {limits} {flags}\n'.encode())
     proc.stdin.flush()
     until, resume = BENCH['until'], BENCH['resume']
     until(proc, log, 'READY-fill')
     result = dict(command=proc.args, gc_pace=args.gc_pace, **rates,
-                  workers=args.workers,
+                  workers=args.workers, fixed_work=args.fixed_work,
                   mixed_burst=args.mixed_burst, mixed_start_ms=start_ms,
                   drain_mixed_bursts=args.drain_mixed_bursts,
                   io_causes=args.io_causes, kvm_stats=args.kvm_stats,
@@ -466,6 +476,9 @@ def summarize(data, side, seed, depth):
     workers = data.get('workers', 3)
     if type(workers) is not int or not 1 <= workers <= 3:
         raise ValueError('expected one to three fio workers')
+    fixed = data.get('fixed_work', False)
+    region = region_mb(workers, fixed)
+    requests = region * 1024
     allowed = '0' if workers == 1 else f'0-{workers - 1}'
     polling = data.get('host_halt_poll', 'default')
     if polling != 'default' and not data.get('kvm_stats'):
@@ -493,7 +506,7 @@ def summarize(data, side, seed, depth):
         if type(drain) is not bool or (drain and not start):
             raise ValueError('burst draining requires absolute deadlines')
         if phase == 'randrw':
-            check_schedule(rate, burst, start)
+            check_schedule(rate, burst, start, requests)
             if start and sample['fio'].get('fio version') != 'fio-3.36':
                 raise ValueError('absolute waits require fio 3.36')
         suffix = f'-s{start}' if start else ''
@@ -511,6 +524,11 @@ def summarize(data, side, seed, depth):
                     opts.get('cpus_allowed') != allowed or
                     opts.get('cpus_allowed_policy') != 'split'):
                 raise ValueError(f'{phase}: wrong worker count or CPU binding')
+            if fixed and not replay and (
+                    opts.get('size') != f'{region}m' or
+                    opts.get('offset_increment') != f'{region}m' or
+                    opts.get('io_size') != f'{region * 4}m'):
+                raise ValueError(f'{phase}: wrong fixed work region')
             if (job['error'] or job['jobname'] != phase or
                     tuple(opts.get(k) for k in pacing) != expected or
                     int(opts['randseed']) != seed or
@@ -519,8 +537,8 @@ def summarize(data, side, seed, depth):
                     ('read_iolog' in opts) != replay or
                     (replay and (opts.get('read_iolog') != traces or
                                  opts.get('replay_redirect') != dev or
-                                 reads != 91750)) or
-                    job['job_runtime'] <= 0 or reads + writes != WORKER_IOS or
+                                 reads != 91750 * region // 128)) or
+                    job['job_runtime'] <= 0 or reads + writes != requests or
                     (phase == 'randread' and writes) or
                     (phase == 'randwrite' and reads) or
                     (phase == 'randrw' and not (reads and writes))):
@@ -587,6 +605,7 @@ def summarize(data, side, seed, depth):
 
 def rate_errors(data):
     """Return each capped worker's signed percentage error after validation."""
+    region = region_mb(data.get('workers', 3), data.get('fixed_work', False))
     errors = {}
     for phase, key in RATE_KEYS.items():
         rate = data.get(key, 0)
@@ -594,7 +613,7 @@ def rate_errors(data):
             errors[phase] = []
             for job in data[phase]['fio']['jobs']:
                 target = job['job_runtime'] * rate
-                error = 100 * (WORKER_IOS * 1000 - target) / target
+                error = 100 * (region * 1024 * 1000 - target) / target
                 errors[phase].append(error)
     return errors
 
@@ -619,7 +638,8 @@ def report(out, pairs, depths):
                             data.get('mixed_burst', 1),
                             data.get('mixed_start_ms', 0),
                             data.get('drain_mixed_bursts', False),
-                            data.get('workers', 3))
+                            data.get('workers', 3),
+                            data.get('fixed_work', False))
                 if policy is not None and settings != policy:
                     raise ValueError('policy or instrumentation changed')
                 policy = settings
@@ -662,7 +682,8 @@ def report(out, pairs, depths):
     (result['gc_pace'], result['io_causes'], result['kvm_stats'],
      result['coalesce8'], result['host_halt_poll'],
      result['mixed_burst'], result['mixed_start_ms'],
-     result['drain_mixed_bursts'], result['workers']) = policy
+     result['drain_mixed_bursts'], result['workers'],
+     result['fixed_work']) = policy
     if result['mixed_start_ms'] and not result['drain_mixed_bursts']:
         result['warnings'].append(
             'absolute waits can delay fio completion collection until '
@@ -681,6 +702,8 @@ def main():
     for name in ('qemu', 'kernel', 'initrd', 'out'):
         parser.add_argument('--' + name, type=Path, required=True)
     parser.add_argument('--cpus', type=int, nargs=8, required=True)
+    parser.add_argument('--fixed-work', action='store_true',
+                        help='split 384 MiB and four passes across workers')
     parser.add_argument('--workers', type=int, choices=(1, 2, 3), default=3,
                         help='active fio jobs on the fixed three-vCPU guest')
     parser.add_argument('--read-rate', type=int, default=0,
@@ -718,7 +741,9 @@ def main():
     if any(not 0 <= getattr(args, k) <= 2147483647 for k in RATE_KEYS.values()):
         parser.error('rates must be between zero and 2147483647')
     try:
-        check_schedule(args.mixed_rate, args.mixed_burst, args.mixed_start_ms)
+        region = region_mb(args.workers, args.fixed_work)
+        check_schedule(args.mixed_rate, args.mixed_burst, args.mixed_start_ms,
+                       region * 1024)
     except ValueError as exc:
         parser.error(str(exc))
     if args.drain_mixed_bursts and not args.mixed_start_ms:
