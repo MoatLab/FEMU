@@ -273,9 +273,25 @@ results, so a reader can find the exact device behind each number.
             tool-commit, tool-dirty: the checkout of this script, which
             need not be the source of the QEMU binary
     report: the --json report; each femu device also lists
+            execution: payload storage, power loss, timing and worker options
             properties: name, type, value, default, source, profile-key
             nand-profile: name, file, values (with nand_profile only)
 ```
+
+Each device's `execution` summary has scope `qtest-configuration`.
+Compare the summaries before interpreting two runs together.
+
+| Field | How to read it |
+| --- | --- |
+| `payload-backend`, `payload-retention` | DRAM stores bytes in memory. The sparse backend stores bytes in a file. The metadata-only backend returns zeros and cannot verify payload contents. |
+| `power-loss` | `disabled` means simulated cuts are off. `program-booking` and `program-completion` distinguish the two durability points. `plp-configured` says protection is configured. Check device health during the run. |
+| `namespaces` | Each namespace reports its mode, observed FDP state, array timing and page transfer time. NoSSD has no media timing. A zero transfer time differs from a missing value. |
+| `configured` | The device properties select the pollers, FTL workers and shards, placement, buffering and eligible copy paths. Runtime counters and affinity readback are needed to show which paths and CPUs handled I/O. |
+
+Missing evidence stays `null` or `unknown`. Guest data integrity, accelerator
+use, host memory locking and physical-device calibration all require
+separate measurements. The existing `properties` records retain the values
+and their sources.
 
 The source of each property value comes from the live device:
 

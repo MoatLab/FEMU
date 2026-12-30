@@ -486,6 +486,7 @@ def inspect(q, report: Dict[str, Any],
         if given is not None:
             property_records(qmp, path, given.get(path), dev)
             link_profile(dev)
+            dev["execution"] = execution_summary(dev)
     report["not-reached"] = missed
     return report
 
@@ -760,6 +761,54 @@ def build_context(qemu: str) -> Dict[str, Any]:
     return out
 
 
+def execution_summary(dev: Dict[str, Any]) -> Dict[str, Any]:
+    """Summarize the realized configuration without claiming runtime use."""
+    props = {p["name"]: p["value"] for p in dev.get("properties", [])
+             if "value" in p}
+    backend = props.get("backend_mode")
+    if backend == "":
+        backend = "dram"
+    if props.get("power_loss") is False:
+        recovery = "disabled"
+    elif props.get("power_loss") is not True:
+        recovery = "unknown"
+    elif props.get("plp") is True:
+        recovery = "plp-configured"
+    elif props.get("durable_at_done") is True:
+        recovery = "program-completion"
+    elif (props.get("plp") is False and
+          props.get("durable_at_done") is False):
+        recovery = "program-booking"
+    else:
+        recovery = "unknown"
+
+    namespaces = []
+    for ns in dev.get("namespaces", []):
+        mode = ns.get("mode")
+        media = ns.get("media", {})
+        timing = media.get("array-timing")
+        if mode == "nossd":
+            timing = "none"
+        fdp = True if "fdp" in ns else None
+        if fdp is None and mode == "bbssd" and "media" in ns:
+            fdp = False
+        namespaces.append({"nsid": ns["nsid"], "mode": mode, "fdp": fdp,
+                           "array-timing": timing,
+                           "page-transfer-ns": media.get("page-transfer-ns")})
+
+    keys = ("queues", "multipoller_enabled", "poller_ratio", "ftl_workers",
+            "ftl_shards", "ftl_inline", "hiops_inline", "hiops_rawmap",
+            "hiops_dsa", "dsa_min_copy", "migratable", "io_numa_node",
+            "numa_local_memory", "backend_reserve", "vwc", "buffer_size")
+    return {"scope": "qtest-configuration",
+            "payload-backend": backend,
+            "payload-retention": {"metaonly": "zero-reads",
+                                  "dram": "memory",
+                                  "sparse-file": "file"}.get(backend),
+            "power-loss": recovery, "namespaces": namespaces,
+            "configured": {k: props.get(k) for k in keys}}
+
+
 def manifest(qemu: str, code: int, report: Dict[str, Any]
              ) -> Dict[str, Any]:
     return {"manifest": 1,
@@ -802,6 +851,11 @@ def report_text(code: int, r: Dict[str, Any]) -> str:
         if c.get("model"):
             lines.append(f"  controller: {c['model']}, enabled with "
                          f"{d.get('enable')}")
+        execution = d.get("execution")
+        if execution:
+            payload = execution.get("payload-retention") or "unknown"
+            lines.append(f"  qtest configuration: payload {payload}, "
+                         f"power loss {execution['power-loss']}")
         pv = d.get("provenance")
         if pv:
             lines.append(
@@ -1131,6 +1185,43 @@ def self_test(qemu: str) -> int:
     t.control("enable", "skip-enable", bbssd_ok)
     t.control("LBA format", "wrong-lbaf", bbssd_ok)
 
+    for options, payload, recovery, timing in (
+            (SMALL_BB + ",backend_mode=metaonly", "zero-reads", "disabled",
+             "flat"),
+            (SMALL_BB + ",power_loss=on,buffer_size=8,vwc=1",
+             "memory", "program-booking", "flat"),
+            (SMALL_BB + ",power_loss=on,buffer_size=8,durable_at_done=on",
+             "memory", "program-completion", "flat"),
+            (SMALL_BB + ",power_loss=on,buffer_size=8,plp=on",
+             "memory", "plp-configured", "flat"),
+            ("femu_mode=2,devsz_mb=8", "memory", "disabled", "none")):
+        code, record = check(qemu, ["-device", f"femu,{options}"], records=True)
+        device = (record.get("devices") or [{}])[0]
+        summary = device.get("execution", {})
+        ns = (summary.get("namespaces") or [{}])[0]
+        t.check(f"execution summary {options}", code == 0
+                and summary.get("scope") == "qtest-configuration"
+                and summary.get("payload-retention") == payload
+                and summary.get("power-loss") == recovery
+                and ns.get("array-timing") == timing,
+                json.dumps(summary or record)[:600])
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "backing")
+        backend = f"backend_mode=sparse-file,backend_file={path}"
+        code, record = check(qemu, ["-device", f"femu,{SMALL_BB},{backend}"],
+                             records=True)
+        device = (record.get("devices") or [{}])[0]
+        summary = device.get("execution", {})
+        t.check("file-backed payload", code == 0
+                and summary.get("payload-retention") == "file",
+                json.dumps(summary or record)[:600])
+    missing = execution_summary({"properties": [
+        {"name": "backend_mode", "error": "unavailable"}]})
+    t.check("unreadable properties stay unknown",
+            missing["payload-retention"] is None
+            and missing["power-loss"] == "unknown"
+            and missing["configured"]["hiops_rawmap"] is None, str(missing))
+
     def records_ok(opts: str) -> bool:
         code, r = check(qemu, ["-device", f"femu,{opts}"], records=True)
         dev = (r.get("devices") or [{}])[0]
@@ -1155,8 +1246,13 @@ def self_test(qemu: str) -> int:
 
     code, r = check(qemu, ["-device", "femu-subsys,id=s0,nqn=s0,fdp=on,"
                            "fdp.nruh=4", "-device",
-                           f"femu,{SMALL_BB},subsys=s0"])
+                           f"femu,{SMALL_BB},subsys=s0"], records=True)
     ns = ns1(r)
+    device = (r.get("devices") or [{}])[0]
+    summary = device.get("execution", {})
+    t.check("FDP execution summary", code == 0 and
+            (summary.get("namespaces") or [{}])[0].get("fdp") is True,
+            json.dumps(summary or r)[:600])
     t.check("fdp: reclaim units and handles",
             code == 0 and ns.get("fdp", {}).get("handles", []) ==
             ["persistently-isolated"] * 4
@@ -1361,11 +1457,16 @@ def self_test(qemu: str) -> int:
                 m = json.load(f)
         except (OSError, ValueError) as e:
             m = {"error": str(e)}
+        device = (m.get("report", {}).get("devices") or [{}])[0]
+        summary = device.get("execution", {})
         t.check("CLI --manifest: host, build and sources written",
                 proc.returncode == 0 and m.get("exit") == 0
                 and m.get("host", {}).get("kernel")
                 and len(m.get("build", {}).get("qemu-sha256", "")) == 64
-                and m["report"]["devices"][0]["properties"],
+                and device.get("properties")
+                and summary.get("configured", {}).get("ftl_shards") == 1
+                and (summary.get("namespaces") or [{}])[0].get("fdp") is False
+                and "qtest configuration: payload memory" in proc.stdout,
                 json.dumps(m)[:400] + proc.stderr[-300:])
     print(f"femu-config-check: self-test {t.passed}/"
           f"{t.passed + len(t.failed)} in {time.monotonic() - start:.1f} s")
