@@ -17,6 +17,8 @@ Usage:
     qos-test -l | qtest-shard.py --shards K --index I --ran TAP [...]
         check from the TAP output of the shard's run that each of its tests
         has a result, no other test ran, and none failed
+    Add --ci release, --ci main or --ci fuzz to split at measured boundaries.
+    Use --paths to print the selected test paths instead of skip arguments.
     qtest-shard.py --self-test
 
 --only keeps the tests whose path contains PAT, --skip drops them; both
@@ -27,6 +29,20 @@ import argparse
 import sys
 
 BASE = "/x86_64/pc/i440FX-pcihost/pci-bus-pc/pci-bus/femu/femu-tests"
+
+
+# First test of each subsequent shard. Use names so additions stay in
+# list order without shifting expensive tests across shard boundaries.
+# See docs/development/qemu-base.md for the timing inputs and CI hook.
+CI_STARTS = {
+    "release": ("pe-suspend-flush-off", "plm-pace-stall", "fsched-hang-io",
+                "tier-dyn-gc-random", "fdp-rg2-gc", "invalid-nsid-reuse",
+                "oc20-fuzz"),
+    "main": ("cxl-nvme-prp-queues", "gc-bg-invalid-100", "precon-buffer",
+             "spdm-doe-reset-failure", "tier-dyn-gc-random", "fdp-wide-gc",
+             "kv-pack-flush-wait"),
+    "fuzz": ("io-fuzz-zoned", "oc20-fuzz", "io-fuzz-metadata"),
+}
 
 
 def test_paths(text):
@@ -49,8 +65,22 @@ def select(paths, only, skip):
     return keep
 
 
-def shards(paths, k):
-    """K contiguous chunks whose sizes differ by at most one."""
+def shards(paths, k, ci=None):
+    """K contiguous chunks, equal in size by default."""
+    if ci:
+        starts = CI_STARTS[ci]
+        if len(starts) + 1 != k:
+            raise ValueError(f"{ci} requires {len(starts) + 1} shards")
+        positions = {p: i for i, p in enumerate(paths)}
+        cuts = [0]
+        for name in starts:
+            pos = positions.get(f"{BASE}/{name}")
+            if pos is None or pos <= cuts[-1]:
+                raise ValueError(f"{ci}: missing or misplaced boundary {name}")
+            cuts.append(pos)
+        cuts.append(len(paths))
+        return [paths[i:j] for i, j in zip(cuts, cuts[1:])]
+
     n = len(paths)
     out = []
     start = 0
@@ -66,7 +96,7 @@ def skip_args(all_paths, chunk):
     return [p for p in all_paths if p not in keep]
 
 
-def check(all_paths, chosen, k):
+def check(all_paths, chosen, k, ci=None):
     problems = []
     if not chosen:
         problems.append("no test selected")
@@ -74,7 +104,10 @@ def check(all_paths, chosen, k):
     if k < 1 or k > len(chosen):
         problems.append(f"{k} shards for {len(chosen)} tests")
         return problems
-    parts = shards(chosen, k)
+    try:
+        parts = shards(chosen, k, ci)
+    except ValueError as exc:
+        return [str(exc)]
     seen = {}
     for i, part in enumerate(parts):
         if not part:
@@ -124,10 +157,11 @@ def self_test():
                                                        for i in range(3)]
     listing = "\n".join(["/x86_64/pc/other/test"] + [f"# {p}" for p in names]
                         + [f"# {names[0]}"])
-    bad = 0
+    bad = total = 0
 
     def expect(name, cond):
-        nonlocal bad
+        nonlocal bad, total
+        total += 1
         if not cond:
             print(f"self-test: {name}")
             bad += 1
@@ -171,13 +205,27 @@ def self_test():
     expect("runtime skips exclude shard selection",
            not ran_problems(partial, parts[1], skipped) and
            skipped == {parts[1][0]})
-    print(f"qtest-shard self-test: {19 - bad} of 19 passed")
+    for ci, starts in CI_STARTS.items():
+        cases = [names[0]] + [f"{BASE}/{name}" for name in starts]
+        k = len(cases)
+        cases.insert(1, names[1])
+        expect(f"{ci} includes new tests in order",
+               not check(cases, cases, k, ci) and
+               shards(cases, k, ci)[0] == names[:2])
+        expect(f"{ci} rejects matrix drift", check(cases, cases, k - 1, ci))
+        expect(f"{ci} rejects a missing boundary",
+               check(cases, cases[:-1], k, ci))
+        cases[-2:] = reversed(cases[-2:])
+        expect(f"{ci} rejects reordered boundaries", check(cases, cases, k, ci))
+    print(f"qtest-shard self-test: {total - bad} of {total} passed")
     return 1 if bad else 0
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--shards", type=int)
+    ap.add_argument("--ci", choices=CI_STARTS)
+    ap.add_argument("--paths", action="store_true")
     ap.add_argument("--index", type=int)
     ap.add_argument("--check", action="store_true")
     ap.add_argument("--only")
@@ -191,18 +239,18 @@ def main():
         ap.error("give --shards with exactly one of --index or --check")
     all_paths = test_paths(sys.stdin.read())
     chosen = select(all_paths, a.only, a.skip)
-    problems = check(all_paths, chosen, a.shards)
+    problems = check(all_paths, chosen, a.shards, a.ci)
     if problems:
         for p in problems:
             print(f"qtest-shard: {p}", file=sys.stderr)
         return 1
     if a.check:
-        sizes = " ".join(str(len(p)) for p in shards(chosen, a.shards))
+        sizes = " ".join(str(len(p)) for p in shards(chosen, a.shards, a.ci))
         print(f"qtest-shard: {len(chosen)} tests in {a.shards} shards ({sizes})")
         return 0
     if not 0 <= a.index < a.shards:
         ap.error("--index must be in 0 to K-1")
-    part = shards(chosen, a.shards)[a.index]
+    part = shards(chosen, a.shards, a.ci)[a.index]
     if a.ran:
         skipped = set()
         with open(a.ran) as f:
@@ -215,7 +263,10 @@ def main():
         print(f"qtest-shard: shard {a.index}: {len(part)} tests, "
               f"{len(problems)} problem(s)")
         return 1 if problems else 0
-    print(" ".join(f"-s {p}" for p in skip_args(all_paths, part)))
+    if a.paths:
+        print("\n".join(part))
+    else:
+        print(" ".join(f"-s {p}" for p in skip_args(all_paths, part)))
     return 0
 
 

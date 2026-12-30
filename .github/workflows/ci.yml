@@ -176,7 +176,7 @@ jobs:
           build-femu/run-*.sh
         retention-days: 7
 
-  # Release qtests fanned out across 3 contiguous shards using the single
+  # Release qtests fanned out across contiguous timed shards using the single
   # ubuntu-24.04 binary built above.
   release-qtests:
     runs-on: ubuntu-24.04
@@ -185,7 +185,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
     name: release-qtests (shard ${{ matrix.shard }})
 
     steps:
@@ -208,6 +208,10 @@ jobs:
           libcap-dev libxml2-dev libmount-dev liburing-dev
 
     - name: Run release FEMU qtest shard
+      shell: bash
+      env:
+        SHARD_INDEX: ${{ matrix.shard }}
+        JOBS: ${{ strategy.job-total }}
       run: |
         make -C hw/femu/tools/femu-cxl-fabricd all
         export FEMU_CXL_FABRICD="$PWD/hw/femu/tools/femu-cxl-fabricd/femu-cxl-fabricd"
@@ -218,15 +222,16 @@ jobs:
         B=/x86_64/pc/i440FX-pcihost/pci-bus-pc/pci-bus/femu/femu-tests
         export QTEST_QEMU_BINARY=./qemu-system-x86_64
         shard=../hw/femu/scripts/qtest-shard.py
+        split=(--ci release --shards "$JOBS")
         ./tests/qtest/qos-test -l > qos.list
-        if [ "${{ matrix.shard }}" = 0 ]; then
-          python3 "$shard" --shards 3 --check < qos.list
+        if [ "$SHARD_INDEX" = 0 ]; then
+          python3 "$shard" "${split[@]}" --check < qos.list
         fi
-        args=$(python3 "$shard" --shards 3 --index "${{ matrix.shard }}" < qos.list)
+        split+=(--index "$SHARD_INDEX")
+        args=$(python3 "$shard" "${split[@]}" < qos.list)
         # shellcheck disable=SC2086
         ./tests/qtest/qos-test -m quick --tap -p "$B" $args | tee shard.tap
-        python3 "$shard" --shards 3 --index "${{ matrix.shard }}" \
-          --ran shard.tap < qos.list
+        python3 "$shard" "${split[@]}" --ran shard.tap < qos.list
 
   # Boot a real Linux guest on NoSSD, BBSSD, FDP, ZNS and KV under TCG in
   # parallel with release-qtests.
@@ -288,7 +293,7 @@ jobs:
         ! grep -q '# SKIP' guest-boot.log
 
   # Build once with FTL asserts + ASan + UBSan, run sanitizer unit/config
-  # checks, then fan out the 6 sanitizer qtest shards in debug-qtests.
+  # checks, then fan out the sanitizer qtest shards in debug-qtests.
   debug-compile:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -384,12 +389,15 @@ jobs:
   debug-qtests:
     runs-on: ubuntu-24.04
     needs: debug-compile
-    # Nightly main0 runs all three non-fuzz shards in one process.
+    # Nightly main0 runs all non-fuzz tests in one process.
     timeout-minutes: ${{ github.event_name == 'schedule' && matrix.part == 'main0' && 90 || 30 }}
     strategy:
       fail-fast: false
       matrix:
-        part: [main0, main1, main2, fuzz0, fuzz1, fuzz2]
+        part: >-
+          ${{ fromJSON(github.event_name == 'schedule' &&
+            '["main0","fuzz0","fuzz1","fuzz2","fuzz3"]' ||
+            '["main0","main1","main2","main3","main4","main5","main6","main7","fuzz0","fuzz1","fuzz2","fuzz3"]') }}
     name: debug-qtests (${{ matrix.part }})
 
     steps:
@@ -414,6 +422,8 @@ jobs:
     - name: Run the FEMU qtests under the sanitizers
       shell: bash
       env:
+        PART: ${{ matrix.part }}
+        JOBS: ${{ strategy.job-total }}
         ASAN_OPTIONS: detect_leaks=0:abort_on_error=1
         UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
       run: |
@@ -423,35 +433,30 @@ jobs:
         cd build-debug
         B=/x86_64/pc/i440FX-pcihost/pci-bus-pc/pci-bus/femu/femu-tests
         export QTEST_QEMU_BINARY=./qemu-system-x86_64
-        fuzz=$(./tests/qtest/qos-test -l | sed -n "s|^# \($B/[^ ]*fuzz[^ ]*\)$|\1|p")
-        [ -n "$fuzz" ] || { echo "no fuzz tests found"; exit 1; }
-        part="${{ matrix.part }}"
-        if [ "${part#fuzz}" != "$part" ]; then
-          i=0
-          for t in $fuzz; do
-            if [ $((i % 3)) -eq "${part#fuzz}" ]; then
-              ./tests/qtest/qos-test -m quick -p "$t"
-            fi
-            i=$((i + 1))
-          done
+        shard=../hw/femu/scripts/qtest-shard.py
+        ./tests/qtest/qos-test -l > qos.list
+        if [[ "$PART" == fuzz* ]]; then
+          split=(--ci fuzz --only fuzz --shards 4 --index "${PART#fuzz}")
+          python3 "$shard" "${split[@]}" --paths < qos.list > fuzz.list
+          : > shard.tap
+          while read -r t; do
+            ./tests/qtest/qos-test -m quick --tap -p "$t" | tee -a shard.tap
+          done < fuzz.list
         else
-          i="${part#main}"
-          count=3
-          if [ "${{ github.event_name }}" = schedule ]; then
-            [ "$i" = 0 ] || exit 0
-            count=1
+          if [ "$GITHUB_EVENT_NAME" = schedule ]; then
+            split=(--shards 1 --skip fuzz)
+          else
+            split=(--ci main --shards "$((JOBS - 4))" --skip fuzz)
           fi
-          shard=../hw/femu/scripts/qtest-shard.py
-          ./tests/qtest/qos-test -l > qos.list
-          if [ "$i" = 0 ]; then
-            python3 "$shard" --shards "$count" --check --skip fuzz < qos.list
+          if [ "$PART" = main0 ]; then
+            python3 "$shard" "${split[@]}" --check < qos.list
           fi
-          args=$(python3 "$shard" --shards "$count" --index "$i" --skip fuzz < qos.list)
+          split+=(--index "${PART#main}")
+          args=$(python3 "$shard" "${split[@]}" < qos.list)
           # shellcheck disable=SC2086
           ./tests/qtest/qos-test -m quick --tap -p "$B" $args | tee shard.tap
-          python3 "$shard" --shards "$count" --index "$i" --skip fuzz \
-            --ran shard.tap < qos.list
         fi
+        python3 "$shard" "${split[@]}" --ran shard.tap < qos.list
 
   # Build and test all 8 standalone hw/femu/tools/ suites, libfemu-core.a,
   # standalone unit tests, pyfemu, and all standalone --self-test scripts.

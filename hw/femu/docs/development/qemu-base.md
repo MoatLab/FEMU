@@ -73,6 +73,23 @@ the window. FEMU turns this off.
 - An alias covers the whole decoder, also a part routed to another device.
 - With an alias, `femu-cxl-ssd` sees no access, so its model does nothing.
 
+## FEMU CI scheduling hook
+
+The FEMU-only workflow `.github/workflows/ci.yml` sets the runner
+matrices. Only the workflow can allocate these parallel jobs. The split
+logic stays in `hw/femu/scripts/qtest-shard.py`. Local runs without
+`--ci` still split by count. Nightly sanitizer main0 still runs every
+non-fuzz test in order in one process to detect state leaks.
+
+The first tests of the eight release, eight sanitizer main and four
+sanitizer fuzz ranges were selected using elapsed time between TAP
+results in runs 52262171566, 52456865907 and 52672632178. Release
+includes fuzz. Sanitizer fuzz workers run each test in its own process.
+When rebalancing, minimize the longest contiguous range across runs
+for each build type. Check against a separate run and the current
+test listing. Keep the matrix sizes and CI_STARTS in sync. A renamed
+or reordered boundary fails the check so it can be reviewed.
+
 ## Pinned machine types
 
 The launchers pin a versioned machine, so a new QEMU base keeps the
