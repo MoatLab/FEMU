@@ -157,6 +157,11 @@ def load_profile(path: Path) -> Dict[str, Any]:
     text = path.read_text(encoding="utf-8")
     if suffix == ".json":
         return json.loads(text)
+    return parse_toml_profile(text, path)
+
+
+def parse_toml_profile(text: str, path: Path) -> Dict[str, Any]:
+    """Parse the same TOML snapshot used to compute the file digest."""
     if tomllib is not None:
         return tomllib.loads(text)
     data: Dict[str, Any] = {}

@@ -13,7 +13,8 @@ import sys
 import tempfile
 
 
-PROBE = runpy.run_path(str(Path(__file__).with_name("femu-probe.py")))
+CALIB = runpy.run_path(str(Path(__file__).with_name("femu-calibrate.py")))
+PROBE = CALIB["PROBE_MOD"]
 WORKLOADS = ("fio", "rocksdb", "ai")
 HEADER = "t_submit_ns,t_cqe_ns,sqid,cid,nsid,opcode,slba,nlb,status".split(",")
 LIMIT = 5
@@ -109,7 +110,7 @@ def evaluate(manifest):
             raise ValueError("missing physical device identifier")
         key = name.strip().casefold()
         probe = json.loads((root / device["probe"]).read_bytes())
-        PROBE["validate_probe_doc"](probe)
+        PROBE.validate_probe_doc(probe)
         if (probe["source"] != "o_direct-block" or
                 not isinstance(probe["target"], str) or
                 not probe["target"].strip()):
@@ -126,6 +127,9 @@ def evaluate(manifest):
                 calibration["probe_digest"] != probe["probe_digest"] or
                 calibration["toml_digest"] != profile):
             raise ValueError(f"{name}: mismatched calibration inputs")
+        expected = CALIB["render_toml_preset"](calibration)
+        if digest(expected.encode("utf-8")) != profile:
+            raise ValueError(f"{name}: preset differs from recorded fit")
         inputs = device["workloads"]
         if set(inputs) != set(WORKLOADS):
             raise ValueError(f"{name}: expected fio, rocksdb and ai")
@@ -179,21 +183,15 @@ def self_test():
 
         for i in range(3):
             name = f"test-only-{i}"
-            probe = PROBE["probe_analytical_target"]({})
+            probe = PROBE.probe_analytical_target({})
             probe.update(source="o_direct-block", target=name)
-            probe["probe_digest"] = PROBE["canonical_digest"](probe)
+            probe["probe_digest"] = PROBE.canonical_digest(probe)
             preset = root / (name + ".toml")
-            preset.write_text(f'# fixture {i}\n', encoding="ascii")
+            passed, text, calibration = CALIB["calibrate"](probe, name)
+            if not passed:
+                raise AssertionError("fixture calibration failed")
+            preset.write_bytes(text.encode("utf-8"))
             sha = digest(preset.read_bytes())
-            calibration = {
-                "schema": "femu.calibration.v1",
-                "probe_source": probe["source"],
-                "probe_digest": probe["probe_digest"], "toml_digest": sha,
-                "gate_passed": True, "held_out_read_qd": 64,
-                "held_out_max_error_pct": 0,
-                "held_out_errors_pct": dict(mix_p50=0, mix_p99=0,
-                                            qd_hi_p50=0, qd_hi_p99=0),
-            }
             pairs = {}
             for j, workload in enumerate(WORKLOADS):
                 base = j * 1024
@@ -217,11 +215,12 @@ def self_test():
             raise AssertionError("missed isolated AI p99 failure")
 
         capture(last["femu"], 2048, 2, 2100)
+        original = calibration["held_out_errors_pct"]["mix_p99"]
         calibration["held_out_errors_pct"]["mix_p99"] = 5.1
         store(devices[-1]["calibration"], calibration)
         if evaluate(campaign)["passed"]:
             raise AssertionError("trusted inconsistent calibration pass flag")
-        calibration["held_out_errors_pct"]["mix_p99"] = 0
+        calibration["held_out_errors_pct"]["mix_p99"] = original
         store(devices[-1]["calibration"], calibration)
 
         def reject(expected):
@@ -235,6 +234,11 @@ def self_test():
                 return
             raise AssertionError("accepted invalid holdout")
 
+        calibration["fitted_params"]["pg_rd_lat"] += 1
+        store(devices[-1]["calibration"], calibration)
+        reject("preset differs from recorded fit")
+        calibration["fitted_params"]["pg_rd_lat"] -= 1
+        store(devices[-1]["calibration"], calibration)
         capture(last["femu"], 3072, 2, 2100)
         reject("different workloads")
         last["femu"] = last["drive"]
@@ -246,7 +250,7 @@ def self_test():
         devices.pop()
         reject("three or more")
         probe["source"] = "synthetic"
-        probe["probe_digest"] = PROBE["canonical_digest"](probe)
+        probe["probe_digest"] = PROBE.canonical_digest(probe)
         store(devices[0]["probe"], probe)
         devices.append(devices[1])
         reject("physical block probe")

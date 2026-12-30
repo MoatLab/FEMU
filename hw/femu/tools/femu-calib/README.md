@@ -70,6 +70,9 @@ Run `python3 hw/femu/tools/femu-calib/femu-holdout.py campaign.json`.
 Paths resolve relative to the campaign file. The JSON below illustrates
 one entry. Supply at least three distinct physical devices in the array.
 Replace each placeholder with the full TOML digest recorded at replay.
+Use `toml_digest` from `femu-profile.py --target json --strict-model`.
+The checker regenerates the v1 preset from the calibration report and
+requires byte identity. Keep the original file, including its comments.
 
 ```json
 {

@@ -6,6 +6,7 @@ Thin CLI wrapper around ``hw/femu/pyfemu/config.py``.
 """
 
 import argparse
+import hashlib
 import json
 import os
 import shlex
@@ -21,6 +22,7 @@ from pyfemu.config import (  # noqa: E402
     compile_qemu_args,
     load_profile,
     model_projection,
+    parse_toml_profile,
     profile_digest,
     verify_qemu_realize,
 )
@@ -100,7 +102,13 @@ def main() -> int:
     if not args.profile:
         ap.error("profile path required (or use --self-test)")
     p = Path(args.profile)
-    prof = load_profile(p)
+    evidence = {}
+    if p.suffix.lower() == ".toml" and args.target == "json":
+        raw = p.read_bytes()
+        evidence["toml_digest"] = "sha256:" + hashlib.sha256(raw).hexdigest()
+        prof = parse_toml_profile(raw.decode("utf-8"), p)
+    else:
+        prof = load_profile(p)
     if args.qemu:
         verify_qemu_realize(args.qemu, p, prof)
     if args.target == "qemu":
@@ -129,6 +137,7 @@ def main() -> int:
             "profile": os.path.basename(args.profile),
             "device_type": dtype,
             "digest": profile_digest(prof),
+            **evidence,
             "qemu_args": qargs,
             "model_args": model_args,
             "model_omissions": ignored,

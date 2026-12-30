@@ -151,6 +151,32 @@ def profile_checks(binary):
             return subprocess.run(args, capture_output=True, text=True,
                                   timeout=30)
 
+        preset = Path(tmp) / "drive.toml"
+        parsed = []
+        for ending in (b"\n", b"\r\n"):
+            raw = ending.join([b"[controller]", b'fw_stage = "split"',
+                               b"fw_submit_ns = 1000", b""])
+            preset.write_bytes(raw)
+            proc = compile_profile(preset)
+            proc.check_returncode()
+            result = json.loads(proc.stdout)
+            expected = "sha256:" + hashlib.sha256(raw).hexdigest()
+            if result["toml_digest"] != expected:
+                raise RuntimeError(result)
+            parsed.append(result["digest"])
+        if parsed[0] != parsed[1]:
+            raise RuntimeError("line endings changed parsed profile digest")
+
+        # An unmapped read isolates the firmware submission cost. QEMU
+        # defaults to one core, but a zero-core engine skips the booking.
+        trace = Path(tmp) / "read.csv"
+        trace.write_text("0,,1,1,1,2,0,8,0\n", encoding="ascii")
+        raw = subprocess.check_output([
+            binary, *result["model_args"], "--trace", str(trace),
+        ], timeout=30)
+        if json.loads(raw)["simulated_elapsed_ns"] != 1000:
+            raise RuntimeError("lost firmware submission cost")
+
         for enabled, seed in ((False, 0), (True, 2**64 - 1)):
             device = {"mode": "bbssd", "devsz_mb": 256}
             geo = {"nchs": 4, "luns_per_ch": 4, "blks_per_pl": 24}

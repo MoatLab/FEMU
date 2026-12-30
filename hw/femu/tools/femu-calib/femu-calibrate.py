@@ -276,20 +276,23 @@ def refine_model_fit(target, initial, model_bin):
     return min(ranked, key=lambda trial: trial[1])
 
 
-def render_toml_preset(
-    name: str,
-    cand: Dict[str, float],
-    probe_digest: str,
-    rmse_pct: float,
-    max_err_pct: float,
-) -> str:
-    nchs = int(round(cand["nchs"]))
-    luns = int(round(cand["luns_per_ch"]))
-    pg_rd = int(round(cand["pg_rd_lat_ns"]))
-    pg_wr = int(round(cand["pg_wr_lat_ns"]))
-    blk_er = int(round(cand["blk_er_lat_ns"]))
-    fw_sub = int(round(cand["fw_submit_ns"]))
-    buf_sz = int(round(cand["buffer_size"]))
+def render_toml_preset(report: Dict[str, Any]) -> str:
+    """Reproduce the v1 preset from the recorded integer fit."""
+    name = report["preset_name"]
+    probe_digest = report["probe_digest"]
+    rmse_pct = report["held_out_rmse_pct"]
+    max_err_pct = report["held_out_max_error_pct"]
+    fit = report["fitted_params"]
+    if (not isinstance(name, str) or not isinstance(fit, dict) or
+            any(type(v) is not int for v in fit.values())):
+        raise ValueError("invalid preset name or fitted parameters")
+    nchs = fit["nchs"]
+    luns = fit["luns_per_ch"]
+    pg_rd = fit["pg_rd_lat"]
+    pg_wr = fit["pg_wr_lat"]
+    blk_er = fit["blk_er_lat"]
+    fw_sub = fit["fw_submit_ns"]
+    buf_sz = fit["buffer_size"]
     pgs_per_blk, blks_per_pl = PROBE_MOD.calibration_geometry(nchs, luns)
 
     if not name.strip() or any(ord(c) < 32 or ord(c) == 127 for c in name):
@@ -359,11 +362,6 @@ def calibrate(
     worst = max(errs.values())
     depth = max(r["qd"] for r in probe_doc["curves"]["qd_sweep_randread_4k"])
     passed = depth > 1 and worst <= max_error_gate_pct
-    toml_text = render_toml_preset(
-        preset_name, cand, probe_doc["probe_digest"], rmse, worst
-    )
-    toml_digest = "sha256:" + hashlib.sha256(toml_text.encode()).hexdigest()
-
     report: Dict[str, Any] = {
         "schema": CALIB_SCHEMA,
         "timestamp_utc": datetime.datetime.now(
@@ -371,7 +369,6 @@ def calibrate(
         ).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "preset_name": preset_name,
         "probe_digest": probe_doc["probe_digest"],
-        "toml_digest": toml_digest,
         "gate_max_error_pct": max_error_gate_pct,
         "probe_source": probe_doc.get("source"),
         "training_rmse_pct": train_rmse,
@@ -392,6 +389,9 @@ def calibrate(
             "buffer_size": int(round(cand["buffer_size"])),
         },
     }
+    toml_text = render_toml_preset(report)
+    report["toml_digest"] = "sha256:" + hashlib.sha256(
+        toml_text.encode("utf-8")).hexdigest()
     if model_bin:
         with open(model_bin, "rb") as fp:
             digest = hashlib.sha256()
@@ -558,8 +558,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             subprocess.SubprocessError) as exc:
         ap.error(str(exc))
     if args.out_toml:
-        with open(args.out_toml, "w", encoding="utf-8") as fp:
-            fp.write(toml_text)
+        pathlib.Path(args.out_toml).write_bytes(toml_text.encode("utf-8"))
     if args.out_report:
         with open(args.out_report, "w", encoding="utf-8") as fp:
             json.dump(report, fp, indent=2)

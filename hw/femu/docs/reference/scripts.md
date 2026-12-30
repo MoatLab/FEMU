@@ -407,6 +407,11 @@ and 4-tier HBM/CXL/HBF/NVMe experiments across `posix`, `io-uring`, `nvme-fdp`,
   and the compiler reports the omitted FTL setting. The standalone engine
   cannot reproduce the CXL cache, HBF topology or fabric. See stderr for omitted options with
   `--target femu-model`, or `model_omissions` with `--target json`.
+  The JSON field `digest` identifies parsed settings. For TOML inputs,
+  `toml_digest` identifies the exact bytes used for compilation, including
+  comments and line endings. Use this value for calibration replay.
+  BBSSD and FDP translate explicit submission and completion costs with
+  one firmware core by default. Per-opcode costs remain unsupported.
   Use `--strict-model` to reject omissions. The check covers option
   translation only. It does not establish runtime equivalence.
 - `hw/femu/tools/femu-plugin-sdk/`: versioned `FemuPolicyOps` v1 C plugin ABI
