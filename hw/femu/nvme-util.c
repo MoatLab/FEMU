@@ -608,6 +608,48 @@ uint32_t femu_ftl_hold_put(FemuCtrl *n, uint32_t hold)
     return req;
 }
 
+/* BQL serializes generation allocation. Zero always means admission open. */
+uint32_t nvme_freeze_begin(FemuCtrl *n)
+{
+    uint32_t seq = ++n->adm_freeze_seq;
+
+    if (!seq) {
+        seq = ++n->adm_freeze_seq;
+        /* A poller may not have drained on every admin freeze. Do not
+         * accept a stale completion acknowledgement after wraparound. */
+        for (uint32_t p = 1; p <= n->nr_pollers; p++) {
+            qatomic_set(&n->adm_freeze_ack[p].drained, 0);
+            qatomic_set(&n->adm_freeze_ack[p].val, 0);
+        }
+    }
+    qatomic_store_release(&n->adm_freeze, seq);
+    nvme_wake_all_workers(n, true);
+    return seq;
+}
+
+bool nvme_freeze_wait(FemuCtrl *n, uint32_t seq, bool completions,
+                      int64_t deadline)
+{
+    for (uint32_t p = 1; p <= n->nr_pollers; p++) {
+        FemuPollerAck *ack = &n->adm_freeze_ack[p];
+        uint32_t *value = completions ? &ack->drained : &ack->val;
+        uint32_t spins = 0;
+
+        while (qatomic_load_acquire(value) != seq) {
+            if (g_get_monotonic_time() >= deadline) {
+                return false;
+            }
+            if (spins < 64) {
+                spins++;
+                g_thread_yield();
+            } else {
+                g_usleep(spins++ < 128 ? 5 : 50);
+            }
+        }
+    }
+    return true;
+}
+
 /*
  * Admission freeze, then drain, then pause, under the caller's deadline
  * (us, host monotonic clock), so a change after it sees every request
@@ -651,29 +693,11 @@ bool nvme_freeze_drain(FemuCtrl *n, int64_t deadline, bool *resume,
             !c[i]->adm_freeze_ack) {
             continue;
         }
-        seq[i] = ++c[i]->adm_freeze_seq;
-        if (!seq[i]) {
-            seq[i] = ++c[i]->adm_freeze_seq;
-        }
-        qatomic_store_release(&c[i]->adm_freeze, seq[i]);
-        nvme_wake_all_workers(c[i], true);
+        seq[i] = nvme_freeze_begin(c[i]);
     }
     for (i = 0; i < nc; i++) {
-        for (int p = 1; seq[i] && p <= (int)c[i]->nr_pollers; p++) {
-            uint32_t spins = 0;
-
-            while (qatomic_load_acquire(&c[i]->adm_freeze_ack[p].val) !=
-                   seq[i]) {
-                if (g_get_monotonic_time() > deadline) {
-                    goto undo;
-                }
-                if (spins < 64) {
-                    spins++;
-                    g_thread_yield();
-                } else {
-                    g_usleep(spins++ < 128 ? 5 : 50);
-                }
-            }
+        if (seq[i] && !nvme_freeze_wait(c[i], seq[i], false, deadline)) {
+            goto undo;
         }
     }
     for (i = 0; i < nc; i++) {

@@ -11,7 +11,6 @@
  * via VMState, with VM-stop quiesce/drain and transactional post_load.
  */
 #include "qemu/osdep.h"
-#include "qemu/error-report.h"
 #include "hw/pci/msix.h"
 #include "migration/blocker.h"
 #include "migration/misc.h"
@@ -139,90 +138,74 @@ static bool femu_mig_backlog_empty(FemuCtrl *n)
     return true;
 }
 
-/*
- * Freeze SQ admission, drain all in-flight FTL and poller queues to zero,
- * and pause pollers cleanly. Called when the VM stops (migration downtime,
- * pause, or savevm).
- */
-static bool femu_mig_quiesce(FemuCtrl *n)
+static void mig_release_admission(FemuCtrl *n)
+{
+    if (n->mig_freeze_seq &&
+        qatomic_read(&n->adm_freeze) == n->mig_freeze_seq) {
+        nvme_thaw(n);
+    }
+    n->mig_freeze_seq = 0;
+}
+
+/* A poller's empty observation may precede the last FTL return. Inspect
+ * the actual queues only after all owners have left their sweeps. Retry
+ * with admission still frozen and the original deadline. */
+static const char *mig_drain_workers(FemuCtrl *n)
 {
     int64_t deadline = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
-    uint32_t seq;
     bool resume;
 
-    if (n->mig_vm_stopped) {
-        return true;
+    if (!n->poller_on || !n->adm_freeze_ack ||
+        qatomic_read(&n->adm_freeze)) {
+        return "cannot acquire submission freeze";
     }
-    if (!n->dataplane_started) {
-        n->mig_resume_pollers = false;
-        n->mig_vm_stopped = true;
-        return true;
-    }
-
-    /* 1. Freeze SQ admission so pollers stop pulling new SQEs. */
-    if (n->poller_on && n->adm_freeze_ack) {
-        seq = ++n->adm_freeze_seq;
-        if (!seq) {
-            seq = ++n->adm_freeze_seq;
+    do {
+        n->mig_freeze_seq = nvme_freeze_begin(n);
+        if (!nvme_freeze_wait(n, n->mig_freeze_seq, true, deadline)) {
+            mig_release_admission(n);
+            return "pollers did not drain before the migration deadline";
         }
-        qatomic_store_release(&n->adm_freeze, seq);
-        nvme_wake_all_workers(n, true);
-
-        for (int p = 1; p <= n->nr_pollers; p++) {
-            uint32_t spins = 0;
-
-            while (qatomic_load_acquire(&n->adm_freeze_ack[p].val) != seq) {
-                if (g_get_monotonic_time() > deadline) {
-                    nvme_thaw(n);
-                    return false;
-                }
-                if (spins < 64) {
-                    spins++;
-                    g_thread_yield();
-                } else {
-                    g_usleep(spins++ < 128 ? 5 : 50);
-                }
-            }
+        if (!nvme_pause_by(n, deadline, &resume)) {
+            mig_release_admission(n);
+            return "worker sweeps did not finish before the migration deadline";
         }
-    }
-
-    /* 2. Drain to_ftl, to_poller, and pq[] while pollers post completions. */
-    {
-        uint32_t spins = 0;
-
-        while (!femu_mig_rings_empty(n)) {
-            if (g_get_monotonic_time() > deadline) {
-                nvme_thaw(n);
-                return false;
-            }
-            if (spins < 64) {
-                spins++;
-                g_thread_yield();
-            } else {
-                g_usleep(spins++ < 128 ? 5 : 50);
-            }
+        if (!femu_mig_backlog_empty(n) || femu_mig_rings_empty(n)) {
+            n->mig_resume_pollers = resume;
+            return NULL;
         }
-    }
-
-    /* 3. Pause pollers and FTL thread cleanly. */
-    resume = nvme_pause_pollers(n);
-
-    /*
-     * A completion waiting for CQ space can only move once the guest frees
-     * a slot, and the guest is stopped. Neither side may keep it, so refuse
-     * the stop for migration purposes rather than lose the command.
-     */
-    if (!femu_mig_backlog_empty(n)) {
         nvme_resume_pollers(n, resume);
-        nvme_thaw(n);
+    } while (g_get_monotonic_time() < deadline);
+
+    mig_release_admission(n);
+    return "FTL returns did not drain before the migration deadline";
+}
+
+/* A VM stop callback cannot propagate an error. Remember the first
+ * failure so pre_save and pre_load do not each wait another ten seconds.
+ * A full CQ stays paused until the guest is able to run again. */
+static bool femu_mig_quiesce(FemuCtrl *n, Error **errp)
+{
+    if (!n->mig_vm_stopped && !n->mig_stop_error) {
+        n->mig_resume_pollers = false;
+        if (n->dataplane_started) {
+            n->mig_stop_error = mig_drain_workers(n);
+        }
+        if (!n->mig_stop_error) {
+            n->mig_vm_stopped = true;
+            if (!femu_mig_backlog_empty(n)) {
+                n->mig_stop_error = "completion queue full with parked requests";
+            } else if (!femu_mig_rings_empty(n)) {
+                n->mig_stop_error = "paused controller has pending I/O";
+            } else {
+                nvme_ic_flush(n);
+                femu_mig_dirty_queues(n);
+            }
+        }
+    }
+    if (n->mig_stop_error) {
+        error_setg(errp, "femu: %s", n->mig_stop_error);
         return false;
     }
-
-    /* 4. Deliver interrupts held below the coalescing threshold. */
-    n->mig_resume_pollers = resume;
-    nvme_ic_flush(n);
-    femu_mig_dirty_queues(n);
-    n->mig_vm_stopped = true;
     return true;
 }
 
@@ -232,15 +215,16 @@ static void femu_mig_vm_state_change(void *opaque, bool running,
     FemuCtrl *n = opaque;
 
     if (!running) {
-        femu_mig_quiesce(n);
+        femu_mig_quiesce(n, NULL);
         return;
     }
+    n->mig_stop_error = NULL;
     if (n->mig_vm_stopped) {
         bool resume = n->mig_resume_pollers;
 
         n->mig_vm_stopped = false;
         n->mig_resume_pollers = false;
-        nvme_thaw(n);
+        mig_release_admission(n);
         nvme_resume_pollers(n, resume);
         if (qatomic_read(&n->health_pending) || n->outstanding_aers) {
             qemu_bh_schedule(n->aer_bh);
@@ -966,26 +950,24 @@ static bool mig_prepare_ftls(FemuCtrl *n, const SsdPersistKey *key,
                                      errp);
 }
 
-static int femu_vmstate_pre_save(void *opaque)
+static bool femu_vmstate_pre_save(void *opaque, Error **errp)
 {
     FemuCtrl *n = opaque;
     uint32_t qmax = MIN((uint32_t)(n->nr_io_queues + 1),
                         (uint32_t)FEMU_MIG_MAX_Q);
 
-    Error *local_err = NULL;
-
-    /* Snapshot the version and byte budget together. A peer selection
-     * affects only output, never what this controller accepts on load. */
+    /* Admin suspension is a separate owner. Its eventual Resume must
+     * never be replaced by a VM run-state transition. */
+    if (n->nvme_mig.suspended || n->starting || n->plm_st.held ||
+        n->vwc_held) {
+        error_setg(errp, "femu: controller transition or held admin command "
+                   "must finish before VMState save");
+        return false;
+    }
     if (!mig_select_output(n, n->mig_peer, &n->mig_hdr.version,
-                           &n->mig_send_limit, &local_err)) {
-        error_report_err(local_err);
-        return -EINVAL;
-    }
-    if (!femu_mig_quiesce(n)) {
-        return -EBUSY;
-    }
-    if (!femu_mig_rings_empty(n)) {
-        return -EBUSY;
+                           &n->mig_send_limit, errp) ||
+        !femu_mig_quiesce(n, errp)) {
+        return false;
     }
     n->mig_bar = n->bar;
     n->mig_dbs_addr = n->dbs_addr;
@@ -1042,12 +1024,14 @@ static int femu_vmstate_pre_save(void *opaque)
     if (!mig_queues_match(n, qmax) ||
         (n->mig_was_enabled &&
          n->page_size != (1u << (12 + NVME_CC_MPS(n->bar.cc))))) {
-        return -EINVAL;
+        error_setg(errp, "femu: inconsistent source queue layout");
+        return false;
     }
 
     if (mig_send_events(n, n->mig_peer)) {
         if (!femu_mig_snapshot_events(n)) {
-            return -EINVAL;
+            error_setg(errp, "femu: cannot capture asynchronous event state");
+            return false;
         }
         n->mig_hdr.feature_mask |= FEMU_MIG_ASYNC_EVENTS;
     }
@@ -1059,7 +1043,7 @@ static int femu_vmstate_pre_save(void *opaque)
      */
     n->mig_last_data_bytes = (n->mbe && n->mbe->size > 0) ?
         (uint64_t)n->mbe->size : 0;
-    return 0;
+    return true;
 }
 
 static void femu_vmstate_post_save(void *opaque)
@@ -1084,8 +1068,7 @@ static bool femu_vmstate_pre_load(void *opaque, Error **errp)
         error_setg(errp, "femu: destination requires migratable=on");
         return false;
     }
-    if (!femu_mig_quiesce(n)) {
-        error_setg(errp, "femu: destination queues did not drain");
+    if (!femu_mig_quiesce(n, errp)) {
         return false;
     }
     mig_clear_transfer(n);
@@ -1417,7 +1400,7 @@ const VMStateDescription femu_vmstate = {
     .name = "femu",
     .version_id = 2,
     .minimum_version_id = 2,
-    .pre_save = femu_vmstate_pre_save,
+    .pre_save_errp = femu_vmstate_pre_save,
     .post_save = femu_vmstate_post_save,
     .pre_load_errp = femu_vmstate_pre_load,
     .post_load_errp = femu_vmstate_post_load,

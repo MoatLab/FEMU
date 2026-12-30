@@ -345,6 +345,7 @@ typedef struct FemuSweep {
 /* Per-poller ack slot (adm_freeze_ack, fs_fence_ack), cacheline-isolated. */
 typedef struct FemuPollerAck {
     uint32_t val;
+    uint32_t drained; /* admission frozen and completions drained or parked */
 } QEMU_ALIGNED(64) FemuPollerAck;
 
 /*
@@ -609,6 +610,8 @@ typedef struct FemuCtrl {
     Error           *migration_blocker;
     VMChangeStateEntry *mig_vmstate_cb;
     bool            mig_vm_stopped;
+    const char      *mig_stop_error; /* first failure until resume or reset */
+    uint32_t        mig_freeze_seq; /* only thaw a freeze owned by VMState */
     FemuStateHeader mig_hdr;
     /* Wire scalars stay separate until all incoming buffers are prepared. */
     NvmeBar         mig_bar;

@@ -1344,6 +1344,9 @@ void hiops_rammap_teardown(FemuCtrl *n);
 void nvme_wrr_reset(FemuCtrl *n);
 bool nvme_pause_pollers(FemuCtrl *n);
 bool nvme_pause_by(FemuCtrl *n, int64_t deadline, bool *resume);
+uint32_t nvme_freeze_begin(FemuCtrl *n);
+bool nvme_freeze_wait(FemuCtrl *n, uint32_t seq, bool completions,
+                      int64_t deadline);
 bool nvme_freeze_drain(FemuCtrl *n, int64_t deadline, bool *resume,
                        Error **errp);
 uint32_t femu_ftl_hold_put(FemuCtrl *n, uint32_t hold);

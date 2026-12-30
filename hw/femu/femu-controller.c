@@ -32,6 +32,7 @@ void nvme_clear_ctrl(FemuCtrl *n, bool shutdown, uint8_t why)
      */
     resume = nvme_pause_pollers(n);
     n->mig_resume_pollers = false;
+    n->mig_stop_error = NULL;
     hiops_rammap_teardown(n);
     femu_nvme_mig_reset(n);
     femu_rate_stop(n);

@@ -29,15 +29,20 @@ device. This path does not transfer user payloads or guest RAM.
    `backend_reserve=off` requests demand allocation via `RAM_NORESERVE`.
    Make sure the host can supply memory for pages the guest actually uses.
 2. **Switchover quiesce.** When the VM stops for switchover,
-   `femu_mig_quiesce()` freezes SQ admission, drains `to_ftl`, `to_poller` and
-   `pq[]` to zero (up to a 10 s deadline), pauses pollers and the FTL thread,
-   flushes held coalesced interrupts, and marks host-mapped guest CQ, EventIdx
-   and shadow-doorbell pages dirty (`femu_mig_dirty_queues()`) so the final
-   RAM pass transmits them.
+   `femu_mig_quiesce()` freezes SQ admission. Each poller reports when
+   its completion queue has drained or a completion is parked. FEMU then
+   pauses the pollers and FTL workers and checks all rings and heaps with
+   their owners stopped. A late FTL return triggers a fresh drain with
+   admission still frozen. The acknowledgements, sweep waits and retries
+   share one 10 s deadline. On success FEMU flushes held interrupts and
+   marks mapped CQ, EventIdx and shadow-doorbell pages dirty for the final
+   RAM pass.
 3. **Full-CQ refusal.** If any completion is parked in `cpl_backlog` because
    its CQ is full, only the guest can free a slot and the guest is stopped.
-   `femu_mig_quiesce()` refuses the stop (`-EBUSY`) rather than dropping the
-   completion.
+   FEMU refuses the transfer and retains the pending completion until
+   resume. After a timeout the drain releases its own freeze. The first
+   stop error is retained until resume or reset, so a save during the
+   same stop does not repeat the wait.
 4. **VMState transfer and validation.** PCI config space, MSI-X tables, BAR0
    registers, NVMe features, shadow-doorbell GPAs, Admin and I/O queue
    descriptors, and serialized BBSSD FTL state travel in `femu_vmstate`. On

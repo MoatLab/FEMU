@@ -3862,8 +3862,19 @@ void *nvme_poller(void *arg)
                         nvme_ic_has_held(n, index);
         }
         if (unlikely(fz)) {
-            /* this sweep took no SQE: the drain may count on it */
-            qatomic_store_release(&n->adm_freeze_ack[index].val, fz);
+            FemuPollerAck *ack = &n->adm_freeze_ack[index];
+
+            /* Admin callers need only a sweep with no new submissions.
+             * Only this poller may inspect its live completion heap. Let
+             * VMState pause and inspect a parked CQ without waiting for
+             * a stopped guest to release a slot. */
+            qatomic_store_release(&ack->val, fz);
+            if (!QTAILQ_EMPTY(&n->cpl_backlog[index]) ||
+                (!femu_ring_count(n->to_ftl[index]) &&
+                 !nvme_to_poller_pending(n, index) &&
+                 !femu_cplq_size(n->pq[index]))) {
+                qatomic_store_release(&ack->drained, fz);
+            }
         }
 
         if (ps) {
