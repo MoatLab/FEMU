@@ -14,6 +14,12 @@ A summary alone contains no FTL state. The entire transfer must fit in
 64 MiB and a whole number of dwords. The controller plans each section
 while paused and emits directly into one DMA buffer.
 
+The summary totals host and NAND write pages across allocated namespaces
+and shards. A shared FTL contributes once. Each total saturates at the
+largest 64-bit unsigned value. Queue and page counts are captured while
+workers are paused, before resuming I/O and transferring the result to
+guest memory. Failed result transfers do not increment the save count.
+
 Set State requires the exact returned length. A stream contains an optional
 source clock followed by one section per independent namespace or shard,
 in order. All sections are validated before installation. An older snapshot
