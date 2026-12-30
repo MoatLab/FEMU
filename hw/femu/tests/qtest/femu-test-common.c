@@ -254,25 +254,30 @@ void femu_flr_reenable(FemuCtrlState *c, bool enabled)
 }
 
 /* one I/O queue pair with interrupts left off: completions are polled */
-void femu_create_io_queues(FemuCtrlState *c)
+void femu_create_io_pair(FemuCtrlState *c, FemuQueue *q, uint16_t qid)
 {
     NvmeCmd cmd;
 
-    femu_queue_init(c, &c->io, 1);
+    femu_queue_init(c, q, qid);
 
     memset(&cmd, 0, sizeof(cmd));
     cmd.opcode = NVME_ADM_CMD_CREATE_CQ;
-    cmd.dptr.prp1 = cpu_to_le64(c->io.cq_addr);
-    cmd.cdw10 = cpu_to_le32(((FEMU_QSIZE - 1) << 16) | c->io.qid);
+    cmd.dptr.prp1 = cpu_to_le64(q->cq_addr);
+    cmd.cdw10 = cpu_to_le32(((FEMU_QSIZE - 1) << 16) | q->qid);
     cmd.cdw11 = cpu_to_le32(NVME_CQ_PC);
     g_assert_cmpint(femu_admin(c, &cmd), ==, NVME_SUCCESS);
 
     memset(&cmd, 0, sizeof(cmd));
     cmd.opcode = NVME_ADM_CMD_CREATE_SQ;
-    cmd.dptr.prp1 = cpu_to_le64(c->io.sq_addr);
-    cmd.cdw10 = cpu_to_le32(((FEMU_QSIZE - 1) << 16) | c->io.qid);
-    cmd.cdw11 = cpu_to_le32((c->io.qid << 16) | NVME_SQ_PC);
+    cmd.dptr.prp1 = cpu_to_le64(q->sq_addr);
+    cmd.cdw10 = cpu_to_le32(((FEMU_QSIZE - 1) << 16) | q->qid);
+    cmd.cdw11 = cpu_to_le32((q->qid << 16) | NVME_SQ_PC);
     g_assert_cmpint(femu_admin(c, &cmd), ==, NVME_SUCCESS);
+}
+
+void femu_create_io_queues(FemuCtrlState *c)
+{
+    femu_create_io_pair(c, &c->io, 1);
 }
 
 void femu_share_cq(FemuCtrlState *c, FemuQueue *sq2)

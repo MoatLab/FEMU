@@ -501,6 +501,7 @@ void femu_enable_csi(FemuCtrlState *c, QPCIDevice *pdev,
                      QGuestAllocator *alloc);
 void femu_disable(FemuCtrlState *c);
 void femu_flr_reenable(FemuCtrlState *c, bool enabled);
+void femu_create_io_pair(FemuCtrlState *c, FemuQueue *q, uint16_t qid);
 void femu_create_io_queues(FemuCtrlState *c);
 uint16_t femu_rw(FemuCtrlState *c, uint8_t opcode, uint64_t slba,
                  uint64_t data);

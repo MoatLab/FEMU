@@ -1416,11 +1416,97 @@ void femu_test_rber_vth_and_ldpc(void *obj, void *data,
     }
 }
 
+/* A nonzero generation identifies a single write across CID wraps. */
+static void mixed_page(uint8_t *page, uint32_t generation)
+{
+    for (unsigned i = 0; i < FEMU_DATA_SIZE; i += sizeof(uint32_t)) {
+        stl_le_p(page + i, generation);
+    }
+}
+
+static void mixed_stage(FemuCtrlState *c, FemuQueue *writer, unsigned index,
+                        uint32_t generation, uint64_t rd, uint64_t wr)
+{
+    QTestState *qts = c->pdev->bus->qts;
+    NvmeRwCmd rw = {
+        .opcode = NVME_CMD_READ,
+        .nsid = cpu_to_le32(1),
+        .dptr.prp1 = cpu_to_le64(rd),
+        .nlb = cpu_to_le16(7),
+        .slba = cpu_to_le64(index * 8),
+    };
+
+    qtest_memset(qts, rd, 0xff, FEMU_DATA_SIZE);
+    femu_stage_cmd(c, &c->io, (NvmeCmd *)&rw);
+    if (generation) {
+        uint8_t page[FEMU_DATA_SIZE];
+
+        mixed_page(page, generation);
+        qtest_memwrite(qts, wr, page, sizeof(page));
+        rw.opcode = NVME_CMD_WRITE;
+        rw.dptr.prp1 = cpu_to_le64(wr);
+        femu_stage_cmd(c, writer, (NvmeCmd *)&rw);
+    } else {
+        uint8_t range[16] = { 0 };
+        NvmeCmd dsm = {
+            .opcode = NVME_CMD_DSM,
+            .nsid = cpu_to_le32(1),
+            .dptr.prp1 = cpu_to_le64(wr),
+            .cdw11 = cpu_to_le32(FEMU_DSM_AD),
+        };
+
+        stl_le_p(range + 4, 8);
+        stq_le_p(range + 8, index * 8);
+        qtest_memwrite(qts, wr, range, sizeof(range));
+        femu_stage_cmd(c, writer, &dsm);
+    }
+}
+
+/* Read and mutation CIDs alternate. Completions can arrive in any order. */
+static void mixed_drain(FemuCtrlState *c, FemuQueue *q, uint16_t first,
+                        unsigned depth)
+{
+    bool seen[FEMU_QSIZE] = { false };
+
+    for (unsigned i = 0; i < depth; i++) {
+        uint16_t cid, delta;
+
+        g_assert_cmpint(femu_complete(c, q, &cid, NULL), ==, NVME_SUCCESS);
+        delta = cid - first;
+        g_assert_cmpuint(delta % 2, ==, 0);
+        g_assert_cmpuint(delta / 2, <, depth);
+        g_assert_false(seen[delta / 2]);
+        seen[delta / 2] = true;
+    }
+}
+
+static void mixed_verify(FemuCtrlState *c, uint64_t rd, const uint32_t *state,
+                         unsigned count)
+{
+    QTestState *qts = c->pdev->bus->qts;
+    uint8_t page[FEMU_DATA_SIZE], want[FEMU_DATA_SIZE];
+    uint64_t mapped, lost, orphans, live = 0;
+    g_autofree char *check = NULL;
+
+    for (unsigned i = 0; i < count; i++) {
+        g_assert_cmpint(femu_rw(c, NVME_CMD_READ, i * 8, rd), ==, NVME_SUCCESS);
+        qtest_memread(qts, rd, page, sizeof(page));
+        mixed_page(want, state[i]);
+        g_assert_cmpmem(page, sizeof(page), want, sizeof(want));
+        live += state[i] != 0;
+    }
+    check = femu_get_ftl_prop_str(qts, "mix", "x-ftl-check");
+    g_assert_cmpint(sscanf(check, "%" SCNu64 " %" SCNu64 " %" SCNu64,
+                           &mapped, &lost, &orphans), ==, 3);
+    g_assert_cmpuint(mapped, ==, live);
+    g_assert_cmpuint(lost, ==, 0);
+    g_assert_cmpuint(orphans, ==, 0);
+}
+
 /*
- * Race a read against a write or deallocation of the same page. Each
- * iteration waits for both completions, so the only legal values are
- * the old page and the new one. Overwrite beyond raw capacity to force
- * collection, then check every page against the last completed mutation.
+ * Each burst races reads against writes and deallocations on another
+ * poller. An odd stride visits distinct pages within the burst, so each
+ * read can return only its preceding generation or the new one.
  */
 void femu_test_inline_mixed(void *obj, void *data, QGuestAllocator *alloc)
 {
@@ -1428,76 +1514,62 @@ void femu_test_inline_mixed(void *obj, void *data, QGuestAllocator *alloc)
     QTestState *qts = femu->dev.bus->qts;
     FemuCtrlState c = { 0 };
     FemuQueue writer = { 0 };
-    uint64_t wr = guest_alloc(alloc, FEMU_DATA_SIZE);
-    uint64_t rd = guest_alloc(alloc, FEMU_DATA_SIZE);
-    uint8_t expected[128] = { 0 };
-    uint8_t page[FEMU_DATA_SIZE];
-    uint32_t seed = 983;
+    uint64_t wr = guest_alloc(alloc, FEMU_QSIZE * FEMU_DATA_SIZE);
+    uint64_t rd = guest_alloc(alloc, FEMU_QSIZE * FEMU_DATA_SIZE);
+    uint32_t state[128] = { 0 };
+    uint32_t seed = 983, serial = 0;
+    bool soak = !g_strcmp0(g_getenv("FEMU_MIXED_SOAK"), "1");
+    unsigned bursts = soak ? 16384 : 128;
 
     femu_enable(&c, &femu->dev, alloc);
     femu_create_io_queues(&c);
-    femu_zap_create_queue(&c, &writer, 2);
-    for (unsigned i = 0; i < 2048; i++) {
-        NvmeRwCmd rw = {
-            .opcode = NVME_CMD_READ,
-            .nsid = cpu_to_le32(1),
-            .dptr.prp1 = cpu_to_le64(rd),
-            .nlb = cpu_to_le16(7),
-        };
-        unsigned index;
-        uint8_t next;
+    femu_create_io_pair(&c, &writer, 2);
+    for (unsigned i = 0; i < 2048 + bursts; i++) {
+        unsigned depth = i < 2048 ? 1 : FEMU_QSIZE - 1;
+        uint32_t next[FEMU_QSIZE];
+        unsigned index[FEMU_QSIZE];
+        uint16_t first = c.cid;
 
         seed = seed * 1664525 + 1013904223;
-        index = seed >> 25;
-        next = i % 5 ? 1 + (i % 254) : 0;
-        rw.slba = cpu_to_le64(index * 8);
-        qtest_memset(qts, rd, 0xff, sizeof(page));
-        femu_stage_cmd(&c, &c.io, (NvmeCmd *)&rw);
-        if (next) {
-            rw.opcode = NVME_CMD_WRITE;
-            rw.dptr.prp1 = cpu_to_le64(wr);
-            qtest_memset(qts, wr, next, sizeof(page));
-            femu_zap_queue(&c, &writer, (NvmeCmd *)&rw);
-        } else {
-            uint8_t range[16] = { 0 };
-            NvmeCmd dsm = {
-                .opcode = NVME_CMD_DSM,
-                .nsid = cpu_to_le32(1),
-                .dptr.prp1 = cpu_to_le64(wr),
-                .cdw11 = cpu_to_le32(FEMU_DSM_AD),
-            };
+        for (unsigned j = 0; j < depth; j++) {
+            unsigned offset = j * FEMU_DATA_SIZE;
 
-            stl_le_p(range + 4, 8);
-            stq_le_p(range + 8, index * 8);
-            qtest_memwrite(qts, wr, range, sizeof(range));
-            femu_zap_queue(&c, &writer, &dsm);
+            index[j] = ((seed >> 25) + j * (seed | 1)) % ARRAY_SIZE(state);
+            next[j] = serial % 5 ? serial + 1 : 0;
+            serial++;
+            mixed_stage(&c, &writer, index[j], next[j], rd + offset,
+                        wr + offset);
         }
-        if (i & 1) {
-            femu_zap_ring(&c, &writer);
+        femu_zap_ring(&c, i & 1 ? &writer : &c.io);
+        femu_zap_ring(&c, i & 1 ? &c.io : &writer);
+        mixed_drain(&c, &c.io, first, depth);
+        mixed_drain(&c, &writer, first + 1, depth);
+        for (unsigned j = 0; j < depth; j++) {
+            uint8_t page[FEMU_DATA_SIZE], want[FEMU_DATA_SIZE];
+            uint32_t generation;
+
+            qtest_memread(qts, rd + j * FEMU_DATA_SIZE, page, sizeof(page));
+            generation = ldl_le_p(page);
+            g_assert_true(generation == state[index[j]] ||
+                          generation == next[j]);
+            mixed_page(want, generation);
+            g_assert_cmpmem(page, sizeof(page), want, sizeof(want));
+            state[index[j]] = next[j];
         }
-        qpci_io_writel(c.pdev, c.bar, femu_sq_doorbell(&c, c.io.qid),
-                       c.io.sq_tail);
-        if (!(i & 1)) {
-            femu_zap_ring(&c, &writer);
+        if (soak && i >= 2048 && (i + 1 - 2048) % 4096 == 0) {
+            mixed_verify(&c, rd, state, ARRAY_SIZE(state));
+            femu_disable(&c);
+            femu_queue_free(&c, &writer);
+            femu_queue_free(&c, &c.io);
+            memset(&c, 0, sizeof(c));
+            femu_enable(&c, &femu->dev, alloc);
+            femu_create_io_queues(&c);
+            femu_create_io_pair(&c, &writer, 2);
+            mixed_verify(&c, rd, state, ARRAY_SIZE(state));
         }
-        g_assert_cmpint(femu_complete(&c, &c.io, NULL, NULL), ==, NVME_SUCCESS);
-        g_assert_cmpint(femu_zap_complete(&c, &writer, NULL), ==, NVME_SUCCESS);
-        qtest_memread(qts, rd, page, sizeof(page));
-        g_assert_true(page[0] == expected[index] || page[0] == next);
-        for (unsigned j = 1; j < sizeof(page); j++) {
-            g_assert_cmpuint(page[j], ==, page[0]);
-        }
-        expected[index] = next;
     }
     g_assert_cmpuint(femu_ftl_trace_id(qts, "mix", 5), >, 0);
-    for (unsigned i = 0; i < ARRAY_SIZE(expected); i++) {
-        g_assert_cmpint(femu_rw(&c, NVME_CMD_READ, i * 8, rd), ==,
-                        NVME_SUCCESS);
-        qtest_memread(qts, rd, page, sizeof(page));
-        for (unsigned j = 0; j < sizeof(page); j++) {
-            g_assert_cmpuint(page[j], ==, expected[i]);
-        }
-    }
+    mixed_verify(&c, rd, state, ARRAY_SIZE(state));
     g_assert_cmpuint(femu_g1_qom_get(qts, "mix", "x-ftl-inline-steps"), >, 0);
     femu_disable(&c);
     femu_queue_free(&c, &writer);

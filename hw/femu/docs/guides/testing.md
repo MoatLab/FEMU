@@ -80,6 +80,28 @@ address 04.0; a case can add its own device options. The CXL cases start
 their own machine with a `femu-cxl-ssd`, which the `x86_64-softmmu` build
 includes by default.
 
+### Mixed I/O across pollers
+
+The two inline mixed tests pair a read on one queue with an overwrite
+or deallocation on another. They run 2,048 single pairs and then fill
+all 15 usable entries on each queue for 128 bursts. Each read must match
+the entire old or new page. The tests check completion IDs in any order,
+garbage collection, final bytes and FTL mapping counts.
+
+For a longer run from the build directory, use
+
+```sh
+base=/x86_64/pc/i440FX-pcihost/pci-bus-pc/pci-bus/femu/femu-tests
+FEMU_MIXED_SOAK=1 QTEST_QEMU_BINARY=./qemu-system-x86_64 \
+    ./tests/qtest/qos-test -p "$base/bbssd-inline-mixed" \
+                           -p "$base/fdp-inline-mixed"
+```
+
+This increases the burst count to 16,384 per mode. Every 4,096 bursts,
+the test drains both queues, checks all 128 pages and mappings, resets
+the controller, recreates the queues and checks the same state again.
+The separate `shared-cq-reuse` test covers reset with held completions.
+
 ### Sanitizer build
 
 CI also runs the unit tests and qtests in a build with AddressSanitizer,
