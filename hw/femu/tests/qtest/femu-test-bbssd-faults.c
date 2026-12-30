@@ -2654,6 +2654,56 @@ static void femu_sdc_one(QTestState *qts, const char *spec)
     qobject_unref(rsp);
 }
 
+/* Interrupt a repair and a newly corrupted program in the same Flush. */
+void femu_test_durable_sdc(void *obj, void *data, QGuestAllocator *alloc)
+{
+    QFemu *femu = obj;
+    QTestState *qts = femu->dev.bus->qts;
+    FemuCtrlState c = { 0 };
+    uint64_t buf = guest_alloc(alloc, 4096);
+    NvmeCmd flush = { .opcode = NVME_CMD_FLUSH, .nsid = cpu_to_le32(1) };
+    uint64_t lpns, gens, ended;
+    int64_t t0;
+    QDict *rsp;
+
+    femu_enable(&c, &femu->dev, alloc);
+    femu_create_io_queues(&c);
+    rsp = qtest_qmp(qts, "{'execute':'qom-set','arguments':{"
+                    "'path':'/machine/peripheral/power',"
+                    "'property':'x-sdc','value':'1:misdirect:1'}}");
+    g_assert_true(qdict_haskey(rsp, "error"));
+    qobject_unref(rsp);
+
+    femu_sdc_one(qts, "1:lost:0");
+    femu_power_write(&c, buf, 1, 0, 8, 0x11, true);
+    g_assert_cmphex(femu_durable_cmd(&c, NVME_CMD_READ, buf, 0, 1, 0), ==,
+                    NVME_UNRECOVERED_READ);
+    femu_power_write(&c, buf, 1, 0, 8, 0x22, false);
+    femu_power_read(&c, buf, 1, 0, 0x22);
+    femu_sdc_one(qts, "1:flip:8");
+    femu_power_write(&c, buf, 1, 8, 8, 0x33, false);
+    g_assert_cmphex(femu_durable_cmd(&c, NVME_CMD_READ, buf, 8, 1, 0), ==,
+                    NVME_UNRECOVERED_READ);
+    femu_submit(&c, &c.io, &flush);
+    t0 = g_get_monotonic_time();
+    do {
+        g_usleep(1000);
+        femu_durable_counts(qts, &lpns, &gens, &ended);
+    } while (gens - ended < 2 && g_get_monotonic_time() - t0 < G_USEC_PER_SEC);
+    g_assert_cmpuint(gens - ended, ==, 2);
+    g_assert_cmphex(femu_durable_cmd(&c, NVME_CMD_DSM, buf, 1, 1, 0), ==,
+                    NVME_SUCCESS);
+    femu_power_cut(&c);
+    g_assert_cmphex(femu_durable_cmd(&c, NVME_CMD_READ, buf, 0, 1, 0), ==,
+                    NVME_UNRECOVERED_READ);
+    femu_power_read(&c, buf, 1, 1, 0);
+    femu_power_read(&c, buf, 1, 8, 0);
+    femu_queue_free(&c, &c.io);
+    femu_disable(&c);
+    guest_free(alloc, buf);
+    qos_invalidate_command_line();
+}
+
 /* Check both the status and the exact data returned for a spoiled LBA. */
 static void fdp_sdc_read(FemuCtrlState *c, uint64_t buf, uint64_t lba,
                          bool check, uint8_t pattern, bool flip)
@@ -2808,7 +2858,7 @@ void femu_test_sdc(void *obj, void *data, QGuestAllocator *alloc)
         const char *cases[][2] = {
             { "'sdc':true", "sdc needs power_loss=on" },
             { "'buffer_size':16,'vwc':1,'power_loss':true,'sdc':true,"
-              "'durable_at_done':true", "sdc is not supported with durable" },
+              "'durable_at_done':true", "sdc with durable_at_done" },
             { "'sdc_ppm':10", "sdc_ppm and sdc_kind need sdc=on" },
             { "'buffer_size':16,'vwc':1,'power_loss':true,'sdc':true,"
               "'sdc_kind':'bad'", "sdc_kind flip, lost, misdirect or mix" },

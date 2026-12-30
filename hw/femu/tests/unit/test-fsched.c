@@ -1957,6 +1957,10 @@ static void test_sdc_device(void)
     d.fdp = true;
     refused(&d, "@write#1 sdc kind=flip", "sdc is not supported with FDP");
     d.fdp = false;
+    d.durable_at_done = true;
+    accepted(&d, "@write#1 sdc kind=flip");
+    accepted(&d, "@write#1 sdc kind=lost");
+    refused(&d, "@write#1 sdc kind=misdirect", "misdirect cannot use");
     d.sdc = false;
     refused(&d, "@write#1 sdc kind=flip", "sdc needs sdc=on");
 }

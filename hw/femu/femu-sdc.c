@@ -67,14 +67,16 @@ bool femu_sdc_init(FemuCtrl *n, Error **errp)
         error_setg(errp, "sdc needs power_loss=on");
         return false;
     }
-    /*
-     * awupf_lbas: a misdirected page is outside the transaction it would
-     * have to roll back with.
-     */
-    if (n->durable_at_done || n->persist_file || n->awupf_lbas) {
+    if (n->persist_file || n->awupf_lbas) {
         error_setg(errp, "sdc is not supported with %s",
-                   n->durable_at_done ? "durable_at_done" :
                    n->persist_file ? "persist_file" : "awupf_lbas");
+        return false;
+    }
+    /* The journal covers the programmed page, not a misdirected target. */
+    if (n->durable_at_done && kind != FEMU_SDC_FLIP &&
+        kind != FEMU_SDC_LOST) {
+        error_setg(errp, "sdc with durable_at_done requires sdc_kind=flip "
+                   "or lost");
         return false;
     }
     if (n->sdc_ppm > 1000000 || kind < 0) {
@@ -238,6 +240,10 @@ static void femu_sdc_test_set(Object *obj, const char *value, Error **errp)
     if (k <= 0 || !ns || !ns->sdc || lba >= ns->ns_blks) {
         error_setg(errp, "x-sdc needs sdc=on and <nsid>:<kind>:<lba> of a "
                    "namespace");
+        return;
+    }
+    if (n->durable_at_done && k == FEMU_SDC_MISDIRECT) {
+        error_setg(errp, "x-sdc misdirect cannot use durable_at_done");
         return;
     }
     if (qatomic_load_acquire(&n->sdc_one_kind)) {

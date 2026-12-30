@@ -1328,9 +1328,15 @@ The FTL thread draws one as each page of a write goes into the store:
 
 A write of a block clears its mark, and so does a deallocation. The
 mark stands in for an LBA tag or version that no longer matches (OCP
-E2E-5). FEMU corrects no fault, so C0h Corrected Errors reads 0. Not
-with `durable_at_done`, `persist_file` or `awupf_lbas`: a misdirected
-page lies outside the transaction it would have to roll back with.
+E2E-5). FEMU corrects no fault, so C0h Corrected Errors reads 0.
+
+With `durable_at_done=on`, set `sdc_kind=flip` or `sdc_kind=lost`.
+The program journal restores the old corruption marks along with the
+page when a cut interrupts a write or repair. A deallocation clears
+the affected marks even if the previous program is still pending.
+Misdirection writes outside the page covered by the journal, so the
+default mix, misdirection draws and explicit misdirection requests are
+excluded. SDC remains incompatible with `persist_file` and `awupf_lbas`.
 
 #### Power-loss protection (plp)
 

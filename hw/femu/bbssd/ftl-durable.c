@@ -349,14 +349,16 @@ static void ssd_gen_patch_one(struct ssd *ssd, NvmeNamespace *ns, ssd_gen *g,
         switch (how) {
         case FEMU_DURABLE_DEALLOC:
             memset(g->undo + (i << shift), 0, 1u << shift);
-            g->lba_state[i] &= ~1;
+            /* DSM clears allocation and SDC but preserves read errors. */
+            g->lba_state[i] &= ~(1 | 4);
             break;
         case FEMU_DURABLE_ZEROES_DEAC:
             memset(g->undo + (i << shift), 0, 1u << shift);
             g->lba_state[i] = 0;
             break;
         case FEMU_DURABLE_UNCOR:
-            g->lba_state[i] |= 3;
+            /* Write Uncorrectable replaces any previous SDC mark. */
+            g->lba_state[i] = 3;
             break;
         }
     }

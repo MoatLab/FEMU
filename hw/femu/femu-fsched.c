@@ -417,6 +417,10 @@ static bool fs_needs(const FemuFsDev *dev, const FsAction *a,
     if (a->act == FEMU_FS_ACT_SDC && !dev->sdc) {
         return fs_fail(err, errlen, "action sdc needs sdc=on");
     }
+    if (a->act == FEMU_FS_ACT_SDC && dev->durable_at_done &&
+        l->sdc_kind == FEMU_FS_SDC_MISDIRECT) {
+        return fs_fail(err, errlen, "sdc misdirect cannot use durable_at_done");
+    }
     /* FDP power loss excludes the event scheduler */
     if (a->act == FEMU_FS_ACT_SDC && dev->fdp) {
         return fs_fail(err, errlen, "action sdc is not supported with FDP");

@@ -3783,7 +3783,7 @@ void femu_test_fdp_ns_refused(void *obj, void *data,
     } cases[] = {
         { "'devsz_mb':1,'femu_mode':1,'namespaces':2,'subsys':'fdpsub',"
           "'power_loss':true,'buffer_size':4,'sdc':true,"
-          "'durable_at_done':true", "sdc is not supported with durable" },
+          "'durable_at_done':true", "sdc with durable_at_done" },
         { "'devsz_mb':1,'femu_mode':1,'subsys':'fdpsub','power_loss':true,"
           "'buffer_size':4,'awupf_lbas':2", "power_loss with FDP" },
         { "'devsz_mb':1,'femu_mode':1,'namespaces':2,'subsys':'fdpsub',"

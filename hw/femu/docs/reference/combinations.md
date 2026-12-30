@@ -410,6 +410,8 @@ own description allows. A message keeps its format directives (`%s`,
 - femu: backend_mode=metaonly is not supported with memdev, migratable, cxl_ssd, persist_file, shared namespaces, meta, power_loss, durable_at_done, pi, x-opal, kpio, sdc or OCSSD
 - femu: backend_mode=sparse-file is not supported with memdev, migratable, cxl_ssd, persist_file, shared namespaces, meta, power_loss, durable_at_done, pi, x-opal, kpio, sdc or OCSSD
 - femu: shared memdev (share=on) is not supported with power_loss, durable_at_done or persist_file
+- sdc with durable_at_done requires sdc_kind=flip or lost
+- x-sdc misdirect cannot use durable_at_done
 
 ## `ecc_retention_sec`
 
@@ -2064,11 +2066,13 @@ own description allows. A message keeps its format directives (`%s`,
 - femu: backend_mode=sparse-file is not supported with memdev, migratable, cxl_ssd, persist_file, shared namespaces, meta, power_loss, durable_at_done, pi, x-opal, kpio, sdc or OCSSD
 - sdc is not supported with %s
 - sdc needs power_loss=on
+- sdc with durable_at_done requires sdc_kind=flip or lost
 - sdc_ppm and sdc_kind need sdc=on
 - x-sdc needs sdc=on and <nsid>:<kind>:<lba> of a namespace
 
 ## `sdc_kind`
 
+- sdc with durable_at_done requires sdc_kind=flip or lost
 - sdc_ppm and sdc_kind need sdc=on
 - sdc_ppm must be 0 to 1000000 and sdc_kind flip, lost, misdirect or mix
 

@@ -806,7 +806,8 @@ static const FemuPropDesc femu_ctrl_descs[] = {
       "with power_loss: media faults that leave wrong data, drawn as each "
       "page of a write goes in (sdc_ppm, sdc_kind); a spoiled block reads "
       "back with 81h under e2e_check, else wrong data with success; not "
-      "with durable_at_done, persist_file or awupf_lbas; off (default)" },
+      "with persist_file or awupf_lbas; durable_at_done needs sdc_kind=flip "
+      "or lost; off (default)" },
     { "sdc_ppm",
       "with sdc: faults per million page installs, drawn from sdc_seed; "
       "0 (default) injects only through x-sdc" },
