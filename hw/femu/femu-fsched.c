@@ -417,7 +417,7 @@ static bool fs_needs(const FemuFsDev *dev, const FsAction *a,
     if (a->act == FEMU_FS_ACT_SDC && !dev->sdc) {
         return fs_fail(err, errlen, "action sdc needs sdc=on");
     }
-    /* the FDP write path installs no page through the sdc draws */
+    /* FDP power loss excludes the event scheduler */
     if (a->act == FEMU_FS_ACT_SDC && dev->fdp) {
         return fs_fail(err, errlen, "action sdc is not supported with FDP");
     }

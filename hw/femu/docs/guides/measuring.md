@@ -803,8 +803,9 @@ These actions change one command and nothing after it. Each writes an
   `outside`, at the selection. An `sdc` whose Write fails before it
   installs the block has no effect, reason `cmd-failed`. One that
   installed the block is `done`, even if the Write fails later: the
-  stored bytes are wrong. Realize refuses `sdc` with FDP, whose write
-  path installs no page through the draws.
+  stored bytes are wrong. FDP supports `sdc=on` with fault draws and
+  `x-sdc`. Scheduled `sdc` actions require `events_file`, which FDP
+  power loss excludes.
 
 | Action | `apply` outcome | Fields |
 | --- | --- | --- |

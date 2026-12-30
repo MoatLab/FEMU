@@ -941,6 +941,33 @@ void femu_register_tests_bbssd_b(void)
             "subsys=fdpsub,namespaces=2,namespace_phls=0:1,,1:2,"
             "buffer_size=4,power_loss=on,vwc=1,durable_at_done=on,pg_wr_lat=2000000000",
     });
+    qos_add_test("power-fdp-sdc-plp", "femu", femu_test_fdp_sdc,
+                 &(QOSGraphTestOptions) {
+        .arg = (void *)"plp",
+        .edge.extra_device_opts =
+            "id=power,devsz_mb=1,femu_mode=1,secsz=512,secs_per_pg=8,"
+            "pgs_per_blk=4,blks_per_pl=25,pls_per_lun=1,luns_per_ch=2,nchs=2,"
+            "subsys=fdpsub,namespaces=2,namespace_phls=0:1,,1:2,"
+            "buffer_size=4,power_loss=on,sdc=on,vwc=0,plp=on",
+    });
+    qos_add_test("power-fdp-sdc-silent", "femu", femu_test_fdp_sdc,
+                 &(QOSGraphTestOptions) {
+        .arg = (void *)"silent",
+        .edge.extra_device_opts =
+            "id=power,devsz_mb=1,femu_mode=1,secsz=512,secs_per_pg=8,"
+            "pgs_per_blk=4,blks_per_pl=25,pls_per_lun=1,luns_per_ch=2,nchs=2,"
+            "subsys=fdpsub,namespaces=2,namespace_phls=0:1,,1:2,"
+            "buffer_size=4,power_loss=on,sdc=on,vwc=1,e2e_check=off",
+    });
+    qos_add_test("power-fdp-sdc-check", "femu", femu_test_fdp_sdc,
+                 &(QOSGraphTestOptions) {
+        .arg = (void *)"check",
+        .edge.extra_device_opts =
+            "id=power,devsz_mb=1,femu_mode=1,secsz=512,secs_per_pg=8,"
+            "pgs_per_blk=4,blks_per_pl=25,pls_per_lun=1,luns_per_ch=2,nchs=2,"
+            "subsys=fdpsub,namespaces=2,namespace_phls=0:1,,1:2,"
+            "buffer_size=4,power_loss=on,sdc=on,vwc=1",
+    });
     qos_add_test("power-fdp-namespaces", "femu", femu_test_power_namespaces,
                  &(QOSGraphTestOptions) {
         .edge.extra_device_opts =

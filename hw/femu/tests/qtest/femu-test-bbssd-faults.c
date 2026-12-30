@@ -2654,6 +2654,87 @@ static void femu_sdc_one(QTestState *qts, const char *spec)
     qobject_unref(rsp);
 }
 
+/* Check both the status and the exact data returned for a spoiled LBA. */
+static void fdp_sdc_read(FemuCtrlState *c, uint64_t buf, uint64_t lba,
+                         bool check, uint8_t pattern, bool flip)
+{
+    NvmeRwCmd rw = {
+        .opcode = NVME_CMD_READ,
+        .nsid = cpu_to_le32(2),
+        .dptr.prp1 = cpu_to_le64(buf),
+        .slba = cpu_to_le64(lba),
+    };
+    uint8_t bytes[512];
+    uint16_t status = FEMU_SC(femu_io(c, (NvmeCmd *)&rw));
+
+    if (check) {
+        g_assert_cmphex(status, ==, NVME_UNRECOVERED_READ);
+        return;
+    }
+    g_assert_cmphex(status, ==, NVME_SUCCESS);
+    qtest_memread(c->pdev->bus->qts, buf, bytes, sizeof(bytes));
+    for (int i = 0; i < sizeof(bytes); i++) {
+        g_assert_cmphex(bytes[i], ==, pattern ^ (flip && !i));
+    }
+}
+
+void femu_test_fdp_sdc(void *obj, void *data, QGuestAllocator *alloc)
+{
+    QFemu *femu = obj;
+    QTestState *qts = femu->dev.bus->qts;
+    FemuCtrlState c = { 0 };
+    uint64_t buf = guest_alloc(alloc, 4096);
+    bool check = strcmp(data, "silent") != 0;
+    bool plp = !strcmp(data, "plp");
+
+    femu_enable(&c, &femu->dev, alloc);
+    femu_create_io_queues(&c);
+    femu_power_write(&c, buf, 2, 8, 8, 0x22, true);
+    femu_power_write(&c, buf, 2, 1016, 8, 0x33, true);
+    femu_power_flush(&c, 2);
+
+    /* The same LBA in NS1 must not consume NS2's one-shot fault. */
+    femu_sdc_one(qts, "2:flip:11");
+    femu_power_write(&c, buf, 1, 8, 8, 0x44, true);
+    femu_power_write(&c, buf, 2, 8, 8, 0x55, false);
+    femu_power_read(&c, buf, 1, 11, 0x44);
+    fdp_sdc_read(&c, buf, 11, check, 0x55, true);
+    femu_power_flush(&c, 2);
+    femu_power_cut(&c);
+    fdp_sdc_read(&c, buf, 11, check, 0x55, true);
+
+    /* A volatile repair rolls back to the spoiled version on a cut. */
+    femu_power_write(&c, buf, 2, 11, 1, 0x66, false);
+    femu_power_read(&c, buf, 2, 11, 0x66);
+    femu_power_cut(&c);
+    if (plp) {
+        femu_power_read(&c, buf, 2, 11, 0x66);
+    } else {
+        fdp_sdc_read(&c, buf, 11, check, 0x55, true);
+    }
+
+    /* Direct lost write and misdirection from the last page to page 0. */
+    femu_sdc_one(qts, "2:lost:10");
+    femu_power_write(&c, buf, 2, 10, 1, 0x77, true);
+    fdp_sdc_read(&c, buf, 10, check, 0x55, false);
+    femu_sdc_one(qts, "2:misdirect:1016");
+    femu_power_write(&c, buf, 2, 1016, 1, 0x88, false);
+    fdp_sdc_read(&c, buf, 1016, check, 0x33, false);
+    fdp_sdc_read(&c, buf, 0, check, 0x88, false);
+    femu_power_cut(&c);
+    femu_power_read(&c, buf, 1, 0, 0);
+    fdp_sdc_read(&c, buf, 0, check, 0x88, false);
+    fdp_sdc_read(&c, buf, 10, check, 0x55, false);
+    if (plp) {
+        fdp_sdc_read(&c, buf, 1016, check, 0x33, false);
+    } else {
+        femu_power_read(&c, buf, 2, 1016, 0x33);
+    }
+    femu_queue_free(&c, &c.io);
+    femu_disable(&c);
+    guest_free(alloc, buf);
+}
+
 /*
  * sdc=on with power_loss: one flip, one lost and one misdirected write,
  * each through x-sdc, into buffered pages. @data "on": e2e_check (the

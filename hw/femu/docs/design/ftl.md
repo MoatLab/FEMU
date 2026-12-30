@@ -1231,8 +1231,12 @@ an FUA program restores the version from before the first buffered
 write to that page. Physical placement and media accounting remain
 as booked. With `plp=on`, a protected cut writes each dirty page to
 its selected handle. As in ordinary BBSSD, `plp` and `durable_at_done`
-cannot be combined. FDP power loss excludes `awupf_lbas`, `sdc` and
-`events_file`.
+cannot be combined. FDP power loss excludes `awupf_lbas` and
+`events_file`. With `sdc=on`, faults apply when the write payload enters
+the store. Flushing a buffered page does not draw another fault.
+A misdirected write at the end of a namespace wraps to its first page.
+The corruption mark belongs to the affected LBA regardless of placement
+handle. The general SDC restrictions below apply.
 
 With `durable_at_done=on` a page is durable when its program ends, not
 when the program is booked. Each booked host program keeps a generation:

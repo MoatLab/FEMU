@@ -1372,6 +1372,7 @@ void femu_test_plp_fail_rom(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_plp_fail_wtm(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_plp_fail_normal(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_awupf(void *obj, void *data, QGuestAllocator *alloc);
+void femu_test_fdp_sdc(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_sdc(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_power_limit_off(void *obj, void *data, QGuestAllocator *alloc);
 void femu_test_power_limit_refused(void *obj, void *data,

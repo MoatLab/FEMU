@@ -1944,7 +1944,7 @@ static void test_fail_json(void)
                   "\"cmd-failed\"}\n"));
 }
 
-/* sdc needs sdc=on, and FDP installs no page through the draws */
+/* sdc needs sdc=on, and FDP power loss excludes the scheduler */
 static void test_sdc_device(void)
 {
     FemuFsDev d = dev_full();
