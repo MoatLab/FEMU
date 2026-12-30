@@ -10,6 +10,7 @@ Drives QEMU over QTest + QMP UNIX sockets to measure:
 
 Usage:
   femu-scale-bench.py --self-test
+  femu-scale-bench.py --qemu QEMU --check-enospc
   femu-scale-bench.py --qemu QEMU --migrate-gib 1,4,8,16 --stage-ftl
   femu-scale-bench.py --qemu BUILD/qemu-system-x86_64 [--sizes-tb 8,32,100]
                       [--mappings page,coarse-iu] [--out FILE]
@@ -583,6 +584,68 @@ def reject_staged_export(proc, execute, command, args, message):
         raise RuntimeError("expected FTL staging rejection")
     finally:
         resource.prlimit(proc.pid, resource.RLIMIT_FSIZE, old)
+
+
+def check_enospc(qemu: Path):
+    """Exercise indexed publication on an isolated 8 MiB Linux tmpfs."""
+    with tempfile.TemporaryDirectory() as directory:
+        subprocess.run([
+            "unshare", "--user", "--map-root-user", "--mount",
+            "--propagation", "private", "sh", "-ec",
+            'mount -t tmpfs -o size=8m tmpfs "$1"\n'
+            'exec "$2" -c "$3" "$4" "$5" "$1"',
+            "checkpoint", directory, sys.executable,
+            "import runpy, sys\nfrom pathlib import Path\n"
+            "runpy.run_path(sys.argv[1])['check_full_index']("
+            "Path(sys.argv[2]), Path(sys.argv[3]))",
+            str(Path(__file__).resolve()), str(qemu), directory,
+        ], check=True, env=dict(os.environ, LC_ALL="C"))
+
+
+def check_full_index(qemu: Path, volume: Path):
+    """Verify both the last committed generation and a retry on the live SSD."""
+    path = volume / "index"
+    device = ("femu,id=scale0,addr=4,femu_mode=1,devsz_mb=16,secsz=512,"
+              "secs_per_pg=8,lba_index=3,nchs=4,luns_per_ch=4,pls_per_lun=1,"
+              "pgs_per_blk=256,blks_per_pl=4,persist_ftl=on,"
+              "persist_incremental=on,persist_file=")
+    cmd = [str(qemu), "-machine", "pc,accel=qtest", "-nodefaults",
+           "-display", "none", "-m", "64M", "-device"]
+    with ExitStack() as stack:
+        tmp = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        _, src = open_nvme(stack, cmd + [device + str(path)],
+                           tmp / "qt", tmp / "qmp")
+        src.enable_and_create_ioq()
+        execute = src.qmp_client.execute
+        src.write_32k(0, 0x41)
+        execute("femu-save-data", {"file": str(path)})
+        src.write_32k(0, 0x42)
+        with tempfile.TemporaryFile(dir=volume) as ballast:
+            free = shutil.disk_usage(volume).free
+            if not 4096 < free <= 8 * 1024 * 1024:
+                raise RuntimeError("unexpected test volume size")
+            os.posix_fallocate(ballast.fileno(), 0, free - 4096)
+            try:
+                execute("femu-save-data", {"file": str(path)})
+            except QmpError as error:
+                if "No space left on device" not in str(error):
+                    raise
+            else:
+                raise RuntimeError("checkpoint unexpectedly fit")
+        for value in (b"A", b"B"):
+            if value == b"B":
+                execute("femu-save-data", {"file": str(path)})
+            folder = tmp / value.decode()
+            folder.mkdir()
+            snapshot = shutil.copyfile(path, folder / "index")
+            with ExitStack() as reader:
+                load = device + str(snapshot) + ",persist_load_only=on"
+                _, dst = open_nvme(reader, cmd + [load], folder / "qt",
+                                   folder / "qmp")
+                dst.enable_and_create_ioq()
+                if dst.read_32k(0) != value * 32768:
+                    raise RuntimeError("incorrect generation after ENOSPC")
+    print("indexed checkpoint ENOSPC and live retry passed")
 
 
 def check_checkpoint_staging(qemu: Path):
@@ -2061,6 +2124,8 @@ def main() -> int:
     )
     ap.add_argument("--migrate-gib", help="compare dense and sparse migration "
                     "at the given comma-separated GiB capacities")
+    ap.add_argument("--check-enospc", action="store_true",
+                    help="test checkpoint retry on a private Linux tmpfs")
     ap.add_argument("--check-recovery", action="store_true",
                     help="test cancellation, receiver staging errors and retry")
     ap.add_argument("--check-stream-v3", action="store_true",
@@ -2102,6 +2167,12 @@ def main() -> int:
     if not args.qemu or not args.qemu.is_file():
         print("--qemu must point to qemu-system-x86_64", file=sys.stderr)
         return 2
+
+    if args.check_enospc:
+        if args.check_recovery or args.check_stream_v3 or args.migrate_gib:
+            ap.error("--check-enospc runs separately")
+        check_enospc(args.qemu.resolve())
+        return 0
 
     if args.check_recovery:
         if not sys.platform.startswith("linux"):

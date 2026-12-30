@@ -342,6 +342,15 @@ the previous export survives and a retry restores both namespaces.
 The CXL pre-copy case also forces a staged snapshot write to fail before
 retrying the export on the same controller.
 
+For a real disk-full error, run
+`python3 hw/femu/scripts/femu-scale-bench.py --qemu QEMU --check-enospc`.
+This separate Linux test uses `unshare` and `mount` and requires user
+and mount namespaces. It leaves one page free on a private 8 MiB tmpfs
+before updating an indexed BBSSD checkpoint. After the save fails with
+ENOSPC, a fresh controller must recover the previous payload. The live
+writer then retries with space available and a second restore must
+recover the new payload. Only the private tmpfs is filled.
+
 With two namespaces, the recovery test interrupts the transport after
 each FTL section in turn. It checks the receiver error, reads both
 namespaces on the original source and changes their data before trying
