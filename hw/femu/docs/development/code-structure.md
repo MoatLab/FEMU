@@ -32,6 +32,7 @@ is in [architecture](../concepts/architecture.md).
 | [`femu-checkpoint.c`](../../femu-checkpoint.c) | Incremental persistence, chunk checksums, generation indexes and recovery |
 | [`femu-persist.c`](../../femu-persist.c) | `persist_file`: the data backend kept across runs, and the FTL sections of `persist_ftl` |
 | [`femu-sriov.c`](../../femu-sriov.c) | PCIe SR-IOV PF/VF capability setup, resource pools, Virtualization Management and VF inheritance |
+| [`nvme-cdq.c`](../../nvme-cdq.c), [`femu-migrate-tracking.c`](../../femu-migrate-tracking.c) | Guest dirty tracking, controller data queue operations and their VMState subsection |
 | [`femu-migrate.c`](../../femu-migrate.c), [`femu-nvme-mig.c`](../../femu-nvme-mig.c) | Opt-in QEMU VMState live migration (`migratable=on`, including multi-shard FTL) and NVMe 2.1/2.2 TP4159 (`0x3d/3e/41/42/45`, CDQ) hardware live migration |
 | [`femu-causal.c`](../../femu-causal.c) | Critical-path wait attribution and dependency ring (`io_causes`, `io_causes_detail`) |
 | [`nvme-pi.c`](../../nvme-pi.c) | Metadata and protection information |

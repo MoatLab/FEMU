@@ -119,6 +119,11 @@ typedef struct FemuNvmeMigState {
     FemuCdq cdqs[FEMU_NVME_MAX_CDQ];
 } FemuNvmeMigState;
 
+/* Caller holds nvme_mig_lock for summary only. */
+uint64_t femu_cdq_summary(FemuNvmeMigState *ms, uint32_t *count);
+uint16_t femu_cdq_track(FemuCtrl *n, uint16_t cdqid, bool enable, NvmeCqe *cqe);
+uint16_t femu_cdq_report(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe,
+                         bool include_io_queues);
 uint16_t femu_nvme_cmd_cdq(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe);
 uint16_t femu_nvme_cmd_track_send(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe);
 uint16_t femu_nvme_cmd_track_recv(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe);
