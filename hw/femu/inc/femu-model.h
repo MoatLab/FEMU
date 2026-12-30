@@ -288,6 +288,8 @@ typedef struct FtlEngineStats {
     uint64_t victim_digest;
     uint64_t oneshot_groups;
     uint64_t oneshot_seals;
+    uint64_t oneshot_cut_lost;
+    uint32_t oneshot_pending;
     uint64_t dram_row_hits;
     uint64_t dram_row_conflicts;
     uint64_t plugin_victim_calls;
@@ -316,6 +318,9 @@ FtlResult ftl_discard(FemuBlockEngine *eng, const FemuIssue *issue,
 FtlResult ftl_flush(FemuBlockEngine *eng, const FemuIssue *issue,
                     uint32_t nsid);
 void ftl_advance(FemuBlockEngine *eng, uint64_t model_ns);
+/* Cut at a command boundary. Restore buffered preimages, then unmap and
+ * zero any remaining unconfirmed one-shot pages. This engine has one
+ * group per engine and does not reconstruct in-flight device events. */
 bool ftl_power_cut(FemuBlockEngine *eng, uint64_t cut_ns);
 void ftl_engine_stats(FemuBlockEngine *eng, FtlEngineStats *out);
 bool ftl_engine_check_invariants(FemuBlockEngine *eng, char **err_out);

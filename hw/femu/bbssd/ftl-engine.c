@@ -975,7 +975,7 @@ static uint64_t eng_program_one_lpn(struct ssd *ssd, uint64_t lpn,
         ldone = MAX(ldone, ssd->eng_oneshot_last_latch_ns);
         ssd->eng_oneshot_last_latch_ns = ldone;
         ssd->eng_oneshot_last_ppa = new_ppa;
-        ssd->eng_oneshot_pending++;
+        ssd->eng_oneshot_lpns[ssd->eng_oneshot_pending++] = lpn;
         if (ssd->eng_oneshot_pending >= wl) {
             uint64_t pdone = ldone;
 
@@ -1302,6 +1302,14 @@ FemuBlockEngine *ftl_engine_create(const FemuBlockConfig *cfg, char **err_out)
     spp->oneshot_latch_ns = c->oneshot_latch_ns;
     spp->preempt_policy = c->preempt_policy;
     spp->onfi_bus_guards = c->onfi_bus_guards;
+    if (spp->prog_oneshot &&
+        (uint32_t)spp->cell_pages > G_N_ELEMENTS(ssd->eng_oneshot_lpns)) {
+        if (err_out) {
+            *err_out = strdup("one-shot programming supports up to five pages per cell");
+        }
+        ftl_engine_destroy(ssd);
+        return NULL;
+    }
     ssd->eng_oneshot_wl_pages = (uint32_t)spp->cell_pages;
     ssd->eng_fw_cores = c->fw_cores;
     ssd->eng_fw_submit_ns = c->fw_submit_ns;
@@ -1977,6 +1985,20 @@ bool ftl_power_cut(FemuBlockEngine *eng, uint64_t cut_ns)
         free(e->undo);
         free(e);
     }
+    /* Undo the volatile cache first. A restored cache preimage can itself
+     * belong to a group that never received program confirm. Track LPNs
+     * across GC moves and count a repeated or trimmed LPN at most once. */
+    for (uint32_t i = 0; i < ssd->eng_oneshot_pending; i++) {
+        uint64_t lpn = ssd->eng_oneshot_lpns[i];
+        struct ppa ppa = eng_map_get(ssd, lpn);
+
+        if (mapped_ppa(&ppa)) {
+            eng_zero_range(ssd, lpn * page_bytes, eng_payload_span(ssd, lpn));
+            ssd->oneshot_cut_lost++;
+        }
+    }
+    ssd->eng_oneshot_pending = 0;
+    ssd->eng_oneshot_last_latch_ns = 0;
     return true;
 }
 
@@ -1998,6 +2020,8 @@ void ftl_engine_stats(FemuBlockEngine *eng, FtlEngineStats *out)
     out->victim_digest = ssd->victim_digest;
     out->oneshot_groups = ssd->oneshot_groups;
     out->oneshot_seals = ssd->oneshot_seals;
+    out->oneshot_cut_lost = ssd->oneshot_cut_lost;
+    out->oneshot_pending = ssd->eng_oneshot_pending;
     out->dram_row_hits = ssd->eng_dram.row_hits;
     out->dram_row_conflicts = ssd->eng_dram.row_conflicts;
     if (ssd->policy_plugin) {
@@ -2436,7 +2460,9 @@ static void eng_install_checkpoint(struct ssd *ssd, const EngCheckpoint *cp)
     size_t index = 0;
 
     /* Discard old buffered writes only once the full input is accepted. */
-    ftl_power_cut(ssd, ssd->model_now_ns);
+    while (!QTAILQ_EMPTY(&ssd->write_buffer)) {
+        eng_drop_buffer_entry(ssd, QTAILQ_FIRST(&ssd->write_buffer));
+    }
     ssd->eng_oneshot_pending = 0;
     ssd->eng_oneshot_last_latch_ns = 0;
     memset(ssd->eng_fw_avail_ns, 0, sizeof(ssd->eng_fw_avail_ns));

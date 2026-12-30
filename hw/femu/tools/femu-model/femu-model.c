@@ -579,6 +579,9 @@ static int run_block_engine(const FemuBlockConfig *cfg, TraceRow *rows,
                "  \"waf_x1000\": %u,\n"
                "  \"waf_bus_x1000\": %u,\n"
                "  \"oneshot_groups\": %" PRIu64 ",\n"
+               "  \"oneshot_seals\": %" PRIu64 ",\n"
+               "  \"oneshot_pending\": %u,\n"
+               "  \"oneshot_cut_lost_pages\": %" PRIu64 ",\n"
                "  \"dram_row_hits\": %" PRIu64 ",\n"
                "  \"dram_row_conflicts\": %" PRIu64 ",\n"
                "  \"physical_digest\": \"sha256:%s\",\n"
@@ -587,7 +590,8 @@ static int run_block_engine(const FemuBlockConfig *cfg, TraceRow *rows,
                st.host_write_pages, st.nand_write_pages, st.gc_write_pages,
                st.bus_write_pages, st.total_erases, st.erase_min,
                st.erase_max, st.waf_x1000, st.waf_bus_x1000,
-               st.oneshot_groups, st.dram_row_hits, st.dram_row_conflicts,
+               st.oneshot_groups, st.oneshot_seals, st.oneshot_pending,
+               st.oneshot_cut_lost, st.dram_row_hits, st.dram_row_conflicts,
                st.physical_digest, st.victim_digest);
         if (lat_samples && lat_cnt > 0) {
             printf(",\n"

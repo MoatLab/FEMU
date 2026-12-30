@@ -1227,6 +1227,7 @@ struct ssd {
     uint32_t          eng_oneshot_wl_pages;
     uint64_t          eng_oneshot_last_latch_ns;
     struct ppa        eng_oneshot_last_ppa;
+    uint64_t          eng_oneshot_lpns[5]; /* up to five bits per cell */
     char              eng_physical_digest[65];
     /*
      * Namespaces that share this FTL (shared_ftl, or FDP): the first LPN of
