@@ -684,47 +684,65 @@ static bool mig_receive_v3(QEMUFile *f, FemuCtrl *n, int fd, uint8_t *buf,
     return true;
 }
 
-static bool mig_stage_ftls(QEMUFile *f, FemuCtrl *n, uint64_t len,
-                           Error **errp)
+/* Only the batched NVMe format needs controller-specific framing. */
+static GMappedFile *mig_stage_image(QEMUFile *f, FemuCtrl *framing,
+                                    uint64_t len, Error **errp)
 {
     g_autofree uint8_t *batch = g_malloc(FEMU_MIG_BATCH);
     g_autoptr(GError) err = NULL;
-    bool batches = n->mig_hdr.version == FEMU_MIG_BATCH_VERSION;
+    GMappedFile *image;
     FILE *file = tmpfile();
 
     if (!file) {
         error_setg_errno(errp, errno, "femu: cannot stage incoming FTL");
-        return false;
+        return NULL;
     }
-    if (batches &&
-        !mig_receive_v3(f, n, fileno(file), batch, len, errp)) {
+    if (framing &&
+        !mig_receive_v3(f, framing, fileno(file), batch, len, errp)) {
         fclose(file);
-        return false;
+        return NULL;
     }
-    for (uint64_t left = batches ? 0 : len; left; ) {
+    for (uint64_t left = framing ? 0 : len; left; ) {
         size_t bytes = MIN(left, FEMU_MIG_BATCH);
 
         if (qemu_get_buffer(f, batch, bytes) != bytes) {
             error_setg(errp, "femu: short staged FTL stream");
             fclose(file);
-            return false;
+            return NULL;
         }
         if (qemu_write_full(fileno(file), batch, bytes) != bytes) {
             error_setg_errno(errp, errno, "femu: cannot write staged FTL");
             fclose(file);
-            return false;
+            return NULL;
         }
         left -= bytes;
     }
-    n->mig_ftl_file = g_mapped_file_new_from_fd(fileno(file), false, &err);
+    image = g_mapped_file_new_from_fd(fileno(file), false, &err);
     fclose(file);
-    if (!n->mig_ftl_file) {
+    if (!image) {
         error_setg(errp, "femu: cannot map staged FTL: %s", err->message);
-        return false;
+        return NULL;
     }
-    if (g_mapped_file_get_length(n->mig_ftl_file) != len) {
-        mig_free_ftls(n);
+    if (g_mapped_file_get_length(image) != len) {
+        g_mapped_file_unref(image);
         error_setg(errp, "femu: incomplete staged FTL file");
+        return NULL;
+    }
+    return image;
+}
+
+GMappedFile *femu_mig_stage_raw(QEMUFile *f, uint64_t len, Error **errp)
+{
+    return mig_stage_image(f, NULL, len, errp);
+}
+
+static bool mig_stage_ftls(QEMUFile *f, FemuCtrl *n, uint64_t len,
+                           Error **errp)
+{
+    bool batches = n->mig_hdr.version == FEMU_MIG_BATCH_VERSION;
+
+    n->mig_ftl_file = mig_stage_image(f, batches ? n : NULL, len, errp);
+    if (!n->mig_ftl_file) {
         return false;
     }
     n->mig_ftl_buf = (uint8_t *)g_mapped_file_get_contents(n->mig_ftl_file);

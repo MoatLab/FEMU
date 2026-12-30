@@ -879,8 +879,15 @@ writer plans the dense FTL length while the device is quiescent, then
 streams the written-sector bitmap and FTL into the image in batches of at
 most 64 KiB. The image keeps its existing 64-bit section length and SHA-256
 trailer. Earlier readers reject FTL sections of 4 GiB or more. Restore
-still maps the full image and requires enough host address space. The
-live migration path, including pre-copy, retains the separate 4 GiB limit.
+still maps the full image and requires enough host address space.
+
+Ordinary live migration streams dense FTL records with the existing
+64-bit length and checksum. At 4 GiB and above the destination stages
+the FTL in a temporary file and maps it for restore. Reserve space for
+the whole section on the temporary filesystem and use an updated
+receiver. Smaller sections still use memory. The written-sector bitmap,
+cache and labels have separate memory costs. Incoming labels are installed
+after the FTL is accepted. Pre-copy still requires an FTL below 4 GiB.
 
 ### Pre-copy the FTL
 
