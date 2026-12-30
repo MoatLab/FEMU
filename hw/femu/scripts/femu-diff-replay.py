@@ -39,6 +39,11 @@ BAR = 0xe0000000
 PAGE = 4096
 
 
+def serial_cid(index: int) -> int:
+    """Reuse IDs only after completion, identically in QTest and CSV."""
+    return index % 60000 + 1
+
+
 def pack_nvme_cmd(
     op: int,
     cid: int,
@@ -156,7 +161,7 @@ class QtestNvme:
         prev_arrival = 0
 
         for idx, c in enumerate(cmds):
-            cid = (idx % 60000) + 1
+            cid = serial_cid(idx)
             op = c["opcode"]
             nsid = c.get("nsid", 1)
             slba = c.get("slba", 0)
@@ -222,7 +227,8 @@ class QtestNvme:
                     raise RuntimeError(f"I/O cid={cid} op={op:#x} timeout")
 
 
-def parse_csv_rows(path: Path, extended: bool = False) -> List[Tuple]:
+def parse_csv_rows(path: Path, extended: bool = False, *,
+                   serial: bool = True) -> List[Tuple]:
     lines = path.read_text(encoding="ascii").strip().splitlines()
     if not lines or not lines[0].startswith("t_submit_ns,"):
         raise ValueError(f"{path}: missing io_trace CSV header")
@@ -232,6 +238,8 @@ def parse_csv_rows(path: Path, extended: bool = False) -> List[Tuple]:
         width = 12 if extended else 9
         if len(cols) != width:
             raise ValueError(f"{path}:{lineno}: expected {width} columns")
+        if serial and int(cols[3]) != serial_cid(lineno - 2):
+            raise ValueError(f"{path}:{lineno}: unexpected CID {cols[3]}")
         rows.append((
             int(cols[0]),
             int(cols[1]),
@@ -249,13 +257,13 @@ def parse_csv_rows(path: Path, extended: bool = False) -> List[Tuple]:
 def write_input_csv(path: Path, cmds: List[dict]) -> None:
     out = ["t_submit_ns,t_cqe_ns,sqid,cid,nsid,opcode,slba,nlb,status,dspec,"
            "fua,deac"]
-    for idx, c in enumerate(cmds, 1):
+    for idx, c in enumerate(cmds):
         op = c["opcode"]
         has_rng = op in (0x01, 0x02, 0x08, 0x09, 0x79, 0x7d)
         slba_s = str(c.get("slba", 0)) if has_rng else ""
         nlb_s = str(c.get("nlb", 0)) if has_rng else ""
         out.append(
-            f"{c.get('t_submit', 0)},0,1,{idx},{c.get('nsid', 1)},"
+            f"{c.get('t_submit', 0)},0,1,{serial_cid(idx)},{c.get('nsid', 1)},"
             f"0x{op:02x},{slba_s},{nlb_s},0x0000,{c.get('dspec', '')},"
             f"{int(c.get('fua', False))},0"
         )
@@ -479,8 +487,8 @@ def verify_queued_replay(qemu: Path, model: Path, tmp: Path) -> List[int]:
             "--output", str(simulated),
         ], check=True, timeout=30, stdout=subprocess.DEVNULL)
         # QEMU assigns its own CIDs. Each command has a unique LBA.
-        actual = parse_csv_rows(captured)
-        expected = parse_csv_rows(simulated)
+        actual = parse_csv_rows(captured, serial=False)
+        expected = parse_csv_rows(simulated, serial=False)
         errors = compare_traces_and_stats(sorted(actual), sorted(expected))
         if errors or len(actual) != len(rows) or any(r[-1] for r in actual):
             raise RuntimeError(f"queued replay depth {depth}: {errors}")
@@ -488,11 +496,12 @@ def verify_queued_replay(qemu: Path, model: Path, tmp: Path) -> List[int]:
 
 
 def verify_bbssd(
-    qemu_bin: Path, model_bin: Path, check_ckpt: bool
+    qemu_bin: Path, model_bin: Path, check_ckpt: bool,
+    min_commands: int = 0,
 ) -> Dict[str, object]:
     with tempfile.TemporaryDirectory(prefix="femu-diff-bb-") as td:
         tmp = Path(td)
-        cmds = build_bbssd_gc_cmds(1200)
+        cmds = build_bbssd_gc_cmds(max(1200, min_commands))
         in_csv = tmp / "in.csv"
         out_csv = tmp / "model.csv"
         write_input_csv(in_csv, cmds)
@@ -665,7 +674,9 @@ def verify_bbssd(
         }
 
 
-def verify_fdp(qemu_bin: Path, model_bin: Path) -> Dict[str, object]:
+def verify_fdp(
+    qemu_bin: Path, model_bin: Path, min_commands: int = 0,
+) -> Dict[str, object]:
     cmds: List[dict] = []
     t = 0
     # Cold writes alternate explicit handle zero and no directive.
@@ -680,7 +691,7 @@ def verify_fdp(qemu_bin: Path, model_bin: Path) -> Dict[str, object]:
             "fua": i % 4 == 0,
             **({"dspec": 0} if i % 2 == 0 else {}),
         })
-    for step in range(960):
+    for step in range(max(960, min_commands - len(cmds))):
         t += 10000
         lpn = 100 + (step % 32)
         if step % 15 == 14:
@@ -807,7 +818,9 @@ def replay_fdp(qemu_bin: Path, model_bin: Path, cmds: List[dict],
         }
 
 
-def verify_znssd(qemu_bin: Path, model_bin: Path) -> Dict[str, object]:
+def verify_znssd(
+    qemu_bin: Path, model_bin: Path, min_commands: int = 0,
+) -> Dict[str, object]:
     with tempfile.TemporaryDirectory(prefix="femu-diff-zns-") as td:
         tmp = Path(td)
         cmds: List[dict] = []
@@ -843,6 +856,14 @@ def verify_znssd(qemu_bin: Path, model_bin: Path) -> Dict[str, object]:
                 "slba": i * 2,
                 "nlb": 2,
             })
+
+        # Each cycle starts with a reset, so writes can reuse zone zero.
+        if min_commands > len(cmds):
+            cycle = cmds.copy()
+            while len(cmds) < min_commands:
+                offset = cmds[-1]["t_submit"]
+                cmds.extend(dict(c, t_submit=offset + c["t_submit"])
+                            for c in cycle)
 
         in_csv = tmp / "zns_in.csv"
         out_csv = tmp / "zns_model.csv"
@@ -892,6 +913,23 @@ def verify_znssd(qemu_bin: Path, model_bin: Path) -> Dict[str, object]:
 
 
 def run_self_test() -> int:
+    if [serial_cid(i) for i in (0, 59999, 60000)] != [1, 60000, 1]:
+        print("self-test failed on CID reuse", file=sys.stderr)
+        return 1
+    with tempfile.TemporaryDirectory() as td:
+        trace = Path(td) / "serial.csv"
+        write_input_csv(trace, [{"opcode": 1}, {"opcode": 2}])
+        parse_csv_rows(trace, extended=True)
+        trace.write_text(trace.read_text().replace(",1,2,1,", ",1,1,1,"))
+        try:
+            parse_csv_rows(trace, extended=True)
+        except ValueError as exc:
+            if "unexpected CID" not in str(exc):
+                raise
+        else:
+            print("self-test missed duplicate CID", file=sys.stderr)
+            return 1
+
     base_rows = [
         (0, 200000, 1, 1, 1, 0, 8, 0),
         (200000, 400000, 1, 1, 1, 8, 8, 0),
@@ -942,7 +980,7 @@ def run_self_test() -> int:
         print("self-test missed a placement mismatch", file=sys.stderr)
         return 1
 
-    print("femu-diff-replay: self-test ok (5 cases)")
+    print("femu-diff-replay: self-test ok (7 cases)")
     return 0
 
 
@@ -961,7 +999,14 @@ def main() -> int:
         action="store_true",
         help="also verify BBSSD post-checkpoint continuation equivalence",
     )
+    ap.add_argument(
+        "--min-commands", type=int, default=0,
+        help="extend each main trace to at least this many commands "
+             "(ZNS completes whole reset cycles)",
+    )
     args = ap.parse_args()
+    if args.min_commands < 0:
+        ap.error("--min-commands cannot be negative")
 
     if args.self_test:
         return run_self_test()
@@ -974,12 +1019,17 @@ def main() -> int:
     for m in modes:
         if m == "bbssd":
             results.append(
-                verify_bbssd(args.qemu, args.femu_model, args.check_checkpoint)
+                verify_bbssd(args.qemu, args.femu_model, args.check_checkpoint,
+                             args.min_commands)
             )
         elif m == "fdp":
-            results.append(verify_fdp(args.qemu, args.femu_model))
+            results.append(
+                verify_fdp(args.qemu, args.femu_model, args.min_commands)
+            )
         elif m == "znssd":
-            results.append(verify_znssd(args.qemu, args.femu_model))
+            results.append(
+                verify_znssd(args.qemu, args.femu_model, args.min_commands)
+            )
         else:
             ap.error(f"unknown mode '{m}'")
 

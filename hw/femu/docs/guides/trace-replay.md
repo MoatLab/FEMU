@@ -163,6 +163,13 @@ python3 hw/femu/scripts/femu-diff-replay.py \
     --modes bbssd,fdp,znssd --check-checkpoint
 ```
 
+Add `--min-commands 62000` to exercise command ID reuse after 60,000
+serial submissions. BBSSD extends its mixed GC workload, FDP keeps the
+initial cold writes and extends the hot phase, and ZNS completes whole
+reset cycles. The checkpoint continuation and queued replay checks keep
+their original lengths. Both serial traces must follow the same command
+ID sequence. Queued replay assigns its own IDs.
+
 ## Convert the trace
 
 ```sh
