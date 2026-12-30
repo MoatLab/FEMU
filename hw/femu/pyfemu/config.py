@@ -410,6 +410,46 @@ def profile_digest(prof: Dict[str, Any]) -> str:
     return "sha256:" + hashlib.sha256(canon.encode("utf-8")).hexdigest()
 
 
+def profile_registry(directory: Path) -> Dict[str, Any]:
+    """Index TOML snapshots by file digest, independent of display names."""
+    entries = {}
+    for path in sorted(directory.glob("*.toml")):
+        raw = path.read_bytes()
+        prof = parse_toml_profile(raw.decode("utf-8"), path)
+        dev = prof.get("device")
+        if not isinstance(dev, dict):
+            raise ValueError(f"{path}: expected a device section")
+        sections = _BLOCK_SECTIONS + ("cxl", "subsys", "subsystem")
+        for section in sections:
+            if not isinstance(prof.get(section, {}), dict):
+                raise ValueError(f"{path}: expected a table for {section}")
+        name = dev.get("name", path.stem)
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"{path}: expected a profile name")
+        key = "sha256:" + hashlib.sha256(raw).hexdigest()
+        if key in entries:
+            entries[key]["files"].append(path.name)
+            continue
+        dtype, _ = compile_qemu_args(prof)
+        if dtype not in ("femu", "femu-cxl-ssd"):
+            raise ValueError(f"{path}: unknown device type {dtype!r}")
+        try:
+            args, omitted = model_projection(prof)
+            model = args[args.index("--mode") + 1]
+        except ValueError as exc:
+            # Keep QEMU-only modes visible alongside block models.
+            model, omitted = None, [str(exc)]
+        entries[key] = {
+            "files": [path.name], "name": name, "device_type": dtype,
+            "digest": profile_digest(prof), "toml_digest": key,
+            "model_mode": model,
+            "model_omissions": omitted,
+        }
+    if not entries:
+        raise ValueError(f"{directory}: no TOML profiles")
+    return {"schema": "femu.profile.registry.v1", "profiles": entries}
+
+
 def verify_qemu_realize(
     qemu: str, prof_path: Path, prof: Dict[str, Any]
 ) -> None:

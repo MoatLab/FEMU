@@ -24,6 +24,7 @@ from pyfemu.config import (  # noqa: E402
     model_projection,
     parse_toml_profile,
     profile_digest,
+    profile_registry,
     verify_qemu_realize,
 )
 
@@ -59,11 +60,16 @@ def run_self_test(qemu: str = "") -> int:
         print(f"femu-profile: expected >=6 presets, got {len(tomls)}",
               file=sys.stderr)
         return 1
+    registry = profile_registry(prof_dir)["profiles"]
     for p in tomls:
         prof = load_profile(p)
         dtype, qargs = compile_qemu_args(prof)
         margs = compile_model_args(prof)
         dig = profile_digest(prof)
+        key = "sha256:" + hashlib.sha256(p.read_bytes()).hexdigest()
+        entry = registry[key]
+        if entry["digest"] != dig or p.name not in entry["files"]:
+            raise AssertionError(f"registry mismatch for {p.name}")
         if not qargs or not margs or not dig.startswith("sha256:"):
             print(f"femu-profile: invalid compile for {p.name}",
                   file=sys.stderr)
@@ -91,6 +97,8 @@ def main() -> int:
                     default="qemu")
     ap.add_argument("--strict-model", action="store_true",
                     help="reject settings outside the standalone model")
+    ap.add_argument("--registry", type=Path, metavar="DIR",
+                    help="Index a directory of TOML presets as JSON")
     ap.add_argument("--id", default="femu0", help="QEMU device id")
     ap.add_argument("--qemu", default="",
                     help="QEMU binary to validate realization against")
@@ -99,6 +107,14 @@ def main() -> int:
 
     if args.self_test:
         return run_self_test(args.qemu)
+    if args.registry:
+        if args.profile or args.strict_model or args.qemu:
+            ap.error("--registry takes a directory alone")
+        try:
+            print(json.dumps(profile_registry(args.registry), indent=2))
+        except (OSError, TypeError, ValueError, KeyError) as exc:
+            ap.error(str(exc))
+        return 0
     if not args.profile:
         ap.error("profile path required (or use --self-test)")
     p = Path(args.profile)
