@@ -334,12 +334,12 @@ void femu_migrate_exit(FemuCtrl *n)
 }
 
 /* Shards and independent namespaces are mutually exclusive at realize. */
-uint32_t femu_mig_ftl_count(FemuCtrl *n)
+static uint32_t femu_mig_ftl_count(FemuCtrl *n)
 {
     return MAX(n->num_namespaces, n->namespaces[0].nr_ssd_shards);
 }
 
-struct ssd *femu_mig_ftl_at(FemuCtrl *n, uint32_t i)
+static struct ssd *femu_mig_ftl_at(FemuCtrl *n, uint32_t i)
 {
     NvmeNamespace *ns = n->namespaces;
 
@@ -497,7 +497,7 @@ FemuMigrationInfo *femu_migrate_set_peer(FemuCtrl *n,
     return info;
 }
 
-bool femu_mig_emit_section(FemuCtrl *n, uint32_t index, bool framed,
+bool femu_mig_emit_section(struct ssd *ssd, uint32_t index, bool framed,
                            uint64_t digest, const SsdPersistPlan *plan,
                            SsdPersistEmit emit, void *opaque)
 {
@@ -519,8 +519,7 @@ bool femu_mig_emit_section(FemuCtrl *n, uint32_t index, bool framed,
             return false;
         }
     }
-    return ssd_persist_emit(femu_mig_ftl_at(n, index), digest, plan,
-                            emit, opaque);
+    return ssd_persist_emit(ssd, digest, plan, emit, opaque);
 }
 
 #define FEMU_MIG_BATCH 65536U
@@ -560,8 +559,9 @@ static bool mig_save_v3(QEMUFile *f, FemuCtrl *n, SsdPersistPlan *plans,
         FemuMigBatch batch = { .file = f, .index = i };
 
         qemu_put_be64(f, plans[i].bytes);
-        if (!femu_mig_emit_section(n, i, false, n->mig_hdr.config_digest,
-                                   &plans[i], mig_emit_batch, &batch) ||
+        if (!femu_mig_emit_section(femu_mig_ftl_at(n, i), i, false,
+                                   n->mig_hdr.config_digest, &plans[i],
+                                   mig_emit_batch, &batch) ||
             batch.offset != plans[i].bytes) {
             error_setg(errp, "femu: failed streaming FTL section %u", i);
             return false;
@@ -632,7 +632,7 @@ static bool mig_save_ftls(QEMUFile *f, void *opaque, size_t size,
             qemu_put_buffer(f, (const uint8_t *)&hdr, sizeof(hdr));
         }
         for (uint32_t i = 0; i < count; i++) {
-            if (!femu_mig_emit_section(n, i, framed,
+            if (!femu_mig_emit_section(femu_mig_ftl_at(n, i), i, framed,
                                        n->mig_hdr.config_digest,
                                        &plans[i], mig_emit, f)) {
                 error_setg(errp, "femu: failed writing FTL section %u", i);
@@ -883,13 +883,14 @@ static const VMStateInfo mig_ftl_info = {
 };
 
 /* A staged v3 stream has already had its framing checked and removed. */
-bool femu_mig_prepare_sections(FemuCtrl *n, SsdRestore *restore,
+bool femu_mig_prepare_sections(FemuCtrl *n, const GPtrArray *layout,
+                               SsdRestore *restore,
                                FemuStreamReader *reader, Error **errp)
 {
-    uint32_t count = femu_mig_ftl_count(n);
+    uint32_t count = layout ? layout->len : femu_mig_ftl_count(n);
 
     for (uint32_t i = 0; i < count; i++) {
-        struct ssd *ssd = femu_mig_ftl_at(n, i);
+        struct ssd *ssd = layout ? layout->pdata[i] : femu_mig_ftl_at(n, i);
         const uint8_t *data = NULL;
         size_t len = 0;
         uint16_t type, instance;
@@ -939,7 +940,7 @@ static bool mig_prepare_ftls(FemuCtrl *n, const SsdPersistKey *key,
         return false;
     }
     if (n->mig_ftl_offsets) {
-        return femu_mig_prepare_sections(n, restore, NULL, errp);
+        return femu_mig_prepare_sections(n, NULL, restore, NULL, errp);
     }
     if (count > 1 &&
         (!femu_stream_reader_init_staged(&sr, n->mig_ftl_buf, n->mig_ftl_len,
@@ -948,8 +949,8 @@ static bool mig_prepare_ftls(FemuCtrl *n, const SsdPersistKey *key,
         error_setg(errp, "femu: expected %u framed FTL sections", count);
         return false;
     }
-    return femu_mig_prepare_sections(n, restore, count > 1 ? &sr : NULL,
-                                     errp);
+    return femu_mig_prepare_sections(n, NULL, restore,
+                                     count > 1 ? &sr : NULL, errp);
 }
 
 static bool femu_vmstate_pre_save(void *opaque, Error **errp)

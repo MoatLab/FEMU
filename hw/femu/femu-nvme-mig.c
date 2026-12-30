@@ -31,17 +31,63 @@ static uint32_t mig_crc32(const void *data, size_t len)
     return ~crc;
 }
 
-static uint64_t nvme_mig_digest(const FemuCtrl *n)
+static uint64_t mig_mix(uint64_t digest, uint64_t value)
 {
-    uint64_t d = 0xcbf29ce484222325ULL;
+    return (digest ^ value) * 0x100000001b3ULL;
+}
 
-    d ^= (uint64_t)n->femu_mode;
-    d *= 0x100000001b3ULL;
-    d ^= (uint64_t)n->memsz;
-    d *= 0x100000001b3ULL;
-    d ^= (uint64_t)n->num_namespaces;
-    d *= 0x100000001b3ULL;
-    return d;
+/* Enumerate in NSID then shard order. Pointers are local lookup keys only.
+ * Hash the ordinal of each alias so peers agree on which slices share an
+ * FTL. Fixed independent namespaces retain the original v2 digest. */
+static bool nvme_mig_layout(FemuCtrl *n, GPtrArray *ftls, uint64_t *digest)
+{
+    g_autoptr(GHashTable) ids = g_hash_table_new(g_direct_hash, g_direct_equal);
+    uint64_t d = mig_mix(0xcbf29ce484222325ULL, n->femu_mode);
+    bool complete = BBSSD(n) && n->namespaces;
+    bool extended = n->ns_mgmt || n->namespace_sizes || nvme_ns_shared(n);
+
+    d = mig_mix(mig_mix(d, n->memsz), n->num_namespaces);
+    *digest = d;
+    for (uint32_t i = 0; i < n->namespace_limit; i++) {
+        NvmeNamespace *ns = nvme_ns_allocated(n, i + 1);
+        uint32_t shards;
+
+        if (!ns) {
+            continue;
+        }
+        if (!ns->ssd || ns->ssd_borrowed || !NS_BBSSD(ns)) {
+            complete = false;
+            continue;
+        }
+        shards = MAX(1U, ns->nr_ssd_shards);
+        d = mig_mix(d, ns->id);
+        d = mig_mix(d, ns->backend_offset);
+        d = mig_mix(d, ns->size);
+        d = mig_mix(d, ns->lbaf.lbads);
+        d = mig_mix(d, shards);
+        d = mig_mix(d, ns->shard_stripe_pgs);
+        for (uint32_t j = 0; j < shards; j++) {
+            struct ssd *ssd = shards > 1 ? ns->ssd_shards[j] : ns->ssd;
+            guint id = GPOINTER_TO_UINT(g_hash_table_lookup(ids, ssd));
+
+            if (!ssd) {
+                complete = false;
+                continue;
+            }
+            if (!id) {
+                g_ptr_array_add(ftls, ssd);
+                id = ftls->len;
+                g_hash_table_insert(ids, ssd, GUINT_TO_POINTER(id));
+            } else {
+                extended = true;
+            }
+            d = mig_mix(d, id);
+        }
+    }
+    if (extended) {
+        *digest = d;
+    }
+    return complete && ftls->len && ftls->len <= UINT16_MAX + 1U;
 }
 
 typedef struct NvmeMigSink {
@@ -63,12 +109,12 @@ static bool nvme_mig_append(void *opaque, const uint8_t *data, size_t len)
 }
 
 /* Reserve the controller blob and the entire stream in one DMA buffer. */
-static uint8_t *nvme_mig_pack_ftl_stream(FemuCtrl *n, uint64_t budget,
+static uint8_t *nvme_mig_pack_ftl_stream(FemuCtrl *n, const GPtrArray *ftls,
+                                         uint64_t digest, uint64_t budget,
                                          size_t *out_len)
 {
     g_autofree SsdPersistPlan *plans = NULL;
     g_autofree uint8_t *buf = NULL;
-    uint64_t digest = nvme_mig_digest(n);
     uint64_t now = cpu_to_le64(femu_dev_now(n));
     uint64_t len = sizeof(FemuNvmeMigBlob) + sizeof(FemuStreamHdr) +
                    sizeof(FemuStreamChunkHdr) + sizeof(now);
@@ -87,14 +133,14 @@ static uint8_t *nvme_mig_pack_ftl_stream(FemuCtrl *n, uint64_t budget,
 
     *out_len = 0;
     budget = MIN(budget, FEMU_STREAM_MAX_BYTES);
-    if (!BBSSD(n) || !n->namespaces || !n->ssd || len > budget) {
+    if (len > budget) {
         return NULL;
     }
-    count = femu_mig_ftl_count(n);
+    count = ftls->len;
     hdr.nr_chunks = cpu_to_le32(count + 1);
     plans = g_new0(SsdPersistPlan, count);
     for (uint32_t i = 0; i < count; i++) {
-        struct ssd *ssd = femu_mig_ftl_at(n, i);
+        struct ssd *ssd = ftls->pdata[i];
 
         len += sizeof(FemuStreamChunkHdr);
         if (len > budget || !ssd ||
@@ -120,8 +166,8 @@ static uint8_t *nvme_mig_pack_ftl_stream(FemuCtrl *n, uint64_t budget,
         return NULL;
     }
     for (uint32_t i = 0; i < count; i++) {
-        if (!femu_mig_emit_section(n, i, true, digest, &plans[i],
-                                   nvme_mig_append, &sink)) {
+        if (!femu_mig_emit_section(ftls->pdata[i], i, true, digest,
+                                   &plans[i], nvme_mig_append, &sink)) {
             return NULL;
         }
     }
@@ -135,18 +181,16 @@ static uint8_t *nvme_mig_pack_ftl_stream(FemuCtrl *n, uint64_t budget,
 static bool nvme_mig_unpack_ftl_stream(FemuCtrl *n, const uint8_t *buf,
                                        size_t len)
 {
+    g_autoptr(GPtrArray) ftls = g_ptr_array_new();
     FemuStreamReader sr;
     uint32_t nsh;
-    SsdPersistKey key = {
-        .digest = nvme_mig_digest(n),
-        .digest1 = nvme_mig_digest(n),
-        .aging = false,
-    };
+    SsdPersistKey key = { 0 };
 
-    if (!BBSSD(n) || !n->namespaces || !n->ssd) {
+    if (!nvme_mig_layout(n, ftls, &key.digest)) {
         return false;
     }
-    nsh = femu_mig_ftl_count(n);
+    key.digest1 = key.digest;
+    nsh = ftls->len;
 
     /* Validate every shard and CRC before changing the live FTLs. */
     if (!femu_stream_reader_init(&sr, buf, len) ||
@@ -170,7 +214,7 @@ static bool nvme_mig_unpack_ftl_stream(FemuCtrl *n, const uint8_t *buf,
     }
     g_autoptr(SsdRestore) restore = ssd_restore_new(&key);
 
-    if (!femu_mig_prepare_sections(n, restore, &sr, NULL)) {
+    if (!femu_mig_prepare_sections(n, ftls, restore, &sr, NULL)) {
         return false;
     }
     ssd_restore_commit(restore, has_time ? femu_dev_now(n) - src_now_ns : 0);
@@ -304,30 +348,17 @@ uint16_t femu_nvme_cmd_mig_send(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe)
 
 /* Pollers and FTL workers stay stopped until both the stream and the
  * counters describe the same snapshot. Count shared FTLs only once. */
-static void nvme_mig_summary(FemuCtrl *n, FemuNvmeMigBlob *blob, bool stream)
+static void nvme_mig_summary(FemuCtrl *n, const GPtrArray *ftls,
+                             FemuNvmeMigBlob *blob, bool stream)
 {
     FemuNvmeMigState *ms = &n->nvme_mig;
     __uint128_t host = 0, nand = 0;
     uint64_t hwp, nwp, posted;
     uint32_t active;
 
-    for (uint32_t i = 0; i < n->namespace_limit; i++) {
-        NvmeNamespace *ns = nvme_ns_allocated(n, i + 1);
-
-        if (!ns || !ns->ssd || ns->ssd_shared) {
-            continue;
-        }
-        if (ns->nr_ssd_shards > 1) {
-            for (uint32_t j = 0; j < ns->nr_ssd_shards; j++) {
-                struct ssd *ssd = ns->ssd_shards[j];
-
-                host += ssd_host_write_pages(ssd);
-                nand += ssd_nand_write_pages(ssd);
-            }
-        } else {
-            host += ssd_host_write_pages(ns->ssd);
-            nand += ssd_nand_write_pages(ns->ssd);
-        }
+    for (guint i = 0; i < ftls->len; i++) {
+        host += ssd_host_write_pages(ftls->pdata[i]);
+        nand += ssd_nand_write_pages(ftls->pdata[i]);
     }
     hwp = femu_count64(host);
     nwp = femu_count64(nand);
@@ -366,7 +397,9 @@ uint16_t femu_nvme_cmd_mig_recv(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe)
     }
     if (sel == NVME_MIG_RECV_GET_STATE) {
         FemuNvmeMigBlob blob;
+        g_autoptr(GPtrArray) ftls = g_ptr_array_new();
         g_autofree uint8_t *stream = NULL;
+        uint64_t digest;
         uint64_t max_bytes = dw11 ? ((uint64_t)dw11 + 1) * 4 : sizeof(blob);
         size_t len = 0;
         bool resume = false;
@@ -387,10 +420,10 @@ uint16_t femu_nvme_cmd_mig_recv(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe)
                 return NVME_INTERNAL_DEV_ERROR | NVME_DNR;
             }
         }
-        if (max_bytes > sizeof(blob)) {
-            stream = nvme_mig_pack_ftl_stream(n, max_bytes, &len);
+        if (nvme_mig_layout(n, ftls, &digest) && max_bytes > sizeof(blob)) {
+            stream = nvme_mig_pack_ftl_stream(n, ftls, digest, max_bytes, &len);
         }
-        nvme_mig_summary(n, &blob, stream != NULL);
+        nvme_mig_summary(n, ftls, &blob, stream != NULL);
         nvme_resume_pollers(n, resume);
 
         if (stream) {

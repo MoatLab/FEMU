@@ -14,17 +14,27 @@ A summary alone contains no FTL state. The entire transfer must fit in
 64 MiB and a whole number of dwords. The controller plans each section
 while paused and emits directly into one DMA buffer.
 
-The summary totals host and NAND write pages across allocated namespaces
-and shards. A shared FTL contributes once. Each total saturates at the
+The summary totals host and NAND write pages across allocated BBSSD
+namespaces and shards owned by the storage group. A shared FTL contributes once. Each total saturates at the
 largest 64-bit unsigned value. Queue and page counts are captured while
 workers are paused, before resuming I/O and transferring the result to
 guest memory. Failed result transfers do not increment the save count.
 
 Set State requires the exact returned length. A stream contains an optional
-source clock followed by one section per independent namespace or shard,
-in order. All sections are validated before installation. An older snapshot
-that only covered the first of several namespaces cannot restore the full
-device. This path does not transfer user payloads or guest RAM.
+source clock followed by one section per distinct FTL in ascending NSID
+and shard order. Holes in the namespace table are skipped. Shared FTLs
+are emitted and installed once. Both peers must already have matching
+namespace layouts. For managed, variable-size and shared layouts the
+section digest includes namespace IDs, offsets, sizes, LBA shifts,
+sharding and the mapping of namespaces to FTLs. Use updated peers for
+these layouts. Fixed equal independent namespaces keep the v2 digest.
+
+A mixed layout containing an allocated non-BBSSD namespace or an FTL
+borrowed from CXL returns only a summary. Set State rejects a stream for
+such a layout. All sections are validated before installation. An older
+snapshot that only covered the first of several independent namespaces
+cannot restore the full device. This path does not transfer user payloads,
+guest RAM, namespace creation records or attachment tables.
 
 ### Pausing a controller group
 
