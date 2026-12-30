@@ -1097,6 +1097,11 @@ own description allows. A message keeps its format directives (`%s`,
 
 - femu: mig_file_staging requires Linux
 - femu: mig_file_staging requires migratable=on
+- femu: mig_stream_v3 requires mig_file_staging=on
+
+## `mig_stream_v3`
+
+- femu: mig_stream_v3 requires mig_file_staging=on
 
 ## `migratable`
 

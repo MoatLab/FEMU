@@ -442,17 +442,120 @@ def launch_qtest(
         qmp_srv.close()
 
 
-def run_migration(qemu: Path, gib: int, sparse: bool, stage: bool) -> dict:
-    """Transfer a fixed 64 populated pages across a pair of QTest VMs."""
+def check_stream_v3(qemu: Path) -> None:
+    """Check framing against an actual file migration from a running FTL."""
+    base = [
+        str(qemu), "-machine", "pc,accel=qtest", "-nodefaults", "-display",
+        "none", "-m", "64M", "-device",
+        "femu,id=scale0,bus=pci.0,addr=4,femu_mode=1,devsz_mb=16,"
+        "secsz=512,secs_per_pg=8,lba_index=3,nchs=4,luns_per_ch=4,"
+        "pls_per_lun=1,pgs_per_blk=256,blks_per_pl=80,migratable=on,"
+        "mig_file_staging=on,mig_stream_v3=on",
+    ]
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        image = root / "snapshot"
+        with ExitStack() as stack:
+            proc, qt, qmp = launch_qtest(base.copy(), root / "qt", root / "qmp")
+            stack.enter_context(proc)
+            stack.callback(proc.terminate)
+            stack.enter_context(qt)
+            stack.enter_context(qmp)
+            src = MiniQtestNvme(qt, qmp)
+            stack.callback(src.qt_r.close)
+            stack.callback(src.qmp_client.close)
+            src.enable_and_create_ioq()
+            src.write_32k(0, 0xac)
+            src.qmp_client.execute("migrate", {"uri": "file:" + str(image)})
+            deadline = time.monotonic() + 30
+            while True:
+                result = src.qmp_client.execute("query-migrate")
+                if result["status"] == "completed":
+                    break
+                if (result["status"] in ("failed", "cancelled") or
+                        time.monotonic() > deadline):
+                    raise RuntimeError(f"cannot create migration file {result}")
+                time.sleep(0.05)
+
+        data = image.read_bytes()
+        first = data.index(b"FEMUFTL1") - 20
+        total, count, size = struct.unpack_from(">QIQ", data, first - 20)
+        if count != 1 or size != total:
+            raise RuntimeError("unexpected FTL envelope")
+        pos = first
+        frames = []
+        left = size
+        while left:
+            idx, off, length, _ = struct.unpack_from(">IQII", data, pos)
+            if idx or off != size - left or not 0 < length <= min(65536, left):
+                raise RuntimeError("unexpected FTL batch")
+            end = pos + 20 + length
+            frames.append(data[pos:end])
+            pos = end
+            left -= length
+        if data[pos:pos + 8] != b"FEND" + bytes(4) or len(frames) < 3:
+            raise RuntimeError("missing FTL trailer or batches")
+
+        def reject(label, changed, reason, legacy=False):
+            candidate = root / "incoming"
+            candidate.write_bytes(changed)
+            cmd = base.copy()
+            if legacy:
+                cmd[-1] = cmd[-1].replace("mig_stream_v3=on",
+                                          "mig_stream_v3=off")
+            cmd += ["-qtest", "null", "-incoming", "file:" + str(candidate)]
+            run = subprocess.run(cmd, capture_output=True, timeout=15)
+            if run.returncode != 1 or reason.encode() not in run.stderr:
+                raise RuntimeError(f"{label} failed {run.stderr[-512:]!r}")
+
+        batch = "invalid FTL batch"
+        reject("v2 peer", data, "incompatible migration header", True)
+        reject("missing", data[:first] + data[first + len(frames[0]):], batch)
+        reject("duplicate", data[:first] + frames[0] + data[first:], batch)
+        swapped = frames[1] + frames[0]
+        reject("reordered", data[:first] + swapped +
+               data[first + len(swapped):], batch)
+        reject("short", data[:pos - 1], batch)
+        for label, offset, reason in (
+            ("total", first - 20, "invalid VMState FTL length"),
+            ("count", first - 12, "wrong FTL section count"),
+            ("size", first - 8, "invalid FTL section"),
+            ("index", first, batch),
+            ("offset", first + 4, batch),
+            ("length", first + 12, batch),
+            ("crc", first + 16, batch),
+            ("payload", first + 20, batch),
+            ("end", pos, "incomplete FTL stream"),
+            ("trailer", pos + 4, "invalid FTL trailer"),
+        ):
+            changed = bytearray(data)
+            changed[offset] ^= 1
+            reject(label, changed, reason)
+        print(f"v3 framing passed, {len(frames)} batches, 15 rejections")
+
+
+def run_migration(qemu: Path, gib: int, sparse: bool, stage: bool,
+                  batches: bool = False, extents: int = 8,
+                  raw_gib: int = 0) -> dict:
+    """Vary populated data, raw NAND and exported capacity independently."""
+    blocks = raw_gib * 64 if raw_gib else gib * 80
+    if blocks > 65536 or blocks < gib * 64:
+        raise ValueError("raw geometry must cover the device and fit the PPA")
+    if not 1 <= extents <= gib * 32768:
+        raise ValueError("32 KiB extents must fit the device")
+    stride = min(1024, gib * 32768 // extents * 8)
+    pages = extents * 8
     device = (
         "femu,id=scale0,bus=pci.0,addr=4,femu_mode=1,"
         f"devsz_mb={gib * 1024},secsz=512,secs_per_pg=8,lba_index=3,"
         "nchs=4,luns_per_ch=4,pls_per_lun=1,pgs_per_blk=256,"
-        f"blks_per_pl={gib * 80},sparse_maps={'on' if sparse else 'off'},"
+        f"blks_per_pl={blocks},sparse_maps={'on' if sparse else 'off'},"
         "migratable=on,backend_reserve=off"
     )
-    if stage:
+    if stage or batches:
         device += ",mig_file_staging=on"
+    if batches:
+        device += ",mig_stream_v3=on"
 
     with ExitStack() as stack:
         tmp = Path(stack.enter_context(tempfile.TemporaryDirectory()))
@@ -472,6 +575,9 @@ def run_migration(qemu: Path, gib: int, sparse: bool, stage: bool) -> dict:
             stack.enter_context(qt)
             stack.enter_context(qmp)
             drv = MiniQtestNvme(qt, qmp)
+            if batches:
+                # Large sections can occupy the main thread during restore.
+                qmp.settimeout(240)
             stack.callback(drv.qt_r.close)
             stack.callback(drv.qmp_client.close)
             return proc, drv
@@ -479,9 +585,9 @@ def run_migration(qemu: Path, gib: int, sparse: bool, stage: bool) -> dict:
         src, a = launch("src")
         dst, b = launch("dst")
         a.enable_and_create_ioq()
-        for i in range(8):
-            a.write_32k(i * 1024, 0x39 + i)
-        # The migrated queue already contains eight consumed completions.
+        for i in range(extents):
+            a.write_32k(i * stride, (0x38 + i) % 255 + 1)
+        # Preserve the submission and completion positions across queue wraps.
         b.ip, b.it, b.ih, b.cid = a.ip, a.it, a.ih, a.cid
         uri = {"uri": "unix:" + str(tmp / "mig")}
         b.qmp_client.execute("migrate-incoming", uri)
@@ -495,7 +601,7 @@ def run_migration(qemu: Path, gib: int, sparse: bool, stage: bool) -> dict:
                 if status == "completed":
                     break
                 if (status in ("failed", "cancelled") or
-                        time.monotonic() - start > 120):
+                        time.monotonic() - start > (240 if batches else 120)):
                     raise RuntimeError(f"migration failed: {result}")
                 time.sleep(0.01)
 
@@ -509,16 +615,19 @@ def run_migration(qemu: Path, gib: int, sparse: bool, stage: bool) -> dict:
                 int(stats[5]) != gib * 1024 ** 3):
             raise RuntimeError(f"unexpected migration statistics: {stats}")
         b.qmp_client.execute("cont")
-        for i in range(8):
-            if b.read_32k(i * 1024) != bytes([0x39 + i]) * (8 * PAGE):
+        for i in range(extents):
+            expected = bytes([(0x38 + i) % 255 + 1]) * (8 * PAGE)
+            if b.read_32k(i * stride) != expected:
                 raise RuntimeError(f"migrated extent {i} differs")
-        if b.ftl_check() != (64, 0, 0):
+        if b.ftl_check() != (pages, 0, 0):
             raise RuntimeError("migrated FTL failed consistency check")
 
         row = {
-            "capacity_gib": gib, "sparse": sparse, "file_staging": stage,
+            "capacity_gib": gib, "sparse": sparse,
+            "file_staging": stage or batches,
+            "raw_mib": blocks * 16, "stream_version": 3 if batches else 2,
             "ftl_bytes": int(stats[4]), "elapsed_s": round(elapsed, 3),
-            "verified_pages": 64, "backing_bytes": int(stats[5]),
+            "verified_pages": pages, "backing_bytes": int(stats[5]),
         }
         for name, old, new in zip(("source", "destination"), before, after):
             row[name] = {
@@ -781,6 +890,14 @@ def main() -> int:
     )
     ap.add_argument("--migrate-gib", help="compare dense and sparse migration "
                     "at the given comma-separated GiB capacities")
+    ap.add_argument("--check-stream-v3", action="store_true",
+                    help="check rejection of damaged file migrations")
+    ap.add_argument("--stream-v3", action="store_true",
+                    help="use staged FTL batches with 64-bit lengths")
+    ap.add_argument("--raw-gib", type=int, default=0,
+                    help="override migration raw NAND GiB (default 125%%)")
+    ap.add_argument("--migration-extents", type=int, default=8,
+                    help="number of 32 KiB extents written before migration")
     ap.add_argument("--stage-ftl", action="store_true",
                     help="use file-backed FTL staging with --migrate-gib")
     backend = ap.add_mutually_exclusive_group()
@@ -813,15 +930,23 @@ def main() -> int:
         print("--qemu must point to qemu-system-x86_64", file=sys.stderr)
         return 2
 
-    if args.stage_ftl and args.migrate_gib is None:
-        ap.error("--stage-ftl requires --migrate-gib")
+    if args.check_stream_v3:
+        check_stream_v3(args.qemu)
+        return 0
+
+    if args.migrate_gib is None and (args.stage_ftl or args.stream_v3 or
+                                     args.raw_gib or
+                                     args.migration_extents != 8):
+        ap.error("migration options require --migrate-gib")
     if args.migrate_gib is not None:
         if args.metaonly or args.sparse_file or args.use_memdev:
             ap.error("--migrate-gib uses the RAMBlock backend")
         sizes = [int(x) for x in args.migrate_gib.split(",") if x.strip()]
         if not sizes or min(sizes) <= 0:
             ap.error("select positive GiB capacities")
-        runs = [run_migration(args.qemu, gib, sparse, args.stage_ftl)
+        runs = [run_migration(args.qemu, gib, sparse, args.stage_ftl,
+                              args.stream_v3, args.migration_extents,
+                              args.raw_gib)
                 for gib in sizes for sparse in (False, True)]
     else:
         sizes = [int(x) for x in args.sizes_tb.split(",") if x.strip()]

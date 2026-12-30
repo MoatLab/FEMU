@@ -970,7 +970,7 @@ char *femu_test_mig_stats_get(Object *obj, Error **errp)
     FemuCtrl *n = FEMU(obj);
 
     return g_strdup_printf("%u %" PRIu64 " %" PRIu64 " %" PRIu64
-                           " %u %" PRIu64,
+                           " %" PRIu64 " %" PRIu64,
                            n->migratable ? 1u : 0u, n->mig_hdr.epoch,
                            n->mig_saves, n->mig_loads,
                            n->mig_last_ftl_bytes, n->mig_last_data_bytes);

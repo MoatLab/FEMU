@@ -1967,13 +1967,13 @@ static void vmstate_cancel(QTestState *qts, const char *dir)
  * controller over a UNIX socket, preserving payload bytes, FTL mapping,
  * BAR0 state, and active I/O queues on the destination.
  */
-static void vmstate_roundtrip(bool multi, bool sparse, bool cancel)
+static void vmstate_roundtrip(bool multi, bool sparse, bool cancel, bool v3)
 {
     g_autofree char *dir = g_dir_make_tmp("femu-vmstate-mig-XXXXXX", NULL);
     g_autofree char *sock = g_build_filename(dir, "mig.sock", NULL);
     g_autofree char *uri = g_strdup_printf("unix:%s", sock);
 #ifdef CONFIG_LINUX
-    bool staged = multi;
+    bool staged = multi || v3;
 #else
     bool staged = false;
 #endif
@@ -1981,8 +1981,9 @@ static void vmstate_roundtrip(bool multi, bool sparse, bool cancel)
         "-device femu,id=mig0,addr=04.0,femu_mode=1,devsz_mb=4,secsz=512,"
         "secs_per_pg=8,pgs_per_blk=16,blks_per_pl=40,pls_per_lun=1,"
         "luns_per_ch=2,nchs=2,migratable=on,namespaces=%u,sparse_maps=%s,"
-        "mig_file_staging=%s",
-        multi ? 2 : 1, sparse ? "on" : "off", staged ? "on" : "off");
+        "mig_file_staging=%s,mig_stream_v3=%s",
+        multi ? 2 : 1, sparse ? "on" : "off", staged ? "on" : "off",
+        v3 ? "on" : "off");
     QOSState *src = qtest_pc_boot("%s", dev);
     QOSState *dst = qtest_pc_boot("%s -incoming %s", dev, uri);
     QPCIDevice *spdev = qpci_device_find(src->pcibus, QPCI_DEVFN(4, 0));
@@ -2124,16 +2125,24 @@ static void vmstate_roundtrip(bool multi, bool sparse, bool cancel)
 void femu_test_vmstate_live_migrate(void *obj, void *data,
                                     QGuestAllocator *alloc)
 {
-    vmstate_roundtrip(false, false, false);
-    vmstate_roundtrip(true, false, false);
-    vmstate_roundtrip(false, true, false);
-    vmstate_roundtrip(true, true, false);
+    vmstate_roundtrip(false, false, false, false);
+    vmstate_roundtrip(true, false, false, false);
+    vmstate_roundtrip(false, true, false, false);
+    vmstate_roundtrip(true, true, false, false);
+#ifdef CONFIG_LINUX
+    vmstate_roundtrip(false, false, false, true);
+    vmstate_roundtrip(true, false, false, true);
+    vmstate_roundtrip(true, true, false, true);
+#endif
 }
 
 void femu_test_vmstate_cancel_retry(void *obj, void *data,
                                     QGuestAllocator *alloc)
 {
-    vmstate_roundtrip(true, true, true);
+    vmstate_roundtrip(true, true, true, false);
+#ifdef CONFIG_LINUX
+    vmstate_roundtrip(true, false, true, true);
+#endif
 }
 
 /*

@@ -104,6 +104,27 @@ limit also depends on the configured NAND geometry. Each sparse section
 still has a 64 MiB limit because decoding allocates records for populated
 pages. Older peers only support the original aggregate limit.
 
+### Opt-in 64-bit FTL stream
+
+For dense metadata beyond the v2 limit, set `mig_stream_v3=on` and
+`mig_file_staging=on` on both Linux peers. The destination accepts both
+versions. A v2-only destination rejects v3. Configure the receiver first
+and keep v2 output when migrating to an older peer. Version selection is
+explicit. There is no automatic capability negotiation or downgrade.
+The outer QEMU VMState descriptor and RAMBlock path are unchanged.
+
+The FEMU header selects version 3. All framing integers use big endian.
+The stream starts with the total encoded section bytes (u64) and section
+count (u32). Each section starts with its size (u64). Each batch carries
+its zero-based section index (u32), contiguous byte offset in the section
+(u64), length (u32), CRC-32C of the payload (u32) and 1 to 65,536 bytes.
+The section checksum and encoding are unchanged. A four-byte FEND marker
+and a zero legacy data length terminate the stream. The destination checks
+the exact count, geometry limits, order, checksums and terminator before
+installing any FTL. Sparse sections retain the existing 64 MiB limit.
+
+### Temporary storage
+
 The destination needs temporary filesystem space for the encoded FTL,
 in addition to the normal RAMBlock backing store. It writes 64 KiB batches
 to a private temporary file, maps it read-only and releases pages during
@@ -137,3 +158,10 @@ FTL accounting. It reports the process high-water RSS after migration
 minus the pre-migration RSS. This includes earlier startup peaks and
 excludes the kernel file cache. The elapsed time includes transfer of
 guest RAM and the FEMU backing store.
+
+For an occupancy sweep, run `femu-scale-bench.py --qemu "$QEMU"
+--migrate-gib 1 --stream-v3 --migration-extents 128` and vary the number
+of 32 KiB extents. The driver checks every extent and the final mapping
+counts. Use `--raw-gib` to vary physical geometry independently of the
+exported size. A large raw capacity can require several GiB of memory on
+each endpoint even for a small exported device.

@@ -591,6 +591,8 @@ typedef struct FemuCtrl {
     int64_t         sriov_bw_next_ns;
     bool            migratable;
     bool            mig_file_staging;
+    bool            mig_stream_v3;
+    uint64_t        *mig_ftl_offsets;
     GMappedFile     *mig_ftl_file;
     bool            nvme_live_mig;
     FemuNvmeMigState nvme_mig;
@@ -605,11 +607,11 @@ typedef struct FemuCtrl {
     uint32_t        mig_n_cq;
     FemuMigQueue    mig_sq[FEMU_MIG_MAX_Q];
     FemuMigQueue    mig_cq[FEMU_MIG_MAX_Q];
-    uint32_t        mig_ftl_len;
+    uint64_t        mig_ftl_len;
     uint8_t         *mig_ftl_buf;
     uint64_t        mig_saves;
     uint64_t        mig_loads;
-    uint32_t        mig_last_ftl_bytes;
+    uint64_t        mig_last_ftl_bytes;
     uint64_t        mig_last_data_bytes;
     MemoryRegion    ctrl_mem;
     NvmeBar         bar;

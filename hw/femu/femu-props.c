@@ -703,6 +703,9 @@ static const FemuPropDesc femu_ctrl_descs[] = {
       "controller (transfers BAR0, queues, backing store, and BBSSD FTL "
       "state with config-digest verification); off (default) installs a "
       "migration blocker" },
+    { "mig_stream_v3",
+      "Use 64-bit FTL lengths with ordered, checksummed batches. Set on "
+      "both peers. Requires mig_file_staging=on" },
     { "mig_file_staging",
       "Stage incoming FTL metadata in a temporary file on Linux. Enable "
       "on both peers for VMState payloads larger than 64 MiB. Requires "

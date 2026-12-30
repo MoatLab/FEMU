@@ -107,7 +107,7 @@ DEVICES = [
                     "vid", "did", "pci_pm", "sriov_max_vfs",
                     "sriov_vq_flexible", "sriov_vi_flexible",
                     "sriov_vf_nsids", "sriov_vf_bw_mbps",
-                    "migratable", "mig_file_staging",
+                    "migratable", "mig_file_staging", "mig_stream_v3",
                     "nvme_live_mig",
                     "acl", "cqr", "vwc",
                     "temperature", "mpsmin",
