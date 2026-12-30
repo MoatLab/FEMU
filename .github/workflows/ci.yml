@@ -88,18 +88,8 @@ jobs:
           echo "$out" | grep -q "^  ${prop}=" || {
             echo "device help did not list ${prop}"; exit 1; }
         done
-        for mode in 0 1 2 3 4 5; do
-          extra=""
-          [ "$mode" -eq 4 ] && extra=",fdm_size=64"
-          rc=0
-          timeout 10s ./qemu-system-x86_64 \
-            -device "femu,devsz_mb=1024,femu_mode=${mode},serial=test${mode}${extra}" \
-            -nographic -M accel=qtest || rc=$?
-          if [ "$rc" -ne 124 ] && [ "$rc" -ne 0 ]; then
-            echo "mode ${mode} exited with ${rc}"; exit "$rc"
-          fi
-          echo "✓ FEMU mode ${mode} ran until timeout"
-        done
+        python3 -I ../hw/femu/scripts/check-device-modes.py \
+          ./qemu-system-x86_64
 
     - name: Check the generated property reference
       if: matrix.os == 'ubuntu-24.04'
@@ -355,21 +345,8 @@ jobs:
         UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
       run: |
         cd build-debug
-        for mode in 0 1 2 3 4 5; do
-          extra=""
-          [ "$mode" -eq 4 ] && extra=",fdm_size=64"
-          rc=0
-          timeout --preserve-status 20s ./qemu-system-x86_64 \
-            -device "femu,devsz_mb=1024,femu_mode=${mode},serial=dbg${mode}${extra}" \
-            -nographic -M accel=qtest > mode${mode}.log 2>&1 || rc=$?
-          if [ "$rc" -ne 143 ] && [ "$rc" -ne 0 ]; then
-            echo "mode ${mode} exited with ${rc}"; cat mode${mode}.log; exit 1
-          fi
-          if grep -qE "Sanitizer|runtime error:|Assertion.*failed" mode${mode}.log; then
-            echo "mode ${mode} reported an error:"; cat mode${mode}.log; exit 1
-          fi
-          echo "mode ${mode} came up with the checks armed"
-        done
+        python3 -I ../hw/femu/scripts/check-device-modes.py \
+          ./qemu-system-x86_64 --timeout 20
         cd ..
         chmod +x hw/femu/scripts/ssd-config.sh hw/femu/scripts/ssd-config-test.sh
         ./hw/femu/scripts/ssd-config-test.sh "$PWD/build-debug/qemu-system-x86_64"
@@ -571,14 +548,8 @@ jobs:
           bash -n "$script"
           echo "✓ $script syntax check passed"
         done
-        rc=0
-        timeout 10s ./qemu-system-x86_64 -L "$GITHUB_WORKSPACE/pc-bios" \
-          -device femu,devsz_mb=2048,femu_mode=1,secsz=512,secs_per_pg=8,pgs_per_blk=256 \
-          -M accel=qtest -nographic || rc=$?
-        if [ "$rc" -ne 124 ] && [ "$rc" -ne 0 ]; then
-          echo "the device did not accept the geometry (exit ${rc})"; exit "$rc"
-        fi
-        echo "✓ FEMU SSD parameter validation completed"
+        python3 -I ../hw/femu/scripts/check-device-modes.py \
+          ./qemu-system-x86_64 --geometry
 
   code-quality:
     runs-on: ubuntu-latest

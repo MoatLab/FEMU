@@ -81,6 +81,13 @@ logic stays in `hw/femu/scripts/qtest-shard.py`. Local runs without
 `--ci` still split by count. Nightly sanitizer main0 still runs every
 non-fuzz test in order in one process to detect state leaks.
 
+The build, sanitizer and compatibility jobs invoke
+`hw/femu/scripts/check-device-modes.py` in place of their shell timeout
+loops. Only the workflow can change those startup checks. Each launch
+must report a running machine, return the requested FEMU properties
+through QMP and exit cleanly. A timeout now fails the job. The checks
+exercise realization and shutdown. Guest boot and qtests cover I/O.
+
 The first tests of the eight release, eight sanitizer main and four
 sanitizer fuzz ranges were selected using elapsed time between TAP
 results in runs 52262171566, 52456865907 and 52672632178. Release
