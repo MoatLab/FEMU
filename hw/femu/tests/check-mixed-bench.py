@@ -130,5 +130,79 @@ class TestMixedBench(unittest.TestCase):
                 summarize(data, 'bbssd')
 
 
+vf = runpy.run_path(str(SCRIPTS / 'femu-vf-bench.py'))
+
+
+def vf_sample():
+    data = {}
+    labels = ['cpu0', 'cpu1', 'cpu2', 'pf-femu-poller', 'pf-FEMU-FTL-Thread',
+              'vf-femu-poller', 'vf-FEMU-FTL-Thread']
+    data['roles'] = {str(i): name for i, name in enumerate(labels)}
+    cpu = {str(i): dict(cpu_s=int(i < 5), wait_s=0) for i in range(7)}
+    r, w = 0, 384 * 1024**2
+    for index, phase in enumerate(bench['PHASES']):
+        reads = [0, 131072, 91000, 0][index]
+        writes = 131072 - reads
+        jobs = []
+        if index:
+            for i in range(3):
+                job = dict(error=0, jobname=phase, job_runtime=1000 + 500 * i,
+                           read=direction(reads, 10),
+                           write=direction(writes, 20))
+                job['job options'] = dict(randseed='1', iodepth='32')
+                for key in ('read', 'write'):
+                    job[key]['clat_ns']['percentile']['50.000000'] = 1000
+                jobs.append(job)
+            r += reads * 3 * 4096
+            w += writes * 3 * 4096
+        pressure = []
+        for path in ('/machine/peripheral/pf0', '/machine/unattached/dev'):
+            pf = path.endswith('pf0')
+            values = {'nsid': 0, 'host-read-bytes': r if pf else 0,
+                      'host-write-bytes': w if pf else 0}
+            pressure.append({'provider': 'femu', 'qom-path': path,
+                             'stats': [dict(name=k, value=v)
+                                       for k, v in values.items()]})
+        counters = {'gc-write-pages': index, 'block-erases': index}
+        stats = dict(namespaces=[dict(counters=counters)])
+        data[phase] = dict(fio=dict(jobs=jobs), stats=stats, cpu=cpu,
+                           pressure=pressure)
+    return data
+
+
+class TestVfBench(unittest.TestCase):
+    def test_summary(self):
+        rows = vf['summarize'](vf_sample(), 'pf', 1, 32)
+        self.assertEqual(rows['randread']['iops'], 196608)
+        self.assertEqual(rows['randrw']['read_p50_us'], 1)
+        self.assertEqual(rows['randrw']['write_p99_us'], 20)
+        self.assertEqual(rows['randwrite']['block-erases'], 1)
+
+    def test_read_rate(self):
+        data = vf_sample()
+        data['read_rate'] = 65536
+        with self.assertRaisesRegex(ValueError, 'mismatched'):
+            vf['summarize'](data, 'pf', 1, 32)
+        for job in data['randread']['fio']['jobs']:
+            job['job options']['rate_iops'] = '65536'
+        rows = vf['summarize'](data, 'pf', 1, 32)
+        self.assertEqual(rows['randread']['target_fraction'], 1)
+        self.assertNotIn('target_fraction', rows['randrw'])
+
+    def test_mismatch(self):
+        for args in [('vf', 1, 32), ('pf', 2, 32), ('pf', 1, 171)]:
+            with self.assertRaises(ValueError):
+                vf['summarize'](vf_sample(), *args)
+        data = vf_sample()
+        data['randrw']['pressure'][1]['stats'][1]['value'] = 4096
+        with self.assertRaisesRegex(ValueError, 'wrong path'):
+            vf['summarize'](data, 'pf', 1, 32)
+        data = vf_sample()
+        ns = data['randwrite']['stats']['namespaces'][0]
+        ns['counters']['block-erases'] = 2
+        with self.assertRaisesRegex(ValueError, 'missing GC'):
+            vf['summarize'](data, 'pf', 1, 32)
+
+
 if __name__ == '__main__':
     unittest.main()

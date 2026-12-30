@@ -59,12 +59,13 @@ done
 """
 
 
-def add_init(source, tmp):
+def add_init(source, tmp, init=None, files=()):
     script = tmp / 'mixed'
-    script.write_text(INIT)
+    script.write_text(INIT if init is None else init)
     script.chmod(0o755)
     archive = subprocess.check_output(
-        ['cpio', '--quiet', '-o', '-H', 'newc'], input=b'mixed\n', cwd=tmp)
+        ['cpio', '--quiet', '-o', '-H', 'newc'],
+        input="".join(f"{f}\n" for f in ("mixed", *files)).encode(), cwd=tmp)
     image = tmp / 'guest.gz'
     with image.open('wb') as out, source.open('rb') as src:
         shutil.copyfileobj(src, out)
@@ -199,19 +200,19 @@ def collect(proc, log, stream):
     return result
 
 
-def run(args, sock, log):
+def run(args, sock, log, collector=collect, ready="READY-fill"):
     with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT) as proc:
         try:
             signal.alarm(180)
-            until(proc, log, 'READY-fill')
+            until(proc, log, ready)
             with socket.socket(socket.AF_UNIX) as client:
                 client.connect(str(sock))
                 with client.makefile('rwb') as stream:
                     if 'QMP' not in json.loads(stream.readline()):
                         raise ValueError('invalid QMP greeting')
                     qmp(stream, 'qmp_capabilities')
-                    return collect(proc, log, stream)
+                    return collector(proc, log, stream)
         finally:
             signal.alarm(0)
             if proc.poll() is None:

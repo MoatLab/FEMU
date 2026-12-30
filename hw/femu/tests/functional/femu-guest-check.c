@@ -1137,13 +1137,13 @@ static int check_kv(void)
     return ok("kv");
 }
 
-/* Assign three queues and two vectors to SC 1 before exposing its VF. */
-static int check_vf(void)
+/* Assign queues and vectors to SC 1 before exposing its VF. */
+static int check_vf(unsigned vq, unsigned vi)
 {
     static const char path[] = "/sys/class/nvme/nvme0/device/sriov_numvfs";
     struct nvme_admin_cmd cmds[] = {
-        { .opcode = 0x1c, .cdw10 = 0x10008, .cdw11 = 3 },
-        { .opcode = 0x1c, .cdw10 = 0x10108, .cdw11 = 2 },
+        { .opcode = 0x1c, .cdw10 = 0x10008, .cdw11 = vq },
+        { .opcode = 0x1c, .cdw10 = 0x10108, .cdw11 = vi },
         { .opcode = 0x1c, .cdw10 = 0x10009 },
     };
     int fd = open("/dev/nvme0", O_RDWR);
@@ -1178,6 +1178,10 @@ int main(int argc, char **argv)
 {
     bool kv;
 
+    /* Benchmark helper. The guest verifies both queue maps after enable. */
+    if (argc == 2 && !strcmp(argv[1], "--enable-vf4")) {
+        return check_vf(4, 4);
+    }
     if (argc != 3) {
         errno = EINVAL;
         return fail("args", "usage");
@@ -1208,7 +1212,7 @@ int main(int argc, char **argv)
         return 1;
     }
     if (!strcmp(g_mode, "sriov")) {
-        return check_vf();
+        return check_vf(3, 2);
     }
     return !strcmp(g_mode, "nossd") && check_buffered();
 }

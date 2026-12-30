@@ -1256,6 +1256,48 @@ option, the benchmark reports delays without imposing a limit. On hosts
 without scheduler accounting it falls back to CPU ticks and rejects a
 requested wait limit.
 
+## Compare an SR-IOV PF and VF
+
+Use the mixed benchmark's guest prerequisites above, plus Linux PCI
+IOV support, BusyBox cmp, host task scheduler accounting and a host
+compiler with static libc. Give eight distinct physical cores on one
+NUMA node. Assign three vCPUs first, then active poller and FTL, idle
+poller and FTL, then helper threads. The example CPU numbers must be
+adapted to the host topology. On multiple sockets, bind memory to the
+same node before launching the script.
+
+```sh
+python3 hw/femu/scripts/femu-vf-bench.py --qemu "$QEMU" \
+    --kernel "$KERNEL" --initrd "$INITRD" --out "$NEW_RESULT_DIR" \
+    --cpus 0 2 4 6 8 12 13 14 --pairs 3 --depths 32 171
+```
+
+Each side boots a fresh 512 MiB BBSSD with 16 channels and eight LUNs
+per channel. The guest enables one VF with four VQs including admin and
+four VIs. It checks that both functions expose three I/O queues, the
+same CPU mapping and four vectors. Native multipath is disabled. Each
+function has one adaptive poller and one FTL thread. A 384 MiB prefill
+identifies the active FTL by CPU time before pinning. Ambiguous thread
+assignments stop the comparison.
+
+Every seed runs on both paths, alternating which goes first. Each of
+three fio workers issues 512 MiB of 4 KiB requests in its own 128 MiB
+region per phase. Random reads precede a 70/30 mix and then random
+writes. Use `--read-rate 100000` for a separate comparison targeting
+300,000 read IOPS across three workers. Check `target_fraction` for
+each run before comparing CPU costs. This cap applies only to randread.
+
+The script checks each function's byte deltas against fio, verifies
+that the peer stays idle, compares the first 64 KiB across paths and
+requires GC copies and erases during random writes. It keeps raw logs
+and JSON. In `report.json`, throughput uses the longest worker runtime.
+Each directional p50 and p99 is the largest worker percentile. CPU
+time includes guest vCPUs and QEMU workers during the guest phase,
+including fio setup. GC deltas come from the shared PF media. Report
+paired VF/PF ratios separately from the medians of absolute results.
+Review scheduler delays and unlocked memory warnings before attributing
+differences to the controller.
+
 ## Digital-twin calibration and live browser microscope
 
 - **Black-box SSD calibration (`hw/femu/tools/femu-calib/`):**

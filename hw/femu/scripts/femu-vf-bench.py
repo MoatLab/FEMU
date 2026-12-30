@@ -1,0 +1,358 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Compare a PF and a 4 VQ / 4 VI VF with matched KVM placement."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import runpy
+import signal
+import statistics
+import subprocess
+import tempfile
+import time
+
+HERE = Path(__file__).resolve().parent
+BENCH = runpy.run_path(str(HERE / 'femu-mixed-bench.py'))
+PIN = runpy.run_path(str(HERE / 'femu-placement.py'))
+INIT = r"""#!/bin/sh
+set -e
+bb=/bin/busybox
+trap 'echo GUEST-EXIT $?; /bin/busybox poweroff -f' EXIT
+$bb mkdir -p /proc /sys /dev /tmp /run /etc
+$bb mount -t proc proc /proc
+$bb mount -t sysfs sysfs /sys
+$bb mount -t devtmpfs devtmpfs /dev
+$bb mkdir -p /dev/shm
+$bb mount -t tmpfs tmpfs /dev/shm
+wait_device() {
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+        [ -b /dev/nvme${1}n1 ] && return 0
+        $bb sleep 1
+    done
+    exit 1
+}
+wait_device 0
+echo READY-pf
+read side seed depth rate
+/enable --enable-vf4
+wait_device 1
+for d in 0 1; do
+    set -- /sys/block/nvme${d}n1/mq/*
+    echo nvme$d queues $#
+    [ $# = 3 ]
+    map=""
+    for q in "$@"; do map="$map $($bb cat "$q/cpu_list")"; done
+    echo queue-map "$map"
+    if [ "$d" = 0 ]; then pfmap=$map; else [ "$map" = "$pfmap" ]; fi
+    set -- /sys/class/nvme/nvme$d/device/msi_irqs/*
+    echo nvme$d vectors $#
+    [ $# = 4 ]
+done
+case $side in
+    pf) dev=/dev/nvme0n1 ;;
+    vf) dev=/dev/nvme1n1 ;;
+    *) exit 1 ;;
+esac
+for phase in fill randread randrw randwrite; do
+    echo READY-$phase
+    read ack
+    if [ "$phase" = fill ]; then
+        set -- --rw=write --size=384m --bs=128k --iodepth=32
+    else
+        set -- --rw=$phase --bs=4k --size=128m --offset_increment=128m \
+            --io_size=512m --numjobs=3 --cpus_allowed=0-2 \
+            --cpus_allowed_policy=split --rwmixread=70 --randseed=$seed \
+            --iodepth=$depth
+        if [ "$phase" = randread ] && [ "$rate" -gt 0 ]; then
+            set -- "$@" --rate_iops=$rate
+        fi
+    fi
+    /bin/fio --filename=$dev --direct=1 --thread=1 --name=$phase \
+        --ioengine=io_uring --eta=never --output-format=json \
+        --output=/tmp/result "$@" || { $bb cat /tmp/result; exit 1; }
+    echo DONE-$phase
+    read ack
+    echo BEGIN
+    $bb cat /tmp/result
+    echo END
+done
+$bb cmp -n 65536 /dev/nvme0n1 /dev/nvme1n1
+"""
+
+
+def role(task, pf):
+    if task.role == 'guest':
+        return 'cpu' + task.name.split('/')[0].split()[1]
+    if task.role == 'io':
+        side = 'pf' if (task.tid, task.start) in pf else 'vf'
+        return side + '-' + task.name
+    return 'helper'
+
+
+def place(pid, pf, side, cpus):
+    other = 'vf' if side == 'pf' else 'pf'
+    roles = ['cpu0', 'cpu1', 'cpu2']
+    for label in (side, other):
+        roles += [label + '-femu-poller', label + '-FEMU-FTL-Thread']
+    plan = dict(zip(roles + ['helper'], cpus))
+    tasks = PIN['snapshot'](pid)
+    names = {t.tid: role(t, pf) for t in tasks}
+    if any(list(names.values()).count(r) != 1 for r in roles):
+        raise ValueError(f'unexpected PF/VF thread layout {names}')
+    masks = {tid: {plan[r]} for tid, r in names.items()}
+    PIN['apply'](pid, tasks, masks)
+    return names, plan
+
+
+def trial(proc, log, stream, side, seed, depth, cpus, rate):
+    pf = {(t.tid, t.start) for t in PIN['snapshot'](proc.pid)}
+    proc.stdin.write(f'{side} {seed} {depth} {rate}\n'.encode())
+    proc.stdin.flush()
+    until, resume = BENCH['until'], BENCH['resume']
+    until(proc, log, 'READY-fill')
+    result = dict(command=proc.args, read_rate=rate)
+    for phase in BENCH['PHASES']:
+        if phase != 'fill':
+            until(proc, log, 'READY-' + phase)
+        start = BENCH['scheduler_snapshot'](proc.pid)
+        begin = time.monotonic()
+        resume(proc)
+        until(proc, log, 'DONE-' + phase)
+        elapsed = time.monotonic() - begin
+        end = BENCH['scheduler_snapshot'](proc.pid)
+        cpu = BENCH['scheduler_delta'](start, end, [])
+        if phase == 'fill':
+            # Both FTL threads exist before VF enable. Use the isolated
+            # prefill to identify the active one, never TID ordering.
+            ftls = sorted((v['cpu_s'], int(k.split()[0]))
+                          for k, v in cpu.items() if '(FEMU-FTL-Thread)' in k)
+            if len(ftls) != 2 or ftls[1][0] <= 2 * ftls[0][0]:
+                raise ValueError(f'ambiguous prefill CPU {ftls}')
+            vf_tid = ftls[int(side == 'vf')][1]
+            pf = {t for t in pf if t[0] != vf_tid}
+            names, plan = place(proc.pid, pf, side, cpus)
+            result.update(placement=plan, roles=names)
+        stats = BENCH['qmp'](stream, 'query-femu',
+                             path='/machine/peripheral/pf0')
+        pressure = BENCH['qmp'](stream, 'query-stats', target='femu')
+        resume(proc)
+        until(proc, log, 'BEGIN')
+        fio = json.loads(until(proc, log, 'END'))
+        result[phase] = dict(cpu=cpu, elapsed=elapsed, stats=stats,
+                             pressure=pressure, fio=fio)
+    until(proc, log, 'GUEST-EXIT 0')
+    if proc.wait(timeout=10):
+        raise RuntimeError('QEMU failed')
+    return result
+
+
+def launch(qemu, kernel, initrd, tmp, out, side, seed, depth, cpus, rate):
+    sock = tmp / f'{side}-{seed}-{depth}'
+    cmd = BENCH['command'](qemu, kernel, initrd, sock, 'bbssd', 'adaptive')
+    cmd[cmd.index('-smp') + 1] = '3'
+    cmd[-1] = ('femu,id=pf0,bus=rp1,devsz_mb=512,queues=4,'
+               'multipoller_enabled=0,poll_mode=adaptive,femu_mode=1,'
+               'secsz=512,secs_per_pg=8,pgs_per_blk=64,pls_per_lun=1,'
+               'luns_per_ch=8,nchs=16,blks_per_pl=24,sriov_max_vfs=1,'
+               'sriov_vq_flexible=4,sriov_vi_flexible=4')
+
+    def collect(proc, log, stream):
+        return trial(proc, log, stream, side, seed, depth, cpus, rate)
+
+    prefix = out / sock.name
+    print(prefix, flush=True)
+    with prefix.with_suffix('.log').open('wb') as log:
+        data = BENCH['run'](cmd, sock, log, collect, 'READY-pf')
+    prefix.with_suffix('.json').write_text(json.dumps(data))
+    return data
+
+
+def run(args):
+    cpus = args.cpus
+    topo = PIN['topology'](os.sched_getaffinity(0))
+    if (len(cpus) != 8 or not set(cpus) <= topo.keys() or
+            len({topo[c] for c in cpus}) != 8 or
+            len({topo[c][0] for c in cpus}) != 1):
+        raise ValueError('need eight allowed physical cores on one NUMA node')
+    if not BENCH['has_schedstat']():
+        raise ValueError('need Linux task scheduler accounting')
+    signal.signal(signal.SIGALRM, BENCH['timeout'])
+    args.out.mkdir(parents=True)
+    src = HERE.parent / 'tests' / 'functional' / 'femu-guest-check.c'
+    with tempfile.TemporaryDirectory() as directory:
+        tmp = Path(directory)
+        helper = tmp / 'enable'
+        subprocess.run(['gcc', '-static', '-O2', '-pthread', str(src),
+                        '-o', str(helper)], check=True)
+        image = BENCH['add_init'](args.initrd, tmp, INIT, ['enable'])
+        files = [args.qemu, args.kernel, args.initrd, src, helper, image]
+        hashes = {str(f.resolve()): BENCH['digest'](f) for f in files}
+        (args.out / 'inputs.json').write_text(json.dumps(hashes, indent=2))
+        for depth in args.depths:
+            for seed in range(1, args.pairs + 1):
+                order = ('pf', 'vf') if seed % 2 else ('vf', 'pf')
+                for side in order:
+                    launch(args.qemu.resolve(), args.kernel, image, tmp,
+                           args.out, side, seed, depth, cpus, args.read_rate)
+
+
+def counters(sample):
+    result = {}
+    for entry in sample['pressure']:
+        if entry['provider'] != 'femu':
+            continue
+        stats = {s['name']: s['value'] for s in entry['stats']}
+        if stats['nsid']:
+            continue
+        path = entry['qom-path']
+        side = 'pf' if path == '/machine/peripheral/pf0' else 'vf'
+        if side in result:
+            raise ValueError('expected exactly two controller counters')
+        result[side] = stats
+    if set(result) != {'pf', 'vf'}:
+        raise ValueError('missing PF or VF stats')
+    return result
+
+
+def summarize(data, side, seed, depth):
+    previous = counters(data['fill'])
+    peer = 'pf' if side == 'vf' else 'vf'
+    if (previous[side]['host-write-bytes'] != 384 * 1024**2 or
+            previous[peer]['host-write-bytes']):
+        raise ValueError('prefill used wrong device or size')
+    prior = data['fill']['stats']['namespaces'][0]['counters']
+    rows = {}
+    for phase in BENCH['PHASES'][1:]:
+        sample = data[phase]
+        jobs = sample['fio']['jobs']
+        if len(jobs) != 3:
+            raise ValueError('expected three fio workers')
+        rate = data.get('read_rate', 0) if phase == 'randread' else 0
+        counts = []
+        for job in jobs:
+            opts = job.get('job options', {})
+            reads, writes = (job[d]['total_ios'] for d in ('read', 'write'))
+            if (job['error'] or job['jobname'] != phase or
+                    int(opts['randseed']) != seed or
+                    int(opts['iodepth']) != depth or
+                    int(opts.get('rate_iops', 0)) != rate or
+                    job['job_runtime'] <= 0 or reads + writes != 131072 or
+                    (phase == 'randread' and writes) or
+                    (phase == 'randwrite' and reads) or
+                    (phase == 'randrw' and not (reads and writes))):
+                raise ValueError(f'incomplete or mismatched {phase} job')
+            counts.append((reads, writes))
+        total = sum(r + w for r, w in counts)
+        seconds = max(j['job_runtime'] for j in jobs) / 1000
+        row = dict(counts=counts, iops=total / seconds)
+        if rate:
+            row['target_iops'] = 3 * rate
+            row['target_fraction'] = row['iops'] / row['target_iops']
+        current = counters(sample)
+        for i, direction in enumerate(('read', 'write')):
+            key = f'host-{direction}-bytes'
+            expected = sum(c[i] for c in counts) * 4096
+            if (current[side][key] - previous[side][key] != expected or
+                    current[peer][key] != previous[peer][key]):
+                raise ValueError(f'{phase}: wrong path or {key} delta')
+            if expected:
+                for p in (50, 99):
+                    values = [j[direction]['clat_ns']['percentile'][f'{p:.6f}']
+                              for j in jobs if j[direction]['total_ios']]
+                    row[f'{direction}_p{p}_us'] = max(values) / 1000
+        now = sample['stats']['namespaces'][0]['counters']
+        for k in ('gc-write-pages', 'block-erases'):
+            row[k] = now[k] - prior[k]
+            if row[k] < 0 or (phase == 'randwrite' and not row[k]):
+                raise ValueError(f'{phase}: missing GC or reset {k}')
+        active = {}
+        cpu = sample['cpu']
+        for key, value in cpu.items():
+            label = data['roles'].get(key.split()[0], 'helper')
+            active[label] = active.get(label, 0) + value['cpu_s']
+        for name, thread in [('poller', 'femu-poller'),
+                             ('ftl', 'FEMU-FTL-Thread')]:
+            cost = active[side + '-' + thread]
+            if cost <= active[peer + '-' + thread]:
+                raise ValueError(f'{phase}: ambiguous active {thread}')
+            row[name + '_us_per_io'] = cost * 1e6 / total
+        row['cpu_us_per_io'] = sum(active.values()) * 1e6 / total
+        row['guest_us_per_io'] = sum(active['cpu' + str(i)]
+                                     for i in range(3)) * 1e6 / total
+        wait = sum(v['wait_s'] for v in cpu.values())
+        row['wait_us_per_io'] = wait * 1e6 / total
+        rows[phase] = row
+        previous, prior = current, now
+    return rows
+
+
+def report(out, pairs, depths):
+    result = {'warnings': [], 'depths': {}}
+    placement = None
+    rate = None
+    for depth in depths:
+        trials = []
+        for seed in range(1, pairs + 1):
+            pair = {}
+            for side in ('pf', 'vf'):
+                path = out / f'{side}-{seed}-{depth}'
+                data = json.loads(path.with_suffix('.json').read_bytes())
+                if rate is not None and data.get('read_rate', 0) != rate:
+                    raise ValueError('read rate changed between trials')
+                rate = data.get('read_rate', 0)
+                peer = 'pf' if side == 'vf' else 'vf'
+                roles = ['cpu0', 'cpu1', 'cpu2', side + '-femu-poller',
+                         side + '-FEMU-FTL-Thread', peer + '-femu-poller',
+                         peer + '-FEMU-FTL-Thread', 'helper']
+                cpus = [data['placement'][name] for name in roles]
+                if placement is not None and cpus != placement:
+                    raise ValueError('placement changed between trials')
+                placement = cpus
+                log = path.with_suffix('.log').read_bytes()
+                if b'cannot pin' in log:
+                    result['warnings'].append(path.name + ': unlocked backend')
+                pair[side] = summarize(data, side, seed, depth)
+            trials.append(pair)
+        summary = {}
+        for phase in BENCH['PHASES'][1:]:
+            for pair in trials:
+                if pair['pf'][phase]['counts'] != pair['vf'][phase]['counts']:
+                    raise ValueError(f'unmatched worker counts for {phase}')
+            ratios = [p['vf'][phase]['iops'] / p['pf'][phase]['iops']
+                      for p in trials]
+            row = dict(vf_over_pf=ratios,
+                       median_ratio=statistics.median(ratios))
+            for side in ('pf', 'vf'):
+                row[side] = {
+                    k: statistics.median(p[side][phase][k] for p in trials)
+                    for k in trials[0][side][phase] if k != 'counts'
+                }
+            summary[phase] = row
+        result['depths'][depth] = dict(trials=trials, summary=summary)
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ('qemu', 'kernel', 'initrd', 'out'):
+        parser.add_argument('--' + name, type=Path, required=True)
+    parser.add_argument('--cpus', type=int, nargs=8, required=True)
+    parser.add_argument('--read-rate', type=int, default=0,
+                        help='randread IOPS per worker, zero for uncapped')
+    parser.add_argument('--pairs', type=int, default=3)
+    parser.add_argument('--depths', type=int, nargs='+', default=[32, 171])
+    args = parser.parse_args()
+    if args.read_rate < 0:
+        parser.error("negative read rate")
+    if (args.pairs < 1 or len(set(args.depths)) != len(args.depths) or
+            not all(1 <= d <= 1024 for d in args.depths)):
+        parser.error('need positive pairs and unique depths from 1 to 1024')
+    run(args)
+    result = report(args.out, args.pairs, args.depths)
+    (args.out / 'report.json').write_text(json.dumps(result, indent=2))
+
+
+if __name__ == '__main__':
+    main()
