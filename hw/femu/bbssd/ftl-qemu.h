@@ -17,6 +17,29 @@ static inline FemuCtrl *ssd_ctrl(const struct ssd *ssd)
     return (FemuCtrl *)ssd->ctrl_opaque;
 }
 
+/* Consume at most one qtest placement count, even during a QOM reset. */
+static inline bool ssd_test_place_fail(struct ssd *ssd)
+{
+    FemuCtrl *n = ssd_ctrl(ssd);
+    uint32_t *count;
+    uint32_t v;
+
+    if (!n) {
+        return false;
+    }
+    if (unlikely(qatomic_read(&n->test_place_skip))) {
+        count = &n->test_place_skip;
+    } else if (unlikely(qatomic_read(&n->test_place_fail))) {
+        count = &n->test_place_fail;
+    } else {
+        return false;
+    }
+    do {
+        v = qatomic_read(count);
+    } while (v && qatomic_cmpxchg(count, v, v - 1) != v);
+    return v && count == &n->test_place_fail;
+}
+
 static inline NvmeNamespace *ssd_ns(const struct ssd *ssd)
 {
     return (NvmeNamespace *)ssd->ns_opaque;

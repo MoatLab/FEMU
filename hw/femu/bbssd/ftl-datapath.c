@@ -1452,32 +1452,9 @@ static uint64_t ssd_program_lpn(struct ssd *ssd, uint64_t lpn, uint64_t stime,
                     lpn, PPA_ARG(&old));
     }
 
-    /*
-     * x-place-fail: qtest makes this page find no place, before any change;
-     * x-place-skip lets that many placements pass first.
-     */
-    if (unlikely(ssd_ctrl(ssd) &&
-                 qatomic_read(&ssd_ctrl(ssd)->test_place_skip))) {
-        uint32_t *skip = &ssd_ctrl(ssd)->test_place_skip;
-        uint32_t v = qatomic_read(skip);
-
-        /* a qom-set to 0 in between takes none */
-        while (v && qatomic_cmpxchg(skip, v, v - 1) != v) {
-            v = qatomic_read(skip);
-        }
-    } else if (unlikely(ssd_ctrl(ssd) &&
-                        qatomic_read(&ssd_ctrl(ssd)->test_place_fail))) {
-        uint32_t *left = &ssd_ctrl(ssd)->test_place_fail;
-        uint32_t v = qatomic_read(left);
-
-        /* take one count; a qom-set to 0 in between takes none */
-        while (v && qatomic_cmpxchg(left, v, v - 1) != v) {
-            v = qatomic_read(left);
-        }
-        if (v) {
-            *placed = false;
-            return stime > base ? stime - base : 0;
-        }
+    if (unlikely(ssd_test_place_fail(ssd))) {
+        *placed = false;
+        return stime > base ? stime - base : 0;
     }
 
     /* mapping scheme picks placement (page/dftl: data class, no reclaim) */

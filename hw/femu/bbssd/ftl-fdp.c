@@ -2171,14 +2171,14 @@ static void fdp_merge_written(struct ssd *ssd, uint64_t base, uint64_t per,
 /*
  * Program host page @lpn into @ruh's active unit, which the caller has made
  * sure exists. The written pieces are those of blocks [@slba, @slba + @nlb)
- * of @req, if given, and those of @held, the mask a buffer entry kept.
- * Returns the program time.
+ * of @req, if given, and those of @held, the buffered version.
+ * Return false before modifying the page if placement is refused.
  */
-static uint64_t fdp_program_page(struct ssd *ssd, FemuReclaimGroup *rg,
-                                 FemuRuHandle *ruh, uint64_t lpn,
-                                 uint64_t stime, NvmeRequest *req,
-                                 uint64_t slba, uint64_t nlb,
-                                 const unsigned long *held)
+static bool fdp_program_page(struct ssd *ssd, FemuReclaimGroup *rg,
+                             FemuRuHandle *ruh, uint64_t lpn,
+                             uint64_t stime, NvmeRequest *req,
+                             uint64_t slba, uint64_t nlb,
+                             struct buffer_entry *held, uint64_t *lat)
 {
     struct ssdparams *spp = &ssd->sp;
     uint64_t pg = (uint64_t)spp->secsz * spp->secs_per_pg;
@@ -2186,6 +2186,29 @@ static uint64_t fdp_program_page(struct ssd *ssd, FemuReclaimGroup *rg,
     FemuReclaimUnit *ru = ruh->rus[rg->rgidx];
     struct nand_cmd swr = { 0 };
     struct ppa ppa;
+    struct buffer_entry direct;
+    struct buffer_entry *image = NULL;
+    uint64_t wait = 0;
+
+    if (unlikely(ssd_test_place_fail(ssd))) {
+        return false;
+    }
+    if (unlikely(ssd_ctrl(ssd)->durable_at_done)) {
+        if (!ssd_durable_room(ssd)) {
+            return false;
+        }
+        wait = ssd_durable_start(ssd, stime, &stime);
+        /* FUA over a dirty page must keep the pre-buffer version. */
+        if (held) {
+            image = held;
+        } else {
+            direct = (struct buffer_entry) { 0 };
+            image = &direct;
+        }
+    }
+    if (req && req->write_data) {
+        ssd_buffer_write_data(ssd, req, lpn, image);
+    }
 
     ppa = get_maptbl_ent(ssd, lpn);
     if (mapped_ppa(&ppa)) {
@@ -2213,7 +2236,7 @@ static uint64_t fdp_program_page(struct ssd *ssd, FemuReclaimGroup *rg,
         fdp_mark_written(ssd, req, slba, nlb, lpn);
     }
     if (held && ssd->fdp_written) {
-        fdp_merge_written(ssd, lpn * per, per, held);
+        fdp_merge_written(ssd, lpn * per, per, held->written);
     }
     ssd->nand_write_pages++; /* a user page programmed into NAND */
     if (unlikely(ssd->nr_ns_slices)) {
@@ -2233,7 +2256,15 @@ static uint64_t fdp_program_page(struct ssd *ssd, FemuReclaimGroup *rg,
     swr.type = USER_IO;
     swr.cmd = NAND_WRITE;
     swr.stime = stime;
-    return ssd_advance_status(ssd, &ppa, &swr);
+    *lat = wait + ssd_advance_status(ssd, &ppa, &swr);
+    if (image) {
+        ssd_durable_slot_used(ssd, ssd->last_prog_done);
+        ssd_durable_push(ssd, ssd_lpn_ns(ssd, lpn), lpn, image->undo,
+                         image->lba_state, ssd->last_prog_done);
+        image->undo = NULL;
+        image->lba_state = NULL;
+    }
+    return true;
 }
 
 /*
@@ -2374,12 +2405,12 @@ static uint64_t ssd_stream_write_lpns(struct ssd *ssd, NvmeRequest *req,
         }
 
         held = ssd->write_buffer_cnt ? ssd_buffer_lookup(ssd, lpn) : NULL;
-        curlat = fdp_program_page(ssd, rg, ruh, lpn, req->stime, req, slba,
-                                  nlb, held ? held->written : NULL);
-        maxlat = MAX(maxlat, curlat);
-        if (req->write_data) {
-            ssd_buffer_write_data(ssd, req, lpn, NULL);
+        if (!fdp_program_page(ssd, rg, ruh, lpn, req->stime, req, slba,
+                              nlb, held, &curlat)) {
+            req->status = NVME_CAP_EXCEEDED | NVME_DNR;
+            break;
         }
+        maxlat = MAX(maxlat, curlat);
         /* pe_suspend: the program holds a buffered write; a Flush seals it */
         if (held) {
             ssd_buffer_remove(ssd, held);
@@ -2459,10 +2490,11 @@ static uint64_t fdp_buffer_destage_some(struct ssd *ssd, int budget,
                 curlat = wait + cmt_touch(ssd, e->lpn, book, true);
                 maxlat = MAX(maxlat, curlat);
             }
-            curlat = wait + fdp_program_page(ssd, &ssd->rg[e->rgid], ruh,
-                                             e->lpn, book, NULL, 0, 0,
-                                             e->written);
-            maxlat = MAX(maxlat, curlat);
+            if (!fdp_program_page(ssd, &ssd->rg[e->rgid], ruh, e->lpn,
+                                  book, NULL, 0, 0, e, &curlat)) {
+                break;
+            }
+            maxlat = MAX(maxlat, wait + curlat);
         }
         nvme_fdp_eg_add(&ssd_ctrl(ssd)->subsys->endgrp,
                         ssd_ctrl(ssd)->subsys->endgrp.fdp.mbmw, pg);
@@ -2579,13 +2611,13 @@ static uint64_t fdp_buffered_write(struct ssd *ssd, NvmeRequest *req)
                 curlat = cmt_touch(ssd, lpn, req->stime, true);
                 maxlat = MAX(maxlat, curlat);
             }
-            curlat = fdp_program_page(ssd, &ssd->rg[rgid], &ssd->ruhs[ruhid],
-                                      lpn, req->stime, req, req->slba,
-                                      req->nlb, NULL);
-            maxlat = MAX(maxlat, curlat);
-            if (req->write_data) {
-                ssd_buffer_write_data(ssd, req, lpn, NULL);
+            if (!fdp_program_page(ssd, &ssd->rg[rgid], &ssd->ruhs[ruhid],
+                                  lpn, req->stime, req, req->slba, req->nlb,
+                                  NULL, &curlat)) {
+                req->status = NVME_CAP_EXCEEDED | NVME_DNR;
+                break;
             }
+            maxlat = MAX(maxlat, curlat);
             direct++;
             accepted++;
             continue;
@@ -3387,6 +3419,11 @@ uint64_t ssd_write_zeroes_fdp_style(FemuCtrl *n, NvmeRequest *req)
     const NvmeRwCmd *rw = (const NvmeRwCmd *)&req->cmd;
     uint64_t start_lpn, end_lpn;
     uint64_t already_invalid = 0;
+
+    /* Staged zeros obey the same cache and FUA policy as a Write. */
+    if (req->write_data) {
+        return ssd_write_fdp(ssd, req);
+    }
 
     ssd_lpn_range(ssd, req, le64_to_cpu(rw->slba), le16_to_cpu(rw->nlb) + 1,
                   &start_lpn, &end_lpn);

@@ -3784,7 +3784,7 @@ void femu_test_fdp_ns_refused(void *obj, void *data,
         { "'devsz_mb':1,'femu_mode':1,'namespaces':2,'subsys':'fdpsub',"
           "'power_loss':true,'buffer_size':4", "power_loss with FDP" },
         { "'devsz_mb':1,'femu_mode':1,'subsys':'fdpsub','power_loss':true,"
-          "'buffer_size':4,'durable_at_done':true", "power_loss with FDP" },
+          "'buffer_size':4,'plp':true", "power_loss with FDP" },
         { "'devsz_mb':1,'femu_mode':1,'namespaces':2,'subsys':'fdpsub',"
           "'namespace_modes':'bbssd,nossd'", "every namespace in bbssd" },
         { "'devsz_mb':1,'femu_mode':3,'namespaces':2,'subsys':'fdpsub'",

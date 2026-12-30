@@ -1607,6 +1607,28 @@ void femu_test_durable_at_done(void *obj, void *data,
     femu_power_cut(&c);
     femu_power_read(&c, buf, 1, 0, 0xc3);
 
+    /* A pending FUA must roll back both it and its dirty neighbour. */
+    femu_power_write(&c, buf, 1, 1, 1, 0xd4, false);
+    {
+        NvmeRwCmd rw = { 0 };
+
+        qtest_memset(qts, buf, 0xe5, 512);
+        rw.opcode = NVME_CMD_WRITE;
+        rw.nsid = cpu_to_le32(1);
+        rw.dptr.prp1 = cpu_to_le64(buf);
+        rw.control = cpu_to_le16(NVME_RW_FUA);
+        femu_submit(&c, &c.io, (NvmeCmd *)&rw);
+    }
+    t0 = g_get_monotonic_time();
+    do {
+        g_usleep(1000);
+        femu_durable_counts(qts, &lpns, &gens, &ended);
+    } while (gens == ended && g_get_monotonic_time() - t0 < G_USEC_PER_SEC);
+    g_assert_cmpuint(gens - ended, ==, 1);
+    femu_power_cut(&c);
+    femu_power_read(&c, buf, 1, 0, 0xc3);
+    femu_power_read(&c, buf, 1, 1, 0xc3);
+
     femu_queue_free(&c, &c.io);
     femu_disable(&c);
     guest_free(alloc, buf);
