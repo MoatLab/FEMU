@@ -283,6 +283,20 @@ typedef struct FtlIo {
     void       *read_buf;
 } FtlIo;
 
+/* Decode host-endian NVMe command words for standalone transports. */
+static inline void femu_model_write_flags(FtlIo *io, uint32_t cdw12,
+                                          uint32_t cdw13)
+{
+    if (cdw12 & (1U << 30)) {
+        io->flags |= FTL_IO_F_FUA;
+    }
+    if (((cdw12 >> 20) & 0xfU) == 2U) {
+        io->placement_id = cdw13 >> 16;
+    } else {
+        io->flags |= FTL_IO_F_NO_PLACEMENT;
+    }
+}
+
 typedef struct FtlDiscardRange {
     uint64_t slba;
     uint32_t nlb;

@@ -167,6 +167,7 @@ typedef struct HostNvmeCqe {
 #define HOST_UBLK_IO_COMMIT_FETCH     0x21U
 
 #define HOST_UBLK_IO_RES_OK           0
+#define HOST_UBLK_IO_F_FUA            (1U << 13)
 #define HOST_UBLK_IO_OP_READ          0U
 #define HOST_UBLK_IO_OP_WRITE         1U
 #define HOST_UBLK_IO_OP_FLUSH         2U
@@ -706,6 +707,9 @@ static void host_process_io_sq(HostServer *s, uint16_t sqid, uint16_t new_tail)
             } else {
                 memset(&io, 0, sizeof(io));
                 io.op = (cmd.opcode == 0x01) ? FTL_OP_WRITE : FTL_OP_READ;
+                if (io.op == FTL_OP_WRITE) {
+                    femu_model_write_flags(&io, cmd.cdw12, cmd.cdw13);
+                }
                 io.nsid = iss.domain_id;
                 io.slba = slba;
                 io.nlb = nlb;
@@ -1218,6 +1222,10 @@ static FtlResult host_ublk_dispatch(HostServer *s, const HostUblkDesc *d)
     if (op == HOST_UBLK_IO_OP_FLUSH) {
         return ftl_flush(s->eng, &iss, 1);
     }
+    if (op != HOST_UBLK_IO_OP_READ && op != HOST_UBLK_IO_OP_WRITE &&
+        op != HOST_UBLK_IO_OP_DISCARD) {
+        return (FtlResult){ .status = FEMU_MODEL_ERR_UNSUPPORTED };
+    }
     if (op == HOST_UBLK_IO_OP_DISCARD) {
         FtlDiscardRange r = { .slba = d->start_sector, .nlb = d->nr_sectors };
 
@@ -1230,6 +1238,10 @@ static FtlResult host_ublk_dispatch(HostServer *s, const HostUblkDesc *d)
         memset(&io, 0, sizeof(io));
         io.op = (op == HOST_UBLK_IO_OP_WRITE) ? FTL_OP_WRITE : FTL_OP_READ;
         io.nsid = 1;
+        io.flags = FTL_IO_F_NO_PLACEMENT;
+        if (io.op == FTL_OP_WRITE && (d->op_flags & HOST_UBLK_IO_F_FUA)) {
+            io.flags |= FTL_IO_F_FUA;
+        }
         io.slba = d->start_sector;
         io.nlb = d->nr_sectors;
         io.write_buf = (op == HOST_UBLK_IO_OP_WRITE) ? buf : NULL;

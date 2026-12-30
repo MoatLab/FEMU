@@ -868,6 +868,7 @@ static bool nvmf_handle_io(NvmfConn *c, const NvmfCmd *cmd, uint8_t *io_buf,
             NvmfDsmRange r;
 
             memcpy(&r, io_buf + i * sizeof(r), sizeof(r));
+            ranges[i].attr = rd_le32(r.cattr);
             ranges[i].slba = rd_le64(r.slba);
             ranges[i].nlb = rd_le32(r.nlb);
         }
@@ -888,8 +889,6 @@ static bool nvmf_handle_io(NvmfConn *c, const NvmfCmd *cmd, uint8_t *io_buf,
                         rd_le32(cmd->cdw10);
         uint32_t nlb = (rd_le32(cmd->cdw12) & 0xffffU) + 1U;
         uint64_t bytes = (uint64_t)nlb * t->cfg.lba_bytes;
-        uint8_t dtype = (uint8_t)((rd_le32(cmd->cdw12) >> 20) & 0xfU);
-        uint16_t dspec = (uint16_t)(rd_le32(cmd->cdw13) >> 16);
         FtlIo io;
 
         if (bytes == 0 || bytes > NVMF_MAX_IO_BYTES) {
@@ -905,7 +904,8 @@ static bool nvmf_handle_io(NvmfConn *c, const NvmfCmd *cmd, uint8_t *io_buf,
         io.nsid = nsid ? nsid : 1U;
         io.slba = slba;
         io.nlb = nlb;
-        io.placement_id = (dtype == 2U) ? dspec : 0U;
+        femu_model_write_flags(&io, rd_le32(cmd->cdw12),
+                               rd_le32(cmd->cdw13));
         io.write_buf = io_buf;
 
         pthread_mutex_lock(&t->lock);
