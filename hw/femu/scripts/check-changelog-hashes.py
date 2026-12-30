@@ -24,11 +24,39 @@ HASH_LIST_RE = re.compile(r"\((" + HASHES + r")\)"
                           r"|\|\s*(" + HASHES + r")\s*\|\s*$")
 
 
-def in_history(commit, head):
-    """Return True when @commit is an ancestor of (or equal to) @head."""
-    return subprocess.run(["git", "merge-base", "--is-ancestor", commit, head],
-                          stdout=subprocess.DEVNULL,
-                          stderr=subprocess.DEVNULL).returncode == 0
+def reachable(commits, head):
+    """Resolve unique abbreviations once, then walk all parents of head."""
+    names = sorted(set(commits))
+    if not names:
+        return set()
+    tip = subprocess.check_output(
+        ["git", "rev-parse", "--verify", "--end-of-options",
+         head + "^{commit}"],
+        text=True).strip()
+    lines = subprocess.run(
+        ["git", "cat-file", "--batch-check=%(objectname) %(objecttype)"],
+        input="\n".join(names) + "\n", stdout=subprocess.PIPE, text=True,
+        check=True).stdout.splitlines()
+    if len(lines) != len(names):
+        raise ValueError("incomplete git cat-file output")
+
+    # A missing or ambiguous abbreviation is not a commit. A branch
+    # named like a hash must not stand in for an unrelated object.
+    resolved = {}
+    for name, line in zip(names, lines):
+        oid, kind = line.split()
+        if kind == "commit" and oid.startswith(name):
+            resolved[name] = oid
+
+    # Keep memory proportional to the changelog, even for QEMU history.
+    pending = set(resolved.values())
+    with subprocess.Popen(["git", "rev-list", tip], stdout=subprocess.PIPE,
+                          text=True) as walk:
+        for line in walk.stdout:
+            pending.discard(line.strip())
+        if walk.wait():
+            raise ValueError("git rev-list failed")
+    return {name for name, oid in resolved.items() if oid not in pending}
 
 
 def main():
@@ -44,17 +72,20 @@ def main():
         print("check-changelog-hashes: needs a full clone (fetch-depth: 0)")
         return 1
 
-    checked = 0
-    bad = []
+    entries = []
     with open(args.file, encoding="utf-8") as f:
         for lineno, line in enumerate(f, 1):
             for groups in HASH_LIST_RE.findall(line):
                 group = groups[0] or groups[1]
                 for commit in re.split(r",\s*", group):
-                    checked += 1
-                    if not in_history(commit, args.head):
-                        bad.append((lineno, commit))
-
+                    entries.append((lineno, commit))
+    checked = len(entries)
+    try:
+        found = reachable((commit for _, commit in entries), args.head)
+    except (subprocess.CalledProcessError, ValueError) as exc:
+        print(f"check-changelog-hashes: {exc}", file=sys.stderr)
+        return 1
+    bad = [(n, c) for n, c in entries if c not in found]
     for lineno, commit in bad:
         print(f"{args.file}:{lineno}: {commit} is not in the history of "
               f"{args.head}")

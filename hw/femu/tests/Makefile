@@ -238,6 +238,7 @@ check: check-model-cli
 endif
 
 check: $(UNIT_TESTS)
+	python3 check-changelog.py
 	python3 check-spdk-perf.py
 	python3 check-mixed-bench.py
 	@for t in $(UNIT_TESTS); do ./$$t || exit 1; done
