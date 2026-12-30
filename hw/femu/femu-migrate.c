@@ -681,9 +681,8 @@ static const VMStateInfo mig_ftl_info = {
 };
 
 /* A staged v3 stream has already had its framing checked and removed. */
-bool femu_mig_load_sections(FemuCtrl *n, const SsdPersistKey *key,
-                            FemuStreamReader *reader, bool commit,
-                            int64_t delta)
+bool femu_mig_prepare_sections(FemuCtrl *n, SsdRestore *restore,
+                               FemuStreamReader *reader)
 {
     uint32_t count = femu_mig_ftl_count(n);
 
@@ -710,33 +709,25 @@ bool femu_mig_load_sections(FemuCtrl *n, const SsdPersistKey *key,
         if (!ssd ||
             len > mig_section_limit(n, ssd, !reader && n->mig_ftl_offsets) ||
             !ssd_persist_matches(data, len, n->sparse_maps) ||
-            !ssd_persist_load(ssd, data, len, key, commit, &err)) {
+            !ssd_restore_add(restore, ssd, data, len, &err)) {
             error_free(err);
             return false;
-        }
-        if (commit) {
-            ssd_rebase_timestamps(ssd, delta);
         }
     }
     return true;
 }
 
-/* Use identical ordering and section checks during validation and commit. */
-static bool mig_load_ftls(FemuCtrl *n, const SsdPersistKey *key, bool commit)
+static bool mig_prepare_ftls(FemuCtrl *n, const SsdPersistKey *key,
+                             SsdRestore *restore)
 {
     uint32_t count = femu_mig_ftl_count(n);
     FemuStreamReader sr;
-    int64_t delta = 0;
 
     if (n->mig_hdr.model_now_ns < 0) {
         return false;
     }
-    if (commit) {
-        delta = femu_dev_now(n) - n->mig_hdr.model_now_ns;
-    }
-
     if (n->mig_ftl_offsets) {
-        return femu_mig_load_sections(n, key, NULL, commit, delta);
+        return femu_mig_prepare_sections(n, restore, NULL);
     }
     if (count > 1 &&
         (!femu_stream_reader_init_staged(&sr, n->mig_ftl_buf, n->mig_ftl_len,
@@ -744,8 +735,7 @@ static bool mig_load_ftls(FemuCtrl *n, const SsdPersistKey *key, bool commit)
          sr.nr_chunks != count)) {
         return false;
     }
-    return femu_mig_load_sections(n, key, count > 1 ? &sr : NULL,
-                                  commit, delta);
+    return femu_mig_prepare_sections(n, restore, count > 1 ? &sr : NULL);
 }
 
 static int femu_vmstate_pre_save(void *opaque)
@@ -964,12 +954,13 @@ static int femu_vmstate_post_load(void *opaque, int version_id)
         .digest1 = expected_digest,
         .aging = false,
     };
+    g_autoptr(SsdRestore) restore = ssd_restore_new(&key);
     bool resume = false;
     int ret = 0;
 
     /* 1. Check queue slots and all FTL sections before installation. */
     if (!mig_queues_match(n, qmax) || !n->ssd ||
-        !mig_load_ftls(n, &key, false)) {
+        !mig_prepare_ftls(n, &key, restore)) {
         ret = -EINVAL;
         goto out;
     }
@@ -1104,10 +1095,7 @@ static int femu_vmstate_post_load(void *opaque, int version_id)
      * 4. Only publish FTL state after every fallible queue and doorbell
      * setup step. Keep workers paused across the entire commit.
      */
-    if (!mig_load_ftls(n, &key, true)) {
-        ret = -EINVAL;
-        goto fail_unwind;
-    }
+    ssd_restore_commit(restore, femu_dev_now(n) - n->mig_hdr.model_now_ns);
     if (resume) {
         if (runstate_is_running()) {
             nvme_resume_pollers(n, resume);
@@ -1127,6 +1115,7 @@ fail_unwind:
     nvme_clear_ctrl(n, false, FEMU_FS_WHY_RESET);
 
 out:
+    g_clear_pointer(&restore, ssd_restore_free);
     mig_free_ftls(n);
     return ret;
 }

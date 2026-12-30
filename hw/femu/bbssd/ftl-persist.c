@@ -21,8 +21,8 @@
  * only into a device without an aging model. Ages are unscaled ns before
  * the save: the downtime does not age the media.
  *
- * A load reads and checks every record first; only a section that passes
- * reaches ssd_persist_load() with commit set.
+ * Prepare every section before making any of the restored FTLs visible.
+ * Commit uses the prepared views without reparsing or checking input.
  */
 #include "qemu/osdep.h"
 #include "qemu/crc32c.h"
@@ -700,9 +700,6 @@ void ssd_persist_finish_dirty(struct ssd *ssd, bool ok)
 
 static void ftlp_save_sparse(struct ssd *ssd, uint64_t digest, FtlpWriter *g,
                              SsdPersistPlan *counts);
-static bool ftlp_load_sparse(struct ssd *ssd, const uint8_t *buf, size_t len,
-                             const SsdPersistKey *key, bool commit,
-                             Error **errp);
 
 /*
  * The section of @ssd in @schema: 3 (sparse), 2, or 1 for a test of old files.
@@ -895,7 +892,7 @@ typedef struct FtlpLine {
     uint8_t state;
 } FtlpLine;
 
-/* the decoded section, owned by ssd_persist_load() */
+/* Dense section metadata owned by the restore transaction. */
 typedef struct FtlpState {
     const SsdPersistKey *key;
     uint32_t schema;
@@ -1586,40 +1583,6 @@ static void ftlp_cache_maps(struct ssd *ssd, const uint8_t *maps)
 }
 
 /*
- * Check the section @buf against @ssd and, with @commit, replace the fresh
- * FTL's state with it. A check that fails leaves @ssd as it was.
- */
-bool ssd_persist_load(struct ssd *ssd, const uint8_t *buf, size_t len,
-                      const SsdPersistKey *key, bool commit, Error **errp)
-{
-    FtlpState s = { 0 };
-    bool ok;
-
-    if (len >= FTLP_HDR + 4 && !memcmp(buf, FTLP_MAGIC, 8) &&
-        ldl_le_p(buf + 8) == FTLP_SCHEMA_SPARSE) {
-        return ftlp_load_sparse(ssd, buf, len, key, commit, errp);
-    }
-    ok = ftlp_decode(ssd, buf, len, key, &s, errp) &&
-         ftlp_check(ssd, &s, errp);
-    if (ok && commit) {
-        ftlp_commit(ssd, &s);
-        ssd->rber_const_ready = false;
-        if (key->release) {
-            /* Rebuild lazily from the installed FTL on the next save. */
-            g_clear_pointer(&ssd->map_dirty, g_free);
-            g_clear_pointer(&ssd->saved_maps, g_free);
-            g_clear_pointer(&ssd->map_crc, g_free);
-        } else if (ssd->persist_incremental_cache) {
-            ftlp_cache_maps(ssd, buf + FTLP_HDR);
-        }
-        /* realize: no FTL thread runs yet, so this thread may publish */
-        ssd_stats_publish(ssd);
-    }
-    ftlp_free(&s);
-    return ok;
-}
-
-/*
  * Schema 3: Streaming sparse FTL persistence for sparse_maps and coarse-iu.
  * Borrow map and block records from the section. Validation can rescan
  * records to bound scratch memory independently of the populated pages.
@@ -1652,6 +1615,7 @@ typedef struct FtlpSparseState {
     uint64_t nrecs;
     const uint8_t *recs;
     uint64_t nblks;
+    const uint8_t *blocks;
     const uint8_t **anchors;
     uint64_t stride;
     uint64_t nanchors;
@@ -2201,6 +2165,7 @@ static bool ftlp_decode_sparse(struct ssd *ssd, const uint8_t *buf, size_t len,
     if (s->nblks) {
         uint64_t previous = 0;
 
+        s->blocks = c.b + c.off;
         s->stride = DIV_ROUND_UP(s->nblks, FTLP_MAX_ANCHORS);
         s->nanchors = DIV_ROUND_UP(s->nblks, s->stride);
         s->anchors = g_new(const uint8_t *, s->nanchors);
@@ -2345,7 +2310,7 @@ static bool ftlp_check_sparse(struct ssd *ssd, FtlpSparseState *s,
     for (int i = 0; i < lm->tt_lines; i++) {
         line_erased[i] = (uint64_t)spp->tt_pls;
     }
-    const uint8_t *pos = s->nblks ? s->anchors[0] : NULL;
+    const uint8_t *pos = s->blocks;
 
     for (uint64_t i = 0; i < s->nblks && !why; i++) {
         FtlpSparseBlk block = ftlp_sblk_read(pos);
@@ -2780,7 +2745,7 @@ static void ftlp_commit_sparse(struct ssd *ssd, FtlpSparseState *s)
         }
     }
 
-    const uint8_t *pos = s->nblks ? s->anchors[0] : NULL;
+    const uint8_t *pos = s->blocks;
 
     for (uint64_t i = 0; i < s->nblks; i++) {
         FtlpSparseBlk block = ftlp_sblk_read(pos);
@@ -2876,20 +2841,125 @@ static void ftlp_commit_sparse(struct ssd *ssd, FtlpSparseState *s)
     ssd->reclaim_why = s->aging[FTLP_A_RECLAIM_WHY];
 }
 
-static bool ftlp_load_sparse(struct ssd *ssd, const uint8_t *buf, size_t len,
-                             const SsdPersistKey *key, bool commit,
-                             Error **errp)
+typedef struct FtlpPrepared {
+    struct ssd *ssd;
+    bool sparse;
+    union {
+        FtlpState dense;
+        FtlpSparseState sparse_state;
+    };
+} FtlpPrepared;
+
+struct SsdRestore {
+    SsdPersistKey key;
+    GPtrArray *sections;
+    bool failed;
+    bool committed;
+};
+
+static void ftlp_prepared_free(void *data)
 {
-    FtlpSparseState s = { 0 };
+    FtlpPrepared *section = data;
+
+    if (section->sparse) {
+        ftlp_sparse_free(&section->sparse_state);
+    } else {
+        ftlp_free(&section->dense);
+    }
+    g_free(section);
+}
+
+SsdRestore *ssd_restore_new(const SsdPersistKey *key)
+{
+    SsdRestore *restore = g_new0(SsdRestore, 1);
+
+    restore->key = *key;
+    restore->sections = g_ptr_array_new_with_free_func(ftlp_prepared_free);
+    return restore;
+}
+
+void ssd_restore_free(SsdRestore *restore)
+{
+    if (restore) {
+        g_ptr_array_unref(restore->sections);
+        g_free(restore);
+    }
+}
+
+bool ssd_restore_add(SsdRestore *restore, struct ssd *ssd,
+                     const uint8_t *data, size_t len, Error **errp)
+{
+    FtlpPrepared *section;
+    const SsdPersistKey *key = &restore->key;
     bool ok;
 
-    ok = ftlp_decode_sparse(ssd, buf, len, key, &s, errp) &&
-         ftlp_check_sparse(ssd, &s, errp);
-    if (ok && commit) {
-        ftlp_commit_sparse(ssd, &s);
-        ssd->rber_const_ready = false;
-        ssd_stats_publish(ssd);
+    assert(!restore->failed && !restore->committed);
+    section = g_new0(FtlpPrepared, 1);
+    section->ssd = ssd;
+    section->sparse = ssd_persist_matches(data, len, true);
+    g_ptr_array_add(restore->sections, section);
+    if (section->sparse) {
+        FtlpSparseState *s = &section->sparse_state;
+
+        ok = ftlp_decode_sparse(ssd, data, len, key, s, errp) &&
+             ftlp_check_sparse(ssd, s, errp);
+        /* Installation traverses blocks in order without the lookup index. */
+        g_clear_pointer(&s->anchors, g_free);
+    } else {
+        FtlpState *s = &section->dense;
+
+        ok = ftlp_decode(ssd, data, len, key, s, errp) &&
+             ftlp_check(ssd, s, errp);
     }
-    ftlp_sparse_free(&s);
+    restore->failed = !ok;
+    if (key->release) {
+        key->release(key->opaque);
+    }
     return ok;
+}
+
+void ssd_restore_commit(SsdRestore *restore, int64_t delta)
+{
+    assert(!restore->failed && !restore->committed);
+    restore->committed = true;
+    for (guint i = 0; i < restore->sections->len; i++) {
+        FtlpPrepared *section = g_ptr_array_index(restore->sections, i);
+        struct ssd *ssd = section->ssd;
+
+        if (section->sparse) {
+            ftlp_commit_sparse(ssd, &section->sparse_state);
+        } else {
+            ftlp_commit(ssd, &section->dense);
+            if (restore->key.release) {
+                /* Rebuild the incremental cache lazily at the next save. */
+                g_clear_pointer(&ssd->map_dirty, g_free);
+                g_clear_pointer(&ssd->saved_maps, g_free);
+                g_clear_pointer(&ssd->map_crc, g_free);
+            } else if (ssd->persist_incremental_cache) {
+                ftlp_cache_maps(ssd, section->dense.map);
+            }
+        }
+        ssd->rber_const_ready = false;
+        ssd_rebase_timestamps(ssd, delta);
+    }
+    /* Publish statistics only after all FTLs have been installed. */
+    for (guint i = 0; i < restore->sections->len; i++) {
+        FtlpPrepared *section = g_ptr_array_index(restore->sections, i);
+
+        ssd_stats_publish(section->ssd);
+    }
+}
+
+bool ssd_persist_load(struct ssd *ssd, const uint8_t *buf, size_t len,
+                      const SsdPersistKey *key, bool commit, Error **errp)
+{
+    g_autoptr(SsdRestore) restore = ssd_restore_new(key);
+
+    if (!ssd_restore_add(restore, ssd, buf, len, errp)) {
+        return false;
+    }
+    if (commit) {
+        ssd_restore_commit(restore, 0);
+    }
+    return true;
 }

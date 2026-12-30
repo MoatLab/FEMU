@@ -1311,10 +1311,11 @@ static bool persist_load_ftl(FemuCtrl *n, FemuCheckpoint *cp,
     };
     g_autoptr(GPtrArray) secs = g_ptr_array_new_with_free_func(
                                     (GDestroyNotify)g_byte_array_unref);
-    uint32_t k;
+    g_autoptr(SsdRestore) restore = ssd_restore_new(&key);
 
     for (uint32_t i = 0; i < n->num_namespaces; i++) {
         GByteArray *sec;
+        Error *local = NULL;
         uint8_t lb[8];
         uint64_t len;
         uint64_t max_len;
@@ -1345,6 +1346,13 @@ static bool persist_load_ftl(FemuCtrl *n, FemuCheckpoint *cp,
         if (!femu_checkpoint_read(cp, sec->data, len, off)) {
             goto short_file;
         }
+        if (!ssd_restore_add(restore, n->namespaces[i].ssd, sec->data,
+                             sec->len, &local)) {
+            error_setg(errp, "persist_file '%s', namespace %u: %s",
+                       n->persist_path, i + 1, error_get_pretty(local));
+            error_free(local);
+            return false;
+        }
         off += len;
     }
     if (off != cp->size) {
@@ -1352,26 +1360,7 @@ static bool persist_load_ftl(FemuCtrl *n, FemuCheckpoint *cp,
                    n->persist_path);
         return false;
     }
-    for (int pass = 0; pass < 2; pass++) {
-        k = 0;
-        for (uint32_t i = 0; i < n->num_namespaces; i++) {
-            NvmeNamespace *ns = &n->namespaces[i];
-            GByteArray *sec;
-            Error *local = NULL;
-
-            if (!persist_ftl_ns(ns)) {
-                continue;
-            }
-            sec = g_ptr_array_index(secs, k++);
-            if (!ssd_persist_load(ns->ssd, sec->data, sec->len, &key,
-                                  pass == 1, &local)) {
-                error_setg(errp, "persist_file '%s', namespace %u: %s",
-                           n->persist_path, i + 1, error_get_pretty(local));
-                error_free(local);
-                return false;
-            }
-        }
-    }
+    ssd_restore_commit(restore, 0);
     return true;
 
 short_file:

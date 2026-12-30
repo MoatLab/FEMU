@@ -271,7 +271,7 @@ static uint8_t *nvme_mig_pack_ftl_stream(FemuCtrl *n, uint64_t budget,
 static bool nvme_mig_unpack_ftl_stream(FemuCtrl *n, const uint8_t *buf,
                                        size_t len)
 {
-    FemuStreamReader sr, sections;
+    FemuStreamReader sr;
     uint32_t nsh;
     SsdPersistKey key = {
         .digest = nvme_mig_digest(n),
@@ -284,7 +284,7 @@ static bool nvme_mig_unpack_ftl_stream(FemuCtrl *n, const uint8_t *buf,
     }
     nsh = femu_mig_ftl_count(n);
 
-    /* Pass 1: validate every shard chunk & CRC-32C before mutating live FTL. */
+    /* Validate every shard and CRC before changing the live FTLs. */
     if (!femu_stream_reader_init(&sr, buf, len) ||
         (sr.nr_chunks != nsh && sr.nr_chunks != nsh + 1U)) {
         return false;
@@ -304,13 +304,13 @@ static bool nvme_mig_unpack_ftl_stream(FemuCtrl *n, const uint8_t *buf,
         }
         src_now_ns = (int64_t)ldq_le_p(cdata);
     }
-    sections = sr;
-    if (!femu_mig_load_sections(n, &key, &sr, false, 0)) {
+    g_autoptr(SsdRestore) restore = ssd_restore_new(&key);
+
+    if (!femu_mig_prepare_sections(n, restore, &sr)) {
         return false;
     }
-    /* Replay the validated, private DMA snapshot while still paused. */
-    return femu_mig_load_sections(n, &key, &sections, true,
-                                  has_time ? femu_dev_now(n) - src_now_ns : 0);
+    ssd_restore_commit(restore, has_time ? femu_dev_now(n) - src_now_ns : 0);
+    return true;
 }
 
 void femu_nvme_mig_reset(FemuCtrl *n)

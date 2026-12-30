@@ -149,8 +149,11 @@ No user data is moved out of the RAMBlock migration path.
 
 A failed temporary write, short transfer, invalid section or incompatible
 queue layout prevents installation of the FTL. A successful transfer
-installs the validated state after queue and doorbell mapping and before
-workers resume. Cancellation at pre-switchover lets the source resume on
+prepares each namespace once and retains its decoded line and plane
+metadata while setting up queues and doorbells. Sparse lookup indexes and
+duplicate-checking workspace are released after each section is checked.
+The receiver installs the prepared states without reparsing the stream
+and publishes statistics for the group before workers resume. Cancellation at pre-switchover lets the source resume on
 the existing queues and retry.
 
 ## Related pages
