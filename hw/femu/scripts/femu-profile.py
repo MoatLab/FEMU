@@ -27,6 +27,29 @@ from pyfemu.config import (  # noqa: E402
 
 
 def run_self_test(qemu: str = "") -> int:
+    for stage in ("submit", "split", "complete"):
+        ctrl = {"fw_stage": stage, "fw_complete_ns": 23}
+        if stage != "complete":
+            ctrl["fw_submit_ns"] = 17
+        args, ignored = model_projection({"controller": ctrl})
+        if ignored or args[args.index("--fw-cores") + 1] != "1":
+            raise AssertionError((stage, args, ignored))
+        for key, value in ctrl.items():
+            if key != "fw_stage":
+                flag = "--" + key.replace("_", "-")
+                if args[args.index(flag) + 1] != str(value):
+                    raise AssertionError((stage, args))
+    for ctrl in ({"fw_cores": 0}, {"fw_cores": 65}, {"fw_stage": "bad"},
+                 {"fw_submit_ns": 1}):
+        try:
+            model_projection({"controller": ctrl})
+        except ValueError:
+            continue
+        raise AssertionError(f"accepted invalid firmware timing {ctrl}")
+    _, ignored = model_projection({"controller": {"fw_stage": "split",
+                                                   "fw_read_ns": 17}})
+    if ignored != ["controller.fw_read_ns"]:
+        raise AssertionError(ignored)
     prof_dir = _FEMU_DIR / "profiles"
     tomls = sorted(prof_dir.glob("*.toml"))
     confs = sorted((_FEMU_DIR / "scripts" / "configs").glob("*.conf"))

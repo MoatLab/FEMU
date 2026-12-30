@@ -292,6 +292,8 @@ def render_toml_preset(
     buf_sz = int(round(cand["buffer_size"]))
     pgs_per_blk, blks_per_pl = PROBE_MOD.calibration_geometry(nchs, luns)
 
+    if not name.strip() or any(ord(c) < 32 or ord(c) == 127 for c in name):
+        raise ValueError("expected a nonempty single-line preset name")
     lines = [
         "# SPDX-License-" + "Identifier: GPL-2.0-or-later",
         f"# Auto-calibrated FEMU SSD-DSL preset ({name})",
@@ -299,7 +301,7 @@ def render_toml_preset(
         f"# Held-out RMSE: {rmse_pct:.3f}%, max error: {max_err_pct:.3f}%",
         "",
         "[device]",
-        f'name = "{name}"',
+        f'name = {json.dumps(name, ensure_ascii=False)}',
         'type = "femu"',
         'mode = "bbssd"',
         "devsz_mb = 64",
@@ -454,6 +456,25 @@ def run_self_test(model_bin=None) -> int:
             dtype, argv_out = prof_mod.compile_qemu_args(prof)
             assert dtype == "femu"
             assert any("pg_rd_lat=" in a for a in argv_out)
+            args, omitted = prof_mod.model_projection(prof)
+            if omitted:
+                raise ValueError(f"lost calibration settings: {omitted}")
+            for key, value in report["fitted_params"].items():
+                flag = "--" + key.replace("_", "-")
+                if args[args.index(flag) + 1] != str(value):
+                    raise ValueError(f"changed fitted parameter {key}")
+            if model_bin:
+                pathlib.Path(tpath).write_text(preset, encoding="utf-8")
+                prof = prof_mod.load_profile(pathlib.Path(tpath))
+                args, omitted = prof_mod.model_projection(prof)
+                if omitted:
+                    raise ValueError(f"lost live settings: {omitted}")
+                raw = subprocess.check_output([
+                    model_bin, *args, "--latency-pct",
+                    "--bench-ops", "100", "--depth", "1",
+                    "--mix-read-pct", "0", "--issue-gap-ns", "0",
+                ], timeout=30)
+                PROBE_MOD.check_model_run(json.loads(raw), 100, True)
         finally:
             os.unlink(tpath)
 

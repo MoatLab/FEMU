@@ -330,6 +330,22 @@ def model_projection(prof: Dict[str, Any]) -> Tuple[List[str], List[str]]:
                     "zns_reset_by_fill", "zns_rotate_planes", "zns_wl_align",
                     "zns_pe_suspend")
     else:
+        if not cxl:
+            # The block engine books explicit costs at submission and
+            # completion. Per-opcode and per-unit fallbacks remain in
+            # props and are reported as unsupported below.
+            stage = props.pop("fw_stage", ("", "complete"))[1]
+            if stage not in ("", "complete", "submit", "split"):
+                raise ValueError("fw_stage must be complete, submit or split")
+            submit = int(props.get("fw_submit_ns", ("", 0))[1])
+            complete = int(props.get("fw_complete_ns", ("", 0))[1])
+            if submit and stage in ("", "complete"):
+                raise ValueError("fw_submit_ns needs fw_stage=submit or split")
+            if "fw_cores" in props and not 1 <= int(props["fw_cores"][1]) <= 64:
+                raise ValueError("fw_cores must be 1 to 64")
+            if submit or complete:
+                # QEMU defaults to one core. Zero disables the model pool.
+                props.setdefault("fw_cores", ("controller.fw_cores", 1))
         values = (
             "secsz", "secs_per_pg", "nchs", "luns_per_ch", "pls_per_lun",
             "pgs_per_blk", "blks_per_pl", "pg_rd_lat", "pg_wr_lat",
