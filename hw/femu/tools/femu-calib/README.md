@@ -92,6 +92,13 @@ requires byte identity. Keep the original file, including its comments.
 ```
 
 Use a direct block probe and its matching calibration report and preset.
+Only probe a dedicated, disposable drive. The raw probe overwrites data,
+requests exclusive access and requires direct I/O. When Linux exposes the
+drive serial in sysfs, the probe records its SHA-256 fingerprint and the
+checker rejects repeated fingerprints, including partitions of one SSD.
+A null fingerprint in the results means the operator must verify device
+independence against the lab inventory. This applies to older records and
+devices without a readable serial. Preserve the original probe files.
 Each CSV must have this header and at least 100 successful read or write
 commands so the nearest-rank p99 can differ from the maximum.
 

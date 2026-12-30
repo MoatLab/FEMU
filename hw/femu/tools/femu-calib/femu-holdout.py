@@ -10,6 +10,7 @@ from itertools import chain, islice
 import json
 from operator import itemgetter
 from pathlib import Path
+import re
 import runpy
 import sqlite3
 import sys
@@ -145,6 +146,7 @@ def evaluate(manifest):
     if not isinstance(devices, list) or len(devices) < 3:
         raise ValueError("need three or more independent devices")
     root = manifest.parent
+    fingerprints = set()
     ids, probes, captures = set(), set(), set()
     report = {"schema": "femu.holdout.results.v1", "devices": [],
               "manifest_digest": digest(data), "limit_pct": LIMIT,
@@ -162,6 +164,14 @@ def evaluate(manifest):
             raise ValueError(f"{name}: expected a physical block probe")
         if key in ids or probe["probe_digest"] in probes:
             raise ValueError(f"{name}: duplicate device or probe")
+        fingerprint = probe.get("device_fingerprint")
+        if "device_fingerprint" in probe:
+            if not isinstance(fingerprint, str) or not re.fullmatch(
+                    r"sha256:[0-9a-f]{64}", fingerprint):
+                raise ValueError(f"{name}: invalid physical fingerprint")
+            if fingerprint in fingerprints:
+                raise ValueError(f"{name}: repeated physical drive")
+            fingerprints.add(fingerprint)
         ids.add(key)
         probes.add(probe["probe_digest"])
         profile = digest((root / device["preset"]).read_bytes())
@@ -197,6 +207,7 @@ def evaluate(manifest):
         calibrated = calibration_passed(calibration, probe)
         passed = calibrated and all(row["passed"] for row in rows.values())
         report["devices"].append({
+            "device_fingerprint": fingerprint,
             "id": name, "probe_digest": probe["probe_digest"],
             "preset_digest": profile, "calibration_digest": digest(raw),
             "calibration_gate_passed": calibrated,
@@ -231,6 +242,8 @@ def test_campaign():
             name = f"test-only-{i}"
             probe = PROBE.probe_analytical_target({})
             probe.update(source="o_direct-block", target=name)
+            if i < 2:
+                probe["device_fingerprint"] = digest(name.encode())
             probe["probe_digest"] = PROBE.canonical_digest(probe)
             preset = root / (name + ".toml")
             passed, text, calibration = CALIB["calibrate"](probe, name)
@@ -330,6 +343,14 @@ def self_test():
         reject("reused capture")
         last["preset_digest"] = "wrong"
         reject("preset changed")
+        for value, reason in [(None, "invalid physical fingerprint"),
+                              (digest(devices[0]["id"].encode()),
+                               "repeated physical drive")]:
+            changed = dict(probe, device_fingerprint=value)
+            changed["probe_digest"] = PROBE.canonical_digest(changed)
+            store(devices[-1]["probe"], changed)
+            reject(reason)
+        store(devices[-1]["probe"], probe)
         devices[-1]["id"] = devices[0]["id"]
         reject("duplicate device")
         devices.pop()

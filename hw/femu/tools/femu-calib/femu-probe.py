@@ -25,6 +25,7 @@ import json
 import math
 import mmap
 import os
+from pathlib import Path
 import random
 import stat
 import subprocess
@@ -363,6 +364,21 @@ def read_sweep(fd, max_pg, seed, qd, samples):
     }
 
 
+def device_fingerprint(dev: int, root=Path("/sys/dev/block")):
+    """Group partitions and NVMe namespaces by controller serial."""
+    disk = root / f"{os.major(dev)}:{os.minor(dev)}"
+    disk = disk.resolve()
+    if (disk / "partition").exists():
+        disk = disk.parent
+    try:
+        serial = (disk / "device" / "serial").read_bytes().strip()
+    except FileNotFoundError:
+        return None
+    if serial:
+        return "sha256:" + hashlib.sha256(serial).hexdigest()
+    return None
+
+
 def probe_file_or_device(
     path: str, samples: int = 256, seed: int = 7, max_mb: int = 256,
     allow_destructive_write: bool = False,
@@ -385,13 +401,25 @@ def probe_file_or_device(
     o_direct = getattr(os, "O_DIRECT", 0)
     used_direct = False
 
+    flags = os.O_RDWR
+    fingerprint = None
+    if is_blk:
+        # Claim the device exclusively and never retry buffered raw writes.
+        flags |= os.O_EXCL
+        if not o_direct:
+            raise RuntimeError("block probing requires O_DIRECT")
+        fingerprint = device_fingerprint(st.st_rdev)
     try:
-        fd = os.open(path, os.O_RDWR | o_direct)
+        fd = os.open(path, flags | o_direct)
         used_direct = bool(o_direct)
     except OSError:
-        fd = os.open(path, os.O_RDWR)
+        if is_blk:
+            raise
+        fd = os.open(path, flags)
 
     try:
+        if not os.path.samestat(st, os.fstat(fd)):
+            raise RuntimeError("probe target changed before open")
         total_bytes = (
             os.lseek(fd, 0, os.SEEK_END) if is_blk else st.st_size
         )
@@ -410,8 +438,13 @@ def probe_file_or_device(
             try:
                 _direct_pread(fd, rd_4k, 0)
             except OSError:
+                if is_blk:
+                    raise
+                buffered = os.open(path, flags)
                 os.close(fd)
-                fd = os.open(path, os.O_RDWR)
+                fd = buffered
+                if not os.path.samestat(st, os.fstat(fd)):
+                    raise RuntimeError("probe target changed on retry")
                 used_direct = False
 
         rd_lat: List[float] = []
@@ -503,6 +536,8 @@ def probe_file_or_device(
             },
         },
     }
+    if fingerprint:
+        doc["device_fingerprint"] = fingerprint
     doc["probe_digest"] = canonical_digest(doc)
     return doc
 
@@ -548,6 +583,19 @@ def validate_probe_doc(doc: Dict[str, Any]) -> None:
 
 
 def run_self_test(model_bin: Optional[str]) -> int:
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        drive = root / "controller"
+        (drive / "device").mkdir(parents=True)
+        (drive / "p1").mkdir()
+        (drive / "p1" / "partition").touch()
+        (root / "8:0").symlink_to(drive)
+        (root / "8:1").symlink_to(drive / "p1")
+        assert device_fingerprint(os.makedev(8, 0), root) is None
+        (drive / "device" / "serial").write_bytes(b"sample\n")
+        expected = "sha256:" + hashlib.sha256(b"sample").hexdigest()
+        for minor in (0, 1):
+            assert device_fingerprint(os.makedev(8, minor), root) == expected
     syn = probe_analytical_target({
         "target_name": "self-test-tlc",
         "pg_rd_lat_ns": 48000.0,
