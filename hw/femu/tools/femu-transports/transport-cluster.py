@@ -124,11 +124,11 @@ def main(*args):
             raise RuntimeError("Peer data lost on disconnect")
         run(clients[:1], "attach")
         verify(clients, writes)
-        for cycle in range(3):
-            run([target], "stop")
+        for cycle, action in enumerate(("stop", "stop", "stop", "crash"), 1):
+            run([target], action)
             verify(clients, run(clients, "outage", restart=target))
             run(clients, "ublk")
-            print(f"PASS target restart {cycle + 1}", flush=True)
+            print(f"PASS target restart {cycle} ({action})", flush=True)
         run(clients, "detach")
         run([target], "stop")
         print("PASS transport cluster")

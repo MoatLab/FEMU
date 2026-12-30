@@ -181,9 +181,12 @@ these files with insmod. The output directory retains all three consoles.
 
 The initiators check independent ublk devices and share a volatile TCP
 namespace. The test detaches one client, verifies the other can still
-read both ranges, then reconnects the first. In each of three outages
-both clients must enter reconnect and block on new direct writes before
-the target restarts. Each then verifies its own data and the other
+read both ranges, then reconnects the first. The test stops the target cleanly
+three times and kills the target process once. During each outage,
+both clients must enter reconnect and block on new direct writes.
+Each client writes and reads back a separate local ublk device while
+the TCP writer is blocked. Both writers must still be blocked before
+the target restarts. Each client then verifies its own data and the other
 client's digest after dropping caches. The target starts with fresh
 storage each time. This covers process restart on one physical host.
 Multi-host recovery and performance require separate measurements.
