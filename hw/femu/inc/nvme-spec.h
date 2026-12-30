@@ -12,6 +12,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #ifndef QEMU_PACKED
 #define QEMU_PACKED __attribute__((packed))
@@ -606,6 +607,16 @@ typedef struct NvmeCqe {
     uint16_t    cid;
     uint16_t    status;
 } NvmeCqe;
+
+/* Preserve wire byte order when publishing both fields in one native store. */
+static inline uint32_t nvme_cqe_dw3(uint16_t cid_le, uint16_t status_le)
+{
+    const uint16_t fields[2] = { cid_le, status_le };
+    uint32_t word;
+
+    memcpy(&word, fields, sizeof(word));
+    return word;
+}
 
 enum NvmeStatusCodes {
     NVME_SUCCESS                = 0x0000,

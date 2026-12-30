@@ -1193,7 +1193,7 @@ static inline void nvme_fast_rd_flush(FemuCtrl *n, NvmeFastRd *tile,
         }
         nvme_burst_read(n, r->mb, r->h0, r->len0, r->h1, r->rem);
         dst = &cqes[cq_tail];
-        dw3 = (uint32_t)r->cid | ((uint32_t)cpu_to_le16(cq_phase) << 16);
+        dw3 = nvme_cqe_dw3(r->cid, cpu_to_le16(cq_phase));
         dst->res64 = 0;
         stl_le_p(&dst->sq_head, (uint32_t)r->next_head | sqid_hi);
         /* Publish payload and dwords 0-2 before flipping the phase tag. */
@@ -1355,8 +1355,7 @@ nvme_nossd_inline_burst(FemuCtrl *n, NvmeSQueue *sq, NvmeCQueue *cq,
             wr_cmds++;
             wr_bytes += data_size;
             dst = &cqes[cq_tail];
-            dw3 = (uint32_t)cmd->cid |
-                  ((uint32_t)cpu_to_le16(cq_phase) << 16);
+            dw3 = nvme_cqe_dw3(cmd->cid, cpu_to_le16(cq_phase));
             dst->res64 = 0;
             stl_le_p(&dst->sq_head, (uint32_t)sq_head | sqid_hi);
             /* Publish payload and dwords 0-2 before flipping the phase tag. */
@@ -1398,8 +1397,7 @@ nvme_nossd_inline_burst(FemuCtrl *n, NvmeSQueue *sq, NvmeCQueue *cq,
             rd_cmds++;
             rd_bytes += data_size;
             dst = &cqes[cq_tail];
-            dw3 = (uint32_t)cmd->cid |
-                  ((uint32_t)cpu_to_le16(cq_phase) << 16);
+            dw3 = nvme_cqe_dw3(cmd->cid, cpu_to_le16(cq_phase));
             dst->res64 = 0;
             stl_le_p(&dst->sq_head, (uint32_t)sq_head | sqid_hi);
             /* Publish payload and dwords 0-2 before flipping the phase tag. */
@@ -2179,8 +2177,7 @@ static inline void nvme_fast_cpl_post(FemuCtrl *n, int index_poller,
     } else {
         dst = (NvmeCqe *)((uint8_t *)cq->dma_addr_hva +
                           cq->tail * sizeof(NvmeCqe));
-        dw3 = (uint32_t)req->cqe.cid |
-              ((uint32_t)cpu_to_le16(status_field) << 16);
+        dw3 = nvme_cqe_dw3(req->cqe.cid, cpu_to_le16(status_field));
         dst->res64 = req->cqe.res64;
         stl_le_p(&dst->sq_head,
                  (uint32_t)sq->head | ((uint32_t)sq->sqid << 16));

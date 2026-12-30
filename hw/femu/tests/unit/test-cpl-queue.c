@@ -9,8 +9,10 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/bswap.h"
 
 #include "inc/cpl-queue.h"
+#include "inc/nvme-spec.h"
 #include "inc/pqueue.h"
 
 typedef struct CplNode {
@@ -249,6 +251,17 @@ static void test_remove_if(void)
     femu_cplq_free(q);
 }
 
+static void test_completion_wire_order(void)
+{
+    for (unsigned phase = 0; phase < 2; phase++) {
+        const uint8_t bytes[] = { 0x34, 0xab, 0x06 | phase, 0x84 };
+        uint32_t word = nvme_cqe_dw3(cpu_to_le16(0xab34),
+                                     cpu_to_le16(0x8406 | phase));
+
+        g_assert_cmpmem(&word, sizeof(word), bytes, sizeof(bytes));
+    }
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -259,6 +272,7 @@ int main(int argc, char **argv)
                     test_mixed_wheel_and_outliers);
     g_test_add_func("/femu/cpl-queue/exact-mode-oracle-stress",
                     test_exact_mode_oracle_stress);
+    g_test_add_func("/femu/cpl-queue/wire-order", test_completion_wire_order);
     g_test_add_func("/femu/cpl-queue/remove-if", test_remove_if);
 
     return g_test_run();

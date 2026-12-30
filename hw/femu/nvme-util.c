@@ -471,8 +471,8 @@ void nvme_timestamp_set(FemuCtrl *n, uint64_t value, uint8_t origin)
 void nvme_write_cqe(FemuCtrl *n, NvmeCQueue *cq, const NvmeCqe *cqe)
 {
     const size_t body = offsetof(NvmeCqe, cid);     /* dwords 0 to 2 */
-    uint16_t status_le = le16_to_cpu(cqe->status);
-    uint32_t dw3 = (uint32_t)cqe->cid | ((uint32_t)cqe->status << 16);
+    uint16_t status_host = le16_to_cpu(cqe->status);
+    uint32_t dw3 = nvme_cqe_dw3(cqe->cid, cqe->status);
     hwaddr addr;
 
     /*
@@ -480,8 +480,8 @@ void nvme_write_cqe(FemuCtrl *n, NvmeCQueue *cq, const NvmeCqe *cqe)
      * seen for the Persistent Event log: Status Code Type 2, other than 86h
      * (Access Denied) and 87h (Deallocated or Unwritten Logical Block).
      */
-    if (unlikely(((status_le >> 9) & 0x7) == 0x2)) {
-        uint8_t sc = (status_le >> 1) & 0xff;
+    if (unlikely(((status_host >> 9) & 0x7) == 0x2)) {
+        uint8_t sc = (status_host >> 1) & 0xff;
 
         if (sc != 0x86 && sc != 0x87) {
             femu_pel_media_error(n, cqe);
