@@ -821,6 +821,11 @@
     "kind": "static",
     "type": "str"
    },
+   "io_trace_extended": {
+    "default": false,
+    "kind": "static",
+    "type": "bool"
+   },
    "iu_pages": {
     "default": 0,
     "kind": "static",
@@ -1035,6 +1040,11 @@
     "default": 0,
     "kind": "static",
     "type": "uint8"
+   },
+   "mig_async_events": {
+    "default": false,
+    "kind": "static",
+    "type": "bool"
    },
    "mig_file_staging": {
     "default": false,
@@ -2840,6 +2850,11 @@
    },
    "ftl": {
     "default": true,
+    "kind": "static",
+    "type": "bool"
+   },
+   "ftl-file-staging": {
+    "default": false,
     "kind": "static",
     "type": "bool"
    },

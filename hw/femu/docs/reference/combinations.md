@@ -322,7 +322,6 @@ own description allows. A message keeps its format directives (`%s`,
 ## `did`
 
 - the FTL did not pause in 10 s
-- the FTL queues did not drain in 10 s
 - the FTL thread did not take the query; the controller may be paused or disabled
 - the FTL thread did not take x-ftl-hold in 5 s
 
@@ -437,6 +436,7 @@ own description allows. A message keeps its format directives (`%s`,
 ## `entries`
 
 - entries must be in [1, 65534]
+- femu: cannot map %s %u (%u entries)
 
 ## `eol_read_only`
 
@@ -609,12 +609,17 @@ own description allows. A message keeps its format directives (`%s`,
 ## `ftl`
 
 - cxl_ssd requires the femu-cxl-ssd to have ftl=on
+- ftl-file-staging requires live-migration and ftl
 - ftl-precopy requires live-migration and ftl
 - media-mbps requires ftl=on
 
+## `ftl-file-staging`
+
+- ftl-file-staging requires live-migration and ftl
+
 ## `ftl-precopy`
 
-- ftl-precopy requires an FTL below 4 GiB
+- ftl-precopy baseline exceeds host limits
 - ftl-precopy requires live-migration and ftl
 
 ## `ftl_shard_stripe_kb`
@@ -740,16 +745,6 @@ own description allows. A message keeps its format directives (`%s`,
 
 - gc_thres_base must be auto, raw or spare, got %s
 
-## `gc_thres_pcent`
-
-- FEMU bbssd: gc_thres_pcent and gc_thres_pcent_high must be in [1, 100], got %d and %d
-- FEMU bbssd: gc_thres_pcent_high (%d) must not be below gc_thres_pcent (%d); the forced watermark is reached after the background one, not before
-
-## `gc_thres_pcent_high`
-
-- FEMU bbssd: gc_thres_pcent and gc_thres_pcent_high must be in [1, 100], got %d and %d
-- FEMU bbssd: gc_thres_pcent_high (%d) must not be below gc_thres_pcent (%d); the forced watermark is reached after the background one, not before
-
 ## `hmb_mb`
 
 - FEMU bbssd: hmb_mb is at most 65536 and needs mapping=dftl without FDP, KV or shared namespaces; hmb_ns must not be negative
@@ -848,8 +843,13 @@ own description allows. A message keeps its format directives (`%s`,
 - io_trace: '%s' is a persist_file, pel_file or io_trace of a device
 - io_trace: cannot write '%s'
 - io_trace: no directory for '%s'
+- io_trace_extended requires io_trace
 - pel_file: '%s' is an io_trace or events_log of a device
 - persist_file: '%s' is an io_trace or events_log of a device
+
+## `io_trace_extended`
+
+- io_trace_extended requires io_trace
 
 ## `iu_pages`
 
@@ -960,6 +960,7 @@ own description allows. A message keeps its format directives (`%s`,
 
 ## `live-migration`
 
+- ftl-file-staging requires live-migration and ftl
 - ftl-precopy requires live-migration and ftl
 - live-migration needs a CXL root port, der=off and cca=off
 
@@ -1093,6 +1094,10 @@ own description allows. A message keeps its format directives (`%s`,
 - meta: protection information (dpc, dps) is not supported
 - pif is 0, 1 or 2; 1 and 2 need pi=on and meta of 16 or more
 
+## `mig_async_events`
+
+- femu: mig_async_events requires migratable=on
+
 ## `mig_file_staging`
 
 - femu: mig_file_staging requires Linux
@@ -1108,12 +1113,15 @@ own description allows. A message keeps its format directives (`%s`,
 - femu: backend_mode=metaonly is not supported with memdev, migratable, cxl_ssd, persist_file, shared namespaces, meta, power_loss, durable_at_done, pi, x-opal, kpio, sdc or OCSSD
 - femu: backend_mode=sparse-file is not supported with memdev, migratable, cxl_ssd, persist_file, shared namespaces, meta, power_loss, durable_at_done, pi, x-opal, kpio, sdc or OCSSD
 - femu: cannot allocate migratable population bitmap
+- femu: destination requires migratable=on
+- femu: mig_async_events requires migratable=on
 - femu: mig_file_staging requires migratable=on
 - femu: migratable=on is not supported with SR-IOV, shared storage, femu-subsys, or cxl_ssd
 - femu: migratable=on is not supported with volatile write cache or power_loss
 - femu: migratable=on requires bbssd mode
 - femu: migratable=on requires fixed, equal independent bbssd namespaces with a single worker and no metadata/PI, CMB or events_file
 - femu: migratable=on supports at most %u I/O queues
+- femu: negotiation requires a migratable controller
 - inline_compress and inline_dedup are not supported with power_loss, persist_ftl, migratable or ftl_shards > 1
 
 ## `mode`
@@ -1611,8 +1619,12 @@ own description allows. A message keeps its format directives (`%s`,
 - persist_file: ZNS write pointer out of bounds on zone %u
 - persist_file: ZNS zone_wp_plane out of range on zone %u
 - persist_file: cannot compare old chunk
+- persist_file: cannot map FTL: %s
+- persist_file: cannot read FTL at %
 - persist_file: cannot read checkpoint root
+- persist_file: cannot read staged FTL
 - persist_file: expected a regular checkpoint
+- persist_file: incomplete staged FTL
 - persist_file: inconsistent ZNS wear pools
 - persist_file: incremental checkpoint too large
 - persist_file: invalid ZNS block nand_type %d
@@ -1643,8 +1655,11 @@ own description allows. A message keeps its format directives (`%s`,
 - persist_ftl needs mapping=page or mapping=coarse-iu
 - persist_ftl needs persist_file
 - persist_ftl: a fetched request left without reaching the FTL (a queue deleted or a reset under I/O, or a drain that timed out); nothing saved
+- persist_ftl: cannot plan namespace %u
+- persist_ftl: cannot stage %
 - persist_ftl: fetched requests stayed on the FTL queue; nothing saved
 - persist_ftl: schema 1 cannot save namespace %u above 4 GiB
+- persist_ftl: section exceeds host address space
 - persist_incremental needs persist_ftl
 
 ## `persist_incremental`
@@ -1874,12 +1889,13 @@ own description allows. A message keeps its format directives (`%s`,
 
 ## `queues`
 
+- femu: cannot send guest migration queues
+- femu: invalid or truncated guest migration queues
 - femu: migratable=on supports at most %u I/O queues
 - femu: sriov_max_vfs requires queues >= 2
 - femu: too many private queues
 - multipoller_enabled must be 0 (one poller for all queues) or 1 (each poller owns poller_ratio queues)
 - queues must be in [1, %d]
-- the FTL queues did not drain in 10 s
 - wrr needs one poller: multipoller_enabled=0, or poller_ratio of at least queues
 - x-ftl-hold holds the FTL: the loss scan needs its queues drained
 
@@ -2143,6 +2159,7 @@ own description allows. A message keeps its format directives (`%s`,
 
 ## `stride`
 
+- femu: cannot map shadow doorbells and EventIdx (page size %u, stride %u)
 - stride must not exceed %d
 
 ## `subsys`

@@ -22,7 +22,7 @@ Devices:
 
 ## `femu`: NVMe controller
 
-`-device femu` has 476 properties of its own and 6 QOM properties listed in [runtime-properties.md](runtime-properties.md).
+`-device femu` has 478 properties of its own and 6 QOM properties listed in [runtime-properties.md](runtime-properties.md).
 
 ### Mode, capacity and namespaces
 
@@ -49,6 +49,7 @@ Devices:
 | `persist_incremental` | `bool` | `off` | with persist_ftl, append changed data and FTL chunks to persist_file and recover from the last committed index. Exports stay flat |
 | `persist_load_only` | `bool` | `off` | with persist_file: the file is a checkpoint that realize loads and nothing saves, so each run starts from it. The file must exist. FILE.lock is made if missing and held shared, so other devices and QEMU processes can load the same file, and a device that saves it cannot start. With no FILE.lock in a read-only directory of a local file system the device holds the file itself, shared, and warns. The guest still writes the device; femu-save-data can write another file. off (default) |
 | `io_trace` | `str` | unset | host file for an I/O trace: one CSV line per completed I/O command (t_submit_ns, t_cqe_ns, sqid, cid, nsid, opcode, slba, nlb, status), in every mode; the file must not exist; unset (default) is off |
+| `io_trace_extended` | `bool` | `off` | append the placement identifier and retain single deallocation and zone reset ranges for standalone replay. Requires io_trace. Default off |
 | `events_file` | `str` | unset | host file of timed actions, read at realize: lines '<ms> <action>' or '<ms>+<window>~<seed> <action>', the action ana=<group>:<state> (state 1 to 3, needs ana=on), power-loss (needs power_loss=on) or slow=<ch>:<lun>:<pct> (needs die_slow=on); times count from the first enable and survive resets; see query-femu-events; bbssd: lines '@<op>[,ns=N][,lba=A-B]#N <action>' or '@...%PPM~SEED <action>' select commands; each action has an effect, except ana= and slow=, which act on time lines only; not with csd_pause; unset (default) is off |
 | `events_start` | `str` | unset | with events_file: when the schedule starts, enable (default) at the first enable or qmp at the QMP command femu-events-start; femu-events-stop stops the match counts and the times, and femu-events-start resumes them; qmp needs events_file; unset (default) is enable |
 | `events_log` | `str` | unset | with command lines in events_file: host file that gets one JSON line per fault record, appended by a thread of its own; the ring then keeps the records not yet written, and a full ring drops new records and counts them; a write error stops the file, not the run; only a regular file, /dev/null or /dev/full; refused: a file another femu file uses, also by a hard link, and a file that ends in a partial line; unset (default) keeps the last events_max_faults records for query-femu-events |
@@ -612,7 +613,7 @@ QEMU's internal compatibility properties (`x-max-bounce-buffer-size`, `x-pcie-ar
 
 ## `femu-cxl-ssd`: CXL Type-3 SSD
 
-`-device femu-cxl-ssd` has 50 properties of its own, 12 inherited from `cxl-type3` and 99 QOM properties listed in [runtime-properties.md](runtime-properties.md).
+`-device femu-cxl-ssd` has 51 properties of its own, 12 inherited from `cxl-type3` and 99 QOM properties listed in [runtime-properties.md](runtime-properties.md).
 
 ### Cache
 
