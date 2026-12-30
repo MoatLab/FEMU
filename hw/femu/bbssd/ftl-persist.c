@@ -422,6 +422,60 @@ static struct nand_plane *ftlp_pl(struct ssd *ssd, uint64_t i)
                 .pl[i % spp->pls_per_lun];
 }
 
+/* A batch may cross both a leaf boundary and the forward/reverse split. */
+static void ftlp_encode_maps(struct ssd *ssd, uint8_t *dst,
+                             uint64_t first, uint64_t end)
+{
+    uint64_t pages = ssd->sp.tt_pgs;
+
+    while (first < end) {
+        bool reverse = first >= pages;
+        uint64_t idx = reverse ? first - pages : first;
+        uint64_t count = MIN(end - first, pages - idx);
+        bool implicit = false;
+
+        if (ssd->map_live) {
+            uint64_t leaf = idx / SSD_LEAF_ENTRIES;
+            uint16_t state = ssd->map_live[leaf +
+                                           (reverse ? ssd->map_leaves : 0)];
+
+            count = MIN(count, SSD_LEAF_ENTRIES - idx % SSD_LEAF_ENTRIES);
+            if (!state) {
+                /* Both unmapped indices and invalid LPNs are all ones. */
+                memset(dst, 0xff, count * sizeof(uint64_t));
+                dst += count * sizeof(uint64_t);
+                first += count;
+                continue;
+            }
+            implicit = state == SSD_LEAF_IMPLICIT_SEQ;
+        }
+        if (reverse && !implicit) {
+            /* Materialized reverse maps already use physical page indices. */
+            for (uint64_t j = 0; j < count; j++) {
+                stq_le_p(dst, ~ssd->rmap[idx + j]);
+                dst += sizeof(uint64_t);
+            }
+        } else {
+            for (uint64_t j = 0; j < count; j++) {
+                uint64_t value;
+
+                if (reverse) {
+                    struct ppa ppa = ftlp_idx_ppa(ssd, idx + j);
+
+                    value = ssd_implicit_seq_lpn(ssd, &ppa);
+                } else {
+                    struct ppa ppa = get_maptbl_ent(ssd, idx + j);
+
+                    value = mapped_ppa(&ppa) ? ppa2pgidx(ssd, &ppa) : FTLP_NONE;
+                }
+                stq_le_p(dst, value);
+                dst += sizeof(uint64_t);
+            }
+        }
+        first += count;
+    }
+}
+
 /*
  * Sync dirty 4 KiB chunks into ssd->saved_maps and ssd->map_crc.
  * Returns true if the cache is ready, and writes the combined CRC-32C
@@ -459,20 +513,7 @@ static bool ftlp_sync_maps(struct ssd *ssd, bool clear_dirty,
         uint8_t *dst = ssd->saved_maps + offset;
 
         if (ssd->map_dirty[chunk]) {
-            for (uint64_t i = first; i < end; i++) {
-                uint64_t value;
-
-                if (i < pages) {
-                    struct ppa ppa = get_maptbl_ent(ssd, i);
-
-                    value = mapped_ppa(&ppa) ? ppa2pgidx(ssd, &ppa) : FTLP_NONE;
-                } else {
-                    struct ppa ppa = ftlp_idx_ppa(ssd, i - pages);
-
-                    value = get_rmap_ent(ssd, &ppa);
-                }
-                stq_le_p(dst + (i - first) * sizeof(uint64_t), value);
-            }
+            ftlp_encode_maps(ssd, dst, first, end);
             ssd->map_crc[chunk] = ftlp_crc(dst, bytes);
             if (clear_dirty) {
                 ssd->map_dirty[chunk] = 0;
@@ -628,20 +669,8 @@ static void ftlp_save_maps(struct ssd *ssd, FtlpWriter *g, bool incremental)
         g_byte_array_set_size(g->buf, start + bytes);
         g->bytes += bytes;
         dst = g->buf->data + start;
-        for (uint64_t j = 0; j < count; j++, i++) {
-            uint64_t value;
-
-            if (i < pages) {
-                struct ppa ppa = get_maptbl_ent(ssd, i);
-
-                value = mapped_ppa(&ppa) ? ppa2pgidx(ssd, &ppa) : FTLP_NONE;
-            } else {
-                struct ppa ppa = ftlp_idx_ppa(ssd, i - pages);
-
-                value = get_rmap_ent(ssd, &ppa);
-            }
-            stq_le_p(dst + j * sizeof(uint64_t), value);
-        }
+        ftlp_encode_maps(ssd, dst, i, i + count);
+        i += count;
     }
 }
 
