@@ -466,6 +466,11 @@ physical geometry independently of the exported size. A large raw capacity
 can require several GiB of memory on each endpoint even for a small
 exported device.
 
+The JSON fields `fill_s` and `verify_s` measure source writes and receiver
+readback separately from `elapsed_s`, which measures migration. Both I/O
+phases include QTest transport and Python processing. Transfers of at
+least 4 KiB use QTest base64 commands. Short queue entries use hexadecimal.
+
 To exercise writes and trims during active pre-copy, run
 
 ```sh

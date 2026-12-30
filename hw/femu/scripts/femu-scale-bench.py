@@ -21,6 +21,7 @@ Set TMPDIR to a filesystem supporting the full logical file length for
 """
 
 import argparse
+import base64
 from contextlib import ExitStack
 import json
 import math
@@ -178,13 +179,26 @@ class MiniQtestNvme:
         return out
 
     def qt_write(self, addr: int, data: bytes) -> None:
-        self.qt_batch([f"write {addr} {len(data)} 0x{data.hex()}"])
+        # Keep short queue entries in hex. Bulk data uses QTest's shorter
+        # base64 representation, including the source migration fill.
+        if len(data) >= PAGE:
+            encoded = base64.b64encode(data).decode("ascii")
+            self.qt_batch([f"b64write {addr} {len(data)} {encoded}"])
+        else:
+            self.qt_batch([f"write {addr} {len(data)} 0x{data.hex()}"])
 
     def qt_read(self, addr: int, length: int) -> bytes:
-        raw = self.qt_batch([f"read {addr} {length}"])[0]
-        if raw.startswith(b"0x"):
-            raw = raw[2:]
-        return bytes.fromhex(raw.decode("ascii"))
+        if length >= PAGE:
+            raw = self.qt_batch([f"b64read {addr} {length}"])[0]
+            data = base64.b64decode(raw, validate=True)
+        else:
+            raw = self.qt_batch([f"read {addr} {length}"])[0]
+            if raw.startswith(b"0x"):
+                raw = raw[2:]
+            data = bytes.fromhex(raw.decode("ascii"))
+        if len(data) != length:
+            raise RuntimeError(f"QTest read {len(data)} bytes, wanted {length}")
+        return data
 
     def enable_and_create_ioq(self, irq=False) -> None:
         # PCI slot 4 (devfn 0x20 -> 0x80002000) BAR0 + Bus Master + Memory
@@ -1856,11 +1870,12 @@ def run_migration(qemu: Path, gib: int, sparse: bool, stage: bool,
         fill_start = time.monotonic()
         for i in range(extents):
             a.write_payload_32k(i * stride, migration_payload(i * stride))
+        fill_elapsed = time.monotonic() - fill_start
         if recovery:
             check_retry(tmp, launch, a, b, batches)
         if live_updates:
             # Leave time to write before stop-and-copy, even on loopback.
-            estimate = (time.monotonic() - fill_start) * live_updates / extents
+            estimate = fill_elapsed * live_updates / extents
             window = max(2, 2 * estimate)
             params = a.qmp_client.execute("query-migrate-parameters")
             a.qmp_client.execute("migrate-set-parameters", {
@@ -1896,6 +1911,7 @@ def run_migration(qemu: Path, gib: int, sparse: bool, stage: bool,
                 int(stats[5]) != gib * 1024 ** 3):
             raise RuntimeError(f"unexpected migration statistics: {stats}")
         b.qmp_client.execute("cont")
+        verify_start = time.monotonic()
         for i in range(extents):
             if i < live_updates and i % 2:
                 expected = bytes(8 * PAGE)
@@ -1905,6 +1921,7 @@ def run_migration(qemu: Path, gib: int, sparse: bool, stage: bool,
                 )
             if b.read_32k(i * stride) != expected:
                 raise RuntimeError(f"migrated extent {i} differs")
+        verify_elapsed = time.monotonic() - verify_start
         mapped = pages - (live_updates // 2) * 8
         state = b.ftl_check()
         if state != (mapped, 0, 0):
@@ -1915,6 +1932,8 @@ def run_migration(qemu: Path, gib: int, sparse: bool, stage: bool,
             "file_staging": stage or batches,
             "raw_mib": blocks * 16, "stream_version": 3 if batches else 2,
             "ftl_bytes": int(stats[4]), "elapsed_s": round(elapsed, 3),
+            "fill_s": round(fill_elapsed, 6),
+            "verify_s": round(verify_elapsed, 6),
             "verified_pages": pages, "backing_bytes": int(stats[5]),
         }
         if live_updates:
