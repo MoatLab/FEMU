@@ -470,6 +470,19 @@ int bb_pd_wl_pages(FemuCtrl *n)
     return p->pgtype_lat ? 3 : 1;
 }
 
+static FtlGeometry bb_geometry(const BbCtrlParams *p)
+{
+    return (FtlGeometry) {
+        .secsz = p->secsz,
+        .secs_per_pg = p->secs_per_pg,
+        .pgs_per_blk = p->pgs_per_blk,
+        .blks_per_pl = p->blks_per_pl,
+        .pls_per_lun = p->pls_per_lun,
+        .luns_per_ch = p->luns_per_ch,
+        .nchs = p->nchs,
+    };
+}
+
 /*
  * Validate the configured geometry before any of it is used to size an
  * allocation or drive the datapath.
@@ -485,44 +498,13 @@ int bb_pd_wl_pages(FemuCtrl *n)
 int bb_check_geometry(FemuCtrl *n, Error **errp)
 {
     const BbCtrlParams *p = &n->bb_params;
-    FtlGeometry geometry = {
-        .secsz = p->secsz,
-        .secs_per_pg = p->secs_per_pg,
-        .pgs_per_blk = p->pgs_per_blk,
-        .blks_per_pl = p->blks_per_pl,
-        .pls_per_lun = p->pls_per_lun,
-        .luns_per_ch = p->luns_per_ch,
-        .nchs = p->nchs,
-    };
+    FtlGeometry geometry = bb_geometry(p);
     char error[256];
 
-    if (!ftl_geometry_check(&geometry, error, sizeof(error))) {
+    if (!ftl_geometry_check(&geometry, error, sizeof(error)) ||
+        !ftl_gc_check_thresholds(p->gc_thres_pcent, p->gc_thres_pcent_high,
+                                 error, sizeof(error))) {
         error_setg(errp, "FEMU bbssd: %s", error);
-        return -1;
-    }
-
-    /*
-     * The collection watermarks are percentages of the line count, and both
-     * are turned into a line count by (1 - pcent/100) * tt_lines. Outside
-     * [1, 100] that expression is negative, and converting a negative double
-     * to the unsigned the reserve calculation uses is undefined; on this
-     * compiler it produced a reserve of nearly 2^64 and a message about
-     * needing 18446744073709551614 free lines. A high watermark below the low
-     * one also means forced collection starts before background collection,
-     * which is not what either is for.
-     */
-    if (p->gc_thres_pcent < 1 || p->gc_thres_pcent > 100 ||
-        p->gc_thres_pcent_high < 1 || p->gc_thres_pcent_high > 100) {
-        error_setg(errp, "FEMU bbssd: gc_thres_pcent and gc_thres_pcent_high "
-                   "must be in [1, 100], got %d and %d", p->gc_thres_pcent,
-                   p->gc_thres_pcent_high);
-        return -1;
-    }
-    if (p->gc_thres_pcent_high < p->gc_thres_pcent) {
-        error_setg(errp, "FEMU bbssd: gc_thres_pcent_high (%d) must not be "
-                   "below gc_thres_pcent (%d); the forced watermark is reached "
-                   "after the background one, not before",
-                   p->gc_thres_pcent_high, p->gc_thres_pcent);
         return -1;
     }
 
@@ -843,14 +825,9 @@ static void check_params(struct ssdparams *spp)
 
 void ssd_init_params(struct ssdparams *spp, FemuCtrl *n)
 {
-    spp->secsz = n->bb_params.secsz; /* 512 */
-    spp->secs_per_pg = n->bb_params.secs_per_pg; /* 8 */
-    spp->pgs_per_blk = n->bb_params.pgs_per_blk; /* 256 */
-    spp->blks_per_pl = n->bb_params.blks_per_pl; /* 256 16GB */
-    spp->pls_per_lun = n->bb_params.pls_per_lun; /* 1 */
-    spp->luns_per_ch = n->bb_params.luns_per_ch; /* 8 */
-    spp->nchs = n->bb_params.nchs; /* 8 */
+    FtlGeometry geometry = bb_geometry(&n->bb_params);
 
+    ftl_geometry_apply(spp, &geometry);
     spp->pg_rd_lat = n->bb_params.pg_rd_lat;
     spp->pg_wr_lat = n->bb_params.pg_wr_lat;
     spp->blk_er_lat = n->bb_params.blk_er_lat;
@@ -1007,14 +984,13 @@ void ssd_init_params(struct ssdparams *spp, FemuCtrl *n)
 
     ftl_geometry_derive(spp);
 
-    spp->gc_thres_pcent = n->bb_params.gc_thres_pcent/100.0;
-    spp->gc_thres_lines = (int)((1 - spp->gc_thres_pcent) * spp->tt_lines);
-    /* the same occupancy rule as gc_thres_pcent, for idle collection */
-    spp->gc_idle_lines = n->bb_params.gc_idle_pcent ?
-        (int)((1 - n->bb_params.gc_idle_pcent / 100.0) * spp->tt_lines) :
-        spp->gc_thres_lines;
+    ftl_gc_apply_thresholds(spp, n->bb_params.gc_thres_pcent,
+                            n->bb_params.gc_thres_pcent_high);
+    if (n->bb_params.gc_idle_pcent) {
+        spp->gc_idle_lines =
+            (int)((1 - n->bb_params.gc_idle_pcent / 100.0) * spp->tt_lines);
+    }
     spp->gc_bg_invalid_pcent = n->bb_params.gc_bg_invalid_pcent;
-    spp->gc_thres_pcent_high = n->bb_params.gc_thres_pcent_high/100.0;
     spp->gc_thres_lines_high = bb_gc_forced_lines(n);
     spp->enable_gc_delay = true;
 

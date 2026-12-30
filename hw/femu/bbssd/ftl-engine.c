@@ -1215,7 +1215,9 @@ FemuBlockEngine *ftl_engine_create(const FemuBlockConfig *cfg, char **err_out)
     };
     char error[256];
 
-    if (!ftl_geometry_check(&geometry, error, sizeof(error))) {
+    if (!ftl_geometry_check(&geometry, error, sizeof(error)) ||
+        !ftl_gc_check_thresholds(c->gc_thres_pcent, c->gc_thres_pcent_high,
+                                 error, sizeof(error))) {
         if (err_out) {
             *err_out = strdup(error);
         }
@@ -1250,13 +1252,7 @@ FemuBlockEngine *ftl_engine_create(const FemuBlockConfig *cfg, char **err_out)
     }
 
     spp = &ssd->sp;
-    spp->secsz = geometry.secsz;
-    spp->secs_per_pg = geometry.secs_per_pg;
-    spp->pgs_per_blk = c->pgs_per_blk;
-    spp->blks_per_pl = c->blks_per_pl;
-    spp->pls_per_lun = c->pls_per_lun;
-    spp->luns_per_ch = c->luns_per_ch;
-    spp->nchs = c->nchs;
+    ftl_geometry_apply(spp, &geometry);
     spp->pg_rd_lat = c->pg_rd_lat;
     spp->pg_wr_lat = c->pg_wr_lat;
     spp->blk_er_lat = c->blk_er_lat;
@@ -1305,12 +1301,7 @@ FemuBlockEngine *ftl_engine_create(const FemuBlockConfig *cfg, char **err_out)
     }
 
     ftl_geometry_derive(spp);
-    spp->gc_thres_pcent = c->gc_thres_pcent / 100.0;
-    spp->gc_thres_lines = (int)((1.0 - spp->gc_thres_pcent) * spp->tt_lines);
-    spp->gc_idle_lines = spp->gc_thres_lines;
-    spp->gc_thres_pcent_high = c->gc_thres_pcent_high / 100.0;
-    spp->gc_thres_lines_high =
-        (int)((1.0 - spp->gc_thres_pcent_high) * spp->tt_lines);
+    ftl_gc_apply_thresholds(spp, c->gc_thres_pcent, c->gc_thres_pcent_high);
 
     page_bytes = spp->pg_bytes;
     if (ssd->ns_size_bytes > (uint64_t)spp->tt_pgs * page_bytes) {

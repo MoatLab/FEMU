@@ -15,6 +15,48 @@ typedef struct FtlGeometry {
     int nchs;
 } FtlGeometry;
 
+static inline void ftl_geometry_apply(struct ssdparams *spp,
+                                      const FtlGeometry *geometry)
+{
+    spp->secsz = geometry->secsz;
+    spp->secs_per_pg = geometry->secs_per_pg;
+    spp->pgs_per_blk = geometry->pgs_per_blk;
+    spp->blks_per_pl = geometry->blks_per_pl;
+    spp->pls_per_lun = geometry->pls_per_lun;
+    spp->luns_per_ch = geometry->luns_per_ch;
+    spp->nchs = geometry->nchs;
+}
+
+/* Check before converting occupancy percentages to unsigned free counts. */
+static inline bool ftl_gc_check_thresholds(int background, int forced,
+                                           char *err, size_t size)
+{
+    if (background < 1 || background > 100 || forced < 1 || forced > 100) {
+        snprintf(err, size, "gc_thres_pcent and gc_thres_pcent_high "
+                 "must be in [1, 100], got %d and %d", background, forced);
+        return false;
+    }
+    if (forced < background) {
+        snprintf(err, size, "gc_thres_pcent_high (%d) must not be "
+                 "below gc_thres_pcent (%d)", forced, background);
+        return false;
+    }
+    return true;
+}
+
+/* Apply the ordinary line-count rule first. The controller may override
+ * the idle and forced counts for its configured reserve policy. */
+static inline void ftl_gc_apply_thresholds(struct ssdparams *spp,
+                                           int background, int forced)
+{
+    spp->gc_thres_pcent = background / 100.0;
+    spp->gc_thres_pcent_high = forced / 100.0;
+    spp->gc_thres_lines = (int)((1.0 - spp->gc_thres_pcent) * spp->tt_lines);
+    spp->gc_idle_lines = spp->gc_thres_lines;
+    spp->gc_thres_lines_high =
+        (int)((1.0 - spp->gc_thres_pcent_high) * spp->tt_lines);
+}
+
 static inline bool ftl_geometry_check(const FtlGeometry *p, char *err,
                                       size_t size)
 {
