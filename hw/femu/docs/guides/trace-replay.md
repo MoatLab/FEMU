@@ -545,6 +545,25 @@ the guest 8 CPUs or more and the device `queues=8` or more for the small
 read job. Add `cpus_allowed_policy=split` with `cpus_allowed=0-7` to the
 job when each job must keep one queue.
 
+## Compression and thin provisioning in block replay
+
+Use `--compress-ratio R` to estimate packed write traffic at a fixed ratio
+and `--thin-limit-pct P` to count upward crossings of a usage threshold.
+Each touched page counts once per logical write. Overwriting a live page
+adds traffic without increasing its live footprint. A zero or discard
+releases a page only when that command covers its entire namespace span.
+
+Full containers are submitted as page-aligned writes using representative
+logical addresses. A flush, discard or write zeroes first seals any partial
+container. At the end of a trace, `pending_packed_bytes` reports the
+remaining unsealed bytes. End with a flush to include their write cost.
+
+The estimate assumes a single namespace and a common packing pool across
+placement IDs. It cannot predict compressed read locality, reconstruct
+payloads or measure the compressibility of real data. Live usage starts
+empty on each invocation. Legacy snapshots omit the bitmap and pending
+container. Checked snapshots exclude these options.
+
 ## Related pages
 
 - [Workload recipes](../recipes/README.md): DLIO, DiskANN and KV-cache
