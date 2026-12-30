@@ -1735,6 +1735,12 @@ static void cxl_realize(PCIDevice *dev, Error **errp)
         error_setg(errp, "der must be off, memslot, uffd or cylon");
         return;
     }
+    if (s->fabric_socket && *s->fabric_socket && s->der &&
+        (!strcmp(s->der, "memslot") || !strcmp(s->der, "cylon"))) {
+        error_setg(errp, "fabric-socket requires mediated stores; "
+                   "use der=off or der=uffd");
+        return;
+    }
     /*
      * Under TCG other vCPUs keep TLB entries for a revoked alias until their
      * queued flush runs, so they keep reaching the page directly after the

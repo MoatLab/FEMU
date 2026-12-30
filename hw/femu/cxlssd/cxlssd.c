@@ -1471,14 +1471,13 @@ bool femu_cxl_evict(void *opaque, FemuCxlEntry *e)
     if (!own && g_hash_table_contains(s->pages, &e->lpn)) {
         return false;
     }
-    if (unlikely(s->hdm_db_enabled || s->fabric_connected)) {
-        if (e->dirty && s->fabric_mem && s->backend.logical_space &&
-            e->lpn < s->fabric_mem_size / 4096ULL &&
-            e->lpn < (uint64_t)s->backend.size / 4096ULL) {
-            memcpy((uint8_t *)s->fabric_mem + e->lpn * 4096ULL,
-                   (uint8_t *)s->backend.logical_space + e->lpn * 4096ULL,
-                   4096);
-        }
+    /*
+     * Fabric stores publish only their changed bytes and invalidate peers
+     * on the store path. The private page can lack words written before
+     * this host joined. Never copy it back or snoop on local eviction.
+     */
+    if (unlikely(s->hdm_db_enabled) &&
+        !(s->fabric_connected && e->lpn < s->fabric_mem_size / 4096ULL)) {
         cxl_fabric_snoop_page(s, op, e->lpn, e->dirty);
     }
     if (!femu_cxl_ratio_selected(s->direct.ratio, e->lpn)) {
@@ -1706,6 +1705,7 @@ static MemTxResult cxl_access(FemuCxlMedia *s, uint64_t hpa, uint64_t dpa,
     int64_t remaining;
     unsigned holds = 0;
     bool over = false;
+    bool notify = false;
     unsigned i;
 
     assert(femu_cxl_locked());
@@ -1943,9 +1943,7 @@ static MemTxResult cxl_access(FemuCxlMedia *s, uint64_t hpa, uint64_t dpa,
         memcpy((uint8_t *)s->backend.logical_space + dpa, data, size);
         if (s->fabric_mem && dpa + size <= s->fabric_mem_size) {
             memcpy((uint8_t *)s->fabric_mem + dpa, data, size);
-            for (uint64_t p = first; p <= last; p++) {
-                cxl_fabric_snoop_page(s, &op, p, true);
-            }
+            notify = true;
         }
         femu_cxl_nvme_mark(s, dpa, size);
     } else {
@@ -1974,6 +1972,30 @@ static MemTxResult cxl_access(FemuCxlMedia *s, uint64_t hpa, uint64_t dpa,
                                   !femu_cxl_cca_uncached(&s->cca, first)));
         }
     }
+    result = MEMTX_OK;
+out:
+    femu_cxl_der_precheck_drop();
+    /* A failed fill may have evicted or removed an entry. */
+    if (s->cache.entries) {
+        s->cache_entries = g_hash_table_size(s->cache.entries);
+    }
+    for (i = 0; i < holds; i++) {
+        g_hash_table_remove(s->pages, &pages[i]);
+    }
+    qemu_cond_broadcast(&s->idle);
+    if (result != MEMTX_OK) {
+        return result;
+    }
+    /*
+     * A peer invalidating this same page waits for our page hold. Release
+     * all holds before waiting for its reply, including on split stores.
+     * The adapter still holds an access reference across the RPC.
+     */
+    if (unlikely(notify)) {
+        for (uint64_t p = first; p <= last; p++) {
+            cxl_fabric_snoop_page(s, &op, p, true);
+        }
+    }
     if (s->io_log) {
         /* A fill logs as a read of size 0. */
         int n = fprintf(s->io_log, "%" PRId64 ",%c,%" PRIu64 ",%u,%" PRIu64
@@ -1988,17 +2010,6 @@ static MemTxResult cxl_access(FemuCxlMedia *s, uint64_t hpa, uint64_t dpa,
             s->log_dropped++;
         }
     }
-    result = MEMTX_OK;
-out:
-    femu_cxl_der_precheck_drop();
-    /* A failed fill may have evicted or removed an entry. */
-    if (s->cache.entries) {
-        s->cache_entries = g_hash_table_size(s->cache.entries);
-    }
-    for (i = 0; i < holds; i++) {
-        g_hash_table_remove(s->pages, &pages[i]);
-    }
-    qemu_cond_broadcast(&s->idle);
     return result;
 }
 

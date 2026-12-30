@@ -23,9 +23,18 @@ make -C hw/femu/tools/femu-cxl-fabricd check
 The Linux qtest `cxl-hbf-and-hdmdb-uffd` also starts two QEMU instances.
 Set `FEMU_CXL_FABRICD` to the absolute path of the built daemon to require
 that part of the test from an out-of-tree build. Release CI sets it.
-The peers write adjacent words in the same page, disconnect one VM and
-reuse its host ID. The new VM must observe the surviving VM's writes
-and acknowledge a fresh invalidation.
+The peers write adjacent words in the same page concurrently and check
+both acknowledgement counts. After one VM disconnects, the test reuses
+its host ID and forces eviction of a partial store from the new VM. The
+surviving VM's words must remain intact.
+
+For a shared page, the memfd holds the current data. Each emulated CPU
+store publishes its byte range before notifying peers. An eviction only
+updates local cache and media state. The writer drops its page holds
+before waiting for acknowledgements so two VMs writing the same page
+can each process the other's callback. Direct guest stores through
+`der=memslot` or `der=cylon` bypass these steps. Use `der=off` or
+`der=uffd` with a fabric socket.
 
 Register the callback before joining a shared extent. The daemon serializes
 callback delivery with release and disconnect for that host. A missing or

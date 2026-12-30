@@ -1749,4 +1749,6 @@ fabrics:
   Standalone Unix-socket daemon distributing a shared `memfd` pool via
   `SCM_RIGHTS` to multiple QEMU VMs or host clients while enforcing exclusive
   vs. shared DCD extent ownership and arbitrating `HDM-DB` back-invalidation
-  snoops.
+  snoops. Use `der=off` or `der=uffd`. The device rejects direct guest
+  mappings with a fabric socket because they bypass shared stores.
+  See the [fabric tests and ordering rules](../tools/femu-cxl-fabricd/README.md).

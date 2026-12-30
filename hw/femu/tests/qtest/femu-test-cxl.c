@@ -57,6 +57,17 @@ void femu_test_cxl_realize_retry(void *obj, void *data,
 
     g_assert_cmpint(fd, >=, 0);
     close(fd);
+    /* Direct mappings would bypass shared stores and peer invalidations. */
+    for (int i = 0; i < 2; i++) {
+        rsp = qtest_qmp(qts, "{'execute':'device_add','arguments':{"
+                       "'driver':'femu-cxl-ssd','id':'bad','bus':'rp0',"
+                       "'volatile-memdev':'mem','fabric-socket':'unused',"
+                       "'der':%s}}", i ? "cylon" : "memslot");
+        g_assert_true(qdict_haskey(rsp, "error"));
+        g_assert_nonnull(strstr(qdict_get_str(qdict_get_qdict(rsp, "error"),
+                                            "desc"), "mediated stores"));
+        qobject_unref(rsp);
+    }
     /* An empty CDAT file fails after the backend has been acquired. */
     rsp = femu_cxl_add(qts, "bad", cdat);
     g_assert_true(qdict_haskey(rsp, "error"));
@@ -6905,6 +6916,44 @@ static QTestState *fabric_peer(const char *sock, int id)
     return qts;
 }
 
+typedef struct FabricWriter {
+    QTestState *vm;
+    uint64_t addr;
+    pthread_barrier_t *barrier;
+} FabricWriter;
+
+static gpointer fabric_write_words(gpointer opaque)
+{
+    FabricWriter *writer = opaque;
+
+    for (int i = 1; i <= 16; i++) {
+        pthread_barrier_wait(writer->barrier);
+        qtest_writeq(writer->vm, writer->addr, i);
+    }
+    return NULL;
+}
+
+static void fabric_parallel(QTestState *vm0, QTestState *vm1, uint64_t addr)
+{
+    pthread_barrier_t barrier;
+    FabricWriter a = { vm0, addr + 24, &barrier };
+    FabricWriter b = { vm1, addr + 32, &barrier };
+    uint64_t ack0 = cxl_qom_u64(vm0, "hdm-db-bi-acked");
+    uint64_t ack1 = cxl_qom_u64(vm1, "hdm-db-bi-acked");
+    GThread *thread;
+
+    g_assert_cmpint(pthread_barrier_init(&barrier, NULL, 2), ==, 0);
+    thread = g_thread_new("fabric-writer", fabric_write_words, &a);
+    fabric_write_words(&b);
+    g_thread_join(thread);
+    pthread_barrier_destroy(&barrier);
+    /* Each VM receives 16 invalidations and 16 successful replies. */
+    g_assert_cmpuint(cxl_qom_u64(vm0, "hdm-db-bi-acked") - ack0, ==, 32);
+    g_assert_cmpuint(cxl_qom_u64(vm1, "hdm-db-bi-acked") - ack1, ==, 32);
+    g_assert_cmphex(qtest_readq(vm1, a.addr), ==, 16);
+    g_assert_cmphex(qtest_readq(vm0, b.addr), ==, 16);
+}
+
 static void fabric_reconnect(void)
 {
     const char *bin = g_getenv("FEMU_CXL_FABRICD");
@@ -6948,11 +6997,22 @@ static void fabric_reconnect(void)
     g_assert_cmpuint(cxl_qom_u64(vm1, "hdm-db-bi-acked"), >, 0);
     qtest_writeq(vm1, addr + 8, 0x1234);
     g_assert_cmphex(qtest_readq(vm0, addr + 8), ==, 0x1234);
+    fabric_parallel(vm0, vm1, addr);
     qtest_quit(vm1);
 
     /* The surviving VM retains the extent while the peer ID is reused. */
     qtest_writeq(vm0, addr, 0x5678);
     vm1 = fabric_peer(sock, 1);
+    /*
+     * The rejoined VM has a cold private page. Evict its first partial
+     * store before reading the word written while it was disconnected.
+     */
+    qtest_writeq(vm1, addr + 16, 0xdef0);
+    for (int i = 1; i <= 32; i++) {
+        qtest_readq(vm1, addr + i * 4096);
+    }
+    g_assert_cmpuint(femu_cxl_stat(vm1, "cache-evictions"), >, 0);
+    g_assert_cmphex(qtest_readq(vm0, addr + 16), ==, 0xdef0);
     g_assert_cmphex(qtest_readq(vm1, addr), ==, 0x5678);
     g_assert_cmphex(qtest_readq(vm1, addr + 8), ==, 0x1234);
     qtest_writeq(vm0, addr, 0x9abc);
