@@ -26,6 +26,7 @@ apply before the split, and every dropped test is skipped in each shard.
 """
 
 import argparse
+import re
 import sys
 
 BASE = "/x86_64/pc/i440FX-pcihost/pci-bus-pc/pci-bus/femu/femu-tests"
@@ -131,19 +132,21 @@ def ran_problems(tap, part, skipped=None):
     test result, so its exit status alone does not show that tests ran."""
     results = {}
     problems = []
-    for line in tap.split("\n"):
-        words = line.split(" ", 3)
-        if len(words) >= 3 and words[0] in ("ok", "not") and \
-                (words[0] == "ok" or words[1] == "ok"):
-            rest = line.split(" ", 3 if words[0] == "not" else 2)[-1]
-            path = rest.split(" ", 1)[0]
-            if words[0] == "ok" and "# SKIP by request" in line:
-                continue
-            if skipped is not None and words[0] == "ok" and "# SKIP" in line:
-                skipped.add(path)
-            if path in results:
-                problems.append(f"{path}: duplicate result")
-            results[path] = words[0] == "ok" and results.get(path, True)
+    # GLib can omit the test number on an assertion failure.
+    result = re.compile(r"^(ok|not ok) (?:[0-9]+ )?(\S+)")
+    for line in tap.splitlines():
+        match = result.match(line)
+        if not match:
+            continue
+        status, path = match.groups()
+        passed = status == "ok"
+        if passed and "# SKIP by request" in line:
+            continue
+        if skipped is not None and passed and "# SKIP" in line:
+            skipped.add(path)
+        if path in results:
+            problems.append(f"{path}: duplicate result")
+        results[path] = passed and results.get(path, True)
     problems += [f"{p}: no result" for p in part if p not in results]
     expected = set(part)
     problems += [f"{p}: ran outside the shard" for p in results
@@ -196,6 +199,9 @@ def self_test():
     expect("a repeated pass fails",
            ran_problems(tap + f"\nok 10 {parts[1][0]}", parts[1]) != [])
     failed = f"not ok 1 {parts[1][0]}\n" + tap
+    assertion = f"not ok {names[0]} - ERROR: assertion failed"
+    expect("an unnumbered assertion names the failed test",
+           ran_problems(assertion, names[:1]) == [f"{names[0]}: failed"])
     expect("a later pass cannot hide a failure",
            f"{parts[1][0]}: failed" in ran_problems(failed, parts[1]))
     expect("a failed test cannot claim a requested skip",
