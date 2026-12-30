@@ -555,6 +555,24 @@ The namespace must fit in the remaining lines.
   keeps the device in host memory. A guest reboot keeps the data.
   `persist_ftl` keeps the FTL state too.
 
+### Large FTL checkpoints
+
+The current dense and sparse checkpoint encodings use an eight-byte section
+length. When a namespace section exceeds 4 GiB minus one byte, the writer
+stages that section in a private temporary file while workers are paused.
+A flat export copies the staged data in chunks. Incremental saves compare
+the staged chunks with the previous generation. They cannot skip clean
+mapping segments using the in-memory map cache for these large sections.
+
+On restore, the reader reconstructs each large section in a temporary file
+and maps the completed file read-only. All namespaces must pass validation
+before installation. Allow temporary space for the combined large sections
+in addition to the checkpoint itself. A RAM-backed temporary directory can
+consume substantial memory. A background export still spends time staging
+the FTL before workers resume and still copies the guest data separately.
+Older readers that use a 32-bit byte array cannot load these large sections.
+The legacy schema 1 writer retains its size restriction.
+
 Related issues: #16, #50, #52, #92, #113, #130, #132, #137.
 
 ## Related pages

@@ -1644,7 +1644,7 @@ own description allows. A message keeps its format directives (`%s`,
 - persist_ftl needs persist_file
 - persist_ftl: a fetched request left without reaching the FTL (a queue deleted or a reset under I/O, or a drain that timed out); nothing saved
 - persist_ftl: fetched requests stayed on the FTL queue; nothing saved
-- persist_ftl: namespace %u has an FTL larger than 4 GiB to save
+- persist_ftl: schema 1 cannot save namespace %u above 4 GiB
 - persist_incremental needs persist_ftl
 
 ## `persist_incremental`

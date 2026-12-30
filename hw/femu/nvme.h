@@ -1737,6 +1737,9 @@ typedef struct SsdRestore SsdRestore;
 SsdRestore *ssd_restore_new(const SsdPersistKey *key);
 bool ssd_restore_add(SsdRestore *restore, struct ssd *ssd,
                      const uint8_t *data, size_t len, Error **errp);
+/* Retains a reference to a private, read-only staging file. */
+bool ssd_restore_add_file(SsdRestore *restore, struct ssd *ssd,
+                          GMappedFile *file, Error **errp);
 void ssd_restore_commit(SsdRestore *restore, int64_t delta);
 void ssd_restore_free(SsdRestore *restore);
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(SsdRestore, ssd_restore_free)

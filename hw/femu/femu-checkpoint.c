@@ -96,6 +96,64 @@ bool femu_checkpoint_read(FemuCheckpoint *cp, void *buf, size_t len, off_t off)
     return true;
 }
 
+bool femu_checkpoint_copy(int fd, FILE *staged, size_t len)
+{
+    g_autofree uint8_t *buf = g_malloc(CP_CHUNK);
+
+    for (size_t pos = 0; pos < len; ) {
+        size_t bytes = MIN(len - pos, CP_CHUNK);
+
+        if (!read_at(fileno(staged), buf, bytes, pos) ||
+            qemu_write_full(fd, buf, bytes) != bytes) {
+            return false;
+        }
+        pos += bytes;
+    }
+    return true;
+}
+
+/* Reconstruct an immutable section from either checkpoint layout. Align
+ * reads to logical chunk boundaries so an indexed chunk is read once. */
+GMappedFile *femu_checkpoint_stage(FemuCheckpoint *cp, off_t off, size_t len,
+                                   Error **errp)
+{
+    g_autofree uint8_t *buf = g_malloc(CP_CHUNK);
+    g_autoptr(GError) err = NULL;
+    GMappedFile *view;
+    FILE *file = tmpfile();
+
+    if (!file) {
+        error_setg_errno(errp, errno, "persist_file: cannot stage FTL");
+        return NULL;
+    }
+    for (size_t pos = 0; pos < len; ) {
+        size_t bytes = MIN(len - pos, CP_CHUNK - (size_t)(off % CP_CHUNK));
+
+        if (!femu_checkpoint_read(cp, buf, bytes, off)) {
+            error_setg(errp, "persist_file: cannot read FTL at %" PRId64,
+                       (int64_t)off);
+            fclose(file);
+            return NULL;
+        }
+        if (qemu_write_full(fileno(file), buf, bytes) != bytes) {
+            error_setg_errno(errp, errno, "persist_file: cannot stage FTL bytes");
+            fclose(file);
+            return NULL;
+        }
+        pos += bytes;
+        off += bytes;
+    }
+    view = g_mapped_file_new_from_fd(fileno(file), false, &err);
+    fclose(file);
+    if (!view) {
+        error_setg(errp, "persist_file: cannot map FTL: %s", err->message);
+    } else if (g_mapped_file_get_length(view) != len) {
+        error_setg(errp, "persist_file: incomplete staged FTL");
+        g_clear_pointer(&view, g_mapped_file_unref);
+    }
+    return view;
+}
+
 /* Validate offsets and lengths before exposing the logical stream. */
 bool femu_checkpoint_open(FemuCheckpoint *cp, int fd, uint64_t limit,
                           Error **errp)
@@ -235,7 +293,12 @@ static bool write_generation(int fd, GArray *segs, FemuCheckpoint *old,
             PersistSeg *part = &g_array_index(segs, PersistSeg, seg);
             size_t take = MIN(part->len - used, len - done);
 
-            if (take == len) {
+            if (part->staged) {
+                if (!read_at(fileno(part->staged), scratch + done, take, used)) {
+                    error_setg(errp, "persist_file: cannot read staged FTL");
+                    return false;
+                }
+            } else if (take == len) {
                 /*
                  * Check every dirty unit overlapped by this chunk. A segment
                  * may use a finer unit (e.g. 4 KiB FTL map chunks) than

@@ -379,6 +379,9 @@ static void persist_segs_free(GArray *segs)
         PersistSeg *seg = &g_array_index(segs, PersistSeg, i);
 
         g_free(seg->own);
+        if (seg->staged) {
+            fclose(seg->staged);
+        }
         if (seg->ba) {
             g_byte_array_unref(seg->ba);
         }
@@ -543,6 +546,41 @@ static void persist_sparse_one_bm(const uint8_t *bm, size_t blen,
     persist_seg_extent(segs, UINT64_MAX, NULL, 0, false);
 }
 
+static bool persist_emit_ftl(void *opaque, const uint8_t *data, size_t len)
+{
+    FILE *file = opaque;
+
+    return persist_write(fileno(file), data, len);
+}
+
+/* GByteArray has a 32-bit length. Stream larger sections into private
+ * storage before resuming workers, including for asynchronous exports. */
+static bool persist_stage_ftl(GArray *segs, struct ssd *ssd, uint64_t digest,
+                              const SsdPersistPlan *plan, Error **errp)
+{
+    PersistSeg seg = { 0 };
+
+    if (plan->bytes > SIZE_MAX || plan->bytes > INT64_MAX) {
+        error_setg(errp, "persist_ftl: section exceeds host address space");
+        return false;
+    }
+    seg.staged = tmpfile();
+    if (!seg.staged) {
+        error_setg_errno(errp, errno, "persist_ftl: cannot create staging file");
+        return false;
+    }
+    if (!ssd_persist_emit(ssd, digest, plan, persist_emit_ftl, seg.staged)) {
+        error_setg(errp, "persist_ftl: cannot stage %" PRIu64 " bytes",
+                   plan->bytes);
+        fclose(seg.staged);
+        return false;
+    }
+    seg.len = plan->bytes;
+    persist_seg_len(segs, plan->bytes);
+    g_array_append_val(segs, seg);
+    return true;
+}
+
 /*
  * The file as a list of pieces; the workers are paused. With @pre, the
  * dense backend and bitmaps go to the buffers in @pre (backend, then util
@@ -550,7 +588,7 @@ static void persist_sparse_one_bm(const uint8_t *bm, size_t blen,
  * duplicate their slices so the list holds no live state.
  */
 static GArray *persist_segs(FemuCtrl *n, void **pre, bool in_place,
-                            bool copy_sparse)
+                            bool copy_sparse, Error **errp)
 {
     bool sparse = persist_use_sparse(n);
     bool has_opal = n->opal && !n->kpio;
@@ -638,6 +676,25 @@ static GArray *persist_segs(FemuCtrl *n, void **pre, bool in_place,
         if (!persist_ftl_ns(ns)) {
             continue;
         }
+        uint64_t bound = sparse ? ssd_persist_sparse_max_len(ns->ssd) :
+                                 ssd_persist_max_len(ns->ssd);
+
+        if (bound > G_MAXUINT) {
+            SsdPersistPlan plan;
+
+            if (schema == 1 || !ssd_persist_plan(ns->ssd, sparse, &plan)) {
+                error_setg(errp, "persist_ftl: cannot plan namespace %u", i + 1);
+                persist_segs_free(segs);
+                return NULL;
+            }
+            if (plan.bytes > G_MAXUINT) {
+                if (!persist_stage_ftl(segs, ns->ssd, digest, &plan, errp)) {
+                    persist_segs_free(segs);
+                    return NULL;
+                }
+                continue;
+            }
+        }
         if (in_place && !sparse) {
             GByteArray *hdr = NULL;
             GByteArray *tail = NULL;
@@ -706,7 +763,8 @@ static bool persist_write_file(const char *path, GArray *segs, bool indexed,
     for (guint i = 0; !indexed && ok && i < segs->len; i++) {
         PersistSeg *seg = &g_array_index(segs, PersistSeg, i);
 
-        ok = persist_write(fd, seg->p, seg->len);
+        ok = seg->staged ? femu_checkpoint_copy(fd, seg->staged, seg->len) :
+                           persist_write(fd, seg->p, seg->len);
     }
     if (!ok || fsync(fd) < 0) {
         saved_errno = errno;
@@ -757,7 +815,10 @@ static bool persist_save_to(FemuCtrl *n, const char *path, Error **errp)
     if (!persist_torn_check(n, errp)) {
         return false;
     }
-    segs = persist_segs(n, NULL, indexed && !sparse, false);
+    segs = persist_segs(n, NULL, indexed && !sparse, false, errp);
+    if (!segs) {
+        return false;
+    }
     if (indexed && !sparse) {
         SsdDramBackend *b = n->mbe;
         PersistSeg *media = &g_array_index(segs, PersistSeg, 1);
@@ -1314,7 +1375,7 @@ static bool persist_load_ftl(FemuCtrl *n, FemuCheckpoint *cp,
     g_autoptr(SsdRestore) restore = ssd_restore_new(&key);
 
     for (uint32_t i = 0; i < n->num_namespaces; i++) {
-        GByteArray *sec;
+        bool prepared;
         Error *local = NULL;
         uint8_t lb[8];
         uint64_t len;
@@ -1331,7 +1392,7 @@ static bool persist_load_ftl(FemuCtrl *n, FemuCheckpoint *cp,
         max_len = sparse_file ?
                   ssd_persist_sparse_max_len(n->namespaces[i].ssd) :
                   ssd_persist_max_len(n->namespaces[i].ssd);
-        if (len > max_len || len > G_MAXUINT) {
+        if (len > max_len || len > SIZE_MAX) {
             error_setg(errp, "persist_file '%s', namespace %u: the FTL "
                        "section is longer than this FTL's", n->persist_path,
                        i + 1);
@@ -1340,14 +1401,27 @@ static bool persist_load_ftl(FemuCtrl *n, FemuCheckpoint *cp,
         if (len > (uint64_t)cp->size || off > cp->size - (off_t)len) {
             goto short_file;
         }
-        sec = g_byte_array_sized_new(len);
-        g_byte_array_set_size(sec, len);
-        g_ptr_array_add(secs, sec);
-        if (!femu_checkpoint_read(cp, sec->data, len, off)) {
-            goto short_file;
+        if (len > G_MAXUINT) {
+            g_autoptr(GMappedFile) file =
+                femu_checkpoint_stage(cp, off, len, errp);
+
+            if (!file) {
+                return false;
+            }
+            prepared = ssd_restore_add_file(restore, n->namespaces[i].ssd,
+                                            file, &local);
+        } else {
+            GByteArray *sec = g_byte_array_sized_new(len);
+
+            g_byte_array_set_size(sec, len);
+            g_ptr_array_add(secs, sec);
+            if (!femu_checkpoint_read(cp, sec->data, len, off)) {
+                goto short_file;
+            }
+            prepared = ssd_restore_add(restore, n->namespaces[i].ssd,
+                                       sec->data, sec->len, &local);
         }
-        if (!ssd_restore_add(restore, n->namespaces[i].ssd, sec->data,
-                             sec->len, &local)) {
+        if (!prepared) {
             error_setg(errp, "persist_file '%s', namespace %u: %s",
                        n->persist_path, i + 1, error_get_pretty(local));
             error_free(local);
@@ -1784,9 +1858,10 @@ bool femu_persist_init(FemuCtrl *n, Error **errp)
                          i < n->num_namespaces; i++) {
         NvmeNamespace *ns = &n->namespaces[i];
 
-        if (persist_ftl_ns(ns) && ssd_persist_max_len(ns->ssd) > G_MAXUINT) {
-            error_setg(errp, "persist_ftl: namespace %u has an FTL larger "
-                       "than 4 GiB to save", i + 1);
+        if (persist_ftl_ns(ns) && n->test_persist_schema == 1 &&
+            ssd_persist_max_len(ns->ssd) > G_MAXUINT) {
+            error_setg(errp, "persist_ftl: schema 1 cannot save namespace %u "
+                       "above 4 GiB", i + 1);
             return false;
         }
     }
@@ -1998,8 +2073,14 @@ static bool persist_job_start(FemuCtrl *n, char *path, int lock_fd,
     }
     job = g_new0(FemuSaveJob, 1);
     /* the list owns the buffers now */
-    job->segs = persist_segs(n, pre, false, sparse);
+    job->segs = persist_segs(n, pre, false, sparse, errp);
     nvme_resume_pollers(n, resume);
+    if (!job->segs) {
+        /* persist_segs consumed the preallocated copies on failure too. */
+        k = 0;
+        g_free(job);
+        goto fail;
+    }
     job->n = n;
     job->path = path;
     job->lock_fd = lock_fd;

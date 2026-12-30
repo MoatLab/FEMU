@@ -26,6 +26,7 @@
  */
 #include "qemu/osdep.h"
 #include "qemu/crc32c.h"
+#include "qemu/madvise.h"
 #include "qapi/error.h"
 #include "ftl.h"
 #include "ftl-internal.h"
@@ -2843,6 +2844,8 @@ static void ftlp_commit_sparse(struct ssd *ssd, FtlpSparseState *s)
 
 typedef struct FtlpPrepared {
     struct ssd *ssd;
+    SsdPersistKey key;
+    GMappedFile *file;
     bool sparse;
     union {
         FtlpState dense;
@@ -2866,6 +2869,7 @@ static void ftlp_prepared_free(void *data)
     } else {
         ftlp_free(&section->dense);
     }
+    g_clear_pointer(&section->file, g_mapped_file_unref);
     g_free(section);
 }
 
@@ -2886,16 +2890,32 @@ void ssd_restore_free(SsdRestore *restore)
     }
 }
 
-bool ssd_restore_add(SsdRestore *restore, struct ssd *ssd,
-                     const uint8_t *data, size_t len, Error **errp)
+static void ftlp_release_file(void *opaque)
+{
+    GMappedFile *file = opaque;
+
+    qemu_madvise(g_mapped_file_get_contents(file),
+                 g_mapped_file_get_length(file), QEMU_MADV_DONTNEED);
+}
+
+static bool ftlp_prepare(SsdRestore *restore, struct ssd *ssd,
+                          const uint8_t *data, size_t len, GMappedFile *file,
+                          Error **errp)
 {
     FtlpPrepared *section;
-    const SsdPersistKey *key = &restore->key;
+    SsdPersistKey *key;
     bool ok;
 
     assert(!restore->failed && !restore->committed);
     section = g_new0(FtlpPrepared, 1);
     section->ssd = ssd;
+    key = &section->key;
+    *key = restore->key;
+    if (file) {
+        section->file = g_mapped_file_ref(file);
+        key->release = ftlp_release_file;
+        key->opaque = file;
+    }
     section->sparse = ssd_persist_matches(data, len, true);
     g_ptr_array_add(restore->sections, section);
     if (section->sparse) {
@@ -2918,6 +2938,20 @@ bool ssd_restore_add(SsdRestore *restore, struct ssd *ssd,
     return ok;
 }
 
+bool ssd_restore_add(SsdRestore *restore, struct ssd *ssd,
+                     const uint8_t *data, size_t len, Error **errp)
+{
+    return ftlp_prepare(restore, ssd, data, len, NULL, errp);
+}
+
+bool ssd_restore_add_file(SsdRestore *restore, struct ssd *ssd,
+                          GMappedFile *file, Error **errp)
+{
+    return ftlp_prepare(restore, ssd,
+                        (const uint8_t *)g_mapped_file_get_contents(file),
+                        g_mapped_file_get_length(file), file, errp);
+}
+
 void ssd_restore_commit(SsdRestore *restore, int64_t delta)
 {
     assert(!restore->failed && !restore->committed);
@@ -2930,7 +2964,7 @@ void ssd_restore_commit(SsdRestore *restore, int64_t delta)
             ftlp_commit_sparse(ssd, &section->sparse_state);
         } else {
             ftlp_commit(ssd, &section->dense);
-            if (restore->key.release) {
+            if (section->key.release) {
                 /* Rebuild the incremental cache lazily at the next save. */
                 g_clear_pointer(&ssd->map_dirty, g_free);
                 g_clear_pointer(&ssd->saved_maps, g_free);
