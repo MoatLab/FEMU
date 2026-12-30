@@ -872,6 +872,16 @@ of access costs, and the architecture page's
 [CXL load walkthrough](../concepts/architecture.md#cxl-load-walkthrough)
 follows one load end to end.
 
+### Cold checkpoint FTL size
+
+Cold checkpoint export requires an idle device and a stopped VM. The
+writer plans the dense FTL length while the device is quiescent, then
+streams the written-sector bitmap and FTL into the image in batches of at
+most 64 KiB. The image keeps its existing 64-bit section length and SHA-256
+trailer. Earlier readers reject FTL sections of 4 GiB or more. Restore
+still maps the full image and requires enough host address space. The
+live migration path, including pre-copy, retains the separate 4 GiB limit.
+
 ### Pre-copy the FTL
 
 For standalone devices using live migration with the FTL enabled, set

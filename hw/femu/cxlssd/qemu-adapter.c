@@ -1742,14 +1742,47 @@ static bool cxl_image_write(int fd, GChecksum *sum, const void *buf,
     return true;
 }
 
+typedef struct CxlImageSink {
+    int fd;
+    GChecksum *sum;
+} CxlImageSink;
+
+static bool cxl_image_emit(void *opaque, const uint8_t *data, size_t len)
+{
+    CxlImageSink *sink = opaque;
+
+    return cxl_image_write(sink->fd, sink->sum, data, len);
+}
+
+/* The VM is stopped, the device is detached and the media guard excludes
+ * new accesses. Preserve the on-disk bitmap and schema-2 section layout. */
+static bool cxl_image_write_ftl(FemuCxlMedia *s, int fd, GChecksum *sum,
+                                const SsdPersistPlan *plan)
+{
+    CxlImageSink sink = { .fd = fd, .sum = sum };
+    uint64_t bytes = s->backend.size / 4096;
+    g_autofree unsigned long *map = g_malloc(64 * KiB);
+    QEMU_LOCK_GUARD(&s->lock);
+
+    for (uint64_t off = 0; off < bytes; ) {
+        size_t part = MIN(bytes - off, 64 * KiB);
+
+        bitmap_to_le(map, s->unlinked_written + off / sizeof(*map), part * 8);
+        if (!cxl_image_write(fd, sum, map, part)) {
+            return false;
+        }
+        off += part;
+    }
+    return ssd_persist_emit(s->ns.ssd, 0, plan, cxl_image_emit, &sink);
+}
+
 static void cxl_checkpoint_save(Object *obj, const char *path, Error **errp)
 {
     FemuCxlSsd *dev = FEMU_CXL_SSD(obj);
     FemuCxlMedia *s = &dev->media;
     g_autoptr(GChecksum) sum = g_checksum_new(G_CHECKSUM_SHA256);
-    g_autoptr(GByteArray) ftl = NULL;
+    SsdPersistPlan plan = { 0 };
     g_autoptr(GArray) cache = NULL;
-    g_autofree unsigned long *map = NULL;
     CxlImageHeader h;
     CxlCacheSectionHdr ch = { 0 };
     uint8_t digest[32];
@@ -1776,13 +1809,10 @@ static void cxl_checkpoint_save(Object *obj, const char *path, Error **errp)
 
         if (s->posted_done != qatomic_read(&s->posted) ||
             !QSIMPLEQ_EMPTY(&s->work) ||
-            ssd_persist_max_len(s->ns.ssd) > G_MAXUINT) {
-            error_setg(errp, "CXL FTL busy or too large for checkpoint");
+            !ssd_persist_plan(s->ns.ssd, false, &plan)) {
+            error_setg(errp, "CXL FTL busy or cannot plan its checkpoint");
             return;
         }
-        ftl = ssd_persist_save(s->ns.ssd, 0, 2, false);
-        map = g_malloc(size / 4096);
-        bitmap_to_le(map, s->unlinked_written, size >> BDRV_SECTOR_BITS);
     }
     if (save_cache) {
         cache = femu_cxl_cache_save(&s->cache);
@@ -1798,7 +1828,7 @@ static void cxl_checkpoint_save(Object *obj, const char *path, Error **errp)
             .stream_depth = cpu_to_le32(s->stream.depth),
         };
     }
-    h = cxl_header_v(s, size, ftl ? ftl->len : 0,
+    h = cxl_header_v(s, size, plan.bytes,
                      save_cache ? CXL_IMG_MAGIC_V2 : CXL_IMG_MAGIC_V1);
     fd = qemu_create(path, O_WRONLY | O_EXCL | O_BINARY, 0600, errp);
     if (fd < 0) {
@@ -1807,8 +1837,7 @@ static void cxl_checkpoint_save(Object *obj, const char *path, Error **errp)
     ok = cxl_image_write(fd, sum, &h, sizeof(h)) &&
          cxl_image_write(fd, sum, s->backend.logical_space, size) &&
          cxl_image_write(fd, sum, s->labels, le64_to_cpu(h.labels)) &&
-         cxl_image_write(fd, sum, map, le64_to_cpu(h.bitmap)) &&
-         (!ftl || cxl_image_write(fd, sum, ftl->data, ftl->len));
+         (!s->ftl || cxl_image_write_ftl(s, fd, sum, &plan));
     if (ok && save_cache) {
         ok = cxl_image_write(fd, sum, &ch, sizeof(ch));
         for (guint i = 0; ok && i < cache->len; i++) {
@@ -1864,7 +1893,8 @@ static GMappedFile *cxl_checkpoint_open(FemuCxlMedia *s, uint64_t size,
     }
     ftl_len = le64_to_cpu(disk_h.ftl_len);
     h = cxl_header_v(s, size, ftl_len, magic);
-    if (ftl_len > G_MAXUINT || memcmp(data, &h, sizeof(h)) ||
+    if (ftl_len > total - base - (s->ftl ? size / 4096 : 0) - len ||
+        memcmp(data, &h, sizeof(h)) ||
         (s->ftl ? (!ftl_len || ftl_len > ssd_persist_max_len(s->ns.ssd)) :
                   ftl_len != 0)) {
         error_setg(errp, "CXL checkpoint geometry, format or size mismatch");
