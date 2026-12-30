@@ -1740,6 +1740,32 @@ static void eng_place_write(struct ssd *ssd, const FtlIo *io,
     *handle = 0;
 }
 
+static uint16_t eng_classify_page(struct ssd *ssd, const FtlIo *io,
+                                  uint64_t lpn, uint16_t handle,
+                                  uint64_t now_ns, bool buffered)
+{
+    if (unlikely(ssd->policy_plugin != NULL) &&
+        ssd->policy_plugin->desc->classify_write) {
+        struct ppa old = eng_map_get(ssd, lpn);
+        FemuWriteHint hint = {
+            .lpn = lpn,
+            .slba = io->slba,
+            .nlb = io->nlb,
+            .nsid = io->nsid,
+            .placement_id = io->placement_id,
+            .io_type = USER_IO,
+            .now_ns = now_ns,
+            .is_overwrite = buffered || mapped_ppa(&old),
+        };
+        int cls = femu_plugin_classify_write(ssd->policy_plugin, &hint);
+
+        if (cls >= 0 && ssd->fdp_enabled && ssd->nruhs) {
+            return (uint32_t)cls % ssd->nruhs;
+        }
+    }
+    return handle;
+}
+
 FtlResult ftl_submit(FemuBlockEngine *eng, const FemuIssue *issue,
                      const FtlIo *io)
 {
@@ -1861,6 +1887,8 @@ FtlResult ftl_submit(FemuBlockEngine *eng, const FemuIssue *issue,
             for (uint64_t lpn = start_lpn; lpn <= end_lpn; lpn++) {
                 struct buffer_entry *be = eng_wb_find(ssd, lpn);
 
+                bool buffered = be != NULL;
+
                 if (!be && ssd->write_buffer_cnt >= watermark) {
                     FemuWaitParts bp;
                     uint64_t dlat = eng_wb_destage(ssd, batch,
@@ -1898,7 +1926,8 @@ FtlResult ftl_submit(FemuBlockEngine *eng, const FemuIssue *issue,
                 }
                 /* A coalesced overwrite carries the newest placement. */
                 be->rgid = rgid;
-                be->ruhid = ruhid;
+                be->ruhid = eng_classify_page(ssd, io, lpn, ruhid,
+                                              eff_arrival, buffered);
             }
             if (res.status == FEMU_MODEL_OK && ssd->payload_space &&
                 io->write_buf) {
@@ -1912,28 +1941,11 @@ FtlResult ftl_submit(FemuBlockEngine *eng, const FemuIssue *issue,
                 bool ok = false;
                 uint64_t sublat;
 
-                if (unlikely(ssd->policy_plugin != NULL) &&
-                    ssd->policy_plugin->desc->classify_write) {
-                    FemuWriteHint hint = {
-                        .lpn = lpn,
-                        .slba = io->slba,
-                        .nlb = io->nlb,
-                        .nsid = io->nsid,
-                        .placement_id = io->placement_id,
-                        .io_type = USER_IO,
-                        .now_ns = eff_arrival,
-                        .is_overwrite = mapped_ppa(&(struct ppa){
-                            .ppa = ~ssd->maptbl[lpn].ppa }),
-                    };
-                    int pcls = femu_plugin_classify_write(ssd->policy_plugin,
-                                                          &hint);
+                uint16_t handle = eng_classify_page(ssd, io, lpn, ruhid,
+                                                     eff_arrival, be != NULL);
 
-                    if (pcls >= 0 && ssd->fdp_enabled && ssd->nruhs > 0) {
-                        ruhid = (uint16_t)((uint32_t)pcls % ssd->nruhs);
-                    }
-                }
                 sublat = fw_sub_lat + eng_program_one_lpn(ssd, lpn, rgid,
-                                                          ruhid, eff_arrival,
+                                                          handle, eff_arrival,
                                                           &ok);
                 if (!ok) {
                     res.status = FEMU_MODEL_ERR_CAP_EXCEEDED;
