@@ -2835,6 +2835,7 @@ static void eng_install_checkpoint(struct ssd *ssd, const EngCheckpoint *cp)
     femu_dep_ring_reset(&ssd->model_dep_ring);
     memset(ssd->media_ops, 0, sizeof(ssd->media_ops));
     memset(ssd->media_plane_ops, 0, sizeof(ssd->media_plane_ops));
+    ssd_checkpoint_maps_drop(ssd);
     memcpy(ssd->maptbl, cp->map, hdr.tt_pgs * sizeof(struct ppa));
     memcpy(ssd->rmap, cp->reverse, hdr.tt_pgs * sizeof(uint64_t));
     memcpy(ssd->pg_states, cp->pages, hdr.tt_pgs * sizeof(struct nand_page));

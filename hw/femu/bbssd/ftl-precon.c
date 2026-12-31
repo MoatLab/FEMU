@@ -301,6 +301,7 @@ static void ssd_precon_apply_implicit_seq(struct ssd *ssd, uint64_t fill)
     struct line *cur = ssd->wp.curline;
     struct ppa next_ppa;
 
+    ssd_checkpoint_maps_drop(ssd);
     ssd->seq_fill_lpns = fill;
     for (uint64_t l = 0; l < fwd_leaves; l++) {
         ssd->map_live[l] = SSD_LEAF_IMPLICIT_SEQ;

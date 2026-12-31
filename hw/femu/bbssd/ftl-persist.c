@@ -432,9 +432,7 @@ static bool ftlp_sync_maps(struct ssd *ssd, bool clear_dirty,
     uint32_t combined = 0;
 
     if (!ssd->map_dirty || !ssd->saved_maps || !ssd->map_crc) {
-        g_clear_pointer(&ssd->map_dirty, g_free);
-        g_clear_pointer(&ssd->saved_maps, g_free);
-        g_clear_pointer(&ssd->map_crc, g_free);
+        ssd_checkpoint_maps_drop(ssd);
         ssd->saved_maps = g_try_malloc_n(entries, sizeof(uint64_t));
         if (!ssd->saved_maps) {
             return false;
@@ -442,9 +440,7 @@ static bool ftlp_sync_maps(struct ssd *ssd, bool clear_dirty,
         ssd->map_dirty = g_try_malloc(chunks);
         ssd->map_crc = g_try_malloc_n(chunks, sizeof(uint32_t));
         if (!ssd->map_dirty || !ssd->map_crc) {
-            g_clear_pointer(&ssd->map_dirty, g_free);
-            g_clear_pointer(&ssd->saved_maps, g_free);
-            g_clear_pointer(&ssd->map_crc, g_free);
+            ssd_checkpoint_maps_drop(ssd);
             return false;
         }
         memset(ssd->map_dirty, 1, chunks);
@@ -1563,9 +1559,6 @@ static void ftlp_cache_maps(struct ssd *ssd, const uint8_t *maps)
     uint64_t entries = (uint64_t)ssd->sp.tt_pgs * 2;
     size_t chunks = DIV_ROUND_UP(entries, SSD_MAP_CHUNK_ENTRIES);
 
-    g_clear_pointer(&ssd->map_dirty, g_free);
-    g_clear_pointer(&ssd->saved_maps, g_free);
-    g_clear_pointer(&ssd->map_crc, g_free);
     ssd->saved_maps = g_try_malloc_n(entries, sizeof(uint64_t));
     if (!ssd->saved_maps) {
         return;
@@ -1573,9 +1566,7 @@ static void ftlp_cache_maps(struct ssd *ssd, const uint8_t *maps)
     ssd->map_dirty = g_try_malloc0(chunks);
     ssd->map_crc = g_try_malloc_n(chunks, sizeof(uint32_t));
     if (!ssd->map_dirty || !ssd->map_crc) {
-        g_clear_pointer(&ssd->map_dirty, g_free);
-        g_clear_pointer(&ssd->saved_maps, g_free);
-        g_clear_pointer(&ssd->map_crc, g_free);
+        ssd_checkpoint_maps_drop(ssd);
         return;
     }
     memcpy(ssd->saved_maps, maps, entries * sizeof(uint64_t));
@@ -3005,18 +2996,13 @@ void ssd_restore_commit(SsdRestore *restore, int64_t delta)
         ssd_buffer_discard_range(ssd, 0, UINT64_MAX);
         rcache_drop_all(ssd);
         ssd_oneshot_drop_all(ssd);
-        ssd->checkpoint_map_offset = 0;
+        ssd_checkpoint_maps_drop(ssd);
         if (section->sparse) {
             ftlp_clear_sparse(ssd);
             ftlp_commit_sparse(ssd, &section->sparse_state);
         } else {
             ftlp_commit(ssd, &section->dense);
-            if (section->key.release) {
-                /* Rebuild the incremental cache lazily at the next save. */
-                g_clear_pointer(&ssd->map_dirty, g_free);
-                g_clear_pointer(&ssd->saved_maps, g_free);
-                g_clear_pointer(&ssd->map_crc, g_free);
-            } else if (ssd->persist_incremental_cache) {
+            if (!section->key.release && ssd->persist_incremental_cache) {
                 ftlp_cache_maps(ssd, section->dense.map);
             }
         }

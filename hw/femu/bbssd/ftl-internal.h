@@ -431,6 +431,15 @@ static inline uint64_t ssd_implicit_seq_lpn(const struct ssd *ssd,
 
 void ssd_materialize_leaf(struct ssd *ssd, bool reverse, uint64_t leaf);
 
+/* Bulk replacements bypass ssd_map_store and its per-chunk dirty bits. */
+static inline void ssd_checkpoint_maps_drop(struct ssd *ssd)
+{
+    ssd->checkpoint_map_offset = 0;
+    g_clear_pointer(&ssd->map_dirty, g_free);
+    g_clear_pointer(&ssd->saved_maps, g_free);
+    g_clear_pointer(&ssd->map_crc, g_free);
+}
+
 /* The FTL owns both directories. Empty entries are represented by zero. */
 static inline void ssd_map_store(struct ssd *ssd, bool reverse, uint64_t idx,
                                  uint64_t value)
