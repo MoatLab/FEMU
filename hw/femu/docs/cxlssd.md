@@ -60,7 +60,13 @@ outside this migration profile. Migration is disabled by default.
    finish. The cache must be empty and posted work must have drained.
 3. Set `checkpoint-save` to a new file name. The operation is synchronous.
    It writes the full media size plus metadata. An existing file is
-   refused. A failed write can leave an incomplete file.
+   refused. On POSIX, ordinary paths require hard links and directory
+   sync. FEMU writes and syncs a private file in the destination directory,
+   then links the complete image to the requested name without replacing
+   any existing file. A directory sync failure leaves the image visible
+   with uncertain crash durability. A process crash can leave a hidden
+   staging file. Windows and QEMU descriptor sets use direct output, where
+   a failure can leave an incomplete image.
 4. Transfer the completed file unchanged. Start a fresh device with
    `checkpoint-in=FILE`, matching capacity, FTL setting, geometry, GC
    thresholds, NAND timings and LSA setting. Leave the file unchanged

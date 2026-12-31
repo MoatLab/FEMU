@@ -1790,6 +1790,10 @@ static void cxl_checkpoint_save(Object *obj, const char *path, Error **errp)
     uint8_t digest[32];
     gsize len = sizeof(digest);
     uint64_t size;
+#ifndef _WIN32
+    g_autofree char *tmp = NULL;
+    int dirfd = -1;
+#endif
     int fd;
     bool ok;
     bool save_cache = s->checkpoint_cache;
@@ -1832,9 +1836,40 @@ static void cxl_checkpoint_save(Object *obj, const char *path, Error **errp)
     }
     h = cxl_header_v(s, size, plan.bytes,
                      save_cache ? CXL_IMG_MAGIC_V2 : CXL_IMG_MAGIC_V1);
-    fd = qemu_create(path, O_WRONLY | O_EXCL | O_BINARY, 0600, errp);
-    if (fd < 0) {
-        return;
+#ifndef _WIN32
+    if (!g_str_has_prefix(path, "/dev/fdset/")) {
+        g_autofree char *dir = g_path_get_dirname(path);
+        struct stat st;
+
+        /* Fail fast for an existing image. The final link also enforces
+         * exclusion if another writer wins during the transfer. */
+        if (lstat(path, &st) == 0) {
+            error_setg_errno(errp, EEXIST, "cannot create '%s'", path);
+            return;
+        }
+        if (errno != ENOENT) {
+            error_setg_errno(errp, errno, "cannot inspect '%s'", path);
+            return;
+        }
+        dirfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (dirfd < 0) {
+            error_setg_errno(errp, errno, "cannot open '%s'", dir);
+            return;
+        }
+        tmp = g_build_filename(dir, ".femu-cxl-XXXXXX", NULL);
+        fd = g_mkstemp_full(tmp, O_RDWR | O_CLOEXEC, 0600);
+        if (fd < 0) {
+            error_setg_errno(errp, errno, "cannot stage CXL checkpoint");
+            close(dirfd);
+            return;
+        }
+    } else
+#endif
+    {
+        fd = qemu_create(path, O_WRONLY | O_EXCL | O_BINARY, 0600, errp);
+        if (fd < 0) {
+            return;
+        }
     }
     ok = cxl_image_write(fd, sum, &h, sizeof(h)) &&
          cxl_image_write(fd, sum, s->backend.logical_space, size) &&
@@ -1850,13 +1885,31 @@ static void cxl_checkpoint_save(Object *obj, const char *path, Error **errp)
     }
     g_checksum_get_digest(sum, digest, &len);
     if (!ok || qemu_write_full(fd, digest, len) != len || fsync(fd) < 0) {
-        error_setg_errno(errp, errno, "cannot write CXL checkpoint");
-        qemu_close(fd);
-        return;
+        error_setg_errno(errp, errno ? errno : EIO, "cannot write CXL checkpoint");
+        ok = false;
     }
-    if (qemu_close(fd) < 0) {
+    if (qemu_close(fd) < 0 && ok) {
         error_setg_errno(errp, errno, "cannot close CXL checkpoint");
+        ok = false;
     }
+#ifndef _WIN32
+    if (tmp) {
+        if (ok && link(tmp, path) < 0) {
+            error_setg_errno(errp, errno, "cannot publish CXL checkpoint '%s'",
+                             path);
+            ok = false;
+        }
+        if (unlink(tmp) < 0) {
+            warn_report("cannot remove CXL staging file '%s': %s",
+                        tmp, strerror(errno));
+        }
+        if (ok && fsync(dirfd) < 0) {
+            error_setg_errno(errp, errno, "CXL checkpoint published but "
+                             "directory sync failed");
+        }
+        close(dirfd);
+    }
+#endif
 }
 
 /* Validate the complete image before publishing any bytes to the backend. */
