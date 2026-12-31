@@ -63,6 +63,7 @@
 #define VFIO_REGION_BAR0             0U
 #define VFIO_REGION_PCI_CFG          7U
 #define HOST_MAX_IO_QS               16U
+#define HOST_QUEUE_DEPTH             64U
 #define HOST_DB_OFFSET           4096U
 #define HOST_DB_BYTES            4096U
 #define HOST_DB_SLOTS            (2U * (HOST_MAX_IO_QS + 1U))
@@ -493,17 +494,20 @@ static bool host_prp_rw(HostServer *s, uint64_t prp1, uint64_t prp2,
     return true;
 }
 
-static void host_post_cqe(HostServer *s, HostNvmeQueue *cq, uint16_t sqid,
+/* The socket thread owns the DMA mappings until this dispatch returns.
+ * Resolve both rings before consuming an SQE or changing media state. */
+static HostNvmeCqe *host_cq_ring(HostServer *s, HostNvmeQueue *cq)
+{
+    return (HostNvmeCqe *)host_gpa_to_hva(
+        s, cq->gpa, (uint64_t)cq->size * sizeof(HostNvmeCqe));
+}
+
+static void host_post_cqe(HostNvmeCqe *ring, HostNvmeQueue *cq, uint16_t sqid,
                           uint16_t sq_head, uint16_t cid, uint16_t status,
                           uint32_t dw0)
 {
-    HostNvmeCqe *ring = (HostNvmeCqe *)host_gpa_to_hva(
-        s, cq->gpa, (uint64_t)cq->size * sizeof(HostNvmeCqe));
     HostNvmeCqe cqe;
 
-    if (!ring || !cq->size) {
-        return;
-    }
     cqe.dw0 = dw0;
     cqe.dw1 = 0;
     cqe.sq_head = sq_head;
@@ -535,7 +539,9 @@ static void host_process_admin_sq(HostServer *s, uint16_t new_tail)
     HostNvmeCmd *ring = (HostNvmeCmd *)host_gpa_to_hva(
         s, s->asq.gpa, (uint64_t)s->asq.size * sizeof(HostNvmeCmd));
 
-    if (!ring || !s->asq.size || new_tail >= s->asq.size) {
+    HostNvmeCqe *completions = host_cq_ring(s, &s->acq);
+
+    if (!ring || !completions || !s->asq.size || new_tail >= s->asq.size) {
         return;
     }
     while (s->asq.head != new_tail && !host_cq_full(s, &s->acq)) {
@@ -585,8 +591,10 @@ static void host_process_admin_sq(HostServer *s, uint16_t new_tail)
             uint16_t qid = (uint16_t)(cmd.cdw10 & 0xffffU);
             uint16_t qsz = (uint16_t)((cmd.cdw10 >> 16) + 1U);
 
-            if (!qid || qid > HOST_MAX_IO_QS || qsz < 2) {
+            if (!qid || qid > HOST_MAX_IO_QS || s->iocq[qid].active) {
                 status = 0x0101;
+            } else if (qsz < 2 || qsz > HOST_QUEUE_DEPTH) {
+                status = 0x0102;
             } else {
                 host_store_db(s, 2U * qid + 1U, 0);
                 s->iocq[qid].gpa = cmd.prp1;
@@ -601,9 +609,13 @@ static void host_process_admin_sq(HostServer *s, uint16_t new_tail)
             uint16_t qsz = (uint16_t)((cmd.cdw10 >> 16) + 1U);
             uint16_t cqid = (uint16_t)(cmd.cdw11 >> 16);
 
-            if (!qid || qid > HOST_MAX_IO_QS || qsz < 2 ||
-                !cqid || cqid > HOST_MAX_IO_QS || !s->iocq[cqid].active) {
+            if (!qid || qid > HOST_MAX_IO_QS || s->iosq[qid].active) {
                 status = 0x0101;
+            } else if (qsz < 2 || qsz > HOST_QUEUE_DEPTH) {
+                status = 0x0102;
+            } else if (!cqid || cqid > HOST_MAX_IO_QS ||
+                       !s->iocq[cqid].active) {
+                status = 0x0100;
             } else {
                 host_store_db(s, 2U * qid, 0);
                 s->iosq[qid].gpa = cmd.prp1;
@@ -616,14 +628,28 @@ static void host_process_admin_sq(HostServer *s, uint16_t new_tail)
         } else if (cmd.opcode == 0x00) { /* Delete I/O SQ */
             uint16_t qid = (uint16_t)(cmd.cdw10 & 0xffffU);
 
-            if (qid && qid <= HOST_MAX_IO_QS) {
-                s->iosq[qid].active = false;
+            if (!qid || qid > HOST_MAX_IO_QS || !s->iosq[qid].active) {
+                status = 0x0101;
+            } else {
+                s->iosq[qid] = (HostNvmeQueue) { 0 };
+                host_store_db(s, 2U * qid, 0);
             }
         } else if (cmd.opcode == 0x04) { /* Delete I/O CQ */
             uint16_t qid = (uint16_t)(cmd.cdw10 & 0xffffU);
 
-            if (qid && qid <= HOST_MAX_IO_QS) {
-                s->iocq[qid].active = false;
+            if (!qid || qid > HOST_MAX_IO_QS || !s->iocq[qid].active) {
+                status = 0x0101;
+            } else {
+                for (unsigned i = 1; i <= HOST_MAX_IO_QS; i++) {
+                    if (s->iosq[i].active && s->iosq[i].cqid == qid) {
+                        status = 0x010c;
+                        break;
+                    }
+                }
+                if (!status) {
+                    s->iocq[qid] = (HostNvmeQueue) { 0 };
+                    host_store_db(s, 2U * qid + 1U, 0);
+                }
             }
         } else if (cmd.opcode == 0x09 || cmd.opcode == 0x0a) {
             if ((cmd.cdw10 & 0xffU) == 0x07U) {
@@ -632,7 +658,8 @@ static void host_process_admin_sq(HostServer *s, uint16_t new_tail)
         } else {
             status = 0x0001;
         }
-        host_post_cqe(s, &s->acq, 0, s->asq.head, cmd.cid, status, dw0);
+        host_post_cqe(completions, &s->acq, 0, s->asq.head, cmd.cid,
+                      status, dw0);
     }
 }
 
@@ -641,6 +668,7 @@ static void host_process_io_sq(HostServer *s, uint16_t sqid, uint16_t new_tail)
     HostNvmeQueue *sq;
     HostNvmeQueue *cq;
     HostNvmeCmd *ring;
+    HostNvmeCqe *completions;
     uint8_t *io_buf = NULL;
 
     if (!sqid || sqid > HOST_MAX_IO_QS || !s->iosq[sqid].active) {
@@ -653,7 +681,8 @@ static void host_process_io_sq(HostServer *s, uint16_t sqid, uint16_t new_tail)
     }
     ring = (HostNvmeCmd *)host_gpa_to_hva(
         s, sq->gpa, (uint64_t)sq->size * sizeof(HostNvmeCmd));
-    if (!ring) {
+    completions = host_cq_ring(s, cq);
+    if (!ring || !completions) {
         return;
     }
     io_buf = malloc(131072);
@@ -728,7 +757,7 @@ static void host_process_io_sq(HostServer *s, uint16_t sqid, uint16_t new_tail)
         }
         s->total_io++;
         s->last_lat_ns = res.latency_ns;
-        host_post_cqe(s, cq, sqid, sq->head, cmd.cid, res.status,
+        host_post_cqe(completions, cq, sqid, sq->head, cmd.cid, res.status,
                       (uint32_t)res.latency_ns);
     }
     free(io_buf);
@@ -960,7 +989,8 @@ static void host_read_regs(HostServer *s, uint64_t offset, uint8_t *out,
     /* The caller zero-fills reserved bytes. Support split reads of CAP,
      * ASQ and ACQ as well as naturally aligned 64-bit requests. */
     uint8_t regs[0x38] = { 0 };
-    uint64_t cap = 0x000000200101003fULL; /* NVM, TO=1, CQR, 64 entries */
+    /* NVM command set, TO=1, contiguous queues and zero-based MQES. */
+    uint64_t cap = 0x0000002001010000ULL | (HOST_QUEUE_DEPTH - 1U);
     uint32_t vs = 0x00020100U;
 
     if (offset >= sizeof(regs)) {
@@ -1158,7 +1188,7 @@ static void host_serve_vfu_conn(HostServer *s, int conn_fd)
                     memcpy(&s->acq_gpa, wdata, 8);
                 } else if (ra.offset >= HOST_DB_OFFSET && ra.count == 4 &&
                            ra.offset < HOST_DB_OFFSET + HOST_DB_SLOTS * 4U &&
-                           ra.offset % 4U == 0) {
+                           ra.offset % 4U == 0 && s->csts == 1U) {
                     unsigned slot = (ra.offset - HOST_DB_OFFSET) / 4U;
                     uint32_t db;
 

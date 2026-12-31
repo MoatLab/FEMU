@@ -45,6 +45,13 @@ close any received descriptors and end the connection.
 Normal disconnect, SIGINT and SIGTERM trigger cleanup. The daemon checks
 the socket device and inode before unlinking the path.
 
+The vfio-user controller supports I/O queue depths of 2 through 64.
+Delete every submission queue associated with a completion queue before
+deleting that completion queue. Creating a queue with an active ID fails
+without changing its state. Both rings must have DMA mappings when the
+server dispatches a command. After restoring a mapping, a socket client
+must ring the submission doorbell again.
+
 ## Experimental vfio-user mapped doorbells
 
 The default endpoint processes doorbell writes through the socket. For a
