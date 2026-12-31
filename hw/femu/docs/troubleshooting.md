@@ -409,6 +409,14 @@ A new path produces a flat, self-contained export. Background saves
 always use a separate path. Use an export to start another run with
 `persist_incremental` off. Keep the same FTL settings.
 
+Flat exports and sparse saves share a 64 MiB allowance for encoded FTL
+sections across namespaces. Restore uses the same allowance for both
+flat and indexed inputs. A section that exceeds the remaining allowance
+uses a private temporary file for its full length. Reserve room for all
+such sections at once, including during a background export. This limit
+covers encoded section bytes only. A synchronous dense indexed save
+keeps its existing mapping cache and separate metadata buffers.
+
 The first save writes the nonzero chunks and an index. Later saves
 reuse unchanged 64 KiB chunks of the data, bitmaps and serialized FTL.
 Each index entry takes 16 bytes. The writer syncs changed chunks and

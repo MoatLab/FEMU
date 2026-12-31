@@ -64,7 +64,7 @@
 #define PERSIST_TCG_MAX   (64 * 1024)
 #define PERSIST_RESV_MAX  (256 * 1024)
 #define PERSIST_OPAL_MAX  (32 * 1024 * 1024)
-#define PERSIST_ZNS_IN_MEMORY (64 * 1024 * 1024)
+#define PERSIST_SECTION_MEMORY (64 * 1024 * 1024)
 #define PERSIST_HDR_SIZE  64
 #define PERSIST_NS_SIZE   32
 #define PERSIST_DRAIN_MS  10000
@@ -553,8 +553,8 @@ static bool persist_emit_ftl(void *opaque, const uint8_t *data, size_t len)
     return persist_write(fileno(file), data, len);
 }
 
-/* GByteArray has a 32-bit length. Stream larger sections into private
- * storage before resuming workers, including for asynchronous exports. */
+/* Stream sections beyond the shared buffer budget into private storage
+ * before resuming workers, including for asynchronous exports. */
 static bool persist_stage_ftl(GArray *segs, struct ssd *ssd, uint64_t digest,
                               const SsdPersistPlan *plan, Error **errp)
 {
@@ -591,7 +591,7 @@ static bool persist_emit_zns(void *opaque, const uint8_t *data, size_t len)
         errno = EOVERFLOW;
         return false;
     }
-    if (!seg->staged && seg->len + len > PERSIST_ZNS_IN_MEMORY) {
+    if (!seg->staged && seg->len + len > PERSIST_SECTION_MEMORY) {
         seg->staged = tmpfile();
         if (!seg->staged ||
             fwrite(seg->ba->data, 1, seg->len, seg->staged) != seg->len) {
@@ -652,6 +652,7 @@ static GArray *persist_segs(FemuCtrl *n, void **pre, bool in_place,
                                  (has_zns ? PERSIST_F_ZNS : 0));
     GByteArray *lsi = femu_lsi_save(n);
     GArray *segs = g_array_new(false, false, sizeof(PersistSeg));
+    size_t remaining = PERSIST_SECTION_MEMORY;
     int k = 0;
 
     persist_seg(segs, meta, persist_meta_len(n), meta, NULL);
@@ -725,7 +726,12 @@ static GArray *persist_segs(FemuCtrl *n, void **pre, bool in_place,
         uint64_t bound = sparse ? ssd_persist_sparse_max_len(ns->ssd) :
                                  ssd_persist_max_len(ns->ssd);
 
-        if (bound > G_MAXUINT) {
+        /* Preserve the active indexed map cache. Flat and background
+         * exports share one encoded-byte allowance across namespaces.
+         * Schema 1 is the legacy test writer without a streaming encoder. */
+        uint64_t budget = in_place || schema == 1 ? G_MAXUINT : remaining;
+
+        if (bound > budget) {
             SsdPersistPlan plan;
 
             if (schema == 1 || !ssd_persist_plan(ns->ssd, sparse, &plan)) {
@@ -733,7 +739,7 @@ static GArray *persist_segs(FemuCtrl *n, void **pre, bool in_place,
                 persist_segs_free(segs);
                 return NULL;
             }
-            if (plan.bytes > G_MAXUINT) {
+            if (plan.bytes > budget) {
                 if (!persist_stage_ftl(segs, ns->ssd, digest, &plan, errp)) {
                     persist_segs_free(segs);
                     return NULL;
@@ -768,6 +774,7 @@ static GArray *persist_segs(FemuCtrl *n, void **pre, bool in_place,
         /* Flat exports, including background copies, must never clear
          * dirty bits belonging to the active indexed checkpoint. */
         sec = ssd_persist_save(ns->ssd, digest, schema, false);
+        remaining -= MIN(remaining, sec->len);
         persist_seg_len(segs, sec->len);
         persist_seg(segs, sec->data, sec->len, NULL, sec);
     }
@@ -1445,6 +1452,7 @@ static bool persist_load_ftl(FemuCtrl *n, FemuCheckpoint *cp,
     g_autoptr(GPtrArray) secs = g_ptr_array_new_with_free_func(
                                     (GDestroyNotify)g_byte_array_unref);
     g_autoptr(SsdRestore) restore = ssd_restore_new(&key);
+    size_t remaining = PERSIST_SECTION_MEMORY;
 
     for (uint32_t i = 0; i < n->num_namespaces; i++) {
         bool prepared;
@@ -1473,7 +1481,7 @@ static bool persist_load_ftl(FemuCtrl *n, FemuCheckpoint *cp,
         if (len > (uint64_t)cp->size || off > cp->size - (off_t)len) {
             goto short_file;
         }
-        if (len > G_MAXUINT) {
+        if (len > remaining) {
             g_autoptr(GMappedFile) file =
                 femu_checkpoint_stage(cp, off, len, errp);
 
@@ -1487,6 +1495,7 @@ static bool persist_load_ftl(FemuCtrl *n, FemuCheckpoint *cp,
 
             g_byte_array_set_size(sec, len);
             g_ptr_array_add(secs, sec);
+            remaining -= len;
             if (!femu_checkpoint_read(cp, sec->data, len, off)) {
                 goto short_file;
             }
@@ -1852,7 +1861,7 @@ static bool persist_load(FemuCtrl *n, FemuCheckpoint *cp, Error **errp)
                        "truncated or oversized", n->persist_path);
             return false;
         }
-        if (zlen > PERSIST_ZNS_IN_MEMORY) {
+        if (zlen > PERSIST_SECTION_MEMORY) {
             staged = femu_checkpoint_stage(cp, off, zlen, errp);
             if (!staged) {
                 return false;
