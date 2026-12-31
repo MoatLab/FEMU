@@ -527,24 +527,35 @@ static void host_post_cqe(HostNvmeCqe *ring, HostNvmeQueue *cq, uint16_t sqid,
     }
 }
 
-/* The mapped path can observe submissions before the client advances
- * its CQ head. Leave one slot empty and retry from the SQ head next poll. */
-static bool host_cq_full(HostServer *s, HostNvmeQueue *cq)
+/* Reserve one entry so equal head and tail always mean empty. */
+static bool host_cq_full(const HostNvmeQueue *cq)
 {
-    return !cq->size || (s->db && (cq->tail + 1U) % cq->size == cq->head);
+    return !cq->size || (cq->tail + 1U) % cq->size == cq->head;
+}
+
+/* A head doorbell can release only entries already published to the client. */
+static void host_update_cq_head(HostNvmeQueue *cq, uint32_t head)
+{
+    if (head < cq->size) {
+        unsigned released = (head + cq->size - cq->head) % cq->size;
+        unsigned posted = (cq->tail + cq->size - cq->head) % cq->size;
+
+        if (released <= posted) {
+            cq->head = head;
+        }
+    }
 }
 
 static void host_process_admin_sq(HostServer *s, uint16_t new_tail)
 {
     HostNvmeCmd *ring = (HostNvmeCmd *)host_gpa_to_hva(
         s, s->asq.gpa, (uint64_t)s->asq.size * sizeof(HostNvmeCmd));
-
     HostNvmeCqe *completions = host_cq_ring(s, &s->acq);
 
     if (!ring || !completions || !s->asq.size || new_tail >= s->asq.size) {
         return;
     }
-    while (s->asq.head != new_tail && !host_cq_full(s, &s->acq)) {
+    while (s->asq.head != new_tail && !host_cq_full(&s->acq)) {
         HostNvmeCmd cmd = ring[s->asq.head];
         uint16_t status = 0;
         uint32_t dw0 = 0;
@@ -690,7 +701,7 @@ static void host_process_io_sq(HostServer *s, uint16_t sqid, uint16_t new_tail)
         return;
     }
 
-    while (sq->head != new_tail && !host_cq_full(s, cq)) {
+    while (sq->head != new_tail && !host_cq_full(cq)) {
         HostNvmeCmd cmd = ring[sq->head];
         FemuIssue iss;
         FtlResult res;
@@ -935,33 +946,72 @@ static size_t host_region_info(HostServer *s, VfuRegInfo ri, uint8_t *out,
     return len;
 }
 
+/* Keep the submitted tail across CQ backpressure. Reset and queue
+ * deletion discard it with the rest of the submission queue state. */
+static void host_dispatch_sq(HostServer *s, unsigned id, uint32_t tail)
+{
+    HostNvmeQueue *sq = id ? &s->iosq[id] : &s->asq;
+
+    if ((id && !sq->active) || tail >= sq->size) {
+        return;
+    }
+    sq->tail = tail;
+    if (tail == sq->head) {
+        return;
+    }
+    if (!id) {
+        if (!host_cq_full(&s->acq)) {
+            host_process_admin_sq(s, tail);
+        }
+    } else if (!host_cq_full(&s->iocq[sq->cqid])) {
+        host_process_io_sq(s, id, tail);
+    }
+}
+
+static void host_socket_doorbell(HostServer *s, unsigned slot, uint32_t value)
+{
+    unsigned id = slot / 2U;
+    HostNvmeQueue *cq = id ? &s->iocq[id] : &s->acq;
+
+    if (!(slot & 1U)) {
+        host_dispatch_sq(s, id, value);
+        return;
+    }
+    if ((id && !cq->active) || value >= cq->size) {
+        return;
+    }
+    host_update_cq_head(cq, value);
+    if (!id) {
+        host_dispatch_sq(s, 0, s->asq.tail);
+        return;
+    }
+    /* A single CQ can serve multiple SQs with unrelated queue IDs. */
+    for (unsigned i = 1; i <= HOST_MAX_IO_QS && !host_cq_full(cq); i++) {
+        HostNvmeQueue *sq = &s->iosq[i];
+
+        if (sq->active && sq->cqid == id) {
+            host_dispatch_sq(s, i, sq->tail);
+        }
+    }
+}
+
 /* DMA unmap, reset and queue dispatch all run on the socket owner. */
 static void host_poll_doorbells(HostServer *s)
 {
     for (unsigned i = 0; i <= HOST_MAX_IO_QS; i++) {
         HostNvmeQueue *cq = i ? &s->iocq[i] : &s->acq;
+
         if (!i || cq->active) {
             uint32_t head = __atomic_load_n(&s->db[2 * i + 1], __ATOMIC_ACQUIRE);
-            if (head < cq->size) {
-                cq->head = head;
-            }
+
+            host_update_cq_head(cq, head);
         }
     }
     for (unsigned i = 0; i <= HOST_MAX_IO_QS; i++) {
-        HostNvmeQueue *sq = i ? &s->iosq[i] : &s->asq;
-        if (i && !sq->active) {
-            continue;
-        }
-        uint32_t tail = __atomic_load_n(&s->db[2 * i], __ATOMIC_ACQUIRE);
-        if (tail >= sq->size || tail == sq->head) {
-            continue;
-        }
-        if (i) {
-            if (!host_cq_full(s, &s->iocq[sq->cqid])) {
-                host_process_io_sq(s, i, tail);
-            }
-        } else {
-            host_process_admin_sq(s, tail);
+        if (!i || s->iosq[i].active) {
+            uint32_t tail = __atomic_load_n(&s->db[2 * i], __ATOMIC_ACQUIRE);
+
+            host_dispatch_sq(s, i, tail);
         }
     }
 }
@@ -1195,12 +1245,8 @@ static void host_serve_vfu_conn(HostServer *s, int conn_fd)
                     memcpy(&db, wdata, sizeof(db));
                     if (s->db) {
                         host_store_db(s, slot, db);
-                    } else if (db <= UINT16_MAX && !(slot & 1U)) {
-                        if (slot == 0) {
-                            host_process_admin_sq(s, db);
-                        } else {
-                            host_process_io_sq(s, slot / 2U, db);
-                        }
+                    } else {
+                        host_socket_doorbell(s, slot, db);
                     }
                 }
             }

@@ -52,6 +52,13 @@ without changing its state. Both rings must have DMA mappings when the
 server dispatches a command. After restoring a mapping, a socket client
 must ring the submission doorbell again.
 
+Both socket and mapped doorbells reserve one entry in each completion
+queue. Advance the completion head after consuming entries, including on
+the admin queue. A full completion queue stalls its submission queues
+without consuming the waiting commands. Advancing the head resumes them
+without another submission doorbell. Head updates beyond the published
+entries are ignored.
+
 ## Experimental vfio-user mapped doorbells
 
 The default endpoint processes doorbell writes through the socket. For a
