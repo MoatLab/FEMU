@@ -103,6 +103,13 @@ retains the console log in the output directory. TCG is the default. Set
 
 The TCP target allocates a controller ID per admin connection and keeps it
 until its I/O queues drain. All controllers access one namespace.
+Enable the controller through its admin connection before connecting I/O
+queues. Clearing CC.EN or requesting shutdown disconnects that controller's
+I/O queues. The admin connection stays available. After re-enabling the
+controller, reconnect the I/O queues. Their queue IDs can be reused while
+old workers finish disconnecting. Other controllers retain their queues
+and the shared namespace contents survive the reset.
+
 The target receives write and discard payloads outside the engine lock.
 Once admin disconnect or target shutdown takes that lock, waiting commands
 from the affected queues cannot reach the engine. A command already inside

@@ -193,6 +193,7 @@ typedef struct NvmfController {
     uint8_t hostid[16];
     char hostnqn[256];
     struct NvmfConn *queues[NVMF_MAX_IO_QUEUES + 1];
+    /* Includes revoked workers until each drops its controller reference. */
     unsigned active;
 } NvmfController;
 
@@ -537,6 +538,31 @@ static void nvmf_fill_id_ns(const NvmfTarget *t, uint8_t *buf)
     buf[128 + 2] = lbads;
 }
 
+/* The target lock serializes CC changes, queue ownership and FTL issue. */
+static bool nvmf_io_ready(const NvmfController *ctrl)
+{
+    const NvmfConn *admin = ctrl->queues[0];
+
+    return admin && (admin->cc & 1U) && !(admin->cc & (3U << 14));
+}
+
+/*
+ * Make the QIDs reusable on re-enable without waiting for socket workers.
+ * An old worker retains its controller reference but loses its slot, so
+ * even a fully received command cannot cross a disable/enable cycle.
+ */
+static void nvmf_revoke_io(NvmfController *ctrl)
+{
+    for (unsigned i = 1; i <= NVMF_MAX_IO_QUEUES; i++) {
+        NvmfConn *io = ctrl->queues[i];
+
+        if (io) {
+            ctrl->queues[i] = NULL;
+            shutdown(io->fd, SHUT_RDWR);
+        }
+    }
+}
+
 /* Called under the target lock. Discovery has no associated I/O queues. */
 static bool nvmf_attach_queue(NvmfConn *c, const NvmfConnectData *data)
 {
@@ -564,7 +590,7 @@ static bool nvmf_attach_queue(NvmfConn *c, const NvmfConnectData *data)
     if (!c->qid) {
         memcpy(ctrl->hostid, data->hostid, sizeof(ctrl->hostid));
         memcpy(ctrl->hostnqn, data->hostnqn, sizeof(ctrl->hostnqn));
-    } else if (!ctrl->queues[0] || ctrl->queues[c->qid] ||
+    } else if (!nvmf_io_ready(ctrl) || ctrl->queues[c->qid] ||
                memcmp(ctrl->hostid, data->hostid, sizeof(ctrl->hostid)) ||
                strncmp(ctrl->hostnqn, data->hostnqn, sizeof(ctrl->hostnqn))) {
         return false;
@@ -584,14 +610,13 @@ static void nvmf_detach_queue(NvmfConn *c)
     }
     pthread_mutex_lock(&c->tgt->lock);
     ctrl = &c->tgt->controllers[c->cntlid - 1];
-    ctrl->queues[c->qid] = NULL;
+    /* A replacement queue may already own the same QID. */
+    if (ctrl->queues[c->qid] == c) {
+        ctrl->queues[c->qid] = NULL;
+    }
     ctrl->active--;
     if (!c->qid) {
-        for (unsigned i = 1; i <= NVMF_MAX_IO_QUEUES; i++) {
-            if (ctrl->queues[i]) {
-                shutdown(ctrl->queues[i]->fd, SHUT_RDWR);
-            }
-        }
+        nvmf_revoke_io(ctrl);
     }
     pthread_mutex_unlock(&c->tgt->lock);
 }
@@ -654,11 +679,20 @@ static bool nvmf_handle_fabrics(NvmfConn *c, const NvmfCmd *cmd,
         uint32_t val = rd_le32(cmd->cdw12);
 
         if (off == 0x14U) { /* CC */
+            pthread_mutex_lock(&t->lock);
             c->cc = val;
             c->csts = (val & 1U) ? 1U : 0U;
             if (((val >> 14) & 3U) != 0U) {
                 c->csts |= (2U << 2); /* SHST = complete */
             }
+            if (!c->is_discovery) {
+                NvmfController *ctrl = &t->controllers[c->cntlid - 1];
+
+                if (!nvmf_io_ready(ctrl)) {
+                    nvmf_revoke_io(ctrl);
+                }
+            }
+            pthread_mutex_unlock(&t->lock);
         }
         return nvmf_send_rsp(c, cid, 0, 0);
     }
@@ -884,7 +918,7 @@ static bool nvmf_handle_io(NvmfConn *c, const NvmfCmd *cmd, uint8_t *io_buf,
      */
     pthread_mutex_lock(&t->lock);
     ctrl = &t->controllers[c->cntlid - 1];
-    if (t->stopping || !ctrl->queues[0] || ctrl->queues[c->qid] != c) {
+    if (t->stopping || !nvmf_io_ready(ctrl) || ctrl->queues[c->qid] != c) {
         pthread_mutex_unlock(&t->lock);
         return false;
     }
