@@ -1527,45 +1527,74 @@ short_file:
     return false;
 }
 
-/* the LBA status section at *@off; a file without one keeps empty state */
+/* Length-prefixed auxiliary sections use the same logical bounds for
+ * flat and indexed files. Keep the bytes private through validation. */
+static GBytes *persist_read_section(FemuCtrl *n, FemuCheckpoint *cp,
+                                    off_t *off, uint64_t limit,
+                                    const char *name, Error **errp)
+{
+    uint8_t lb[8];
+    uint64_t len;
+    off_t start;
+    GBytes *bytes;
+
+    if (!femu_checkpoint_read(cp, lb, sizeof(lb), *off)) {
+        goto short_file;
+    }
+    start = *off + sizeof(lb);
+    len = ldq_le_p(lb);
+    if (len > limit || len > SIZE_MAX) {
+        error_setg(errp, "persist_file '%s': the %s section is too long",
+                   n->persist_path, name);
+        return NULL;
+    }
+    if (len > (uint64_t)(cp->size - start)) {
+        goto short_file;
+    }
+    if (len > PERSIST_SECTION_MEMORY) {
+        g_autoptr(GMappedFile) view = femu_checkpoint_stage(cp, start, len, errp);
+
+        if (!view) {
+            return NULL;
+        }
+        bytes = g_mapped_file_get_bytes(view);
+    } else {
+        g_autofree uint8_t *data = g_malloc(MAX(len, 1));
+
+        if (!femu_checkpoint_read(cp, data, len, start)) {
+            goto short_file;
+        }
+        bytes = g_bytes_new_take(g_steal_pointer(&data), len);
+    }
+    *off = start + len;
+    return bytes;
+
+short_file:
+    error_setg(errp, "persist_file '%s' has a short %s section",
+               n->persist_path, name);
+    return NULL;
+}
+
 static bool persist_load_lsi(FemuCtrl *n, FemuCheckpoint *cp,
                              off_t *off, Error **errp)
 {
-    g_autofree uint8_t *sec = NULL;
+    g_autoptr(GBytes) section = persist_read_section(n, cp, off,
+        femu_lsi_save_max(n), "LBA status", errp);
     Error *local = NULL;
-    uint8_t lb[8];
-    uint64_t len;
+    const uint8_t *sec;
+    size_t len;
 
-    if (!femu_checkpoint_read(cp, lb, 8, *off)) {
-        goto short_file;
-    }
-    len = ldq_le_p(lb);
-    *off += 8;
-    if (len > femu_lsi_save_max(n)) {
-        error_setg(errp, "persist_file '%s': the LBA status section is too "
-                   "long", n->persist_path);
+    if (!section) {
         return false;
     }
-    if (*off > cp->size || len > (uint64_t)(cp->size - *off)) {
-        goto short_file;
-    }
-    sec = g_malloc(len);
-    if (!femu_checkpoint_read(cp, sec, len, *off)) {
-        goto short_file;
-    }
+    sec = g_bytes_get_data(section, &len);
     if (!femu_lsi_load(n, sec, len, &local)) {
         error_setg(errp, "persist_file '%s': %s", n->persist_path,
                    error_get_pretty(local));
         error_free(local);
         return false;
     }
-    *off += len;
     return true;
-
-short_file:
-    error_setg(errp, "persist_file '%s' has a short LBA status section",
-               n->persist_path);
-    return false;
 }
 
 /*
@@ -1576,34 +1605,22 @@ short_file:
 static bool persist_load_tcg(FemuCtrl *n, FemuCheckpoint *cp,
                              off_t *off, Error **errp)
 {
-    g_autofree uint8_t *sec = NULL;
+    g_autoptr(GBytes) section = persist_read_section(n, cp, off,
+        PERSIST_TCG_MAX, "Key Per I/O", errp);
+    const uint8_t *sec;
     const char *why;
     uint8_t lb[8];
-    uint64_t len;
+    size_t len;
 
-    if (!femu_checkpoint_read(cp, lb, 8, *off)) {
-        goto short_file;
-    }
-    len = ldq_le_p(lb);
-    *off += 8;
-    if (len > PERSIST_TCG_MAX) {
-        error_setg(errp, "persist_file '%s': the Key Per I/O section is too "
-                   "long", n->persist_path);
+    if (!section) {
         return false;
     }
-    if (*off > cp->size || len > (uint64_t)(cp->size - *off)) {
-        goto short_file;
-    }
-    sec = g_malloc(len);
-    if (!femu_checkpoint_read(cp, sec, len, *off)) {
-        goto short_file;
-    }
+    sec = g_bytes_get_data(section, &len);
     why = femu_opal_load(n->opal_tper, sec, len);
     if (why) {
         error_setg(errp, "persist_file '%s': %s", n->persist_path, why);
         return false;
     }
-    *off += len;
     for (uint32_t i = 0; i < n->num_namespaces; i++) {
         NvmeNamespace *ns = &n->namespaces[i];
         uint64_t nb = ns->kpio_kid ? le64_to_cpu(ns->id_ns.nsze) : 0;
@@ -1795,53 +1812,24 @@ static bool persist_load(FemuCtrl *n, FemuCheckpoint *cp, Error **errp)
         return false;
     }
     if (flags & PERSIST_F_RESV) {
-        uint8_t rlen_buf[8];
-        uint64_t rlen;
-        g_autofree uint8_t *rbuf = NULL;
+        g_autoptr(GBytes) section = persist_read_section(n, cp, &off,
+            nvme_resv_max_len(n), "reservation", errp);
 
-        if (!femu_checkpoint_read(cp, rlen_buf, sizeof(rlen_buf), off)) {
-            goto short_file;
-        }
-        rlen = ldq_le_p(rlen_buf);
-        off += sizeof(rlen_buf);
-        if (rlen > nvme_resv_max_len(n) || off > cp->size ||
-            rlen > (uint64_t)(cp->size - off)) {
-            error_setg(errp, "persist_file '%s' reservation section is "
-                       "truncated or oversized", n->persist_path);
-            return false;
-        }
-        rbuf = g_malloc(rlen);
-        if (!femu_checkpoint_read(cp, rbuf, rlen, off)) {
-            goto short_file;
-        }
-        off += (off_t)rlen;
-        if (!nvme_resv_load(n, rbuf, rlen, errp)) {
+        if (!section || !nvme_resv_load(n, g_bytes_get_data(section, NULL),
+                                        g_bytes_get_size(section), errp)) {
             return false;
         }
     }
     if (flags & PERSIST_F_OPAL) {
-        uint8_t olen_buf[8];
-        uint64_t olen;
-        g_autofree uint8_t *obuf = NULL;
+        g_autoptr(GBytes) section = persist_read_section(n, cp, &off,
+            PERSIST_OPAL_MAX, "Opal", errp);
         const char *why;
 
-        if (!femu_checkpoint_read(cp, olen_buf, sizeof(olen_buf), off)) {
-            goto short_file;
-        }
-        olen = ldq_le_p(olen_buf);
-        off += sizeof(olen_buf);
-        if (olen > PERSIST_OPAL_MAX || off > cp->size ||
-            olen > (uint64_t)(cp->size - off)) {
-            error_setg(errp, "persist_file '%s' Opal section is "
-                       "truncated or oversized", n->persist_path);
+        if (!section) {
             return false;
         }
-        obuf = g_malloc(olen ? olen : 1);
-        if (olen && !femu_checkpoint_read(cp, obuf, olen, off)) {
-            goto short_file;
-        }
-        off += (off_t)olen;
-        why = femu_opal_load(n->opal_tper, obuf, olen);
+        why = femu_opal_load(n->opal_tper, g_bytes_get_data(section, NULL),
+                             g_bytes_get_size(section));
         if (why) {
             error_setg(errp, "persist_file '%s': %s", n->persist_path, why);
             return false;
@@ -1849,48 +1837,18 @@ static bool persist_load(FemuCtrl *n, FemuCheckpoint *cp, Error **errp)
         femu_opal_publish(n);
     }
     if (flags & PERSIST_F_ZNS) {
-        uint8_t zlen_buf[8];
-        uint64_t zlen;
-        g_autoptr(GMappedFile) staged = NULL;
-        g_autofree uint8_t *memory = NULL;
-        const uint8_t *zbuf;
+        g_autoptr(GBytes) section = persist_read_section(n, cp, &off,
+            zns_persist_max_len(n), "ZNS", errp);
 
-        if (!femu_checkpoint_read(cp, zlen_buf, sizeof(zlen_buf), off)) {
-            goto short_file;
-        }
-        zlen = ldq_le_p(zlen_buf);
-        off += sizeof(zlen_buf);
-        if (zlen > zns_persist_max_len(n) || zlen > SIZE_MAX ||
-            off > cp->size || zlen > (uint64_t)(cp->size - off)) {
-            error_setg(errp, "persist_file '%s' ZNS section is "
-                       "truncated or oversized", n->persist_path);
-            return false;
-        }
-        if (zlen > PERSIST_SECTION_MEMORY) {
-            staged = femu_checkpoint_stage(cp, off, zlen, errp);
-            if (!staged) {
-                return false;
-            }
-            zbuf = (const uint8_t *)g_mapped_file_get_contents(staged);
-        } else {
-            memory = g_malloc(zlen ? zlen : 1);
-            if (zlen && !femu_checkpoint_read(cp, memory, zlen, off)) {
-                goto short_file;
-            }
-            zbuf = memory;
-        }
-        off += (off_t)zlen;
-        if (!zns_persist_load(n, zbuf, zlen, errp)) {
+        if (!section || !zns_persist_load(n, g_bytes_get_data(section, NULL),
+                                          g_bytes_get_size(section), errp)) {
             return false;
         }
     }
-    /* kpio is NoSSD only, so no FTL section follows; the file ends here */
-    if ((flags & PERSIST_F_TCG) && !(flags & PERSIST_F_FTL)) {
-        if (off != cp->size) {
-            error_setg(errp, "persist_file '%s' has bytes after its Key Per "
-                       "I/O section", n->persist_path);
-            return false;
-        }
+    if (!(flags & PERSIST_F_FTL) && off != cp->size) {
+        error_setg(errp, "persist_file '%s' has trailing bytes after its "
+                   "last section", n->persist_path);
+        return false;
     }
     /*
      * A file without FTL state leaves the FTL fresh; with persist_ftl off,

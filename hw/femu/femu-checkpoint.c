@@ -64,11 +64,11 @@ bool femu_checkpoint_read(FemuCheckpoint *cp, void *buf, size_t len, off_t off)
     g_autofree uint8_t *scratch = NULL;
     uint8_t *out = buf;
 
+    if (off < 0 || off > cp->size || len > (uint64_t)(cp->size - off)) {
+        return false;
+    }
     if (!cp->map) {
         return read_at(cp->fd, buf, len, off);
-    }
-    if (off < 0 || off > cp->size || len > cp->size - off) {
-        return false;
     }
     while (len) {
         uint64_t i = off / CP_CHUNK;
@@ -123,20 +123,20 @@ GMappedFile *femu_checkpoint_stage(FemuCheckpoint *cp, off_t off, size_t len,
     FILE *file = tmpfile();
 
     if (!file) {
-        error_setg_errno(errp, errno, "persist_file: cannot stage FTL");
+        error_setg_errno(errp, errno, "persist_file: cannot stage section");
         return NULL;
     }
     for (size_t pos = 0; pos < len; ) {
         size_t bytes = MIN(len - pos, CP_CHUNK - (size_t)(off % CP_CHUNK));
 
         if (!femu_checkpoint_read(cp, buf, bytes, off)) {
-            error_setg(errp, "persist_file: cannot read FTL at %" PRId64,
+            error_setg(errp, "persist_file: cannot read section at %" PRId64,
                        (int64_t)off);
             fclose(file);
             return NULL;
         }
         if (qemu_write_full(fileno(file), buf, bytes) != bytes) {
-            error_setg_errno(errp, errno, "persist_file: cannot stage FTL bytes");
+            error_setg_errno(errp, errno, "persist_file: cannot stage section bytes");
             fclose(file);
             return NULL;
         }
@@ -146,9 +146,9 @@ GMappedFile *femu_checkpoint_stage(FemuCheckpoint *cp, off_t off, size_t len,
     view = g_mapped_file_new_from_fd(fileno(file), false, &err);
     fclose(file);
     if (!view) {
-        error_setg(errp, "persist_file: cannot map FTL: %s", err->message);
+        error_setg(errp, "persist_file: cannot map section: %s", err->message);
     } else if (g_mapped_file_get_length(view) != len) {
-        error_setg(errp, "persist_file: incomplete staged FTL");
+        error_setg(errp, "persist_file: incomplete staged section");
         g_clear_pointer(&view, g_mapped_file_unref);
     }
     return view;
@@ -295,7 +295,7 @@ static bool write_generation(int fd, GArray *segs, FemuCheckpoint *old,
 
             if (part->staged) {
                 if (!read_at(fileno(part->staged), scratch + done, take, used)) {
-                    error_setg(errp, "persist_file: cannot read staged FTL");
+                    error_setg(errp, "persist_file: cannot read staged section");
                     return false;
                 }
             } else if (take == len) {
