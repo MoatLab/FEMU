@@ -41,7 +41,7 @@
 #include <linux/io_uring.h>
 #include <linux/vfio.h>
 #endif
-#include "femu-model.h"
+#include "nvme-block.h"
 
 /* Standard vfio-user v0.0 wire protocol constants (hw/vfio-user/protocol.h) */
 #define VFIO_USER_VERSION            1
@@ -575,6 +575,9 @@ static void host_process_admin_sq(HostServer *s, uint16_t new_tail)
                 idbuf[512] = 0x66; /* SQES */
                 idbuf[513] = 0x44; /* CQES */
                 idbuf[516] = 1;    /* NN = 1 */
+                idbuf[520] = 1U << 2; /* ONCS: DSM */
+            } else if (cns == 0U && cmd.nsid != 1U) {
+                status = 0x000b;
             } else if (cns == 0U) {
                 uint64_t nsze = (s->cfg.devsz_mb << 20) / s->cfg.lba_bytes;
 
@@ -687,11 +690,26 @@ static void host_process_io_sq(HostServer *s, uint16_t sqid, uint16_t new_tail)
         iss.id = s->seq;
         iss.sequence = s->seq;
         iss.arrival_ns = s->sim_ns;
-        iss.domain_id = cmd.nsid ? cmd.nsid : 1U;
+        iss.domain_id = 1;
         s->sim_ns += 5000ULL;
 
-        if (cmd.opcode == 0x00) { /* Flush */
+        if (!femu_block_nsid_valid(cmd.opcode, cmd.nsid)) {
+            res.status = 0x000b; /* Invalid Namespace or Format */
+        } else if (cmd.opcode == 0x00) { /* Flush */
             res = ftl_flush(s->eng, &iss, iss.domain_id);
+        } else if (cmd.opcode == 0x09) { /* Dataset Management */
+            uint32_t nr = (cmd.cdw10 & 0xffU) + 1U;
+            FtlDiscardRange ranges[FEMU_DSM_MAX_RANGES];
+
+            if (cmd.cdw11 & FEMU_DSM_DEALLOCATE) {
+                if (!host_prp_rw(s, cmd.prp1, cmd.prp2, io_buf,
+                                 nr * FEMU_DSM_RANGE_BYTES, true)) {
+                    res.status = FEMU_MODEL_ERR_INVALID;
+                } else {
+                    femu_block_decode_dsm(ranges, io_buf, nr);
+                    res = ftl_discard(s->eng, &iss, iss.domain_id, ranges, nr);
+                }
+            }
         } else if (cmd.opcode == 0x01 || cmd.opcode == 0x02) {
             uint64_t slba = ((uint64_t)cmd.cdw11 << 32) | cmd.cdw10;
             uint32_t nlb = (cmd.cdw12 & 0xffffU) + 1U;

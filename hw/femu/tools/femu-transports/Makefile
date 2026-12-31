@@ -9,13 +9,13 @@ CORE_LIB = ../../tests/libfemu-core.a
 
 all: femu-hostd femu-nvmf
 
-$(CORE_LIB):
+$(CORE_LIB): FORCE
 	$(MAKE) -C ../../tests libfemu-core.a
 
-femu-hostd: femu-hostd.c $(CORE_LIB) ../../inc/femu-model.h
+femu-hostd: femu-hostd.c $(CORE_LIB) ../../inc/femu-model.h nvme-block.h
 	$(CC) $(CFLAGS) -o $@ femu-hostd.c $(CORE_LIB) $(GLIB_LIBS) -ldl -lm
 
-femu-nvmf: femu-nvmf.c $(CORE_LIB) ../../inc/femu-model.h
+femu-nvmf: femu-nvmf.c $(CORE_LIB) ../../inc/femu-model.h nvme-block.h
 	$(CC) $(CFLAGS) -o $@ femu-nvmf.c $(CORE_LIB) $(GLIB_LIBS) -ldl -lm
 
 check: femu-hostd femu-nvmf
@@ -25,4 +25,6 @@ check: femu-hostd femu-nvmf
 clean:
 	rm -f femu-hostd femu-nvmf
 
-.PHONY: all check clean
+FORCE:
+
+.PHONY: all check clean FORCE

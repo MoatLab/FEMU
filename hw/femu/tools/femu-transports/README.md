@@ -13,6 +13,12 @@ exact same Tier-2 `libfemu-core.a` FTL and NAND media engine as QEMU FEMU:
   `Connect`/`Property Get`/`Property Set`, `Identify`, FDP `Write`
   (`DTYPE=2`/`DSPEC`), `Read`, `Flush`, `DSM Deallocate`, and JBOF DPU pacing.
 
+Both NVMe targets expose namespace 1. Flush also accepts the broadcast
+namespace ID. DSM Deallocate accepts up to 256 little-endian range
+descriptors. The engine checks the entire list before modifying data.
+Untagged writes use the engine's placement policy. Explicit placement
+zero remains distinct from an untagged write.
+
 ## Experimental vfio-user mapped doorbells
 
 The default endpoint processes doorbell writes through the socket. For a

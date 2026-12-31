@@ -34,7 +34,7 @@
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
-#include "femu-model.h"
+#include "nvme-block.h"
 
 /* NVMe/TCP 1.1 PDU types */
 #define NVME_TCP_ICREQ        0x00U
@@ -245,11 +245,6 @@ static uint16_t rd_le16(uint16_t v)
 }
 
 static uint32_t rd_le32(uint32_t v)
-{
-    return v;
-}
-
-static uint64_t rd_le64(uint64_t v)
 {
     return v;
 }
@@ -724,7 +719,7 @@ static bool nvmf_handle_admin(NvmfConn *c, const NvmfCmd *cmd,
             }
             nvmf_fill_id_ns(t, io_buf);
         } else if (cns == 0x02U) { /* Active NS ID list */
-            if (!c->is_discovery) {
+            if (!c->is_discovery && nsid == 0) {
                 put_le32(io_buf, 1U);
             }
         } else if (cns == 0x03U) { /* NS ID Descriptor list (UUID) */
@@ -834,12 +829,17 @@ static bool nvmf_handle_io(NvmfConn *c, const NvmfCmd *cmd, uint8_t *io_buf,
     memset(&iss, 0, sizeof(iss));
     memset(&res, 0, sizeof(res));
 
+    if (c->is_discovery || !femu_block_nsid_valid(cmd->opcode, nsid)) {
+        return nvmf_send_rsp(c, cid, 0x000b, 0);
+    }
+    nsid = 1; /* resolve broadcast Flush */
+
     if (cmd->opcode == 0x00U) { /* Flush */
         pthread_mutex_lock(&t->lock);
         t->seq++;
         iss.id = t->seq;
         iss.sequence = t->seq;
-        iss.domain_id = nsid ? nsid : 1U;
+        iss.domain_id = nsid;
         iss.arrival_ns = nvmf_dpu_book(t, t->sim_ns, 1U);
         t->sim_ns += 4000ULL;
         res = ftl_flush(t->eng, &iss, iss.domain_id);
@@ -849,11 +849,11 @@ static bool nvmf_handle_io(NvmfConn *c, const NvmfCmd *cmd, uint8_t *io_buf,
 
     if (cmd->opcode == 0x09U) { /* DSM Deallocate */
         uint32_t nr = (rd_le32(cmd->cdw10) & 0xffU) + 1U;
-        uint32_t dsm_bytes = nr * (uint32_t)sizeof(NvmfDsmRange);
+        uint32_t dsm_bytes = nr * FEMU_DSM_RANGE_BYTES;
         uint32_t attr = rd_le32(cmd->cdw11);
-        FtlDiscardRange ranges[256];
+        FtlDiscardRange ranges[FEMU_DSM_MAX_RANGES];
 
-        if (nr > 256U || dsm_bytes > NVMF_MAX_IO_BYTES) {
+        if (nr > FEMU_DSM_MAX_RANGES || dsm_bytes > NVMF_MAX_IO_BYTES) {
             return nvmf_send_rsp(c, cid, 0x0002, 0);
         }
         if (dsm_bytes > inline_len) {
@@ -861,22 +861,15 @@ static bool nvmf_handle_io(NvmfConn *c, const NvmfCmd *cmd, uint8_t *io_buf,
                 return false;
             }
         }
-        if ((attr & (1U << 2)) == 0U) { /* AD bit not set -> no-op */
+        if (!(attr & FEMU_DSM_DEALLOCATE)) { /* AD bit not set -> no-op */
             return nvmf_send_rsp(c, cid, 0, 0);
         }
-        for (uint32_t i = 0; i < nr; i++) {
-            NvmfDsmRange r;
-
-            memcpy(&r, io_buf + i * sizeof(r), sizeof(r));
-            ranges[i].attr = rd_le32(r.cattr);
-            ranges[i].slba = rd_le64(r.slba);
-            ranges[i].nlb = rd_le32(r.nlb);
-        }
+        femu_block_decode_dsm(ranges, io_buf, nr);
         pthread_mutex_lock(&t->lock);
         t->seq++;
         iss.id = t->seq;
         iss.sequence = t->seq;
-        iss.domain_id = nsid ? nsid : 1U;
+        iss.domain_id = nsid;
         iss.arrival_ns = nvmf_dpu_book(t, t->sim_ns, 1U);
         t->sim_ns += 4000ULL;
         res = ftl_discard(t->eng, &iss, iss.domain_id, ranges, nr);
@@ -901,7 +894,7 @@ static bool nvmf_handle_io(NvmfConn *c, const NvmfCmd *cmd, uint8_t *io_buf,
         }
         memset(&io, 0, sizeof(io));
         io.op = FTL_OP_WRITE;
-        io.nsid = nsid ? nsid : 1U;
+        io.nsid = nsid;
         io.slba = slba;
         io.nlb = nlb;
         femu_model_write_flags(&io, rd_le32(cmd->cdw12),
@@ -933,7 +926,7 @@ static bool nvmf_handle_io(NvmfConn *c, const NvmfCmd *cmd, uint8_t *io_buf,
         }
         memset(&io, 0, sizeof(io));
         io.op = FTL_OP_READ;
-        io.nsid = nsid ? nsid : 1U;
+        io.nsid = nsid;
         io.slba = slba;
         io.nlb = nlb;
         io.read_buf = io_buf;
