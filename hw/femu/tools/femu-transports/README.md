@@ -39,6 +39,9 @@ Use a private runtime directory for vfio-user. The server accepts one
 connection, creates its socket with owner-only permissions and refuses
 an occupied path. After an unclean exit, choose a fresh path or confirm
 the previous listener has exited before moving its stale socket aside.
+The protocol accepts one file descriptor per message. A partial header or
+payload, extra descriptors or truncated control data cause the daemon to
+close any received descriptors and end the connection.
 Normal disconnect, SIGINT and SIGTERM trigger cleanup. The daemon checks
 the socket device and inode before unlinking the path.
 

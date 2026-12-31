@@ -797,7 +797,8 @@ static bool recv_stream_exact(int fd, uint8_t *buf, size_t len, int *got_fd)
             .iov_base = buf + got,
             .iov_len = len - got,
         };
-        char cbuf[CMSG_SPACE(sizeof(int) * 4)];
+        char cbuf[CMSG_SPACE(sizeof(int))];
+        bool extra_fd = false;
         ssize_t n;
 
         memset(&msg, 0, sizeof(msg));
@@ -827,9 +828,14 @@ static bool recv_stream_exact(int fd, uint8_t *buf, size_t len, int *got_fd)
                         *got_fd = fds[i];
                     } else {
                         close(fds[i]);
+                        extra_fd = true;
                     }
                 }
             }
+        }
+        /* Account for every delivered descriptor before rejecting a frame. */
+        if (extra_fd || (msg.msg_flags & MSG_CTRUNC)) {
+            return false;
         }
         got += (size_t)n;
     }
@@ -843,33 +849,24 @@ static bool recv_vfu_msg(int fd, VfuHdr *hdr, uint8_t *payload, size_t cap,
 
     *got_fd = -1;
     *plen_out = 0;
-    if (!recv_stream_exact(fd, (uint8_t *)hdr, sizeof(*hdr), got_fd)) {
-        return false;
-    }
-    if (hdr->msg_size < sizeof(*hdr)) {
-        if (*got_fd >= 0) {
-            close(*got_fd);
-            *got_fd = -1;
-        }
-        return false;
+    if (!recv_stream_exact(fd, (uint8_t *)hdr, sizeof(*hdr), got_fd) ||
+        hdr->msg_size < sizeof(*hdr)) {
+        goto fail;
     }
     plen = hdr->msg_size - sizeof(*hdr);
-    if (plen > cap) {
-        if (*got_fd >= 0) {
-            close(*got_fd);
-            *got_fd = -1;
-        }
-        return false;
-    }
-    if (plen > 0 && !recv_stream_exact(fd, payload, plen, got_fd)) {
-        if (*got_fd >= 0) {
-            close(*got_fd);
-            *got_fd = -1;
-        }
-        return false;
+    if (plen > cap || (plen && !recv_stream_exact(fd, payload, plen, got_fd))) {
+        goto fail;
     }
     *plen_out = plen;
     return true;
+
+fail:
+    /* SCM_RIGHTS can arrive with the first byte of a partial header. */
+    if (*got_fd >= 0) {
+        close(*got_fd);
+        *got_fd = -1;
+    }
+    return false;
 }
 
 static size_t host_region_info(HostServer *s, VfuRegInfo ri, uint8_t *out,
@@ -1017,7 +1014,7 @@ static void host_serve_vfu_conn(HostServer *s, int conn_fd)
 
         if (hdr.cmd == VFIO_USER_VERSION) {
             static const char caps[] =
-                "{\"capabilities\":{\"max_msg_fds\":8,"
+                "{\"capabilities\":{\"max_msg_fds\":1,"
                 "\"max_data_xfer_size\":4096}}";
             VfuVersion v = { .major = 0, .minor = 0 };
 
