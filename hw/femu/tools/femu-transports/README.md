@@ -57,7 +57,9 @@ queue. Advance the completion head after consuming entries, including on
 the admin queue. A full completion queue stalls its submission queues
 without consuming the waiting commands. Advancing the head resumes them
 without another submission doorbell. Head updates beyond the published
-entries are ignored.
+entries are ignored. When a shared completion queue was full, the next
+scan starts after the submission queue that posted the last entry. This
+lets other queues progress even when the client frees one slot at a time.
 
 ## Experimental vfio-user mapped doorbells
 

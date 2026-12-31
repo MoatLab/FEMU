@@ -300,6 +300,7 @@ typedef struct HostNvmeQueue {
     uint16_t tail;
     uint16_t phase;
     uint16_t cqid;
+    uint16_t last_sq; /* last producer of an entry on this CQ */
     bool     active;
 } HostNvmeQueue;
 
@@ -520,6 +521,7 @@ static void host_post_cqe(HostNvmeCqe *ring, HostNvmeQueue *cq, uint16_t sqid,
     memcpy(entry, &cqe, 14);
     entry[15] = (uint8_t)(cqe.status >> 8);
     __atomic_store_n(entry + 14, (uint8_t)cqe.status, __ATOMIC_RELEASE);
+    cq->last_sq = sqid;
     cq->tail++;
     if (cq->tail >= cq->size) {
         cq->tail = 0;
@@ -534,16 +536,18 @@ static bool host_cq_full(const HostNvmeQueue *cq)
 }
 
 /* A head doorbell can release only entries already published to the client. */
-static void host_update_cq_head(HostNvmeQueue *cq, uint32_t head)
+static bool host_update_cq_head(HostNvmeQueue *cq, uint32_t head)
 {
     if (head < cq->size) {
         unsigned released = (head + cq->size - cq->head) % cq->size;
         unsigned posted = (cq->tail + cq->size - cq->head) % cq->size;
 
-        if (released <= posted) {
+        if (released && released <= posted) {
             cq->head = head;
+            return true;
         }
     }
+    return false;
 }
 
 static void host_process_admin_sq(HostServer *s, uint16_t new_tail)
@@ -968,6 +972,26 @@ static void host_dispatch_sq(HostServer *s, unsigned id, uint32_t tail)
     }
 }
 
+/* Give the next producer first use of newly available space. Snapshot the
+ * starting point because posting an entry updates last_sq. */
+static void host_resume_io(HostServer *s, unsigned id)
+{
+    HostNvmeQueue *cq = &s->iocq[id];
+    unsigned start = cq->last_sq;
+
+    for (unsigned n = 0; n < HOST_MAX_IO_QS && !host_cq_full(cq); n++) {
+        unsigned i = (start + n) % HOST_MAX_IO_QS + 1;
+        HostNvmeQueue *sq = &s->iosq[i];
+
+        if (sq->active && sq->cqid == id) {
+            uint32_t tail = s->db ?
+                __atomic_load_n(&s->db[2 * i], __ATOMIC_ACQUIRE) : sq->tail;
+
+            host_dispatch_sq(s, i, tail);
+        }
+    }
+}
+
 static void host_socket_doorbell(HostServer *s, unsigned slot, uint32_t value)
 {
     unsigned id = slot / 2U;
@@ -977,38 +1001,37 @@ static void host_socket_doorbell(HostServer *s, unsigned slot, uint32_t value)
         host_dispatch_sq(s, id, value);
         return;
     }
-    if ((id && !cq->active) || value >= cq->size) {
+    if ((id && !cq->active) || !host_update_cq_head(cq, value)) {
         return;
     }
-    host_update_cq_head(cq, value);
-    if (!id) {
+    if (id) {
+        host_resume_io(s, id);
+    } else {
         host_dispatch_sq(s, 0, s->asq.tail);
-        return;
-    }
-    /* A single CQ can serve multiple SQs with unrelated queue IDs. */
-    for (unsigned i = 1; i <= HOST_MAX_IO_QS && !host_cq_full(cq); i++) {
-        HostNvmeQueue *sq = &s->iosq[i];
-
-        if (sq->active && sq->cqid == id) {
-            host_dispatch_sq(s, i, sq->tail);
-        }
     }
 }
 
 /* DMA unmap, reset and queue dispatch all run on the socket owner. */
 static void host_poll_doorbells(HostServer *s)
 {
-    for (unsigned i = 0; i <= HOST_MAX_IO_QS; i++) {
-        HostNvmeQueue *cq = i ? &s->iocq[i] : &s->acq;
+    /* Apply admin queue creation and deletion before dispatching I/O. */
+    host_update_cq_head(&s->acq, __atomic_load_n(&s->db[1], __ATOMIC_ACQUIRE));
+    host_dispatch_sq(s, 0, __atomic_load_n(&s->db[0], __ATOMIC_ACQUIRE));
 
-        if (!i || cq->active) {
+    for (unsigned i = 1; i <= HOST_MAX_IO_QS; i++) {
+        HostNvmeQueue *cq = &s->iocq[i];
+
+        if (cq->active) {
             uint32_t head = __atomic_load_n(&s->db[2 * i + 1], __ATOMIC_ACQUIRE);
+            bool full = host_cq_full(cq);
 
-            host_update_cq_head(cq, head);
+            if (host_update_cq_head(cq, head) && full) {
+                host_resume_io(s, i);
+            }
         }
     }
-    for (unsigned i = 0; i <= HOST_MAX_IO_QS; i++) {
-        if (!i || s->iosq[i].active) {
+    for (unsigned i = 1; i <= HOST_MAX_IO_QS; i++) {
+        if (s->iosq[i].active) {
             uint32_t tail = __atomic_load_n(&s->db[2 * i], __ATOMIC_ACQUIRE);
 
             host_dispatch_sq(s, i, tail);
