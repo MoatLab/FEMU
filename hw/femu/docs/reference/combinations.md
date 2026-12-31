@@ -86,11 +86,6 @@ own description allows. A message keeps its format directives (`%s`,
 - femu: spare_lines (%u) must be below blks_per_pl (%d)
 - nand_tiers needs at least two types totaling blks_per_pl (%d)
 
-## `blocks-per-plane`
-
-- NAND geometry leaves too little over-provisioning for garbage collection at any blocks-per-plane; raise gc-threshold-high or use fewer pages per line
-- NAND geometry leaves too little over-provisioning for garbage collection: blocks-per-plane must be at least %u with gc-threshold-high=%u
-
 ## `buffer_adaptive`
 
 - FEMU bbssd: buffer_adaptive needs buffer_low_pcent
@@ -680,11 +675,6 @@ own description allows. A message keeps its format directives (`%s`,
 
 - fw_submit_ns needs fw_stage=submit or split
 
-## `gc-threshold-high`
-
-- NAND geometry leaves too little over-provisioning for garbage collection at any blocks-per-plane; raise gc-threshold-high or use fewer pages per line
-- NAND geometry leaves too little over-provisioning for garbage collection: blocks-per-plane must be at least %u with gc-threshold-high=%u
-
 ## `gc_adaptive`
 
 - gc_adaptive needs gc_idle_ms or gc_pace
@@ -850,6 +840,11 @@ own description allows. A message keeps its format directives (`%s`,
 ## `io_trace_extended`
 
 - io_trace_extended requires io_trace
+- io_trace_fua requires io_trace_extended
+
+## `io_trace_fua`
+
+- io_trace_fua requires io_trace_extended
 
 ## `iu_pages`
 
@@ -1028,6 +1023,7 @@ own description allows. A message keeps its format directives (`%s`,
 - ftl_shards > 1 requires a single plain bbssd namespace with mapping=page and ftl_workers=1
 - hmb_mb %u MiB is smaller than the mapping table of this device (8 bytes per page)
 - hot_window_lines needs hot_cold_sep with page or dftl mapping and no Streams or cxl_ssd
+- persist_file: invalid ZNS mapping at LPN %
 - persist_ftl needs mapping=page or mapping=coarse-iu
 - the FTL section comes from other FTL properties (geometry, mapping, GC, NAND timing or aging)
 
@@ -1576,25 +1572,21 @@ own description allows. A message keeps its format directives (`%s`,
 - persist_file '%s' %s Key Per I/O state, and this device %s kpio
 - persist_file '%s' %s Opal state, and this device %s x-opal
 - persist_file '%s' %s ZNS state, and this device %s ZNS
-- persist_file '%s' Opal section is truncated or oversized
-- persist_file '%s' ZNS section is truncated or oversized
 - persist_file '%s' cannot be read in full
 - persist_file '%s' does not match this device: the mode, the backend size (%
+- persist_file '%s' has a short %s section
 - persist_file '%s' has a short FTL section
 - persist_file '%s' has a short Key Per I/O section
-- persist_file '%s' has a short LBA status section
-- persist_file '%s' has bytes after its Key Per I/O section
 - persist_file '%s' has bytes past its FTL state
 - persist_file '%s' has no FTL state, and an aging model needs the media history
+- persist_file '%s' has trailing bytes after its last section
 - persist_file '%s' is in use by a background femu-save-data
 - persist_file '%s' is in use by another device
-- persist_file '%s' reservation section is truncated or oversized
 - persist_file '%s', namespace %u: %s
 - persist_file '%s', namespace %u: the FTL section is longer than this FTL's
 - persist_file '%s': %s
 - persist_file '%s': namespace %u has %
-- persist_file '%s': the Key Per I/O section is too long
-- persist_file '%s': the LBA status section is too long
+- persist_file '%s': the %s section is too long
 - persist_file and pel_file name one file
 - persist_file has PTPL reservation state, and reservations=off
 - persist_file is not supported with %s
@@ -1606,35 +1598,39 @@ own description allows. A message keeps its format directives (`%s`,
 - persist_file: '%s' ends in .lock, which names a lock file
 - persist_file: '%s' is a link to nothing
 - persist_file: '%s' is an io_trace or events_log of a device
-- persist_file: ZNS LPN out of range
 - persist_file: ZNS ZRWA count exceeds configured zns_zrwa_num
 - persist_file: ZNS active zone count exceeds limit
+- persist_file: ZNS block does not match its owner
 - persist_file: ZNS block page_wp exceeds block capacity
 - persist_file: ZNS bound_blk out of range on zone %u
 - persist_file: ZNS geometry mismatch on ns %u
-- persist_file: ZNS mapped PPA out of range
 - persist_file: ZNS namespace count mismatch
 - persist_file: ZNS open zone count exceeds limit
 - persist_file: ZNS wear-leveling schema mismatch
 - persist_file: ZNS write pointer out of bounds on zone %u
 - persist_file: ZNS zone_wp_plane out of range on zone %u
 - persist_file: cannot compare old chunk
-- persist_file: cannot map FTL: %s
-- persist_file: cannot read FTL at %
+- persist_file: cannot map section: %s
 - persist_file: cannot read checkpoint root
-- persist_file: cannot read staged FTL
+- persist_file: cannot read section at %
+- persist_file: cannot read staged section
+- persist_file: duplicate ZNS block binding on zone %u
 - persist_file: expected a regular checkpoint
-- persist_file: incomplete staged FTL
-- persist_file: inconsistent ZNS wear pools
+- persist_file: incomplete staged section
 - persist_file: incremental checkpoint too large
-- persist_file: invalid ZNS block nand_type %d
 - persist_file: invalid ZNS mapped L2P count
+- persist_file: invalid ZNS mapping at LPN %
+- persist_file: invalid ZNS plane rotation
 - persist_file: invalid ZNS section header
 - persist_file: invalid ZNS zone state flags
 - persist_file: invalid ZNS zone_density on zone %u
 - persist_file: invalid incremental checkpoint index
+- persist_file: invalid or duplicate PTPL host on namespace %u
+- persist_file: invalid reservation holder or count on namespace %u
+- persist_file: namespace %u exceeds the PTPL registration count supported by Reservation Report
 - persist_file: no valid incremental checkpoint root
 - persist_file: trailing bytes in ZNS section
+- persist_file: trailing bytes in reservation section
 - persist_file: truncated ZNS namespace header
 - persist_file: truncated ZNS physical state
 - persist_file: truncated ZNS wear header
