@@ -1197,6 +1197,12 @@ NvmeRequest *femu_fused_drop(FemuCtrl *n, NvmeRequest *c);
 int femu_fused_retire(FemuCtrl *n, NvmeNamespace *ns, uint16_t status);
 void nvme_stages_note(FemuCtrl *n, int index_poller, NvmeRequest *req,
                       int64_t post);
+uint64_t nvme_media_payload(const NvmeRequest *req);
+void nvme_book_write_ingress(FemuCtrl *n, NvmeRequest *req);
+void nvme_submit_resources_book(FemuCtrl *n, NvmeRequest *req,
+                                const NvmeCmd *cmd);
+void nvme_complete_resources_book(FemuCtrl *n, int index_poller,
+                                  NvmeRequest *req);
 void nvme_account_host_io(FemuCtrl *n, int index, const NvmeRequest *req);
 void femu_fused_account(FemuCtrl *n, int index_poller, NvmeRequest *w);
 void femu_fused_log(FemuCtrl *n, NvmeRequest *req);
