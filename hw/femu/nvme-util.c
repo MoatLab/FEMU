@@ -1430,10 +1430,6 @@ void nvme_install_cq(NvmeCQueue *cq, FemuCtrl *n, NvmeQueueMemory *mem,
     cq->dma_map_len = mem->len;
     cq->prp_list = mem->pages;
     *mem = (NvmeQueueMemory) { 0 };
-    cq->virq = -1;
-    cq->irqfd_on = false;
-    cq->irqfd_attached = false;
-    cq->irqfd_users = 0;
     qemu_spin_init(&cq->post_lock);
 
     QTAILQ_INIT(&cq->req_list);
@@ -1442,49 +1438,14 @@ void nvme_install_cq(NvmeCQueue *cq, FemuCtrl *n, NvmeQueueMemory *mem,
     cq->eventidx_addr = cq->eventidx_addr_hva = 0;
     cq->last_eventidx = UINT32_MAX;
     nvme_bind_cq_dbbuf(n, cq, false);
-    msix_vector_use(&n->parent_obj, cq->vector);
     nvme_cq_irq_init(cq);
-    if (cqid && irq_enabled && vector <= n->nr_io_queues) {
-        n->features.ic_vec[vector].io_users++;
-    }
     n->cq[cqid] = cq;
 }
 
 void nvme_free_cq(NvmeCQueue *cq, FemuCtrl *n)
 {
     n->cq[cq->cqid] = NULL;
-    /*
-     * Other queues on this vector may have entries whose interrupt is still
-     * counted, or already handed to this queue's eventfd or bottom half,
-     * which go with the queue. Signal the vector now, with the BQL held: an
-     * early interrupt is allowed, a lost one is not. A controller reset
-     * frees every queue, and the host reads none of them then.
-     */
-    if (cq->irq_enabled && n->features.ic_vec &&
-        cq->vector <= n->nr_io_queues) {
-        NvmeIcVector *v = &n->features.ic_vec[cq->vector];
-
-        if (cq->cqid) {
-            assert(v->io_users);
-            v->io_users--;
-        }
-        if (!n->cq_teardown && (v->pending || v->io_users)) {
-            nvme_isr_notify_now(cq);
-        }
-        nvme_ic_clear(n, v);
-        if (v->cq == cq) {
-            v->cq = NULL;
-        }
-    }
-    /*
-     * The route and its notifier belong to this queue, and only the controller
-     * shutdown path used to give them back: a guest that created and deleted a
-     * queue in a loop leaked one interrupt id and one file descriptor each time
-     * until the host had neither left.
-     */
-    if (cq->irq_enabled && cq->virq > 0) {
-        nvme_remove_kvm_msi_virq(cq);
-    }
+    nvme_cq_irq_cleanup(cq);
     if (cq->dma_addr_hva) {
         dma_memory_unmap(pci_get_address_space(&n->parent_obj),
                          (void *)cq->dma_addr_hva, cq->dma_map_len, 1,
@@ -1492,8 +1453,6 @@ void nvme_free_cq(NvmeCQueue *cq, FemuCtrl *n)
         cq->dma_addr_hva = 0;
         cq->dma_map_len = 0;
     }
-    msix_vector_unuse(&n->parent_obj, cq->vector);
-    nvme_cq_irq_cleanup(cq);
     if (cq->prp_list) {
         g_free(cq->prp_list);
         cq->prp_list = NULL;

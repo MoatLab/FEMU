@@ -831,6 +831,15 @@ timer. An error in any batch remains urgent until the vector is cleared.
 `intr.c` owns the notification decision and the deadline lookup used by
 both active and parked pollers.
 
+The controller allocates vector state before creating queues. Once the
+poller count is known, `nvme_irq_bind_pollers()` assigns every vector a
+bit in its owner's deadline bitmap. Queue installation registers the
+MSI-X vector and its notification bottom half. Deletion releases the
+queue's route and bottom half before unmapping its ring. Outside reset,
+a pending interrupt or a remaining I/O queue on that vector triggers a
+synchronous notification before the route is removed. The controller
+releases the bitmap and vector tables together after queue teardown.
+
 Interrupt Coalescing (Feature 08h) holds the interrupt of an I/O completion
 queue's vector until enough entries wait, or until the oldest waits too
 long. The threshold THR (0's based entries) and the time TIME (100 us steps)

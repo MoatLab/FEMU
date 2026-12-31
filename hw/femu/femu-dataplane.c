@@ -323,19 +323,7 @@ static void nvme_init_poller(FemuCtrl *n)
 
     n->nr_pollers = femu_poller_count(n);
 
-    /*
-     * Vector i belongs to poller i % nr_pollers (zero is the last).
-     * Pack each owner's strided vectors together for the deadline scan.
-     */
-    n->ic_words = BITS_TO_LONGS(n->nr_io_queues / n->nr_pollers + 1);
-    n->ic_held = g_new0(unsigned long, n->ic_words * n->nr_pollers);
-    for (i = 0; i <= n->nr_io_queues; i++) {
-        NvmeIcVector *v = &n->features.ic_vec[i];
-        unsigned slot = i / n->nr_pollers;
-
-        v->held_word = (i % n->nr_pollers) * n->ic_words + BIT_WORD(slot);
-        v->held_bit = slot % BITS_PER_LONG;
-    }
+    nvme_irq_bind_pollers(n);
 
     n->cpl_backlog = g_new0(NvmeCplBacklog, n->nr_pollers + 1);
     for (i = 1; i <= n->nr_pollers; i++) {
@@ -573,7 +561,6 @@ void nvme_destroy_poller(FemuCtrl *n)
     g_free(n->poller_args);
     n->poller_args = NULL;
     g_free(n->cpl_backlog);
-    g_clear_pointer(&n->ic_held, g_free);
     /* unplug gave back every hung request in femu_events_free() */
     g_clear_pointer(&n->fs_hung, g_free);
     qemu_vfree(n->fs_fence_ack);

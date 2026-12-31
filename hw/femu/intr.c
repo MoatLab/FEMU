@@ -5,6 +5,54 @@
 
 static void nvme_isr_notify_legacy(void *opaque);
 
+void nvme_irq_vectors_init(FemuCtrl *n)
+{
+    n->features.int_vector_config =
+        g_malloc0(sizeof(*n->features.int_vector_config) *
+                  (n->nr_io_queues + 1));
+    n->features.ic_vec = g_new0(NvmeIcVector, n->nr_io_queues + 1);
+    for (int v = 0; v <= n->nr_io_queues; v++) {
+        qemu_spin_init(&n->features.ic_vec[v].lock);
+    }
+}
+
+/* Poller count is fixed after controller realization chooses the topology. */
+void nvme_irq_bind_pollers(FemuCtrl *n)
+{
+    /*
+     * Vector i belongs to poller i % nr_pollers (zero is the last).
+     * Pack each owner's strided vectors together for the deadline scan.
+     */
+    n->ic_words = BITS_TO_LONGS(n->nr_io_queues / n->nr_pollers + 1);
+    n->ic_held = g_new0(unsigned long, n->ic_words * n->nr_pollers);
+    for (int i = 0; i <= n->nr_io_queues; i++) {
+        NvmeIcVector *v = &n->features.ic_vec[i];
+        unsigned slot = i / n->nr_pollers;
+
+        v->held_word = (i % n->nr_pollers) * n->ic_words + BIT_WORD(slot);
+        v->held_bit = slot % BITS_PER_LONG;
+    }
+}
+
+void nvme_irq_vectors_cleanup(FemuCtrl *n)
+{
+    g_clear_pointer(&n->ic_held, g_free);
+    n->ic_words = 0;
+    g_clear_pointer(&n->features.ic_vec, g_free);
+    g_clear_pointer(&n->features.int_vector_config, g_free);
+}
+
+/* Hold the vector lock or pause the pollers before dropping a deadline. */
+static inline void nvme_ic_clear(FemuCtrl *n, NvmeIcVector *v)
+{
+    if (v->held) {
+        qatomic_and(&n->ic_held[v->held_word], ~BIT_MASK(v->held_bit));
+        v->held = false;
+    }
+    v->pending = 0;
+    v->urgent = false;
+}
+
 static int nvme_add_kvm_msi_virq(FemuCtrl *n, NvmeCQueue *cq)
 {
     int virq;
@@ -157,7 +205,7 @@ void nvme_irqfd_config_written(FemuCtrl *n, uint32_t addr, int len)
     }
 }
 
-void nvme_remove_kvm_msi_virq(NvmeCQueue *cq)
+static void nvme_remove_kvm_msi_virq(NvmeCQueue *cq)
 {
     /* the queue goes away: a stranded signal has no queue to notify */
     nvme_irqfd_stop(cq, false);
@@ -356,12 +404,12 @@ void nvme_isr_notify_admin(void *opaque)
  * Signal @cq's vector now, on a thread that holds the BQL: no bottom half
  * that a queue delete could cancel before it runs.
  */
-void nvme_isr_notify_now(NvmeCQueue *cq)
+static void nvme_isr_notify_now(NvmeCQueue *cq)
 {
     nvme_isr_notify_legacy(cq);
 }
 
-void nvme_isr_notify_io(void *opaque)
+static void nvme_isr_notify_io(void *opaque)
 {
     NvmeCQueue *cq = opaque;
 
@@ -600,11 +648,56 @@ int64_t nvme_ic_earliest_deadline(FemuCtrl *n, unsigned index)
 
 void nvme_cq_irq_init(NvmeCQueue *cq)
 {
+    FemuCtrl *n = cq->ctrl;
+
+    cq->virq = -1;
+    cq->irqfd_on = false;
+    cq->irqfd_attached = false;
+    cq->irqfd_users = 0;
+    msix_vector_use(&n->parent_obj, cq->vector);
     cq->irq_bh = qemu_bh_new(nvme_isr_notify_legacy, cq);
+    if (cq->cqid && cq->irq_enabled && cq->vector <= n->nr_io_queues) {
+        n->features.ic_vec[cq->vector].io_users++;
+    }
 }
 
 void nvme_cq_irq_cleanup(NvmeCQueue *cq)
 {
+    FemuCtrl *n = cq->ctrl;
+
+    /*
+     * Other queues on this vector may have entries whose interrupt is still
+     * counted, or already handed to this queue's eventfd or bottom half,
+     * which go with the queue. Signal the vector now, with the BQL held: an
+     * early interrupt is allowed, a lost one is not. A controller reset
+     * frees every queue, and the host reads none of them then.
+     */
+    if (cq->irq_enabled && n->features.ic_vec &&
+        cq->vector <= n->nr_io_queues) {
+        NvmeIcVector *v = &n->features.ic_vec[cq->vector];
+
+        if (cq->cqid) {
+            assert(v->io_users);
+            v->io_users--;
+        }
+        if (!n->cq_teardown && (v->pending || v->io_users)) {
+            nvme_isr_notify_now(cq);
+        }
+        nvme_ic_clear(n, v);
+        if (v->cq == cq) {
+            v->cq = NULL;
+        }
+    }
+    /*
+     * The route and its notifier belong to this queue, and only the controller
+     * shutdown path used to give them back: a guest that created and deleted a
+     * queue in a loop leaked one interrupt id and one file descriptor each time
+     * until the host had neither left.
+     */
+    if (cq->irq_enabled && cq->virq > 0) {
+        nvme_remove_kvm_msi_virq(cq);
+    }
+    msix_vector_unuse(&n->parent_obj, cq->vector);
     if (cq->irq_bh) {
         qemu_bh_delete(cq->irq_bh);
         cq->irq_bh = NULL;

@@ -612,10 +612,7 @@ static void femu_realize_undo(FemuCtrl *n)
         qemu_mutex_destroy(&n->streams_lock);
         qemu_mutex_destroy(&n->nvme_mig_lock);
     }
-    g_free(n->features.int_vector_config);
-    n->features.int_vector_config = NULL;
-    g_free(n->features.ic_vec);
-    n->features.ic_vec = NULL;
+    nvme_irq_vectors_cleanup(n);
     /* the CMB region owns the buffer and goes with the device */
     n->cmbuf = NULL;
     if (!n->shared_storage) {
@@ -1369,13 +1366,7 @@ void femu_realize_steps(PCIDevice *pci_dev, Error **errp)
     n->aer_bh = qemu_bh_new_guarded(femu_aer_bh, n,
                                     &DEVICE(n)->mem_reentrancy_guard);
     femu_cancel_init(n);
-    n->features.int_vector_config =
-        g_malloc0(sizeof(*n->features.int_vector_config) *
-                  (n->nr_io_queues + 1));
-    n->features.ic_vec = g_new0(NvmeIcVector, n->nr_io_queues + 1);
-    for (int v = 0; v <= n->nr_io_queues; v++) {
-        qemu_spin_init(&n->features.ic_vec[v].lock);
-    }
+    nvme_irq_vectors_init(n);
 
     /* From here on, refusal must unwind the backend and controller state. */
     if (n->policy_plugin && *n->policy_plugin) {
@@ -1927,8 +1918,7 @@ static void femu_exit(PCIDevice *pci_dev)
     if (!n->shared_storage) {
         g_free(n->namespaces);
     }
-    g_free(n->features.int_vector_config);
-    g_free(n->features.ic_vec);
+    nvme_irq_vectors_cleanup(n);
     {
         NvmeAsyncEvent *event;
 

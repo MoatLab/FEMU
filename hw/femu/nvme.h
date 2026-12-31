@@ -1396,24 +1396,6 @@ static inline bool nvme_dp_dtype_invalid(NvmeNamespace *ns, uint8_t dtype)
 {
     return ns->dp_enabled && dtype && dtype != NVME_DIRECTIVE_DATA_PLACEMENT;
 }
-void nvme_cq_notify(FemuCtrl *n, NvmeCQueue *cq);
-void nvme_ic_poll(FemuCtrl *n, unsigned index);
-bool nvme_ic_has_held(FemuCtrl *n, unsigned index);
-int64_t nvme_ic_earliest_deadline(FemuCtrl *n, unsigned index);
-void nvme_cq_notify_now(FemuCtrl *n, NvmeCQueue *cq);
-void nvme_isr_notify_now(NvmeCQueue *cq);
-/* Hold the vector lock or pause the pollers before dropping a deadline. */
-static inline void nvme_ic_clear(FemuCtrl *n, NvmeIcVector *v)
-{
-    if (v->held) {
-        qatomic_and(&n->ic_held[v->held_word], ~BIT_MASK(v->held_bit));
-        v->held = false;
-    }
-    v->pending = 0;
-    v->urgent = false;
-}
-
-void nvme_ic_flush(FemuCtrl *n);
 void nvme_resume_pollers(FemuCtrl *n, bool was_started);
 void nvme_clear_ctrl(FemuCtrl *n, bool shutdown, uint8_t why);
 bool nvme_take_abort(NvmeSQueue *sq, uint16_t cid);
@@ -1472,13 +1454,20 @@ void nvme_set_ctrl_name(FemuCtrl *n, NvmeNamespace *ns, const char *mn,
 
 /* Public APIs from intr.c for interrupt operations */
 void nvme_isr_notify_admin(void *opaque);
-void nvme_isr_notify_io(void *opaque);
+void nvme_irq_vectors_init(FemuCtrl *n);
+void nvme_irq_vectors_cleanup(FemuCtrl *n);
+void nvme_irq_bind_pollers(FemuCtrl *n);
+void nvme_cq_notify(FemuCtrl *n, NvmeCQueue *cq);
+void nvme_ic_poll(FemuCtrl *n, unsigned index);
+bool nvme_ic_has_held(FemuCtrl *n, unsigned index);
+int64_t nvme_ic_earliest_deadline(FemuCtrl *n, unsigned index);
+void nvme_cq_notify_now(FemuCtrl *n, NvmeCQueue *cq);
+void nvme_ic_flush(FemuCtrl *n);
 void nvme_irq_update(FemuCtrl *n);
 void nvme_irq_mask_changed(FemuCtrl *n, uint32_t unmasked);
 void nvme_cq_irq_init(NvmeCQueue *cq);
 void nvme_cq_irq_cleanup(NvmeCQueue *cq);
 int nvme_setup_virq(FemuCtrl *n, NvmeCQueue *cq);
-void nvme_remove_kvm_msi_virq(NvmeCQueue *cq);
 void nvme_irqfd_config_written(FemuCtrl *n, uint32_t addr, int len);
 int nvme_clear_virq(FemuCtrl *n);
 
