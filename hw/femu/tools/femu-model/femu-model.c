@@ -969,6 +969,11 @@ static int run_zns_engine(const FemuZnsConfig *zcfg, TraceRow *rows,
         if (r->opcode == 0x01) {
             zio.op = ZFTL_OP_WRITE;
         } else if (r->opcode == 0x7d) {
+            const FemuZnsConfig *cfg = zftl_engine_config(zeng);
+            uint64_t stride = cfg->zone_size_bytes / cfg->lba_bytes;
+
+            /* Completion traces record the landing LBA. Recover the ZSLBA. */
+            zio.slba -= zio.slba % stride;
             zio.op = ZFTL_OP_APPEND;
         } else if (r->opcode == 0x02) {
             zio.op = ZFTL_OP_READ;
@@ -1088,6 +1093,7 @@ enum {
     OPT_ZNS_STATUS_LAT,
     OPT_ZNS_RESET_CMD_NS,
     OPT_ZNS_ZONE_CAP,
+    OPT_ZNS_CROSS_ZONE_READ,
     OPT_ZNS_LUN_CONTENTION,
     OPT_ZNS_PAGE_TYPES,
     OPT_ZNS_RD,
@@ -1186,6 +1192,7 @@ int main(int argc, char **argv)
         { "zns-status-lat", required_argument, NULL, OPT_ZNS_STATUS_LAT },
         { "zns-reset-cmd-ns", required_argument, NULL, OPT_ZNS_RESET_CMD_NS },
         { "zns-zone-cap", required_argument, NULL, OPT_ZNS_ZONE_CAP },
+        { "zns-cross-zone-read", no_argument, NULL, OPT_ZNS_CROSS_ZONE_READ },
         { "zns-lun-contention", no_argument, NULL, OPT_ZNS_LUN_CONTENTION },
         { "zns-page-types", no_argument, NULL, OPT_ZNS_PAGE_TYPES },
         { "zns-pg-rd-lat", required_argument, NULL, OPT_ZNS_RD },
@@ -1511,6 +1518,9 @@ int main(int argc, char **argv)
             break;
         case OPT_ZNS_ZONE_CAP:
             READ_UINT(zcfg.zone_cap_bytes, 0, 0, INT64_MAX);
+            break;
+        case OPT_ZNS_CROSS_ZONE_READ:
+            zcfg.cross_zone_read = true;
             break;
         case OPT_ZNS_LUN_CONTENTION:
             zcfg.lun_contention = true;

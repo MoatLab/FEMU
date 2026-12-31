@@ -270,7 +270,7 @@ FemuZnsEngine *zftl_engine_create(const FemuZnsConfig *cfg, char **err_out)
             ":zcap=%" PRIu64 ":geo=%u:%u:%u:%u:ft=%u:lat=%" PRId64 ":%"
             PRId64 ":%" PRId64 ":async=%d:%" PRIu64 ":wl=%d"
             ":bus=%" PRId64 ":%" PRId64 ":%" PRId64 ":types=%d:lun=%d"
-            ":stripe=%u:%u:%d:wc=%u",
+            ":stripe=%u:%u:%d:wc=%u:cross_read=%d",
             e->cfg.devsz_mb, e->cfg.lba_bytes, e->cfg.zone_size_bytes,
             e->cfg.zone_cap_bytes, e->cfg.num_ch, e->cfg.num_lun,
             e->cfg.num_plane, e->cfg.num_blk, e->cfg.flash_type,
@@ -278,7 +278,8 @@ FemuZnsEngine *zftl_engine_create(const FemuZnsConfig *cfg, char **err_out)
             e->cfg.async_reset ? 1 : 0, e->cfg.reset_cmd_ns,
             e->cfg.wear_level, e->cfg.cmd_addr_lat_ns, e->cfg.pg_xfer_lat_ns,
             e->cfg.status_lat_ns, e->cfg.page_types, e->cfg.lun_contention,
-            channels, luns, e->cfg.zone_order_lun, e->cfg.num_wc);
+            channels, luns, e->cfg.zone_order_lun, e->cfg.num_wc,
+            e->cfg.cross_zone_read);
         g_autofree gchar *hex = g_compute_checksum_for_string(
             G_CHECKSUM_SHA256, desc, -1);
 
@@ -570,6 +571,12 @@ ZftlResult zftl_submit(FemuZnsEngine *eng, const FemuIssue *issue,
     }
     uint32_t zone_idx = (uint32_t)zidx;
 
+    if ((io->op == ZFTL_OP_RESET_ZONE || io->op == ZFTL_OP_APPEND) &&
+        io->slba % eng->zone_lbas) {
+        res.status = FEMU_MODEL_ERR_INVALID;
+        res.completion_ns = issue->arrival_ns;
+        return res;
+    }
     if (io->op == ZFTL_OP_RESET_ZONE) {
         maxlat = zeng_reset_one_zone(eng, zone_idx, issue->arrival_ns);
         res.latency_ns = maxlat;
@@ -577,18 +584,21 @@ ZftlResult zftl_submit(FemuZnsEngine *eng, const FemuIssue *issue,
         return res;
     }
 
-    if (io->nlb == 0) {
+    if (!io->nlb || (io->op != ZFTL_OP_READ && io->op != ZFTL_OP_WRITE &&
+                     io->op != ZFTL_OP_APPEND)) {
         res.status = FEMU_MODEL_ERR_INVALID;
         res.completion_ns = issue->arrival_ns;
         return res;
     }
 
     if (io->op == ZFTL_OP_READ) {
-        uint64_t total_lbas = eng->size_bytes / eng->cfg.lba_bytes;
+        /* The namespace exposes only complete zones. */
+        uint64_t limit = (eng->cfg.cross_zone_read ? eng->num_zones :
+                          zidx + 1) * eng->zone_lbas;
         uint64_t start_lpn;
         uint64_t end_lpn;
 
-        if (io->slba >= total_lbas || io->nlb > total_lbas - io->slba) {
+        if (io->nlb > limit - io->slba) {
             res.status = FEMU_MODEL_ERR_LBA_RANGE;
             res.completion_ns = issue->arrival_ns;
             return res;

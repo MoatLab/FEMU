@@ -421,6 +421,7 @@ typedef struct FemuZnsConfig {
     uint64_t reset_cmd_ns;
     bool     wear_level;
     bool     lun_contention;
+    bool     cross_zone_read;
     uint8_t  chnls_per_zone; /* zero selects all channels */
     uint8_t  luns_per_zone;  /* zero selects all LUNs per channel */
     bool     zone_order_lun;
@@ -448,7 +449,7 @@ typedef enum ZftlOp {
 } ZftlOp;
 
 typedef struct ZftlIo {
-    ZftlOp   op;
+    ZftlOp   op;  /* APPEND and RESET_ZONE require the zone start. */
     uint32_t nsid;
     uint64_t slba;
     uint32_t nlb;

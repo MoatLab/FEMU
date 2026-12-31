@@ -557,6 +557,13 @@ job when each job must keep one queue.
 
 ## Zoned replay geometry and timing
 
+Reads stay within one zone by default. Use `--zns-cross-zone-read`
+to match a controller with `zns_cross_zone_read=on`. An incomplete
+trailing zone is always outside the namespace. A single-zone reset
+requires the zone start. Replay converts the recorded landing LBA of
+an append to its zone start before submission and records the new
+landing LBA on success.
+
 For `--mode znssd`, set `--zns-chnls-per-zone` and
 `--zns-luns-per-zone` to divisors of the channel and LUN counts.
 Zero uses the whole dimension. The resulting groups have independent
