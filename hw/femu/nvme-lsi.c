@@ -777,9 +777,7 @@ uint16_t femu_lsi_log(FemuCtrl *n, NvmeCmd *cmd, uint32_t buf_len,
     } else if (!r) {
         status = NVME_INTERNAL_DEV_ERROR;
     } else {
-        status = dma_read_prp(n, s->buf + off, MIN(s->len - off, buf_len),
-                              le64_to_cpu(cmd->dptr.prp1),
-                              le64_to_cpu(cmd->dptr.prp2));
+        status = nvme_log_transfer(n, cmd, s->buf + off, MIN(s->len - off, buf_len));
     }
     if (status) {
         femu_lsi_free_cov(n, r);

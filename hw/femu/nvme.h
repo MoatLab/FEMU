@@ -1590,6 +1590,24 @@ uint16_t dma_read_cmd_exact(FemuCtrl *n, NvmeCmd *cmd, uint8_t *ptr,
 uint16_t dma_read_cmd(FemuCtrl *n, NvmeCmd *cmd, uint8_t *ptr, uint32_t len);
 uint16_t dma_read_cmd_buf(FemuCtrl *n, NvmeCmd *cmd, uint8_t *ptr,
                           uint32_t len, uint64_t buf_len);
+
+/* NUMD is zero based. Keep the full length until the admin dispatcher
+ * checks MDTS and the 32-bit DMA limit, even for short log pages. */
+static inline uint64_t nvme_log_length(const NvmeCmd *cmd)
+{
+    uint64_t hi = le32_to_cpu(cmd->cdw11) & 0xffff;
+    uint64_t lo = le32_to_cpu(cmd->cdw10) >> 16;
+
+    return (((hi << 16) | lo) + 1) * 4;
+}
+
+/* A short page still uses the PRP layout of the full host buffer. */
+static inline uint16_t nvme_log_transfer(FemuCtrl *n, NvmeCmd *cmd,
+                                         uint8_t *data, uint32_t len)
+{
+    return dma_read_cmd_buf(n, cmd, data, len, nvme_log_length(cmd));
+}
+
 uint16_t dma_read_prp_fill(FemuCtrl *n, const uint8_t *ptr, uint32_t len,
                            uint32_t xfer, uint64_t prp1, uint64_t prp2);
 /* Cursor into a caller-owned PRP mapping. A NULL source emits zeroes. */

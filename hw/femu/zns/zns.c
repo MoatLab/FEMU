@@ -3000,8 +3000,6 @@ static uint16_t zns_changed_zone_list(FemuCtrl *n, NvmeNamespace *ns,
                                       bool rae)
 {
     struct zns_ssd *zns = ns->zns;
-    uint64_t prp1 = le64_to_cpu(cmd->dptr.prp1);
-    uint64_t prp2 = le64_to_cpu(cmd->dptr.prp2);
     uint64_t snap_seq;
     uint32_t trans_len;
     uint16_t status;
@@ -3049,7 +3047,7 @@ static uint16_t zns_changed_zone_list(FemuCtrl *n, NvmeNamespace *ns,
     }
 
     trans_len = MIN(len, ZNS_CHANGED_ZONE_LOG_SIZE - off);
-    status = dma_read_prp(n, log + off, trans_len, prp1, prp2);
+    status = nvme_log_transfer(n, cmd, log + off, trans_len);
     g_free(log);
     if (status || rae) {
         return status;
@@ -3086,30 +3084,27 @@ static uint16_t zns_changed_zone_list(FemuCtrl *n, NvmeNamespace *ns,
 static uint16_t zns_get_log(FemuCtrl *n, NvmeCmd *cmd)
 {
     uint32_t dw10 = le32_to_cpu(cmd->cdw10);
-    uint32_t dw11 = le32_to_cpu(cmd->cdw11);
     uint32_t dw12 = le32_to_cpu(cmd->cdw12);
     uint32_t dw13 = le32_to_cpu(cmd->cdw13);
     uint32_t nsid = le32_to_cpu(cmd->nsid);
     uint8_t lid = dw10 & 0xff;
     bool rae = (dw10 >> 15) & 0x1;
-    uint32_t numdl = dw10 >> 16;
-    uint32_t numdu = dw11 & 0xffff;
     uint64_t off = ((uint64_t)dw13 << 32) | dw12;
-    uint32_t len = (((numdu << 16) | numdl) + 1) << 2;
+    uint64_t len = nvme_log_length(cmd);
     NvmeNamespace *ns;
 
     if (lid != NVME_LOG_CHANGED_ZONE_LIST) {
         return NVME_INVALID_LOG_ID | NVME_DNR;
     }
     /* the log is a list of 8 byte ZSLBAs, so the offset must be 8 byte aligned */
-    if (off & 0x7) {
+    if (len > UINT32_MAX || (off & 0x7)) {
         return NVME_INVALID_FIELD | NVME_DNR;
     }
     /* the list is per namespace, so the broadcast identifier has no meaning */
-    if (nsid == 0 || nsid == NVME_NSID_BROADCAST || nsid > n->num_namespaces) {
+    ns = nvme_ns(n, nsid);
+    if (!ns) {
         return NVME_INVALID_NSID | NVME_DNR;
     }
-    ns = &n->namespaces[nsid - 1];
     /* the page exists only for a zoned namespace; ns->zns marks one */
     if (ns->csi != NVME_CSI_ZONED || !ns->zns) {
         return NVME_INVALID_FIELD | NVME_DNR;

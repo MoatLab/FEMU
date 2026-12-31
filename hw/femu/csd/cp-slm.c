@@ -1108,11 +1108,9 @@ uint16_t csd_cp_get_log(FemuCtrl *n, NvmeCmd *cmd)
 {
     FemuCsdState *csd = csd_state(n);
     uint32_t dw10 = le32_to_cpu(cmd->cdw10);
-    uint32_t dw11 = le32_to_cpu(cmd->cdw11);
     uint8_t lid = dw10 & 0xff;
     bool only = (dw10 >> 8) & 0x1;
-    uint64_t len = ((((uint64_t)(dw11 & 0xffff) << 16) | (dw10 >> 16)) + 1)
-                   << 2;
+    uint64_t len = nvme_log_length(cmd);
     uint64_t off = ((uint64_t)le32_to_cpu(cmd->cdw13) << 32) |
                    le32_to_cpu(cmd->cdw12);
     g_autofree uint8_t *log = NULL;
@@ -1143,9 +1141,7 @@ uint16_t csd_cp_get_log(FemuCtrl *n, NvmeCmd *cmd)
     if (off > size) {
         return NVME_INVALID_FIELD | NVME_DNR;
     }
-    return dma_read_prp(n, log + off, MIN(len, size - off),
-                        le64_to_cpu(cmd->dptr.prp1),
-                        le64_to_cpu(cmd->dptr.prp2));
+    return nvme_log_transfer(n, cmd, log + off, MIN(len, size - off));
 }
 
 /* ========== Execute Program ========== */

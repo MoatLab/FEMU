@@ -920,6 +920,22 @@ when it has none does the controller's table answer. The
 [extension interface](../development/extension-interface.md) gives the rules
 of each hook.
 
+### Admin report transfers
+
+Get Log Page decodes the zero-based dword count into a 64-bit byte
+length before checking the transfer limit. A short page can end after
+the first PRP while the requested buffer spans three or more pages.
+In that case PRP2 still points to a list. `nvme_log_transfer()` keeps
+the requested length separate from the bytes the handler returns.
+Pages that specify zero padding use the mapped fill path instead.
+
+Get LBA Status resolves the full PRP list before scanning the namespace.
+It writes 16-byte descriptors in 4 KiB batches, zeroes unused space,
+then writes the count and completion flag. The PRP mapping grows with
+the transfer size. Descriptor scratch space stays fixed. If DMA fails,
+the command reports failure and earlier batches can remain in host
+memory.
+
 ### Capability registry
 
 `hw/femu/nvme-caps.c` is the one place that says what the controller
@@ -1986,9 +2002,12 @@ The documentation example above (`frontend-sharded-pollers`) is started by
 | `hw/femu/femu-validate.c`, `hw/femu/femu-subsys.c` | Configuration checks, subsystem state and feature reset |
 | `hw/femu/femu-workers.c` | `femu_ftl_thread()`, `femu_needs_ftl_thread()` |
 | `hw/femu/femu-dataplane.c` | `nvme_init_poller()`, `nvme_start_dataplane()`, RAM listeners, poller shutdown and ring cleanup |
-| `hw/femu/nvme-admin.c` | Admin dispatch, doorbell buffer setup, namespace management, Format, Sanitize, abort and asynchronous events |
+| `hw/femu/nvme-admin.c` | Admin dispatch, doorbell buffer setup, abort and command completion |
+| `hw/femu/admin-namespaces.c` | Namespace management, Format and Get LBA Status |
+| `hw/femu/admin-sanitize.c`, `hw/femu/admin-security.c` | Sanitize, Lockdown and security commands |
+| `hw/femu/admin-events.c` | Asynchronous events and changed namespace reporting |
 | `hw/femu/admin-queues.c` | Submission and completion queue creation and deletion |
-| `hw/femu/admin-identify.c`, `hw/femu/admin-features.c`, `hw/femu/admin-logs.c` | Identify, feature capabilities and handlers, log construction |
+| `hw/femu/admin-identify.c`, `hw/femu/admin-features.c`, `hw/femu/admin-logs.c` | Identify, feature capabilities and handlers, Get Log Page routing and log construction |
 | `hw/femu/nvme-caps.c` | `nvme_admin_effects()`, `nvme_io_effects()`, `nvme_ns_io_effects()`, `nvme_log_support()`, `nvme_log_csi()`, `nvme_caps_id_ctrl()` |
 | `hw/femu/nvme-io.c` | `nvme_poller()`, `nvme_process_sq_io()`, `nvme_update_sq_eventidx()`, `nvme_process_cq_cpl()`, `nvme_post_cqe()` |
 | `hw/femu/io-commands.c` | `nvme_io_cmd()`, `nvme_rw()`, optional commands and mode dispatch |

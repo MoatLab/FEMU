@@ -845,9 +845,7 @@ uint16_t nvme_resv_log(FemuCtrl *n, NvmeCmd *cmd, uint32_t len, uint64_t off,
     }
     qemu_mutex_unlock(&n->rn_lock);
 
-    status = dma_read_prp(n, page + off, MIN(sizeof(page) - off, len),
-                          le64_to_cpu(cmd->dptr.prp1),
-                          le64_to_cpu(cmd->dptr.prp2));
+    status = nvme_log_transfer(n, cmd, page + off, MIN(sizeof(page) - off, len));
     if (!status && !rae) {
         /* clear and post again under the lock that posts new notices */
         qemu_mutex_lock(&n->rn_lock);

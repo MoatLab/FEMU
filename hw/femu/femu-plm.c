@@ -1340,9 +1340,7 @@ uint16_t femu_plm_set_log(FemuCtrl *n, NvmeCmd *cmd, uint32_t len,
     stq_le_p(log + 144, est[2]);                    /* DTWTE */
 
     n_bytes = MIN(sizeof(log) - off, len);
-    status = dma_read_prp(n, log + off, n_bytes,
-                          le64_to_cpu(cmd->dptr.prp1),
-                          le64_to_cpu(cmd->dptr.prp2));
+    status = nvme_log_transfer(n, cmd, log + off, n_bytes);
     /* only a read that returned ETYP (bytes 3:2) clears what it reported */
     if (!status && !rae && ev && off <= 2 && off + n_bytes >= 4) {
         qatomic_and(&pl->events, ~ev);
@@ -1367,7 +1365,7 @@ uint16_t femu_plm_event_log(FemuCtrl *n, NvmeCmd *cmd, uint32_t len,
                             uint64_t off, bool rae)
 {
     uint8_t log[FEMU_PLM_AGG_SIZE] = { 0 };
-    g_autofree uint8_t *buf = g_malloc0(len);
+    uint32_t avail = off < sizeof(log) ? sizeof(log) - off : 0;
     uint32_t seen = qatomic_read(&n->plm_st.events);
     uint32_t etyp;
     uint16_t status;
@@ -1376,11 +1374,9 @@ uint16_t femu_plm_event_log(FemuCtrl *n, NvmeCmd *cmd, uint32_t len,
         log[0] = 1;                                 /* NUMENT */
         stw_le_p(log + 8, FEMU_PLM_NVMSETID);       /* entry 1 */
     }
-    if (off < sizeof(log)) {
-        memcpy(buf, log + off, MIN(sizeof(log) - off, len));
-    }
-    status = dma_read_prp(n, buf, len, le64_to_cpu(cmd->dptr.prp1),
-                          le64_to_cpu(cmd->dptr.prp2));
+    status = dma_read_prp_fill(n, log + MIN(off, sizeof(log)), avail, len,
+                               le64_to_cpu(cmd->dptr.prp1),
+                               le64_to_cpu(cmd->dptr.prp2));
     /* qtest only: an entry that comes after the copy, as from the FTL */
     etyp = qatomic_xchg(&n->plm_st.after_copy, 0);
     if (etyp) {

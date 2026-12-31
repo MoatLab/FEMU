@@ -243,9 +243,7 @@ static uint16_t nvme_streams_receive(FemuCtrl *n, NvmeNamespace *ns,
     default:
         return NVME_INVALID_FIELD | NVME_DNR;
     }
-    return dma_read_prp(n, buf, MIN(len, size),
-                        le64_to_cpu(cmd->dptr.prp1),
-                        le64_to_cpu(cmd->dptr.prp2));
+    return dma_read_cmd_buf(n, cmd, buf, MIN(len, size), len);
 }
 
 static uint16_t nvme_directive_locked(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe)
@@ -311,9 +309,7 @@ static uint16_t nvme_directive_locked(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe)
         params[32] = 1 | (ns->streams_enabled ? 2 : 0) |
                      (ns->dp_enabled ? 4 : 0);
         params[64] = nvme_fdp_directive(n) ? 4 : 0;
-        return dma_read_prp(n, params, MIN(len, sizeof(params)),
-                            le64_to_cpu(cmd->dptr.prp1),
-                            le64_to_cpu(cmd->dptr.prp2));
+        return dma_read_cmd_buf(n, cmd, params, MIN(len, sizeof(params)), len);
     }
     if (((dw12 >> 8) & 0xff) == NVME_DIRECTIVE_DATA_PLACEMENT) {
         if (!ns) {

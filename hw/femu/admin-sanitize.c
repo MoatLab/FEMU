@@ -344,9 +344,7 @@ uint16_t nvme_sanitize_log(FemuCtrl *n, NvmeCmd *cmd, uint32_t buf_len,
     }
 transfer:
     trans_len = MIN(sizeof(log) - off, buf_len);
-    status = dma_read_prp(n, log + off, trans_len,
-                          le64_to_cpu(cmd->dptr.prp1),
-                          le64_to_cpu(cmd->dptr.prp2));
+    status = nvme_log_transfer(n, cmd, log + off, trans_len);
     /* a read without RAE clears Sanitize Operation Completed */
     if (!status && !rae) {
         nvme_clear_ns_events(n, NVME_AER_TYPE_IO_SPECIFIC, NVME_LOG_SANITIZE,
@@ -392,9 +390,7 @@ uint16_t nvme_sanns_list_log(FemuCtrl *n, NvmeCmd *cmd,
     if (off >= size) {
         return NVME_INVALID_FIELD | NVME_DNR;
     }
-    return dma_read_prp(n, log + off, MIN(size - off, buf_len),
-                        le64_to_cpu(cmd->dptr.prp1),
-                        le64_to_cpu(cmd->dptr.prp2));
+    return nvme_log_transfer(n, cmd, log + off, MIN(size - off, buf_len));
 }
 
 /*

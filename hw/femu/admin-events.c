@@ -92,10 +92,8 @@ uint16_t nvme_changed_ns_log(FemuCtrl *n, NvmeCmd *cmd, uint32_t len,
     for (uint32_t i = 0; i < n->changed_ns_count; i++) {
         list[i] = cpu_to_le32(n->changed_nsids[i]);
     }
-    status = dma_read_prp(n, (uint8_t *)list + off,
-                          MIN(len, sizeof(list) - off),
-                          le64_to_cpu(cmd->dptr.prp1),
-                          le64_to_cpu(cmd->dptr.prp2));
+    status = nvme_log_transfer(n, cmd, (uint8_t *)list + off,
+                               MIN(len, sizeof(list) - off));
     if (!status) {
         /* The list is since the last successful read; RAE retains the event. */
         memset(n->changed_nsids, 0, sizeof(n->changed_nsids));

@@ -117,9 +117,7 @@ uint16_t nvme_lockdown_log(FemuCtrl *n, NvmeCmd *cmd, uint32_t buf_len,
         }
     }
     log[3] = len;
-    return dma_read_prp(n, log + off, MIN(sizeof(log) - off, buf_len),
-                        le64_to_cpu(cmd->dptr.prp1),
-                        le64_to_cpu(cmd->dptr.prp2));
+    return nvme_log_transfer(n, cmd, log + off, MIN(sizeof(log) - off, buf_len));
 }
 
 /* the longest Security Send or Receive transfer the controller takes */

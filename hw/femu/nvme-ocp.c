@@ -296,8 +296,7 @@ uint16_t femu_ocp_lat_log(FemuCtrl *n, NvmeCmd *cmd, uint32_t len,
     memcpy(&log[496], lm_guid, sizeof(lm_guid));
 
     len = MIN(4096 - off, len);
-    return dma_read_prp(n, log + off, len, le64_to_cpu(cmd->dptr.prp1),
-                        le64_to_cpu(cmd->dptr.prp2));
+    return nvme_log_transfer(n, cmd, log + off, len);
 }
 
 /*

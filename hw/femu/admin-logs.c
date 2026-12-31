@@ -18,8 +18,6 @@ static uint16_t nvme_error_log_info(FemuCtrl *n, NvmeCmd *cmd, uint32_t buf_len,
                                     uint64_t off, bool rae)
 {
     uint32_t trans_len;
-    uint64_t prp1 = le64_to_cpu(cmd->dptr.prp1);
-    uint64_t prp2 = le64_to_cpu(cmd->dptr.prp2);
     uint64_t log_len = sizeof(*n->elpes) * (n->elpe + 1);
     g_autofree NvmeErrorLog *log = g_new0(NvmeErrorLog, n->elpe + 1);
     uint16_t status;
@@ -53,7 +51,7 @@ static uint16_t nvme_error_log_info(FemuCtrl *n, NvmeCmd *cmd, uint32_t buf_len,
     qemu_spin_unlock(&n->elp_lock);
 
     trans_len = MIN(log_len - off, buf_len);
-    status = dma_read_prp(n, (uint8_t *)log + off, trans_len, prp1, prp2);
+    status = nvme_log_transfer(n, cmd, (uint8_t *)log + off, trans_len);
     /* as for SMART, Retain Asynchronous Event keeps the event reported */
     if (!status && !rae) {
         nvme_clear_events(n, NVME_AER_TYPE_ERROR);
@@ -151,9 +149,7 @@ static uint16_t nvme_fid_effects(FemuCtrl *n, NvmeCmd *cmd, uint8_t csi,
 
     trans_len = MIN(sizeof(fis) - off, buf_len);
 
-    return dma_read_prp(n, (uint8_t *)fis + off, trans_len,
-                        le64_to_cpu(cmd->dptr.prp1),
-                        le64_to_cpu(cmd->dptr.prp2));
+    return nvme_log_transfer(n, cmd, (uint8_t *)fis + off, trans_len);
 }
 
 /*
@@ -177,9 +173,7 @@ static uint16_t nvme_mi_effects(FemuCtrl *n, NvmeCmd *cmd, uint32_t buf_len,
 
     trans_len = MIN(sizeof(page) - off, buf_len);
 
-    return dma_read_prp(n, page + off, trans_len,
-                        le64_to_cpu(cmd->dptr.prp1),
-                        le64_to_cpu(cmd->dptr.prp2));
+    return nvme_log_transfer(n, cmd, page + off, trans_len);
 }
 
 /*
@@ -192,8 +186,6 @@ static uint16_t nvme_mi_effects(FemuCtrl *n, NvmeCmd *cmd, uint32_t buf_len,
 static uint16_t nvme_supported_log_pages(FemuCtrl *n, NvmeCmd *cmd,
                                          uint32_t buf_len, uint64_t off)
 {
-    uint64_t prp1 = le64_to_cpu(cmd->dptr.prp1);
-    uint64_t prp2 = le64_to_cpu(cmd->dptr.prp2);
     uint32_t lids[256] = {};
     uint32_t trans_len;
     uint8_t csi = nvme_log_csi(n, le32_to_cpu(cmd->cdw14) >> 24);
@@ -236,7 +228,7 @@ static uint16_t nvme_supported_log_pages(FemuCtrl *n, NvmeCmd *cmd,
 
     trans_len = MIN(sizeof(lids) - off, buf_len);
 
-    return dma_read_prp(n, (uint8_t *)lids + off, trans_len, prp1, prp2);
+    return nvme_log_transfer(n, cmd, (uint8_t *)lids + off, trans_len);
 }
 
 /*
@@ -576,8 +568,6 @@ static uint32_t nvme_tel_capture(FemuCtrl *n, FemuStatsLog *ctrl,
 static uint16_t nvme_femu_stats_info(FemuCtrl *n, NvmeCmd *cmd,
                                      uint32_t buf_len, uint64_t off)
 {
-    uint64_t prp1 = le64_to_cpu(cmd->dptr.prp1);
-    uint64_t prp2 = le64_to_cpu(cmd->dptr.prp2);
     FemuStatsLog stats;
     uint32_t trans_len;
 
@@ -592,7 +582,7 @@ static uint16_t nvme_femu_stats_info(FemuCtrl *n, NvmeCmd *cmd,
         nvme_stats_block_reads(n, &stats, NULL, 0);
     }
 
-    return dma_read_prp(n, (uint8_t *)&stats + off, trans_len, prp1, prp2);
+    return nvme_log_transfer(n, cmd, (uint8_t *)&stats + off, trans_len);
 }
 
 /* store @v in @n bytes, little endian, at most the largest value they hold */
@@ -760,8 +750,7 @@ static uint16_t nvme_ocp_smart_log(FemuCtrl *n, NvmeCmd *cmd, uint32_t buf_len,
     nvme_ocp_trailer(log, 6, nvme_ocp_smart_guid);
 
     buf_len = MIN(sizeof(log) - off, buf_len);
-    return dma_read_prp(n, log + off, buf_len, le64_to_cpu(cmd->dptr.prp1),
-                        le64_to_cpu(cmd->dptr.prp2));
+    return nvme_log_transfer(n, cmd, log + off, buf_len);
 }
 
 /* the OCP Hardware Component log GUID BCB6821F30CD4ED0B76B31B99F0F57DCh */
@@ -883,8 +872,7 @@ static uint16_t nvme_ocp_devcap_log(FemuCtrl *n, NvmeCmd *cmd, uint32_t len,
     memcpy(&log[4080], nvme_ocp_devcap_guid, 16);
 
     len = MIN(4096 - off, len);
-    return dma_read_prp(n, log + off, len, le64_to_cpu(cmd->dptr.prp1),
-                        le64_to_cpu(cmd->dptr.prp2));
+    return nvme_log_transfer(n, cmd, log + off, len);
 }
 
 /*
@@ -903,8 +891,7 @@ static uint16_t nvme_ocp_erec_log(FemuCtrl *n, NvmeCmd *cmd, uint32_t buf_len,
     nvme_ocp_trailer(log, 3, nvme_ocp_erec_guid);
 
     buf_len = MIN(sizeof(log) - off, buf_len);
-    return dma_read_prp(n, log + off, buf_len, le64_to_cpu(cmd->dptr.prp1),
-                        le64_to_cpu(cmd->dptr.prp2));
+    return nvme_log_transfer(n, cmd, log + off, buf_len);
 }
 
 /* OCP 2.7 Firmware Activation History (C2h, 4096 B, version 1). */
@@ -927,8 +914,7 @@ static uint16_t nvme_ocp_fwact_log(FemuCtrl *n, NvmeCmd *cmd, uint32_t len,
     memcpy(&log[4080], nvme_ocp_fwact_guid, 16);
 
     len = MIN(4096 - off, len);
-    return dma_read_prp(n, log + off, len, le64_to_cpu(cmd->dptr.prp1),
-                        le64_to_cpu(cmd->dptr.prp2));
+    return nvme_log_transfer(n, cmd, log + off, len);
 }
 
 /* OCP 2.7 Unsupported Requirements (C5h, 4096 B, version 1). */
@@ -950,8 +936,7 @@ static uint16_t nvme_ocp_unsupp_log(FemuCtrl *n, NvmeCmd *cmd, uint32_t len,
     memcpy(&log[4080], nvme_ocp_unsupp_guid, 16);
 
     len = MIN(4096 - off, len);
-    return dma_read_prp(n, log + off, len, le64_to_cpu(cmd->dptr.prp1),
-                        le64_to_cpu(cmd->dptr.prp2));
+    return nvme_log_transfer(n, cmd, log + off, len);
 }
 
 /* OCP 2.7 TCG Configuration (C7h, 512 B, version 1). */
@@ -972,8 +957,7 @@ static uint16_t nvme_ocp_tcg_log(FemuCtrl *n, NvmeCmd *cmd, uint32_t len,
     nvme_ocp_trailer(log, 1, nvme_ocp_tcg_guid);
 
     len = MIN(sizeof(log) - off, len);
-    return dma_read_prp(n, log + off, len, le64_to_cpu(cmd->dptr.prp1),
-                        le64_to_cpu(cmd->dptr.prp2));
+    return nvme_log_transfer(n, cmd, log + off, len);
 }
 
 /* OCP 2.7 Telemetry String Log (C9h, 4096 B, version 1). */
@@ -996,8 +980,7 @@ static uint16_t nvme_ocp_tstr_log(FemuCtrl *n, NvmeCmd *cmd, uint32_t len,
     memcpy(&log[4080], nvme_ocp_tstr_guid, 16);
 
     len = MIN(4096 - off, len);
-    return dma_read_prp(n, log + off, len, le64_to_cpu(cmd->dptr.prp1),
-                        le64_to_cpu(cmd->dptr.prp2));
+    return nvme_log_transfer(n, cmd, log + off, len);
 }
 
 /*
@@ -1263,8 +1246,6 @@ void nvme_smart_fill(FemuCtrl *n, NvmeSmartLog *smart_out)
 static uint16_t nvme_smart_info(FemuCtrl *n, NvmeCmd *cmd, uint32_t buf_len,
                                 uint64_t off, bool rae)
 {
-    uint64_t prp1 = le64_to_cpu(cmd->dptr.prp1);
-    uint64_t prp2 = le64_to_cpu(cmd->dptr.prp2);
 
     uint32_t nsid = le32_to_cpu(cmd->nsid);
     uint32_t trans_len;
@@ -1296,7 +1277,7 @@ static uint16_t nvme_smart_info(FemuCtrl *n, NvmeCmd *cmd, uint32_t buf_len,
     nvme_smart_fill(n, &smart);
     femu_pel_warning(n, smart.critical_warning);
 
-    status = dma_read_prp(n, (uint8_t *)&smart + off, trans_len, prp1, prp2);
+    status = nvme_log_transfer(n, cmd, (uint8_t *)&smart + off, trans_len);
 
     /*
      * Reading this log without Retain Asynchronous Event is what clears a
@@ -1322,8 +1303,6 @@ static size_t sizeof_fdp_conf_descr(size_t nruh, size_t vss)
 static uint16_t nvme_endgrp_info(FemuCtrl *n, uint32_t buf_len,
                                  uint64_t off, NvmeCmd *cmd)
 {
-    uint64_t prp1 = le64_to_cpu(cmd->dptr.prp1);
-    uint64_t prp2 = le64_to_cpu(cmd->dptr.prp2);
     uint32_t dw11 = le32_to_cpu(cmd->cdw11);
     uint16_t endgrpid = (dw11 >> 16) & 0xffff;
     NvmeEndGrpLog info = {};
@@ -1366,7 +1345,7 @@ static uint16_t nvme_endgrp_info(FemuCtrl *n, uint32_t buf_len,
     info.no_err_info_log_entries[0] = cpu_to_le64(n->num_errors);
 
     buf_len = MIN(sizeof(info) - off, buf_len);
-    return dma_read_prp(n, (uint8_t *)&info + off, buf_len, prp1, prp2);
+    return nvme_log_transfer(n, cmd, (uint8_t *)&info + off, buf_len);
 }
 
 /*
@@ -1393,8 +1372,7 @@ static uint16_t nvme_rotational_log(FemuCtrl *n, uint32_t buf_len,
     stl_le_p(&log[20], 0);      /* FLDC */
 
     buf_len = MIN(sizeof(log) - off, buf_len);
-    return dma_read_prp(n, log + off, buf_len, le64_to_cpu(cmd->dptr.prp1),
-                        le64_to_cpu(cmd->dptr.prp2));
+    return nvme_log_transfer(n, cmd, log + off, buf_len);
 }
 
 static uint16_t nvme_fdp_confs(FemuCtrl *n, uint32_t endgrpid,
@@ -1407,8 +1385,6 @@ static uint16_t nvme_fdp_confs(FemuCtrl *n, uint32_t endgrpid,
     NvmeEnduranceGroup *endgrp;
     NvmeFdpConfsHdr *log;
     size_t nruh, fdp_descr_size;
-    uint64_t prp1 = le64_to_cpu(cmd->dptr.prp1);
-    uint64_t prp2 = le64_to_cpu(cmd->dptr.prp2);
     int i;
 
     if (endgrpid != 1 || !n->subsys) {
@@ -1465,7 +1441,7 @@ static uint16_t nvme_fdp_confs(FemuCtrl *n, uint32_t endgrpid,
         ruhd->ruht = NVME_RUHT_INITIALLY_ISOLATED;
     }
 
-    return dma_read_prp(n, (uint8_t *)buf + off, trans_len, prp1, prp2);
+    return nvme_log_transfer(n, cmd, (uint8_t *)buf + off, trans_len);
 }
 
 static uint16_t nvme_fdp_ruh_usage(FemuCtrl *n, uint32_t endgrpid,
@@ -1477,8 +1453,6 @@ static uint16_t nvme_fdp_ruh_usage(FemuCtrl *n, uint32_t endgrpid,
     NvmeRuhuDescr *ruhud;
     NvmeEnduranceGroup *endgrp;
     g_autofree uint8_t *buf = NULL;
-    uint64_t prp1 = le64_to_cpu(cmd->dptr.prp1);
-    uint64_t prp2 = le64_to_cpu(cmd->dptr.prp2);
     uint32_t log_size, trans_len;
     uint16_t i;
 
@@ -1511,7 +1485,7 @@ static uint16_t nvme_fdp_ruh_usage(FemuCtrl *n, uint32_t endgrpid,
         ruhud->ruha = ruh->ruha;
     }
 
-    return dma_read_prp(n, (uint8_t *)buf + off, trans_len, prp1, prp2);
+    return nvme_log_transfer(n, cmd, (uint8_t *)buf + off, trans_len);
 }
 
 static uint16_t nvme_fdp_stats(FemuCtrl *n, uint32_t endgrpid,
@@ -1520,8 +1494,6 @@ static uint16_t nvme_fdp_stats(FemuCtrl *n, uint32_t endgrpid,
     NvmeEnduranceGroup *endgrp;
     NvmeFdpStatsLog log = {};
     uint32_t trans_len;
-    uint64_t prp1 = le64_to_cpu(cmd->dptr.prp1);
-    uint64_t prp2 = le64_to_cpu(cmd->dptr.prp2);
 
     if (off >= sizeof(NvmeFdpStatsLog)) {
         return NVME_INVALID_FIELD | NVME_DNR;
@@ -1546,7 +1518,7 @@ static uint16_t nvme_fdp_stats(FemuCtrl *n, uint32_t endgrpid,
     }
     qemu_mutex_unlock(&endgrp->fdp.stats_lock);
 
-    return dma_read_prp(n, (uint8_t *)&log + off, trans_len, prp1, prp2);
+    return nvme_log_transfer(n, cmd, (uint8_t *)&log + off, trans_len);
 }
 
 static uint16_t nvme_fdp_events(FemuCtrl *n, uint32_t endgrpid,
@@ -1559,8 +1531,6 @@ static uint16_t nvme_fdp_events(FemuCtrl *n, uint32_t endgrpid,
     NvmeFdpEventBuffer *ebuf;
     g_autofree NvmeFdpEventsLog *elog = NULL;
     NvmeFdpEvent *event;
-    uint64_t prp1 = le64_to_cpu(cmd->dptr.prp1);
-    uint64_t prp2 = le64_to_cpu(cmd->dptr.prp2);
 
     if (endgrpid != 1 || !n->subsys) {
         return NVME_INVALID_FIELD | NVME_DNR;
@@ -1620,7 +1590,7 @@ static uint16_t nvme_fdp_events(FemuCtrl *n, uint32_t endgrpid,
     }
     qemu_mutex_unlock(&endgrp->fdp.events_lock);
 
-    return dma_read_prp(n, (uint8_t *)elog + off, trans_len, prp1, prp2);
+    return nvme_log_transfer(n, cmd, (uint8_t *)elog + off, trans_len);
 }
 
 /* ========== End FDP Log Pages ========== */
@@ -1628,8 +1598,6 @@ static uint16_t nvme_fdp_events(FemuCtrl *n, uint32_t endgrpid,
 static uint16_t nvme_cmd_effects(FemuCtrl *n, NvmeCmd *cmd, uint8_t csi,
                                  uint32_t buf_len, uint64_t off)
 {
-    uint64_t prp1 = le64_to_cpu(cmd->dptr.prp1);
-    uint64_t prp2 = le64_to_cpu(cmd->dptr.prp2);
     NvmeEffectsLog log = {};
     uint32_t trans_len;
     int i;
@@ -1645,7 +1613,7 @@ static uint16_t nvme_cmd_effects(FemuCtrl *n, NvmeCmd *cmd, uint8_t csi,
 
     trans_len = MIN(sizeof(log) - off, buf_len);
 
-    return dma_read_prp(n, ((uint8_t *)&log) + off, trans_len, prp1, prp2);
+    return nvme_log_transfer(n, cmd, ((uint8_t *)&log) + off, trans_len);
 }
 
 /*
@@ -1692,8 +1660,6 @@ static uint16_t nvme_fw_log_info(FemuCtrl *n, NvmeCmd *cmd, uint32_t buf_len,
                                  uint64_t off, bool rae)
 {
     uint32_t trans_len;
-    uint64_t prp1 = le64_to_cpu(cmd->dptr.prp1);
-    uint64_t prp2 = le64_to_cpu(cmd->dptr.prp2);
     NvmeFwSlotInfoLog fw_log = {0};
     char *frs[7] = {
         (char *)fw_log.frs1, (char *)fw_log.frs2, (char *)fw_log.frs3,
@@ -1713,7 +1679,7 @@ static uint16_t nvme_fw_log_info(FemuCtrl *n, NvmeCmd *cmd, uint32_t buf_len,
     }
     trans_len = MIN(sizeof(fw_log) - off, buf_len);
 
-    status = dma_read_prp(n, (uint8_t *)&fw_log + off, trans_len, prp1, prp2);
+    status = nvme_log_transfer(n, cmd, (uint8_t *)&fw_log + off, trans_len);
     /* a read without RAE acknowledges Firmware Activation Starting */
     if (!status && !rae) {
         nvme_clear_ns_events(n, NVME_AER_TYPE_NOTICE, NVME_LOG_FW_SLOT_INFO,
@@ -1758,9 +1724,7 @@ static uint16_t nvme_reach_log(FemuCtrl *n, NvmeCmd *cmd, uint8_t lid,
     if (off > size) {
         return NVME_INVALID_FIELD | NVME_DNR;
     }
-    return dma_read_prp(n, log + off, MIN(len, size - off),
-                        le64_to_cpu(cmd->dptr.prp1),
-                        le64_to_cpu(cmd->dptr.prp2));
+    return nvme_log_transfer(n, cmd, log + off, MIN(len, size - off));
 }
 
 /* Device Self-test log (06h): the current operation, then 20 results */
@@ -1778,8 +1742,7 @@ static uint16_t nvme_dst_log(FemuCtrl *n, NvmeCmd *cmd, uint32_t buf_len,
     memcpy(log + 4, n->dst_results, sizeof(n->dst_results));
     trans_len = MIN(sizeof(log) - off, buf_len);
 
-    return dma_read_prp(n, log + off, trans_len, le64_to_cpu(cmd->dptr.prp1),
-                        le64_to_cpu(cmd->dptr.prp2));
+    return nvme_log_transfer(n, cmd, log + off, trans_len);
 }
 
 uint16_t nvme_get_log(FemuCtrl *n, NvmeCmd *cmd)
@@ -1800,18 +1763,9 @@ uint16_t nvme_get_log(FemuCtrl *n, NvmeCmd *cmd)
     bool rae = (dw10 >> 15) & 0x1;   /* Retain Asynchronous Event */
     uint8_t  csi = le32_to_cpu(cmd->cdw14) >> 24;
     uint16_t lspi = (dw11 >> 16) & 0xffff;
-    uint64_t len;
-    uint64_t off, lpol, lpou;
-    uint32_t numdl, numdu;
+    uint64_t len = nvme_log_length(cmd);
+    uint64_t off = ((uint64_t)dw13 << 32) | dw12;
     int status;
-
-    numdl = (dw10 >> 16);
-    numdu = (dw11 & 0xffff);
-    lpol = dw12;
-    lpou = dw13;
-
-    len = ((((uint64_t)numdu << 16) | numdl) + 1) << 2;
-    off = (lpou << 32ULL) | lpol;
 
     /*
      * ocp=on lists two UUIDs (CNS 17h). Index 1 (OCP) answers 00h, C0h and

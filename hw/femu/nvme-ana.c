@@ -166,9 +166,7 @@ uint16_t nvme_ana_log(FemuCtrl *n, NvmeCmd *cmd, uint32_t len, uint64_t off,
     }
     stw_le_p(log + 8, ngrp);
 
-    status = dma_read_prp(n, log + off, MIN(size - off, len),
-                          le64_to_cpu(cmd->dptr.prp1),
-                          le64_to_cpu(cmd->dptr.prp2));
+    status = nvme_log_transfer(n, cmd, log + off, MIN(size - off, len));
     if (!status && !rae) {
         n->ana_pending = false;
         nvme_clear_ns_events(n, NVME_AER_TYPE_NOTICE, NVME_LOG_ANA, 0, true);

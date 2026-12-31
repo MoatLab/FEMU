@@ -284,7 +284,5 @@ uint16_t femu_pmeas_log(FemuCtrl *n, NvmeCmd *cmd, uint32_t buf_len,
         stq_le_p(page + 48, n->pm_max_ts);
     }
     page[56] = 255;
-    return dma_read_prp(n, page + off, MIN(sizeof(page) - off, buf_len),
-                        le64_to_cpu(cmd->dptr.prp1),
-                        le64_to_cpu(cmd->dptr.prp2));
+    return nvme_log_transfer(n, cmd, page + off, MIN(sizeof(page) - off, buf_len));
 }
