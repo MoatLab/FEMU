@@ -113,9 +113,17 @@ Where it lives: `adapter_route()`, `adapter_translate()`,
 
 ## The adapter boundary
 
-All dependencies on QEMU's CXL device layout, fixed windows, decoders, CCI
-state and KVM ioctls are in one file, `hw/femu/cxlssd/qemu-adapter.c`. The
-rest of the component talks to it through `hw/femu/cxlssd/qemu-adapter.h`.
+The QOM adapter owns device lifetime and window routing. Direct mapping
+and KVM operations live in `cxl-der.c`. The endpoint layout and private
+interfaces live in `cxl-adapter-internal.h`. The media engine uses
+`qemu-adapter.h` to communicate with the adapter.
+
+Cold checkpoints and live media migration share geometry, cache records
+and bitmap conversion in `cxl-media-state.c`. During realize the adapter
+opens the checkpoint before calling the parent. Only after the parent
+succeeds does it install the payload and labels into the destination RAM.
+The adapter owns RAM registration and the pre-copy notifier throughout.
+The Type 3 parent has its own VMState description in `cxl-type3-state.c`.
 
 ```text
   QEMU CXL core (hw/cxl, hw/mem/cxl_type3.c)      accel/kvm
@@ -126,7 +134,8 @@ rest of the component talks to it through `hw/femu/cxlssd/qemu-adapter.h`.
   | qemu-adapter.c                                                 |
   |   QOM type, realize/exit, window overlay and routing,          |
   |   invalidation, LSA control channel, QOM properties,           |
-  |   DER: memslot aliases and Cylon slot/SPTE handling,           |
+  |   cxl-der.c handles aliases and Cylon slots and SPTEs         |
+  |   cxl-media-state.c handles checkpoints and live media state  |
   |   femu_cxl_nvme_ops for a linked NVMe controller               |
   +----------------------------------------------------------------+
         |  qemu-adapter.h: FemuCxlMedia, FemuCxlOp, guard, access
@@ -168,15 +177,15 @@ table stays empty and `cxl_ssd=` is refused.
 
 | Structure | File | Fields that matter |
 | --- | --- | --- |
-| `FemuCxlSsd` | `qemu-adapter.c` | `parent_obj` (the `CXLType3Dev`), `media`, `component_overlay`, `lsa_queue` (queued control commands) |
-| `FemuCxlWindow` | `qemu-adapter.c` | One per fixed window that can reach a FEMU endpoint: the window and its `io` overlay region. Shared by all FEMU devices; removed when the last one leaves |
+| `FemuCxlSsd` | `cxl-adapter-internal.h` | `parent_obj` (the `CXLType3Dev`), `media`, `component_overlay`, `lsa_queue` (queued control commands) |
+| `FemuCxlWindow` | `cxl-adapter-internal.h` | One per fixed window that can reach a FEMU endpoint: the window and its `io` overlay region. Shared by all FEMU devices; removed when the last one leaves |
 | `FemuCxlMedia` | `qemu-adapter.h` | `backend` (payload pointer and size), `cache`, `direct` (DER state), `cca`; the guard (`busy`, `accesses`, `exclusive_waiters`, `idle` condition variable); `pages` (pages held by accesses in progress); `invalidations` (generation); `lock`, `worker_cond`, `work`, `worker` (the FTL worker); `ns.ssd` (the private FTL); NVMe link fields `nvme`, `nvme_ranges`, `nvme_taken`, `nvme_done`, `nvme_bh`; counters |
 | `FemuCxlOp` | `qemu-adapter.h` | One access, flush or eviction chain: the media time `ns` it has accumulated and the pages it holds itself |
 | `FemuCxlWork` | `qemu-adapter.h` | One FTL request on the worker queue: an `NvmeRequest`, the returned `latency`, `done`, and `done_cond`, the waiter's condition variable |
 | `FemuCxlCache`, `FemuCxlSet`, `FemuCxlEntry` | `cache.h` | `nsets`, `ways`, `policy`, `entries` and `ghosts` hash tables; per set the `small`, `main`, `ghost` and `pinned` queues; per entry `lpn`, `dirty`, `freq`, `queue`, `der_hits`, `der_displaced` |
 | `FemuCxlDer` | `der.h` | `maps` (mapped pages), `available`, `cylon`, `fast` (Cylon state), `ratio`, `installed` (memslot aliases, oldest first), replacement state, DER counters |
-| `FemuCxlMap` | `qemu-adapter.c` | One memslot alias: first page, page count, alias region, queue link |
-| `FemuCylon`, `CylonPage` | `qemu-adapter.c` | Slot reservation, memory listener, SPT chunk areas, resolved huge page frames; per mapped page the SPTE pointer and the saved MMIO SPTE |
+| `FemuCxlMap` | `cxl-adapter-internal.h` | One memslot alias: first page, page count, alias region, queue link |
+| `FemuCylon`, `CylonPage` | `cxl-adapter-internal.h` | Slot reservation, memory listener, SPT chunk areas, resolved huge page frames; per mapped page the SPTE pointer and the saved MMIO SPTE |
 | `FemuCxlCca` | `cca.h` | BAR5 regions, host ring cursors, `status`, `epoch`, `uncached_map` (one bit per media page), thread, `kick`, `stop`, counters |
 
 Keys in the cache and DER tables are full 64-bit page numbers (LPN = DPA /
@@ -975,7 +984,7 @@ describes each one; this table says where each family comes from.
 | [Cache](../reference/runtime-properties.md#cache-counters): `cache-hits`, `cache-misses`, `read-*`, `write-*`, `cache-inserts`, `cache-evictions`, `cache-entries`, `prefetch-inserts` | `femu_cxl_access()` and the cache library | Trapped lookups only; direct hits are invisible |
 | [Snapshots](../reference/runtime-properties.md#snapshot-counters): `last-*` | `stats-reset`, control command 1 | Copies taken before the event counters are cleared |
 | [Media](../reference/runtime-properties.md#media-counters): `media-reads`, `media-writes`, `media-time-ns`, `media-full`, `gc-stalls`, `gc-stall-ns` | `femu_cxl_media()` | Never cleared by `stats-reset`; take differences. `media-writes` comes from the FTL and includes linked NVMe programs |
-| [Direct mapping](../reference/runtime-properties.md#direct-mapping-counters): `der-active`, `der-probes`, `der-mapped`, `der-remaps`, `der-revocations`, `der-quiet-revocations`, `der-replacements`, `der-fallbacks`, `der-emul-exit`, `der-emul-fills`, `der-emul-failures` | DER code in `qemu-adapter.c` | `der-mapped` is a gauge and the evidence that mapping is active |
+| [Direct mapping](../reference/runtime-properties.md#direct-mapping-counters): `der-active`, `der-probes`, `der-mapped`, `der-remaps`, `der-revocations`, `der-quiet-revocations`, `der-replacements`, `der-fallbacks`, `der-emul-exit`, `der-emul-fills`, `der-emul-failures` | DER code in `cxl-der.c` | `der-mapped` is a gauge and the evidence that mapping is active |
 | [Caching API](../reference/runtime-properties.md#caching-api-counters): `cca-*` | `cca.c` | `cca-pinned` and `cca-uncached` are gauges |
 | [Other](../reference/runtime-properties.md#other-counters): `invalidations`, `nvme-drops`, `nvme-link-blocks`, `log-dropped` | Invalidation sites, NVMe drop BH, peer attachment, log writers | `invalidations` is a generation, not an error count |
 
@@ -1045,7 +1054,9 @@ Keep new QEMU or KVM dependencies in the adapter modules, so `cache.c`,
 
 | File | Contents |
 | --- | --- |
-| `hw/femu/cxlssd/qemu-adapter.c` | QOM type `femu-cxl-ssd`, realize and exit, window overlay and routing, invalidation hooks, reset chain, LSA control channel and logs, QOM properties, media migration and NVMe link ops |
+| `hw/femu/cxlssd/qemu-adapter.c` | QOM type `femu-cxl-ssd`, realize and exit, window overlay and routing, invalidation hooks, reset chain, LSA control channel and logs, QOM properties, RAM registration and NVMe link ops |
+| `hw/femu/cxlssd/cxl-media-state.c` | Cold checkpoint format, validation and installation, live media VMState and migration admission |
+| `hw/femu/cxlssd/cxl-ftl-stream.c` | FTL pre-copy baseline, delta encoding and staged section transfer |
 | `hw/femu/cxlssd/cxl-der.c` | Direct mapping, alias budget, replacement and Cylon mapping lifetime |
 | `hw/femu/cxlssd/cxl-type3-state.c` | Type 3 PCI and mailbox state, event log encoding and ordered restore |
 | `hw/femu/cxlssd/qemu-adapter.h` | `FemuCxlMedia`, `FemuCxlOp`, `FemuCxlWork`, guard and access API |

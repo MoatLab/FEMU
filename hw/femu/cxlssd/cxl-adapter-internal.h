@@ -2,6 +2,7 @@
 #ifndef CXL_ADAPTER_INTERNAL_H
 #define CXL_ADAPTER_INTERNAL_H
 
+#include "qemu/units.h"
 #include "spt.h"
 
 OBJECT_DECLARE_SIMPLE_TYPE(FemuCxlSsd, FEMU_CXL_SSD)
@@ -132,6 +133,18 @@ struct FemuCylon {
     /* The flush ioctl invalidates every translation of the VM. */
     bool flush_vm;
 };
+
+#define FEMU_CXL_LSA_SIZE (128 * MiB)
+G_DEFINE_AUTO_CLEANUP_CLEAR_FUNC(FemuCxlCache, femu_cxl_cache_destroy)
+
+uint64_t cxl_lsa_size(CXLType3Dev *dev);
+extern const VMStateDescription femu_cxl_media_vmstate;
+void cxl_checkpoint_save(Object *obj, const char *path, Error **errp);
+GMappedFile *cxl_checkpoint_open(FemuCxlMedia *s, uint64_t size,
+                                 FemuCxlCache *cache,
+                                 FemuCxlReadStream *stream, Error **errp);
+void cxl_checkpoint_install(FemuCxlMedia *s, GMappedFile *image,
+                            uint8_t *payload, uint64_t size);
 
 extern bool cylon_v2;
 PCIDevice *adapter_target(CXLFixedWindow *fw);

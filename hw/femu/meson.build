@@ -70,7 +70,8 @@ system_ss.add(when: ['CONFIG_FEMU_PCI', 'CONFIG_CXL_MEM_DEVICE'],
 specific_ss.add(when: 'CONFIG_FEMU_PCI', if_true: files('femu-freeze-kvm.c'))
 specific_ss.add(when: ['CONFIG_FEMU_PCI', 'CONFIG_CXL_MEM_DEVICE'],
                 if_true: files('cxlssd/qemu-adapter.c', 'cxlssd/cxl-der.c',
-                               'cxlssd/cxl-ftl-stream.c', 'cxlssd/cxl-type3-state.c'))
+                               'cxlssd/cxl-ftl-stream.c', 'cxlssd/cxl-media-state.c',
+                               'cxlssd/cxl-type3-state.c'))
 
 subdir('profiles')
 
