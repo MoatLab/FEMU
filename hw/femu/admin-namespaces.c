@@ -985,10 +985,17 @@ uint16_t nvme_get_lba_status(FemuCtrl *n, NvmeCmd *cmd)
     uint32_t rl = dw13 & 0xffff;
     uint64_t prp1 = le64_to_cpu(cmd->dptr.prp1);
     uint64_t prp2 = le64_to_cpu(cmd->dptr.prp2);
-    g_autofree uint8_t *buf = NULL;
+    uint8_t header[8] = { 0 };
+    uint8_t batch[4096];
+    FemuReportCursor body = { .offset = sizeof(header) };
+    FemuReportCursor head = { 0 };
+    QEMUSGList qsg;
+    QEMUIOVector iov;
+    uint16_t status;
+    uint32_t used = 0;
     NvmeNamespace *ns;
     unsigned long *map;
-    uint64_t nsze, end, lba, cap;
+    uint64_t nsze, end, lba;
     uint32_t room, nlsd = 0;
     uint8_t lbars;
 
@@ -1030,17 +1037,14 @@ uint16_t nvme_get_lba_status(FemuCtrl *n, NvmeCmd *cmd)
     if (nvme_check_mdts(n, len) || len > UINT32_MAX) {
         return NVME_INVALID_FIELD | NVME_DNR;
     }
-    end = rl ? MIN(slba + rl, nsze) : nsze;
-    room = len < 8 ? 0 : (len - 8) / 16;
-
-    /*
-     * Without MDTS the host buffer can be gigabytes; grow ours with the
-     * descriptors found and send zeroes after them. The 8-byte header is
-     * built whole even when fewer bytes are asked for.
-     */
-    cap = MAX(8, MIN(len, 4096));
-    buf = g_malloc0(cap);
-    buf[4] = 0x2;                       /* COMPLETE unless a run is left out */
+    /* Resolve the entire PRP list before emitting any descriptor. */
+    status = nvme_map_prp(&qsg, &iov, prp1, prp2, len, n);
+    if (status) {
+        return status;
+    }
+    end = rl ? slba + MIN(nsze - slba, rl) : nsze;
+    room = len < sizeof(header) ? 0 : (len - sizeof(header)) / 16;
+    header[4] = 0x2;                    /* COMPLETE unless a run is left out */
     for (lba = slba; lba < end; ) {
         uint64_t first = find_next_bit(map, end, lba);
         uint64_t last;
@@ -1061,19 +1065,21 @@ uint16_t nvme_get_lba_status(FemuCtrl *n, NvmeCmd *cmd)
             continue;
         }
         if (nlsd == room) {
-            buf[4] = 0x1;               /* INCOMPLETE */
+            header[4] = 0x1;               /* INCOMPLETE */
             break;
         }
         /* the block count is 32 bits and 0's based */
-        last = MIN(last, first + ((uint64_t)UINT32_MAX + 1));
-        if (8 + 16 * ((uint64_t)nlsd + 1) > cap) {
-            uint64_t grown = MAX(cap, MIN(len, cap * 2));
-
-            buf = g_realloc(buf, grown);
-            memset(buf + cap, 0, grown - cap);
-            cap = grown;
+        last = first + MIN(last - first, (uint64_t)UINT32_MAX + 1);
+        if (used == sizeof(batch)) {
+            status = femu_report_append(n, &qsg, &iov, &body, batch, used);
+            if (status) {
+                goto out;
+            }
+            used = 0;
         }
-        d = buf + 8 + 16 * (uint64_t)nlsd;
+        d = batch + used;
+        memset(d, 0, 16);
+        used += 16;
         stq_le_p(d, first);
         stl_le_p(d + 8, last - first - 1);
         /* 011b only when Write Uncorrectable was the last write of each */
@@ -1082,10 +1088,18 @@ uint16_t nvme_get_lba_status(FemuCtrl *n, NvmeCmd *cmd)
         nlsd++;
         lba = last;
     }
-    if (len >= 4) {
-        stl_le_p(buf, nlsd);
-    }
+    status = femu_report_append(n, &qsg, &iov, &body, batch, used);
+    if (!status && len > sizeof(header)) {
+        uint32_t pad = len - sizeof(header) - 16 * nlsd;
 
-    return dma_read_prp_fill(n, buf, MIN(len, 8 + 16 * (uint64_t)nlsd), len,
-                             prp1, prp2);
+        status = femu_report_append(n, &qsg, &iov, &body, NULL, pad);
+    }
+    if (!status) {
+        stl_le_p(header, nlsd);
+        status = femu_report_append(n, &qsg, &iov, &head, header,
+                                    MIN(len, sizeof(header)));
+    }
+out:
+    dma_unmap(&qsg, &iov);
+    return status;
 }

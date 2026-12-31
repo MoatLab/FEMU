@@ -1592,6 +1592,15 @@ uint16_t dma_read_cmd_buf(FemuCtrl *n, NvmeCmd *cmd, uint8_t *ptr,
                           uint32_t len, uint64_t buf_len);
 uint16_t dma_read_prp_fill(FemuCtrl *n, const uint8_t *ptr, uint32_t len,
                            uint32_t xfer, uint64_t prp1, uint64_t prp2);
+/* Cursor into a caller-owned PRP mapping. A NULL source emits zeroes. */
+typedef struct FemuReportCursor {
+    int segment;
+    size_t offset;
+} FemuReportCursor;
+
+uint16_t femu_report_append(FemuCtrl *n, QEMUSGList *qsg, QEMUIOVector *iov,
+                            FemuReportCursor *cursor, const uint8_t *src,
+                            uint32_t len);
 uint16_t dma_fill_mapped(FemuCtrl *n, QEMUSGList *qsg, QEMUIOVector *iov,
                          const uint8_t *ptr, uint32_t len, uint32_t xfer);
 void dma_unmap(QEMUSGList *qsg, QEMUIOVector *iov);

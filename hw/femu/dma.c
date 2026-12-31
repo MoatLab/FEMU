@@ -768,46 +768,67 @@ static uint16_t dma_copy(FemuCtrl *n, QEMUSGList *qsg, QEMUIOVector *iov,
 }
 
 /*
- * Send @len bytes of @ptr to the host and zeroes after them, up to @xfer, for
- * a report the host may ask for more of than there is. The zeroes come from a
- * fixed page, so a request of gigabytes needs no buffer of its own.
+ * Keep an index into the validated mapping across batches, including when
+ * the first PRP ends in the middle of the report header. An independent
+ * cursor can fill in the header after the descriptor count is known.
  */
+uint16_t femu_report_append(FemuCtrl *n, QEMUSGList *qsg, QEMUIOVector *iov,
+                            FemuReportCursor *cursor, const uint8_t *src,
+                            uint32_t len)
+{
+    static const uint8_t zeroes[4096];
+    int count = qsg->nsg ? qsg->nsg : iov->niov;
+
+    while (len && cursor->segment < count) {
+        int i = cursor->segment;
+        size_t off = cursor->offset;
+        size_t size = qsg->nsg ? qsg->sg[i].len : iov->iov[i].iov_len;
+        size_t chunk;
+
+        if (off >= size) {
+            cursor->segment++;
+            cursor->offset -= size;
+            continue;
+        }
+        chunk = MIN(size - off, len);
+        if (qsg->nsg) {
+            dma_addr_t addr = qsg->sg[i].base + off;
+
+            if (!src) {
+                chunk = MIN(chunk, sizeof(zeroes));
+            }
+            if (addr < qsg->sg[i].base ||
+                femu_dma_write(n, addr, src ? src : zeroes, chunk) != MEMTX_OK) {
+                return NVME_DATA_TRAS_ERROR | NVME_DNR;
+            }
+        } else {
+            uint8_t *dst = (uint8_t *)iov->iov[i].iov_base + off;
+
+            if (src) {
+                memcpy(dst, src, chunk);
+            } else {
+                memset(dst, 0, chunk);
+            }
+        }
+        if (src) {
+            src += chunk;
+        }
+        cursor->offset += chunk;
+        len -= chunk;
+    }
+    return len ? NVME_DATA_TRAS_ERROR | NVME_DNR : NVME_SUCCESS;
+}
+
 static uint16_t dma_copy_fill(FemuCtrl *n, QEMUSGList *qsg, QEMUIOVector *iov,
                               const uint8_t *ptr, uint32_t len, uint32_t xfer)
 {
-    static const uint8_t zeroes[4096];
-    uint16_t status = NVME_SUCCESS;
-    uint64_t pos = 0;
-    int i;
+    FemuReportCursor cursor = { 0 };
+    uint16_t status = femu_report_append(n, qsg, iov, &cursor, ptr, len);
 
-    if (qsg->nsg == 0) {
-        size_t done = qemu_iovec_from_buf(iov, 0, ptr, len);
-
-        done += qemu_iovec_memset(iov, len, 0, xfer - len);
-        qemu_iovec_destroy(iov);
-        return done == xfer ? NVME_SUCCESS : NVME_INVALID_FIELD | NVME_DNR;
+    if (!status && xfer > len) {
+        status = femu_report_append(n, qsg, iov, &cursor, NULL, xfer - len);
     }
-
-    for (i = 0; i < qsg->nsg && status == NVME_SUCCESS; i++) {
-        dma_addr_t addr = qsg->sg[i].base;
-        dma_addr_t left = qsg->sg[i].len;
-
-        while (left && status == NVME_SUCCESS) {
-            const uint8_t *src = pos < len ? ptr + pos : zeroes;
-            dma_addr_t l = pos < len ? MIN(left, len - pos) :
-                                       MIN(left, sizeof(zeroes));
-
-            /* a report runs on a poller: direct memory only, as dma_copy() */
-            if (femu_dma_write(n, addr, src, l) != MEMTX_OK) {
-                status = NVME_DATA_TRAS_ERROR | NVME_DNR;
-            }
-            addr += l;
-            left -= l;
-            pos += l;
-        }
-    }
-    qemu_sglist_destroy(qsg);
-
+    dma_unmap(qsg, iov);
     return status;
 }
 
