@@ -879,7 +879,10 @@ writer plans the dense FTL length while the device is quiescent, then
 streams the written-sector bitmap and FTL into the image in batches of at
 most 64 KiB. The image keeps its existing 64-bit section length and SHA-256
 trailer. Earlier readers reject FTL sections of 4 GiB or more. Restore
-still maps the full image and requires enough host address space.
+still maps the full image and requires enough host address space. The
+digest scan and payload copy advise the host to release completed 4 MiB
+windows of the immutable mapping. This hint can reduce resident memory
+but may cause extra reads. Keep the image unchanged through realize.
 
 Ordinary live migration streams dense FTL records with the existing
 64-bit length and checksum. At 4 GiB and above the destination stages

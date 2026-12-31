@@ -3,6 +3,7 @@
 #include "qapi/error.h"
 #include "qapi/visitor.h"
 #include "qemu/module.h"
+#include "qemu/madvise.h"
 #include "qemu/units.h"
 #include "qemu/main-loop.h"
 #include "hw/core/qdev-properties.h"
@@ -1970,6 +1971,27 @@ static bool cxl_checkpoint_cache(FemuCxlMedia *s, uint64_t pages,
     return true;
 }
 
+/* Only advise complete windows of immutable file mappings. The payload
+ * begins just past the header, so release from the mapping base, not the
+ * unaligned payload address. A short suffix goes away with the mapping. */
+#define CXL_IMAGE_WINDOW (4 * MiB)
+
+static void cxl_copy_image(uint8_t *dst, GMappedFile *image, size_t skip,
+                           size_t bytes)
+{
+    char *base = g_mapped_file_get_contents(image);
+
+    for (size_t off = 0; off < bytes; ) {
+        size_t part = MIN(bytes - off, CXL_IMAGE_WINDOW);
+
+        memcpy(dst + off, base + skip + off, part);
+        if (part == CXL_IMAGE_WINDOW) {
+            qemu_madvise(base + off, part, QEMU_MADV_DONTNEED);
+        }
+        off += part;
+    }
+}
+
 /* Validate the complete image before publishing any bytes to the backend. */
 static GMappedFile *cxl_checkpoint_open(FemuCxlMedia *s, uint64_t size,
                                         FemuCxlCache *cache,
@@ -2037,7 +2059,16 @@ static GMappedFile *cxl_checkpoint_open(FemuCxlMedia *s, uint64_t size,
             return NULL;
         }
     }
-    g_checksum_update(sum, data, total - len);
+    for (size_t off = 0; off < total - len; ) {
+        size_t part = MIN(total - len - off, CXL_IMAGE_WINDOW);
+
+        g_checksum_update(sum, data + off, part);
+        if (part == CXL_IMAGE_WINDOW) {
+            qemu_madvise(g_mapped_file_get_contents(file) + off, part,
+                         QEMU_MADV_DONTNEED);
+        }
+        off += part;
+    }
     g_checksum_get_digest(sum, digest, &len);
     if (memcmp(data + total - len, digest, len)) {
         error_setg(errp, "CXL checkpoint digest mismatch");
@@ -2049,6 +2080,8 @@ static GMappedFile *cxl_checkpoint_open(FemuCxlMedia *s, uint64_t size,
         return NULL;
     }
     if (s->ftl) {
+        key.release = femu_mig_release_pages;
+        key.opaque = file;
         if (!ssd_persist_load(s->ns.ssd, data + base + size / 4096,
                               ftl_len, &key, true, errp)) {
             return NULL;
@@ -2398,7 +2431,8 @@ static void cxl_realize(PCIDevice *dev, Error **errp)
         const char *data = g_mapped_file_get_contents(image) +
                            sizeof(CxlImageHeader);
 
-        memcpy(memory_region_get_ram_ptr(mr), data, size);
+        cxl_copy_image(memory_region_get_ram_ptr(mr), image,
+                       sizeof(CxlImageHeader), size);
         if (s->labels) {
             memcpy(s->labels, data + size, FEMU_CXL_LSA_SIZE);
         }
@@ -3659,7 +3693,9 @@ static bool cxl_media_load(QEMUFile *f, void *pv, size_t size,
         s->ftl_gc_stall_ns = s->gc_stall_ns;
         s->ftl_gc_stall_max_ns = s->gc_stall_max_ns;
     }
-    if (new_labels.data) {
+    if (new_labels.staged) {
+        cxl_copy_image(labels, new_labels.staged, 0, new_labels.len);
+    } else if (new_labels.data) {
         memcpy(labels, new_labels.data, new_labels.len);
     }
     femu_cxl_cache_destroy(&s->cache);

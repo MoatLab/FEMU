@@ -9,7 +9,8 @@
 
 static const FemuPropDesc cxl_descs[] = {
     { "ftl-file-staging",
-      "Stage incoming FTL state and outgoing pre-copy snapshots in temporary files" },
+      "Stage incoming FTL state, external labels, non-RAM bitmaps "
+      "and outgoing pre-copy snapshots in temporary files" },
     { "ftl-precopy",
       "With live-migration and ftl, pre-copy a RAM baseline and transfer "
       "only changed FTL chunks at switchover" },
