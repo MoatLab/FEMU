@@ -409,7 +409,9 @@ static uint64_t zeng_media_op(FemuZnsEngine *e, uint32_t ch, uint32_t lun,
     loc.blk = blk;
     loc.pg = pg;
     loc.flash_type = e->cfg.flash_type;
-    loc.xfer_secs = xfer_pages > 1 ? xfer_pages * ZENG_SPP : 0;
+    if (op == NAND_MEDIA_PROGRAM) {
+        zns_program_span(&loc, xfer_pages, ZENG_SPP);
+    }
     loc.page_type = (e->cfg.page_types && op == NAND_MEDIA_READ) ?
                     (uint8_t)(pg % e->cfg.flash_type) : 0;
     return nand_media_op(&e->media, &loc, op, stime).latency_ns;
@@ -516,7 +518,7 @@ static uint64_t zeng_wc_flush(FemuZnsEngine *e, int wcidx, uint64_t stime)
                     e->padding_bytes += pad * ZENG_PHYS_PG;
                 }
                 sub = start - stime +
-                      zeng_media_op(e, ch, lun, pl, blk, last_pg,
+                      zeng_media_op(e, ch, lun, pl, blk, *wp_ptr - programmed,
                                     NAND_MEDIA_PROGRAM, programmed, start);
                 if (sub > maxlat) {
                     maxlat = sub;

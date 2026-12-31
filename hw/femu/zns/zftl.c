@@ -206,9 +206,10 @@ static uint64_t zns_advance_status(struct zns_ssd *zns, struct ppa *ppa,
         .page_type = zns->timing.page_types && ncmd->cmd == NAND_READ ?
                      ppa->g.pg % blk->nand_type : 0,
         .pe_cycles = blk->erase_cnt,
-        .xfer_secs = ncmd->xfer_pages > 1 ?
-                     ncmd->xfer_pages * zns->media.cfg.secs_per_page : 0,
     };
+    if (op == NAND_MEDIA_PROGRAM) {
+        zns_program_span(&loc, ncmd->xfer_pages, zns->media.cfg.secs_per_page);
+    }
 
     if (op == NAND_MEDIA_READ && zns->timing.ecc_retention_sec) {
         uint64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
@@ -884,7 +885,7 @@ uint64_t zns_zone_reset(struct zns_ssd *zns, uint32_t zone_idx,
     uint32_t blk_idx, ch_lo, lun_lo;
     int ch, lun, pl, ch_hi, lun_hi;
     struct ppa ppa;
-    struct nand_cmd erase_cmd;
+    struct nand_cmd erase_cmd = { 0 };
     uint64_t sublat, maxlat = 0;
     uint64_t total_blocks_erased = 0;
 
@@ -1072,7 +1073,7 @@ static uint64_t zns_read(NvmeNamespace *ns, NvmeRequest *req)
             continue;
         }
 
-        struct nand_cmd srd;
+        struct nand_cmd srd = { 0 };
         srd.type = USER_IO;
         srd.cmd = NAND_READ;
         srd.stime = req->stime;
@@ -1223,7 +1224,8 @@ static uint64_t zns_wc_flush(struct zns_ssd* zns, int wcidx, int type,uint64_t s
                     .xfer_pages = (uint32_t)npg_prog,
                     .stime = ready_ns,
                 };
-                /* get latency statistics */
+                /* Mapping entries retain their individual page numbers. */
+                ppa.g.pg = get_blk(zns, &ppa)->page_wp - npg_prog;
                 sublat = wait_ns + zns_advance_status(zns, &ppa, &swr);
                 maxlat = (sublat > maxlat) ? sublat : maxlat;
             }
@@ -1569,6 +1571,7 @@ static uint64_t zns_restore_block(struct zns_ssd *zns, struct ppa *ppa,
     }
     for (uint64_t pg = 0; pg < blk->page_wp; pg += blk->nand_type) {
         ppa->g.pg = pg;
+        cmd.xfer_pages = MIN(blk->nand_type, blk->page_wp - pg);
         cmd.stime += zns_advance_status(zns, ppa, &cmd);
     }
     return cmd.stime;
