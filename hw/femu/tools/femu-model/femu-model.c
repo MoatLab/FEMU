@@ -11,6 +11,7 @@
 #include <getopt.h>
 #include <math.h>
 #include <time.h>
+#include <sys/stat.h>
 
 typedef struct TraceRow {
     size_t ordinal;
@@ -221,6 +222,47 @@ fail:
     fclose(fp);
     g_free(rows);
     return NULL;
+}
+
+/* Also compare parent directories for two outputs that don't exist yet. */
+static bool replay_same_file(const char *a, const char *b)
+{
+    if (!a || !b) {
+        return false;
+    }
+#ifdef _WIN32
+    g_autofree char *ca = g_canonicalize_filename(a, NULL);
+    g_autofree char *cb = g_canonicalize_filename(b, NULL);
+
+    return !g_ascii_strcasecmp(ca, cb);
+#else
+    struct stat sa, sb;
+
+    if (!stat(a, &sa) && !stat(b, &sb)) {
+        return sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino;
+    }
+    g_autofree char *name_a = g_path_get_basename(a);
+    g_autofree char *name_b = g_path_get_basename(b);
+    g_autofree char *dir_a = g_path_get_dirname(a);
+    g_autofree char *dir_b = g_path_get_dirname(b);
+
+    return !strcmp(a, b) ||
+           (!strcmp(name_a, name_b) && !stat(dir_a, &sa) && !stat(dir_b, &sb) &&
+            sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino);
+#endif
+}
+
+static bool replay_outputs_distinct(const char *trace, const char *csv,
+                                    const char *load, const char *save)
+{
+    /* Loading and republishing the same checkpoint is intentional. */
+    if (replay_same_file(trace, csv) || replay_same_file(trace, save) ||
+        replay_same_file(csv, load) || replay_same_file(csv, save)) {
+        fprintf(stderr, "femu-model: trace, CSV output and checkpoint paths "
+                "must be distinct\n");
+        return false;
+    }
+    return true;
 }
 
 static bool write_trace_csv(const char *path, const TraceRow *rows, size_t cnt,
@@ -765,8 +807,10 @@ record_result:
         ftl_engine_destroy(eng);
         return 1;
     }
-    if (out_path && nrows > 0 && !write_trace_csv(out_path, rows, nrows,
-                                                  sw->extended_trace)) {
+    /* Publication may have resolved a previously dangling CSV symlink. */
+    if (out_path && nrows > 0 &&
+        (!replay_outputs_distinct(NULL, out_path, from_ckpt, save_ckpt) ||
+         !write_trace_csv(out_path, rows, nrows, sw->extended_trace))) {
         free(samples.values);
         free(cs.live);
         free(slot_free);
@@ -1738,6 +1782,28 @@ int main(int argc, char **argv)
         fprintf(stderr, "femu-model: unexpected argument '%s'\n", argv[optind]);
         return 2;
     }
+    if (!replay_outputs_distinct(trace_path, out_path, from_ckpt, save_ckpt)) {
+        return 2;
+    }
+    if (out_path && !trace_path) {
+        fprintf(stderr, "femu-model: --output requires --trace\n");
+        return 2;
+    }
+    if (trace_path && (sw.ops || age_gb > 0.0)) {
+        fprintf(stderr, "femu-model: choose a trace or a synthetic workload\n");
+        return 2;
+    }
+    if ((from_ckpt || save_ckpt) && strcmp(mode, "bbssd")) {
+        fprintf(stderr, "femu-model: checkpoint I/O requires BBSSD mode\n");
+        return 2;
+    }
+    if (!strcmp(mode, "znssd") &&
+        (bcfg.payload_mode == FEMU_PAYLOAD_BYTES || compress_ratio > 1.0 ||
+         thin_limit_pct || bcfg.policy_plugin || bcfg.policy_plugin_arg)) {
+        fprintf(stderr, "femu-model: ZNS replay does not support byte payloads, "
+                "compression, thin provisioning or block policy plugins\n");
+        return 2;
+    }
     if (checked && (strcmp(mode, "bbssd") || (!from_ckpt && !save_ckpt) ||
                     compress_ratio > 1.0 || thin_limit_pct ||
                     want_payload_compress)) {
@@ -1760,8 +1826,15 @@ int main(int argc, char **argv)
         return 2;
     }
 
+    if (want_pi || want_opal || want_payload_compress) {
+        fprintf(stderr, "femu-model: replay has no payload input for PI, "
+                "Opal or content-based compression\n");
+        return 2;
+    }
+
     if (age_gb > 0.0) {
-        uint64_t pg_sz = (uint64_t)bcfg.secsz * bcfg.secs_per_pg;
+        uint64_t pg_sz = !strcmp(mode, "znssd") ? 4096 :
+                         (uint64_t)bcfg.secsz * bcfg.secs_per_pg;
         double requested = age_gb * 1073741824.0 / pg_sz;
 
         if (!isfinite(requested) || requested >= 0x1p64) {

@@ -555,6 +555,20 @@ the guest 8 CPUs or more and the device `queues=8` or more for the small
 read job. Add `cpus_allowed_policy=split` with `cpus_allowed=0-7` to the
 job when each job must keep one queue.
 
+## Replay inputs and outputs
+
+Choose one workload source, either a trace or a synthetic run.
+`--output` writes the completion CSV for `--trace`. Keep both paths
+separate from each other and from checkpoint files. On POSIX systems
+the CLI compares existing device and inode numbers, including hard
+links. On Windows it compares normalized path strings. BBSSD supports
+loading and publishing the same checkpoint in place. FDP and ZNS
+reject checkpoint options.
+
+CSV rows supply command metadata. They carry no content for PI,
+Opal or content-based compression. Requesting these features fails
+even in bytes mode. ZNS synthetic aging uses 4 KiB operations.
+
 ## Zoned replay geometry and timing
 
 Reads stay within one zone by default. Use `--zns-cross-zone-read`
