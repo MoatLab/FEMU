@@ -19,6 +19,29 @@ descriptors. The engine checks the entire list before modifying data.
 Untagged writes use the engine's placement policy. Explicit placement
 zero remains distinct from an untagged write.
 
+## Listener configuration and shutdown
+
+The TCP target defaults to loopback on port 4420. For separate hosts on
+an isolated lab network, pass a specific local IPv4 address with
+`--listen 192.0.2.10` (replace the example address with the lab interface
+address). All clients share one writable namespace. The target does not
+authenticate initiators or encrypt traffic. Wildcard addresses are refused.
+Discovery advertises the bound address and port. With `--port 0`, use the
+port printed at startup. Each initiator must use its own host identity.
+SIGINT and SIGTERM stop admission and drain connection workers.
+
+Both daemons accept unsigned decimal numeric options and reject overflow.
+The TCP DPU model accepts 0 through 32 cores and a 32-bit page cost in
+nanoseconds. Zero cores or zero cost disables DPU delay. The subsystem
+name must fit in 255 bytes and differ from the discovery subsystem name.
+
+Use a private runtime directory for vfio-user. The server accepts one
+connection, creates its socket with owner-only permissions and refuses
+an occupied path. After an unclean exit, choose a fresh path or confirm
+the previous listener has exited before moving its stale socket aside.
+Normal disconnect, SIGINT and SIGTERM trigger cleanup. The daemon checks
+the socket device and inode before unlinking the path.
+
 ## Experimental vfio-user mapped doorbells
 
 The default endpoint processes doorbell writes through the socket. For a

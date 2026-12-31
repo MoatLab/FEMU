@@ -4,6 +4,28 @@
 
 #include "femu-model.h"
 
+static inline bool femu_transport_u64(const char *s, uint64_t *out)
+{
+    uint64_t v = 0;
+
+    if (!s || !*s) {
+        return false;
+    }
+    for (const char *p = s; *p; p++) {
+        if (*p < '0' || *p > '9') {
+            return false;
+        }
+        uint64_t digit = *p - '0';
+
+        if (v > (UINT64_MAX - digit) / 10) {
+            return false;
+        }
+        v = v * 10 + digit;
+    }
+    *out = v;
+    return true;
+}
+
 /* Both targets advertise one namespace. Only Flush accepts broadcast. */
 static inline bool femu_block_nsid_valid(uint8_t opcode, uint32_t nsid)
 {

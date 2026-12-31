@@ -24,6 +24,7 @@
 #include <inttypes.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -186,6 +187,7 @@ typedef struct NvmfDsmRange {
 
 /* Keep an ID reserved until the last queue of its controller drains. */
 #define NVMF_MAX_CTRLS 64
+#define NVMF_MAX_DPU_CORES 32
 
 typedef struct NvmfController {
     uint8_t hostid[16];
@@ -203,7 +205,7 @@ typedef struct NvmfTarget {
     FemuBlockConfig  cfg;
     uint32_t         dpu_cores;
     uint32_t         dpu_page_ns;
-    uint64_t         dpu_avail[32];
+    uint64_t         dpu_avail[NVMF_MAX_DPU_CORES];
     NvmfController   controllers[NVMF_MAX_CTRLS];
     uint64_t         sim_ns;
     uint64_t         seq;
@@ -269,23 +271,6 @@ static void put_le64(uint8_t *p, uint64_t v)
     put_le32(p + 4, (uint32_t)(v >> 32));
 }
 
-static bool parse_u64_strict(const char *s, uint64_t *out)
-{
-    uint64_t v = 0;
-
-    if (!s || !*s) {
-        return false;
-    }
-    for (const char *p = s; *p; p++) {
-        if (*p < '0' || *p > '9') {
-            return false;
-        }
-        v = v * 10ULL + (uint64_t)(*p - '0');
-    }
-    *out = v;
-    return true;
-}
-
 static bool io_all(int fd, void *buf, size_t len, bool is_write)
 {
     uint8_t *p = buf;
@@ -326,7 +311,7 @@ static bool skip_bytes(int fd, size_t len)
 
 static uint64_t nvmf_dpu_book(NvmfTarget *t, uint64_t stime, uint32_t pages)
 {
-    uint32_t nc = t->dpu_cores > 32 ? 32 : t->dpu_cores;
+    uint32_t nc = t->dpu_cores;
     uint32_t best = 0;
     uint64_t cost;
     uint64_t avail;
@@ -1445,6 +1430,7 @@ static int run_self_test(void)
 int main(int argc, char **argv)
 {
     static const struct option opts[] = {
+        { "listen", required_argument, NULL, 'l' },
         { "port", required_argument, NULL, 'p' },
         { "size-mb", required_argument, NULL, 'm' },
         { "dpu-cores", required_argument, NULL, 'c' },
@@ -1454,6 +1440,8 @@ int main(int argc, char **argv)
         { "self-test", no_argument, NULL, 'T' },
         { NULL, 0, NULL, 0 },
     };
+    const char *address = "127.0.0.1";
+    struct in_addr local;
     uint64_t port = 4420;
     uint64_t size_mb = 64;
     uint64_t dpu_cores = 2;
@@ -1463,21 +1451,27 @@ int main(int argc, char **argv)
     bool self_test = false;
     int opt;
 
-    while ((opt = getopt_long(argc, argv, "p:m:c:d:n:fT", opts, NULL)) != -1) {
-        if (opt == 'p') {
-            if (!parse_u64_strict(optarg, &port) || port > 65535) {
+    while ((opt = getopt_long(argc, argv, "l:p:m:c:d:n:fT", opts, NULL)) != -1) {
+        if (opt == 'l') {
+            address = optarg;
+        } else if (opt == 'p') {
+            if (!femu_transport_u64(optarg, &port) || port > 65535) {
                 return 2;
             }
         } else if (opt == 'm') {
-            if (!parse_u64_strict(optarg, &size_mb) || !size_mb) {
+            if (!femu_transport_u64(optarg, &size_mb) || !size_mb) {
                 return 2;
             }
         } else if (opt == 'c') {
-            if (!parse_u64_strict(optarg, &dpu_cores)) {
+            if (!femu_transport_u64(optarg, &dpu_cores) ||
+                dpu_cores > NVMF_MAX_DPU_CORES) {
+                fprintf(stderr, "femu-nvmf: --dpu-cores must be 0..32\n");
                 return 2;
             }
         } else if (opt == 'd') {
-            if (!parse_u64_strict(optarg, &dpu_page_ns)) {
+            if (!femu_transport_u64(optarg, &dpu_page_ns) ||
+                dpu_page_ns > UINT32_MAX) {
+                fprintf(stderr, "femu-nvmf: invalid --dpu-page-ns\n");
                 return 2;
             }
         } else if (opt == 'n') {
@@ -1491,6 +1485,18 @@ int main(int argc, char **argv)
         }
     }
 
+    if (inet_pton(AF_INET, address, &local) != 1 ||
+        local.s_addr == htonl(INADDR_ANY) ||
+        local.s_addr == htonl(INADDR_BROADCAST) ||
+        IN_MULTICAST(ntohl(local.s_addr))) {
+        fprintf(stderr, "femu-nvmf: --listen requires a local IPv4 address\n");
+        return 2;
+    }
+    if (!*nqn || strlen(nqn) >= sizeof(((NvmfTarget *)0)->nqn) ||
+        !strcmp(nqn, NVME_DISC_SUBSYS_NAME)) {
+        fprintf(stderr, "femu-nvmf: invalid subsystem name\n");
+        return 2;
+    }
     if (self_test) {
         return run_self_test();
     }
@@ -1509,8 +1515,10 @@ int main(int argc, char **argv)
     {
         NvmfTarget tgt;
         struct sockaddr_in sin;
+        socklen_t addrlen = sizeof(sin);
         int lfd;
         int reuse = 1;
+        int result = 0;
         char *err = NULL;
 
         memset(&tgt, 0, sizeof(tgt));
@@ -1527,7 +1535,7 @@ int main(int argc, char **argv)
         tgt.dpu_page_ns = (uint32_t)dpu_page_ns;
         tgt.port = (uint16_t)port;
         tgt.max_io_queues = NVMF_MAX_IO_QUEUES;
-        snprintf(tgt.addr, sizeof(tgt.addr), "127.0.0.1");
+        snprintf(tgt.addr, sizeof(tgt.addr), "%s", address);
         snprintf(tgt.nqn, sizeof(tgt.nqn), "%s", nqn);
         tgt.eng = ftl_engine_create(&tgt.cfg, &err);
         if (!tgt.eng) {
@@ -1537,7 +1545,7 @@ int main(int argc, char **argv)
             pthread_mutex_destroy(&tgt.lock);
             return 1;
         }
-        lfd = socket(AF_INET, SOCK_STREAM, 0);
+        lfd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
         if (lfd < 0) {
             perror("femu-nvmf: socket");
             ftl_engine_destroy(tgt.eng);
@@ -1548,9 +1556,10 @@ int main(int argc, char **argv)
         setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
         memset(&sin, 0, sizeof(sin));
         sin.sin_family = AF_INET;
-        sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        sin.sin_addr = local;
         sin.sin_port = htons((uint16_t)port);
         if (bind(lfd, (struct sockaddr *)&sin, sizeof(sin)) < 0 ||
+            getsockname(lfd, (struct sockaddr *)&sin, &addrlen) < 0 ||
             listen(lfd, 32) < 0) {
             perror("femu-nvmf: listen");
             close(lfd);
@@ -1559,18 +1568,41 @@ int main(int argc, char **argv)
             pthread_mutex_destroy(&tgt.lock);
             return 1;
         }
-        fprintf(stderr, "femu-nvmf: listening on 127.0.0.1:%" PRIu64
-                " (nqn=%s)\n", port, tgt.nqn);
+        /* Discovery must report the actual port even with --port 0. */
+        tgt.port = ntohs(sin.sin_port);
+        fprintf(stderr, "femu-nvmf: listening on %s:%u (nqn=%s)\n",
+                tgt.addr, tgt.port, tgt.nqn);
         while (!g_stop) {
-            int cfd = accept(lfd, NULL, NULL);
+            struct pollfd listener = { .fd = lfd, .events = POLLIN };
             NvmfWorkerArg *wa;
             pthread_t th;
             int slot = -1;
+            int cfd;
 
+            /* A worker may receive SIGTERM while the listener is idle.
+             * Bound the wait and recheck stop before admitting a client.
+             * Linux accepted sockets stay blocking for the frame reader. */
+            int ready = poll(&listener, 1, 250);
+
+            if (!ready || (ready < 0 && errno == EINTR)) {
+                continue;
+            }
+            if (g_stop) {
+                break;
+            }
+            if (ready < 0) {
+                perror("femu-nvmf: poll");
+                result = 1;
+                break;
+            }
+            cfd = accept(lfd, NULL, NULL);
             if (cfd < 0) {
-                if (errno == EINTR) {
+                if (errno == EINTR || errno == EAGAIN ||
+                    errno == EWOULDBLOCK || errno == ECONNABORTED) {
                     continue;
                 }
+                perror("femu-nvmf: accept");
+                result = 1;
                 break;
             }
             pthread_mutex_lock(&tgt.lock);
@@ -1630,6 +1662,6 @@ int main(int argc, char **argv)
         ftl_engine_destroy(tgt.eng);
         pthread_cond_destroy(&tgt.conns_done);
         pthread_mutex_destroy(&tgt.lock);
+        return result;
     }
-    return 0;
 }

@@ -333,23 +333,6 @@ static void host_handle_sig(int sig)
     g_host_stop = 1;
 }
 
-static bool parse_u64_strict(const char *s, uint64_t *out)
-{
-    uint64_t v = 0;
-
-    if (!s || !*s) {
-        return false;
-    }
-    for (const char *p = s; *p; p++) {
-        if (*p < '0' || *p > '9') {
-            return false;
-        }
-        v = v * 10ULL + (uint64_t)(*p - '0');
-    }
-    *out = v;
-    return true;
-}
-
 static uint8_t *host_gpa_to_hva(HostServer *s, uint64_t gpa, uint64_t len)
 {
     for (size_t i = 0; i < s->ndma; i++) {
@@ -2003,6 +1986,33 @@ static int run_self_test(void)
     return 0;
 }
 
+/* The vfio-user server runs a single connection on the main thread. */
+static volatile sig_atomic_t vfu_stop;
+static volatile sig_atomic_t vfu_fd = -1;
+
+static void vfu_request_stop(int sig)
+{
+    int saved = errno;
+
+    (void)sig;
+    vfu_stop = 1;
+    if (vfu_fd >= 0) {
+        shutdown(vfu_fd, SHUT_RDWR);
+    }
+    errno = saved;
+}
+
+static void vfu_release_socket(const char *path, const struct stat *bound)
+{
+    struct stat current;
+
+    if (lstat(path, &current) == 0 && S_ISSOCK(current.st_mode) &&
+        current.st_dev == bound->st_dev && current.st_ino == bound->st_ino &&
+        unlink(path) < 0 && errno != ENOENT) {
+        perror("femu-hostd: release socket");
+    }
+}
+
 int main(int argc, char **argv)
 {
     static const struct option opts[] = {
@@ -2015,7 +2025,7 @@ int main(int argc, char **argv)
     };
     const char *transport = "vfio-user";
     const char *sock_path = NULL;
-    char default_sock[104];
+    char default_sock[sizeof(((struct sockaddr_un *)0)->sun_path)];
     uint64_t size_mb = 64;
     bool self_test = false;
     bool mapped = false;
@@ -2027,7 +2037,7 @@ int main(int argc, char **argv)
         } else if (opt == 's') {
             sock_path = optarg;
         } else if (opt == 'm') {
-            if (!parse_u64_strict(optarg, &size_mb) || !size_mb) {
+            if (!femu_transport_u64(optarg, &size_mb) || !size_mb) {
                 fprintf(stderr, "femu-hostd: bad --size-mb\n");
                 return 2;
             }
@@ -2053,15 +2063,31 @@ int main(int argc, char **argv)
     if (!strcmp(transport, "vfio-user")) {
         HostServer srv;
         struct sockaddr_un sun;
+        struct stat bound;
+        struct sigaction sa = { .sa_handler = vfu_request_stop };
         int lfd, cfd;
+        int result = 1;
         char *err = NULL;
 
         if (!sock_path) {
             const char *rt = getenv("XDG_RUNTIME_DIR");
+            int len = snprintf(default_sock, sizeof(default_sock),
+                               "%s/femu-hostd.sock", (rt && *rt) ? rt : "/tmp");
 
-            snprintf(default_sock, sizeof(default_sock), "%s/femu-hostd.sock",
-                     (rt && *rt) ? rt : "/tmp");
+            if (len < 0 || (size_t)len >= sizeof(default_sock)) {
+                fprintf(stderr, "femu-hostd: default socket path too long\n");
+                return 2;
+            }
             sock_path = default_sock;
+        }
+        if (!*sock_path || strlen(sock_path) >= sizeof(sun.sun_path)) {
+            fprintf(stderr, "femu-hostd: invalid socket path\n");
+            return 2;
+        }
+        sigemptyset(&sa.sa_mask);
+        if (sigaction(SIGINT, &sa, NULL) || sigaction(SIGTERM, &sa, NULL)) {
+            perror("femu-hostd: sigaction");
+            return 1;
         }
         memset(&srv, 0, sizeof(srv));
         femu_block_config_default(&srv.cfg);
@@ -2074,51 +2100,67 @@ int main(int argc, char **argv)
             return 1;
         }
         host_init_pci_cfg(&srv);
-        unlink(sock_path);
         lfd = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (lfd < 0) {
+            perror("femu-hostd: socket");
+            goto out_engine;
+        }
         memset(&sun, 0, sizeof(sun));
         sun.sun_family = AF_UNIX;
-        if (strlen(sock_path) >= sizeof(sun.sun_path)) {
-            fprintf(stderr, "femu-hostd: socket path too long\n");
-            if (lfd >= 0) {
-                close(lfd);
-            }
-            ftl_engine_destroy(srv.eng);
-            return 1;
-        }
         memcpy(sun.sun_path, sock_path, strlen(sock_path) + 1);
-        if (lfd < 0 || bind(lfd, (struct sockaddr *)&sun, sizeof(sun)) < 0 ||
-            chmod(sock_path, 0600) < 0 || listen(lfd, 4) < 0) {
-            perror("femu-hostd: socket");
-            if (lfd >= 0) {
-                close(lfd);
-            }
-            ftl_engine_destroy(srv.eng);
-            return 1;
+
+        /* Create the socket owner-only. Never replace an existing path. */
+        mode_t mask = umask(0177);
+        int rc = bind(lfd, (struct sockaddr *)&sun, sizeof(sun));
+        int saved = errno;
+
+        umask(mask);
+        if (rc < 0) {
+            errno = saved;
+            perror("femu-hostd: bind");
+            goto out_listener;
+        }
+        if (lstat(sock_path, &bound) < 0 || !S_ISSOCK(bound.st_mode)) {
+            fprintf(stderr, "femu-hostd: cannot identify bound socket\n");
+            goto out_listener;
+        }
+        if (listen(lfd, 4) < 0) {
+            perror("femu-hostd: listen");
+            goto out_socket;
         }
         if (mapped && !host_map_doorbells(&srv)) {
             perror("femu-hostd: map doorbells");
-            close(lfd);
-            unlink(sock_path);
-            ftl_engine_destroy(srv.eng);
-            return 1;
+            goto out_socket;
         }
         fprintf(stderr, "femu-hostd: vfio-user (SOCK_STREAM) listening on %s\n",
                 sock_path);
-        cfd = accept(lfd, NULL, NULL);
+        vfu_fd = lfd;
+        cfd = vfu_stop ? -1 : accept(lfd, NULL, NULL);
         if (cfd >= 0) {
-            host_serve_vfu_conn(&srv, cfd);
+            vfu_fd = cfd;
+            if (!vfu_stop) {
+                host_serve_vfu_conn(&srv, cfd);
+            }
+            vfu_fd = -1;
             close(cfd);
+        } else if (!vfu_stop) {
+            perror("femu-hostd: accept");
+            goto out_socket;
         }
+        result = 0;
+out_socket:
+        vfu_fd = -1;
+        vfu_release_socket(sock_path, &bound);
+out_listener:
         close(lfd);
-        unlink(sock_path);
         if (srv.db) {
             munmap(srv.db, HOST_DB_BYTES);
             close(srv.db_fd);
         }
         host_cleanup_dma(&srv);
+out_engine:
         ftl_engine_destroy(srv.eng);
-        return 0;
+        return result;
     }
     fprintf(stderr, "femu-hostd: unknown transport '%s'\n", transport);
     return 2;
