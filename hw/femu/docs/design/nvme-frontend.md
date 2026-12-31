@@ -825,6 +825,12 @@ On the heap path a poller raises at most one interrupt per CQ per sweep.
 
 ### Interrupt coalescing
 
+Single completions, inline NoSSD bursts and batched fast completions use
+`nvme_ic_account()` in `nvme-io.c`. The first pending entry starts the
+timer. An error in any batch remains urgent until the vector is cleared.
+`intr.c` owns the notification decision and the deadline lookup used by
+both active and parked pollers.
+
 Interrupt Coalescing (Feature 08h) holds the interrupt of an I/O completion
 queue's vector until enough entries wait, or until the oldest waits too
 long. The threshold THR (0's based entries) and the time TIME (100 us steps)
@@ -2012,7 +2018,7 @@ The documentation example above (`frontend-sharded-pollers`) is started by
 | `hw/femu/nvme-io.c` | `nvme_poller()`, `nvme_process_sq_io()`, `nvme_update_sq_eventidx()`, `nvme_process_cq_cpl()`, `nvme_post_cqe()` |
 | `hw/femu/io-commands.c` | `nvme_io_cmd()`, `nvme_rw()`, optional commands and mode dispatch |
 | `hw/femu/nvme-util.c` | `nvme_pause_pollers()`, `nvme_resume_pollers()`, `nvme_cq_read_head()`, `nvme_update_cq_eventidx()`, `nvme_init_sq()`, `nvme_init_cq()` |
-| `hw/femu/intr.c` | `nvme_isr_notify_io()`, `nvme_isr_notify_admin()`, `nvme_irq_update()`, `nvme_irq_mask_changed()`, `nvme_setup_virq()`, vector notifiers |
+| `hw/femu/intr.c` | `nvme_cq_notify()`, `nvme_ic_poll()`, `nvme_ic_earliest_deadline()`, `nvme_isr_notify_io()`, `nvme_isr_notify_admin()`, `nvme_irq_update()`, `nvme_irq_mask_changed()`, `nvme_setup_virq()`, vector notifiers |
 | `hw/femu/dma.c` | PRP and SGL mapping, `femu_dma_rw` |
 | `hw/femu/lib/rte_ring.c`, `hw/femu/inc/cpl-queue.h` | the rings and the poller completion deadline queue |
 | `hw/femu/nvme.h` | `nvme_update_sq_tail()`, `NvmeSQueue`, `NvmeCQueue`, `NvmeRequest`, `FemuCtrl`, `FemuPollerCtr`, register layout |

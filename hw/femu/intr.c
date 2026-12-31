@@ -167,12 +167,6 @@ void nvme_remove_kvm_msi_virq(NvmeCQueue *cq)
     cq->virq = -1;
 }
 
-static int nvme_set_guest_notifier(FemuCtrl *n, EventNotifier *notifier,
-                                   uint32_t qid)
-{
-    return 0;
-}
-
 static void nvme_clear_guest_notifier(FemuCtrl *n)
 {
     NvmeCQueue *cq;
@@ -400,6 +394,210 @@ void nvme_isr_notify_io(void *opaque)
     qemu_bh_schedule(cq->irq_bh);
 }
 
+/*
+ * Interrupt Coalescing (Feature 08h) for @cq: the entries and the delay that
+ * may wait for one interrupt. It is off for the Admin Completion Queue, when
+ * the threshold or the time is 0h, and for a vector with Coalescing Disable
+ * set in Feature 09h.
+ */
+static bool nvme_cq_coalesces(FemuCtrl *n, NvmeCQueue *cq, uint32_t *thr,
+                              int64_t *time_ns)
+{
+    uint32_t ic = n->features.int_coalescing;
+    PCIDevice *pci = &n->parent_obj;
+
+    if (!cq->cqid || !NVME_INTC_THR(ic) || !NVME_INTC_TIME(ic)) {
+        return false;
+    }
+    /*
+     * The pin is a level the controller recomputes from the queues, so it
+     * cannot hold one; the threshold is only a recommendation.
+     */
+    if (!msix_enabled(pci) && !msi_enabled(pci)) {
+        return false;
+    }
+    if (cq->vector <= n->nr_io_queues &&
+        (n->features.int_vector_config[cq->vector] & (1 << 16))) {
+        return false;
+    }
+    *thr = NVME_INTC_THR(ic) + 1;
+    *time_ns = (int64_t)NVME_INTC_TIME(ic) * 100 * SCALE_US;
+    return true;
+}
+
+/*
+ * Interrupt the host for the entries posted to @cq, unless coalescing holds
+ * them: fewer than the threshold, none with an error, and the first posted
+ * less than the aggregation time ago. Without coalescing every call with an
+ * entry posted interrupts, as before.
+ */
+void nvme_cq_notify(FemuCtrl *n, NvmeCQueue *cq)
+{
+    NvmeIcVector *v;
+    uint32_t thr;
+    int64_t time_ns;
+    bool fire = false;
+    bool armed = false;
+
+    if (!cq->cqid || !n->features.int_coalescing) {
+        nvme_isr_notify_io(cq);
+        return;
+    }
+    /* it counted nothing, and must not send what other queues hold */
+    if (!cq->irq_enabled) {
+        return;
+    }
+    v = &n->features.ic_vec[cq->vector];
+    qemu_spin_lock(&v->lock);
+    /* another queue on the vector may have sent its interrupt already */
+    if (v->pending &&
+        (!nvme_cq_coalesces(n, cq, &thr, &time_ns) || v->urgent ||
+         v->pending >= thr ||
+         femu_dev_now(n) - v->first_ns >= time_ns)) {
+        nvme_ic_clear(n, v);
+        fire = true;
+    } else if (v->pending && !v->held) {
+        /* Other pollers may arm different vectors in this same word. */
+        v->held = true;
+        qatomic_or(&n->ic_held[v->held_word], BIT_MASK(v->held_bit));
+        armed = true;
+    }
+    qemu_spin_unlock(&v->lock);
+    if (fire) {
+        nvme_isr_notify_io(cq);
+    } else if (armed && n->nr_pollers > 0) {
+        unsigned rem = cq->vector % n->nr_pollers;
+        int owner_idx = rem ? (int)rem : n->nr_pollers;
+
+        /* Wake the poller that owns this IC vector so it arms its deadline. */
+        nvme_wake_poller(n, owner_idx);
+    }
+}
+
+/*
+ * Posts check threshold and urgency themselves. Between posts only the
+ * deadline needs polling. Read the clock once for all nonempty words and
+ * leave the queue and vector lock alone until a deadline is due.
+ */
+void nvme_ic_poll(FemuCtrl *n, unsigned index)
+{
+    unsigned first = index == n->nr_pollers ? 0 : index;
+    unsigned long *held = n->ic_held + first * n->ic_words;
+    int64_t delay = NVME_INTC_TIME(n->features.int_coalescing) * 100 * SCALE_US;
+    int64_t now = -1;
+
+    for (unsigned w = 0; w < n->ic_words; w++) {
+        unsigned long bits = qatomic_load_acquire(&held[w]);
+
+        if (!bits) {
+            continue;
+        }
+        if (now < 0) {
+            now = femu_dev_now(n);
+        }
+        while (bits) {
+            unsigned slot = w * BITS_PER_LONG + ctzl(bits);
+            unsigned i = first + slot * n->nr_pollers;
+            NvmeIcVector *v = &n->features.ic_vec[i];
+            NvmeCQueue *cq;
+
+            bits &= bits - 1;
+            if (now - qatomic_read(&v->first_ns) < delay) {
+                continue;
+            }
+            /* A concurrent send can clear the bit. Recheck under lock. */
+            cq = qatomic_read(&v->cq);
+            if (cq && cq->is_active) {
+                nvme_update_cq_eventidx(cq);
+                nvme_cq_notify(n, cq);
+            }
+        }
+    }
+}
+
+/* Interrupt for @cq now, and drop what its vector held. */
+void nvme_cq_notify_now(FemuCtrl *n, NvmeCQueue *cq)
+{
+    if (!cq->irq_enabled) {
+        return;
+    }
+    if (n->features.ic_vec && cq->vector <= n->nr_io_queues) {
+        NvmeIcVector *v = &n->features.ic_vec[cq->vector];
+
+        qemu_spin_lock(&v->lock);
+        nvme_ic_clear(n, v);
+        qemu_spin_unlock(&v->lock);
+    }
+    nvme_isr_notify_io(cq);
+}
+
+/*
+ * Send what every vector holds: Feature 08h or 09h is changing, so the
+ * held entries no longer follow the rules they were held under. The
+ * caller holds the BQL and has paused the pollers.
+ */
+void nvme_ic_flush(FemuCtrl *n)
+{
+    for (uint32_t i = 0; n->features.ic_vec && i <= n->nr_io_queues; i++) {
+        NvmeIcVector *v = &n->features.ic_vec[i];
+
+        if (v->pending && v->cq) {
+            nvme_isr_notify_now(v->cq);
+        }
+        nvme_ic_clear(n, v);
+    }
+}
+
+bool nvme_ic_has_held(FemuCtrl *n, unsigned index)
+{
+    unsigned first;
+    unsigned long *held;
+
+    if (!n->ic_held) {
+        return false;
+    }
+    first = index == n->nr_pollers ? 0 : index;
+    held = n->ic_held + first * n->ic_words;
+    for (unsigned w = 0; w < n->ic_words; w++) {
+        if (qatomic_load_acquire(&held[w])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+int64_t nvme_ic_earliest_deadline(FemuCtrl *n, unsigned index)
+{
+    unsigned first;
+    unsigned long *held;
+    int64_t delay;
+    int64_t earliest = INT64_MAX;
+
+    if (!n->ic_held || !n->features.int_coalescing) {
+        return INT64_MAX;
+    }
+    first = index == n->nr_pollers ? 0 : index;
+    held = n->ic_held + first * n->ic_words;
+    delay = (int64_t)NVME_INTC_TIME(n->features.int_coalescing) *
+            100 * SCALE_US;
+    for (unsigned w = 0; w < n->ic_words; w++) {
+        unsigned long bits = qatomic_load_acquire(&held[w]);
+
+        while (bits) {
+            unsigned slot = w * BITS_PER_LONG + ctzl(bits);
+            unsigned i = first + slot * n->nr_pollers;
+            NvmeIcVector *v = &n->features.ic_vec[i];
+            int64_t due = qatomic_read(&v->first_ns) + delay;
+
+            bits &= bits - 1;
+            if (due < earliest) {
+                earliest = due;
+            }
+        }
+    }
+    return earliest;
+}
+
 void nvme_cq_irq_init(NvmeCQueue *cq)
 {
     cq->irq_bh = qemu_bh_new(nvme_isr_notify_legacy, cq);
@@ -420,12 +618,6 @@ int nvme_setup_virq(FemuCtrl *n, NvmeCQueue *cq)
     if (cq->cqid && cq->irq_enabled) {
         ret = nvme_add_kvm_msi_virq(n, cq);
         if (ret < 0) {
-            return -1;
-        }
-
-        ret = nvme_set_guest_notifier(n, &cq->guest_notifier, cq->cqid);
-        if (ret < 0) {
-            femu_err("nvme: set guest notifier failed\n");
             return -1;
         }
     }

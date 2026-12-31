@@ -1396,6 +1396,10 @@ static inline bool nvme_dp_dtype_invalid(NvmeNamespace *ns, uint8_t dtype)
 {
     return ns->dp_enabled && dtype && dtype != NVME_DIRECTIVE_DATA_PLACEMENT;
 }
+void nvme_cq_notify(FemuCtrl *n, NvmeCQueue *cq);
+void nvme_ic_poll(FemuCtrl *n, unsigned index);
+bool nvme_ic_has_held(FemuCtrl *n, unsigned index);
+int64_t nvme_ic_earliest_deadline(FemuCtrl *n, unsigned index);
 void nvme_cq_notify_now(FemuCtrl *n, NvmeCQueue *cq);
 void nvme_isr_notify_now(NvmeCQueue *cq);
 /* Hold the vector lock or pause the pollers before dropping a deadline. */

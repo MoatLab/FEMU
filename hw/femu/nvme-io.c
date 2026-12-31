@@ -23,24 +23,29 @@ static void nvme_dsa_reap(DsaCopyCtx *dc)
 }
 
 static void nvme_post_cqe(NvmeCQueue *cq, NvmeRequest *req);
-static void nvme_cq_notify(FemuCtrl *n, NvmeCQueue *cq);
 
 /*
- * Several submission queues may report to one completion queue, and with more
- * than one poller two of them can be posting to it at the same time.
+ * Record a successful inline burst, one ordinary CQE or a fast completion
+ * run under the same vector lock. Notify only after publishing the CQEs.
  */
-static inline void nvme_cq_lock(FemuCtrl *n, NvmeCQueue *cq)
+static inline void nvme_ic_account(FemuCtrl *n, NvmeCQueue *cq,
+                                   uint32_t count, bool urgent)
 {
-    if (n->nr_pollers > 1) {
-        qemu_spin_lock(&cq->post_lock);
-    }
-}
+    NvmeIcVector *v;
 
-static inline void nvme_cq_unlock(FemuCtrl *n, NvmeCQueue *cq)
-{
-    if (n->nr_pollers > 1) {
-        qemu_spin_unlock(&cq->post_lock);
+    if (!n->features.int_coalescing || !cq->cqid || !cq->irq_enabled) {
+        return;
     }
+    v = &n->features.ic_vec[cq->vector];
+    qemu_spin_lock(&v->lock);
+    if (!v->pending) {
+        qatomic_set(&v->first_ns, femu_dev_now(n));
+    }
+    v->pending += count;
+    /* An error stays urgent until the vector is signalled. */
+    v->urgent |= urgent;
+    qatomic_set(&v->cq, cq);
+    qemu_spin_unlock(&v->lock);
 }
 
 /*
@@ -1972,18 +1977,7 @@ static uint32_t nvme_process_sq_io(NvmeSQueue *sq, int index_poller,
             if (fast_taken) {
                 taken = fast_taken;
                 did_isr = true;
-                if (unlikely(n->features.int_coalescing) &&
-                    cq->cqid && cq->irq_enabled) {
-                    NvmeIcVector *v = &n->features.ic_vec[cq->vector];
-
-                    qemu_spin_lock(&v->lock);
-                    if (!v->pending) {
-                        qatomic_set(&v->first_ns, femu_dev_now(n));
-                    }
-                    v->pending += fast_taken;
-                    qatomic_set(&v->cq, cq);
-                    qemu_spin_unlock(&v->lock);
-                }
+                nvme_ic_account(n, cq, fast_taken, false);
             }
         }
     } else if (n->fast_bbssd_cfg && batch_clock && !n->print_log &&
@@ -2092,181 +2086,8 @@ static void nvme_post_cqe(NvmeCQueue *cq, NvmeRequest *req)
         nvme_ocp_inj_read_done(n);
     }
 
-    /*
-     * Nothing to count with coalescing off, on the admin queue, or on a
-     * queue that never interrupts.
-     */
-    if (cq->cqid && cq->irq_enabled && n->features.int_coalescing) {
-        NvmeIcVector *v = &n->features.ic_vec[cq->vector];
-
-        qemu_spin_lock(&v->lock);
-        if (!v->pending) {
-            qatomic_set(&v->first_ns, femu_dev_now(n));
-        }
-        v->pending++;
-        /* the spec recommends no coalescing for a completion with an error */
-        if (req->status) {
-            v->urgent = true;
-        }
-        qatomic_set(&v->cq, cq);
-        qemu_spin_unlock(&v->lock);
-    }
+    nvme_ic_account(n, cq, 1, req->status != 0);
 }
-
-/*
- * Interrupt Coalescing (Feature 08h) for @cq: the entries and the delay that
- * may wait for one interrupt. It is off for the Admin Completion Queue, when
- * the threshold or the time is 0h, and for a vector with Coalescing Disable
- * set in Feature 09h.
- */
-static bool nvme_cq_coalesces(FemuCtrl *n, NvmeCQueue *cq, uint32_t *thr,
-                              int64_t *time_ns)
-{
-    uint32_t ic = n->features.int_coalescing;
-    PCIDevice *pci = &n->parent_obj;
-
-    if (!cq->cqid || !NVME_INTC_THR(ic) || !NVME_INTC_TIME(ic)) {
-        return false;
-    }
-    /*
-     * The pin is a level the controller recomputes from the queues, so it
-     * cannot hold one; the threshold is only a recommendation.
-     */
-    if (!msix_enabled(pci) && !msi_enabled(pci)) {
-        return false;
-    }
-    if (cq->vector <= n->nr_io_queues &&
-        (n->features.int_vector_config[cq->vector] & (1 << 16))) {
-        return false;
-    }
-    *thr = NVME_INTC_THR(ic) + 1;
-    *time_ns = (int64_t)NVME_INTC_TIME(ic) * 100 * SCALE_US;
-    return true;
-}
-
-/*
- * Interrupt the host for the entries posted to @cq, unless coalescing holds
- * them: fewer than the threshold, none with an error, and the first posted
- * less than the aggregation time ago. Without coalescing every call with an
- * entry posted interrupts, as before.
- */
-static void nvme_cq_notify(FemuCtrl *n, NvmeCQueue *cq)
-{
-    NvmeIcVector *v;
-    uint32_t thr;
-    int64_t time_ns;
-    bool fire = false;
-    bool armed = false;
-
-    if (!cq->cqid || !n->features.int_coalescing) {
-        nvme_isr_notify_io(cq);
-        return;
-    }
-    /* it counted nothing, and must not send what other queues hold */
-    if (!cq->irq_enabled) {
-        return;
-    }
-    v = &n->features.ic_vec[cq->vector];
-    qemu_spin_lock(&v->lock);
-    /* another queue on the vector may have sent its interrupt already */
-    if (v->pending &&
-        (!nvme_cq_coalesces(n, cq, &thr, &time_ns) || v->urgent ||
-         v->pending >= thr ||
-         femu_dev_now(n) - v->first_ns >= time_ns)) {
-        nvme_ic_clear(n, v);
-        fire = true;
-    } else if (v->pending && !v->held) {
-        /* Other pollers may arm different vectors in this same word. */
-        v->held = true;
-        qatomic_or(&n->ic_held[v->held_word], BIT_MASK(v->held_bit));
-        armed = true;
-    }
-    qemu_spin_unlock(&v->lock);
-    if (fire) {
-        nvme_isr_notify_io(cq);
-    } else if (armed && n->nr_pollers > 0) {
-        unsigned rem = cq->vector % n->nr_pollers;
-        int owner_idx = rem ? (int)rem : n->nr_pollers;
-
-        /* Wake the poller that owns this IC vector so it arms its deadline. */
-        nvme_wake_poller(n, owner_idx);
-    }
-}
-
-/*
- * Posts check threshold and urgency themselves. Between posts only the
- * deadline needs polling. Read the clock once for all nonempty words and
- * leave the queue and vector lock alone until a deadline is due.
- */
-static void nvme_ic_poll(FemuCtrl *n, unsigned index)
-{
-    unsigned first = index == n->nr_pollers ? 0 : index;
-    unsigned long *held = n->ic_held + first * n->ic_words;
-    int64_t delay = NVME_INTC_TIME(n->features.int_coalescing) * 100 * SCALE_US;
-    int64_t now = -1;
-
-    for (unsigned w = 0; w < n->ic_words; w++) {
-        unsigned long bits = qatomic_load_acquire(&held[w]);
-
-        if (!bits) {
-            continue;
-        }
-        if (now < 0) {
-            now = femu_dev_now(n);
-        }
-        while (bits) {
-            unsigned slot = w * BITS_PER_LONG + ctzl(bits);
-            unsigned i = first + slot * n->nr_pollers;
-            NvmeIcVector *v = &n->features.ic_vec[i];
-            NvmeCQueue *cq;
-
-            bits &= bits - 1;
-            if (now - qatomic_read(&v->first_ns) < delay) {
-                continue;
-            }
-            /* A concurrent send can clear the bit. Recheck under lock. */
-            cq = qatomic_read(&v->cq);
-            if (cq && cq->is_active) {
-                nvme_update_cq_eventidx(cq);
-                nvme_cq_notify(n, cq);
-            }
-        }
-    }
-}
-
-/* Interrupt for @cq now, and drop what its vector held. */
-void nvme_cq_notify_now(FemuCtrl *n, NvmeCQueue *cq)
-{
-    if (!cq->irq_enabled) {
-        return;
-    }
-    if (n->features.ic_vec && cq->vector <= n->nr_io_queues) {
-        NvmeIcVector *v = &n->features.ic_vec[cq->vector];
-
-        qemu_spin_lock(&v->lock);
-        nvme_ic_clear(n, v);
-        qemu_spin_unlock(&v->lock);
-    }
-    nvme_isr_notify_io(cq);
-}
-
-/*
- * Send what every vector holds: Feature 08h or 09h is changing, so the
- * held entries no longer follow the rules they were held under. The
- * caller holds the BQL and has paused the pollers.
- */
-void nvme_ic_flush(FemuCtrl *n)
-{
-    for (uint32_t i = 0; n->features.ic_vec && i <= n->nr_io_queues; i++) {
-        NvmeIcVector *v = &n->features.ic_vec[i];
-
-        if (v->pending && v->cq) {
-            nvme_isr_notify_now(v->cq);
-        }
-        nvme_ic_clear(n, v);
-    }
-}
-
 
 static inline void nvme_ic_flush_run(FemuCtrl *n, NvmeCQueue **ic_cq,
                                      uint32_t *ic_cnt, bool *ic_urgent)
@@ -2277,20 +2098,7 @@ static inline void nvme_ic_flush_run(FemuCtrl *n, NvmeCQueue **ic_cq,
     if (!cq || !cnt) {
         return;
     }
-    if (cq->cqid && cq->irq_enabled && n->features.int_coalescing) {
-        NvmeIcVector *v = &n->features.ic_vec[cq->vector];
-
-        qemu_spin_lock(&v->lock);
-        if (!v->pending) {
-            qatomic_set(&v->first_ns, femu_dev_now(n));
-        }
-        v->pending += cnt;
-        if (*ic_urgent) {
-            v->urgent = true;
-        }
-        qatomic_set(&v->cq, cq);
-        qemu_spin_unlock(&v->lock);
-    }
+    nvme_ic_account(n, cq, cnt, *ic_urgent);
     *ic_cq = NULL;
     *ic_cnt = 0;
     *ic_urgent = false;
@@ -2914,56 +2722,6 @@ void nvme_wrr_reset(FemuCtrl *n)
 static bool nvme_wrr_on(FemuCtrl *n)
 {
     return n->wrr && NVME_CC_AMS(n->bar.cc) == 1;
-}
-
-static bool nvme_ic_has_held(FemuCtrl *n, unsigned index)
-{
-    unsigned first;
-    unsigned long *held;
-
-    if (!n->ic_held) {
-        return false;
-    }
-    first = index == n->nr_pollers ? 0 : index;
-    held = n->ic_held + first * n->ic_words;
-    for (unsigned w = 0; w < n->ic_words; w++) {
-        if (qatomic_load_acquire(&held[w])) {
-            return true;
-        }
-    }
-    return false;
-}
-
-static int64_t nvme_ic_earliest_deadline(FemuCtrl *n, unsigned index)
-{
-    unsigned first;
-    unsigned long *held;
-    int64_t delay;
-    int64_t earliest = INT64_MAX;
-
-    if (!n->ic_held || !n->features.int_coalescing) {
-        return INT64_MAX;
-    }
-    first = index == n->nr_pollers ? 0 : index;
-    held = n->ic_held + first * n->ic_words;
-    delay = (int64_t)NVME_INTC_TIME(n->features.int_coalescing) *
-            100 * SCALE_US;
-    for (unsigned w = 0; w < n->ic_words; w++) {
-        unsigned long bits = qatomic_load_acquire(&held[w]);
-
-        while (bits) {
-            unsigned slot = w * BITS_PER_LONG + ctzl(bits);
-            unsigned i = first + slot * n->nr_pollers;
-            NvmeIcVector *v = &n->features.ic_vec[i];
-            int64_t due = qatomic_read(&v->first_ns) + delay;
-
-            bits &= bits - 1;
-            if (due < earliest) {
-                earliest = due;
-            }
-        }
-    }
-    return earliest;
 }
 
 static bool nvme_to_poller_pending(FemuCtrl *n, int index)
