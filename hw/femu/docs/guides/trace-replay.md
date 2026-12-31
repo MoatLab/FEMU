@@ -602,7 +602,7 @@ byte size or `--fdp-lines-per-ru`. Each group needs at least one unit per
 handle. Page placement in standalone replay follows the last write to
 that page, including for partial writes.
 
-## Block replay latency statistics
+## Block and zoned replay latency statistics
 
 The JSON summary counts all submitted commands and reports
 `failed_commands` separately. With `--latency-pct`, p50, p99 and p99.9
@@ -610,7 +610,9 @@ use nearest ranks over successful commands. Above 65,536 successes a
 deterministic reservoir samples the whole run. Its random stream is
 independent of workload generation. See `latency_samples` for the sample
 size. No percentiles appear when the sample is empty. Wall throughput
-counts attempts, including failures.
+counts attempts, including failures. Synthetic zoned maintenance resets
+are excluded from the command count and latency sample. Reset commands
+in a supplied trace are host operations and count toward both.
 
 ## Compression and thin provisioning in block replay
 

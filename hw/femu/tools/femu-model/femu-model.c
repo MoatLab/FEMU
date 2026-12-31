@@ -469,9 +469,22 @@ typedef struct ReplaySamples {
     uint64_t rng;
 } ReplaySamples;
 
-static void replay_record(ReplaySamples *samples, const FtlResult *res)
+static bool replay_samples_init(ReplaySamples *samples, uint64_t commands,
+                                bool enabled)
 {
-    if (res->status != FEMU_MODEL_OK) {
+    *samples = (ReplaySamples) { .rng = 0x8918be1728db92d5ULL };
+    if (enabled && commands) {
+        samples->capacity = MIN(commands, 65536U);
+        samples->values = calloc(samples->capacity, sizeof(uint64_t));
+        return samples->values != NULL;
+    }
+    return true;
+}
+
+static void replay_record(ReplaySamples *samples, uint16_t status,
+                          uint64_t latency_ns)
+{
+    if (status != FEMU_MODEL_OK) {
         samples->failed++;
         return;
     }
@@ -483,9 +496,36 @@ static void replay_record(ReplaySamples *samples, const FtlResult *res)
             slot = synth_next_rng(&samples->rng) % samples->seen;
         }
         if (slot < samples->capacity) {
-            samples->values[slot] = res->latency_ns;
+            samples->values[slot] = latency_ns;
         }
     }
+}
+
+static void replay_print_samples(ReplaySamples *samples)
+{
+    size_t n = MIN(samples->seen, samples->capacity);
+    uint64_t *values = samples->values;
+
+    printf(",\n"
+           "  \"failed_commands\": %" PRIu64 ",\n"
+           "  \"latency_samples\": %zu", samples->failed, n);
+    if (n) {
+        qsort(values, n, sizeof(*values), cmp_u64_asc);
+        printf(",\n"
+               "  \"p50_us\": %.3f,\n"
+               "  \"p99_us\": %.3f,\n"
+               "  \"p999_us\": %.3f",
+               (double)values[(n * 50 - 1) / 100] / 1000.0,
+               (double)values[(n * 99 - 1) / 100] / 1000.0,
+               (double)values[(n * 999 - 1) / 1000] / 1000.0);
+    }
+}
+
+static uint64_t replay_rate(uint64_t commands, uint64_t elapsed_ns)
+{
+    __uint128_t rate = (__uint128_t)commands * 1000000000ULL / elapsed_ns;
+
+    return MIN(rate, UINT64_MAX);
 }
 
 static uint64_t synth_pick_lpn(uint64_t *rng, uint64_t max_pgs, double alpha)
@@ -540,7 +580,7 @@ static int run_block_engine(const FemuBlockConfig *cfg, TraceRow *rows,
     uint64_t t0;
     uint64_t t1;
     uint64_t *slot_free = NULL;
-    ReplaySamples samples = { .rng = 0x8918be1728db92d5ULL };
+    ReplaySamples samples;
     uint64_t bench_ops = sw ? sw->ops : 0;
     size_t total_ops = nrows ? nrows : (size_t)bench_ops;
     FemuCompState cs = {
@@ -586,15 +626,11 @@ static int run_block_engine(const FemuBlockConfig *cfg, TraceRow *rows,
         ftl_engine_destroy(eng);
         return 1;
     }
-    if (sw && sw->latency_pct) {
-        samples.capacity = MIN(total_ops, 65536U);
-        samples.values = calloc(samples.capacity, sizeof(uint64_t));
-        if (samples.capacity && !samples.values) {
-            free(slot_free);
-            free(cs.live);
-            ftl_engine_destroy(eng);
-            return 1;
-        }
+    if (!replay_samples_init(&samples, total_ops, sw && sw->latency_pct)) {
+        free(slot_free);
+        free(cs.live);
+        ftl_engine_destroy(eng);
+        return 1;
     }
 
     t0 = monotonic_ns();
@@ -674,7 +710,7 @@ record_result:
             if (cut_after && i + 1 == cut_after) {
                 cut_ns = block_cut(eng, slot_free, depth, issue_ns);
             }
-            replay_record(&samples, &res);
+            replay_record(&samples, res.status, res.latency_ns);
         }
     } else {
         uint64_t lbas_per_pg =
@@ -713,7 +749,7 @@ record_result:
                 cut_ns = block_cut(eng, slot_free, depth, issue_ns);
             }
             cur_ns = issue_ns + 1000ULL;
-            replay_record(&samples, &res);
+            replay_record(&samples, res.status, res.latency_ns);
         }
     }
     t1 = monotonic_ns();
@@ -741,29 +777,11 @@ record_result:
     ftl_engine_stats(eng, &st);
     {
         uint64_t dt = t1 > t0 ? t1 - t0 : 1;
-        __uint128_t rate = (__uint128_t)total_ops * 1000000000ULL / dt;
-        uint64_t ops_sec = MIN(rate, UINT64_MAX);
-        size_t lat_cnt = MIN(samples.seen, samples.capacity);
-        uint64_t *lat_samples = samples.values;
-        double p50_us = 0.0;
-        double p99_us = 0.0;
-        double p999_us = 0.0;
-
-        if (lat_samples && lat_cnt > 0) {
-            qsort(lat_samples, lat_cnt, sizeof(uint64_t), cmp_u64_asc);
-            p50_us = (double)lat_samples[
-                (lat_cnt * 50 - 1) / 100] / 1000.0;
-            p99_us = (double)lat_samples[
-                (lat_cnt * 99 - 1) / 100] / 1000.0;
-            p999_us = (double)lat_samples[
-                (lat_cnt * 999 - 1) / 1000] / 1000.0;
-        }
+        uint64_t ops_sec = replay_rate(total_ops, dt);
 
         printf("{\n"
                "  \"mode\": \"%s\",\n"
                "  \"commands\": %zu,\n"
-               "  \"failed_commands\": %" PRIu64 ",\n"
-               "  \"latency_samples\": %zu,\n"
                "  \"elapsed_wall_ns\": %" PRIu64 ",\n"
                "  \"ops_per_sec\": %" PRIu64 ",\n"
                "  \"host_write_pages\": %" PRIu64 ",\n"
@@ -784,7 +802,7 @@ record_result:
                "  \"physical_digest\": \"sha256:%s\",\n"
                "  \"victim_digest\": \"0x%016" PRIx64 "\"",
                cfg->fdp_enabled ? "fdp" : "bbssd", total_ops,
-               samples.failed, lat_cnt, dt, ops_sec,
+               dt, ops_sec,
                st.host_write_pages, st.nand_write_pages, st.gc_write_pages,
                st.bus_write_pages, st.total_erases, st.erase_min,
                st.erase_max, st.waf_x1000, st.waf_bus_x1000,
@@ -796,13 +814,7 @@ record_result:
                    "  \"power_cut_after\": %" PRIu64 ",\n"
                    "  \"power_cut_ns\": %" PRIu64, cut_after, cut_ns);
         }
-        if (lat_samples && lat_cnt > 0) {
-            printf(",\n"
-                   "  \"p50_us\": %.3f,\n"
-                   "  \"p99_us\": %.3f,\n"
-                   "  \"p999_us\": %.3f",
-                   p50_us, p99_us, p999_us);
-        }
+        replay_print_samples(&samples);
         if (compress_ratio > 1.0 || thin_limit_pct) {
             uint64_t cap_bytes = cs.capacity;
             double used_pct = cap_bytes ?
@@ -839,7 +851,7 @@ record_result:
  * Maintenance resets do not consume the requested host operation count.
  */
 static bool bench_zns(FemuZnsEngine *eng, const SynthWorkload *sw,
-                      uint64_t *slots, int depth)
+                      uint64_t *slots, int depth, ReplaySamples *samples)
 {
     const FemuZnsConfig *cfg = zftl_engine_config(eng);
     uint64_t zones = (cfg->devsz_mb << 20) / cfg->zone_size_bytes;
@@ -885,6 +897,7 @@ static bool bench_zns(FemuZnsEngine *eng, const SynthWorkload *sw,
         if (res.status != FEMU_MODEL_OK) {
             return false;
         }
+        replay_record(samples, res.status, res.latency_ns);
         slot_complete(slots, depth, res.completion_ns);
         drained = u64_max(drained, res.completion_ns);
         now += 1000;
@@ -902,6 +915,7 @@ static int run_zns_engine(const FemuZnsConfig *zcfg, TraceRow *rows,
     uint64_t *slot_free;
     uint64_t t0;
     uint64_t t1;
+    ReplaySamples samples = { 0 };
 
     if (!zeng) {
         fprintf(stderr, "femu-model: zns create failed: %s\n",
@@ -913,14 +927,17 @@ static int run_zns_engine(const FemuZnsConfig *zcfg, TraceRow *rows,
         depth = 1;
     }
     slot_free = calloc((size_t)depth, sizeof(uint64_t));
-    if (!slot_free) {
+    if (!slot_free || !replay_samples_init(&samples, count, sw->latency_pct)) {
+        free(samples.values);
+        free(slot_free);
         zftl_engine_destroy(zeng);
         return 1;
     }
 
     t0 = monotonic_ns();
-    if (!rows && !bench_zns(zeng, sw, slot_free, depth)) {
+    if (!rows && !bench_zns(zeng, sw, slot_free, depth, &samples)) {
         fprintf(stderr, "femu-model: ZNS synthetic workload failed\n");
+        free(samples.values);
         free(slot_free);
         zftl_engine_destroy(zeng);
         return 1;
@@ -946,6 +963,7 @@ static int run_zns_engine(const FemuZnsConfig *zcfg, TraceRow *rows,
             /* A bare Zone Management Send carries neither action nor SLBA. */
             r->t_submit = r->t_cqe = issue_ns;
             r->status = FEMU_MODEL_ERR_UNSUPPORTED;
+            replay_record(&samples, r->status, 0);
             continue;
         }
         if (r->opcode == 0x01) {
@@ -960,12 +978,14 @@ static int run_zns_engine(const FemuZnsConfig *zcfg, TraceRow *rows,
             r->t_submit = issue_ns;
             r->t_cqe = issue_ns;
             r->status = FEMU_MODEL_ERR_INVALID;
+            replay_record(&samples, r->status, 0);
             continue;
         }
         zres = zftl_submit(zeng, &iss, &zio);
         r->t_submit = issue_ns;
         r->t_cqe = zres.completion_ns;
         r->status = zres.status;
+        replay_record(&samples, zres.status, zres.latency_ns);
         if (zio.op == ZFTL_OP_APPEND && zres.status == FEMU_MODEL_OK) {
             r->slba = zres.appended_slba;
         }
@@ -975,13 +995,14 @@ static int run_zns_engine(const FemuZnsConfig *zcfg, TraceRow *rows,
 
     if (out_path && nrows > 0 && !write_trace_csv(out_path, rows, nrows,
                                                   sw->extended_trace)) {
+        free(samples.values);
         free(slot_free);
         zftl_engine_destroy(zeng);
         return 1;
     }
     {
         uint64_t dt = t1 > t0 ? t1 - t0 : 1;
-        uint64_t ops_sec = (uint64_t)((double)count * 1e9 / dt);
+        uint64_t ops_sec = replay_rate(count, dt);
         FemuZnsStats zst;
 
         zftl_engine_stats(zeng, &zst);
@@ -998,14 +1019,16 @@ static int run_zns_engine(const FemuZnsConfig *zcfg, TraceRow *rows,
                "  \"wear_remaps\": %" PRIu64 ",\n"
                "  \"erase_min\": %u,\n"
                "  \"erase_max\": %u,\n"
-               "  \"physical_digest\": \"sha256:%s\"\n"
-               "}\n",
+               "  \"physical_digest\": \"sha256:%s\"",
                count, zst.read_ops, zst.write_ops, dt, ops_sec,
                zst.reset_ops, zst.async_resets,
                zst.page_overruns, zst.wear_remaps, zst.erase_min, zst.erase_max,
                zst.physical_digest);
+        replay_print_samples(&samples);
+        printf("\n}\n");
     }
 
+    free(samples.values);
     free(slot_free);
     zftl_engine_destroy(zeng);
     return 0;
