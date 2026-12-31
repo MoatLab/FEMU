@@ -354,6 +354,9 @@ typedef struct FtlEngineStats {
 typedef struct ssd FemuBlockEngine;
 
 void femu_block_config_default(FemuBlockConfig *cfg);
+/* Resolve CXL FTL capacity, including forced GC reserve. Zero blocks selects
+ * automatic sizing. On success only blks_per_pl may change. */
+bool femu_block_config_cxl_geometry(FemuBlockConfig *cfg, char **err_out);
 FemuBlockEngine *ftl_engine_create(const FemuBlockConfig *cfg, char **err_out);
 void ftl_engine_destroy(FemuBlockEngine *eng);
 FtlResult ftl_submit(FemuBlockEngine *eng, const FemuIssue *issue,

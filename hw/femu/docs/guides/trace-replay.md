@@ -694,6 +694,22 @@ payloads or measure the compressibility of real data. Live usage starts
 empty on each invocation. Legacy snapshots omit the bitmap and pending
 container. Checked snapshots exclude these options.
 
+### Replaying the NAND geometry of a CXL device
+
+For a CXL profile with its FTL enabled, use the profile compiler's
+`--target femu-model` output. Its `--cxl-geometry` flag selects BBSSD
+geometry with 512-byte LBAs, eight sectors per page, one plane per LUN
+and defaults of four channels and four LUNs per channel. Explicit channel
+and LUN counts take precedence regardless of option order.
+
+Omit `--blks-per-pl` for automatic sizing. The CXL device and replay
+engine start with 125% of the media page count rounded up to whole lines
+plus four lines. Both increase the count as needed to leave 7% spare
+capacity after the forced GC reserve and two working lines. An explicit
+count must satisfy the same reserve. This models NAND capacity and timing
+only. Cache hits, fabric traffic and host memory access costs still require
+the CXL device.
+
 ## Related pages
 
 - [Workload recipes](../recipes/README.md): DLIO, DiskANN and KV-cache

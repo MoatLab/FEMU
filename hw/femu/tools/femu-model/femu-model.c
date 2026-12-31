@@ -1114,6 +1114,7 @@ enum {
     OPT_PLS,
     OPT_PGS,
     OPT_BLKS,
+    OPT_CXL_GEOMETRY,
     OPT_PG_RD,
     OPT_PG_WR,
     OPT_BLK_ER,
@@ -1217,6 +1218,7 @@ int main(int argc, char **argv)
         { "luns-per-ch", required_argument, NULL, OPT_LUNS },
         { "pls-per-lun", required_argument, NULL, OPT_PLS },
         { "pgs-per-blk", required_argument, NULL, OPT_PGS },
+        { "cxl-geometry", no_argument, NULL, OPT_CXL_GEOMETRY },
         { "blks-per-pl", required_argument, NULL, OPT_BLKS },
         { "pg-rd-lat", required_argument, NULL, OPT_PG_RD },
         { "pg-wr-lat", required_argument, NULL, OPT_PG_WR },
@@ -1303,6 +1305,10 @@ int main(int argc, char **argv)
     const char *save_ckpt = NULL;
     bool checked = false;
     bool explicit_lpr = false;
+    bool cxl_geometry = false;
+    bool explicit_blocks = false;
+    bool explicit_channels = false;
+    bool explicit_luns = false;
     SynthWorkload sw = {
         .ops = 0,
         .read_pct = 75,
@@ -1413,10 +1419,15 @@ int main(int argc, char **argv)
         case OPT_DRAM_TCL_NS:
             READ_UINT(bcfg.dram_tcl_ns, 0, 0, UINT32_MAX);
             break;
+        case OPT_CXL_GEOMETRY:
+            cxl_geometry = true;
+            break;
         case OPT_NCHS:
+            explicit_channels = true;
             READ_UINT(bcfg.nchs, 10, 1, INT32_MAX);
             break;
         case OPT_LUNS:
+            explicit_luns = true;
             READ_UINT(bcfg.luns_per_ch, 10, 1, INT32_MAX);
             break;
         case OPT_PLS:
@@ -1426,6 +1437,7 @@ int main(int argc, char **argv)
             READ_UINT(bcfg.pgs_per_blk, 10, 1, INT32_MAX);
             break;
         case OPT_BLKS:
+            explicit_blocks = true;
             READ_UINT(bcfg.blks_per_pl, 10, 1, INT32_MAX);
             break;
         case OPT_PG_RD:
@@ -1774,6 +1786,28 @@ int main(int argc, char **argv)
     }
 
 #undef READ_UINT
+    if (cxl_geometry) {
+        char *err = NULL;
+
+        if (strcmp(mode, "bbssd")) {
+            fprintf(stderr, "femu-model: --cxl-geometry requires BBSSD mode\n");
+            return 2;
+        }
+        if (!explicit_channels) {
+            bcfg.nchs = 4;
+        }
+        if (!explicit_luns) {
+            bcfg.luns_per_ch = 4;
+        }
+        if (!explicit_blocks) {
+            bcfg.blks_per_pl = 0;
+        }
+        if (!femu_block_config_cxl_geometry(&bcfg, &err)) {
+            fprintf(stderr, "femu-model: %s\n", err ? err : "invalid CXL geometry");
+            free(err);
+            return 2;
+        }
+    }
     if (explicit_lpr && bcfg.fdp_runs) {
         fprintf(stderr, "femu-model: choose --fdp-runs or --fdp-lines-per-ru\n");
         return 2;

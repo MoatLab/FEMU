@@ -15,6 +15,66 @@ typedef struct FtlGeometry {
     int nchs;
 } FtlGeometry;
 
+/* CXL uses one plane per LUN and 4 KiB pages. Keep two working lines
+ * beyond the forced GC reserve and at least 7% spare media for copies. */
+static inline bool ftl_cxl_spare(uint64_t pages, uint64_t line,
+                                 uint32_t high, uint32_t blocks)
+{
+    uint64_t reserve = (uint64_t)((1 - high / 100.0) * blocks);
+
+    return blocks >= reserve + 2 &&
+           line * (blocks - reserve - 2) * 100 >= pages * 107;
+}
+
+/* Zero blocks selects automatic sizing. Bound every product before
+ * narrowing the result or changing the caller's configuration. */
+static inline bool ftl_cxl_geometry(uint64_t bytes, uint32_t channels,
+                                    uint32_t luns, uint32_t pages_per_block,
+                                    uint32_t *blocks, uint32_t background,
+                                    uint32_t high, uint64_t channel_ns,
+                                    bool ftl, char *err, size_t len)
+{
+    uint64_t pages = bytes / 4096;
+    uint64_t line, limit, count;
+    uint32_t need;
+
+    if (!channels || channels > (1U << CH_BITS) ||
+        !luns || luns > (1U << LUN_BITS) ||
+        !pages_per_block || pages_per_block > (1U << PG_BITS) ||
+        *blocks > (1U << BLK_BITS) || !background || high < background ||
+        high > 100 || channel_ns > 1000000000ULL) {
+        snprintf(err, len, "invalid NAND geometry, GC thresholds or timing");
+        return false;
+    }
+    line = (uint64_t)channels * luns * pages_per_block;
+    limit = MIN(1ULL << BLK_BITS, INT_MAX / 8 / line);
+    count = *blocks ? *blocks : DIV_ROUND_UP(pages * 5 / 4, line) + 4;
+    if (count > limit || count < 2 || line * count < pages) {
+        snprintf(err, len, "NAND geometry must cover media and fit FTL limits");
+        return false;
+    }
+    need = count;
+    if (ftl) {
+        while (need < limit && !ftl_cxl_spare(pages, line, high, need)) {
+            need++;
+        }
+        if (!ftl_cxl_spare(pages, line, high, need)) {
+            snprintf(err, len, "NAND geometry leaves too little over-provisioning "
+                     "for garbage collection at any blocks-per-plane; raise "
+                     "gc-threshold-high or use fewer pages per line");
+            return false;
+        }
+        if (*blocks && need > *blocks) {
+            snprintf(err, len, "NAND geometry leaves too little over-provisioning "
+                     "for garbage collection: blocks-per-plane must be at least "
+                     "%u with gc-threshold-high=%u", need, high);
+            return false;
+        }
+    }
+    *blocks = need;
+    return true;
+}
+
 static inline uint32_t femu_fdp_unit_lines(uint64_t runs, uint32_t groups,
                                            uint32_t blocks, uint32_t channels,
                                            uint32_t luns, uint32_t planes,

@@ -398,9 +398,13 @@ and 4-tier HBM/CXL/HBF/NVMe experiments across `posix`, `io-uring`, `nvme-fdp`,
   staged bus timing, GC seed and buffer thresholds. FDP subsystem settings
   select FDP and supply group and handle counts. ZNS accepts LBA format
   indices 0 and 3, zone capacity, bus timing and reset command cost.
-  CXL profiles supply capacity, channel geometry and media latencies to a
-  BBSSD approximation. The standalone engine cannot reproduce the CXL cache,
-  HBF topology or fabric. See stderr for omitted options with
+  CXL profiles supply capacity, channels, LUNs, pages per block, blocks per
+  plane, both GC thresholds, channel time and media latencies to a BBSSD
+  approximation. With the FTL enabled, the compiler adds `--cxl-geometry`.
+  This applies the same automatic block sizing and spare capacity rules as
+  the CXL device. With the FTL disabled, automatic sizing is unavailable
+  and the compiler reports the omitted FTL setting. The standalone engine
+  cannot reproduce the CXL cache, HBF topology or fabric. See stderr for omitted options with
   `--target femu-model`, or `model_omissions` with `--target json`.
   Use `--strict-model` to reject omissions. The check covers option
   translation only. It does not establish runtime equivalence.

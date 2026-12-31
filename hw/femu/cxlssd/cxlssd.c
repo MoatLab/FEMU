@@ -5,6 +5,7 @@
 #include "qemu/error-report.h"
 #include "hw/core/cpu.h"
 #include "../inc/femu-cxl-fabric.h"
+#include "../bbssd/ftl-geometry.h"
 #include "qemu-adapter.h"
 #ifndef _WIN32
 #include <sys/mman.h>
@@ -417,12 +418,6 @@ void femu_cxl_delay(uint64_t ns)
     cxl_sleep_until(deadline);
     femu_cxl_retake(&held);
 }
-
-/*
- * Spare NAND, in percent of the media, beyond the lines forced collection
- * keeps free. Realize refuses less (cxl_spare_enough()).
- */
-#define FEMU_CXL_OP_PERCENT 7
 
 /*
  * Report the first stall over a second, once per device. Realize keeps
@@ -2493,81 +2488,18 @@ void femu_cxl_backlog(FemuCxlMedia *s)
     femu_cxl_retake(&held);
 }
 
-/*
- * Whether @blocks lines leave room for collection beyond what forced
- * collection keeps free. Forced collection keeps a reserve of free lines,
- * computed as bb_gc_forced_lines() computes it, and two more lines are the
- * open line and the one collection writes into. Only the lines beyond those
- * and the media lower the copies per collected line, so they must be at
- * least FEMU_CXL_OP_PERCENT of the media. With less, nearly every line that
- * collection takes is full of valid pages, each write that finds the reserve
- * waits for a full line copy, and the queued copies grow into stalls of
- * minutes. With no spare line at all, every program after the first fill
- * fails.
- */
-static bool cxl_spare_enough(FemuCxlMedia *s, uint64_t size, uint64_t line,
-                             uint32_t blocks)
-{
-    uint64_t reserve = (uint64_t)((1 - s->gc_threshold_high / 100.0) * blocks);
-
-    if (blocks < reserve + 2) {
-        return false;
-    }
-    return line * (blocks - reserve - 2) * 100 >=
-           size / 4096 * (100 + FEMU_CXL_OP_PERCENT);
-}
-
 bool femu_cxl_geometry(FemuCxlMedia *s, uint64_t size, Error **errp)
 {
-    uint64_t pages;
-    uint64_t line;
-    uint64_t limit;
-    uint32_t need;
+    char error[256];
 
-    if (!s->channels || s->channels > (1 << CH_BITS) ||
-        !s->luns_per_channel || s->luns_per_channel > (1 << LUN_BITS) ||
-        !s->pages_per_block || s->pages_per_block > (1 << PG_BITS) ||
-        s->blocks_per_plane > (1 << BLK_BITS) ||
-        !s->gc_threshold || s->gc_threshold > 100 ||
-        s->gc_threshold_high < s->gc_threshold || s->gc_threshold_high > 100 ||
-        s->channel_ns > NANOSECONDS_PER_SECOND) {
-        error_setg(errp, "invalid NAND geometry, GC thresholds or timing");
+    if (!ftl_cxl_geometry(size, s->channels, s->luns_per_channel,
+                          s->pages_per_block, &s->blocks_per_plane,
+                          s->gc_threshold, s->gc_threshold_high,
+                          s->channel_ns, s->ftl, error, sizeof(error))) {
+        error_setg(errp, "%s", error);
         return false;
     }
-    line = (uint64_t)s->channels * s->luns_per_channel * s->pages_per_block;
-    if (!s->blocks_per_plane) {
-        s->blocks_per_plane = DIV_ROUND_UP(size / 4096 * 5 / 4, line) + 4;
-        while (s->ftl && s->blocks_per_plane < (1 << BLK_BITS) &&
-               line * (s->blocks_per_plane + 1) <= INT_MAX / 8 &&
-               !cxl_spare_enough(s, size, line, s->blocks_per_plane)) {
-            s->blocks_per_plane++;
-        }
-    }
-    pages = line * s->blocks_per_plane;
-    if (s->blocks_per_plane > (1 << BLK_BITS) || pages > INT_MAX / 8 ||
-        pages < size / 4096 || s->blocks_per_plane < 2) {
-        error_setg(errp, "NAND geometry must cover media and fit FTL limits");
-        return false;
-    }
-    if (!s->ftl || cxl_spare_enough(s, size, line, s->blocks_per_plane)) {
-        return true;
-    }
-    /* The smallest count that also stays within the FTL page limit. */
-    limit = MIN(1 << BLK_BITS, INT_MAX / 8 / line);
-    need = s->blocks_per_plane;
-    while (need < limit && !cxl_spare_enough(s, size, line, need)) {
-        need++;
-    }
-    if (!cxl_spare_enough(s, size, line, need)) {
-        error_setg(errp, "NAND geometry leaves too little over-provisioning "
-                   "for garbage collection at any blocks-per-plane; raise "
-                   "gc-threshold-high or use fewer pages per line");
-        return false;
-    }
-    error_setg(errp, "NAND geometry leaves too little over-provisioning for "
-               "garbage collection: blocks-per-plane must be at least %u "
-               "with gc-threshold-high=%u", need, s->gc_threshold_high);
-    return false;
+    return true;
 }
 
 /* Partial-page deallocation: write back dirty surviving bytes before drop. */

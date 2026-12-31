@@ -14,7 +14,7 @@ import os
 import re
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Set, Tuple
+from typing import Any, Dict, Iterator, List, Set, Tuple
 
 try:
     import tomllib  # Python 3.11+
@@ -184,51 +184,54 @@ def _fmt_qemu_val(v: Any) -> str:
     return str(v).replace(",", ",,")
 
 
+_BLOCK_SECTIONS = ("device", "geometry", "nand", "controller", "ftl",
+                   "fabric", "zns", "plugin")
+_CXL_SECTIONS = ("device", "cxl", "nand", "controller", "ftl")
+_CXL_MODEL_NAMES = {
+    "channels": "nchs", "luns-per-channel": "luns_per_ch",
+    "blocks-per-plane": "blks_per_pl", "pages-per-block": "pgs_per_blk",
+    "gc-threshold": "gc_thres_pcent", "gc-threshold-high": "gc_thres_pcent_high",
+    "channel-ns": "ch_xfer_lat", "read-ns": "pg_rd_lat",
+    "program-ns": "pg_wr_lat", "erase-ns": "blk_er_lat",
+}
+
+
+def _device_settings(
+    prof: Dict[str, Any], cxl: bool
+) -> Iterator[Tuple[str, str, Any]]:
+    """Yield source and QOM property in the order overrides take effect."""
+    for section in (_CXL_SECTIONS if cxl else _BLOCK_SECTIONS):
+        for key, value in prof.get(section, {}).items():
+            if section == "device":
+                if key in ("type", "name", "description", "mem_size_mb", "id"):
+                    continue
+                if not cxl and key in ("mode", "femu_mode"):
+                    continue
+            name = key
+            if section == "plugin":
+                name = {"path": "policy_plugin", "arg": "policy_plugin_arg"}.get(
+                    key, key)
+            yield f"{section}.{key}", name, value
+
+
 def compile_qemu_args(
     prof: Dict[str, Any], dev_id: str = "femu0"
 ) -> Tuple[str, List[str]]:
     """Compile a loaded profile dict into ``(device_type, qemu_argv)``."""
     dev = prof.get("device", {})
     dtype = dev.get("type", "femu")
-    props: Dict[str, Any] = {}
-
-    if dtype == "femu-cxl-ssd":
-        props["id"] = dev.get("id", dev_id)
-        for sec in ("device", "cxl", "nand", "controller", "ftl"):
-            for k, v in prof.get(sec, {}).items():
-                if sec == "device" and k in (
-                    "type",
-                    "name",
-                    "description",
-                    "mem_size_mb",
-                    "id",
-                ):
-                    continue
-                props[k] = v
+    cxl = dtype == "femu-cxl-ssd"
+    props: Dict[str, Any] = {"id": dev.get("id", dev_id)}
+    if not cxl:
+        if "femu_mode" in dev:
+            props["femu_mode"] = dev["femu_mode"]
+        else:
+            props["mode"] = dev.get("mode", "bbssd")
+    for _, name, value in _device_settings(prof, cxl):
+        props[name] = value
+    if cxl:
         kv = ",".join(f"{k}={_fmt_qemu_val(v)}" for k, v in props.items())
         return dtype, ["-device", f"femu-cxl-ssd,{kv}"]
-
-    props["id"] = dev.get("id", dev_id)
-    if "femu_mode" in dev:
-        props["femu_mode"] = dev["femu_mode"]
-    else:
-        props["mode"] = dev.get("mode", "bbssd")
-
-    for k, v in dev.items():
-        if k in ("type", "name", "description", "mem_size_mb", "id",
-                 "mode", "femu_mode"):
-            continue
-        props[k] = v
-
-    for sec in ("geometry", "nand", "controller", "ftl", "fabric", "zns",
-                "plugin"):
-        for k, v in prof.get(sec, {}).items():
-            if sec == "plugin" and k == "path":
-                props["policy_plugin"] = v
-            elif sec == "plugin" and k == "arg":
-                props["policy_plugin_arg"] = v
-            else:
-                props[k] = v
 
     argv: List[str] = []
     subsys = prof.get("subsys") or prof.get("subsystem")
@@ -289,22 +292,19 @@ def model_projection(prof: Dict[str, Any]) -> Tuple[List[str], List[str]]:
     # device. Keep source names for diagnostics, including aliased keys.
     args = ["--mode", mode]
     props: Dict[str, Tuple[str, Any]] = {}
-    aliases = {
-        "plugin": {"path": "policy_plugin", "arg": "policy_plugin_arg"},
-        "cxl": {"channels": "nchs", "luns-per-channel": "luns_per_ch",
-                "read-ns": "pg_rd_lat", "program-ns": "pg_wr_lat",
-                "erase-ns": "blk_er_lat"},
-    }
-    sections = ("device", "cxl", "geometry", "nand", "controller",
-                "ftl", "fabric", "zns", "plugin")
-    for section in sections:
-        for key, value in prof.get(section, {}).items():
-            if section == "device" and key in (
-                "name", "type", "mode", "femu_mode", "description", "id"
-            ):
-                continue
-            name = aliases.get(section, {}).get(key, key)
-            props[name] = (f"{section}.{key}", value)
+    sections = _CXL_SECTIONS if cxl else _BLOCK_SECTIONS
+    for source, name, value in _device_settings(prof, cxl):
+        if cxl:
+            name = _CXL_MODEL_NAMES.get(name, name)
+        props[name] = (source, value)
+    if "mem_size_mb" in dev:
+        props["mem_size_mb"] = ("device.mem_size_mb", dev["mem_size_mb"])
+    if cxl and _model_switch(props.get("ftl", ("", True))[1]):
+        args.append("--cxl-geometry")
+        props.pop("ftl", None)
+    if cxl and "blks_per_pl" in props and str(props["blks_per_pl"][1]) == "0":
+        # A zero property requests automatic sizing on the CXL device.
+        del props["blks_per_pl"]
 
     size = "mem_size_mb" if cxl and "mem_size_mb" in props else "devsz_mb"
     if size in props:

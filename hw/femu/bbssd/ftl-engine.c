@@ -198,6 +198,34 @@ void femu_block_config_default(FemuBlockConfig *cfg)
     cfg->dep_mode = FEMU_DEP_OFF;
 }
 
+bool femu_block_config_cxl_geometry(FemuBlockConfig *cfg, char **err_out)
+{
+    char error[256];
+    uint32_t blocks;
+
+    if (!cfg || !cfg->devsz_mb || cfg->devsz_mb > (UINT64_MAX >> 20) ||
+        cfg->secsz != 512 || cfg->secs_per_pg != 8 ||
+        cfg->pls_per_lun != 1 || cfg->lba_bytes != 512) {
+        if (err_out) {
+            *err_out = strdup("CXL requires 512-byte LBAs, 4 KiB pages "
+                              "and one plane per LUN");
+        }
+        return false;
+    }
+    blocks = cfg->blks_per_pl;
+    if (!ftl_cxl_geometry(cfg->devsz_mb << 20, cfg->nchs, cfg->luns_per_ch,
+                          cfg->pgs_per_blk, &blocks, cfg->gc_thres_pcent,
+                          cfg->gc_thres_pcent_high, cfg->ch_xfer_lat,
+                          true, error, sizeof(error))) {
+        if (err_out) {
+            *err_out = strdup(error);
+        }
+        return false;
+    }
+    cfg->blks_per_pl = blocks;
+    return true;
+}
+
 static uint64_t eng_media_op(struct ssd *ssd, const struct ppa *ppa,
                              NandMediaOp op, int io_type, uint64_t stime,
                              uint64_t *done_out)
