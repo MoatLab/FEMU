@@ -162,52 +162,30 @@ test-femu-zns-ftl-math: unit/test-zns-ftl-math.c ../zns/zns-math.h
 	$(CC) $(CFLAGS_GLIB_TEST) $(GLIB_INCLUDES) -o $@ \
 	    unit/test-zns-ftl-math.c $(GLIB_LIBS)
 
-MODEL_ENGINE_SRCS = ../nand/nand-media.c ../nand/onfi.c ../nand/nand.c \
-                    ../lib/pqueue.c ../femu-causal.c ../femu-plugin-loader.c \
-                    ../bbssd/ftl-engine.c ../zns/zftl-engine.c
-CORE_OBJS = core-nand-media.o core-onfi.o core-nand.o core-pqueue.o \
-            core-causal.o core-plugin-loader.o core-ftl-engine.o \
-            core-zftl-engine.o core-kv-model.o core-kv-lsm.o core-kv-pack.o
+# One path per line, relative to hw/femu. Keep directory names in the
+# object names so two subsystems can have a source with the same basename.
+CORE_LIST := ../core-sources.list
+CORE_SRCS := $(shell cat $(CORE_LIST))
+core_object = core-$(subst /,-,$(1:.c=.o))
+CORE_OBJS := $(foreach src,$(CORE_SRCS),$(call core_object,$(src)))
+ifeq ($(strip $(CORE_OBJS)),)
+$(error Missing or empty FEMU core source list)
+endif
+ifneq ($(words $(CORE_OBJS)),$(words $(sort $(CORE_OBJS))))
+$(error Duplicate FEMU core object names)
+endif
 
-core-nand-media.o: ../nand/nand-media.c ../nand/nand-media.h
-	$(CC) $(CFLAGS_LIB) $(GLIB_INCLUDES) -DFEMU_UNIT_STANDALONE -c -o $@ $<
+$(foreach src,$(CORE_SRCS),$(eval $(call core_object,$(src)): ../$(src)))
+$(CORE_OBJS): $(CORE_LIST) Makefile
+	$(CC) $(CFLAGS_LIB) $(GLIB_INCLUDES) -DFEMU_UNIT_STANDALONE \
+	    -MMD -MP -c -o $@ $(firstword $(filter %.c,$^))
 
-core-onfi.o: ../nand/onfi.c ../nand/onfi.h
-	$(CC) $(CFLAGS_LIB) $(GLIB_INCLUDES) -DFEMU_UNIT_STANDALONE -c -o $@ $<
+-include $(CORE_OBJS:.o=.d)
 
-core-nand.o: ../nand/nand.c ../nand/nand.h
-	$(CC) $(CFLAGS_LIB) $(GLIB_INCLUDES) -DFEMU_UNIT_STANDALONE -c -o $@ $<
-
-core-pqueue.o: ../lib/pqueue.c ../inc/pqueue.h
-	$(CC) $(CFLAGS_LIB) $(GLIB_INCLUDES) -DFEMU_UNIT_STANDALONE -c -o $@ $<
-
-core-causal.o: ../femu-causal.c ../inc/femu-model.h
-	$(CC) $(CFLAGS_LIB) $(GLIB_INCLUDES) -DFEMU_UNIT_STANDALONE -c -o $@ $<
-
-core-plugin-loader.o: ../femu-plugin-loader.c ../femu-plugin-loader.h \
-                      ../inc/femu-plugin.h
-	$(CC) $(CFLAGS_LIB) $(GLIB_INCLUDES) -DFEMU_UNIT_STANDALONE -c -o $@ $<
-
-core-ftl-engine.o: ../bbssd/ftl-engine.c ../inc/femu-model.h ../bbssd/ftl.h \
-                   ../bbssd/ftl-internal.h ../bbssd/ftl-geometry.h \
-                   ../femu-plugin-loader.h
-	$(CC) $(CFLAGS_LIB) $(GLIB_INCLUDES) -DFEMU_UNIT_STANDALONE -c -o $@ $<
-
-core-zftl-engine.o: ../zns/zftl-engine.c ../inc/femu-model.h \
-                    ../zns/zns-math.h
-	$(CC) $(CFLAGS_LIB) $(GLIB_INCLUDES) -DFEMU_UNIT_STANDALONE -c -o $@ $<
-
-core-kv-model.o: ../kvssd/kv-model.c ../kvssd/kv-model.h
-	$(CC) $(CFLAGS_LIB) $(GLIB_INCLUDES) -DFEMU_UNIT_STANDALONE -c -o $@ $<
-
-core-kv-lsm.o: ../kvssd/kv-lsm.c ../kvssd/kv-lsm.h
-	$(CC) $(CFLAGS_LIB) $(GLIB_INCLUDES) -DFEMU_UNIT_STANDALONE -c -o $@ $<
-
-core-kv-pack.o: ../kvssd/kv-pack.c ../kvssd/kv-pack.h
-	$(CC) $(CFLAGS_LIB) $(GLIB_INCLUDES) -DFEMU_UNIT_STANDALONE -c -o $@ $<
-
-libfemu-core.a: $(CORE_OBJS)
-	$(AR) rcs $@ $(CORE_OBJS)
+# Build a fresh archive so removed or renamed members cannot survive a
+# source-list edit. Publish only when the archiver succeeds.
+libfemu-core.a: $(CORE_OBJS) $(CORE_LIST) Makefile
+	@set -e; tmp="$@.$$$$"; $(AR) rcs "$$tmp" $(CORE_OBJS); mv "$$tmp" "$@"
 
 example-policy-plugin.so: ../tools/femu-plugin-sdk/example-policy-plugin.c \
                           ../inc/femu-plugin.h
@@ -301,6 +279,6 @@ clean:
 	      test-femu-causal-dag test-femu-dram-bank \
 	      test-femu-ftl-engine test-femu-plugin-abi example-policy-plugin.so \
 	      femu-model libfemu-core.a \
-	      $(CORE_OBJS) nand-media.o onfi.o aes.o crc32c.o
+	      $(CORE_OBJS) $(CORE_OBJS:.o=.d) nand-media.o onfi.o aes.o crc32c.o
 
 .PHONY: check check-model-cli check-docs check-tools clean

@@ -15,12 +15,15 @@ femu_cca_guest = static_library(
 
 femu_dl = cc.find_library('dl', required: false)
 
+# This subdirectory can be configured without the PCI device build.
+femu_model_sources = []
+foreach src : fs.read('../core-sources.list').strip().split()
+  femu_model_sources += files('../' + src)
+endforeach
+
 femu_core_lib = static_library(
   'femu-core',
-  files('../nand/nand-media.c', '../nand/onfi.c', '../nand/nand.c',
-        '../lib/pqueue.c', '../femu-causal.c', '../femu-plugin-loader.c',
-        '../bbssd/ftl-engine.c', '../zns/zftl-engine.c',
-        '../kvssd/kv-model.c', '../kvssd/kv-lsm.c', '../kvssd/kv-pack.c'),
+  femu_model_sources,
   genh,
   include_directories: include_directories('..', '../cxlssd'),
   dependencies: [qemuutil, femu_dl],

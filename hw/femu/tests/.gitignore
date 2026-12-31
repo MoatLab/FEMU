@@ -11,3 +11,7 @@ test-femu-kv-lsm
 test-femu-kv-pack
 test-femu-fsched
 test-femu-gc-fw
+core-*.d
+libfemu-core.a
+libfemu-core.a.*
+femu-model
