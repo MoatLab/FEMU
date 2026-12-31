@@ -707,3 +707,13 @@ The reader stages larger sections in a temporary file and maps that file
 read-only. Budget temporary storage for the entire section on each end.
 The threshold controls serialization buffers. Resident memory also
 depends on mapping occupancy, the host page cache and other sections.
+
+The writer skips unbound wear units when collecting logical mappings.
+Restore validates all namespaces in the private ZNS section before
+installing any zone state. Each bound block belongs to one zone in its
+die group. A mapping must name that block and a programmed page on the
+physical plane after rotation. The reader rejects duplicate bindings,
+out-of-order logical pages and mismatched block densities. It restores
+sequential write progress so the last write after restart can flush a
+full zone. This validation covers the ZNS section only. Other checkpoint
+sections have their own load order and failure handling.

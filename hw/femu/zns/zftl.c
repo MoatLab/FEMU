@@ -798,6 +798,13 @@ static void zns_invalidate_zone_mappings(struct zns_ssd *zns, uint32_t zone_idx,
     uint64_t secs_per_pg = LOGICAL_PAGE_SIZE / lbasz;
     uint64_t start_lpn = zone_start_lba / secs_per_pg;
     uint64_t end_lpn = zone_end_lba / secs_per_pg;
+
+    zns_ftl_clear_mappings(zns, start_lpn, end_lpn);
+}
+
+void zns_ftl_clear_mappings(struct zns_ssd *zns, uint64_t start_lpn,
+                            uint64_t end_lpn)
+{
     uint64_t end = MIN(end_lpn, zns->l2p_sz);
     uint64_t *map = zns->maptbl;
 
