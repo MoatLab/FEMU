@@ -1,6 +1,7 @@
 #include "qemu/osdep.h"
 #include "zns.h"
 #include "zns-math.h"
+#include "zns-timing.h"
 
 
 static inline struct ppa get_maptbl_ent(struct zns_ssd *zns, uint64_t lpn)
@@ -82,34 +83,6 @@ static const NandTimelineOps zns_timeline_ops = {
 };
 
 /*
- * A ZNS program writes one page of every type of a wordline at once, so its
- * single program time stays. (A flush after a partial eviction may start
- * mid-wordline; it still pays one program time, as before.) A read takes one page, whose type sets its
- * time: page pg has type pg % flash_type, as flash_type is the number of
- * pages in a wordline. The shared table gives the spread between types,
- * scaled so that their mean is the read latency of the flash type, which
- * zns_pg_rd_lat may set.
- */
-static void zns_read_page_types(struct zns_ssd *zns, NandMediaConfig *cfg)
-{
-    int ft = zns->flash_type;
-    int64_t sum = 0;
-    int p;
-
-    for (p = 0; p < ft; p++) {
-        sum += get_page_read_latency(ft, p);
-    }
-    if (sum <= 0) {
-        return;     /* no table: realize refuses this type */
-    }
-    for (p = 0; p < ft; p++) {
-        cfg->timing.rd_table_ns[ft][p] =
-            (int64_t)((double)zns->timing.pg_rd_lat[ft] *
-                      get_page_read_latency(ft, p) * ft / sum + 0.5);
-    }
-}
-
-/*
  * Configure the shared NAND media layer to reproduce the ZNS timing exactly:
  * the array is bound by the plane alone, which is what the enum's PLANE_ONLY
  * mode was named for, and the per-op latency comes from the same
@@ -128,7 +101,8 @@ static void zns_base_timing(struct zns_ssd *zns, NandMediaConfig *cfg)
         cfg->timing.er_table_ns[ft] = zns->timing.blk_er_lat[ft];
     }
     if (zns->timing.page_types) {
-        zns_read_page_types(zns, cfg);
+        zns_read_page_types(cfg, zns->flash_type,
+                            zns->timing.pg_rd_lat[zns->flash_type]);
     }
     /*
      * SLC zones take the SLC row. A user who lowers the native times below

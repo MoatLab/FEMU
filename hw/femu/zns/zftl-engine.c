@@ -11,6 +11,7 @@
 #include "../nand/nand.h"
 #include "../nand/nand-media.h"
 #include "zns-math.h"
+#include "zns-timing.h"
 
 #define ZENG_LOGICAL_PG  4096ULL
 #define ZENG_PHYS_PG     16384ULL
@@ -121,8 +122,7 @@ void femu_zns_config_default(FemuZnsConfig *cfg)
     cfg->num_plane = 2;
     cfg->num_blk = 32;
     cfg->flash_type = QLC;
-    cfg->pg_rd_lat_ns = 85000;
-    cfg->pg_wr_lat_ns = 12196000;
+    /* Resolve default times after the caller selects the flash type. */
     cfg->blk_er_lat_ns = QLC_BLOCK_ERASE_LATENCY_NS;
 }
 
@@ -251,15 +251,17 @@ FemuZnsEngine *zftl_engine_create(const FemuZnsConfig *cfg, char **err_out)
     }
     {
         g_autofree gchar *desc = g_strdup_printf(
-            "schema=1:mode=znssd:size_mb=%" PRIu64 ":lba=%u:zsz=%" PRIu64
+            "schema=2:mode=znssd:size_mb=%" PRIu64 ":lba=%u:zsz=%" PRIu64
             ":zcap=%" PRIu64 ":geo=%u:%u:%u:%u:ft=%u:lat=%" PRId64 ":%"
-            PRId64 ":%" PRId64 ":async=%d:%" PRIu64 ":wl=%d",
+            PRId64 ":%" PRId64 ":async=%d:%" PRIu64 ":wl=%d"
+            ":bus=%" PRId64 ":%" PRId64 ":%" PRId64 ":types=%d:lun=%d",
             e->cfg.devsz_mb, e->cfg.lba_bytes, e->cfg.zone_size_bytes,
             e->cfg.zone_cap_bytes, e->cfg.num_ch, e->cfg.num_lun,
             e->cfg.num_plane, e->cfg.num_blk, e->cfg.flash_type,
             e->cfg.pg_rd_lat_ns, e->cfg.pg_wr_lat_ns, e->cfg.blk_er_lat_ns,
             e->cfg.async_reset ? 1 : 0, e->cfg.reset_cmd_ns,
-            e->cfg.wear_level ? 1 : 0);
+            e->cfg.wear_level, e->cfg.cmd_addr_lat_ns, e->cfg.pg_xfer_lat_ns,
+            e->cfg.status_lat_ns, e->cfg.page_types, e->cfg.lun_contention);
         g_autofree gchar *hex = g_compute_checksum_for_string(
             G_CHECKSUM_SHA256, desc, -1);
 
@@ -285,16 +287,21 @@ FemuZnsEngine *zftl_engine_create(const FemuZnsConfig *cfg, char **err_out)
     mcfg.luns_per_ch = c->num_lun;
     mcfg.planes_per_lun = c->num_plane;
     mcfg.flash_row = e->cfg.flash_type;
+    mcfg.secs_per_page = ZENG_SPP;
     for (int p = 0; p < NAND_MEDIA_MAX_PGTYPE; p++) {
         mcfg.timing.rd_table_ns[e->cfg.flash_type][p] = e->cfg.pg_rd_lat_ns;
         mcfg.timing.wr_table_ns[e->cfg.flash_type][p] = e->cfg.pg_wr_lat_ns;
+    }
+    if (e->cfg.page_types) {
+        zns_read_page_types(&mcfg, e->cfg.flash_type, e->cfg.pg_rd_lat_ns);
     }
     mcfg.timing.er_table_ns[e->cfg.flash_type] = e->cfg.blk_er_lat_ns;
     mcfg.timing.cmd_addr_ns = e->cfg.cmd_addr_lat_ns;
     mcfg.timing.page_xfer_ns = e->cfg.pg_xfer_lat_ns;
     mcfg.timing.status_ns = e->cfg.status_lat_ns;
     mcfg.policy.use_flat_timing = false;
-    mcfg.policy.array_contend = NAND_CONTEND_PLANE_ONLY;
+    mcfg.policy.array_contend = e->cfg.lun_contention ?
+        NAND_CONTEND_LUN_AND_PLANE : NAND_CONTEND_PLANE_ONLY;
     mcfg.policy.channel_mode = (mcfg.timing.cmd_addr_ns ||
                                 mcfg.timing.page_xfer_ns ||
                                 mcfg.timing.status_ns) ?
@@ -341,7 +348,8 @@ void zftl_engine_destroy(FemuZnsEngine *eng)
 
 static uint64_t zeng_media_op(FemuZnsEngine *e, uint32_t ch, uint32_t lun,
                               uint32_t pl, uint32_t blk, uint32_t pg,
-                              NandMediaOp op, uint64_t stime)
+                              NandMediaOp op, uint32_t xfer_pages,
+                              uint64_t stime)
 {
     NandLoc loc;
 
@@ -352,6 +360,7 @@ static uint64_t zeng_media_op(FemuZnsEngine *e, uint32_t ch, uint32_t lun,
     loc.blk = blk;
     loc.pg = pg;
     loc.flash_type = e->cfg.flash_type;
+    loc.xfer_secs = xfer_pages > 1 ? xfer_pages * ZENG_SPP : 0;
     loc.page_type = (e->cfg.page_types && op == NAND_MEDIA_READ) ?
                     (uint8_t)(pg % e->cfg.flash_type) : 0;
     return nand_media_op(&e->media, &loc, op, stime).latency_ns;
@@ -375,7 +384,7 @@ static uint64_t zeng_wc_flush(FemuZnsEngine *e, int wcidx, uint64_t stime)
             uint32_t ch, lun, blk;
             uint32_t *wp_ptr;
             uint32_t last_pg = 0;
-            bool prog = false;
+            uint32_t programmed = 0;
 
             if (i >= wc->used) {
                 break;
@@ -391,7 +400,7 @@ static uint64_t zeng_wc_flush(FemuZnsEngine *e, int wcidx, uint64_t stime)
                 if (*wp_ptr >= e->num_page) {
                     break;
                 }
-                prog = true;
+                programmed++;
                 last_pg = *wp_ptr;
                 (*wp_ptr)++;
                 for (uint8_t sp = 0; sp < ZENG_SPP && i + sp < wc->used; sp++) {
@@ -407,9 +416,10 @@ static uint64_t zeng_wc_flush(FemuZnsEngine *e, int wcidx, uint64_t stime)
                 }
                 i += ZENG_SPP;
             }
-            if (prog) {
+            if (programmed) {
                 uint64_t sub = zeng_media_op(e, ch, lun, p, blk, last_pg,
-                                             NAND_MEDIA_PROGRAM, stime);
+                                             NAND_MEDIA_PROGRAM, programmed,
+                                             stime);
                 if (sub > maxlat) {
                     maxlat = sub;
                 }
@@ -460,7 +470,7 @@ static uint64_t zeng_reset_one_zone(FemuZnsEngine *e, uint32_t zone_idx,
             for (uint32_t pl = 0; pl < e->cfg.num_plane; pl++) {
                 uint32_t *wp = zeng_blk_wp_ptr(e, ch, lun, pl, blk);
                 uint64_t sub = zeng_media_op(e, ch, lun, pl, blk, 0,
-                                             NAND_MEDIA_ERASE, stime);
+                                             NAND_MEDIA_ERASE, 0, stime);
                 size_t bidx = (((size_t)ch * e->cfg.num_lun + lun) *
                                e->cfg.num_plane + pl) * e->num_blk + blk;
 
@@ -572,7 +582,7 @@ ZftlResult zftl_submit(FemuZnsEngine *eng, const FemuIssue *issue,
                 continue;
             }
             uint64_t sub = zeng_media_op(eng, p.ch, p.lun, p.pl, p.blk, p.pg,
-                                         NAND_MEDIA_READ, issue->arrival_ns);
+                                         NAND_MEDIA_READ, 1, issue->arrival_ns);
             if (sub > maxlat) {
                 maxlat = sub;
             }

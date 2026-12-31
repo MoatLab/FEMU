@@ -420,6 +420,7 @@ typedef struct FemuZnsConfig {
     bool     async_reset;
     uint64_t reset_cmd_ns;
     bool     wear_level;
+    bool     lun_contention;
 } FemuZnsConfig;
 
 typedef struct FemuZnsStats {

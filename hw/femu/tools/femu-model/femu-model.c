@@ -1060,6 +1060,7 @@ enum {
     OPT_ZNS_STATUS_LAT,
     OPT_ZNS_RESET_CMD_NS,
     OPT_ZNS_ZONE_CAP,
+    OPT_ZNS_LUN_CONTENTION,
     OPT_ZNS_PAGE_TYPES,
     OPT_ZNS_RD,
     OPT_ZNS_WR,
@@ -1153,6 +1154,7 @@ int main(int argc, char **argv)
         { "zns-status-lat", required_argument, NULL, OPT_ZNS_STATUS_LAT },
         { "zns-reset-cmd-ns", required_argument, NULL, OPT_ZNS_RESET_CMD_NS },
         { "zns-zone-cap", required_argument, NULL, OPT_ZNS_ZONE_CAP },
+        { "zns-lun-contention", no_argument, NULL, OPT_ZNS_LUN_CONTENTION },
         { "zns-page-types", no_argument, NULL, OPT_ZNS_PAGE_TYPES },
         { "zns-pg-rd-lat", required_argument, NULL, OPT_ZNS_RD },
         { "zns-pg-wr-lat", required_argument, NULL, OPT_ZNS_WR },
@@ -1461,6 +1463,9 @@ int main(int argc, char **argv)
             break;
         case OPT_ZNS_ZONE_CAP:
             READ_UINT(zcfg.zone_cap_bytes, 0, 0, INT64_MAX);
+            break;
+        case OPT_ZNS_LUN_CONTENTION:
+            zcfg.lun_contention = true;
             break;
         case OPT_ZNS_PAGE_TYPES:
             zcfg.page_types = true;
