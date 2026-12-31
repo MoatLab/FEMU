@@ -1802,7 +1802,7 @@ static void cxl_checkpoint_save(Object *obj, const char *path, Error **errp)
     size = s->backend.size;
     if (runstate_is_running() || !s->started || s->closing || s->busy ||
         s->accesses || s->waiters || s->exclusive_waiters || s->nvme ||
-        s->cca_enabled || dev->lsa_running || s->fast_load ||
+        s->cca_enabled || s->cache.pinned || dev->lsa_running || s->fast_load ||
         s->direct.ratio || g_hash_table_size(s->pages) ||
         (!save_cache && g_hash_table_size(s->cache.entries))) {
         error_setg(errp, "CXL checkpoint requires a stopped VM, detached "
@@ -1912,9 +1912,59 @@ static void cxl_checkpoint_save(Object *obj, const char *path, Error **errp)
 #endif
 }
 
+G_DEFINE_AUTO_CLEANUP_CLEAR_FUNC(FemuCxlCache, femu_cxl_cache_destroy)
+
+static bool cxl_stream_valid(const FemuCxlReadStream *stream, uint64_t pages,
+                             uint32_t degree)
+{
+    return stream->last_plus_one <= pages && stream->step < pages &&
+           stream->depth <= degree && (!stream->depth || stream->step) &&
+           (!stream->step || stream->step < stream->last_plus_one);
+}
+
+/* Decode into a private cache. Set placement depends on split and ways,
+ * so establish those before attaching any resident or ghost record. */
+static bool cxl_checkpoint_cache(FemuCxlMedia *s, uint64_t pages,
+                                 const uint8_t *data, FemuCxlCache *cache,
+                                 FemuCxlReadStream *stream, Error **errp)
+{
+    CxlCacheSectionHdr ch;
+    uint32_t count;
+
+    memcpy(&ch, data, sizeof(ch));
+    if (le32_to_cpu(ch.policy) != (uint32_t)cache->policy ||
+        le32_to_cpu(ch.ways) != cache->ways ||
+        le64_to_cpu(ch.split) != cache->split) {
+        error_setg(errp, "CXL checkpoint cache policy, ways or split mismatch");
+        return false;
+    }
+    stream->last_plus_one = le64_to_cpu(ch.stream_last_plus_one);
+    stream->step = le32_to_cpu(ch.stream_step);
+    stream->depth = le32_to_cpu(ch.stream_depth);
+    if (!cxl_stream_valid(stream, pages, s->prefetch_degree) ||
+        (stream->last_plus_one && !s->adaptive_prefetch)) {
+        error_setg(errp, "invalid CXL checkpoint read stream");
+        return false;
+    }
+    cache->upper_share = le32_to_cpu(ch.upper_share);
+    cache->cold_hits = le64_to_cpu(ch.cold_hits);
+    count = le32_to_cpu(ch.count);
+    for (uint32_t i = 0; i < count; i++) {
+        uint64_t word = ldq_le_p(data + sizeof(ch) + (size_t)i * 8);
+
+        if (!femu_cxl_cache_restore(cache, pages, word)) {
+            error_setg(errp, "invalid CXL checkpoint cache record %u", i);
+            return false;
+        }
+    }
+    return true;
+}
+
 /* Validate the complete image before publishing any bytes to the backend. */
 static GMappedFile *cxl_checkpoint_open(FemuCxlMedia *s, uint64_t size,
-                                        uint64_t *cache_off_out, Error **errp)
+                                        FemuCxlCache *cache,
+                                        FemuCxlReadStream *stream,
+                                        Error **errp)
 {
     g_autoptr(GError) err = NULL;
     g_autoptr(GMappedFile) file = NULL;
@@ -1926,7 +1976,6 @@ static GMappedFile *cxl_checkpoint_open(FemuCxlMedia *s, uint64_t size,
     gsize len = sizeof(digest);
     uint64_t total, base, ftl_len, magic, tail_off;
 
-    *cache_off_out = 0;
     file = g_mapped_file_new(s->checkpoint_in, false, &err);
     if (!file) {
         error_setg(errp, "cannot open CXL checkpoint: %s", err->message);
@@ -1977,12 +2026,16 @@ static GMappedFile *cxl_checkpoint_open(FemuCxlMedia *s, uint64_t size,
             error_setg(errp, "invalid CXL cache checkpoint section");
             return NULL;
         }
-        *cache_off_out = tail_off;
     }
     g_checksum_update(sum, data, total - len);
     g_checksum_get_digest(sum, digest, &len);
     if (memcmp(data + total - len, digest, len)) {
         error_setg(errp, "CXL checkpoint digest mismatch");
+        return NULL;
+    }
+    if (magic == CXL_IMG_MAGIC_V2 &&
+        !cxl_checkpoint_cache(s, size / 4096, data + tail_off, cache,
+                              stream, errp)) {
         return NULL;
     }
     if (s->ftl) {
@@ -1995,32 +2048,6 @@ static GMappedFile *cxl_checkpoint_open(FemuCxlMedia *s, uint64_t size,
                        size >> BDRV_SECTOR_BITS);
     }
     return g_steal_pointer(&file);
-}
-
-static void cxl_checkpoint_restore_cache(FemuCxlMedia *s, const uint8_t *data,
-                                         uint64_t cache_off)
-{
-    CxlCacheSectionHdr ch;
-    uint32_t count;
-    uint64_t pages = s->backend.size / 4096;
-
-    memcpy(&ch, data + cache_off, sizeof(ch));
-    if (le32_to_cpu(ch.policy) != (uint32_t)s->cache.policy ||
-        le32_to_cpu(ch.ways) != s->cache_ways) {
-        return;
-    }
-    count = le32_to_cpu(ch.count);
-    for (uint32_t i = 0; i < count; i++) {
-        uint64_t w = ldq_le_p(data + cache_off + sizeof(ch) + (size_t)i * 8);
-
-        femu_cxl_cache_restore(&s->cache, pages, w);
-    }
-    s->cache.upper_share = le32_to_cpu(ch.upper_share);
-    s->cache.cold_hits = le64_to_cpu(ch.cold_hits);
-    s->stream.last_plus_one = le64_to_cpu(ch.stream_last_plus_one);
-    s->stream.step = le32_to_cpu(ch.stream_step);
-    s->stream.depth = le32_to_cpu(ch.stream_depth);
-    s->cache_entries = g_hash_table_size(s->cache.entries);
 }
 
 /*
@@ -2306,10 +2333,13 @@ static void cxl_realize(PCIDevice *dev, Error **errp)
             return;
         }
     }
-    uint64_t cache_off = 0;
+    g_auto(FemuCxlCache) cache = { 0 };
+    FemuCxlReadStream stream = { 0 };
 
+    femu_cxl_cache_init(&cache, s->cache_pages, s->cache_ways, policy);
+    cache.split = s->cache_split_page ?: size / 4096 / 2;
     if (s->checkpoint_in) {
-        image = cxl_checkpoint_open(s, size, &cache_off, errp);
+        image = cxl_checkpoint_open(s, size, &cache, &stream, errp);
         if (!image) {
             cxl_unregister_failed_ram(dev, ftl_ram_reg, label_ram_reg);
             femu_cxl_free_ftl(s);
@@ -2364,12 +2394,8 @@ static void cxl_realize(PCIDevice *dev, Error **errp)
         }
     }
     WITH_FEMU_CXL_LOCK() {
-        femu_cxl_start(s, memory_region_get_ram_ptr(mr), size, policy);
-        if (image && cache_off) {
-            cxl_checkpoint_restore_cache(
-                s, (const uint8_t *)g_mapped_file_get_contents(image),
-                cache_off);
-        }
+        s->stream = stream;
+        femu_cxl_start(s, memory_region_get_ram_ptr(mr), size, &cache);
         femu_cxl_der_init(&s->direct, FEMU_CXL_SSD(dev), s->der, &s->cache);
         s->closing = false;
         s->started = true;
@@ -3523,10 +3549,7 @@ static bool cxl_media_load(QEMUFile *f, void *pv, size_t size,
         stream.last_plus_one = qemu_get_be64(f);
         stream.step = qemu_get_be32(f);
         stream.depth = qemu_get_be32(f);
-        if (stream.last_plus_one > pages || stream.step >= pages ||
-            stream.depth > s->prefetch_degree ||
-            (stream.depth && !stream.step) ||
-            (stream.step && stream.step >= stream.last_plus_one)) {
+        if (!cxl_stream_valid(&stream, pages, s->prefetch_degree)) {
             error_setg(errp, "invalid CXL read stream");
             return false;
         }

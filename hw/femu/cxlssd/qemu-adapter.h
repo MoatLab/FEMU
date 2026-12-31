@@ -530,7 +530,7 @@ bool femu_cxl_geometry(FemuCxlMedia *s, uint64_t size, Error **errp);
 bool femu_cxl_build_ftl(FemuCxlMedia *s, Error **errp);
 void femu_cxl_free_ftl(FemuCxlMedia *s);
 void femu_cxl_start(FemuCxlMedia *s, void *payload, uint64_t size,
-                     FemuCxlPolicy policy);
+                     FemuCxlCache *cache);
 void femu_cxl_stop(FemuCxlMedia *s);
 bool femu_cxl_fabric_connect(FemuCxlMedia *s, Error **errp);
 void femu_cxl_fabric_disconnect(FemuCxlMedia *s);

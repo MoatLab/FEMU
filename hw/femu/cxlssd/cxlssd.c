@@ -3047,12 +3047,14 @@ void femu_cxl_free_ftl(FemuCxlMedia *s)
 }
 
 void femu_cxl_start(FemuCxlMedia *s, void *payload, uint64_t size,
-                     FemuCxlPolicy policy)
+                     FemuCxlCache *cache)
 {
     s->backend.size = size;
     s->backend.logical_space = payload;
-    femu_cxl_cache_init(&s->cache, s->cache_pages, s->cache_ways, policy);
-    s->cache.split = s->cache_split_page ?: size / 4096 / 2;
+    /* Take ownership before the worker can observe the media. */
+    s->cache = *cache;
+    *cache = (FemuCxlCache) { 0 };
+    s->cache_entries = g_hash_table_size(s->cache.entries);
     /*
      * No run yet: no access ends at UINT64_MAX, so the first one, even an
      * unguarded read at DPA 0, starts a run and charges its page.

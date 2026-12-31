@@ -56,8 +56,10 @@ outside this migration profile. Migration is disabled by default.
 
 1. Quiesce the guest, detach the NVMe peer and stop the VM. Disable fast
    load and direct mapping ratios. The source must have CCA disabled.
-2. Set the device's QOM property `flush-cache` to true and wait for it to
-   finish. The cache must be empty and posted work must have drained.
+2. By default, set the device's QOM property `flush-cache` to true and
+   wait for it to finish. To preserve cache state instead, configure
+   `checkpoint-cache=on` on the source. Both paths require drained
+   posted work and no pinned pages.
 3. Set `checkpoint-save` to a new file name. The operation is synchronous.
    It writes the full media size plus metadata. An existing file is
    refused. On POSIX, ordinary paths require hard links and directory
@@ -75,8 +77,14 @@ outside this migration profile. Migration is disabled by default.
 The little-endian image contains the payload, optional label storage,
 written sectors and, with the FTL enabled, mappings, line lists, erase
 counts and other schema-2 media state. Realize checks the header, SHA-256
-and FTL consistency before copying data to the memory backend. The cache,
-worker timelines, PCI registers, decoder configuration and runtime controls
+and FTL consistency before copying data to the memory backend. A version
+one image starts with an empty cache. A version two image restores cache
+queues, dirty state, adaptive demand and read-stream history. Match cache
+capacity, ways, policy, split and adaptive prefetch settings on the target.
+Version two omits the source capacity, so the reader checks that every
+record fits the configured sets. Duplicate or invalid records, a policy,
+ways or split mismatch, or an incompatible stream reject the entire image.
+Worker timelines, PCI registers, decoder configuration and runtime controls
 start fresh. This is a media checkpoint for a new boot. It does not resume
 a guest or provide automatic persistence after later writes.
 
