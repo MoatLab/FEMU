@@ -22,7 +22,8 @@ bool cxl_ftl_capture(struct ssd *ssd, bool stage, CxlFtlImage *image,
                      Error **errp);
 bool cxl_ftl_send_delta(QEMUFile *f, const uint8_t *base,
                         const CxlFtlImage *image, Error **errp);
-bool cxl_ftl_receive(QEMUFile *f, const uint8_t *base, size_t len,
+/* A NULL baseline selects a raw section, including labels and bitmaps. */
+bool cxl_receive_section(QEMUFile *f, const uint8_t *base, size_t len,
                      bool stage, CxlFtlImage *image, Error **errp);
 
 #endif

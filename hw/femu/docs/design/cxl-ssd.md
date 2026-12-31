@@ -890,9 +890,17 @@ receiver. Smaller sections use memory by default. Set
 sections. This requires `live-migration=on,ftl=on`.
 Each endpoint can select staging independently. The wire format is unchanged.
 Restore can discard clean mapped pages between passes. This can increase
-disk reads and pause time. The written-sector bitmap,
-cache and labels have separate memory costs. Incoming labels are installed
-after the FTL is accepted.
+disk reads and pause time. The same staging option covers incoming
+external labels and the written-sector bitmap when sent outside RAM.
+Budget temporary space for all three sections at once. Incoming labels
+and bitmap data are installed after the FTL is accepted.
+
+Cold and live writers emit cache records in 64 KiB batches. Sparse set
+sorting uses at most another 64 KiB. Larger populations scan sets in
+order. The live writer also batches external labels and written bits.
+The receiver still needs the replacement cache alongside the current
+one until the full media section is accepted. Staging limits heap use,
+while mapped files still need address space and can occupy page cache.
 
 ### Pre-copy the FTL
 

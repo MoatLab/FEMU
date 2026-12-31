@@ -1756,24 +1756,35 @@ static bool cxl_image_emit(void *opaque, const uint8_t *data, size_t len)
     return cxl_image_write(sink->fd, sink->sum, data, len);
 }
 
+/* The caller holds the media and FTL locks during bitmap conversion. */
+static bool cxl_emit_written(FemuCxlMedia *s, FemuCxlCacheSink emit,
+                             void *opaque)
+{
+    uint64_t bytes = s->backend.size / 4096;
+    g_autofree unsigned long *map = g_malloc(64 * KiB);
+
+    for (uint64_t off = 0; off < bytes; ) {
+        size_t part = MIN(bytes - off, 64 * KiB);
+
+        bitmap_to_le(map, s->unlinked_written + off / sizeof(*map), part * 8);
+        if (!emit(opaque, (const uint8_t *)map, part)) {
+            return false;
+        }
+        off += part;
+    }
+    return true;
+}
+
 /* The VM is stopped, the device is detached and the media guard excludes
  * new accesses. Preserve the on-disk bitmap and schema-2 section layout. */
 static bool cxl_image_write_ftl(FemuCxlMedia *s, int fd, GChecksum *sum,
                                 const SsdPersistPlan *plan)
 {
     CxlImageSink sink = { .fd = fd, .sum = sum };
-    uint64_t bytes = s->backend.size / 4096;
-    g_autofree unsigned long *map = g_malloc(64 * KiB);
     QEMU_LOCK_GUARD(&s->lock);
 
-    for (uint64_t off = 0; off < bytes; ) {
-        size_t part = MIN(bytes - off, 64 * KiB);
-
-        bitmap_to_le(map, s->unlinked_written + off / sizeof(*map), part * 8);
-        if (!cxl_image_write(fd, sum, map, part)) {
-            return false;
-        }
-        off += part;
+    if (!cxl_emit_written(s, cxl_image_emit, &sink)) {
+        return false;
     }
     return ssd_persist_emit(s->ns.ssd, 0, plan, cxl_image_emit, &sink);
 }
@@ -3406,7 +3417,6 @@ static bool cxl_media_save(QEMUFile *f, void *pv, size_t size,
     SsdPersistPlan plan = { 0 };
     g_auto(CxlFtlImage) ftl = { 0 };
     uint32_t cache_count = 0;
-    g_autofree unsigned long *map = NULL;
     uint64_t bytes = s->backend.size;
     uint64_t label_size;
     uint8_t *labels = cxl_live_labels(s, &label_size);
@@ -3431,11 +3441,6 @@ static bool cxl_media_save(QEMUFile *f, void *pv, size_t size,
                        plan.bytes > MIN(SIZE_MAX, (uint64_t)INT64_MAX)) {
                 error_setg(errp, "cannot size CXL migration FTL");
                 return false;
-            }
-            if (!s->migration_map) {
-                map = g_malloc(bytes / 4096);
-                bitmap_to_le(map, s->unlinked_written,
-                             bytes >> BDRV_SECTOR_BITS);
             }
         }
         cache_count = femu_cxl_cache_records(&s->cache);
@@ -3476,12 +3481,24 @@ static bool cxl_media_save(QEMUFile *f, void *pv, size_t size,
             return false;
         }
     }
-    if (label_size) {
-        qemu_put_buffer(f, labels, label_size);
+    for (uint64_t off = 0; off < label_size; ) {
+        size_t part = MIN(label_size - off, 64 * KiB);
+
+        if (!cxl_live_emit(f, labels + off, part)) {
+            error_setg(errp, "cannot send CXL labels");
+            return false;
+        }
+        off += part;
     }
     if (s->ftl) {
-        if (map) {
-            qemu_put_buffer(f, (uint8_t *)map, bytes / 4096);
+        if (!s->migration_map) {
+            FEMU_CXL_LOCK_GUARD();
+            QEMU_LOCK_GUARD(&s->lock);
+
+            if (!cxl_emit_written(s, cxl_live_emit, f)) {
+                error_setg(errp, "cannot send CXL written sectors");
+                return false;
+            }
         }
         if (s->ftl_precopy) {
             if (!cxl_ftl_send_delta(f, cxl_ftl_baseline(s), &ftl, errp)) {
@@ -3510,7 +3527,7 @@ static bool cxl_media_load(QEMUFile *f, void *pv, size_t size,
     uint64_t pages = bytes / 4096;
     uint64_t label_size;
     uint8_t *labels = cxl_live_labels(s, &label_size);
-    g_autofree uint8_t *new_labels = NULL;
+    g_auto(CxlFtlImage) new_labels = { 0 };
     CxlImageHeader h, expected;
     uint64_t len;
     uint32_t ways, count, share = 32768;
@@ -3593,27 +3610,26 @@ static bool cxl_media_load(QEMUFile *f, void *pv, size_t size,
             goto fail;
         }
     }
-    if (label_size) {
-        new_labels = g_try_malloc(label_size);
-        if (!new_labels ||
-            qemu_get_buffer(f, new_labels, label_size) != label_size) {
-            error_setg(errp, "cannot receive CXL label section");
-            goto fail;
-        }
+    if (label_size > G_MAXSSIZE) {
+        error_setg(errp, "CXL label section exceeds host address space");
+        goto fail;
+    }
+    if (label_size && !cxl_receive_section(f, NULL, label_size,
+                                           s->ftl_file_staging, &new_labels,
+                                           errp)) {
+        goto fail;
     }
     if (s->ftl) {
-        g_autofree unsigned long *map = NULL;
+        g_auto(CxlFtlImage) map = { 0 };
         g_auto(CxlFtlImage) image = { 0 };
 
-        if (!s->migration_map) {
-            map = g_try_malloc(pages);
-            if (!map || qemu_get_buffer(f, (uint8_t *)map, pages) != pages) {
-                error_setg(errp, "cannot read CXL written sectors");
-                goto fail;
-            }
+        if (!s->migration_map &&
+            !cxl_receive_section(f, NULL, pages, s->ftl_file_staging, &map,
+                                 errp)) {
+            goto fail;
         }
-        if (!cxl_ftl_receive(f, cxl_ftl_baseline(s), len, s->ftl_file_staging,
-                             &image, errp)) {
+        if (!cxl_receive_section(f, cxl_ftl_baseline(s), len,
+                                 s->ftl_file_staging, &image, errp)) {
             goto fail;
         }
         if (image.staged) {
@@ -3625,8 +3641,10 @@ static bool cxl_media_load(QEMUFile *f, void *pv, size_t size,
                               &key, true, errp)) {
             goto fail;
         }
-        if (map) {
-            bitmap_from_le(s->unlinked_written, map, bytes >> BDRV_SECTOR_BITS);
+        if (map.data) {
+            bitmap_from_le(s->unlinked_written,
+                           (const unsigned long *)map.data,
+                           bytes >> BDRV_SECTOR_BITS);
         }
         if (s->media_mbps) {
             uint64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
@@ -3641,8 +3659,8 @@ static bool cxl_media_load(QEMUFile *f, void *pv, size_t size,
         s->ftl_gc_stall_ns = s->gc_stall_ns;
         s->ftl_gc_stall_max_ns = s->gc_stall_max_ns;
     }
-    if (new_labels) {
-        memcpy(labels, new_labels, label_size);
+    if (new_labels.data) {
+        memcpy(labels, new_labels.data, new_labels.len);
     }
     femu_cxl_cache_destroy(&s->cache);
     s->cache = cache;

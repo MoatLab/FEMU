@@ -214,13 +214,13 @@ static bool cxl_receive_image(int fd, void *opaque, uint64_t len, Error **errp)
             if (in->base && !(in->bits[i / 8] & (1u << (i % 8)))) {
                 memcpy(buf + pos, in->base + off + pos, take);
             } else if (qemu_get_buffer(in->file, buf + pos, take) != take) {
-                error_setg(errp, "short CXL FTL image");
+                error_setg(errp, "short CXL migration section");
                 return false;
             }
             pos += take;
         }
         if (!in->memory && qemu_write_full(fd, buf, part) != part) {
-            error_setg_errno(errp, errno, "cannot stage incoming CXL FTL");
+            error_setg_errno(errp, errno, "cannot stage incoming CXL section");
             return false;
         }
         off += part;
@@ -228,7 +228,7 @@ static bool cxl_receive_image(int fd, void *opaque, uint64_t len, Error **errp)
     return true;
 }
 
-bool cxl_ftl_receive(QEMUFile *f, const uint8_t *base, size_t len,
+bool cxl_receive_section(QEMUFile *f, const uint8_t *base, size_t len,
                      bool stage, CxlFtlImage *image, Error **errp)
 {
     CxlIncoming in = { .file = f, .base = base };
@@ -257,7 +257,7 @@ bool cxl_ftl_receive(QEMUFile *f, const uint8_t *base, size_t len,
     }
     image->received = g_try_malloc(len);
     if (!image->received) {
-        error_setg(errp, "cannot allocate incoming CXL FTL");
+        error_setg(errp, "cannot allocate incoming CXL section");
         return false;
     }
     in.memory = image->received;
