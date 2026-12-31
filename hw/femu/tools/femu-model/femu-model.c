@@ -7,6 +7,7 @@
 
 #include "qemu/osdep.h"
 #include "hw/femu/inc/femu-model.h"
+#include <errno.h>
 #include <getopt.h>
 #include <math.h>
 #include <time.h>
@@ -33,6 +34,12 @@ static uint64_t monotonic_ns(void)
 
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+/* Keep the standalone CLI independent of the full QEMU osdep macros. */
+static uint64_t ceil_div_u64(uint64_t value, uint64_t unit)
+{
+    return value / unit + (value % unit != 0);
 }
 
 static uint64_t u64_max(uint64_t a, uint64_t b)
@@ -327,10 +334,10 @@ static void comp_account(FemuCompState *cs, uint64_t first, uint64_t end,
 static void comp_note_discard(FemuCompState *cs, uint64_t slba, uint32_t nlb)
 {
     if (cs->live && nlb) {
-        uint64_t first = DIV_ROUND_UP(slba, cs->lbas_per_pg);
+        uint64_t first = ceil_div_u64(slba, cs->lbas_per_pg);
         uint64_t limit = slba + nlb;
         uint64_t end = limit == cs->ns_lbas ?
-                       DIV_ROUND_UP(limit, cs->lbas_per_pg) :
+                       ceil_div_u64(limit, cs->lbas_per_pg) :
                        limit / cs->lbas_per_pg;
 
         comp_account(cs, first, end, false);
@@ -365,7 +372,7 @@ static FtlResult comp_submit_io(FemuBlockEngine *eng, const FemuIssue *iss,
         return ftl_submit(eng, iss, io);
     }
     first = io->slba / cs->lbas_per_pg;
-    end = DIV_ROUND_UP(io->slba + io->nlb, cs->lbas_per_pg);
+    end = ceil_div_u64(io->slba + io->nlb, cs->lbas_per_pg);
     emit = end - first;
     if (cs->compress_ratio > 1.0) {
         FtlIo packed = *io;
@@ -534,9 +541,9 @@ static int run_block_engine(const FemuBlockConfig *cfg, TraceRow *rows,
         return 1;
     }
     if (compress_ratio > 1.0 || thin_limit_pct) {
-        uint64_t pages = DIV_ROUND_UP(cs.ns_lbas, cs.lbas_per_pg);
+        uint64_t pages = ceil_div_u64(cs.ns_lbas, cs.lbas_per_pg);
 
-        cs.live = calloc(DIV_ROUND_UP(pages, 8), 1);
+        cs.live = calloc(ceil_div_u64(pages, 8), 1);
         if (!cs.live) {
             ftl_engine_destroy(eng);
             return 1;
