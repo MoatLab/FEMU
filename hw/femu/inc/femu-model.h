@@ -361,6 +361,8 @@ FtlResult ftl_submit(FemuBlockEngine *eng, const FemuIssue *issue,
 FtlResult ftl_discard(FemuBlockEngine *eng, const FemuIssue *issue,
                       uint32_t nsid, const FtlDiscardRange *ranges,
                       uint32_t nr_ranges);
+/* Drain buffered writes and partial program groups. Completion includes
+ * outstanding write and trim service across all dies of this engine. */
 FtlResult ftl_flush(FemuBlockEngine *eng, const FemuIssue *issue,
                     uint32_t nsid);
 void ftl_advance(FemuBlockEngine *eng, uint64_t model_ns);

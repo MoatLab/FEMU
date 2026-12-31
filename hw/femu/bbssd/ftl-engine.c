@@ -990,8 +990,10 @@ static uint64_t eng_program_one_lpn(struct ssd *ssd, uint64_t lpn,
         prog_lat = eng_media_op(ssd, &new_ppa, NAND_MEDIA_PROGRAM, USER_IO,
                                 stime, NULL);
     }
+    prog_lat = MAX(prog_lat, map_lat);
+    ssd->eng_write_done_ns = MAX(ssd->eng_write_done_ns, stime + prog_lat);
     *ok = true;
-    return prog_lat > map_lat ? prog_lat : map_lat;
+    return prog_lat;
 }
 
 /* Seal a partial group on the last staged page's media resource. The
@@ -1009,7 +1011,9 @@ static uint64_t eng_seal_oneshot(struct ssd *ssd, uint64_t earliest)
                  USER_IO, start, &done);
     ssd->eng_oneshot_pending = 0;
     ssd->oneshot_seals++;
-    return MAX(done, start);
+    done = MAX(done, start);
+    ssd->eng_write_done_ns = MAX(ssd->eng_write_done_ns, done);
+    return done;
 }
 
 static struct buffer_entry *eng_wb_find(struct ssd *ssd, uint64_t lpn)
@@ -1834,10 +1838,14 @@ FtlResult ftl_submit(FemuBlockEngine *eng, const FemuIssue *issue,
             uint64_t l2p_lat = (l2p_done - eff_arrival) +
                                (uint64_t)spp->l2p_dram_ns;
 
-            if (ssd->write_buffer_cnt && eng_wb_find(ssd, lpn)) {
+            struct buffer_entry *be = ssd->write_buffer_cnt ?
+                                      eng_wb_find(ssd, lpn) : NULL;
+
+            if (be) {
+                uint64_t ready = MAX(eff_arrival, be->data_ready_ns);
                 uint64_t wb_done = eng_dram_book(ssd, FEMU_DRAM_TAG_WB |
                                                  (lpn * page_bytes),
-                                                 page_bytes, eff_arrival);
+                                                 page_bytes, ready);
 
                 sublat = fw_sub_lat + (wb_done - eff_arrival) +
                          (spp->dram_hit_ns ? (uint64_t)spp->dram_hit_ns :
@@ -1896,17 +1904,18 @@ FtlResult ftl_submit(FemuBlockEngine *eng, const FemuIssue *issue,
             }
             for (uint64_t lpn = start_lpn; lpn <= end_lpn; lpn++) {
                 struct buffer_entry *be = eng_wb_find(ssd, lpn);
-
                 bool buffered = be != NULL;
+                uint64_t ready = eff_arrival;
 
                 if (!be && ssd->write_buffer_cnt >= watermark) {
                     FemuWaitParts bp;
-                    uint64_t dlat = eng_wb_destage(ssd, batch,
-                                                   issue->arrival_ns);
+                    uint64_t dlat = eng_wb_destage(ssd, batch, eff_arrival);
 
+                    ready += dlat;
                     memset(&bp, 0, sizeof(bp));
                     bp.ns[FEMU_WAIT_BUFFER] = dlat;
-                    femu_wait_parts_branch(&maxlat, &best, dlat, &bp);
+                    femu_wait_parts_branch(&maxlat, &best,
+                                           fw_sub_lat + dlat, &bp);
                     if (ssd->write_buffer_cnt >= watermark) {
                         res.status = FEMU_MODEL_ERR_CAP_EXCEEDED;
                         break;
@@ -1934,6 +1943,15 @@ FtlResult ftl_submit(FemuBlockEngine *eng, const FemuIssue *issue,
                     QTAILQ_INSERT_TAIL(&ssd->write_buffer, be, b_entry);
                     ssd->write_buffer_cnt++;
                 }
+                /* A slot is readable and eligible for eviction only once
+                 * the controller has accepted its newest payload. */
+                ready = MAX(ready, be->data_ready_ns);
+                be->data_ready_ns = eng_dram_book(ssd, FEMU_DRAM_TAG_WB |
+                                                  (lpn * page_bytes),
+                                                  page_bytes, ready) + hit_lat;
+                femu_wait_parts_branch(&maxlat, &best,
+                                       be->data_ready_ns - issue->arrival_ns,
+                                       NULL);
                 /* A coalesced overwrite carries the newest placement. */
                 be->rgid = rgid;
                 be->ruhid = eng_classify_page(ssd, io, lpn, ruhid,
@@ -1944,19 +1962,19 @@ FtlResult ftl_submit(FemuBlockEngine *eng, const FemuIssue *issue,
                 memcpy(ssd->payload_space + byte_off, io->write_buf,
                        (size_t)byte_len);
             }
-            femu_wait_parts_branch(&maxlat, &best, hit_lat, NULL);
         } else {
             for (uint64_t lpn = start_lpn; lpn <= end_lpn; lpn++) {
                 struct buffer_entry *be = eng_wb_find(ssd, lpn);
                 bool ok = false;
                 uint64_t sublat;
-
+                uint64_t ready = be ? MAX(eff_arrival, be->data_ready_ns) :
+                                      eff_arrival;
                 uint16_t handle = eng_classify_page(ssd, io, lpn, ruhid,
                                                      eff_arrival, be != NULL);
 
-                sublat = fw_sub_lat + eng_program_one_lpn(ssd, lpn, rgid,
-                                                          handle, eff_arrival,
-                                                          &ok);
+                sublat = ready - issue->arrival_ns +
+                         eng_program_one_lpn(ssd, lpn, rgid, handle, ready,
+                                             &ok);
                 if (!ok) {
                     res.status = FEMU_MODEL_ERR_CAP_EXCEEDED;
                     break;
@@ -2050,6 +2068,8 @@ FtlResult ftl_discard(FemuBlockEngine *eng, const FemuIssue *issue,
     }
 
     eng_run_bg_gc(ssd);
+    ssd->eng_write_done_ns = MAX(ssd->eng_write_done_ns,
+                                 issue->arrival_ns + lat);
 
     res.latency_ns = lat;
     res.visible_ns = issue->arrival_ns + lat;
@@ -2073,7 +2093,10 @@ FtlResult ftl_flush(FemuBlockEngine *eng, const FemuIssue *issue,
     }
     ssd->model_now_ns = issue->arrival_ns;
     lat = eng_wb_destage(ssd, 0, issue->arrival_ns);
-    lat = eng_seal_oneshot(ssd, issue->arrival_ns + lat) - issue->arrival_ns;
+    eng_seal_oneshot(ssd, issue->arrival_ns + lat);
+    /* A direct write or a previously evicted entry can still be busy on
+     * another die even when there is no volatile state left to drain. */
+    lat = MAX(issue->arrival_ns, ssd->eng_write_done_ns) - issue->arrival_ns;
     if (ssd->write_buffer_cnt > 0) {
         res.status = FEMU_MODEL_ERR_CAP_EXCEEDED;
     }
@@ -2111,6 +2134,7 @@ static void eng_idle_resources(struct ssd *ssd)
 {
     const struct ssdparams *sp = &ssd->sp;
 
+    ssd->eng_write_done_ns = 0;
     ssd->eng_oneshot_pending = 0;
     ssd->eng_oneshot_last_latch_ns = 0;
     memset(ssd->eng_fw_avail_ns, 0, sizeof(ssd->eng_fw_avail_ns));
