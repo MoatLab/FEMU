@@ -160,28 +160,71 @@ static void cache_collect_sets(GHashTable *table, uint32_t nsets,
     }
 }
 
+uint32_t femu_cxl_cache_records(const FemuCxlCache *c)
+{
+    return g_hash_table_size(c->entries) + g_hash_table_size(c->ghosts);
+}
+
+enum { CXL_CACHE_BATCH = 8192 };
+
+typedef struct CxlCacheWriter {
+    FemuCxlCacheSink sink;
+    void *opaque;
+    uint64_t *words;
+    uint32_t used;
+    uint32_t remaining;
+    bool little_endian;
+} CxlCacheWriter;
+
+static bool cache_emit_word(CxlCacheWriter *out, uint64_t word)
+{
+    if (!out->remaining) {
+        return false;
+    }
+    out->remaining--;
+    out->words[out->used++] = out->little_endian ?
+                              GUINT64_TO_LE(word) : GUINT64_TO_BE(word);
+    if (out->used == CXL_CACHE_BATCH || !out->remaining) {
+        size_t bytes = out->used * sizeof(*out->words);
+
+        out->used = 0;
+        return out->sink(out->opaque, (const uint8_t *)out->words, bytes);
+    }
+    return true;
+}
+
 /*
  * Migration records are sent in queue order. A page number fits 32 bits
  * even at maximum capacity. The upper word holds frequency in bits 0..1,
  * dirty in bit 2, main in bit 3 or ghost in bit 4. No pointers cross.
  */
-GArray *femu_cxl_cache_save(const FemuCxlCache *c)
+bool femu_cxl_cache_emit(const FemuCxlCache *c, uint32_t expected,
+                         bool little_endian, FemuCxlCacheSink sink,
+                         void *opaque)
 {
     unsigned residents = g_hash_table_size(c->entries);
-    unsigned count = residents + g_hash_table_size(c->ghosts);
-    GArray *records = g_array_sized_new(false, false, sizeof(uint64_t), count);
+    unsigned count = femu_cxl_cache_records(c);
     g_autofree uint32_t *ids = NULL;
+    g_autofree uint64_t *words = NULL;
     uint32_t limit = c->nsets;
+    CxlCacheWriter out = {
+        .sink = sink, .opaque = opaque, .remaining = count,
+        .little_endian = little_endian,
+    };
 
-    if (!count) {
-        return records;
+    if (c->pinned || count != expected) {
+        return false;
     }
+    if (!count) {
+        return true;
+    }
+    out.words = words = g_new(uint64_t, MIN(count, (unsigned)CXL_CACHE_BATCH));
     /*
      * Avoid faulting in empty sets for a sparsely populated cache.
      * Sort only the occupied indices to retain deterministic set order.
-     * A dense cache is cheaper to walk directly, without scratch space.
+     * Walk larger caches directly to cap index scratch at 64 KiB.
      */
-    if (count <= c->nsets / 16) {
+    if (count <= c->nsets / 16 && count <= 16384) {
         ids = g_new(uint32_t, count);
         cache_collect_sets(c->entries, c->nsets, ids);
         cache_collect_sets(c->ghosts, c->nsets, ids + residents);
@@ -201,17 +244,21 @@ GArray *femu_cxl_cache_save(const FemuCxlCache *c)
                 uint64_t flags = e->freq | (e->dirty << 2) | (j << 3);
                 uint64_t word = e->lpn | (flags << 32);
 
-                g_array_append_val(records, word);
+                if (!cache_emit_word(&out, word)) {
+                    return false;
+                }
             }
         }
         for (GList *l = set->ghost.head; l; l = l->next) {
             FemuCxlGhost *g = l->data;
             uint64_t word = g->lpn | (UINT64_C(16) << 32);
 
-            g_array_append_val(records, word);
+            if (!cache_emit_word(&out, word)) {
+                return false;
+            }
         }
     }
-    return records;
+    return !out.remaining;
 }
 
 /* Restore into a new cache without counting accesses or running eviction. */

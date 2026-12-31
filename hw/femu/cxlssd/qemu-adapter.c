@@ -1784,7 +1784,7 @@ static void cxl_checkpoint_save(Object *obj, const char *path, Error **errp)
     FemuCxlMedia *s = &dev->media;
     g_autoptr(GChecksum) sum = g_checksum_new(G_CHECKSUM_SHA256);
     SsdPersistPlan plan = { 0 };
-    g_autoptr(GArray) cache = NULL;
+    uint32_t cache_count = 0;
     CxlImageHeader h;
     CxlCacheSectionHdr ch = { 0 };
     uint8_t digest[32];
@@ -1821,12 +1821,12 @@ static void cxl_checkpoint_save(Object *obj, const char *path, Error **errp)
         }
     }
     if (save_cache) {
-        cache = femu_cxl_cache_save(&s->cache);
+        cache_count = femu_cxl_cache_records(&s->cache);
         ch = (CxlCacheSectionHdr) {
             .policy = cpu_to_le32(s->cache.policy),
             .ways = cpu_to_le32(s->cache_ways),
             .upper_share = cpu_to_le32(s->cache.upper_share),
-            .count = cpu_to_le32(cache->len),
+            .count = cpu_to_le32(cache_count),
             .split = cpu_to_le64(s->cache.split),
             .cold_hits = cpu_to_le64(s->cache.cold_hits),
             .stream_last_plus_one = cpu_to_le64(s->stream.last_plus_one),
@@ -1876,12 +1876,11 @@ static void cxl_checkpoint_save(Object *obj, const char *path, Error **errp)
          cxl_image_write(fd, sum, s->labels, le64_to_cpu(h.labels)) &&
          (!s->ftl || cxl_image_write_ftl(s, fd, sum, &plan));
     if (ok && save_cache) {
-        ok = cxl_image_write(fd, sum, &ch, sizeof(ch));
-        for (guint i = 0; ok && i < cache->len; i++) {
-            uint64_t w = cpu_to_le64(g_array_index(cache, uint64_t, i));
+        CxlImageSink sink = { .fd = fd, .sum = sum };
 
-            ok = cxl_image_write(fd, sum, &w, sizeof(w));
-        }
+        ok = cxl_image_write(fd, sum, &ch, sizeof(ch)) &&
+             femu_cxl_cache_emit(&s->cache, cache_count, true,
+                                 cxl_image_emit, &sink);
     }
     g_checksum_get_digest(sum, digest, &len);
     if (!ok || qemu_write_full(fd, digest, len) != len || fsync(fd) < 0) {
@@ -3406,7 +3405,7 @@ static bool cxl_media_save(QEMUFile *f, void *pv, size_t size,
     FemuCxlMedia *s = pv;
     SsdPersistPlan plan = { 0 };
     g_auto(CxlFtlImage) ftl = { 0 };
-    g_autoptr(GArray) cache = NULL;
+    uint32_t cache_count = 0;
     g_autofree unsigned long *map = NULL;
     uint64_t bytes = s->backend.size;
     uint64_t label_size;
@@ -3439,7 +3438,7 @@ static bool cxl_media_save(QEMUFile *f, void *pv, size_t size,
                              bytes >> BDRV_SECTOR_BITS);
             }
         }
-        cache = femu_cxl_cache_save(&s->cache);
+        cache_count = femu_cxl_cache_records(&s->cache);
     }
     h = cxl_header(s, bytes, s->ftl_precopy ? ftl.len : plan.bytes);
     qemu_put_buffer(f, (uint8_t *)&h, sizeof(h));
@@ -3469,9 +3468,13 @@ static bool cxl_media_save(QEMUFile *f, void *pv, size_t size,
             qemu_put_be64(f, MAX(now, s->media_ready[i]) - now);
         }
     }
-    qemu_put_be32(f, cache->len);
-    for (unsigned i = 0; i < cache->len; i++) {
-        qemu_put_be64(f, g_array_index(cache, uint64_t, i));
+    qemu_put_be32(f, cache_count);
+    WITH_FEMU_CXL_LOCK() {
+        if (!femu_cxl_cache_emit(&s->cache, cache_count, false,
+                                 cxl_live_emit, f)) {
+            error_setg(errp, "cannot stream CXL cache records");
+            return false;
+        }
     }
     if (label_size) {
         qemu_put_buffer(f, labels, label_size);

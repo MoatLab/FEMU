@@ -88,7 +88,12 @@ FemuCxlEntry *femu_cxl_cache_insert_keep(FemuCxlCache *c, uint64_t lpn,
 unsigned femu_cxl_cache_next_victims(FemuCxlCache *c, FemuCxlEntry *victim,
                                      FemuCxlEntry **out, unsigned max);
 bool femu_cxl_cache_clear(FemuCxlCache *c, FemuCxlEvict evict, void *opaque);
-GArray *femu_cxl_cache_save(const FemuCxlCache *c);
+/* The caller keeps the cache quiescent across counting and emission. */
+typedef bool (*FemuCxlCacheSink)(void *opaque, const uint8_t *data, size_t len);
+uint32_t femu_cxl_cache_records(const FemuCxlCache *c);
+bool femu_cxl_cache_emit(const FemuCxlCache *c, uint32_t expected,
+                         bool little_endian, FemuCxlCacheSink sink,
+                         void *opaque);
 bool femu_cxl_cache_restore(FemuCxlCache *c, uint64_t pages, uint64_t word);
 void femu_cxl_cache_destroy(FemuCxlCache *c);
 
