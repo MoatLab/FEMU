@@ -3116,15 +3116,41 @@ static uint16_t zns_get_log(FemuCtrl *n, NvmeCmd *cmd)
 #define ZNS_PERSIST_MAGIC  "FEMUZNS1"
 #define ZNS_PERSIST_MAGIC2 "FEMUZNS2"
 
-GByteArray *zns_persist_save(FemuCtrl *n)
+/* Bound the wire format by the destination geometry. A v2 section has
+ * at most one mapping record per logical page, even for a full drive. */
+uint64_t zns_persist_max_len(FemuCtrl *n)
 {
-    GByteArray *ba = g_byte_array_new();
+    __uint128_t bytes = 12;
+
+    for (uint32_t i = 0; i < n->num_namespaces; i++) {
+        NvmeNamespace *ns = &n->namespaces[i];
+        struct zns_ssd *zns = ns->zns;
+        uint64_t nz = ns->zone_array ? ns->num_zones : 0;
+        uint64_t ext = ns->zd_extensions ? ns->zd_extension_size : 0;
+
+        bytes += 24 + (__uint128_t)nz * (24 + ext);
+        if (n->zns_params.zns_wear_level && nz && zns) {
+            __uint128_t blocks = (__uint128_t)zns->num_ch * zns->num_lun *
+                                 zns->num_plane * zns->num_blk;
+
+            bytes += 24 + (blocks + nz + zns->l2p_sz) * 16;
+        }
+    }
+    return MIN(bytes, INT64_MAX);
+}
+
+bool zns_persist_save(FemuCtrl *n,
+                      bool (*emit)(void *, const uint8_t *, size_t),
+                      void *opaque)
+{
     bool v2 = n->zns_params.zns_wear_level;
     uint8_t hdr[12];
 
     memcpy(hdr, v2 ? ZNS_PERSIST_MAGIC2 : ZNS_PERSIST_MAGIC, 8);
     stl_le_p(hdr + 8, n->num_namespaces);
-    g_byte_array_append(ba, hdr, sizeof(hdr));
+    if (!emit(opaque, hdr, sizeof(hdr))) {
+        return false;
+    }
 
     for (uint32_t i = 0; i < n->num_namespaces; i++) {
         NvmeNamespace *ns = &n->namespaces[i];
@@ -3140,7 +3166,9 @@ GByteArray *zns_persist_save(FemuCtrl *n)
         stq_le_p(nshdr + 4, ns->zone_size);
         stq_le_p(nshdr + 12, ns->zone_capacity);
         stl_le_p(nshdr + 20, ext);
-        g_byte_array_append(ba, nshdr, sizeof(nshdr));
+        if (!emit(opaque, nshdr, sizeof(nshdr))) {
+            return false;
+        }
 
         for (uint32_t z = 0; z < nz; z++) {
             NvmeZone *zone = &ns->zone_array[z];
@@ -3150,10 +3178,14 @@ GByteArray *zns_persist_save(FemuCtrl *n)
             rec[1] = zone->d.za;
             stq_le_p(rec + 8, zone->d.wp);
             stq_le_p(rec + 16, zone->w_ptr);
-            g_byte_array_append(ba, rec, sizeof(rec));
+            if (!emit(opaque, rec, sizeof(rec))) {
+                return false;
+            }
         }
         if (nz && ext) {
-            g_byte_array_append(ba, ns->zd_extensions, (size_t)nz * ext);
+            if (!emit(opaque, ns->zd_extensions, (size_t)nz * ext)) {
+                return false;
+            }
         }
         if (v2 && nz && ns->zns) {
             struct zns_ssd *zns = ns->zns;
@@ -3168,7 +3200,9 @@ GByteArray *zns_persist_save(FemuCtrl *n)
                 }
             }
             stq_le_p(wear_hdr + 16, mapped_cnt);
-            g_byte_array_append(ba, wear_hdr, sizeof(wear_hdr));
+            if (!emit(opaque, wear_hdr, sizeof(wear_hdr))) {
+                return false;
+            }
 
             for (uint32_t z = 0; z < nz; z++) {
                 uint8_t zmeta[16];
@@ -3180,7 +3214,9 @@ GByteArray *zns_persist_save(FemuCtrl *n)
                 zmeta[14] = zns->zone_density ? zns->zone_density[z] :
                             (uint8_t)zns->flash_type;
                 zmeta[15] = 0;
-                g_byte_array_append(ba, zmeta, sizeof(zmeta));
+                if (!emit(opaque, zmeta, sizeof(zmeta))) {
+                    return false;
+                }
             }
             for (uint64_t ch = 0; ch < zns->num_ch; ch++) {
                 for (uint64_t lun = 0; lun < zns->num_lun; lun++) {
@@ -3193,7 +3229,9 @@ GByteArray *zns_persist_save(FemuCtrl *n)
                             stq_le_p(brec, blk->page_wp);
                             stl_le_p(brec + 8, blk->erase_cnt);
                             stl_le_p(brec + 12, (uint32_t)blk->nand_type);
-                            g_byte_array_append(ba, brec, sizeof(brec));
+                            if (!emit(opaque, brec, sizeof(brec))) {
+                                return false;
+                            }
                         }
                     }
                 }
@@ -3204,12 +3242,14 @@ GByteArray *zns_persist_save(FemuCtrl *n)
 
                     stq_le_p(mrec, lpn);
                     stq_le_p(mrec + 8, zns->maptbl[lpn]);
-                    g_byte_array_append(ba, mrec, sizeof(mrec));
+                    if (!emit(opaque, mrec, sizeof(mrec))) {
+                        return false;
+                    }
                 }
             }
         }
     }
-    return ba;
+    return true;
 }
 
 bool zns_persist_load(FemuCtrl *n, const uint8_t *buf, size_t len,

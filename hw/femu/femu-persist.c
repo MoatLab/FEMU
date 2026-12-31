@@ -64,7 +64,7 @@
 #define PERSIST_TCG_MAX   (64 * 1024)
 #define PERSIST_RESV_MAX  (256 * 1024)
 #define PERSIST_OPAL_MAX  (32 * 1024 * 1024)
-#define PERSIST_ZNS_MAX   (64 * 1024 * 1024)
+#define PERSIST_ZNS_IN_MEMORY (64 * 1024 * 1024)
 #define PERSIST_HDR_SIZE  64
 #define PERSIST_NS_SIZE   32
 #define PERSIST_DRAIN_MS  10000
@@ -581,6 +581,54 @@ static bool persist_stage_ftl(GArray *segs, struct ssd *ssd, uint64_t digest,
     return true;
 }
 
+/* Keep small sections in memory. Spill the accumulated prefix once and
+ * buffer the remaining small records through stdio before publication. */
+static bool persist_emit_zns(void *opaque, const uint8_t *data, size_t len)
+{
+    PersistSeg *seg = opaque;
+
+    if (len > SIZE_MAX - seg->len || seg->len + len > INT64_MAX) {
+        errno = EOVERFLOW;
+        return false;
+    }
+    if (!seg->staged && seg->len + len > PERSIST_ZNS_IN_MEMORY) {
+        seg->staged = tmpfile();
+        if (!seg->staged ||
+            fwrite(seg->ba->data, 1, seg->len, seg->staged) != seg->len) {
+            return false;
+        }
+        g_clear_pointer(&seg->ba, g_byte_array_unref);
+    }
+    if (seg->staged) {
+        if (fwrite(data, 1, len, seg->staged) != len) {
+            return false;
+        }
+    } else {
+        g_byte_array_append(seg->ba, data, len);
+    }
+    seg->len += len;
+    return true;
+}
+
+static bool persist_zns_section(FemuCtrl *n, GArray *segs, Error **errp)
+{
+    PersistSeg seg = { .ba = g_byte_array_new() };
+
+    if (!zns_persist_save(n, persist_emit_zns, &seg) ||
+        (seg.staged && fflush(seg.staged))) {
+        error_setg_errno(errp, errno, "persist_file: cannot stage ZNS section");
+        if (seg.staged) {
+            fclose(seg.staged);
+        }
+        g_clear_pointer(&seg.ba, g_byte_array_unref);
+        return false;
+    }
+    seg.p = seg.ba ? seg.ba->data : NULL;
+    persist_seg_len(segs, seg.len);
+    g_array_append_val(segs, seg);
+    return true;
+}
+
 /*
  * The file as a list of pieces; the workers are paused. With @pre, the
  * dense backend and bitmaps go to the buffers in @pre (backend, then util
@@ -661,11 +709,9 @@ static GArray *persist_segs(FemuCtrl *n, void **pre, bool in_place,
         persist_seg_len(segs, opal->len);
         persist_seg(segs, opal->data, opal->len, NULL, opal);
     }
-    if (has_zns) {
-        GByteArray *zns = zns_persist_save(n);
-
-        persist_seg_len(segs, zns->len);
-        persist_seg(segs, zns->data, zns->len, NULL, zns);
+    if (has_zns && !persist_zns_section(n, segs, errp)) {
+        persist_segs_free(segs);
+        return NULL;
     }
     for (uint32_t i = 0; n->persist_ftl && i < n->num_namespaces; i++) {
         NvmeNamespace *ns = &n->namespaces[i];
@@ -1765,21 +1811,33 @@ static bool persist_load(FemuCtrl *n, FemuCheckpoint *cp, Error **errp)
     if (flags & PERSIST_F_ZNS) {
         uint8_t zlen_buf[8];
         uint64_t zlen;
-        g_autofree uint8_t *zbuf = NULL;
+        g_autoptr(GMappedFile) staged = NULL;
+        g_autofree uint8_t *memory = NULL;
+        const uint8_t *zbuf;
 
         if (!femu_checkpoint_read(cp, zlen_buf, sizeof(zlen_buf), off)) {
             goto short_file;
         }
         zlen = ldq_le_p(zlen_buf);
         off += sizeof(zlen_buf);
-        if (zlen > PERSIST_ZNS_MAX || off + (off_t)zlen > cp->size) {
+        if (zlen > zns_persist_max_len(n) || zlen > SIZE_MAX ||
+            off > cp->size || zlen > (uint64_t)(cp->size - off)) {
             error_setg(errp, "persist_file '%s' ZNS section is "
                        "truncated or oversized", n->persist_path);
             return false;
         }
-        zbuf = g_malloc(zlen ? zlen : 1);
-        if (zlen && !femu_checkpoint_read(cp, zbuf, zlen, off)) {
-            goto short_file;
+        if (zlen > PERSIST_ZNS_IN_MEMORY) {
+            staged = femu_checkpoint_stage(cp, off, zlen, errp);
+            if (!staged) {
+                return false;
+            }
+            zbuf = (const uint8_t *)g_mapped_file_get_contents(staged);
+        } else {
+            memory = g_malloc(zlen ? zlen : 1);
+            if (zlen && !femu_checkpoint_read(cp, memory, zlen, off)) {
+                goto short_file;
+            }
+            zbuf = memory;
         }
         off += (off_t)zlen;
         if (!zns_persist_load(n, zbuf, zlen, errp)) {
@@ -1949,7 +2007,9 @@ bool femu_persist_init(FemuCtrl *n, Error **errp)
                     limit += 8 + (2ULL << 20);
                 }
                 if (n->femu_mode == FEMU_ZNSSD_MODE) {
-                    limit += 8 + (64ULL << 20);
+                    uint64_t bytes = zns_persist_max_len(n);
+
+                    limit = MIN((__uint128_t)limit + 8 + bytes, INT64_MAX);
                 }
             }
         }

@@ -691,3 +691,19 @@ math has unit tests in `hw/femu/tests/unit/test-nand-media.c`.
 - [Namespaces and subsystems](namespaces.md)
 - [Timing model](../concepts/timing-model.md)
 - [Property reference: ZNS](../reference/properties.md#zns)
+
+### ZNS checkpoint storage
+
+The controller stores zone descriptors and write pointers in FEMUZNS1.
+With wear leveling enabled, FEMUZNS2 adds block ownership, wear, program
+positions and ordered nonempty logical page mappings. The wire format
+is unchanged. The maximum section length follows namespace geometry,
+including one mapping record per logical page.
+
+The writer keeps up to 64 MiB of serialized ZNS records in memory. It
+moves larger sections into a private temporary file before resuming the
+workers. Flat and indexed checkpoint writers consume the same snapshot.
+The reader stages larger sections in a temporary file and maps that file
+read-only. Budget temporary storage for the entire section on each end.
+The threshold controls serialization buffers. Resident memory also
+depends on mapping occupancy, the host page cache and other sections.
