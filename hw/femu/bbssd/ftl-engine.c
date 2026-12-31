@@ -1058,6 +1058,11 @@ static uint64_t eng_wb_destage(struct ssd *ssd, int budget, uint64_t stime)
         free(e);
         moved++;
     }
+    if (moved) {
+        /* The batch releases its slots together. A new arrival may still
+         * precede the end of a drain booked by a previous command. */
+        ssd->eng_wb_release_ns = MAX(ssd->eng_wb_release_ns, stime + maxlat);
+    }
     return maxlat;
 }
 
@@ -1832,6 +1837,7 @@ FtlResult ftl_submit(FemuBlockEngine *eng, const FemuIssue *issue,
                                        ssd->eng_fw_submit_ns);
     uint64_t fw_sub_lat = eff_arrival - issue->arrival_ns;
 
+    maxlat = fw_sub_lat;
     if (io->op == FTL_OP_READ || io->op == FTL_OP_COMPARE) {
         for (uint64_t lpn = start_lpn; lpn <= end_lpn; lpn++) {
             struct ppa ppa;
@@ -1909,22 +1915,18 @@ FtlResult ftl_submit(FemuBlockEngine *eng, const FemuIssue *issue,
             for (uint64_t lpn = start_lpn; lpn <= end_lpn; lpn++) {
                 struct buffer_entry *be = eng_wb_find(ssd, lpn);
                 bool buffered = be != NULL;
-                uint64_t ready = eff_arrival;
+                uint64_t ready;
+                FemuWaitParts bp = { 0 };
 
                 if (!be && ssd->write_buffer_cnt >= watermark) {
-                    FemuWaitParts bp;
-                    uint64_t dlat = eng_wb_destage(ssd, batch, eff_arrival);
-
-                    ready += dlat;
-                    memset(&bp, 0, sizeof(bp));
-                    bp.ns[FEMU_WAIT_BUFFER] = dlat;
-                    femu_wait_parts_branch(&maxlat, &best,
-                                           fw_sub_lat + dlat, &bp);
+                    eng_wb_destage(ssd, batch, eff_arrival);
                     if (ssd->write_buffer_cnt >= watermark) {
                         res.status = FEMU_MODEL_ERR_CAP_EXCEEDED;
                         break;
                     }
                 }
+                ready = MAX(eff_arrival, be ? be->data_ready_ns :
+                                              ssd->eng_wb_release_ns);
                 if (!be) {
                     be = calloc(1, sizeof(*be));
                     if (!be) {
@@ -1949,13 +1951,13 @@ FtlResult ftl_submit(FemuBlockEngine *eng, const FemuIssue *issue,
                 }
                 /* A slot is readable and eligible for eviction only once
                  * the controller has accepted its newest payload. */
-                ready = MAX(ready, be->data_ready_ns);
+                bp.ns[FEMU_WAIT_BUFFER] = ready - eff_arrival;
                 be->data_ready_ns = eng_dram_book(ssd, FEMU_DRAM_TAG_WB |
                                                   (lpn * page_bytes),
                                                   page_bytes, ready) + hit_lat;
                 femu_wait_parts_branch(&maxlat, &best,
                                        be->data_ready_ns - issue->arrival_ns,
-                                       NULL);
+                                       &bp);
                 /* A coalesced overwrite carries the newest placement. */
                 be->rgid = rgid;
                 be->ruhid = eng_classify_page(ssd, io, lpn, ruhid,
@@ -2139,6 +2141,7 @@ static void eng_idle_resources(struct ssd *ssd)
     const struct ssdparams *sp = &ssd->sp;
 
     ssd->eng_write_done_ns = 0;
+    ssd->eng_wb_release_ns = 0;
     ssd->eng_oneshot_pending = 0;
     ssd->eng_oneshot_last_latch_ns = 0;
     memset(ssd->eng_fw_avail_ns, 0, sizeof(ssd->eng_fw_avail_ns));

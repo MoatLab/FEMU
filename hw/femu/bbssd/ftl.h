@@ -1224,6 +1224,7 @@ struct ssd {
     uint32_t          eng_fw_submit_ns;
     uint32_t          eng_fw_complete_ns;
     uint64_t          eng_fw_avail_ns[64];
+    uint64_t          eng_wb_release_ns; /* batch slot reuse barrier */
     uint64_t          eng_write_done_ns; /* Flush waits for issued media work */
     uint32_t          eng_oneshot_pending;
     uint32_t          eng_oneshot_wl_pages;

@@ -555,6 +555,21 @@ the guest 8 CPUs or more and the device `queues=8` or more for the small
 read job. Add `cpus_allowed_policy=split` with `cpus_allowed=0-7` to the
 job when each job must keep one queue.
 
+## Block replay barriers
+
+The standalone model tracks when each buffered payload is available.
+A buffered read, overwrite, eviction or direct FUA overwrite waits for
+that payload. When the buffer reaches its watermark, the model releases
+the evicted slots as a batch after the last eviction finishes. Writes to
+existing entries can proceed independently. A flush drains buffered
+writes and pending one-shot groups and waits for previously issued write
+and trim work across the engine. It can therefore take time even when
+the buffer is empty.
+
+Power cuts occur at command boundaries. The model restores the volatile
+write buffer's saved bytes and zeroes unconfirmed one-shot pages. It
+does not reconstruct the state of a partly programmed NAND page.
+
 ## FDP reclaim units
 
 Profile projection converts `fdp.runs` to bytes for `--fdp-runs` and
