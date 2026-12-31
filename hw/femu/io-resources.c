@@ -365,18 +365,21 @@ void nvme_fw_gc_take(FemuCtrl *n, uint64_t slot_end, uint64_t cost)
     nvme_resource_unlock(n, &n->fw_cpu_lock);
 }
 
-static void nvme_cmd_work_counts(FemuCtrl *n, const NvmeCmd *cmd,
-                                 uint64_t *n_map_out, uint64_t *n_desc_out,
-                                 uint64_t *n_ranges_out,
-                                 uint64_t *cmd_in_bytes_out)
-{
-    uint64_t n_map = 0;
-    uint64_t n_desc = 0;
-    uint64_t n_ranges = 0;
-    uint64_t cmd_in = sizeof(NvmeCmd);
-    NvmeNamespace *ns = nvme_ns(n, le32_to_cpu(cmd->nsid));
-    uint8_t lbads = ns ? ns->lbaf.lbads : 9;
+typedef struct NvmeCmdWork {
+    uint64_t pages;
+    uint64_t descriptors;
+    uint64_t ranges;
+    uint64_t ingress;
+} NvmeCmdWork;
 
+/* A nonzero ingress includes the SQE and marks the counts as populated. */
+static void nvme_cmd_work_counts(FemuCtrl *n, const NvmeCmd *cmd,
+                                 NvmeCmdWork *work)
+{
+    if (work->ingress) {
+        return;
+    }
+    work->ingress = sizeof(*cmd);
     switch (cmd->opcode) {
     case NVME_CMD_READ:
     case NVME_CMD_WRITE:
@@ -384,55 +387,54 @@ static void nvme_cmd_work_counts(FemuCtrl *n, const NvmeCmd *cmd,
     case NVME_CMD_COMPARE:
     case NVME_CMD_VERIFY:
     case NVME_CMD_WRITE_ZEROES: {
+        NvmeNamespace *ns = nvme_ns(n, le32_to_cpu(cmd->nsid));
+        uint8_t lbads = ns ? ns->lbaf.lbads : 9;
         const NvmeRwCmd *rw = (const NvmeRwCmd *)cmd;
         uint64_t slba = le64_to_cpu(rw->slba);
         uint64_t nlb = (uint64_t)le16_to_cpu(rw->nlb) + 1;
         bool deac = (cmd->opcode == NVME_CMD_WRITE_ZEROES) &&
-                    ((le16_to_cpu(rw->control) << 16) & NVME_WZ_DEAC);
-        uint64_t off = slba << lbads;
+                    (le16_to_cpu(rw->control) & NVME_WZ_DEAC);
+        uint64_t off = (slba << lbads) & 4095;
         uint64_t len = deac ? 0 : (nlb << lbads);
 
         if (len) {
             uint64_t page_sz = MAX((uint64_t)n->page_size, 4096ULL);
             uint64_t p_off = le64_to_cpu(cmd->dptr.prp1) & (page_sz - 1);
 
-            n_map = ((off + len - 1) >> 12) - (off >> 12) + 1;
+            /* Work is estimated before the namespace range check. */
+            work->pages = DIV_ROUND_UP(off + len, 4096);
             if (cmd->opcode != NVME_CMD_VERIFY &&
                 cmd->opcode != NVME_CMD_WRITE_ZEROES) {
-                n_desc = (p_off + len + page_sz - 1) / page_sz;
+                work->descriptors = (p_off + len + page_sz - 1) / page_sz;
             }
         }
         break;
     }
     case NVME_CMD_DSM:
-        n_ranges = (le32_to_cpu(cmd->cdw10) & 0xff) + 1;
-        n_desc = 1;
-        cmd_in += n_ranges * 16;
+        work->ranges = (le32_to_cpu(cmd->cdw10) & 0xff) + 1;
+        work->descriptors = 1;
+        work->ingress += work->ranges * sizeof(NvmeDsmRange);
         break;
     case NVME_CMD_COPY:
-        n_ranges = (le32_to_cpu(cmd->cdw12) & 0xff) + 1;
-        n_desc = 1;
-        cmd_in += n_ranges * 32;
+        work->ranges = (le32_to_cpu(cmd->cdw12) & 0xff) + 1;
+        work->descriptors = 1;
+        work->ingress += work->ranges * sizeof(NvmeCopyRange);
         break;
     default:
         break;
     }
-    *n_map_out = n_map;
-    *n_desc_out = n_desc;
-    *n_ranges_out = n_ranges;
-    *cmd_in_bytes_out = cmd_in;
 }
 
-static uint64_t nvme_fw_extra_cost(FemuCtrl *n, const NvmeCmd *cmd)
+static uint64_t nvme_fw_extra_cost(FemuCtrl *n, const NvmeCmd *cmd,
+                                   NvmeCmdWork *work)
 {
-    uint64_t n_map, n_desc, n_ranges, cmd_in;
-
     if (!n->fw_page_ns && !n->fw_desc_ns && !n->fw_range_ns) {
         return 0;
     }
-    nvme_cmd_work_counts(n, cmd, &n_map, &n_desc, &n_ranges, &cmd_in);
-    return n_map * n->fw_page_ns + n_desc * n->fw_desc_ns +
-           n_ranges * n->fw_range_ns;
+    nvme_cmd_work_counts(n, cmd, work);
+    return work->pages * n->fw_page_ns +
+           work->descriptors * n->fw_desc_ns +
+           work->ranges * n->fw_range_ns;
 }
 
 void nvme_submit_resources_book(FemuCtrl *n, NvmeRequest *req,
@@ -440,14 +442,12 @@ void nvme_submit_resources_book(FemuCtrl *n, NvmeRequest *req,
 {
     FemuReqTiming *rt = nvme_req_timing(req);
     int64_t t = req->stime;
-    uint64_t n_map = 0, n_desc = 0, n_ranges = 0, cmd_in = sizeof(NvmeCmd);
-    bool have_counts = false;
+    NvmeCmdWork work = { 0 };
 
     if (unlikely(n->pcie_enabled && n->fabric_cmd_framing)) {
         if (!rt || !(rt->booked_mask & FEMU_TIM_BOOKED_CMD_IN)) {
-            nvme_cmd_work_counts(n, cmd, &n_map, &n_desc, &n_ranges, &cmd_in);
-            have_counts = true;
-            t = nvme_link_book(n, true, cmd_in, t);
+            nvme_cmd_work_counts(n, cmd, &work);
+            t = nvme_link_book(n, true, work.ingress, t);
             if (rt) {
                 rt->ingress_done_ns = t;
                 rt->booked_mask |= FEMU_TIM_BOOKED_CMD_IN;
@@ -461,7 +461,7 @@ void nvme_submit_resources_book(FemuCtrl *n, NvmeRequest *req,
                 (n->fw_submit_ns ? n->fw_submit_ns :
                                    nvme_fw_cost(n, cmd->opcode)) :
                 n->fw_submit_ns;
-            uint64_t cost = base + nvme_fw_extra_cost(n, cmd);
+            uint64_t cost = base + nvme_fw_extra_cost(n, cmd, &work);
 
             if (cost) {
                 nvme_resource_lock(n, &n->fw_cpu_lock);
@@ -482,11 +482,8 @@ void nvme_submit_resources_book(FemuCtrl *n, NvmeRequest *req,
             uint64_t units;
             FemuFabric *f = n->fabric;
 
-            if (!have_counts) {
-                nvme_cmd_work_counts(n, cmd, &n_map, &n_desc, &n_ranges,
-                                     &cmd_in);
-            }
-            units = MAX(n_map, 1ULL);
+            nvme_cmd_work_counts(n, cmd, &work);
+            units = MAX(work.pages, 1ULL);
             qemu_spin_lock(&f->lock);
             t = (int64_t)nvme_core_pool_book(f->dpu_avail, f->dpu_cores,
                                              (uint64_t)t,
@@ -577,9 +574,11 @@ void nvme_complete_resources_book(FemuCtrl *n, int index_poller,
             uint64_t cost = 0;
 
             if (n->fw_stage_mode == FEMU_FW_STAGE_COMPLETE) {
+                NvmeCmdWork work = { 0 };
+
                 cost = (n->fw_complete_ns ? n->fw_complete_ns :
                         nvme_fw_cost(n, req->cmd_opcode)) +
-                       nvme_fw_extra_cost(n, &req->cmd);
+                       nvme_fw_extra_cost(n, &req->cmd, &work);
             } else if (n->fw_stage_mode == FEMU_FW_STAGE_SUBMIT) {
                 cost = n->fw_complete_ns;
             } else {
