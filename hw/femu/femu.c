@@ -1154,6 +1154,27 @@ void femu_realize_steps(PCIDevice *pci_dev, Error **errp)
         return;
     }
 
+    if (!n->dram_banks &&
+        (n->dram_row_bytes != 4096 || n->dram_trp_ns != 15 ||
+         n->dram_trcd_ns != 15 || n->dram_tcl_ns != 15)) {
+        error_setg(errp, "femu: dram_row_bytes, dram_trp_ns, dram_trcd_ns and "
+                   "dram_tcl_ns require dram_banks > 0");
+        return;
+    }
+    if (!femu_dram_init(&n->dram_model, n->dram_banks, n->dram_row_bytes,
+                        n->dram_trp_ns, n->dram_trcd_ns, n->dram_tcl_ns,
+                        n->dram_mbps)) {
+        error_setg(errp, "femu: dram_banks must be 0 or a power of two up to "
+                   "%u, and dram_row_bytes a power of two from 512 to 65536",
+                   FEMU_DRAM_MAX_BANKS);
+        return;
+    }
+    if (n->policy_plugin_arg && *n->policy_plugin_arg &&
+        (!n->policy_plugin || !*n->policy_plugin)) {
+        error_setg(errp, "femu: policy_plugin_arg requires policy_plugin");
+        return;
+    }
+
     /* Format and Sanitize would rewrite the whole medium under its cache. */
     if (n->cxl_dev) {
         if (!femu_cxl_link_check(n, errp) ||
@@ -1289,52 +1310,6 @@ void femu_realize_steps(PCIDevice *pci_dev, Error **errp)
     if (n->fw_enabled) {
         n->fw_core_avail = g_new0(uint64_t, n->fw_cores);
     }
-    if (!n->dram_banks &&
-        (n->dram_row_bytes != 4096 || n->dram_trp_ns != 15 ||
-         n->dram_trcd_ns != 15 || n->dram_tcl_ns != 15)) {
-        error_setg(errp, "femu: dram_row_bytes, dram_trp_ns, dram_trcd_ns and "
-                   "dram_tcl_ns require dram_banks > 0");
-        return;
-    }
-    if (!femu_dram_init(&n->dram_model, n->dram_banks, n->dram_row_bytes,
-                        n->dram_trp_ns, n->dram_trcd_ns, n->dram_tcl_ns,
-                        n->dram_mbps)) {
-        error_setg(errp, "femu: dram_banks must be 0 or a power of two up to "
-                   "%u, and dram_row_bytes a power of two from 512 to 65536",
-                   FEMU_DRAM_MAX_BANKS);
-        return;
-    }
-    if (n->policy_plugin_arg && *n->policy_plugin_arg &&
-        (!n->policy_plugin || !*n->policy_plugin)) {
-        error_setg(errp, "femu: policy_plugin_arg requires policy_plugin");
-        return;
-    }
-    if (n->policy_plugin && *n->policy_plugin) {
-        FemuPluginDeviceInfo pinfo = {
-            .abi_version = FEMU_PLUGIN_ABI_VERSION,
-            .page_bytes = (uint32_t)n->bb_params.secsz *
-                          (uint32_t)n->bb_params.secs_per_pg,
-            .devsz_mb = n->memsz,
-            .nchs = n->configured_nchs,
-            .luns_per_ch = n->configured_luns,
-            .pls_per_lun = n->bb_params.pls_per_lun,
-            .pgs_per_blk = n->bb_params.pgs_per_blk,
-            .blks_per_pl = n->bb_params.blks_per_pl,
-            .tt_lines = n->bb_params.blks_per_pl,
-            .fdp_enabled = n->subsys && n->subsys->params.fdp.enabled,
-            .arg = n->policy_plugin_arg,
-        };
-        char *perr = NULL;
-
-        n->policy_plugin_inst = femu_plugin_load(n->policy_plugin, &pinfo,
-                                                 &perr);
-        if (!n->policy_plugin_inst) {
-            error_setg(errp, "femu: %s", perr ? perr : "plugin load failed");
-            free(perr);
-            return;
-        }
-        free(perr);
-    }
     qemu_spin_init(&n->pcie_lock);
     qemu_spin_init(&n->dram_lock);
     n->dram_next_avail_time = 0;
@@ -1400,6 +1375,35 @@ void femu_realize_steps(PCIDevice *pci_dev, Error **errp)
     n->features.ic_vec = g_new0(NvmeIcVector, n->nr_io_queues + 1);
     for (int v = 0; v <= n->nr_io_queues; v++) {
         qemu_spin_init(&n->features.ic_vec[v].lock);
+    }
+
+    /* From here on, refusal must unwind the backend and controller state. */
+    if (n->policy_plugin && *n->policy_plugin) {
+        FemuPluginDeviceInfo pinfo = {
+            .abi_version = FEMU_PLUGIN_ABI_VERSION,
+            .page_bytes = (uint32_t)n->bb_params.secsz *
+                          (uint32_t)n->bb_params.secs_per_pg,
+            .devsz_mb = n->memsz,
+            .nchs = n->configured_nchs,
+            .luns_per_ch = n->configured_luns,
+            .pls_per_lun = n->bb_params.pls_per_lun,
+            .pgs_per_blk = n->bb_params.pgs_per_blk,
+            .blks_per_pl = n->bb_params.blks_per_pl,
+            .tt_lines = n->bb_params.blks_per_pl,
+            .fdp_enabled = n->subsys && n->subsys->params.fdp.enabled,
+            .arg = n->policy_plugin_arg,
+        };
+        char *perr = NULL;
+
+        n->policy_plugin_inst = femu_plugin_load(n->policy_plugin, &pinfo,
+                                                 &perr);
+        if (!n->policy_plugin_inst) {
+            error_setg(errp, "femu: %s", perr ? perr : "plugin load failed");
+            free(perr);
+            femu_realize_undo(n);
+            return;
+        }
+        free(perr);
     }
 
     if (!nvme_init_pci(n, errp) || !femu_fabric_join(n, errp) ||

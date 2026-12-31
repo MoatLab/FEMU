@@ -2599,8 +2599,23 @@ bool femu_partition_nand(FemuCtrl *n, Error **errp)
 void femu_realize(PCIDevice *pci_dev, Error **errp)
 {
     FemuCtrl *n = FEMU(pci_dev);
+    Error *local_err = NULL;
 
     n->budget = (FemuMemBudget) { .limit = n->mem_limit, .active = true };
-    femu_realize_steps(pci_dev, errp);
+    femu_realize_steps(pci_dev, &local_err);
     n->budget.active = false;
+    if (local_err) {
+        /*
+         * Inheritance and CXL preparation publish references before the
+         * controller has queues. Early refusals bypass the full teardown.
+         * Both detach operations check ownership after a later rollback.
+         */
+        if (n->sriov_is_vf) {
+            femu_sriov_detach_vf(n);
+        }
+        if (n->cxl_dev && n->cxl_ssd && femu_cxl_nvme_ops) {
+            femu_cxl_nvme_ops->detach(n);
+        }
+        error_propagate(errp, local_err);
+    }
 }
