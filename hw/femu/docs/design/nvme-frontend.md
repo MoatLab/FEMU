@@ -2003,7 +2003,7 @@ The documentation example above (`frontend-sharded-pollers`) is started by
   models in `nvme_process_cq_cpl()`.
 - **Anything that changes state the I/O path reads**: wrap it in
   `nvme_pause_pollers()` and `nvme_resume_pollers()`.
-- **A new property**: define it in `femu_props[]` in `hw/femu/femu.c`,
+- **A new property**: define it in `femu_props[]` in `hw/femu/femu-config.c`,
   describe it in `hw/femu/femu-props.c`, check it in
   `nvme_check_constraints()`, and regenerate the property reference
   ([docs maintenance](../development/docs-maintenance.md)).
@@ -2012,7 +2012,9 @@ The documentation example above (`frontend-sharded-pollers`) is started by
 
 | File | Functions |
 | --- | --- |
-| `hw/femu/femu.c` | PCI realization, Identify Controller defaults, doorbells, mode registration and device removal |
+| `hw/femu/femu.c` | PCI realization, Identify Controller defaults, mode registration and device removal |
+| `hw/femu/femu-config.c` | `femu_config_register()` installs the same ordered property table that `femu_config_clone()` copies for shared storage |
+| `hw/femu/femu-mmio.c` | MMIO and doorbells |
 | `hw/femu/femu-controller.c` | `nvme_write_bar()`, `nvme_start_ctrl()`, `nvme_clear_ctrl()`, ready and shutdown timers |
 | `hw/femu/femu-validate.c`, `hw/femu/femu-subsys.c` | Configuration checks, subsystem state and feature reset |
 | `hw/femu/femu-workers.c` | `femu_ftl_thread()`, `femu_needs_ftl_thread()` |

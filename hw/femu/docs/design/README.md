@@ -390,7 +390,12 @@ vCPUs keep running.
 
 | Path | Contents |
 | --- | --- |
-| `hw/femu/femu.c` | QOM types `femu` and `femu-subsys`, realize and exit, property checks, registers and doorbells, the FTL thread, mode registration |
+| `hw/femu/femu.c` | Controller realization, exit and mode registration |
+| `hw/femu/femu-config.c` | Controller properties and storage configuration cloning |
+| `hw/femu/femu-subsys.c` | Subsystem properties and shared namespace ownership |
+| `hw/femu/femu-validate.c` | Property checks |
+| `hw/femu/femu-mmio.c` | Registers and doorbells |
+| `hw/femu/femu-workers.c` | FTL threads |
 | `hw/femu/femu-props.c` | property help text |
 | `hw/femu/nvme-admin.c`, `nvme-io.c`, `io-commands.c`, `nvme-fdp.c`, `femu-controller.c`, `femu-dataplane.c`, `nvme-util.c`, `dma.c`, `intr.c` | the NVMe frontend |
 | `hw/femu/nvme-pel.c`, `nvme-pi.c`, `nvme-streams.c` | Persistent Event Log, protection information, Streams |

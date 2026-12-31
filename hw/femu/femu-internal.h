@@ -105,6 +105,8 @@ bool femu_nand_tiers(FemuCtrl *n, Error **errp);
 bool femu_partition_nand(FemuCtrl *n, Error **errp);
 void femu_realize(PCIDevice *pci_dev, Error **errp);
 void femu_realize_steps(PCIDevice *pci_dev, Error **errp);
+void femu_config_register(ObjectClass *oc);
+FemuCtrl *femu_config_clone(FemuCtrl *n);
 FemuCtrl *nvme_subsys_take_storage(FemuCtrl *n);
 void femu_test_namespace(Object *obj, const char *value, Error **errp);
 char *femu_test_rain_check(Object *obj, Error **errp);

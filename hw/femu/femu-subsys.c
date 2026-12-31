@@ -422,6 +422,36 @@ static void nvme_subsys_free_fdp(NvmeSubsystem *subsys)
     femu_mem_check_empty(&subsys->mem, "a subsystem");
 }
 
+/* Give the subsystem an independent controller configuration before
+ * redirecting the namespace and FTL back pointers. */
+FemuCtrl *nvme_subsys_take_storage(FemuCtrl *n)
+{
+    FemuCtrl *storage = femu_config_clone(n);
+
+    storage->namespaces = n->namespaces;
+    storage->namespace_limit = n->namespace_limit;
+    storage->namespace_pool_size = n->namespace_pool_size;
+    storage->mbe = n->mbe;
+    storage->id_ctrl = n->id_ctrl;
+    storage->ext_ops = n->ext_ops;
+    memcpy(storage->devname, n->devname, sizeof(storage->devname));
+    for (uint32_t i = 0; i < n->namespace_limit; i++) {
+        NvmeNamespace *ns = &n->namespaces[i];
+
+        if (!ns->allocated) {
+            continue;
+        }
+        ns->ctrl = storage;
+        if (ns->ssd) {
+            ssd_set_ctrl(ns->ssd, storage);
+            ns->ssd->ssdname = storage->devname;
+            ns->ssd->dataplane_started_ptr = &storage->dataplane_started;
+        }
+    }
+    n->ssd = NULL;
+    return storage;
+}
+
 /*
  * Free the shared namespaces, their backend and the kpio engine they keep.
  * The subsystem itself stays usable: the next controller takes new ones.

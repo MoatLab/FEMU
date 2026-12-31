@@ -10,7 +10,8 @@ is in [architecture](../concepts/architecture.md).
 
 | Path | What is there |
 | --- | --- |
-| [`femu.c`](../../femu.c) | QOM type `femu`, property definitions, realize/exit lifecycle, mode registration |
+| [`femu.c`](../../femu.c) | QOM type `femu`, realize/exit lifecycle, mode registration |
+| [`femu-config.c`](../../femu-config.c) | Controller property definitions and configuration cloning for shared storage |
 | [`femu-validate.c`](../../femu-validate.c) | Realize-time geometry, mode, and cross-property constraint validation |
 | [`femu-workers.c`](../../femu-workers.c) | FTL main thread, multi-domain / multi-shard worker loops, and adaptive sleep |
 | [`femu-subsys.c`](../../femu-subsys.c) | `femu-subsys` QOM type, FDP subsystem/endurance-group management, shared-namespace registry |

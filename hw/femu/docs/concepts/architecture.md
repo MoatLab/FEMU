@@ -118,11 +118,12 @@ same medium as an NVMe namespace with `cxl_ssd=<id>`.
 
 Where it lives:
 
-- `hw/femu/femu.c`: QOM types `femu` and `femu-subsys`, `femu_realize()`,
-  `nvme_check_constraints()`, PCI and BAR setup, MMIO and doorbell handlers
-  (`nvme_mmio_write()`).
+- `hw/femu/femu.c` registers the PCI controller and handles realization.
+  `hw/femu/femu-subsys.c` owns shared storage and the subsystem type.
+  `hw/femu/femu-validate.c` checks constraints and `hw/femu/femu-mmio.c`
+  handles MMIO and doorbells.
 - `hw/femu/femu-props.c`: the help text of the `femu` and `femu-subsys`
-  properties. The properties and their defaults are defined in `femu.c`
+  properties. The controller defaults are defined in `femu-config.c`
   (`femu_props[]`). The generated
   [property reference](../reference/properties.md) is built from the binary.
 - `hw/femu/intr.c`: MSI-X, MSI and pin interrupts (`nvme_isr_notify_io()`).

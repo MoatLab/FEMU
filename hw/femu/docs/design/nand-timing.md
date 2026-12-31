@@ -228,7 +228,7 @@ nothing, so a bus with only `pg_xfer_lat` set has no command or status cost.
 
 | Mode | Read | Program | Erase | Source |
 | --- | --- | --- | --- | --- |
-| BBSSD, CSD, KV flat (`nand_cell_type=0`) | `pg_rd_lat` 40 us | `pg_wr_lat` 200 us | `blk_er_lat` 2 ms | property defaults in `femu.c` |
+| BBSSD, CSD, KV flat (`nand_cell_type=0`) | `pg_rd_lat` 40 us | `pg_wr_lat` 200 us | `blk_er_lat` 2 ms | property defaults in `femu-config.c` |
 | `femu-cxl-ssd` | `read-ns` 40 us | `program-ns` 200 us | `erase-ns` 2 ms | `cxlssd/qemu-adapter.c` |
 | ZNS SLC | 4 us | 75 us | 2 ms | `zns/zns.h`, erase from `nand/nand.h` |
 | ZNS TLC | 32 us | 937.5 us | 3 ms | same |
@@ -1677,7 +1677,7 @@ make -C hw/femu/tests check
 3. **Implement it in `nand-media.c`.** Keep the max() ordering of the existing
    paths. A phase that happens at issue goes through `bus_now()`; one that
    happens after the array goes through `bus_later()`.
-4. **Wire the property.** Add it with `DEFINE_PROP_*` in `femu.c` and a
+4. **Wire the property.** Add it with `DEFINE_PROP_*` in `femu-config.c` and a
    description in `femu-props.c`, copy it into `ssdparams` in
    `ssd_init_params()` (`bbssd/ftl-geom.c`), validate it in
    `bb_check_geometry()`, and set the media config in `bb_nand_media_init()`.
@@ -1707,6 +1707,7 @@ make -C hw/femu/tests check
 | [`hw/femu/zns/zns.c`](../../zns/zns.c), [`zns.h`](../../zns/zns.h) | ZNS timing values and property overrides (`zns_init_params()`) |
 | [`hw/femu/ocssd/oc-timing.c`](../../ocssd/oc-timing.c) | OCSSD `flash_type` times, geometry check, 0xEE |
 | [`hw/femu/ocssd/oc12.c`](../../ocssd/oc12.c), [`oc20.c`](../../ocssd/oc20.c) | OCSSD per-command timing (`oc12_advance_status()`, `oc20_advance_status()`) |
-| [`hw/femu/femu.c`](../../femu.c) | FTL thread: `expire_time += latency`; timing properties |
+| [`hw/femu/femu-config.c`](../../femu-config.c) | Timing properties |
+| [`hw/femu/femu-workers.c`](../../femu-workers.c) | FTL thread and request timing |
 | [`hw/femu/nvme-io.c`](../../nvme-io.c) | `stime` stamp, host link and firmware CPU models, priority queue and completion |
 | [`hw/femu/tests/unit/test-nand-media.c`](../../tests/unit/test-nand-media.c) | Media layer unit tests |

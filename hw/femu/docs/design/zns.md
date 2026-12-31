@@ -662,7 +662,7 @@ math has unit tests in `hw/femu/tests/unit/test-nand-media.c`.
   `zftl.c`; the media layer does the plane and channel bookkeeping. Work that
   touches the L2P table, block page pointers or timelines must run on the
   FTL thread, as Zone Reset does through `req->zone_resets`.
-- A new property: declare it in `femu.c` next to the other `zns_` ones, add
+- A new property: declare it in `femu-config.c` next to the other `zns_` ones, add
   the field to `ZNSCtrlParams`, copy it per namespace in
   `nvme_init_namespaces()` if the zoned code reads it from the namespace,
   validate it in
@@ -679,7 +679,9 @@ math has unit tests in `hw/femu/tests/unit/test-nand-media.c`.
 | `hw/femu/zns/zftl-engine.c` | Tier-2 standalone ZNS engine (decoupled from QEMU headers and `FemuCtrl`) |
 | `hw/femu/inc/femu-model.h` | Tier-1 public model types shared with the standalone `femu-model` runner |
 | `hw/femu/zns/zftl.h` | `zns_zone_reset()`, debug and assert macros |
-| `hw/femu/femu.c` | `zns_` property definitions, per-namespace copies of the zone limits, FTL thread dispatch |
+| `hw/femu/femu-config.c` | `zns_` property definitions |
+| `hw/femu/femu-namespaces.c` | Per-namespace copies of the zone limits |
+| `hw/femu/femu.c` | FTL request dispatch |
 | `hw/femu/nvme-io.c` | host counters |
 | `hw/femu/io-commands.c` | opcode filtering for zoned namespaces |
 | `hw/femu/nvme-admin.c` | Identify Controller CSI 2 (ZASL), OAES.ZDCN, supported log pages, SMART media errors |

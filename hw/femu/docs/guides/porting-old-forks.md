@@ -246,7 +246,7 @@ NAND timing has two layers on master:
 
 A new property needs three more changes:
 
-1. Add a `DEFINE_PROP_*` line in `femu.c`.
+1. Add a `DEFINE_PROP_*` line in `femu-config.c`.
 2. Add its help text in `femu-props.c`.
 3. Regenerate the reference with `gen-property-docs.py`, and name the
    property in a test ([testing](testing.md)).

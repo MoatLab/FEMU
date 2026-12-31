@@ -1070,7 +1070,8 @@ Keep new QEMU or KVM dependencies in the adapter modules, so `cache.c`,
 | `hw/femu/cxlssd/props.c` | Property help text used by the generated reference |
 | `hw/femu/tools/cca/` | Guest library, `ccactl`, `cca-test`, `run-guest-tests.sh` |
 | `hw/femu/scripts/run-cxlssd.sh` | One-device launcher |
-| `hw/femu/femu.c` | `cxl_ssd` link property, `femu_cxl_link_check()`, calls through `femu_cxl_nvme_ops` |
+| `hw/femu/femu-config.c` | `cxl_ssd` link property |
+| `hw/femu/femu.c` | `femu_cxl_link_check()`, calls through `femu_cxl_nvme_ops` |
 | `accel/kvm/kvm-all.c`, `include/system/kvm.h` | Generic memslot reservation hook |
 | `hw/cxl/cxl-mailbox-utils.c`, `include/hw/cxl/cxl_device.h` | Generic CCI pre-command hook |
 

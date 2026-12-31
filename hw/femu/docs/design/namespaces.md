@@ -263,7 +263,7 @@ Realize refuses it outright with a subsystem that lacks `ns_mgmt`, and with
 ```
 
 Namespace Management Create (`nvme_ns_mgmt()` in `nvme-admin.c`, then
-`nvme_ns_create()` in `femu.c`):
+`nvme_ns_create()` in `femu-namespaces.c`):
 
 - accepts only the NVM command set, with NCAP equal to NSZE (a smaller NCAP
   fails with Thin Provisioning Not Supported), an LBA format the controller
@@ -453,7 +453,9 @@ is also started under qtest and moves one block on namespace 1.
 
 | File | What is there |
 | --- | --- |
-| `hw/femu/femu.c` | `femu-subsys` device, CNTLID registration, namespace sizing, packing and per-namespace mode setup (`nvme_init_namespaces()`), `nvme_ns_create()`, extent search, shared storage (`nvme_subsys_take_storage()`), capacity reporting |
+| `hw/femu/femu-config.c` | `femu_config_clone()` copies registered controller properties and resolved NAND geometry |
+| `hw/femu/femu-subsys.c` | CNTLID registration, `nvme_subsys_take_storage()` and `nvme_subsys_drop_storage()` |
+| `hw/femu/femu-namespaces.c` | Namespace sizing, packing, mode setup, `nvme_ns_create()` and extent search |
 | `hw/femu/nvme.h` | `NvmeSubsystem`, `NvmeNamespace`, `nvme_ns()` and attachment helpers |
 | `hw/femu/nvme-admin.c` | Namespace Management and Attachment, Identify lists, Format NVM |
 | `hw/femu/io-commands.c` | per-namespace dispatch, backend offsets, metadata transfer |
