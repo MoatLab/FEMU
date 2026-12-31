@@ -19,14 +19,14 @@
 #define ZENG_NUM_WC      3
 #define ZENG_SRAM_WR_NS  1000ULL
 
+/* Block ownership is constant until reset. Each dimension fits in a
+ * byte and zero in slot denotes an unmapped logical page. */
 typedef struct ZengPpa {
-    uint32_t ch;
-    uint32_t lun;
-    uint32_t pl;
-    uint32_t blk;
     uint32_t pg;
-    uint8_t  spg;
-    bool     mapped;
+    uint8_t  ch;
+    uint8_t  lun;
+    uint8_t  pl;
+    uint8_t  slot;  /* subpage + 1 */
 } ZengPpa;
 
 typedef struct ZengWriteCache {
@@ -49,6 +49,9 @@ struct FemuZnsEngine {
     uint64_t       num_page;
     uint64_t       l2p_sz;
     ZengPpa       *maptbl;
+    uint64_t      *linear_pages;
+    uint64_t      *explicit_end;
+    uint64_t       pages_per_zone;
     uint64_t      *ch_avail;
     uint64_t      *lun_avail;
     uint64_t      *pl_avail;
@@ -250,6 +253,9 @@ FemuZnsEngine *zftl_engine_create(const FemuZnsConfig *cfg, char **err_out)
     e->num_page = num_page;
     e->l2p_sz = e->size_bytes / ZENG_LOGICAL_PG;
 
+    e->pages_per_zone = zone_bytes / ZENG_LOGICAL_PG;
+    e->linear_pages = calloc(e->num_zones, sizeof(*e->linear_pages));
+    e->explicit_end = calloc(e->num_zones, sizeof(*e->explicit_end));
     e->maptbl = calloc((size_t)e->l2p_sz, sizeof(ZengPpa));
     e->ch_avail = calloc(c->num_ch, sizeof(uint64_t));
     e->lun_avail = calloc((size_t)c->num_ch * c->num_lun, sizeof(uint64_t));
@@ -271,7 +277,8 @@ FemuZnsEngine *zftl_engine_create(const FemuZnsConfig *cfg, char **err_out)
     e->wc = calloc(e->cfg.num_wc, sizeof(*e->wc));
     e->pblk_erases = calloc(groups * e->num_blk, sizeof(uint32_t));
     e->pblk_in_use = calloc(groups * e->num_blk, sizeof(uint8_t));
-    if (!e->maptbl || !e->ch_avail || !e->lun_avail || !e->pl_avail ||
+    if (!e->linear_pages || !e->explicit_end || !e->maptbl || !e->ch_avail ||
+        !e->lun_avail || !e->pl_avail ||
         !e->blk_wp || !e->blk_erases || !e->zone_wp_lba ||
         !e->zone_wp_slot || !e->zone_wp_plane || !e->zone_ftl_lbas ||
         !e->plane_base || !e->bound || !e->erase_ready || !e->erase_locs ||
@@ -375,6 +382,8 @@ void zftl_engine_destroy(FemuZnsEngine *eng)
         free(eng->wc[i].lpns);
     }
     free(eng->wc);
+    free(eng->explicit_end);
+    free(eng->linear_pages);
     free(eng->maptbl);
     free(eng->ch_avail);
     free(eng->lun_avail);
@@ -450,6 +459,50 @@ static uint64_t zeng_bind(FemuZnsEngine *e, uint32_t zone, uint64_t now)
     return earliest;
 }
 
+/*
+ * Complete stripes have a deterministic mapping. Keep just their length
+ * until a partial eviction interrupts the sequence. Sequential zone writes
+ * can revisit only the final logical page (a split 4 KiB write). Move that
+ * page into the explicit suffix if the cache programs it a second time.
+ */
+static void zeng_map_explicit(FemuZnsEngine *e, uint32_t zone, uint64_t lpn,
+                              ZengPpa ppa)
+{
+    uint64_t offset = lpn - zone * e->pages_per_zone;
+
+    if (offset < e->linear_pages[zone]) {
+        g_assert(offset + 1 == e->linear_pages[zone]);
+        e->linear_pages[zone] = offset;
+    }
+    e->explicit_end[zone] = MAX(offset + 1, e->explicit_end[zone]);
+    e->maptbl[lpn] = ppa;
+}
+
+static ZengPpa zeng_lookup(FemuZnsEngine *e, uint32_t zone, uint64_t lpn)
+{
+    uint64_t offset = lpn - zone * e->pages_per_zone;
+    uint64_t page = offset / ZENG_SPP;
+    uint64_t program = page / e->cfg.flash_type;
+    uint64_t slot = program / e->cfg.num_plane;
+    uint64_t dies = (uint64_t)e->cfg.chnls_per_zone * e->cfg.luns_per_zone;
+    uint32_t ch, lun, blk;
+
+    if (offset >= e->linear_pages[zone]) {
+        return offset < e->explicit_end[zone] ? e->maptbl[lpn] :
+                                               (ZengPpa) { 0 };
+    }
+    zns_math_zone_die(zone, slot, e->cfg.num_ch, e->cfg.num_lun,
+                      e->cfg.chnls_per_zone, e->cfg.luns_per_zone,
+                      e->cfg.zone_order_lun, &ch, &lun, &blk);
+    return (ZengPpa) {
+        .ch = ch, .lun = lun,
+        .pl = zns_math_plane_phys(program % e->cfg.num_plane,
+                                  e->plane_base[zone], e->cfg.num_plane),
+        .pg = (slot / dies) * e->cfg.flash_type + page % e->cfg.flash_type,
+        .slot = offset % ZENG_SPP + 1,
+    };
+}
+
 static uint64_t zeng_wc_flush(FemuZnsEngine *e, int wcidx, uint64_t stime)
 {
     ZengWriteCache *wc = &e->wc[wcidx];
@@ -459,7 +512,16 @@ static uint64_t zeng_wc_flush(FemuZnsEngine *e, int wcidx, uint64_t stime)
     uint64_t stall = 0;
     uint64_t maxlat = 0;
     uint64_t i = 0;
-
+    uint64_t prefix = e->linear_pages[zone_idx];
+    uint64_t base = zone_idx * e->pages_per_zone;
+    /* A full cache covers one wordline on every plane of every die.
+     * Leave short final wordlines and all irregular layouts explicit. */
+    bool linear = !e->explicit_end[zone_idx] && wc->used == wc->cap &&
+                  wc->lpns[0] == base + prefix &&
+                  !start_pl && e->zone_wp_slot[zone_idx] % dies == 0 &&
+                  e->zone_wp_slot[zone_idx] / dies == prefix / wc->cap &&
+                  e->zone_wp_slot[zone_idx] / dies <
+                  e->num_page / e->cfg.flash_type;
     uint64_t ready = zeng_bind(e, zone_idx, stime);
     uint64_t start = MAX(ready, stime);
 
@@ -491,15 +553,13 @@ static uint64_t zeng_wc_flush(FemuZnsEngine *e, int wcidx, uint64_t stime)
                 programmed++;
                 last_pg = *wp_ptr;
                 (*wp_ptr)++;
-                for (uint8_t sp = 0; sp < ZENG_SPP && i + sp < wc->used; sp++) {
-                    uint64_t lpn = wc->lpns[i + sp];
-
-                    if (lpn < e->l2p_sz) {
-                        e->maptbl[lpn] = (ZengPpa) {
+                if (!linear) {
+                    for (uint8_t sp = 0; sp < ZENG_SPP && i + sp < wc->used; sp++) {
+                        zeng_map_explicit(e, zone_idx, wc->lpns[i + sp],
+                                          (ZengPpa) {
                             .ch = ch, .lun = lun, .pl = pl,
-                            .blk = blk, .pg = last_pg, .spg = sp,
-                            .mapped = true,
-                        };
+                            .pg = last_pg, .slot = sp + 1,
+                        });
                     }
                 }
                 e->padding_bytes += zns_math_subpage_pad_bytes(
@@ -536,9 +596,12 @@ static uint64_t zeng_wc_flush(FemuZnsEngine *e, int wcidx, uint64_t stime)
             /* Match controller overruns after repeated partial evictions. */
             e->page_overruns += (wc->used - i + ZENG_SPP - 1) / ZENG_SPP;
             for (; i < wc->used; i++) {
-                e->maptbl[wc->lpns[i]].mapped = false;
+                zeng_map_explicit(e, zone_idx, wc->lpns[i], (ZengPpa) { 0 });
             }
         }
+    }
+    if (linear) {
+        e->linear_pages[zone_idx] += wc->used;
     }
     e->zone_wp_plane[zone_idx] = start_pl;
     wc->used = 0;
@@ -583,12 +646,7 @@ static uint64_t zeng_erase_lun(FemuZnsEngine *e, uint32_t ch, uint32_t lun,
 static uint64_t zeng_reset_one_zone(FemuZnsEngine *e, uint32_t zone_idx,
                                     uint64_t stime)
 {
-    uint64_t secs_per_pg = ZENG_LOGICAL_PG / e->cfg.lba_bytes;
     uint64_t zslba = (uint64_t)zone_idx * e->zone_lbas;
-    uint64_t start_lpn = zslba / secs_per_pg;
-    /* Sequential writes cannot leave mappings beyond the write pointer. */
-    uint64_t end_lpn = e->zone_wp_lba[zone_idx] / secs_per_pg +
-                       !!(e->zone_wp_lba[zone_idx] % secs_per_pg);
     uint32_t ch_lo, lun_lo, blk;
     uint64_t maxlat = 0;
 
@@ -598,9 +656,10 @@ static uint64_t zeng_reset_one_zone(FemuZnsEngine *e, uint32_t zone_idx,
             e->wc[i].zone_idx = ~(0ULL);
         }
     }
-    for (uint64_t lpn = start_lpn; lpn < end_lpn; lpn++) {
-        e->maptbl[lpn].mapped = false;
-    }
+    /* The next explicit suffix is populated in logical order. Stale
+     * entries beyond its end stay unreachable, even on an empty read. */
+    e->linear_pages[zone_idx] = 0;
+    e->explicit_end[zone_idx] = 0;
 
     if (e->bound[zone_idx]) {
         uint32_t group = zone_idx % e->groups;
@@ -712,12 +771,14 @@ ZftlResult zftl_submit(FemuZnsEngine *eng, const FemuIssue *issue,
 
         for (uint64_t lpn = start_lpn; lpn <= end_lpn && lpn < eng->l2p_sz;
              lpn++) {
-            ZengPpa p = eng->maptbl[lpn];
+            uint32_t zone = lpn / eng->pages_per_zone;
+            ZengPpa p = zeng_lookup(eng, zone, lpn);
 
-            if (!p.mapped) {
+            if (!p.slot) {
                 continue;
             }
-            uint64_t sub = zeng_media_op(eng, p.ch, p.lun, p.pl, p.blk, p.pg,
+            uint64_t sub = zeng_media_op(eng, p.ch, p.lun, p.pl,
+                                         eng->zone_pblk[zone], p.pg,
                                          NAND_MEDIA_READ, 1, issue->arrival_ns);
             if (sub > maxlat) {
                 maxlat = sub;
@@ -836,6 +897,12 @@ void zftl_engine_stats(const FemuZnsEngine *eng, FemuZnsStats *out)
     out->page_overruns = eng->page_overruns;
     out->padding_bytes = eng->padding_bytes;
     out->blocks_erased = eng->blocks_erased;
+    for (uint32_t z = 0; z < eng->num_zones; z++) {
+        out->implicit_pages += eng->linear_pages[z];
+        if (eng->explicit_end[z]) {
+            out->explicit_pages += eng->explicit_end[z] - eng->linear_pages[z];
+        }
+    }
     for (uint32_t b = 0; b < eng->num_blk * eng->groups; b++) {
         if (eng->pblk_erases[b] < emin) {
             emin = eng->pblk_erases[b];

@@ -442,6 +442,8 @@ typedef struct FemuZnsStats {
     uint64_t page_overruns;
     uint64_t padding_bytes;
     uint64_t blocks_erased;
+    uint64_t implicit_pages;
+    uint64_t explicit_pages;
     uint32_t erase_min;
     uint32_t erase_max;
     char     physical_digest[65];

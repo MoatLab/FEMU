@@ -1023,6 +1023,8 @@ static int run_zns_engine(const FemuZnsConfig *zcfg, TraceRow *rows,
                "  \"page_overruns\": %" PRIu64 ",\n"
                "  \"padding_bytes\": %" PRIu64 ",\n"
                "  \"blocks_erased\": %" PRIu64 ",\n"
+               "  \"implicit_pages\": %" PRIu64 ",\n"
+               "  \"explicit_pages\": %" PRIu64 ",\n"
                "  \"wear_remaps\": %" PRIu64 ",\n"
                "  \"erase_min\": %u,\n"
                "  \"erase_max\": %u,\n"
@@ -1030,6 +1032,7 @@ static int run_zns_engine(const FemuZnsConfig *zcfg, TraceRow *rows,
                count, zst.read_ops, zst.write_ops, dt, ops_sec,
                zst.reset_ops, zst.async_resets,
                zst.page_overruns, zst.padding_bytes, zst.blocks_erased,
+               zst.implicit_pages, zst.explicit_pages,
                zst.wear_remaps, zst.erase_min, zst.erase_max,
                zst.physical_digest);
         replay_print_samples(&samples);

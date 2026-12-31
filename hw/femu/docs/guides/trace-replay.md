@@ -584,6 +584,21 @@ The JSON field `page_overruns` counts NAND pages that did not fit after
 partial cache evictions consumed physical capacity. Their logical pages
 become unmapped. Report overruns alongside latency and wear results.
 
+### Mapping footprint
+
+`implicit_pages` counts 4 KiB logical pages whose locations follow
+directly from complete sequential stripes. After a partial eviction,
+`explicit_pages` counts slots in the remaining programmed range,
+including overrun entries marked unmapped. Both counts describe the
+current layout and fall on reset. Buffered pages awaiting their first
+program contribute to neither count.
+
+The fallback array reserves eight bytes of virtual address space per
+logical page. Only irregular mappings need array writes. Reset drops the
+two range lengths without scanning the zone. It does not reclaim resident
+array pages. Measure peak resident memory separately, especially with
+frequent evictions across many zones.
+
 ### Zone resets and wear
 
 `--zns-async-reset` completes a reset after `--zns-reset-cmd-ns`
