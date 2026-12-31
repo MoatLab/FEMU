@@ -79,6 +79,10 @@ bool femu_iotrace_init(FemuCtrl *n, Error **errp)
     g_autofree char *path = NULL;
     int fd;
 
+    if (n->io_trace_fua && !n->io_trace_extended) {
+        error_setg(errp, "io_trace_fua requires io_trace_extended");
+        return false;
+    }
     if (!n->io_trace) {
         if (n->io_trace_extended) {
             error_setg(errp, "io_trace_extended requires io_trace");
@@ -124,6 +128,7 @@ bool femu_iotrace_init(FemuCtrl *n, Error **errp)
     if (setvbuf(n->iotrace_f, n->iotrace_buf, _IOFBF, IOTRACE_BUF) != 0 ||
         fprintf(n->iotrace_f,
                 "t_submit_ns,t_cqe_ns,sqid,cid,nsid,opcode,slba,nlb,status%s\n",
+                n->io_trace_fua ? ",dspec,fua" :
                 n->io_trace_extended ? ",dspec" : "") < 0) {
         error_setg(errp, "io_trace: cannot write '%s'", n->iotrace_path);
         fclose(n->iotrace_f);
@@ -145,10 +150,18 @@ void femu_iotrace_note(FemuCtrl *n, NvmeRequest *req, int64_t now)
     const NvmeRwCmd *rw = (const NvmeRwCmd *)&req->cmd;
     char range[48] = ",";
     char placement[8] = "";
+    const char *fua = "";
     int ret;
 
     if (n->io_trace_extended) {
         placement[0] = ',';
+        if (n->io_trace_fua) {
+            bool force = req->ns && req->ns->csi == NVME_CSI_NVM &&
+                         req->cmd.opcode == NVME_CMD_WRITE &&
+                         (le16_to_cpu(rw->control) & NVME_RW_FUA);
+
+            fua = force ? ",1" : ",0";
+        }
 
         if (req->ns && req->ns->csi == NVME_CSI_NVM &&
             (req->cmd.opcode == NVME_CMD_WRITE ||
@@ -208,9 +221,9 @@ void femu_iotrace_note(FemuCtrl *n, NvmeRequest *req, int64_t now)
         return;
     }
     ret = fprintf(n->iotrace_f, "%" PRId64 ",%" PRId64 ",%u,%u,%u,0x%02x,%s,"
-                  "0x%x%s\n", req->t_submit, now, req->sq ? req->sq->sqid : 0,
+                  "0x%x%s%s\n", req->t_submit, now, req->sq ? req->sq->sqid : 0,
                   le16_to_cpu(req->cqe.cid), le32_to_cpu(req->cmd.nsid),
-                  req->cmd.opcode, range, req->status, placement);
+                  req->cmd.opcode, range, req->status, placement, fua);
     if (ret < 0) {
         /* the disk is full or gone */
         n->iotrace_dropped++;

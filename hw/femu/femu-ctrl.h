@@ -1014,6 +1014,7 @@ typedef struct FemuCtrl {
     /* io_trace: one CSV line per posted I/O completion (femu-iotrace.c) */
     char            *io_trace;
     bool            io_trace_extended;
+    bool            io_trace_fua;
     /* a timed list of actions on the controller (femu-events.c) */
     char            *events_file;
     char            *events_start;      /* "enable" (unset) or "qmp" */

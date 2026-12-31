@@ -78,7 +78,7 @@ DEVICES = [
                     "pel_file", "persist_file", "persist_ftl",
                     "persist_incremental", "persist_load_only",
                     "io_trace",
-                    "io_trace_extended",
+                    "io_trace_extended", "io_trace_fua",
                     "events_file", "events_start", "events_log",
                     "events_max_faults", "die_slow", "die_stats",
                     "serial",

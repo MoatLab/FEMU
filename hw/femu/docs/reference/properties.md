@@ -22,7 +22,7 @@ Devices:
 
 ## `femu`: NVMe controller
 
-`-device femu` has 478 properties of its own and 6 QOM properties listed in [runtime-properties.md](runtime-properties.md).
+`-device femu` has 479 properties of its own and 6 QOM properties listed in [runtime-properties.md](runtime-properties.md).
 
 ### Mode, capacity and namespaces
 
@@ -50,6 +50,7 @@ Devices:
 | `persist_load_only` | `bool` | `off` | with persist_file: the file is a checkpoint that realize loads and nothing saves, so each run starts from it. The file must exist. FILE.lock is made if missing and held shared, so other devices and QEMU processes can load the same file, and a device that saves it cannot start. With no FILE.lock in a read-only directory of a local file system the device holds the file itself, shared, and warns. The guest still writes the device; femu-save-data can write another file. off (default) |
 | `io_trace` | `str` | unset | host file for an I/O trace: one CSV line per completed I/O command (t_submit_ns, t_cqe_ns, sqid, cid, nsid, opcode, slba, nlb, status), in every mode; the file must not exist; unset (default) is off |
 | `io_trace_extended` | `bool` | `off` | append the placement identifier and retain single deallocation and zone reset ranges for standalone replay. Requires io_trace. Default off |
+| `io_trace_fua` | `bool` | `off` | append the NVM Write force unit access bit to extended traces. Requires io_trace_extended. Default off |
 | `events_file` | `str` | unset | host file of timed actions, read at realize: lines '<ms> <action>' or '<ms>+<window>~<seed> <action>', the action ana=<group>:<state> (state 1 to 3, needs ana=on), power-loss (needs power_loss=on) or slow=<ch>:<lun>:<pct> (needs die_slow=on); times count from the first enable and survive resets; see query-femu-events; bbssd: lines '@<op>[,ns=N][,lba=A-B]#N <action>' or '@...%PPM~SEED <action>' select commands; each action has an effect, except ana= and slow=, which act on time lines only; not with csd_pause; unset (default) is off |
 | `events_start` | `str` | unset | with events_file: when the schedule starts, enable (default) at the first enable or qmp at the QMP command femu-events-start; femu-events-stop stops the match counts and the times, and femu-events-start resumes them; qmp needs events_file; unset (default) is enable |
 | `events_log` | `str` | unset | with command lines in events_file: host file that gets one JSON line per fault record, appended by a thread of its own; the ring then keeps the records not yet written, and a full ring drops new records and counts them; a write error stops the file, not the run; only a regular file, /dev/null or /dev/full; refused: a file another femu file uses, also by a hard link, and a file that ends in a partial line; unset (default) keeps the last events_max_faults records for query-femu-events |
@@ -622,7 +623,7 @@ QEMU's internal compatibility properties (`x-max-bounce-buffer-size`, `x-pcie-ar
 | `checkpoint-in` | `str` | unset | Cold CXL media checkpoint to restore before starting the worker |
 | `checkpoint-cache` | `bool` | `off` | Include cache residency, adaptive demand, and read-stream state in cold CXL checkpoints instead of requiring an empty cache |
 | `live-migration` | `bool` | `off` | Enable RAM pre-copy and CXL state migration on a root port with DER and CCA disabled |
-| `ftl-file-staging` | `bool` | `off` | Stage incoming FTL state and outgoing pre-copy snapshots in temporary files |
+| `ftl-file-staging` | `bool` | `off` | Stage incoming FTL state, external labels, non-RAM bitmaps and outgoing pre-copy snapshots in temporary files |
 | `ftl-precopy` | `bool` | `off` | With live-migration and ftl, pre-copy a RAM baseline and transfer only changed FTL chunks at switchover |
 | `cache-pages` | `uint32` | `1024` | Number of 4 KiB pages the device cache holds; 0 sends every access to the media, otherwise at most the media page count and divisible by cache-ways |
 | `cache-policy` | `str` | unset | Cache replacement policy, one of fifo, lifo, clock, s3-fifo or adaptive (share ways across two address ranges by demand). unset is fifo |

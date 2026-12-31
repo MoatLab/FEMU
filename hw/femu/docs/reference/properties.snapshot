@@ -826,6 +826,11 @@
     "kind": "static",
     "type": "bool"
    },
+   "io_trace_fua": {
+    "default": false,
+    "kind": "static",
+    "type": "bool"
+   },
    "iu_pages": {
     "default": 0,
     "kind": "static",

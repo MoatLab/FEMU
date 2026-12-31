@@ -1217,7 +1217,7 @@ static void check_io_trace(bool extended)
     QOSState *qs = qtest_pc_boot(
         "-machine pc -nodefaults -device femu,id=pd,addr=5,devsz_mb=16,"
         "femu_mode=2,io_trace=%s%s", path,
-        extended ? ",io_trace_extended=on" : "");
+        extended ? ",io_trace_extended=on,io_trace_fua=on" : "");
     QTestState *qts = qs->qts;
     QPCIDevice *pdev = qpci_device_find(qs->pcibus, QPCI_DEVFN(5, 0));
     FemuCtrlState c = { 0 };
@@ -1256,7 +1256,7 @@ static void check_io_trace(bool extended)
     g_assert_cmpuint(g_strv_length(lines), ==, 5);    /* 4 lines, then "" */
     g_assert_cmpstr(lines[0], ==, extended ?
                     "t_submit_ns,t_cqe_ns,sqid,cid,nsid,opcode,"
-                    "slba,nlb,status,dspec" :
+                    "slba,nlb,status,dspec,fua" :
                     "t_submit_ns,t_cqe_ns,sqid,cid,nsid,opcode,slba,nlb,status");
     for (int i = 1; i <= 3; i++) {
         g_auto(GStrv) f = g_strsplit(lines[i], ",", 0);
@@ -1265,7 +1265,7 @@ static void check_io_trace(bool extended)
             { "0x02", "16", "8" },
         };
 
-        g_assert_cmpuint(g_strv_length(f), ==, extended ? 10 : 9);
+        g_assert_cmpuint(g_strv_length(f), ==, extended ? 11 : 9);
         g_assert_cmpuint(g_ascii_strtoull(f[1], NULL, 10), >=,
                          g_ascii_strtoull(f[0], NULL, 10));
         g_assert_cmpstr(f[2], ==, "1");

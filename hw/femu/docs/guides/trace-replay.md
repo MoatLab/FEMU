@@ -121,6 +121,16 @@ mapping between namespace handles and reclaim unit handles. A missing or
 invalid placement uses handle zero in the group with the most free units,
 rotating ties. The original nine-column input has no placement field.
 
+For NVM Write durability studies, enable both `io_trace_extended=on` and
+`io_trace_fua=on`. The eleventh column, `fua`, is 1 for an NVM Write
+with Force Unit Access and 0 otherwise. Only the block replay engine
+applies it. Nine- and ten-column traces assume no FUA. The model accepts
+all three layouts and retains the FUA column on `--extended-trace`
+output when present. An FUA write bypasses the volatile write buffer and
+seals its one-shot group. Ratio-based replay drains any earlier packed
+tail and rounds the FUA write up to whole containers. This models an
+engine without power-loss protection.
+
 The extended format also retains the range of a single DSM
 deallocation and the starting LBA of a single zone reset (block count
 zero). Use `--extended-trace` on the model to preserve these fields in

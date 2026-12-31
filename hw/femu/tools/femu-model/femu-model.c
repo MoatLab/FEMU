@@ -26,6 +26,8 @@ typedef struct TraceRow {
     uint16_t dspec;
     bool     has_range;
     bool     has_placement;
+    bool     has_fua;
+    bool     fua;
 } TraceRow;
 
 static uint64_t monotonic_ns(void)
@@ -119,11 +121,11 @@ static int trace_submit_order(const void *a, const void *b)
 
 static bool parse_trace_row(char *line, TraceRow *row)
 {
-    char *cols[11];
+    char *cols[12];
     int nc = split_csv(line, cols, G_N_ELEMENTS(cols));
-    uint64_t sq, cid, ns, op, nlb, status = 0, dspec = 0;
+    uint64_t sq, cid, ns, op, nlb, status = 0, dspec = 0, fua = 0;
 
-    if ((nc != 9 && nc != 10) ||
+    if (nc < 9 || nc > 11 ||
         !parse_u64_tok(cols[0], 0, &row->t_submit) ||
         (*cols[1] && !parse_u64_tok(cols[1], 0, &row->t_cqe)) ||
         !parse_bounded(cols[2], 0, 0, UINT32_MAX, &sq) ||
@@ -132,8 +134,10 @@ static bool parse_trace_row(char *line, TraceRow *row)
         !parse_bounded(cols[5], 0, 0, UINT8_MAX, &op) ||
         (!!*cols[6] != !!*cols[7]) ||
         (*cols[8] && !parse_bounded(cols[8], 0, 0, UINT16_MAX, &status)) ||
-        (nc == 10 && *cols[9] &&
-         !parse_bounded(cols[9], 0, 0, UINT16_MAX, &dspec))) {
+        (nc >= 10 && *cols[9] &&
+         !parse_bounded(cols[9], 0, 0, UINT16_MAX, &dspec)) ||
+        (nc == 11 && (!parse_bounded(cols[10], 10, 0, 1, &fua) ||
+                      (fua && op != 0x01)))) {
         return false;
     }
     row->sqid = sq;
@@ -142,7 +146,9 @@ static bool parse_trace_row(char *line, TraceRow *row)
     row->opcode = op;
     row->status = status;
     row->dspec = dspec;
-    row->has_placement = nc == 10 && *cols[9];
+    row->has_fua = nc == 11;
+    row->fua = fua;
+    row->has_placement = nc >= 10 && *cols[9];
     if (*cols[6]) {
         if (!parse_u64_tok(cols[6], 0, &row->slba) ||
             !parse_bounded(cols[7], 0, 0, UINT32_MAX, &nlb)) {
@@ -221,13 +227,18 @@ static bool write_trace_csv(const char *path, const TraceRow *rows, size_t cnt,
                             bool extended)
 {
     FILE *fp = fopen(path, "w");
+    bool with_fua = false;
     bool ok;
 
     if (!fp) {
         fprintf(stderr, "femu-model: cannot open output '%s'\n", path);
         return false;
     }
+    for (size_t i = 0; extended && i < cnt && !with_fua; i++) {
+        with_fua = rows[i].has_fua;
+    }
     fprintf(fp, "t_submit_ns,t_cqe_ns,sqid,cid,nsid,opcode,slba,nlb,status%s\n",
+            with_fua ? ",dspec,fua" :
             extended ? ",dspec" : "");
     for (size_t i = 0; i < cnt && !ferror(fp); i++) {
         const TraceRow *r = &rows[i];
@@ -248,6 +259,9 @@ static bool write_trace_csv(const char *path, const TraceRow *rows, size_t cnt,
             fputc(',', fp);
             if (r->has_placement) {
                 fprintf(fp, "%u", r->dspec);
+            }
+            if (with_fua) {
+                fputs(r->fua ? ",1" : ",0", fp);
             }
         }
         fputc('\n', fp);
@@ -383,6 +397,11 @@ static FtlResult comp_submit_io(FemuBlockEngine *eng, const FemuIssue *iss,
         }
         emit = bytes / cs->pg_sz;
         fill = bytes % cs->pg_sz;
+        /* FUA starts with a drained container and seals its own tail. */
+        if (fill && (io->flags & FTL_IO_F_FUA)) {
+            emit++;
+            fill = 0;
+        }
         if (emit) {
             uint64_t count = MIN(emit * cs->lbas_per_pg,
                                  cs->ns_lbas - first * cs->lbas_per_pg);
@@ -597,7 +616,7 @@ static int run_block_engine(const FemuBlockConfig *cfg, TraceRow *rows,
 
             memset(&res, 0, sizeof(res));
             if (r->opcode == 0x00 ||
-                (trim && r->has_range && r->nlb && r->slba < cs.ns_lbas &&
+                ((trim || r->fua) && r->has_range && r->nlb && r->slba < cs.ns_lbas &&
                  r->nlb <= cs.ns_lbas - r->slba)) {
                 res = comp_seal(eng, &iss, &cs);
                 if (res.status != FEMU_MODEL_OK) {
@@ -626,6 +645,9 @@ static int run_block_engine(const FemuBlockConfig *cfg, TraceRow *rows,
                 }
                 if (r->opcode == 0x01) {
                     io.op = FTL_OP_WRITE;
+                    if (r->fua) {
+                        io.flags |= FTL_IO_F_FUA;
+                    }
                 } else if (r->opcode == 0x02) {
                     io.op = FTL_OP_READ;
                 } else if (r->opcode == 0x08) {

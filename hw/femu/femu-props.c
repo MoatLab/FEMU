@@ -160,6 +160,9 @@ static const FemuPropDesc femu_ctrl_descs[] = {
       "9 skips soft decode and 15 (Fast Fail) makes one hard decode, and a "
       "codeword they leave uncorrected fails the read. Without rber_ppb a "
       "level changes no read. One controller per subsystem; off (default)" },
+    { "io_trace_fua",
+      "append the NVM Write force unit access bit to extended traces. "
+      "Requires io_trace_extended. Default off" },
     { "io_trace_extended",
       "append the placement identifier and retain single deallocation and "
       "zone reset ranges for standalone replay. Requires io_trace. Default off" },
