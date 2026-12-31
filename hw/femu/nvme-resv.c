@@ -625,7 +625,7 @@ static uint16_t resv_report(FemuCtrl *n, NvmeNamespace *ns, NvmeResv *rv,
         }
         p += ent;
     }
-    return dma_read_cmd(n, cmd, buf, MIN(len, size));
+    return dma_read_cmd_buf(n, cmd, buf, MIN(len, size), len);
 }
 
 /* the four reservation commands, from the I/O dispatch */
@@ -826,7 +826,7 @@ uint16_t nvme_resv_log(FemuCtrl *n, NvmeCmd *cmd, uint32_t len, uint64_t off,
                        bool rae)
 {
     uint8_t page[64] = { 0 };
-    bool more;
+    uint64_t lpc = 0;
     uint16_t status;
 
     if (off >= sizeof(page)) {
@@ -836,30 +836,42 @@ uint16_t nvme_resv_log(FemuCtrl *n, NvmeCmd *cmd, uint32_t len, uint64_t off,
     if (n->rn_len) {
         NvmeResvNote *note = &n->rn_queue[n->rn_head];
 
-        stq_le_p(page, note->lpc);
+        lpc = note->lpc;
+        stq_le_p(page, lpc);
         page[8] = note->type;
         page[9] = MIN(n->rn_len - 1, 255);
         stl_le_p(page + 12, note->nsid);
-        n->rn_head = (n->rn_head + 1) % NVME_RESV_NOTES;
-        n->rn_len--;
     }
     qemu_mutex_unlock(&n->rn_lock);
 
     status = nvme_log_transfer(n, cmd, page + off, MIN(sizeof(page) - off, len));
-    if (!status && !rae) {
-        /* clear and post again under the lock that posts new notices */
-        qemu_mutex_lock(&n->rn_lock);
-        more = n->rn_len;
+    if (status) {
+        return status;
+    }
+
+    /*
+     * A failed DMA must leave the oldest notification available for retry.
+     * Producers can append while the copy runs. Never consume a notification
+     * that arrived after we took an empty snapshot (LPC zero is reserved).
+     */
+    qemu_mutex_lock(&n->rn_lock);
+    if (lpc && n->rn_len && n->rn_queue[n->rn_head].lpc == lpc) {
+        n->rn_head = (n->rn_head + 1) % NVME_RESV_NOTES;
+        n->rn_len--;
+    }
+    if (!rae) {
         nvme_clear_ns_events(n, NVME_AER_TYPE_IO_SPECIFIC,
                              NVME_LOG_RESV_NOTIFY, 0, true);
-        if (more) {
+        if (n->rn_len) {
             nvme_enqueue_event(n, NVME_AER_TYPE_IO_SPECIFIC,
                                NVME_AER_INFO_RESV_LOG, NVME_LOG_RESV_NOTIFY);
         }
-        qemu_mutex_unlock(&n->rn_lock);
+    }
+    qemu_mutex_unlock(&n->rn_lock);
+    if (!rae) {
         qemu_bh_schedule(n->aer_bh);
     }
-    return status;
+    return NVME_SUCCESS;
 }
 
 /* one namespace: no registrant, no reservation */
