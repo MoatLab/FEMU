@@ -318,7 +318,8 @@ def model_projection(prof: Dict[str, Any]) -> Tuple[List[str], List[str]]:
     if mode == "znssd":
         values = (
             "zns_num_ch", "zns_num_lun", "zns_num_plane", "zns_num_blk",
-            "zns_flash_type", "zns_pg_rd_lat", "zns_pg_wr_lat",
+            "zns_chnls_per_zone", "zns_luns_per_zone", "zns_zone_order",
+            "zns_num_wc", "zns_flash_type", "zns_pg_rd_lat", "zns_pg_wr_lat",
             "zns_blk_er_lat", "zns_cmd_addr_lat", "zns_pg_xfer_lat",
             "zns_status_lat", "zns_reset_cmd_ns", "zns_zone_cap",
         )

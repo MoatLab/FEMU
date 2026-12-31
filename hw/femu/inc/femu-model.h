@@ -421,6 +421,10 @@ typedef struct FemuZnsConfig {
     uint64_t reset_cmd_ns;
     bool     wear_level;
     bool     lun_contention;
+    uint8_t  chnls_per_zone; /* zero selects all channels */
+    uint8_t  luns_per_zone;  /* zero selects all LUNs per channel */
+    bool     zone_order_lun;
+    uint32_t num_wc;         /* zero selects three caches */
 } FemuZnsConfig;
 
 typedef struct FemuZnsStats {
@@ -429,6 +433,7 @@ typedef struct FemuZnsStats {
     uint64_t reset_ops;
     uint64_t async_resets;
     uint64_t wear_remaps;
+    uint64_t page_overruns;
     uint32_t erase_min;
     uint32_t erase_max;
     char     physical_digest[65];

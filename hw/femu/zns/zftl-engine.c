@@ -45,6 +45,7 @@ struct FemuZnsEngine {
     uint64_t       zone_cap_lbas;
     uint32_t       num_zones;
     uint32_t       num_blk;
+    uint32_t       groups;
     uint64_t       num_page;
     uint64_t       l2p_sz;
     ZengPpa       *maptbl;
@@ -66,7 +67,8 @@ struct FemuZnsEngine {
     uint64_t       async_resets;
     uint64_t       wear_remaps;
     char           physical_digest[65];
-    ZengWriteCache wc[ZENG_NUM_WC];
+    uint64_t       page_overruns;
+    ZengWriteCache *wc;
 };
 
 static uint64_t *zeng_ch_avail(void *opaque, uint32_t ch)
@@ -138,6 +140,8 @@ FemuZnsEngine *zftl_engine_create(const FemuZnsConfig *cfg, char **err_out)
     uint64_t zone_bytes;
     uint64_t cap_bytes;
     uint64_t wc_max;
+    uint32_t channels, luns, groups;
+    uint64_t physical_zone;
 
     if (!c) {
         femu_zns_config_default(&def);
@@ -163,27 +167,35 @@ FemuZnsEngine *zftl_engine_create(const FemuZnsConfig *cfg, char **err_out)
     size_bytes = c->devsz_mb << 20;
     num_page = size_bytes / ZENG_PHYS_PG /
                ((uint64_t)c->num_ch * c->num_lun * num_blk);
-    if (num_page < 1) {
+    channels = c->chnls_per_zone ? c->chnls_per_zone : c->num_ch;
+    luns = c->luns_per_zone ? c->luns_per_zone : c->num_lun;
+    if (!num_page || num_page > UINT32_MAX || c->num_ch % channels ||
+        c->num_lun % luns || size_bytes / ZENG_LOGICAL_PG >
+        SIZE_MAX / sizeof(ZengPpa)) {
         if (err_out) {
-            *err_out = strdup("ZNS geometry gives zero pages per block");
+            *err_out = strdup("invalid ZNS block or zone stripe geometry");
         }
         return NULL;
     }
-    zone_bytes = c->zone_size_bytes ? c->zone_size_bytes :
-                 ((uint64_t)c->num_ch * c->num_lun * c->num_plane *
-                  num_page * ZENG_PHYS_PG);
+    groups = (c->num_ch / channels) * (c->num_lun / luns);
+    uint64_t stripe = (uint64_t)channels * luns * c->num_plane * ZENG_PHYS_PG;
+
+    if (num_page > UINT64_MAX / stripe) {
+        if (err_out) {
+            *err_out = strdup("ZNS physical zone size overflows");
+        }
+        return NULL;
+    }
+    physical_zone = stripe * num_page;
+    zone_bytes = c->zone_size_bytes ? c->zone_size_bytes : physical_zone;
     cap_bytes = c->zone_cap_bytes ? c->zone_cap_bytes : zone_bytes;
-    if (zone_bytes < c->lba_bytes || cap_bytes < c->lba_bytes ||
+    /* A reset must never erase another zone's blocks or logical page. */
+    if (zone_bytes % ZENG_LOGICAL_PG || cap_bytes % c->lba_bytes ||
         size_bytes < zone_bytes || cap_bytes > zone_bytes ||
-        size_bytes / zone_bytes > UINT32_MAX) {
+        cap_bytes > physical_zone || size_bytes / zone_bytes > groups * num_blk ||
+        c->num_wc > size_bytes / zone_bytes) {
         if (err_out) {
-            *err_out = strdup("invalid ZNS zone_size_bytes/zone_cap_bytes");
-        }
-        return NULL;
-    }
-    if (c->wear_level && (size_bytes / zone_bytes) > num_blk) {
-        if (err_out) {
-            *err_out = strdup("ZNS wear_level requires num_zones <= num_blk");
+            *err_out = strdup("invalid ZNS size, capacity or write cache count");
         }
         return NULL;
     }
@@ -193,6 +205,10 @@ FemuZnsEngine *zftl_engine_create(const FemuZnsConfig *cfg, char **err_out)
         return NULL;
     }
     e->cfg = *c;
+    e->groups = groups;
+    e->cfg.chnls_per_zone = channels;
+    e->cfg.luns_per_zone = luns;
+    e->cfg.num_wc = c->num_wc ? c->num_wc : ZENG_NUM_WC;
     e->cfg.num_blk = (uint8_t)num_blk;
     e->cfg.zone_size_bytes = zone_bytes;
     e->cfg.zone_cap_bytes = cap_bytes;
@@ -233,35 +249,36 @@ FemuZnsEngine *zftl_engine_create(const FemuZnsConfig *cfg, char **err_out)
     e->zone_wp_plane = calloc(e->num_zones, sizeof(uint32_t));
     e->zone_ftl_lbas = calloc(e->num_zones, sizeof(uint64_t));
     e->zone_pblk = calloc(e->num_zones, sizeof(uint32_t));
-    e->pblk_erases = calloc(e->num_blk, sizeof(uint32_t));
-    e->pblk_in_use = calloc(e->num_blk, sizeof(uint8_t));
+    e->wc = calloc(e->cfg.num_wc, sizeof(*e->wc));
+    e->pblk_erases = calloc(groups * e->num_blk, sizeof(uint32_t));
+    e->pblk_in_use = calloc(groups * e->num_blk, sizeof(uint8_t));
     if (!e->maptbl || !e->ch_avail || !e->lun_avail || !e->pl_avail ||
         !e->blk_wp || !e->blk_erases || !e->zone_wp_lba ||
         !e->zone_wp_slot || !e->zone_wp_plane || !e->zone_ftl_lbas ||
-        !e->zone_pblk || !e->pblk_erases || !e->pblk_in_use) {
+        !e->wc || !e->zone_pblk || !e->pblk_erases || !e->pblk_in_use) {
         zftl_engine_destroy(e);
         return NULL;
     }
     for (uint32_t z = 0; z < e->num_zones; z++) {
         e->zone_wp_lba[z] = (uint64_t)z * e->zone_lbas;
-        e->zone_pblk[z] = z % e->num_blk;
-        if (z < e->num_blk) {
-            e->pblk_in_use[z] = 1;
-        }
+        e->zone_pblk[z] = z / groups;
+        e->pblk_in_use[z] = 1;
     }
     {
         g_autofree gchar *desc = g_strdup_printf(
             "schema=2:mode=znssd:size_mb=%" PRIu64 ":lba=%u:zsz=%" PRIu64
             ":zcap=%" PRIu64 ":geo=%u:%u:%u:%u:ft=%u:lat=%" PRId64 ":%"
             PRId64 ":%" PRId64 ":async=%d:%" PRIu64 ":wl=%d"
-            ":bus=%" PRId64 ":%" PRId64 ":%" PRId64 ":types=%d:lun=%d",
+            ":bus=%" PRId64 ":%" PRId64 ":%" PRId64 ":types=%d:lun=%d"
+            ":stripe=%u:%u:%d:wc=%u",
             e->cfg.devsz_mb, e->cfg.lba_bytes, e->cfg.zone_size_bytes,
             e->cfg.zone_cap_bytes, e->cfg.num_ch, e->cfg.num_lun,
             e->cfg.num_plane, e->cfg.num_blk, e->cfg.flash_type,
             e->cfg.pg_rd_lat_ns, e->cfg.pg_wr_lat_ns, e->cfg.blk_er_lat_ns,
             e->cfg.async_reset ? 1 : 0, e->cfg.reset_cmd_ns,
             e->cfg.wear_level, e->cfg.cmd_addr_lat_ns, e->cfg.pg_xfer_lat_ns,
-            e->cfg.status_lat_ns, e->cfg.page_types, e->cfg.lun_contention);
+            e->cfg.status_lat_ns, e->cfg.page_types, e->cfg.lun_contention,
+            channels, luns, e->cfg.zone_order_lun, e->cfg.num_wc);
         g_autofree gchar *hex = g_compute_checksum_for_string(
             G_CHECKSUM_SHA256, desc, -1);
 
@@ -270,9 +287,9 @@ FemuZnsEngine *zftl_engine_create(const FemuZnsConfig *cfg, char **err_out)
     }
 
     wc_max = zns_math_zone_wc_cap(ZENG_PHYS_PG, ZENG_LOGICAL_PG,
-                                  e->cfg.flash_type, c->num_plane, c->num_ch,
-                                  c->num_lun);
-    for (int i = 0; i < ZENG_NUM_WC; i++) {
+                                  e->cfg.flash_type, c->num_plane, channels,
+                                  luns);
+    for (uint32_t i = 0; i < e->cfg.num_wc; i++) {
         e->wc[i].zone_idx = ~(0ULL);
         e->wc[i].cap = wc_max;
         e->wc[i].lpns = calloc((size_t)wc_max, sizeof(uint64_t));
@@ -327,9 +344,10 @@ void zftl_engine_destroy(FemuZnsEngine *eng)
         return;
     }
     nand_media_destroy(&eng->media);
-    for (int i = 0; i < ZENG_NUM_WC; i++) {
+    for (uint32_t i = 0; eng->wc && i < eng->cfg.num_wc; i++) {
         free(eng->wc[i].lpns);
     }
+    free(eng->wc);
     free(eng->maptbl);
     free(eng->ch_avail);
     free(eng->lun_avail);
@@ -371,7 +389,7 @@ static uint64_t zeng_wc_flush(FemuZnsEngine *e, int wcidx, uint64_t stime)
     ZengWriteCache *wc = &e->wc[wcidx];
     uint32_t zone_idx = (uint32_t)wc->zone_idx;
     uint32_t start_pl = e->zone_wp_plane[zone_idx];
-    uint64_t dies = (uint64_t)e->cfg.num_ch * e->cfg.num_lun;
+    uint64_t dies = (uint64_t)e->cfg.chnls_per_zone * e->cfg.luns_per_zone;
     uint64_t stall = 0;
     uint64_t maxlat = 0;
     uint64_t i = 0;
@@ -391,10 +409,9 @@ static uint64_t zeng_wc_flush(FemuZnsEngine *e, int wcidx, uint64_t stime)
             }
             zns_math_zone_die(zone_idx, e->zone_wp_slot[zone_idx],
                               e->cfg.num_ch, e->cfg.num_lun,
-                              e->cfg.num_ch, e->cfg.num_lun,
-                              false, &ch, &lun, &blk);
-            blk = e->cfg.wear_level ? e->zone_pblk[zone_idx] :
-                  (blk % e->num_blk);
+                              e->cfg.chnls_per_zone, e->cfg.luns_per_zone,
+                              e->cfg.zone_order_lun, &ch, &lun, &blk);
+            blk = e->zone_pblk[zone_idx];
             wp_ptr = zeng_blk_wp_ptr(e, ch, lun, p, blk);
             for (uint8_t j = 0; j < e->cfg.flash_type && i < wc->used; j++) {
                 if (*wp_ptr >= e->num_page) {
@@ -433,7 +450,11 @@ static uint64_t zeng_wc_flush(FemuZnsEngine *e, int wcidx, uint64_t stime)
         }
         stall = (i == i0) ? stall + 1 : 0;
         if (stall > dies) {
-            break;
+            /* Match controller overruns after repeated partial evictions. */
+            e->page_overruns += (wc->used - i + ZENG_SPP - 1) / ZENG_SPP;
+            for (; i < wc->used; i++) {
+                e->maptbl[wc->lpns[i]].mapped = false;
+            }
         }
     }
     e->zone_wp_plane[zone_idx] = start_pl;
@@ -451,7 +472,7 @@ static uint64_t zeng_reset_one_zone(FemuZnsEngine *e, uint32_t zone_idx,
     uint32_t ch_lo, lun_lo, blk;
     uint64_t maxlat = 0;
 
-    for (int i = 0; i < ZENG_NUM_WC; i++) {
+    for (uint32_t i = 0; i < e->cfg.num_wc; i++) {
         if (e->wc[i].zone_idx == zone_idx) {
             e->wc[i].used = 0;
             e->wc[i].zone_idx = ~(0ULL);
@@ -462,11 +483,15 @@ static uint64_t zeng_reset_one_zone(FemuZnsEngine *e, uint32_t zone_idx,
     }
 
     zns_math_zone_span(zone_idx, e->cfg.num_ch, e->cfg.num_lun,
-                       e->cfg.num_ch, e->cfg.num_lun, &ch_lo, &lun_lo, &blk);
-    blk = e->cfg.wear_level ? e->zone_pblk[zone_idx] : (blk % e->num_blk);
-    e->pblk_erases[blk]++;
-    for (uint32_t ch = ch_lo; ch < ch_lo + e->cfg.num_ch; ch++) {
-        for (uint32_t lun = lun_lo; lun < lun_lo + e->cfg.num_lun; lun++) {
+                       e->cfg.chnls_per_zone, e->cfg.luns_per_zone,
+                       &ch_lo, &lun_lo, &blk);
+    blk = e->zone_pblk[zone_idx];
+    uint32_t group = zone_idx % e->groups;
+    uint32_t unit = blk * e->groups + group;
+
+    e->pblk_erases[unit]++;
+    for (uint32_t ch = ch_lo; ch < ch_lo + e->cfg.chnls_per_zone; ch++) {
+        for (uint32_t lun = lun_lo; lun < lun_lo + e->cfg.luns_per_zone; lun++) {
             for (uint32_t pl = 0; pl < e->cfg.num_plane; pl++) {
                 uint32_t *wp = zeng_blk_wp_ptr(e, ch, lun, pl, blk);
                 uint64_t sub = zeng_media_op(e, ch, lun, pl, blk, 0,
@@ -483,19 +508,18 @@ static uint64_t zeng_reset_one_zone(FemuZnsEngine *e, uint32_t zone_idx,
         }
     }
     if (e->cfg.wear_level && e->num_blk > 1) {
-        uint32_t best = blk;
-        uint32_t best_ec = e->pblk_erases[blk];
+        uint32_t best = unit;
 
-        for (uint32_t b = 0; b < e->num_blk; b++) {
-            if (!e->pblk_in_use[b] && e->pblk_erases[b] < best_ec) {
+        /* Only a spare in this die group can serve the reset zone. */
+        for (uint32_t b = group; b < e->num_blk * e->groups; b += e->groups) {
+            if (!e->pblk_in_use[b] && e->pblk_erases[b] < e->pblk_erases[best]) {
                 best = b;
-                best_ec = e->pblk_erases[b];
             }
         }
-        if (best != blk) {
-            e->pblk_in_use[blk] = 0;
+        if (best != unit) {
+            e->pblk_in_use[unit] = 0;
             e->pblk_in_use[best] = 1;
-            e->zone_pblk[zone_idx] = best;
+            e->zone_pblk[zone_idx] = best / e->groups;
             e->wear_remaps++;
         }
     }
@@ -609,7 +633,7 @@ ZftlResult zftl_submit(FemuZnsEngine *eng, const FemuIssue *issue,
         start_lpn = slba / secs_per_pg;
         end_lpn = (slba + io->nlb - 1) / secs_per_pg;
 
-        for (int i = 0; i < ZENG_NUM_WC; i++) {
+        for (uint32_t i = 0; i < eng->cfg.num_wc; i++) {
             if (eng->wc[i].zone_idx == zone_idx) {
                 wcidx = i;
                 break;
@@ -618,7 +642,7 @@ ZftlResult zftl_submit(FemuZnsEngine *eng, const FemuIssue *issue,
         if (wcidx < 0) {
             uint64_t t_used = 0;
 
-            for (int i = 0; i < ZENG_NUM_WC; i++) {
+            for (uint32_t i = 0; i < eng->cfg.num_wc; i++) {
                 if (eng->wc[i].used == 0) {
                     wcidx = i;
                     t_used = 0;
@@ -697,7 +721,8 @@ void zftl_engine_stats(const FemuZnsEngine *eng, FemuZnsStats *out)
     out->reset_ops = eng->reset_ops;
     out->async_resets = eng->async_resets;
     out->wear_remaps = eng->wear_remaps;
-    for (uint32_t b = 0; b < eng->num_blk; b++) {
+    out->page_overruns = eng->page_overruns;
+    for (uint32_t b = 0; b < eng->num_blk * eng->groups; b++) {
         if (eng->pblk_erases[b] < emin) {
             emin = eng->pblk_erases[b];
         }

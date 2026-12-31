@@ -994,6 +994,7 @@ static int run_zns_engine(const FemuZnsConfig *zcfg, TraceRow *rows,
                "  \"ops_per_sec\": %" PRIu64 ",\n"
                "  \"reset_ops\": %" PRIu64 ",\n"
                "  \"async_resets\": %" PRIu64 ",\n"
+               "  \"page_overruns\": %" PRIu64 ",\n"
                "  \"wear_remaps\": %" PRIu64 ",\n"
                "  \"erase_min\": %u,\n"
                "  \"erase_max\": %u,\n"
@@ -1001,7 +1002,7 @@ static int run_zns_engine(const FemuZnsConfig *zcfg, TraceRow *rows,
                "}\n",
                count, zst.read_ops, zst.write_ops, dt, ops_sec,
                zst.reset_ops, zst.async_resets,
-               zst.wear_remaps, zst.erase_min, zst.erase_max,
+               zst.page_overruns, zst.wear_remaps, zst.erase_min, zst.erase_max,
                zst.physical_digest);
     }
 
@@ -1050,6 +1051,10 @@ enum {
     OPT_FDP_RUNS,
     OPT_FDP_NRU,
     OPT_FDP_LPR,
+    OPT_ZNS_ZONE_CH,
+    OPT_ZNS_ZONE_LUN,
+    OPT_ZNS_ZONE_ORDER,
+    OPT_ZNS_NUM_WC,
     OPT_ZNS_CH,
     OPT_ZNS_LUN,
     OPT_ZNS_PLANE,
@@ -1144,6 +1149,10 @@ int main(int argc, char **argv)
         { "fdp-runs", required_argument, NULL, OPT_FDP_RUNS },
         { "fdp-nru", required_argument, NULL, OPT_FDP_NRU },
         { "fdp-lines-per-ru", required_argument, NULL, OPT_FDP_LPR },
+        { "zns-chnls-per-zone", required_argument, NULL, OPT_ZNS_ZONE_CH },
+        { "zns-luns-per-zone", required_argument, NULL, OPT_ZNS_ZONE_LUN },
+        { "zns-zone-order", required_argument, NULL, OPT_ZNS_ZONE_ORDER },
+        { "zns-num-wc", required_argument, NULL, OPT_ZNS_NUM_WC },
         { "zns-num-ch", required_argument, NULL, OPT_ZNS_CH },
         { "zns-num-lun", required_argument, NULL, OPT_ZNS_LUN },
         { "zns-num-plane", required_argument, NULL, OPT_ZNS_PLANE },
@@ -1393,6 +1402,22 @@ int main(int argc, char **argv)
         case OPT_FDP_LPR:
             explicit_lpr = true;
             READ_UINT(bcfg.fdp_lines_per_ru, 10, 1, INT32_MAX);
+            break;
+        case OPT_ZNS_ZONE_CH:
+            READ_UINT(zcfg.chnls_per_zone, 10, 0, UINT8_MAX);
+            break;
+        case OPT_ZNS_ZONE_LUN:
+            READ_UINT(zcfg.luns_per_zone, 10, 0, UINT8_MAX);
+            break;
+        case OPT_ZNS_NUM_WC:
+            READ_UINT(zcfg.num_wc, 10, 0, UINT32_MAX);
+            break;
+        case OPT_ZNS_ZONE_ORDER:
+            if (strcmp(optarg, "ch") && strcmp(optarg, "lun")) {
+                fprintf(stderr, "femu-model: --zns-zone-order expects ch or lun\n");
+                return 2;
+            }
+            zcfg.zone_order_lun = !strcmp(optarg, "lun");
             break;
         case OPT_ZNS_CH: {
             uint64_t v = 0;

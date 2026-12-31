@@ -611,8 +611,8 @@ static void test_phase123_physics_parity(void)
     femu_zns_config_default(&zcfg);
     zcfg.devsz_mb = 64;
     zcfg.lba_bytes = 4096;
-    zcfg.zone_size_bytes = 16ULL << 20;
-    zcfg.zone_cap_bytes = 16ULL << 20;
+    zcfg.zone_size_bytes = 4ULL << 20;
+    zcfg.zone_cap_bytes = 4ULL << 20;
     zcfg.num_ch = 2;
     zcfg.num_lun = 2;
     zcfg.num_plane = 1;

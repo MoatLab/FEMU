@@ -555,6 +555,26 @@ the guest 8 CPUs or more and the device `queues=8` or more for the small
 read job. Add `cpus_allowed_policy=split` with `cpus_allowed=0-7` to the
 job when each job must keep one queue.
 
+## Zoned replay geometry and timing
+
+For `--mode znssd`, set `--zns-chnls-per-zone` and
+`--zns-luns-per-zone` to divisors of the channel and LUN counts.
+Zero uses the whole dimension. The resulting groups have independent
+blocks, erase counts and wear-leveling spares. Within a group,
+`--zns-zone-order ch` advances channels first. Use `lun` to advance
+LUNs first. `--zns-num-wc` selects the number of write caches, with
+zero selecting three. An explicit count cannot exceed the zone count.
+
+`--zns-page-types` scales read times by page type while preserving the
+configured mean up to rounding. `--zns-lun-contention` serializes
+plane service on a LUN. Multi-page programs charge the configured bus
+transfer cost per physical page. The schema 2 ZNS physical digest
+includes these timing and stripe settings. It differs from older runs.
+
+The JSON field `page_overruns` counts NAND pages that did not fit after
+partial cache evictions consumed physical capacity. Their logical pages
+become unmapped. Report overruns alongside latency and wear results.
+
 ## Block replay barriers
 
 The standalone model tracks when each buffered payload is available.
