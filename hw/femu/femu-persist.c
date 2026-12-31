@@ -757,6 +757,7 @@ static GArray *persist_segs(FemuCtrl *n, void **pre, bool in_place,
                 persist_seg(segs, hdr->data, hdr->len, NULL, hdr);
                 persist_seg(segs, maps, maps_len, NULL, NULL);
                 mseg = &g_array_index(segs, PersistSeg, segs->len - 1);
+                mseg->map_ssd = ns->ssd;
                 mseg->dirty = dirty;
                 mseg->dirty_unit = dirty_unit;
                 mseg->baseline = &n->mbe->checkpoint;
@@ -764,8 +765,9 @@ static GArray *persist_segs(FemuCtrl *n, void **pre, bool in_place,
                 continue;
             }
         }
-        sec = ssd_persist_save(ns->ssd, digest, schema,
-                               !sparse && n->persist_incremental);
+        /* Flat exports, including background copies, must never clear
+         * dirty bits belonging to the active indexed checkpoint. */
+        sec = ssd_persist_save(ns->ssd, digest, schema, false);
         persist_seg_len(segs, sec->len);
         persist_seg(segs, sec->data, sec->len, NULL, sec);
     }
@@ -851,6 +853,41 @@ static bool persist_torn_check(FemuCtrl *n, Error **errp)
     return true;
 }
 
+/*
+ * A variable-length section (LSI, reservations or an earlier FTL) can
+ * move a map even when none of its bytes changed. Reuse indexed chunks
+ * only at their committed logical position. File identity is checked
+ * independently by femu_checkpoint_update().
+ */
+static void persist_prepare_maps(GArray *segs)
+{
+    uint64_t off = 0;
+
+    for (guint i = 0; i < segs->len; i++) {
+        PersistSeg *seg = &g_array_index(segs, PersistSeg, i);
+
+        if (seg->map_ssd && seg->map_ssd->checkpoint_map_offset != off) {
+            seg->dirty = NULL;
+        }
+        off += seg->len;
+    }
+}
+
+static void persist_finish_maps(GArray *segs, bool committed)
+{
+    uint64_t off = 0;
+
+    for (guint i = 0; i < segs->len; i++) {
+        PersistSeg *seg = &g_array_index(segs, PersistSeg, i);
+
+        if (seg->map_ssd) {
+            seg->map_ssd->checkpoint_map_offset = committed ? off : 0;
+            ssd_persist_finish_dirty(seg->map_ssd, committed);
+        }
+        off += seg->len;
+    }
+}
+
 static bool persist_save_to(FemuCtrl *n, const char *path, Error **errp)
 {
     GArray *segs;
@@ -873,6 +910,7 @@ static bool persist_save_to(FemuCtrl *n, const char *path, Error **errp)
         assert(media->p == b->logical_space);
         media->dirty = b->dirty;
         media->baseline = &b->checkpoint;
+        persist_prepare_maps(segs);
         ok = persist_write_file(path, segs, true, errp);
         /* Workers are paused. On failure force a full scan next time. */
         if (ok && !stat(path, &b->checkpoint)) {
@@ -881,22 +919,10 @@ static bool persist_save_to(FemuCtrl *n, const char *path, Error **errp)
             } else {
                 memset(b->dirty, 0, count);
             }
-            for (uint32_t i = 0; n->persist_ftl && i < n->num_namespaces; i++) {
-                NvmeNamespace *ns = &n->namespaces[i];
-
-                if (persist_ftl_ns(ns)) {
-                    ssd_persist_finish_dirty(ns->ssd, true);
-                }
-            }
+            persist_finish_maps(segs, true);
         } else {
             g_clear_pointer(&b->dirty, g_free);
-            for (uint32_t i = 0; n->persist_ftl && i < n->num_namespaces; i++) {
-                NvmeNamespace *ns = &n->namespaces[i];
-
-                if (persist_ftl_ns(ns)) {
-                    ssd_persist_finish_dirty(ns->ssd, false);
-                }
-            }
+            persist_finish_maps(segs, false);
         }
     } else {
         ok = persist_write_file(path, segs, indexed, errp);

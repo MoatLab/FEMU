@@ -157,11 +157,15 @@ short reads.
 With `persist_incremental=on` and FTL persistence, or CXL FTL pre-copy,
 the first save caches the encoded forward and reverse maps. A map store
 marks the corresponding 4 KiB chunk dirty. The next save copies clean
-chunks and encodes changed entries while the FTL is quiescent. The cache
-does not depend on the last successful disk write.
+chunks and encodes changed entries while the FTL is quiescent. An indexed
+save can reuse a clean chunk only if the active file and the logical
+offset of that namespace's map still match the committed checkpoint.
+Earlier variable-length sections can shift the map. The first indexed
+save after restore compares the map again. A flat export leaves the
+active file's dirty bits intact.
 
-Budget 16 bytes per physical page plus one byte per map chunk for this
-cache. If map allocation fails the save encodes all entries. Each save
+Budget 16 bytes per physical page plus one dirty byte and a four-byte
+checksum per map chunk for this cache. If map allocation fails the save encodes all entries. Each save
 still builds and checksums a full image, including page status, block
 wear and line ages. The wire format is unchanged.
 

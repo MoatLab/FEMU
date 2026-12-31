@@ -786,6 +786,8 @@ struct ssd {
     uint64_t map_leaves;
     uint64_t seq_fill_lpns; /* sequential preconditioning implicit bound */
     /* Encoded checkpoint maps and one dirty byte per 4 KiB of entries. */
+    /* Logical start in the committed index. Zero means no known baseline. */
+    uint64_t checkpoint_map_offset;
     uint8_t *saved_maps;
     uint8_t *map_dirty;
     uint32_t *map_crc;

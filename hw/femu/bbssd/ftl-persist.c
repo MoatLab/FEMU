@@ -643,6 +643,8 @@ static void ftlp_save_maps(struct ssd *ssd, FtlpWriter *g, bool incremental)
     }
 }
 
+static void ftlp_seal_oneshot_for_save(struct ssd *ssd);
+
 /*
  * Zero-copy segmented save for in-place incremental checkpoints.
  * Streams ssd->saved_maps directly and computes the section CRC-32C by
@@ -665,6 +667,7 @@ bool ssd_persist_save_parts(struct ssd *ssd, uint64_t digest, int schema,
         return false;
     }
 
+    ftlp_seal_oneshot_for_save(ssd);
     if (!ftlp_sync_maps(ssd, false, &maps_crc)) {
         return false;
     }
@@ -3002,6 +3005,7 @@ void ssd_restore_commit(SsdRestore *restore, int64_t delta)
         ssd_buffer_discard_range(ssd, 0, UINT64_MAX);
         rcache_drop_all(ssd);
         ssd_oneshot_drop_all(ssd);
+        ssd->checkpoint_map_offset = 0;
         if (section->sparse) {
             ftlp_clear_sparse(ssd);
             ftlp_commit_sparse(ssd, &section->sparse_state);

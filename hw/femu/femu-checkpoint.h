@@ -9,6 +9,7 @@ typedef struct PersistSeg {
     void *own;
     GByteArray *ba;
     FILE *staged;              /* private, complete FTL bytes instead of p */
+    struct ssd *map_ssd;       /* only for in-place dense mapping segments */
     const uint8_t *dirty;
     size_t dirty_unit;
     const struct stat *baseline;
