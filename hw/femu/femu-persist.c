@@ -62,7 +62,6 @@
 #define PERSIST_F_SPARSE    0x40    /* sparse backend/bitmap extents + FTL v3 */
 #define PERSIST_SPARSE_GRAN 4096
 #define PERSIST_TCG_MAX   (64 * 1024)
-#define PERSIST_RESV_MAX  (256 * 1024)
 #define PERSIST_OPAL_MAX  (32 * 1024 * 1024)
 #define PERSIST_SECTION_MEMORY (64 * 1024 * 1024)
 #define PERSIST_HDR_SIZE  64
@@ -641,13 +640,12 @@ static GArray *persist_segs(FemuCtrl *n, void **pre, bool in_place,
     bool sparse = persist_use_sparse(n);
     bool has_opal = n->opal && !n->kpio;
     bool has_zns = n->femu_mode == FEMU_ZNSSD_MODE;
-    GByteArray *resv = nvme_resv_save(n);
+    GByteArray *resv = NULL;
     uint8_t *meta = persist_meta(n, PERSIST_V_FTL,
                                  PERSIST_F_LSI |
                                  (sparse ? PERSIST_F_SPARSE : 0) |
                                  (n->persist_ftl ? PERSIST_F_FTL : 0) |
                                  (n->kpio ? PERSIST_F_TCG : 0) |
-                                 (resv ? PERSIST_F_RESV : 0) |
                                  (has_opal ? PERSIST_F_OPAL : 0) |
                                  (has_zns ? PERSIST_F_ZNS : 0));
     GByteArray *lsi = femu_lsi_save(n);
@@ -699,7 +697,12 @@ static GArray *persist_segs(FemuCtrl *n, void **pre, bool in_place,
     if (n->kpio) {
         persist_tcg_segs(n, segs);
     }
+    if (!nvme_resv_save(n, &resv, errp)) {
+        persist_segs_free(segs);
+        return NULL;
+    }
     if (resv) {
+        stl_le_p(meta + 28, ldl_le_p(meta + 28) | PERSIST_F_RESV);
         persist_seg_len(segs, resv->len);
         persist_seg(segs, resv->data, resv->len, NULL, resv);
     }
@@ -1801,7 +1804,8 @@ static bool persist_load(FemuCtrl *n, FemuCheckpoint *cp, Error **errp)
         }
         rlen = ldq_le_p(rlen_buf);
         off += sizeof(rlen_buf);
-        if (rlen > PERSIST_RESV_MAX || off + (off_t)rlen > cp->size) {
+        if (rlen > nvme_resv_max_len(n) || off > cp->size ||
+            rlen > (uint64_t)(cp->size - off)) {
             error_setg(errp, "persist_file '%s' reservation section is "
                        "truncated or oversized", n->persist_path);
             return false;
@@ -1826,7 +1830,8 @@ static bool persist_load(FemuCtrl *n, FemuCheckpoint *cp, Error **errp)
         }
         olen = ldq_le_p(olen_buf);
         off += sizeof(olen_buf);
-        if (olen > PERSIST_OPAL_MAX || off + (off_t)olen > cp->size) {
+        if (olen > PERSIST_OPAL_MAX || off > cp->size ||
+            olen > (uint64_t)(cp->size - off)) {
             error_setg(errp, "persist_file '%s' Opal section is "
                        "truncated or oversized", n->persist_path);
             return false;
@@ -2036,10 +2041,10 @@ bool femu_persist_init(FemuCtrl *n, Error **errp)
                     limit += 8 + (1ULL << 20);
                 }
                 if (n->reservations) {
-                    limit += 8 + (uint64_t)n->num_namespaces * 4096ULL + 4096;
+                    limit += 8 + nvme_resv_max_len(n);
                 }
                 if (n->opal && !n->kpio) {
-                    limit += 8 + (2ULL << 20);
+                    limit += 8 + PERSIST_OPAL_MAX;
                 }
                 if (n->femu_mode == FEMU_ZNSSD_MODE) {
                     uint64_t bytes = zns_persist_max_len(n);

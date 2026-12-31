@@ -438,6 +438,20 @@ file exceeds twice the logical image size plus 8 KiB, the next save
 builds a new file and replaces the old one by rename. Allow disk space
 for both during that save.
 
+## Which reservations survive a restart?
+
+With `reservations=on` and `persist_file`, enable Persist Through Power
+Loss (PTPL) on each namespace that should keep registrations. A named
+host must present the same Host Identifier and identifier width after
+restart. Anonymous registrations expire. An all-registrants reservation
+survives if at least one named registrant remains.
+
+The writer supports up to 65,535 named registrations per namespace.
+A larger set fails the save before publication. Older readers enforced
+1,024 registrations per namespace and a 256 KiB section limit. Restore
+checks all records, including unique host identifiers and valid holders,
+before installing registration tables.
+
 ## Why is there a FILE.lock next to my persist_file?
 
 A device with `persist_file=FILE` locks `FILE.lock` while it runs. A

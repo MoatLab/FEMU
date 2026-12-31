@@ -1036,6 +1036,16 @@ void nvme_resv_exit(FemuCtrl *n)
 }
 
 #define RESV_PERSIST_VER 1
+#define RESV_PERSIST_HEADER 8
+#define RESV_PERSIST_NS 20
+#define RESV_PERSIST_REG 32
+
+/* Match the 16-bit registration count in Reservation Report. */
+uint64_t nvme_resv_max_len(FemuCtrl *n)
+{
+    return RESV_PERSIST_HEADER + (uint64_t)n->namespace_limit *
+           (RESV_PERSIST_NS + UINT16_MAX * RESV_PERSIST_REG);
+}
 
 static void resv_put_u32(GByteArray *out, uint32_t v)
 {
@@ -1048,15 +1058,17 @@ static void resv_put_u32(GByteArray *out, uint32_t v)
 /*
  * Serialize namespaces with PTPL (Persist Through Power Loss) enabled so
  * persist_file restores their registrations and active reservation across
- * QEMU restarts. Returns NULL when no namespace has PTPL enabled.
+ * QEMU restarts. Leave the section absent when no namespace uses PTPL.
  */
-GByteArray *nvme_resv_save(FemuCtrl *n)
+bool nvme_resv_save(FemuCtrl *n, GByteArray **section, Error **errp)
 {
     uint32_t count = 0;
-    GByteArray *out;
+    g_autoptr(GByteArray) out = NULL;
+
+    *section = NULL;
 
     if (!n->reservations || !n->namespaces) {
-        return NULL;
+        return true;
     }
     for (uint32_t i = 0; i < n->namespace_limit; i++) {
         NvmeResv *rv = n->namespaces[i].resv;
@@ -1066,7 +1078,7 @@ GByteArray *nvme_resv_save(FemuCtrl *n)
         }
     }
     if (!count) {
-        return NULL;
+        return true;
     }
     out = g_byte_array_new();
     resv_put_u32(out, RESV_PERSIST_VER);
@@ -1089,9 +1101,19 @@ GByteArray *nvme_resv_save(FemuCtrl *n)
                 nr_used++;
             }
         }
+        if (nr_used > UINT16_MAX) {
+            error_setg(errp, "persist_file: namespace %u exceeds the PTPL "
+                       "registration count supported by Reservation Report",
+                       ns->id);
+            return false;
+        }
+        /* An anonymous holder disappears at restart. All-registrants
+         * reservations survive only when a named registrant remains. */
+        if (holder < 0 && nr_used && resv_all_registrants(rv->rtype)) {
+            holder = 0;
+        }
         resv_put_u32(out, ns->id);
-        hdr[0] = (holder >= 0 || resv_all_registrants(rv->rtype)) ?
-                 rv->rtype : 0;
+        hdr[0] = holder >= 0 ? rv->rtype : 0;
         hdr[1] = rv->mask;
         hdr[2] = 1;
         hdr[3] = 0;
@@ -1111,85 +1133,141 @@ GByteArray *nvme_resv_save(FemuCtrl *n)
             g_byte_array_append(out, rec, sizeof(rec));
         }
     }
-    return out;
+    *section = g_steal_pointer(&out);
+    return true;
+}
+
+/* Decode into private tables. A later bad namespace or host record must
+ * not replace registrations already held by the controller. */
+typedef struct ResvImage {
+    NvmeRegistrant *reg;
+    uint32_t nr;
+    uint32_t gen;
+    int32_t holder;
+    uint8_t rtype;
+    uint8_t mask;
+} ResvImage;
+
+static void resv_image_free(gpointer data)
+{
+    ResvImage *image = data;
+
+    if (image) {
+        g_free(image->reg);
+        g_free(image);
+    }
 }
 
 bool nvme_resv_load(FemuCtrl *n, const uint8_t *buf, size_t len, Error **errp)
 {
-    size_t off = 0;
-    uint32_t ver, count;
+    g_autoptr(GPtrArray) images = g_ptr_array_new_with_free_func(resv_image_free);
+    size_t off = RESV_PERSIST_HEADER;
+    uint32_t count;
 
     if (!n->reservations) {
         error_setg(errp, "persist_file has PTPL reservation state, and "
                    "reservations=off");
         return false;
     }
-    if (len < 8) {
+    if (len < RESV_PERSIST_HEADER) {
         error_setg(errp, "persist_file reservation section is truncated");
         return false;
     }
-    ver = ldl_le_p(buf);
     count = ldl_le_p(buf + 4);
-    off = 8;
-    if (ver != RESV_PERSIST_VER || count > n->namespace_limit) {
+    if (ldl_le_p(buf) != RESV_PERSIST_VER || !count ||
+        count > n->namespace_limit) {
         error_setg(errp, "persist_file reservation section header is invalid");
         return false;
     }
+    g_ptr_array_set_size(images, n->namespace_limit);
     for (uint32_t i = 0; i < count; i++) {
-        uint32_t nsid, gen, nr_used;
-        int32_t holder;
-        uint8_t rtype, mask, ptpl;
-        NvmeNamespace *ns;
-        NvmeResv *rv;
+        g_autoptr(GHashTable) hosts = g_hash_table_new_full(
+            g_bytes_hash, g_bytes_equal, (GDestroyNotify)g_bytes_unref, NULL);
+        uint32_t nsid;
+        ResvImage *image;
 
-        if (off + 20 > len) {
+        if (len - off < RESV_PERSIST_NS) {
             error_setg(errp, "persist_file reservation entry is truncated");
             return false;
         }
         nsid = ldl_le_p(buf + off);
-        rtype = buf[off + 4];
-        mask = buf[off + 5];
-        ptpl = buf[off + 6];
-        gen = ldl_le_p(buf + off + 8);
-        holder = (int32_t)ldl_le_p(buf + off + 12);
-        nr_used = ldl_le_p(buf + off + 16);
-        off += 20;
-        if (!nsid || nsid > n->namespace_limit || rtype > RESV_EAAR ||
-            nr_used > 1024 || off + (size_t)nr_used * 32 > len) {
+        if (!nsid || nsid > n->namespace_limit || images->pdata[nsid - 1] ||
+            !n->namespaces[nsid - 1].resv || buf[off + 6] != 1 ||
+            buf[off + 7] || (buf[off + 5] & ~0x0e)) {
             error_setg(errp, "persist_file reservation entry is invalid");
             return false;
         }
-        ns = &n->namespaces[nsid - 1];
-        rv = ns->resv;
-        if (!rv) {
-            off += (size_t)nr_used * 32;
+        image = g_new0(ResvImage, 1);
+        images->pdata[nsid - 1] = image;
+        image->rtype = buf[off + 4];
+        image->mask = buf[off + 5];
+        image->gen = ldl_le_p(buf + off + 8);
+        image->holder = (int32_t)ldl_le_p(buf + off + 12);
+        image->nr = ldl_le_p(buf + off + 16);
+        off += RESV_PERSIST_NS;
+        /* Older images can omit the anonymous representative of an
+         * all-registrants reservation. No durable hosts means no holder. */
+        if (resv_all_registrants(image->rtype) && image->holder == -1) {
+            if (image->nr) {
+                image->holder = 0;
+            } else {
+                image->rtype = 0;
+            }
+        }
+        if (image->rtype > RESV_EAAR || image->nr > UINT16_MAX ||
+            image->nr > (len - off) / RESV_PERSIST_REG ||
+            (image->rtype ? (uint32_t)image->holder >= image->nr :
+                            image->holder != -1)) {
+            error_setg(errp, "persist_file: invalid reservation holder or "
+                       "count on namespace %u", nsid);
+            return false;
+        }
+
+        /* resv_add grows by doubling, including after an empty PTPL save. */
+        image->reg = g_new0(NvmeRegistrant, MAX(image->nr, 1u));
+        for (uint32_t j = 0; j < image->nr; j++) {
+            const uint8_t *rec = buf + off;
+            NvmeRegistrant *reg = &image->reg[j];
+
+            /* Host identity includes the extended identifier flag. */
+            if (hostid_zero(rec + 8) || rec[24] > 1 ||
+                (!rec[24] && !buffer_is_zero(rec + 16, 8)) ||
+                !buffer_is_zero(rec + 25, 7) ||
+                !g_hash_table_add(hosts, g_bytes_new_static(rec + 8, 17))) {
+                error_setg(errp, "persist_file: invalid or duplicate PTPL "
+                           "host on namespace %u", nsid);
+                return false;
+            }
+            reg->used = true;
+            reg->key = ldq_le_p(rec);
+            memcpy(reg->hostid, rec + 8, 16);
+            reg->ext = rec[24];
+            off += RESV_PERSIST_REG;
+        }
+    }
+    if (off != len) {
+        error_setg(errp, "persist_file: trailing bytes in reservation section");
+        return false;
+    }
+
+    for (uint32_t i = 0; i < images->len; i++) {
+        ResvImage *image = images->pdata[i];
+        NvmeResv *rv = n->namespaces[i].resv;
+
+        if (!image) {
+            nvme_resv_ns_clear(&n->namespaces[i]);
             continue;
         }
         qemu_mutex_lock(&rv->lock);
-        resv_clear(rv);
-        if ((int)nr_used > rv->nr) {
-            rv->reg = g_renew(NvmeRegistrant, rv->reg, nr_used);
-            memset(rv->reg + rv->nr, 0,
-                   (nr_used - rv->nr) * sizeof(*rv->reg));
-            rv->nr = (int)nr_used;
-        }
-        for (uint32_t j = 0; j < nr_used; j++) {
-            const uint8_t *rec = buf + off + (size_t)j * 32;
-
-            rv->reg[j].used = true;
-            rv->reg[j].key = ldq_le_p(rec);
-            memcpy(rv->reg[j].hostid, rec + 8, 16);
-            rv->reg[j].ext = rec[24] != 0;
-            rv->reg[j].ctrl = NULL;
-            rv->reg[j].epoch = 0;
-        }
-        rv->gen = gen;
-        rv->mask = mask;
-        rv->ptpl = ptpl != 0;
-        qatomic_set(&rv->rtype, rtype);
-        rv->holder = (holder >= 0 && (uint32_t)holder < nr_used) ? holder : -1;
+        g_free(rv->reg);
+        rv->reg = g_steal_pointer(&image->reg);
+        rv->nr = MAX(image->nr, 1u);
+        rv->gen = image->gen;
+        rv->mask = image->mask;
+        rv->ptpl = true;
+        rv->holder = image->holder;
+        qatomic_set(&rv->rtype, image->rtype);
         qemu_mutex_unlock(&rv->lock);
-        off += (size_t)nr_used * 32;
     }
-    return off == len;
+    return true;
 }

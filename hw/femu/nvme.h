@@ -1142,7 +1142,8 @@ bool nvme_sanitize_busy(FemuCtrl *n);
 void nvme_sanitize_timer_cb(void *opaque);
 void nvme_resv_realize(FemuCtrl *n);
 void nvme_resv_exit(FemuCtrl *n);
-GByteArray *nvme_resv_save(FemuCtrl *n);
+uint64_t nvme_resv_max_len(FemuCtrl *n);
+bool nvme_resv_save(FemuCtrl *n, GByteArray **section, Error **errp);
 bool nvme_resv_load(FemuCtrl *n, const uint8_t *buf, size_t len, Error **errp);
 uint64_t zns_persist_max_len(FemuCtrl *n);
 bool zns_persist_save(FemuCtrl *n,
