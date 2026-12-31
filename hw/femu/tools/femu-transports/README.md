@@ -99,7 +99,12 @@ retains the console log in the output directory. TCG is the default. Set
 `FEMU_GUEST_ACCEL=kvm` to use KVM.
 
 The TCP target allocates a controller ID per admin connection and keeps it
-until its I/O queues drain. All controllers access one namespace. The daemon
+until its I/O queues drain. All controllers access one namespace.
+The target receives write and discard payloads outside the engine lock.
+Once admin disconnect or target shutdown takes that lock, waiting commands
+from the affected queues cannot reach the engine. A command already inside
+the engine may have completed even if the initiator loses its response.
+Losing one admin connection leaves other controllers active. The daemon
 accepts up to 64 simultaneous connections including admin and I/O queues.
 The socket self-test interrupts a write halfway through its data transfer,
 checks continued progress on another queue and compares the original data

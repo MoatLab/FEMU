@@ -200,6 +200,7 @@ typedef struct NvmfTarget {
     pthread_mutex_t  lock;
     pthread_cond_t   conns_done;
     uint32_t         active_conns;
+    bool             stopping; /* protected by lock, like queue ownership */
     int              conn_fds[64];
     FemuBlockEngine *eng;
     FemuBlockConfig  cfg;
@@ -542,6 +543,9 @@ static bool nvmf_attach_queue(NvmfConn *c, const NvmfConnectData *data)
     NvmfController *ctrl;
     unsigned id = rd_le16(data->cntlid);
 
+    if (c->tgt->stopping) {
+        return false;
+    }
     if (c->is_discovery) {
         c->cntlid = 1;
         return true;
@@ -808,133 +812,100 @@ static bool nvmf_handle_io(NvmfConn *c, const NvmfCmd *cmd, uint8_t *io_buf,
     NvmfTarget *t = c->tgt;
     uint16_t cid = rd_le16(cmd->cid);
     uint32_t nsid = rd_le32(cmd->nsid);
-    FemuIssue iss;
+    NvmfController *ctrl;
+    FtlDiscardRange ranges[FEMU_DSM_MAX_RANGES];
+    FtlIo io = { .nsid = 1 };
+    FemuIssue iss = { .domain_id = 1 };
+    uint32_t nr = 0, pages = 1, read_bytes = 0;
     FtlResult res;
-
-    memset(&iss, 0, sizeof(iss));
-    memset(&res, 0, sizeof(res));
 
     if (c->is_discovery || !femu_block_nsid_valid(cmd->opcode, nsid)) {
         return nvmf_send_rsp(c, cid, 0x000b, 0);
     }
-    nsid = 1; /* resolve broadcast Flush */
 
-    if (cmd->opcode == 0x00U) { /* Flush */
-        pthread_mutex_lock(&t->lock);
-        t->seq++;
-        iss.id = t->seq;
-        iss.sequence = t->seq;
-        iss.domain_id = nsid;
-        iss.arrival_ns = nvmf_dpu_book(t, t->sim_ns, 1U);
-        t->sim_ns += 4000ULL;
-        res = ftl_flush(t->eng, &iss, iss.domain_id);
-        pthread_mutex_unlock(&t->lock);
-        return nvmf_send_rsp(c, cid, res.status, (uint32_t)res.latency_ns);
-    }
-
-    if (cmd->opcode == 0x09U) { /* DSM Deallocate */
-        uint32_t nr = (rd_le32(cmd->cdw10) & 0xffU) + 1U;
-        uint32_t dsm_bytes = nr * FEMU_DSM_RANGE_BYTES;
+    /* Receive complete payloads before taking the shared engine lock. */
+    switch (cmd->opcode) {
+    case 0x00U: /* Flush, including broadcast */
+        break;
+    case 0x09U: { /* DSM Deallocate */
         uint32_t attr = rd_le32(cmd->cdw11);
-        FtlDiscardRange ranges[FEMU_DSM_MAX_RANGES];
+        uint32_t bytes;
 
-        if (nr > FEMU_DSM_MAX_RANGES || dsm_bytes > NVMF_MAX_IO_BYTES) {
+        nr = (rd_le32(cmd->cdw10) & 0xffU) + 1U;
+        bytes = nr * FEMU_DSM_RANGE_BYTES;
+        if (nr > FEMU_DSM_MAX_RANGES || bytes > NVMF_MAX_IO_BYTES) {
             return nvmf_send_rsp(c, cid, 0x0002, 0);
         }
-        if (dsm_bytes > inline_len) {
-            if (!nvmf_fetch_h2c(c, cid, io_buf, inline_len, dsm_bytes)) {
-                return false;
-            }
+        if (!nvmf_fetch_h2c(c, cid, io_buf, inline_len, bytes)) {
+            return false;
         }
-        if (!(attr & FEMU_DSM_DEALLOCATE)) { /* AD bit not set -> no-op */
+        if (!(attr & FEMU_DSM_DEALLOCATE)) {
             return nvmf_send_rsp(c, cid, 0, 0);
         }
         femu_block_decode_dsm(ranges, io_buf, nr);
-        pthread_mutex_lock(&t->lock);
-        t->seq++;
-        iss.id = t->seq;
-        iss.sequence = t->seq;
-        iss.domain_id = nsid;
-        iss.arrival_ns = nvmf_dpu_book(t, t->sim_ns, 1U);
-        t->sim_ns += 4000ULL;
+        break;
+    }
+    case 0x01U: /* Write */
+    case 0x02U: { /* Read */
+        uint64_t bytes;
+
+        io.slba = ((uint64_t)rd_le32(cmd->cdw11) << 32) |
+                  rd_le32(cmd->cdw10);
+        io.nlb = (rd_le32(cmd->cdw12) & 0xffffU) + 1U;
+        bytes = (uint64_t)io.nlb * t->cfg.lba_bytes;
+        if (!bytes || bytes > NVMF_MAX_IO_BYTES) {
+            return nvmf_send_rsp(c, cid, 0x0002, 0);
+        }
+        pages = (bytes + 4095) / 4096;
+        if (cmd->opcode == 0x01U) {
+            if (!nvmf_fetch_h2c(c, cid, io_buf, inline_len, bytes)) {
+                return false;
+            }
+            io.op = FTL_OP_WRITE;
+            femu_model_write_flags(&io, rd_le32(cmd->cdw12),
+                                   rd_le32(cmd->cdw13));
+            io.write_buf = io_buf;
+        } else {
+            io.op = FTL_OP_READ;
+            io.read_buf = io_buf;
+            read_bytes = bytes;
+        }
+        break;
+    }
+    default:
+        return nvmf_send_rsp(c, cid, 0x0001, 0);
+    }
+
+    /*
+     * shutdown() wakes socket I/O but cannot cancel a received capsule
+     * waiting for this lock. Serialize admission with admin detach and
+     * target shutdown, before charging DPU time or changing the namespace.
+     * The controller ID remains reserved until this worker detaches.
+     */
+    pthread_mutex_lock(&t->lock);
+    ctrl = &t->controllers[c->cntlid - 1];
+    if (t->stopping || !ctrl->queues[0] || ctrl->queues[c->qid] != c) {
+        pthread_mutex_unlock(&t->lock);
+        return false;
+    }
+    iss.id = ++t->seq;
+    iss.sequence = t->seq;
+    iss.arrival_ns = nvmf_dpu_book(t, t->sim_ns, pages);
+    t->sim_ns += 4000ULL;
+    if (cmd->opcode == 0x00U) {
+        res = ftl_flush(t->eng, &iss, iss.domain_id);
+    } else if (cmd->opcode == 0x09U) {
         res = ftl_discard(t->eng, &iss, iss.domain_id, ranges, nr);
-        pthread_mutex_unlock(&t->lock);
-        return nvmf_send_rsp(c, cid, res.status, (uint32_t)res.latency_ns);
-    }
-
-    if (cmd->opcode == 0x01U) { /* Write (+ FDP DTYPE=2 / DSPEC) */
-        uint64_t slba = ((uint64_t)rd_le32(cmd->cdw11) << 32) |
-                        rd_le32(cmd->cdw10);
-        uint32_t nlb = (rd_le32(cmd->cdw12) & 0xffffU) + 1U;
-        uint64_t bytes = (uint64_t)nlb * t->cfg.lba_bytes;
-        FtlIo io;
-
-        if (bytes == 0 || bytes > NVMF_MAX_IO_BYTES) {
-            return nvmf_send_rsp(c, cid, 0x0002, 0);
-        }
-        if (bytes > inline_len) {
-            if (!nvmf_fetch_h2c(c, cid, io_buf, inline_len, (uint32_t)bytes)) {
-                return false;
-            }
-        }
-        memset(&io, 0, sizeof(io));
-        io.op = FTL_OP_WRITE;
-        io.nsid = nsid;
-        io.slba = slba;
-        io.nlb = nlb;
-        femu_model_write_flags(&io, rd_le32(cmd->cdw12),
-                               rd_le32(cmd->cdw13));
-        io.write_buf = io_buf;
-
-        pthread_mutex_lock(&t->lock);
-        t->seq++;
-        iss.id = t->seq;
-        iss.sequence = t->seq;
-        iss.domain_id = io.nsid;
-        iss.arrival_ns = nvmf_dpu_book(t, t->sim_ns,
-                                       (uint32_t)((bytes + 4095ULL) / 4096ULL));
-        t->sim_ns += 4000ULL;
+    } else {
         res = ftl_submit(t->eng, &iss, &io);
-        pthread_mutex_unlock(&t->lock);
-        return nvmf_send_rsp(c, cid, res.status, (uint32_t)res.latency_ns);
     }
+    pthread_mutex_unlock(&t->lock);
 
-    if (cmd->opcode == 0x02U) { /* Read */
-        uint64_t slba = ((uint64_t)rd_le32(cmd->cdw11) << 32) |
-                        rd_le32(cmd->cdw10);
-        uint32_t nlb = (rd_le32(cmd->cdw12) & 0xffffU) + 1U;
-        uint64_t bytes = (uint64_t)nlb * t->cfg.lba_bytes;
-        FtlIo io;
-
-        if (bytes == 0 || bytes > NVMF_MAX_IO_BYTES) {
-            return nvmf_send_rsp(c, cid, 0x0002, 0);
-        }
-        memset(&io, 0, sizeof(io));
-        io.op = FTL_OP_READ;
-        io.nsid = nsid;
-        io.slba = slba;
-        io.nlb = nlb;
-        io.read_buf = io_buf;
-
-        pthread_mutex_lock(&t->lock);
-        t->seq++;
-        iss.id = t->seq;
-        iss.sequence = t->seq;
-        iss.domain_id = io.nsid;
-        iss.arrival_ns = nvmf_dpu_book(t, t->sim_ns,
-                                       (uint32_t)((bytes + 4095ULL) / 4096ULL));
-        t->sim_ns += 4000ULL;
-        res = ftl_submit(t->eng, &iss, &io);
-        pthread_mutex_unlock(&t->lock);
-        if (res.status == FEMU_MODEL_OK) {
-            if (!nvmf_send_c2h(c, cid, io_buf, (uint32_t)bytes, false)) {
-                return false;
-            }
-        }
-        return nvmf_send_rsp(c, cid, res.status, (uint32_t)res.latency_ns);
+    if (read_bytes && res.status == FEMU_MODEL_OK &&
+        !nvmf_send_c2h(c, cid, io_buf, read_bytes, false)) {
+        return false;
     }
-
-    return nvmf_send_rsp(c, cid, 0x0001, 0);
+    return nvmf_send_rsp(c, cid, res.status, (uint32_t)res.latency_ns);
 }
 
 static void nvmf_serve_conn(NvmfTarget *t, int fd)
@@ -1650,6 +1621,7 @@ int main(int argc, char **argv)
         }
         close(lfd);
         pthread_mutex_lock(&tgt.lock);
+        tgt.stopping = true;
         for (int i = 0; i < 64; i++) {
             if (tgt.conn_fds[i] >= 0) {
                 shutdown(tgt.conn_fds[i], SHUT_RDWR);
