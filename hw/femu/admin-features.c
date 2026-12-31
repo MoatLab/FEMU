@@ -1454,39 +1454,3 @@ uint16_t nvme_set_feature(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe)
     femu_pel_set_feature(n, cmd, NULL, 0);
     return NVME_SUCCESS;
 }
-
-uint16_t nvme_fw_log_info(FemuCtrl *n, NvmeCmd *cmd, uint32_t buf_len,
-                                 uint64_t off, bool rae)
-{
-    uint32_t trans_len;
-    uint64_t prp1 = le64_to_cpu(cmd->dptr.prp1);
-    uint64_t prp2 = le64_to_cpu(cmd->dptr.prp2);
-    NvmeFwSlotInfoLog fw_log = {0};
-    char *frs[7] = {
-        (char *)fw_log.frs1, (char *)fw_log.frs2, (char *)fw_log.frs3,
-        (char *)fw_log.frs4, (char *)fw_log.frs5, (char *)fw_log.frs6,
-        (char *)fw_log.frs7,
-    };
-    uint16_t status;
-
-    if (off >= sizeof(fw_log)) {
-        return NVME_INVALID_FIELD | NVME_DNR;
-    }
-
-    /* the running slot and the one for the next reset (nvme-fw.c) */
-    fw_log.afi = femu_fw_afi(n);
-    for (int s = 1; s <= 7; s++) {
-        femu_fw_frs(n, s, frs[s - 1]);
-    }
-    trans_len = MIN(sizeof(fw_log) - off, buf_len);
-
-    status = dma_read_prp(n, (uint8_t *)&fw_log + off, trans_len, prp1, prp2);
-    /* a read without RAE acknowledges Firmware Activation Starting */
-    if (!status && !rae) {
-        nvme_clear_ns_events(n, NVME_AER_TYPE_NOTICE, NVME_LOG_FW_SLOT_INFO,
-                             0, true);
-        /* posted after this command's own completion, from the bottom half */
-        qemu_bh_schedule(n->aer_bh);
-    }
-    return status;
-}

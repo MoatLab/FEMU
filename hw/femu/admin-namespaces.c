@@ -965,3 +965,127 @@ uint16_t nvme_ns_attachment(FemuCtrl *n, NvmeCmd *cmd)
     femu_lsi_topology();
     return NVME_SUCCESS;
 }
+
+/*
+ * Get LBA Status (NVM 1.2, 4.2.1). The blocks a read would fail on here are
+ * the ones a Write Uncorrectable marked, and a write clears them, so the
+ * tracked list and a scan are the same thing: action types 10h and 11h both
+ * report runs of the uncorrectable map (LBARS 011b), and 02h reports runs of
+ * allocated blocks (010b). Runs are as long as possible; CMPC says whether
+ * more remained than MNDW had room for.
+ */
+uint16_t nvme_get_lba_status(FemuCtrl *n, NvmeCmd *cmd)
+{
+    uint32_t nsid = le32_to_cpu(cmd->nsid);
+    uint64_t slba = (uint64_t)le32_to_cpu(cmd->cdw11) << 32 |
+                    le32_to_cpu(cmd->cdw10);
+    uint64_t len = ((uint64_t)le32_to_cpu(cmd->cdw12) + 1) * 4;
+    uint32_t dw13 = le32_to_cpu(cmd->cdw13);
+    uint8_t atype = dw13 >> 24;
+    uint32_t rl = dw13 & 0xffff;
+    uint64_t prp1 = le64_to_cpu(cmd->dptr.prp1);
+    uint64_t prp2 = le64_to_cpu(cmd->dptr.prp2);
+    g_autofree uint8_t *buf = NULL;
+    NvmeNamespace *ns;
+    unsigned long *map;
+    uint64_t nsze, end, lba, cap;
+    uint32_t room, nlsd = 0;
+    uint8_t lbars;
+
+    if (!nvme_nsid_valid(n, nsid) || nsid == NVME_NSID_BROADCAST) {
+        return NVME_INVALID_NSID | NVME_DNR;
+    }
+    ns = nvme_ns(n, nsid);
+    if (!ns) {
+        return NVME_INVALID_NSID | NVME_DNR;
+    }
+    /* not in Figure 671 */
+    if (femu_wp(ns)) {
+        return NVME_NS_WRITE_PROTECTED | NVME_DNR;
+    }
+    /* Figure 145 */
+    if (qatomic_read(&ns->san_busy)) {
+        return NVME_SANITIZE_NS_IN_PROGRESS;
+    }
+    switch (atype) {
+    case 0x10:
+    case 0x11:
+        map = ns->uncorrectable;
+        lbars = 0x3;
+        break;
+    case 0x02:
+        map = ns->util;
+        lbars = 0x2;
+        break;
+    default:
+        return NVME_INVALID_FIELD | NVME_DNR;
+    }
+    nsze = le64_to_cpu(ns->id_ns.nsze);
+    if (slba >= nsze) {
+        return NVME_LBA_RANGE | NVME_DNR;
+    }
+    if (!map) {
+        return NVME_INVALID_FIELD | NVME_DNR;
+    }
+    if (nvme_check_mdts(n, len) || len > UINT32_MAX) {
+        return NVME_INVALID_FIELD | NVME_DNR;
+    }
+    end = rl ? MIN(slba + rl, nsze) : nsze;
+    room = len < 8 ? 0 : (len - 8) / 16;
+
+    /*
+     * Without MDTS the host buffer can be gigabytes; grow ours with the
+     * descriptors found and send zeroes after them. The 8-byte header is
+     * built whole even when fewer bytes are asked for.
+     */
+    cap = MAX(8, MIN(len, 4096));
+    buf = g_malloc0(cap);
+    buf[4] = 0x2;                       /* COMPLETE unless a run is left out */
+    for (lba = slba; lba < end; ) {
+        uint64_t first = find_next_bit(map, end, lba);
+        uint64_t last;
+        uint8_t *d;
+
+        if (first >= end) {
+            break;
+        }
+        /* test: a write clears the start bit between the two searches */
+        if (n->lsi_gls_race && map == ns->uncorrectable) {
+            n->lsi_gls_race = false;
+            femu_lsi_clear(ns, first, 1);
+        }
+        last = find_next_zero_bit(map, end, first);
+        if (last == first) {
+            /* a write cleared the bit after the first search */
+            lba = first + 1;
+            continue;
+        }
+        if (nlsd == room) {
+            buf[4] = 0x1;               /* INCOMPLETE */
+            break;
+        }
+        /* the block count is 32 bits and 0's based */
+        last = MIN(last, first + ((uint64_t)UINT32_MAX + 1));
+        if (8 + 16 * ((uint64_t)nlsd + 1) > cap) {
+            uint64_t grown = MAX(cap, MIN(len, cap * 2));
+
+            buf = g_realloc(buf, grown);
+            memset(buf + cap, 0, grown - cap);
+            cap = grown;
+        }
+        d = buf + 8 + 16 * (uint64_t)nlsd;
+        stq_le_p(d, first);
+        stl_le_p(d + 8, last - first - 1);
+        /* 011b only when Write Uncorrectable was the last write of each */
+        d[13] = map == ns->uncorrectable && ns->lost &&
+                find_next_bit(ns->lost, last, first) < last ? 0x1 : lbars;
+        nlsd++;
+        lba = last;
+    }
+    if (len >= 4) {
+        stl_le_p(buf, nlsd);
+    }
+
+    return dma_read_prp_fill(n, buf, MIN(len, 8 + 16 * (uint64_t)nlsd), len,
+                             prp1, prp2);
+}

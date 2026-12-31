@@ -14,6 +14,39 @@
 #include "trace.h"
 #include "admin-internal.h"
 
+static uint16_t nvme_rpt_empty_id_struct(FemuCtrl *n, NvmeCmd *cmd)
+{
+    uint64_t prp1 = le64_to_cpu(cmd->dptr.prp1);
+    uint64_t prp2 = le64_to_cpu(cmd->dptr.prp2);
+    uint8_t id[NVME_IDENTIFY_DATA_SIZE] = {};
+
+    return dma_read_prp(n, id, sizeof(id), prp1, prp2);
+}
+
+/* the I/O command sets this controller can have namespaces of */
+bool nvme_csi_supported(FemuCtrl *n, uint8_t csi)
+{
+    switch (csi) {
+    case NVME_CSI_NVM:
+    case NVME_CSI_ZONED:
+    case NVME_CSI_KV:
+        return true;
+    case NVME_CSI_SLM:
+        return CSD_SLM(n);
+    case NVME_CSI_CP:
+        return CSD_CP(n);
+    default:
+        return false;
+    }
+}
+
+/*
+ * Currently Write Protected (NSATTR bit 0, CNS 00h byte 99 and CNS 08h
+ * byte 8): the namespace is write protected (feature 84h), or its media
+ * is read-only at its end of life, so every write to it fails.
+ */
+QEMU_BUILD_BUG_ON(offsetof(NvmeIdNs, nsattr) != 99);
+
 static bool nvme_ns_media_ro(NvmeNamespace *ns)
 {
     return femu_wp(ns) ||

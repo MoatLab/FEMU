@@ -14,7 +14,7 @@
 #include "trace.h"
 #include "admin-internal.h"
 
-uint16_t nvme_error_log_info(FemuCtrl *n, NvmeCmd *cmd, uint32_t buf_len,
+static uint16_t nvme_error_log_info(FemuCtrl *n, NvmeCmd *cmd, uint32_t buf_len,
                                     uint64_t off, bool rae)
 {
     uint32_t trans_len;
@@ -100,7 +100,7 @@ static bool nvme_fid_in_iocs(uint8_t fid, uint8_t csi)
  * an entry carries FSUPP and the scope Figure 403 gives the feature, where
  * Figure 267 has a bit for it.
  */
-uint16_t nvme_fid_effects(FemuCtrl *n, NvmeCmd *cmd, uint8_t csi,
+static uint16_t nvme_fid_effects(FemuCtrl *n, NvmeCmd *cmd, uint8_t csi,
                                  uint32_t buf_len, uint64_t off)
 {
     uint32_t fis[256] = {};
@@ -161,7 +161,7 @@ uint16_t nvme_fid_effects(FemuCtrl *n, NvmeCmd *cmd, uint8_t csi,
  * command opcode. With nvme_mi off no command is supported and the whole
  * 4 KiB page is zero.
  */
-uint16_t nvme_mi_effects(FemuCtrl *n, NvmeCmd *cmd, uint32_t buf_len,
+static uint16_t nvme_mi_effects(FemuCtrl *n, NvmeCmd *cmd, uint32_t buf_len,
                                 uint64_t off)
 {
     uint8_t page[4096] = {};
@@ -189,7 +189,7 @@ uint16_t nvme_mi_effects(FemuCtrl *n, NvmeCmd *cmd, uint32_t buf_len,
  * finds the vendor page without being told about it out of band. Which pages
  * are listed is nvme_log_support()'s to say.
  */
-uint16_t nvme_supported_log_pages(FemuCtrl *n, NvmeCmd *cmd,
+static uint16_t nvme_supported_log_pages(FemuCtrl *n, NvmeCmd *cmd,
                                          uint32_t buf_len, uint64_t off)
 {
     uint64_t prp1 = le64_to_cpu(cmd->dptr.prp1);
@@ -573,7 +573,7 @@ static uint32_t nvme_tel_capture(FemuCtrl *n, FemuStatsLog *ctrl,
     return nn ? 1 + nn : 0;
 }
 
-uint16_t nvme_femu_stats_info(FemuCtrl *n, NvmeCmd *cmd,
+static uint16_t nvme_femu_stats_info(FemuCtrl *n, NvmeCmd *cmd,
                                      uint32_t buf_len, uint64_t off)
 {
     uint64_t prp1 = le64_to_cpu(cmd->dptr.prp1);
@@ -634,7 +634,7 @@ static void nvme_put_count128(void *ptr, __uint128_t value)
  * The OCP pages have controller (C0h) or NVM subsystem (C1h) scope: NSID 0
  * or FFFFFFFFh only.
  */
-bool nvme_ocp_nsid_ok(NvmeCmd *cmd)
+static bool nvme_ocp_nsid_ok(NvmeCmd *cmd)
 {
     uint32_t nsid = le32_to_cpu(cmd->nsid);
 
@@ -662,7 +662,7 @@ static const uint8_t nvme_ocp_erec_guid[16] = {
  * namespace adds its media figures. A field FEMU does not model is 0, or
  * the value OCP gives for "not present" (capacitor health FFFFh: no PLP).
  */
-uint16_t nvme_ocp_smart_log(FemuCtrl *n, NvmeCmd *cmd, uint32_t buf_len,
+static uint16_t nvme_ocp_smart_log(FemuCtrl *n, NvmeCmd *cmd, uint32_t buf_len,
                                    uint64_t off)
 {
     uint8_t log[512] = {};
@@ -804,7 +804,7 @@ static void hwcomp_add(GByteArray *log, uint32_t id, const char *mfr,
  * date (the day the device was realized). Descriptors start at byte 64 and
  * follow each other with no gap.
  */
-uint16_t nvme_ocp_hwcomp_log(FemuCtrl *n, NvmeCmd *cmd, uint32_t len,
+static uint16_t nvme_ocp_hwcomp_log(FemuCtrl *n, NvmeCmd *cmd, uint32_t len,
                                     uint64_t off)
 {
     g_autoptr(GByteArray) log = g_byte_array_sized_new(1024);
@@ -852,7 +852,7 @@ static const uint8_t nvme_ocp_devcap_guid[16] = {
  *   1:0 ports  3:2 OOB  5:4 WZ  7:6 Sanitize  9:8 DSM  11:10 WU  13:12 fused
  *   15:14 lowest valid DSSD state   16+k descriptor of DSSD state k
  */
-uint16_t nvme_ocp_devcap_log(FemuCtrl *n, NvmeCmd *cmd, uint32_t len,
+static uint16_t nvme_ocp_devcap_log(FemuCtrl *n, NvmeCmd *cmd, uint32_t len,
                                     uint64_t off)
 {
     g_autofree uint8_t *log = g_malloc0(4096);
@@ -891,7 +891,7 @@ uint16_t nvme_ocp_devcap_log(FemuCtrl *n, NvmeCmd *cmd, uint32_t len,
  * OCP 2.5 Error Recovery (C1h, version 3). FEMU has no device panic, so the
  * page says no action is needed and names no panic.
  */
-uint16_t nvme_ocp_erec_log(FemuCtrl *n, NvmeCmd *cmd, uint32_t buf_len,
+static uint16_t nvme_ocp_erec_log(FemuCtrl *n, NvmeCmd *cmd, uint32_t buf_len,
                                   uint64_t off)
 {
     uint8_t log[512] = {};
@@ -913,7 +913,7 @@ static const uint8_t nvme_ocp_fwact_guid[16] = {
     0x9b, 0x46, 0x4e, 0x52, 0x0e, 0x10, 0x06, 0x76,
 };
 
-uint16_t nvme_ocp_fwact_log(FemuCtrl *n, NvmeCmd *cmd, uint32_t len,
+static uint16_t nvme_ocp_fwact_log(FemuCtrl *n, NvmeCmd *cmd, uint32_t len,
                                    uint64_t off)
 {
     g_autofree uint8_t *log = g_malloc0(4096);
@@ -937,7 +937,7 @@ static const uint8_t nvme_ocp_unsupp_guid[16] = {
     0x9d, 0x3e, 0xb0, 0xe8, 0x7e, 0x9b, 0x10, 0xc7,
 };
 
-uint16_t nvme_ocp_unsupp_log(FemuCtrl *n, NvmeCmd *cmd, uint32_t len,
+static uint16_t nvme_ocp_unsupp_log(FemuCtrl *n, NvmeCmd *cmd, uint32_t len,
                                     uint64_t off)
 {
     g_autofree uint8_t *log = g_malloc0(4096);
@@ -960,7 +960,7 @@ static const uint8_t nvme_ocp_tcg_guid[16] = {
     0x09, 0x42, 0x44, 0xd0, 0x59, 0x01, 0x1d, 0xf5,
 };
 
-uint16_t nvme_ocp_tcg_log(FemuCtrl *n, NvmeCmd *cmd, uint32_t len,
+static uint16_t nvme_ocp_tcg_log(FemuCtrl *n, NvmeCmd *cmd, uint32_t len,
                                  uint64_t off)
 {
     uint8_t log[512] = {};
@@ -982,7 +982,7 @@ static const uint8_t nvme_ocp_tstr_guid[16] = {
     0x7c, 0x4f, 0xc9, 0xf5, 0x8e, 0xa5, 0xa6, 0xb1,
 };
 
-uint16_t nvme_ocp_tstr_log(FemuCtrl *n, NvmeCmd *cmd, uint32_t len,
+static uint16_t nvme_ocp_tstr_log(FemuCtrl *n, NvmeCmd *cmd, uint32_t len,
                                   uint64_t off)
 {
     g_autofree uint8_t *log = g_malloc0(4096);
@@ -1057,7 +1057,7 @@ void femu_tel_capture(FemuCtrl *n, uint32_t reasons)
  * a read of 08h without RAE. Both are read in whole blocks, and a block
  * past the last one reads as zeroes.
  */
-uint16_t nvme_telemetry_log(FemuCtrl *n, NvmeCmd *cmd, uint8_t lid,
+static uint16_t nvme_telemetry_log(FemuCtrl *n, NvmeCmd *cmd, uint8_t lid,
                                    uint32_t buf_len, uint64_t off, bool rae)
 {
     uint16_t status;
@@ -1260,7 +1260,7 @@ void nvme_smart_fill(FemuCtrl *n, NvmeSmartLog *smart_out)
     *smart_out = smart;
 }
 
-uint16_t nvme_smart_info(FemuCtrl *n, NvmeCmd *cmd, uint32_t buf_len,
+static uint16_t nvme_smart_info(FemuCtrl *n, NvmeCmd *cmd, uint32_t buf_len,
                                 uint64_t off, bool rae)
 {
     uint64_t prp1 = le64_to_cpu(cmd->dptr.prp1);
@@ -1319,7 +1319,7 @@ static size_t sizeof_fdp_conf_descr(size_t nruh, size_t vss)
     return ROUND_UP(entry_siz, 8);
 }
 
-uint16_t nvme_endgrp_info(FemuCtrl *n, uint32_t buf_len,
+static uint16_t nvme_endgrp_info(FemuCtrl *n, uint32_t buf_len,
                                  uint64_t off, NvmeCmd *cmd)
 {
     uint64_t prp1 = le64_to_cpu(cmd->dptr.prp1);
@@ -1375,7 +1375,7 @@ uint16_t nvme_endgrp_info(FemuCtrl *n, uint32_t buf_len,
  * one actuator once when it is created. FEMU has only power state 0, so no
  * later spinup or load occurs, and the counters stay at that one event.
  */
-uint16_t nvme_rotational_log(FemuCtrl *n, uint32_t buf_len,
+static uint16_t nvme_rotational_log(FemuCtrl *n, uint32_t buf_len,
                                     uint64_t off, NvmeCmd *cmd)
 {
     uint16_t endgrpid = le32_to_cpu(cmd->cdw11) >> 16;
@@ -1397,7 +1397,7 @@ uint16_t nvme_rotational_log(FemuCtrl *n, uint32_t buf_len,
                         le64_to_cpu(cmd->dptr.prp2));
 }
 
-uint16_t nvme_fdp_confs(FemuCtrl *n, uint32_t endgrpid,
+static uint16_t nvme_fdp_confs(FemuCtrl *n, uint32_t endgrpid,
                                uint32_t buf_len, uint64_t off, NvmeCmd *cmd)
 {
     uint32_t log_size, trans_len;
@@ -1468,7 +1468,7 @@ uint16_t nvme_fdp_confs(FemuCtrl *n, uint32_t endgrpid,
     return dma_read_prp(n, (uint8_t *)buf + off, trans_len, prp1, prp2);
 }
 
-uint16_t nvme_fdp_ruh_usage(FemuCtrl *n, uint32_t endgrpid,
+static uint16_t nvme_fdp_ruh_usage(FemuCtrl *n, uint32_t endgrpid,
                                    uint32_t buf_len, uint64_t off,
                                    NvmeCmd *cmd)
 {
@@ -1514,7 +1514,7 @@ uint16_t nvme_fdp_ruh_usage(FemuCtrl *n, uint32_t endgrpid,
     return dma_read_prp(n, (uint8_t *)buf + off, trans_len, prp1, prp2);
 }
 
-uint16_t nvme_fdp_stats(FemuCtrl *n, uint32_t endgrpid,
+static uint16_t nvme_fdp_stats(FemuCtrl *n, uint32_t endgrpid,
                                uint32_t buf_len, uint64_t off, NvmeCmd *cmd)
 {
     NvmeEnduranceGroup *endgrp;
@@ -1549,7 +1549,7 @@ uint16_t nvme_fdp_stats(FemuCtrl *n, uint32_t endgrpid,
     return dma_read_prp(n, (uint8_t *)&log + off, trans_len, prp1, prp2);
 }
 
-uint16_t nvme_fdp_events(FemuCtrl *n, uint32_t endgrpid,
+static uint16_t nvme_fdp_events(FemuCtrl *n, uint32_t endgrpid,
                                 uint32_t buf_len, uint64_t off, NvmeCmd *cmd)
 {
     NvmeEnduranceGroup *endgrp;
@@ -1625,7 +1625,7 @@ uint16_t nvme_fdp_events(FemuCtrl *n, uint32_t endgrpid,
 
 /* ========== End FDP Log Pages ========== */
 
-uint16_t nvme_cmd_effects(FemuCtrl *n, NvmeCmd *cmd, uint8_t csi,
+static uint16_t nvme_cmd_effects(FemuCtrl *n, NvmeCmd *cmd, uint8_t csi,
                                  uint32_t buf_len, uint64_t off)
 {
     uint64_t prp1 = le64_to_cpu(cmd->dptr.prp1);
@@ -1686,4 +1686,330 @@ uint16_t nvme_dev_self_test(FemuCtrl *n, NvmeCmd *cmd)
     r[0].nsid = cpu_to_le32(nsid);
 
     return NVME_SUCCESS;
+}
+
+static uint16_t nvme_fw_log_info(FemuCtrl *n, NvmeCmd *cmd, uint32_t buf_len,
+                                 uint64_t off, bool rae)
+{
+    uint32_t trans_len;
+    uint64_t prp1 = le64_to_cpu(cmd->dptr.prp1);
+    uint64_t prp2 = le64_to_cpu(cmd->dptr.prp2);
+    NvmeFwSlotInfoLog fw_log = {0};
+    char *frs[7] = {
+        (char *)fw_log.frs1, (char *)fw_log.frs2, (char *)fw_log.frs3,
+        (char *)fw_log.frs4, (char *)fw_log.frs5, (char *)fw_log.frs6,
+        (char *)fw_log.frs7,
+    };
+    uint16_t status;
+
+    if (off >= sizeof(fw_log)) {
+        return NVME_INVALID_FIELD | NVME_DNR;
+    }
+
+    /* the running slot and the one for the next reset (nvme-fw.c) */
+    fw_log.afi = femu_fw_afi(n);
+    for (int s = 1; s <= 7; s++) {
+        femu_fw_frs(n, s, frs[s - 1]);
+    }
+    trans_len = MIN(sizeof(fw_log) - off, buf_len);
+
+    status = dma_read_prp(n, (uint8_t *)&fw_log + off, trans_len, prp1, prp2);
+    /* a read without RAE acknowledges Firmware Activation Starting */
+    if (!status && !rae) {
+        nvme_clear_ns_events(n, NVME_AER_TYPE_NOTICE, NVME_LOG_FW_SLOT_INFO,
+                             0, true);
+        /* posted after this command's own completion, from the bottom half */
+        qemu_bh_schedule(n->aer_bh);
+    }
+    return status;
+}
+
+/*
+ * Reachability Groups (1Ah) and Reachability Associations (1Bh), Base 2.3
+ * 5.2.12.1.25-26. Every attached namespace is in group 1, and association 1
+ * holds that group with no performance characteristic (RAC 01h), so every
+ * namespace reaches every other one. Neither changes after realize, so both
+ * change counts stay 0h. @only is RGO or RAO: list no identifiers.
+ */
+static uint16_t nvme_reach_log(FemuCtrl *n, NvmeCmd *cmd, uint8_t lid,
+                               bool only, uint32_t len, uint64_t off)
+{
+    uint8_t log[16 + 32 + 4 * NVME_MAX_NUM_NAMESPACES] = { 0 };
+    uint32_t count = 0;
+    uint32_t size;
+
+    stw_le_p(&log[8], 1);                   /* NRGD or NRAD */
+    stl_le_p(&log[16], 1);                  /* RGID or RASID */
+    if (lid == NVME_LOG_REACH_GROUPS) {
+        for (uint32_t i = 1; !only && i <= n->namespace_limit; i++) {
+            if (nvme_ns(n, i)) {
+                stl_le_p(&log[48 + 4 * count++], i);
+            }
+        }
+    } else {
+        log[32] = 0x01;                     /* RAC */
+        if (!only) {
+            stl_le_p(&log[48], 1);
+            count = 1;
+        }
+    }
+    stl_le_p(&log[20], count);              /* NNID or NRID */
+    size = 48 + 4 * count;
+    if (off > size) {
+        return NVME_INVALID_FIELD | NVME_DNR;
+    }
+    return dma_read_prp(n, log + off, MIN(len, size - off),
+                        le64_to_cpu(cmd->dptr.prp1),
+                        le64_to_cpu(cmd->dptr.prp2));
+}
+
+/* Device Self-test log (06h): the current operation, then 20 results */
+static uint16_t nvme_dst_log(FemuCtrl *n, NvmeCmd *cmd, uint32_t buf_len,
+                             uint64_t off)
+{
+    uint8_t log[4 + sizeof(n->dst_results)] = {};
+    uint32_t trans_len;
+
+    QEMU_BUILD_BUG_ON(sizeof(log) != 564);
+
+    if (off >= sizeof(log)) {
+        return NVME_INVALID_FIELD | NVME_DNR;
+    }
+    memcpy(log + 4, n->dst_results, sizeof(n->dst_results));
+    trans_len = MIN(sizeof(log) - off, buf_len);
+
+    return dma_read_prp(n, log + off, trans_len, le64_to_cpu(cmd->dptr.prp1),
+                        le64_to_cpu(cmd->dptr.prp2));
+}
+
+uint16_t nvme_get_log(FemuCtrl *n, NvmeCmd *cmd)
+{
+    uint32_t dw10 = le32_to_cpu(cmd->cdw10);
+    uint32_t dw11 = le32_to_cpu(cmd->cdw11);
+    uint32_t dw12 = le32_to_cpu(cmd->cdw12);
+    uint32_t dw13 = le32_to_cpu(cmd->cdw13);
+    /*
+     * Command Dword 10 packs more than the identifier: bits 7:0 are the Log
+     * Page Identifier, 13:8 the Log Specific Field, and bit 15 Retain
+     * Asynchronous Event. Masking the whole low half made a host that set
+     * Retain Asynchronous Event -- the ordinary way to read a log without
+     * clearing the event behind it -- miss every identifier below and be told
+     * the log page was invalid.
+     */
+    uint8_t lid = dw10 & 0xff;
+    bool rae = (dw10 >> 15) & 0x1;   /* Retain Asynchronous Event */
+    uint8_t  csi = le32_to_cpu(cmd->cdw14) >> 24;
+    uint16_t lspi = (dw11 >> 16) & 0xffff;
+    uint64_t len;
+    uint64_t off, lpol, lpou;
+    uint32_t numdl, numdu;
+    int status;
+
+    numdl = (dw10 >> 16);
+    numdu = (dw11 & 0xffff);
+    lpol = dw12;
+    lpou = dw13;
+
+    len = ((((uint64_t)numdu << 16) | numdl) + 1) << 2;
+    off = (lpou << 32ULL) | lpol;
+
+    /*
+     * ocp=on lists two UUIDs (CNS 17h). Index 1 (OCP) answers 00h, C0h and
+     * C1h; index 2 (FEMU) answers 00h and the FEMU counters at C0h. With
+     * ocp=off there is no UUID selection, and the index is ignored. The
+     * Lockdown log (14h) ignores it too: its lists are the same for every
+     * UUID (Base 2.3, 5.2.12.1.20).
+     */
+    if (n->ocp && lid != NVME_LOG_LOCKDOWN) {
+        uint8_t uidx = le32_to_cpu(cmd->cdw14) & 0x7f;
+
+        if (uidx > 2 ||
+            (uidx == 1 && lid != NVME_LOG_SUPPORTED &&
+             lid != NVME_LOG_FEMU_STATS && lid != NVME_LOG_OCP_EREC &&
+             lid != NVME_LOG_OCP_FWACT && lid != NVME_LOG_OCP_LATENCY &&
+             lid != NVME_LOG_OCP_DEVCAP && lid != NVME_LOG_OCP_UNSUPP &&
+             lid != NVME_LOG_OCP_HWCOMP && lid != NVME_LOG_OCP_TCG &&
+             lid != NVME_LOG_OCP_TSTR) ||
+            (uidx == 2 && lid != NVME_LOG_SUPPORTED &&
+             lid != NVME_LOG_FEMU_STATS)) {
+            return NVME_INVALID_FIELD | NVME_DNR;
+        }
+    }
+
+    /*
+     * Releasing a Persistent Event context, or reading its header, ignores the
+     * length and offset (Figure 229), so they are not checked for it.
+     */
+    if (lid == NVME_LOG_PERSISTENT_EVENT && ((dw10 >> 8) & 0x3) >= 2) {
+        /* but not the offset type: the page has no index offsets either */
+        if ((le32_to_cpu(cmd->cdw14) >> 23) & 0x1) {
+            return NVME_INVALID_FIELD | NVME_DNR;
+        }
+        return femu_pel_get_log(n, cmd, 0, 0);
+    }
+
+    /* The log handlers and PRP transfer helpers take a 32-bit length. */
+    if (len > UINT32_MAX || (off & 0x3)) {
+        return NVME_INVALID_FIELD | NVME_DNR;
+    }
+    /* an index offset (OT) needs IOS, which no page here reports */
+    if ((le32_to_cpu(cmd->cdw14) >> 23) & 0x1) {
+        return NVME_INVALID_FIELD | NVME_DNR;
+    }
+
+    status = nvme_check_mdts(n, len);
+    if (status) {
+        return status;
+    }
+
+    /*
+     * The pages that use CSI name a set this controller knows (Fig 268).
+     * The Changed Zone List is one of them (ZNS 1.4, Figure 46).
+     */
+    if ((lid == NVME_LOG_SUPPORTED || lid == NVME_LOG_CMD_EFFECTS ||
+         lid == NVME_LOG_FID_EFFECTS || lid == NVME_LOG_CHANGED_ZONE_LIST) &&
+        NVME_CC_CSS(n->bar.cc) == NVME_CC_CSS_CSI &&
+        !nvme_csi_supported(n, csi)) {
+        return NVME_IOCS_NOT_SUPPORTED | NVME_DNR;
+    }
+
+    /* a page log 00h does not list for the command set is not answered */
+    if (!nvme_log_support(n, nvme_log_csi(n, csi), lid)) {
+        return NVME_INVALID_LOG_ID | NVME_DNR;
+    }
+
+    switch (lid) {
+    case NVME_LOG_SUPPORTED:
+        return nvme_supported_log_pages(n, cmd, len, off);
+    case NVME_LOG_ERROR_INFO:
+        return nvme_error_log_info(n, cmd, len, off, rae);
+    case NVME_LOG_SMART_INFO:
+        return nvme_smart_info(n, cmd, len, off, rae);
+    case NVME_LOG_FEMU_STATS:
+        /* OCP UUID-5: the OCP page also at index 0 */
+        if (n->ocp && (le32_to_cpu(cmd->cdw14) & 0x7f) != 2) {
+            return nvme_ocp_smart_log(n, cmd, len, off);
+        }
+        return nvme_femu_stats_info(n, cmd, len, off);
+    case NVME_LOG_OCP_EREC:
+        return nvme_ocp_erec_log(n, cmd, len, off);
+    case NVME_LOG_OCP_FWACT:
+        if (!nvme_ocp_nsid_ok(cmd)) {
+            return NVME_INVALID_FIELD | NVME_DNR;
+        }
+        return nvme_ocp_fwact_log(n, cmd, len, off);
+    case NVME_LOG_OCP_LATENCY:
+        if (!nvme_ocp_nsid_ok(cmd)) {
+            return NVME_INVALID_FIELD | NVME_DNR;
+        }
+        return femu_ocp_lat_log(n, cmd, len, off);
+    case NVME_LOG_OCP_DEVCAP:
+        if (!nvme_ocp_nsid_ok(cmd)) {
+            return NVME_INVALID_FIELD | NVME_DNR;
+        }
+        return nvme_ocp_devcap_log(n, cmd, len, off);
+    case NVME_LOG_OCP_UNSUPP:
+        if (!nvme_ocp_nsid_ok(cmd)) {
+            return NVME_INVALID_FIELD | NVME_DNR;
+        }
+        return nvme_ocp_unsupp_log(n, cmd, len, off);
+    case NVME_LOG_OCP_HWCOMP:
+        if (!nvme_ocp_nsid_ok(cmd)) {
+            return NVME_INVALID_FIELD | NVME_DNR;
+        }
+        return nvme_ocp_hwcomp_log(n, cmd, len, off);
+    case NVME_LOG_OCP_TCG:
+        if (!nvme_ocp_nsid_ok(cmd)) {
+            return NVME_INVALID_FIELD | NVME_DNR;
+        }
+        return nvme_ocp_tcg_log(n, cmd, len, off);
+    case NVME_LOG_OCP_TSTR:
+        if (!nvme_ocp_nsid_ok(cmd)) {
+            return NVME_INVALID_FIELD | NVME_DNR;
+        }
+        return nvme_ocp_tstr_log(n, cmd, len, off);
+    case NVME_LOG_FW_SLOT_INFO:
+        return nvme_fw_log_info(n, cmd, len, off, rae);
+    case NVME_LOG_PLM_SET:
+        return femu_plm_set_log(n, cmd, len, off, rae);
+    case NVME_LOG_PLM_EVENTS:
+        return femu_plm_event_log(n, cmd, len, off, rae);
+    case NVME_LOG_CHANGED_NS_LIST:
+        return nvme_changed_ns_log(n, cmd, len, off, rae);
+    case NVME_LOG_CMD_EFFECTS:
+        return nvme_cmd_effects(n, cmd, nvme_log_csi(n, csi), len, off);
+    case NVME_LOG_DEV_SELF_TEST:
+        return nvme_dst_log(n, cmd, len, off);
+    case NVME_LOG_TELEMETRY_HOST:
+    case NVME_LOG_TELEMETRY_CTRL:
+        return nvme_telemetry_log(n, cmd, lid, len, off, rae);
+    case NVME_LOG_LBA_STATUS:
+        return femu_lsi_log(n, cmd, len, off, rae);
+    case NVME_LOG_FID_EFFECTS:
+        return nvme_fid_effects(n, cmd, csi, len, off);
+    case NVME_LOG_MI_EFFECTS:
+        return nvme_mi_effects(n, cmd, len, off);
+    case NVME_LOG_ANA:
+        if (!n->ana) {
+            return NVME_INVALID_LOG_ID | NVME_DNR;
+        }
+        return nvme_ana_log(n, cmd, len, off, rae);
+    case NVME_LOG_RESV_NOTIFY:
+        if (!n->reservations) {
+            return NVME_INVALID_LOG_ID | NVME_DNR;
+        }
+        return nvme_resv_log(n, cmd, len, off, rae);
+    case NVME_LOG_SANITIZE_NS_LIST:
+        return nvme_sanns_list_log(n, cmd, len, off);
+    case NVME_LOG_LOCKDOWN:
+        if (!n->lockdown) {
+            return NVME_INVALID_LOG_ID | NVME_DNR;
+        }
+        return nvme_lockdown_log(n, cmd, len, off);
+    case NVME_LOG_PERSISTENT_EVENT:
+        return femu_pel_get_log(n, cmd, len, off);
+    case NVME_LOG_SANITIZE:
+        if (!nvme_can_sanitize(n)) {
+            return NVME_INVALID_LOG_ID | NVME_DNR;
+        }
+        return nvme_sanitize_log(n, cmd, len, off, rae);
+    case NVME_LOG_ENDGRP:
+        return nvme_endgrp_info(n, len, off, cmd);
+    case NVME_LOG_ROTATIONAL:
+        return nvme_rotational_log(n, len, off, cmd);
+    case NVME_LOG_POWER_MEAS:
+        return femu_pmeas_log(n, cmd, len, off);
+    case NVME_LOG_FDP_CONFS:
+        return nvme_fdp_confs(n, lspi, len, off, cmd);
+    case NVME_LOG_FDP_RUH_USAGE:
+        return nvme_fdp_ruh_usage(n, lspi, len, off, cmd);
+    case NVME_LOG_FDP_STATS:
+        return nvme_fdp_stats(n, lspi, len, off, cmd);
+    case NVME_LOG_FDP_EVENTS:
+        return nvme_fdp_events(n, lspi, len, off, cmd);
+    case NVME_LOG_REACH_GROUPS:
+    case NVME_LOG_REACH_ASSOCS:
+        return nvme_reach_log(n, cmd, lid, (dw10 >> 8) & 0x1, len, off);
+    default: {
+        /*
+         * A namespace-specific log page belongs to the mode that namespace
+         * runs, which is not necessarily the controller's once namespaces run
+         * different modes. Offer the command to the named namespace's handler
+         * first, then fall back to the controller's for controller-wide logs.
+         */
+        uint32_t nsid = le32_to_cpu(cmd->nsid);
+
+        if (nvme_ns(n, nsid)) {
+            NvmeNamespace *ns = &n->namespaces[nsid - 1];
+
+            if (ns->ext_ops.get_log) {
+                return ns->ext_ops.get_log(n, cmd);
+            }
+        }
+        if (n->ext_ops.get_log) {
+            return n->ext_ops.get_log(n, cmd);
+        }
+        return NVME_INVALID_LOG_ID | NVME_DNR;
+    }
+    }
 }
