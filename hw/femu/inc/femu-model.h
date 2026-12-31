@@ -375,8 +375,10 @@ bool ftl_engine_check_invariants(FemuBlockEngine *eng, char **err_out);
 /*
  * Standalone checkpoints require a quiescent non-FDP engine and matching
  * native layout, geometry, policy and payload mode. Save drains buffered
- * writes and replaces the destination with a private file by rename. This
- * provides atomic publication, without a crash durability guarantee.
+ * writes and replaces the destination with a private file by rename.
+ * POSIX saves sync file contents before rename and the parent afterwards.
+ * An error syncing the directory leaves the new image visible, with crash
+ * durability uncertain. Windows saves retain rename-only publication.
  * Load requires an immutable regular file for the duration of the call.
  * Rejected inputs leave the engine unchanged. Legacy save writes v1.
  * Load accepts v1 or v2. Checked save and load require v2, with SHA-256

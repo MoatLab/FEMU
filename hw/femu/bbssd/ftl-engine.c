@@ -8,6 +8,10 @@
 
 #include "qemu/osdep.h"
 #include <glib/gstdio.h>
+#ifndef _WIN32
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 #if defined(CONFIG_LINUX) || defined(FEMU_UNIT_STANDALONE)
 #include <sys/mman.h>
 #endif
@@ -2506,6 +2510,17 @@ static bool eng_save(FemuBlockEngine *eng, const char *path, bool checked,
         }
         return false;
     }
+#ifndef _WIN32
+    g_autofree char *dir = g_path_get_dirname(path);
+    int dirfd = g_open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+
+    if (dirfd < 0) {
+        if (err_out) {
+            *err_out = strdup("cannot open standalone checkpoint directory");
+        }
+        return false;
+    }
+#endif
     tmp = g_strdup_printf("%s.XXXXXX", path);
     fd = g_mkstemp(tmp);
     if (fd >= 0) {
@@ -2515,17 +2530,37 @@ static bool eng_save(FemuBlockEngine *eng, const char *path, bool checked,
 
             eng_seal_oneshot(ssd, ssd->model_now_ns + lat);
             ok = QTAILQ_EMPTY(&ssd->write_buffer) &&
-                 eng_write_checkpoint(ssd, fp, checked);
+                 eng_write_checkpoint(ssd, fp, checked) && fflush(fp) == 0;
+#ifndef _WIN32
+            if (ok && fsync(fd) < 0) {
+                ok = false;
+            }
+#endif
             if (fclose(fp) != 0) {
                 ok = false;
             }
-            if (ok && g_rename(tmp, path) == 0) {
-                return true;
-            }
+            ok = ok && g_rename(tmp, path) == 0;
         } else {
             close(fd);
         }
-        g_unlink(tmp);
+        if (!ok) {
+            g_unlink(tmp);
+        }
+    }
+#ifndef _WIN32
+    /* After rename, the new file is visible even if directory sync fails.
+     * Never remove the newly published image in that case. */
+    if (ok && fsync(dirfd) < 0) {
+        close(dirfd);
+        if (err_out) {
+            *err_out = strdup("checkpoint published but directory sync failed");
+        }
+        return false;
+    }
+    close(dirfd);
+#endif
+    if (ok) {
+        return true;
     }
     if (err_out) {
         *err_out = strdup("could not publish standalone checkpoint");
