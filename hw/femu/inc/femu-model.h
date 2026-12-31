@@ -422,6 +422,11 @@ typedef struct FemuZnsConfig {
     bool     wear_level;
     bool     lun_contention;
     bool     cross_zone_read;
+    bool     reset_by_fill;
+    bool     rotate_planes;
+    bool     wl_align;
+    bool     pe_suspend;
+    int64_t  tsusp_ns;
     uint8_t  chnls_per_zone; /* zero selects all channels */
     uint8_t  luns_per_zone;  /* zero selects all LUNs per channel */
     bool     zone_order_lun;
@@ -435,6 +440,8 @@ typedef struct FemuZnsStats {
     uint64_t async_resets;
     uint64_t wear_remaps;
     uint64_t page_overruns;
+    uint64_t padding_bytes;
+    uint64_t blocks_erased;
     uint32_t erase_min;
     uint32_t erase_max;
     char     physical_digest[65];

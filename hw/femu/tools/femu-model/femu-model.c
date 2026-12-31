@@ -1021,13 +1021,16 @@ static int run_zns_engine(const FemuZnsConfig *zcfg, TraceRow *rows,
                "  \"reset_ops\": %" PRIu64 ",\n"
                "  \"async_resets\": %" PRIu64 ",\n"
                "  \"page_overruns\": %" PRIu64 ",\n"
+               "  \"padding_bytes\": %" PRIu64 ",\n"
+               "  \"blocks_erased\": %" PRIu64 ",\n"
                "  \"wear_remaps\": %" PRIu64 ",\n"
                "  \"erase_min\": %u,\n"
                "  \"erase_max\": %u,\n"
                "  \"physical_digest\": \"sha256:%s\"",
                count, zst.read_ops, zst.write_ops, dt, ops_sec,
                zst.reset_ops, zst.async_resets,
-               zst.page_overruns, zst.wear_remaps, zst.erase_min, zst.erase_max,
+               zst.page_overruns, zst.padding_bytes, zst.blocks_erased,
+               zst.wear_remaps, zst.erase_min, zst.erase_max,
                zst.physical_digest);
         replay_print_samples(&samples);
         printf("\n}\n");
@@ -1093,6 +1096,11 @@ enum {
     OPT_ZNS_STATUS_LAT,
     OPT_ZNS_RESET_CMD_NS,
     OPT_ZNS_ZONE_CAP,
+    OPT_ZNS_RESET_BY_FILL,
+    OPT_ZNS_ROTATE_PLANES,
+    OPT_ZNS_WL_ALIGN,
+    OPT_ZNS_PE_SUSPEND,
+    OPT_ZNS_TSUSP_NS,
     OPT_ZNS_CROSS_ZONE_READ,
     OPT_ZNS_LUN_CONTENTION,
     OPT_ZNS_PAGE_TYPES,
@@ -1192,6 +1200,11 @@ int main(int argc, char **argv)
         { "zns-status-lat", required_argument, NULL, OPT_ZNS_STATUS_LAT },
         { "zns-reset-cmd-ns", required_argument, NULL, OPT_ZNS_RESET_CMD_NS },
         { "zns-zone-cap", required_argument, NULL, OPT_ZNS_ZONE_CAP },
+        { "zns-reset-by-fill", no_argument, NULL, OPT_ZNS_RESET_BY_FILL },
+        { "zns-rotate-planes", no_argument, NULL, OPT_ZNS_ROTATE_PLANES },
+        { "zns-wl-align", no_argument, NULL, OPT_ZNS_WL_ALIGN },
+        { "zns-pe-suspend", no_argument, NULL, OPT_ZNS_PE_SUSPEND },
+        { "zns-tsusp-ns", required_argument, NULL, OPT_ZNS_TSUSP_NS },
         { "zns-cross-zone-read", no_argument, NULL, OPT_ZNS_CROSS_ZONE_READ },
         { "zns-lun-contention", no_argument, NULL, OPT_ZNS_LUN_CONTENTION },
         { "zns-page-types", no_argument, NULL, OPT_ZNS_PAGE_TYPES },
@@ -1518,6 +1531,21 @@ int main(int argc, char **argv)
             break;
         case OPT_ZNS_ZONE_CAP:
             READ_UINT(zcfg.zone_cap_bytes, 0, 0, INT64_MAX);
+            break;
+        case OPT_ZNS_RESET_BY_FILL:
+            zcfg.reset_by_fill = true;
+            break;
+        case OPT_ZNS_ROTATE_PLANES:
+            zcfg.rotate_planes = true;
+            break;
+        case OPT_ZNS_WL_ALIGN:
+            zcfg.wl_align = true;
+            break;
+        case OPT_ZNS_PE_SUSPEND:
+            zcfg.pe_suspend = true;
+            break;
+        case OPT_ZNS_TSUSP_NS:
+            READ_UINT(zcfg.tsusp_ns, 0, 0, INT64_MAX);
             break;
         case OPT_ZNS_CROSS_ZONE_READ:
             zcfg.cross_zone_read = true;

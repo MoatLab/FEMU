@@ -574,13 +574,38 @@ zero selecting three. An explicit count cannot exceed the zone count.
 
 `--zns-page-types` scales read times by page type while preserving the
 configured mean up to rounding. `--zns-lun-contention` serializes
-plane service on a LUN. Multi-page programs charge the configured bus
+plane service on a LUN and issues one multi-plane erase per LUN.
+Use `--zns-pe-suspend` and `--zns-tsusp-ns` to enable read preemption
+with the configured suspend cost. Multi-page programs charge the configured bus
 transfer cost per physical page. The schema 2 ZNS physical digest
 includes these timing and stripe settings. It differs from older runs.
 
 The JSON field `page_overruns` counts NAND pages that did not fit after
 partial cache evictions consumed physical capacity. Their logical pages
 become unmapped. Report overruns alongside latency and wear results.
+
+### Zone resets and wear
+
+`--zns-async-reset` completes a reset after `--zns-reset-cmd-ns`
+(default zero). Earlier standalone runs charged 1 µs when this value
+was zero. A nonzero command time requires asynchronous reset. NAND
+programs wait for the target physical unit to finish erasing even if
+the host has already received the reset completion.
+
+With `--zns-wear-level`, the first cache flush binds the zone to an
+available unit in its channel and LUN group. Ready units take priority,
+then the earliest erase completion, lowest wear and lowest block number.
+A reset releases this binding. `wear_remaps` counts a different unit
+selected on a subsequent binding. `erase_min` and `erase_max` summarize
+the maximum block wear per unit, including unused units.
+
+- `--zns-reset-by-fill` skips unprogrammed blocks. `blocks_erased` counts
+  individual physical blocks even during a multi-plane erase.
+- `--zns-rotate-planes` changes the starting plane after each reset.
+  This requires at least two planes.
+- `--zns-wl-align` pads partial programs to a full wordline when space
+  permits. `padding_bytes` includes these extra pages and unused slots
+  in partially programmed NAND pages.
 
 ## Block replay barriers
 

@@ -625,8 +625,16 @@ static void test_phase123_physics_parity(void)
 
     for (uint64_t r = 0; r < 6; r++) {
         FemuIssue iss = { .id = r + 1, .arrival_ns = r * 5000000ULL };
+        /* Wear-level binding is lazy. Fill the zone so the write cache
+         * reaches NAND before asking reset to release a physical unit. */
+        ZftlIo fill = { .op = ZFTL_OP_APPEND, .nsid = 1,
+                        .nlb = zcfg.zone_cap_bytes / zcfg.lba_bytes };
         ZftlIo zio = { .op = ZFTL_OP_RESET_ZONE, .nsid = 1, .slba = 0 };
-        ZftlResult res = zftl_submit(zeng, &iss, &zio);
+        ZftlResult res = zftl_submit(zeng, &iss, &fill);
+
+        g_assert_cmpuint(res.status, ==, FEMU_MODEL_OK);
+        iss.arrival_ns = res.completion_ns;
+        res = zftl_submit(zeng, &iss, &zio);
 
         g_assert_cmpuint(res.status, ==, FEMU_MODEL_OK);
         g_assert_cmpuint(res.latency_ns, ==, 1200);

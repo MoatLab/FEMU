@@ -321,10 +321,12 @@ def model_projection(prof: Dict[str, Any]) -> Tuple[List[str], List[str]]:
             "zns_chnls_per_zone", "zns_luns_per_zone", "zns_zone_order",
             "zns_num_wc", "zns_flash_type", "zns_pg_rd_lat", "zns_pg_wr_lat",
             "zns_blk_er_lat", "zns_cmd_addr_lat", "zns_pg_xfer_lat",
-            "zns_status_lat", "zns_reset_cmd_ns", "zns_zone_cap",
+            "zns_status_lat", "zns_reset_cmd_ns", "zns_zone_cap", "zns_tsusp_ns",
         )
         switches = ("zns_page_types", "zns_lun_contention",
-                    "zns_async_reset", "zns_wear_level", "zns_cross_zone_read")
+                    "zns_async_reset", "zns_wear_level", "zns_cross_zone_read",
+                    "zns_reset_by_fill", "zns_rotate_planes", "zns_wl_align",
+                    "zns_pe_suspend")
     else:
         values = (
             "secsz", "secs_per_pg", "nchs", "luns_per_ch", "pls_per_lun",
