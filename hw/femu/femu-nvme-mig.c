@@ -44,7 +44,8 @@ static bool nvme_mig_layout(FemuCtrl *n, GPtrArray *ftls, uint64_t *digest)
     g_autoptr(GHashTable) ids = g_hash_table_new(g_direct_hash, g_direct_equal);
     uint64_t d = mig_mix(0xcbf29ce484222325ULL, n->femu_mode);
     bool complete = BBSSD(n) && n->namespaces;
-    bool extended = n->ns_mgmt || n->namespace_sizes || nvme_ns_shared(n);
+    bool extended = n->ns_mgmt || n->namespace_sizes || nvme_ns_shared(n) ||
+                    n->ftl_shards > 1;
 
     d = mig_mix(mig_mix(d, n->memsz), n->num_namespaces);
     *digest = d;
@@ -421,6 +422,10 @@ uint16_t femu_nvme_cmd_mig_recv(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe)
             }
         }
         if (nvme_mig_layout(n, ftls, &digest) && max_bytes > sizeof(blob)) {
+            if (bbssd_flush_all(n)) {
+                nvme_resume_pollers(n, resume);
+                return NVME_INTERNAL_DEV_ERROR | NVME_DNR;
+            }
             stream = nvme_mig_pack_ftl_stream(n, ftls, digest, max_bytes, &len);
         }
         nvme_mig_summary(n, ftls, &blob, stream != NULL);

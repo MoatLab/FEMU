@@ -599,6 +599,7 @@ typedef struct FemuCtrl {
     bool            mig_file_staging;
     bool            mig_stream_v3;
     bool            mig_async_events;
+    FemuMigMedia    *mig_media;
     FemuMigEvents   *mig_events;
     struct FemuMigrationCaps *mig_peer; /* local outgoing policy only */
     uint64_t        mig_send_limit;

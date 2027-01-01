@@ -239,8 +239,8 @@ static uint16_t nvme_format_check_ns(FemuCtrl *n, NvmeNamespace *ns,
         return lba_idx || meta_loc || pil || pi ?
                NVME_INVALID_FORMAT | NVME_DNR : NVME_SUCCESS;
     }
-    /* persist_file keeps the data in the LBA format the device started with */
-    if (n->persist_file &&
+    /* Both restore paths require the configured LBA format. */
+    if ((n->persist_file || n->migratable) &&
         lba_idx != NVME_ID_NS_FLBAS_INDEX(ns->id_ns.flbas)) {
         return NVME_INVALID_FORMAT | NVME_DNR;
     }

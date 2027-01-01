@@ -66,7 +66,19 @@ uint64_t femu_migrate_config_digest(const FemuCtrl *n)
             h = fnv1a_u64(h, (uint64_t)(unsigned char)*p);
         }
     }
-    return h;
+    /* Distinguish full-state peers from legacy FTL-only images. */
+    h = fnv1a_u64(h, FEMU_MIG_MEDIA);
+    h = fnv1a_u64(h, n->ftl_shards);
+    if (n->ftl_shards > 1) {
+        h = fnv1a_u64(h, n->ftl_shard_stripe_kb);
+    }
+    h = fnv1a_u64(h, n->nvme_live_mig);
+    h = fnv1a_u64(h, n->aerl);
+    h = fnv1a_u64(h, n->db_stride);
+    h = fnv1a_u64(h, n->cqr);
+    h = fnv1a_u64(h, n->max_q_ents);
+    h = fnv1a_u64(h, n->mpsmin);
+    return fnv1a_u64(h, n->mpsmax);
 }
 
 static bool femu_mig_rings_empty(FemuCtrl *n)
@@ -274,13 +286,13 @@ bool femu_migrate_init(FemuCtrl *n, Error **errp)
             return false;
         }
         if (n->meta || n->cmbsz || n->events_file ||
-            (n->num_namespaces > 1 &&
-             (n->ns_mgmt || n->namespace_modes || n->namespace_sizes ||
-              n->shared_ftl || n->shared_nand_bus || n->ns_channel_groups ||
-              n->ftl_workers > 1))) {
+            n->ns_mgmt || n->namespace_modes || n->namespace_sizes ||
+            n->shared_ftl || n->shared_nand_bus || n->ns_channel_groups ||
+            n->ftl_workers > 1 || n->sdc || n->bb_params.rain_loss ||
+            n->kpio) {
             error_setg(errp, "femu: migratable=on requires fixed, equal "
                        "independent bbssd namespaces with a single worker "
-                       "and no metadata/PI, CMB or events_file");
+                       "and no metadata/PI, CMB, events_file, SDC, rain_loss or KPIO");
             return false;
         }
         n->mig_vmstate_cb =
@@ -297,6 +309,7 @@ bool femu_migrate_init(FemuCtrl *n, Error **errp)
 
 static void mig_clear_transfer(FemuCtrl *n)
 {
+    femu_mig_drop_media(n);
     femu_mig_discard_tracking(n);
     g_clear_pointer(&n->mig_events, g_free);
     for (unsigned i = 0; i < FEMU_MIG_MAX_Q; i++) {
@@ -387,25 +400,23 @@ static uint64_t mig_total_limit(FemuCtrl *n, bool batches)
 }
 
 /* Management exchanges receive capabilities before the VMState stream
- * opens. Keep the wire digest unchanged for existing receivers. */
+ * opens. Both paths use the same controller layout digest. */
 static char *mig_config_id(FemuCtrl *n)
 {
     uint64_t id = femu_migrate_config_digest(n);
 
-    id = fnv1a_u64(id, n->nvme_live_mig);
-    id = fnv1a_u64(id, n->aerl);
-    id = fnv1a_u64(id, n->db_stride);
-    id = fnv1a_u64(id, n->cqr);
-    id = fnv1a_u64(id, n->max_q_ents);
-    id = fnv1a_u64(id, n->mpsmin);
-    id = fnv1a_u64(id, n->mpsmax);
     return g_strdup_printf("%016" PRIx64 "-%016" PRIx64,
                            id, femu_persist_digest(n, true));
 }
 
 static bool mig_send_events(FemuCtrl *n, const FemuMigrationCaps *peer)
 {
-    return n->mig_async_events || (peer && peer->async_events);
+    QEMU_LOCK_GUARD(&n->aer_lock);
+
+    return n->mig_async_events || (peer && peer->async_events) ||
+           n->outstanding_aers || n->aer_queued || n->changed_ns_count ||
+           n->aer_mask || n->ns_notice_pending || n->ns_notice_masked ||
+           qatomic_read(&n->health_pending);
 }
 
 static bool mig_select_output(FemuCtrl *n, const FemuMigrationCaps *peer,
@@ -422,7 +433,7 @@ static bool mig_select_output(FemuCtrl *n, const FemuMigrationCaps *peer,
             error_setg(errp, "femu: incompatible migration peer configuration");
             return false;
         }
-        if (n->mig_async_events && !peer->async_events) {
+        if (mig_send_events(n, peer) && !peer->async_events) {
             error_setg(errp, "femu: peer cannot receive asynchronous events");
             return false;
         }
@@ -969,6 +980,10 @@ static bool femu_vmstate_pre_save(void *opaque, Error **errp)
         !femu_mig_quiesce(n, errp)) {
         return false;
     }
+    if (bbssd_flush_all(n)) {
+        error_setg(errp, "femu: cannot drain buffered media for migration");
+        return false;
+    }
     n->mig_bar = n->bar;
     n->mig_dbs_addr = n->dbs_addr;
     n->mig_eis_addr = n->eis_addr;
@@ -979,7 +994,7 @@ static bool femu_vmstate_pre_save(void *opaque, Error **errp)
 
     n->mig_hdr.magic = FEMU_MIG_MAGIC;
     n->mig_hdr.config_digest = femu_migrate_config_digest(n);
-    n->mig_hdr.feature_mask = (n->cmbsz ? 1ULL : 0ULL) |
+    n->mig_hdr.feature_mask = FEMU_MIG_MEDIA | (n->cmbsz ? 1ULL : 0ULL) |
                               (BBSSD(n) ? 2ULL : 0ULL) |
                               ((n->dbs_addr && n->eis_addr) ? 4ULL : 0ULL);
     n->mig_hdr.epoch++;
@@ -1332,7 +1347,8 @@ static bool femu_vmstate_post_load(void *opaque, int version_id, Error **errp)
         goto out;
     }
     if (!mig_prepare_ftls(n, &key, restore, errp) ||
-        !mig_prepare_queues(n, set, errp)) {
+        !mig_prepare_queues(n, set, errp) ||
+        !femu_mig_prepare_media(n, errp)) {
         goto out;
     }
 
@@ -1340,6 +1356,7 @@ static bool femu_vmstate_post_load(void *opaque, int version_id, Error **errp)
     if (n->dataplane_started || n->sq[0] || n->cq[0] || n->dbbuf_map_len) {
         nvme_clear_ctrl(n, false, FEMU_FS_WHY_RESET);
     }
+    femu_mig_install_media(n);
     n->bar = n->mig_bar;
 #define LOAD_FEATURE(name) n->features.name = n->mig_features.name
     FEMU_MIG_FEATURES(LOAD_FEATURE, ;);
@@ -1456,6 +1473,7 @@ const VMStateDescription femu_vmstate = {
         VMSTATE_END_OF_LIST()
     },
     .subsections = (const VMStateDescription * const []) {
+        &femu_vmstate_media,
         &vmstate_femu_pages,
         &femu_vmstate_events,
         &femu_vmstate_tracking,

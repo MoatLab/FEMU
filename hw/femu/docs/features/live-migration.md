@@ -27,7 +27,7 @@ are emitted and installed once. Both peers must already have matching
 namespace layouts. For managed, variable-size and shared layouts the
 section digest includes namespace IDs, offsets, sizes, LBA shifts,
 sharding and the mapping of namespaces to FTLs. Use updated peers for
-these layouts. Fixed equal independent namespaces keep the v2 digest.
+these layouts. All layouts now bind stripe width, shard count and queue geometry.
 
 A mixed layout containing an allocated non-BBSSD namespace or an FTL
 borrowed from CXL returns only a summary. Set State rejects a stream for
@@ -171,9 +171,15 @@ installing state. Event delivery resumes through the normal admin path,
 including full completion queue handling. Devices producing notifications
 can have separate log contents or timers outside this subsection.
 
-Unmanaged saves with the default settings retain the older format.
-They omit pending asynchronous event requests. An older receiver cannot
-load the new subsection.
+Unmanaged saves automatically include pending event state. Updated peers
+require the logical media subsection with allocation and uncorrectable
+maps, error recovery settings, logical storage information and interrupt
+vector configuration. Older VMState images lack these maps and cannot
+be restored. Both FTL encodings remain available between updated peers.
+Save drains buffered writes and open program groups before serialization.
+LBA format changes are disabled while migratable. The fixed layout
+restrictions apply even with one namespace. Disable SDC, RAIN loss and
+key-per-I/O before enabling migration.
 
 ## Launch
 
