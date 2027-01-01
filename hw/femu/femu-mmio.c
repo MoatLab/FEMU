@@ -176,7 +176,8 @@ static void nvme_process_db_io(FemuCtrl *n, hwaddr addr, int val)
     }
 }
 
-static void nvme_mmio_write(void *opaque, hwaddr addr, uint64_t data, unsigned size)
+static void nvme_mmio_write(void *opaque, hwaddr addr, uint64_t data,
+                            unsigned size)
 {
     FemuCtrl *n = (FemuCtrl *)opaque;
     if (addr < sizeof(n->bar)) {

@@ -245,7 +245,8 @@ void cxl_checkpoint_save(Object *obj, const char *path, Error **errp)
     }
     g_checksum_get_digest(sum, digest, &len);
     if (!ok || qemu_write_full(fd, digest, len) != len || fsync(fd) < 0) {
-        error_setg_errno(errp, errno ? errno : EIO, "cannot write CXL checkpoint");
+        error_setg_errno(errp, errno ? errno : EIO,
+                         "cannot write CXL checkpoint");
         ok = false;
     }
     if (qemu_close(fd) < 0 && ok) {
@@ -448,7 +449,8 @@ GMappedFile *cxl_checkpoint_open(FemuCxlMedia *s, uint64_t size,
 void cxl_checkpoint_install(FemuCxlMedia *s, GMappedFile *image,
                             uint8_t *payload, uint64_t size)
 {
-    const char *data = g_mapped_file_get_contents(image) + sizeof(CxlImageHeader);
+    const char *data =
+        g_mapped_file_get_contents(image) + sizeof(CxlImageHeader);
 
     cxl_copy_image(payload, image, sizeof(CxlImageHeader), size);
     if (s->labels) {

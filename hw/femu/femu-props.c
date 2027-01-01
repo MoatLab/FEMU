@@ -166,7 +166,8 @@ static const FemuPropDesc femu_ctrl_descs[] = {
       "Requires io_trace_extended. Default off" },
     { "io_trace_extended",
       "append the placement identifier and retain single deallocation and "
-      "zone reset ranges for standalone replay. Requires io_trace. Default off" },
+      "zone reset ranges for standalone replay. Requires "
+      "io_trace. Default off" },
     { "io_trace",
       "host file for an I/O trace: one CSV line per completed I/O command "
       "(t_submit_ns, t_cqe_ns, sqid, cid, nsid, opcode, slba, nlb, status), "

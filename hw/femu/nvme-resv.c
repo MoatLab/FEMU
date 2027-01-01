@@ -844,7 +844,8 @@ uint16_t nvme_resv_log(FemuCtrl *n, NvmeCmd *cmd, uint32_t len, uint64_t off,
     }
     qemu_mutex_unlock(&n->rn_lock);
 
-    status = nvme_log_transfer(n, cmd, page + off, MIN(sizeof(page) - off, len));
+    status = nvme_log_transfer(n, cmd, page + off,
+                               MIN(sizeof(page) - off, len));
     if (status) {
         return status;
     }
@@ -1164,7 +1165,8 @@ static void resv_image_free(gpointer data)
 
 bool nvme_resv_load(FemuCtrl *n, const uint8_t *buf, size_t len, Error **errp)
 {
-    g_autoptr(GPtrArray) images = g_ptr_array_new_with_free_func(resv_image_free);
+    g_autoptr(GPtrArray) images =
+        g_ptr_array_new_with_free_func(resv_image_free);
     size_t off = RESV_PERSIST_HEADER;
     uint32_t count;
 

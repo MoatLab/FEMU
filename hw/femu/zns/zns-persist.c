@@ -440,7 +440,8 @@ static bool zns_decode(FemuCtrl *n, const uint8_t *buf, size_t len,
                 }
                 if (buf[pos + 13] >= zns->num_plane ||
                     (!zns->plane_base && buf[pos + 13])) {
-                    error_setg(errp, "persist_file: invalid ZNS plane rotation");
+                    error_setg(errp,
+                               "persist_file: invalid ZNS plane rotation");
                     return false;
                 }
                 if (wp_plane >= zns->num_plane) {
@@ -485,7 +486,8 @@ static bool zns_decode(FemuCtrl *n, const uint8_t *buf, size_t len,
 
                                 /* Free units return to native density. */
                                 if ((!type && page_wp) ||
-                                    nand_type != (type ? type : zns->flash_type)) {
+                                    nand_type !=
+                                        (type ? type : zns->flash_type)) {
                                     error_setg(errp, "persist_file: ZNS block "
                                                "does not match its owner");
                                     return false;

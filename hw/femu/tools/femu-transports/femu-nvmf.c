@@ -929,7 +929,8 @@ static bool nvmf_handle_io(NvmfConn *c, const NvmfCmd *cmd, uint8_t *io_buf,
     pthread_mutex_unlock(&t->lock);
     iss.id = ++t->seq;
     iss.sequence = t->seq;
-    iss.arrival_ns = nvmf_dpu_book(t, transport_arrival(&t->sim_ns, 4000), pages);
+    iss.arrival_ns = nvmf_dpu_book(t, transport_arrival(&t->sim_ns, 4000),
+                                   pages);
     if (cmd->opcode == 0x00U) {
         res = ftl_flush(t->eng, &iss, iss.domain_id);
     } else if (cmd->opcode == 0x09U) {
@@ -1543,7 +1544,8 @@ int main(int argc, char **argv)
     bool self_test = false;
     int opt;
 
-    while ((opt = getopt_long(argc, argv, "l:p:m:c:d:n:fT", opts, NULL)) != -1) {
+    while ((opt = getopt_long(argc, argv,
+                              "l:p:m:c:d:n:fT", opts, NULL)) != -1) {
         if (opt == 'P') {
             transport_paced = true;
             continue;

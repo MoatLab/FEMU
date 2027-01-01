@@ -798,7 +798,8 @@ uint16_t femu_report_append(FemuCtrl *n, QEMUSGList *qsg, QEMUIOVector *iov,
                 chunk = MIN(chunk, sizeof(zeroes));
             }
             if (addr < qsg->sg[i].base ||
-                femu_dma_write(n, addr, src ? src : zeroes, chunk) != MEMTX_OK) {
+                femu_dma_write(n, addr, src ? src : zeroes,
+                               chunk) != MEMTX_OK) {
                 return NVME_DATA_TRAS_ERROR | NVME_DNR;
             }
         } else {

@@ -493,7 +493,8 @@ static void persist_seg_extent(GArray *segs, uint64_t off, const void *src,
     }
 }
 
-static void persist_sparse_backend_segs(FemuCtrl *n, GArray *segs, MediaCopy *copy)
+static void persist_sparse_backend_segs(FemuCtrl *n, GArray *segs,
+                                        MediaCopy *copy)
 {
     SsdDramBackend *b = n->mbe;
     const uint8_t *base = b ? b->logical_space : NULL;
@@ -615,7 +616,8 @@ static bool persist_stage_ftl(GArray *segs, struct ssd *ssd, uint64_t digest,
     }
     seg.staged = tmpfile();
     if (!seg.staged) {
-        error_setg_errno(errp, errno, "persist_ftl: cannot create staging file");
+        error_setg_errno(errp, errno,
+                         "persist_ftl: cannot create staging file");
         return false;
     }
     if (!ssd_persist_emit(ssd, digest, plan, persist_emit_ftl, seg.staged)) {
@@ -789,7 +791,8 @@ static GArray *persist_segs(FemuCtrl *n, bool in_place, MediaCopy *copy,
             SsdPersistPlan plan;
 
             if (schema == 1 || !ssd_persist_plan(ns->ssd, sparse, &plan)) {
-                error_setg(errp, "persist_ftl: cannot plan namespace %u", i + 1);
+                error_setg(errp, "persist_ftl: cannot plan namespace %u",
+                           i + 1);
                 persist_segs_free(segs);
                 return NULL;
             }
@@ -849,7 +852,8 @@ static bool persist_target_ok(const char *path, Error **errp)
         if (errno == ENOENT) {
             return true;
         }
-        error_setg_errno(errp, errno, "persist_file: cannot inspect '%s'", path);
+        error_setg_errno(errp, errno,
+                         "persist_file: cannot inspect '%s'", path);
         return false;
     }
     if (!S_ISREG(st.st_mode)) {
@@ -1086,7 +1090,8 @@ static void persist_job_end(FemuCtrl *n, bool emit)
     if (emit) {
         dev = object_get_canonical_path(OBJECT(n));
         qapi_event_send_femu_save_data_done(dev, job->path,
-                                            job->capture_us, job->publication_us,
+                                            job->capture_us,
+                                            job->publication_us,
                                             job->err ?
                                             error_get_pretty(job->err) :
                                             NULL);
@@ -1637,7 +1642,8 @@ static GBytes *persist_read_section(FemuCtrl *n, FemuCheckpoint *cp,
         goto short_file;
     }
     if (len > PERSIST_SECTION_MEMORY) {
-        g_autoptr(GMappedFile) view = femu_checkpoint_stage(cp, start, len, errp);
+        g_autoptr(GMappedFile) view =
+            femu_checkpoint_stage(cp, start, len, errp);
 
         if (!view) {
             return NULL;

@@ -17,7 +17,8 @@ def run(client, *options):
         sock = Path(directory) / "cntrl"
         address = (f"trtype:VFIOUSER traddr:{directory} "
                    "subnqn:nqn.2026-12.org.femu:test")
-        with subprocess.Popen([host, "--mapped-doorbells", "--socket", sock]) as proc:
+        with subprocess.Popen([host,
+                              "--mapped-doorbells", "--socket", sock]) as proc:
             try:
                 deadline = time.monotonic() + 10
                 while not sock.is_socket():
@@ -29,7 +30,8 @@ def run(client, *options):
                     text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                     timeout=45)
                 if (result.returncode or proc.wait(timeout=10) or
-                        "*ERROR*" in result.stdout or "failed" in result.stdout):
+                        "*ERROR*" in result.stdout or
+                        "failed" in result.stdout):
                     raise RuntimeError(result.stdout)
                 return result.stdout
             finally:

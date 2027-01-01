@@ -420,7 +420,7 @@ static void comp_note_discard(FemuCompState *cs, uint64_t slba, uint32_t nlb)
     }
 }
 
-/* Seal before a barrier or trim so a later flush cannot recreate trimmed data. */
+/* Seal before a barrier or trim so a later flush cannot revive data. */
 static FtlResult comp_seal(FemuBlockEngine *eng, FemuIssue *iss,
                            FemuCompState *cs)
 {
@@ -761,7 +761,8 @@ static int run_block_engine(const FemuBlockConfig *cfg, TraceRow *rows,
 
             memset(&res, 0, sizeof(res));
             if (r->opcode == 0x00 ||
-                ((trim || r->fua) && r->has_range && r->nlb && r->slba < cs.ns_lbas &&
+                ((trim || r->fua) && r->has_range && r->nlb &&
+                 r->slba < cs.ns_lbas &&
                  r->nlb <= cs.ns_lbas - r->slba)) {
                 res = comp_seal(eng, &iss, &cs);
                 if (!replay_time_valid(issue_ns, iss.arrival_ns)) {
@@ -1361,7 +1362,8 @@ int main(int argc, char **argv)
         { "secs-per-pg", required_argument, NULL, OPT_SECS_PER_PG },
         { "ch-xfer-lat", required_argument, NULL, OPT_CH_XFER_LAT },
         { "gc-seed", required_argument, NULL, OPT_GC_SEED },
-        { "buffer-thres-pcent", required_argument, NULL, OPT_BUFFER_THRES_PCENT },
+        { "buffer-thres-pcent",
+            required_argument, NULL, OPT_BUFFER_THRES_PCENT },
         { "trim-lat-ns", required_argument, NULL, OPT_TRIM_LAT_NS },
         { "l2p-dram-ns", required_argument, NULL, OPT_L2P_DRAM_NS },
         { "dram-hit-ns", required_argument, NULL, OPT_DRAM_HIT_NS },
@@ -1501,7 +1503,8 @@ int main(int argc, char **argv)
         (field) = parsed;                                                   \
     } while (0)
 
-    while ((opt = getopt_long(argc, argv, "", long_opts, &option_index)) != -1) {
+    while ((opt = getopt_long(argc, argv,
+                              "", long_opts, &option_index)) != -1) {
         switch (opt) {
         case OPT_MODE:
             mode = optarg;
@@ -1623,8 +1626,9 @@ int main(int argc, char **argv)
             READ_UINT(bcfg.gc_thres_pcent_high, 10, 0, 100);
             break;
         case OPT_GC_POLICY:
-            if (!*optarg || g_strlcpy(bcfg.gc_policy, optarg,
-                                     sizeof(bcfg.gc_policy)) >= sizeof(bcfg.gc_policy)) {
+            if (!*optarg ||
+                g_strlcpy(bcfg.gc_policy, optarg, sizeof(bcfg.gc_policy)) >=
+                sizeof(bcfg.gc_policy)) {
                 fprintf(stderr, "femu-model: invalid GC policy name\n");
                 return 2;
             }
@@ -1674,7 +1678,8 @@ int main(int argc, char **argv)
             break;
         case OPT_ZNS_ZONE_ORDER:
             if (strcmp(optarg, "ch") && strcmp(optarg, "lun")) {
-                fprintf(stderr, "femu-model: --zns-zone-order expects ch or lun\n");
+                fprintf(stderr,
+                        "femu-model: --zns-zone-order expects ch or lun\n");
                 return 2;
             }
             zcfg.zone_order_lun = !strcmp(optarg, "lun");
@@ -1881,7 +1886,8 @@ int main(int argc, char **argv)
         case OPT_PREEMPT_POLICY:
             if (!strcmp(optarg, "host") || !strcmp(optarg, "fair")) {
                 bcfg.preempt_policy = 1;
-            } else if (!strcmp(optarg, "sq-priority") || !strcmp(optarg, "deadline")) {
+            } else if (!strcmp(optarg, "sq-priority") ||
+                       !strcmp(optarg, "deadline")) {
                 bcfg.preempt_policy = 2;
             } else if (!strcmp(optarg, "legacy") ||
                        !strcmp(optarg, "read-first")) {
@@ -1967,13 +1973,15 @@ int main(int argc, char **argv)
             bcfg.blks_per_pl = 0;
         }
         if (!femu_block_config_cxl_geometry(&bcfg, &err)) {
-            fprintf(stderr, "femu-model: %s\n", err ? err : "invalid CXL geometry");
+            fprintf(stderr, "femu-model: %s\n",
+                    err ? err : "invalid CXL geometry");
             free(err);
             return 2;
         }
     }
     if (explicit_lpr && bcfg.fdp_runs) {
-        fprintf(stderr, "femu-model: choose --fdp-runs or --fdp-lines-per-ru\n");
+        fprintf(stderr,
+                "femu-model: choose --fdp-runs or --fdp-lines-per-ru\n");
         return 2;
     }
     if (optind < argc) {
@@ -1996,13 +2004,15 @@ int main(int argc, char **argv)
         return 2;
     }
     if (!strcmp(mode, "znssd") && sw.mapping_digest) {
-        fprintf(stderr, "femu-model: --mapping-digest requires a block engine\n");
+        fprintf(stderr,
+                "femu-model: --mapping-digest requires a block engine\n");
         return 2;
     }
     if (!strcmp(mode, "znssd") &&
         (bcfg.payload_mode == FEMU_PAYLOAD_BYTES || compress_ratio > 1.0 ||
          thin_limit_pct || bcfg.policy_plugin || bcfg.policy_plugin_arg)) {
-        fprintf(stderr, "femu-model: ZNS replay does not support byte payloads, "
+        fprintf(stderr,
+                "femu-model: ZNS replay does not support byte payloads, "
                 "compression, thin provisioning or block policy plugins\n");
         return 2;
     }
@@ -2078,7 +2088,8 @@ int main(int argc, char **argv)
             if (!r->opcode && r->nsid == UINT32_MAX) {
                 continue;
             }
-            if (!r->nsid || r->nsid == UINT32_MAX || (nsid && nsid != r->nsid)) {
+            if (!r->nsid || r->nsid == UINT32_MAX ||
+                (nsid && nsid != r->nsid)) {
                 why = "replay requires a single valid namespace";
             } else if (r->opcode == 0x05) {
                 why = "CSV Compare has no comparison bytes";
@@ -2103,7 +2114,8 @@ int main(int argc, char **argv)
             missing |= rows[i].opcode == 0x01;
         }
         if (missing) {
-            fprintf(stderr, "femu-model: byte checkpoint requires write data\n");
+            fprintf(stderr,
+                    "femu-model: byte checkpoint requires write data\n");
             g_free(rows);
             return 2;
         }

@@ -29,7 +29,8 @@ static inline void transport_complete(uint64_t deadline)
             .tv_nsec = deadline % 1000000000,
         };
 
-        while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL) == EINTR) {
+        while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME,
+                               &ts, NULL) == EINTR) {
         }
     }
 }

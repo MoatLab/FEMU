@@ -475,7 +475,9 @@ static void eng_compute_physical_digest(struct ssd *ssd,
                                         const FemuBlockConfig *c)
 {
     g_autoptr(GChecksum) sum = g_checksum_new(G_CHECKSUM_SHA256);
-    uint64_t extra[] = { GUINT64_TO_LE(c->fdp_runs), GUINT64_TO_LE(c->fdp_nru) };
+    uint64_t extra[] = {
+        GUINT64_TO_LE(c->fdp_runs), GUINT64_TO_LE(c->fdp_nru)
+    };
 
     g_checksum_update(sum, ssd->engine_config_sha256,
                       sizeof(ssd->engine_config_sha256));
@@ -1283,7 +1285,8 @@ static void eng_config_digest(struct ssd *ssd, const FemuBlockConfig *c)
     for (size_t i = 0; i < G_N_ELEMENTS(fields); i++) {
         eng_hash_value(sum, fields[i]);
     }
-    eng_hash_text(sum, c->gc_policy, strnlen(c->gc_policy, sizeof(c->gc_policy)));
+    eng_hash_text(sum, c->gc_policy,
+                  strnlen(c->gc_policy, sizeof(c->gc_policy)));
     eng_hash_text(sum, c->mapping_scheme,
                   strnlen(c->mapping_scheme, sizeof(c->mapping_scheme)));
     eng_hash_text(sum, c->policy_plugin,
@@ -1350,7 +1353,8 @@ FemuBlockEngine *ftl_engine_create(const FemuBlockConfig *cfg, char **err_out)
 
     if (page_size % c->lba_bytes || page_size > (c->devsz_mb << 20)) {
         if (err_out) {
-            *err_out = strdup("NAND page must hold whole LBAs and fit the namespace");
+            *err_out = strdup("NAND page must hold whole LBAs "
+                              "and fit the namespace");
         }
         return NULL;
     }
@@ -1360,7 +1364,8 @@ FemuBlockEngine *ftl_engine_create(const FemuBlockConfig *cfg, char **err_out)
         c->dram_hit_ns < 0 || c->fw_gc_page_ns < 0 ||
         c->oneshot_prog_ns > INT64_MAX || c->oneshot_latch_ns > INT64_MAX) {
         if (err_out) {
-            *err_out = strdup("latencies must be nonnegative signed nanoseconds");
+            *err_out = strdup("latencies must be nonnegative "
+                              "signed nanoseconds");
         }
         return NULL;
     }
@@ -1375,13 +1380,15 @@ FemuBlockEngine *ftl_engine_create(const FemuBlockConfig *cfg, char **err_out)
         (unsigned)c->dep_mode > FEMU_DEP_DETAILED ||
         (unsigned)c->payload_mode > FEMU_PAYLOAD_METADATA_ONLY) {
         if (err_out) {
-            *err_out = strdup("invalid buffer, firmware, media or dependency settings");
+            *err_out = strdup("invalid buffer, firmware, media "
+                              "or dependency settings");
         }
         return NULL;
     }
     for (size_t i = 0; i < G_N_ELEMENTS(builtin_policies); i++) {
         if (!c->gc_policy[0] ||
-            !strncmp(c->gc_policy, builtin_policies[i].name, sizeof(c->gc_policy))) {
+            !strncmp(c->gc_policy, builtin_policies[i].name,
+                     sizeof(c->gc_policy))) {
             policy = &builtin_policies[i];
             break;
         }
@@ -2065,11 +2072,12 @@ FtlResult ftl_submit(FemuBlockEngine *eng, const FemuIssue *issue,
     res.latency_ns = maxlat;
     res.visible_ns = issue->arrival_ns + maxlat;
     res.completion_ns = issue->arrival_ns + maxlat;
-    res.durable_ns = ((io->op == FTL_OP_WRITE || io->op == FTL_OP_WRITE_ZEROES) &&
-                      (res.status != FEMU_MODEL_OK ||
-                       (spp->buffer_size > 0 && !(io->flags & FTL_IO_F_FUA)) ||
-                       ssd->eng_oneshot_pending)) ?
-                     UINT64_MAX : issue->arrival_ns + maxlat;
+    res.durable_ns =
+        ((io->op == FTL_OP_WRITE || io->op == FTL_OP_WRITE_ZEROES) &&
+         (res.status != FEMU_MODEL_OK ||
+          (spp->buffer_size > 0 && !(io->flags & FTL_IO_F_FUA)) ||
+          ssd->eng_oneshot_pending)) ?
+        UINT64_MAX : issue->arrival_ns + maxlat;
     if (ssd->wc_on && res.status == FEMU_MODEL_OK) {
         femu_wait_parts_finalize(&best, maxlat, issue, ssd->dep_mode,
                                  ssd->dep_mode == FEMU_DEP_DETAILED ?
@@ -2259,7 +2267,8 @@ bool ftl_power_cut(FemuBlockEngine *eng, uint64_t cut_ns)
 }
 
 /* Single-shard standalone engine. Include every logical slot in order. */
-void ftl_engine_mapping_digest(FemuBlockEngine *eng, uint32_t nsid, char out[65])
+void ftl_engine_mapping_digest(FemuBlockEngine *eng, uint32_t nsid,
+                               char out[65])
 {
     struct ssd *ssd = eng;
     g_autoptr(GChecksum) sum = g_checksum_new(G_CHECKSUM_SHA256);
@@ -2485,7 +2494,8 @@ static bool eng_write_wear(struct ssd *ssd, FILE *fp, GChecksum *sum)
 
 static bool eng_write_checkpoint(struct ssd *ssd, FILE *fp, bool checked)
 {
-    g_autoptr(GChecksum) sum = checked ? g_checksum_new(G_CHECKSUM_SHA256) : NULL;
+    g_autoptr(GChecksum) sum =
+        checked ? g_checksum_new(G_CHECKSUM_SHA256) : NULL;
     FtlEngCkptHdr hdr;
 
     memset(&hdr, 0, sizeof(hdr));
@@ -2900,7 +2910,8 @@ static bool eng_decode_checkpoint(struct ssd *ssd, GMappedFile *file,
             memcmp(next, ssd->engine_config_sha256, identity)) {
             return false;
         }
-        eng_checksum_bytes(sum, (const uint8_t *)g_mapped_file_get_contents(file),
+        eng_checksum_bytes(sum,
+                           (const uint8_t *)g_mapped_file_get_contents(file),
                            g_mapped_file_get_length(file) - len);
         g_checksum_get_digest(sum, digest, &len);
         if (memcmp(next + identity, digest, len)) {
@@ -3112,7 +3123,8 @@ static bool eng_load(FemuBlockEngine *eng, const char *path, bool checked,
     }
     if (!file || !eng_decode_checkpoint(ssd, file, &cp, checked)) {
         if (err_out) {
-            *err_out = strdup("unreadable or incompatible standalone checkpoint");
+            *err_out = strdup("unreadable or incompatible "
+                              "standalone checkpoint");
         }
         return false;
     }

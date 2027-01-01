@@ -125,7 +125,8 @@ static bool media_save(QEMUFile *f, void *pv, size_t size,
         qemu_put_be32(f, ns->err_rec);
         if (!media_map(f, ns, NULL, true, scratch) ||
             !media_map(f, ns, NULL, false, scratch)) {
-            error_setg(errp, "femu: cannot send logical maps for NSID %u", ns->id);
+            error_setg(errp, "femu: cannot send logical maps for NSID %u",
+                       ns->id);
             return false;
         }
     }

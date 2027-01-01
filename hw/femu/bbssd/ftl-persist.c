@@ -2053,7 +2053,8 @@ static const char *ftlp_unique_physical(FtlpSparseState *s, uint64_t first,
     if (!work) {
         return "cannot allocate physical ownership workspace";
     }
-    if (ftlp_unique_range(s, NULL, first, last + 1, s->nrecs, work, &io_error)) {
+    if (ftlp_unique_range(s, NULL, first, last + 1, s->nrecs, work,
+                          &io_error)) {
         return NULL;
     }
     return io_error ? "cannot stage physical ownership partitions" :
@@ -2364,7 +2365,8 @@ static bool ftlp_check_sparse(struct ssd *ssd, FtlpSparseState *s,
         } else {
             /* Sorted, distinct IDs in [0, tt_blks) imply index == ID. */
             memcpy(dense_aging.aging, s->aging, sizeof(s->aging));
-            why = ftlp_check_aging(ssd, &dense_aging, ftlp_sparse_wear_block, s);
+            why = ftlp_check_aging(ssd, &dense_aging, ftlp_sparse_wear_block,
+                                   s);
         }
     } else {
         uint64_t *a = s->aging;
@@ -2524,7 +2526,8 @@ static bool ftlp_check_sparse(struct ssd *ssd, FtlpSparseState *s,
                                                       ppa.g.lun, ppa.g.pl,
                                                       ppa.g.blk);
 
-                        if (!ftlp_sblk_pg_valid(ftlp_sblk_find(s, bidx), ppa.g.pg)) {
+                        if (!ftlp_sblk_pg_valid(ftlp_sblk_find(s, bidx),
+                                                ppa.g.pg)) {
                             why = "an implicit LPN names an invalid physical "
                                   "page";
                             break;

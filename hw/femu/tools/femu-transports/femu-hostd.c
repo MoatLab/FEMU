@@ -379,7 +379,8 @@ static bool host_map_doorbells(HostServer *s)
         return false;
     }
     if (ftruncate(fd, HOST_DB_OFFSET + HOST_DB_BYTES) == 0 &&
-        fcntl(fd, F_ADD_SEALS, F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL) == 0) {
+        fcntl(fd,
+              F_ADD_SEALS, F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL) == 0) {
         page = mmap(NULL, HOST_DB_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED,
                     fd, HOST_DB_OFFSET);
         if (page != MAP_FAILED) {
@@ -1013,8 +1014,8 @@ static bool recv_stream_exact(HostServer *s, int fd, uint8_t *buf,
     return true;
 }
 
-static bool recv_vfu_msg(HostServer *s, int fd, VfuHdr *hdr, uint8_t *payload, size_t cap,
-                         size_t *plen_out, int *got_fd)
+static bool recv_vfu_msg(HostServer *s, int fd, VfuHdr *hdr, uint8_t *payload,
+                         size_t cap, size_t *plen_out, int *got_fd)
 {
     size_t plen;
 
@@ -1025,7 +1026,8 @@ static bool recv_vfu_msg(HostServer *s, int fd, VfuHdr *hdr, uint8_t *payload, s
         goto fail;
     }
     plen = hdr->msg_size - sizeof(*hdr);
-    if (plen > cap || (plen && !recv_stream_exact(s, fd, payload, plen, got_fd))) {
+    if (plen > cap || (plen && !recv_stream_exact(s, fd, payload, plen,
+                                                  got_fd))) {
         goto fail;
     }
     *plen_out = plen;
@@ -1167,7 +1169,8 @@ static void host_poll_doorbells(HostServer *s)
         HostNvmeQueue *cq = &s->iocq[i];
 
         if (cq->active) {
-            uint32_t head = __atomic_load_n(&s->db[2 * i + 1], __ATOMIC_ACQUIRE);
+            uint32_t head =
+                __atomic_load_n(&s->db[2 * i + 1], __ATOMIC_ACQUIRE);
             bool full = host_cq_full(cq);
 
             if (host_update_cq_head(cq, head) && full) {
@@ -1302,7 +1305,8 @@ static void host_serve_vfu_conn(HostServer *s, int conn_fd)
     int got_fd = -1;
 
     while (host_wait_request(s, conn_fd) &&
-           recv_vfu_msg(s, conn_fd, &hdr, inbuf, sizeof(inbuf), &plen, &got_fd)) {
+           recv_vfu_msg(s, conn_fd, &hdr, inbuf, sizeof(inbuf), &plen,
+                        &got_fd)) {
         VfuHdr rep = hdr;
         int reply_fd = -1;
         size_t rlen = 0;
@@ -1462,7 +1466,8 @@ static void host_serve_vfu_conn(HostServer *s, int conn_fd)
                     memcpy(&s->acq_gpa, wdata, 8);
                 } else if (ra.offset >= HOST_DB_OFFSET && ra.count == 4 &&
                            ra.offset < HOST_DB_OFFSET + HOST_DB_SLOTS * 4U &&
-                           ra.offset % 4U == 0 && (s->csts == 1U || s->csts == 5U)) {
+                           ra.offset % 4U == 0 &&
+                           (s->csts == 1U || s->csts == 5U)) {
                     unsigned slot = (ra.offset - HOST_DB_OFFSET) / 4U;
                     uint32_t db;
 
@@ -1491,7 +1496,8 @@ static void host_serve_vfu_conn(HostServer *s, int conn_fd)
             continue;
         }
         rep.msg_size = (uint32_t)(sizeof(rep) + rlen);
-        if (!send_vfu_msg(conn_fd, &rep, rlen ? outbuf : NULL, rlen, reply_fd)) {
+        if (!send_vfu_msg(conn_fd, &rep, rlen ? outbuf : NULL, rlen,
+                          reply_fd)) {
             break;
         }
     }
@@ -1946,7 +1952,8 @@ static int run_ublk_server(uint64_t size_mb)
             int32_t cres = cqe->res;
 
             head++;
-            if (cres == HOST_UBLK_IO_RES_OK && tag < qdepth && submitted < qdepth) {
+            if (cres == HOST_UBLK_IO_RES_OK && tag < qdepth &&
+                submitted < qdepth) {
                 HostUblkDesc d = iods[tag];
                 uint8_t *buf = io_pool + (size_t)tag * max_io;
                 FtlResult fr;

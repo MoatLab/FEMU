@@ -228,7 +228,8 @@ void femu_nvme_mig_record_write(FemuCtrl *n, uint32_t nsid, uint64_t slba,
         q->dropped++;
         count = 1;
     } else {
-        for (w = &self; w && count < MIN(space, ARRAY_SIZE(batch)); w = w->next) {
+        for (w = &self; w && count < MIN(space, ARRAY_SIZE(batch));
+             w = w->next) {
             batch[count] = w->entry;
             batch[count++].seq = cpu_to_le64(++ms->udmq_seq);
         }

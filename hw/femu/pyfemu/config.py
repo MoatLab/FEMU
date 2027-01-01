@@ -190,7 +190,8 @@ _CXL_SECTIONS = ("device", "cxl", "nand", "controller", "ftl")
 _CXL_MODEL_NAMES = {
     "channels": "nchs", "luns-per-channel": "luns_per_ch",
     "blocks-per-plane": "blks_per_pl", "pages-per-block": "pgs_per_blk",
-    "gc-threshold": "gc_thres_pcent", "gc-threshold-high": "gc_thres_pcent_high",
+    "gc-threshold": "gc_thres_pcent",
+    "gc-threshold-high": "gc_thres_pcent_high",
     "channel-ns": "ch_xfer_lat", "read-ns": "pg_rd_lat",
     "program-ns": "pg_wr_lat", "erase-ns": "blk_er_lat",
 }
@@ -209,8 +210,8 @@ def _device_settings(
                     continue
             name = key
             if section == "plugin":
-                name = {"path": "policy_plugin", "arg": "policy_plugin_arg"}.get(
-                    key, key)
+                name = {"path": "policy_plugin",
+                        "arg": "policy_plugin_arg"}.get(key, key)
             yield f"{section}.{key}", name, value
 
 
@@ -321,7 +322,8 @@ def model_projection(prof: Dict[str, Any]) -> Tuple[List[str], List[str]]:
             "zns_chnls_per_zone", "zns_luns_per_zone", "zns_zone_order",
             "zns_num_wc", "zns_flash_type", "zns_pg_rd_lat", "zns_pg_wr_lat",
             "zns_blk_er_lat", "zns_cmd_addr_lat", "zns_pg_xfer_lat",
-            "zns_status_lat", "zns_reset_cmd_ns", "zns_zone_cap", "zns_tsusp_ns",
+            "zns_status_lat",
+            "zns_reset_cmd_ns", "zns_zone_cap", "zns_tsusp_ns",
         )
         switches = ("zns_page_types", "zns_lun_contention",
                     "zns_async_reset", "zns_wear_level", "zns_cross_zone_read",
@@ -353,7 +355,8 @@ def model_projection(prof: Dict[str, Any]) -> Tuple[List[str], List[str]]:
 
     ignored = [source for source, _ in props.values()]
     ignored.extend(key for key in prof
-                   if key not in sections and key not in ("subsys", "subsystem"))
+                   if key not in sections
+                   and key not in ("subsys", "subsystem"))
     if cxl:
         ignored.append("device.type")
     if mode != "fdp" and _model_switch(sub.get("fdp", False)):

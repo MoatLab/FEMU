@@ -101,7 +101,8 @@ def check_failed_save(base, image, options):
     if proc.returncode != 1 or "save checkpoint failed" not in proc.stderr:
         raise RuntimeError((image, proc.returncode, proc.stderr))
     if files != set(image.parent.iterdir()) or digest() != before:
-        raise RuntimeError(f"failed save changed checkpoint or left files: {image}")
+        raise RuntimeError(
+            f"failed save changed checkpoint or left files: {image}")
 
 
 def checkpoint_checks(binary):
@@ -182,7 +183,8 @@ def main(binary):
         if wrapped["read_ops"] or not wrapped["reset_ops"]:
             raise RuntimeError(f"no reset on wrap: {wrapped}")
         reads = run(binary, 100, 1000, lba)
-        if reads["write_ops"] or reads["reset_ops"] or reads["mapped_read_pages"]:
+        if (reads["write_ops"] or reads["reset_ops"] or
+                reads["mapped_read_pages"]):
             raise RuntimeError(f"read-only workload wrote data: {reads}")
         mixed = run(binary, 75, 1000, lba)
         if not mixed["read_ops"] or not mixed["write_ops"]:

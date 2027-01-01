@@ -256,7 +256,8 @@ bool cxl_receive_section(QEMUFile *f, const uint8_t *base, size_t len,
         if (!image->staged) {
             return false;
         }
-        image->data = (const uint8_t *)g_mapped_file_get_contents(image->staged);
+        image->data =
+            (const uint8_t *)g_mapped_file_get_contents(image->staged);
         return true;
     }
     image->received = g_try_malloc(len);

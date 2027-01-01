@@ -80,7 +80,8 @@ void femu_mig_install_events(FemuCtrl *n);
 
 /* Caller validates the image length against device and host limits. */
 void femu_mig_release_pages(void *opaque);
-typedef bool FemuMigWriteImage(int fd, void *opaque, uint64_t len, Error **errp);
+typedef bool FemuMigWriteImage(int fd, void *opaque, uint64_t len,
+                               Error **errp);
 GMappedFile *femu_mig_stage_image(FemuMigWriteImage *write_image, void *opaque,
                                   uint64_t len, Error **errp);
 

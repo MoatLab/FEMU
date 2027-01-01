@@ -374,7 +374,7 @@ int nvme_init_namespaces(FemuCtrl *n, Error **errp)
             return 1;
         }
         /*
-         * Open-Channel keeps its tables on the controller and cannot be one mode
+         * Open-Channel stores tables on the controller and cannot be one mode
          * among several, so it stays a single-namespace controller.
          */
         if (n->num_namespaces > 1 && ns_modes[i] == FEMU_OCSSD_MODE) {
@@ -417,7 +417,7 @@ int nvme_init_namespaces(FemuCtrl *n, Error **errp)
      * that pointer with a fresh object, leaking the first and aliasing both
      * namespaces onto the second's tables. Unlike OCSSD, CSD can coexist with
      * other modes on the same controller -- only a second CSD namespace is the
-     * problem -- so count CSD namespaces rather than rejecting the mode outright.
+     * problem. Count CSD namespaces rather than rejecting the mode outright.
      */
     /* metadata is carried by the plain block data path only */
     if (n->meta) {
@@ -442,7 +442,8 @@ int nvme_init_namespaces(FemuCtrl *n, Error **errp)
             n_csd += (ns_modes[i] == FEMU_CSD_MODE);
         }
         if (n_csd > 1) {
-            error_setg(errp, "csd supports at most one namespace per controller");
+            error_setg(errp,
+                       "csd supports at most one namespace per controller");
             return 1;
         }
         if (femu_csd_check_namespaces(n, n_csd, errp)) {
@@ -565,8 +566,8 @@ int nvme_init_namespaces(FemuCtrl *n, Error **errp)
         NvmeNamespace *ns = &n->namespaces[i];
 
         /*
-         * Pack the slices in order: each namespace starts where the previous one
-         * ended, so variable sizes leave no gap and no overlap. With one namespace
+         * Pack slices in order. Each namespace starts where the previous one
+         * ended, avoiding gaps and overlaps. With a single namespace
          * the offset is 0 and the size is the whole backend, exactly as before.
          */
         ns->size = ns_sizes[i];

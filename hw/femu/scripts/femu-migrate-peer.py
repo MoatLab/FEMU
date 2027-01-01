@@ -55,8 +55,8 @@ def negotiate(source, destination, devices):
             try:
                 select(source, path, previous)
             except Exception as err:
-                print(f"Rollback failed for {path or 'default controller'}: {err}",
-                      file=sys.stderr)
+                print(f"Rollback failed for {path or 'default controller'}: "
+                      f"{err}", file=sys.stderr)
         print("A lost reply can leave source settings uncertain. "
               "Query all source controllers before migration.", file=sys.stderr)
         raise
@@ -83,7 +83,8 @@ def main():
     for pair in args.device or []:
         src, sep, dst = pair.partition("=")
         if not src or (sep and (not dst or args.clear or "=" in dst)):
-            parser.error("expected SRC for --clear or SRC[=DST] for negotiation")
+            parser.error(
+                "expected SRC for --clear or SRC[=DST] for negotiation")
         devices.append((src, dst or src))
     if any(len(set(paths)) != len(paths) for paths in zip(*devices)):
         parser.error("each source and destination path must be unique")
@@ -100,5 +101,6 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, QMPError, ValueError, KeyError, TypeError, AttributeError) as exc:
+    except (OSError, QMPError, ValueError, KeyError,
+            TypeError, AttributeError) as exc:
         sys.exit(f"FEMU migration negotiation failed: {exc}")

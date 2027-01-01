@@ -875,7 +875,8 @@ def run_migration(qemu: Path, gib: int, sparse: bool, stage: bool,
         start = time.monotonic()
         a.qmp_client.execute("migrate", uri)
         for driver in (a, b):
-            wait_migration(driver, "completed", start + (240 if batches else 120))
+            wait_migration(driver, "completed",
+                           start + (240 if batches else 120))
 
         elapsed = time.monotonic() - start
         after = [read_proc_rss_kib(p.pid) for p in (src, dst)]
@@ -1221,7 +1222,8 @@ def main() -> int:
             for sparse in (False, True):
                 run_migration(args.qemu.resolve(), 1, sparse, True, batches,
                               recovery=True)
-                print(f"recovery passed: v{3 if batches else 2} sparse={sparse}")
+                print(f"recovery passed: v{3 if batches else 2}"
+                      f" sparse={sparse}")
         return 0
 
     if args.check_stream_v3:

@@ -143,7 +143,8 @@ GMappedFile *femu_checkpoint_stage(FemuCheckpoint *cp, off_t off, size_t len,
             return NULL;
         }
         if (qemu_write_full(fileno(file), buf, bytes) != bytes) {
-            error_setg_errno(errp, errno, "persist_file: cannot stage section bytes");
+            error_setg_errno(errp, errno,
+                             "persist_file: cannot stage section bytes");
             fclose(file);
             return NULL;
         }
@@ -306,8 +307,10 @@ static bool write_generation(int fd, GArray *segs, FemuCheckpoint *old,
             size_t take = MIN(part->len - used, len - done);
 
             if (part->staged) {
-                if (!read_at(fileno(part->staged), scratch + done, take, used)) {
-                    error_setg(errp, "persist_file: cannot read staged section");
+                if (!read_at(fileno(part->staged), scratch + done, take,
+                             used)) {
+                    error_setg(errp,
+                               "persist_file: cannot read staged section");
                     return false;
                 }
             } else if (take == len) {

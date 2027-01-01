@@ -389,7 +389,8 @@ void ftl_advance(FemuBlockEngine *eng, uint64_t model_ns);
  * group per engine and does not reconstruct in-flight device events.
  */
 bool ftl_power_cut(FemuBlockEngine *eng, uint64_t cut_ns);
-void ftl_engine_mapping_digest(FemuBlockEngine *eng, uint32_t nsid, char out[65]);
+void ftl_engine_mapping_digest(FemuBlockEngine *eng, uint32_t nsid,
+                               char out[65]);
 void ftl_engine_stats(FemuBlockEngine *eng, FtlEngineStats *out);
 bool ftl_engine_check_invariants(FemuBlockEngine *eng, char **err_out);
 /*

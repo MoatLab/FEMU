@@ -63,13 +63,15 @@ static inline bool ftl_cxl_geometry(uint64_t bytes, uint32_t channels,
             need++;
         }
         if (!ftl_cxl_spare(pages, line, high, need)) {
-            snprintf(err, len, "NAND geometry leaves too little over-provisioning "
+            snprintf(err, len,
+                     "NAND geometry leaves too little over-provisioning "
                      "for garbage collection at any blocks-per-plane; raise "
                      "gc-threshold-high or use fewer pages per line");
             return false;
         }
         if (*blocks && need > *blocks) {
-            snprintf(err, len, "NAND geometry leaves too little over-provisioning "
+            snprintf(err, len,
+                     "NAND geometry leaves too little over-provisioning "
                      "for garbage collection: blocks-per-plane must be at least "
                      "%u with gc-threshold-high=%u", need, high);
             return false;

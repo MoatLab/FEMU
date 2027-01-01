@@ -217,7 +217,8 @@ static bool femu_mig_quiesce(FemuCtrl *n, Error **errp)
         if (!n->mig_stop_error) {
             n->mig_vm_stopped = true;
             if (!femu_mig_backlog_empty(n)) {
-                n->mig_stop_error = "completion queue full with parked requests";
+                n->mig_stop_error =
+                    "completion queue full with parked requests";
             } else if (!femu_mig_rings_empty(n)) {
                 n->mig_stop_error = "paused controller has pending I/O";
             } else {
@@ -1262,7 +1263,8 @@ static bool mig_prepare_ring(FemuCtrl *n, FemuMigQueue *mq,
     }
     if (mq->flags & FEMU_MIG_Q_DISCONTIG) {
         if (!mq->pages) {
-            error_setg(errp, "femu: missing page list for %s %u", kind, mq->qid);
+            error_setg(errp, "femu: missing page list for %s %u", kind,
+                       mq->qid);
             return false;
         }
         mem->pages = g_steal_pointer(&mq->pages);
