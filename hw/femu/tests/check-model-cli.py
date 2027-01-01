@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Exercise synthetic mode without supplying a trace."""
+"""Check standalone replay, checkpoint compatibility and synthetic zoning."""
 
+import hashlib
 import json
 import subprocess
 import sys
@@ -72,8 +73,73 @@ def replay_checks(binary):
             raise RuntimeError((saved, loaded))
 
 
+def checkpoint_checks(binary):
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        trace = root / "trace.csv"
+        legacy = root / "legacy"
+        checked = root / "checked"
+        candidate = root / "candidate"
+        output = root / "result.csv"
+        base = [binary, "--mode", "bbssd", "--size-mb", "4",
+                "--payload-mode", "bytes", "--mapping-digest",
+                "--trace", str(trace)]
+
+        def invoke(*args, reject=False):
+            proc = subprocess.run([*base, *args], capture_output=True,
+                                  text=True, timeout=30)
+            if reject:
+                if (proc.returncode != 1 or "load checkpoint failed" not in
+                        proc.stderr or output.exists()):
+                    raise RuntimeError((args, proc.returncode, proc.stderr))
+                return None
+            proc.check_returncode()
+            return json.loads(proc.stdout)
+
+        # Write Zeroes with DEAC clear allocates a real page without a
+        # synthetic payload. The two native versions share the same body.
+        trace.write_text("0,,1,1,1,8,0,8,0,,1,0\n", encoding="ascii")
+        invoke("--save-checkpoint", legacy)
+        saved = invoke("--save-checkpoint", checked, "--checked-checkpoint")
+        trace.write_text("1,,1,2,1,2,0,8,0\n", encoding="ascii")
+        original = checked.read_bytes()
+        body_size = legacy.stat().st_size
+        strict = ["--checked-checkpoint"]
+        for image, options in ((legacy, []), (checked, []), (checked, strict)):
+            loaded = invoke("--from-checkpoint", image, *options)
+            if (loaded["failed_commands"] or loaded["host_write_pages"] != 1
+                    or loaded["mapping_digest"] != saved["mapping_digest"]):
+                raise RuntimeError(loaded)
+        invoke("--from-checkpoint", legacy, *strict, "--output", output,
+               reject=True)
+        invoke("--from-checkpoint", checked, "--buffer-size", "17",
+               "--output", output, reject=True)
+
+        # Older checked images ended in configuration identity and checksum
+        # immediately after the native body, before wear records existed.
+        old = original[:body_size] + original[-64:-32]
+        candidate.write_bytes(old + hashlib.sha256(old).digest())
+        loaded = invoke("--from-checkpoint", candidate, *strict)
+        if loaded["mapping_digest"] != saved["mapping_digest"]:
+            raise RuntimeError(loaded)
+
+        for offset in (0, body_size - 1, body_size, -64, -1):
+            corrupt = bytearray(original)
+            corrupt[offset] ^= 1
+            candidate.write_bytes(corrupt)
+            invoke("--from-checkpoint", candidate, "--output", output,
+                   reject=True)
+        for malformed in (original[:-1], original + b"x"):
+            candidate.write_bytes(malformed)
+            invoke("--from-checkpoint", candidate, *strict,
+                   "--output", output, reject=True)
+        if checked.read_bytes() != original:
+            raise RuntimeError("checkpoint changed during restore")
+
+
 def main(binary):
     replay_checks(binary)
+    checkpoint_checks(binary)
     # The default 256 MiB namespace fits exactly 65536 4 KiB appends.
     for lba in (512, 4096):
         full = run(binary, 0, 65536, lba)

@@ -123,6 +123,11 @@ femu_model_exe = executable(
   build_by_default: true,
 )
 
+test('femu-model-cli', python,
+     args: [files('check-model-cli.py'), femu_model_exe],
+     timeout: 120,
+     suite: ['unit', 'femu-unit'])
+
 # The property reference is generated from the binary's own help text, so a
 # property without a description, or a reference that no longer matches the
 # binary, fails here as well as in CI.

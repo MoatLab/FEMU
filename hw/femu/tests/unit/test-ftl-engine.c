@@ -340,6 +340,87 @@ static void test_checkpoint_contention(void)
 }
 #endif
 
+/* A rejected restore must keep the destination buffer and its undo copy.
+ * A successful one replaces both, including on an already used engine. */
+static void test_checkpoint_replace(void)
+{
+    FemuBlockConfig cfg;
+    FemuBlockEngine *source, *used, *fresh;
+    FemuIssue issue = { .id = 1, .arrival_ns = 1000 };
+    uint8_t bytes[4096];
+    FtlIo io = { .op = FTL_OP_WRITE, .nsid = 1, .nlb = 8, .write_buf = bytes };
+    FtlEngineStats expected, actual;
+    g_autofree char *dir = g_dir_make_tmp("femu-restore-XXXXXX", NULL);
+    g_autofree char *path = g_build_filename(dir, "checkpoint", NULL);
+    g_autofree char *lock = g_strconcat(path, ".lock", NULL);
+    g_autofree char *bad = g_build_filename(dir, "truncated", NULL);
+
+    g_assert_nonnull(dir);
+    femu_block_config_default(&cfg);
+    cfg.devsz_mb = 3;
+    cfg.nchs = cfg.luns_per_ch = 2;
+    cfg.pgs_per_blk = 16;
+    cfg.blks_per_pl = 20;
+    cfg.payload_mode = FEMU_PAYLOAD_BYTES;
+    cfg.buffer_size = 8;
+    cfg.prog_mode = 3;
+    cfg.cell_pages = 3;
+    cfg.oneshot_prog_ns = 900000;
+    cfg.oneshot_latch_ns = 25000;
+    source = ftl_engine_create(&cfg, NULL);
+    used = ftl_engine_create(&cfg, NULL);
+    fresh = ftl_engine_create(&cfg, NULL);
+    g_assert_nonnull(source);
+    g_assert_nonnull(used);
+    g_assert_nonnull(fresh);
+
+    memset(bytes, 0x31, sizeof(bytes));
+    g_assert_cmpuint(ftl_submit(source, &issue, &io).status, ==, FEMU_MODEL_OK);
+    g_assert_true(ftl_engine_save_checked(source, path, NULL));
+    ftl_engine_stats(source, &expected);
+    g_assert_cmpuint(expected.oneshot_seals, ==, 1);
+    g_assert_cmpuint(expected.oneshot_pending, ==, 0);
+
+    memset(bytes, 0x42, sizeof(bytes));
+    g_assert_cmpuint(ftl_submit(used, &issue, &io).status, ==, FEMU_MODEL_OK);
+    g_assert_true(g_file_set_contents(bad, "short", 5, NULL));
+    g_assert_false(ftl_engine_load_checked(used, bad, NULL));
+    io.op = FTL_OP_COMPARE;
+    g_assert_cmpuint(ftl_submit(used, &issue, &io).status, ==, FEMU_MODEL_OK);
+    g_assert_true(ftl_power_cut(used, 2000000));
+    memset(bytes, 0, sizeof(bytes));
+    g_assert_cmpuint(ftl_submit(used, &issue, &io).status, ==, FEMU_MODEL_OK);
+
+    io.op = FTL_OP_WRITE;
+    issue.arrival_ns = 3000000;
+    g_assert_cmpuint(ftl_submit(used, &issue, &io).status, ==, FEMU_MODEL_OK);
+    g_assert_true(ftl_engine_load_checked(used, path, NULL));
+    g_assert_true(ftl_engine_load_checked(fresh, path, NULL));
+    memset(bytes, 0x31, sizeof(bytes));
+    io.op = FTL_OP_COMPARE;
+    issue.arrival_ns = 5000000;
+    g_assert_true(ftl_power_cut(used, issue.arrival_ns));
+    g_assert_true(ftl_power_cut(fresh, issue.arrival_ns));
+    FtlResult a = ftl_submit(used, &issue, &io);
+    FtlResult b = ftl_submit(fresh, &issue, &io);
+
+    g_assert_cmpuint(a.status, ==, FEMU_MODEL_OK);
+    g_assert_cmpuint(b.status, ==, FEMU_MODEL_OK);
+    g_assert_cmpuint(a.completion_ns, ==, b.completion_ns);
+    ftl_engine_stats(used, &actual);
+    g_assert_cmpuint(actual.oneshot_seals, ==, expected.oneshot_seals);
+    g_assert_cmpuint(actual.host_write_pages, ==, expected.host_write_pages);
+    ftl_engine_destroy(source);
+    ftl_engine_destroy(used);
+    ftl_engine_destroy(fresh);
+    unlink(path);
+    unlink(bad);
+#ifdef __linux__
+    unlink(lock);
+#endif
+    rmdir(dir);
+}
+
 static void test_bbssd_checkpoint_continuation(void)
 {
     FemuBlockConfig cfg;
@@ -845,6 +926,8 @@ int main(int argc, char **argv)
     g_test_add_func("/femu/ftl-engine/checkpoint-contention",
                     test_checkpoint_contention);
 #endif
+    g_test_add_func("/femu/ftl-engine/checkpoint-replace",
+                    test_checkpoint_replace);
     g_test_add_func("/femu/ftl-engine/checkpoint-continuation",
                     test_bbssd_checkpoint_continuation);
     g_test_add_func("/femu/ftl-engine/fdp-multi-ruh",
