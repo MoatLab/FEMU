@@ -68,7 +68,7 @@ or in the HMP monitor with `qom-get` and `qom-set`. Event counters are cleared b
 | `der-ratio` | `uint64` | Run time only: direct-map this fraction of pages, one of 0, 50, 75, 90, 95, 97, 98, 99, 995 (99.5%), 999 (99.9%) or 100 percent; needs der other than off and no uncached ranges, and der=memslot refuses a ratio whose unmapped gaps outnumber the free aliases |
 | `control-command` | `uint64` | Run time only: writing runs that experiment control command with control-argument before qom-set returns; reading gives the last command |
 | `control-argument` | `uint64` | Argument for the next control-command write; reading gives the last argument used, which a Get LSA control command also sets |
-| `checkpoint-save` | `string` | Write-only file name for a cold checkpoint of stopped, detached media after flush-cache |
+| `checkpoint-save` | `string` | Write-only destination for a cold checkpoint of stopped, detached media after flush-cache. Choose a new file name. POSIX publication requires hard links and directory sync |
 | `control-status` | `uint64` | Read-only result of the last control command: 0 success, 1 error, 2 a Get LSA command still queued |
 | `flush-cache` | `bool` | Write-only: true revokes direct mappings, writes dirty pages back, drops unpinned pages and waits for the modelled media time |
 | `stats-reset` | `bool` | Write-only: true copies the counters to the last-* properties, then clears the event counters |
