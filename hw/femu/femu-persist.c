@@ -425,26 +425,72 @@ static void persist_tcg_segs(FemuCtrl *n, GArray *segs)
     }
 }
 
-static void persist_seg_extent(GArray *segs, uint64_t off, const void *src,
-                               uint64_t len, bool copy)
+/* One append-only stream for all background payloads and logical maps.
+ * Retain small images in a fallible arena. Spill once on pressure. */
+typedef struct MediaCopy {
+    PersistSeg seg;
+    int error;
+} MediaCopy;
+
+#define MEDIA_ARENA (8 * MiB)
+
+static void persist_media(GArray *segs, MediaCopy *copy, const void *src,
+                          size_t len)
 {
-    uint8_t *hdr = g_malloc(16);
+    PersistSeg *seg;
+
+    if (!copy) {
+        persist_seg(segs, src, len, NULL, NULL);
+        return;
+    }
+    seg = &copy->seg;
+    if (!len || copy->error) {
+        return;
+    }
+    if (len > SIZE_MAX - seg->len || seg->len + len > INT64_MAX) {
+        copy->error = EOVERFLOW;
+        return;
+    }
+    if (!seg->staged && (!seg->own || seg->len + len > MEDIA_ARENA)) {
+        seg->staged = tmpfile();
+        if (!seg->staged || (seg->len &&
+            fwrite(seg->own, 1, seg->len, seg->staged) != seg->len)) {
+            copy->error = errno ? errno : EIO;
+            return;
+        }
+        g_clear_pointer(&seg->own, g_free);
+    }
+    if (seg->staged) {
+        if (fwrite(src, 1, len, seg->staged) != len) {
+            copy->error = errno ? errno : EIO;
+            return;
+        }
+    } else {
+        memcpy((uint8_t *)seg->own + seg->len, src, len);
+    }
+    seg->len += len;
+}
+
+static void persist_seg_extent(GArray *segs, uint64_t off, const void *src,
+                               uint64_t len, MediaCopy *copy)
+{
+    uint8_t hdr[16];
 
     stq_le_p(hdr, off);
     stq_le_p(hdr + 8, len);
-    persist_seg(segs, hdr, 16, hdr, NULL);
-    if (len) {
-        if (copy) {
-            void *dup = g_memdup2(src, (size_t)len);
+    if (copy) {
+        persist_media(segs, copy, hdr, sizeof(hdr));
+    } else {
+        uint8_t *owned = g_memdup2(hdr, sizeof(hdr));
 
-            persist_seg(segs, dup, (size_t)len, dup, NULL);
-        } else {
-            persist_seg(segs, src, (size_t)len, NULL, NULL);
-        }
+        persist_seg(segs, owned, sizeof(hdr), owned, NULL);
+    }
+    if (len) {
+        persist_media(segs, copy, src, len);
     }
 }
 
-static void persist_sparse_backend_segs(FemuCtrl *n, GArray *segs, bool copy)
+static void persist_sparse_backend_segs(FemuCtrl *n, GArray *segs, MediaCopy *copy)
 {
     SsdDramBackend *b = n->mbe;
     const uint8_t *base = b ? b->logical_space : NULL;
@@ -505,13 +551,13 @@ static void persist_sparse_backend_segs(FemuCtrl *n, GArray *segs, bool copy)
     if (run_len) {
         persist_seg_extent(segs, run_off, base + run_off, run_len, copy);
     }
-    persist_seg_extent(segs, UINT64_MAX, NULL, 0, false);
+    persist_seg_extent(segs, UINT64_MAX, NULL, 0, copy);
 }
 
 static void persist_sparse_one_bm(const uint8_t *bm, size_t blen,
                                   const unsigned long *leaf_pop,
                                   uint64_t pop_leaves, bool may_have_bits,
-                                  GArray *segs, bool copy)
+                                  GArray *segs, MediaCopy *copy)
 {
     if (bm && blen && may_have_bits) {
         if (leaf_pop && pop_leaves) {
@@ -541,7 +587,7 @@ static void persist_sparse_one_bm(const uint8_t *bm, size_t blen,
             }
         }
     }
-    persist_seg_extent(segs, UINT64_MAX, NULL, 0, false);
+    persist_seg_extent(segs, UINT64_MAX, NULL, 0, copy);
 }
 
 static bool persist_emit_ftl(void *opaque, const uint8_t *data, size_t len)
@@ -627,15 +673,12 @@ static bool persist_zns_section(FemuCtrl *n, GArray *segs, Error **errp)
     return true;
 }
 
-/*
- * The file as a list of pieces; the workers are paused. With @pre, the
- * dense backend and bitmaps go to the buffers in @pre (backend, then util
- * and uncorrectable of each namespace); with @copy_sparse, sparse extents
- * duplicate their slices so the list holds no live state.
- */
-static GArray *persist_segs(FemuCtrl *n, void **pre, bool in_place,
-                            bool copy_sparse, Error **errp)
+/* Workers are quiescent until all background segments are owned. */
+static GArray *persist_segs(FemuCtrl *n, bool in_place, bool background,
+                            Error **errp)
 {
+    MediaCopy media = { 0 };
+    MediaCopy *copy = background ? &media : NULL;
     bool sparse = persist_use_sparse(n);
     bool has_opal = n->opal && !n->kpio;
     bool has_zns = n->femu_mode == FEMU_ZNSSD_MODE;
@@ -650,45 +693,46 @@ static GArray *persist_segs(FemuCtrl *n, void **pre, bool in_place,
     GByteArray *lsi = femu_lsi_save(n);
     GArray *segs = g_array_new(false, false, sizeof(PersistSeg));
     size_t remaining = PERSIST_SECTION_MEMORY;
-    int k = 0;
+
+    if (copy) {
+        media.seg.own = g_try_malloc(MEDIA_ARENA);
+        remaining -= MEDIA_ARENA;
+    }
 
     persist_seg(segs, meta, persist_meta_len(n), meta, NULL);
     if (sparse) {
-        persist_sparse_backend_segs(n, segs, copy_sparse);
+        persist_sparse_backend_segs(n, segs, copy);
         for (uint32_t i = 0; i < n->num_namespaces; i++) {
             NvmeNamespace *ns = &n->namespaces[i];
             size_t len = persist_bitmap_len(ns);
 
             persist_sparse_one_bm((const uint8_t *)ns->util, len,
                                   ns->util_pop, ns->util_pop_leaves, true,
-                                  segs, copy_sparse);
+                                  segs, copy);
             persist_sparse_one_bm((const uint8_t *)ns->uncorrectable, len,
                                   NULL, 0,
                                   qatomic_read(&ns->lsi_nr_unc) > 0,
-                                  segs, copy_sparse);
+                                  segs, copy);
         }
     } else {
-        if (pre) {
-            memcpy(pre[k], n->mbe->logical_space, n->mbe->size);
-            persist_seg(segs, pre[k], n->mbe->size, pre[k], NULL);
-            k++;
-        } else {
-            persist_seg(segs, n->mbe->logical_space, n->mbe->size, NULL, NULL);
-        }
+        persist_media(segs, copy, n->mbe->logical_space, n->mbe->size);
         for (uint32_t i = 0; i < n->num_namespaces; i++) {
             NvmeNamespace *ns = &n->namespaces[i];
             size_t len = persist_bitmap_len(ns);
-            const void *bm[2] = { ns->util, ns->uncorrectable };
 
-            for (int b = 0; b < 2; b++) {
-                if (pre) {
-                    memcpy(pre[k], bm[b], len);
-                    persist_seg(segs, pre[k], len, pre[k], NULL);
-                    k++;
-                } else {
-                    persist_seg(segs, bm[b], len, NULL, NULL);
-                }
-            }
+            persist_media(segs, copy, ns->util, len);
+            persist_media(segs, copy, ns->uncorrectable, len);
+        }
+    }
+    if (copy) {
+        media.seg.p = media.seg.own;
+        g_array_append_val(segs, media.seg);
+        if (media.error || (media.seg.staged && fflush(media.seg.staged))) {
+            error_setg_errno(errp, media.error ? media.error : errno,
+                             "femu-save-data: cannot stage media");
+            g_byte_array_unref(lsi);
+            persist_segs_free(segs);
+            return NULL;
         }
     }
     persist_seg_len(segs, lsi->len);
@@ -942,7 +986,7 @@ static bool persist_save_to(FemuCtrl *n, const char *path, Error **errp)
     if (!persist_torn_check(n, errp)) {
         return false;
     }
-    segs = persist_segs(n, NULL, indexed && !sparse, false, errp);
+    segs = persist_segs(n, indexed && !sparse, false, errp);
     if (!segs) {
         return false;
     }
@@ -981,6 +1025,7 @@ static bool persist_save_to(FemuCtrl *n, const char *path, Error **errp)
  * per device, in n->save_job, which only the BQL holder changes.
  */
 struct FemuSaveJob {
+    uint64_t capture_us, publication_us;
     FemuCtrl *n;
     QemuThread thread;
     QEMUBH *bh;             /* the writer's end, in the main loop */
@@ -997,7 +1042,9 @@ static void *persist_job_run(void *opaque)
     FemuSaveJob *job = opaque;
 
     qemu_event_wait(&job->go);
+    job->publication_us = g_get_monotonic_time();
     persist_write_file(job->path, job->segs, false, &job->err);
+    job->publication_us = g_get_monotonic_time() - job->publication_us;
     qemu_bh_schedule(job->bh);
     return NULL;
 }
@@ -1027,6 +1074,7 @@ static void persist_job_end(FemuCtrl *n, bool emit)
     if (emit) {
         dev = object_get_canonical_path(OBJECT(n));
         qapi_event_send_femu_save_data_done(dev, job->path,
+                                            job->capture_us, job->publication_us,
                                             job->err ?
                                             error_get_pretty(job->err) :
                                             NULL);
@@ -2113,35 +2161,14 @@ void femu_persist_exit(FemuCtrl *n)
     persist_unlock(n);
 }
 
-/*
- * Copy the file with the workers paused, then write it in a thread. The
- * copy buffers are taken before the pause, so a host without the memory
- * fails the command and the guest sees no pause. Takes @lock_fd.
- */
+/* Capture immutable state before resuming. Takes ownership of lock_fd. */
 static bool persist_job_start(FemuCtrl *n, char *path, int lock_fd,
                               Error **errp)
 {
-    bool sparse = persist_use_sparse(n);
-    g_autofree void **pre = sparse ? NULL :
-                            g_new0(void *, 1 + 2 * n->num_namespaces);
     FemuSaveJob *job;
     bool resume;
-    int k = 0;
+    int64_t start = g_get_monotonic_time();
 
-    if (!sparse) {
-        pre[k++] = g_try_malloc(n->mbe->size);
-        for (uint32_t i = 0; i < n->num_namespaces; i++) {
-            pre[k++] = g_try_malloc(persist_bitmap_len(&n->namespaces[i]));
-            pre[k++] = g_try_malloc(persist_bitmap_len(&n->namespaces[i]));
-        }
-        for (int i = 0; i < k; i++) {
-            if (!pre[i]) {
-                error_setg(errp, "femu-save-data: cannot allocate the %" PRIu64
-                           " byte copy of the device", (uint64_t)n->mbe->size);
-                goto fail;
-            }
-        }
-    }
     if (n->persist_ftl) {
         if (!persist_drain(n, &resume, errp)) {
             goto fail;
@@ -2154,12 +2181,10 @@ static bool persist_job_start(FemuCtrl *n, char *path, int lock_fd,
         goto fail;
     }
     job = g_new0(FemuSaveJob, 1);
-    /* the list owns the buffers now */
-    job->segs = persist_segs(n, pre, false, sparse, errp);
+    job->segs = persist_segs(n, false, true, errp);
     nvme_resume_pollers(n, resume);
+    job->capture_us = g_get_monotonic_time() - start;
     if (!job->segs) {
-        /* persist_segs consumed the preallocated copies on failure too. */
-        k = 0;
         g_free(job);
         goto fail;
     }
@@ -2176,9 +2201,6 @@ static bool persist_job_start(FemuCtrl *n, char *path, int lock_fd,
     return true;
 
 fail:
-    for (int i = 0; i < k; i++) {
-        g_free(pre[i]);
-    }
     g_free(path);
     close(lock_fd);
     return false;

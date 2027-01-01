@@ -2631,6 +2631,10 @@
 #
 # @file: the file, as resolved
 #
+# @capture-us: microseconds from drain request through poller resume
+#
+# @publication-us: microseconds writing and synchronizing the snapshot
+#
 # @error: why the save failed.  The file can then be the old one, or
 #     the new one without a durable directory entry.  Absent on
 #     success.
@@ -2638,7 +2642,8 @@
 # Since: 10.1
 ##
 { 'event': 'FEMU_SAVE_DATA_DONE',
-  'data': { 'path': 'str', 'file': 'str', '*error': 'str' } }
+  'data': { 'path': 'str', 'file': 'str', 'capture-us': 'uint64',
+            'publication-us': 'uint64', '*error': 'str' } }
 
 ##
 # @femu-reload-nand:
