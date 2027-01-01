@@ -463,7 +463,7 @@ own description allows. A message keeps its format directives (`%s`,
 - events_log needs events_file
 - events_log: '%s' is the events_file, or a persist_file, pel_file, io_trace or events_log of a device
 - events_start=qmp needs events_file
-- femu: migratable=on requires fixed, equal independent bbssd namespaces with a single worker and no metadata/PI, CMB or events_file
+- femu: migratable=on requires fixed, equal independent bbssd namespaces with a single worker and no metadata/PI, CMB, events_file, SDC, rain_loss or KPIO
 - ftl_workers > 1 requires static multi-namespace bbssd with independent FTL domains (no shared_ftl, shared_nand_bus, ns_mgmt, subsys/FDP, events_file, power_loss, fused_cw, parallel_read_kib, x-replay-clock, csd_pause, gc_idle, plm, opal or kpio)
 - parallel_read_kib needs at least two private channel groups, one per namespace, without plm, power_loss, events_file, streams, fused_cw, power_states or idle GC
 - poll_mode=adaptive is not supported with events_file
@@ -1135,7 +1135,7 @@ own description allows. A message keeps its format directives (`%s`,
 - femu: migratable=on is not supported with SR-IOV, shared storage, femu-subsys, or cxl_ssd
 - femu: migratable=on is not supported with volatile write cache or power_loss
 - femu: migratable=on requires bbssd mode
-- femu: migratable=on requires fixed, equal independent bbssd namespaces with a single worker and no metadata/PI, CMB or events_file
+- femu: migratable=on requires fixed, equal independent bbssd namespaces with a single worker and no metadata/PI, CMB, events_file, SDC, rain_loss or KPIO
 - femu: migratable=on supports at most %u I/O queues
 - femu: negotiation requires a migratable controller
 - inline_compress and inline_dedup are not supported with power_loss, persist_ftl, migratable or ftl_shards > 1
@@ -1250,7 +1250,7 @@ own description allows. A message keeps its format directives (`%s`,
 - femu: backend_mode=metaonly is not supported with memdev, migratable, cxl_ssd, persist_file, shared namespaces, meta, power_loss, durable_at_done, pi, x-opal, kpio, sdc or OCSSD
 - femu: backend_mode=sparse-file is not supported with memdev, migratable, cxl_ssd, persist_file, shared namespaces, meta, power_loss, durable_at_done, pi, x-opal, kpio, sdc or OCSSD
 - femu: memdev is not used by pure KV namespaces
-- femu: migratable=on requires fixed, equal independent bbssd namespaces with a single worker and no metadata/PI, CMB or events_file
+- femu: migratable=on requires fixed, equal independent bbssd namespaces with a single worker and no metadata/PI, CMB, events_file, SDC, rain_loss or KPIO
 - femu: onfi_mode is not supported with ns_mgmt or shared namespaces
 - femu: onfi_mode needs bbssd, CSD or KV namespaces; namespace %u is not one
 - femu: pd_open_read_limit and pd_open_close_sec need bbssd or CSD namespaces; namespace %u is KV
@@ -1637,6 +1637,7 @@ own description allows. A message keeps its format directives (`%s`,
 - persist_file: expected a regular file at '%s'
 - persist_file: incomplete staged section
 - persist_file: incremental checkpoint too large
+- persist_file: indexed checkpoint requires persist_incremental=on
 - persist_file: invalid ZNS mapped L2P count
 - persist_file: invalid ZNS mapping at LPN %
 - persist_file: invalid ZNS plane rotation
@@ -1679,6 +1680,7 @@ own description allows. A message keeps its format directives (`%s`,
 
 ## `persist_incremental`
 
+- persist_file: indexed checkpoint requires persist_incremental=on
 - persist_incremental needs persist_ftl
 
 ## `persist_load_only`
@@ -1916,6 +1918,7 @@ own description allows. A message keeps its format directives (`%s`,
 
 ## `rain_loss`
 
+- femu: migratable=on requires fixed, equal independent bbssd namespaces with a single worker and no metadata/PI, CMB, events_file, SDC, rain_loss or KPIO
 - femu: rain_loss is not supported with persist_file
 - femu: rain_loss needs rain_read_only and bbssd
 
