@@ -1075,10 +1075,11 @@ typedef struct NvmfTestSrv {
 static void *nvmf_test_srv_fn(void *opaque)
 {
     NvmfTestSrv *ts = opaque;
-    pthread_t workers[4];
+    pthread_t workers[9];
     int spawned = 0;
 
-    for (int i = 0; i < ts->nconns && i < 4; i++) {
+    assert(ts->nconns <= (int)(sizeof(workers) / sizeof(workers[0])));
+    for (int i = 0; i < ts->nconns; i++) {
         int cfd = accept(ts->lfd, NULL, NULL);
         NvmfWorkerArg *wa;
 
@@ -1120,7 +1121,8 @@ static void nvmf_cli_cmd(int fd, const NvmfCmd *cmd, const void *wdata,
 }
 
 static int nvmf_cli_connect_queue(const struct sockaddr_in *sin,
-                                  uint16_t qid, const char *subnqn)
+                                  uint16_t qid, const char *subnqn,
+                                  uint16_t controller, uint16_t expected)
 {
     NvmeTcpIcReq icreq;
     NvmeTcpIcResp icresp;
@@ -1141,10 +1143,11 @@ static int nvmf_cli_connect_queue(const struct sockaddr_in *sin,
     assert(icresp.hdr.type == NVME_TCP_ICRESP);
 
     memset(&cd, 0, sizeof(cd));
-    cd.cntlid = qid == 0 ? 0xffffU : 1U;
+    cd.cntlid = qid == 0 ? 0xffffU : controller;
+    cd.hostid[0] = controller;
     snprintf(cd.subnqn, sizeof(cd.subnqn), "%s", subnqn);
     snprintf(cd.hostnqn, sizeof(cd.hostnqn),
-             "nqn.2014-08.org.nvmexpress:uuid:selftest");
+             "nqn.2014-08.org.nvmexpress:uuid:selftest-%u", controller);
 
     memset(&cmd, 0, sizeof(cmd));
     cmd.opcode = NVME_FABRICS_OPCODE;
@@ -1155,8 +1158,79 @@ static int nvmf_cli_connect_queue(const struct sockaddr_in *sin,
     cmd.cdw11 = 127U;
     nvmf_cli_cmd(fd, &cmd, &cd, sizeof(cd));
     assert(io_all(fd, &rsp, sizeof(rsp), false));
-    assert((rsp.cqe.status >> 1) == 0);
+    assert((rsp.cqe.status >> 1) == expected);
+    if (!expected && strcmp(subnqn, NVME_DISC_SUBSYS_NAME)) {
+        assert(rsp.cqe.dw0 == controller);
+    }
     return fd;
+}
+
+static void nvmf_test_enable(int fd, bool enabled)
+{
+    NvmfCmd cmd = { .opcode = NVME_FABRICS_OPCODE, .cid = 250,
+                    .nsid = NVME_FCTYPE_PROP_SET, .cdw11 = 0x14,
+                    .cdw12 = enabled };
+    NvmeTcpRspPdu rsp;
+
+    nvmf_cli_cmd(fd, &cmd, NULL, 0);
+    assert(io_all(fd, &rsp, sizeof(rsp), false));
+    assert((rsp.cqe.status >> 1) == 0);
+}
+
+/* Hold model admission until the old queue loses its slot. A command
+ * waiting with a full payload must not use the replacement queue. */
+static int nvmf_test_reenable(NvmfTarget *t, struct sockaddr_in *sin,
+                              int admin, int old)
+{
+    int second = nvmf_cli_connect_queue(sin, 0, t->nqn, 2, 0);
+    int pending = nvmf_cli_connect_queue(sin, 3, t->nqn, 1, 0);
+    int other, replacement;
+    NvmfCmd write = { .opcode = 1, .cid = 210, .nsid = 1, .cdw12 = 7 };
+    NvmfCmd flush = { .cid = 211, .nsid = 1 };
+    NvmeTcpRspPdu rsp;
+    NvmeTcpR2tPdu r2t;
+    uint8_t data[4096] = { 0 };
+    uint64_t prior;
+
+    nvmf_test_enable(second, true);
+    other = nvmf_cli_connect_queue(sin, 1, t->nqn, 2, 0);
+    nvmf_cli_cmd(pending, &write, NULL, 0);
+    assert(io_all(pending, &r2t, sizeof(r2t), false));
+    assert(r2t.hdr.type == NVME_TCP_R2T);
+
+    pthread_mutex_lock(&t->engine_lock);
+    pthread_mutex_lock(&t->lock);
+    prior = t->tcp_cmds;
+    pthread_mutex_unlock(&t->lock);
+    nvmf_cli_cmd(old, &write, data, sizeof(data));
+    for (unsigned i = 0; ; i++) {
+        pthread_mutex_lock(&t->lock);
+        bool received = t->tcp_cmds > prior;
+        pthread_mutex_unlock(&t->lock);
+        if (received) {
+            break;
+        }
+        assert(i < 5000);
+        usleep(1000);
+    }
+    nvmf_test_enable(admin, false);
+    nvmf_test_enable(admin, true);
+    replacement = nvmf_cli_connect_queue(sin, 1, t->nqn, 1, 0);
+    pthread_mutex_unlock(&t->engine_lock);
+    assert(recv(old, &rsp, sizeof(rsp), 0) == 0);
+    assert(recv(pending, &rsp, sizeof(rsp), 0) == 0);
+    close(old);
+    close(pending);
+    nvmf_cli_cmd(other, &flush, NULL, 0);
+    assert(io_all(other, &rsp, sizeof(rsp), false));
+    assert(rsp.cqe.cid == flush.cid && !(rsp.cqe.status >> 1));
+    close(second);
+    assert(recv(other, &rsp, sizeof(rsp), 0) == 0);
+    close(other);
+    nvmf_cli_cmd(replacement, &flush, NULL, 0);
+    assert(io_all(replacement, &rsp, sizeof(rsp), false));
+    assert(rsp.cqe.cid == flush.cid && !(rsp.cqe.status >> 1));
+    return replacement;
 }
 
 static int run_self_test(void)
@@ -1217,11 +1291,11 @@ static int run_self_test(void)
 
     ts.tgt = &tgt;
     ts.lfd = lfd;
-    ts.nconns = 4; /* Discovery, admin and two I/O queues */
+    ts.nconns = 9; /* Discovery, two admins, six I/O connection attempts */
     assert(pthread_create(&th, NULL, nvmf_test_srv_fn, &ts) == 0);
 
     /* 1. Discovery controller session: Get Log Page LID=70h */
-    disc_fd = nvmf_cli_connect_queue(&sin, 0, NVME_DISC_SUBSYS_NAME);
+    disc_fd = nvmf_cli_connect_queue(&sin, 0, NVME_DISC_SUBSYS_NAME, 1, 0);
     {
         NvmfCmd cmd;
         uint8_t disc_buf[2048];
@@ -1243,7 +1317,8 @@ static int run_self_test(void)
     close(disc_fd);
 
     /* 2. Concurrent Admin QID 0 + I/O QID 1 TCP sessions */
-    adm_fd = nvmf_cli_connect_queue(&sin, 0, tgt.nqn);
+    adm_fd = nvmf_cli_connect_queue(&sin, 0, tgt.nqn, 1, 0);
+    close(nvmf_cli_connect_queue(&sin, 1, tgt.nqn, 1, 0x0182));
     {
         NvmfCmd cmd;
 
@@ -1290,7 +1365,7 @@ static int run_self_test(void)
         assert((rsp.cqe.status >> 1) == 0);
     }
 
-    io_fd = nvmf_cli_connect_queue(&sin, 1, tgt.nqn);
+    io_fd = nvmf_cli_connect_queue(&sin, 1, tgt.nqn, 1, 0);
 
     /* 3. Inline FDP Writes + R2T/H2CData non-inline Write + Readbacks */
     for (uint32_t i = 0; i < 32; i++) {
@@ -1344,7 +1419,7 @@ static int run_self_test(void)
 
     /* Interrupt an overwrite after half of H2CData. Queue 1 stays live. */
     {
-        int peer = nvmf_cli_connect_queue(&sin, 2, tgt.nqn);
+        int peer = nvmf_cli_connect_queue(&sin, 2, tgt.nqn, 1, 0);
         NvmfCmd write = { .opcode = 1, .cid = 90, .nsid = 1, .cdw12 = 7 };
         NvmfCmd flush = { .cid = 91, .nsid = 1 };
         NvmeTcpDataPdu h2c = { 0 };
@@ -1414,6 +1489,8 @@ static int run_self_test(void)
         assert(io_all(io_fd, &rsp, sizeof(rsp), false));
         assert((rsp.cqe.status >> 1) == 0);
     }
+
+    io_fd = nvmf_test_reenable(&tgt, &sin, adm_fd, io_fd);
 
     /* Losing the admin connection must also release its live I/O queue. */
     close(adm_fd);
