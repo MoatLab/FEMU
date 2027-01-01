@@ -2013,7 +2013,20 @@ static void vmstate_roundtrip(bool multi, bool sparse, bool cancel, bool v3)
     if (cancel) {
         uint8_t expected[FEMU_DATA_SIZE];
 
+        g_autofree char *file = g_build_filename(dir, "held.mig", NULL);
+        g_autofree char *held = g_strdup_printf("file:%s", file);
+
         vmstate_cancel(src->qts, dir);
+        g_assert_cmpint(femu_lsi_gen(&sc, sbuf, 16, true), ==, 0);
+        qtest_qmp_assert_success(src->qts, "{'execute':'migrate',"
+                                 "'arguments':{'uri':%s}}", held);
+        femu_mig_wait(src->qts, "failed", 30);
+        QDict *reply = qtest_qmp(src->qts, "{'execute':'query-migrate'}");
+        QDict *ret = qdict_get_qdict(reply, "return");
+        g_assert_nonnull(strstr(qdict_get_str(ret, "error-desc"), "RAE=0"));
+        qobject_unref(reply);
+        unlink(file);
+        g_assert_cmpint(femu_lsi_gen(&sc, sbuf, 16, false), ==, 0);
         memset(expected, 0xab, sizeof(expected));
         qtest_memset(src->qts, sbuf, 0, sizeof(pg));
         g_assert_cmphex(FEMU_SC(femu_rw(&sc, NVME_CMD_READ, 0, sbuf)), ==,
@@ -2041,6 +2054,19 @@ static void vmstate_roundtrip(bool multi, bool sparse, bool cancel, bool v3)
     g_assert_cmphex(FEMU_SC(femu_set_feature(&sc, NVME_INTERRUPT_VECTOR_CONF,
                     false, 0, vector, NULL)), ==, NVME_SUCCESS);
 
+    /* Mask an admin MSI and consume its CQE before switchover. Only
+     * the pending interrupt latch can cause delivery after unmask. */
+    uint64_t msi_addr = guest_alloc(&src->alloc, 4096);
+    uint8_t msi = qpci_find_capability(spdev, PCI_CAP_ID_MSI, 0);
+    g_assert_cmpint(msi, !=, 0);
+    qtest_writel(src->qts, msi_addr, 0);
+    qpci_config_writel(spdev, msi + PCI_MSI_ADDRESS_LO, msi_addr);
+    qpci_config_writel(spdev, msi + PCI_MSI_ADDRESS_HI, msi_addr >> 32);
+    qpci_config_writew(spdev, msi + PCI_MSI_DATA_64, 0x4321);
+    uint16_t flags = qpci_config_readw(spdev, msi + PCI_MSI_FLAGS);
+    qpci_config_writew(spdev, msi + PCI_MSI_FLAGS,
+                       (flags & ~PCI_MSI_FLAGS_QSIZE) | PCI_MSI_FLAGS_ENABLE);
+    qpci_io_writel(spdev, sc.bar, 0xc, 1);
     g_assert_cmphex(FEMU_SC(femu_set_feature(&sc, 0x15,
                     false, 0, 30, NULL)), ==, NVME_SUCCESS);
 
@@ -2083,6 +2109,9 @@ static void vmstate_roundtrip(bool multi, bool sparse, bool cancel, bool v3)
     dc.alloc = &dst->alloc;
     dc.bar = qpci_iomap(dpdev, 0, NULL);
     qpci_device_enable(dpdev);
+    g_assert_cmphex(qtest_readl(dst->qts, msi_addr), ==, 0);
+    qpci_io_writel(dpdev, dc.bar, 0x10, 1);
+    g_assert_cmphex(qtest_readl(dst->qts, msi_addr), ==, 0x4321);
 
     memset(pg, 0, sizeof(pg));
     qtest_memwrite(dst->qts, sbuf, pg, sizeof(pg));
