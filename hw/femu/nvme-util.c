@@ -1285,10 +1285,26 @@ bool nvme_map_queue_memory(FemuCtrl *n, NvmeQueueMemory *mem, uint64_t addr,
 {
     AddressSpace *as = pci_get_address_space(&n->parent_obj);
     dma_addr_t mapped = len;
-    void *hva = dma_memory_map(as, addr, &mapped, direction,
-                               MEMTXATTRS_UNSPECIFIED);
+    hwaddr xlat, span = len;
+    ram_addr_t offset;
+    bool write = direction == DMA_DIRECTION_FROM_DEVICE;
+    MemoryRegion *mr;
+    void *hva;
 
-    if (!hva || mapped != len) {
+    /*
+     * A queue or doorbell is shared for its entire lifetime. A DMA bounce
+     * buffer would only copy data at map or unmap, hiding live updates.
+     * Reject non-direct regions before mapping and check the actual mapping
+     * in case translation changed between the two lookups.
+     */
+    RCU_READ_LOCK_GUARD();
+    mr = address_space_translate(as, addr, &xlat, &span, write,
+                                 MEMTXATTRS_UNSPECIFIED);
+    if (!memory_access_is_direct(mr, write, MEMTXATTRS_UNSPECIFIED)) {
+        return false;
+    }
+    hva = dma_memory_map(as, addr, &mapped, direction, MEMTXATTRS_UNSPECIFIED);
+    if (!hva || mapped != len || !memory_region_from_host(hva, &offset)) {
         if (hva) {
             dma_memory_unmap(as, hva, mapped, direction, 0);
         }

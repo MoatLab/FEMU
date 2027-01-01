@@ -304,6 +304,15 @@ file size, checks that the sender sees failure, writes new data and
 retries to a fresh receiver. It verifies the destination data and FTL
 mappings for dense and sparse v2 and v3 transfers.
 
+The same test exercises a populated controller with QEMU's device-only
+save and load commands. It checks failure at each contiguous admin and
+I/O ring, both doorbell buffers and the FTL section. After each rejection
+it resumes the old queues and checks every written range. It then restores
+the original queue pages and host cursors and reloads the good state twice.
+These checks cover local FEMU mappings and queue ownership. Device-only
+images omit guest RAM, including the namespace backing. A VM manager still
+has to coordinate RAM, PCI state and interrupts across a whole-VM restore.
+
 ### Opt-in 64-bit FTL stream
 
 For dense or sparse metadata beyond the v2 limits, set `mig_stream_v3=on` and

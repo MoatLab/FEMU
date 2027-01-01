@@ -37,7 +37,7 @@ _FEMU_DIR = Path(__file__).resolve().parents[1]
 if str(_FEMU_DIR) not in sys.path:
     sys.path.insert(0, str(_FEMU_DIR))
 
-from pyfemu.qmp import QmpClient  # noqa: E402
+from pyfemu.qmp import QmpClient, QmpError  # noqa: E402
 
 BAR = 0xE0000000
 PAGE = 4096
@@ -534,6 +534,99 @@ def check_stream_v3(qemu: Path) -> None:
         print(f"v3 framing passed, {len(frames)} batches, 15 rejections")
 
 
+def check_populated_restore(qemu: Path, sparse: bool):
+    """Exercise FEMU rollback on a live controller using device-only images."""
+    device = (
+        "femu,id=scale0,bus=pci.0,addr=4,femu_mode=1,devsz_mb=128,"
+        "secsz=512,secs_per_pg=8,lba_index=3,nchs=4,luns_per_ch=4,"
+        "pls_per_lun=1,pgs_per_blk=256,blks_per_pl=10,migratable=on,"
+        "mig_file_staging=on,backend_reserve=off,"
+        f"sparse_maps={'on' if sparse else 'off'}"
+    )
+    with ExitStack() as stack:
+        tmp = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        # Device-only images omit machine configuration and VM description.
+        cmd = [str(qemu), "-machine", "pc,accel=qtest,suppress-vmdesc=on",
+               "-global", "migration.send-configuration=off", "-nodefaults",
+               "-display", "none", "-m", "64M", "-device", device]
+        proc, qt, qmp = launch_qtest(cmd, tmp / "qt", tmp / "qmp")
+        stack.enter_context(proc)
+        stack.callback(proc.terminate)
+        stack.enter_context(qt)
+        stack.enter_context(qmp)
+        drv = MiniQtestNvme(qt, qmp)
+        stack.callback(drv.qt_r.close)
+        stack.callback(drv.qmp_client.close)
+        execute = drv.qmp_client.execute
+        drv.enable_and_create_ioq()
+        drv.write_32k(0, 0x39)
+        saved = tmp / "saved"
+        bad = tmp / "rejected"
+        execute("xen-save-devices-state",
+                {"filename": str(saved), "live": False})
+        image = saved.read_bytes()
+        # The caller, not the device stream, owns guest RAM. Preserve the
+        # queue pages, completion phase and host cursor for a valid reload.
+        rings = {addr: drv.qt_read(addr, PAGE) for addr in
+                 (drv.asq, drv.acq, drv.isq, drv.icq)}
+        cursor = drv.ip, drv.it, drv.ih, drv.cid
+        ftl = image.index(b"FEMUFTL1")
+        # VMState v2 stores two arrays of 65 20-byte queues, followed by
+        # the 32-bit image length. Each DMA address is the final eight bytes.
+        start = ftl - 4 - 2 * 65 * 20
+        bar = struct.pack(">QQIIQQ", drv.asq, drv.acq, 0, 0, 0, 0)
+        db = image.rindex(bar, 0, start) + 24
+        missing = 0x10000000  # outside 64 MiB of guest RAM
+        faults = []
+        slots = ((drv.asq, "SQ 0"), (drv.isq, "SQ 1"),
+                 (drv.acq, "CQ 0"), (drv.icq, "CQ 1"))
+        for index, (addr, label) in enumerate(slots):
+            offset = start + (index // 2 * 65 + index % 2) * 20 + 12
+            if struct.unpack_from(">Q", image, offset)[0] != addr:
+                raise RuntimeError("unexpected VMState queue layout")
+            faults.append((offset, struct.pack(">Q", missing),
+                           "cannot map " + label))
+        valid = drv._alloc(PAGE)
+        for shadow, event in ((missing, valid), (valid, missing)):
+            faults.append((db, struct.pack(">QQ", shadow, event),
+                           "cannot map shadow doorbells"))
+        faults.append((ftl, b"X", "FTL section"))
+        for i, (offset, replacement, message) in enumerate(faults, 1):
+            drv.write_32k(i * 8, i)
+            changed = bytearray(image)
+            changed[offset:offset + len(replacement)] = replacement
+            bad.write_bytes(changed)
+            execute("stop")
+            try:
+                execute("xen-load-devices-state", {"filename": str(bad)})
+            except QmpError as error:
+                if message not in str(error):
+                    raise
+            else:
+                raise RuntimeError(f"accepted invalid state at {offset}")
+            execute("cont")
+            if drv.ftl_check() != (8 * (i + 1), 0, 0):
+                raise RuntimeError("rejection changed FTL mappings")
+            for j in range(i + 1):
+                if drv.read_32k(j * 8) != bytes([j or 0x39]) * (8 * PAGE):
+                    raise RuntimeError("data changed after rejected restore")
+
+        for attempt in range(2):
+            execute("stop")
+            for addr, contents in rings.items():
+                drv.qt_write(addr, contents)
+            drv.ip, drv.it, drv.ih, drv.cid = cursor
+            execute("xen-load-devices-state", {"filename": str(saved)})
+            execute("cont")
+            if (drv.ftl_check() != (8, 0, 0) or
+                    drv.read_32k(0) != bytes([0x39]) * (8 * PAGE)):
+                raise RuntimeError("failed to replace populated state")
+            drv.write_32k(8, 0x70 + attempt)
+            if drv.read_32k(8) != bytes([0x70 + attempt]) * (8 * PAGE):
+                raise RuntimeError("queue failed after successful restore")
+        print(f"restore passed: sparse={sparse}, {len(faults)} rejections")
+
+
 def wait_migration(driver, expected, deadline):
     while True:
         result = driver.qmp_client.execute("query-migrate")
@@ -996,6 +1089,8 @@ def main() -> int:
             ap.error("--check-recovery requires Linux")
         if args.check_stream_v3 or args.migrate_gib is not None:
             ap.error("--check-recovery runs a separate migration matrix")
+        for sparse in (False, True):
+            check_populated_restore(args.qemu, sparse)
         for batches in (False, True):
             for sparse in (False, True):
                 run_migration(args.qemu.resolve(), 1, sparse, True, batches,
