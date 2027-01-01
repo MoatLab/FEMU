@@ -466,15 +466,24 @@ static void test_zns_partial_overrun(void)
     }
     zftl_engine_stats(engine, &stats);
     g_assert_cmpuint(stats.page_overruns, >, 0);
-    io.op = ZFTL_OP_RESET_ZONE;
+    g_assert_cmpuint(stats.implicit_pages + stats.explicit_pages, <=,
+                     2 * zone_lbas);
+    uint64_t exhausted = io.slba;
     g_assert_cmpuint(zftl_submit(engine, &issue, &io).status, ==,
                      FEMU_MODEL_ERR_CAP_EXCEEDED);
-    io.op = ZFTL_OP_RESET_ALL;
+    io.slba = 2 * zone_lbas;
+    g_assert_cmpuint(zftl_submit(engine, &issue, &io).status, ==, FEMU_MODEL_OK);
+    io.slba = exhausted;
+    io.op = ZFTL_OP_READ;
+    g_assert_cmpuint(zftl_submit(engine, &issue, &io).status, ==, FEMU_MODEL_OK);
+    zftl_engine_stats(engine, &stats);
+    g_assert_cmpuint(stats.mapped_read_pages, ==, 1);
+    io.op = ZFTL_OP_RESET_ZONE;
     g_assert_cmpuint(zftl_submit(engine, &issue, &io).status, ==, FEMU_MODEL_OK);
     io.op = ZFTL_OP_READ;
     g_assert_cmpuint(zftl_submit(engine, &issue, &io).status, ==, FEMU_MODEL_OK);
     zftl_engine_stats(engine, &stats);
-    g_assert_cmpuint(stats.mapped_read_pages, ==, 0);
+    g_assert_cmpuint(stats.mapped_read_pages, ==, 1);
     io.op = ZFTL_OP_APPEND;
     g_assert_cmpuint(zftl_submit(engine, &issue, &io).status, ==, FEMU_MODEL_OK);
     zftl_engine_destroy(engine);

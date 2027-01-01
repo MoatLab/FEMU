@@ -633,9 +633,10 @@ includes these timing and stripe settings. It differs from older runs.
 
 The JSON field `page_overruns` counts NAND pages that did not fit after
 partial cache evictions consumed physical capacity. Their logical pages
-become unmapped. The failing command reports capacity exhaustion, and
-the engine requires Reset All before further use. Any overrun fails the
-workload. Require zero overruns for physical comparisons.
+become unmapped. Writes to the exhausted zone report capacity exhaustion
+until Reset Zone or Reset All. Reads and other zones remain available.
+When eviction exposes the failure, the incoming write to a different zone
+can complete. Any overrun still fails the workload. Require zero overruns for physical comparisons.
 
 ### Mapping footprint
 
