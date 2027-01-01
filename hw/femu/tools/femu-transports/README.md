@@ -79,9 +79,22 @@ controller reports shutdown in progress until the pending queues drain.
 Clients must keep advancing CQ heads to release space. Use a trusted local peer on a little-endian Linux system
 with 4 KiB pages. One connection owns the daemon and its DMA mappings.
 
-The local self-test exercises mapped doorbell dispatch, CQ backpressure
-and normal shutdown. External SPDK interoperability remains open. The endpoint has 16 DMA regions,
-16 I/O queue pairs, a limited admin command set and no interrupt delivery.
+The endpoint has 16 DMA regions, 16 I/O queue pairs and no interrupt
+delivery. It holds one asynchronous event request until reset. It does
+not generate asynchronous events. Controller-wide log support covers one
+empty error record, basic SMART read and write counters and one read-only
+firmware slot. Log offsets and per-namespace logs are unsupported.
+
+### SPDK integration check
+
+Use an SPDK build with the VFIOUSER NVMe initiator linked. From this
+directory, run `make femu-hostd`, then
+`python3 check-spdk.py "$SPDK_ROOT/build/bin"`. The script launches
+a fresh daemon per client in a private temporary directory. It requires
+the controller model and active NSID 1 in `spdk_nvme_identify`, then
+checks for completed reads from NSID 1 in `spdk_nvme_perf`. Both clients
+use `--no-huge` and an explicit transport address and subsystem NQN.
+Omitting the NQN can select discovery, which this endpoint does not serve.
 
 ## Build & Self-Test
 
