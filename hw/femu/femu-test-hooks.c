@@ -1106,7 +1106,13 @@ bool femu_test_poll_arm_hold_get(Object *obj, Error **errp)
 
 void femu_test_poll_arm_hold_set(Object *obj, bool val, Error **errp)
 {
-    qatomic_set(&FEMU(obj)->test_poll_arm_hold, val);
+    FemuCtrl *n = FEMU(obj);
+
+    qatomic_set(&n->test_poll_arm_hold, val);
+    if (val) {
+        /* A parked poller cannot observe the hook until it wakes. */
+        nvme_wake_all_pollers(n, false);
+    }
 }
 
 void femu_replay_clock_set(Object *obj, bool value, Error **errp)

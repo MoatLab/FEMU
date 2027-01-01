@@ -966,13 +966,15 @@ void femu_test_poll_adaptive_races(void *obj, void *data,
         qobject_unref(rsp);
 
         /* Wait until poller 1 enters ARMING (state 1). */
-        for (int tries = 0; tries < 200; tries++) {
+        int64_t arm_deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+        do {
             femu_get_poll_stats(qts, "gc-test", st);
             if (st[6] == 1) {
                 break;
             }
             g_usleep(1000);
-        }
+        } while (g_get_monotonic_time() < arm_deadline);
+        g_assert_cmpuint(st[6], ==, 1);
         qtest_memset(qts, wbuf, 0x77, FEMU_DATA_SIZE);
         {
             NvmeRwCmd rw = { 0 };
@@ -1980,7 +1982,7 @@ static void vmstate_roundtrip(bool multi, bool sparse, bool cancel, bool v3)
     g_autofree char *dev = g_strdup_printf(
         "-device femu,id=mig0,addr=04.0,femu_mode=1,devsz_mb=4,secsz=512,"
         "secs_per_pg=8,pgs_per_blk=16,blks_per_pl=40,pls_per_lun=1,"
-        "luns_per_ch=2,nchs=2,migratable=on,namespaces=%u,sparse_maps=%s,"
+        "luns_per_ch=2,nchs=2,oncs=0x1f,migratable=on,namespaces=%u,sparse_maps=%s,"
         "mig_file_staging=%s,mig_stream_v3=%s,mig_async_events=%s",
         multi ? 2 : 1, sparse ? "on" : "off", staged ? "on" : "off",
         v3 ? "on" : "off", multi ? "on" : "off");
@@ -2024,6 +2026,20 @@ static void vmstate_roundtrip(bool multi, bool sparse, bool cancel, bool v3)
     g_assert_cmphex(FEMU_SC(femu_rw_ns(&sc, NVME_CMD_WRITE,
                                       multi ? 2 : 1, 8, sbuf)), ==,
                     NVME_SUCCESS);
+
+    /* Force different semantics for written, unwritten and poisoned
+     * LBAs even if RAM migration preserved every payload byte. */
+    uint32_t vector;
+    g_assert_cmphex(FEMU_SC(femu_set_feature(&sc, NVME_ERROR_RECOVERY,
+                    false, 1, 0x10005, NULL)), ==, NVME_SUCCESS);
+    g_assert_cmphex(FEMU_SC(femu_rw(&sc, NVME_CMD_WRITE_UNCOR, 32, 0)), ==,
+                    NVME_SUCCESS);
+    g_assert_cmphex(FEMU_SC(femu_get_feature(&sc, NVME_INTERRUPT_VECTOR_CONF,
+                    NVME_GETFEAT_SELECT_CURRENT, 0, 0, &vector)), ==,
+                    NVME_SUCCESS);
+    vector ^= 1U << 16;
+    g_assert_cmphex(FEMU_SC(femu_set_feature(&sc, NVME_INTERRUPT_VECTOR_CONF,
+                    false, 0, vector, NULL)), ==, NVME_SUCCESS);
 
     /* Live migrate from src to dst over UNIX socket. */
     qtest_qmp_assert_success(src->qts,
@@ -2096,6 +2112,20 @@ static void vmstate_roundtrip(bool multi, bool sparse, bool cancel, bool v3)
         }
         qobject_unref(rsp);
     }
+
+    uint32_t result;
+    g_assert_cmphex(FEMU_SC(femu_get_feature(&dc, NVME_INTERRUPT_VECTOR_CONF,
+                    NVME_GETFEAT_SELECT_CURRENT, 0, 0, &result)), ==,
+                    NVME_SUCCESS);
+    g_assert_cmphex(result, ==, vector);
+    g_assert_cmphex(FEMU_SC(femu_get_feature(&dc, NVME_ERROR_RECOVERY,
+                    NVME_GETFEAT_SELECT_CURRENT, 1, 0, &result)), ==,
+                    NVME_SUCCESS);
+    g_assert_cmphex(result, ==, 0x10005);
+    g_assert_cmphex(FEMU_SC(femu_rw(&dc, NVME_CMD_READ, 24, sbuf)), ==,
+                    NVME_DULB);
+    g_assert_cmphex(FEMU_SC(femu_rw(&dc, NVME_CMD_READ, 32, sbuf)), ==,
+                    NVME_UNRECOVERED_READ);
 
     /* Issue a new write on destination after migration and read it back. */
     memset(pg, 0xef, sizeof(pg));

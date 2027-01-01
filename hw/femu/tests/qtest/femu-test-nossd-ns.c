@@ -1217,7 +1217,7 @@ static void check_io_trace(bool extended)
     QOSState *qs = qtest_pc_boot(
         "-machine pc -nodefaults -device femu,id=pd,addr=5,devsz_mb=16,"
         "femu_mode=2,io_trace=%s%s", path,
-        extended ? ",io_trace_extended=on,io_trace_fua=on" : "");
+        extended ? ",io_trace_extended=on,io_trace_fua=on,oncs=0x1f" : "");
     QTestState *qts = qs->qts;
     QPCIDevice *pdev = qpci_device_find(qs->pcibus, QPCI_DEVFN(5, 0));
     FemuCtrlState c = { 0 };
@@ -1232,6 +1232,19 @@ static void check_io_trace(bool extended)
                     NVME_SUCCESS);
     g_assert_cmpint(FEMU_SC(femu_rw(&c, NVME_CMD_READ, 16, buf)), ==,
                     NVME_SUCCESS);
+    if (extended) {
+        NvmeRwCmd rw = {
+            .opcode = NVME_CMD_WRITE_ZEROES,
+            .nsid = cpu_to_le32(1),
+            .slba = cpu_to_le64(24),
+            .nlb = cpu_to_le16(7),
+            .control = cpu_to_le16((1U << 9) | NVME_RW_FUA), /* DEAC + FUA */
+        };
+
+        femu_submit(&c, &c.io, (NvmeCmd *)&rw);
+        g_assert_cmpint(FEMU_SC(femu_complete(&c, &c.io, NULL, NULL)), ==,
+                        NVME_SUCCESS);
+    }
     rsp = qtest_qmp(qts, "{'execute':'device_add','arguments':{"
                     "'driver':'femu','id':'pe','addr':'6','devsz_mb':16,"
                     "'io_trace':%s}}", path);
@@ -1253,19 +1266,23 @@ static void check_io_trace(bool extended)
     for (int i = 0; lines[i]; i++) {
         g_test_message("io_trace: %s", lines[i]);
     }
-    g_assert_cmpuint(g_strv_length(lines), ==, 5);    /* 4 lines, then "" */
+    g_assert_cmpuint(g_strv_length(lines), ==, extended ? 6 : 5);
     g_assert_cmpstr(lines[0], ==, extended ?
                     "t_submit_ns,t_cqe_ns,sqid,cid,nsid,opcode,"
                     "slba,nlb,status,dspec,fua,deac" :
                     "t_submit_ns,t_cqe_ns,sqid,cid,nsid,opcode,slba,nlb,status");
-    for (int i = 1; i <= 3; i++) {
+    for (int i = 1; i <= (extended ? 4 : 3); i++) {
         g_auto(GStrv) f = g_strsplit(lines[i], ",", 0);
-        static const char *const want[4][3] = {
+        static const char *const want[5][3] = {
             { NULL }, { "0x01", "0", "8" }, { "0x01", "16", "8" },
-            { "0x02", "16", "8" },
+            { "0x02", "16", "8" }, { "0x08", "24", "8" },
         };
 
         g_assert_cmpuint(g_strv_length(f), ==, extended ? 12 : 9);
+        if (extended) {
+            g_assert_cmpstr(f[10], ==, i == 4 ? "1" : "0");
+            g_assert_cmpstr(f[11], ==, i == 4 ? "1" : "0");
+        }
         g_assert_cmpuint(g_ascii_strtoull(f[1], NULL, 10), >=,
                          g_ascii_strtoull(f[0], NULL, 10));
         g_assert_cmpstr(f[2], ==, "1");
@@ -2757,6 +2774,8 @@ void femu_test_save_background(void *obj, void *data, QGuestAllocator *alloc)
     femu_save_hold(qts, false);
     ev = qtest_qmp_eventwait_ref(qts, "FEMU_SAVE_DATA_DONE");
     evd = qdict_get_qdict(ev, "data");
+    g_assert_cmpint(qdict_get_int(evd, "capture-us"), >=, 0);
+    g_assert_cmpint(qdict_get_int(evd, "publication-us"), >=, 0);
     g_assert_false(qdict_haskey(evd, "error"));
     g_assert_cmpstr(qdict_get_str(evd, "file"), ==, k);
     g_assert_cmpstr(qdict_get_str(evd, "path"), ==, "/machine/peripheral/pd");

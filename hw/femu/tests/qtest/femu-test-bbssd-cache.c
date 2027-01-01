@@ -3746,7 +3746,7 @@ void femu_test_checkpoint_ro_dir(void *obj, void *data,
     femu_ckpt_add(qts, "x", 7, ",'femu_mode':1");
     err = femu_save_data(qts, "x", b);
     g_assert_nonnull(err);
-    g_assert_nonnull(strstr(err, "cannot test"));
+    g_assert_nonnull(strstr(err, "cannot lock"));
     g_free(err);
     qpci_unplug_acpi_device_test(qts, "x", 7);
     g_assert_cmpint(chmod(b, 0644), ==, 0);
