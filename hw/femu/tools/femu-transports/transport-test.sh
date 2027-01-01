@@ -39,7 +39,7 @@ args="console=ttyS0 panic=1 nvme_core.multipath=N femu.transport=1"
 timeout 90 "$qemu" -accel "${FEMU_GUEST_ACCEL:-tcg}" -smp 2 -m 768 \
     -nodefaults -display none -serial stdio -no-reboot \
     -kernel "$kernel" -initrd "$work/initrd.gz" \
-    -append 'console=ttyS0 panic=1 nvme_core.multipath=N femu.transport=1' |
+    -append "$args femu.pace=${FEMU_GUEST_PACE:-0}" |
     stdbuf -oL tr -d '\r' | tee "$work/console"
 grep -qx 'PASS /dev/ublkb0' "$work/console"
 grep -qx 'PASS /dev/nvme0n1' "$work/console"

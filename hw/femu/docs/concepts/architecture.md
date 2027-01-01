@@ -522,8 +522,9 @@ FEMU separates its reusable media and FTL engine from QEMU's PCIe transport:
   pacing). By default the host daemon advances simulated time by 5 µs per
   command and the TCP target by 4 µs. Both reply immediately after model
   service. With `--pace`, admission uses monotonic time and completion
-  waits for the model deadline. The host daemon waits on its queue owner
-  and TCP waits per connection outside the engine and registry locks.
+  waits for the model deadline. The host daemon admits a ready batch
+  before publishing completions in order on its queue owner. TCP waits
+  per connection outside the engine and registry locks.
   These synchronous waits and host scheduling can delay later admissions.
   Mapped doorbells use short spins followed by idle backoff. A partial
   control message continues to permit queue service.

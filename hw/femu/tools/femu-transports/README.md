@@ -73,16 +73,22 @@ and appends the final component itself.
 The Linux daemon offers one sparse BAR0 area at offset 4096, length 4096.
 The shared file has a fixed size. Its first page contains padding. Controller
 registers remain socket operations. The socket thread polls shared SQ tails
-and CQ heads while the controller is ready, which can occupy a CPU even at
-idle. Clients must advance CQ heads to release space. A partial socket frame
-can stall polling. Use a trusted local peer on a little-endian Linux system
+and CQ heads while the controller is ready, backing off after idle polls.
+Partial socket frames allow continued polling. During normal shutdown the
+controller reports shutdown in progress until the pending queues drain.
+Clients must keep advancing CQ heads to release space. Use a trusted local peer on a little-endian Linux system
 with 4 KiB pages. One connection owns the daemon and its DMA mappings.
 
-This path is unbuilt and untested. SPDK attachment, queue bring-up, reset
-and workload interoperability remain open. The endpoint has 16 DMA regions,
+The local self-test exercises mapped doorbell dispatch, CQ backpressure
+and normal shutdown. External SPDK interoperability remains open. The endpoint has 16 DMA regions,
 16 I/O queue pairs, a limited admin command set and no interrupt delivery.
 
 ## Build & Self-Test
+
+Set `FEMU_GUEST_PACE=1` for the diskless guest test to pass `--pace` to
+both daemons. The host admits a ready batch before waiting for deadlines.
+Completions within a batch remain ordered, so an earlier command with a
+long deadline can delay later commands.
 
 ```bash
 make -C hw/femu/tools/femu-transports check

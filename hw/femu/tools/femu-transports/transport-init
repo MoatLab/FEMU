@@ -11,6 +11,11 @@ export PATH=/bin
 # Keep asynchronous controller messages out of the serial result markers.
 echo 4 > /proc/sys/kernel/printk || exit 1
 ip link set lo up || exit 1
+pace=
+if grep -qw femu.pace=1 /proc/cmdline; then
+    pace=--pace
+    echo "Testing paced transport completion"
+fi
 
 wait_disk() {
     for _ in $(seq 1 100); do
@@ -109,7 +114,7 @@ interrupt_ublk() {
     # A normal stop must free the device number for the next server.
     kill -TERM "$server" && wait "$server" || return 1
     gone /dev/ublkb0 && gone /dev/ublkc0 || return 1
-    femu-hostd -t ublk &
+    femu-hostd -t ublk $pace &
     server=$!
     wait_disk /dev/ublkb0 || return 1
     write_range /dev/ublkb0 64 && read_range /dev/ublkb0 64 || return 1
@@ -135,9 +140,9 @@ interrupt_ublk() {
     verify /dev/nvme0n1 && echo "PASS interrupted ublk"
 }
 
-femu-hostd -t ublk &
+femu-hostd -t ublk $pace &
 server=$!
-femu-nvmf &
+femu-nvmf $pace &
 check_disk /dev/ublkb0 || echo UBLK-FAIL
 connect_tcp && check_disk /dev/nvme0n1 && second_client &&
     reconnect_tcp || echo TCP-FAIL

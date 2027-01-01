@@ -712,9 +712,18 @@ static void host_process_io_sq(HostServer *s, uint16_t sqid, uint16_t new_tail)
     }
     io_buf = s->scratch;
 
-    unsigned budget = s->db ? 32 : UINT_MAX;
+    struct {
+        uint64_t deadline;
+        uint32_t latency;
+        uint16_t head, cid, status;
+    } pending[HOST_QUEUE_DEPTH];
+    unsigned count = 0;
+    unsigned budget = (cq->head + cq->size - cq->tail - 1U) % cq->size;
 
-    while (budget-- && sq->head != new_tail && !host_cq_full(cq)) {
+    if (s->db && budget > 32) {
+        budget = 32;
+    }
+    while (budget-- && sq->head != new_tail) {
         HostNvmeCmd cmd = ring[sq->head];
         FemuIssue iss;
         FtlResult res;
@@ -779,11 +788,24 @@ static void host_process_io_sq(HostServer *s, uint16_t sqid, uint16_t new_tail)
         } else {
             res.status = FEMU_MODEL_ERR_INVALID;
         }
-        transport_complete(res.completion_ns);
         s->total_io++;
         s->last_lat_ns = res.latency_ns;
-        host_post_cqe(completions, cq, sqid, sq->head, cmd.cid, res.status,
-                      (uint32_t)res.latency_ns);
+        if (!transport_paced) {
+            host_post_cqe(completions, cq, sqid, sq->head, cmd.cid, res.status,
+                          (uint32_t)res.latency_ns);
+            continue;
+        }
+        pending[count].deadline = res.completion_ns;
+        pending[count].latency = res.latency_ns;
+        pending[count].head = sq->head;
+        pending[count].cid = cmd.cid;
+        pending[count++].status = res.status;
+    }
+    /* Admit the whole ready batch before waiting for its deadlines. */
+    for (unsigned i = 0; i < count; i++) {
+        transport_complete(pending[i].deadline);
+        host_post_cqe(completions, cq, sqid, pending[i].head, pending[i].cid,
+                      pending[i].status, pending[i].latency);
     }
 }
 
@@ -863,7 +885,7 @@ static bool recv_stream_exact(HostServer *s, int fd, uint8_t *buf,
         msg.msg_control = cbuf;
         msg.msg_controllen = sizeof(cbuf);
 
-        bool mapped = s && s->db && s->csts == 1U;
+        bool mapped = s && s->db && (s->csts == 1U || s->csts == 5U);
 
         n = recvmsg(fd, &msg, mapped ? MSG_DONTWAIT : 0);
         if (n < 0 && mapped && (errno == EAGAIN || errno == EWOULDBLOCK)) {
@@ -1075,16 +1097,44 @@ static void host_poll_doorbells(HostServer *s)
     }
 }
 
+/* A budgeted pass may leave commands behind. Keep processing CQ head
+ * updates and DMA mappings until all pre-shutdown submissions retire. */
+static void host_shutdown_progress(HostServer *s)
+{
+    if (s->csts != 5U) {
+        return;
+    }
+    if (s->db) {
+        host_poll_doorbells(s);
+    }
+    if (s->asq.head != s->asq.tail) {
+        return;
+    }
+    for (uint32_t mask = s->active_sq; mask; mask &= mask - 1) {
+        HostNvmeQueue *sq = &s->iosq[__builtin_ctz(mask)];
+
+        if (sq->head != sq->tail) {
+            return;
+        }
+    }
+    s->csts = 9U;
+}
+
 static bool host_wait_request(HostServer *s, int fd)
 {
     struct pollfd pfd = { .fd = fd, .events = POLLIN };
 
     unsigned idle = 0;
 
-    while (s->db && s->csts == 1U) {
+    host_shutdown_progress(s);
+    while (s->db && (s->csts == 1U || s->csts == 5U)) {
         uint64_t before = s->total_io;
 
-        host_poll_doorbells(s);
+        if (s->csts == 5U) {
+            host_shutdown_progress(s);
+        } else {
+            host_poll_doorbells(s);
+        }
         if (before != s->total_io) {
             idle = 0;
         } else if (idle < 256) {
@@ -1143,8 +1193,11 @@ static void host_write_cc(HostServer *s, uint32_t cc)
         s->acq.phase = 1;
     }
     s->cc = cc;
-    /* All issued I/O completes synchronously before this register write. */
-    s->csts = (cc & 1U) ? ((cc & (3U << 14)) ? 9U : 1U) : 0;
+    s->csts = cc & 1U;
+    if (s->csts && (cc & (3U << 14))) {
+        s->csts = (cc & (2U << 14)) ? 9U : 5U;
+        host_shutdown_progress(s);
+    }
 }
 
 static void host_serve_vfu_conn(HostServer *s, int conn_fd)
@@ -1237,7 +1290,7 @@ static void host_serve_vfu_conn(HostServer *s, int conn_fd)
                         .hva = (uint8_t *)p,
                         .fd = got_fd,
                     };
-                    if (!s->db && s->csts == 1U) {
+                    if (!s->db && (s->csts == 1U || s->csts == 5U)) {
                         host_dispatch_sq(s, 0, s->asq.tail);
                         for (uint32_t m = s->active_cq; m; m &= m - 1) {
                             host_resume_io(s, __builtin_ctz(m));
@@ -1316,7 +1369,7 @@ static void host_serve_vfu_conn(HostServer *s, int conn_fd)
                     memcpy(&s->acq_gpa, wdata, 8);
                 } else if (ra.offset >= HOST_DB_OFFSET && ra.count == 4 &&
                            ra.offset < HOST_DB_OFFSET + HOST_DB_SLOTS * 4U &&
-                           ra.offset % 4U == 0 && s->csts == 1U) {
+                           ra.offset % 4U == 0 && (s->csts == 1U || s->csts == 5U)) {
                     unsigned slot = (ra.offset - HOST_DB_OFFSET) / 4U;
                     uint32_t db;
 
@@ -1509,13 +1562,12 @@ static void mini_uring_advance_sq(MiniUring *u, uint32_t n)
 static int mini_uring_enter(MiniUring *u, uint32_t to_submit,
                             uint32_t min_complete)
 {
-    uint32_t flags = min_complete ? IORING_ENTER_GETEVENTS : 0U;
-
     uint32_t left = to_submit;
 
-    do {
+    /* A positive submit count does not guarantee the wait completed. */
+    while (left) {
         int n = syscall(__NR_io_uring_enter, u->ring_fd, left,
-                        min_complete, flags, NULL, 0);
+                        0, 0, NULL, 0);
 
         if (n < 0) {
             if (errno == EINTR) {
@@ -1523,12 +1575,26 @@ static int mini_uring_enter(MiniUring *u, uint32_t to_submit,
             }
             return -1;
         }
-        if (left && (!n || (uint32_t)n > left)) {
+        if (!n || (uint32_t)n > left) {
             errno = EIO;
             return -1;
         }
         left -= n;
-    } while (left);
+    }
+    while (min_complete) {
+        uint32_t head = atomic_load_explicit((_Atomic uint32_t *)u->cq_head,
+                                             memory_order_relaxed);
+        uint32_t tail = atomic_load_explicit((_Atomic uint32_t *)u->cq_tail,
+                                             memory_order_acquire);
+
+        if (tail - head >= min_complete) {
+            break;
+        }
+        if (syscall(__NR_io_uring_enter, u->ring_fd, 0, min_complete,
+                    IORING_ENTER_GETEVENTS, NULL, 0) < 0 && errno != EINTR) {
+            return -1;
+        }
+    }
     return to_submit;
 }
 
@@ -1546,12 +1612,7 @@ static int ublk_ctrl_rpc(MiniUring *ctrl_ring, int ctrl_fd, uint32_t cmd_op,
     memcpy(sqe + 48, ccmd, sizeof(*ccmd));
     mini_uring_advance_sq(ctrl_ring, 1);
 
-    int ent;
-
-    do {
-        ent = mini_uring_enter(ctrl_ring, 1, 1);
-    } while (ent < 0 && errno == EINTR);
-    if (ent < 0) {
+    if (mini_uring_enter(ctrl_ring, 1, 1) < 0) {
         return -errno;
     }
     head = atomic_load_explicit((_Atomic uint32_t *)ctrl_ring->cq_head,
@@ -1612,7 +1673,7 @@ static int run_ublk_server(uint64_t size_mb)
     UblkStartArg sarg;
     bool failed = false;
     pthread_t sth;
-    const uint16_t qdepth = 64;
+    const uint16_t qdepth = HOST_QUEUE_DEPTH;
     const uint32_t max_io = 131072;
     int ctrl_fd = -1;
     int cdev_fd = -1;
@@ -1770,6 +1831,7 @@ static int run_ublk_server(uint64_t size_mb)
         uint32_t head;
         uint32_t tail;
         uint32_t submitted = 0;
+        uint64_t deadlines[HOST_QUEUE_DEPTH];
 
         if (ent < 0 && errno == EINTR) {
             continue;
@@ -1791,7 +1853,7 @@ static int run_ublk_server(uint64_t size_mb)
             int32_t cres = cqe->res;
 
             head++;
-            if (cres == HOST_UBLK_IO_RES_OK && tag < qdepth) {
+            if (cres == HOST_UBLK_IO_RES_OK && tag < qdepth && submitted < qdepth) {
                 HostUblkDesc d = iods[tag];
                 uint8_t *buf = io_pool + (size_t)tag * max_io;
                 FtlResult fr;
@@ -1806,7 +1868,7 @@ static int run_ublk_server(uint64_t size_mb)
 
                 d.addr = (uint64_t)(uintptr_t)buf;
                 fr = host_ublk_dispatch(&srv, &d);
-                transport_complete(fr.completion_ns);
+                deadlines[submitted] = fr.completion_ns;
                 ic.result = (fr.status == FEMU_MODEL_OK) ?
                             (int32_t)(d.nr_sectors * 512U) : -EIO;
                 sqe[0] = (uint8_t)IORING_OP_URING_CMD_NUM;
@@ -1823,9 +1885,19 @@ static int run_ublk_server(uint64_t size_mb)
         }
         atomic_store_explicit((_Atomic uint32_t *)io_ring.cq_head, head,
                               memory_order_release);
-        if (!failed && submitted && mini_uring_enter(&io_ring, submitted, 0) < 0) {
-            perror("femu-hostd: submit COMMIT_FETCH");
-            failed = true;
+        for (uint32_t i = 0; !failed && i < submitted; ) {
+            uint32_t next = i + 1;
+
+            transport_complete(deadlines[i]);
+            while (next < submitted &&
+                   (!transport_paced || deadlines[next] <= deadlines[i])) {
+                next++;
+            }
+            if (mini_uring_enter(&io_ring, next - i, 0) < 0) {
+                perror("femu-hostd: submit COMMIT_FETCH");
+                failed = true;
+            }
+            i = next;
         }
     }
 
@@ -2130,6 +2202,41 @@ static int run_self_test(void)
     munmap(gram, 1024 * 1024);
     close(mfd);
     host_cleanup_dma(&srv);
+
+    /* More commands than the mapped dispatch budget, with a CQ that
+     * fills before shutdown can complete. */
+    {
+        HostNvmeCmd sq[64] = { 0 };
+        HostNvmeCqe cq[40] = { 0 };
+        uint32_t db[HOST_DB_SLOTS] = { 0 };
+        uint64_t before = srv.total_io;
+
+        for (unsigned i = 0; i < 48; i++) {
+            sq[i].nsid = 1;
+            sq[i].cid = i;
+        }
+        srv.db = db;
+        srv.ndma = 2;
+        srv.dma[0] = (HostDmaRegion){ 4096, sizeof(sq), (uint8_t *)sq, -1 };
+        srv.dma[1] = (HostDmaRegion){ 8192, sizeof(cq), (uint8_t *)cq, -1 };
+        srv.active_sq = srv.active_cq = 1U << 1;
+        srv.iosq[1] = (HostNvmeQueue){ .active = true, .size = 64,
+                                      .gpa = 4096, .cqid = 1 };
+        srv.iocq[1] = (HostNvmeQueue){ .active = true, .size = 40,
+                                      .gpa = 8192, .phase = 1 };
+        db[2] = 48;
+        host_write_cc(&srv, 1U | (1U << 14));
+        assert(srv.csts == 5 && srv.iosq[1].head == 32);
+        host_shutdown_progress(&srv);
+        assert(srv.csts == 5 && srv.iosq[1].head == 39);
+        db[3] = 39;
+        host_shutdown_progress(&srv);
+        assert(srv.csts == 9 && srv.total_io == before + 48);
+        assert(cq[7].cid == 47 && cq[7].status == 0);
+        srv.db = NULL;
+        srv.ndma = 0;
+        host_reset_ctrl(&srv);
+    }
 
     /* 5. Verify ublk descriptor dispatch path against libfemu-core. */
     {
