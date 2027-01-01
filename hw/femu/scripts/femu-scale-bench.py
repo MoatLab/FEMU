@@ -280,13 +280,14 @@ class MiniQtestNvme:
                 raise RuntimeError("NVMe CQ completion timeout")
             time.sleep(0.0005)
 
-    def write_32k(self, slba_4k: int, fill_byte: int) -> None:
+    def write_32k(self, slba_4k: int, fill_byte: int,
+                  nsid: int = 1) -> None:
         payload = bytes([fill_byte]) * (8 * PAGE)
         self.qt_write(self.wbuf, payload)
         sqe = nvme_sqe(
             0x01,
             self._next_cid(),
-            1,
+            nsid,
             self.wbuf,
             self.prp_w,
             slba_4k & 0xFFFFFFFF,
@@ -295,11 +296,11 @@ class MiniQtestNvme:
         )
         self._io_cmd(sqe)
 
-    def read_32k(self, slba_4k: int) -> bytes:
+    def read_32k(self, slba_4k: int, nsid: int = 1) -> bytes:
         sqe = nvme_sqe(
             0x02,
             self._next_cid(),
-            1,
+            nsid,
             self.rbuf,
             self.prp_r,
             slba_4k & 0xFFFFFFFF,
@@ -534,7 +535,8 @@ def check_stream_v3(qemu: Path) -> None:
         print(f"v3 framing passed, {len(frames)} batches, 15 rejections")
 
 
-def check_populated_restore(qemu: Path, sparse: bool):
+def check_populated_restore(qemu: Path, sparse: bool, namespaces=1,
+                            coarse=False):
     """Exercise FEMU rollback on a live controller using device-only images."""
     device = (
         "femu,id=scale0,bus=pci.0,addr=4,femu_mode=1,devsz_mb=128,"
@@ -543,6 +545,10 @@ def check_populated_restore(qemu: Path, sparse: bool):
         "mig_file_staging=on,backend_reserve=off,"
         f"sparse_maps={'on' if sparse else 'off'}"
     )
+    device += f",namespaces={namespaces}"
+    if coarse:
+        device += ",mapping=coarse-iu,iu_pages=4"
+    ids = range(1, namespaces + 1)
     with ExitStack() as stack:
         tmp = Path(stack.enter_context(tempfile.TemporaryDirectory()))
         # Device-only images omit machine configuration and VM description.
@@ -559,7 +565,8 @@ def check_populated_restore(qemu: Path, sparse: bool):
         stack.callback(drv.qmp_client.close)
         execute = drv.qmp_client.execute
         drv.enable_and_create_ioq()
-        drv.write_32k(0, 0x39)
+        for nsid in ids:
+            drv.write_32k(0, 0x39 + nsid, nsid)
         saved = tmp / "saved"
         bad = tmp / "rejected"
         execute("xen-save-devices-state",
@@ -573,11 +580,13 @@ def check_populated_restore(qemu: Path, sparse: bool):
         ftl = image.index(b"FEMUFTL1")
         # VMState v2 stores two arrays of 65 20-byte queues, followed by
         # the 32-bit image length. Each DMA address is the final eight bytes.
-        start = ftl - 4 - 2 * 65 * 20
+        # Multiple namespaces add a stream header and a first chunk header.
+        framing = 32 if namespaces > 1 else 0
+        start = ftl - framing - 4 - 2 * 65 * 20
         bar = struct.pack(">QQIIQQ", drv.asq, drv.acq, 0, 0, 0, 0)
         db = image.rindex(bar, 0, start) + 24
         missing = 0x10000000  # outside 64 MiB of guest RAM
-        faults = []
+        faults = [(0, b"X", "loading Xen device state failed")]
         slots = ((drv.asq, "SQ 0"), (drv.isq, "SQ 1"),
                  (drv.acq, "CQ 0"), (drv.icq, "CQ 1"))
         for index, (addr, label) in enumerate(slots):
@@ -591,8 +600,15 @@ def check_populated_restore(qemu: Path, sparse: bool):
             faults.append((db, struct.pack(">QQ", shadow, event),
                            "cannot map shadow doorbells"))
         faults.append((ftl, b"X", "FTL section"))
+        if namespaces == 2:
+            second = image.index(b"FEMUFTL1", ftl + 8)
+            # Reject the second section after the first has been prepared.
+            # Instance follows the 16-bit type in the 16-byte chunk header.
+            faults.append((second - 14, bytes(2), "FTL section 1"))
+            faults.append((second, b"X", "FTL section 1"))
         for i, (offset, replacement, message) in enumerate(faults, 1):
-            drv.write_32k(i * 8, i)
+            for nsid in ids:
+                drv.write_32k(i * 8, i + nsid, nsid)
             changed = bytearray(image)
             changed[offset:offset + len(replacement)] = replacement
             bad.write_bytes(changed)
@@ -605,11 +621,14 @@ def check_populated_restore(qemu: Path, sparse: bool):
             else:
                 raise RuntimeError(f"accepted invalid state at {offset}")
             execute("cont")
+            # The mapping checker inspects namespace one. Read back all.
             if drv.ftl_check() != (8 * (i + 1), 0, 0):
                 raise RuntimeError("rejection changed FTL mappings")
-            for j in range(i + 1):
-                if drv.read_32k(j * 8) != bytes([j or 0x39]) * (8 * PAGE):
-                    raise RuntimeError("data changed after rejected restore")
+            for nsid in ids:
+                for j in range(i + 1):
+                    fill = (j or 0x39) + nsid
+                    if drv.read_32k(j * 8, nsid) != bytes([fill]) * (8 * PAGE):
+                        raise RuntimeError(f"NS {nsid} changed after rejection")
 
         for attempt in range(2):
             execute("stop")
@@ -618,13 +637,18 @@ def check_populated_restore(qemu: Path, sparse: bool):
             drv.ip, drv.it, drv.ih, drv.cid = cursor
             execute("xen-load-devices-state", {"filename": str(saved)})
             execute("cont")
-            if (drv.ftl_check() != (8, 0, 0) or
-                    drv.read_32k(0) != bytes([0x39]) * (8 * PAGE)):
+            if drv.ftl_check() != (8, 0, 0):
                 raise RuntimeError("failed to replace populated state")
-            drv.write_32k(8, 0x70 + attempt)
-            if drv.read_32k(8) != bytes([0x70 + attempt]) * (8 * PAGE):
-                raise RuntimeError("queue failed after successful restore")
-        print(f"restore passed: sparse={sparse}, {len(faults)} rejections")
+            for nsid in ids:
+                expected = bytes([0x39 + nsid]) * (8 * PAGE)
+                if drv.read_32k(0, nsid) != expected:
+                    raise RuntimeError(f"NS {nsid} changed after restore")
+                fill = 0x70 + attempt + nsid
+                drv.write_32k(8, fill, nsid)
+                if drv.read_32k(8, nsid) != bytes([fill]) * (8 * PAGE):
+                    raise RuntimeError(f"NS {nsid} queue failed after restore")
+        print(f"restore passed: {sparse=} {namespaces=} {coarse=} "
+              f"{len(faults)} rejections")
 
 
 def wait_migration(driver, expected, deadline):
@@ -1091,6 +1115,8 @@ def main() -> int:
             ap.error("--check-recovery runs a separate migration matrix")
         for sparse in (False, True):
             check_populated_restore(args.qemu, sparse)
+            check_populated_restore(args.qemu, sparse, namespaces=2)
+        check_populated_restore(args.qemu, True, namespaces=2, coarse=True)
         for batches in (False, True):
             for sparse in (False, True):
                 run_migration(args.qemu.resolve(), 1, sparse, True, batches,

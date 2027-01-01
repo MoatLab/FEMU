@@ -305,9 +305,12 @@ retries to a fresh receiver. It verifies the destination data and FTL
 mappings for dense and sparse v2 and v3 transfers.
 
 The same test exercises a populated controller with QEMU's device-only
-save and load commands. It checks failure at each contiguous admin and
-I/O ring, both doorbell buffers and the FTL section. After each rejection
-it resumes the old queues and checks every written range. It then restores
+save and load commands. It checks the image header, each contiguous admin
+and I/O ring, both doorbell buffers and the FTL sections. Two-namespace
+tests include a repeated section ID and a damaged second payload after
+the first section has been prepared. They cover dense and sparse maps,
+including sparse four-page coarse IUs. After each rejection the test
+resumes the old queues and reads back both namespaces. It then restores
 the original queue pages and host cursors and reloads the good state twice.
 These checks cover local FEMU mappings and queue ownership. Device-only
 images omit guest RAM, including the namespace backing. A VM manager still
