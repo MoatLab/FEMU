@@ -21,8 +21,10 @@ void femu_mig_discard_tracking(FemuCtrl *n)
     }
 }
 
-/* The queue memory itself travels in guest RAM. The PRP list used at
- * creation may already be gone, so keep the resolved page addresses. */
+/*
+ * The queue memory itself travels in guest RAM. The PRP list used at
+ * creation may already be gone, so keep the resolved page addresses.
+ */
 void femu_mig_capture_tracking(FemuCtrl *n)
 {
     FemuNvmeMigState *copy = g_new(FemuNvmeMigState, 1);

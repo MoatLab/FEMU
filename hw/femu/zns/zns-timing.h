@@ -5,8 +5,10 @@
 #include "../nand/nand.h"
 #include "../nand/nand-media.h"
 
-/* loc->pg is the first page of the program, including for partial
- * wordlines. The suspend scheduler needs the entire dependency range. */
+/*
+ * loc->pg is the first page of the program, including for partial
+ * wordlines. The suspend scheduler needs the entire dependency range.
+ */
 static inline void zns_program_span(NandLoc *loc, uint32_t pages,
                                     uint32_t secs_per_page)
 {

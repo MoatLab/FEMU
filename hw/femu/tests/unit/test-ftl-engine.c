@@ -340,8 +340,10 @@ static void test_checkpoint_contention(void)
 }
 #endif
 
-/* A rejected restore must keep the destination buffer and its undo copy.
- * A successful one replaces both, including on an already used engine. */
+/*
+ * A rejected restore must keep the destination buffer and its undo copy.
+ * A successful one replaces both, including on an already used engine.
+ */
 static void test_checkpoint_replace(void)
 {
     FemuBlockConfig cfg;
@@ -600,8 +602,10 @@ static void test_zns_partial_overrun(void)
     engine = zftl_engine_create(&cfg, NULL);
     g_assert_nonnull(engine);
 
-    /* Alternating zones evicts a partially filled NAND page every time.
-     * Neither logical write pointer should reach the end of its zone. */
+    /*
+     * Alternating zones evicts a partially filled NAND page every time.
+     * Neither logical write pointer should reach the end of its zone.
+     */
     for (uint64_t i = 0; i < 2 * zone_lbas; i++) {
         ZftlResult result;
 
@@ -869,8 +873,10 @@ static void test_phase123_physics_parity(void)
 
     for (uint64_t r = 0; r < 6; r++) {
         FemuIssue iss = { .id = r + 1, .arrival_ns = r * 5000000ULL };
-        /* Wear-level binding is lazy. Fill the zone so the write cache
-         * reaches NAND before asking reset to release a physical unit. */
+        /*
+         * Wear-level binding is lazy. Fill the zone so the write cache
+         * reaches NAND before asking reset to release a physical unit.
+         */
         ZftlIo fill = { .op = ZFTL_OP_APPEND, .nsid = 1,
                         .nlb = zcfg.zone_cap_bytes / zcfg.lba_bytes };
         ZftlIo zio = { .op = ZFTL_OP_RESET_ZONE, .nsid = 1, .slba = 0 };

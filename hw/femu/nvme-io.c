@@ -3021,10 +3021,12 @@ void *nvme_poller(void *arg)
         if (unlikely(fz)) {
             FemuPollerAck *ack = &n->adm_freeze_ack[index];
 
-            /* Admin callers need only a sweep with no new submissions.
+            /*
+             * Admin callers need only a sweep with no new submissions.
              * Only this poller may inspect its live completion heap. Let
              * VMState pause and inspect a parked CQ without waiting for
-             * a stopped guest to release a slot. */
+             * a stopped guest to release a slot.
+             */
             qatomic_store_release(&ack->val, fz);
             if (!QTAILQ_EMPTY(&n->cpl_backlog[index]) ||
                 (!femu_ring_count(n->to_ftl[index]) &&

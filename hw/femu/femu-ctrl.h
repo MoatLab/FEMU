@@ -559,8 +559,10 @@ typedef struct FemuPlm {
     FemuPlmNd       nd;
 } FemuPlm;
 
-/* Identical events coalesce. Namespace-specific notifications have a
- * separate admission limit so they cannot crowd out controller events. */
+/*
+ * Identical events coalesce. Namespace-specific notifications have a
+ * separate admission limit so they cannot crowd out controller events.
+ */
 #define FEMU_AER_MAX_QUEUED     16
 #define FEMU_AER_MAX_NS_QUEUED  (FEMU_AER_MAX_QUEUED + NVME_MAX_NAMESPACES)
 

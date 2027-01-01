@@ -6,8 +6,10 @@
 #define ZNS_PERSIST_MAGIC  "FEMUZNS1"
 #define ZNS_PERSIST_MAGIC2 "FEMUZNS2"
 
-/* Bound the wire format by the destination geometry. A v2 section has
- * at most one mapping record per logical page, even for a full drive. */
+/*
+ * Bound the wire format by the destination geometry. A v2 section has
+ * at most one mapping record per logical page, even for a full drive.
+ */
 uint64_t zns_persist_max_len(FemuCtrl *n)
 {
     __uint128_t bytes = 12;
@@ -29,8 +31,10 @@ uint64_t zns_persist_max_len(FemuCtrl *n)
     return MIN(bytes, INT64_MAX);
 }
 
-/* A reset releases the entire zone binding. Skip unbound zones in both
- * the count and emit passes so sparse drives need no full L2P scan. */
+/*
+ * A reset releases the entire zone binding. Skip unbound zones in both
+ * the count and emit passes so sparse drives need no full L2P scan.
+ */
 static bool zns_persist_mappings(NvmeNamespace *ns, uint64_t *count,
                                  bool (*emit)(void *, const uint8_t *, size_t),
                                  void *opaque)
@@ -168,8 +172,10 @@ bool zns_persist_save(FemuCtrl *n,
     return true;
 }
 
-/* Validate relative plane numbers against the physical block selected by
- * the saved rotation. Use the wire records, never the current live binding. */
+/*
+ * Validate relative plane numbers against the physical block selected by
+ * the saved rotation. Use the wire records, never the current live binding.
+ */
 static bool zns_mapping_valid(NvmeNamespace *ns, const uint8_t *zones,
                               const uint8_t *blocks, uint64_t lpn, uint64_t val)
 {
@@ -330,8 +336,10 @@ static bool zns_decode(FemuCtrl *n, const uint8_t *buf, size_t len,
             zone->d.wp = wp;
             zone->w_ptr = w_ptr;
             if (ns->zns) {
-                /* Restore progress so the final write after restart can
-                 * still trigger the full-zone cache flush. */
+                /*
+                 * Restore progress so the final write after restart can
+                 * still trigger the full-zone cache flush.
+                 */
                 ns->zns->ftl_lbas[z] = wp - zone->d.zslba;
                 ns->zns->zone_states[state]++;
             }

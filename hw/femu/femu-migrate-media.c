@@ -50,8 +50,10 @@ static bool media_needed(void *opaque)
     return n->mig_hdr.feature_mask & FEMU_MIG_MEDIA;
 }
 
-/* One presence byte per 64 KiB. Absent chunks stay lazy on the receiver.
- * The last byte has zero padding regardless of host word size. */
+/*
+ * One presence byte per 64 KiB. Absent chunks stay lazy on the receiver.
+ * The last byte has zero padding regardless of host word size.
+ */
 static bool media_map(QEMUFile *f, NvmeNamespace *ns, MigNamespace *stage,
                       bool util, unsigned long *scratch)
 {
@@ -246,8 +248,10 @@ void femu_mig_install_media(FemuCtrl *n)
         nvme_bitmap_free(ns->util_pop, ns->util_pop_leaves);
         ns->util_pop = g_steal_pointer(&s->pop);
     }
-    /* Cold restore re-arms alerts. A live guest retains the corresponding
-     * request, so keep its acknowledgment and generation instead. */
+    /*
+     * Cold restore re-arms alerts. A live guest retains the corresponding
+     * request, so keep its acknowledgment and generation instead.
+     */
     n->irq_status = m->irq_status;
     n->features.lsiri = m->lsiri;
     n->lsi_last_clear = m->last_clear;

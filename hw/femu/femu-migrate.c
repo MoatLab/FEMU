@@ -167,9 +167,11 @@ static void mig_release_admission(FemuCtrl *n)
     n->mig_freeze_seq = 0;
 }
 
-/* A poller's empty observation may precede the last FTL return. Inspect
+/*
+ * A poller's empty observation may precede the last FTL return. Inspect
  * the actual queues only after all owners have left their sweeps. Retry
- * with admission still frozen and the original deadline. */
+ * with admission still frozen and the original deadline.
+ */
 static const char *mig_drain_workers(FemuCtrl *n)
 {
     int64_t deadline = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
@@ -200,9 +202,11 @@ static const char *mig_drain_workers(FemuCtrl *n)
     return "FTL returns did not drain before the migration deadline";
 }
 
-/* A VM stop callback cannot propagate an error. Remember the first
+/*
+ * A VM stop callback cannot propagate an error. Remember the first
  * failure so pre_save and pre_load do not each wait another ten seconds.
- * A full CQ stays paused until the guest is able to run again. */
+ * A full CQ stays paused until the guest is able to run again.
+ */
 static bool femu_mig_quiesce(FemuCtrl *n, Error **errp)
 {
     if (!n->mig_vm_stopped && !n->mig_stop_error) {
@@ -367,8 +371,10 @@ static struct ssd *femu_mig_ftl_at(FemuCtrl *n, uint32_t i)
     return ns->nr_ssd_shards > 1 ? ns->ssd_shards[i] : ns[i].ssd;
 }
 
-/* Keep v2 sparse sections compatible with existing staged receivers.
- * Only the opt-in, file-backed batch stream has larger sparse sections. */
+/*
+ * Keep v2 sparse sections compatible with existing staged receivers.
+ * Only the opt-in, file-backed batch stream has larger sparse sections.
+ */
 static uint64_t mig_section_limit(FemuCtrl *n, struct ssd *ssd, bool batches)
 {
     if (!n->mig_file_staging || (n->sparse_maps && !batches)) {
@@ -407,8 +413,10 @@ static uint64_t mig_total_limit(FemuCtrl *n, bool batches)
     return limit;
 }
 
-/* Management exchanges receive capabilities before the VMState stream
- * opens. Both paths use the same controller layout digest. */
+/*
+ * Management exchanges receive capabilities before the VMState stream
+ * opens. Both paths use the same controller layout digest.
+ */
 static char *mig_config_id(FemuCtrl *n)
 {
     uint64_t id = femu_migrate_config_digest(n);
@@ -1103,8 +1111,10 @@ static bool femu_vmstate_pre_load(void *opaque, Error **errp)
 {
     FemuCtrl *n = opaque;
 
-    /* The PCI core loads its own state. Leave FEMU queues, features and
-     * mappings untouched until the entire device payload is accepted. */
+    /*
+     * The PCI core loads its own state. Leave FEMU queues, features and
+     * mappings untouched until the entire device payload is accepted.
+     */
     if (!n->migratable) {
         error_setg(errp, "femu: destination requires migratable=on");
         return false;
@@ -1128,9 +1138,11 @@ static bool mig_pages_needed(void *opaque)
     return false;
 }
 
-/* The guest may have reused its Create Queue PRP list. Transfer the
+/*
+ * The guest may have reused its Create Queue PRP list. Transfer the
  * decoded addresses in slot order, SQ then CQ, without chasing guest RAM.
- * The validated queue depth and entry size bound every allocation. */
+ * The validated queue depth and entry size bound every allocation.
+ */
 static bool mig_queue_pages(QEMUFile *f, FemuCtrl *n, bool load, Error **errp)
 {
     uint32_t page_size = 1u << (12 + NVME_CC_MPS(n->mig_bar.cc));
@@ -1285,8 +1297,10 @@ static bool mig_prepare_queues(FemuCtrl *n, MigQueueSet *set, Error **errp)
     return true;
 }
 
-/* No guest memory lookup or parsing remains. Install completion queues
- * before linking submission queues, with pollers stopped throughout. */
+/*
+ * No guest memory lookup or parsing remains. Install completion queues
+ * before linking submission queues, with pollers stopped throughout.
+ */
 static void mig_install_queues(FemuCtrl *n, MigQueueSet *set)
 {
     n->page_bits = NVME_CC_MPS(n->bar.cc) + 12;
@@ -1394,8 +1408,10 @@ static bool femu_vmstate_post_load(void *opaque, int version_id, Error **errp)
     }
     /* Recompute the virtual deadline after restoring AEC and pending AERs. */
     femu_lsi_eval(n);
-    /* VM resume releases only its own stop. A guest-issued Suspend is
-     * held until the guest submits Migration Send Resume. */
+    /*
+     * VM resume releases only its own stop. A guest-issued Suspend is
+     * held until the guest submits Migration Send Resume.
+     */
     n->mig_resume_pollers = n->mig_was_enabled && !n->test_fuzz &&
                             !n->nvme_mig.suspended;
     if (n->mig_was_enabled && !n->test_fuzz) {

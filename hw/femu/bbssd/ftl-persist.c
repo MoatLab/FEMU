@@ -1045,8 +1045,10 @@ static uint64_t ftlp_key(struct ssdparams *spp, int c, int l, int p)
     return ((uint64_t)p * spp->luns_per_ch + l) * spp->nchs + c;
 }
 
-/* The block size need not divide 65536. Drop staged pages whenever a
- * step crosses a batch boundary, even if it never lands on that boundary. */
+/*
+ * The block size need not divide 65536. Drop staged pages whenever a
+ * step crosses a batch boundary, even if it never lands on that boundary.
+ */
 static inline void ftlp_release_batch(const SsdPersistKey *key, uint64_t index,
                                       uint64_t step)
 {
@@ -1057,8 +1059,10 @@ static inline void ftlp_release_batch(const SsdPersistKey *key, uint64_t index,
 
 typedef FtlpBlk (*FtlpBlockAt)(const void *state, uint64_t index);
 
-/* Schema 1 ends at read_cnt. Schema 3 stores its bitmap flag in the
- * padding after the same block fields as schema 2. */
+/*
+ * Schema 1 ends at read_cnt. Schema 3 stores its bitmap flag in the
+ * padding after the same block fields as schema 2.
+ */
 static FtlpBlk ftlp_block_fields(const uint8_t *p, bool aging)
 {
     return (FtlpBlk) {
@@ -1307,8 +1311,10 @@ static bool ftlp_check(struct ssd *ssd, FtlpState *s, Error **errp)
         struct line *live = &lm->lines[i];
         uint64_t v = usage[i].valid, inv = usage[i].invalid;
 
-        /* Each block was checked against its page count, so no block can
-         * compensate for a partial peer by exceeding its capacity. */
+        /*
+         * Each block was checked against its page count, so no block can
+         * compensate for a partial peer by exceeding its capacity.
+         */
         bool erased = v + inv == 0;
         bool full = v + inv == (uint64_t)spp->pgs_per_line;
 
@@ -1879,10 +1885,14 @@ static int ftlp_cmp_u64(const void *a, const void *b)
     return (x > y) - (x < y);
 }
 
-/* Borrow fixed-width little-endian records. The section remains immutable
- * from decode through commit, including across file-backed page eviction. */
-/* Only file-backed immutable views provide release. Retire completed
- * windows of this traversal, preserving other streams and hot anchors. */
+/*
+ * Borrow fixed-width little-endian records. The section remains immutable
+ * from decode through commit, including across file-backed page eviction.
+ */
+/*
+ * Only file-backed immutable views provide release. Retire completed
+ * windows of this traversal, preserving other streams and hot anchors.
+ */
 static void ftlp_window(FtlpSparseState *s, const uint8_t *pos, uint64_t i)
 {
     if (!s->key->release || (i & 0xffff)) {
@@ -1923,9 +1933,11 @@ static FtlpMapRec ftlp_map_record(const FtlpSparseState *s, uint64_t i)
     };
 }
 
-/* The source is read once. Oversized partitions pass only their keys
+/*
+ * The source is read once. Oversized partitions pass only their keys
  * down the tree. Temporary files are private, native-endian and never
- * trusted after an I/O failure. Siblings share the same leaf workspace. */
+ * trusted after an I/O failure. Siblings share the same leaf workspace.
+ */
 #define FTLP_UNIQUE_BYTES (8U * 1024 * 1024)
 #define FTLP_BUCKETS 8
 
@@ -2048,10 +2060,12 @@ static const char *ftlp_unique_physical(FtlpSparseState *s, uint64_t first,
                       "two logical entries claim the same physical unit";
 }
 
-/* Sparse block records have a 40-byte prefix and optional validity bits.
+/*
+ * Sparse block records have a 40-byte prefix and optional validity bits.
  * Index at most one million prefixes. Larger sections trade short scans
  * between anchors for bounded scratch memory. Decode verifies the entire
- * variable-width layout before any unchecked lookups. */
+ * variable-width layout before any unchecked lookups.
+ */
 #define FTLP_SBLK_BYTES 40U
 #define FTLP_MAX_ANCHORS (1U << 20)
 
@@ -2747,9 +2761,11 @@ static bool ftlp_check_sparse(struct ssd *ssd, FtlpSparseState *s,
     return true;
 }
 
-/* An admin import may replace a populated FTL. Sparse records describe
+/*
+ * An admin import may replace a populated FTL. Sparse records describe
  * the complete state, so omitted maps, blocks and page suffixes must be
- * empty even if the destination previously held unrelated data. */
+ * empty even if the destination previously held unrelated data.
+ */
 static void ftlp_clear_sparse(struct ssd *ssd)
 {
     const struct ssdparams *spp = &ssd->sp;
@@ -3067,8 +3083,10 @@ void ssd_restore_commit(SsdRestore *restore, int64_t delta)
         FtlpPrepared *section = g_ptr_array_index(restore->sections, i);
         struct ssd *ssd = section->ssd;
 
-        /* These transient entries refer to the old mappings. Drop them
-         * only after every incoming namespace has passed preparation. */
+        /*
+         * These transient entries refer to the old mappings. Drop them
+         * only after every incoming namespace has passed preparation.
+         */
         ssd_buffer_discard_range(ssd, 0, UINT64_MAX);
         rcache_drop_all(ssd);
         ssd_oneshot_drop_all(ssd);

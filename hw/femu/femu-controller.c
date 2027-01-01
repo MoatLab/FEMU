@@ -31,9 +31,11 @@ void nvme_clear_ctrl(FemuCtrl *n, bool shutdown, uint8_t why)
      * added to do.
      */
     resume = nvme_pause_pollers(n);
-    /* Reset consumes the guest's outstanding Suspend. A nested pause
+    /*
+     * Reset consumes the guest's outstanding Suspend. A nested pause
      * above cannot own the group, so retain the original resume token
-     * until this controller has been removed from the restart mask. */
+     * until this controller has been removed from the restart mask.
+     */
     resume |= n->nvme_mig.suspended && n->nvme_mig.suspended_resume_pollers;
     n->mig_resume_pollers = false;
     n->mig_stop_error = NULL;

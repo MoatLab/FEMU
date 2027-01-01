@@ -247,8 +247,10 @@ enum {
     FTL_IO_F_TIMING_ONLY = 1u << 2,
 };
 
-/* NVMe placement identifiers carry the group in the high RGIF bits.
- * Callers validate that at least one handle bit remains. */
+/*
+ * NVMe placement identifiers carry the group in the high RGIF bits.
+ * Callers validate that at least one handle bit remains.
+ */
 static inline unsigned femu_fdp_rgif(uint32_t groups)
 {
     unsigned bits = 0;
@@ -357,27 +359,35 @@ typedef struct FtlEngineStats {
 typedef struct ssd FemuBlockEngine;
 
 void femu_block_config_default(FemuBlockConfig *cfg);
-/* Resolve CXL FTL capacity, including forced GC reserve. Zero blocks selects
- * automatic sizing. On success only blks_per_pl may change. */
+/*
+ * Resolve CXL FTL capacity, including forced GC reserve. Zero blocks selects
+ * automatic sizing. On success only blks_per_pl may change.
+ */
 bool femu_block_config_cxl_geometry(FemuBlockConfig *cfg, char **err_out);
 FemuBlockEngine *ftl_engine_create(const FemuBlockConfig *cfg, char **err_out);
 void ftl_engine_destroy(FemuBlockEngine *eng);
-/* One logical namespace per engine. On a late write failure, accepted
+/*
+ * One logical namespace per engine. On a late write failure, accepted
  * pages retain their new data and mapping. A timing-only write without
- * bytes disables byte reads, comparisons and saves until a fresh load. */
+ * bytes disables byte reads, comparisons and saves until a fresh load.
+ */
 FtlResult ftl_submit(FemuBlockEngine *eng, const FemuIssue *issue,
                      const FtlIo *io);
 FtlResult ftl_discard(FemuBlockEngine *eng, const FemuIssue *issue,
                       uint32_t nsid, const FtlDiscardRange *ranges,
                       uint32_t nr_ranges);
-/* Drain buffered writes and partial program groups. Completion includes
- * outstanding write and trim service across all dies of this engine. */
+/*
+ * Drain buffered writes and partial program groups. Completion includes
+ * outstanding write and trim service across all dies of this engine.
+ */
 FtlResult ftl_flush(FemuBlockEngine *eng, const FemuIssue *issue,
                     uint32_t nsid);
 void ftl_advance(FemuBlockEngine *eng, uint64_t model_ns);
-/* Cut at a command boundary. Restore buffered preimages, then unmap and
+/*
+ * Cut at a command boundary. Restore buffered preimages, then unmap and
  * zero any remaining unconfirmed one-shot pages. This engine has one
- * group per engine and does not reconstruct in-flight device events. */
+ * group per engine and does not reconstruct in-flight device events.
+ */
 bool ftl_power_cut(FemuBlockEngine *eng, uint64_t cut_ns);
 void ftl_engine_mapping_digest(FemuBlockEngine *eng, uint32_t nsid, char out[65]);
 void ftl_engine_stats(FemuBlockEngine *eng, FtlEngineStats *out);

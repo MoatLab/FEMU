@@ -911,8 +911,10 @@ static inline void femu_note_cqe_time(FemuCtrl *n, NvmeRequest *req)
 static inline void nvme_track_dirty(FemuCtrl *n, NvmeNamespace *ns,
                                     uint64_t slba, uint32_t nlb)
 {
-    /* A VF borrows PF namespace IDs and media. Only the PF owns the
-     * guest migration interface, including the queue's PCI DMA context. */
+    /*
+     * A VF borrows PF namespace IDs and media. Only the PF owns the
+     * guest migration interface, including the queue's PCI DMA context.
+     */
     FemuCtrl *owner = n->sriov_pf ? n->sriov_pf : n;
 
     if (unlikely(qatomic_read(&owner->nvme_mig.udmq_active)) && nlb) {
@@ -1593,8 +1595,10 @@ uint16_t dma_read_cmd(FemuCtrl *n, NvmeCmd *cmd, uint8_t *ptr, uint32_t len);
 uint16_t dma_read_cmd_buf(FemuCtrl *n, NvmeCmd *cmd, uint8_t *ptr,
                           uint32_t len, uint64_t buf_len);
 
-/* NUMD is zero based. Keep the full length until the admin dispatcher
- * checks MDTS and the 32-bit DMA limit, even for short log pages. */
+/*
+ * NUMD is zero based. Keep the full length until the admin dispatcher
+ * checks MDTS and the 32-bit DMA limit, even for short log pages.
+ */
 static inline uint64_t nvme_log_length(const NvmeCmd *cmd)
 {
     uint64_t hi = le32_to_cpu(cmd->cdw11) & 0xffff;
@@ -1819,8 +1823,10 @@ typedef struct SsdPersistPlan {
 
 typedef bool (*SsdPersistEmit)(void *opaque, const uint8_t *data, size_t len);
 struct FemuStreamReader;
-/* Keep the FTLs quiescent and section bytes immutable until commit or
- * discard. Preparation owns decoded metadata and borrows the input bytes. */
+/*
+ * Keep the FTLs quiescent and section bytes immutable until commit or
+ * discard. Preparation owns decoded metadata and borrows the input bytes.
+ */
 typedef struct SsdRestore SsdRestore;
 SsdRestore *ssd_restore_new(const SsdPersistKey *key);
 bool ssd_restore_add(SsdRestore *restore, struct ssd *ssd,

@@ -142,8 +142,10 @@ static bool cdq_dma_write(FemuCtrl *n, const FemuCdq *q, uint32_t off,
     return true;
 }
 
-/* A submitter retains its stack node until the batch containing it
- * retires. Only the FIFO leader writes guest memory. */
+/*
+ * A submitter retains its stack node until the batch containing it
+ * retires. Only the FIFO leader writes guest memory.
+ */
 typedef struct CdqWaiter {
     struct CdqWaiter *next;
     FemuUdmqEntry entry;
@@ -216,8 +218,10 @@ void femu_nvme_mig_record_write(FemuCtrl *n, uint32_t nsid, uint64_t slba,
         goto out;
     }
 
-    /* Stop before ring wrap. Readers can acknowledge only the published
-     * prefix while DMA runs. All page-list mutations use the barrier. */
+    /*
+     * Stop before ring wrap. Readers can acknowledge only the published
+     * prefix while DMA runs. All page-list mutations use the barrier.
+     */
     space = MIN(q->cap_entries - 1 - femu_cdq_pending(q),
                 q->cap_entries - q->tail);
     if (!space) {
@@ -310,8 +314,10 @@ uint16_t femu_nvme_cmd_cdq(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe)
             g_free(pages);
             return NVME_INTERNAL_DEV_ERROR | NVME_DNR;
         }
-        /* A long-lived queue can survive a full cycle of the 16-bit
-         * allocator. Skip its ID and the reserved zero on wrap. */
+        /*
+         * A long-lived queue can survive a full cycle of the 16-bit
+         * allocator. Skip its ID and the reserved zero on wrap.
+         */
         while (!ms->next_cdq_id || mig_find_cdq(ms, ms->next_cdq_id)) {
             ms->next_cdq_id++;
         }

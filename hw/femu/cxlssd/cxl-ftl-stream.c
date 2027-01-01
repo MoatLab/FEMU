@@ -42,8 +42,10 @@ static bool cxl_stage_required(struct ssd *ssd, bool stage)
     return stage || ssd_persist_max_len(ssd) > G_MAXUINT;
 }
 
-/* Reuse encoded map chunks when the incremental cache is available.
- * On allocation failure, seed directly from the quiescent model. */
+/*
+ * Reuse encoded map chunks when the incremental cache is available.
+ * On allocation failure, seed directly from the quiescent model.
+ */
 static bool cxl_seed_cached(struct ssd *ssd, MemoryRegion *ram)
 {
     g_autoptr(GByteArray) hdr = NULL;
@@ -196,8 +198,10 @@ typedef struct CxlIncoming {
     uint8_t *memory;
 } CxlIncoming;
 
-/* Reconstruct in order without modifying the migrated baseline. Only
- * changed chunks consume input bytes. Both sinks handle the same tail. */
+/*
+ * Reconstruct in order without modifying the migrated baseline. Only
+ * changed chunks consume input bytes. Both sinks handle the same tail.
+ */
 static bool cxl_receive_image(int fd, void *opaque, uint64_t len, Error **errp)
 {
     CxlIncoming *in = opaque;

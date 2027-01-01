@@ -334,8 +334,10 @@ static bool write_trace_csv(const char *path, const TraceRow *rows, size_t cnt,
     return true;
 }
 
-/* Slots form a min-heap of completion times. Consuming the earliest free
- * slot keeps the issue clock monotonic even when latency varies by die. */
+/*
+ * Slots form a min-heap of completion times. Consuming the earliest free
+ * slot keeps the issue clock monotonic even when latency varies by die.
+ */
 static void slot_complete(uint64_t *slots, size_t depth, uint64_t done)
 {
     size_t i = 0;
@@ -598,8 +600,10 @@ typedef struct ZipfSampler {
     unsigned buckets;
 } ZipfSampler;
 
-/* Dyadic rejection sampler. The envelope on [2^j,2^(j+1)) is
- * (2^j)^-alpha. Accepting with (2^j/k)^alpha gives mass k^-alpha. */
+/*
+ * Dyadic rejection sampler. The envelope on [2^j,2^(j+1)) is
+ * (2^j)^-alpha. Accepting with (2^j/k)^alpha gives mass k^-alpha.
+ */
 static ZipfSampler zipf_init(uint64_t n, double alpha)
 {
     ZipfSampler z = { .alpha = alpha, .n = n };
@@ -640,8 +644,10 @@ static uint64_t synth_pick_lpn(uint64_t *rng, const ZipfSampler *z)
     }
 }
 
-/* Retire outstanding commands without sending a flush. All queue slots
- * restart at the same cut boundary, including a slot with no prior I/O. */
+/*
+ * Retire outstanding commands without sending a flush. All queue slots
+ * restart at the same cut boundary, including a slot with no prior I/O.
+ */
 static uint64_t block_cut(FemuBlockEngine *eng, uint64_t *slots, int depth,
                           uint64_t issue_ns)
 {
@@ -657,8 +663,10 @@ static uint64_t block_cut(FemuBlockEngine *eng, uint64_t *slots, int depth,
     return cut;
 }
 
-/* Keep the replay clock in the signed nanosecond range used by QEMU.
- * Never publish a completion that wrapped behind its admission time. */
+/*
+ * Keep the replay clock in the signed nanosecond range used by QEMU.
+ * Never publish a completion that wrapped behind its admission time.
+ */
 static bool replay_time_valid(uint64_t start, uint64_t done)
 {
     return done >= start && done <= INT64_MAX;
@@ -1055,8 +1063,10 @@ static bool bench_zns(FemuZnsEngine *eng, const SynthWorkload *sw,
                 writes = 0;
             }
             io.op = ZFTL_OP_APPEND;
-            /* Finish one zone before opening the next to avoid partial
-             * cache evictions consuming the synthetic capacity. */
+            /*
+             * Finish one zone before opening the next to avoid partial
+             * cache evictions consuming the synthetic capacity.
+             */
             io.slba = (writes++ / pages) * stride;
         }
         issue.id = issue.sequence = ++seq;

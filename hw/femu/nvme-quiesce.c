@@ -85,8 +85,10 @@ static void nvme_resume_controller(FemuCtrl *n, bool was_started)
     nvme_wake_all_workers(n, true);
 }
 
-/* The first slots correspond to subsystem IDs, or just the local PF.
- * Keep VF indices stable even if a function is absent during hotplug. */
+/*
+ * The first slots correspond to subsystem IDs, or just the local PF.
+ * Keep VF indices stable even if a function is absent during hotplug.
+ */
 #define GROUP_SLOTS (NVME_MAX_CONTROLLERS + \
                      ARRAY_SIZE(((FemuCtrl *)0)->sriov_vf_resume))
 
@@ -100,8 +102,10 @@ static bool group_paused(FemuCtrl *n)
     return (nvme_ns_shared(n) && n->subsys->ns_paused) || n->sriov_vf_paused;
 }
 
-/* A peer can be enabled during a guest's long-lived migration suspend.
- * Record that enable in the resume mask without admitting any I/O yet. */
+/*
+ * A peer can be enabled during a guest's long-lived migration suspend.
+ * Record that enable in the resume mask without admitting any I/O yet.
+ */
 bool nvme_defer_start(FemuCtrl *n)
 {
     FemuCtrl *owner = pause_owner(n);
@@ -143,8 +147,10 @@ static int group_members(FemuCtrl *n, FemuCtrl **members)
     return count;
 }
 
-/* Publish every stop before waiting for any sweep. On timeout, restore
- * exactly the running members and leave no group ownership behind. */
+/*
+ * Publish every stop before waiting for any sweep. On timeout, restore
+ * exactly the running members and leave no group ownership behind.
+ */
 static bool pause_members(FemuCtrl *n, FemuCtrl **c, int nc,
                           int64_t deadline, bool *resume)
 {
@@ -235,8 +241,10 @@ uint32_t nvme_freeze_begin(FemuCtrl *n)
 
     if (!seq) {
         seq = ++n->adm_freeze_seq;
-        /* A poller may not have drained on every admin freeze. Do not
-         * accept a stale completion acknowledgement after wraparound. */
+        /*
+         * A poller may not have drained on every admin freeze. Do not
+         * accept a stale completion acknowledgement after wraparound.
+         */
         for (uint32_t p = 1; p <= n->nr_pollers; p++) {
             qatomic_set(&n->adm_freeze_ack[p].drained, 0);
             qatomic_set(&n->adm_freeze_ack[p].val, 0);

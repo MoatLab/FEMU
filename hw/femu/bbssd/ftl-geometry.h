@@ -15,8 +15,10 @@ typedef struct FtlGeometry {
     int nchs;
 } FtlGeometry;
 
-/* CXL uses one plane per LUN and 4 KiB pages. Keep two working lines
- * beyond the forced GC reserve and at least 7% spare media for copies. */
+/*
+ * CXL uses one plane per LUN and 4 KiB pages. Keep two working lines
+ * beyond the forced GC reserve and at least 7% spare media for copies.
+ */
 static inline bool ftl_cxl_spare(uint64_t pages, uint64_t line,
                                  uint32_t high, uint32_t blocks)
 {
@@ -26,8 +28,10 @@ static inline bool ftl_cxl_spare(uint64_t pages, uint64_t line,
            line * (blocks - reserve - 2) * 100 >= pages * 107;
 }
 
-/* Zero blocks selects automatic sizing. Bound every product before
- * narrowing the result or changing the caller's configuration. */
+/*
+ * Zero blocks selects automatic sizing. Bound every product before
+ * narrowing the result or changing the caller's configuration.
+ */
 static inline bool ftl_cxl_geometry(uint64_t bytes, uint32_t channels,
                                     uint32_t luns, uint32_t pages_per_block,
                                     uint32_t *blocks, uint32_t background,
@@ -147,8 +151,10 @@ static inline bool ftl_gc_check_thresholds(int background, int forced,
     return true;
 }
 
-/* Apply the ordinary line-count rule first. The controller may override
- * the idle and forced counts for its configured reserve policy. */
+/*
+ * Apply the ordinary line-count rule first. The controller may override
+ * the idle and forced counts for its configured reserve policy.
+ */
 static inline void ftl_gc_apply_thresholds(struct ssdparams *spp,
                                            int background, int forced)
 {

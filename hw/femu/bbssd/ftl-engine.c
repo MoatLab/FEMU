@@ -615,8 +615,10 @@ static int eng_do_gc_line(struct ssd *ssd, bool force)
     if (!victim) {
         return -1;
     }
-    /* A single free line can hold any victim. With no reserve, only
-     * unused pages in the active line can accept relocations. */
+    /*
+     * A single free line can hold any victim. With no reserve, only
+     * unused pages in the active line can accept relocations.
+     */
     if (victim->vpc && (!ssd->wp.curline ||
         (!ssd->lm.free_line_cnt &&
          victim->vpc > spp->pgs_per_line - ssd->wp.curline->vpc -
@@ -953,8 +955,10 @@ static uint64_t eng_program_one_lpn(struct ssd *ssd, uint64_t lpn,
         return 0;
     }
 
-    /* Forced GC may have moved this LPN or reused its old block.
-     * Retire only the current mapping, after securing a destination. */
+    /*
+     * Forced GC may have moved this LPN or reused its old block.
+     * Retire only the current mapping, after securing a destination.
+     */
     old_ppa = eng_map_get(ssd, lpn);
     if (mapped_ppa(&old_ppa)) {
         eng_mark_page_invalid(ssd, &old_ppa);
@@ -989,8 +993,10 @@ static uint64_t eng_program_one_lpn(struct ssd *ssd, uint64_t lpn,
                                   (lpn * ssd->sp.pg_bytes),
                                   ssd->sp.pg_bytes, stime);
         }
-        /* Buffered DRAM accesses to different banks can finish out of
-         * order. The program must wait for every page in this group. */
+        /*
+         * Buffered DRAM accesses to different banks can finish out of
+         * order. The program must wait for every page in this group.
+         */
         ldone = MAX(ldone, ssd->eng_oneshot_last_latch_ns);
         ssd->eng_oneshot_last_latch_ns = ldone;
         ssd->eng_oneshot_last_ppa = new_ppa;
@@ -1016,8 +1022,10 @@ static uint64_t eng_program_one_lpn(struct ssd *ssd, uint64_t lpn,
     return prog_lat;
 }
 
-/* Seal a partial group on the last staged page's media resource. The
- * write pointer may already name a different die, line or reclaim unit. */
+/*
+ * Seal a partial group on the last staged page's media resource. The
+ * write pointer may already name a different die, line or reclaim unit.
+ */
 static uint64_t eng_seal_oneshot(struct ssd *ssd, uint64_t earliest)
 {
     uint64_t start, done;
@@ -1070,8 +1078,10 @@ static uint64_t eng_wb_destage(struct ssd *ssd, int budget, uint64_t stime)
         moved++;
     }
     if (moved) {
-        /* The batch releases its slots together. A new arrival may still
-         * precede the end of a drain booked by a previous command. */
+        /*
+         * The batch releases its slots together. A new arrival may still
+         * precede the end of a drain booked by a previous command.
+         */
         ssd->eng_wb_release_ns = MAX(ssd->eng_wb_release_ns, stime + maxlat);
     }
     return maxlat;
@@ -1229,8 +1239,10 @@ static bool eng_init_fdp(struct ssd *ssd, const FemuBlockConfig *cfg)
     return true;
 }
 
-/* Hash explicit configuration values, never struct padding or addresses.
- * String lengths distinguish missing plugin options from empty strings. */
+/*
+ * Hash explicit configuration values, never struct padding or addresses.
+ * String lengths distinguish missing plugin options from empty strings.
+ */
 static void eng_hash_value(GChecksum *sum, uint64_t value)
 {
     uint64_t le = GUINT64_TO_LE(value);
@@ -1717,8 +1729,10 @@ static void eng_drop_buffer_entry(struct ssd *ssd, struct buffer_entry *be)
     }
 }
 
-/* Zero only the requested bytes. A partial discard must survive rollback
- * of an unrelated buffered write to the same logical NAND page. */
+/*
+ * Zero only the requested bytes. A partial discard must survive rollback
+ * of an unrelated buffered write to the same logical NAND page.
+ */
 static void eng_zero_range(struct ssd *ssd, uint64_t off, uint64_t len)
 {
     uint64_t bytes = ssd->sp.pg_bytes;
@@ -1752,8 +1766,10 @@ static void eng_zero_range(struct ssd *ssd, uint64_t off, uint64_t len)
     }
 }
 
-/* Standalone handles map directly to RUHs. Match the controller fallback
- * for absent or invalid PIDs, rotating ties among the least full groups. */
+/*
+ * Standalone handles map directly to RUHs. Match the controller fallback
+ * for absent or invalid PIDs, rotating ties among the least full groups.
+ */
 static void eng_place_write(struct ssd *ssd, const FtlIo *io,
                             uint16_t *group, uint16_t *handle)
 {
@@ -1988,8 +2004,10 @@ FtlResult ftl_submit(FemuBlockEngine *eng, const FemuIssue *issue,
                     QTAILQ_INSERT_TAIL(&ssd->write_buffer, be, b_entry);
                     ssd->write_buffer_cnt++;
                 }
-                /* A slot is readable and eligible for eviction only once
-                 * the controller has accepted its newest payload. */
+                /*
+                 * A slot is readable and eligible for eviction only once
+                 * the controller has accepted its newest payload.
+                 */
                 bp.ns[FEMU_WAIT_BUFFER] = ready - eff_arrival;
                 be->data_ready_ns = eng_dram_book(ssd, FEMU_DRAM_TAG_WB |
                                                   (lpn * page_bytes),
@@ -2132,8 +2150,10 @@ FtlResult ftl_flush(FemuBlockEngine *eng, const FemuIssue *issue,
     ssd->model_now_ns = issue->arrival_ns;
     lat = eng_wb_destage(ssd, 0, issue->arrival_ns);
     eng_seal_oneshot(ssd, issue->arrival_ns + lat);
-    /* A direct write or a previously evicted entry can still be busy on
-     * another die even when there is no volatile state left to drain. */
+    /*
+     * A direct write or a previously evicted entry can still be busy on
+     * another die even when there is no volatile state left to drain.
+     */
     lat = MAX(issue->arrival_ns, ssd->eng_write_done_ns) - issue->arrival_ns;
     if (ssd->write_buffer_cnt > 0) {
         res.status = FEMU_MODEL_ERR_CAP_EXCEEDED;
@@ -2166,8 +2186,10 @@ void ftl_advance(FemuBlockEngine *eng, uint64_t model_ns)
     eng_run_bg_gc(ssd);
 }
 
-/* Cold media restart. No outstanding booking belongs to the new timeline.
- * Keep cumulative accounting separate so a power cut retains past work. */
+/*
+ * Cold media restart. No outstanding booking belongs to the new timeline.
+ * Keep cumulative accounting separate so a power cut retains past work.
+ */
 static void eng_idle_resources(struct ssd *ssd)
 {
     const struct ssdparams *sp = &ssd->sp;
@@ -2218,9 +2240,11 @@ bool ftl_power_cut(FemuBlockEngine *eng, uint64_t cut_ns)
         free(e->undo);
         free(e);
     }
-    /* Undo the volatile cache first. A restored cache preimage can itself
+    /*
+     * Undo the volatile cache first. A restored cache preimage can itself
      * belong to a group that never received program confirm. Track LPNs
-     * across GC moves and count a repeated or trimmed LPN at most once. */
+     * across GC moves and count a repeated or trimmed LPN at most once.
+     */
     for (uint32_t i = 0; i < ssd->eng_oneshot_pending; i++) {
         uint64_t lpn = ssd->eng_oneshot_lpns[i];
         struct ppa ppa = eng_map_get(ssd, lpn);
@@ -2376,8 +2400,10 @@ typedef struct FtlEngCkptHdr {
     int32_t  wp_pg;
 } FtlEngCkptHdr;
 
-/* v2 keeps the native body and appends the configuration identity, then
- * SHA-256 of the body and identity. Keep update lengths within gssize. */
+/*
+ * v2 keeps the native body and appends the configuration identity, then
+ * SHA-256 of the body and identity. Keep update lengths within gssize.
+ */
 static void eng_checksum_bytes(GChecksum *sum, const uint8_t *data, size_t len)
 {
     while (len) {
@@ -2400,8 +2426,10 @@ static bool write_exact(FILE *fp, GChecksum *sum, const void *buf, size_t len)
     return true;
 }
 
-/* Optional checked body extension, followed by a native uint32_t erase
- * count per block in channel, LUN, plane, block order. */
+/*
+ * Optional checked body extension, followed by a native uint32_t erase
+ * count per block in channel, LUN, plane, block order.
+ */
 #define ENG_WEAR_MAGIC UINT64_C(0x46454d5557454152)
 typedef struct EngWearRecord {
     uint64_t magic;
@@ -2552,8 +2580,10 @@ static bool eng_write_checkpoint(struct ssd *ssd, FILE *fp, bool checked)
     return true;
 }
 
-/* Standalone publication renames over the caller's directory entry.
- * Refuse to replace a link or a non-file with the staged image. */
+/*
+ * Standalone publication renames over the caller's directory entry.
+ * Refuse to replace a link or a non-file with the staged image.
+ */
 static bool eng_checkpoint_destination(const char *path)
 {
     GStatBuf st;
@@ -2657,8 +2687,10 @@ static bool eng_save(FemuBlockEngine *eng, const char *path, bool checked,
         }
     }
 #ifndef _WIN32
-    /* After rename, the new file is visible even if directory sync fails.
-     * Never remove the newly published image in that case. */
+    /*
+     * After rename, the new file is visible even if directory sync fails.
+     * Never remove the newly published image in that case.
+     */
     bool sync_failed = ok && fsync(dirfd) < 0;
 
     close(dirfd);
@@ -2692,8 +2724,10 @@ bool ftl_engine_save_checked(FemuBlockEngine *eng, const char *path,
     return eng_save(eng, path, true, err_out);
 }
 
-/* Both versions use native layout. Line records can be unaligned after
- * the single-byte page states, so copy them before accessing their fields. */
+/*
+ * Both versions use native layout. Line records can be unaligned after
+ * the single-byte page states, so copy them before accessing their fields.
+ */
 typedef struct EngLineRecord {
     int32_t ipc, vpc;
     uint64_t close_time, close_seq;
@@ -2743,8 +2777,10 @@ static uint64_t eng_decode_entry(const uint8_t *table, uint64_t index)
     return ~value;
 }
 
-/* Matching every forward entry to a unique reverse entry and counting all
- * valid pages establishes the inverse without allocating a per-page bitmap. */
+/*
+ * Matching every forward entry to a unique reverse entry and counting all
+ * valid pages establishes the inverse without allocating a per-page bitmap.
+ */
 static bool eng_check_checkpoint_maps(struct ssd *ssd, const EngCheckpoint *cp,
                                       EngLineUsage *usage)
 {
@@ -3018,8 +3054,10 @@ static void eng_install_checkpoint(struct ssd *ssd, const EngCheckpoint *cp)
         }
     }
 
-    /* Older bodies lack wear history. The engine counts one bus write
-     * per user page program, so this counter is recoverable from v1. */
+    /*
+     * Older bodies lack wear history. The engine counts one bus write
+     * per user page program, so this counter is recoverable from v1.
+     */
     ssd->bus_write_pages = cp->erases ? cp->wear.bus_write_pages :
                                        hdr.nand_write_pages;
     ssd->oneshot_groups = cp->wear.oneshot_groups;
@@ -3056,8 +3094,10 @@ static bool eng_load(FemuBlockEngine *eng, const char *path, bool checked,
 #ifdef _WIN32
         file = g_mapped_file_new(path, false, NULL);
 #else
-        /* Inspect and map the same descriptor. Opening a named pipe for
-         * validation must not wait for a writer. */
+        /*
+         * Inspect and map the same descriptor. Opening a named pipe for
+         * validation must not wait for a writer.
+         */
         int fd = g_open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK, 0);
 
         if (fd >= 0) {

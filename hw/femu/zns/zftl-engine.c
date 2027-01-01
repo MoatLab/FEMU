@@ -19,8 +19,10 @@
 #define ZENG_NUM_WC      3
 #define ZENG_SRAM_WR_NS  1000ULL
 
-/* Block ownership is constant until reset. Each dimension fits in a
- * byte and zero in slot denotes an unmapped logical page. */
+/*
+ * Block ownership is constant until reset. Each dimension fits in a
+ * byte and zero in slot denotes an unmapped logical page.
+ */
 typedef struct ZengPpa {
     uint32_t pg;
     uint8_t  ch;
@@ -431,8 +433,10 @@ static uint64_t zeng_media_op(FemuZnsEngine *e, uint32_t ch, uint32_t lun,
     return nand_media_op(&e->media, &loc, op, stime).latency_ns;
 }
 
-/* A group has at most 255 units. Prefer ready blocks, then the shortest
- * wait, lowest maximum plane wear and finally the lowest block number. */
+/*
+ * A group has at most 255 units. Prefer ready blocks, then the shortest
+ * wait, lowest maximum plane wear and finally the lowest block number.
+ */
 static uint64_t zeng_bind(FemuZnsEngine *e, uint32_t zone, uint64_t now)
 {
     uint32_t group = zone % e->groups;
@@ -519,8 +523,10 @@ static uint64_t zeng_wc_flush(FemuZnsEngine *e, int wcidx, uint64_t stime)
     uint64_t i = 0;
     uint64_t prefix = e->linear_pages[zone_idx];
     uint64_t base = zone_idx * e->pages_per_zone;
-    /* A full cache covers one wordline on every plane of every die.
-     * Leave short final wordlines and all irregular layouts explicit. */
+    /*
+     * A full cache covers one wordline on every plane of every die.
+     * Leave short final wordlines and all irregular layouts explicit.
+     */
     bool linear = !e->explicit_end[zone_idx] && wc->used == wc->cap &&
                   wc->lpns[0] == base + prefix &&
                   !start_pl && e->zone_wp_slot[zone_idx] % dies == 0 &&
@@ -666,8 +672,10 @@ static uint64_t zeng_reset_one_zone(FemuZnsEngine *e, uint32_t zone_idx,
             e->wc[i].zone_idx = ~(0ULL);
         }
     }
-    /* The next explicit suffix is populated in logical order. Stale
-     * entries beyond its end stay unreachable, even on an empty read. */
+    /*
+     * The next explicit suffix is populated in logical order. Stale
+     * entries beyond its end stay unreachable, even on an empty read.
+     */
     e->failed[zone_idx] = false;
     e->linear_pages[zone_idx] = 0;
     e->explicit_end[zone_idx] = 0;
@@ -845,8 +853,10 @@ ZftlResult zftl_submit(FemuZnsEngine *eng, const FemuIssue *issue,
                 }
             }
             if (t_used > 0) {
-                /* An overrun belongs to the evicted zone. This append
-                 * still owns its new cache and its advanced write pointer. */
+                /*
+                 * An overrun belongs to the evicted zone. This append
+                 * still owns its new cache and its advanced write pointer.
+                 */
                 maxlat = zeng_wc_flush(eng, wcidx, issue->arrival_ns);
             }
             eng->wc[wcidx].zone_idx = zone_idx;

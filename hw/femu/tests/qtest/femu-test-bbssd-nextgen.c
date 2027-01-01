@@ -2040,8 +2040,10 @@ static void vmstate_roundtrip(bool multi, bool sparse, bool cancel, bool v3)
                                       multi ? 2 : 1, 8, sbuf)), ==,
                     NVME_SUCCESS);
 
-    /* Force different semantics for written, unwritten and poisoned
-     * LBAs even if RAM migration preserved every payload byte. */
+    /*
+     * Force different semantics for written, unwritten and poisoned
+     * LBAs even if RAM migration preserved every payload byte.
+     */
     uint32_t vector;
     g_assert_cmphex(FEMU_SC(femu_set_feature(&sc, NVME_ERROR_RECOVERY,
                     false, 1, 0x10005, NULL)), ==, NVME_SUCCESS);
@@ -2054,8 +2056,10 @@ static void vmstate_roundtrip(bool multi, bool sparse, bool cancel, bool v3)
     g_assert_cmphex(FEMU_SC(femu_set_feature(&sc, NVME_INTERRUPT_VECTOR_CONF,
                     false, 0, vector, NULL)), ==, NVME_SUCCESS);
 
-    /* Mask an admin MSI and consume its CQE before switchover. Only
-     * the pending interrupt latch can cause delivery after unmask. */
+    /*
+     * Mask an admin MSI and consume its CQE before switchover. Only
+     * the pending interrupt latch can cause delivery after unmask.
+     */
     uint64_t msi_addr = guest_alloc(&src->alloc, 4096);
     uint8_t msi = qpci_find_capability(spdev, PCI_CAP_ID_MSI, 0);
     g_assert_cmpint(msi, !=, 0);

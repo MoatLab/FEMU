@@ -422,8 +422,10 @@ static void nvme_subsys_free_fdp(NvmeSubsystem *subsys)
     femu_mem_check_empty(&subsys->mem, "a subsystem");
 }
 
-/* Give the subsystem an independent controller configuration before
- * redirecting the namespace and FTL back pointers. */
+/*
+ * Give the subsystem an independent controller configuration before
+ * redirecting the namespace and FTL back pointers.
+ */
 FemuCtrl *nvme_subsys_take_storage(FemuCtrl *n)
 {
     FemuCtrl *storage = femu_config_clone(n);

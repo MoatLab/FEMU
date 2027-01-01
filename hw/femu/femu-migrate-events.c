@@ -4,8 +4,10 @@
 #include "migration/qemu-file-types.h"
 #include "nvme.h"
 
-/* Controller events may still arrive after namespace events fill the
- * combined queue. Reserve room for the entire controller allowance. */
+/*
+ * Controller events may still arrive after namespace events fill the
+ * combined queue. Reserve room for the entire controller allowance.
+ */
 #define MIG_EVENT_LIMIT (FEMU_AER_MAX_NS_QUEUED + FEMU_AER_MAX_QUEUED)
 
 typedef struct FemuMigEvent {
@@ -38,8 +40,10 @@ bool femu_mig_snapshot_events(FemuCtrl *n)
     g_autofree FemuMigEvents *state = g_new0(FemuMigEvents, 1);
     NvmeAsyncEvent *event;
 
-    /* The BQL protects holds and acknowledgement state. Never hold the
-     * event queue lock across potentially blocking migration writes. */
+    /*
+     * The BQL protects holds and acknowledgement state. Never hold the
+     * event queue lock across potentially blocking migration writes.
+     */
     state->held = n->outstanding_aers;
     state->changed = n->changed_ns_count;
     if (state->held > n->aerl + 1 ||
@@ -94,8 +98,10 @@ static bool mig_events_save(QEMUFile *f, void *pv, size_t size,
         qemu_put_be32(f, s->nsids[i]);
     }
     for (unsigned i = 0; i < s->held; i++) {
-        /* AERs always use admin SQ/CQ zero. CID retains NVMe byte order
-         * in the live record. SQ head is already in host order. */
+        /*
+         * AERs always use admin SQ/CQ zero. CID retains NVMe byte order
+         * in the live record. SQ head is already in host order.
+         */
         qemu_put_be16(f, le16_to_cpu(s->holds[i].cid));
         qemu_put_be16(f, s->holds[i].sq_head);
     }

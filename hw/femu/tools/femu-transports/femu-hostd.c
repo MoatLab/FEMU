@@ -366,8 +366,10 @@ static void host_init_pci_cfg(HostServer *s)
     s->pci_cfg[0x0b] = 0x01;
 }
 
-/* Keep the register page private. The fd contains only padding and
- * doorbells, and the peer cannot truncate the mapping underneath us. */
+/*
+ * Keep the register page private. The fd contains only padding and
+ * doorbells, and the peer cannot truncate the mapping underneath us.
+ */
 static bool host_map_doorbells(HostServer *s)
 {
     int fd = memfd_create("femu-doorbells", MFD_CLOEXEC | MFD_ALLOW_SEALING);
@@ -503,8 +505,10 @@ static bool host_prp_rw(HostServer *s, uint64_t prp1, uint64_t prp2,
     return true;
 }
 
-/* The socket thread owns the DMA mappings until this dispatch returns.
- * Resolve both rings before consuming an SQE or changing media state. */
+/*
+ * The socket thread owns the DMA mappings until this dispatch returns.
+ * Resolve both rings before consuming an SQE or changing media state.
+ */
 static HostNvmeCqe *host_cq_ring(HostServer *s, HostNvmeQueue *cq)
 {
     return (HostNvmeCqe *)host_gpa_to_hva(
@@ -523,8 +527,10 @@ static void host_post_cqe(HostNvmeCqe *ring, HostNvmeQueue *cq, uint16_t sqid,
     cqe.sq_id = sqid;
     cqe.cid = cid;
     cqe.status = (uint16_t)((status << 1) | (cq->phase & 1U));
-    /* Publish the phase bit only after all data and CQE fields are visible.
-     * Use bytes so even a misaligned DMA base needs no atomic word access. */
+    /*
+     * Publish the phase bit only after all data and CQE fields are visible.
+     * Use bytes so even a misaligned DMA base needs no atomic word access.
+     */
     uint8_t *entry = (uint8_t *)&ring[cq->tail];
     memcpy(entry, &cqe, 14);
     entry[15] = (uint8_t)(cqe.status >> 8);
@@ -1071,8 +1077,10 @@ static size_t host_region_info(HostServer *s, VfuRegInfo ri, uint8_t *out,
     return len;
 }
 
-/* Keep the submitted tail across CQ backpressure. Reset and queue
- * deletion discard it with the rest of the submission queue state. */
+/*
+ * Keep the submitted tail across CQ backpressure. Reset and queue
+ * deletion discard it with the rest of the submission queue state.
+ */
 static void host_dispatch_sq(HostServer *s, unsigned id, uint32_t tail)
 {
     HostNvmeQueue *sq = id ? &s->iosq[id] : &s->asq;
@@ -1093,8 +1101,10 @@ static void host_dispatch_sq(HostServer *s, unsigned id, uint32_t tail)
     }
 }
 
-/* Give the next producer first use of newly available space. Snapshot the
- * starting point because posting an entry updates last_sq. */
+/*
+ * Give the next producer first use of newly available space. Snapshot the
+ * starting point because posting an entry updates last_sq.
+ */
 static void host_resume_io(HostServer *s, unsigned id)
 {
     HostNvmeQueue *cq = &s->iocq[id];
@@ -1176,8 +1186,10 @@ static void host_poll_doorbells(HostServer *s)
     }
 }
 
-/* A budgeted pass may leave commands behind. Keep processing CQ head
- * updates and DMA mappings until all pre-shutdown submissions retire. */
+/*
+ * A budgeted pass may leave commands behind. Keep processing CQ head
+ * updates and DMA mappings until all pre-shutdown submissions retire.
+ */
 static void host_shutdown_progress(HostServer *s)
 {
     if (s->csts != 5U) {
@@ -1237,8 +1249,10 @@ static bool host_wait_request(HostServer *s, int fd)
 static void host_read_regs(HostServer *s, uint64_t offset, uint8_t *out,
                            uint32_t count)
 {
-    /* The caller zero-fills reserved bytes. Support split reads of CAP,
-     * ASQ and ACQ as well as naturally aligned 64-bit requests. */
+    /*
+     * The caller zero-fills reserved bytes. Support split reads of CAP,
+     * ASQ and ACQ as well as naturally aligned 64-bit requests.
+     */
     uint8_t regs[0x38] = { 0 };
     /* NVM command set, TO=1, contiguous queues and zero-based MQES. */
     uint64_t cap = 0x0000002001010000ULL | (HOST_QUEUE_DEPTH - 1U);
@@ -2338,8 +2352,10 @@ static int run_self_test(void)
     close(mfd);
     host_cleanup_dma(&srv);
 
-    /* More commands than the mapped dispatch budget, with a CQ that
-     * fills before shutdown can complete. */
+    /*
+     * More commands than the mapped dispatch budget, with a CQ that
+     * fills before shutdown can complete.
+     */
     {
         HostNvmeCmd sq[64] = { 0 };
         HostNvmeCqe cq[40] = { 0 };

@@ -117,8 +117,10 @@ bool femu_checkpoint_copy(int fd, FILE *staged, size_t len)
     return true;
 }
 
-/* Reconstruct an immutable section from either checkpoint layout. Align
- * reads to logical chunk boundaries so an indexed chunk is read once. */
+/*
+ * Reconstruct an immutable section from either checkpoint layout. Align
+ * reads to logical chunk boundaries so an indexed chunk is read once.
+ */
 GMappedFile *femu_checkpoint_stage(FemuCheckpoint *cp, off_t off, size_t len,
                                    Error **errp)
 {

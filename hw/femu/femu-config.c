@@ -11,8 +11,10 @@
 #include "femu-internal.h"
 #include "femu-props.h"
 
-/* Keep one ordered array. QDev retains the array for introspection and the
- * storage clone below must see exactly the same set of properties. */
+/*
+ * Keep one ordered array. QDev retains the array for introspection and the
+ * storage clone below must see exactly the same set of properties.
+ */
 static const Property femu_props[] = {
     /* Identity, persistence and capacity */
     DEFINE_PROP_STRING("serial", FemuCtrl, serial),
@@ -653,8 +655,10 @@ FemuCtrl *femu_config_clone(FemuCtrl *n)
         object_property_set_qobject(OBJECT(storage), name, value, &error_abort);
         qobject_unref(value);
     }
-    /* NAND profiles and partitioning resolve additional values at realize.
-     * Never copy the entire parameter struct with its owned pointers. */
+    /*
+     * NAND profiles and partitioning resolve additional values at realize.
+     * Never copy the entire parameter struct with its owned pointers.
+     */
     storage->bb_params.secsz = n->bb_params.secsz;
     storage->bb_params.secs_per_pg = n->bb_params.secs_per_pg;
     storage->bb_params.pgs_per_blk = n->bb_params.pgs_per_blk;

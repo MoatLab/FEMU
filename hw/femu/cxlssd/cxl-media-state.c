@@ -121,8 +121,10 @@ static bool cxl_emit_written(FemuCxlMedia *s, FemuCxlCacheSink emit,
     return true;
 }
 
-/* The VM is stopped, the device is detached and the media guard excludes
- * new accesses. Preserve the on-disk bitmap and schema-2 section layout. */
+/*
+ * The VM is stopped, the device is detached and the media guard excludes
+ * new accesses. Preserve the on-disk bitmap and schema-2 section layout.
+ */
 static bool cxl_image_write_ftl(FemuCxlMedia *s, int fd, GChecksum *sum,
                                 const SsdPersistPlan *plan)
 {
@@ -198,8 +200,10 @@ void cxl_checkpoint_save(Object *obj, const char *path, Error **errp)
         g_autofree char *dir = g_path_get_dirname(path);
         struct stat st;
 
-        /* Fail fast for an existing image. The final link also enforces
-         * exclusion if another writer wins during the transfer. */
+        /*
+         * Fail fast for an existing image. The final link also enforces
+         * exclusion if another writer wins during the transfer.
+         */
         if (lstat(path, &st) == 0) {
             error_setg_errno(errp, EEXIST, "cannot create '%s'", path);
             return;
@@ -276,8 +280,10 @@ static bool cxl_stream_valid(const FemuCxlReadStream *stream, uint64_t pages,
            (!stream->step || stream->step < stream->last_plus_one);
 }
 
-/* Decode into a private cache. Set placement depends on split and ways,
- * so establish those before attaching any resident or ghost record. */
+/*
+ * Decode into a private cache. Set placement depends on split and ways,
+ * so establish those before attaching any resident or ghost record.
+ */
 static bool cxl_checkpoint_cache(FemuCxlMedia *s, uint64_t pages,
                                  const uint8_t *data, FemuCxlCache *cache,
                                  FemuCxlReadStream *stream, Error **errp)
@@ -314,9 +320,11 @@ static bool cxl_checkpoint_cache(FemuCxlMedia *s, uint64_t pages,
     return true;
 }
 
-/* Only advise complete windows of immutable file mappings. The payload
+/*
+ * Only advise complete windows of immutable file mappings. The payload
  * begins just past the header, so release from the mapping base, not the
- * unaligned payload address. A short suffix goes away with the mapping. */
+ * unaligned payload address. A short suffix goes away with the mapping.
+ */
 #define CXL_IMAGE_WINDOW (4 * MiB)
 
 static void cxl_copy_image(uint8_t *dst, GMappedFile *image, size_t skip,

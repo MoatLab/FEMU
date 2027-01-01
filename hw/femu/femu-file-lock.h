@@ -6,8 +6,10 @@
 #include <sys/file.h>
 #include <sys/vfs.h>
 
-/* Open a regular data file or its adjacent lock without following links.
- * A FIFO must not block a reader before it can inspect the descriptor. */
+/*
+ * Open a regular data file or its adjacent lock without following links.
+ * A FIFO must not block a reader before it can inspect the descriptor.
+ */
 static inline int persist_open_regular(const char *path, int acc)
 {
     struct stat st;

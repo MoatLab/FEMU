@@ -238,8 +238,10 @@ static bool pel_file_save(FemuCtrl *n, Error **errp)
     return true;
 }
 
-/* A generation counter coalesces changes while a single immutable
- * snapshot is in flight. Reset and exit wait for their own generation. */
+/*
+ * A generation counter coalesces changes while a single immutable
+ * snapshot is in flight. Reset and exit wait for their own generation.
+ */
 static void pel_dirty(FemuPel *pel)
 {
     if (pel->running && !pel->closed) {

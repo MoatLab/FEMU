@@ -388,9 +388,11 @@ void *ssd_alloc_lazy(struct ssd *ssd, FemuMemCat cat, uint64_t nmemb,
     return p;
 }
 
-/* Reset an entire ssd_alloc_lazy allocation without replacing it or
+/*
+ * Reset an entire ssd_alloc_lazy allocation without replacing it or
  * changing NUMA policy. Only private anonymous mappings on Linux provide
- * zero-fill after discard. Locked mappings can refuse MADV_DONTNEED. */
+ * zero-fill after discard. Locked mappings can refuse MADV_DONTNEED.
+ */
 void ssd_zero_lazy(void *p, size_t bytes)
 {
     uint8_t *data = p;

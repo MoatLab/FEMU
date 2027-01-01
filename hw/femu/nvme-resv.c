@@ -1107,8 +1107,10 @@ bool nvme_resv_save(FemuCtrl *n, GByteArray **section, Error **errp)
                        ns->id);
             return false;
         }
-        /* An anonymous holder disappears at restart. All-registrants
-         * reservations survive only when a named registrant remains. */
+        /*
+         * An anonymous holder disappears at restart. All-registrants
+         * reservations survive only when a named registrant remains.
+         */
         if (holder < 0 && nr_used && resv_all_registrants(rv->rtype)) {
             holder = 0;
         }
@@ -1137,8 +1139,10 @@ bool nvme_resv_save(FemuCtrl *n, GByteArray **section, Error **errp)
     return true;
 }
 
-/* Decode into private tables. A later bad namespace or host record must
- * not replace registrations already held by the controller. */
+/*
+ * Decode into private tables. A later bad namespace or host record must
+ * not replace registrations already held by the controller.
+ */
 typedef struct ResvImage {
     NvmeRegistrant *reg;
     uint32_t nr;
@@ -1205,8 +1209,10 @@ bool nvme_resv_load(FemuCtrl *n, const uint8_t *buf, size_t len, Error **errp)
         image->holder = (int32_t)ldl_le_p(buf + off + 12);
         image->nr = ldl_le_p(buf + off + 16);
         off += RESV_PERSIST_NS;
-        /* Older images can omit the anonymous representative of an
-         * all-registrants reservation. No durable hosts means no holder. */
+        /*
+         * Older images can omit the anonymous representative of an
+         * all-registrants reservation. No durable hosts means no holder.
+         */
         if (resv_all_registrants(image->rtype) && image->holder == -1) {
             if (image->nr) {
                 image->holder = 0;

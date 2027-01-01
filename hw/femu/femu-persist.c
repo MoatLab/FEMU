@@ -426,8 +426,10 @@ static void persist_tcg_segs(FemuCtrl *n, GArray *segs)
     }
 }
 
-/* One append-only stream for all background payloads and logical maps.
- * Retain small images in a fallible arena. Spill once on pressure. */
+/*
+ * One append-only stream for all background payloads and logical maps.
+ * Retain small images in a fallible arena. Spill once on pressure.
+ */
 typedef struct MediaCopy {
     PersistSeg seg;
     int error;
@@ -598,8 +600,10 @@ static bool persist_emit_ftl(void *opaque, const uint8_t *data, size_t len)
     return persist_write(fileno(file), data, len);
 }
 
-/* Stream sections beyond the shared buffer budget into private storage
- * before resuming workers, including for asynchronous exports. */
+/*
+ * Stream sections beyond the shared buffer budget into private storage
+ * before resuming workers, including for asynchronous exports.
+ */
 static bool persist_stage_ftl(GArray *segs, struct ssd *ssd, uint64_t digest,
                               const SsdPersistPlan *plan, Error **errp)
 {
@@ -626,8 +630,10 @@ static bool persist_stage_ftl(GArray *segs, struct ssd *ssd, uint64_t digest,
     return true;
 }
 
-/* Keep small sections in memory. Spill the accumulated prefix once and
- * buffer the remaining small records through stdio before publication. */
+/*
+ * Keep small sections in memory. Spill the accumulated prefix once and
+ * buffer the remaining small records through stdio before publication.
+ */
 static bool persist_emit_zns(void *opaque, const uint8_t *data, size_t len)
 {
     PersistSeg *seg = opaque;
@@ -772,9 +778,11 @@ static GArray *persist_segs(FemuCtrl *n, bool in_place, MediaCopy *copy,
         uint64_t bound = sparse ? ssd_persist_sparse_max_len(ns->ssd) :
                                  ssd_persist_max_len(ns->ssd);
 
-        /* Preserve the active indexed map cache. Flat and background
+        /*
+         * Preserve the active indexed map cache. Flat and background
          * exports share one encoded-byte allowance across namespaces.
-         * Schema 1 is the legacy test writer without a streaming encoder. */
+         * Schema 1 is the legacy test writer without a streaming encoder.
+         */
         uint64_t budget = in_place || schema == 1 ? G_MAXUINT : remaining;
 
         if (bound > budget) {
@@ -817,8 +825,10 @@ static GArray *persist_segs(FemuCtrl *n, bool in_place, MediaCopy *copy,
                 continue;
             }
         }
-        /* Flat exports, including background copies, must never clear
-         * dirty bits belonging to the active indexed checkpoint. */
+        /*
+         * Flat exports, including background copies, must never clear
+         * dirty bits belonging to the active indexed checkpoint.
+         */
         sec = ssd_persist_save(ns->ssd, digest, schema, false);
         remaining -= MIN(remaining, sec->len);
         persist_seg_len(segs, sec->len);
@@ -827,8 +837,10 @@ static GArray *persist_segs(FemuCtrl *n, bool in_place, MediaCopy *copy,
     return segs;
 }
 
-/* The target may have changed since realization or background capture.
- * Check again before replacing a directory entry with a flat image. */
+/*
+ * The target may have changed since realization or background capture.
+ * Check again before replacing a directory entry with a flat image.
+ */
 static bool persist_target_ok(const char *path, Error **errp)
 {
     struct stat st;
@@ -1208,8 +1220,10 @@ char *femu_persist_resolve(const char *file, const char *owner, Error **errp)
         error_setg(errp, "%s: expected a file name", owner);
         return NULL;
     }
-    /* Let the filesystem interpret '..' after following directory links.
-     * Lexically collapsing it first can select a different checkpoint. */
+    /*
+     * Let the filesystem interpret '..' after following directory links.
+     * Lexically collapsing it first can select a different checkpoint.
+     */
     real = realpath(file, NULL);
     if (real) {
         path = g_strdup(real);
@@ -1314,8 +1328,10 @@ static int persist_path_match(Object *obj, void *opaque)
     if (u->traces_only) {
         return 0;
     }
-    /* A realized device saves to the path it locked, even after a
-     * working directory change or a change to the original symlink. */
+    /*
+     * A realized device saves to the path it locked, even after a
+     * working directory change or a change to the original symlink.
+     */
     if (!n->persist_path && n->persist_file) {
         persist = femu_path_resolve(n->persist_file);
     }
@@ -1594,8 +1610,10 @@ short_file:
     return false;
 }
 
-/* Length-prefixed auxiliary sections use the same logical bounds for
- * flat and indexed files. Keep the bytes private through validation. */
+/*
+ * Length-prefixed auxiliary sections use the same logical bounds for
+ * flat and indexed files. Keep the bytes private through validation.
+ */
 static GBytes *persist_read_section(FemuCtrl *n, FemuCheckpoint *cp,
                                     off_t *off, uint64_t limit,
                                     const char *name, Error **errp)

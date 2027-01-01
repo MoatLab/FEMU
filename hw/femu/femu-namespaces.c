@@ -584,8 +584,10 @@ int nvme_init_namespaces(FemuCtrl *n, Error **errp)
         ns->csi = (ns_modes[i] == FEMU_ZNSSD_MODE) ? NVME_CSI_ZONED :
                                                      NVME_CSI_NVM;
 
-        /* the zone geometry properties are shared; each zoned namespace keeps
-         * its own copy of the limits it enforces */
+        /*
+         * the zone geometry properties are shared; each zoned namespace keeps
+         * its own copy of the limits it enforces
+         */
         ns->max_active_zones = n->zns_params.zns_max_active;
         ns->max_open_zones = n->zns_params.zns_max_open;
         ns->zd_extension_size = n->zns_params.zns_zd_ext_size;

@@ -1177,8 +1177,10 @@ static void nvmf_test_enable(int fd, bool enabled)
     assert((rsp.cqe.status >> 1) == 0);
 }
 
-/* Hold model admission until the old queue loses its slot. A command
- * waiting with a full payload must not use the replacement queue. */
+/*
+ * Hold model admission until the old queue loses its slot. A command
+ * waiting with a full payload must not use the replacement queue.
+ */
 static int nvmf_test_reenable(NvmfTarget *t, struct sockaddr_in *sin,
                               int admin, int old)
 {
@@ -1677,9 +1679,11 @@ int main(int argc, char **argv)
             int slot = -1;
             int cfd;
 
-            /* A worker may receive SIGTERM while the listener is idle.
+            /*
+             * A worker may receive SIGTERM while the listener is idle.
              * Bound the wait and recheck stop before admitting a client.
-             * Linux accepted sockets stay blocking for the frame reader. */
+             * Linux accepted sockets stay blocking for the frame reader.
+             */
             int ready = poll(&listener, 1, 250);
 
             if (!ready || (ready < 0 && errno == EINTR)) {

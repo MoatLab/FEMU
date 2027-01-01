@@ -36,9 +36,11 @@ static uint64_t mig_mix(uint64_t digest, uint64_t value)
     return (digest ^ value) * 0x100000001b3ULL;
 }
 
-/* Enumerate in NSID then shard order. Pointers are local lookup keys only.
+/*
+ * Enumerate in NSID then shard order. Pointers are local lookup keys only.
  * Hash the ordinal of each alias so peers agree on which slices share an
- * FTL. All transfer paths bind the same logical layout. */
+ * FTL. All transfer paths bind the same logical layout.
+ */
 bool femu_mig_layout(FemuCtrl *n, GPtrArray *ftls, uint64_t *digest)
 {
     g_autoptr(GHashTable) ids = g_hash_table_new(g_direct_hash, g_direct_equal);
@@ -342,8 +344,10 @@ uint16_t femu_nvme_cmd_mig_send(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe)
     }
 }
 
-/* Pollers and FTL workers stay stopped until both the stream and the
- * counters describe the same snapshot. Count shared FTLs only once. */
+/*
+ * Pollers and FTL workers stay stopped until both the stream and the
+ * counters describe the same snapshot. Count shared FTLs only once.
+ */
 static void nvme_mig_summary(FemuCtrl *n, const GPtrArray *ftls,
                              FemuNvmeMigBlob *blob, bool stream)
 {

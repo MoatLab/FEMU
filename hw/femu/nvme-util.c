@@ -1277,9 +1277,11 @@ static NvmeCplGroup *nvme_backlog_attach(FemuCtrl *n, NvmeSQueue *sq,
     return group;
 }
 
-/* Persistent ring accesses require the whole range in one mapping.
+/*
+ * Persistent ring accesses require the whole range in one mapping.
  * Release short mappings before returning and never write back scratch
- * bytes from an abandoned restore. */
+ * bytes from an abandoned restore.
+ */
 bool nvme_map_queue_memory(FemuCtrl *n, NvmeQueueMemory *mem, uint64_t addr,
                            dma_addr_t len, DMADirection direction)
 {
