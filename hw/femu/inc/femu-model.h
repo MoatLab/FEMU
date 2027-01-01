@@ -361,6 +361,9 @@ void femu_block_config_default(FemuBlockConfig *cfg);
 bool femu_block_config_cxl_geometry(FemuBlockConfig *cfg, char **err_out);
 FemuBlockEngine *ftl_engine_create(const FemuBlockConfig *cfg, char **err_out);
 void ftl_engine_destroy(FemuBlockEngine *eng);
+/* One logical namespace per engine. On a late write failure, accepted
+ * pages retain their new data and mapping. A timing-only write without
+ * bytes disables byte reads, comparisons and saves until a fresh load. */
 FtlResult ftl_submit(FemuBlockEngine *eng, const FemuIssue *issue,
                      const FtlIo *io);
 FtlResult ftl_discard(FemuBlockEngine *eng, const FemuIssue *issue,

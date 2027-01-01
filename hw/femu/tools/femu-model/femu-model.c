@@ -441,7 +441,9 @@ static FtlResult comp_submit_io(FemuBlockEngine *eng, const FemuIssue *iss,
     FtlResult res = { .completion_ns = iss->arrival_ns };
     uint64_t first, end, emit, fill = 0;
 
-    if (!cs->live || io->op != FTL_OP_WRITE || !io->nlb ||
+    if (!cs->live ||
+        (io->op != FTL_OP_WRITE && io->op != FTL_OP_WRITE_ZEROES) ||
+        !io->nlb ||
         io->slba >= cs->ns_lbas || io->nlb > cs->ns_lbas - io->slba) {
         return ftl_submit(eng, iss, io);
     }
@@ -1055,7 +1057,7 @@ static int run_zns_engine(const FemuZnsConfig *zcfg, TraceRow *rows,
     uint64_t t0;
     uint64_t t1;
     ReplaySamples samples = { 0 };
-    FemuZnsStats final_stats;
+    FemuZnsStats zst;
 
     if (!zeng) {
         fprintf(stderr, "femu-model: zns create failed: %s\n",
@@ -1148,7 +1150,6 @@ static int run_zns_engine(const FemuZnsConfig *zcfg, TraceRow *rows,
     {
         uint64_t dt = t1 > t0 ? t1 - t0 : 1;
         uint64_t ops_sec = replay_rate(count, dt);
-        FemuZnsStats zst;
 
         zftl_engine_stats(zeng, &zst);
         printf("{\n"
@@ -1192,9 +1193,8 @@ static int run_zns_engine(const FemuZnsConfig *zcfg, TraceRow *rows,
 
     free(samples.values);
     free(slot_free);
-    zftl_engine_stats(zeng, &final_stats);
     zftl_engine_destroy(zeng);
-    return final_stats.page_overruns ? 1 : 0;
+    return zst.page_overruns ? 1 : 0;
 }
 
 enum {
@@ -1950,6 +1950,10 @@ int main(int argc, char **argv)
         fprintf(stderr, "femu-model: checkpoint I/O requires BBSSD mode\n");
         return 2;
     }
+    if (!strcmp(mode, "znssd") && sw.mapping_digest) {
+        fprintf(stderr, "femu-model: --mapping-digest requires a block engine\n");
+        return 2;
+    }
     if (!strcmp(mode, "znssd") &&
         (bcfg.payload_mode == FEMU_PAYLOAD_BYTES || compress_ratio > 1.0 ||
          thin_limit_pct || bcfg.policy_plugin || bcfg.policy_plugin_arg)) {
@@ -2027,6 +2031,8 @@ int main(int argc, char **argv)
                 why = "replay requires a single valid namespace";
             } else if (r->opcode == 0x05) {
                 why = "CSV Compare has no comparison bytes";
+            } else if (r->opcode == 0x08 && !r->deac && compress_ratio > 1.0) {
+                why = "packed replay cannot preserve allocated zero placement";
             } else if (r->opcode == 0x08 && !r->has_deac) {
                 why = "Write Zeroes requires a deac column";
             }
@@ -2036,6 +2042,19 @@ int main(int argc, char **argv)
                 return 2;
             }
             nsid = r->nsid;
+        }
+    }
+
+    if (save_ckpt && bcfg.payload_mode == FEMU_PAYLOAD_BYTES) {
+        bool missing = !rows && sw.read_pct < 100;
+
+        for (size_t i = 0; i < nrows; i++) {
+            missing |= rows[i].opcode == 0x01;
+        }
+        if (missing) {
+            fprintf(stderr, "femu-model: byte checkpoint requires write data\n");
+            g_free(rows);
+            return 2;
         }
     }
 

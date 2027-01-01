@@ -1012,23 +1012,35 @@ static void host_resume_io(HostServer *s, unsigned id)
     }
 }
 
-static void host_socket_doorbell(HostServer *s, unsigned slot, uint32_t value)
+static bool host_socket_doorbell(HostServer *s, unsigned slot, uint32_t value)
 {
     unsigned id = slot / 2U;
     HostNvmeQueue *cq = id ? &s->iocq[id] : &s->acq;
 
     if (!(slot & 1U)) {
+        HostNvmeQueue *sq = id ? &s->iosq[id] : &s->asq;
+
+        if ((id && !sq->active) || value >= sq->size) {
+            return false;
+        }
         host_dispatch_sq(s, id, value);
-        return;
+        return true;
     }
-    if ((id && !cq->active) || !host_update_cq_head(cq, value)) {
-        return;
+    if ((id && !cq->active) || value >= cq->size) {
+        return false;
+    }
+    if (value == cq->head) {
+        return true;
+    }
+    if (!host_update_cq_head(cq, value)) {
+        return false;
     }
     if (id) {
         host_resume_io(s, id);
     } else {
         host_dispatch_sq(s, 0, s->asq.tail);
     }
+    return true;
 }
 
 /* DMA unmap, reset and queue dispatch all run on the socket owner. */
@@ -1311,8 +1323,9 @@ static void host_serve_vfu_conn(HostServer *s, int conn_fd)
                     memcpy(&db, wdata, sizeof(db));
                     if (s->db) {
                         host_store_db(s, slot, db);
-                    } else {
-                        host_socket_doorbell(s, slot, db);
+                    } else if (!host_socket_doorbell(s, slot, db)) {
+                        rep.flags |= VFIO_USER_F_ERROR;
+                        rep.error_no = EINVAL;
                     }
                 }
             }
