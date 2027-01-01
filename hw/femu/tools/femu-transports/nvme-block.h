@@ -3,6 +3,36 @@
 #define FEMU_TRANSPORT_NVME_BLOCK_H
 
 #include "femu-model.h"
+#include <time.h>
+#include <errno.h>
+
+static bool transport_paced;
+
+static inline uint64_t transport_arrival(uint64_t *next, uint64_t step)
+{
+    struct timespec ts;
+    uint64_t now = *next;
+
+    if (transport_paced) {
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        return (uint64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+    }
+    *next += step;
+    return now;
+}
+
+static inline void transport_complete(uint64_t deadline)
+{
+    if (transport_paced && deadline) {
+        struct timespec ts = {
+            .tv_sec = deadline / 1000000000,
+            .tv_nsec = deadline % 1000000000,
+        };
+
+        while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL) == EINTR) {
+        }
+    }
+}
 
 static inline bool femu_transport_u64(const char *s, uint64_t *out)
 {

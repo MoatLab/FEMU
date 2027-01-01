@@ -209,6 +209,7 @@ typedef struct NvmfTarget {
     uint32_t         dpu_page_ns;
     uint64_t         dpu_avail[NVMF_MAX_DPU_CORES];
     NvmfController   controllers[NVMF_MAX_CTRLS];
+    pthread_mutex_t  engine_lock;
     uint64_t         sim_ns;
     uint64_t         seq;
     uint64_t         tcp_cmds;
@@ -916,16 +917,19 @@ static bool nvmf_handle_io(NvmfConn *c, const NvmfCmd *cmd, uint8_t *io_buf,
      * target shutdown, before charging DPU time or changing the namespace.
      * The controller ID remains reserved until this worker detaches.
      */
+    pthread_mutex_lock(&t->engine_lock);
     pthread_mutex_lock(&t->lock);
     ctrl = &t->controllers[c->cntlid - 1];
     if (t->stopping || !nvmf_io_ready(ctrl) || ctrl->queues[c->qid] != c) {
         pthread_mutex_unlock(&t->lock);
+        pthread_mutex_unlock(&t->engine_lock);
         return false;
     }
+    /* Admission is irrevocable. Detach may now shut down the socket. */
+    pthread_mutex_unlock(&t->lock);
     iss.id = ++t->seq;
     iss.sequence = t->seq;
-    iss.arrival_ns = nvmf_dpu_book(t, t->sim_ns, pages);
-    t->sim_ns += 4000ULL;
+    iss.arrival_ns = nvmf_dpu_book(t, transport_arrival(&t->sim_ns, 4000), pages);
     if (cmd->opcode == 0x00U) {
         res = ftl_flush(t->eng, &iss, iss.domain_id);
     } else if (cmd->opcode == 0x09U) {
@@ -933,7 +937,8 @@ static bool nvmf_handle_io(NvmfConn *c, const NvmfCmd *cmd, uint8_t *io_buf,
     } else {
         res = ftl_submit(t->eng, &iss, &io);
     }
-    pthread_mutex_unlock(&t->lock);
+    pthread_mutex_unlock(&t->engine_lock);
+    transport_complete(res.completion_ns);
 
     if (read_bytes && res.status == FEMU_MODEL_OK &&
         !nvmf_send_c2h(c, cid, io_buf, read_bytes, false)) {
@@ -1175,6 +1180,7 @@ static int run_self_test(void)
 
     memset(&tgt, 0, sizeof(tgt));
     pthread_mutex_init(&tgt.lock, NULL);
+    pthread_mutex_init(&tgt.engine_lock, NULL);
     pthread_cond_init(&tgt.conns_done, NULL);
     for (int i = 0; i < 64; i++) {
         tgt.conn_fds[i] = -1;
@@ -1427,6 +1433,7 @@ static int run_self_test(void)
     ftl_engine_destroy(tgt.eng);
     pthread_cond_destroy(&tgt.conns_done);
     pthread_mutex_destroy(&tgt.lock);
+    pthread_mutex_destroy(&tgt.engine_lock);
     printf("femu-nvmf: self-test ok (multi-queue NVMe-oF/TCP 1.1 + Discovery "
            "+ R2T/H2C + FDP -> libfemu-core)\n");
     return 0;
@@ -1435,6 +1442,7 @@ static int run_self_test(void)
 int main(int argc, char **argv)
 {
     static const struct option opts[] = {
+        { "pace", no_argument, NULL, 'P' },
         { "listen", required_argument, NULL, 'l' },
         { "port", required_argument, NULL, 'p' },
         { "size-mb", required_argument, NULL, 'm' },
@@ -1457,6 +1465,10 @@ int main(int argc, char **argv)
     int opt;
 
     while ((opt = getopt_long(argc, argv, "l:p:m:c:d:n:fT", opts, NULL)) != -1) {
+        if (opt == 'P') {
+            transport_paced = true;
+            continue;
+        }
         if (opt == 'l') {
             address = optarg;
         } else if (opt == 'p') {
@@ -1528,6 +1540,7 @@ int main(int argc, char **argv)
 
         memset(&tgt, 0, sizeof(tgt));
         pthread_mutex_init(&tgt.lock, NULL);
+        pthread_mutex_init(&tgt.engine_lock, NULL);
         pthread_cond_init(&tgt.conns_done, NULL);
         for (int i = 0; i < 64; i++) {
             tgt.conn_fds[i] = -1;
@@ -1548,6 +1561,7 @@ int main(int argc, char **argv)
             free(err);
             pthread_cond_destroy(&tgt.conns_done);
             pthread_mutex_destroy(&tgt.lock);
+            pthread_mutex_destroy(&tgt.engine_lock);
             return 1;
         }
         lfd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
@@ -1556,6 +1570,7 @@ int main(int argc, char **argv)
             ftl_engine_destroy(tgt.eng);
             pthread_cond_destroy(&tgt.conns_done);
             pthread_mutex_destroy(&tgt.lock);
+            pthread_mutex_destroy(&tgt.engine_lock);
             return 1;
         }
         setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
@@ -1571,6 +1586,7 @@ int main(int argc, char **argv)
             ftl_engine_destroy(tgt.eng);
             pthread_cond_destroy(&tgt.conns_done);
             pthread_mutex_destroy(&tgt.lock);
+            pthread_mutex_destroy(&tgt.engine_lock);
             return 1;
         }
         /* Discovery must report the actual port even with --port 0. */
@@ -1668,6 +1684,7 @@ int main(int argc, char **argv)
         ftl_engine_destroy(tgt.eng);
         pthread_cond_destroy(&tgt.conns_done);
         pthread_mutex_destroy(&tgt.lock);
+        pthread_mutex_destroy(&tgt.engine_lock);
         return result;
     }
 }

@@ -21,6 +21,7 @@
 #include <getopt.h>
 #include <inttypes.h>
 #include <poll.h>
+#include <limits.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -305,6 +306,8 @@ typedef struct HostNvmeQueue {
 } HostNvmeQueue;
 
 typedef struct HostServer {
+    uint8_t          scratch[131072];
+    uint32_t         active_sq, active_cq;
     FemuBlockEngine *eng;
     FemuBlockConfig  cfg;
     HostDmaRegion    dma[HOST_MAX_DMA_REGIONS];
@@ -402,6 +405,7 @@ static void host_reset_ctrl(HostServer *s)
     s->csts = 0;
     memset(&s->asq, 0, sizeof(s->asq));
     memset(&s->acq, 0, sizeof(s->acq));
+    s->active_sq = s->active_cq = 0;
     memset(s->iosq, 0, sizeof(s->iosq));
     memset(s->iocq, 0, sizeof(s->iocq));
 }
@@ -559,7 +563,9 @@ static void host_process_admin_sq(HostServer *s, uint16_t new_tail)
     if (!ring || !completions || !s->asq.size || new_tail >= s->asq.size) {
         return;
     }
-    while (s->asq.head != new_tail && !host_cq_full(&s->acq)) {
+    unsigned budget = s->db ? 32 : UINT_MAX;
+
+    while (budget-- && s->asq.head != new_tail && !host_cq_full(&s->acq)) {
         HostNvmeCmd cmd = ring[s->asq.head];
         uint16_t status = 0;
         uint32_t dw0 = 0;
@@ -618,6 +624,7 @@ static void host_process_admin_sq(HostServer *s, uint16_t new_tail)
                 s->iocq[qid].tail = 0;
                 s->iocq[qid].phase = 1;
                 s->iocq[qid].active = true;
+                s->active_cq |= 1U << qid;
             }
         } else if (cmd.opcode == 0x01) { /* Create I/O SQ */
             uint16_t qid = (uint16_t)(cmd.cdw10 & 0xffffU);
@@ -639,6 +646,7 @@ static void host_process_admin_sq(HostServer *s, uint16_t new_tail)
                 s->iosq[qid].tail = 0;
                 s->iosq[qid].cqid = cqid;
                 s->iosq[qid].active = true;
+                s->active_sq |= 1U << qid;
             }
         } else if (cmd.opcode == 0x00) { /* Delete I/O SQ */
             uint16_t qid = (uint16_t)(cmd.cdw10 & 0xffffU);
@@ -647,6 +655,7 @@ static void host_process_admin_sq(HostServer *s, uint16_t new_tail)
                 status = 0x0101;
             } else {
                 s->iosq[qid] = (HostNvmeQueue) { 0 };
+                s->active_sq &= ~(1U << qid);
                 host_store_db(s, 2U * qid, 0);
             }
         } else if (cmd.opcode == 0x04) { /* Delete I/O CQ */
@@ -663,6 +672,7 @@ static void host_process_admin_sq(HostServer *s, uint16_t new_tail)
                 }
                 if (!status) {
                     s->iocq[qid] = (HostNvmeQueue) { 0 };
+                    s->active_cq &= ~(1U << qid);
                     host_store_db(s, 2U * qid + 1U, 0);
                 }
             }
@@ -700,12 +710,11 @@ static void host_process_io_sq(HostServer *s, uint16_t sqid, uint16_t new_tail)
     if (!ring || !completions) {
         return;
     }
-    io_buf = malloc(131072);
-    if (!io_buf) {
-        return;
-    }
+    io_buf = s->scratch;
 
-    while (sq->head != new_tail && !host_cq_full(cq)) {
+    unsigned budget = s->db ? 32 : UINT_MAX;
+
+    while (budget-- && sq->head != new_tail && !host_cq_full(cq)) {
         HostNvmeCmd cmd = ring[sq->head];
         FemuIssue iss;
         FtlResult res;
@@ -716,9 +725,9 @@ static void host_process_io_sq(HostServer *s, uint16_t sqid, uint16_t new_tail)
         s->seq++;
         iss.id = s->seq;
         iss.sequence = s->seq;
-        iss.arrival_ns = s->sim_ns;
+        iss.arrival_ns = transport_arrival(&s->sim_ns, 5000);
         iss.domain_id = 1;
-        s->sim_ns += 5000ULL;
+
 
         if (!femu_block_nsid_valid(cmd.opcode, cmd.nsid)) {
             res.status = 0x000b; /* Invalid Namespace or Format */
@@ -770,12 +779,12 @@ static void host_process_io_sq(HostServer *s, uint16_t sqid, uint16_t new_tail)
         } else {
             res.status = FEMU_MODEL_ERR_INVALID;
         }
+        transport_complete(res.completion_ns);
         s->total_io++;
         s->last_lat_ns = res.latency_ns;
         host_post_cqe(completions, cq, sqid, sq->head, cmd.cid, res.status,
                       (uint32_t)res.latency_ns);
     }
-    free(io_buf);
 }
 
 static bool send_vfu_msg(int fd, const VfuHdr *hdr, const void *payload,
@@ -831,7 +840,10 @@ static bool send_vfu_msg(int fd, const VfuHdr *hdr, const void *payload,
     return true;
 }
 
-static bool recv_stream_exact(int fd, uint8_t *buf, size_t len, int *got_fd)
+static bool host_wait_request(HostServer *s, int fd);
+
+static bool recv_stream_exact(HostServer *s, int fd, uint8_t *buf,
+                              size_t len, int *got_fd)
 {
     size_t got = 0;
 
@@ -851,7 +863,15 @@ static bool recv_stream_exact(int fd, uint8_t *buf, size_t len, int *got_fd)
         msg.msg_control = cbuf;
         msg.msg_controllen = sizeof(cbuf);
 
-        n = recvmsg(fd, &msg, 0);
+        bool mapped = s && s->db && s->csts == 1U;
+
+        n = recvmsg(fd, &msg, mapped ? MSG_DONTWAIT : 0);
+        if (n < 0 && mapped && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            if (!host_wait_request(s, fd)) {
+                return false;
+            }
+            continue;
+        }
         if (n < 0) {
             if (errno == EINTR) {
                 continue;
@@ -886,19 +906,19 @@ static bool recv_stream_exact(int fd, uint8_t *buf, size_t len, int *got_fd)
     return true;
 }
 
-static bool recv_vfu_msg(int fd, VfuHdr *hdr, uint8_t *payload, size_t cap,
+static bool recv_vfu_msg(HostServer *s, int fd, VfuHdr *hdr, uint8_t *payload, size_t cap,
                          size_t *plen_out, int *got_fd)
 {
     size_t plen;
 
     *got_fd = -1;
     *plen_out = 0;
-    if (!recv_stream_exact(fd, (uint8_t *)hdr, sizeof(*hdr), got_fd) ||
+    if (!recv_stream_exact(s, fd, (uint8_t *)hdr, sizeof(*hdr), got_fd) ||
         hdr->msg_size < sizeof(*hdr)) {
         goto fail;
     }
     plen = hdr->msg_size - sizeof(*hdr);
-    if (plen > cap || (plen && !recv_stream_exact(fd, payload, plen, got_fd))) {
+    if (plen > cap || (plen && !recv_stream_exact(s, fd, payload, plen, got_fd))) {
         goto fail;
     }
     *plen_out = plen;
@@ -1018,7 +1038,9 @@ static void host_poll_doorbells(HostServer *s)
     host_update_cq_head(&s->acq, __atomic_load_n(&s->db[1], __ATOMIC_ACQUIRE));
     host_dispatch_sq(s, 0, __atomic_load_n(&s->db[0], __ATOMIC_ACQUIRE));
 
-    for (unsigned i = 1; i <= HOST_MAX_IO_QS; i++) {
+    for (uint32_t mask = s->active_cq; mask; mask &= mask - 1) {
+        unsigned i = __builtin_ctz(mask);
+
         HostNvmeQueue *cq = &s->iocq[i];
 
         if (cq->active) {
@@ -1030,7 +1052,9 @@ static void host_poll_doorbells(HostServer *s)
             }
         }
     }
-    for (unsigned i = 1; i <= HOST_MAX_IO_QS; i++) {
+    for (uint32_t mask = s->active_sq; mask; mask &= mask - 1) {
+        unsigned i = __builtin_ctz(mask);
+
         if (s->iosq[i].active) {
             uint32_t tail = __atomic_load_n(&s->db[2 * i], __ATOMIC_ACQUIRE);
 
@@ -1043,8 +1067,21 @@ static bool host_wait_request(HostServer *s, int fd)
 {
     struct pollfd pfd = { .fd = fd, .events = POLLIN };
 
+    unsigned idle = 0;
+
     while (s->db && s->csts == 1U) {
+        uint64_t before = s->total_io;
+
         host_poll_doorbells(s);
+        if (before != s->total_io) {
+            idle = 0;
+        } else if (idle < 256) {
+            idle++;
+        } else {
+            struct timespec delay = { .tv_nsec = 20000 };
+
+            nanosleep(&delay, NULL);
+        }
         int ret = poll(&pfd, 1, 0);
         if (ret > 0) {
             return (pfd.revents & POLLIN) != 0;
@@ -1107,7 +1144,7 @@ static void host_serve_vfu_conn(HostServer *s, int conn_fd)
     int got_fd = -1;
 
     while (host_wait_request(s, conn_fd) &&
-           recv_vfu_msg(conn_fd, &hdr, inbuf, sizeof(inbuf), &plen, &got_fd)) {
+           recv_vfu_msg(s, conn_fd, &hdr, inbuf, sizeof(inbuf), &plen, &got_fd)) {
         VfuHdr rep = hdr;
         int reply_fd = -1;
         size_t rlen = 0;
@@ -1188,6 +1225,12 @@ static void host_serve_vfu_conn(HostServer *s, int conn_fd)
                         .hva = (uint8_t *)p,
                         .fd = got_fd,
                     };
+                    if (!s->db && s->csts == 1U) {
+                        host_dispatch_sq(s, 0, s->asq.tail);
+                        for (uint32_t m = s->active_cq; m; m &= m - 1) {
+                            host_resume_io(s, __builtin_ctz(m));
+                        }
+                    }
                 }
                 got_fd = -1;
             }
@@ -1311,11 +1354,11 @@ static FtlResult host_ublk_dispatch(HostServer *s, const HostUblkDesc *d)
     FemuIssue iss = {
         .id = ++s->seq,
         .sequence = s->seq,
-        .arrival_ns = s->sim_ns,
+        .arrival_ns = transport_arrival(&s->sim_ns, 5000),
         .domain_id = 1,
     };
 
-    s->sim_ns += 5000ULL;
+
     if (op == HOST_UBLK_IO_OP_FLUSH) {
         return ftl_flush(s->eng, &iss, 1);
     }
@@ -1455,8 +1498,25 @@ static int mini_uring_enter(MiniUring *u, uint32_t to_submit,
 {
     uint32_t flags = min_complete ? IORING_ENTER_GETEVENTS : 0U;
 
-    return (int)syscall(__NR_io_uring_enter, u->ring_fd, to_submit,
+    uint32_t left = to_submit;
+
+    do {
+        int n = syscall(__NR_io_uring_enter, u->ring_fd, left,
                         min_complete, flags, NULL, 0);
+
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -1;
+        }
+        if (left && (!n || (uint32_t)n > left)) {
+            errno = EIO;
+            return -1;
+        }
+        left -= n;
+    } while (left);
+    return to_submit;
 }
 
 static int ublk_ctrl_rpc(MiniUring *ctrl_ring, int ctrl_fd, uint32_t cmd_op,
@@ -1495,6 +1555,7 @@ static int ublk_ctrl_rpc(MiniUring *ctrl_ring, int ctrl_fd, uint32_t cmd_op,
 }
 
 typedef struct UblkStartArg {
+    atomic_bool failed;
     MiniUring *ctrl_ring;
     int        ctrl_fd;
     uint32_t   dev_id;
@@ -1518,7 +1579,7 @@ static void *ublk_start_thread(void *opaque)
     if (a->rc < 0) {
         fprintf(stderr, "femu-hostd: UBLK_U_CMD_START_DEV failed (%d)\n",
                 a->rc);
-        g_host_stop = 1;
+        atomic_store(&a->failed, true);
     } else {
         fprintf(stderr, "femu-hostd: ublk ready at /dev/ublkb%u (%" PRIu64
                 " MiB, qdepth=%u)\n", a->dev_id, a->size_mb, a->qdepth);
@@ -1536,6 +1597,7 @@ static int run_ublk_server(uint64_t size_mb)
     HostUblkCtrlCmd cc;
     HostUblkParams params;
     UblkStartArg sarg;
+    bool failed = false;
     pthread_t sth;
     const uint16_t qdepth = 64;
     const uint32_t max_io = 131072;
@@ -1674,6 +1736,7 @@ static int run_ublk_server(uint64_t size_mb)
     sarg.pid = getpid();
     sarg.size_mb = size_mb;
     sarg.qdepth = qdepth;
+    atomic_init(&sarg.failed, false);
     sarg.rc = -1;
     if (pthread_create(&sth, NULL, ublk_start_thread, &sarg) != 0) {
         goto out_ioring;
@@ -1688,8 +1751,9 @@ static int run_ublk_server(uint64_t size_mb)
         sigaction(SIGTERM, &sa, NULL);
     }
 
-    while (!g_host_stop) {
-        int ent = mini_uring_enter(&io_ring, 0, 1);
+    while (!g_host_stop && !failed && !atomic_load(&sarg.failed)) {
+        struct pollfd pfd = { .fd = io_ring.ring_fd, .events = POLLIN };
+        int ent = poll(&pfd, 1, 100);
         uint32_t head;
         uint32_t tail;
         uint32_t submitted = 0;
@@ -1697,7 +1761,11 @@ static int run_ublk_server(uint64_t size_mb)
         if (ent < 0 && errno == EINTR) {
             continue;
         }
-        if (ent < 0) {
+        if (!ent) {
+            continue;
+        }
+        if (ent < 0 || !(pfd.revents & POLLIN)) {
+            failed = true;
             break;
         }
         head = atomic_load_explicit((_Atomic uint32_t *)io_ring.cq_head,
@@ -1706,7 +1774,7 @@ static int run_ublk_server(uint64_t size_mb)
                                     memory_order_acquire);
         while (head != tail) {
             struct io_uring_cqe *cqe = &io_ring.cqes[head & *io_ring.cq_mask];
-            uint16_t tag = (uint16_t)cqe->user_data;
+            uint64_t tag = cqe->user_data;
             int32_t cres = cqe->res;
 
             head++;
@@ -1725,6 +1793,7 @@ static int run_ublk_server(uint64_t size_mb)
 
                 d.addr = (uint64_t)(uintptr_t)buf;
                 fr = host_ublk_dispatch(&srv, &d);
+                transport_complete(fr.completion_ns);
                 ic.result = (fr.status == FEMU_MODEL_OK) ?
                             (int32_t)(d.nr_sectors * 512U) : -EIO;
                 sqe[0] = (uint8_t)IORING_OP_URING_CMD_NUM;
@@ -1734,14 +1803,16 @@ static int run_ublk_server(uint64_t size_mb)
                 memcpy(sqe + 48, &ic, sizeof(ic));
                 mini_uring_advance_sq(&io_ring, 1);
                 submitted++;
-            } else if (cres < 0) {
-                g_host_stop = 1;
+            } else {
+                failed = true;
+                break;
             }
         }
         atomic_store_explicit((_Atomic uint32_t *)io_ring.cq_head, head,
                               memory_order_release);
-        if (submitted > 0) {
-            (void)mini_uring_enter(&io_ring, submitted, 0);
+        if (!failed && submitted && mini_uring_enter(&io_ring, submitted, 0) < 0) {
+            perror("femu-hostd: submit COMMIT_FETCH");
+            failed = true;
         }
     }
 
@@ -1762,7 +1833,7 @@ static int run_ublk_server(uint64_t size_mb)
     cc.dev_id = info.dev_id;
     cc.queue_id = 0xffffU;
     (void)ublk_ctrl_rpc(&ctrl_ring, ctrl_fd, HOST_UBLK_U_CMD_STOP_DEV, &cc);
-    rc = (sarg.rc == 0) ? 0 : 1;
+    rc = (!failed && sarg.rc == 0) ? 0 : 1;
 
 out_ioring:
     mini_uring_destroy(&io_ring);
@@ -1821,7 +1892,7 @@ static void vfu_client_rpc(int fd, uint16_t id, uint16_t cmd,
     int unused_fd = -1;
 
     assert(send_vfu_msg(fd, &h, req, rlen, pass_fd));
-    assert(recv_vfu_msg(fd, &rh, rep_buf, 4096, rep_len, &unused_fd));
+    assert(recv_vfu_msg(NULL, fd, &rh, rep_buf, 4096, rep_len, &unused_fd));
     assert(rh.msg_id == id);
     assert((rh.flags & VFIO_USER_F_ERROR) == 0);
 }
@@ -2112,6 +2183,7 @@ static void vfu_release_socket(const char *path, const struct stat *bound)
 int main(int argc, char **argv)
 {
     static const struct option opts[] = {
+        { "pace", no_argument, NULL, 'P' },
         { "transport", required_argument, NULL, 't' },
         { "socket", required_argument, NULL, 's' },
         { "size-mb", required_argument, NULL, 'm' },
@@ -2128,6 +2200,10 @@ int main(int argc, char **argv)
     int opt;
 
     while ((opt = getopt_long(argc, argv, "t:s:m:Td", opts, NULL)) != -1) {
+        if (opt == 'P') {
+            transport_paced = true;
+            continue;
+        }
         if (opt == 't') {
             transport = optarg;
         } else if (opt == 's') {
