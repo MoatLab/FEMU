@@ -52,6 +52,17 @@ static void error_setg_errno(Error **errp, int os_errno,
     (void)os_errno;
 }
 
+static void error_free(Error *err)
+{
+    g_free(err->msg);
+    g_free(err);
+}
+
+static const char *error_get_pretty(Error *err)
+{
+    return err->msg;
+}
+
 static bool buffer_is_zero(const void *buf, size_t len)
 {
     const uint8_t *p = buf;
@@ -229,6 +240,67 @@ static void test_corrupt_chunk_rejected(void)
     unlink(path);
 }
 
+static void test_staged_retry(void)
+{
+    const size_t len = 160 * 1024 + 17;
+    g_autofree char *path = make_temp_path();
+    g_autofree uint8_t *buf = g_malloc(len);
+    g_autofree uint8_t *got = g_malloc(len);
+    g_autoptr(GArray) segs = g_array_new(false, false, sizeof(PersistSeg));
+    FILE *stage = tmpfile();
+    FILE *flat = tmpfile();
+    PersistSeg seg = { .staged = stage, .len = len };
+    FemuCheckpoint cp;
+    Error *err = NULL;
+    bool replace = false;
+    int fd = open(path, O_RDWR);
+
+    g_assert_nonnull(stage);
+    g_assert_nonnull(flat);
+    g_assert_cmpint(fd, >=, 0);
+    g_array_append_val(segs, seg);
+    memset(buf, 0x51, len);
+    g_assert_cmpint(qemu_write_full(fileno(stage), buf, len), ==, len);
+    g_assert_true(femu_checkpoint_create(fd, segs, &err));
+    g_assert_null(err);
+    g_assert_false(femu_checkpoint_open(&cp, fd, 0, &err));
+    g_assert_nonnull(strstr(error_get_pretty(err), "persist_incremental=on"));
+    g_clear_pointer(&err, error_free);
+
+    /* Fail at the tail, after the first changed chunk has been appended. */
+    memset(buf, 0x82, len);
+    g_assert_cmpint(ftruncate(fileno(stage), 0), ==, 0);
+    g_assert_cmpint(lseek(fileno(stage), 0, SEEK_SET), ==, 0);
+    g_assert_cmpint(qemu_write_full(fileno(stage), buf, len - 1), ==, len - 1);
+    errno = 0;
+    g_assert_false(femu_checkpoint_copy(fileno(flat), stage, len));
+    g_assert_cmpint(errno, ==, EIO);
+    g_assert_false(femu_checkpoint_update(path, segs, &replace, &err));
+    g_assert_nonnull(strstr(error_get_pretty(err), "staged section"));
+    g_clear_pointer(&err, error_free);
+    g_assert_true(femu_checkpoint_open(&cp, fd, INT64_MAX, &err));
+    g_assert_cmpuint(cp.generation, ==, 1);
+    g_assert_true(femu_checkpoint_read(&cp, got, len, 0));
+    memset(buf, 0x51, len);
+    g_assert_cmpmem(got, len, buf, len);
+    g_free(cp.map);
+
+    /* Completing the staged tail permits retry on the original file. */
+    memset(buf, 0x82, len);
+    g_assert_cmpint(qemu_write_full(fileno(stage), buf, 1), ==, 1);
+    g_assert_true(femu_checkpoint_update(path, segs, &replace, &err));
+    g_assert_false(replace);
+    g_assert_true(femu_checkpoint_open(&cp, fd, INT64_MAX, &err));
+    g_assert_cmpuint(cp.generation, ==, 2);
+    g_assert_true(femu_checkpoint_read(&cp, got, len, 0));
+    g_assert_cmpmem(got, len, buf, len);
+    g_free(cp.map);
+    fclose(flat);
+    fclose(stage);
+    close(fd);
+    unlink(path);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -236,5 +308,6 @@ int main(int argc, char **argv)
                     test_dirty_unit_and_sparsity);
     g_test_add_func("/femu/checkpoint/corrupt-chunk-rejected",
                     test_corrupt_chunk_rejected);
+    g_test_add_func("/femu/checkpoint/staged-retry", test_staged_retry);
     return g_test_run();
 }

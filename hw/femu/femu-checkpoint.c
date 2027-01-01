@@ -34,7 +34,12 @@ static bool read_at(int fd, void *buf, size_t len, off_t off)
         if (got < 0 && errno == EINTR) {
             continue;
         }
-        if (got <= 0) {
+        if (!got) {
+            /* An exact read at EOF must not propagate a stale errno. */
+            errno = EIO;
+            return false;
+        }
+        if (got < 0) {
             return false;
         }
         buf = (uint8_t *)buf + got;
@@ -168,9 +173,6 @@ bool femu_checkpoint_open(FemuCheckpoint *cp, int fd, uint64_t limit,
         return false;
     }
     *cp = (FemuCheckpoint) { .fd = fd, .size = st.st_size };
-    if (!limit) {
-        return true;
-    }
     for (int slot = 0; slot < 2; slot++) {
         uint64_t gen;
 
@@ -196,6 +198,14 @@ bool femu_checkpoint_open(FemuCheckpoint *cp, int fd, uint64_t limit,
             cp->index = ldq_le_p(root + 24);
             checksum = ldl_le_p(root + 32);
         }
+    }
+    if (!limit) {
+        if (cp->generation) {
+            error_setg(errp, "persist_file: indexed checkpoint requires "
+                       "persist_incremental=on");
+            return false;
+        }
+        return true;
     }
     if (!cp->generation) {
         error_setg(errp, "persist_file: no valid incremental checkpoint root");
