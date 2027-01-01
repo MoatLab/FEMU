@@ -2127,11 +2127,8 @@ static const uint8_t *ftlp_sblk_find(const FtlpSparseState *s, uint64_t blk_idx)
     return NULL;
 }
 
-static bool ftlp_sblk_pg_valid(const FtlpSparseState *s, uint64_t blk_idx,
-                               uint32_t pg)
+static bool ftlp_sblk_pg_valid(const uint8_t *p, uint32_t pg)
 {
-    const uint8_t *p = ftlp_sblk_find(s, blk_idx);
-
     return p && pg < ldl_le_p(p + 20) &&
            (!p[37] || (p[FTLP_SBLK_BYTES + pg / 8] & (1U << (pg % 8))));
 }
@@ -2513,7 +2510,7 @@ static bool ftlp_check_sparse(struct ssd *ssd, FtlpSparseState *s,
                                                       ppa.g.lun, ppa.g.pl,
                                                       ppa.g.blk);
 
-                        if (!ftlp_sblk_pg_valid(s, bidx, (uint32_t)ppa.g.pg)) {
+                        if (!ftlp_sblk_pg_valid(ftlp_sblk_find(s, bidx), ppa.g.pg)) {
                             why = "an implicit LPN names an invalid physical "
                                   "page";
                             break;
@@ -2562,7 +2559,7 @@ static bool ftlp_check_sparse(struct ssd *ssd, FtlpSparseState *s,
                 ppa = ftlp_idx_ppa(ssd, rec.pkey);
                 bidx = ftlp_line_blk(spp, ppa.g.ch, ppa.g.lun, ppa.g.pl,
                                      ppa.g.blk);
-                if (!ftlp_sblk_pg_valid(s, bidx, (uint32_t)ppa.g.pg)) {
+                if (!ftlp_sblk_pg_valid(ftlp_sblk_find(s, bidx), ppa.g.pg)) {
                     why = "a mapped LPN names a page that is not valid";
                     break;
                 }
@@ -2589,10 +2586,12 @@ static bool ftlp_check_sparse(struct ssd *ssd, FtlpSparseState *s,
                 base = ssd_coarse_piu_to_ppa(ssd, rec.pkey);
                 bidx = ftlp_line_blk(spp, base.g.ch, base.g.lun, base.g.pl,
                                      base.g.blk);
+                const uint8_t *block = ftlp_sblk_find(s, bidx);
+
                 for (uint32_t sub = 0; sub < iu_pgs; sub++) {
                     bool bit = ((rec.mask >> sub) & 1ULL) != 0;
                     uint64_t lpn = rec.lkey * iu_pgs + sub;
-                    bool pv = ftlp_sblk_pg_valid(s, bidx,
+                    bool pv = ftlp_sblk_pg_valid(block,
                                                  (uint32_t)base.g.pg + sub);
 
                     if (bit && (lpn < lpn_lo || lpn >= lpn_hi)) {
@@ -3032,6 +3031,7 @@ static bool ftlp_prepare(SsdRestore *restore, struct ssd *ssd,
              ftlp_check_sparse(ssd, s, errp);
         /* Installation traverses blocks in order without the lookup index. */
         g_clear_pointer(&s->anchors, g_free);
+        g_clear_pointer(&s->hot, g_free);
     } else {
         FtlpState *s = &section->dense;
 

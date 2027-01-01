@@ -2604,9 +2604,9 @@
 #     this device's own persist_file commits a new index of changed
 #     data and FTL chunks.  Other files receive a flat checkpoint.
 #
-# @background: copy the state with the I/O paused, reply at once, and
-#     write the file in a thread, so QEMU does not wait for the disk.
-#     The copy takes host memory of the size of the device.  The event
+# @background: capture the state with I/O paused, resume I/O and
+#     publish the file in a thread.  Media copies above 8 MiB spill
+#     to temporary storage during the pause.  The event
 #     FEMU_SAVE_DATA_DONE tells the result.  @file must not be the
 #     device's own persist_file.  (default: false)
 #

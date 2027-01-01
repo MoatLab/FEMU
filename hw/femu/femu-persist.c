@@ -31,6 +31,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/units.h"
 #include "femu-file-lock.h"
 #include "qom/qom-qobject.h"
 #include "qobject/qbool.h"
@@ -674,11 +675,9 @@ static bool persist_zns_section(FemuCtrl *n, GArray *segs, Error **errp)
 }
 
 /* Workers are quiescent until all background segments are owned. */
-static GArray *persist_segs(FemuCtrl *n, bool in_place, bool background,
+static GArray *persist_segs(FemuCtrl *n, bool in_place, MediaCopy *copy,
                             Error **errp)
 {
-    MediaCopy media = { 0 };
-    MediaCopy *copy = background ? &media : NULL;
     bool sparse = persist_use_sparse(n);
     bool has_opal = n->opal && !n->kpio;
     bool has_zns = n->femu_mode == FEMU_ZNSSD_MODE;
@@ -695,7 +694,6 @@ static GArray *persist_segs(FemuCtrl *n, bool in_place, bool background,
     size_t remaining = PERSIST_SECTION_MEMORY;
 
     if (copy) {
-        media.seg.own = g_try_malloc(MEDIA_ARENA);
         remaining -= MEDIA_ARENA;
     }
 
@@ -725,6 +723,8 @@ static GArray *persist_segs(FemuCtrl *n, bool in_place, bool background,
         }
     }
     if (copy) {
+        MediaCopy media = *copy;
+
         media.seg.p = media.seg.own;
         g_array_append_val(segs, media.seg);
         if (media.error || (media.seg.staged && fflush(media.seg.staged))) {
@@ -986,7 +986,7 @@ static bool persist_save_to(FemuCtrl *n, const char *path, Error **errp)
     if (!persist_torn_check(n, errp)) {
         return false;
     }
-    segs = persist_segs(n, indexed && !sparse, false, errp);
+    segs = persist_segs(n, indexed && !sparse, NULL, errp);
     if (!segs) {
         return false;
     }
@@ -2166,6 +2166,8 @@ static bool persist_job_start(FemuCtrl *n, char *path, int lock_fd,
                               Error **errp)
 {
     FemuSaveJob *job;
+    MediaCopy media = { 0 };
+    g_autofree void *arena = g_try_malloc(MEDIA_ARENA);
     bool resume;
     int64_t start = g_get_monotonic_time();
 
@@ -2181,7 +2183,8 @@ static bool persist_job_start(FemuCtrl *n, char *path, int lock_fd,
         goto fail;
     }
     job = g_new0(FemuSaveJob, 1);
-    job->segs = persist_segs(n, false, true, errp);
+    media.seg.own = g_steal_pointer(&arena);
+    job->segs = persist_segs(n, false, &media, errp);
     nvme_resume_pollers(n, resume);
     job->capture_us = g_get_monotonic_time() - start;
     if (!job->segs) {
