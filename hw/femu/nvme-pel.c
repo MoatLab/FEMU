@@ -62,6 +62,7 @@ struct FemuPel {
     /* guards everything below; taken from the pollers as well as the BQL */
     QemuMutex   lock;
     QEMUBH      *write_bh;
+    int         file_lock_fd;
     bool        closed;        /* exit has ended event collection */
     Notifier    exit_notifier;
     FemuCtrl    *ctrl;
@@ -115,7 +116,7 @@ static bool pel_file_load(FemuCtrl *n, Error **errp)
     ssize_t got;
     int fd;
 
-    fd = open(n->pel_file, O_RDONLY);
+    fd = femu_persist_open_read(n->pel_path);
     if (fd < 0) {
         if (errno == ENOENT) {
             return true;
@@ -174,13 +175,9 @@ static bool pel_file_save(FemuCtrl *n, Error **errp)
 {
     FemuPel *pel = n->pel;
     g_autofree uint8_t *buf = NULL;
-    g_autofree char *tmp = NULL;
-    g_autofree char *dir = NULL;
     size_t len;
-    int fd;
-    int saved_errno;
 
-    if (!n->pel_file) {
+    if (!n->pel_path) {
         return true;
     }
     qemu_mutex_lock(&pel->lock);
@@ -196,43 +193,11 @@ static bool pel_file_save(FemuCtrl *n, Error **errp)
     qemu_mutex_unlock(&pel->lock);
     pel_file_digest(buf, len, buf + 32);
 
-    tmp = g_strconcat(n->pel_file, ".XXXXXX", NULL);
-    fd = g_mkstemp(tmp);
-    if (fd < 0) {
-        goto fail;
-    }
-    if (qemu_write_full(fd, buf, len) != len || fsync(fd) < 0) {
-        saved_errno = errno;
-        close(fd);
-        errno = saved_errno;
-        goto fail;
-    }
-    if (close(fd) < 0 || rename(tmp, n->pel_file) < 0) {
-        goto fail;
-    }
-    /* Make the replacement durable in the containing directory too. */
-    dir = g_path_get_dirname(n->pel_file);
-    fd = open(dir, O_RDONLY | O_DIRECTORY);
-    if (fd < 0) {
-        goto fail;
-    }
-    if (fsync(fd) < 0) {
-        saved_errno = errno;
-        close(fd);
-        errno = saved_errno;
-        goto fail;
-    }
-    if (close(fd) < 0) {
-        goto fail;
+    if (!femu_persist_write_blob(n->pel_path, buf, len, errp)) {
+        error_prepend(errp, "Cannot save PEL file '%s': ", n->pel_path);
+        return false;
     }
     return true;
-
-fail:
-    saved_errno = errno;
-    unlink(tmp);
-    error_setg_errno(errp, saved_errno, "Cannot save PEL file '%s'",
-                     n->pel_file);
-    return false;
 }
 
 static void pel_file_write(void *opaque)
@@ -525,39 +490,42 @@ static void pel_snapshot_timer(void *opaque)
 bool femu_pel_init(FemuCtrl *n, Error **errp)
 {
     FemuPel *pel;
-    g_autofree char *real = n->pel_file ? realpath(n->pel_file, NULL) : NULL;
+    g_autofree char *res = NULL;
+    int lock_fd = -1;
 
-    /*
-     * FILE.lock keeps the users of a persist_file apart. A save of the
-     * PEL replaces its file by rename, which would put a new lock file
-     * under the users that hold the old one.
-     */
-    if (n->pel_file && (g_str_has_suffix(n->pel_file, ".lock") ||
-                        (real && g_str_has_suffix(real, ".lock")))) {
-        error_setg(errp, "pel_file '%s' ends in .lock, which names a lock "
-                   "file", n->pel_file);
-        return false;
-    }
     if (n->pel_file) {
-        g_autofree char *res = femu_path_resolve(n->pel_file);
         struct stat st;
 
-        /* a background femu-save-data renames its file over the path */
-        if (res && femu_save_path_busy(res)) {
+        if (g_str_has_suffix(n->pel_file, ".lock")) {
+            error_setg(errp, "pel_file '%s' ends in .lock, which names a lock "
+                       "file", n->pel_file);
+            return false;
+        }
+        res = femu_persist_resolve(n->pel_file, "pel_file", errp);
+        if (!res) {
+            return false;
+        }
+        if (femu_save_path_busy(res)) {
             error_setg(errp, "pel_file '%s' is the file of a background "
                        "femu-save-data", n->pel_file);
             return false;
         }
         /* a save by rename would replace the trace of a device made earlier */
-        if (res && (femu_path_in_use(n, res, true) ||
-                    (stat(res, &st) == 0 && S_ISREG(st.st_mode) &&
-                     femu_inode_in_use(n, &st, true)))) {
+        if (femu_path_in_use(n, res, true) ||
+            (stat(res, &st) == 0 && S_ISREG(st.st_mode) &&
+             femu_inode_in_use(n, &st, true))) {
             error_setg(errp, "pel_file: '%s' is an io_trace or events_log "
                        "of a device", res);
             return false;
         }
+        lock_fd = femu_persist_lock_output(res, "pel_file", errp);
+        if (lock_fd < 0) {
+            return false;
+        }
     }
     pel = g_new0(FemuPel, 1);
+    pel->file_lock_fd = lock_fd;
+    n->pel_path = g_steal_pointer(&res);
 
     pel->cap = PEL_UNITS(n) * PEL_UNIT - PEL_HDR_SIZE;
     pel->events = g_malloc0(pel->cap);
@@ -571,11 +539,7 @@ bool femu_pel_init(FemuCtrl *n, Error **errp)
     if (n->pel_file) {
         n->pel_power_cycles = 0;
         if (!pel_file_load(n, errp)) {
-            n->pel = NULL;
-            qemu_mutex_destroy(&pel->lock);
-            qemu_mutex_destroy(&pel->warn_lock);
-            g_free(pel->events);
-            g_free(pel);
+            femu_pel_exit(n);
             return false;
         }
         n->pel_power_cycles++;
@@ -610,7 +574,13 @@ void femu_pel_exit(FemuCtrl *n)
         qemu_bh_delete(pel->write_bh);
         qemu_remove_exit_notifier(&pel->exit_notifier);
     }
-    timer_free(pel->snapshot);
+    if (pel->snapshot) {
+        timer_free(pel->snapshot);
+    }
+    if (pel->file_lock_fd >= 0) {
+        close(pel->file_lock_fd);
+    }
+    g_clear_pointer(&n->pel_path, g_free);
     n->pel = NULL;
     qemu_mutex_destroy(&pel->lock);
     qemu_mutex_destroy(&pel->warn_lock);

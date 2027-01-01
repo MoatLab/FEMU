@@ -458,8 +458,14 @@ A device with `persist_file=FILE` locks `FILE.lock` while it runs. A
 `femu-save-data` to FILE locks it during the save. The file is empty
 and stays after unplug and after QEMU exits.
 
-Use a regular file for the checkpoint and a regular, non-symlink file
-for its lock. A checkpoint symlink must point to an existing file.
+A file-backed Persistent Event Log (`pel_file=FILE`) also holds an
+exclusive lock on `FILE.lock` for the lifetime of the controller. Give
+each controller its own log. The lock stays on disk after shutdown and
+after a failed load. Leave it in place. In-memory logs need no lock file.
+
+Use a regular file for the checkpoint or event log and a regular,
+non-symlink file for its lock. A symlink to either data file must
+point to an existing file.
 FEMU resolves directory links before interpreting parent components and
 keeps the resolved destination for the device lifetime. Retargeting the
 original symlink does not redirect the exit save. Keep the destination

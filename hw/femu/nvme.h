@@ -960,7 +960,12 @@ uint64_t femu_persist_digest(FemuCtrl *n, bool aging);
 bool femu_persist_init(FemuCtrl *n, Error **errp);
 void femu_persist_quiesce(FemuCtrl *n);
 bool femu_iotrace_init(FemuCtrl *n, Error **errp);
+char *femu_persist_resolve(const char *file, const char *owner, Error **errp);
 char *femu_path_resolve(const char *file);
+int femu_persist_open_read(const char *path);
+int femu_persist_lock_output(const char *path, const char *owner, Error **errp);
+bool femu_persist_write_blob(const char *path, const void *data, size_t size,
+                             Error **errp);
 bool femu_path_in_use(FemuCtrl *self, const char *path, bool traces_only);
 bool femu_save_path_busy(const char *path);
 void femu_save_job_exit(FemuCtrl *n);

@@ -1000,6 +1000,7 @@ typedef struct FemuCtrl {
     uint8_t         ts_origin;
     int64_t         clr_ms;             /* realtime of the last reset */
     char            *pel_file;
+    char            *pel_path;  /* resolved destination while locked */
     /* persist_file: the data backend kept across QEMU runs */
     char            *persist_file;
     Notifier        persist_notifier;

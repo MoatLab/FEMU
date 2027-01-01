@@ -878,6 +878,15 @@ static bool persist_write_file(const char *path, GArray *segs, bool indexed,
     return true;
 }
 
+bool femu_persist_write_blob(const char *path, const void *data, size_t size,
+                             Error **errp)
+{
+    g_autoptr(GArray) segs = g_array_new(false, false, sizeof(PersistSeg));
+
+    persist_seg(segs, data, size, NULL, NULL);
+    return persist_write_file(path, segs, false, errp);
+}
+
 static bool persist_torn_check(FemuCtrl *n, Error **errp)
 {
     if (n->persist_ftl && n->persist_torn) {
@@ -1141,7 +1150,7 @@ static bool persist_check(FemuCtrl *n, Error **errp)
  * directory (-daemonize) cannot change: a symbolic link is followed, so
  * the save replaces its target, not the link.
  */
-static char *persist_resolve(const char *file, Error **errp)
+char *femu_persist_resolve(const char *file, const char *owner, Error **errp)
 {
     g_autofree char *dir = NULL;
     g_autofree char *base = NULL;
@@ -1149,7 +1158,7 @@ static char *persist_resolve(const char *file, Error **errp)
     char *real, *rdir, *path;
 
     if (!file || !*file || g_str_has_suffix(file, "/")) {
-        error_setg(errp, "persist_file: expected a file name");
+        error_setg(errp, "%s: expected a file name", owner);
         return NULL;
     }
     /* Let the filesystem interpret '..' after following directory links.
@@ -1161,22 +1170,22 @@ static char *persist_resolve(const char *file, Error **errp)
         goto check;
     }
     if (errno != ENOENT) {
-        error_setg_errno(errp, errno, "persist_file: cannot resolve '%s'", file);
+        error_setg_errno(errp, errno, "%s: cannot resolve '%s'", owner, file);
         return NULL;
     }
     if (lstat(file, &st) == 0) {
-        error_setg(errp, "persist_file: '%s' is a link to nothing", file);
+        error_setg(errp, "%s: '%s' is a link to nothing", owner, file);
         return NULL;
     }
     if (errno != ENOENT) {
-        error_setg_errno(errp, errno, "persist_file: cannot inspect '%s'", file);
+        error_setg_errno(errp, errno, "%s: cannot inspect '%s'", owner, file);
         return NULL;
     }
     dir = g_path_get_dirname(file);
     base = g_path_get_basename(file);
     rdir = realpath(dir, NULL);
     if (!rdir) {
-        error_setg_errno(errp, errno, "persist_file: no directory '%s'", dir);
+        error_setg_errno(errp, errno, "%s: no directory '%s'", owner, dir);
         return NULL;
     }
     path = g_build_filename(rdir, base, NULL);
@@ -1184,8 +1193,8 @@ static char *persist_resolve(const char *file, Error **errp)
 check:
     /* FILE.lock guards FILE: a data file of that name would replace it */
     if (g_str_has_suffix(path, ".lock")) {
-        error_setg(errp, "persist_file: '%s' ends in .lock, which names a "
-                   "lock file", path);
+        error_setg(errp, "%s: '%s' ends in .lock, which names a "
+                   "lock file", owner, path);
         g_free(path);
         return NULL;
     }
@@ -1202,14 +1211,17 @@ static int persist_pel_match(Object *obj, void *opaque)
     if (!n || !n->pel_file) {
         return 0;
     }
-    pel = persist_resolve(n->pel_file, NULL);
+    if (n->pel_path) {
+        return !strcmp(n->pel_path, path);
+    }
+    pel = femu_path_resolve(n->pel_file);
     return pel && !strcmp(pel, path);
 }
 
 /* @path as persist_file resolves it; NULL when its directory is missing */
 char *femu_path_resolve(const char *file)
 {
-    return persist_resolve(file, NULL);
+    return femu_persist_resolve(file, "persist_file", NULL);
 }
 
 typedef struct FemuPathUse {
@@ -1258,10 +1270,13 @@ static int persist_path_match(Object *obj, void *opaque)
     /* A realized device saves to the path it locked, even after a
      * working directory change or a change to the original symlink. */
     if (!n->persist_path && n->persist_file) {
-        persist = persist_resolve(n->persist_file, NULL);
+        persist = femu_path_resolve(n->persist_file);
     }
-    pel = n->pel_file ? persist_resolve(n->pel_file, NULL) : NULL;
-    return persist_same(n->persist_path ?: persist, u) || persist_same(pel, u);
+    if (!n->pel_path && n->pel_file) {
+        pel = femu_path_resolve(n->pel_file);
+    }
+    return persist_same(n->persist_path ?: persist, u) ||
+           persist_same(n->pel_path ?: pel, u);
 }
 
 /*
@@ -1312,6 +1327,11 @@ static int persist_open_regular(const char *path, int acc)
     close(fd);
     errno = saved;
     return -1;
+}
+
+int femu_persist_open_read(const char *path)
+{
+    return persist_open_regular(path, O_RDONLY);
 }
 
 /*
@@ -1397,6 +1417,34 @@ static int persist_file_held(const char *path)
     return ret;
 }
 
+/* Caller keeps the returned descriptor until the last rename is durable. */
+int femu_persist_lock_output(const char *path, const char *owner, Error **errp)
+{
+    g_autofree char *lock = g_strconcat(path, ".lock", NULL);
+    bool absent;
+    int fd, held;
+
+    if (!persist_target_ok(path, errp)) {
+        return -1;
+    }
+    fd = persist_open_lock(lock, O_RDWR, &absent);
+    if (fd < 0) {
+        error_setg_errno(errp, errno, "%s: cannot open '%s'", owner, lock);
+        return -1;
+    }
+    held = flock(fd, LOCK_EX | LOCK_NB) < 0 ? -errno : persist_file_held(path);
+    if (!held) {
+        return fd;
+    }
+    if (held > 0 || held == -EWOULDBLOCK) {
+        error_setg(errp, "%s: '%s' is in use by a device", owner, path);
+    } else {
+        error_setg_errno(errp, -held, "%s: cannot lock '%s'", owner, path);
+    }
+    close(fd);
+    return -1;
+}
+
 /*
  * Hold FILE.lock for the device's life; another holder fails realize.
  * Readers of a checkpoint share the lock, and a device that saves the
@@ -1413,7 +1461,7 @@ static bool persist_lock(FemuCtrl *n, Error **errp)
     int fd = persist_open_lock(lock, reader ? O_RDONLY : O_RDWR, &absent);
 
     if (fd < 0 && reader && absent) {
-        fd = persist_open_regular(n->persist_path, O_RDONLY);
+        fd = femu_persist_open_read(n->persist_path);
         if (fd < 0 && errno == ENOENT) {
             error_setg(errp, "persist_load_only needs an existing "
                        "persist_file; '%s' does not exist", n->persist_path);
@@ -1987,7 +2035,8 @@ bool femu_persist_init(FemuCtrl *n, Error **errp)
             return false;
         }
     }
-    n->persist_path = persist_resolve(n->persist_file, errp);
+    n->persist_path = femu_persist_resolve(n->persist_file, "persist_file",
+                                         errp);
     if (!n->persist_path) {
         return false;
     }
@@ -1996,7 +2045,7 @@ bool femu_persist_init(FemuCtrl *n, Error **errp)
         return false;
     }
     if (n->pel_file) {
-        pel = persist_resolve(n->pel_file, NULL);
+        pel = femu_path_resolve(n->pel_file);
         if (pel && !strcmp(pel, n->persist_path)) {
             error_setg(errp, "persist_file and pel_file name one file");
             persist_unlock(n);
@@ -2031,7 +2080,7 @@ bool femu_persist_init(FemuCtrl *n, Error **errp)
      * close of a second one could drop the lock.
      */
     fd = n->persist_lock_on_file ? n->persist_lock_fd :
-         persist_open_regular(n->persist_path, O_RDONLY);
+         femu_persist_open_read(n->persist_path);
     if (fd < 0 && errno == ENOENT && n->persist_load_only) {
         error_setg(errp, "persist_load_only needs an existing persist_file; "
                    "'%s' does not exist", n->persist_path);
@@ -2244,11 +2293,8 @@ bool femu_persist_checkpoint(FemuCtrl *n, const char *file, bool background,
                              Error **errp)
 {
     g_autofree char *path = NULL;
-    g_autofree char *lock = NULL;
     struct stat st;
     int fd = -1;
-    int held;
-    bool absent;
     bool resume;
     bool ok;
 
@@ -2260,7 +2306,7 @@ bool femu_persist_checkpoint(FemuCtrl *n, const char *file, bool background,
                    "progress", n->save_job->path);
         return false;
     }
-    path = persist_resolve(file, errp);
+    path = femu_persist_resolve(file, "persist_file", errp);
     if (!path || !persist_target_ok(path, errp)) {
         return false;
     }
@@ -2303,25 +2349,8 @@ bool femu_persist_checkpoint(FemuCtrl *n, const char *file, bool background,
         return false;
     }
     if (!n->persist_path || strcmp(path, n->persist_path)) {
-        lock = g_strconcat(path, ".lock", NULL);
-        fd = persist_open_lock(lock, O_RDWR, &absent);
+        fd = femu_persist_lock_output(path, "femu-save-data", errp);
         if (fd < 0) {
-            error_setg_errno(errp, errno, "femu-save-data: cannot open '%s'",
-                             lock);
-            return false;
-        }
-        held = flock(fd, LOCK_EX | LOCK_NB) < 0 ? 1 : persist_file_held(path);
-        if (held) {
-            if (held < 0) {
-                error_setg_errno(errp, -held, "femu-save-data: cannot test "
-                                 "'%s' for a device", path);
-            } else {
-                error_setg(errp, "femu-save-data: '%s' is in use by a device",
-                           path);
-            }
-            if (fd >= 0) {
-                close(fd);
-            }
             return false;
         }
     }
