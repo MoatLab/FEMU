@@ -570,12 +570,15 @@ static uint16_t host_get_log(HostServer *s, const HostNvmeCmd *cmd)
 {
     uint8_t page[512] = { 0 };
     uint8_t lid = cmd->cdw10 & 0xff;
-    uint32_t numd = (cmd->cdw10 >> 16) | (cmd->cdw11 << 16);
+    uint32_t numd = cmd->cdw10 >> 16;
     uint32_t limit = lid == 1 ? 64 : sizeof(page);
 
-    /* One error entry, controller-wide logs, no extended log offsets. */
-    if (cmd->nsid != UINT32_MAX || cmd->cdw12 || cmd->cdw13 ||
-        numd >= limit / 4) {
+    if (lid < 1 || lid > 3) {
+        return 0x0109; /* Invalid Log Page */
+    }
+    /* SMART is global. Error and firmware logs also accept NSID zero. */
+    if ((cmd->nsid != UINT32_MAX && (lid == 2 || cmd->nsid != 0)) ||
+        cmd->cdw11 || cmd->cdw12 || cmd->cdw13 || numd >= limit / 4) {
         return 0x0002;
     }
     switch (lid) {
@@ -596,8 +599,6 @@ static uint16_t host_get_log(HostServer *s, const HostNvmeCmd *cmd)
         page[0] = 1;
         memcpy(page + 8, HOST_FW_REV, 8);
         break;
-    default:
-        return 0x0109; /* Invalid Log Page */
     }
     return host_prp_rw(s, cmd->prp1, cmd->prp2, page, 4 * (numd + 1),
                        false) ? 0 : 0x0002;
@@ -2264,7 +2265,7 @@ static int run_self_test(void)
         HostNvmeCmd *sq = (HostNvmeCmd *)gram;
         HostNvmeCqe *cq = (HostNvmeCqe *)(gram + 0x4000);
         uint8_t *smart = gram + 0x12000;
-        uint32_t tail = 11;
+        uint32_t tail = 15;
 
         sq[3] = (HostNvmeCmd) { .opcode = 0x0c, .cid = 13 };
         sq[4] = (HostNvmeCmd) { .opcode = 0x06, .cid = 14, .nsid = 1,
@@ -2282,6 +2283,18 @@ static int run_self_test(void)
         sq[10] = sq[7];
         sq[10].cid = 20;
         sq[10].cdw12 = 4; /* Log page offsets are not advertised. */
+        sq[11] = sq[6];
+        sq[11].cid = 21;
+        sq[11].nsid = 0;
+        sq[12] = sq[7];
+        sq[12].cid = 22;
+        sq[12].nsid = 0;
+        sq[13] = sq[5];
+        sq[13].cid = 23;
+        sq[13].cdw11 = 1U << 16; /* Unsupported log specific identifier. */
+        sq[14] = sq[5];
+        sq[14].cid = 24;
+        sq[14].cdw10 = (1023U << 16) | 5;
         memset(gram + 0x14000, 0xff, 65);
         vfu_bar0_write(sv[1], mid++, 0x1000, &tail, 4);
         for (unsigned i = 3; i < 7; i++) {
@@ -2295,6 +2308,11 @@ static int run_self_test(void)
         assert(cq[7].cid == 18 && (cq[7].status >> 1) == 0x105);
         assert(cq[8].cid == 19 && (cq[8].status >> 1) == 2);
         assert(cq[9].cid == 20 && (cq[9].status >> 1) == 2);
+
+        assert(cq[10].cid == 21 && cq[10].status == 1);
+        assert(cq[11].cid == 22 && cq[11].status == 1);
+        assert(cq[12].cid == 23 && (cq[12].status >> 1) == 2);
+        assert(cq[13].cid == 24 && (cq[13].status >> 1) == 0x109);
 
         /* Exercise DEVICE_RESET and DMA_UNMAP. */
         vfu_client_rpc(sv[1], mid++, VFIO_USER_DEVICE_RESET, NULL, 0, -1,
