@@ -30,8 +30,8 @@ behavior femu fw_write_ns - - unreleased  # charge Open-Channel vector transfers
 behavior femu fw_other_ns - - unreleased  # charge Open-Channel vector transfers as reads and writes
 behavior femu sriov_vq_flexible - - unreleased  # PF reservations share the VF queue pool and take effect at PCI function reset
 behavior femu sriov_vi_flexible - - unreleased  # PF reservations share the VF vector pool and take effect at PCI function reset
-behavior femu migratable - - unreleased  # migration of active noncontiguous rings requires queue page lists on both peers
-behavior femu nvme_live_mig - - unreleased  # PF tracking includes VF writes and VMState transfers enabled guest tracking queues
+behavior femu migratable - - unreleased  # updated peers required for logical maps, layout identity, held events and queue pages
+behavior femu nvme_live_mig - - unreleased  # updated layout digest and ordered PF/VF tracking batches
 behavior femu persist_file - - unreleased  # require a regular target and resolve directory links before parent traversal
 behavior femu pel_file - - unreleased  # lock the resolved regular file destination through unplug and preserve the original symlink
 behavior femu-cxl-ssd checkpoint-save - - unreleased  # POSIX publication requires hard links and directory sync in the destination directory

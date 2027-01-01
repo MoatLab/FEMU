@@ -24,10 +24,11 @@ Set State requires the exact returned length. A stream contains an optional
 source clock followed by one section per distinct FTL in ascending NSID
 and shard order. Holes in the namespace table are skipped. Shared FTLs
 are emitted and installed once. Both peers must already have matching
-namespace layouts. For managed, variable-size and shared layouts the
-section digest includes namespace IDs, offsets, sizes, LBA shifts,
-sharding and the mapping of namespaces to FTLs. Use updated peers for
-these layouts. All layouts now bind stripe width, shard count and queue geometry.
+namespace layouts. All section digests include namespace IDs, offsets,
+sizes, LBA shifts, shard counts, stripe widths and FTL sharing. Both
+endpoints must support the new layout digest, even for fixed namespaces.
+VMState additionally binds queue geometry. Get State drains buffered
+writes before exporting the FTL.
 
 A mixed layout containing an allocated non-BBSSD namespace or an FTL
 borrowed from CXL returns only a summary. Set State rejects a stream for
@@ -66,6 +67,11 @@ range. The record carries a starting LBA, block count and sequence.
 It cannot distinguish a deallocation from a write or certify durability.
 Read the dropped counter as well as the sequence. A full queue can drop a
 range without consuming a sequence number. Resynchronize if drops increase.
+Up to 32 contiguous entries share one DMA batch. A failed batch leaves
+the tail unchanged and counts every entry as dropped. The
+`femu_cdq_batch` trace reports cumulative queue wait and DMA times in
+nanoseconds. Reset, tracking changes and queue deletion drain admitted
+records before replacing the queue.
 
 Tracking covers NVM writes including the fast paths, metadata and PI,
 key-tagged writes, fused writes, Copy destinations, Write Zeroes,
@@ -209,7 +215,7 @@ Realize refuses `migratable=on` in the following cases:
 - More than 64 I/O queues (`FEMU_MIG_MAX_Q` is Admin queue plus 64 I/O queues).
 - Dynamic, mixed, unequal or shared namespaces, multiple FTL workers,
   metadata/PI (`meta > 0`), Controller
-  Memory Buffer (`cmbsz > 0`), or `events_file`.
+  Memory Buffer (`cmbsz > 0`), `events_file`, SDC, RAIN loss or KPIO.
 - Volatile write cache (`vwc=on`) or `power_loss=on`.
 - SR-IOV (`sriov_max_vfs > 0`), shared storage, `femu-subsys`, or `cxl_ssd`.
 
@@ -298,8 +304,12 @@ Sparse restore reads mapping records, implicit runs and variable-length
 block records directly from the immutable staged file. It indexes at most
 1,048,576 block positions and uses up to 8 MiB of explicit workspace for
 physical-key uniqueness. Compact ranges use a bitmap. Scattered ranges use
-a sorted vector. Larger ranges require repeated scans of the mapping table,
-which can increase pause time. These limits exclude the sorting library,
+a sorted vector. Larger ranges partition keys into eight temporary streams
+per level. Only keys in an oversized partition need further subdivision.
+Allow eight bytes per key per active level plus filesystem overhead. A
+4,096-slot cache holds recently used block pointers during validation.
+Temporary storage failures stop restore. The memory limits exclude stdio,
+the sorting library,
 page cache, line and plane arrays, and final device state. They do not
 bound the total resident memory of either peer.
 

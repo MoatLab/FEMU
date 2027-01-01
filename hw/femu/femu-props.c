@@ -162,7 +162,7 @@ static const FemuPropDesc femu_ctrl_descs[] = {
       "codeword they leave uncorrected fails the read. Without rber_ppb a "
       "level changes no read. One controller per subsystem; off (default)" },
     { "io_trace_fua",
-      "append the NVM Write force unit access bit to extended traces. "
+      "append FUA and Write Zeroes deallocation bits to extended traces. "
       "Requires io_trace_extended. Default off" },
     { "io_trace_extended",
       "append the placement identifier and retain single deallocation and "
@@ -709,10 +709,11 @@ static const FemuPropDesc femu_ctrl_descs[] = {
     { "migratable",
       "Allow QEMU VMState live migration and savevm/loadvm of this FEMU "
       "controller (transfers BAR0, queues, backing store, and BBSSD FTL "
-      "state with config-digest verification); off (default) installs a "
+      "state including logical maps, after a flush). Requires updated "
+      "peers and a fixed LBA format. Off (default) installs a "
       "migration blocker" },
     { "mig_async_events",
-      "Include NVMe asynchronous event state in outgoing saves. Requires "
+      "Send event state even when empty. Pending events are automatic. Requires "
       "migratable=on and an updated receiver" },
     { "mig_stream_v3",
       "Use 64-bit FTL lengths with ordered, checksummed batches. Set on "

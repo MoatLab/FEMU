@@ -27,11 +27,32 @@ listed individually.
   f8cc55aa7, 3c7e97690).
 - Both peers need support for decoded queue pages when migrating active
   noncontiguous rings. Use matching `nvme_live_mig` settings for guest
-  dirty queues. To preserve held asynchronous requests and pending events,
-  negotiate support or set `mig_async_events=on` on the source with an
-  updated receiver (ea76b2d05, f9abf65bb, 3c139e0b0).
+  dirty queues. Updated peers automatically preserve pending events and
+  held requests. Set `mig_async_events=on` to send even empty event state.
+  VMState requires logical media maps and the new layout digest. Older
+  snapshots and guest FTL streams need matching older readers. Export
+  drains buffered programs and fixes the LBA format while migration is
+  enabled (8171dfba6, a5c476701).
+
+### Replay and transport changes
+
+- Block replay requires one namespace and explicit deallocation intent
+  for Write Zeroes. Extended traces with `io_trace_fua=on` now append
+  both FUA and DEAC. CSV Compare and byte-image export after synthetic
+  writes are rejected. New options include `--issue-gap-ns` and
+  `--mapping-digest`. ZNS overruns fail a run (f82be9a30, 2a4b66a70).
+- Both transport daemons accept `--pace`. The default remains functional
+  service. The ublk owner handles short submissions and reports fatal
+  service failures. Socket doorbells resume after DMA remapping
+  (68c40d917, 2a4b66a70).
 
 ### Checkpoint and event log compatibility
+
+- Background capture spills media above 8 MiB to temporary storage during
+  the pause. The completion event separates capture and publication time.
+  Large sparse restores may use temporary files for ownership checks.
+  Persistent event snapshots use one writer and coalesce concurrent
+  changes (ae968f53b, 9ac5b23e8, 9cc93208c, 3882cd148).
 
 - Use regular files for `persist_file` and `pel_file`. FEMU follows an
   existing symlink once and keeps the resolved target through shutdown.

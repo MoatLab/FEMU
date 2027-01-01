@@ -123,10 +123,12 @@ rotating ties. The original nine-column input has no placement field.
 
 For NVM Write durability studies, enable both `io_trace_extended=on` and
 `io_trace_fua=on`. The eleventh column, `fua`, is 1 for an NVM Write
-with Force Unit Access and 0 otherwise. Only the block replay engine
-applies it. Nine- and ten-column traces assume no FUA. The model accepts
-all three layouts and retains the FUA column on `--extended-trace`
-output when present. An FUA write bypasses the volatile write buffer and
+or Write Zeroes with Force Unit Access and 0 otherwise. The twelfth
+column, `deac`, distinguishes deallocating Write Zeroes from allocated
+zero writes. Older formats remain readable for other commands. Write
+Zeroes without the twelfth column is ambiguous and replay rejects it.
+Nine- and ten-column inputs assume no FUA. Use `--extended-trace` to
+retain both flags. An FUA write bypasses the volatile write buffer and
 seals its one-shot group. Ratio-based replay drains any earlier packed
 tail and rounds the FUA write up to whole containers. This models an
 engine without power-loss protection.
@@ -578,9 +580,31 @@ sync. Use separate destinations for independent replay runs, since two
 runs can still finish and publish in sequence. The standalone and QEMU
 checkpoint formats remain distinct.
 
-CSV rows supply command metadata. They carry no content for PI,
-Opal or content-based compression. Requesting these features fails
-even in bytes mode. ZNS synthetic aging uses 4 KiB operations.
+CSV replay accepts one namespace per run plus broadcast block flushes.
+It rejects Compare, PI, Opal and content-based compression because
+there are no command bytes. A timing-only write invalidates byte reads,
+comparisons and byte checkpoint export until the engine loads fresh
+state. On late write failure, accepted pages retain their new contents.
+Ratio-based packing cannot replay allocated zero writes.
+
+Synthetic workloads use uniform ranks by default. Positive `--zipf`
+values select discrete rank probabilities proportional to rank raised
+to the negative exponent. The default `--issue-gap-ns 1000` caps the
+offered rate at one million commands per simulated second. Zero issues
+as soon as a depth slot becomes available. ZNS starts empty and uses
+4 KiB operations. Inspect `mapped_read_fraction` and `read_pages`
+because unwritten reads skip media service. No prefill is implied.
+
+`ops_per_sec` counts attempts per wall second. `successful_ops_per_sec`
+excludes failed commands. Block totals are cumulative through the end
+of replay. The `run_` fields subtract the loaded baseline and exclude
+checkpoint draining. The `checkpoint_` fields isolate publication and
+drain work. `physical_digest` identifies configuration, including FDP
+geometry. `victim_digest` describes eviction history. For block engines,
+`--mapping-digest` scans the pre-save L2P table outside the timed interval.
+It hashes little-endian 64-bit schema 1, NSID, shard 0, logical page
+count and one physical page index per logical page in order. All ones
+denotes unmapped. Buffered data still awaiting placement is excluded.
 
 ## Zoned replay geometry and timing
 
@@ -609,7 +633,9 @@ includes these timing and stripe settings. It differs from older runs.
 
 The JSON field `page_overruns` counts NAND pages that did not fit after
 partial cache evictions consumed physical capacity. Their logical pages
-become unmapped. Report overruns alongside latency and wear results.
+become unmapped. The failing command reports capacity exhaustion, and
+the engine requires Reset All before further use. Any overrun fails the
+workload. Require zero overruns for physical comparisons.
 
 ### Mapping footprint
 

@@ -519,7 +519,14 @@ FEMU separates its reusable media and FTL engine from QEMU's PCIe transport:
   standalone bare-metal/disaggregated transport daemons under
   `hw/femu/tools/femu-transports/`: `femu-hostd` (`vfio-user` + Linux `ublk`)
   and `femu-nvmf` (NVMe-oF/TCP 1.1 with FDP placement and shared JBOF DPU
-  pacing).
+  pacing). By default the host daemon advances simulated time by 5 µs per
+  command and the TCP target by 4 µs. Both reply immediately after model
+  service. With `--pace`, admission uses monotonic time and completion
+  waits for the model deadline. The host daemon waits on its queue owner
+  and TCP waits per connection outside the engine and registry locks.
+  These synchronous waits and host scheduling can delay later admissions.
+  Mapped doorbells use short spins followed by idle backoff. A partial
+  control message continues to permit queue service.
 - **Loadable policy plugins (`FemuPolicyOps` v1):** Researchers can swap FTL
   victim selection, write placement, read-cache admission, wear leveling, and
   GC pacing at startup via `policy_plugin=/path/to/plugin.so` and
