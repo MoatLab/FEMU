@@ -6,6 +6,11 @@
 
 #include "qemu/osdep.h"
 #include <unistd.h>
+#ifdef __linux__
+#include <fcntl.h>
+#include <sys/stat.h>
+#include "hw/femu/femu-file-lock.h"
+#endif
 #include "hw/femu/inc/femu-model.h"
 
 static void reject_geometry(FemuBlockConfig *cfg, const char *reason)
@@ -179,6 +184,14 @@ static void test_bbssd_payload_buffer_and_power_cut(void)
     io.write_buf = buf_a;
     res = ftl_submit(meta_eng, &iss, &io);
     g_assert_cmpuint(res.status, ==, FEMU_MODEL_ERR_UNSUPPORTED);
+    io.op = FTL_OP_READ;
+    io.write_buf = NULL;
+    io.read_buf = rd;
+    res = ftl_submit(meta_eng, &iss, &io);
+    g_assert_cmpuint(res.status, ==, FEMU_MODEL_ERR_UNSUPPORTED);
+    io.read_buf = NULL;
+    res = ftl_submit(meta_eng, &iss, &io);
+    g_assert_cmpuint(res.status, ==, FEMU_MODEL_OK);
     ftl_engine_destroy(meta_eng);
 
     /* Byte-payload mode with write buffer + Flush + power cut rollback. */
@@ -276,6 +289,57 @@ static void test_bbssd_payload_buffer_and_power_cut(void)
     ftl_engine_destroy(byte_eng);
 }
 
+#ifdef __linux__
+static void test_checkpoint_contention(void)
+{
+    FemuBlockConfig cfg;
+    FemuBlockEngine *eng;
+    FtlEngineStats stats;
+    FemuIssue issue = { .id = 1 };
+    FtlIo write_io = { .op = FTL_OP_WRITE, .nsid = 1, .nlb = 8 };
+    g_autofree char *dir = g_dir_make_tmp("femu-lock-XXXXXX", NULL);
+    g_autofree char *path = g_build_filename(dir, "image", NULL);
+    g_autofree char *lock = g_strconcat(path, ".lock", NULL);
+    int image_fd, lock_fd;
+
+    g_assert_nonnull(dir);
+    femu_block_config_default(&cfg);
+    cfg.devsz_mb = 2;
+    cfg.nchs = 2;
+    cfg.luns_per_ch = 2;
+    cfg.pgs_per_blk = 16;
+    cfg.blks_per_pl = 16;
+    cfg.buffer_size = 16;
+    eng = ftl_engine_create(&cfg, NULL);
+    g_assert_nonnull(eng);
+    g_assert_cmpuint(ftl_submit(eng, &issue, &write_io).status, ==, FEMU_MODEL_OK);
+    image_fd = open(path, O_RDWR | O_CREAT | O_EXCL, 0600);
+    lock_fd = open(lock, O_RDWR | O_CREAT | O_EXCL, 0600);
+    g_assert_cmpint(image_fd, >=, 0);
+    g_assert_cmpint(lock_fd, >=, 0);
+    g_assert_cmpint(flock(lock_fd, LOCK_EX | LOCK_NB), ==, 0);
+    g_assert_false(ftl_engine_save(eng, path, NULL));
+    g_assert_cmpint(flock(lock_fd, LOCK_SH | LOCK_NB), ==, 0);
+    g_assert_false(ftl_engine_save_checked(eng, path, NULL));
+    close(lock_fd);
+    if (persist_local_fs(image_fd)) {
+        g_assert_cmpint(flock(image_fd, LOCK_SH | LOCK_NB), ==, 0);
+        g_assert_false(ftl_engine_save(eng, path, NULL));
+    }
+    close(image_fd);
+    ftl_engine_stats(eng, &stats);
+    g_assert_cmpuint(stats.nand_write_pages, ==, 0);
+    g_assert_true(ftl_engine_save_checked(eng, path, NULL));
+    ftl_engine_stats(eng, &stats);
+    g_assert_cmpuint(stats.nand_write_pages, ==, 1);
+    g_assert_true(ftl_engine_load_checked(eng, path, NULL));
+    ftl_engine_destroy(eng);
+    unlink(path);
+    unlink(lock);
+    rmdir(dir);
+}
+#endif
+
 static void test_bbssd_checkpoint_continuation(void)
 {
     FemuBlockConfig cfg;
@@ -330,6 +394,10 @@ static void test_bbssd_checkpoint_continuation(void)
     g_assert_true(ftl_engine_save(saved, tmpl, NULL));
     g_assert_true(ftl_engine_load(loaded, tmpl, NULL));
     unlink(tmpl);
+#ifdef __linux__
+    g_autofree char *lock = g_strconcat(tmpl, ".lock", NULL);
+    unlink(lock);
+#endif
 
     /* Post-checkpoint continuation after quiet gap matches uninterrupted. */
     for (uint64_t step = 1200; step < 2000; step++) {
@@ -773,6 +841,10 @@ int main(int argc, char **argv)
                     test_bbssd_write_read_gc);
     g_test_add_func("/femu/ftl-engine/payload-buffer-power-cut",
                     test_bbssd_payload_buffer_and_power_cut);
+#ifdef __linux__
+    g_test_add_func("/femu/ftl-engine/checkpoint-contention",
+                    test_checkpoint_contention);
+#endif
     g_test_add_func("/femu/ftl-engine/checkpoint-continuation",
                     test_bbssd_checkpoint_continuation);
     g_test_add_func("/femu/ftl-engine/fdp-multi-ruh",

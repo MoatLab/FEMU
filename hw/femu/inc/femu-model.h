@@ -284,6 +284,7 @@ typedef struct FtlIo {
     uint16_t    pad;
     uint32_t    flags;
     const void *write_buf;
+    /* NULL requests timing only. A byte read requires complete payloads. */
     void       *read_buf;
 } FtlIo;
 

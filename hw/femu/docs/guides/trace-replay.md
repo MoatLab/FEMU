@@ -581,6 +581,9 @@ runs can still finish and publish in sequence. The standalone and QEMU
 checkpoint formats remain distinct.
 
 CSV replay accepts one namespace per run plus broadcast block flushes.
+Submission and modeled completion times must fit in nonnegative signed
+64-bit nanoseconds. Replay stops before publishing the output trace or
+checkpoint if a completion precedes admission or exceeds that range.
 It rejects Compare, PI, Opal and content-based compression because
 there are no command bytes. A timing-only write invalidates byte reads,
 comparisons and byte checkpoint export until the engine loads fresh
@@ -720,8 +723,10 @@ in a supplied trace are host operations and count toward both.
 Use `--compress-ratio R` to estimate packed write traffic at a fixed ratio
 and `--thin-limit-pct P` to count upward crossings of a usage threshold.
 Each touched page counts once per logical write. Overwriting a live page
-adds traffic without increasing its live footprint. A zero or discard
-releases a page only when that command covers its entire namespace span.
+adds traffic without increasing its live footprint. A discard or a Write
+Zeroes with DEAC releases a page only when it covers the entire page
+within the namespace. With thin accounting alone, Write Zeroes without
+DEAC keeps the page allocated.
 
 Full containers are submitted as page-aligned writes using representative
 logical addresses. A flush, discard or write zeroes first seals any partial

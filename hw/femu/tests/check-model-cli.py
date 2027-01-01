@@ -47,6 +47,12 @@ def replay_checks(binary):
         submit([write], "--payload-mode", "bytes", "--save-checkpoint",
                str(image), reject="requires write data")
         submit([zero], reject="deac column")
+        output = Path(tmp) / "replay.csv"
+        for start in (2**64 - 6, 2**63 - 1):
+            submit([str(start) + write[1:]], "--output", str(output),
+                   "--save-checkpoint", str(image), reject="timestamp overflow")
+            if output.exists() or image.exists():
+                raise RuntimeError("overflow published replay artifacts")
         assigned = submit([zero + ",,1,0"], "--mapping-digest")
         removed = submit([zero + ",,0,1"], "--mapping-digest")
         if (assigned["failed_commands"] or removed["failed_commands"] or

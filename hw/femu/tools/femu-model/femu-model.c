@@ -657,6 +657,13 @@ static uint64_t block_cut(FemuBlockEngine *eng, uint64_t *slots, int depth,
     return cut;
 }
 
+/* Keep the replay clock in the signed nanosecond range used by QEMU.
+ * Never publish a completion that wrapped behind its admission time. */
+static bool replay_time_valid(uint64_t start, uint64_t done)
+{
+    return done >= start && done <= INT64_MAX;
+}
+
 static int run_block_engine(const FemuBlockConfig *cfg, TraceRow *rows,
                             size_t nrows, const SynthWorkload *sw, int depth,
                             const char *from_ckpt, const char *save_ckpt,
@@ -749,6 +756,9 @@ static int run_block_engine(const FemuBlockConfig *cfg, TraceRow *rows,
                 ((trim || r->fua) && r->has_range && r->nlb && r->slba < cs.ns_lbas &&
                  r->nlb <= cs.ns_lbas - r->slba)) {
                 res = comp_seal(eng, &iss, &cs);
+                if (!replay_time_valid(issue_ns, iss.arrival_ns)) {
+                    goto time_error;
+                }
                 if (res.status != FEMU_MODEL_OK) {
                     goto record_result;
                 }
@@ -799,6 +809,9 @@ static int run_block_engine(const FemuBlockConfig *cfg, TraceRow *rows,
             }
             res.latency_ns += iss.arrival_ns - issue_ns;
 record_result:
+            if (!replay_time_valid(iss.arrival_ns, res.completion_ns)) {
+                goto time_error;
+            }
             r->t_submit = issue_ns;
             r->t_cqe = res.completion_ns;
             r->status = res.status;
@@ -841,6 +854,9 @@ record_result:
             };
             FtlResult res = comp_submit_io(eng, &iss, &io, &cs);
 
+            if (!replay_time_valid(issue_ns, res.completion_ns)) {
+                goto time_error;
+            }
             slot_complete(slot_free, depth, MAX(issue_ns, res.completion_ns));
             if (cut_after && i + 1 == cut_after) {
                 cut_ns = block_cut(eng, slot_free, depth, issue_ns);
@@ -983,10 +999,18 @@ record_result:
     free(slot_free);
     ftl_engine_destroy(eng);
     return 0;
+
+time_error:
+    fprintf(stderr, "femu-model: block replay timestamp overflow\n");
+    free(samples.values);
+    free(cs.live);
+    free(slot_free);
+    ftl_engine_destroy(eng);
+    return 2;
 }
 
 /*
- * Stripe 4 KiB appends across the zones. Drain outstanding I/O and reset
+ * Fill each zone with 4 KiB appends. Drain outstanding I/O and reset
  * the device only when the next append would exceed zone capacity.
  * Maintenance resets do not consume the requested host operation count.
  */
@@ -1023,7 +1047,8 @@ static bool bench_zns(FemuZnsEngine *eng, const SynthWorkload *sw,
                 issue.id = issue.sequence = ++seq;
                 issue.arrival_ns = u64_max(now, drained);
                 res = zftl_submit(eng, &issue, &reset);
-                if (res.status != FEMU_MODEL_OK) {
+                if (res.status != FEMU_MODEL_OK ||
+                    !replay_time_valid(issue.arrival_ns, res.completion_ns)) {
                     return false;
                 }
                 now = res.completion_ns;
@@ -1037,7 +1062,8 @@ static bool bench_zns(FemuZnsEngine *eng, const SynthWorkload *sw,
         issue.id = issue.sequence = ++seq;
         issue.arrival_ns = now;
         res = zftl_submit(eng, &issue, &io);
-        if (res.status != FEMU_MODEL_OK) {
+        if (res.status != FEMU_MODEL_OK ||
+            !replay_time_valid(now, res.completion_ns)) {
             return false;
         }
         replay_record(samples, res.status, res.latency_ns);
@@ -1131,6 +1157,13 @@ static int run_zns_engine(const FemuZnsConfig *zcfg, TraceRow *rows,
             continue;
         }
         zres = zftl_submit(zeng, &iss, &zio);
+        if (!replay_time_valid(issue_ns, zres.completion_ns)) {
+            fprintf(stderr, "femu-model: ZNS replay timestamp overflow\n");
+            free(samples.values);
+            free(slot_free);
+            zftl_engine_destroy(zeng);
+            return 2;
+        }
         r->t_submit = issue_ns;
         r->t_cqe = zres.completion_ns;
         r->status = zres.status;
@@ -2026,6 +2059,12 @@ int main(int argc, char **argv)
             TraceRow *r = &rows[i];
             const char *why = NULL;
 
+            if (r->t_submit > INT64_MAX) {
+                fprintf(stderr, "femu-model: submission timestamp overflow "
+                        "at row %zu\n", i + 1);
+                g_free(rows);
+                return 2;
+            }
             if (!r->opcode && r->nsid == UINT32_MAX) {
                 continue;
             }

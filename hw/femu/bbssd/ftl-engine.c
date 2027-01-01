@@ -1864,7 +1864,8 @@ FtlResult ftl_submit(FemuBlockEngine *eng, const FemuIssue *issue,
     if ((unsigned)io->op > FTL_OP_COMPARE ||
         (io->op == FTL_OP_COMPARE && (!io->write_buf || !ssd->payload_space ||
                                       ssd->eng_payload_incomplete)) ||
-        (io->op == FTL_OP_READ && io->read_buf && ssd->eng_payload_incomplete) ||
+        (io->op == FTL_OP_READ && io->read_buf &&
+         (!ssd->payload_space || ssd->eng_payload_incomplete)) ||
         (io->op == FTL_OP_WRITE && ssd->payload_space && !io->write_buf &&
          !(io->flags & FTL_IO_F_TIMING_ONLY))) {
         res.status = FEMU_MODEL_ERR_UNSUPPORTED;
