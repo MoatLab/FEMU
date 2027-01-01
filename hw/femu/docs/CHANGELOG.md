@@ -11,6 +11,11 @@ listed individually.
 
 ### Controller and migration compatibility
 
+- Shared NVMe queues and shadow doorbells require direct DMA mappings.
+  A failed device-only restore releases the migration registration so
+  the caller can retry. Guest RAM remains the caller's responsibility
+  (3d8780178, d6c1550d1).
+
 - The PF and VFs share flexible queues and interrupt vectors. Increasing a
   PF allocation reserves capacity immediately. A PCI function reset applies
   the new limits and releases any decrease. Disabling the controller alone
@@ -19,7 +24,7 @@ listed individually.
 - To give each VF a fixed namespace, set `sriov_vf_nsids` to distinct PF
   namespace IDs in VF order, separated by colons. Omit it to keep sharing
   all namespaces. PF dirty tracking includes VF writes. SR-IOV VMState
-  migration remains unsupported (84ccbec20, aedac7d68).
+  migration remains unsupported (84ccbec20, 788d08f9b).
 - For large BBSSD transfers on Linux, enable `mig_file_staging` on both
   peers and budget temporary disk space. Opt into `mig_stream_v3` for
   ordered batches with 64-bit lengths. A v3 receiver accepts v2. Configure
@@ -32,19 +37,23 @@ listed individually.
   VMState requires logical media maps and the new layout digest. Older
   snapshots and guest FTL streams need matching older readers. Export
   drains buffered programs and fixes the LBA format while migration is
-  enabled (8171dfba6, a5c476701).
+  enabled (d3d149ae2, cbe731aa3).
 
 ### Replay and transport changes
+
+- The vfio-user endpoint supports SPDK discovery, asynchronous event
+  requests and controller logs. Error and firmware logs accept namespace
+  ID zero. Unsupported log selectors are rejected (83ba19885, 55528b6b9).
 
 - Block replay requires one namespace and explicit deallocation intent
   for Write Zeroes. Extended traces with `io_trace_fua=on` now append
   both FUA and DEAC. CSV Compare and byte-image export after synthetic
   writes are rejected. New options include `--issue-gap-ns` and
-  `--mapping-digest`. ZNS overruns fail a run (f82be9a30, 2a4b66a70).
+  `--mapping-digest`. ZNS overruns fail a run (d4a526534, 6653691af).
 - Both transport daemons accept `--pace`. The default remains functional
   service. The ublk owner handles short submissions and reports fatal
   service failures. Socket doorbells resume after DMA remapping
-  (68c40d917, 2a4b66a70).
+  (760373c4f, 6653691af).
 
 ### Checkpoint and event log compatibility
 
@@ -52,35 +61,35 @@ listed individually.
   the pause. The completion event separates capture and publication time.
   Large sparse restores may use temporary files for ownership checks.
   Persistent event snapshots use one writer and coalesce concurrent
-  changes (ae968f53b, 9ac5b23e8, 9cc93208c, 3882cd148).
+  changes (0ed817a37, 326b52c3a, 0d2b42403, 1cd4c33bc).
 
 - Use regular files for `persist_file` and `pel_file`. FEMU follows an
   existing symlink once and keeps the resolved target through shutdown.
   Each file-backed event log needs its own writable destination. Keep
-  the adjacent empty `FILE.lock` in place (698d4a508, 55708820f).
+  the adjacent empty `FILE.lock` in place (18fd40461, f4be9cc25).
 - Incremental checkpoint saves rewrite clean map chunks if a preceding
   section changed their offsets. Restore checks reservation records and
-  zone ownership before installing them (9cab039da, e5b783574, 857c17e3c).
+  zone ownership before installing them (5283080a1, 1bcca9666, 956b4ec40).
 - CXL cold saves publish to a new name. On POSIX the directory must
   support hard links and directory sync. For live CXL transfers,
   `ftl-file-staging=on` uses temporary files on either endpoint and
-  requires both `live-migration` and `ftl` (3e4a1ea1c, 42667825f).
+  requires both `live-migration` and `ftl` (05a7fb090, 42667825f).
 - Standalone BBSSD checked saves include a configuration identity and
   checksum. The legacy writer still emits v1. Linux saves take the
   adjacent lock during publication. Choose distinct destinations for
   independent runs and reserve the `.lock` suffix. Standalone images
-  remain separate from QEMU checkpoints (f8ac9cf31, 19b0c4135, 550edbf8b).
+  remain separate from QEMU checkpoints (cbfb05982, aa32b022c, 13279df83).
 
 ### Standalone transports
 
 - TCP connections now use controller-specific queue lifetimes. Disabling
   a controller revokes its I/O queues, including requests still receiving
   data. Use an isolated lab network for explicit listener addresses
-  (ba92ddaff, f19c50933, 8dafe5aeb).
+  (df02aca08, 9d59b36d4, f564fd878).
 - The vfio-user backend supports optional mapped doorbells. A full
   completion queue stalls its producers until the guest advances the
   head. Queues sharing completions take turns when space returns
-  (d3d0326e3, 040843fb7, 845f15ea8).
+  (d3d0326e3, 6aadca396, 4c44e0469).
 
 ### QEMU base
 
