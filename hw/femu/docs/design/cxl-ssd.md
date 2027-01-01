@@ -901,6 +901,10 @@ receiver. Smaller sections use memory by default. Set
 `ftl-file-staging=on` on the destination to stage all incoming FTL
 sections. This requires `live-migration=on,ftl=on`.
 Each endpoint can select staging independently. The wire format is unchanged.
+Run the `cxl-migrate` and `cxl-migrate-incremental` qtests with `-m slow`
+to exercise all four combinations of source and destination staging for
+ordinary migration and FTL pre-copy. Each case verifies external labels,
+cache hits, media counters and I/O after switchover.
 Restore can discard clean mapped pages between passes. This can increase
 disk reads and pause time. The same staging option covers incoming
 external labels and the written-sector bitmap when sent outside RAM.

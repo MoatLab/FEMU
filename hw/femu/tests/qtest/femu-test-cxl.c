@@ -266,7 +266,7 @@ static void cxl_wait_migration(QTestState *qts, const char *want)
     }
 }
 
-void femu_test_cxl_migrate(void *obj, void *data, QGuestAllocator *alloc)
+static void cxl_migrate_pair(const char *data, bool stage_src, bool stage_dst)
 {
     bool incremental = data && !strcmp(data, "incremental");
     bool adaptive = data && !strcmp(data, "adaptive");
@@ -280,14 +280,16 @@ void femu_test_cxl_migrate(void *obj, void *data, QGuestAllocator *alloc)
         "-object memory-backend-ram,id=labels,size=1M ",
         adaptive ? "ftl-precopy=on,cache-policy=adaptive,cache-split-page=32,"
                    "cold-hit-ns=11," :
-        incremental ? "ftl-precopy=on,ftl-file-staging=on,cache-policy=s3-fifo," :
+        incremental ? "ftl-precopy=on,cache-policy=s3-fifo," :
         flat ? "" : "cache-policy=s3-fifo,",
         flat ? "ftl=off,cache-policy=clock,lsa-control=on,"
                "adaptive-prefetch=on,prefetch-degree=3" :
                "ftl=on,lsa=labels,media-mbps=1000,"
                "media-nvme-pct=25,media-borrow=on");
-    QTestState *src = qtest_init(args);
-    QTestState *dst = qtest_initf("%s -incoming defer", args);
+    const char *stage = ",ftl-file-staging=on";
+    QTestState *src = qtest_initf("%s%s", args, stage_src ? stage : "");
+    QTestState *dst = qtest_initf("%s%s -incoming defer", args,
+                                 stage_dst ? stage : "");
     uint64_t hits;
     uint64_t writes;
     uint64_t admitted;
@@ -397,6 +399,22 @@ void femu_test_cxl_migrate(void *obj, void *data, QGuestAllocator *alloc)
     qtest_quit(dst);
     qtest_quit(src);
     rmdir(dir);
+}
+
+void femu_test_cxl_migrate(void *obj, void *data, QGuestAllocator *alloc)
+{
+    bool staged = data && !strcmp(data, "incremental");
+
+    cxl_migrate_pair(data, staged, staged);
+    if (g_test_slow() && (!data || staged)) {
+        /*
+         * Staging is local to each peer. Exercise every other pairing
+         * for both ordinary migration and incremental FTL pre-copy.
+         */
+        cxl_migrate_pair(data, !staged, !staged);
+        cxl_migrate_pair(data, true, false);
+        cxl_migrate_pair(data, false, true);
+    }
 }
 
 void femu_test_cxl_checkpoint(void *obj, void *data, QGuestAllocator *alloc)
