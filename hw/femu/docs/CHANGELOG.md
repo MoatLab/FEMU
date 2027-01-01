@@ -5,10 +5,61 @@ User-visible changes to FEMU. Each entry names the commits it comes from;
 
 ## Unreleased (since femu-v9.0.1)
 
-655 commits after the `femu-v9.0.1` tag (2024-06-20), dated 2024-08-07 to
-2026-10-01, plus the documentation and script fixes that close this list.
+The entries below cover user-visible changes since `femu-v9.0.1`.
 Tests, CI-only changes, internal refactoring and wording fixes are not
-listed one by one.
+listed individually.
+
+### Controller and migration compatibility
+
+- The PF and VFs share flexible queues and interrupt vectors. Increasing a
+  PF allocation reserves capacity immediately. A PCI function reset applies
+  the new limits and releases any decrease. Disabling the controller alone
+  leaves assignments unchanged. Flexible queues reuse the PF's private
+  pollers (0c7fe90a8, 88a55efff).
+- To give each VF a fixed namespace, set `sriov_vf_nsids` to distinct PF
+  namespace IDs in VF order, separated by colons. Omit it to keep sharing
+  all namespaces. PF dirty tracking includes VF writes. SR-IOV VMState
+  migration remains unsupported (84ccbec20, aedac7d68).
+- For large BBSSD transfers on Linux, enable `mig_file_staging` on both
+  peers and budget temporary disk space. Opt into `mig_stream_v3` for
+  ordered batches with 64-bit lengths. A v3 receiver accepts v2. Configure
+  the receiver first or negotiate via QMP before migration (8de57efbf,
+  f8cc55aa7, 3c7e97690).
+- Both peers need support for decoded queue pages when migrating active
+  noncontiguous rings. Use matching `nvme_live_mig` settings for guest
+  dirty queues. To preserve held asynchronous requests and pending events,
+  negotiate support or set `mig_async_events=on` on the source with an
+  updated receiver (ea76b2d05, f9abf65bb, 3c139e0b0).
+
+### Checkpoint and event log compatibility
+
+- Use regular files for `persist_file` and `pel_file`. FEMU follows an
+  existing symlink once and keeps the resolved target through shutdown.
+  Each file-backed event log needs its own writable destination. Keep
+  the adjacent empty `FILE.lock` in place (698d4a508, 55708820f).
+- Incremental checkpoint saves rewrite clean map chunks if a preceding
+  section changed their offsets. Restore checks reservation records and
+  zone ownership before installing them (9cab039da, e5b783574, 857c17e3c).
+- CXL cold saves publish to a new name. On POSIX the directory must
+  support hard links and directory sync. For live CXL transfers,
+  `ftl-file-staging=on` uses temporary files on either endpoint and
+  requires both `live-migration` and `ftl` (3e4a1ea1c, 42667825f).
+- Standalone BBSSD checked saves include a configuration identity and
+  checksum. The legacy writer still emits v1. Linux saves take the
+  adjacent lock during publication. Choose distinct destinations for
+  independent runs and reserve the `.lock` suffix. Standalone images
+  remain separate from QEMU checkpoints (f8ac9cf31, 19b0c4135, 550edbf8b).
+
+### Standalone transports
+
+- TCP connections now use controller-specific queue lifetimes. Disabling
+  a controller revokes its I/O queues, including requests still receiving
+  data. Use an isolated lab network for explicit listener addresses
+  (ba92ddaff, f19c50933, 8dafe5aeb).
+- The vfio-user backend supports optional mapped doorbells. A full
+  completion queue stalls its producers until the guest advances the
+  head. Queues sharing completions take turns when space returns
+  (d3d0326e3, 040843fb7, 845f15ea8).
 
 ### QEMU base
 
