@@ -76,6 +76,8 @@ struct FemuZnsEngine {
     uint64_t       async_resets;
     uint64_t       wear_remaps;
     char           physical_digest[65];
+    uint64_t       read_pages, mapped_read_pages;
+    bool           failed;
     uint64_t       page_overruns;
     ZengWriteCache *wc;
 };
@@ -594,6 +596,7 @@ static uint64_t zeng_wc_flush(FemuZnsEngine *e, int wcidx, uint64_t stime)
         stall = (i == i0) ? stall + 1 : 0;
         if (stall > dies) {
             /* Match controller overruns after repeated partial evictions. */
+            e->failed = true;
             e->page_overruns += (wc->used - i + ZENG_SPP - 1) / ZENG_SPP;
             for (; i < wc->used; i++) {
                 zeng_map_explicit(e, zone_idx, wc->lpns[i], (ZengPpa) { 0 });
@@ -712,6 +715,7 @@ ZftlResult zftl_submit(FemuZnsEngine *eng, const FemuIssue *issue,
     secs_per_pg = ZENG_LOGICAL_PG / eng->cfg.lba_bytes;
 
     if (io->op == ZFTL_OP_RESET_ALL) {
+        eng->failed = false;
         for (uint32_t z = 0; z < eng->num_zones; z++) {
             uint64_t l = zeng_reset_one_zone(eng, z, issue->arrival_ns);
 
@@ -724,6 +728,11 @@ ZftlResult zftl_submit(FemuZnsEngine *eng, const FemuIssue *issue,
         return res;
     }
 
+    if (eng->failed) {
+        res.status = FEMU_MODEL_ERR_CAP_EXCEEDED;
+        res.completion_ns = issue->arrival_ns;
+        return res;
+    }
     uint64_t zidx = io->slba / eng->zone_lbas;
     if (zidx >= eng->num_zones) {
         res.status = FEMU_MODEL_ERR_LBA_RANGE;
@@ -774,9 +783,11 @@ ZftlResult zftl_submit(FemuZnsEngine *eng, const FemuIssue *issue,
             uint32_t zone = lpn / eng->pages_per_zone;
             ZengPpa p = zeng_lookup(eng, zone, lpn);
 
+            eng->read_pages++;
             if (!p.slot) {
                 continue;
             }
+            eng->mapped_read_pages++;
             uint64_t sub = zeng_media_op(eng, p.ch, p.lun, p.pl,
                                          eng->zone_pblk[zone], p.pg,
                                          NAND_MEDIA_READ, 1, issue->arrival_ns);
@@ -828,6 +839,9 @@ ZftlResult zftl_submit(FemuZnsEngine *eng, const FemuIssue *issue,
             }
             if (t_used > 0) {
                 maxlat = zeng_wc_flush(eng, wcidx, issue->arrival_ns);
+                if (eng->failed) {
+                    goto done;
+                }
             }
             eng->wc[wcidx].zone_idx = zone_idx;
         }
@@ -853,6 +867,9 @@ ZftlResult zftl_submit(FemuZnsEngine *eng, const FemuIssue *issue,
                 if (fl > maxlat) {
                     maxlat = fl;
                 }
+                if (eng->failed) {
+                    goto done;
+                }
                 sublat = 0;
             }
             if (!wc->used || lpn > wc->top) {
@@ -875,6 +892,10 @@ ZftlResult zftl_submit(FemuZnsEngine *eng, const FemuIssue *issue,
         }
     }
 
+done:
+    if (eng->failed) {
+        res.status = FEMU_MODEL_ERR_CAP_EXCEEDED;
+    }
     res.latency_ns = maxlat;
     res.completion_ns = issue->arrival_ns + maxlat;
     return res;
@@ -894,6 +915,8 @@ void zftl_engine_stats(const FemuZnsEngine *eng, FemuZnsStats *out)
     out->reset_ops = eng->reset_ops;
     out->async_resets = eng->async_resets;
     out->wear_remaps = eng->wear_remaps;
+    out->read_pages = eng->read_pages;
+    out->mapped_read_pages = eng->mapped_read_pages;
     out->page_overruns = eng->page_overruns;
     out->padding_bytes = eng->padding_bytes;
     out->blocks_erased = eng->blocks_erased;

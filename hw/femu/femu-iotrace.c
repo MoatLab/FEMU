@@ -128,7 +128,7 @@ bool femu_iotrace_init(FemuCtrl *n, Error **errp)
     if (setvbuf(n->iotrace_f, n->iotrace_buf, _IOFBF, IOTRACE_BUF) != 0 ||
         fprintf(n->iotrace_f,
                 "t_submit_ns,t_cqe_ns,sqid,cid,nsid,opcode,slba,nlb,status%s\n",
-                n->io_trace_fua ? ",dspec,fua" :
+                n->io_trace_fua ? ",dspec,fua,deac" :
                 n->io_trace_extended ? ",dspec" : "") < 0) {
         error_setg(errp, "io_trace: cannot write '%s'", n->iotrace_path);
         fclose(n->iotrace_f);
@@ -156,11 +156,14 @@ void femu_iotrace_note(FemuCtrl *n, NvmeRequest *req, int64_t now)
     if (n->io_trace_extended) {
         placement[0] = ',';
         if (n->io_trace_fua) {
+            bool zero = req->cmd.opcode == NVME_CMD_WRITE_ZEROES;
             bool force = req->ns && req->ns->csi == NVME_CSI_NVM &&
-                         req->cmd.opcode == NVME_CMD_WRITE &&
+                         (req->cmd.opcode == NVME_CMD_WRITE || zero) &&
                          (le16_to_cpu(rw->control) & NVME_RW_FUA);
+            bool deac = zero && (le16_to_cpu(rw->control) & NVME_WZ_DEAC);
 
-            fua = force ? ",1" : ",0";
+            fua = deac ? (force ? ",1,1" : ",0,1") :
+                         (force ? ",1,0" : ",0,0");
         }
 
         if (req->ns && req->ns->csi == NVME_CSI_NVM &&

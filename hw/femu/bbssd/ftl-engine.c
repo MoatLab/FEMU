@@ -474,29 +474,14 @@ static uint64_t eng_dram_book(struct ssd *ssd, uint64_t addr, uint64_t bytes,
 static void eng_compute_physical_digest(struct ssd *ssd,
                                         const FemuBlockConfig *c)
 {
-    g_autofree gchar *desc = g_strdup_printf(
-        "schema=1:mode=%s:size_mb=%" PRIu64 ":lba=%u:geo=%d:%d:%d:%d:%d:"
-        "lat=%d:%d:%d:%d:%d:%d:%d:gc=%d:%d:%s:buf=%d:prog=%u:%" PRIu64
-        ":%" PRIu64 ":cp=%d:dram=%u:%u:%u:%u:%u:%u:fw=%u:%u:%u:"
-        "preempt=%u:guards=%d:plugin=%s:%s",
-        c->fdp_enabled ? "fdp" : "bbssd", c->devsz_mb, c->lba_bytes,
-        c->nchs, c->luns_per_ch, c->pls_per_lun, c->blks_per_pl,
-        c->pgs_per_blk, c->pg_rd_lat, c->pg_wr_lat, c->blk_er_lat,
-        c->ch_xfer_lat, c->cmd_addr_lat, c->pg_xfer_lat, c->status_lat,
-        c->gc_thres_pcent, c->gc_thres_pcent_high,
-        c->gc_policy[0] ? c->gc_policy : "greedy", c->buffer_size,
-        c->prog_mode, c->oneshot_prog_ns, c->oneshot_latch_ns, c->cell_pages,
-        c->dram_banks, c->dram_row_bytes, c->dram_trp_ns, c->dram_trcd_ns,
-        c->dram_tcl_ns, c->dram_mbps, c->fw_cores, c->fw_submit_ns,
-        c->fw_complete_ns, c->preempt_policy, c->onfi_bus_guards ? 1 : 0,
-        ssd->policy_plugin ? femu_plugin_name(ssd->policy_plugin) : "none",
-        (c->policy_plugin_arg && *c->policy_plugin_arg) ?
-        c->policy_plugin_arg : "");
-    g_autofree gchar *hex = g_compute_checksum_for_string(G_CHECKSUM_SHA256,
-                                                          desc, -1);
+    g_autoptr(GChecksum) sum = g_checksum_new(G_CHECKSUM_SHA256);
+    uint64_t extra[] = { GUINT64_TO_LE(c->fdp_runs), GUINT64_TO_LE(c->fdp_nru) };
 
-    snprintf(ssd->eng_physical_digest, sizeof(ssd->eng_physical_digest),
-             "%s", hex ? hex : "");
+    g_checksum_update(sum, ssd->engine_config_sha256,
+                      sizeof(ssd->engine_config_sha256));
+    g_checksum_update(sum, (const guchar *)extra, sizeof(extra));
+    g_strlcpy(ssd->eng_physical_digest, g_checksum_get_string(sum),
+              sizeof(ssd->eng_physical_digest));
 }
 
 static struct line *eng_select_victim_line(struct ssd *ssd, bool force)
@@ -1053,14 +1038,7 @@ static uint64_t eng_seal_oneshot(struct ssd *ssd, uint64_t earliest)
 
 static struct buffer_entry *eng_wb_find(struct ssd *ssd, uint64_t lpn)
 {
-    struct buffer_entry *e;
-
-    QTAILQ_FOREACH(e, &ssd->write_buffer, b_entry) {
-        if (e->lpn == lpn) {
-            return e;
-        }
-    }
-    return NULL;
+    return g_hash_table_lookup(ssd->eng_wb_index, &lpn);
 }
 
 static uint64_t eng_wb_destage(struct ssd *ssd, int budget, uint64_t stime)
@@ -1083,6 +1061,7 @@ static uint64_t eng_wb_destage(struct ssd *ssd, int budget, uint64_t stime)
         if (eff_stime + lat > stime + maxlat) {
             maxlat = (eff_stime + lat) - stime;
         }
+        g_hash_table_remove(ssd->eng_wb_index, &e->lpn);
         QTAILQ_REMOVE(&ssd->write_buffer, e, b_entry);
         ssd->write_buffer_cnt--;
         free(e->undo);
@@ -1587,6 +1566,7 @@ FemuBlockEngine *ftl_engine_create(const FemuBlockConfig *cfg, char **err_out)
     }
 
     QTAILQ_INIT(&ssd->write_buffer);
+    ssd->eng_wb_index = g_hash_table_new(g_int64_hash, g_int64_equal);
     if (c->fdp_enabled) {
         if (!eng_init_fdp(ssd, c)) {
             if (err_out) {
@@ -1655,10 +1635,12 @@ void ftl_engine_destroy(FemuBlockEngine *eng)
     while (!QTAILQ_EMPTY(&ssd->write_buffer)) {
         struct buffer_entry *e = QTAILQ_FIRST(&ssd->write_buffer);
 
+        g_hash_table_remove(ssd->eng_wb_index, &e->lpn);
         QTAILQ_REMOVE(&ssd->write_buffer, e, b_entry);
         free(e->undo);
         free(e);
     }
+    g_clear_pointer(&ssd->eng_wb_index, g_hash_table_destroy);
     if (ssd->fdp_enabled) {
         for (uint64_t g = 0; ssd->rg && g < ssd->nrg; g++) {
             FemuReclaimGroup *rg = &ssd->rg[g];
@@ -1724,6 +1706,7 @@ static size_t eng_payload_span(const struct ssd *ssd, uint64_t lpn)
 static void eng_drop_buffer_entry(struct ssd *ssd, struct buffer_entry *be)
 {
     if (be) {
+        g_hash_table_remove(ssd->eng_wb_index, &be->lpn);
         QTAILQ_REMOVE(&ssd->write_buffer, be, b_entry);
         ssd->write_buffer_cnt--;
         free(be->undo);
@@ -1820,6 +1803,28 @@ static uint16_t eng_classify_page(struct ssd *ssd, const FtlIo *io,
     return handle;
 }
 
+/* Publish the accepted prefix even if a subsequent page runs out of space. */
+static void eng_commit_page(struct ssd *ssd, const FtlIo *io, uint64_t lpn,
+                            uint64_t page, uint64_t off, uint64_t len)
+{
+    uint64_t base = lpn * page;
+    uint64_t start = MAX(base, off);
+    size_t span = MIN(page - (start - base), len - (start - off));
+
+    ssd->host_write_pages++;
+    if (!ssd->payload_space) {
+        return;
+    }
+    if (io->op == FTL_OP_WRITE_ZEROES) {
+        memset(ssd->payload_space + start, 0, span);
+    } else if (io->write_buf) {
+        memcpy(ssd->payload_space + start,
+               (const uint8_t *)io->write_buf + (start - off), span);
+    } else {
+        ssd->eng_payload_incomplete = true;
+    }
+}
+
 FtlResult ftl_submit(FemuBlockEngine *eng, const FemuIssue *issue,
                      const FtlIo *io)
 {
@@ -1853,8 +1858,12 @@ FtlResult ftl_submit(FemuBlockEngine *eng, const FemuIssue *issue,
         res.durable_ns = issue->arrival_ns;
         return res;
     }
-    if (io->op == FTL_OP_COMPARE &&
-        ssd->payload_mode == FEMU_PAYLOAD_METADATA_ONLY) {
+    if ((unsigned)io->op > FTL_OP_COMPARE ||
+        (io->op == FTL_OP_COMPARE && (!io->write_buf || !ssd->payload_space ||
+                                      ssd->eng_payload_incomplete)) ||
+        (io->op == FTL_OP_READ && io->read_buf && ssd->eng_payload_incomplete) ||
+        (io->op == FTL_OP_WRITE && ssd->payload_space && !io->write_buf &&
+         !(io->flags & FTL_IO_F_TIMING_ONLY))) {
         res.status = FEMU_MODEL_ERR_UNSUPPORTED;
         res.visible_ns = issue->arrival_ns;
         res.completion_ns = issue->arrival_ns;
@@ -1922,15 +1931,10 @@ FtlResult ftl_submit(FemuBlockEngine *eng, const FemuIssue *issue,
         bool fua = (io->flags & FTL_IO_F_FUA) != 0;
         uint16_t rgid = 0, ruhid = 0;
 
-        if (io->op == FTL_OP_WRITE) {
-            if (ssd->fdp_enabled) {
-                eng_place_write(ssd, io, &rgid, &ruhid);
-            }
-            ssd->host_write_pages += end_lpn - start_lpn + 1;
+        if (ssd->fdp_enabled) {
+            eng_place_write(ssd, io, &rgid, &ruhid);
         }
-        if (io->op == FTL_OP_WRITE_ZEROES) {
-            eng_zero_range(ssd, byte_off, byte_len);
-        } else if (spp->buffer_size > 0 && !fua) {
+        if (spp->buffer_size > 0 && !fua) {
             int watermark = (int)(spp->buffer_size * spp->buffer_thres_pcent);
             int batch = spp->buffer_size - watermark;
             uint64_t hit_lat = spp->dram_hit_ns ?
@@ -1977,6 +1981,7 @@ FtlResult ftl_submit(FemuBlockEngine *eng, const FemuIssue *issue,
                         memcpy(be->undo, ssd->payload_space + lpn * page_bytes,
                                span);
                     }
+                    g_hash_table_insert(ssd->eng_wb_index, &be->lpn, be);
                     QTAILQ_INSERT_TAIL(&ssd->write_buffer, be, b_entry);
                     ssd->write_buffer_cnt++;
                 }
@@ -1993,11 +1998,7 @@ FtlResult ftl_submit(FemuBlockEngine *eng, const FemuIssue *issue,
                 be->rgid = rgid;
                 be->ruhid = eng_classify_page(ssd, io, lpn, ruhid,
                                               eff_arrival, buffered);
-            }
-            if (res.status == FEMU_MODEL_OK && ssd->payload_space &&
-                io->write_buf) {
-                memcpy(ssd->payload_space + byte_off, io->write_buf,
-                       (size_t)byte_len);
+                eng_commit_page(ssd, io, lpn, page_bytes, byte_off, byte_len);
             }
         } else {
             for (uint64_t lpn = start_lpn; lpn <= end_lpn; lpn++) {
@@ -2018,16 +2019,13 @@ FtlResult ftl_submit(FemuBlockEngine *eng, const FemuIssue *issue,
                 }
                 eng_drop_buffer_entry(ssd, be);
                 femu_wait_parts_branch(&maxlat, &best, sublat, &ssd->wc_last);
-            }
-            if (res.status == FEMU_MODEL_OK && ssd->payload_space &&
-                io->write_buf) {
-                memcpy(ssd->payload_space + byte_off, io->write_buf,
-                       (size_t)byte_len);
+                eng_commit_page(ssd, io, lpn, page_bytes, byte_off, byte_len);
             }
         }
     }
 
-    if (res.status == FEMU_MODEL_OK && io->op == FTL_OP_WRITE &&
+    if (res.status == FEMU_MODEL_OK &&
+        (io->op == FTL_OP_WRITE || io->op == FTL_OP_WRITE_ZEROES) &&
         (io->flags & FTL_IO_F_FUA) && ssd->eng_oneshot_pending) {
         uint64_t done = eng_seal_oneshot(ssd, issue->arrival_ns + maxlat);
 
@@ -2046,7 +2044,7 @@ FtlResult ftl_submit(FemuBlockEngine *eng, const FemuIssue *issue,
     res.latency_ns = maxlat;
     res.visible_ns = issue->arrival_ns + maxlat;
     res.completion_ns = issue->arrival_ns + maxlat;
-    res.durable_ns = (io->op == FTL_OP_WRITE &&
+    res.durable_ns = ((io->op == FTL_OP_WRITE || io->op == FTL_OP_WRITE_ZEROES) &&
                       (res.status != FEMU_MODEL_OK ||
                        (spp->buffer_size > 0 && !(io->flags & FTL_IO_F_FUA)) ||
                        ssd->eng_oneshot_pending)) ?
@@ -2207,6 +2205,7 @@ bool ftl_power_cut(FemuBlockEngine *eng, uint64_t cut_ns)
     while (!QTAILQ_EMPTY(&ssd->write_buffer)) {
         struct buffer_entry *e = QTAILQ_LAST(&ssd->write_buffer);
 
+        g_hash_table_remove(ssd->eng_wb_index, &e->lpn);
         QTAILQ_REMOVE(&ssd->write_buffer, e, b_entry);
         ssd->write_buffer_cnt--;
         if (ssd->payload_space && e->undo) {
@@ -2230,6 +2229,27 @@ bool ftl_power_cut(FemuBlockEngine *eng, uint64_t cut_ns)
     }
     eng_idle_resources(ssd);
     return true;
+}
+
+/* Single-shard standalone engine. Include every logical slot in order. */
+void ftl_engine_mapping_digest(FemuBlockEngine *eng, uint32_t nsid, char out[65])
+{
+    struct ssd *ssd = eng;
+    g_autoptr(GChecksum) sum = g_checksum_new(G_CHECKSUM_SHA256);
+    uint64_t page = (uint64_t)ssd->sp.secsz * ssd->sp.secs_per_pg;
+    uint64_t count = 1 + (ssd->ns_size_bytes - 1) / page;
+
+    eng_hash_value(sum, 1); /* schema */
+    eng_hash_value(sum, nsid);
+    eng_hash_value(sum, 0); /* shard */
+    eng_hash_value(sum, count);
+    for (uint64_t i = 0; i < count; i++) {
+        struct ppa p = eng_map_get(ssd, i);
+
+        eng_hash_value(sum, p.ppa == UNMAPPED_PPA ? UINT64_MAX :
+                       ppa2pgidx(ssd, &p));
+    }
+    g_strlcpy(out, g_checksum_get_string(sum), 65);
 }
 
 void ftl_engine_stats(FemuBlockEngine *eng, FtlEngineStats *out)
@@ -2550,9 +2570,11 @@ static bool eng_save(FemuBlockEngine *eng, const char *path, bool checked,
     int fd;
     bool ok = false;
 
-    if (!ssd || !path || !*path || ssd->fdp_enabled) {
+    if (!ssd || !path || !*path || ssd->fdp_enabled ||
+        ssd->eng_payload_incomplete) {
         if (err_out) {
-            *err_out = strdup("invalid engine or unsupported mode for save");
+            *err_out = strdup("invalid engine, incomplete payload or "
+                              "unsupported save mode");
         }
         return false;
     }
@@ -2925,6 +2947,7 @@ static void eng_install_checkpoint(struct ssd *ssd, const EngCheckpoint *cp)
     memcpy(ssd->rmap, cp->reverse, hdr.tt_pgs * sizeof(uint64_t));
     memcpy(ssd->pg_states, cp->pages, hdr.tt_pgs * sizeof(struct nand_page));
     if (ssd->payload_space) {
+        ssd->eng_payload_incomplete = false;
         memcpy(ssd->payload_space, cp->payload, ssd->ns_size_bytes);
     }
     QTAILQ_INIT(&ssd->lm.free_line_list);

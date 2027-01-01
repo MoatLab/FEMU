@@ -27,7 +27,7 @@ typedef struct TraceRow {
     uint16_t dspec;
     bool     has_range;
     bool     has_placement;
-    bool     has_fua;
+    bool     has_fua, has_deac, deac;
     bool     fua;
 } TraceRow;
 
@@ -122,11 +122,11 @@ static int trace_submit_order(const void *a, const void *b)
 
 static bool parse_trace_row(char *line, TraceRow *row)
 {
-    char *cols[12];
+    char *cols[13];
     int nc = split_csv(line, cols, G_N_ELEMENTS(cols));
-    uint64_t sq, cid, ns, op, nlb, status = 0, dspec = 0, fua = 0;
+    uint64_t sq, cid, ns, op, nlb, status = 0, dspec = 0, fua = 0, deac = 0;
 
-    if (nc < 9 || nc > 11 ||
+    if (nc < 9 || nc > 12 ||
         !parse_u64_tok(cols[0], 0, &row->t_submit) ||
         (*cols[1] && !parse_u64_tok(cols[1], 0, &row->t_cqe)) ||
         !parse_bounded(cols[2], 0, 0, UINT32_MAX, &sq) ||
@@ -137,8 +137,10 @@ static bool parse_trace_row(char *line, TraceRow *row)
         (*cols[8] && !parse_bounded(cols[8], 0, 0, UINT16_MAX, &status)) ||
         (nc >= 10 && *cols[9] &&
          !parse_bounded(cols[9], 0, 0, UINT16_MAX, &dspec)) ||
-        (nc == 11 && (!parse_bounded(cols[10], 10, 0, 1, &fua) ||
-                      (fua && op != 0x01)))) {
+        (nc >= 11 && (!parse_bounded(cols[10], 10, 0, 1, &fua) ||
+                      (fua && op != 0x01 && op != 0x08))) ||
+        (nc == 12 && (!parse_bounded(cols[11], 10, 0, 1, &deac) ||
+                      (deac && op != 0x08)))) {
         return false;
     }
     row->sqid = sq;
@@ -147,7 +149,9 @@ static bool parse_trace_row(char *line, TraceRow *row)
     row->opcode = op;
     row->status = status;
     row->dspec = dspec;
-    row->has_fua = nc == 11;
+    row->has_fua = nc >= 11;
+    row->has_deac = nc == 12;
+    row->deac = deac;
     row->fua = fua;
     row->has_placement = nc >= 10 && *cols[9];
     if (*cols[6]) {
@@ -279,18 +283,19 @@ static bool write_trace_csv(const char *path, const TraceRow *rows, size_t cnt,
                             bool extended)
 {
     FILE *fp = fopen(path, "w");
-    bool with_fua = false;
+    bool with_fua = false, with_deac = false;
     bool ok;
 
     if (!fp) {
         fprintf(stderr, "femu-model: cannot open output '%s'\n", path);
         return false;
     }
-    for (size_t i = 0; extended && i < cnt && !with_fua; i++) {
-        with_fua = rows[i].has_fua;
+    for (size_t i = 0; extended && i < cnt; i++) {
+        with_fua |= rows[i].has_fua;
+        with_deac |= rows[i].has_deac;
     }
     fprintf(fp, "t_submit_ns,t_cqe_ns,sqid,cid,nsid,opcode,slba,nlb,status%s\n",
-            with_fua ? ",dspec,fua" :
+            with_deac ? ",dspec,fua,deac" : with_fua ? ",dspec,fua" :
             extended ? ",dspec" : "");
     for (size_t i = 0; i < cnt && !ferror(fp); i++) {
         const TraceRow *r = &rows[i];
@@ -314,6 +319,9 @@ static bool write_trace_csv(const char *path, const TraceRow *rows, size_t cnt,
             }
             if (with_fua) {
                 fputs(r->fua ? ",1" : ",0", fp);
+            }
+            if (with_deac) {
+                fputs(r->deac ? ",1" : ",0", fp);
             }
         }
         fputc('\n', fp);
@@ -490,6 +498,8 @@ typedef struct SynthWorkload {
     uint64_t ops;
     uint32_t read_pct;
     double   zipf_alpha;
+    uint64_t gap;
+    bool mapping_digest;
     uint64_t seed;
     bool     latency_pct;
 } SynthWorkload;
@@ -580,24 +590,51 @@ static uint64_t replay_rate(uint64_t commands, uint64_t elapsed_ns)
     return MIN(rate, UINT64_MAX);
 }
 
-static uint64_t synth_pick_lpn(uint64_t *rng, uint64_t max_pgs, double alpha)
-{
-    uint64_t r = synth_next_rng(rng);
+typedef struct ZipfSampler {
+    double mass[64], total, alpha;
+    uint64_t n;
+    unsigned buckets;
+} ZipfSampler;
 
-    if (max_pgs <= 1) {
+/* Dyadic rejection sampler. The envelope on [2^j,2^(j+1)) is
+ * (2^j)^-alpha. Accepting with (2^j/k)^alpha gives mass k^-alpha. */
+static ZipfSampler zipf_init(uint64_t n, double alpha)
+{
+    ZipfSampler z = { .alpha = alpha, .n = n };
+
+    for (uint64_t lo = 1; lo && lo <= n; lo <<= 1) {
+        z.total += MIN(lo, n - lo + 1) * pow((double)lo, -alpha);
+        z.mass[z.buckets++] = z.total;
+    }
+    return z;
+}
+
+static double synth_unit(uint64_t *rng)
+{
+    return (synth_next_rng(rng) >> 11) / 0x1p53;
+}
+
+static uint64_t synth_pick_lpn(uint64_t *rng, const ZipfSampler *z)
+{
+    if (z->n <= 1) {
         return 0;
     }
-    if (alpha <= 0.0) {
-        return r % max_pgs;
+    if (!z->alpha) {
+        return synth_next_rng(rng) % z->n;
     }
-    /* Power-law inverse-CDF approximation suitable for fast-forward aging */
-    {
-        double u = (double)(r >> 11) * (1.0 / 9007199254740992.0);
-        double eps = 1.0 / 1000000000000.0;
-        double p = pow(u > eps ? u : eps, 1.0 + alpha * 2.0);
-        uint64_t idx = (uint64_t)(p * (double)max_pgs);
+    for (;;) {
+        double u = synth_unit(rng) * z->total;
+        unsigned i = 0;
+        uint64_t lo, k;
 
-        return idx < max_pgs ? idx : max_pgs - 1;
+        while (i + 1 < z->buckets && u >= z->mass[i]) {
+            i++;
+        }
+        lo = UINT64_C(1) << i;
+        k = lo + synth_next_rng(rng) % MIN(lo, z->n - lo + 1);
+        if (synth_unit(rng) < pow((double)lo / k, z->alpha)) {
+            return k - 1;
+        }
     }
 }
 
@@ -628,7 +665,9 @@ static int run_block_engine(const FemuBlockConfig *cfg, TraceRow *rows,
     uint64_t cut_ns = 0;
     char *err = NULL;
     FemuBlockEngine *eng = ftl_engine_create(cfg, &err);
-    FtlEngineStats st;
+    FtlEngineStats st, baseline, published;
+    uint64_t save_ns = 0;
+    char mapping[65] = { 0 };
     uint64_t t0;
     uint64_t t1;
     uint64_t *slot_free = NULL;
@@ -685,6 +724,7 @@ static int run_block_engine(const FemuBlockConfig *cfg, TraceRow *rows,
         return 1;
     }
 
+    ftl_engine_stats(eng, &baseline);
     t0 = monotonic_ns();
     if (nrows > 0) {
         for (size_t i = 0; i < nrows; i++) {
@@ -700,7 +740,7 @@ static int run_block_engine(const FemuBlockConfig *cfg, TraceRow *rows,
             };
             FtlResult res;
 
-            bool trim = r->opcode == 0x09 || r->opcode == 0x08;
+            bool trim = r->opcode == 0x09 || r->deac;
 
             memset(&res, 0, sizeof(res));
             if (r->opcode == 0x00 ||
@@ -716,7 +756,7 @@ static int run_block_engine(const FemuBlockConfig *cfg, TraceRow *rows,
             } else if (!r->has_range || !r->nlb) {
                 res.status = FEMU_MODEL_ERR_INVALID;
                 res.completion_ns = issue_ns;
-            } else if (r->opcode == 0x09) {
+            } else if (trim) {
                 FtlDiscardRange dr = { .slba = r->slba, .nlb = r->nlb };
 
                 res = ftl_discard(eng, &iss, r->nsid, &dr, 1);
@@ -733,6 +773,7 @@ static int run_block_engine(const FemuBlockConfig *cfg, TraceRow *rows,
                 }
                 if (r->opcode == 0x01) {
                     io.op = FTL_OP_WRITE;
+                    io.flags |= FTL_IO_F_TIMING_ONLY;
                     if (r->fua) {
                         io.flags |= FTL_IO_F_FUA;
                     }
@@ -740,6 +781,7 @@ static int run_block_engine(const FemuBlockConfig *cfg, TraceRow *rows,
                     io.op = FTL_OP_READ;
                 } else if (r->opcode == 0x08) {
                     io.op = FTL_OP_WRITE_ZEROES;
+                    io.flags |= r->fua ? FTL_IO_F_FUA : 0;
                 } else if (r->opcode == 0x05) {
                     io.op = FTL_OP_COMPARE;
                 } else {
@@ -772,11 +814,11 @@ record_result:
         uint64_t cur_ns = 0;
         uint64_t rng = (sw && sw->seed) ? sw->seed : 0x517cc1b727220a95ULL;
         uint32_t read_pct = sw ? sw->read_pct : 75;
-        double alpha = sw ? sw->zipf_alpha : 0.0;
+        ZipfSampler sampler = zipf_init(max_pgs, sw->zipf_alpha);
         unsigned rgif = femu_fdp_rgif(cfg->fdp_nrg);
 
         for (uint64_t i = 0; i < bench_ops; i++) {
-            uint64_t lpn = synth_pick_lpn(&rng, max_pgs, alpha);
+            uint64_t lpn = synth_pick_lpn(&rng, &sampler);
             bool is_rd = (synth_next_rng(&rng) % 100ULL) < read_pct;
             uint64_t issue_ns = u64_max(cur_ns, slot_free[0]);
             FemuIssue iss = {
@@ -787,6 +829,7 @@ record_result:
             };
             FtlIo io = {
                 .op = is_rd ? FTL_OP_READ : FTL_OP_WRITE,
+                .flags = FTL_IO_F_TIMING_ONLY,
                 .nsid = 1,
                 .slba = lpn * lbas_per_pg,
                 .nlb = (uint32_t)lbas_per_pg,
@@ -800,11 +843,24 @@ record_result:
             if (cut_after && i + 1 == cut_after) {
                 cut_ns = block_cut(eng, slot_free, depth, issue_ns);
             }
-            cur_ns = issue_ns + 1000ULL;
+            cur_ns = issue_ns + sw->gap;
             replay_record(&samples, res.status, res.latency_ns);
         }
     }
     t1 = monotonic_ns();
+    ftl_engine_stats(eng, &st);
+    if (sw->mapping_digest) {
+        uint32_t nsid = 1;
+
+        for (size_t i = 0; i < nrows; i++) {
+            if (rows[i].nsid != UINT32_MAX) {
+                nsid = rows[i].nsid;
+                break;
+            }
+        }
+        ftl_engine_mapping_digest(eng, nsid, mapping);
+    }
+    save_ns = monotonic_ns();
 
     if (save_ckpt && !(checked ? ftl_engine_save_checked : ftl_engine_save)(
             eng, save_ckpt, &err)) {
@@ -817,6 +873,11 @@ record_result:
         ftl_engine_destroy(eng);
         return 1;
     }
+    save_ns = save_ckpt ? monotonic_ns() - save_ns : 0;
+    published = st;
+    if (save_ckpt) {
+        ftl_engine_stats(eng, &published);
+    }
     /* Publication may have resolved a previously dangling CSV symlink. */
     if (out_path && nrows > 0 &&
         (!replay_outputs_distinct(NULL, out_path, from_ckpt, save_ckpt) ||
@@ -828,7 +889,6 @@ record_result:
         return 1;
     }
 
-    ftl_engine_stats(eng, &st);
     {
         uint64_t dt = t1 > t0 ? t1 - t0 : 1;
         uint64_t ops_sec = replay_rate(total_ops, dt);
@@ -863,10 +923,34 @@ record_result:
                st.oneshot_groups, st.oneshot_seals, st.oneshot_pending,
                st.oneshot_cut_lost, st.dram_row_hits, st.dram_row_conflicts,
                st.physical_digest, st.victim_digest);
+        printf(",\n  \"successful_ops_per_sec\": %" PRIu64
+               ",\n  \"run_host_write_pages\": %" PRIu64
+               ",\n  \"run_nand_write_pages\": %" PRIu64
+               ",\n  \"run_gc_write_pages\": %" PRIu64
+               ",\n  \"run_bus_write_pages\": %" PRIu64
+               ",\n  \"run_erases\": %" PRIu64
+               ",\n  \"checkpoint_wall_ns\": %" PRIu64
+               ",\n  \"checkpoint_nand_write_pages\": %" PRIu64
+               ",\n  \"checkpoint_oneshot_seals\": %" PRIu64,
+               replay_rate(total_ops - samples.failed, dt),
+               st.host_write_pages - baseline.host_write_pages,
+               st.nand_write_pages - baseline.nand_write_pages,
+               st.gc_write_pages - baseline.gc_write_pages,
+               st.bus_write_pages - baseline.bus_write_pages,
+               st.total_erases - baseline.total_erases, save_ns,
+               published.nand_write_pages - st.nand_write_pages,
+               published.oneshot_seals - st.oneshot_seals);
+        if (*mapping) {
+            printf(",\n  \"mapping_digest\": \"sha256:%s\"", mapping);
+        }
         if (cut_after) {
             printf(",\n"
                    "  \"power_cut_after\": %" PRIu64 ",\n"
                    "  \"power_cut_ns\": %" PRIu64, cut_after, cut_ns);
+        }
+        if (!rows) {
+            printf(",\n  \"issue_gap_ns\": %" PRIu64
+                   ",\n  \"zipf_alpha\": %.17g", sw->gap, sw->zipf_alpha);
         }
         replay_print_samples(&samples);
         if (compress_ratio > 1.0 || thin_limit_pct) {
@@ -913,6 +997,7 @@ static bool bench_zns(FemuZnsEngine *eng, const SynthWorkload *sw,
     uint64_t pages = cfg->zone_cap_bytes / 4096;
     uint64_t rng = sw->seed ? sw->seed : 0x517cc1b727220a95ULL;
     uint64_t writes = 0, now = 0, drained = 0, seq = 0;
+    ZipfSampler sampler = zipf_init(pages * zones, sw->zipf_alpha);
     FemuIssue issue = { .domain_id = 1 };
 
     if (!pages || !zones || sw->read_pct > 100 ||
@@ -925,7 +1010,7 @@ static bool bench_zns(FemuZnsEngine *eng, const SynthWorkload *sw,
 
         now = u64_max(now, slots[0]);
         if (synth_next_rng(&rng) % 100 < sw->read_pct) {
-            uint64_t p = synth_pick_lpn(&rng, pages * zones, sw->zipf_alpha);
+            uint64_t p = synth_pick_lpn(&rng, &sampler);
 
             io.op = ZFTL_OP_READ;
             io.slba = (p / pages) * stride + (p % pages) * io.nlb;
@@ -954,7 +1039,7 @@ static bool bench_zns(FemuZnsEngine *eng, const SynthWorkload *sw,
         replay_record(samples, res.status, res.latency_ns);
         slot_complete(slots, depth, res.completion_ns);
         drained = u64_max(drained, res.completion_ns);
-        now += 1000;
+        now += sw->gap;
     }
     return true;
 }
@@ -970,6 +1055,7 @@ static int run_zns_engine(const FemuZnsConfig *zcfg, TraceRow *rows,
     uint64_t t0;
     uint64_t t1;
     ReplaySamples samples = { 0 };
+    FemuZnsStats final_stats;
 
     if (!zeng) {
         fprintf(stderr, "femu-model: zns create failed: %s\n",
@@ -1089,14 +1175,26 @@ static int run_zns_engine(const FemuZnsConfig *zcfg, TraceRow *rows,
                zst.implicit_pages, zst.explicit_pages,
                zst.wear_remaps, zst.erase_min, zst.erase_max,
                zst.physical_digest);
+        printf(",\n  \"successful_ops_per_sec\": %" PRIu64
+               ",\n  \"read_pages\": %" PRIu64
+               ",\n  \"mapped_read_pages\": %" PRIu64
+               ",\n  \"mapped_read_fraction\": %.9g",
+               replay_rate(count - samples.failed, dt), zst.read_pages,
+               zst.mapped_read_pages, zst.read_pages ?
+               (double)zst.mapped_read_pages / zst.read_pages : 0.0);
+        if (!rows) {
+            printf(",\n  \"issue_gap_ns\": %" PRIu64
+                   ",\n  \"zipf_alpha\": %.17g", sw->gap, sw->zipf_alpha);
+        }
         replay_print_samples(&samples);
         printf("\n}\n");
     }
 
     free(samples.values);
     free(slot_free);
+    zftl_engine_stats(zeng, &final_stats);
     zftl_engine_destroy(zeng);
-    return 0;
+    return final_stats.page_overruns ? 1 : 0;
 }
 
 enum {
@@ -1196,6 +1294,8 @@ enum {
     OPT_AGE_GB,
     OPT_AGE_TBW,
     OPT_MIX_READ_PCT,
+    OPT_GAP,
+    OPT_MAPPING_DIGEST,
     OPT_ZIPF,
     OPT_SEED,
     OPT_LATENCY_PCT,
@@ -1300,6 +1400,8 @@ int main(int argc, char **argv)
         { "age-gb", required_argument, NULL, OPT_AGE_GB },
         { "age-tbw", required_argument, NULL, OPT_AGE_TBW },
         { "mix-read-pct", required_argument, NULL, OPT_MIX_READ_PCT },
+        { "issue-gap-ns", required_argument, NULL, OPT_GAP },
+        { "mapping-digest", no_argument, NULL, OPT_MAPPING_DIGEST },
         { "zipf", required_argument, NULL, OPT_ZIPF },
         { "seed", required_argument, NULL, OPT_SEED },
         { "latency-pct", no_argument, NULL, OPT_LATENCY_PCT },
@@ -1322,6 +1424,7 @@ int main(int argc, char **argv)
     SynthWorkload sw = {
         .ops = 0,
         .read_pct = 75,
+        .gap = 1000,
         .zipf_alpha = 0.0,
         .seed = 0,
         .latency_pct = false,
@@ -1773,6 +1876,12 @@ int main(int argc, char **argv)
             READ_UINT(sw.read_pct, 0, 0, 100);
             read_pct_set = true;
             break;
+        case OPT_GAP:
+            READ_UINT(sw.gap, 0, 0, UINT32_MAX);
+            break;
+        case OPT_MAPPING_DIGEST:
+            sw.mapping_digest = true;
+            break;
         case OPT_ZIPF:
             if (!parse_nonnegative(optarg, &sw.zipf_alpha)) {
                 fprintf(stderr, "femu-model: invalid Zipf exponent\n");
@@ -1905,16 +2014,28 @@ int main(int argc, char **argv)
         if (!rows) {
             return 1;
         }
-        if (bcfg.payload_mode == FEMU_PAYLOAD_METADATA_ONLY) {
-            for (size_t i = 0; i < nrows; i++) {
-                if (rows[i].opcode == 0x05) {
-                    fprintf(stderr, "femu-model: payload-mode=metadata-only "
-                            "refuses Compare (opcode 0x05 at row %zu)\n",
-                            i + 1);
-                    g_free(rows);
-                    return 2;
-                }
+        uint32_t nsid = 0;
+
+        for (size_t i = 0; i < nrows; i++) {
+            TraceRow *r = &rows[i];
+            const char *why = NULL;
+
+            if (!r->opcode && r->nsid == UINT32_MAX) {
+                continue;
             }
+            if (!r->nsid || r->nsid == UINT32_MAX || (nsid && nsid != r->nsid)) {
+                why = "replay requires a single valid namespace";
+            } else if (r->opcode == 0x05) {
+                why = "CSV Compare has no comparison bytes";
+            } else if (r->opcode == 0x08 && !r->has_deac) {
+                why = "Write Zeroes requires a deac column";
+            }
+            if (why) {
+                fprintf(stderr, "femu-model: %s at row %zu\n", why, i + 1);
+                g_free(rows);
+                return 2;
+            }
+            nsid = r->nsid;
         }
     }
 

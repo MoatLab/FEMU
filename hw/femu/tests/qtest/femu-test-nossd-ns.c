@@ -1256,7 +1256,7 @@ static void check_io_trace(bool extended)
     g_assert_cmpuint(g_strv_length(lines), ==, 5);    /* 4 lines, then "" */
     g_assert_cmpstr(lines[0], ==, extended ?
                     "t_submit_ns,t_cqe_ns,sqid,cid,nsid,opcode,"
-                    "slba,nlb,status,dspec,fua" :
+                    "slba,nlb,status,dspec,fua,deac" :
                     "t_submit_ns,t_cqe_ns,sqid,cid,nsid,opcode,slba,nlb,status");
     for (int i = 1; i <= 3; i++) {
         g_auto(GStrv) f = g_strsplit(lines[i], ",", 0);
@@ -1265,7 +1265,7 @@ static void check_io_trace(bool extended)
             { "0x02", "16", "8" },
         };
 
-        g_assert_cmpuint(g_strv_length(f), ==, extended ? 11 : 9);
+        g_assert_cmpuint(g_strv_length(f), ==, extended ? 12 : 9);
         g_assert_cmpuint(g_ascii_strtoull(f[1], NULL, 10), >=,
                          g_ascii_strtoull(f[0], NULL, 10));
         g_assert_cmpstr(f[2], ==, "1");

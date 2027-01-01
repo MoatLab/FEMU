@@ -243,6 +243,8 @@ enum {
     FTL_IO_F_FUA = 1u << 0,
     /* Without a placement directive, let the controller choose a group. */
     FTL_IO_F_NO_PLACEMENT = 1u << 1,
+    /* Missing write data invalidates byte snapshots and comparisons. */
+    FTL_IO_F_TIMING_ONLY = 1u << 2,
 };
 
 /* NVMe placement identifiers carry the group in the high RGIF bits.
@@ -373,6 +375,7 @@ void ftl_advance(FemuBlockEngine *eng, uint64_t model_ns);
  * zero any remaining unconfirmed one-shot pages. This engine has one
  * group per engine and does not reconstruct in-flight device events. */
 bool ftl_power_cut(FemuBlockEngine *eng, uint64_t cut_ns);
+void ftl_engine_mapping_digest(FemuBlockEngine *eng, uint32_t nsid, char out[65]);
 void ftl_engine_stats(FemuBlockEngine *eng, FtlEngineStats *out);
 bool ftl_engine_check_invariants(FemuBlockEngine *eng, char **err_out);
 /*
@@ -446,6 +449,7 @@ typedef struct FemuZnsStats {
     uint64_t reset_ops;
     uint64_t async_resets;
     uint64_t wear_remaps;
+    uint64_t read_pages, mapped_read_pages;
     uint64_t page_overruns;
     uint64_t padding_bytes;
     uint64_t blocks_erased;
