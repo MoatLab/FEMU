@@ -255,6 +255,16 @@ static bool replay_same_file(const char *a, const char *b)
 static bool replay_outputs_distinct(const char *trace, const char *csv,
                                     const char *load, const char *save)
 {
+#ifdef __linux__
+    g_autofree char *lock = save ? g_strconcat(save, ".lock", NULL) : NULL;
+
+    if (replay_same_file(lock, csv) || replay_same_file(lock, trace) ||
+        replay_same_file(lock, load)) {
+        fprintf(stderr, "femu-model: checkpoint lock conflicts with replay "
+                "input or output\n");
+        return false;
+    }
+#endif
     /* Loading and republishing the same checkpoint is intentional. */
     if (replay_same_file(trace, csv) || replay_same_file(trace, save) ||
         replay_same_file(csv, load) || replay_same_file(csv, save)) {

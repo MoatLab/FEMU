@@ -379,6 +379,9 @@ bool ftl_engine_check_invariants(FemuBlockEngine *eng, char **err_out);
  * Standalone checkpoints require a quiescent non-FDP engine and matching
  * native layout, geometry, policy and payload mode. Save drains buffered
  * writes and replaces the destination with a private file by rename.
+ * The .lock suffix is reserved. Linux saves take an exclusive FILE.lock
+ * before draining and release it after directory sync. Keep FILE.lock in
+ * place between saves. This lock covers publication only, not a replay.
  * POSIX saves require an absent destination or a regular file, reject
  * final symlinks, and sync the file before rename and the parent afterwards.
  * An error syncing the directory leaves the new image visible, with crash

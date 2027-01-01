@@ -78,6 +78,7 @@ TIER2_ENFORCED_GLOBS = (
     "hw/femu/kvssd/kv-pack.h",
     "hw/femu/lib/pqueue.c",
     "hw/femu/femu-causal.c",
+    "hw/femu/femu-file-lock.h",
     "hw/femu/femu-plugin-loader.h",
     "hw/femu/femu-plugin-loader.c",
 )

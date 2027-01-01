@@ -8,6 +8,9 @@
 
 #include "qemu/osdep.h"
 #include <glib/gstdio.h>
+#ifdef __linux__
+#include "../femu-file-lock.h"
+#endif
 #ifndef _WIN32
 #include <fcntl.h>
 #include <unistd.h>
@@ -2553,6 +2556,12 @@ static bool eng_save(FemuBlockEngine *eng, const char *path, bool checked,
         }
         return false;
     }
+    if (g_str_has_suffix(path, ".lock")) {
+        if (err_out) {
+            *err_out = strdup("checkpoint name ends in reserved .lock suffix");
+        }
+        return false;
+    }
     if (!eng_checkpoint_destination(path)) {
         if (err_out) {
             *err_out = strdup("expected a regular checkpoint destination");
@@ -2569,6 +2578,31 @@ static bool eng_save(FemuBlockEngine *eng, const char *path, bool checked,
         }
         return false;
     }
+#ifdef __linux__
+    /* Acquire before destage. A refused save must leave buffered I/O alone. */
+    g_autofree char *lock = g_strconcat(path, ".lock", NULL);
+    bool absent;
+    int mode_error;
+    int lock_fd = persist_open_sidecar(lock, O_RDWR, &absent, &mode_error);
+    int held = lock_fd < 0 ? -errno : persist_try_writer(lock_fd, path);
+
+    if (mode_error) {
+        g_printerr("cannot set the mode of '%s': %s\n", lock,
+                   g_strerror(mode_error));
+    }
+    if (held) {
+        if (lock_fd >= 0) {
+            close(lock_fd);
+        }
+        close(dirfd);
+        if (err_out) {
+            *err_out = strdup(held > 0 || held == -EWOULDBLOCK ?
+                              "standalone checkpoint is in use" :
+                              "cannot lock standalone checkpoint");
+        }
+        return false;
+    }
+#endif
 #endif
     tmp = g_strdup_printf("%s.XXXXXX", path);
     fd = g_mkstemp(tmp);
@@ -2600,14 +2634,18 @@ static bool eng_save(FemuBlockEngine *eng, const char *path, bool checked,
 #ifndef _WIN32
     /* After rename, the new file is visible even if directory sync fails.
      * Never remove the newly published image in that case. */
-    if (ok && fsync(dirfd) < 0) {
-        close(dirfd);
+    bool sync_failed = ok && fsync(dirfd) < 0;
+
+    close(dirfd);
+#ifdef __linux__
+    close(lock_fd);
+#endif
+    if (sync_failed) {
         if (err_out) {
             *err_out = strdup("checkpoint published but directory sync failed");
         }
         return false;
     }
-    close(dirfd);
 #endif
     if (ok) {
         return true;

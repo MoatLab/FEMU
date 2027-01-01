@@ -569,6 +569,15 @@ a symlink, FIFO or device node. Keep the input immutable while loading
 and leave the destination directory unchanged during publication. FDP
 and ZNS reject checkpoint options.
 
+The `.lock` suffix is reserved for checkpoint locks. On Linux, a save
+takes an exclusive lock on the adjacent `FILE.lock` before draining the
+write buffer. A conflicting save or running controller can cause the save
+to fail. Leave the lock file in place and keep it separate from the trace,
+CSV and checkpoint inputs. The lock covers publication through directory
+sync. Use separate destinations for independent replay runs, since two
+runs can still finish and publish in sequence. The standalone and QEMU
+checkpoint formats remain distinct.
+
 CSV rows supply command metadata. They carry no content for PI,
 Opal or content-based compression. Requesting these features fails
 even in bytes mode. ZNS synthetic aging uses 4 KiB operations.
