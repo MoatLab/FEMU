@@ -2,6 +2,14 @@
 #include "qemu/osdep.h"
 #include "femu-test-reg.h"
 
+/*
+ * These traces submit one command at a time. Advance the device clock to
+ * each completion so host scheduling cannot hide background GC work.
+ */
+#define FTL_TRACE_DEVICE \
+    "id=trace,devsz_mb=1,femu_mode=1,secsz=512,secs_per_pg=8," \
+    "multipoller_enabled=0,x-replay-clock=on,"
+
 void femu_register_tests_bbssd_b(void)
 {
     qos_add_test("rate-rw-iops", "femu", femu_test_rate_limit,
@@ -100,19 +108,19 @@ void femu_register_tests_bbssd_b(void)
                  &(QOSGraphTestOptions) { .arg = (void *)"'gc_pace':true" });
     qos_add_test("ftl-trace-bbssd", "femu", femu_test_ftl_trace,
                  &(QOSGraphTestOptions) {
-        .arg = (void *)"732 3890000000 10306 10306 11408 5364 11536 21714 5364 "
+        .arg = (void *)"732 4516720000 10306 10306 11408 5364 11536 21714 5364 "
                        "1758358858069010501",
         .edge.extra_device_opts =
-            "id=trace,devsz_mb=1,femu_mode=1,secsz=512,secs_per_pg=8,"
+            FTL_TRACE_DEVICE
             "pgs_per_blk=4,blks_per_pl=19,pls_per_lun=1,luns_per_ch=2,nchs=2",
     });
     /* gc_frontier given as off: the same trace as the plain device */
     qos_add_test("ftl-trace-gc-frontier-off", "femu", femu_test_ftl_trace,
                  &(QOSGraphTestOptions) {
-        .arg = (void *)"732 3890000000 10306 10306 11408 5364 11536 21714 5364 "
+        .arg = (void *)"732 4516720000 10306 10306 11408 5364 11536 21714 5364 "
                        "1758358858069010501",
         .edge.extra_device_opts =
-            "id=trace,devsz_mb=1,femu_mode=1,secsz=512,secs_per_pg=8,"
+            FTL_TRACE_DEVICE
             "pgs_per_blk=4,blks_per_pl=19,pls_per_lun=1,luns_per_ch=2,nchs=2,"
             "gc_frontier=off",
     });
@@ -122,59 +130,59 @@ void femu_register_tests_bbssd_b(void)
      */
     qos_add_test("ftl-trace-gc-frontier", "femu", femu_test_ftl_trace,
                  &(QOSGraphTestOptions) {
-        .arg = (void *)"732 2790000000 10306 10306 6849 4224 6977 17155 4224 "
+        .arg = (void *)"732 3442280000 10306 10306 6849 4224 6977 17155 4224 "
                        "4430748168361763090",
         .edge.extra_device_opts =
-            "id=trace,devsz_mb=1,femu_mode=1,secsz=512,secs_per_pg=8,"
+            FTL_TRACE_DEVICE
             "pgs_per_blk=4,blks_per_pl=22,pls_per_lun=1,luns_per_ch=2,nchs=2,"
             "gc_frontier=on",
     });
     /* rber_ppb given as 0: the same trace as the plain device */
     qos_add_test("ftl-trace-rber-off", "femu", femu_test_ftl_trace,
                  &(QOSGraphTestOptions) {
-        .arg = (void *)"732 3890000000 10306 10306 11408 5364 11536 21714 5364 "
+        .arg = (void *)"732 4516720000 10306 10306 11408 5364 11536 21714 5364 "
                        "1758358858069010501",
         .edge.extra_device_opts =
-            "id=trace,devsz_mb=1,femu_mode=1,secsz=512,secs_per_pg=8,"
+            FTL_TRACE_DEVICE
             "pgs_per_blk=4,blks_per_pl=19,pls_per_lun=1,luns_per_ch=2,nchs=2,"
             "rber_ppb=0",
     });
     /* gc_idle_ms given as 0: the same trace as the plain device */
     qos_add_test("ftl-trace-gc-idle-off", "femu", femu_test_ftl_trace,
                  &(QOSGraphTestOptions) {
-        .arg = (void *)"732 3910000000 10306 10306 11408 5364 11536 21714 5364 "
+        .arg = (void *)"732 4516720000 10306 10306 11408 5364 11536 21714 5364 "
                        "1758358858069010501",
         .edge.extra_device_opts =
-            "id=trace,devsz_mb=1,femu_mode=1,secsz=512,secs_per_pg=8,"
+            FTL_TRACE_DEVICE
             "pgs_per_blk=4,blks_per_pl=19,pls_per_lun=1,luns_per_ch=2,nchs=2,"
             "gc_idle_ms=0",
     });
     qos_add_test("ftl-trace-hot-cold", "femu", femu_test_ftl_trace,
                  &(QOSGraphTestOptions) {
         .arg = (void *)
-            "732 11900000000 10306 10306 44095 13536 44223 54401 13536 "
+            "732 12121440000 10306 10306 44095 13536 44223 54401 13536 "
             "15350679178168073678",
         .edge.extra_device_opts =
-            "id=trace,devsz_mb=1,femu_mode=1,secsz=512,secs_per_pg=8,"
+            FTL_TRACE_DEVICE
             "pgs_per_blk=4,blks_per_pl=19,pls_per_lun=1,luns_per_ch=2,nchs=2,"
             "hot_cold_sep=on",
     });
     qos_add_test("ftl-trace-hot-window", "femu", femu_test_ftl_trace,
                  &(QOSGraphTestOptions) {
         .arg = (void *)
-            "732 20100000000 10306 10306 79888 22484 80016 90194 22484 "
+            "732 20394960000 10306 10306 79888 22484 80016 90194 22484 "
             "12088009688807047440",
         .edge.extra_device_opts =
-            "id=trace,devsz_mb=1,femu_mode=1,secsz=512,secs_per_pg=8,"
+            FTL_TRACE_DEVICE
             "pgs_per_blk=4,blks_per_pl=19,pls_per_lun=1,luns_per_ch=2,nchs=2,"
             "hot_cold_sep=on,hot_window_lines=3",
     });
     qos_add_test("ftl-trace-fdp", "femu", femu_test_ftl_trace,
                  &(QOSGraphTestOptions) {
-        .arg = (void *)"732 2190000000 10306 10306 4416 3616 4544 14722 3616 "
+        .arg = (void *)"732 2860920000 10306 10306 4416 3616 4544 14722 3616 "
                        "5667387085002007720",
         .edge.extra_device_opts =
-            "id=trace,devsz_mb=1,femu_mode=1,secsz=512,secs_per_pg=8,"
+            FTL_TRACE_DEVICE
             "pgs_per_blk=4,blks_per_pl=25,pls_per_lun=1,luns_per_ch=2,nchs=2,"
             "subsys=fdpsub",
     });
@@ -184,19 +192,19 @@ void femu_register_tests_bbssd_b(void)
      */
     qos_add_test("ftl-trace-gc-fw", "femu", femu_test_ftl_trace,
                  &(QOSGraphTestOptions) {
-        .arg = (void *)"732 3990000000 10306 10306 11408 5364 11536 21714 5364 "
+        .arg = (void *)"732 4574206464 10306 10306 11408 5364 11536 21714 5364 "
                        "1758358858069010501",
         .edge.extra_device_opts =
-            "id=trace,devsz_mb=1,femu_mode=1,secsz=512,secs_per_pg=8,"
+            FTL_TRACE_DEVICE
             "pgs_per_blk=4,blks_per_pl=19,pls_per_lun=1,luns_per_ch=2,nchs=2,"
             "fw_gc_page_ns=1",
     });
     qos_add_test("ftl-trace-fdp-gc-fw", "femu", femu_test_ftl_trace,
                  &(QOSGraphTestOptions) {
-        .arg = (void *)"732 2260000000 10306 10306 4416 3616 4544 14722 3616 "
+        .arg = (void *)"732 2882562308 10306 10306 4416 3616 4544 14722 3616 "
                        "5667387085002007720",
         .edge.extra_device_opts =
-            "id=trace,devsz_mb=1,femu_mode=1,secsz=512,secs_per_pg=8,"
+            FTL_TRACE_DEVICE
             "pgs_per_blk=4,blks_per_pl=25,pls_per_lun=1,luns_per_ch=2,nchs=2,"
             "subsys=fdpsub,fw_gc_page_ns=1",
     });
@@ -209,37 +217,37 @@ void femu_register_tests_bbssd_b(void)
      */
     qos_add_test("ftl-trace-random", "femu", femu_test_ftl_trace,
                  &(QOSGraphTestOptions) {
-        .arg = (void *)"732 7680000000 10306 10306 26577 9156 26705 36883 9156 "
+        .arg = (void *)"732 8071120000 10306 10306 26577 9156 26705 36883 9156 "
                        "2001030099875195277",
         .edge.extra_device_opts =
-            "id=trace,devsz_mb=1,femu_mode=1,secsz=512,secs_per_pg=8,"
+            FTL_TRACE_DEVICE
             "pgs_per_blk=4,blks_per_pl=19,pls_per_lun=1,luns_per_ch=2,nchs=2,"
             "gc_policy=random,gc_seed=7",
     });
     qos_add_test("ftl-trace-d-choice", "femu", femu_test_ftl_trace,
                  &(QOSGraphTestOptions) {
-        .arg = (void *)"732 5010000000 10306 10306 15855 6476 15983 26161 6476 "
+        .arg = (void *)"732 5567040000 10306 10306 15855 6476 15983 26161 6476 "
                        "15202952108705383366",
         .edge.extra_device_opts =
-            "id=trace,devsz_mb=1,femu_mode=1,secsz=512,secs_per_pg=8,"
+            FTL_TRACE_DEVICE
             "pgs_per_blk=4,blks_per_pl=19,pls_per_lun=1,luns_per_ch=2,nchs=2,"
             "gc_policy=d-choice,gc_seed=7",
     });
     qos_add_test("ftl-trace-fifo", "femu", femu_test_ftl_trace,
                  &(QOSGraphTestOptions) {
-        .arg = (void *)"732 7730000000 10306 10306 26366 9104 26494 36672 9104 "
+        .arg = (void *)"732 8046760000 10306 10306 26366 9104 26494 36672 9104 "
                        "15363890515473485230",
         .edge.extra_device_opts =
-            "id=trace,devsz_mb=1,femu_mode=1,secsz=512,secs_per_pg=8,"
+            FTL_TRACE_DEVICE
             "pgs_per_blk=4,blks_per_pl=19,pls_per_lun=1,luns_per_ch=2,nchs=2,"
             "gc_policy=fifo",
     });
     qos_add_test("ftl-trace-fdp-random", "femu", femu_test_ftl_trace,
                  &(QOSGraphTestOptions) {
-        .arg = (void *)"732 4390000000 10306 10306 12910 5740 13038 23216 5740 "
+        .arg = (void *)"732 4849320000 10306 10306 12910 5740 13038 23216 5740 "
                        "9224531952056629341",
         .edge.extra_device_opts =
-            "id=trace,devsz_mb=1,femu_mode=1,secsz=512,secs_per_pg=8,"
+            FTL_TRACE_DEVICE
             "pgs_per_blk=4,blks_per_pl=25,pls_per_lun=1,luns_per_ch=2,nchs=2,"
             "subsys=fdpsub,gc_strategy=2,gc_seed=1",
     });
@@ -251,38 +259,38 @@ void femu_register_tests_bbssd_b(void)
      */
     qos_add_test("ftl-trace-fdp-policy-random", "femu", femu_test_ftl_trace,
                  &(QOSGraphTestOptions) {
-        .arg = (void *)"732 4420000000 10306 10306 12910 5740 13038 23216 5740 "
+        .arg = (void *)"732 4849320000 10306 10306 12910 5740 13038 23216 5740 "
                        "9224531952056629341",
         .edge.extra_device_opts =
-            "id=trace,devsz_mb=1,femu_mode=1,secsz=512,secs_per_pg=8,"
+            FTL_TRACE_DEVICE
             "pgs_per_blk=4,blks_per_pl=25,pls_per_lun=1,luns_per_ch=2,nchs=2,"
             "subsys=fdpsub,gc_policy=random,gc_seed=1",
     });
     qos_add_test("ftl-trace-fdp-fifo", "femu", femu_test_ftl_trace,
                  &(QOSGraphTestOptions) {
-        .arg = (void *)"732 3210000000 10306 10306 8495 4636 8623 18801 4636 "
+        .arg = (void *)"732 3810320000 10306 10306 8495 4636 8623 18801 4636 "
                        "8979856547963124758",
         .edge.extra_device_opts =
-            "id=trace,devsz_mb=1,femu_mode=1,secsz=512,secs_per_pg=8,"
+            FTL_TRACE_DEVICE
             "pgs_per_blk=4,blks_per_pl=25,pls_per_lun=1,luns_per_ch=2,nchs=2,"
             "subsys=fdpsub,gc_policy=fifo",
     });
     qos_add_test("ftl-trace-fdp-d-choice", "femu", femu_test_ftl_trace,
                  &(QOSGraphTestOptions) {
-        .arg = (void *)"732 2500000000 10306 10306 5487 3884 5615 15793 3884 "
+        .arg = (void *)"732 3113720000 10306 10306 5487 3884 5615 15793 3884 "
                        "5908913319105439259",
         .edge.extra_device_opts =
-            "id=trace,devsz_mb=1,femu_mode=1,secsz=512,secs_per_pg=8,"
+            FTL_TRACE_DEVICE
             "pgs_per_blk=4,blks_per_pl=25,pls_per_lun=1,luns_per_ch=2,nchs=2,"
             "subsys=fdpsub,gc_policy=d-choice,gc_seed=7",
     });
     /* every new FDP knob named at its default: the trace of ftl-trace-fdp */
     qos_add_test("ftl-trace-fdp-knobs-off", "femu", femu_test_ftl_trace,
                  &(QOSGraphTestOptions) {
-        .arg = (void *)"732 2220000000 10306 10306 4416 3616 4544 14722 3616 "
+        .arg = (void *)"732 2860920000 10306 10306 4416 3616 4544 14722 3616 "
                        "5667387085002007720",
         .edge.extra_device_opts =
-            "id=trace,devsz_mb=1,femu_mode=1,secsz=512,secs_per_pg=8,"
+            FTL_TRACE_DEVICE
             "pgs_per_blk=4,blks_per_pl=25,pls_per_lun=1,luns_per_ch=2,nchs=2,"
             "subsys=fdpsub,gc_policy=greedy,mapping=page,buffer_size=0",
     });
@@ -290,7 +298,7 @@ void femu_register_tests_bbssd_b(void)
                  &(QOSGraphTestOptions) {
         .arg = (void *)&ftl_trace_fdp_placement,
         .edge.extra_device_opts =
-            "id=trace,devsz_mb=1,femu_mode=1,secsz=512,secs_per_pg=8,"
+            FTL_TRACE_DEVICE
             "pgs_per_blk=4,blks_per_pl=25,pls_per_lun=1,luns_per_ch=2,nchs=2,"
             "subsys=fdpsub,gc_strategy=7",
     });
@@ -298,7 +306,7 @@ void femu_register_tests_bbssd_b(void)
                  &(QOSGraphTestOptions) {
         .arg = (void *)&ftl_trace_fdp_placement_ii,
         .edge.extra_device_opts =
-            "id=trace,devsz_mb=1,femu_mode=1,secsz=512,secs_per_pg=8,"
+            FTL_TRACE_DEVICE
             "pgs_per_blk=4,blks_per_pl=25,pls_per_lun=1,luns_per_ch=2,nchs=2,"
             "subsys=fdpsub-ii,gc_strategy=7",
     });
@@ -306,7 +314,7 @@ void femu_register_tests_bbssd_b(void)
                  &(QOSGraphTestOptions) {
         .arg = (void *)&ftl_trace_fdp_noisy,
         .edge.extra_device_opts =
-            "id=trace,devsz_mb=1,femu_mode=1,secsz=512,secs_per_pg=8,"
+            FTL_TRACE_DEVICE
             "pgs_per_blk=4,blks_per_pl=25,pls_per_lun=1,luns_per_ch=2,nchs=2,"
             "subsys=fdpsub,gc_strategy=4",
     });
@@ -314,7 +322,7 @@ void femu_register_tests_bbssd_b(void)
                  &(QOSGraphTestOptions) {
         .arg = (void *)&ftl_trace_fdp_noisy_ii,
         .edge.extra_device_opts =
-            "id=trace,devsz_mb=1,femu_mode=1,secsz=512,secs_per_pg=8,"
+            FTL_TRACE_DEVICE
             "pgs_per_blk=4,blks_per_pl=25,pls_per_lun=1,luns_per_ch=2,nchs=2,"
             "subsys=fdpsub-ii,gc_strategy=4",
     });
@@ -322,7 +330,7 @@ void femu_register_tests_bbssd_b(void)
                  femu_test_ftl_trace_var, &(QOSGraphTestOptions) {
         .arg = (void *)&ftl_trace_fdp_trim,
         .edge.extra_device_opts =
-            "id=trace,devsz_mb=1,femu_mode=1,secsz=512,secs_per_pg=8,"
+            FTL_TRACE_DEVICE
             "pgs_per_blk=4,blks_per_pl=25,pls_per_lun=1,luns_per_ch=2,nchs=2,"
             "subsys=fdpsub,gc_strategy=4,fdp_trim_erase_all=1",
     });
@@ -330,7 +338,7 @@ void femu_register_tests_bbssd_b(void)
                  &(QOSGraphTestOptions) {
         .arg = (void *)&ftl_trace_fdp_reread,
         .edge.extra_device_opts =
-            "id=trace,devsz_mb=1,femu_mode=1,secsz=512,secs_per_pg=8,"
+            FTL_TRACE_DEVICE
             "pgs_per_blk=4,blks_per_pl=25,pls_per_lun=1,luns_per_ch=2,nchs=2,"
             "subsys=fdpsub",
     });
@@ -342,7 +350,7 @@ void femu_register_tests_bbssd_b(void)
                  &(QOSGraphTestOptions) {
         .arg = (void *)&ftl_trace_read_reclaim,
         .edge.extra_device_opts =
-            "id=trace,devsz_mb=1,femu_mode=1,secsz=512,secs_per_pg=8,"
+            FTL_TRACE_DEVICE
             "pgs_per_blk=4,blks_per_pl=32,pls_per_lun=1,luns_per_ch=2,nchs=2,"
             "read_reclaim_limit=2",
     });
@@ -352,10 +360,10 @@ void femu_register_tests_bbssd_b(void)
      */
     qos_add_test("ftl-trace-gc-erase-order-off", "femu", femu_test_ftl_trace,
                  &(QOSGraphTestOptions) {
-        .arg = (void *)"732 3300000000 10306 10306 11408 5364 11536 21714 5364 "
+        .arg = (void *)"732 3890040000 10306 10306 11408 5364 11536 21714 5364 "
                        "1758358858069010501",
         .edge.extra_device_opts =
-            "id=trace,devsz_mb=1,femu_mode=1,secsz=512,secs_per_pg=8,"
+            FTL_TRACE_DEVICE
             "pgs_per_blk=4,blks_per_pl=19,pls_per_lun=1,luns_per_ch=2,nchs=2,"
             "gc_erase_order=off",
     });
@@ -689,10 +697,10 @@ void femu_register_tests_bbssd_b(void)
     /* one plane: multi-plane commands have nothing to combine */
     qos_add_test("ftl-trace-mp-one-plane", "femu", femu_test_ftl_trace,
                  &(QOSGraphTestOptions) {
-        .arg = (void *)"732 3910000000 10306 10306 11408 5364 11536 21714 5364 "
+        .arg = (void *)"732 4516720000 10306 10306 11408 5364 11536 21714 5364 "
                        "1758358858069010501",
         .edge.extra_device_opts =
-            "id=trace,devsz_mb=1,femu_mode=1,secsz=512,secs_per_pg=8,"
+            FTL_TRACE_DEVICE
             "pgs_per_blk=4,blks_per_pl=19,pls_per_lun=1,luns_per_ch=2,nchs=2,"
             "mp_program=1,mp_read=1",
     });
@@ -700,14 +708,14 @@ void femu_register_tests_bbssd_b(void)
                  &(QOSGraphTestOptions) {
         .arg = (void *)&ftl_trace_mp_off,
         .edge.extra_device_opts =
-            "id=trace,devsz_mb=1,femu_mode=1,secsz=512,secs_per_pg=8,"
+            FTL_TRACE_DEVICE
             "pgs_per_blk=2,blks_per_pl=19,pls_per_lun=2,luns_per_ch=2,nchs=2",
     });
     qos_add_test("ftl-trace-mp-on", "femu", femu_test_ftl_trace_mp,
                  &(QOSGraphTestOptions) {
         .arg = (void *)&ftl_trace_mp_on,
         .edge.extra_device_opts =
-            "id=trace,devsz_mb=1,femu_mode=1,secsz=512,secs_per_pg=8,"
+            FTL_TRACE_DEVICE
             "pgs_per_blk=2,blks_per_pl=19,pls_per_lun=2,luns_per_ch=2,nchs=2,"
             "mp_program=1,mp_read=1",
     });
@@ -716,7 +724,7 @@ void femu_register_tests_bbssd_b(void)
                  &(QOSGraphTestOptions) {
         .arg = (void *)&ftl_trace_mp_fdp,
         .edge.extra_device_opts =
-            "id=trace,devsz_mb=1,femu_mode=1,secsz=512,secs_per_pg=8,"
+            FTL_TRACE_DEVICE
             "pgs_per_blk=2,blks_per_pl=25,pls_per_lun=2,luns_per_ch=2,nchs=2,"
             "subsys=fdpsub",
     });
@@ -724,7 +732,7 @@ void femu_register_tests_bbssd_b(void)
                  &(QOSGraphTestOptions) {
         .arg = (void *)&ftl_trace_mp_fdp,
         .edge.extra_device_opts =
-            "id=trace,devsz_mb=1,femu_mode=1,secsz=512,secs_per_pg=8,"
+            FTL_TRACE_DEVICE
             "pgs_per_blk=2,blks_per_pl=25,pls_per_lun=2,luns_per_ch=2,nchs=2,"
             "subsys=fdpsub,mp_read=1",
     });

@@ -625,14 +625,7 @@ static void femu_ftl_trace_run(void *obj, QGuestAllocator *alloc,
         for (i = 0; i < FTL_TRACE_FIELDS; i++) {
             got[i] = g_ascii_strtoull(gotv[i], NULL, 10);
             exp[i] = g_ascii_strtoull(expv[i], NULL, 10);
-        }
-        for (i = 0; i < FTL_TRACE_FIELDS; i++) {
-            if (i == 1) {
-                g_assert_cmpuint(got[1], >=, exp[1] - exp[1] / 4);
-                g_assert_cmpuint(got[1], <=, exp[1] + exp[1] / 4);
-            } else {
-                g_assert_cmpuint(got[i], ==, exp[i]);
-            }
+            g_assert_cmpuint(got[i], ==, exp[i]);
         }
         /*
          * Against the same workload with every page charged on its own:

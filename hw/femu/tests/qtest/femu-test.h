@@ -122,9 +122,8 @@ typedef struct FemuCtrlState {
  * media layer, and a digest of the order of the collected victims
  * (x-ftl-trace). Refactoring the FTL must not move these. Every count is
  * exact, and the digest tells apart two victim orders with equal counts.
- * The latency sum is only held to 25%: collection starts at the host time of
- * the request that triggered it, so how soon the next request arrives, which
- * depends on how loaded the host is, changes how long it waits.
+ * The replay clock advances to each completion. This makes the latency
+ * sum exact even when host scheduling delays the next submission.
  */
 /*
  * A multi-plane variant of the trace below. want and base are the traces of

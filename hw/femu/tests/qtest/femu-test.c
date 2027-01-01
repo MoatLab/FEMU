@@ -36,7 +36,7 @@ void *femu_create(void *pci_bus, QGuestAllocator *alloc, void *addr)
 }
 
 #define FTL_TRACE_MP_OFF \
-    "764 4120000000 10306 10306 12181 11112 12821 22487 5556 " \
+    "764 4709280000 10306 10306 12181 11112 12821 22487 5556 " \
     "15238286681531891579"
 #define FTL_TRACE_MP_OFF_SEQ_NS 17920000
 const FtlTraceMp ftl_trace_mp_off = {
@@ -44,12 +44,12 @@ const FtlTraceMp ftl_trace_mp_off = {
     .seq_ns = FTL_TRACE_MP_OFF_SEQ_NS,
 };
 const FtlTraceMp ftl_trace_mp_fdp = {
-    .want = "764 2270000000 10306 10306 4593 7320 5233 14899 3660 "
+    .want = "764 2911920000 10306 10306 4593 7320 5233 14899 3660 "
             "683895796762672279",
     .seq_ns = 17920000,
 };
 const FtlTraceMp ftl_trace_mp_on = {
-    .want = "764 3900000000 10306 10306 12181 11112 12619 18495 5556 "
+    .want = "764 4511720000 10306 10306 12181 11112 12619 18495 5556 "
             "15238286681531891579",
     .base = FTL_TRACE_MP_OFF,
     .seq_ns = 10040000,
@@ -58,35 +58,35 @@ const FtlTraceMp ftl_trace_mp_on = {
 
 /* two private collection frontiers */
 const FtlTraceVar ftl_trace_fdp_placement = {
-    .want = "732 2390000000 10306 10306 4925 3740 5053 15231 3740 "
+    .want = "732 2988520000 10306 10306 4925 3740 5053 15231 3740 "
             "1716280681544815548",
     .pids = { 0, 1 },
     .npids = 2,
 };
 /* handle 3 is initially isolated and has no heap of its own */
 const FtlTraceVar ftl_trace_fdp_placement_ii = {
-    .want = "732 2180000000 10306 10306 4107 3536 4235 14413 3536 "
+    .want = "732 2785720000 10306 10306 4107 3536 4235 14413 3536 "
             "10562025474109316346",
     .pids = { 0, 3 },
     .npids = 2,
 };
 /* two handles, so the per-handle heaps compare their tops */
 const FtlTraceVar ftl_trace_fdp_noisy = {
-    .want = "732 2340000000 10306 10306 4892 3732 5020 15198 3732 "
+    .want = "732 2979560000 10306 10306 4892 3732 5020 15198 3732 "
             "18370040710023928802",
     .pids = { 0, 1 },
     .npids = 2,
 };
 /* handle 3 is initially isolated and has no heap of its own */
 const FtlTraceVar ftl_trace_fdp_noisy_ii = {
-    .want = "732 2170000000 10306 10306 4077 3528 4205 14383 3528 "
+    .want = "732 2779720000 10306 10306 4077 3528 4205 14383 3528 "
             "4801098223349791737",
     .pids = { 0, 3 },
     .npids = 2,
 };
 /* a whole-device reset while both kinds of heap hold victims */
 const FtlTraceVar ftl_trace_fdp_trim = {
-    .want = "1333 4650000000 20356 20356 9148 7332 9276 29504 7332 "
+    .want = "1333 5792360000 20356 20356 9148 7332 9276 29504 7332 "
             "6162714646788561405",
     .pids = { 0, 1 },
     .npids = 2,
@@ -99,12 +99,12 @@ const FtlTraceVar ftl_trace_fdp_trim = {
  * that order to change what later collections relocate.
  */
 const FtlTraceVar ftl_trace_fdp_reread = {
-    .want = "1332 3210000000 10306 10306 9360 4852 10088 19666 4852 "
+    .want = "1332 4024520000 10306 10306 9360 4852 10088 19666 4852 "
             "6214949802370350338",
     .reread = true,
 };
 const FtlTraceVar ftl_trace_read_reclaim = {
-    .want = "1332 1750000000 10306 10306 1399 2836 2127 11705 2836 "
+    .want = "1332 2169520000 10306 10306 1399 2836 2127 11705 2836 "
             "9709285251358799837",
     .reread = true,
     .read_reclaims = 83,
