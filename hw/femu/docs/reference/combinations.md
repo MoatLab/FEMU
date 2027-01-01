@@ -86,6 +86,11 @@ own description allows. A message keeps its format directives (`%s`,
 - femu: spare_lines (%u) must be below blks_per_pl (%d)
 - nand_tiers needs at least two types totaling blks_per_pl (%d)
 
+## `blocks-per-plane`
+
+- NAND geometry leaves too little over-provisioning for garbage collection at any blocks-per-plane; raise gc-threshold-high or use fewer pages per line
+- NAND geometry leaves too little over-provisioning for garbage collection: blocks-per-plane must be at least %u with gc-threshold-high=%u
+
 ## `buffer_adaptive`
 
 - FEMU bbssd: buffer_adaptive needs buffer_low_pcent
@@ -675,6 +680,11 @@ own description allows. A message keeps its format directives (`%s`,
 
 - fw_submit_ns needs fw_stage=submit or split
 
+## `gc-threshold-high`
+
+- NAND geometry leaves too little over-provisioning for garbage collection at any blocks-per-plane; raise gc-threshold-high or use fewer pages per line
+- NAND geometry leaves too little over-provisioning for garbage collection: blocks-per-plane must be at least %u with gc-threshold-high=%u
+
 ## `gc_adaptive`
 
 - gc_adaptive needs gc_idle_ms or gc_pace
@@ -734,6 +744,16 @@ own description allows. A message keeps its format directives (`%s`,
 ## `gc_thres_base`
 
 - gc_thres_base must be auto, raw or spare, got %s
+
+## `gc_thres_pcent`
+
+- gc_thres_pcent and gc_thres_pcent_high must be in [1, 100], got %d and %d
+- gc_thres_pcent_high (%d) must not be below gc_thres_pcent (%d)
+
+## `gc_thres_pcent_high`
+
+- gc_thres_pcent and gc_thres_pcent_high must be in [1, 100], got %d and %d
+- gc_thres_pcent_high (%d) must not be below gc_thres_pcent (%d)
 
 ## `hmb_mb`
 
@@ -1595,8 +1615,6 @@ own description allows. A message keeps its format directives (`%s`,
 - persist_file reservation entry is truncated
 - persist_file reservation section header is invalid
 - persist_file reservation section is truncated
-- persist_file: '%s' ends in .lock, which names a lock file
-- persist_file: '%s' is a link to nothing
 - persist_file: '%s' is an io_trace or events_log of a device
 - persist_file: ZNS ZRWA count exceeds configured zns_zrwa_num
 - persist_file: ZNS active zone count exceeds limit
@@ -1616,6 +1634,7 @@ own description allows. A message keeps its format directives (`%s`,
 - persist_file: cannot read staged section
 - persist_file: duplicate ZNS block binding on zone %u
 - persist_file: expected a regular checkpoint
+- persist_file: expected a regular file at '%s'
 - persist_file: incomplete staged section
 - persist_file: incremental checkpoint too large
 - persist_file: invalid ZNS mapped L2P count

@@ -9,8 +9,9 @@
 
 static const FemuPropDesc cxl_descs[] = {
     { "ftl-file-staging",
-      "Stage incoming FTL state, external labels, non-RAM bitmaps "
-      "and outgoing pre-copy snapshots in temporary files" },
+      "Stage incoming FTL state, external labels, non-RAM bitmaps and "
+      "outgoing pre-copy snapshots in temporary files. Requires "
+      "live-migration and ftl" },
     { "ftl-precopy",
       "With live-migration and ftl, pre-copy a RAM baseline and transfer "
       "only changed FTL chunks at switchover" },
@@ -216,8 +217,9 @@ static const FemuPropDesc cxl_runtime_descs[] = {
       "Read-only result of the last control command: 0 success, 1 error, "
       "2 a Get LSA command still queued" },
     { "checkpoint-save",
-      "Write-only file name for a cold checkpoint of stopped, detached "
-      "media after flush-cache" },
+      "Write-only destination for a cold checkpoint of stopped, detached "
+      "media after flush-cache. Choose a new file name. POSIX publication "
+      "requires hard links and directory sync" },
     { "flush-cache",
       "Write-only: true revokes direct mappings, writes dirty pages back, "
       "drops unpinned pages and waits for the modelled media time" },

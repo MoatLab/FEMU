@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Generate the supported-combination reference from the refusal code.
 
-Every error_setg(errp, "...") in hw/femu is a combination that realize or a
-runtime setter refuses. This script reads them, finds the device
+Read error_setg diagnostics and shared NAND geometry refusals from the
+controller and model sources. This script finds the device
 properties each message names, and writes
 hw/femu/docs/reference/combinations.md: one section per property, listing
 the messages that name it. With --check it compares instead of writing and
@@ -26,6 +26,12 @@ OUT = FEMU / "docs" / "reference" / "combinations.md"
 PROP_FILES = ("femu-props.c", "cxlssd/props.c")
 INTERNAL_PREFIXES = ("x-", "test-")
 CALL = re.compile(r'error_setg\(\s*errp\s*,((?:\s*"(?:[^"\\]|\\.)*")+)')
+# The model cannot use QEMU errors. Its adapters forward these diagnostics
+# to error_setg via %s. Ignore incomplete format strings split by PRI macros.
+GEOMETRY_CALL = re.compile(
+    r'snprintf\(\s*err\s*,\s*(?:len|size)\s*,((?:\s*"(?:[^"\\]|\\.)*")+)'
+    r'\s*[,)]'
+)
 LITERAL = re.compile(r'"((?:[^"\\]|\\.)*)"')
 PROP = re.compile(r'^\s*\{\s*"([a-z][a-z0-9_.-]*)",', re.M)
 TOKEN = re.compile(
@@ -51,13 +57,18 @@ own description allows. A message keeps its format directives (`%s`,
 
 
 def messages(root):
-    """(file, message) for every error_setg in the C sources under @root."""
+    """Collect controller diagnostics and the shared geometry messages."""
     out = []
-    for path in sorted(root.rglob("*.c")):
+    geometry = root / "bbssd" / "ftl-geometry.h"
+    sources = sorted(root.rglob("*.c"))
+    if geometry.is_file():
+        sources.append(geometry)
+    for path in sources:
         if "tests" in path.parts:
             continue
         text = path.read_text(errors="replace")
-        for m in CALL.finditer(text):
+        pattern = GEOMETRY_CALL if path == geometry else CALL
+        for m in pattern.finditer(text):
             msg = "".join(LITERAL.findall(m.group(1)))
             msg = msg.replace('\\"', '"').strip()
             if msg:

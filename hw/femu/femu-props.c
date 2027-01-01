@@ -142,8 +142,9 @@ static const FemuPropDesc femu_ctrl_descs[] = {
       "number FEMU generates" },
     { "pel_file",
       "Host file that keeps the Persistent Event Log and power cycle count "
-      "across runs, created if missing; a corrupt or incompatible file "
-      "fails realize, and so does a name that ends in .lock" },
+      "across runs. FEMU locks FILE.lock beside the resolved target until "
+      "unplug. Use a new path or a compatible regular file. Names ending "
+      "in .lock are reserved" },
     { "persist_file",
       "bbssd, NoSSD: host file that keeps the data and the deallocated "
       "and uncorrectable blocks across runs; realize loads it, unplug or "
@@ -693,11 +694,12 @@ static const FemuPropDesc femu_ctrl_descs[] = {
       "PCIe SR-IOV maximum Virtual Functions exposed by this PF (0 to 64); "
       "0 (default) disables SR-IOV. Requires a PCIe root port" },
     { "sriov_vq_flexible",
-      "SR-IOV flexible I/O queue pool available for Secondary Controller "
-      "assignment; 0 (default) auto-sizes to sriov_max_vfs * 4" },
+      "SR-IOV flexible I/O queue pool shared by the PF and VFs. PF changes "
+      "take effect at function reset. 0 (default) uses sriov_max_vfs * 4" },
     { "sriov_vi_flexible",
-      "SR-IOV flexible MSI-X interrupt vector pool available for Secondary "
-      "Controller assignment; 0 (default) auto-sizes to sriov_max_vfs * 2" },
+      "SR-IOV flexible MSI-X vector pool shared by the PF and VFs. PF "
+      "changes take effect at function reset. 0 (default) uses "
+      "sriov_max_vfs * 2" },
     { "sriov_vf_nsids",
       "Colon-separated distinct PF namespace IDs, one per VF in order. "
       "Requires fixed namespaces without a subsystem. Omit to share all" },
