@@ -316,6 +316,12 @@ These checks cover local FEMU mappings and queue ownership. Device-only
 images omit guest RAM, including the namespace backing. A VM manager still
 has to coordinate RAM, PCI state and interrupts across a whole-VM restore.
 
+The recovery matrix also uses a Q35 CXL device with external labels,
+with and without FTL pre-copy and file staging. It checks short transfers,
+damaged FTL state, invalid padding in the delta bitmap, and staging
+failures during label and FTL import. Each rejected load must preserve
+the current labels. A valid retry must install the saved labels.
+
 ### Opt-in 64-bit FTL stream
 
 For dense or sparse metadata beyond the v2 limits, set `mig_stream_v3=on` and

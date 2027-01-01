@@ -535,6 +535,103 @@ def check_stream_v3(qemu: Path) -> None:
         print(f"v3 framing passed, {len(frames)} batches, 15 rejections")
 
 
+def check_cxl_restore(qemu: Path, stage: bool, delta: bool):
+    """Check CXL section rollback and retry on the same paused receiver."""
+    import resource
+
+    with ExitStack() as stack:
+        tmp = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        labels = tmp / "labels"
+        original = b"A" * (1 << 20)
+        current = b"B" * len(original)
+        labels.write_bytes(original)
+        cmd = [
+            sys.executable, "-c",
+            "import os, signal, sys;"
+            "signal.signal(signal.SIGXFSZ, signal.SIG_IGN);"
+            "os.execv(sys.argv[1], sys.argv[1:])",
+            str(qemu), "-machine", "q35,cxl=on,accel=qtest,suppress-vmdesc=on",
+            "-global", "migration.send-configuration=off", "-nodefaults",
+            "-display", "none", "-m", "128M",
+            "-device", "pxb-cxl,id=cxl.0,bus=pcie.0,bus_nr=52",
+            "-M", "cxl-fmw.0.targets.0=cxl.0,cxl-fmw.0.size=256M",
+            "-device", "cxl-rp,id=rp0,bus=cxl.0,chassis=0,slot=0",
+            "-object", "memory-backend-ram,id=mem,size=256M",
+            "-object", "memory-backend-file,id=labels,size=1M,"
+            f"mem-path={labels},share=on",
+            "-device", "femu-cxl-ssd,id=ssd,bus=rp0,volatile-memdev=mem,"
+            "live-migration=on,cache-pages=16,cache-policy=s3-fifo,ftl=on,"
+            f"lsa=labels,ftl-file-staging={'on' if stage else 'off'},"
+            f"ftl-precopy={'on' if delta else 'off'}",
+        ]
+        proc, qt, qmp = launch_qtest(cmd, tmp / "qt", tmp / "qmp")
+        stack.enter_context(proc)
+        stack.callback(proc.terminate)
+        stack.enter_context(qt)
+        stack.enter_context(qmp)
+        client = QmpClient(qmp)
+        stack.callback(client.close)
+        client.execute("stop")
+        good = tmp / "good"
+        bad = tmp / "bad"
+        client.execute("xen-save-devices-state",
+                       {"filename": str(good), "live": False})
+        image = good.read_bytes()
+        header = image.index(b"FEMUCXL\x01")
+        length = struct.unpack_from("<Q", image, header + 32)[0]
+        start = image.index(original, header) + len(original)
+        ftl = image.index(b"FEMUFTL1", start)
+        # Update the shared backing in place. A failed FTL import must
+        # leave these external labels untouched even after decoding them.
+        with labels.open("r+b") as backing:
+            backing.write(current)
+
+        def reject(path, message):
+            try:
+                client.execute("xen-load-devices-state",
+                               {"filename": str(path)})
+            except QmpError as error:
+                if message not in str(error):
+                    raise
+            else:
+                raise RuntimeError(f"expected CXL rejection: {message}")
+            if labels.read_bytes() != current:
+                raise RuntimeError("rejected restore installed CXL labels")
+
+        if stage:
+            # Fail first while staging labels, then after accepting them.
+            old = resource.prlimit(proc.pid, resource.RLIMIT_FSIZE)
+            try:
+                for limit in (1024, len(original)):
+                    resource.prlimit(proc.pid, resource.RLIMIT_FSIZE,
+                                     (limit, old[1]))
+                    reject(good, "cannot stage incoming CXL section")
+            finally:
+                resource.prlimit(proc.pid, resource.RLIMIT_FSIZE, old)
+
+        if delta:
+            # Device-only save uses the zero baseline. The final 4 KiB
+            # chunk is partial and the bitmap has unused high bits.
+            chunks = (length + PAGE - 1) // PAGE
+            if (not length % PAGE or not chunks % 8 or
+                    ftl - start != (chunks + 7) // 8):
+                raise RuntimeError("unexpected CXL delta geometry")
+            changed = bytearray(image)
+            changed[ftl - 1] |= 0x80
+            bad.write_bytes(changed)
+            reject(bad, "invalid CXL FTL delta bitmap")
+            bad.write_bytes(image[:ftl - 1])
+            reject(bad, "invalid CXL FTL delta bitmap")
+        bad.write_bytes(image[:ftl + 1])
+        reject(bad, "short CXL migration section")
+        bad.write_bytes(image[:ftl] + b"X" + image[ftl + 1:])
+        reject(bad, "FTL section")
+        client.execute("xen-load-devices-state", {"filename": str(good)})
+        if labels.read_bytes() != original:
+            raise RuntimeError("CXL restore did not replace labels")
+        print(f"CXL restore passed: {stage=} {delta=}")
+
+
 def check_populated_restore(qemu: Path, sparse: bool, namespaces=1,
                             coarse=False):
     """Exercise FEMU rollback on a live controller using device-only images."""
@@ -1113,6 +1210,9 @@ def main() -> int:
             ap.error("--check-recovery requires Linux")
         if args.check_stream_v3 or args.migrate_gib is not None:
             ap.error("--check-recovery runs a separate migration matrix")
+        for stage in (False, True):
+            for delta in (False, True):
+                check_cxl_restore(args.qemu.resolve(), stage, delta)
         for sparse in (False, True):
             check_populated_restore(args.qemu, sparse)
             check_populated_restore(args.qemu, sparse, namespaces=2)
