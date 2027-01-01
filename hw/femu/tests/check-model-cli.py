@@ -73,6 +73,37 @@ def replay_checks(binary):
             raise RuntimeError((saved, loaded))
 
 
+def check_failed_save(base, image, options):
+    """An interrupted replacement must leave a usable checkpoint."""
+    if not sys.platform.startswith("linux"):
+        return
+
+    import resource
+    import signal
+
+    def limit_file_size():
+        # Deliver EFBIG to the writer so its error path can clean up.
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (1024, 1024))
+
+    def digest():
+        result = hashlib.sha256()
+        with image.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                result.update(chunk)
+        return result.digest()
+
+    files = set(image.parent.iterdir())
+    before = digest()
+    proc = subprocess.run([*base, "--save-checkpoint", image, *options],
+                          capture_output=True, text=True, timeout=30,
+                          preexec_fn=limit_file_size)
+    if proc.returncode != 1 or "save checkpoint failed" not in proc.stderr:
+        raise RuntimeError((image, proc.returncode, proc.stderr))
+    if files != set(image.parent.iterdir()) or digest() != before:
+        raise RuntimeError(f"failed save changed checkpoint or left files: {image}")
+
+
 def checkpoint_checks(binary):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -105,6 +136,8 @@ def checkpoint_checks(binary):
         original = checked.read_bytes()
         body_size = legacy.stat().st_size
         strict = ["--checked-checkpoint"]
+        check_failed_save(base, legacy, [])
+        check_failed_save(base, checked, strict)
         for image, options in ((legacy, []), (checked, []), (checked, strict)):
             loaded = invoke("--from-checkpoint", image, *options)
             if (loaded["failed_commands"] or loaded["host_write_pages"] != 1
