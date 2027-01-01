@@ -63,19 +63,15 @@ def stage(build, dest):
     def meson(name):
         return json.loads((info / f"intro-{name}.json").read_text())
 
-    binary = build / BINARY
-    app = component(binary, "application")
-    app["version"] = revision
-    sbom = {"bomFormat": "CycloneDX", "specVersion": "1.5", "version": 1,
-            "metadata": {"component": app},
-            "components": runtime_libraries(binary)}
+    source = build / BINARY
+    source_digest = digest(source)
     cmd = (build / "config.status").read_text().splitlines()[-1]
     if not cmd.startswith("exec ") or not cmd.endswith('"$@"'):
         raise ValueError("cannot recover configure command")
     record = {
         "revision": revision, "qemu_version": meson("projectinfo")["version"],
-        "target": BINARY, "bytes": binary.stat().st_size,
-        "sha256": app["hashes"][0]["content"],
+        "target": BINARY, "bytes": source.stat().st_size,
+        "sha256": source_digest,
         "compiler": meson("compilers")["host"]["c"]["full_version"],
         "host": meson("machines")["host"],
         "configure_args": shlex.split(cmd)[2:-1],
@@ -85,18 +81,40 @@ def stage(build, dest):
     if (revision != output("git", "rev-parse", "HEAD") or
             output("git", "status", "--porcelain", "--untracked-files=no")):
         raise ValueError("source changed during the build")
+    # Reserve a fresh directory. A failed attempt never publishes SHA256SUMS.
     dest.mkdir(parents=True)
-    shutil.copy2(binary, dest / BINARY)
-    if digest(dest / BINARY) != record["sha256"]:
+    binary = dest / BINARY
+    shutil.copy2(source, binary)
+    app = component(binary, "application")
+    if (app["hashes"][0]["content"] != source_digest or
+            binary.stat().st_size != record["bytes"]):
         raise ValueError("binary changed while staging")
-    write_json(dest / "runtime.cdx.json", sbom)
-    write_json(dest / "build.json", record)
-    names = [BINARY, "runtime.cdx.json", "build.json"]
-    with (dest / "SHA256SUMS").open("x", encoding="utf-8") as sums:
-        for name in names:
-            sums.write(f"{digest(dest / name)}  {name}\n")
-    subprocess.run(["sha256sum", "--check", "SHA256SUMS"], cwd=dest,
+    app["version"] = revision
+    # $ORIGIN in a runtime search path follows the executable. Resolve the
+    # staged copy so a build-tree-only dependency cannot silently disappear.
+    inventory = dest / "runtime.cdx.json"
+    write_json(inventory, {
+        "bomFormat": "CycloneDX", "specVersion": "1.5", "version": 1,
+        "metadata": {"component": app},
+        "components": runtime_libraries(binary),
+    })
+    record["runtime_sbom"] = {
+        "name": inventory.name, "bytes": inventory.stat().st_size,
+        "sha256": digest(inventory),
+    }
+    provenance = dest / "build.json"
+    write_json(provenance, record)
+
+    # Check the exact digests recorded above. Rehashing a changed binary
+    # for the manifest would let it disagree with both provenance and SBOM.
+    pending = dest / ".SHA256SUMS.pending"
+    with pending.open("x", encoding="utf-8") as sums:
+        sums.write(f"{source_digest}  {BINARY}\n")
+        sums.write(f"{record['runtime_sbom']['sha256']}  {inventory.name}\n")
+        sums.write(f"{digest(provenance)}  {provenance.name}\n")
+    subprocess.run(["sha256sum", "--check", pending.name], cwd=dest,
                    check=True)
+    pending.rename(dest / "SHA256SUMS")
 
 
 def main():

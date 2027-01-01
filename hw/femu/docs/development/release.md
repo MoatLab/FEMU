@@ -115,8 +115,17 @@ python3 hw/femu/scripts/release-artifacts.py build-femu candidate
 
 The output includes the emulator, a CycloneDX runtime library inventory,
 and an unsigned record of the revision, compiler, configuration and binary
-digest. The inventory covers shared libraries resolved on the build host.
-It excludes static dependencies, firmware, dynamically loaded modules and
-guest images. Supply the matching QEMU data directory when running the
+digest. The record also identifies the inventory by filename, size and
+SHA-256 digest. The helper resolves shared libraries from the staged
+executable on the build host, so a dependency found only beside the
+original binary may cause staging to fail.
+
+Keep the new staging directory private until the helper finishes. It
+publishes `SHA256SUMS` by rename after checking the staged files against
+the pending manifest. A directory missing `SHA256SUMS` is incomplete. Keep partial
+files for diagnosis and use a fresh destination for the next attempt.
+
+The inventory excludes static dependencies, firmware, dynamically loaded
+modules and guest images. Supply the matching QEMU data directory when running the
 binary. Rebuild and verify on the release runner before signing. A local
 checksum alone cannot authenticate the publisher.
