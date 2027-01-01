@@ -61,7 +61,11 @@ static const uint8_t pel_supported[] = {
 struct FemuPel {
     /* guards everything below; taken from the pollers as well as the BQL */
     QemuMutex   lock;
-    QEMUBH      *write_bh;
+    QemuThread  writer;
+    QemuCond    changed;
+    bool        running;
+    uint64_t    requested, completed;
+    uint32_t    start;
     int         file_lock_fd;
     bool        closed;        /* exit has ended event collection */
     Notifier    exit_notifier;
@@ -170,7 +174,36 @@ invalid:
     return false;
 }
 
-/* Only the main loop calls this; no file I/O while holding the log lock. */
+/* Offsets are relative to the oldest record, even for wrapped headers. */
+static void pel_read(FemuPel *pel, uint32_t off, void *dst, uint32_t len)
+{
+    uint32_t pos = (pel->start + off) % pel->cap;
+    uint32_t first = MIN(len, pel->cap - pos);
+
+    memcpy(dst, pel->events + pos, first);
+    memcpy((uint8_t *)dst + first, pel->events, len - first);
+}
+
+static uint32_t pel_length(FemuPel *pel, uint32_t off)
+{
+    uint8_t hdr[PEL_EV_HDR_SIZE];
+
+    pel_read(pel, off, hdr, sizeof(hdr));
+    return pel_event_len(hdr);
+}
+
+static void pel_append(FemuPel *pel, const void *src, uint32_t len)
+{
+    uint32_t pos = (pel->start + pel->used) % pel->cap;
+    uint32_t first = MIN(len, pel->cap - pos);
+
+    if (len) {
+        memcpy(pel->events + pos, src, first);
+        memcpy(pel->events, (const uint8_t *)src + first, len - first);
+        pel->used += len;
+    }
+}
+
 static bool pel_file_save(FemuCtrl *n, Error **errp)
 {
     FemuPel *pel = n->pel;
@@ -180,16 +213,21 @@ static bool pel_file_save(FemuCtrl *n, Error **errp)
     if (!n->pel_path) {
         return true;
     }
+    buf = g_try_malloc(PEL_FILE_HDR_SIZE + pel->cap);
+    if (!buf) {
+        error_setg(errp, "Cannot allocate PEL snapshot");
+        return false;
+    }
+    memset(buf, 0, PEL_FILE_HDR_SIZE);
     qemu_mutex_lock(&pel->lock);
     len = PEL_FILE_HDR_SIZE + pel->used;
-    buf = g_malloc0(len);
     memcpy(buf, "FEMUPEL\0", 8);
     stl_le_p(buf + 8, 1);
     stl_le_p(buf + 12, pel->used);
     stl_le_p(buf + 16, pel->nev);
     stw_le_p(buf + 20, pel->gnum);
     stq_le_p(buf + 24, n->pel_power_cycles);
-    memcpy(buf + PEL_FILE_HDR_SIZE, pel->events, pel->used);
+    pel_read(pel, 0, buf + PEL_FILE_HDR_SIZE, pel->used);
     qemu_mutex_unlock(&pel->lock);
     pel_file_digest(buf, len, buf + 32);
 
@@ -200,27 +238,63 @@ static bool pel_file_save(FemuCtrl *n, Error **errp)
     return true;
 }
 
-static void pel_file_write(void *opaque)
+/* A generation counter coalesces changes while a single immutable
+ * snapshot is in flight. Reset and exit wait for their own generation. */
+static void pel_dirty(FemuPel *pel)
 {
-    FemuCtrl *n = opaque;
-    Error *err = NULL;
-
-    if (!pel_file_save(n, &err)) {
-        error_report_err(err);
+    if (pel->running && !pel->closed) {
+        pel->requested++;
+        qemu_cond_broadcast(&pel->changed);
     }
+}
+
+static void *pel_writer(void *opaque)
+{
+    FemuPel *pel = opaque;
+
+    qemu_mutex_lock(&pel->lock);
+    for (;;) {
+        uint64_t generation;
+        Error *err = NULL;
+
+        while (!pel->closed && pel->requested == pel->completed) {
+            qemu_cond_wait(&pel->changed, &pel->lock);
+        }
+        if (pel->closed && pel->requested == pel->completed) {
+            break;
+        }
+        generation = pel->requested;
+        qemu_mutex_unlock(&pel->lock);
+        if (!pel_file_save(pel->ctrl, &err)) {
+            error_report_err(err);
+        }
+        qemu_mutex_lock(&pel->lock);
+        pel->completed = generation;
+        qemu_cond_broadcast(&pel->changed);
+    }
+    qemu_mutex_unlock(&pel->lock);
+    return NULL;
+}
+
+static void pel_stop(FemuPel *pel)
+{
+    qemu_mutex_lock(&pel->lock);
+    if (!pel->running) {
+        qemu_mutex_unlock(&pel->lock);
+        return;
+    }
+    pel_dirty(pel);
+    pel->closed = true;
+    qemu_mutex_unlock(&pel->lock);
+    qemu_thread_join(&pel->writer);
+    qemu_mutex_lock(&pel->lock);
+    pel->running = false;
+    qemu_mutex_unlock(&pel->lock);
 }
 
 static void pel_file_exit(Notifier *notifier, void *data)
 {
-    FemuPel *pel = container_of(notifier, FemuPel, exit_notifier);
-    /*
-     * End collection before the final snapshot. Pollers may still need the
-     * BQL, so do not wait for them; later appends are dropped by design.
-     */
-    qemu_mutex_lock(&pel->lock);
-    pel->closed = true;
-    qemu_mutex_unlock(&pel->lock);
-    pel_file_write(pel->ctrl);
+    pel_stop(container_of(notifier, FemuPel, exit_notifier));
 }
 
 /* Figure 414: the value alone, its top two bytes reserved */
@@ -234,7 +308,7 @@ void femu_pel_log(FemuCtrl *n, uint8_t et, uint8_t etr, const void *data,
 {
     FemuPel *pel = n->pel;
     uint32_t size = PEL_EV_HDR_SIZE + len;
-    uint8_t *e;
+    uint8_t e[PEL_EV_HDR_SIZE];
 
     if (!pel || size > pel->cap) {
         return;
@@ -246,13 +320,12 @@ void femu_pel_log(FemuCtrl *n, uint8_t et, uint8_t etr, const void *data,
         return;
     }
     while (pel->used + size > pel->cap) {
-        uint32_t first = pel_event_len(pel->events);
+        uint32_t first = pel_length(pel, 0);
 
-        memmove(pel->events, pel->events + first, pel->used - first);
+        pel->start = (pel->start + first) % pel->cap;
         pel->used -= first;
         pel->nev--;
     }
-    e = pel->events + pel->used;
     memset(e, 0, PEL_EV_HDR_SIZE);
     e[0] = et;
     e[1] = etr;
@@ -261,12 +334,10 @@ void femu_pel_log(FemuCtrl *n, uint8_t et, uint8_t etr, const void *data,
     stw_le_p(e + 4, n->cntlid);
     stq_le_p(e + 6, pel_ts414(n));
     stw_le_p(e + 22, len);                      /* EL, no vendor data */
-    memcpy(e + PEL_EV_HDR_SIZE, data, len);
-    pel->used += size;
+    pel_append(pel, e, sizeof(e));
+    pel_append(pel, data, len);
     pel->nev++;
-    if (pel->write_bh) {
-        qemu_bh_schedule(pel->write_bh);
-    }
+    pel_dirty(pel);
     qemu_mutex_unlock(&pel->lock);
 }
 
@@ -529,6 +600,7 @@ bool femu_pel_init(FemuCtrl *n, Error **errp)
 
     pel->cap = PEL_UNITS(n) * PEL_UNIT - PEL_HDR_SIZE;
     pel->events = g_malloc0(pel->cap);
+    qemu_cond_init(&pel->changed);
     qemu_mutex_init(&pel->lock);
     qemu_mutex_init(&pel->warn_lock);
     for (int i = 0; i < ARRAY_SIZE(pel->media_tokens); i++) {
@@ -555,7 +627,9 @@ bool femu_pel_init(FemuCtrl *n, Error **errp)
     }
     if (n->pel_file) {
         pel->ctrl = n;
-        pel->write_bh = qemu_bh_new(pel_file_write, n);
+        pel->running = true;
+        qemu_thread_create(&pel->writer, "femu-pel", pel_writer, pel,
+                           QEMU_THREAD_JOINABLE);
         pel->exit_notifier.notify = pel_file_exit;
         qemu_add_exit_notifier(&pel->exit_notifier);
     }
@@ -569,9 +643,8 @@ void femu_pel_exit(FemuCtrl *n)
     if (!pel) {
         return;
     }
-    if (pel->write_bh) {
-        pel_file_write(n);
-        qemu_bh_delete(pel->write_bh);
+    if (pel->ctrl) {
+        pel_stop(pel);
         qemu_remove_exit_notifier(&pel->exit_notifier);
     }
     if (pel->snapshot) {
@@ -582,6 +655,7 @@ void femu_pel_exit(FemuCtrl *n)
     }
     g_clear_pointer(&n->pel_path, g_free);
     n->pel = NULL;
+    qemu_cond_destroy(&pel->changed);
     qemu_mutex_destroy(&pel->lock);
     qemu_mutex_destroy(&pel->warn_lock);
     g_free(pel->ctx);
@@ -607,7 +681,13 @@ void femu_pel_reset(FemuCtrl *n)
 
     pel_log_power_on_reset(n);
     pel_log_smart(n, false);
-    pel_file_write(n);
+    qemu_mutex_lock(&pel->lock);
+    uint64_t generation = pel->requested;
+
+    while (pel->running && pel->completed < generation) {
+        qemu_cond_wait(&pel->changed, &pel->lock);
+    }
+    qemu_mutex_unlock(&pel->lock);
 }
 
 /* build the context: Figure 230's header, then the events newest first */
@@ -646,9 +726,7 @@ static void pel_establish(FemuCtrl *n)
         h[116 + i] = id->subnqn[i];
     }
     pel->gnum++;                                /* wraps FFFFh to 0 */
-    if (pel->write_bh) {
-        qemu_bh_schedule(pel->write_bh);
-    }
+    pel_dirty(pel);
     stw_le_p(h + 372, pel->gnum);
     for (i = 0; i < ARRAY_SIZE(pel_supported); i++) {
         if (pel_supported[i] == NVME_PEL_CHANGE_NS &&
@@ -662,14 +740,14 @@ static void pel_establish(FemuCtrl *n)
         h[480 + pel_supported[i] / 8] |= 1 << (pel_supported[i] % 8);
     }
 
-    for (o = 0, i = 0; o < pel->used; o += pel_event_len(pel->events + o)) {
+    for (o = 0, i = 0; o < pel->used; o += pel_length(pel, o)) {
         offs[i++] = o;
     }
     p = h + PEL_HDR_SIZE;
     while (i--) {
-        uint32_t len = pel_event_len(pel->events + offs[i]);
+        uint32_t len = pel_length(pel, offs[i]);
 
-        memcpy(p, pel->events + offs[i], len);
+        pel_read(pel, offs[i], p, len);
         p += len;
     }
 }
