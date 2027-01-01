@@ -2041,6 +2041,9 @@ static void vmstate_roundtrip(bool multi, bool sparse, bool cancel, bool v3)
     g_assert_cmphex(FEMU_SC(femu_set_feature(&sc, NVME_INTERRUPT_VECTOR_CONF,
                     false, 0, vector, NULL)), ==, NVME_SUCCESS);
 
+    g_assert_cmphex(FEMU_SC(femu_set_feature(&sc, 0x15,
+                    false, 0, 30, NULL)), ==, NVME_SUCCESS);
+
     /* Live migrate from src to dst over UNIX socket. */
     qtest_qmp_assert_success(src->qts,
                              "{'execute':'migrate','arguments':{'uri':%s}}",
@@ -2118,6 +2121,10 @@ static void vmstate_roundtrip(bool multi, bool sparse, bool cancel, bool v3)
                     NVME_GETFEAT_SELECT_CURRENT, 0, 0, &result)), ==,
                     NVME_SUCCESS);
     g_assert_cmphex(result, ==, vector);
+    g_assert_cmphex(FEMU_SC(femu_get_feature(&dc, 0x15,
+                    NVME_GETFEAT_SELECT_CURRENT, 0, 0, &result)), ==,
+                    NVME_SUCCESS);
+    g_assert_cmphex(result, ==, (10U << 16) | 30);
     g_assert_cmphex(FEMU_SC(femu_get_feature(&dc, NVME_ERROR_RECOVERY,
                     NVME_GETFEAT_SELECT_CURRENT, 1, 0, &result)), ==,
                     NVME_SUCCESS);

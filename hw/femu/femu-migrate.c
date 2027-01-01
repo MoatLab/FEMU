@@ -74,6 +74,8 @@ uint64_t femu_migrate_config_digest(FemuCtrl *n)
     }
     /* Distinguish full-state peers from legacy FTL-only images. */
     h = fnv1a_u64(h, FEMU_MIG_MEDIA);
+    h = fnv1a_u64(h, FEMU_MIG_MEDIA_VERSION);
+    h = fnv1a_u64(h, n->oncs);
     h = fnv1a_u64(h, n->ftl_shards);
     if (n->ftl_shards > 1) {
         h = fnv1a_u64(h, n->ftl_shard_stripe_kb);
@@ -976,6 +978,11 @@ static bool femu_vmstate_pre_save(void *opaque, Error **errp)
     uint32_t qmax = MIN((uint32_t)(n->nr_io_queues + 1),
                         (uint32_t)FEMU_MIG_MAX_Q);
 
+    if (n->lsi_s) {
+        error_setg(errp, "femu: finish the retained LBA Status Information "
+                   "log read with RAE=0 before migration");
+        return false;
+    }
     if (n->starting || n->plm_st.held || n->vwc_held) {
         error_setg(errp, "femu: controller transition or held admin command "
                    "must finish before VMState save");
@@ -1385,6 +1392,8 @@ static bool femu_vmstate_post_load(void *opaque, int version_id, Error **errp)
     if (n->mig_tracking) {
         femu_mig_install_tracking(n);
     }
+    /* Recompute the virtual deadline after restoring AEC and pending AERs. */
+    femu_lsi_eval(n);
     /* VM resume releases only its own stop. A guest-issued Suspend is
      * held until the guest submits Migration Send Resume. */
     n->mig_resume_pollers = n->mig_was_enabled && !n->test_fuzz &&

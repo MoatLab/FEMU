@@ -11,7 +11,8 @@
 
 typedef struct MigNamespace {
     uint64_t blocks;
-    unsigned long *util, *unc;
+    unsigned long *util, *unc, *pop;
+    uint64_t nr_unc;
     uint32_t err_rec;
 } MigNamespace;
 
@@ -19,6 +20,9 @@ struct FemuMigMedia {
     uint32_t vector[FEMU_MIG_MAX_Q];
     uint8_t *lsi;
     size_t lsi_len;
+    uint32_t irq_status;
+    uint16_t lsiri;
+    uint64_t last_clear;
     uint8_t alert, pending, unacked;
     MigNamespace ns[];
 };
@@ -33,6 +37,7 @@ void femu_mig_drop_media(FemuCtrl *n)
     for (unsigned i = 0; i < n->num_namespaces; i++) {
         nvme_bitmap_free(m->ns[i].util, m->ns[i].blocks);
         nvme_bitmap_free(m->ns[i].unc, m->ns[i].blocks);
+        nvme_bitmap_free(m->ns[i].pop, n->namespaces[i].util_pop_leaves);
     }
     g_free(m->lsi);
     g_clear_pointer(&n->mig_media, g_free);
@@ -47,16 +52,21 @@ static bool media_needed(void *opaque)
 
 /* One presence byte per 64 KiB. Absent chunks stay lazy on the receiver.
  * The last byte has zero padding regardless of host word size. */
-static bool media_map(QEMUFile *f, unsigned long *map, uint64_t blocks,
-                      bool load, unsigned long *scratch)
+static bool media_map(QEMUFile *f, NvmeNamespace *ns, MigNamespace *stage,
+                      bool util, unsigned long *scratch)
 {
+    unsigned long *map = stage ? (util ? stage->util : stage->unc) :
+                                 (util ? ns->util : ns->uncorrectable);
+    uint64_t blocks = ns->bitmap_blks;
+
+    QEMU_BUILD_BUG_ON(NVME_BM_LEAF_BYTES != 64 * KiB);
     for (uint64_t off = 0; off < blocks; ) {
         unsigned bits = MIN(blocks - off, 64 * KiB * 8);
         unsigned bytes = DIV_ROUND_UP(bits, 8);
         unsigned long *p = map + BIT_WORD(off);
         uint8_t *buf = (uint8_t *)scratch;
 
-        if (load) {
+        if (stage) {
             unsigned present = qemu_get_byte(f);
 
             if (present > 1 || qemu_file_get_error(f)) {
@@ -70,8 +80,16 @@ static bool media_map(QEMUFile *f, unsigned long *map, uint64_t blocks,
                     return false;
                 }
                 bitmap_from_le(p, scratch, bits);
+                if (util) {
+                    set_bit(off >> NVME_BM_LEAF_SHIFT, stage->pop);
+                } else if (off < ns->ns_blks) {
+                    stage->nr_unc += bitmap_count_one(p,
+                        MIN(bits, ns->ns_blks - off));
+                }
             }
-        } else if (bitmap_empty(p, bits)) {
+        } else if ((util && ns->util_pop &&
+                    !test_bit(off >> NVME_BM_LEAF_SHIFT, ns->util_pop)) ||
+                   (!util && !ns->lsi_nr_unc) || bitmap_empty(p, bits)) {
             qemu_put_byte(f, 0);
         } else {
             bitmap_to_le(scratch, p, bits);
@@ -103,8 +121,8 @@ static bool media_save(QEMUFile *f, void *pv, size_t size,
         qemu_put_be64(f, ns->bitmap_blks);
         qemu_put_byte(f, ns->id_ns.flbas);
         qemu_put_be32(f, ns->err_rec);
-        if (!media_map(f, ns->util, ns->bitmap_blks, false, scratch) ||
-            !media_map(f, ns->uncorrectable, ns->bitmap_blks, false, scratch)) {
+        if (!media_map(f, ns, NULL, true, scratch) ||
+            !media_map(f, ns, NULL, false, scratch)) {
             error_setg(errp, "femu: cannot send logical maps for NSID %u", ns->id);
             return false;
         }
@@ -112,6 +130,9 @@ static bool media_save(QEMUFile *f, void *pv, size_t size,
     for (unsigned i = 0; i <= n->nr_io_queues; i++) {
         qemu_put_be32(f, n->features.int_vector_config[i]);
     }
+    qemu_put_be32(f, n->irq_status);
+    qemu_put_be16(f, n->features.lsiri);
+    qemu_put_be64(f, n->lsi_last_clear);
     qemu_put_byte(f, n->lsi_alert);
     qemu_put_byte(f, n->lsi_comp_pending);
     qemu_put_byte(f, n->lsi_comp_unacked);
@@ -150,9 +171,11 @@ static bool media_load(QEMUFile *f, void *pv, size_t size,
         s->err_rec = qemu_get_be32(f);
         s->util = nvme_bitmap_try_new(s->blocks);
         s->unc = nvme_bitmap_try_new(s->blocks);
+        s->pop = nvme_bitmap_try_new(ns->util_pop_leaves);
         if ((s->blocks && (!s->util || !s->unc)) ||
-            !media_map(f, s->util, s->blocks, true, scratch) ||
-            !media_map(f, s->unc, s->blocks, true, scratch)) {
+            (ns->util_pop_leaves && !s->pop) ||
+            !media_map(f, ns, s, true, scratch) ||
+            !media_map(f, ns, s, false, scratch)) {
             goto bad;
         }
     }
@@ -161,6 +184,13 @@ static bool media_load(QEMUFile *f, void *pv, size_t size,
         if ((m->vector[i] & ~0x10000U) != i) {
             goto bad;
         }
+    }
+    m->irq_status = qemu_get_be32(f);
+    m->lsiri = qemu_get_be16(f);
+    m->last_clear = qemu_get_be64(f);
+    if (m->lsiri < NVME_LSIPI ||
+        m->last_clear > INT64_MAX - (int64_t)m->lsiri * 100 * SCALE_MS) {
+        goto bad;
     }
     m->alert = qemu_get_byte(f);
     m->pending = qemu_get_byte(f);
@@ -211,20 +241,16 @@ void femu_mig_install_media(FemuCtrl *n)
         ns->util = g_steal_pointer(&s->util);
         ns->uncorrectable = g_steal_pointer(&s->unc);
         ns->err_rec = s->err_rec;
-        ns->lsi_nr_unc = bitmap_count_one(ns->uncorrectable, ns->ns_blks);
+        ns->lsi_nr_unc = s->nr_unc;
         qatomic_inc(&ns->lsi_media_ver);
-        nvme_bitmap_zero(ns->util_pop, ns->util_pop_leaves);
-        for (uint64_t j = 0; j < ns->util_pop_leaves; j++) {
-            uint64_t start = j * NVME_BM_LEAF_BITS;
-
-            if (!bitmap_empty(ns->util + BIT_WORD(start),
-                              MIN(s->blocks - start, NVME_BM_LEAF_BITS))) {
-                set_bit(j, ns->util_pop);
-            }
-        }
+        nvme_bitmap_free(ns->util_pop, ns->util_pop_leaves);
+        ns->util_pop = g_steal_pointer(&s->pop);
     }
     /* Cold restore re-arms alerts. A live guest retains the corresponding
      * request, so keep its acknowledgment and generation instead. */
+    n->irq_status = m->irq_status;
+    n->features.lsiri = m->lsiri;
+    n->lsi_last_clear = m->last_clear;
     n->lsi_alert = m->alert;
     n->lsi_alert_gen = ldq_le_p(m->lsi + 20);
     n->lsi_comp_pending = m->pending;
@@ -242,8 +268,8 @@ static const VMStateInfo media_info = {
 
 const VMStateDescription femu_vmstate_media = {
     .name = "femu/logical-media",
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = FEMU_MIG_MEDIA_VERSION,
+    .minimum_version_id = FEMU_MIG_MEDIA_VERSION,
     .needed = media_needed,
     .fields = (const VMStateField[]) {
         { .name = "media", .info = &media_info, .flags = VMS_SINGLE },

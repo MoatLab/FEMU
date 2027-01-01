@@ -178,10 +178,14 @@ including full completion queue handling. Devices producing notifications
 can have separate log contents or timers outside this subsection.
 
 Unmanaged saves automatically include pending event state. Updated peers
-require the logical media subsection with allocation and uncorrectable
-maps, error recovery settings, logical storage information and interrupt
-vector configuration. Older VMState images lack these maps and cannot
-be restored. Both FTL encodings remain available between updated peers.
+require version 2 of the logical media subsection. It carries allocation
+and uncorrectable maps, error recovery settings, LBA status information,
+the report interval and last clear time, interrupt vector configuration
+and pending masked interrupts. Match the effective optional command set
+(`oncs`) on both peers. Older VMState images cannot be restored.
+If a guest holds a retained LBA Status Information log page, finish the
+read with RAE cleared before migration. Migration refuses a retained page
+to keep all fragments of the guest read consistent. Both FTL encodings remain available between updated peers.
 Save drains buffered writes and open program groups before serialization.
 LBA format changes are disabled while migratable. The fixed layout
 restrictions apply even with one namespace. Disable SDC, RAIN loss and
