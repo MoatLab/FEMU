@@ -3399,7 +3399,7 @@ void qmp_xen_save_devices_state(const char *filename, bool has_live, bool live,
     object_unref(OBJECT(ioc));
     qemu_savevm_send_header(f);
     ret = qemu_save_device_state(f, errp);
-    if (ret < 0 || qemu_fclose(f) < 0) {
+    if (qemu_fclose(f) < 0 || ret < 0) {
         if (*errp == NULL) {
             error_setg(errp, "saving Xen device state failed");
         }
@@ -3439,6 +3439,11 @@ void qmp_xen_load_devices_state(const char *filename, Error **errp)
 
     ioc = qio_channel_file_new_path(filename, O_RDONLY | O_BINARY, 0, errp);
     if (!ioc) {
+        return;
+    }
+    /* migration_incoming_state_destroy() always unregisters this instance. */
+    if (!yank_register_instance(MIGRATION_YANK_INSTANCE, errp)) {
+        object_unref(OBJECT(ioc));
         return;
     }
     qio_channel_set_name(QIO_CHANNEL(ioc), "migration-xen-load-state");

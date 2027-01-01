@@ -9,7 +9,7 @@ mode changes, and files that FEMU removes.
  QEMU v11.1.3 tree
    + hw/femu/            FEMU devices, tests, docs, scripts (FEMU only)
    + roms/               firmware sources (kept as FEMU ships them)
-   + 30 QEMU files       content changes, listed below
+   + 31 QEMU files       content changes, listed below
 ```
 
 ## Rule
@@ -43,6 +43,7 @@ below against the base tag.
 
 | File | Change | Upstream path |
 | --- | --- | --- |
+| `migration/savevm.c` | Register the migration yank instance before device-only load and close failed device saves. Incoming cleanup always unregisters the instance, even if a device rejects the image. Device callbacks cannot own this lifetime. | Generic Xen QMP fix for upstream QEMU |
 | `util/async.c`, `include/qemu/main-loop.h`, `system/memory.c`, `net/net.c` | Guarded I/O sections: a device thread can tell one MMIO dispatch or bottom half from the next | Propose with a user in QEMU |
 | `accel/kvm/kvm-all.c`, `include/system/kvm.h` | Memory slot reservations, exit handlers by reason, and a vCPU destroy hook for the CXL SSD DER modes | Needs a QEMU user; FEMU only for now |
 | `system/qtest.c`, `include/system/qtest.h` | `qtest_command_running()` for test-only paths | FEMU only |
