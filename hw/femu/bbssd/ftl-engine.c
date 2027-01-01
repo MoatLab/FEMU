@@ -2526,6 +2526,18 @@ static bool eng_write_checkpoint(struct ssd *ssd, FILE *fp, bool checked)
     return true;
 }
 
+/* Standalone publication renames over the caller's directory entry.
+ * Refuse to replace a link or a non-file with the staged image. */
+static bool eng_checkpoint_destination(const char *path)
+{
+    GStatBuf st;
+
+    if (g_lstat(path, &st) < 0) {
+        return errno == ENOENT;
+    }
+    return S_ISREG(st.st_mode);
+}
+
 static bool eng_save(FemuBlockEngine *eng, const char *path, bool checked,
                      char **err_out)
 {
@@ -2538,6 +2550,12 @@ static bool eng_save(FemuBlockEngine *eng, const char *path, bool checked,
     if (!ssd || !path || !*path || ssd->fdp_enabled) {
         if (err_out) {
             *err_out = strdup("invalid engine or unsupported mode for save");
+        }
+        return false;
+    }
+    if (!eng_checkpoint_destination(path)) {
+        if (err_out) {
+            *err_out = strdup("expected a regular checkpoint destination");
         }
         return false;
     }
@@ -2570,7 +2588,8 @@ static bool eng_save(FemuBlockEngine *eng, const char *path, bool checked,
             if (fclose(fp) != 0) {
                 ok = false;
             }
-            ok = ok && g_rename(tmp, path) == 0;
+            ok = ok && eng_checkpoint_destination(path) &&
+                 g_rename(tmp, path) == 0;
         } else {
             close(fd);
         }
@@ -2970,7 +2989,22 @@ static bool eng_load(FemuBlockEngine *eng, const char *path, bool checked,
     g_autoptr(GMappedFile) file = NULL;
 
     if (ssd && path && *path && !ssd->fdp_enabled) {
+#ifdef _WIN32
         file = g_mapped_file_new(path, false, NULL);
+#else
+        /* Inspect and map the same descriptor. Opening a named pipe for
+         * validation must not wait for a writer. */
+        int fd = g_open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK, 0);
+
+        if (fd >= 0) {
+            struct stat st;
+
+            if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
+                file = g_mapped_file_new_from_fd(fd, false, NULL);
+            }
+            close(fd);
+        }
+#endif
     }
     if (!file || !eng_decode_checkpoint(ssd, file, &cp, checked)) {
         if (err_out) {

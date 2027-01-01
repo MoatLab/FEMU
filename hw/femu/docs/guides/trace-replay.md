@@ -562,8 +562,12 @@ Choose one workload source, either a trace or a synthetic run.
 separate from each other and from checkpoint files. On POSIX systems
 the CLI compares existing device and inode numbers, including hard
 links. On Windows it compares normalized path strings. BBSSD supports
-loading and publishing the same checkpoint in place. FDP and ZNS
-reject checkpoint options.
+loading and publishing the same checkpoint in place. On POSIX systems
+the standalone reader follows links to regular files. For saves, use a
+new path or name the regular file directly. The writer refuses to replace
+a symlink, FIFO or device node. Keep the input immutable while loading
+and leave the destination directory unchanged during publication. FDP
+and ZNS reject checkpoint options.
 
 CSV rows supply command metadata. They carry no content for PI,
 Opal or content-based compression. Requesting these features fails
