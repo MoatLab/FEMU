@@ -534,9 +534,64 @@ def check_stream_v3(qemu: Path) -> None:
         print(f"v3 framing passed, {len(frames)} batches, 15 rejections")
 
 
+def wait_migration(driver, expected, deadline):
+    while True:
+        result = driver.qmp_client.execute("query-migrate")
+        status = result.get("status")
+        if status == expected:
+            return
+        if (status in ("completed", "failed", "cancelled") or
+                time.monotonic() >= deadline):
+            raise RuntimeError(f"expected migration {expected}: {result}")
+        time.sleep(0.01)
+
+
+def check_retry(tmp, launch, source, destination, batches):
+    """Exercise the same source queues across cancellation and receiver loss."""
+    def capability(driver, name, enabled):
+        driver.qmp_client.execute("migrate-set-capabilities", {
+            "capabilities": [{"capability": name, "state": enabled}]
+        })
+
+    def resume_and_verify():
+        if not source.qmp_client.execute("query-status")["running"]:
+            source.qmp_client.execute("cont")
+        if source.read_32k(0) != bytes([0x39]) * (8 * PAGE):
+            raise RuntimeError("source readback failed after interruption")
+
+    capability(source, "pause-before-switchover", True)
+    for attempt in range(2):
+        source.qmp_client.execute("migrate", {
+            "uri": "file:" + str(tmp / f"cancel-{attempt}")
+        })
+        wait_migration(source, "pre-switchover", time.monotonic() + 60)
+        source.qmp_client.execute("migrate_cancel")
+        wait_migration(source, "cancelled", time.monotonic() + 60)
+        resume_and_verify()
+    capability(source, "pause-before-switchover", False)
+
+    # A short stream can fit in the socket before the receiver fails.
+    # Require an acknowledgement so the sender observes delayed errors.
+    proc, rejected = launch("limited")
+    for driver in (source, rejected, destination):
+        capability(driver, "return-path", True)
+    uri = {"uri": "unix:" + str(tmp / "limited.mig")}
+    rejected.qmp_client.execute("migrate-incoming", uri)
+    source.qmp_client.execute("migrate", uri)
+    wait_migration(source, "failed", time.monotonic() + 120)
+    code = proc.wait(timeout=30)
+    error = proc.stderr.read()
+    reason = "cannot stage FTL batch" if batches else "cannot write staged FTL"
+    if code != 1 or reason not in error:
+        raise RuntimeError(f"unexpected receiver exit {code}: {error}")
+    resume_and_verify()
+    # Change data after the failure so stale state cannot pass the retry.
+    source.write_32k(0, 0xDA)
+
+
 def run_migration(qemu: Path, gib: int, sparse: bool, stage: bool,
                   batches: bool = False, extents: int = 8,
-                  raw_gib: int = 0) -> dict:
+                  raw_gib: int = 0, recovery: bool = False) -> dict:
     """Vary populated data, raw NAND and exported capacity independently."""
     blocks = raw_gib * 64 if raw_gib else gib * 80
     if blocks > 65536 or blocks < gib * 64:
@@ -565,8 +620,17 @@ def run_migration(qemu: Path, gib: int, sparse: bool, stage: bool,
                 str(qemu), "-machine", "pc,accel=qtest", "-nodefaults",
                 "-display", "none", "-m", "64M", "-device", device,
             ]
-            if name == "dst":
+            if name != "src":
                 cmd.extend(["-incoming", "defer"])
+            if name == "limited":
+                # Set the file limit in this receiver alone. Let write()
+                # report EFBIG instead of terminating QEMU on SIGXFSZ.
+                cmd = [sys.executable, "-c", (
+                    "import os, resource, signal, sys;"
+                    "signal.signal(signal.SIGXFSZ, signal.SIG_IGN);"
+                    "resource.setrlimit(resource.RLIMIT_FSIZE, (1024, 1024));"
+                    "os.execv(sys.argv[1], sys.argv[1:])"
+                ), *cmd]
             proc, qt, qmp = launch_qtest(
                 cmd, tmp / (name + ".qt"), tmp / (name + ".qmp")
             )
@@ -587,6 +651,8 @@ def run_migration(qemu: Path, gib: int, sparse: bool, stage: bool,
         a.enable_and_create_ioq()
         for i in range(extents):
             a.write_32k(i * stride, (0x38 + i) % 255 + 1)
+        if recovery:
+            check_retry(tmp, launch, a, b, batches)
         # Preserve the submission and completion positions across queue wraps.
         b.ip, b.it, b.ih, b.cid = a.ip, a.it, a.ih, a.cid
         uri = {"uri": "unix:" + str(tmp / "mig")}
@@ -595,15 +661,7 @@ def run_migration(qemu: Path, gib: int, sparse: bool, stage: bool,
         start = time.monotonic()
         a.qmp_client.execute("migrate", uri)
         for driver in (a, b):
-            while True:
-                result = driver.qmp_client.execute("query-migrate")
-                status = result.get("status")
-                if status == "completed":
-                    break
-                if (status in ("failed", "cancelled") or
-                        time.monotonic() - start > (240 if batches else 120)):
-                    raise RuntimeError(f"migration failed: {result}")
-                time.sleep(0.01)
+            wait_migration(driver, "completed", start + (240 if batches else 120))
 
         elapsed = time.monotonic() - start
         after = [read_proc_rss_kib(p.pid) for p in (src, dst)]
@@ -616,7 +674,8 @@ def run_migration(qemu: Path, gib: int, sparse: bool, stage: bool,
             raise RuntimeError(f"unexpected migration statistics: {stats}")
         b.qmp_client.execute("cont")
         for i in range(extents):
-            expected = bytes([(0x38 + i) % 255 + 1]) * (8 * PAGE)
+            fill = 0xDA if recovery and i == 0 else (0x38 + i) % 255 + 1
+            expected = bytes([fill]) * (8 * PAGE)
             if b.read_32k(i * stride) != expected:
                 raise RuntimeError(f"migrated extent {i} differs")
         if b.ftl_check() != (pages, 0, 0):
@@ -890,6 +949,8 @@ def main() -> int:
     )
     ap.add_argument("--migrate-gib", help="compare dense and sparse migration "
                     "at the given comma-separated GiB capacities")
+    ap.add_argument("--check-recovery", action="store_true",
+                    help="test cancellation, receiver staging errors and retry")
     ap.add_argument("--check-stream-v3", action="store_true",
                     help="check rejection of damaged file migrations")
     ap.add_argument("--stream-v3", action="store_true",
@@ -929,6 +990,18 @@ def main() -> int:
     if not args.qemu or not args.qemu.is_file():
         print("--qemu must point to qemu-system-x86_64", file=sys.stderr)
         return 2
+
+    if args.check_recovery:
+        if not sys.platform.startswith("linux"):
+            ap.error("--check-recovery requires Linux")
+        if args.check_stream_v3 or args.migrate_gib is not None:
+            ap.error("--check-recovery runs a separate migration matrix")
+        for batches in (False, True):
+            for sparse in (False, True):
+                run_migration(args.qemu.resolve(), 1, sparse, True, batches,
+                              recovery=True)
+                print(f"recovery passed: v{3 if batches else 2} sparse={sparse}")
+        return 0
 
     if args.check_stream_v3:
         check_stream_v3(args.qemu)

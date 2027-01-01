@@ -282,6 +282,28 @@ The selection survives subsequent saves in this process. It does not
 change receive capabilities or travel with the VM. A peer without these
 commands requires manual version selection at launch.
 
+### Confirm the receiver before retiring the source
+
+A sender can finish writing a small migration stream into the socket
+before the receiver reports a staging failure. For a bidirectional
+transport that supports it, enable QEMU's `return-path` capability on
+both endpoints before starting migration. This lets the receiver report
+late errors to the sender. FEMU stream negotiation does not enable it.
+
+Check `query-migrate` on both peers for the current transfer. Keep the
+source until the destination has completed loading and the manager has
+confirmed ownership. A disconnected monitor leaves the outcome uncertain.
+Fence the other copy before resuming either VM. If the receiver exited
+on a staging error, correct its storage limit and start a fresh incoming
+process before retrying from the surviving source.
+
+On Linux, run `python3 hw/femu/scripts/femu-scale-bench.py --qemu QEMU
+--check-recovery` with QEMU replaced by the emulator path. The test
+cancels twice before switchover, limits only a disposable receiver's
+file size, checks that the sender sees failure, writes new data and
+retries to a fresh receiver. It verifies the destination data and FTL
+mappings for dense and sparse v2 and v3 transfers.
+
 ### Opt-in 64-bit FTL stream
 
 For dense or sparse metadata beyond the v2 limits, set `mig_stream_v3=on` and
