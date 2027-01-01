@@ -430,6 +430,56 @@ static void test_fdp_multi_ruh_isolation(void)
     ftl_engine_destroy(eng);
 }
 
+static void test_zns_partial_overrun(void)
+{
+    FemuZnsConfig cfg;
+    FemuIssue issue = { 0 };
+    FemuZnsStats stats;
+    FemuZnsEngine *engine;
+    ZftlIo io = { .op = ZFTL_OP_APPEND, .nsid = 1, .nlb = 1 };
+    uint64_t zone_lbas;
+
+    femu_zns_config_default(&cfg);
+    cfg.devsz_mb = 64;
+    cfg.lba_bytes = 4096;
+    cfg.zone_size_bytes = cfg.zone_cap_bytes = 4ULL << 20;
+    cfg.num_ch = cfg.num_lun = 2;
+    cfg.num_plane = 1;
+    cfg.num_blk = 16;
+    cfg.num_wc = 1;
+    zone_lbas = cfg.zone_size_bytes / cfg.lba_bytes;
+    engine = zftl_engine_create(&cfg, NULL);
+    g_assert_nonnull(engine);
+
+    /* Alternating zones evicts a partially filled NAND page every time.
+     * Neither logical write pointer should reach the end of its zone. */
+    for (uint64_t i = 0; i < 2 * zone_lbas; i++) {
+        ZftlResult result;
+
+        io.slba = (i % 2) * zone_lbas;
+        result = zftl_submit(engine, &issue, &io);
+        issue.arrival_ns = result.completion_ns;
+        if (result.status == FEMU_MODEL_ERR_CAP_EXCEEDED) {
+            break;
+        }
+        g_assert_cmpuint(result.status, ==, FEMU_MODEL_OK);
+    }
+    zftl_engine_stats(engine, &stats);
+    g_assert_cmpuint(stats.page_overruns, >, 0);
+    io.op = ZFTL_OP_RESET_ZONE;
+    g_assert_cmpuint(zftl_submit(engine, &issue, &io).status, ==,
+                     FEMU_MODEL_ERR_CAP_EXCEEDED);
+    io.op = ZFTL_OP_RESET_ALL;
+    g_assert_cmpuint(zftl_submit(engine, &issue, &io).status, ==, FEMU_MODEL_OK);
+    io.op = ZFTL_OP_READ;
+    g_assert_cmpuint(zftl_submit(engine, &issue, &io).status, ==, FEMU_MODEL_OK);
+    zftl_engine_stats(engine, &stats);
+    g_assert_cmpuint(stats.mapped_read_pages, ==, 0);
+    io.op = ZFTL_OP_APPEND;
+    g_assert_cmpuint(zftl_submit(engine, &issue, &io).status, ==, FEMU_MODEL_OK);
+    zftl_engine_destroy(engine);
+}
+
 static void test_zns_engine(void)
 {
     FemuZnsConfig zcfg;
@@ -718,6 +768,8 @@ int main(int argc, char **argv)
                     test_bbssd_checkpoint_continuation);
     g_test_add_func("/femu/ftl-engine/fdp-multi-ruh",
                     test_fdp_multi_ruh_isolation);
+    g_test_add_func("/femu/ftl-engine/zns-partial-overrun",
+                    test_zns_partial_overrun);
     g_test_add_func("/femu/ftl-engine/zns-write-append-reset",
                     test_zns_engine);
     g_test_add_func("/femu/ftl-engine/large-sparse-metadata-only",
