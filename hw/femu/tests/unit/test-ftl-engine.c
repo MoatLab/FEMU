@@ -237,6 +237,42 @@ static void test_bbssd_payload_buffer_and_power_cut(void)
     res = ftl_submit(byte_eng, &iss, &io);
     g_assert_cmpuint(res.status, ==, FEMU_MODEL_ERR_COMPARE_MISCOMPARE);
 
+    io.write_buf = NULL;
+    res = ftl_submit(byte_eng, &iss, &io);
+    g_assert_cmpuint(res.status, ==, FEMU_MODEL_ERR_UNSUPPORTED);
+    io.op = (FtlOp)99;
+    res = ftl_submit(byte_eng, &iss, &io);
+    g_assert_cmpuint(res.status, ==, FEMU_MODEL_ERR_UNSUPPORTED);
+
+    char before[65], after[65];
+    ftl_engine_mapping_digest(byte_eng, 1, before);
+    io.op = FTL_OP_WRITE_ZEROES;
+    io.flags = FTL_IO_F_FUA;
+    io.slba = 1;
+    io.nlb = 1;
+    res = ftl_submit(byte_eng, &iss, &io);
+    g_assert_cmpuint(res.status, ==, FEMU_MODEL_OK);
+    ftl_engine_mapping_digest(byte_eng, 1, after);
+    g_assert_cmpstr(before, !=, after);
+    io.op = FTL_OP_READ;
+    io.slba = 0;
+    io.nlb = 8;
+    res = ftl_submit(byte_eng, &iss, &io);
+    g_assert_cmpuint(res.status, ==, FEMU_MODEL_OK);
+    memset(buf_a + 512, 0, 512);
+    g_assert_cmpmem(rd, sizeof(rd), buf_a, sizeof(buf_a));
+
+    io.op = FTL_OP_WRITE;
+    io.flags = 0;
+    res = ftl_submit(byte_eng, &iss, &io);
+    g_assert_cmpuint(res.status, ==, FEMU_MODEL_ERR_UNSUPPORTED);
+    io.flags = FTL_IO_F_TIMING_ONLY;
+    res = ftl_submit(byte_eng, &iss, &io);
+    g_assert_cmpuint(res.status, ==, FEMU_MODEL_OK);
+    io.op = FTL_OP_COMPARE;
+    io.write_buf = buf_a;
+    res = ftl_submit(byte_eng, &iss, &io);
+    g_assert_cmpuint(res.status, ==, FEMU_MODEL_ERR_UNSUPPORTED);
     ftl_engine_destroy(byte_eng);
 }
 

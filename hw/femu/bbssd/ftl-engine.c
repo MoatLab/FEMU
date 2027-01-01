@@ -1038,7 +1038,8 @@ static uint64_t eng_seal_oneshot(struct ssd *ssd, uint64_t earliest)
 
 static struct buffer_entry *eng_wb_find(struct ssd *ssd, uint64_t lpn)
 {
-    return g_hash_table_lookup(ssd->eng_wb_index, &lpn);
+    return ssd->write_buffer_cnt ?
+           g_hash_table_lookup(ssd->eng_wb_index, &lpn) : NULL;
 }
 
 static uint64_t eng_wb_destage(struct ssd *ssd, int budget, uint64_t stime)
@@ -1566,7 +1567,9 @@ FemuBlockEngine *ftl_engine_create(const FemuBlockConfig *cfg, char **err_out)
     }
 
     QTAILQ_INIT(&ssd->write_buffer);
-    ssd->eng_wb_index = g_hash_table_new(g_int64_hash, g_int64_equal);
+    if (ssd->sp.buffer_size) {
+        ssd->eng_wb_index = g_hash_table_new(g_int64_hash, g_int64_equal);
+    }
     if (c->fdp_enabled) {
         if (!eng_init_fdp(ssd, c)) {
             if (err_out) {
@@ -1888,8 +1891,7 @@ FtlResult ftl_submit(FemuBlockEngine *eng, const FemuIssue *issue,
             uint64_t l2p_lat = (l2p_done - eff_arrival) +
                                (uint64_t)spp->l2p_dram_ns;
 
-            struct buffer_entry *be = ssd->write_buffer_cnt ?
-                                      eng_wb_find(ssd, lpn) : NULL;
+            struct buffer_entry *be = eng_wb_find(ssd, lpn);
 
             if (be) {
                 uint64_t ready = MAX(eff_arrival, be->data_ready_ns);

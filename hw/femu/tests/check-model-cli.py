@@ -5,6 +5,8 @@
 import json
 import subprocess
 import sys
+import tempfile
+from pathlib import Path
 
 
 def run(binary, reads, count, lba):
@@ -20,17 +22,62 @@ def run(binary, reads, count, lba):
     return row
 
 
+def replay_checks(binary):
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "commands.csv"
+        image = Path(tmp) / "state"
+
+        def submit(rows, *args, reject=None):
+            path.write_text("\n".join(rows) + "\n", encoding="ascii")
+            proc = subprocess.run([binary, "--mode", "bbssd", "--trace",
+                                   str(path), *args], capture_output=True,
+                                  text=True, timeout=30)
+            if reject:
+                if proc.returncode != 2 or reject not in proc.stderr:
+                    raise RuntimeError((proc.returncode, proc.stderr))
+                return None
+            proc.check_returncode()
+            return json.loads(proc.stdout)
+
+        write = "0,,1,1,1,1,0,8,0"
+        zero = "1,,1,2,1,8,0,8,0"
+        submit([write, "1,,1,2,2,2,0,8,0"], reject="single valid namespace")
+        submit(["0,,1,1,1,5,0,8,0"], "--payload-mode", "bytes",
+               reject="comparison bytes")
+        submit([write], "--payload-mode", "bytes", "--save-checkpoint",
+               str(image), reject="requires write data")
+        submit([zero], reject="deac column")
+        assigned = submit([zero + ",,1,0"], "--mapping-digest")
+        removed = submit([zero + ",,0,1"], "--mapping-digest")
+        if (assigned["failed_commands"] or removed["failed_commands"] or
+                assigned["mapping_digest"] == removed["mapping_digest"] or
+                assigned["run_host_write_pages"] != 1 or
+                removed["run_host_write_pages"] != 0):
+            raise RuntimeError((assigned, removed))
+
+        saved = submit([write], "--buffer-size", "16",
+                       "--save-checkpoint", str(image))
+        loaded = submit(["2,,1,3,4294967295,0,,,0"], "--buffer-size", "16",
+                        "--from-checkpoint", str(image))
+        if (saved["run_nand_write_pages"] or
+                saved["checkpoint_nand_write_pages"] != 1 or
+                loaded["run_host_write_pages"] or
+                loaded["host_write_pages"] != 1 or loaded["failed_commands"]):
+            raise RuntimeError((saved, loaded))
+
+
 def main(binary):
+    replay_checks(binary)
     # The default 256 MiB namespace fits exactly 65536 4 KiB appends.
     for lba in (512, 4096):
         full = run(binary, 0, 65536, lba)
-        if full["read_ops"] or full["reset_ops"]:
+        if full["read_ops"] or full["reset_ops"] or full["page_overruns"]:
             raise RuntimeError(f"premature reset: {full}")
         wrapped = run(binary, 0, 65537, lba)
         if wrapped["read_ops"] or not wrapped["reset_ops"]:
             raise RuntimeError(f"no reset on wrap: {wrapped}")
         reads = run(binary, 100, 1000, lba)
-        if reads["write_ops"] or reads["reset_ops"]:
+        if reads["write_ops"] or reads["reset_ops"] or reads["mapped_read_pages"]:
             raise RuntimeError(f"read-only workload wrote data: {reads}")
         mixed = run(binary, 75, 1000, lba)
         if not mixed["read_ops"] or not mixed["write_ops"]:

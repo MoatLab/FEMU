@@ -1030,7 +1030,9 @@ static bool bench_zns(FemuZnsEngine *eng, const SynthWorkload *sw,
                 writes = 0;
             }
             io.op = ZFTL_OP_APPEND;
-            io.slba = (writes++ % zones) * stride;
+            /* Finish one zone before opening the next to avoid partial
+             * cache evictions consuming the synthetic capacity. */
+            io.slba = (writes++ / pages) * stride;
         }
         issue.id = issue.sequence = ++seq;
         issue.arrival_ns = now;
@@ -1899,7 +1901,7 @@ int main(int argc, char **argv)
                     "usage: femu-model [--mode bbssd|fdp|znssd] "
                     "[--payload-mode metadata-only|bytes] "
                     "[--from-checkpoint FILE] [--save-checkpoint FILE] "
-                    "[--checked-checkpoint] [--trace IN.csv] [--output OUT.csv] [--bench-ops N] [--power-cut-after N]\n");
+                    "[--checked-checkpoint] [--trace IN.csv] [--output OUT.csv] [--bench-ops N] [--issue-gap-ns N] [--mapping-digest] [--power-cut-after N]\n");
             return 2;
         }
     }
