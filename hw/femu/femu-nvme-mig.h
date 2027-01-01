@@ -120,6 +120,7 @@ typedef struct FemuNvmeMigState {
 } FemuNvmeMigState;
 
 /* Caller holds nvme_mig_lock for summary only. */
+void femu_cdq_drain_locked(FemuCtrl *n);
 uint64_t femu_cdq_summary(FemuNvmeMigState *ms, uint32_t *count);
 uint16_t femu_cdq_track(FemuCtrl *n, uint16_t cdqid, bool enable, NvmeCqe *cqe);
 uint16_t femu_cdq_report(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe,

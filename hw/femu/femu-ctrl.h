@@ -609,6 +609,10 @@ typedef struct FemuCtrl {
     FemuNvmeMigState nvme_mig;
     FemuNvmeMigState *mig_tracking;
     QemuMutex       nvme_mig_lock;
+    QemuCond        cdq_changed;
+    struct CdqWaiter *cdq_first, *cdq_last;
+    unsigned        cdq_barriers;
+    uint64_t        cdq_wait_ns, cdq_dma_ns, cdq_batches;
     Error           *migration_blocker;
     VMChangeStateEntry *mig_vmstate_cb;
     bool            mig_vm_stopped;

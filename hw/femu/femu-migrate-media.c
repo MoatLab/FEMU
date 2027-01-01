@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Namespace logical state is independent of physical page ownership. */
 #include "qemu/osdep.h"
+#include "qemu/units.h"
+#include "qapi/error.h"
 #include "qemu/bitmap.h"
 #include "qemu/crc32c.h"
 #include "migration/qemu-file-types.h"
@@ -17,6 +19,7 @@ struct FemuMigMedia {
     uint32_t vector[FEMU_MIG_MAX_Q];
     uint8_t *lsi;
     size_t lsi_len;
+    uint8_t alert, pending, unacked;
     MigNamespace ns[];
 };
 
@@ -109,6 +112,9 @@ static bool media_save(QEMUFile *f, void *pv, size_t size,
     for (unsigned i = 0; i <= n->nr_io_queues; i++) {
         qemu_put_be32(f, n->features.int_vector_config[i]);
     }
+    qemu_put_byte(f, n->lsi_alert);
+    qemu_put_byte(f, n->lsi_comp_pending);
+    qemu_put_byte(f, n->lsi_comp_unacked);
     qemu_put_be32(f, lsi->len);
     qemu_put_buffer(f, lsi->data, lsi->len);
     if (qemu_file_get_error(f)) {
@@ -156,6 +162,12 @@ static bool media_load(QEMUFile *f, void *pv, size_t size,
             goto bad;
         }
     }
+    m->alert = qemu_get_byte(f);
+    m->pending = qemu_get_byte(f);
+    m->unacked = qemu_get_byte(f);
+    if (m->alert > 2 || m->pending > 1 || m->unacked > 1) {
+        goto bad;
+    }
     m->lsi_len = qemu_get_be32(f);
     if (!m->lsi_len || m->lsi_len > femu_lsi_save_max(n)) {
         goto bad;
@@ -199,7 +211,8 @@ void femu_mig_install_media(FemuCtrl *n)
         ns->util = g_steal_pointer(&s->util);
         ns->uncorrectable = g_steal_pointer(&s->unc);
         ns->err_rec = s->err_rec;
-        ns->lsi_nr_unc = bitmap_count_one(ns->uncorrectable, s->blocks);
+        ns->lsi_nr_unc = bitmap_count_one(ns->uncorrectable, ns->ns_blks);
+        qatomic_inc(&ns->lsi_media_ver);
         nvme_bitmap_zero(ns->util_pop, ns->util_pop_leaves);
         for (uint64_t j = 0; j < ns->util_pop_leaves; j++) {
             uint64_t start = j * NVME_BM_LEAF_BITS;
@@ -210,6 +223,13 @@ void femu_mig_install_media(FemuCtrl *n)
             }
         }
     }
+    /* Cold restore re-arms alerts. A live guest retains the corresponding
+     * request, so keep its acknowledgment and generation instead. */
+    n->lsi_alert = m->alert;
+    n->lsi_alert_gen = ldq_le_p(m->lsi + 20);
+    n->lsi_comp_pending = m->pending;
+    n->lsi_comp_unacked = m->unacked;
+    n->lsi_cache_ok = false;
     memcpy(n->features.int_vector_config, n->mig_media->vector,
            (n->nr_io_queues + 1) * sizeof(uint32_t));
 }

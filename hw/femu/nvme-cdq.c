@@ -3,6 +3,7 @@
 #include "qemu/osdep.h"
 #include "hw/pci/pci.h"
 #include "nvme.h"
+#include "trace.h"
 
 static FemuCdq *mig_find_cdq(FemuNvmeMigState *ms, uint16_t cdqid)
 {
@@ -141,12 +142,32 @@ static bool cdq_dma_write(FemuCtrl *n, const FemuCdq *q, uint32_t off,
     return true;
 }
 
+/* A submitter retains its stack node until the batch containing it
+ * retires. Only the FIFO leader writes guest memory. */
+typedef struct CdqWaiter {
+    struct CdqWaiter *next;
+    FemuUdmqEntry entry;
+    bool done;
+} CdqWaiter;
+
+void femu_cdq_drain_locked(FemuCtrl *n)
+{
+    n->cdq_barriers++;
+    while (n->cdq_first) {
+        qemu_cond_wait(&n->cdq_changed, &n->nvme_mig_lock);
+    }
+    if (!--n->cdq_barriers) {
+        qemu_cond_broadcast(&n->cdq_changed);
+    }
+}
+
 void femu_nvme_mig_reset(FemuCtrl *n)
 {
     FemuNvmeMigState *ms = &n->nvme_mig;
 
-    qatomic_set(&ms->udmq_active, false);
     qemu_mutex_lock(&n->nvme_mig_lock);
+    femu_cdq_drain_locked(n);
+    qatomic_set(&ms->udmq_active, false);
     for (int i = 0; i < FEMU_NVME_MAX_CDQ; i++) {
         cdq_free_pages(&ms->cdqs[i]);
     }
@@ -160,38 +181,80 @@ void femu_nvme_mig_record_write(FemuCtrl *n, uint32_t nsid, uint64_t slba,
 {
     FemuNvmeMigState *ms = &n->nvme_mig;
     FemuCdq *q;
-    FemuUdmqEntry ent;
-    uint32_t slot;
-    uint32_t next_tail;
-    uint32_t off;
+    CdqWaiter self = { 0 }, *w;
+    FemuUdmqEntry batch[32];
+    uint32_t space, count = 0;
+    uint64_t start;
+    bool ok;
 
     if (!n->nvme_live_mig || !qatomic_read(&ms->udmq_active)) {
         return;
     }
+    start = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
     qemu_mutex_lock(&n->nvme_mig_lock);
+    while (n->cdq_barriers) {
+        qemu_cond_wait(&n->cdq_changed, &n->nvme_mig_lock);
+    }
     q = mig_find_cdq(ms, ms->active_udmq_id);
     if (!ms->udmq_active || !q || !q->cap_entries || !q->pages) {
-        qemu_mutex_unlock(&n->nvme_mig_lock);
-        return;
+        goto out;
     }
-    slot = q->tail % q->cap_entries;
-    next_tail = (slot + 1U) % q->cap_entries;
-    if (next_tail == q->head) {
-        q->dropped++;
-        qemu_mutex_unlock(&n->nvme_mig_lock);
-        return;
-    }
-    ent.nsid = cpu_to_le32(nsid);
-    ent.nlb = cpu_to_le32(nlb);
-    ent.slba = cpu_to_le64(slba);
-    ent.seq = cpu_to_le64(++ms->udmq_seq);
-    off = slot * (uint32_t)sizeof(ent);
-    if (cdq_dma_write(n, q, off, &ent, (uint32_t)sizeof(ent))) {
-        q->tail = next_tail;
-        q->posted++;
+    self.entry.nsid = cpu_to_le32(nsid);
+    self.entry.nlb = cpu_to_le32(nlb);
+    self.entry.slba = cpu_to_le64(slba);
+    if (n->cdq_last) {
+        n->cdq_last->next = &self;
     } else {
-        q->dropped++;
+        n->cdq_first = &self;
     }
+    n->cdq_last = &self;
+    while (!self.done && n->cdq_first != &self) {
+        qemu_cond_wait(&n->cdq_changed, &n->nvme_mig_lock);
+    }
+    n->cdq_wait_ns += qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - start;
+    if (self.done) {
+        goto out;
+    }
+
+    /* Stop before ring wrap. Readers can acknowledge only the published
+     * prefix while DMA runs. All page-list mutations use the barrier. */
+    space = MIN(q->cap_entries - 1 - femu_cdq_pending(q),
+                q->cap_entries - q->tail);
+    if (!space) {
+        q->dropped++;
+        count = 1;
+    } else {
+        for (w = &self; w && count < MIN(space, ARRAY_SIZE(batch)); w = w->next) {
+            batch[count] = w->entry;
+            batch[count++].seq = cpu_to_le64(++ms->udmq_seq);
+        }
+        qemu_mutex_unlock(&n->nvme_mig_lock);
+        start = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+        ok = cdq_dma_write(n, q, q->tail * sizeof(batch[0]), batch,
+                           count * sizeof(batch[0]));
+        start = qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - start;
+        qemu_mutex_lock(&n->nvme_mig_lock);
+        n->cdq_batches++;
+        n->cdq_dma_ns += start;
+        trace_femu_cdq_batch(q->cdqid, count, n->cdq_wait_ns, n->cdq_dma_ns,
+                             n->cdq_batches, ok);
+        if (ok) {
+            q->tail = (q->tail + count) % q->cap_entries;
+            q->posted += count;
+        } else {
+            q->dropped += count;
+        }
+    }
+    while (count--) {
+        w = n->cdq_first;
+        n->cdq_first = w->next;
+        w->done = true;
+    }
+    if (!n->cdq_first) {
+        n->cdq_last = NULL;
+    }
+    qemu_cond_broadcast(&n->cdq_changed);
+out:
     qemu_mutex_unlock(&n->nvme_mig_lock);
 }
 
@@ -272,6 +335,7 @@ uint16_t femu_nvme_cmd_cdq(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe)
         FemuCdq *q;
 
         qemu_mutex_lock(&n->nvme_mig_lock);
+        femu_cdq_drain_locked(n);
         q = mig_find_cdq(ms, cdqid);
         if (!q) {
             qemu_mutex_unlock(&n->nvme_mig_lock);
@@ -319,6 +383,7 @@ uint16_t femu_cdq_track(FemuCtrl *n, uint16_t cdqid, bool enable, NvmeCqe *cqe)
     FemuCdq *q;
 
     QEMU_LOCK_GUARD(&n->nvme_mig_lock);
+    femu_cdq_drain_locked(n);
     q = enable ? mig_find_cdq(ms, cdqid) : NULL;
     if (enable && !q) {
         return NVME_INVALID_FIELD | NVME_DNR;

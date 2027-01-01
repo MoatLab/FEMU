@@ -41,10 +41,16 @@ static uint64_t fnv1a_u64(uint64_t h, uint64_t v)
     return h;
 }
 
-uint64_t femu_migrate_config_digest(const FemuCtrl *n)
+uint64_t femu_migrate_config_digest(FemuCtrl *n)
 {
+    g_autoptr(GPtrArray) ftls = g_ptr_array_new();
+    uint64_t layout;
     uint64_t h = 14695981039346656037ULL;
 
+    if (!femu_mig_layout(n, ftls, &layout)) {
+        return 0;
+    }
+    h = fnv1a_u64(h, layout);
     h = fnv1a_u64(h, (uint64_t)n->femu_mode);
     h = fnv1a_u64(h, (uint64_t)n->memsz);
     h = fnv1a_u64(h, (uint64_t)n->num_namespaces);
@@ -994,6 +1000,10 @@ static bool femu_vmstate_pre_save(void *opaque, Error **errp)
 
     n->mig_hdr.magic = FEMU_MIG_MAGIC;
     n->mig_hdr.config_digest = femu_migrate_config_digest(n);
+    if (!n->mig_hdr.config_digest) {
+        error_setg(errp, "femu: incomplete namespace layout");
+        return false;
+    }
     n->mig_hdr.feature_mask = FEMU_MIG_MEDIA | (n->cmbsz ? 1ULL : 0ULL) |
                               (BBSSD(n) ? 2ULL : 0ULL) |
                               ((n->dbs_addr && n->eis_addr) ? 4ULL : 0ULL);
@@ -1044,6 +1054,10 @@ static bool femu_vmstate_pre_save(void *opaque, Error **errp)
     }
 
     if (mig_send_events(n, n->mig_peer)) {
+        if (n->mig_peer && !n->mig_peer->async_events) {
+            error_setg(errp, "femu: receiver cannot retain pending events");
+            return false;
+        }
         if (!femu_mig_snapshot_events(n)) {
             error_setg(errp, "femu: cannot capture asynchronous event state");
             return false;

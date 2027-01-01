@@ -607,6 +607,7 @@ static void femu_realize_undo(FemuCtrl *n)
         n->aer_bh = NULL;
         qemu_mutex_destroy(&n->aer_lock);
         qemu_mutex_destroy(&n->streams_lock);
+        qemu_cond_destroy(&n->cdq_changed);
         qemu_mutex_destroy(&n->nvme_mig_lock);
     }
     nvme_irq_vectors_cleanup(n);
@@ -1358,6 +1359,7 @@ void femu_realize_steps(PCIDevice *pci_dev, Error **errp)
     QSIMPLEQ_INIT(&n->aer_queue);
     qemu_mutex_init(&n->aer_lock);
     qemu_mutex_init(&n->streams_lock);
+    qemu_cond_init(&n->cdq_changed);
     qemu_mutex_init(&n->nvme_mig_lock);
     femu_nvme_mig_reset(n);
     n->aer_bh = qemu_bh_new_guarded(femu_aer_bh, n,
@@ -1890,6 +1892,7 @@ static void femu_exit(PCIDevice *pci_dev)
     n->aer_bh = NULL;
     qemu_mutex_destroy(&n->aer_lock);
     qemu_mutex_destroy(&n->streams_lock);
+    qemu_cond_destroy(&n->cdq_changed);
     qemu_mutex_destroy(&n->nvme_mig_lock);
     femu_cancel_exit(n);
     if (!n->shared_storage && !n->cxl_dev) {

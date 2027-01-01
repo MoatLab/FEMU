@@ -38,17 +38,15 @@ static uint64_t mig_mix(uint64_t digest, uint64_t value)
 
 /* Enumerate in NSID then shard order. Pointers are local lookup keys only.
  * Hash the ordinal of each alias so peers agree on which slices share an
- * FTL. Fixed independent namespaces retain the original v2 digest. */
-static bool nvme_mig_layout(FemuCtrl *n, GPtrArray *ftls, uint64_t *digest)
+ * FTL. All transfer paths bind the same logical layout. */
+bool femu_mig_layout(FemuCtrl *n, GPtrArray *ftls, uint64_t *digest)
 {
     g_autoptr(GHashTable) ids = g_hash_table_new(g_direct_hash, g_direct_equal);
     uint64_t d = mig_mix(0xcbf29ce484222325ULL, n->femu_mode);
     bool complete = BBSSD(n) && n->namespaces;
-    bool extended = n->ns_mgmt || n->namespace_sizes || nvme_ns_shared(n) ||
-                    n->ftl_shards > 1;
 
     d = mig_mix(mig_mix(d, n->memsz), n->num_namespaces);
-    *digest = d;
+    d = mig_mix(d, 1); /* layout schema */
     for (uint32_t i = 0; i < n->namespace_limit; i++) {
         NvmeNamespace *ns = nvme_ns_allocated(n, i + 1);
         uint32_t shards;
@@ -79,15 +77,11 @@ static bool nvme_mig_layout(FemuCtrl *n, GPtrArray *ftls, uint64_t *digest)
                 g_ptr_array_add(ftls, ssd);
                 id = ftls->len;
                 g_hash_table_insert(ids, ssd, GUINT_TO_POINTER(id));
-            } else {
-                extended = true;
             }
             d = mig_mix(d, id);
         }
     }
-    if (extended) {
-        *digest = d;
-    }
+    *digest = d;
     return complete && ftls->len && ftls->len <= UINT16_MAX + 1U;
 }
 
@@ -187,7 +181,7 @@ static bool nvme_mig_unpack_ftl_stream(FemuCtrl *n, const uint8_t *buf,
     uint32_t nsh;
     SsdPersistKey key = { 0 };
 
-    if (!nvme_mig_layout(n, ftls, &key.digest)) {
+    if (!femu_mig_layout(n, ftls, &key.digest)) {
         return false;
     }
     key.digest1 = key.digest;
@@ -246,6 +240,7 @@ uint16_t femu_nvme_cmd_mig_send(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe)
             nvme_thaw(n);
             ms->suspended_resume_pollers = resume;
             qemu_mutex_lock(&n->nvme_mig_lock);
+            femu_cdq_drain_locked(n);
             ms->suspended = true;
             ms->suspend_cnt++;
             qemu_mutex_unlock(&n->nvme_mig_lock);
@@ -421,7 +416,7 @@ uint16_t femu_nvme_cmd_mig_recv(FemuCtrl *n, NvmeCmd *cmd, NvmeCqe *cqe)
                 return NVME_INTERNAL_DEV_ERROR | NVME_DNR;
             }
         }
-        if (nvme_mig_layout(n, ftls, &digest) && max_bytes > sizeof(blob)) {
+        if (femu_mig_layout(n, ftls, &digest) && max_bytes > sizeof(blob)) {
             if (bbssd_flush_all(n)) {
                 nvme_resume_pollers(n, resume);
                 return NVME_INTERNAL_DEV_ERROR | NVME_DNR;

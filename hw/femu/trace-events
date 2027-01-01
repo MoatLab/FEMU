@@ -27,3 +27,6 @@ femu_event(int line, const char *action, int64_t time_ns, int64_t ran_ns, int ok
 
 # cxlssd/qemu-adapter.c
 femu_cxl_ftl_delta(uint64_t full, uint64_t sent) "full %"PRIu64" sent %"PRIu64
+
+# nvme-cdq.c
+femu_cdq_batch(unsigned id, unsigned count, uint64_t wait_ns, uint64_t dma_ns, uint64_t batches, bool ok) "id %u entries %u cumulative wait %"PRIu64" dma %"PRIu64" batches %"PRIu64" success %d"

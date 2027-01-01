@@ -28,6 +28,7 @@ void femu_mig_capture_tracking(FemuCtrl *n)
     FemuNvmeMigState *copy = g_new(FemuNvmeMigState, 1);
 
     QEMU_LOCK_GUARD(&n->nvme_mig_lock);
+    femu_cdq_drain_locked(n);
     *copy = n->nvme_mig;
     for (unsigned i = 0; i < FEMU_NVME_MAX_CDQ; i++) {
         FemuCdq *q = &copy->cdqs[i];
@@ -42,6 +43,7 @@ void femu_mig_install_tracking(FemuCtrl *n)
 {
     /* Workers are paused. Transfer ownership of every decoded page list. */
     QEMU_LOCK_GUARD(&n->nvme_mig_lock);
+    femu_cdq_drain_locked(n);
     for (unsigned i = 0; i < FEMU_NVME_MAX_CDQ; i++) {
         g_free(n->nvme_mig.cdqs[i].pages);
     }
