@@ -465,9 +465,6 @@ static bool mig_select_output(FemuCtrl *n, const FemuMigrationCaps *peer,
             error_setg(errp, "femu: incompatible migration peer configuration");
             return false;
         }
-        if (!mig_check_event_peer(n, peer, errp)) {
-            return false;
-        }
         if (peer->v2_limit > UINT32_MAX || peer->v3_limit > INT64_MAX) {
             error_setg(errp, "femu: invalid peer migration size limit");
             return false;
@@ -531,6 +528,10 @@ FemuMigrationInfo *femu_migrate_set_peer(FemuCtrl *n,
 
     if (migration_is_running()) {
         error_setg(errp, "femu: cannot change peer during migration");
+        return NULL;
+    }
+    /* Queries must still work if new events invalidate a selected peer. */
+    if (!mig_check_event_peer(n, peer, errp)) {
         return NULL;
     }
     info = mig_describe(n, peer, errp);
@@ -1013,7 +1014,8 @@ static bool femu_vmstate_pre_save(void *opaque, Error **errp)
                    "must finish before VMState save");
         return false;
     }
-    if (!mig_select_output(n, n->mig_peer, &n->mig_hdr.version,
+    if (!mig_check_event_peer(n, n->mig_peer, errp) ||
+        !mig_select_output(n, n->mig_peer, &n->mig_hdr.version,
                            &n->mig_send_limit, errp) ||
         !femu_mig_quiesce(n, errp)) {
         return false;

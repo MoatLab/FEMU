@@ -1992,6 +1992,30 @@ static void vmstate_ack_temperature(FemuCtrlState *c, uint64_t sbuf)
     g_assert_true(warning & NVME_SMART_TEMPERATURE);
 }
 
+static void vmstate_reselect_peer(QTestState *src, QTestState *dst,
+                                  FemuCtrlState *c, uint64_t buf)
+{
+    static const char query[] = "{'execute':'query-femu-migration'}";
+    static const char select_peer[] = "{'execute':'femu-set-migration-peer',"
+                                     "'arguments':{'peer':%p}}";
+    g_autoptr(QDict) info = qtest_qmp_assert_success_ref(dst, query);
+    QDict *caps = qdict_get_qdict(info, "receive");
+    g_autoptr(QDict) legacy = qdict_clone_shallow(caps);
+    g_autoptr(QDict) err = NULL;
+    g_autoptr(QDict) current = NULL;
+
+    g_assert_true(qdict_get_bool(caps, "temperature-latch"));
+    qdict_del(legacy, "temperature-latch");
+    qtest_qmp_assert_success(src, select_peer, qobject_ref(legacy));
+    vmstate_ack_temperature(c, buf);
+    err = qtest_qmp_assert_failure_ref(src, select_peer, qobject_ref(legacy));
+    g_assert_nonnull(strstr(qdict_get_str(err, "desc"), "temperature"));
+    current = qtest_qmp_assert_success_ref(src, query);
+    g_assert_true(qobject_is_equal(QOBJECT(qdict_get_qdict(current, "peer")),
+                                   QOBJECT(legacy)));
+    qtest_qmp_assert_success(src, select_peer, qobject_ref(caps));
+}
+
 static void vmstate_check_temperature(FemuCtrlState *c)
 {
     uint16_t request, completed;
@@ -2100,7 +2124,11 @@ static void vmstate_roundtrip(bool multi, bool sparse, bool cancel, bool v3)
                     false, 0, vector, NULL)), ==, NVME_SUCCESS);
 
     if (!multi && !sparse) {
-        vmstate_ack_temperature(&sc, sbuf);
+        if (v3) {
+            vmstate_reselect_peer(src->qts, dst->qts, &sc, sbuf);
+        } else {
+            vmstate_ack_temperature(&sc, sbuf);
+        }
     }
 
     /*
