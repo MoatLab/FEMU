@@ -300,6 +300,9 @@ def checkpoint_checks(binary):
         if loaded["mapping_digest"] != saved["mapping_digest"]:
             raise RuntimeError(loaded)
 
+        invoke("--from-checkpoint", candidate, *strict, "--buffer-size", "17",
+               "--output", output, reject=True)
+
         for offset in (0, body_size - 1, body_size, -64, -1):
             corrupt = bytearray(original)
             corrupt[offset] ^= 1

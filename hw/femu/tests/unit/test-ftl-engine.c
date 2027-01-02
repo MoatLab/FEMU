@@ -146,6 +146,172 @@ static void test_bbssd_write_read_gc(void)
     ftl_engine_destroy(e2);
 }
 
+static void test_discard_buffered_sectors(void)
+{
+    FemuBlockConfig cfg;
+    FemuIssue issue = { .id = 1, .arrival_ns = 1000 };
+    uint8_t data[8192], readback[8192];
+    FtlIo io = {
+        .op = FTL_OP_WRITE, .nsid = 1, .nlb = 16,
+        .flags = FTL_IO_F_FUA, .write_buf = data,
+    };
+    FtlDiscardRange ranges[] = {
+        { .slba = 7, .nlb = 2 }, { .slba = 2047, .nlb = 2 },
+    };
+    FemuBlockEngine *eng;
+
+    femu_block_config_default(&cfg);
+    cfg.devsz_mb = 1;
+    cfg.nchs = cfg.luns_per_ch = 2;
+    cfg.pgs_per_blk = cfg.blks_per_pl = 16;
+    cfg.payload_mode = FEMU_PAYLOAD_BYTES;
+    cfg.buffer_size = 8;
+    eng = ftl_engine_create(&cfg, NULL);
+    g_assert_nonnull(eng);
+    memset(data, 0x55, sizeof(data));
+    g_assert_cmpuint(ftl_submit(eng, &issue, &io).status, ==, FEMU_MODEL_OK);
+    issue.arrival_ns += 1000000;
+    memset(data, 0xaa, sizeof(data));
+    io.flags = 0;
+    g_assert_cmpuint(ftl_submit(eng, &issue, &io).status, ==, FEMU_MODEL_OK);
+
+    /* A bad trailing range must leave both buffered pages untouched. */
+    io.op = FTL_OP_READ;
+    io.read_buf = readback;
+    io.write_buf = NULL;
+    g_assert_cmpuint(ftl_discard(eng, &issue, 1, ranges, 2).status, ==,
+                     FEMU_MODEL_ERR_LBA_RANGE);
+    g_assert_cmpuint(ftl_submit(eng, &issue, &io).status, ==, FEMU_MODEL_OK);
+    g_assert_cmpmem(readback, sizeof(readback), data, sizeof(data));
+
+    /* Trim across the page boundary, including both durable preimages. */
+    g_assert_cmpuint(ftl_discard(eng, &issue, 1, ranges, 1).status, ==,
+                     FEMU_MODEL_OK);
+    memset(data + 7 * 512, 0, 1024);
+    g_assert_cmpuint(ftl_submit(eng, &issue, &io).status, ==, FEMU_MODEL_OK);
+    g_assert_cmpmem(readback, sizeof(readback), data, sizeof(data));
+    g_assert_true(ftl_power_cut(eng, issue.arrival_ns + 1000000));
+    issue.arrival_ns += 2000000;
+    memset(data, 0x55, sizeof(data));
+    memset(data + 7 * 512, 0, 1024);
+    g_assert_cmpuint(ftl_submit(eng, &issue, &io).status, ==, FEMU_MODEL_OK);
+    g_assert_cmpmem(readback, sizeof(readback), data, sizeof(data));
+    g_assert_true(ftl_engine_check_invariants(eng, NULL));
+    ftl_engine_destroy(eng);
+}
+
+static void test_unconfirmed_group_loss(void)
+{
+    FemuBlockConfig cfg;
+    FemuIssue issue = { .id = 1, .arrival_ns = 1000 };
+    uint8_t data[4096], readback[4096];
+    FtlIo io = {
+        .op = FTL_OP_WRITE, .nsid = 1, .nlb = 8, .write_buf = data,
+    };
+    FemuBlockEngine *eng;
+    FtlEngineStats stats;
+
+    femu_block_config_default(&cfg);
+    cfg.devsz_mb = 1;
+    cfg.nchs = cfg.luns_per_ch = 2;
+    cfg.pgs_per_blk = cfg.blks_per_pl = 16;
+    cfg.payload_mode = FEMU_PAYLOAD_BYTES;
+    cfg.prog_mode = 3;
+    cfg.cell_pages = 3;
+    cfg.oneshot_prog_ns = 900000;
+    cfg.oneshot_latch_ns = 25000;
+    eng = ftl_engine_create(&cfg, NULL);
+    g_assert_nonnull(eng);
+    /* One confirmed group, then two unconfirmed writes to the same LPN. */
+    for (int i = 0; i < 5; i++) {
+        FtlResult res;
+
+        memset(data, i + 1, sizeof(data));
+        io.slba = MIN(i, 3) * 8;
+        res = ftl_submit(eng, &issue, &io);
+        g_assert_cmpuint(res.status, ==, FEMU_MODEL_OK);
+        issue.arrival_ns = res.completion_ns;
+        issue.id++;
+    }
+    ftl_engine_stats(eng, &stats);
+    g_assert_cmpuint(stats.oneshot_groups, ==, 1);
+    g_assert_cmpuint(stats.oneshot_pending, ==, 2);
+    g_assert_true(ftl_power_cut(eng, issue.arrival_ns));
+    ftl_engine_stats(eng, &stats);
+    g_assert_cmpuint(stats.oneshot_cut_lost, ==, 1);
+    g_assert_cmpuint(stats.oneshot_pending, ==, 0);
+    io.op = FTL_OP_READ;
+    io.write_buf = NULL;
+    io.read_buf = readback;
+    for (int i = 0; i < 4; i++) {
+        io.slba = i * 8;
+        memset(data, i == 3 ? 0 : i + 1, sizeof(data));
+        g_assert_cmpuint(ftl_submit(eng, &issue, &io).status, ==,
+                         FEMU_MODEL_OK);
+        g_assert_cmpmem(readback, sizeof(readback), data, sizeof(data));
+    }
+    g_assert_true(ftl_engine_check_invariants(eng, NULL));
+    ftl_engine_destroy(eng);
+}
+
+static void test_failed_fua(void)
+{
+    FemuBlockConfig cfg;
+    FemuIssue issue = { .id = 1, .arrival_ns = 1000 };
+    uint8_t data[4096], readback[4096];
+    FtlIo io = {
+        .op = FTL_OP_WRITE, .nsid = 1, .nlb = 8,
+        .flags = FTL_IO_F_FUA, .write_buf = data,
+    };
+    FemuBlockEngine *eng;
+    FtlEngineStats stats;
+    FtlResult res;
+
+    /* Use the entire raw medium so there is no spare page for an update. */
+    femu_block_config_default(&cfg);
+    cfg.devsz_mb = 1;
+    cfg.nchs = cfg.luns_per_ch = 1;
+    cfg.pgs_per_blk = cfg.blks_per_pl = 16;
+    cfg.payload_mode = FEMU_PAYLOAD_BYTES;
+    cfg.buffer_size = 8;
+    eng = ftl_engine_create(&cfg, NULL);
+    g_assert_nonnull(eng);
+    memset(data, 0x55, sizeof(data));
+    for (int i = 0; i < 256; i++) {
+        io.slba = i * 8;
+        res = ftl_submit(eng, &issue, &io);
+        g_assert_cmpuint(res.status, ==, FEMU_MODEL_OK);
+        issue.arrival_ns = res.completion_ns;
+        issue.id++;
+    }
+    io.slba = 0;
+    io.flags = 0;
+    memset(data, 0xaa, sizeof(data));
+    g_assert_cmpuint(ftl_submit(eng, &issue, &io).status, ==, FEMU_MODEL_OK);
+    io.flags = FTL_IO_F_FUA;
+    memset(data, 0xcc, sizeof(data));
+    res = ftl_submit(eng, &issue, &io);
+    g_assert_cmpuint(res.status, ==, FEMU_MODEL_ERR_CAP_EXCEEDED);
+    g_assert_cmpuint(res.durable_ns, ==, UINT64_MAX);
+    ftl_engine_stats(eng, &stats);
+    g_assert_cmpuint(stats.host_write_pages, ==, 257);
+    g_assert_cmpuint(stats.nand_write_pages, ==, 256);
+    io.op = FTL_OP_READ;
+    io.flags = 0;
+    io.read_buf = readback;
+    io.write_buf = NULL;
+    memset(data, 0xaa, sizeof(data));
+    g_assert_cmpuint(ftl_submit(eng, &issue, &io).status, ==, FEMU_MODEL_OK);
+    g_assert_cmpmem(readback, sizeof(readback), data, sizeof(data));
+    g_assert_true(ftl_power_cut(eng, issue.arrival_ns + 1000000));
+    issue.arrival_ns += 2000000;
+    memset(data, 0x55, sizeof(data));
+    g_assert_cmpuint(ftl_submit(eng, &issue, &io).status, ==, FEMU_MODEL_OK);
+    g_assert_cmpmem(readback, sizeof(readback), data, sizeof(data));
+    g_assert_true(ftl_engine_check_invariants(eng, NULL));
+    ftl_engine_destroy(eng);
+}
+
 static void test_bbssd_buffer_admission(void)
 {
     FemuBlockConfig cfg;
@@ -1067,6 +1233,11 @@ int main(int argc, char **argv)
                     test_bbssd_buffer_admission);
     g_test_add_func("/femu/ftl-engine/overlapping-writes",
                     test_bbssd_overlapping_writes);
+    g_test_add_func("/femu/ftl-engine/discard-buffered-sectors",
+                    test_discard_buffered_sectors);
+    g_test_add_func("/femu/ftl-engine/unconfirmed-group-loss",
+                    test_unconfirmed_group_loss);
+    g_test_add_func("/femu/ftl-engine/failed-fua", test_failed_fua);
     g_test_add_func("/femu/ftl-engine/payload-buffer-power-cut",
                     test_bbssd_payload_buffer_and_power_cut);
 #ifdef __linux__
