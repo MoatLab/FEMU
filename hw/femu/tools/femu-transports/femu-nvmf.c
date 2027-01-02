@@ -1178,6 +1178,28 @@ static void nvmf_test_enable(int fd, bool enabled)
     assert((rsp.cqe.status >> 1) == 0);
 }
 
+/* The engine lock is held by the test until the queue is revoked. */
+static void nvmf_test_pending(NvmfTarget *t, int fd, const NvmfCmd *cmd,
+                              const void *data, uint32_t len)
+{
+    uint64_t prior;
+
+    pthread_mutex_lock(&t->lock);
+    prior = t->tcp_cmds;
+    pthread_mutex_unlock(&t->lock);
+    nvmf_cli_cmd(fd, cmd, data, len);
+    for (unsigned i = 0; ; i++) {
+        pthread_mutex_lock(&t->lock);
+        bool received = t->tcp_cmds > prior;
+        pthread_mutex_unlock(&t->lock);
+        if (received) {
+            break;
+        }
+        assert(i < 5000);
+        usleep(1000);
+    }
+}
+
 /*
  * Hold model admission until the old queue loses its slot. A command
  * waiting with a full payload must not use the replacement queue.
@@ -1193,7 +1215,10 @@ static int nvmf_test_reenable(NvmfTarget *t, struct sockaddr_in *sin,
     NvmeTcpRspPdu rsp;
     NvmeTcpR2tPdu r2t;
     uint8_t data[4096] = { 0 };
-    uint64_t prior;
+    NvmfCmd trim = { .opcode = 9, .cid = 212, .nsid = 1,
+                     .cdw11 = FEMU_DSM_DEALLOCATE };
+    NvmfDsmRange range = { .slba = 8, .nlb = 8 };
+    uint64_t seq;
 
     nvmf_test_enable(second, true);
     other = nvmf_cli_connect_queue(sin, 1, t->nqn, 2, 0);
@@ -1202,20 +1227,7 @@ static int nvmf_test_reenable(NvmfTarget *t, struct sockaddr_in *sin,
     assert(r2t.hdr.type == NVME_TCP_R2T);
 
     pthread_mutex_lock(&t->engine_lock);
-    pthread_mutex_lock(&t->lock);
-    prior = t->tcp_cmds;
-    pthread_mutex_unlock(&t->lock);
-    nvmf_cli_cmd(old, &write, data, sizeof(data));
-    for (unsigned i = 0; ; i++) {
-        pthread_mutex_lock(&t->lock);
-        bool received = t->tcp_cmds > prior;
-        pthread_mutex_unlock(&t->lock);
-        if (received) {
-            break;
-        }
-        assert(i < 5000);
-        usleep(1000);
-    }
+    nvmf_test_pending(t, old, &write, data, sizeof(data));
     nvmf_test_enable(admin, false);
     nvmf_test_enable(admin, true);
     replacement = nvmf_cli_connect_queue(sin, 1, t->nqn, 1, 0);
@@ -1227,9 +1239,29 @@ static int nvmf_test_reenable(NvmfTarget *t, struct sockaddr_in *sin,
     nvmf_cli_cmd(other, &flush, NULL, 0);
     assert(io_all(other, &rsp, sizeof(rsp), false));
     assert(rsp.cqe.cid == flush.cid && !(rsp.cqe.status >> 1));
+
+    /* An admin disconnect revokes a fully received discard as well. */
+    pthread_mutex_lock(&t->engine_lock);
+    seq = t->seq;
+    nvmf_test_pending(t, other, &trim, &range, sizeof(range));
     close(second);
     assert(recv(other, &rsp, sizeof(rsp), 0) == 0);
     close(other);
+    pthread_mutex_unlock(&t->engine_lock);
+    for (unsigned i = 0; ; i++) {
+        pthread_mutex_lock(&t->lock);
+        bool detached = !t->controllers[1].active;
+        pthread_mutex_unlock(&t->lock);
+        if (detached) {
+            break;
+        }
+        assert(i < 5000);
+        usleep(1000);
+    }
+    pthread_mutex_lock(&t->engine_lock);
+    assert(t->seq == seq);
+    pthread_mutex_unlock(&t->engine_lock);
+
     nvmf_cli_cmd(replacement, &flush, NULL, 0);
     assert(io_all(replacement, &rsp, sizeof(rsp), false));
     assert(rsp.cqe.cid == flush.cid && !(rsp.cqe.status >> 1));
