@@ -146,6 +146,38 @@ static void test_bbssd_write_read_gc(void)
     ftl_engine_destroy(e2);
 }
 
+static void test_bbssd_buffer_admission(void)
+{
+    FemuBlockConfig cfg;
+    FemuIssue issue = { .id = 1, .arrival_ns = 1000 };
+    FtlIo write = { .op = FTL_OP_WRITE, .nsid = 1, .nlb = 8 };
+    FemuBlockEngine *eng;
+    FtlResult result;
+
+    femu_block_config_default(&cfg);
+    cfg.buffer_size = 4;
+    cfg.buffer_thres_pcent = 50;
+    cfg.dram_hit_ns = 500;
+    eng = ftl_engine_create(&cfg, NULL);
+    g_assert_nonnull(eng);
+
+    /* Fill both available slots, then trigger a two-page drain. */
+    for (unsigned i = 0; i < 4; i++) {
+        write.slba = i * write.nlb;
+        result = ftl_submit(eng, &issue, &write);
+        g_assert_cmpuint(result.status, ==, FEMU_MODEL_OK);
+        if (i < 2) {
+            g_assert_cmpuint(result.latency_ns, ==, cfg.dram_hit_ns);
+        } else {
+            /* Both admissions wait for release, including the next SQE. */
+            g_assert_cmpuint(result.latency_ns, ==,
+                             cfg.dram_hit_ns + cfg.pg_wr_lat);
+        }
+        issue.id++;
+    }
+    ftl_engine_destroy(eng);
+}
+
 static void test_bbssd_overlapping_writes(void)
 {
     FemuBlockConfig cfg;
@@ -1031,6 +1063,8 @@ int main(int argc, char **argv)
     g_test_add_func("/femu/ftl-engine/geometry-bounds", test_geometry_bounds);
     g_test_add_func("/femu/ftl-engine/bbssd-write-read-gc",
                     test_bbssd_write_read_gc);
+    g_test_add_func("/femu/ftl-engine/buffer-admission",
+                    test_bbssd_buffer_admission);
     g_test_add_func("/femu/ftl-engine/overlapping-writes",
                     test_bbssd_overlapping_writes);
     g_test_add_func("/femu/ftl-engine/payload-buffer-power-cut",

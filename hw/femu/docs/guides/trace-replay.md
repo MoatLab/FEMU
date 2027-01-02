@@ -692,8 +692,10 @@ the maximum block wear per unit, including unused units.
 The standalone model tracks when each buffered payload is available.
 A buffered read, overwrite, eviction or direct FUA overwrite waits for
 that payload. When the buffer reaches its watermark, the model releases
-the evicted slots as a batch after the last eviction finishes. Writes to
-existing entries can proceed independently. A flush drains buffered
+the evicted slots as a batch after the last eviction finishes. Incoming
+DRAM service can overlap eviction. A new page becomes available only
+after both the transfer and the slot release complete. Writes to existing
+entries can proceed independently. A flush drains buffered
 writes and pending one-shot groups and waits for previously issued write
 and trim work across the engine. It can therefore take time even when
 the buffer is empty.

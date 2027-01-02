@@ -1976,7 +1976,7 @@ FtlResult ftl_submit(FemuBlockEngine *eng, const FemuIssue *issue,
             for (uint64_t lpn = start_lpn; lpn <= end_lpn; lpn++) {
                 struct buffer_entry *be = eng_wb_find(ssd, lpn);
                 bool buffered = be != NULL;
-                uint64_t ready;
+                uint64_t ready, release;
                 FemuWaitParts bp = { 0 };
 
                 if (!be && ssd->write_buffer_cnt >= watermark) {
@@ -1986,8 +1986,8 @@ FtlResult ftl_submit(FemuBlockEngine *eng, const FemuIssue *issue,
                         break;
                     }
                 }
-                ready = MAX(eff_arrival, be ? be->data_ready_ns :
-                                              ssd->eng_wb_release_ns);
+                ready = be ? MAX(eff_arrival, be->data_ready_ns) : eff_arrival;
+                release = be ? ready : MAX(ready, ssd->eng_wb_release_ns);
                 if (!be) {
                     be = calloc(1, sizeof(*be));
                     if (!be) {
@@ -2012,13 +2012,15 @@ FtlResult ftl_submit(FemuBlockEngine *eng, const FemuIssue *issue,
                     ssd->write_buffer_cnt++;
                 }
                 /*
-                 * A slot is readable and eligible for eviction only once
-                 * the controller has accepted its newest payload.
+                 * Like the controller, overlap incoming DRAM service with
+                 * eviction. Neither reads nor eviction of the new page may
+                 * start until the payload and the slot are both ready.
                  */
-                bp.ns[FEMU_WAIT_BUFFER] = ready - eff_arrival;
+                bp.ns[FEMU_WAIT_BUFFER] = release - eff_arrival;
                 be->data_ready_ns = eng_dram_book(ssd, FEMU_DRAM_TAG_WB |
                                                   (lpn * page_bytes),
                                                   page_bytes, ready) + hit_lat;
+                be->data_ready_ns = MAX(be->data_ready_ns, release);
                 femu_wait_parts_branch(&maxlat, &best,
                                        be->data_ready_ns - issue->arrival_ns,
                                        &bp);
