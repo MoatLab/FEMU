@@ -10,6 +10,12 @@
  */
 #define MIG_EVENT_LIMIT (FEMU_AER_MAX_NS_QUEUED + FEMU_AER_MAX_QUEUED)
 
+enum {
+    MIG_NOTICE_PENDING = 1u << 0,
+    MIG_NOTICE_MASKED = 1u << 1,
+    MIG_TEMP_ISSUED = 1u << 2,
+};
+
 typedef struct FemuMigEvent {
     uint32_t nsid;
     NvmeAerResult result;
@@ -53,7 +59,9 @@ bool femu_mig_snapshot_events(FemuCtrl *n)
     memcpy(state->holds, n->aer_held, state->held * sizeof(*state->holds));
     memcpy(state->nsids, n->changed_nsids, state->changed * sizeof(uint32_t));
     state->mask = n->aer_mask;
-    state->notices = n->ns_notice_pending | (n->ns_notice_masked << 1);
+    state->notices = (n->ns_notice_pending ? MIG_NOTICE_PENDING : 0) |
+                     (n->ns_notice_masked ? MIG_NOTICE_MASKED : 0) |
+                     (n->temp_warn_issued ? MIG_TEMP_ISSUED : 0);
     state->health = qatomic_read(&n->health_pending);
     for (unsigned i = 0; i < ARRAY_SIZE(state->shown); i++) {
         if (state->mask & (1u << i)) {
@@ -139,7 +147,9 @@ static bool mig_events_load(QEMUFile *f, void *pv, size_t size,
     s->health = qemu_get_be32(f);
     if (s->held > n->aerl + 1 || (s->held && !n->mig_was_enabled) ||
         s->queued > ARRAY_SIZE(s->events) ||
-        s->changed > ARRAY_SIZE(s->nsids) || s->notices > 3) {
+        s->changed > ARRAY_SIZE(s->nsids) ||
+        (s->notices & ~(MIG_NOTICE_PENDING | MIG_NOTICE_MASKED |
+                        MIG_TEMP_ISSUED))) {
         goto invalid;
     }
     for (unsigned i = 0; i < ARRAY_SIZE(s->shown); i++) {
@@ -208,8 +218,9 @@ void femu_mig_install_events(FemuCtrl *n)
     n->changed_ns_count = s->changed;
     memcpy(n->changed_nsids, s->nsids, sizeof(s->nsids));
     n->aer_mask = s->mask;
-    n->ns_notice_pending = s->notices & 1;
-    n->ns_notice_masked = s->notices & 2;
+    n->ns_notice_pending = s->notices & MIG_NOTICE_PENDING;
+    n->ns_notice_masked = s->notices & MIG_NOTICE_MASKED;
+    n->temp_warn_issued = !!(s->notices & MIG_TEMP_ISSUED);
     qatomic_set(&n->health_pending, s->health);
     for (unsigned i = 0; i < ARRAY_SIZE(s->shown); i++) {
         n->aer_shown[i].log_page = s->shown[i].result.log_page;

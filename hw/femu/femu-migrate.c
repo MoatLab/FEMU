@@ -433,7 +433,22 @@ static bool mig_send_events(FemuCtrl *n, const FemuMigrationCaps *peer)
     return n->mig_async_events || (peer && peer->async_events) ||
            n->outstanding_aers || n->aer_queued || n->changed_ns_count ||
            n->aer_mask || n->ns_notice_pending || n->ns_notice_masked ||
-           qatomic_read(&n->health_pending);
+           n->temp_warn_issued || qatomic_read(&n->health_pending);
+}
+
+static bool mig_check_event_peer(FemuCtrl *n, const FemuMigrationCaps *peer,
+                                 Error **errp)
+{
+    if (peer && mig_send_events(n, peer) && !peer->async_events) {
+        error_setg(errp, "femu: peer cannot receive asynchronous events");
+        return false;
+    }
+    if (peer && n->temp_warn_issued &&
+        !(peer->has_temperature_latch && peer->temperature_latch)) {
+        error_setg(errp, "femu: peer cannot retain temperature alert state");
+        return false;
+    }
+    return true;
 }
 
 static bool mig_select_output(FemuCtrl *n, const FemuMigrationCaps *peer,
@@ -450,8 +465,7 @@ static bool mig_select_output(FemuCtrl *n, const FemuMigrationCaps *peer,
             error_setg(errp, "femu: incompatible migration peer configuration");
             return false;
         }
-        if (mig_send_events(n, peer) && !peer->async_events) {
-            error_setg(errp, "femu: peer cannot receive asynchronous events");
+        if (!mig_check_event_peer(n, peer, errp)) {
             return false;
         }
         if (peer->v2_limit > UINT32_MAX || peer->v3_limit > INT64_MAX) {
@@ -495,6 +509,8 @@ static FemuMigrationInfo *mig_describe(FemuCtrl *n,
     info->receive->sections = femu_mig_ftl_count(n);
     info->receive->sparse = n->sparse_maps;
     info->receive->async_events = true;
+    info->receive->has_temperature_latch = true;
+    info->receive->temperature_latch = true;
     info->send_events = mig_send_events(n, peer);
     info->receive->v2_limit = mig_total_limit(n, false);
     info->receive->v3_limit = n->mig_stream_v3 ? mig_total_limit(n, true) : 0;
@@ -1070,8 +1086,7 @@ static bool femu_vmstate_pre_save(void *opaque, Error **errp)
     }
 
     if (mig_send_events(n, n->mig_peer)) {
-        if (n->mig_peer && !n->mig_peer->async_events) {
-            error_setg(errp, "femu: receiver cannot retain pending events");
+        if (!mig_check_event_peer(n, n->mig_peer, errp)) {
             return false;
         }
         if (!femu_mig_snapshot_events(n)) {

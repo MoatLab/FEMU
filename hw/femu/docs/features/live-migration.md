@@ -177,6 +177,14 @@ installing state. Event delivery resumes through the normal admin path,
 including full completion queue handling. Devices producing notifications
 can have separate log contents or timers outside this subsection.
 
+Bit 2 of the notice flags records an issued SMART temperature alert.
+Reading the SMART log acknowledges the event but does not rearm the
+alert while its condition persists. A managed source requires the
+receiver's `temperature-latch` capability while the bit is set, including
+at final save. Older receivers reject unmanaged streams with this bit
+set. Older sources omit the bit and can repeat an acknowledged alert
+after migration.
+
 Unmanaged saves automatically include pending event state. Updated peers
 require version 2 of the logical media subsection. It carries allocation
 and uncorrectable maps, error recovery settings, LBA status information,

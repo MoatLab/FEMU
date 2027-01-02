@@ -1969,6 +1969,49 @@ static void vmstate_cancel(QTestState *qts, const char *dir)
  * controller over a UNIX socket, preserving payload bytes, FTL mapping,
  * BAR0 state, and active I/O queues on the destination.
  */
+static void vmstate_ack_temperature(FemuCtrlState *c, uint64_t sbuf)
+{
+    /*
+     * Acknowledge a temperature alert without clearing its cause. The
+     * source has no held request, log mask or queued event left to send.
+     */
+    uint16_t request, completed;
+    uint32_t event;
+    uint8_t warning;
+
+    g_assert_cmpint(FEMU_SC(femu_set_feature(c, NVME_ASYNCHRONOUS_EVENT_CONF,
+                    false, 0, NVME_SMART_TEMPERATURE, NULL)), ==, NVME_SUCCESS);
+    g_assert_cmpint(FEMU_SC(femu_set_feature(c, NVME_TEMPERATURE_THRESHOLD,
+                    false, 0, 1, NULL)), ==, NVME_SUCCESS);
+    request = femu_aer(c);
+    g_assert_cmpint(FEMU_SC(femu_complete(c, &c->admin, &completed, &event)),
+                    ==, NVME_SUCCESS);
+    g_assert_cmpuint(completed, ==, request);
+    g_assert_cmphex(event, ==, 0x20101);
+    femu_smart_temp(c, sbuf, &warning);
+    g_assert_true(warning & NVME_SMART_TEMPERATURE);
+}
+
+static void vmstate_check_temperature(FemuCtrlState *c)
+{
+    uint16_t request, completed;
+    uint32_t event;
+
+    /* Only a fresh crossing may complete the next request. */
+    g_assert_cmpint(FEMU_SC(femu_set_feature(c, NVME_TEMPERATURE_THRESHOLD,
+                    false, 0, 1, NULL)), ==, NVME_SUCCESS);
+    request = femu_aer(c);
+    g_assert_cmpint(FEMU_SC(femu_set_feature(c, NVME_TEMPERATURE_THRESHOLD,
+                    false, 0, UINT16_MAX, NULL)), ==, NVME_SUCCESS);
+    g_assert_false(femu_cq_ready(c, &c->admin));
+    g_assert_cmpint(FEMU_SC(femu_set_feature(c, NVME_TEMPERATURE_THRESHOLD,
+                    false, 0, 1, NULL)), ==, NVME_SUCCESS);
+    g_assert_cmpint(FEMU_SC(femu_complete(c, &c->admin, &completed, &event)),
+                    ==, NVME_SUCCESS);
+    g_assert_cmpuint(completed, ==, request);
+    g_assert_cmphex(event, ==, 0x20101);
+}
+
 static void vmstate_roundtrip(bool multi, bool sparse, bool cancel, bool v3)
 {
     g_autofree char *dir = g_dir_make_tmp("femu-vmstate-mig-XXXXXX", NULL);
@@ -2056,6 +2099,10 @@ static void vmstate_roundtrip(bool multi, bool sparse, bool cancel, bool v3)
     g_assert_cmphex(FEMU_SC(femu_set_feature(&sc, NVME_INTERRUPT_VECTOR_CONF,
                     false, 0, vector, NULL)), ==, NVME_SUCCESS);
 
+    if (!multi && !sparse) {
+        vmstate_ack_temperature(&sc, sbuf);
+    }
+
     /*
      * Mask an admin MSI and consume its CQE before switchover. Only
      * the pending interrupt latch can cause delivery after unmask.
@@ -2116,6 +2163,10 @@ static void vmstate_roundtrip(bool multi, bool sparse, bool cancel, bool v3)
     g_assert_cmphex(qtest_readl(dst->qts, msi_addr), ==, 0);
     qpci_io_writel(dpdev, dc.bar, 0x10, 1);
     g_assert_cmphex(qtest_readl(dst->qts, msi_addr), ==, 0x4321);
+
+    if (!multi && !sparse) {
+        vmstate_check_temperature(&dc);
+    }
 
     memset(pg, 0, sizeof(pg));
     qtest_memwrite(dst->qts, sbuf, pg, sizeof(pg));

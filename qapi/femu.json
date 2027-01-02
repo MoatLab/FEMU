@@ -2514,6 +2514,9 @@
 #
 # @async-events: supports the optional asynchronous event subsection
 #
+# @temperature-latch: retains an issued SMART temperature warning
+#     until the temperature falls below the threshold (default false)
+#
 # @v2-limit: maximum version 2 bytes, or zero if unsupported.
 #     Each sparse section is also limited to 64 MiB.
 #
@@ -2524,7 +2527,8 @@
 ##
 { 'struct': 'FemuMigrationCaps',
   'data': { 'config-id': 'str', 'sections': 'uint32', 'sparse': 'bool',
-            'async-events': 'bool', 'v2-limit': 'uint64',
+            'async-events': 'bool', '*temperature-latch': 'bool',
+            'v2-limit': 'uint64',
             'v3-limit': 'uint64' } }
 
 ##

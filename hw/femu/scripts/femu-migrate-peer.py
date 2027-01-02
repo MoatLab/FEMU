@@ -41,6 +41,10 @@ def negotiate(source, destination, devices):
             caps = remote["receive"]
             if not isinstance(caps, dict):
                 raise ValueError("invalid destination capabilities")
+            # Older QAPI input visitors reject unknown optional fields.
+            if "temperature-latch" not in current.get("receive", {}):
+                caps = caps.copy()
+                caps.pop("temperature-latch", None)
         plan.append((src, current.get("peer"), caps))
 
     applied = []
