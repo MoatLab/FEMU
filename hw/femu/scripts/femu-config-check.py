@@ -91,10 +91,11 @@ INFO_LINE = re.compile(r"^\[FEMU\] (Log|FDP-Log): ")
 PIN_NOTICE = re.compile(r"cannot pin the \d+ MiB memory backend")
 # A QEMU error about the configuration: QEMU names the option that failed
 # ("qemu-system-x86_64: -device femu,...: "), a property, or the machine.
-CONFIG_ERROR = re.compile(r"^\S*qemu-system-\S+: (-[\w-]+ |.*Property '|"
+QEMU_PREFIX = re.compile(r"^\S*qemu-system-\S+: ")
+CONFIG_ERROR = re.compile(r"^(-[\w-]+ |.*Property '|"
                           r".*Parameter '|.*unsupported machine type|"
                           r".*[Mm]achine type )")
-WARNING = re.compile(r"^\S*qemu-system-\S+: (.*: )?warning: ")
+WARNING = re.compile(r"^(.*: )?warning: ")
 
 # options dropped because they need a host resource, a guest or a monitor
 DROP_ARG = {"-accel", "-cpu", "-qmp", "-monitor", "-mon",
@@ -163,17 +164,29 @@ def normalize(args: List[str]) -> Tuple[List[str], List[str]]:
     return out, notes
 
 
-def classify_stderr(text: str) -> Tuple[List[str], List[str], List[str]]:
+def classify_stderr(text: str, qemu: str = ""
+                    ) -> Tuple[List[str], List[str], List[str]]:
     """Split QEMU's stderr into errors, warnings and informational lines."""
     errors, warnings, info = [], [], []
+    prefix = os.path.basename(qemu) + ": " if qemu else None
     for line in text.splitlines():
         if not line.strip() or PIN_NOTICE.search(line):
             continue
         if INFO_LINE.match(line):
             info.append(line)
-        elif WARNING.match(line):
-            warnings.append(line)
-        elif CONFIG_ERROR.match(line) or line.startswith("[FEMU] Err"):
+            continue
+        # A renamed binary prints its actual basename. Wrappers may still
+        # invoke a conventional qemu-system binary. Preserve the original
+        # line in the report and only classify diagnostics from QEMU.
+        match = QEMU_PREFIX.match(line)
+        if prefix and line.startswith(prefix):
+            message = line[len(prefix):]
+        elif match:
+            message = line[match.end():]
+        else:
+            message = ""
+        if line.startswith("[FEMU] Err") or (
+                CONFIG_ERROR.match(message) and not WARNING.match(message)):
             errors.append(line)
         else:
             warnings.append(line)
@@ -315,7 +328,7 @@ def check(qemu: str, args: List[str], timeout: float = 60.0,
         q = stat.QemuUnderQtest(qemu, qargs, tmp, timeout=timeout)
         if q.exited:
             rc = q.wait_exit(timeout)
-            errors, warnings, info = classify_stderr(q.stderr())
+            errors, warnings, info = classify_stderr(q.stderr(), qemu)
             report.update({"result": "refused", "qemu-exit": rc,
                            "errors": errors, "warnings": warnings,
                            "info": info})
@@ -353,7 +366,7 @@ def check(qemu: str, args: List[str], timeout: float = 60.0,
         if q is not None:
             q.close()
             if report.get("result") in ("accepted", "incomplete"):
-                errors, warnings, info = classify_stderr(q.stderr())
+                errors, warnings, info = classify_stderr(q.stderr(), qemu)
                 report["warnings"], report["info"] = errors + warnings, info
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -1240,6 +1253,13 @@ def self_test(qemu: str) -> int:
             and ns["kv-index"].get("memtable-capacity") == 1024
             and "KV index: lsm" in report_text(code, r), json.dumps(r)[:600])
 
+    lines = ["custom build: -device femu: invalid geometry",
+             "custom build: -device femu: warning: old option",
+             "unrelated: -device femu: unknown"]
+    t.check("renamed QEMU keeps errors distinct from warnings",
+            classify_stderr("\n".join(lines), "/tmp/custom build") ==
+            (lines[:1], lines[1:], []))
+
     def refused_ok() -> bool:
         code, r = check(qemu, ["-device", "femu,femu_mode=9"])
         return code == 1 and any("femu_mode must be" in e
@@ -1284,7 +1304,7 @@ def self_test(qemu: str) -> int:
             json.dumps(r)[:400])
     tmp = tempfile.mkdtemp(prefix="femu-config-check-mem-")
     try:
-        capped = os.path.join(tmp, "qemu-system-x86_64")
+        capped = os.path.join(tmp, os.path.basename(qemu))
         with open(capped, "w") as f:
             f.write("#!/bin/sh\nulimit -v 3145728\nexec %s \"$@\"\n"
                     % shlex.quote(os.path.abspath(qemu)))
