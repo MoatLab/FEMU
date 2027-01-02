@@ -77,6 +77,12 @@ copies the PF's mode, geometry, backend, `mdts`, `poll_mode`, `idle_backoff`,
 `fr`, `subnqn`) and shared namespace pointers are refreshed when the VF is
 enabled (`CC.EN=1`).
 
+VFs inherit `io_stages`, `stage_ns`, `io_causes` and `io_causes_detail`.
+Each function allocates its own counters and optional dependency ring.
+Use `qom-list` on `/machine/unattached` to locate the generated FEMU
+devices, then pass the desired device path to `query-femu-stages`.
+Resetting one function's counters leaves the other functions intact.
+
 ## Primary allocation
 
 Use Virtualization Management action `0x01` with the primary controller

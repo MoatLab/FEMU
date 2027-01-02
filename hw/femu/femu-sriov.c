@@ -292,6 +292,11 @@ void femu_sriov_inherit_vf(FemuCtrl *vf, FemuCtrl *pf)
     vf->idle_backoff = pf->idle_backoff;
     vf->adaptive_batch = pf->adaptive_batch;
     vf->io_numa_node = pf->io_numa_node;
+    /* Inherit the tracing policy. Each VF owns its poller counters. */
+    vf->io_stages = pf->io_stages;
+    vf->stage_ns = pf->stage_ns;
+    vf->io_causes = pf->io_causes;
+    vf->io_causes_detail = pf->io_causes_detail;
     if (pf->sriov_sec && vfn < pf->sriov_max_vfs) {
         vf->sriov_vf_nsid = pf->sriov_sec[vfn].nsid;
         if (vf->sriov_vf_nsid) {

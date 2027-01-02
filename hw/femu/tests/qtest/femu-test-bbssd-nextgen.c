@@ -1620,6 +1620,44 @@ void femu_test_sriov_namespaces(void *obj, void *data, QGuestAllocator *alloc)
     qtest_pc_shutdown(qs);
 }
 
+static uint64_t sriov_stage_count(QTestState *qts, const char *path,
+                                  bool reset)
+{
+    g_autoptr(QDict) info = qtest_qmp_assert_success_ref(qts,
+        "{'execute':'query-femu-stages','arguments':"
+        "{'path':%s,'reset':%i}}", path, reset);
+
+    g_assert_true(qdict_haskey(info, "causes"));
+    return qdict_get_int(femu_stage(info, "total"), "count");
+}
+
+static void sriov_check_stages(QTestState *qts)
+{
+    const char *pf = "/machine/peripheral/pf0";
+    g_autoptr(QDict) rsp = qtest_qmp(qts, "{'execute':'qom-list',"
+        "'arguments':{'path':'/machine/unattached'}}");
+    QListEntry *entry;
+    unsigned active = 0;
+
+    QLIST_FOREACH_ENTRY(qdict_get_qlist(rsp, "return"), entry) {
+        QDict *item = qobject_to(QDict, qlist_entry_obj(entry));
+        g_autofree char *path = NULL;
+
+        if (strcmp(qdict_get_str(item, "type"), "child<femu>")) {
+            continue;
+        }
+        path = g_strdup_printf("/machine/unattached/%s",
+                               qdict_get_str(item, "name"));
+        if (sriov_stage_count(qts, path, false)) {
+            active++;
+            g_assert_cmpuint(sriov_stage_count(qts, path, true), ==, 1);
+            g_assert_cmpuint(sriov_stage_count(qts, path, false), ==, 0);
+        }
+    }
+    g_assert_cmpuint(active, ==, 1);
+    g_assert_cmpuint(sriov_stage_count(qts, pf, false), ==, 1);
+}
+
 void femu_test_sriov_pf_vf(void *obj, void *data, QGuestAllocator *alloc)
 {
     QOSState *qs = qtest_pc_boot(
@@ -1629,7 +1667,7 @@ void femu_test_sriov_pf_vf(void *obj, void *data, QGuestAllocator *alloc)
         "luns_per_ch=2,nchs=2,sriov_max_vfs=2,sriov_vq_flexible=8,"
         "sriov_vi_flexible=4,sriov_vf_bw_mbps=500,mdts=7,"
         "wrr=on,multipoller_enabled=1,poller_ratio=8,"
-        "poll_mode=adaptive");
+        "poll_mode=adaptive,io_stages=on,stage_ns=on,io_causes=on");
     QPCIDevice *pdev = qpci_device_find(qs->pcibus, QPCI_DEVFN(4, 0));
     FemuCtrlState c = { 0 };
     uint64_t buf = guest_alloc(&qs->alloc, 4096);
@@ -1857,6 +1895,7 @@ void femu_test_sriov_pf_vf(void *obj, void *data, QGuestAllocator *alloc)
                         NVME_SUCCESS);
         qtest_memread(qs->qts, buf, page, sizeof(page));
         g_assert_cmpuint(page[0], ==, 0x99);
+        sriov_check_stages(qs->qts);
 
         memset(page, 0x77, sizeof(page));
         qtest_memwrite(qs->qts, buf, page, sizeof(page));
