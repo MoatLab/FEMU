@@ -312,6 +312,72 @@ static void test_failed_fua(void)
     ftl_engine_destroy(eng);
 }
 
+/* A failed second page must preserve the first page's durability semantics. */
+static void test_partial_write_failure(void)
+{
+    for (int mode = 0; mode < 3; mode++) {
+        bool buffered = mode == 1;
+        unsigned fill = buffered ? 256 : 255;
+        FemuBlockConfig cfg;
+        FemuIssue issue = { .id = 1, .arrival_ns = 1000 };
+        uint8_t data[8192], readback[8192];
+        FtlIo write = {
+            .op = FTL_OP_WRITE, .nsid = 1, .nlb = 8,
+            .flags = FTL_IO_F_FUA, .write_buf = data,
+        };
+        FtlIo read = {
+            .op = FTL_OP_READ, .nsid = 1, .nlb = 16, .read_buf = readback,
+        };
+        FemuBlockEngine *eng;
+        FtlEngineStats stats;
+        FtlResult result;
+
+        /* Leave room for exactly one page in NAND or the write buffer. */
+        femu_block_config_default(&cfg);
+        cfg.devsz_mb = 1;
+        cfg.nchs = cfg.luns_per_ch = 1;
+        cfg.pgs_per_blk = cfg.blks_per_pl = 16;
+        cfg.payload_mode = FEMU_PAYLOAD_BYTES;
+        cfg.buffer_size = mode == 0 ? 0 : 1;
+        eng = ftl_engine_create(&cfg, NULL);
+        g_assert_nonnull(eng);
+        memset(data, 0x55, sizeof(data));
+        for (unsigned i = 0; i < fill; i++) {
+            write.slba = i * 8;
+            result = ftl_submit(eng, &issue, &write);
+            g_assert_cmpuint(result.status, ==, FEMU_MODEL_OK);
+            issue.arrival_ns = result.completion_ns;
+            issue.id++;
+        }
+
+        write.slba = 0;
+        write.nlb = 16;
+        write.flags = mode == 2 ? FTL_IO_F_FUA : 0;
+        memset(data, 0xaa, sizeof(data));
+        result = ftl_submit(eng, &issue, &write);
+        g_assert_cmpuint(result.status, ==, FEMU_MODEL_ERR_CAP_EXCEEDED);
+        ftl_engine_stats(eng, &stats);
+        g_assert_cmpuint(stats.host_write_pages, ==, fill + 1);
+        memset(data + 4096, 0x55, 4096);
+        for (int pass = 0; pass < 2; pass++) {
+            issue.arrival_ns += 10000000;
+            issue.id++;
+            if (pass) {
+                g_assert_true(ftl_power_cut(eng, issue.arrival_ns));
+                if (buffered) {
+                    memset(data, 0x55, 4096);
+                }
+            }
+            memset(readback, 0, sizeof(readback));
+            result = ftl_submit(eng, &issue, &read);
+            g_assert_cmpuint(result.status, ==, FEMU_MODEL_OK);
+            g_assert_cmpmem(readback, sizeof(readback), data, sizeof(data));
+            g_assert_true(ftl_engine_check_invariants(eng, NULL));
+        }
+        ftl_engine_destroy(eng);
+    }
+}
+
 static void test_bbssd_buffer_admission(void)
 {
     FemuBlockConfig cfg;
@@ -1237,6 +1303,8 @@ int main(int argc, char **argv)
                     test_discard_buffered_sectors);
     g_test_add_func("/femu/ftl-engine/unconfirmed-group-loss",
                     test_unconfirmed_group_loss);
+    g_test_add_func("/femu/ftl-engine/partial-write-failure",
+                    test_partial_write_failure);
     g_test_add_func("/femu/ftl-engine/failed-fua", test_failed_fua);
     g_test_add_func("/femu/ftl-engine/payload-buffer-power-cut",
                     test_bbssd_payload_buffer_and_power_cut);
