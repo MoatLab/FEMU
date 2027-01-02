@@ -680,6 +680,9 @@ def verify_znssd(qemu_bin: Path, model_bin: Path) -> Dict[str, object]:
         tmp = Path(td)
         cmds: List[dict] = []
         t = 0
+        # Resetting an empty zone must leave the media timeline untouched.
+        t += 5000
+        cmds.append({"t_submit": t, "opcode": 0x79, "slba": 0, "nlb": 0})
         # Write 80 x 8 KB sequential chunks in zone 0 (crosses ZNS stripe cap),
         # read mapped blocks, reset zone 0, and write again.
         for i in range(80):

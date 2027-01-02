@@ -671,6 +671,10 @@ static uint64_t zeng_reset_one_zone(FemuZnsEngine *e, uint32_t zone_idx,
     uint32_t ch_lo, lun_lo, blk;
     uint64_t maxlat = 0;
 
+    /* Match the controller: an empty zone needs no media operation. */
+    if (e->zone_wp_lba[zone_idx] == zslba) {
+        return 0;
+    }
     for (uint32_t i = 0; i < e->cfg.num_wc; i++) {
         if (e->wc[i].zone_idx == zone_idx) {
             e->wc[i].used = 0;

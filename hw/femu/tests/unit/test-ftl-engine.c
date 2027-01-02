@@ -877,6 +877,19 @@ static void test_phase123_physics_parity(void)
     zeng = zftl_engine_create(&zcfg, NULL);
     g_assert_nonnull(zeng);
 
+    /* Reset-all must skip empty zones, including the command delay. */
+    {
+        FemuIssue issue = { .arrival_ns = 1234 };
+        ZftlIo reset = { .op = ZFTL_OP_RESET_ALL, .nsid = 1 };
+        ZftlResult result = zftl_submit(zeng, &issue, &reset);
+
+        g_assert_cmpuint(result.status, ==, FEMU_MODEL_OK);
+        g_assert_cmpuint(result.completion_ns, ==, issue.arrival_ns);
+        zftl_engine_stats(zeng, &zst);
+        g_assert_cmpuint(zst.blocks_erased, ==, 0);
+        g_assert_cmpuint(zst.async_resets, ==, 0);
+    }
+
     for (uint64_t r = 0; r < 6; r++) {
         FemuIssue iss = { .id = r + 1, .arrival_ns = r * 5000000ULL };
         /*

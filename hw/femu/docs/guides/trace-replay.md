@@ -658,7 +658,11 @@ frequent evictions across many zones.
 
 ### Zone resets and wear
 
-`--zns-async-reset` completes a reset after `--zns-reset-cmd-ns`
+Resetting an empty zone succeeds immediately. It does not issue an
+erase, rotate planes or increment the media reset counters. Reset All
+skips empty zones.
+
+For a nonempty zone, `--zns-async-reset` completes a reset after `--zns-reset-cmd-ns`
 (default zero). Earlier standalone runs charged 1 µs when this value
 was zero. A nonzero command time requires asynchronous reset. NAND
 programs wait for the target physical unit to finish erasing even if
