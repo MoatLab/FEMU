@@ -6585,6 +6585,45 @@ void femu_test_cxl_nvme_barrier(void *obj, void *data,
     femu_link_quit(&l);
 }
 
+static void dcd_update(QTestState *qts, uint64_t mbox, uint16_t cmd,
+                       bool more, uint64_t first, uint64_t second,
+                       uint32_t expected)
+{
+    uint64_t payload = mbox + CXL_MAILBOX_REGISTERS_SIZE;
+    unsigned count = second ? 2 : 1;
+    uint64_t len = 8 + 24 * count;
+
+    qtest_writel(qts, payload, count);
+    qtest_writel(qts, payload + 4, more);
+    for (unsigned i = 0; i < count; i++) {
+        uint64_t rec = payload + 8 + i * 24;
+
+        qtest_writeq(qts, rec, i ? second : first);
+        qtest_writeq(qts, rec + 8, 0x200000);
+        qtest_writeq(qts, rec + 16, 0);
+    }
+    qtest_writeq(qts, mbox + A_CXL_DEV_MAILBOX_CMD, (len << 16) | cmd);
+    qtest_writel(qts, mbox + A_CXL_DEV_MAILBOX_CTRL, 1);
+    g_assert_cmphex(qtest_readq(qts, mbox + A_CXL_DEV_MAILBOX_STS) >> 32,
+                    ==, expected);
+}
+
+static void dcd_check_generation(QTestState *qts, uint64_t mbox,
+                                 uint32_t active, uint32_t generation)
+{
+    uint64_t payload = mbox + CXL_MAILBOX_REGISTERS_SIZE;
+
+    qtest_writel(qts, payload, 1);
+    qtest_writel(qts, payload + 4, active - 1);
+    qtest_writeq(qts, mbox + A_CXL_DEV_MAILBOX_CMD, (8ULL << 16) | 0x4801);
+    qtest_writel(qts, mbox + A_CXL_DEV_MAILBOX_CTRL, 1);
+    g_assert_cmphex(qtest_readq(qts, mbox + A_CXL_DEV_MAILBOX_STS) >> 32,
+                    ==, 0);
+    g_assert_cmpuint(qtest_readl(qts, payload), ==, 1);
+    g_assert_cmpuint(qtest_readl(qts, payload + 4), ==, active);
+    g_assert_cmpuint(qtest_readl(qts, payload + 8), ==, generation);
+}
+
 /*
  * Phase 6F: Coherent CXL 3.1 Dynamic Capacity (4800h-4803h) lifecycle,
  * access gating, cache invalidation, and FTL TRIM on release.
@@ -6716,6 +6755,31 @@ void femu_test_cxl_dcd_lifecycle(void *obj, void *data,
     g_assert_cmpuint(trims, ==, 512);
     g_assert_cmpuint(rej, >=, 2);
     qobject_unref(rsp);
+
+    /* Complete a multipart response out of offer order. */
+    for (unsigned i = 2; i <= 4; i++) {
+        g_autofree char *offer = g_strdup_printf("0x%x:0x200000",
+                                                i * 0x200000);
+
+        rsp = qtest_qmp(qts, "{ 'execute': 'qom-set', 'arguments': "
+                        "{ 'path': '/machine/peripheral/ssd', "
+                        "'property': 'x-dcd-offer', 'value': %s } }", offer);
+        g_assert_true(qdict_haskey(rsp, "return"));
+        qobject_unref(rsp);
+    }
+    /* Duplicate entries must leave the offers and generation intact. */
+    dcd_update(qts, mbox, 0x4802, false, 0x600000, 0x600000, 0x1e);
+    dcd_check_generation(qts, mbox, 2, gen);
+    dcd_update(qts, mbox, 0x4802, true, 0x600000, 0, 0);
+    dcd_check_generation(qts, mbox, 3, gen + 1);
+    dcd_update(qts, mbox, 0x4802, false, 0x400000, 0, 0);
+    dcd_check_generation(qts, mbox, 4, gen + 2);
+    /* The last response discarded the third offer. */
+    dcd_update(qts, mbox, 0x4802, false, 0x800000, 0, 0x1e);
+    dcd_update(qts, mbox, 0x4803, false, 0x400000, 0x800000, 0x1e);
+    dcd_check_generation(qts, mbox, 4, gen + 2);
+    dcd_update(qts, mbox, 0x4803, false, 0x400000, 0x600000, 0);
+    dcd_check_generation(qts, mbox, 2, gen + 4);
 
     qtest_quit(qts);
 }
