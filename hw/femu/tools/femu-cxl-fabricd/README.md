@@ -26,3 +26,16 @@ that part of the test from an out-of-tree build. Release CI sets it.
 The peers write adjacent words in the same page, disconnect one VM and
 reuse its host ID. The new VM must observe the surviving VM's writes
 and acknowledge a fresh invalidation.
+
+Register the callback before joining a shared extent. The daemon serializes
+callback delivery with release and disconnect for that host. A missing or
+failed callback returns an I/O error to the initiator. Replies must identify
+the receiving host and the requested DPA page. After an invalid reply or
+transport failure, establish a fresh callback before issuing more snoops.
+The daemon discards the old connection to keep late replies from satisfying
+the next request.
+
+The Python tests in the check target cover independent sockets, including
+invalid acknowledgements, release during an invalidation, reconnection and
+shutdown with a pending client. The shared memfd and Unix sockets require
+the participating processes to run on one physical host.

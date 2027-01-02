@@ -45,11 +45,17 @@ typedef struct FabricExtent {
 typedef struct FabricHost {
     bool            connected;
     uint32_t        host_id;
-    int             fd;
     int             snoop_fd;
     pthread_mutex_t snoop_lock;
-    uint64_t        bi_acks_sent;
+    uint64_t        generation;
 } FabricHost;
+
+#define FABRIC_MAX_CLIENTS (2 * FABRIC_MAX_HOSTS)
+
+typedef struct ClientCtx {
+    struct FabricState *st;
+    int fd;
+} ClientCtx;
 
 typedef struct FabricState {
     pthread_mutex_t lock;
@@ -62,6 +68,7 @@ typedef struct FabricState {
     uint64_t        bi_sent;
     uint64_t        bi_acked;
     uint64_t        bi_conflicts;
+    ClientCtx       clients[FABRIC_MAX_CLIENTS];
     uint32_t        active_clients;
     int             stop;
 } FabricState;
@@ -73,9 +80,10 @@ static void fabric_wait_clients(FabricState *st)
     if (st->lfd >= 0) {
         shutdown(st->lfd, SHUT_RDWR);
     }
-    for (uint32_t i = 0; i < FABRIC_MAX_HOSTS; i++) {
-        if (st->hosts[i].fd >= 0) {
-            shutdown(st->hosts[i].fd, SHUT_RDWR);
+    /* Include accepted sockets that have not completed CONNECT yet. */
+    for (uint32_t i = 0; i < FABRIC_MAX_CLIENTS; i++) {
+        if (st->clients[i].st && st->clients[i].fd >= 0) {
+            shutdown(st->clients[i].fd, SHUT_RDWR);
         }
     }
     while (st->active_clients > 0) {
@@ -267,10 +275,82 @@ static uint32_t fabric_owners_for_page(const FabricState *st, uint64_t page)
     return mask;
 }
 
-typedef struct ClientCtx {
-    FabricState *st;
-    int          fd;
-} ClientCtx;
+/*
+ * Take the per-host lock first when both locks are needed. Never hold
+ * the fabric lock over a socket operation. A successful connect reply
+ * must precede the first snoop, and only one channel may get that reply.
+ */
+static bool fabric_register_snoop(ClientCtx *cc, FabricMsg *rep)
+{
+    FabricState *st = cc->st;
+    int fd = cc->fd;
+    struct timeval tv = { .tv_sec = 5 };
+    FabricHost *host;
+    bool ok;
+
+    if (rep->host_id >= FABRIC_MAX_HOSTS) {
+        rep->status = -EINVAL;
+        send_msg(fd, rep, -1);
+        return false;
+    }
+    host = &st->hosts[rep->host_id];
+    pthread_mutex_lock(&host->snoop_lock);
+    pthread_mutex_lock(&st->lock);
+    if (st->stop || !host->connected || host->snoop_fd >= 0) {
+        rep->status = -EINVAL;
+    }
+    pthread_mutex_unlock(&st->lock);
+    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) ||
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv))) {
+        rep->status = -errno;
+    }
+    ok = !send_msg(fd, rep, -1) && !rep->status;
+    if (ok) {
+        pthread_mutex_lock(&st->lock);
+        cc->fd = -1; /* The host takes ownership of the socket. */
+        host->snoop_fd = fd;
+        pthread_mutex_unlock(&st->lock);
+    }
+    pthread_mutex_unlock(&host->snoop_lock);
+    return ok;
+}
+
+static bool fabric_snoop_peer(FabricState *st, uint32_t id, uint64_t generation,
+                              uint32_t source, uint64_t page)
+{
+    FabricHost *host = &st->hosts[id];
+    FabricMsg msg = {
+        .magic = FABRIC_MAGIC,
+        .opcode = FOP_BI_SNOOP,
+        .host_id = source,
+        .arg0 = page,
+    };
+    FabricMsg ack;
+    bool current;
+    bool ok = false;
+
+    pthread_mutex_lock(&host->snoop_lock);
+    pthread_mutex_lock(&st->lock);
+    current = host->connected && host->generation == generation &&
+              (fabric_owners_for_page(st, page) & (1U << id));
+    pthread_mutex_unlock(&st->lock);
+    if (current && host->snoop_fd >= 0) {
+        int fd = host->snoop_fd;
+
+        if (!send_msg(fd, &msg, -1) && !recv_msg(fd, &ack, NULL) &&
+            ack.magic == FABRIC_MAGIC && ack.opcode == FOP_BI_ACK &&
+            ack.host_id == id && ack.arg0 == page) {
+            ok = !ack.status;
+        } else {
+            /* A late reply must never complete a later invalidation. */
+            shutdown(fd, SHUT_RDWR);
+            close(fd);
+            host->snoop_fd = -1;
+        }
+    }
+    pthread_mutex_unlock(&host->snoop_lock);
+    return ok;
+}
 
 static void *client_thread(void *arg)
 {
@@ -280,7 +360,6 @@ static void *client_thread(void *arg)
     uint32_t my_host = FABRIC_MAX_HOSTS;
     bool is_snoop_chan = false;
 
-    free(cc);
     for (;;) {
         FabricMsg req;
         FabricMsg rep;
@@ -298,57 +377,18 @@ static void *client_thread(void *arg)
         rep.host_id = req.host_id;
 
         if (req.opcode == FOP_CONNECT_SNOOP) {
-            bool ok = false;
-
-            pthread_mutex_lock(&st->lock);
-            if (req.host_id >= FABRIC_MAX_HOSTS ||
-                !st->hosts[req.host_id].connected) {
+            if (my_host < FABRIC_MAX_HOSTS) {
                 rep.status = -EINVAL;
-            } else {
-                pthread_mutex_lock(&st->hosts[req.host_id].snoop_lock);
-                if (st->hosts[req.host_id].snoop_fd >= 0) {
-                    rep.status = -EINVAL;
-                } else {
-                    ok = true;
-                }
-                pthread_mutex_unlock(&st->hosts[req.host_id].snoop_lock);
+                send_msg(fd, &rep, -1);
+                break;
             }
-            pthread_mutex_unlock(&st->lock);
-
-            /* Reply before publishing snoop_fd so no BI_SNOOP interleaves. */
-            if (send_msg(fd, &rep, -1) == 0 && ok) {
-                struct timeval tv = { .tv_sec = 5, .tv_usec = 0 };
-
-                (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-                (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-                pthread_mutex_lock(&st->lock);
-                if (st->hosts[req.host_id].connected && !st->stop) {
-                    pthread_mutex_lock(&st->hosts[req.host_id].snoop_lock);
-                    if (st->hosts[req.host_id].snoop_fd < 0) {
-                        st->hosts[req.host_id].snoop_fd = fd;
-                        is_snoop_chan = true;
-                    }
-                    pthread_mutex_unlock(&st->hosts[req.host_id].snoop_lock);
-                }
-                pthread_mutex_unlock(&st->lock);
-            }
-            if (is_snoop_chan) {
-                pthread_mutex_lock(&st->lock);
-                if (st->active_clients > 0) {
-                    st->active_clients--;
-                    if (st->active_clients == 0) {
-                        pthread_cond_broadcast(&st->clients_done);
-                    }
-                }
-                pthread_mutex_unlock(&st->lock);
-                return NULL;
-            }
+            is_snoop_chan = fabric_register_snoop(cc, &rep);
             break;
         }
 
         if (req.opcode == FOP_BI_SNOOP) {
             uint32_t peer_ids[FABRIC_MAX_HOSTS];
-            bool peer_acked[FABRIC_MAX_HOSTS];
+            uint64_t generations[FABRIC_MAX_HOSTS];
             uint32_t npeers = 0;
             uint64_t snoops = 0;
             uint64_t acked = 0;
@@ -364,7 +404,7 @@ static void *client_thread(void *arg)
                 for (uint32_t h = 0; h < FABRIC_MAX_HOSTS; h++) {
                     if ((peers & (1U << h)) && st->hosts[h].connected) {
                         peer_ids[npeers] = h;
-                        peer_acked[npeers] = false;
+                        generations[npeers] = st->hosts[h].generation;
                         npeers++;
                     }
                 }
@@ -373,44 +413,17 @@ static void *client_thread(void *arg)
                 /* Deliver real wire BI_SNOOP -> BI_ACK under snoop_lock. */
                 for (uint32_t i = 0; i < npeers; i++) {
                     uint32_t h = peer_ids[i];
-                    int sfd;
 
                     snoops++;
-                    pthread_mutex_lock(&st->hosts[h].snoop_lock);
-                    sfd = st->hosts[h].snoop_fd;
-                    if (sfd >= 0) {
-                        FabricMsg smsg;
-                        FabricMsg ack;
-
-                        memset(&smsg, 0, sizeof(smsg));
-                        smsg.magic = FABRIC_MAGIC;
-                        smsg.opcode = FOP_BI_SNOOP;
-                        smsg.host_id = my_host;
-                        smsg.arg0 = req.arg0; /* DPA page */
-
-                        if (send_msg(sfd, &smsg, -1) == 0 &&
-                            recv_msg(sfd, &ack, NULL) == 0 &&
-                            ack.magic == FABRIC_MAGIC &&
-                            ack.opcode == FOP_BI_ACK && ack.status == 0) {
-                            acked++;
-                            peer_acked[i] = true;
-                        }
-                    } else {
-                        /* Peer registered without snoop callback: local ack */
+                    if (fabric_snoop_peer(st, h, generations[i], my_host,
+                                          req.arg0)) {
                         acked++;
-                        peer_acked[i] = true;
                     }
-                    pthread_mutex_unlock(&st->hosts[h].snoop_lock);
                 }
 
                 pthread_mutex_lock(&st->lock);
                 st->bi_sent += snoops;
                 st->bi_acked += acked;
-                for (uint32_t i = 0; i < npeers; i++) {
-                    if (peer_acked[i]) {
-                        st->hosts[peer_ids[i]].bi_acks_sent++;
-                    }
-                }
                 if (snoops > 0) {
                     st->bi_conflicts++;
                 }
@@ -428,6 +441,12 @@ static void *client_thread(void *arg)
             continue;
         }
 
+        bool release = req.opcode == FOP_EXTENT_RELEASE &&
+                       my_host < FABRIC_MAX_HOSTS;
+
+        if (release) {
+            pthread_mutex_lock(&st->hosts[my_host].snoop_lock);
+        }
         pthread_mutex_lock(&st->lock);
         switch (req.opcode) {
         case FOP_CONNECT:
@@ -437,9 +456,9 @@ static void *client_thread(void *arg)
                 rep.status = -EINVAL;
             } else {
                 my_host = req.host_id;
+                st->hosts[my_host].generation++;
                 st->hosts[my_host].connected = true;
                 st->hosts[my_host].host_id = my_host;
-                st->hosts[my_host].fd = fd;
                 st->hosts[my_host].snoop_fd = -1;
                 rep.arg0 = st->pool_mb;
                 pass_fd = st->memfd;
@@ -475,11 +494,6 @@ static void *client_thread(void *arg)
         case FOP_QUIT:
             if (my_host >= FABRIC_MAX_HOSTS) {
                 rep.status = -EPERM;
-            } else {
-                st->stop = 1;
-                if (st->lfd >= 0) {
-                    shutdown(st->lfd, SHUT_RDWR);
-                }
             }
             break;
 
@@ -489,10 +503,19 @@ static void *client_thread(void *arg)
         }
         pthread_mutex_unlock(&st->lock);
 
-        if (send_msg(fd, &rep, pass_fd) != 0) {
-            break;
+        if (release) {
+            pthread_mutex_unlock(&st->hosts[my_host].snoop_lock);
         }
         if (req.opcode == FOP_QUIT && rep.status == 0) {
+            /* Reply before the accept loop shuts down client sockets. */
+            send_msg(fd, &rep, -1);
+            pthread_mutex_lock(&st->lock);
+            st->stop = 1;
+            shutdown(st->lfd, SHUT_RDWR);
+            pthread_mutex_unlock(&st->lock);
+            break;
+        }
+        if (send_msg(fd, &rep, pass_fd) != 0) {
             break;
         }
     }
@@ -506,7 +529,6 @@ static void *client_thread(void *arg)
             shutdown(sfd, SHUT_RDWR);
             close(sfd);
         }
-        pthread_mutex_unlock(&st->hosts[my_host].snoop_lock);
     }
     pthread_mutex_lock(&st->lock);
     if (my_host < FABRIC_MAX_HOSTS) {
@@ -521,16 +543,16 @@ static void *client_thread(void *arg)
             }
         }
         st->hosts[my_host].connected = false;
-        st->hosts[my_host].fd = -1;
+        pthread_mutex_unlock(&st->hosts[my_host].snoop_lock);
     }
-    if (st->active_clients > 0) {
-        st->active_clients--;
-        if (st->active_clients == 0) {
-            pthread_cond_broadcast(&st->clients_done);
-        }
+    cc->st = NULL;
+    if (--st->active_clients == 0) {
+        pthread_cond_broadcast(&st->clients_done);
     }
     pthread_mutex_unlock(&st->lock);
-    close(fd);
+    if (!is_snoop_chan) {
+        close(fd);
+    }
     return NULL;
 }
 
@@ -560,34 +582,32 @@ static void *server_loop(void *arg)
             }
             break;
         }
-        pthread_mutex_lock(&sa->st->lock);
-        if (sa->st->active_clients >= FABRIC_MAX_HOSTS * 2U) {
-            pthread_mutex_unlock(&sa->st->lock);
-            close(cfd);
-            continue;
-        }
-        sa->st->active_clients++;
-        pthread_mutex_unlock(&sa->st->lock);
-
-        ClientCtx *cc = calloc(1, sizeof(*cc));
+        ClientCtx *cc = NULL;
         pthread_t th;
 
-        if (!cc) {
-            pthread_mutex_lock(&sa->st->lock);
-            sa->st->active_clients--;
+        pthread_mutex_lock(&sa->st->lock);
+        for (uint32_t i = 0; i < FABRIC_MAX_CLIENTS; i++) {
+            if (!sa->st->clients[i].st) {
+                cc = &sa->st->clients[i];
+                break;
+            }
+        }
+        if (!cc || sa->st->stop) {
             pthread_mutex_unlock(&sa->st->lock);
             close(cfd);
             continue;
         }
         cc->st = sa->st;
         cc->fd = cfd;
+        sa->st->active_clients++;
+        pthread_mutex_unlock(&sa->st->lock);
         if (pthread_create(&th, NULL, client_thread, cc) == 0) {
             pthread_detach(th);
         } else {
             pthread_mutex_lock(&sa->st->lock);
+            cc->st = NULL;
             sa->st->active_clients--;
             pthread_mutex_unlock(&sa->st->lock);
-            free(cc);
             close(cfd);
         }
     }
@@ -649,7 +669,6 @@ static int run_self_test(void)
     pthread_mutex_init(&st.lock, NULL);
     pthread_cond_init(&st.clients_done, NULL);
     for (uint32_t i = 0; i < FABRIC_MAX_HOSTS; i++) {
-        st.hosts[i].fd = -1;
         st.hosts[i].snoop_fd = -1;
         pthread_mutex_init(&st.hosts[i].snoop_lock, NULL);
     }
@@ -711,7 +730,11 @@ static int run_self_test(void)
         goto out_stop;
     }
     peer.snoop_fd = s1;
-    pthread_create(&peer_th, NULL, snoop_peer_fn, &peer);
+    if (pthread_create(&peer_th, NULL, snoop_peer_fn, &peer)) {
+        peer.snoop_fd = -1;
+        close(s1);
+        goto out_stop;
+    }
 
     m0 = mmap(NULL, st.pool_mb << 20, PROT_READ | PROT_WRITE, MAP_SHARED,
               fd0, 0);
@@ -753,12 +776,23 @@ static int run_self_test(void)
     req.arg0 = 3;
     send_msg(c0, &req, -1);
     recv_msg(c0, &rep, NULL);
+    shutdown(peer.snoop_fd, SHUT_RDWR);
+    pthread_join(peer_th, NULL);
+    close(peer.snoop_fd);
+    peer.snoop_fd = -1;
     if (rep.status != 0 || rep.arg0 != 1 || rep.arg1 != 1 || rep.arg2 != 1 ||
         peer.snoops_rx != 1 || peer.last_page != 3) {
         fprintf(stderr, "femu-cxl-fabricd: wire BI_SNOOP/BI_ACK mismatch\n");
         goto out_stop;
     }
     if (m1[3 * 4096] != 0x5c || m1[3 * 4096 + 4095] != 0x5c) {
+        goto out_stop;
+    }
+
+    /* Host 0 has no callback. Never count a synthetic acknowledgement. */
+    req.host_id = 1;
+    if (send_msg(c1, &req, -1) || recv_msg(c1, &rep, NULL) ||
+        rep.status != -EIO || rep.arg0 != 2 || rep.arg1 != 1) {
         goto out_stop;
     }
 
@@ -873,7 +907,6 @@ int main(int argc, char **argv)
         pthread_mutex_init(&st.lock, NULL);
         pthread_cond_init(&st.clients_done, NULL);
         for (uint32_t i = 0; i < FABRIC_MAX_HOSTS; i++) {
-            st.hosts[i].fd = -1;
             st.hosts[i].snoop_fd = -1;
             pthread_mutex_init(&st.hosts[i].snoop_lock, NULL);
         }

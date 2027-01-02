@@ -9,6 +9,7 @@ femu-cxl-fabricd: femu-cxl-fabricd.c
 
 check: femu-cxl-fabricd
 	./femu-cxl-fabricd --self-test
+	python3 test-fabric.py
 
 clean:
 	rm -f femu-cxl-fabricd

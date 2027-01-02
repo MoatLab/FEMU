@@ -1280,22 +1280,6 @@ bool femu_cxl_fabric_connect(FemuCxlMedia *s, Error **errp)
     }
     pool_mb = rep.arg0;
 
-    /* Attach shared extent covering the full fabric pool. */
-    memset(&req, 0, sizeof(req));
-    req.magic = FEMU_CXL_FABRIC_MAGIC;
-    req.opcode = FOP_EXTENT_ADD;
-    req.host_id = s->fabric_host_id;
-    req.arg0 = 0;
-    req.arg1 = pool_mb;
-    req.arg2 = 1; /* shared */
-    if (cxl_fabric_send_msg(fd, &req) != 0 ||
-        cxl_fabric_recv_msg(fd, &rep, NULL) != 0 || rep.status != 0) {
-        error_setg(errp, "femu-cxl-fabricd FOP_EXTENT_ADD failed");
-        close(mfd);
-        close(fd);
-        return false;
-    }
-
     s->fabric_mem_size = pool_mb << 20;
     s->fabric_mem = mmap(NULL, s->fabric_mem_size, PROT_READ | PROT_WRITE,
                          MAP_SHARED, mfd, 0);
@@ -1327,6 +1311,25 @@ bool femu_cxl_fabric_connect(FemuCxlMedia *s, Error **errp)
     if (cxl_fabric_send_msg(sfd, &req) != 0 ||
         cxl_fabric_recv_msg(sfd, &rep, NULL) != 0 || rep.status != 0) {
         error_setg(errp, "femu-cxl-fabricd FOP_CONNECT_SNOOP failed");
+        close(sfd);
+        munmap(s->fabric_mem, s->fabric_mem_size);
+        s->fabric_mem = NULL;
+        close(mfd);
+        close(fd);
+        return false;
+    }
+
+    /* Publish ownership only after the callback channel is ready. */
+    memset(&req, 0, sizeof(req));
+    req.magic = FEMU_CXL_FABRIC_MAGIC;
+    req.opcode = FOP_EXTENT_ADD;
+    req.host_id = s->fabric_host_id;
+    req.arg0 = 0;
+    req.arg1 = pool_mb;
+    req.arg2 = 1; /* shared */
+    if (cxl_fabric_send_msg(fd, &req) != 0 ||
+        cxl_fabric_recv_msg(fd, &rep, NULL) != 0 || rep.status != 0) {
+        error_setg(errp, "femu-cxl-fabricd FOP_EXTENT_ADD failed");
         close(sfd);
         munmap(s->fabric_mem, s->fabric_mem_size);
         s->fabric_mem = NULL;
