@@ -184,7 +184,7 @@ class MiniQtestNvme:
             raw = raw[2:]
         return bytes.fromhex(raw.decode("ascii"))
 
-    def enable_and_create_ioq(self) -> None:
+    def enable_and_create_ioq(self, irq=False) -> None:
         # PCI slot 4 (devfn 0x20 -> 0x80002000) BAR0 + Bus Master + Memory
         self.qt_batch(
             [
@@ -209,7 +209,7 @@ class MiniQtestNvme:
 
         # Create I/O CQ 1 and SQ 1 (size 16 -> 0-based 15)
         self._admin_cmd(nvme_sqe(0x05, self._next_cid(), 0, self.icq, 0,
-                                 (15 << 16) | 1, 1))
+                                 (15 << 16) | 1, 3 if irq else 1))
         self._admin_cmd(nvme_sqe(0x01, self._next_cid(), 0, self.isq, 0,
                                  (15 << 16) | 1, (1 << 16) | 1))
 
@@ -988,6 +988,97 @@ def wait_migration(driver, expected, deadline):
         time.sleep(0.01)
 
 
+def check_controller_restore(qemu: Path, enabled: bool):
+    """Restore interrupt and rate settings over an active receiver."""
+    device = recovery_device(False, 1, False)
+    device += ",rate_per_ns=on,controller_iops_limit=50"
+    with ExitStack() as stack:
+        root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        cmd = [str(qemu), "-machine", "pc,accel=qtest,suppress-vmdesc=on",
+               "-global", "migration.send-configuration=off", "-nodefaults",
+               "-display", "none", "-m", "64M", "-device", device]
+        _, drv = open_nvme(stack, cmd, root / "qt", root / "qmp")
+        execute = drv.qmp_client.execute
+        snapshot = {"filename": str(root / "controller")}
+        queues = (drv.asq, drv.acq, drv.isq, drv.icq)
+
+        def read_reg(offset):
+            return int(drv.qt_batch([f"readl {BAR + offset}"])[0], 0)
+
+        def intx():
+            status = drv.qt_batch(["outl 0xcf8 0x80002004", "inw 0xcfe"])
+            return bool(int(status[1], 0) & 8)
+
+        def enable():
+            for addr in queues:
+                drv.qt_write(addr, bytes(PAGE))
+            drv.at = drv.ah = drv.it = drv.ih = 0
+            drv.ap = drv.ip = 1
+            drv.enable_and_create_ioq(irq=True)
+
+        enable()
+        drv.write_32k(0, 0x49)
+        if not enabled:
+            drv.disable_controller()
+        drv.qt_batch([f"writel {BAR + 0x0c} 5"])
+        execute("xen-save-devices-state", {**snapshot, "live": False})
+        rings = {addr: drv.qt_read(addr, PAGE) for addr in queues}
+        cursor = drv.ip, drv.it, drv.ih, drv.cid
+        if not enabled:
+            enable()
+        drv.qt_batch([f"writel {BAR + 0x10} 5"])
+        drv.write_32k(0, 0x71)
+        execute("stop")
+        for addr, data in rings.items():
+            drv.qt_write(addr, data)
+        drv.ip, drv.it, drv.ih, drv.cid = cursor
+        execute("xen-load-devices-state", snapshot)
+        if (read_reg(0x0c) != 5 or bool(read_reg(0x14) & 1) != enabled or
+                bool(read_reg(0x1c) & 1) != enabled):
+            raise RuntimeError("incorrect restored INTMS, CC or CSTS")
+        if enabled:
+            # The restored poller must wait for VM resume. Leave the CQ
+            # entry unacknowledged until the restored mask is cleared.
+            cid = drv._next_cid()
+            sqe = nvme_sqe(2, cid, 1, drv.rbuf, drv.prp_r, 0, 0, 7)
+            slot = drv.icq + drv.ih * 16
+            drv.qt_write(drv.isq + drv.it * 64, sqe)
+            drv.it = (drv.it + 1) % 16
+            drv.qt_batch([f"writel {BAR + 0x1008} {drv.it}"])
+            time.sleep(0.08)
+            if drv.qt_read(slot, 16) != bytes(16) or intx():
+                raise RuntimeError("I/O completed before VM resume")
+        execute("cont")
+        if enabled:
+            deadline = time.monotonic() + 5
+            while drv.qt_read(slot, 16)[14] & 1 != drv.ip:
+                if time.monotonic() > deadline:
+                    raise RuntimeError("no completion after VM resume")
+                time.sleep(0.001)
+            if int.from_bytes(drv.qt_read(slot + 12, 2), "little") != cid:
+                raise RuntimeError("wrong CID on restored CQ")
+            if intx():
+                raise RuntimeError("masked interrupt asserted")
+            drv.qt_batch([f"writel {BAR + 0x10} 5"])
+            if not intx():
+                raise RuntimeError("missing unmasked interrupt")
+            drv._poll_cq(drv.icq, BAR + 0x100c, False)
+            if intx():
+                raise RuntimeError("interrupt still asserted after CQ ack")
+        else:
+            enable()
+
+        # Device-only load does not rewind the RAMBlock backing the SSD.
+        # Allow for the initial token and timer granularity at 50 IOPS.
+        start = time.monotonic()
+        for _ in range(30):
+            if drv.read_32k(0) != bytes([0x71]) * (8 * PAGE):
+                raise RuntimeError("device-only load changed backing RAM")
+        if time.monotonic() - start < 0.45:
+            raise RuntimeError("restored controller lost its IOPS limit")
+        print(f"controller restore passed: {enabled=}")
+
+
 def check_partition_recovery(qemu: Path):
     """Interrupt ownership validation after the image itself was staged."""
     import resource
@@ -1673,6 +1764,8 @@ def main() -> int:
             for delta in (False, True):
                 check_cxl_restore(args.qemu.resolve(), stage, delta)
         check_plane_order(args.qemu)
+        for enabled in (False, True):
+            check_controller_restore(args.qemu.resolve(), enabled)
         check_partition_recovery(args.qemu.resolve())
         for sparse in (False, True):
             check_populated_restore(args.qemu, sparse)
