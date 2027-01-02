@@ -560,7 +560,8 @@ pagemap frames. Any failure prints one warning,
 as with `der=off`. `cylon-kernel-ack=on` is required even then, because the
 device cannot tell the fixed kernel from the published one.
 
-The first eligible decoded access schedules `cylon_install_bh()`, which
+The decoder write that completes the window, or else the first eligible
+decoded access, schedules `cylon_install_bh()`, which
 pauses all vCPUs, reserves a slot ID through the generic reservation hook,
 and registers a slot over the window with flag `KVM_CYLON_DUAL_MODE` (bit
 17). Its host address is the payload backend itself. The kernel then hands
@@ -600,8 +601,10 @@ walk since it was installed, so no TLB holds it: that is the quiet path. The
 full path costs two single-GFN flushes per page. `der-revocations` counts
 every revocation, quiet or not. A whole-slot invalidation still samples each
 page (one flush per accessed page) but skips the final flush, because the
-slot deletion that follows flushes everything; later accesses reinstall the
-slot and pages map again lazily. Global dirty logging (migration)
+slot deletion that follows flushes everything. It happens only when the slot
+goes (see [Invalidation](#invalidation)); other invalidations revoke the pages
+in batches that share their flushes, keep the slot, and let pages map again
+lazily. Global dirty logging (migration)
 revokes everything and disables Cylon. A failed slot deletion aborts QEMU,
 because continuing could leave the kernel using a slot whose backing FEMU
 has released.
@@ -636,12 +639,19 @@ means, and whenever the device needs to observe a page again.
 generation; an access in flight that sees the generation move during its
 media delay does not install the mapping it translated before.
 
+A Cylon slot outlives an invalidation. Without it the window is plain MMIO,
+and an instruction that KVM cannot decode raises `#UD` in the guest instead of
+reaching FEMU. `cxl_settle()` runs at the end of each operation that can change
+the decoders or the media state, before the CXL lock is released. It keeps or
+installs the slot while the window decodes linearly to the device, the media is
+enabled and the device has a cache or a ratio, and deletes it otherwise.
+
 | Trigger | Where | Effect |
 | --- | --- | --- |
-| PCI configuration write | `adapter_config_write()` | Revoke all, the parent's method, revoke all again |
-| Component register write (HDM decoders) | `adapter_component_write()` through `component_overlay` | Revoke all, then the parent's registers, under the CXL lock |
-| Any CCI command on any transport | `adapter_pre_command()`, `adapter_post_command()` | Revoke all, then the command, under the CXL lock; except Get LSA on the primary mailbox with `lsa-control=on`, which carries a control command and revokes nothing |
-| Device reset | `adapter_reset_hold()` | Revoke all, let a failed Cylon retry, caching API reset (unpin all, end uncached ranges), free CCI background state, then the parent's hold phase |
+| PCI configuration write | `adapter_config_write()` | Revoke all, the parent's method, revoke all again, settle the slot |
+| Component register write (HDM decoders) | `adapter_component_write()` through `component_overlay` | Revoke all, then the parent's registers, then settle the slot, under the CXL lock |
+| Any CCI command on any transport | `adapter_pre_command()`, `adapter_post_command()` | Revoke all, then the command, then settle the slot, under the CXL lock; except Get LSA on the primary mailbox with `lsa-control=on`, which carries a control command and revokes nothing |
+| Device reset | `adapter_reset_hold()` | Revoke all, delete the Cylon slot, let a failed Cylon retry, caching API reset (unpin all, end uncached ranges), free CCI background state, then the parent's hold phase |
 | Unplug | `cxl_exit()` | Tell the caching API thread to stop, mark the device closing, disable DER, and free the media now or leave that to the last guard holder |
 | Eviction | `femu_cxl_evict()` | Revoke that page only (a ratio-selected page keeps its mapping; its dirty bit is sampled) |
 | Flush, way change, commands 2, 3, 9, 11 | `cxl_flush()`, `cxl_runtime_set()` | Revoke all, write dirty pages back, drop unpinned entries, map a ratio again |

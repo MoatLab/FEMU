@@ -817,7 +817,20 @@ static void cxl_invalidate(CXLType3Dev *ct3d)
     assert(femu_cxl_locked());
     s->invalidations++;
     if (s->started) {
-        femu_cxl_der_clear(&s->direct);
+        femu_cxl_der_revoke(&s->direct);
+    }
+}
+
+/*
+ * The operation that cxl_invalidate() announced is over. Still under the CXL
+ * lock, so no fault exit meets a slot that the new state cannot serve.
+ */
+static void cxl_settle(CXLType3Dev *ct3d)
+{
+    FemuCxlMedia *s = &FEMU_CXL_SSD(ct3d)->media;
+
+    if (s->started && !s->closing) {
+        femu_cxl_der_settle(&s->direct);
     }
 }
 
@@ -837,6 +850,7 @@ static void adapter_config_write(PCIDevice *dev, uint32_t addr,
     parent_config_write(dev, addr, value, size);
     WITH_FEMU_CXL_LOCK() {
         cxl_invalidate(CXL_TYPE3(dev));
+        cxl_settle(CXL_TYPE3(dev));
     }
 }
 
@@ -855,12 +869,16 @@ static MemTxResult adapter_component_write(void *opaque, hwaddr offset,
                                            MemTxAttrs attrs)
 {
     CXLType3Dev *dev = CXL_TYPE3(opaque);
+    MemTxResult result;
     FEMU_CXL_LOCK_GUARD();
 
     /* The decoders change under the lock that fault exits read them with. */
     cxl_invalidate(dev);
-    return memory_region_dispatch_write(&dev->cxl_cstate.crb.cache_mem, offset,
-                                        data, size_memop(size) | MO_LE, attrs);
+    result = memory_region_dispatch_write(&dev->cxl_cstate.crb.cache_mem,
+                                          offset, data,
+                                          size_memop(size) | MO_LE, attrs);
+    cxl_settle(dev);
+    return result;
 }
 
 static const MemoryRegionOps adapter_component_ops = {
@@ -900,6 +918,11 @@ static void adapter_pre_command(void *opaque, uint8_t set, uint8_t cmd)
 
 static void adapter_post_command(void *opaque, uint8_t set, uint8_t cmd)
 {
+    CXLCCI *cci = opaque;
+
+    if (adapter_command_changes(cci, set, cmd)) {
+        cxl_settle(CXL_TYPE3(cci->d));
+    }
     femu_cxl_unlock();
 }
 
@@ -933,6 +956,9 @@ static void adapter_bg_timer(void *opaque)
         if (s->migration_ram) {
             memory_region_set_dirty(s->migration_ram, 0, s->backend.size);
         }
+    }
+    if (running && (opcode == 0x4400 || opcode == 0x4402)) {
+        cxl_settle(dev);
     }
 }
 
@@ -973,6 +999,10 @@ static void adapter_reset_hold(Object *obj, ResetType type)
     FEMU_CXL_LOCK_GUARD();
 
     cxl_invalidate(dev);
+    /* The decoders go too, so the slot has nothing left to serve. */
+    if (FEMU_CXL_SSD(dev)->media.started) {
+        femu_cxl_der_clear(&FEMU_CXL_SSD(dev)->media.direct);
+    }
     femu_cylon_reset(&FEMU_CXL_SSD(dev)->media.direct);
     /* A reboot loses the library state behind pins and uncached ranges. */
     femu_cxl_cca_reset(&FEMU_CXL_SSD(dev)->media, CCA_RESET_ALL);
@@ -1008,7 +1038,7 @@ static void cxl_flush(Object *obj, bool value, Error **errp)
     if (!s->started || s->closing || !value) {
         goto out;
     }
-    femu_cxl_der_clear(&s->direct);
+    femu_cxl_der_revoke(&s->direct);
     s->stream = (FemuCxlReadStream) { 0 };
     /* Pinned pages are written back but stay resident. */
     if (!femu_cxl_cache_clear(&s->cache, femu_cxl_evict, &op) ||
@@ -1179,7 +1209,7 @@ static void cxl_runtime_set(Object *obj, Visitor *v, const char *name,
             FemuCxlOp op = { .s = s };
             bool ok;
 
-            femu_cxl_der_clear(&s->direct);
+            femu_cxl_der_revoke(&s->direct);
             if (rehash) {
                 ok = femu_cxl_cache_rehash(&s->cache, s->cache_pages, value,
                                            femu_cxl_evict, &op);
@@ -1189,6 +1219,8 @@ static void cxl_runtime_set(Object *obj, Visitor *v, const char *name,
                                                  &op) &&
                      femu_cxl_cache_rebuild(&s->cache, s->cache_pages, value);
             }
+            /* The slot stays: pages that fit again lose their marker. */
+            femu_cxl_der_unmark(&s->direct);
             if (!ok) {
                 s->cache_entries = g_hash_table_size(s->cache.entries);
                 cxl_ratio_restore(FEMU_CXL_SSD(obj), NULL);

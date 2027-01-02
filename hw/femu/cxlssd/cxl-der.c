@@ -777,6 +777,25 @@ void femu_cxl_der_clear(FemuCxlDer *der)
     memory_region_transaction_commit();
 }
 
+/* Revoke every mapping; a Cylon slot stays, so faults still reach FEMU. */
+void femu_cxl_der_revoke(FemuCxlDer *der)
+{
+    if (der->cylon) {
+        femu_cylon_revoke_all(der);
+        return;
+    }
+    femu_cxl_der_clear(der);
+}
+
+/* An operation that can change the decoders or the media state ended. */
+void femu_cxl_der_settle(FemuCxlDer *der)
+{
+    assert(femu_cxl_locked());
+    if (der->cylon) {
+        femu_cylon_settle(der);
+    }
+}
+
 /* Revoke everything and refuse new mappings, keeping state for teardown. */
 void femu_cxl_der_disable(FemuCxlDer *der)
 {
@@ -2722,6 +2741,7 @@ static void cylon_install_bh(void *opaque)
     femu_cxl_lock();
     /* Checked after the pause, so changes made while it waited count. */
     if (!c->detached && !c->failed &&
+        !cxl_dev_media_disabled(&c->der->dev->parent_obj.cxl_dstate) &&
         cylon_coverage(c, c->pending_window) &&
         !cylon_install(c->der, c->pending_window)) {
         cylon_fail(c->der);
@@ -3023,10 +3043,12 @@ static bool cylon_ahead(FemuCxlDer *der, uint64_t lpn, CylonPage **pagep,
  * sampled here, and their next access maps them again as a hit.
  *
  * With @flush false the caller deletes the slot next, which flushes every
- * translation, so the flush after the swap would be redundant.
+ * translation, so the flush after the swap would be redundant. With @all the
+ * caller revokes every page, so none counts as taken ahead of an eviction.
  */
 static void cylon_remove_pages(FemuCxlDer *der, uint64_t lpn,
-                               const uint64_t *ahead, unsigned n, bool flush)
+                               const uint64_t *ahead, unsigned n, bool flush,
+                               bool all)
 {
     CylonPage *page = g_hash_table_lookup(der->maps, &lpn);
     FemuCylon *c = der->fast;
@@ -3098,17 +3120,19 @@ static void cylon_remove_pages(FemuCxlDer *der, uint64_t lpn,
         if (entry && r[i].dirty) {
             entry->dirty = true;
         }
-        if (entry && i) {
+        if (entry && i && !all) {
             entry->der_ahead = true;
         }
         cylon_drop(der, pages[i], false);
     }
-    der->revoked_ahead += count - 1;
+    if (!all) {
+        der->revoked_ahead += count - 1;
+    }
 }
 
 static void cylon_remove_page(FemuCxlDer *der, uint64_t lpn, bool flush)
 {
-    cylon_remove_pages(der, lpn, NULL, 0, flush);
+    cylon_remove_pages(der, lpn, NULL, 0, flush, false);
 }
 
 void cylon_ratio_revoke(FemuCxlDer *der)
@@ -3123,6 +3147,78 @@ void cylon_ratio_revoke(FemuCxlDer *der)
     }
 }
 
+/*
+ * Revoke every direct page and keep the slot. Without the slot the window is
+ * plain MMIO, and an instruction that KVM cannot decode (VEX, EVEX) raises #UD
+ * in the guest instead of reaching FEMU, until an instruction that KVM can
+ * emulate reinstalls the slot. Pages share flushes as in a batched eviction.
+ */
+void femu_cylon_revoke_all(FemuCxlDer *der)
+{
+    uint64_t lpns[FEMU_CXL_REVOKE_BATCH_MAX];
+
+    if (!der->fast || !der->fast->installed) {
+        return;
+    }
+    while (g_hash_table_size(der->maps)) {
+        GHashTableIter it;
+        gpointer key;
+        unsigned n = 0;
+
+        g_hash_table_iter_init(&it, der->maps);
+        while (n < MAX(1, MIN(der->revoke_batch, G_N_ELEMENTS(lpns))) &&
+               g_hash_table_iter_next(&it, &key, NULL)) {
+            lpns[n++] = *(uint64_t *)key;
+        }
+        cylon_remove_pages(der, lpns[0], lpns + 1, n - 1, true, true);
+    }
+}
+
+/*
+ * Match the slot to what the guest configured, after an operation that can
+ * change the decoders or the media state. While the window decodes linearly
+ * to this device and the media is enabled, the slot is installed, so the
+ * guest's first access may be any instruction. Otherwise it is deleted: a
+ * fault exit that cannot be served stops the VM, and MMIO does not. So a
+ * device without a cache or a ratio, which never maps a page, gets no slot.
+ * BQL and CXL lock.
+ */
+void femu_cylon_settle(FemuCxlDer *der)
+{
+    FemuCylon *c = der->fast;
+    FemuCxlWindow *w;
+    bool wanted;
+
+    if (!c || c->failed || c->detached) {
+        return;
+    }
+    assert(bql_locked());
+    wanted = (der->dev->media.cache_pages || der->ratio) &&
+             !cxl_dev_media_disabled(&der->dev->parent_obj.cxl_dstate);
+    if (c->installed) {
+        if (wanted && cylon_coverage(c, c->window)) {
+            /* A ratio's pages stay mapped without an access. */
+            if (der->ratio) {
+                cylon_ratio_apply(der, c->window);
+            }
+            return;
+        }
+        femu_cylon_clear(der);
+    }
+    if (!wanted || c->installing) {
+        return;
+    }
+    QLIST_FOREACH(w, &adapter_windows, next) {
+        /* The coverage check is cheap; der_window() can walk the QOM tree. */
+        if (cylon_coverage(c, w->fw) && der_window(der, w->fw->base) == w->fw) {
+            /* Not installed yet: this only schedules cylon_install_bh(). */
+            femu_cylon_map(der, w->fw, w->fw->base, 0);
+            break;
+        }
+    }
+}
+
+/* Revoke every direct page and delete the slot. */
 void femu_cylon_clear(FemuCxlDer *der)
 {
     FemuCylon *c = der->fast;
@@ -3216,7 +3312,7 @@ void femu_cylon_remove_batch(FemuCxlDer *der, uint64_t lpn,
                                     const uint64_t *ahead, unsigned n)
 {
     if (der->fast && der->fast->installed) {
-        cylon_remove_pages(der, lpn, ahead, n, true);
+        cylon_remove_pages(der, lpn, ahead, n, true, false);
     }
 }
 
@@ -3280,7 +3376,10 @@ static void cylon_listener_commit(MemoryListener *listener)
     if (c->rearm && !c->detached && !c->failed && !c->installing &&
         cylon_coverage(c, c->window)) {
         c->rearm = false;
-        femu_cylon_map(c->der, c->window, c->window->base, 0);
+        /* With the slot back already, this would map page 0 uncached. */
+        if (!c->installed) {
+            femu_cylon_map(c->der, c->window, c->window->base, 0);
+        }
     }
 }
 
@@ -3379,6 +3478,15 @@ void femu_cylon_remove_batch(FemuCxlDer *der, uint64_t lpn,
 void femu_cylon_destroy(FemuCxlDer *der)
 {
 }
+
+void femu_cylon_revoke_all(FemuCxlDer *der)
+{
+}
+
+void femu_cylon_settle(FemuCxlDer *der)
+{
+}
+
 void femu_cylon_clear(FemuCxlDer *der)
 {
 }

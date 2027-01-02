@@ -145,7 +145,8 @@ CACHE_DISABLE (`disable`)
   - With `der=off`, or with `der=cylon` while no slot is installed, it
     reaches the device as a read and a separate write. So it is not atomic
     between vCPUs (see [thread ownership](../cxlssd.md#thread-ownership)).
-    A slot is never installed when every page is uncached from the start.
+    A slot is installed once the window decodes to the device, even when every
+    page is uncached, except with `cache-pages=0` and no direct ratio.
   - With an installed `der=cylon` slot, a Cylon kernel with commit 768e5d4d0
     or later does the write as an atomic exchange on the payload. FEMU then
     charges the read, but no program for the write.
