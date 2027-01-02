@@ -315,6 +315,8 @@ mappings for dense and sparse v2 and v3 transfers.
 The checkpoint case forces a temporary file write to fail while exporting
 two dense namespaces. It checks that the error reports the file size limit,
 the previous export survives and a retry restores both namespaces.
+The CXL pre-copy case also forces a staged snapshot write to fail before
+retrying the export on the same controller.
 
 The same test exercises a populated controller with QEMU's device-only
 save and load commands. It checks the image header, each contiguous admin

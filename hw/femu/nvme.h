@@ -1849,6 +1849,9 @@ bool ssd_persist_plan(struct ssd *ssd, bool sparse, SsdPersistPlan *plan);
 bool ssd_persist_emit(struct ssd *ssd, uint64_t digest,
                       const SsdPersistPlan *plan, SsdPersistEmit emit,
                       void *opaque);
+/* A failed encoder with no write error leaves *write_errno zero. */
+bool ssd_persist_emit_fd(struct ssd *ssd, uint64_t digest,
+                         const SsdPersistPlan *plan, int fd, int *write_errno);
 GByteArray *ssd_persist_save(struct ssd *ssd, uint64_t digest, int schema,
                              bool incremental);
 bool ssd_persist_save_parts(struct ssd *ssd, uint64_t digest, int schema,

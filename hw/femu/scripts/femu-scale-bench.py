@@ -541,11 +541,27 @@ def check_stream_v3(qemu: Path) -> None:
         print(f"v3 framing passed, {len(frames)} batches, 15 rejections")
 
 
-def check_checkpoint_staging(qemu: Path):
-    """Fail the second namespace's temporary write, then export and reload."""
+def reject_staged_export(proc, execute, command, args, message):
+    """Check that the staging error survives unwinding the FTL encoder."""
     import errno
     import resource
 
+    old = resource.prlimit(proc.pid, resource.RLIMIT_FSIZE)
+    try:
+        resource.prlimit(proc.pid, resource.RLIMIT_FSIZE, (1024, old[1]))
+        execute(command, args)
+    except QmpError as error:
+        if (message not in str(error) or
+                os.strerror(errno.EFBIG) not in str(error)):
+            raise
+    else:
+        raise RuntimeError("expected FTL staging rejection")
+    finally:
+        resource.prlimit(proc.pid, resource.RLIMIT_FSIZE, old)
+
+
+def check_checkpoint_staging(qemu: Path):
+    """Fail the second namespace's temporary write, then export and reload."""
     # Each dense FTL section fits in 64 MiB. Together they exceed the
     # shared allowance, so a flat export must spill the second section.
     device = (
@@ -580,19 +596,8 @@ def check_checkpoint_staging(qemu: Path):
                         drv.write_32k(0, 0x40 + nsid, nsid)
                     execute = drv.qmp_client.execute
                     args = {"file": str(target)}
-                    old = resource.prlimit(proc.pid, resource.RLIMIT_FSIZE)
-                    try:
-                        resource.prlimit(proc.pid, resource.RLIMIT_FSIZE,
-                                         (1024, old[1]))
-                        execute("femu-save-data", args)
-                    except QmpError as error:
-                        if ("persist_ftl: cannot stage" not in str(error) or
-                                os.strerror(errno.EFBIG) not in str(error)):
-                            raise
-                    else:
-                        raise RuntimeError("expected FTL staging rejection")
-                    finally:
-                        resource.prlimit(proc.pid, resource.RLIMIT_FSIZE, old)
+                    reject_staged_export(proc, execute, "femu-save-data",
+                                         args, "persist_ftl: cannot stage")
                     if target.read_bytes() != b"prior export":
                         raise RuntimeError("failed export replaced checkpoint")
                     execute("femu-save-data", args)
@@ -641,6 +646,10 @@ def check_cxl_restore(qemu: Path, stage: bool, delta: bool):
         client.execute("stop")
         good = tmp / "good"
         bad = tmp / "bad"
+        if stage and delta:
+            reject_staged_export(proc, client.execute, "xen-save-devices-state",
+                                 {"filename": str(bad), "live": False},
+                                 "cannot stage CXL FTL snapshot")
         client.execute("xen-save-devices-state",
                        {"filename": str(good), "live": False})
         image = good.read_bytes()

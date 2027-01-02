@@ -878,6 +878,32 @@ bool ssd_persist_emit(struct ssd *ssd, uint64_t digest,
            emit(opaque, trailer, sizeof(trailer));
 }
 
+typedef struct PersistFtlSink {
+    int fd;
+    int write_errno;
+} PersistFtlSink;
+
+static bool persist_emit_ftl(void *opaque, const uint8_t *data, size_t len)
+{
+    PersistFtlSink *sink = opaque;
+
+    if (qemu_write_full(sink->fd, data, len) != len) {
+        sink->write_errno = errno;
+        return false;
+    }
+    return true;
+}
+
+bool ssd_persist_emit_fd(struct ssd *ssd, uint64_t digest,
+                         const SsdPersistPlan *plan, int fd, int *write_errno)
+{
+    PersistFtlSink sink = { .fd = fd };
+    bool ok = ssd_persist_emit(ssd, digest, plan, persist_emit_ftl, &sink);
+
+    *write_errno = sink.write_errno;
+    return ok;
+}
+
 typedef struct FtlpBlk {
     uint32_t erase_cnt;
     uint32_t ipc;

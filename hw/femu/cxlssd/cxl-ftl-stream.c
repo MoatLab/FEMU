@@ -105,20 +105,14 @@ typedef struct CxlCapture {
     SsdPersistPlan plan;
 } CxlCapture;
 
-static bool cxl_capture_write(void *opaque, const uint8_t *data, size_t len)
-{
-    int fd = *(int *)opaque;
-
-    return qemu_write_full(fd, data, len) == len;
-}
-
 static bool cxl_capture_file(int fd, void *opaque, uint64_t len, Error **errp)
 {
     CxlCapture *capture = opaque;
+    int write_errno;
 
-    if (!ssd_persist_emit(capture->ssd, 0, &capture->plan,
-                          cxl_capture_write, &fd)) {
-        error_setg(errp, "cannot stage CXL FTL snapshot");
+    if (!ssd_persist_emit_fd(capture->ssd, 0, &capture->plan, fd,
+                             &write_errno)) {
+        error_setg_errno(errp, write_errno, "cannot stage CXL FTL snapshot");
         return false;
     }
     return true;
