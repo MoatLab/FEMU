@@ -73,6 +73,120 @@ def replay_checks(binary):
             raise RuntimeError((saved, loaded))
 
 
+def profile_checks(binary):
+    """Compare structured and flattened settings through the public CLI."""
+    script = Path(__file__).resolve().parents[1] / "scripts" / "femu-profile.py"
+    with tempfile.TemporaryDirectory() as tmp:
+        legacy = Path(tmp) / "legacy.conf"
+        structured = Path(tmp) / "structured.json"
+
+        def compile_profile(path, strict=True):
+            args = [sys.executable, str(script), str(path), "--target", "json"]
+            if strict:
+                args.append("--strict-model")
+            return subprocess.run(args, capture_output=True, text=True,
+                                  timeout=30)
+
+        for enabled, seed in ((False, 0), (True, 2**64 - 1)):
+            device = {"mode": "bbssd", "devsz_mb": 256}
+            geo = {"nchs": 4, "luns_per_ch": 4, "blks_per_pl": 24}
+            ftl = {"sparse_maps": enabled, "gc_seed": seed}
+            structured.write_text(json.dumps({
+                "device": device, "geometry": geo, "ftl": ftl,
+            }), encoding="ascii")
+            legacy.write_text(
+                "[device]\nmode=bbssd\ndevsz_mb=256\n[geometry]\nnchs=4\n"
+                "luns_per_ch=4\nblks_per_pl=24\n[ftl]\n"
+                f"sparse_maps={'on' if enabled else 'off'}\ngc_seed={seed}\n",
+                encoding="ascii")
+            a, b = (compile_profile(p) for p in (legacy, structured))
+            a.check_returncode()
+            b.check_returncode()
+            old, new = json.loads(a.stdout), json.loads(b.stdout)
+            for field in ("model_args", "qemu_args", "model_omissions"):
+                if old[field] != new[field]:
+                    raise RuntimeError((old, new))
+            args = new["model_args"]
+            if (("--sparse-maps" in args) != enabled or
+                    args[args.index("--gc-seed") + 1] != str(seed)):
+                raise RuntimeError(args)
+            proc = subprocess.run([binary, *args, "--bench-ops", "8"],
+                                  text=True, capture_output=True,
+                                  check=True, timeout=30)
+            if json.loads(proc.stdout)["failed_commands"]:
+                raise RuntimeError(proc.stdout)
+
+        omitted = {"device": {"mode": "bbssd", "serial": "test"}}
+        structured.write_text(json.dumps(omitted), encoding="ascii")
+        report = compile_profile(structured, strict=False)
+        report.check_returncode()
+        strict = compile_profile(structured)
+        if (json.loads(report.stdout)["model_omissions"] != ["device.serial"]
+                or strict.returncode != 2 or strict.stdout
+                or "device.serial" not in strict.stderr):
+            raise RuntimeError((report, strict))
+        for flag, value in (("--gc-seed", 2**64), ("--nchs", 2**31),
+                            ("--depth", 0), ("--depth", -1)):
+            bad = subprocess.run([binary, flag, str(value), "--bench-ops", "8"],
+                                 capture_output=True, text=True, timeout=30)
+            if bad.returncode != 2 or bad.stdout:
+                raise RuntimeError(bad)
+
+
+def scheduling_checks(binary):
+    """Replay completion-ordered input with stable ties at several depths."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "input.csv"
+        output = Path(tmp) / "result.csv"
+        rows = [
+            "12,101,1,4,1,2,8,8,0,,0,0",
+            "10,102,1,2,1,1,0,8,0,0,1,0",
+            "10,103,1,1,1,1,8,8,0,,0,0",
+            "11,104,1,3,1,2,0,8,0,,0,0",
+            "13,105,1,5,1,8,16,8,0,,0,1",
+        ]
+        path.write_text("\n".join(rows) + "\n", encoding="ascii")
+        base = [binary, "--mode", "bbssd", "--extended-trace",
+                "--trace", str(path)]
+        for depth in (1, 2, 3, 8):
+            proc = subprocess.run(base + ["--depth", str(depth), "--output",
+                                          str(output)], capture_output=True,
+                                  check=True, text=True, timeout=30)
+            if json.loads(proc.stdout)["failed_commands"]:
+                raise RuntimeError(proc.stdout)
+            ordered = sorted(rows, key=lambda r: int(r.split(",")[0]))
+            results = output.read_text(encoding="ascii").splitlines()[1:]
+            if len(results) != len(rows):
+                raise RuntimeError(results)
+            free = [0] * depth
+            for original, result in zip(ordered, results):
+                cols = original.split(",")
+                actual = result.split(",")
+                start = max(int(cols[0]), min(free))
+                done = int(actual[1])
+                if (int(actual[0]) != start or done < start or
+                        actual[2:5] != cols[2:5] or actual[9:] != cols[9:]):
+                    raise RuntimeError((depth, original, result, free))
+                free[free.index(min(free))] = done
+
+        if Path("/dev/full").is_char_device():
+            proc = subprocess.run(base + ["--output", "/dev/full"],
+                                  capture_output=True, text=True, timeout=30)
+            if (proc.returncode != 1 or proc.stdout or
+                    "failed writing trace" not in proc.stderr):
+                raise RuntimeError(proc)
+
+        path.write_text("0,,1,1,1,0x79,,,0\n", encoding="ascii")
+        proc = subprocess.run([binary, "--mode", "znssd", "--trace", str(path),
+                               "--output", str(output)], capture_output=True,
+                              text=True, check=True, timeout=30)
+        row = output.read_text(encoding="ascii").splitlines()[1].split(",")
+        stats = json.loads(proc.stdout)
+        if (row[6:8] != ["", ""] or not int(row[8], 0) or
+                stats["failed_commands"] != 1 or stats["reset_ops"]):
+            raise RuntimeError((row, stats))
+
+
 def check_failed_save(base, image, options):
     """An interrupted replacement must leave a usable checkpoint."""
     if not sys.platform.startswith("linux"):
@@ -173,6 +287,8 @@ def checkpoint_checks(binary):
 
 def main(binary):
     replay_checks(binary)
+    scheduling_checks(binary)
+    profile_checks(binary)
     checkpoint_checks(binary)
     # The default 256 MiB namespace fits exactly 65536 4 KiB appends.
     for lba in (512, 4096):
@@ -189,7 +305,7 @@ def main(binary):
         mixed = run(binary, 75, 1000, lba)
         if not mixed["read_ops"] or not mixed["write_ops"]:
             raise RuntimeError(f"missing workload mix: {mixed}")
-    print("ZNS synthetic read, append, mix and reset checks passed")
+    print("profile, scheduling, checkpoint and synthetic ZNS checks passed")
 
 
 if __name__ == "__main__":

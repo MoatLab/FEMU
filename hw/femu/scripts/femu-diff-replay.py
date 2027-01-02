@@ -403,6 +403,47 @@ def build_bbssd_gc_cmds(steps: int = 1200, t_base: int = 0) -> List[dict]:
     return cmds
 
 
+def verify_queued_replay(qemu: Path, model: Path, tmp: Path) -> List[int]:
+    """Compare admission and completion times with QEMU's queued clock."""
+    src = tmp / "arrivals.csv"
+    rows = []
+    # Three arrivals per timestamp. Put later groups first to exercise
+    # completion-ordered input while preserving the order within ties.
+    for i in range(64):
+        submit = 1 + (i // 3) * 7000
+        opcode = 2 if i % 3 == 2 else 1
+        rows.append((submit, i, opcode))
+    rows.sort(key=lambda row: -row[0])
+    with src.open("w", encoding="ascii") as trace:
+        trace.write("t_submit_ns,t_cqe_ns,sqid,cid,nsid,opcode,"
+                    "slba,nlb,status\n")
+        for j, (submit, i, opcode) in enumerate(rows):
+            trace.write(f"{submit},{200000 + j},1,{i},1,0x{opcode:02x},"
+                        f"{8 * i},8,0x0000\n")
+
+    depths = [1, 2, 3, 8]
+    for depth in depths:
+        captured = tmp / f"queued-{depth}.csv"
+        simulated = tmp / f"model-{depth}.csv"
+        opts = ["--size-mb", "64", "--block-size", "512", "--depth", str(depth)]
+        subprocess.run([
+            sys.executable, str(Path(__file__).with_name("femu_replay.py")),
+            "--deterministic", "--qemu", str(qemu), *opts, str(src),
+            str(captured),
+        ], check=True, timeout=90, stdout=subprocess.DEVNULL)
+        subprocess.run([
+            str(model), "--mode", "bbssd", *opts, "--trace", str(src),
+            "--output", str(simulated),
+        ], check=True, timeout=30, stdout=subprocess.DEVNULL)
+        # QEMU assigns its own CIDs. Each command has a unique LBA.
+        actual = parse_csv_rows(captured)
+        expected = parse_csv_rows(simulated)
+        errors = compare_traces_and_stats(sorted(actual), sorted(expected))
+        if errors or len(actual) != len(rows) or any(r[-1] for r in actual):
+            raise RuntimeError(f"queued replay depth {depth}: {errors}")
+    return depths
+
+
 def verify_bbssd(
     qemu_bin: Path, model_bin: Path, check_ckpt: bool
 ) -> Dict[str, object]:
@@ -570,6 +611,7 @@ def verify_bbssd(
             "gc_write_pages": q_stats["gc_write_pages"],
             "victim_digest": f"0x{q_stats['victim_digest']:016x}",
             "checkpoint_continuation_exact": ckpt_ok,
+            "queued_depths": verify_queued_replay(qemu_bin, model_bin, tmp),
         }
 
 
