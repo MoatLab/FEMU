@@ -231,6 +231,11 @@ Realize refuses `migratable=on` in the following cases:
 - Volatile write cache (`vwc=on`) or `power_loss=on`.
 - SR-IOV (`sriov_max_vfs > 0`), shared storage, `femu-subsys`, or `cxl_ssd`.
 
+The FTL layout includes the effective write order. A multi-plane device
+using `plane_first=1` requires a peer that also records plane-first order.
+Update both endpoints before migrating such a device. The default order
+and single-plane devices retain their previous layout IDs.
+
 Additional limits:
 
 - **FTL payload size.** By default the encoded payload must fit in 64 MiB.

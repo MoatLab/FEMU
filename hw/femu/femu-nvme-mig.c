@@ -80,7 +80,12 @@ bool femu_mig_layout(FemuCtrl *n, GPtrArray *ftls, uint64_t *digest)
                 id = ftls->len;
                 g_hash_table_insert(ids, ssd, GUINT_TO_POINTER(id));
             }
-            d = mig_mix(d, id);
+            /*
+             * The write cursor and partially filled blocks depend on
+             * traversal order. Keep the existing die-first layout ID,
+             * including single-plane devices where the flag is inert.
+             */
+            d = mig_mix(d, ssd->sp.plane_first ? BIT_ULL(63) | id : id);
             if (shards > 1) {
                 /* Reject older layouts that replicated the whole array. */
                 d = mig_mix(d, ssd->sp.nchs);

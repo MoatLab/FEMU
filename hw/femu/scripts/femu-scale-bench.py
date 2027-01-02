@@ -720,16 +720,48 @@ def check_cxl_restore(qemu: Path, stage: bool, delta: bool):
         print(f"CXL restore passed: {stage=} {delta=}")
 
 
-def check_populated_restore(qemu: Path, sparse: bool, namespaces=1,
-                            coarse=False):
-    """Exercise FEMU rollback on a live controller using device-only images."""
-    device = (
+def recovery_device(sparse, planes, plane_first):
+    return (
         "femu,id=scale0,bus=pci.0,addr=4,femu_mode=1,devsz_mb=128,"
         "secsz=512,secs_per_pg=8,lba_index=3,nchs=4,luns_per_ch=4,"
-        "pls_per_lun=1,pgs_per_blk=256,blks_per_pl=10,migratable=on,"
-        "mig_file_staging=on,backend_reserve=off,"
+        f"pls_per_lun={planes},pgs_per_blk=256,blks_per_pl=10,migratable=on,"
+        f"plane_first={int(plane_first)},mig_file_staging=on,"
+        "backend_reserve=off,"
         f"sparse_maps={'on' if sparse else 'off'}"
     )
+
+
+def check_plane_order(qemu: Path):
+    """Only reject a different write order when planes can interleave."""
+    for planes in (1, 2):
+        with ExitStack() as stack:
+            tmp = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+            peers = []
+            for order in (0, 1):
+                device = recovery_device(True, planes, order)
+                cmd = [str(qemu), "-machine", "pc,accel=qtest", "-nodefaults",
+                       "-display", "none", "-m", "64M", "-device", device]
+                _, drv = open_nvme(stack, cmd, tmp / f"qt{order}",
+                                   tmp / f"qmp{order}")
+                peers.append(drv.qmp_client.execute)
+            caps = [cmd("query-femu-migration")["receive"] for cmd in peers]
+            for i, execute in enumerate(peers):
+                try:
+                    execute("femu-set-migration-peer", {"peer": caps[1 - i]})
+                except QmpError as error:
+                    if (planes == 1 or
+                            "incompatible migration" not in str(error)):
+                        raise
+                else:
+                    if planes > 1:
+                        raise RuntimeError("incompatible write orders accepted")
+    print("plane order negotiation passed")
+
+
+def check_populated_restore(qemu: Path, sparse: bool, namespaces=1,
+                            coarse=False, plane_first=False):
+    """Exercise FEMU rollback on a live controller using device-only images."""
+    device = recovery_device(sparse, 2 if plane_first else 1, plane_first)
     device += f",namespaces={namespaces}"
     if coarse:
         device += ",mapping=coarse-iu,iu_pages=4"
@@ -845,7 +877,7 @@ def check_populated_restore(qemu: Path, sparse: bool, namespaces=1,
                     raise RuntimeError(f"NS {nsid} queue failed after restore")
             check_mappings(1)
         print(f"restore passed: {sparse=} {namespaces=} {coarse=} "
-              f"{len(faults)} rejections")
+              f"{plane_first=} {len(faults)} rejections")
 
 
 def wait_migration(driver, expected, deadline):
@@ -1314,8 +1346,11 @@ def main() -> int:
         for stage in (False, True):
             for delta in (False, True):
                 check_cxl_restore(args.qemu.resolve(), stage, delta)
+        check_plane_order(args.qemu)
         for sparse in (False, True):
             check_populated_restore(args.qemu, sparse)
+            check_populated_restore(args.qemu, sparse, namespaces=2,
+                                    plane_first=True)
             check_populated_restore(args.qemu, sparse, namespaces=2)
             check_populated_restore(args.qemu, sparse, namespaces=2,
                                     coarse=True)
