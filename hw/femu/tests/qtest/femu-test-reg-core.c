@@ -679,19 +679,21 @@ void femu_register_tests_core(void)
                  &(QOSGraphTestOptions) {
         .arg = (void *)"write",
         .edge.extra_device_opts =
-            "sgl=on,nlbaf=8,lba_index=7,multipoller_enabled=1,poller_ratio=1"
+            "id=rwa,sgl=on,nlbaf=8,lba_index=7,"
+            "multipoller_enabled=1,poller_ratio=1"
     });
     qos_add_test("rw-atomic-copy", "femu", femu_test_rw_atomic,
                  &(QOSGraphTestOptions) {
         .arg = (void *)"copy",
         .edge.extra_device_opts =
-            "sgl=on,nlbaf=8,lba_index=7,multipoller_enabled=1,poller_ratio=1"
+            "id=rwa,sgl=on,nlbaf=8,lba_index=7,"
+            "multipoller_enabled=1,poller_ratio=1"
     });
     qos_add_test("rw-atomic-write-4k", "femu", femu_test_rw_atomic,
                  &(QOSGraphTestOptions) {
         .arg = (void *)"write-4k",
         .edge.extra_device_opts =
-            "lba_index=3,multipoller_enabled=1,poller_ratio=1"
+            "id=rwa,lba_index=3,multipoller_enabled=1,poller_ratio=1"
     });
     qos_add_test("atomic-identify-off", "femu", femu_test_atomic_identify,
                  &(QOSGraphTestOptions) { .arg = (void *)"off" });

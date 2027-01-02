@@ -1279,8 +1279,11 @@ void femu_test_rw_atomic(void *obj, void *data, QGuestAllocator *alloc)
             }
             femu_rwa_queue_rw(&c, &q2, NVME_CMD_READ, 0, rd[i], bs);
         }
+        /* Let both pollers start together even with short inline writes. */
+        femu_fetch_hold(qts, "rwa", 1);
         femu_zap_ring(&c, &q1);
         femu_zap_ring(&c, &q2);
+        femu_fetch_hold(qts, "rwa", 0);
         for (i = 0; i < RWA_PER_Q; i++) {
             g_assert_cmpint(femu_zap_complete(&c, &q1, NULL), ==,
                             NVME_SUCCESS);
