@@ -5,6 +5,7 @@
 
 #include <sys/file.h>
 #include <sys/vfs.h>
+#include <unistd.h>
 
 /*
  * Open a regular data file or its adjacent lock without following links.
