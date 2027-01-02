@@ -269,7 +269,7 @@ static bool same_checkpoint(const struct stat *a, const struct stat *b)
 }
 
 static bool write_generation(int fd, GArray *segs, FemuCheckpoint *old,
-                             Error **errp)
+                             off_t original_size, Error **errp)
 {
     uint64_t size = stream_size(segs);
     uint64_t bytes = map_size(size);
@@ -311,7 +311,7 @@ static bool write_generation(int fd, GArray *segs, FemuCheckpoint *old,
                              used)) {
                     error_setg(errp,
                                "persist_file: cannot read staged section");
-                    return false;
+                    goto discard;
                 }
             } else if (take == len) {
                 /*
@@ -361,7 +361,7 @@ static bool write_generation(int fd, GArray *segs, FemuCheckpoint *old,
                 (uint32_t)ldl_le_p(old->map + i + 8) == c) {
                 if (!read_at(fd, prior, len, ldq_le_p(old->map + i))) {
                     error_setg(errp, "persist_file: cannot compare old chunk");
-                    return false;
+                    goto discard;
                 }
                 if (!memcmp(prior, data, len)) {
                     memcpy(entry, old->map + i, CP_ENTRY);
@@ -388,21 +388,47 @@ static bool write_generation(int fd, GArray *segs, FemuCheckpoint *old,
     stq_le_p(root + 24, pos);
     stl_le_p(root + 32, crc32(0, map, bytes));
     stl_le_p(root + 36, crc32(0, root, 36));
-    if (lseek(fd, (gen & 1) ? 0 : CP_SLOT, SEEK_SET) < 0 ||
-        qemu_write_full(fd, root, sizeof(root)) != sizeof(root) ||
-        fsync(fd) < 0) {
+    if (lseek(fd, (gen & 1) ? 0 : CP_SLOT, SEEK_SET) < 0) {
         goto failed;
+    }
+    /*
+     * Once publication starts the new root might be readable even if
+     * fsync fails. Its chunks and index must remain intact in that case.
+     */
+    if (qemu_write_full(fd, root, sizeof(root)) != sizeof(root) ||
+        fsync(fd) < 0) {
+        error_setg_errno(errp, errno,
+                         "persist_file: cannot publish checkpoint");
+        return false;
     }
     return true;
 
 failed:
     error_setg_errno(errp, errno, "persist_file: cannot commit checkpoint");
+discard:
+    if (old) {
+        struct stat st;
+
+        /*
+         * An in-place update may have run out of space partway through
+         * a chunk. Release only our unpublished extension. Preserve the
+         * original error if cleanup fails or the file changed underneath us.
+         */
+        if (fstat(fd, &st) == 0 && st.st_size > original_size &&
+            lseek(fd, 0, SEEK_CUR) == st.st_size) {
+            int rc;
+
+            do {
+                rc = ftruncate(fd, original_size);
+            } while (rc < 0 && errno == EINTR);
+        }
+    }
     return false;
 }
 
 bool femu_checkpoint_create(int fd, GArray *segs, Error **errp)
 {
-    return write_generation(fd, segs, NULL, errp);
+    return write_generation(fd, segs, NULL, 0, errp);
 }
 
 /* The caller holds the persistence lock throughout update or replacement. */
@@ -441,7 +467,7 @@ bool femu_checkpoint_update(const char *path, GArray *segs, bool *replace,
                 part->dirty = NULL;
             }
         }
-        ok = write_generation(fd, segs, &old, errp);
+        ok = write_generation(fd, segs, &old, st.st_size, errp);
     }
     g_free(old.map);
     if (close(fd) < 0 && ok) {

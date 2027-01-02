@@ -251,6 +251,7 @@ static void test_staged_retry(void)
     FILE *flat = tmpfile();
     PersistSeg seg = { .staged = stage, .len = len };
     FemuCheckpoint cp;
+    struct stat before, after;
     Error *err = NULL;
     bool replace = false;
     int fd = open(path, O_RDWR);
@@ -263,6 +264,7 @@ static void test_staged_retry(void)
     g_assert_cmpint(qemu_write_full(fileno(stage), buf, len), ==, len);
     g_assert_true(femu_checkpoint_create(fd, segs, &err));
     g_assert_null(err);
+    g_assert_cmpint(fstat(fd, &before), ==, 0);
     g_assert_false(femu_checkpoint_open(&cp, fd, 0, &err));
     g_assert_nonnull(strstr(error_get_pretty(err), "persist_incremental=on"));
     g_clear_pointer(&err, error_free);
@@ -277,6 +279,8 @@ static void test_staged_retry(void)
     g_assert_cmpint(errno, ==, EIO);
     g_assert_false(femu_checkpoint_update(path, segs, &replace, &err));
     g_assert_nonnull(strstr(error_get_pretty(err), "staged section"));
+    g_assert_cmpint(fstat(fd, &after), ==, 0);
+    g_assert_cmpint(after.st_size, ==, before.st_size);
     g_clear_pointer(&err, error_free);
     g_assert_true(femu_checkpoint_open(&cp, fd, INT64_MAX, &err));
     g_assert_cmpuint(cp.generation, ==, 1);
