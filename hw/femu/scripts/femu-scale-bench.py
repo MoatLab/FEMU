@@ -443,6 +443,19 @@ def launch_qtest(
         qmp_srv.close()
 
 
+def open_nvme(stack, cmd, qt_path, qmp_path):
+    """Run a disposable controller and release its sockets on every exit."""
+    proc, qt, qmp = launch_qtest(cmd, qt_path, qmp_path)
+    stack.enter_context(proc)
+    stack.callback(proc.terminate)
+    stack.enter_context(qt)
+    stack.enter_context(qmp)
+    drv = MiniQtestNvme(qt, qmp)
+    stack.callback(drv.qt_r.close)
+    stack.callback(drv.qmp_client.close)
+    return proc, drv
+
+
 def check_stream_v3(qemu: Path) -> None:
     """Check framing against an actual file migration from a running FTL."""
     base = [
@@ -457,14 +470,7 @@ def check_stream_v3(qemu: Path) -> None:
         root = Path(td)
         image = root / "snapshot"
         with ExitStack() as stack:
-            proc, qt, qmp = launch_qtest(base.copy(), root / "qt", root / "qmp")
-            stack.enter_context(proc)
-            stack.callback(proc.terminate)
-            stack.enter_context(qt)
-            stack.enter_context(qmp)
-            src = MiniQtestNvme(qt, qmp)
-            stack.callback(src.qt_r.close)
-            stack.callback(src.qmp_client.close)
+            _, src = open_nvme(stack, base.copy(), root / "qt", root / "qmp")
             src.enable_and_create_ioq()
             src.write_32k(0, 0xac)
             src.qmp_client.execute("migrate", {"uri": "file:" + str(image)})
@@ -533,6 +539,67 @@ def check_stream_v3(qemu: Path) -> None:
             changed[offset] ^= 1
             reject(label, changed, reason)
         print(f"v3 framing passed, {len(frames)} batches, 15 rejections")
+
+
+def check_checkpoint_staging(qemu: Path):
+    """Fail the second namespace's temporary write, then export and reload."""
+    import errno
+    import resource
+
+    # Each dense FTL section fits in 64 MiB. Together they exceed the
+    # shared allowance, so a flat export must spill the second section.
+    device = (
+        "femu,id=scale0,bus=pci.0,addr=4,femu_mode=1,devsz_mb=16,"
+        "secsz=512,secs_per_pg=8,lba_index=3,nchs=4,luns_per_ch=4,"
+        "pls_per_lun=1,pgs_per_blk=256,blks_per_pl=640,namespaces=2,"
+        "persist_ftl=on"
+    )
+    with tempfile.TemporaryDirectory() as directory:
+        tmp = Path(directory)
+        target = tmp / "export"
+        target.write_bytes(b"prior export")
+        for restore in (False, True):
+            path = target if restore else tmp / "source"
+            cmd = [
+                sys.executable, "-c",
+                "import os, signal, sys;"
+                "signal.signal(signal.SIGXFSZ, signal.SIG_IGN);"
+                "os.execv(sys.argv[1], sys.argv[1:])",
+                str(qemu), "-machine", "pc,accel=qtest", "-nodefaults",
+                "-display", "none", "-m", "64M", "-device",
+                f"{device},persist_file={path}" +
+                (",persist_load_only=on" if restore else ""),
+            ]
+            with ExitStack() as stack:
+                tag = "load" if restore else "save"
+                proc, drv = open_nvme(stack, cmd, tmp / f"{tag}.qt",
+                                      tmp / f"{tag}.qmp")
+                drv.enable_and_create_ioq()
+                if not restore:
+                    for nsid in (1, 2):
+                        drv.write_32k(0, 0x40 + nsid, nsid)
+                    execute = drv.qmp_client.execute
+                    args = {"file": str(target)}
+                    old = resource.prlimit(proc.pid, resource.RLIMIT_FSIZE)
+                    try:
+                        resource.prlimit(proc.pid, resource.RLIMIT_FSIZE,
+                                         (1024, old[1]))
+                        execute("femu-save-data", args)
+                    except QmpError as error:
+                        if ("persist_ftl: cannot stage" not in str(error) or
+                                os.strerror(errno.EFBIG) not in str(error)):
+                            raise
+                    else:
+                        raise RuntimeError("expected FTL staging rejection")
+                    finally:
+                        resource.prlimit(proc.pid, resource.RLIMIT_FSIZE, old)
+                    if target.read_bytes() != b"prior export":
+                        raise RuntimeError("failed export replaced checkpoint")
+                    execute("femu-save-data", args)
+                for nsid in (1, 2):
+                    if drv.read_32k(0, nsid) != bytes([0x40 + nsid]) * 32768:
+                        raise RuntimeError(f"checkpoint mismatch on NS {nsid}")
+    print("checkpoint staging retry passed")
 
 
 def check_cxl_restore(qemu: Path, stage: bool, delta: bool):
@@ -652,14 +719,7 @@ def check_populated_restore(qemu: Path, sparse: bool, namespaces=1,
         cmd = [str(qemu), "-machine", "pc,accel=qtest,suppress-vmdesc=on",
                "-global", "migration.send-configuration=off", "-nodefaults",
                "-display", "none", "-m", "64M", "-device", device]
-        proc, qt, qmp = launch_qtest(cmd, tmp / "qt", tmp / "qmp")
-        stack.enter_context(proc)
-        stack.callback(proc.terminate)
-        stack.enter_context(qt)
-        stack.enter_context(qmp)
-        drv = MiniQtestNvme(qt, qmp)
-        stack.callback(drv.qt_r.close)
-        stack.callback(drv.qmp_client.close)
+        proc, drv = open_nvme(stack, cmd, tmp / "qt", tmp / "qmp")
         execute = drv.qmp_client.execute
         drv.enable_and_create_ioq()
         for nsid in ids:
@@ -845,19 +905,11 @@ def run_migration(qemu: Path, gib: int, sparse: bool, stage: bool,
                     "resource.setrlimit(resource.RLIMIT_FSIZE, (1024, 1024));"
                     "os.execv(sys.argv[1], sys.argv[1:])"
                 ), *cmd]
-            proc, qt, qmp = launch_qtest(
-                cmd, tmp / (name + ".qt"), tmp / (name + ".qmp")
-            )
-            stack.enter_context(proc)
-            stack.callback(proc.terminate)
-            stack.enter_context(qt)
-            stack.enter_context(qmp)
-            drv = MiniQtestNvme(qt, qmp)
+            proc, drv = open_nvme(stack, cmd, tmp / (name + ".qt"),
+                                  tmp / (name + ".qmp"))
             if batches:
                 # Large sections can occupy the main thread during restore.
-                qmp.settimeout(240)
-            stack.callback(drv.qt_r.close)
-            stack.callback(drv.qmp_client.close)
+                drv.qmp_client.sock.settimeout(240)
             return proc, drv
 
         src, a = launch("src")
@@ -1211,6 +1263,7 @@ def main() -> int:
             ap.error("--check-recovery requires Linux")
         if args.check_stream_v3 or args.migrate_gib is not None:
             ap.error("--check-recovery runs a separate migration matrix")
+        check_checkpoint_staging(args.qemu.resolve())
         for stage in (False, True):
             for delta in (False, True):
                 check_cxl_restore(args.qemu.resolve(), stage, delta)

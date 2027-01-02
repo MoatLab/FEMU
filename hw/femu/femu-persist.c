@@ -594,11 +594,20 @@ static void persist_sparse_one_bm(const uint8_t *bm, size_t blen,
     persist_seg_extent(segs, UINT64_MAX, NULL, 0, copy);
 }
 
+typedef struct PersistFtlSink {
+    int fd;
+    int write_errno;
+} PersistFtlSink;
+
 static bool persist_emit_ftl(void *opaque, const uint8_t *data, size_t len)
 {
-    FILE *file = opaque;
+    PersistFtlSink *sink = opaque;
 
-    return persist_write(fileno(file), data, len);
+    if (!persist_write(sink->fd, data, len)) {
+        sink->write_errno = errno;
+        return false;
+    }
+    return true;
 }
 
 /*
@@ -609,6 +618,7 @@ static bool persist_stage_ftl(GArray *segs, struct ssd *ssd, uint64_t digest,
                               const SsdPersistPlan *plan, Error **errp)
 {
     PersistSeg seg = { 0 };
+    PersistFtlSink sink = { 0 };
 
     if (plan->bytes > SIZE_MAX || plan->bytes > INT64_MAX) {
         error_setg(errp, "persist_ftl: section exceeds host address space");
@@ -620,9 +630,12 @@ static bool persist_stage_ftl(GArray *segs, struct ssd *ssd, uint64_t digest,
                          "persist_ftl: cannot create staging file");
         return false;
     }
-    if (!ssd_persist_emit(ssd, digest, plan, persist_emit_ftl, seg.staged)) {
-        error_setg(errp, "persist_ftl: cannot stage %" PRIu64 " bytes",
-                   plan->bytes);
+    /* The encoder can also fail before writing anything to the file. */
+    sink.fd = fileno(seg.staged);
+    if (!ssd_persist_emit(ssd, digest, plan, persist_emit_ftl, &sink)) {
+        error_setg_errno(errp, sink.write_errno,
+                         "persist_ftl: cannot stage %" PRIu64 " bytes",
+                         plan->bytes);
         fclose(seg.staged);
         return false;
     }

@@ -312,6 +312,10 @@ file size, checks that the sender sees failure, writes new data and
 retries to a fresh receiver. It verifies the destination data and FTL
 mappings for dense and sparse v2 and v3 transfers.
 
+The checkpoint case forces a temporary file write to fail while exporting
+two dense namespaces. It checks that the error reports the file size limit,
+the previous export survives and a retry restores both namespaces.
+
 The same test exercises a populated controller with QEMU's device-only
 save and load commands. It checks the image header, each contiguous admin
 and I/O ring, both doorbell buffers and the FTL sections. Two-namespace
