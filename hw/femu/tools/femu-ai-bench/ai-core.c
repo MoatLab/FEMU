@@ -380,6 +380,16 @@ void ai_lat_reset(AiLatTracker *tr)
     memset(tr, 0, sizeof(*tr));
 }
 
+/* SplitMix64 indexed by observation number, independent of workload RNG. */
+static uint64_t lat_draw(uint64_t n)
+{
+    uint64_t x = n * UINT64_C(0x9e3779b97f4a7c15);
+
+    x = (x ^ (x >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
+    x = (x ^ (x >> 27)) * UINT64_C(0x94d049bb133111eb);
+    return x ^ (x >> 31);
+}
+
 void ai_lat_record(AiLatTracker *tr, uint64_t ns)
 {
     uint64_t idx = tr->count++;
@@ -391,9 +401,9 @@ void ai_lat_record(AiLatTracker *tr, uint64_t ns)
     if (idx < AI_LAT_SAMPLES_MAX) {
         tr->samples[idx] = ns;
     } else {
-        uint64_t r = idx * 0x9e3779b97f4a7c15ULL;
+        /* Algorithm R needs a draw over the full 64-bit count. */
+        uint64_t r = lat_draw(tr->count) % tr->count;
 
-        r = (r >> 32) % tr->count;
         if (r < AI_LAT_SAMPLES_MAX) {
             tr->samples[r] = ns;
         }
@@ -408,7 +418,7 @@ static int cmp_u64(const void *a, const void *b)
     return (va > vb) - (va < vb);
 }
 
-void ai_lat_summarize(const AiLatTracker *tr, AiLatSummary *out)
+void ai_lat_finish(AiLatTracker *tr, AiLatSummary *out)
 {
     uint64_t n;
     uint64_t *sorted;
@@ -422,16 +432,12 @@ void ai_lat_summarize(const AiLatTracker *tr, AiLatSummary *out)
     out->max_us = (double)tr->max_ns / 1000.0;
 
     n = tr->count < AI_LAT_SAMPLES_MAX ? tr->count : AI_LAT_SAMPLES_MAX;
-    sorted = (uint64_t *)malloc((size_t)n * sizeof(uint64_t));
-    if (!sorted) {
-        return;
-    }
-    memcpy(sorted, tr->samples, (size_t)n * sizeof(uint64_t));
+    sorted = tr->samples;
     qsort(sorted, (size_t)n, sizeof(uint64_t), cmp_u64);
 
-    out->p50_us = (double)sorted[(n * 50u) / 100u] / 1000.0;
-    out->p95_us = (double)sorted[(n * 95u) / 100u] / 1000.0;
-    out->p99_us = (double)sorted[(n * 99u) / 100u] / 1000.0;
-    out->p999_us = (double)sorted[(n * 999u) / 1000u] / 1000.0;
-    free(sorted);
+    /* Nearest rank is one-based, including at exact percent boundaries. */
+    out->p50_us = (double)sorted[(n * 50 - 1) / 100] / 1000.0;
+    out->p95_us = (double)sorted[(n * 95 - 1) / 100] / 1000.0;
+    out->p99_us = (double)sorted[(n * 99 - 1) / 100] / 1000.0;
+    out->p999_us = (double)sorted[(n * 999 - 1) / 1000] / 1000.0;
 }

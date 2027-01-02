@@ -67,6 +67,17 @@ python3 hw/femu/tools/femu-ai-bench/run_campaigns.py --list
 python3 hw/femu/tools/femu-ai-bench/run_campaigns.py --self-test
 ```
 
+## Latency measurements
+
+The mean and maximum use every observation. For each latency metric,
+the benchmark reports nearest-rank percentiles from up to 65,536
+observations. Longer runs use deterministic reservoir sampling across
+the entire run. For example, the p99 of 100 observations is the 99th
+smallest value. Compare campaigns built with the same benchmark version.
+
+A failed final backend sync fails the KV workload. A backend with a
+no-op sync cannot establish persistence across a power cut.
+
 ## Paired Linux workloads
 
 Build the benchmark on an x86-64 Linux host with Python 3.10+, cpio, ldd,

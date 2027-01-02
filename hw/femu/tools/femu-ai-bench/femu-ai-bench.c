@@ -313,6 +313,38 @@ static int selftest_payload_and_lifecycle(void)
     return 0;
 }
 
+static int selftest_latency(void)
+{
+    AiLatTracker *tr = calloc(1, sizeof(*tr));
+    AiLatSummary s;
+
+    SELF_ASSERT(tr, "latency tracker allocation failed");
+    for (unsigned i = 1000; i; i--) {
+        ai_lat_record(tr, i * 1000);
+    }
+    ai_lat_finish(tr, &s);
+    SELF_ASSERT(s.p50_us == 500 && s.p95_us == 950 &&
+                s.p99_us == 990 && s.p999_us == 999,
+                "latency percentile rank mismatch");
+
+    ai_lat_reset(tr);
+    for (unsigned i = 0; i < 4 * AI_LAT_SAMPLES_MAX; i++) {
+        ai_lat_record(tr, i < AI_LAT_SAMPLES_MAX ? 1000 : 5000);
+    }
+    ai_lat_finish(tr, &s);
+    SELF_ASSERT(s.count == 4 * AI_LAT_SAMPLES_MAX && s.mean_us == 4 &&
+                s.p50_us == 5 && s.max_us == 5,
+                "latency reservoir missed later observations");
+    free(tr);
+    return 0;
+}
+
+static int fail_sync(AiBackend *b)
+{
+    (void)b;
+    return -EIO;
+}
+
 static int selftest_workloads(void)
 {
     char tmpl[] = "/tmp/femu-ai-bench-XXXXXX";
@@ -371,6 +403,16 @@ static int selftest_workloads(void)
         kcfg.compute_per_turn_ns = 500ULL;
         kcfg.seed = 0x20261224ULL + i;
 
+        if (kinds[i] == AI_BACKEND_POSIX) {
+            const AiBackendOps *original = b.ops;
+            AiBackendOps injected = *original;
+
+            injected.sync = fail_sync;
+            b.ops = &injected;
+            rc = ai_run_kv_workload(&b, &kcfg, &kres);
+            b.ops = original;
+            SELF_ASSERT(rc == -EIO, "KV sync failure went unreported");
+        }
         rc = ai_run_kv_workload(&b, &kcfg, &kres);
         ai_backend_close(&b);
         SELF_ASSERT(rc == 0, "ai_run_kv_workload failed");
@@ -595,7 +637,7 @@ int main(int argc, char **argv)
     while ((c = getopt_long(argc, argv, "h", opts, NULL)) != -1) {
         switch (c) {
         case OPT_SELF_TEST:
-            if (selftest_payload_and_lifecycle() != 0) {
+            if (selftest_latency() || selftest_payload_and_lifecycle()) {
                 return 1;
             }
             return selftest_workloads();

@@ -474,13 +474,16 @@ int ai_run_kv_workload(AiBackend *b, const AiKvConfig *cfg, AiKvResult *res)
     }
 
     if (b->ops->sync) {
-        (void)b->ops->sync(b);
+        rc = b->ops->sync(b);
+        if (rc < 0) {
+            goto out;
+        }
     }
     res->ttft_stall_total_ms = (double)total_ttft_stall_ns / 1e6;
     res->ttft_stall_mean_us = total_turns ?
         ((double)total_ttft_stall_ns / (double)total_turns) / 1e3 : 0.0;
-    ai_lat_summarize(put_tr, &res->put_lat);
-    ai_lat_summarize(get_tr, &res->get_lat);
+    ai_lat_finish(put_tr, &res->put_lat);
+    ai_lat_finish(get_tr, &res->get_lat);
 
 out:
     free(rbuf);
@@ -922,7 +925,7 @@ int ai_run_moe_workload(AiBackend *b, const AiMoeConfig *cfg,
         ((double)total_stall_ns / (double)cfg->steps) / 1e3 : 0.0;
     res->end_to_end_step_mean_us = cfg->steps ?
         ((double)total_step_ns / (double)cfg->steps) / 1e3 : 0.0;
-    ai_lat_summarize(lat_tr, &res->ssd_fetch_lat);
+    ai_lat_finish(lat_tr, &res->ssd_fetch_lat);
 
 out:
     free(rbuf);

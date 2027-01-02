@@ -10,15 +10,19 @@ import math
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[3]
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
 
 from run_campaigns import (CAMPAIGNS, QmpClient, build_manifest,
                            verify_level1, verify_level2, workload_errors)
 from pyfemu.qmp import QmpError
 
-HERE = Path(__file__).resolve().parent
-ROOT = HERE.parents[3]
 SUPPORTED = {c.cid[:3]: c for c in CAMPAIGNS}
 
 

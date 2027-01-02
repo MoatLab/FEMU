@@ -291,7 +291,8 @@ int ai_slot_complete_trim(AiObjSlot *slot, AiLifecycleStats *stats);
 
 void ai_lat_reset(AiLatTracker *tr);
 void ai_lat_record(AiLatTracker *tr, uint64_t ns);
-void ai_lat_summarize(const AiLatTracker *tr, AiLatSummary *out);
+/* Sort the reservoir in place after the last observation. */
+void ai_lat_finish(AiLatTracker *tr, AiLatSummary *out);
 
 /* Backend registry (ai-backends.c) */
 const char *ai_backend_kind_name(AiBackendKind kind);
