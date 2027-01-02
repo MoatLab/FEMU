@@ -414,6 +414,7 @@ Smaller probes, built in the guest with `gcc -O2 -o NAME NAME.c`:
 | `kv-probe.c` | `sudo ./kv-probe /dev/nvme0` | key-value Store, Exist, Retrieve and Delete |
 | `kv-bench.c` | `sudo ./kv-bench /dev/ng0n1` (build with `-pthread`) | a key-value workload, with each answer checked against a model of the keys ([KV benchmark](#kv-benchmark)) |
 | `aer-probe.c` | `sudo ./aer-probe /dev/nvme0` | a temperature event completes an Asynchronous Event Request |
+| `cxl-slot-probe.c` | `sudo ./cxl-slot-probe /dev/dax0.0 /dev/cxl/mem0` | AVX accesses to a `der=cylon` window work as the first access after boot, after a mailbox command and during commands; needs a Cylon host. `-t` times the revocation instead |
 | `zone-aen-probe.c` | `sudo ./zone-aen-probe /dev/nvme0 /dev/nvme0n1` | Zone Descriptor Changed notices, on a ZNS device with `err_write_fail_ppm` set |
 
 Mode-specific suites:

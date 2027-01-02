@@ -176,6 +176,8 @@ bool femu_cylon_map(FemuCxlDer *der, CXLFixedWindow *fw, uint64_t hpa,
 void cylon_ratio_apply(FemuCxlDer *der, CXLFixedWindow *fw);
 void cylon_ratio_revoke(FemuCxlDer *der);
 void femu_cylon_clear(FemuCxlDer *der);
+void femu_cylon_revoke_all(FemuCxlDer *der);
+void femu_cylon_settle(FemuCxlDer *der);
 void femu_cylon_remove(FemuCxlDer *der, uint64_t lpn);
 void femu_cylon_unmark(FemuCxlDer *der);
 unsigned femu_cylon_batch(FemuCxlDer *der, uint64_t lpn);

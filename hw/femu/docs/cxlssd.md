@@ -369,7 +369,7 @@ dropped, as in `cxl-type3`, and FEMU maps nothing. A `der-ratio` write
 other than 0 is refused. A flush or a way change keeps the ratio set but
 maps none of it; the first access after the sanitize maps a `der=memslot`
 ratio again, and a `der=cylon` ratio maps page by page as the guest
-touches it, or all at once at the next flush. A Cylon fault exit that needs a
+touches it, or all at once when the sanitize ends. A Cylon fault exit that needs a
 mapping during a sanitize (an instruction KVM cannot emulate, or code on
 the window) stops the VM, as for any page that must stay unmapped (see
 "Instructions KVM cannot emulate"); `cylon-fault-stop` does not change
@@ -1074,11 +1074,20 @@ MMIO rather than guessing that a page is clean.
 Both modes revoke before eviction programming, explicit cache flush,
 decoder/configuration writes, reset, CCI commands and device removal. Warm
 reset retains volatile payload and cache/FTL contents but revokes mappings.
-Cylon deletes its slot on every invalidation, sampling tracked dirty state
-first; later eligible accesses reinstall it and cached pages map again lazily
-on their next access. Evicting a cache page revokes only that page's entry
+Cylon samples tracked dirty state and revokes every page, but keeps its slot,
+so the next access still reaches FEMU as a fault exit whatever its
+instruction. When a decoder or configuration write, a CCI command or a
+sanitize ends, FEMU checks the slot again. While the window decodes linearly
+to the device and its media is enabled, the slot stays, and a missing one is
+installed; otherwise the slot is deleted. A device with `cache-pages=0` and no
+direct ratio gets no slot. Cached pages map again lazily on
+their next access. Installation runs in a bottom half, so an access that
+arrives between the decoder commit and the installation still takes the MMIO
+path, where KVM cannot emulate AVX.
+Evicting a cache page revokes only that page's entry
 with the protocol above (two flushes) and keeps the slot; version 2 shares
-the flushes with the next victims (see "Batched revocation"). The flush ioctl
+the flushes with the next victims (see "Batched revocation"), and a full
+revocation uses the same batches. The flush ioctl
 names one GFN, but on VMX KVM flushes the whole VM for it. A whole-slot
 clear omits each page's final flush because the slot deletion that follows
 flushes every translation. The unmodified Cylon prototype rewrote the evicted
@@ -1675,8 +1684,8 @@ mapped, so writes through the ratio are charged in both modes.
 A cache flush (commands 2, 9 and 11, `flush-cache`) or a way change revokes
 the mappings and maps the ratio again afterwards. Reset, configuration,
 decoder and CCI invalidation revoke mappings but keep the ratio: memslot mode
-maps it again on the next FEMU access, and Cylon mode when it reinstalls its
-slot. A memslot ratio whose restore finds no room in the shared 1024-alias
+maps it again on the next FEMU access, and Cylon mode when the operation ends
+or, after a reset, when it reinstalls its slot. A memslot ratio whose restore finds no room in the shared 1024-alias
 budget stays configured: its pages use MMIO, a flush or way change reports
 the error, the first failure on an access warns once, each retry counts in
 `der-fallbacks`, and a later access maps it again once there is room. A

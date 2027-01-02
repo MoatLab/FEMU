@@ -2685,7 +2685,7 @@ static void cxl_nvme_drop(FemuCxlMedia *s, uint64_t first, uint64_t last)
     clear = last - first + 1 > FEMU_CXL_NVME_CLEAR && s->direct.mapped &&
             !s->direct.ratio;
     if (clear) {
-        femu_cxl_der_clear(&s->direct);
+        femu_cxl_der_revoke(&s->direct);
     } else {
         femu_cxl_overflow_drop(s, first, last);
     }

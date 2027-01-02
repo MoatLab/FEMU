@@ -541,7 +541,7 @@ static int cca_prepare(CcaOp *op)
          */
         if ((op->list ? op->list->len : op->end - op->start) > CCA_CLEAR &&
             s->direct.mapped) {
-            femu_cxl_der_clear(&s->direct);
+            femu_cxl_der_revoke(&s->direct);
         }
         return 0;
     case CCA_CTRL_CACHE_ENABLE:

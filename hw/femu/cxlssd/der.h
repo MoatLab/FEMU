@@ -154,6 +154,8 @@ void femu_cxl_der_precheck(FemuCxlDer *der, uint64_t lpn);
 void femu_cxl_der_precheck_run(void);
 void femu_cxl_der_precheck_drop(void);
 void femu_cxl_der_clear(FemuCxlDer *der);
+void femu_cxl_der_revoke(FemuCxlDer *der);
+void femu_cxl_der_settle(FemuCxlDer *der);
 void femu_cxl_der_unmark(FemuCxlDer *der);
 void femu_cxl_der_disable(FemuCxlDer *der);
 void femu_cxl_der_fallback(FemuCxlDer *der, const char *reason);
