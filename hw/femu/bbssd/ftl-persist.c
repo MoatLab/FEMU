@@ -832,10 +832,19 @@ bool ssd_persist_matches(const uint8_t *buf, size_t len, bool sparse)
            ldl_le_p(buf + 8) == (sparse ? FTLP_SCHEMA_SPARSE : FTLP_SCHEMA);
 }
 
+/* Coarse IUs have no page map, even with sparse allocation disabled. */
+bool ssd_persist_sparse(const struct ssd *ssd)
+{
+    return ssd->sparse_maps || ssd_is_coarse_iu(ssd);
+}
+
 bool ssd_persist_plan(struct ssd *ssd, bool sparse, SsdPersistPlan *plan)
 {
     struct line_mgmt *lm = &ssd->lm;
 
+    if (!sparse && ssd_is_coarse_iu(ssd)) {
+        return false;
+    }
     *plan = (SsdPersistPlan) { .sparse = sparse };
     ftlp_seal_oneshot_for_save(ssd);
     if (sparse) {
@@ -3077,6 +3086,9 @@ static bool ftlp_prepare(SsdRestore *restore, struct ssd *ssd,
         /* Installation traverses blocks in order without the lookup index. */
         g_clear_pointer(&s->anchors, g_free);
         g_clear_pointer(&s->hot, g_free);
+    } else if (ssd_is_coarse_iu(ssd)) {
+        error_setg(errp, "coarse-IU restore requires a sparse FTL section");
+        ok = false;
     } else {
         FtlpState *s = &section->dense;
 

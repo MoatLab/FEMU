@@ -1845,6 +1845,7 @@ bool femu_mig_emit_section(struct ssd *ssd, uint32_t index, bool framed,
                            uint64_t digest, const SsdPersistPlan *plan,
                            SsdPersistEmit emit, void *opaque);
 bool ssd_persist_matches(const uint8_t *buf, size_t len, bool sparse);
+bool ssd_persist_sparse(const struct ssd *ssd);
 bool ssd_persist_plan(struct ssd *ssd, bool sparse, SsdPersistPlan *plan);
 bool ssd_persist_emit(struct ssd *ssd, uint64_t digest,
                       const SsdPersistPlan *plan, SsdPersistEmit emit,

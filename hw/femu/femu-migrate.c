@@ -378,11 +378,12 @@ static struct ssd *femu_mig_ftl_at(FemuCtrl *n, uint32_t i)
  */
 static uint64_t mig_section_limit(FemuCtrl *n, struct ssd *ssd, bool batches)
 {
-    if (!n->mig_file_staging || (n->sparse_maps && !batches)) {
+    bool sparse = ssd_persist_sparse(ssd);
+
+    if (!n->mig_file_staging || (sparse && !batches)) {
         return FEMU_STREAM_MAX_BYTES;
     }
-    return n->sparse_maps ? ssd_persist_sparse_max_len(ssd) :
-                            ssd_persist_max_len(ssd);
+    return sparse ? ssd_persist_sparse_max_len(ssd) : ssd_persist_max_len(ssd);
 }
 
 static uint64_t mig_total_limit(FemuCtrl *n, bool batches)
@@ -461,7 +462,7 @@ static bool mig_select_output(FemuCtrl *n, const FemuMigrationCaps *peer,
 
         if (strcmp(id, peer->config_id) ||
             peer->sections != femu_mig_ftl_count(n) ||
-            peer->sparse != n->sparse_maps) {
+            peer->sparse != ssd_persist_sparse(n->ssd)) {
             error_setg(errp, "femu: incompatible migration peer configuration");
             return false;
         }
@@ -504,7 +505,7 @@ static FemuMigrationInfo *mig_describe(FemuCtrl *n,
     info->receive = g_new0(FemuMigrationCaps, 1);
     info->receive->config_id = mig_config_id(n);
     info->receive->sections = femu_mig_ftl_count(n);
-    info->receive->sparse = n->sparse_maps;
+    info->receive->sparse = ssd_persist_sparse(n->ssd);
     info->receive->async_events = true;
     info->receive->has_temperature_latch = true;
     info->receive->temperature_latch = true;
@@ -643,7 +644,8 @@ static bool mig_save_ftls(QEMUFile *f, void *opaque, size_t size,
     for (uint32_t i = 0; i < count; i++) {
         struct ssd *ssd = femu_mig_ftl_at(n, i);
 
-        if (!ssd || !ssd_persist_plan(ssd, n->sparse_maps, &plans[i])) {
+        if (!ssd ||
+            !ssd_persist_plan(ssd, ssd_persist_sparse(ssd), &plans[i])) {
             error_setg(errp, "femu: cannot size FTL section %u", i);
             return false;
         }
@@ -957,7 +959,7 @@ bool femu_mig_prepare_sections(FemuCtrl *n, const GPtrArray *layout,
         }
         if (!ssd ||
             len > mig_section_limit(n, ssd, !reader && n->mig_ftl_offsets) ||
-            !ssd_persist_matches(data, len, n->sparse_maps)) {
+            !ssd_persist_matches(data, len, ssd_persist_sparse(ssd))) {
             error_setg(errp, "femu: incompatible FTL section %u (%zu bytes)",
                        i, len);
             return false;

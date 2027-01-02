@@ -146,7 +146,7 @@ static uint8_t *nvme_mig_pack_ftl_stream(FemuCtrl *n, const GPtrArray *ftls,
 
         len += sizeof(FemuStreamChunkHdr);
         if (len > budget || !ssd ||
-            !ssd_persist_plan(ssd, n->sparse_maps, &plans[i]) ||
+            !ssd_persist_plan(ssd, ssd_persist_sparse(ssd), &plans[i]) ||
             plans[i].bytes > budget - len) {
             return NULL;
         }

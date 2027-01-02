@@ -744,6 +744,10 @@ def check_populated_restore(qemu: Path, sparse: bool, namespaces=1,
         execute = drv.qmp_client.execute
         drv.enable_and_create_ioq()
 
+        caps = execute("query-femu-migration")["receive"]
+        if caps["sparse"] != (sparse or coarse):
+            raise RuntimeError(f"unexpected FTL capabilities {caps}")
+
         def check_mappings(extra):
             rows = execute("qom-get", {"path": "/machine/peripheral/scale0",
                                        "property": "x-ftl-check-all"})
@@ -769,6 +773,9 @@ def check_populated_restore(qemu: Path, sparse: bool, namespaces=1,
                  (drv.asq, drv.acq, drv.isq, drv.icq)}
         cursor = drv.ip, drv.it, drv.ih, drv.cid
         ftl = image.index(b"FEMUFTL1")
+        schema = struct.unpack_from("<I", image, ftl + 8)[0]
+        if schema != (3 if sparse or coarse else 2):
+            raise RuntimeError(f"unexpected FTL schema {schema}")
         # VMState v2 stores two arrays of 65 20-byte queues, followed by
         # the 32-bit image length. Each DMA address is the final eight bytes.
         # Multiple namespaces add a stream header and a first chunk header.
@@ -1310,7 +1317,8 @@ def main() -> int:
         for sparse in (False, True):
             check_populated_restore(args.qemu, sparse)
             check_populated_restore(args.qemu, sparse, namespaces=2)
-        check_populated_restore(args.qemu, True, namespaces=2, coarse=True)
+            check_populated_restore(args.qemu, sparse, namespaces=2,
+                                    coarse=True)
         for batches in (False, True):
             for sparse in (False, True):
                 run_migration(args.qemu.resolve(), 1, sparse, True, batches,

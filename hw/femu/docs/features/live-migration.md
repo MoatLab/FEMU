@@ -234,9 +234,10 @@ Realize refuses `migratable=on` in the following cases:
 Additional limits:
 
 - **FTL payload size.** By default the encoded payload must fit in 64 MiB.
-  With `sparse_maps=on` the sender uses schema 3 to encode populated
-  mapping records. The backing store still travels in the RAM stream.
-  Dense FTLs use schema 2. A single FTL retains the original representation.
+  With `sparse_maps=on` or `mapping=coarse-iu` the sender uses schema 3
+  to encode populated mapping records. The RAM stream carries the backing
+  store. Dense page maps use schema 2. A single FTL retains the original
+  representation.
   Equal independent namespaces or shards use ordered, checksummed sections.
   The receiver validates every section before applying any of them.
   The sender plans section sizes while quiesced and writes at most 64 KiB
@@ -323,9 +324,11 @@ save and load commands. It checks the image header, each contiguous admin
 and I/O ring, both doorbell buffers and the FTL sections. Two-namespace
 tests include a repeated section ID and a damaged second payload after
 the first section has been prepared. They cover dense and sparse maps,
-including sparse four-page coarse IUs. After each rejection the test
-resumes the old queues and reads back both namespaces. It then restores
-the original queue pages and host cursors and reloads the good state twice.
+including four-page coarse IUs with sparse allocation on and off. Each
+namespace starts with a different mapped count. After each rejection the
+test resumes the old queues, checks both FTLs and reads both namespaces.
+It then restores the original queue pages and host cursors and reloads
+the good state twice.
 These checks cover local FEMU mappings and queue ownership. Device-only
 images omit guest RAM, including the namespace backing. A VM manager still
 has to coordinate RAM, PCI state and interrupts across a whole-VM restore.
@@ -414,7 +417,8 @@ guest RAM and the FEMU backing store.
 
 For an occupancy sweep, run `femu-scale-bench.py --qemu "$QEMU"
 --migrate-gib 1 --stream-v3 --migration-extents 128` and vary the number
-of 32 KiB extents. The driver checks every extent and the final mapping
-counts. Use `--raw-gib` to vary physical geometry independently of the
-exported size. A large raw capacity can require several GiB of memory on
-each endpoint even for a small exported device.
+of 32 KiB extents. Each 4 KiB page carries its own LBA tag. The driver
+checks every page and the final mapping counts. Use `--raw-gib` to vary
+physical geometry independently of the exported size. A large raw capacity
+can require several GiB of memory on each endpoint even for a small
+exported device.

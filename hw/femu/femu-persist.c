@@ -2001,6 +2001,10 @@ bool femu_persist_init(FemuCtrl *n, Error **errp)
                          i < n->num_namespaces; i++) {
         NvmeNamespace *ns = &n->namespaces[i];
 
+        if (persist_ftl_ns(ns) && ssd_is_coarse_iu(ns->ssd)) {
+            error_setg(errp, "persist_ftl: coarse-IU requires schema 3");
+            return false;
+        }
         if (persist_ftl_ns(ns) && n->test_persist_schema == 1 &&
             ssd_persist_max_len(ns->ssd) > G_MAXUINT) {
             error_setg(errp, "persist_ftl: schema 1 cannot save namespace %u "
