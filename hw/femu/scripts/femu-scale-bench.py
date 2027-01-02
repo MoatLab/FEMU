@@ -758,6 +758,32 @@ def check_plane_order(qemu: Path):
     print("plane order negotiation passed")
 
 
+def sparse_media(image: bytes, namespaces: int):
+    """Extract schema 3 maps and block records, excluding time-based fields."""
+    result = []
+    pos = 0
+    for _ in range(namespaces):
+        start = image.index(b"FEMUFTL1", pos)
+        if struct.unpack_from("<I", image, start + 8)[0] != 3:
+            raise RuntimeError("expected a sparse FTL section")
+        # The 56-byte header precedes mode, IU size, fill count and runs.
+        coarse, _, _, runs = struct.unpack_from("<IIQQ", image, start + 56)
+        pos = start + 80 + 16 * runs
+        records, = struct.unpack_from("<Q", image, pos)
+        pos += 8 + records * (24 if coarse else 16)
+        count, = struct.unpack_from("<Q", image, pos)
+        pos += 8
+        pointers = {}
+        for _ in range(count):
+            block, wp, bitmap = struct.unpack_from("<Q12xI13xB", image, pos)
+            pointers[block] = wp
+            pos += 40 + ((wp + 7) // 8 if bitmap else 0)
+        if pos > len(image) or len(pointers) != count:
+            raise RuntimeError("unexpected sparse block records")
+        result.append((image[start + 56:pos], pointers))
+    return result
+
+
 def check_populated_restore(qemu: Path, sparse: bool, namespaces=1,
                             coarse=False, plane_first=False):
     """Exercise FEMU rollback on a live controller using device-only images."""
@@ -858,6 +884,22 @@ def check_populated_restore(qemu: Path, sparse: bool, namespaces=1,
                     if drv.read_32k(j * 8, nsid) != bytes([fill]) * (8 * PAGE):
                         raise RuntimeError(f"NS {nsid} changed after rejection")
 
+        def current_media():
+            path = tmp / "current"
+            execute("xen-save-devices-state",
+                    {"filename": str(path), "live": False})
+            return sparse_media(path.read_bytes(), namespaces)
+
+        if schema == 3:
+            original = sparse_media(image, namespaces)
+            # Prove the fixture dirtied new blocks and advanced old ones.
+            before = current_media()
+            old = original[0][1]
+            new = before[0][1]
+            if not new.keys() - old.keys() or not any(
+                    new.get(b, 0) > wp for b, wp in old.items()):
+                raise RuntimeError(f"insufficient block changes {old} -> {new}")
+
         for attempt in range(2):
             execute("stop")
             for addr, contents in rings.items():
@@ -866,6 +908,8 @@ def check_populated_restore(qemu: Path, sparse: bool, namespaces=1,
             execute("xen-load-devices-state", {"filename": str(saved)})
             execute("cont")
             check_mappings(0)
+            if schema == 3 and current_media() != original:
+                raise RuntimeError("sparse media changed after restore")
             for nsid in ids:
                 for j in range(nsid):
                     expected = bytes([0x39 + nsid + j]) * (8 * PAGE)

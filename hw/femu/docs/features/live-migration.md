@@ -333,7 +333,9 @@ including four-page coarse IUs with sparse allocation on and off. Each
 namespace starts with a different mapped count. After each rejection the
 test resumes the old queues, checks both FTLs and reads both namespaces.
 It then restores the original queue pages and host cursors and reloads
-the good state twice.
+the good state twice. For schema 3 the test verifies that writes added
+blocks and advanced existing write pointers, then compares the maps and
+block records from each reload with the original snapshot.
 These checks cover local FEMU mappings and queue ownership. Device-only
 images omit guest RAM, including the namespace backing. A VM manager still
 has to coordinate RAM, PCI state and interrupts across a whole-VM restore.
