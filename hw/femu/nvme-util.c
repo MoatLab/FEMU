@@ -1404,7 +1404,8 @@ void nvme_install_sq(NvmeSQueue *sq, FemuCtrl *n, NvmeQueueMemory *mem,
     sq->db_addr = sq->db_addr_hva = 0;
     sq->eventidx_addr = sq->eventidx_addr_hva = 0;
     sq->last_eventidx = UINT32_MAX;
-    nvme_bind_sq_dbbuf(n, sq, false);
+    /* A reused QID can still have a nonzero tail from its previous SQ. */
+    nvme_bind_sq_dbbuf(n, sq, true);
 
     assert(n->cq[cqid]);
     cq = n->cq[cqid];
@@ -1455,7 +1456,7 @@ void nvme_install_cq(NvmeCQueue *cq, FemuCtrl *n, NvmeQueueMemory *mem,
     cq->db_addr = cq->db_addr_hva = 0;
     cq->eventidx_addr = cq->eventidx_addr_hva = 0;
     cq->last_eventidx = UINT32_MAX;
-    nvme_bind_cq_dbbuf(n, cq, false);
+    nvme_bind_cq_dbbuf(n, cq, true);
     nvme_cq_irq_init(cq);
     n->cq[cqid] = cq;
 }

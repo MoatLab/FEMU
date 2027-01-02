@@ -991,6 +991,88 @@ def wait_migration(driver, expected, deadline):
         time.sleep(0.01)
 
 
+def check_split_queues(qemu: Path):
+    """Keep split rings live beside a contiguous pair through a full move."""
+    sq = (0x400000, 0x402000)
+    cq = (0x500000, 0x502000)
+    prp, shadow, event = 0x600000, 0x601000, 0x602000
+
+    def launch(name):
+        cmd = [str(qemu), "-machine", "pc,accel=qtest", "-nodefaults",
+               "-display", "none", "-m", "64M", "-device",
+               recovery_device(False, 1, False) + ",cqr=0"]
+        if name == "dst":
+            cmd.extend(["-incoming", "defer"])
+        return open_nvme(stack, cmd, tmp / (name + ".qt"),
+                         tmp / (name + ".qmp"))[1]
+
+    def admin(drv, op, addr, x, y, second=0):
+        drv._admin_cmd(nvme_sqe(op, drv._next_cid(), 0, addr, second, x, y))
+
+    def create(drv):
+        # One more entry than a single page in each ring. Create SQ
+        # reuses the CQ list and the guest then reclaims the list entirely.
+        for page in sq + cq:
+            drv.qt_write(page, bytes(PAGE))
+        drv.qt_write(prp, struct.pack("<QQ", *cq))
+        admin(drv, 5, prp, (256 << 16) | 2, 0)
+        drv.qt_write(prp, struct.pack("<QQ", *sq))
+        admin(drv, 1, prp, (64 << 16) | 2, 2 << 16)
+        drv.qt_write(prp, b"X" * PAGE)
+
+    def read(drv, index, doorbells):
+        tail, head = index % 65, index % 257
+        cid = index + 100
+        sqe = nvme_sqe(2, cid, 1, drv.rbuf, 0, 0, 0)
+        drv.qt_write(sq[tail // 64] + (tail % 64) * 64, sqe)
+        new_tail = (tail + 1) % 65
+        drv.qt_batch([f"writel {doorbells + 16} {new_tail}"])
+        deadline = time.monotonic() + 10
+        while True:
+            data = drv.qt_read(cq[head // 256] + (head % 256) * 16, 16)
+            phase = 1 ^ ((index // 257) & 1)
+            if data[14] & 1 == phase:
+                break
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"missing split CQ entry {index}")
+            time.sleep(0.0005)
+        if struct.unpack_from("<4H", data, 8) != (new_tail, 2, cid, phase):
+            raise RuntimeError(f"unexpected split CQ entry {data.hex()}")
+        drv.qt_batch([f"writel {doorbells + 20} {(head + 1) % 257}"])
+
+    with ExitStack() as stack:
+        tmp = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        src, dst = launch("src"), launch("dst")
+        src.enable_and_create_ioq()
+        create(src)
+        src.write_32k(0, 0x52)
+        for i in range(256):
+            read(src, i, BAR + 0x1000)
+        # Make the first restored read populate the destination buffer.
+        src.qt_write(src.rbuf, bytes(PAGE))
+        uri = {"uri": "unix:" + str(tmp / "move")}
+        dst.qmp_client.execute("migrate-incoming", uri)
+        src.qmp_client.execute("migrate", uri)
+        for drv in (src, dst):
+            wait_migration(drv, "completed", time.monotonic() + 60)
+        dst.qmp_client.execute("cont")
+        dst.at, dst.ah, dst.ap, dst.cid = src.at, src.ah, src.ap, src.cid
+        read(dst, 256, BAR + 0x1000)
+        if (dst.qt_read(dst.rbuf, PAGE) != b"R" * PAGE or
+                dst.qt_read(prp, PAGE) != b"X" * PAGE):
+            raise RuntimeError("split queue read or PRP list changed")
+        admin(dst, 0x7c, shadow, 0, 0, event)
+        for i in range(257, 270):
+            read(dst, i, shadow)
+        admin(dst, 0, 0, 2, 0)
+        admin(dst, 4, 0, 2, 0)
+        create(dst)
+        if dst.qt_read(shadow + 16, 8) != bytes(8):
+            raise RuntimeError("recreated queues inherited stale doorbells")
+        read(dst, 0, shadow)
+        print("split queue migration and recreation passed")
+
+
 def check_event_restore(qemu: Path):
     """Check held and masked completions across device-only migration."""
     tag = b"femu/async-events"
@@ -1944,6 +2026,7 @@ def main() -> int:
         for enabled in (False, True):
             check_controller_restore(args.qemu.resolve(), enabled)
         check_event_restore(args.qemu.resolve())
+        check_split_queues(args.qemu.resolve())
         check_partition_recovery(args.qemu.resolve())
         for sparse in (False, True):
             check_populated_restore(args.qemu, sparse)

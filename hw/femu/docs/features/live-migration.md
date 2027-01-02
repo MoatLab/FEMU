@@ -149,7 +149,9 @@ depth, doorbell stride and contiguous queue requirement. The QMP manager
 includes these in its compatibility identifier. Restore checks queue
 slots, ring positions and SQ-to-CQ links before reading the FTL. Mapping
 shadow doorbells uses the same page checks as Doorbell Buffer Config.
-Restore keeps guest RAM contents intact instead of seeding fresh entries.
+Creating a queue with a previously used ID resets its shadow doorbell
+and EventIdx to zero before the poller sees the new queue. Restore keeps
+guest RAM contents intact so an outstanding doorbell survives the move.
 
 When any active I/O ring is noncontiguous (`cqr=0`), both endpoints need
 the `femu/queue-pages` VMState subsection. The guest can reuse the PRP
