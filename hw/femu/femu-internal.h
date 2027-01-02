@@ -124,6 +124,7 @@ char *femu_test_gc_clock(Object *obj, Error **errp);
 void femu_test_ftl_probe_set(Object *obj, const char *value, Error **errp);
 char *femu_test_ftl_probe_get(Object *obj, Error **errp);
 char *femu_test_ftl_check(Object *obj, Error **errp);
+char *femu_test_ftl_check_all(Object *obj, Error **errp);
 char *femu_test_tier_check(Object *obj, Error **errp);
 char *femu_test_fdp_check(Object *obj, Error **errp);
 char *femu_test_fdp_slc(Object *obj, Error **errp);

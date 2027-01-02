@@ -743,8 +743,21 @@ def check_populated_restore(qemu: Path, sparse: bool, namespaces=1,
         proc, drv = open_nvme(stack, cmd, tmp / "qt", tmp / "qmp")
         execute = drv.qmp_client.execute
         drv.enable_and_create_ioq()
+
+        def check_mappings(extra):
+            rows = execute("qom-get", {"path": "/machine/peripheral/scale0",
+                                       "property": "x-ftl-check-all"})
+            actual = [tuple(map(int, row.split())) for row in rows.splitlines()]
+            expected = [(nsid, 8 * (nsid + extra), 0, 0) for nsid in ids]
+            if (any(len(row) != 8 or row[5] for row in actual) or
+                    [row[:4] for row in actual] != expected):
+                raise RuntimeError(f"mappings {actual} != {expected}")
+
+        # Give each namespace a distinct mapped count even before saving.
         for nsid in ids:
-            drv.write_32k(0, 0x39 + nsid, nsid)
+            for j in range(nsid):
+                drv.write_32k(j * 8, 0x39 + nsid + j, nsid)
+        check_mappings(0)
         saved = tmp / "saved"
         bad = tmp / "rejected"
         execute("xen-save-devices-state",
@@ -786,7 +799,7 @@ def check_populated_restore(qemu: Path, sparse: bool, namespaces=1,
             faults.append((second, b"X", "FTL section 1"))
         for i, (offset, replacement, message) in enumerate(faults, 1):
             for nsid in ids:
-                drv.write_32k(i * 8, i + nsid, nsid)
+                drv.write_32k((nsid + i - 1) * 8, i + nsid, nsid)
             changed = bytearray(image)
             changed[offset:offset + len(replacement)] = replacement
             bad.write_bytes(changed)
@@ -799,12 +812,10 @@ def check_populated_restore(qemu: Path, sparse: bool, namespaces=1,
             else:
                 raise RuntimeError(f"accepted invalid state at {offset}")
             execute("cont")
-            # The mapping checker inspects namespace one. Read back all.
-            if drv.ftl_check() != (8 * (i + 1), 0, 0):
-                raise RuntimeError("rejection changed FTL mappings")
+            check_mappings(i)
             for nsid in ids:
-                for j in range(i + 1):
-                    fill = (j or 0x39) + nsid
+                for j in range(nsid + i):
+                    fill = 0x39 + nsid + j if j < nsid else j + 1
                     if drv.read_32k(j * 8, nsid) != bytes([fill]) * (8 * PAGE):
                         raise RuntimeError(f"NS {nsid} changed after rejection")
 
@@ -815,16 +826,17 @@ def check_populated_restore(qemu: Path, sparse: bool, namespaces=1,
             drv.ip, drv.it, drv.ih, drv.cid = cursor
             execute("xen-load-devices-state", {"filename": str(saved)})
             execute("cont")
-            if drv.ftl_check() != (8, 0, 0):
-                raise RuntimeError("failed to replace populated state")
+            check_mappings(0)
             for nsid in ids:
-                expected = bytes([0x39 + nsid]) * (8 * PAGE)
-                if drv.read_32k(0, nsid) != expected:
-                    raise RuntimeError(f"NS {nsid} changed after restore")
+                for j in range(nsid):
+                    expected = bytes([0x39 + nsid + j]) * (8 * PAGE)
+                    if drv.read_32k(j * 8, nsid) != expected:
+                        raise RuntimeError(f"NS {nsid} changed after restore")
                 fill = 0x70 + attempt + nsid
-                drv.write_32k(8, fill, nsid)
-                if drv.read_32k(8, nsid) != bytes([fill]) * (8 * PAGE):
+                drv.write_32k(nsid * 8, fill, nsid)
+                if drv.read_32k(nsid * 8, nsid) != bytes([fill]) * (8 * PAGE):
                     raise RuntimeError(f"NS {nsid} queue failed after restore")
+            check_mappings(1)
         print(f"restore passed: {sparse=} {namespaces=} {coarse=} "
               f"{len(faults)} rejections")
 

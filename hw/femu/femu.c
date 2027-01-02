@@ -1985,6 +1985,8 @@ static void femu_instance_init(Object *obj)
         femu_lsi_add_props(obj);
         femu_plm_add_props(obj);
         object_property_add_str(obj, "x-ftl-check", femu_test_ftl_check, NULL);
+        object_property_add_str(obj, "x-ftl-check-all",
+                                femu_test_ftl_check_all, NULL);
         object_property_add_uint64_ptr(obj, "x-mem-taken",
                                        &FEMU(obj)->budget.taken,
                                        OBJ_PROP_FLAG_READ);

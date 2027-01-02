@@ -407,14 +407,12 @@ char *femu_test_ftl_probe_get(Object *obj, Error **errp)
 }
 
 /*
- * The FTL's mapping of namespace 1 against its media: mapped, lost and
+ * The FTL's mapping of one namespace against its media: mapped, lost and
  * orphan pages, then valid translation pages, broken TP rules, TP moves by
  * collection and pending TPs. See ssd_check_mapping.
  */
-char *femu_test_ftl_check(Object *obj, Error **errp)
+static char *ftl_check_ns(NvmeNamespace *ns)
 {
-    FemuCtrl *n = FEMU(obj);
-    NvmeNamespace *ns = nvme_ns(n, 1);
     uint64_t mapped;
     uint64_t lost;
     uint64_t orphans;
@@ -422,13 +420,7 @@ char *femu_test_ftl_check(Object *obj, Error **errp)
     uint64_t tp_bad;
     uint64_t moves;
     uint64_t pending;
-    bool resume;
 
-    if (!ns || !(NS_BBSSD(ns) || NS_CSD(ns)) || !ns->ssd) {
-        error_setg(errp, "FTL check requires a bbssd or CSD namespace 1");
-        return NULL;
-    }
-    resume = nvme_pause_pollers(n);
     if (ns->nr_ssd_shards > 1) {
         mapped = lost = orphans = tp_pages = tp_bad = moves = pending = 0;
         for (uint32_t s = 0; s < ns->nr_ssd_shards; s++) {
@@ -449,10 +441,46 @@ char *femu_test_ftl_check(Object *obj, Error **errp)
         moves = ssd_tp_moves(ns->ssd);
         pending = ssd_tp_pending_count(ns->ssd);
     }
-    nvme_resume_pollers(n, resume);
     return g_strdup_printf("%" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64
                            " %" PRIu64 " %" PRIu64 " %" PRIu64, mapped, lost,
                            orphans, tp_pages, tp_bad, moves, pending);
+}
+
+char *femu_test_ftl_check(Object *obj, Error **errp)
+{
+    FemuCtrl *n = FEMU(obj);
+    NvmeNamespace *ns = nvme_ns(n, 1);
+    char *report;
+    bool resume;
+
+    if (!ns || !(NS_BBSSD(ns) || NS_CSD(ns)) || !ns->ssd) {
+        error_setg(errp, "FTL check requires a bbssd or CSD namespace 1");
+        return NULL;
+    }
+    resume = nvme_pause_pollers(n);
+    report = ftl_check_ns(ns);
+    nvme_resume_pollers(n, resume);
+    return report;
+}
+
+/* Prefix each report with its NSID, sampling all FTLs under one pause. */
+char *femu_test_ftl_check_all(Object *obj, Error **errp)
+{
+    FemuCtrl *n = FEMU(obj);
+    GString *rows = g_string_new(NULL);
+    bool resume = nvme_pause_pollers(n);
+
+    for (uint32_t id = 1; id <= n->namespace_limit; id++) {
+        NvmeNamespace *ns = nvme_ns(n, id);
+
+        if (ns && (NS_BBSSD(ns) || NS_CSD(ns)) && ns->ssd) {
+            g_autofree char *report = ftl_check_ns(ns);
+
+            g_string_append_printf(rows, "%u %s\n", id, report);
+        }
+    }
+    nvme_resume_pollers(n, resume);
+    return g_string_free(rows, false);
 }
 
 /*
