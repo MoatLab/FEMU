@@ -1125,6 +1125,16 @@ static void host_resume_io(HostServer *s, unsigned id)
     }
 }
 
+static void host_resume_mapped_rings(HostServer *s)
+{
+    if (!s->db && (s->csts == 1U || s->csts == 5U)) {
+        host_dispatch_sq(s, 0, s->asq.tail);
+        for (uint32_t m = s->active_cq; m; m &= m - 1) {
+            host_resume_io(s, __builtin_ctz(m));
+        }
+    }
+}
+
 static bool host_socket_doorbell(HostServer *s, unsigned slot, uint32_t value)
 {
     unsigned id = slot / 2U;
@@ -1387,12 +1397,7 @@ static void host_serve_vfu_conn(HostServer *s, int conn_fd)
                         .hva = (uint8_t *)p,
                         .fd = got_fd,
                     };
-                    if (!s->db && (s->csts == 1U || s->csts == 5U)) {
-                        host_dispatch_sq(s, 0, s->asq.tail);
-                        for (uint32_t m = s->active_cq; m; m &= m - 1) {
-                            host_resume_io(s, __builtin_ctz(m));
-                        }
-                    }
+                    host_resume_mapped_rings(s);
                 }
                 got_fd = -1;
             }
@@ -2096,6 +2101,136 @@ static void vfu_bar0_write(int fd, uint16_t id, uint64_t off,
                    rep, &rlen);
 }
 
+/* A pipe reports HUP only when every copy of its writer has closed. */
+static void host_test_rights(size_t offset, unsigned count, bool complete)
+{
+    uint8_t frame[sizeof(VfuHdr) + 4] = { 0 };
+    VfuHdr hdr = { .msg_size = sizeof(frame) };
+    uint8_t payload[4];
+    int sv[2], ends[2], fd, writers[4];
+    struct iovec iov = { .iov_base = frame + offset, .iov_len = 1 };
+    char control[CMSG_SPACE(sizeof(writers))] = { 0 };
+    struct msghdr msg = {
+        .msg_iov = &iov, .msg_iovlen = 1, .msg_control = control,
+        .msg_controllen = CMSG_SPACE(count * sizeof(int)),
+    };
+    struct cmsghdr *cm = CMSG_FIRSTHDR(&msg);
+    struct pollfd reader = { .events = POLLIN };
+    size_t len;
+    bool ok;
+
+    assert(count && count <= 4 && offset < sizeof(frame));
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    assert(pipe(ends) == 0);
+    reader.fd = ends[0];
+    memcpy(frame, &hdr, sizeof(hdr));
+    if (offset) {
+        assert(write(sv[0], frame, offset) == (ssize_t)offset);
+    }
+    for (unsigned i = 0; i < count; i++) {
+        writers[i] = ends[1];
+    }
+    cm->cmsg_level = SOL_SOCKET;
+    cm->cmsg_type = SCM_RIGHTS;
+    cm->cmsg_len = CMSG_LEN(count * sizeof(int));
+    memcpy(CMSG_DATA(cm), writers, count * sizeof(int));
+    assert(sendmsg(sv[0], &msg, 0) == 1);
+    close(ends[1]);
+    if (complete) {
+        size_t left = sizeof(frame) - offset - 1;
+
+        assert(write(sv[0], frame + offset + 1, left) == (ssize_t)left);
+    }
+    close(sv[0]);
+    ok = recv_vfu_msg(NULL, sv[1], &hdr, payload, sizeof(payload), &len, &fd);
+    assert(ok == (complete && count == 1));
+    if (ok) {
+        assert(fd >= 0 && len == sizeof(payload));
+        assert(poll(&reader, 1, 0) == 0);
+        close(fd);
+    } else {
+        assert(fd == -1 && !len);
+    }
+    assert(poll(&reader, 1, 0) == 1 && (reader.revents & POLLHUP));
+    close(sv[1]);
+    close(ends[0]);
+}
+
+static void host_test_ring(HostServer *s, unsigned slot, uint32_t value)
+{
+    if (s->db) {
+        host_store_db(s, slot, value);
+        host_poll_doorbells(s);
+    } else {
+        assert(host_socket_doorbell(s, slot, value));
+    }
+}
+
+static void host_test_queues(HostServer *s, bool mapped)
+{
+    HostNvmeCmd admin[16] = {
+        { .opcode = 5, .cdw10 = 1 },
+        { .opcode = 5, .cdw10 = 1 | HOST_QUEUE_DEPTH << 16 },
+        { .opcode = 5, .cdw10 = 1 | 3 << 16, .prp1 = 16384 },
+        { .opcode = 5, .cdw10 = 1 | 3 << 16, .prp1 = 20480 },
+        { .opcode = 1, .cdw10 = 1, .cdw11 = 1 << 16 },
+        { .opcode = 1, .cdw10 = 1 | HOST_QUEUE_DEPTH << 16, .cdw11 = 1 << 16 },
+        { .opcode = 1, .cdw10 = 1 | 3 << 16, .cdw11 = 1 << 16, .prp1 = 12288 },
+        { .opcode = 1, .cdw10 = 1 | 3 << 16, .cdw11 = 1 << 16, .prp1 = 20480 },
+        { .opcode = 1, .cdw10 = 2 | 3 << 16, .cdw11 = 1 << 16, .prp1 = 20480 },
+        { .opcode = 4, .cdw10 = 1 },
+        { .opcode = 0, .cdw10 = 1 },
+        { .opcode = 4, .cdw10 = 1 },
+        { .opcode = 0, .cdw10 = 2 },
+        { .opcode = 4, .cdw10 = 1 },
+    };
+    const uint16_t status[] = {
+        0x102, 0x102, 0, 0x101, 0x102, 0x102, 0, 0x101, 0, 0x10c,
+        0, 0x10c, 0, 0,
+    };
+    HostNvmeCqe replies[16] = { 0 }, cq[4] = { 0 };
+    HostNvmeCmd sq[4] = { { .nsid = 1, .cid = 123 } };
+    uint32_t db[HOST_DB_SLOTS] = { 0 };
+    uint64_t seq = s->seq;
+
+    host_reset_ctrl(s);
+    s->db = mapped ? db : NULL;
+    s->csts = 1;
+    s->asq = (HostNvmeQueue){ .gpa = 4096, .size = 16 };
+    s->acq = (HostNvmeQueue){ .gpa = 8192, .size = 16, .phase = 1 };
+    s->dma[0] = (HostDmaRegion){ 4096, sizeof(admin), (uint8_t *)admin, -1 };
+    s->dma[1] = (HostDmaRegion){
+        8192, sizeof(replies), (uint8_t *)replies, -1
+    };
+    s->dma[2] = (HostDmaRegion){ 12288, sizeof(sq), (uint8_t *)sq, -1 };
+    s->dma[3] = (HostDmaRegion){ 16384, sizeof(cq), (uint8_t *)cq, -1 };
+    s->ndma = 3;
+    host_test_ring(s, 0, 10);
+    assert(s->iosq[1].gpa == 12288 && s->iocq[1].gpa == 16384);
+
+    /* The tail survives a missing CQ. Mapping it must deliver exactly once. */
+    host_test_ring(s, 2, 1);
+    assert(s->seq == seq && !s->iosq[1].head);
+    s->ndma = 4;
+    for (int i = 0; i < 2; i++) {
+        if (mapped) {
+            host_poll_doorbells(s);
+        } else {
+            host_resume_mapped_rings(s);
+        }
+    }
+    assert(s->seq == seq + 1 && s->iosq[1].head == 1);
+    assert(cq[0].cid == 123 && cq[0].status == 1 && !cq[1].status);
+    host_test_ring(s, 0, 14);
+    for (unsigned i = 0; i < sizeof(status) / sizeof(status[0]); i++) {
+        assert(replies[i].status == (status[i] << 1 | 1));
+    }
+    assert(!s->active_sq && !s->active_cq);
+    s->ndma = 0;
+    s->db = NULL;
+    host_reset_ctrl(s);
+}
+
 static int run_self_test(void)
 {
     HostServer srv;
@@ -2395,6 +2530,15 @@ static int run_self_test(void)
         srv.ndma = 0;
         host_reset_ctrl(&srv);
     }
+
+    host_test_rights(1, 1, true);
+    host_test_rights(sizeof(VfuHdr) + 1, 1, true);
+    host_test_rights(0, 1, false);
+    host_test_rights(sizeof(VfuHdr), 1, false);
+    host_test_rights(0, 2, true);
+    host_test_rights(0, 4, true);
+    host_test_queues(&srv, false);
+    host_test_queues(&srv, true);
 
     /* 5. Verify ublk descriptor dispatch path against libfemu-core. */
     {

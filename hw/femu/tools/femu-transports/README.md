@@ -41,7 +41,10 @@ an occupied path. After an unclean exit, choose a fresh path or confirm
 the previous listener has exited before moving its stale socket aside.
 The protocol accepts one file descriptor per message. A partial header or
 payload, extra descriptors or truncated control data cause the daemon to
-close any received descriptors and end the connection.
+close any received descriptors and end the connection. The self-test
+uses a pipe to verify that every copy of the writer closes. It also
+exercises queue creation and deletion, shared completion queues and
+recovery after a missing completion mapping in both doorbell modes.
 Normal disconnect, SIGINT and SIGTERM trigger cleanup. The daemon checks
 the socket device and inode before unlinking the path.
 
@@ -153,5 +156,7 @@ Losing one admin connection leaves other controllers active. The daemon
 accepts up to 64 simultaneous connections including admin and I/O queues.
 The socket self-test interrupts a write halfway through its data transfer,
 checks continued progress on another queue and compares the original data
-byte for byte. These tests exercise a single machine. Multi-host performance
+byte for byte. It holds engine admission across queue replacement and
+admin disconnect, checking that a stale write and a queued discard do
+not reach the engine. These tests exercise a single machine. Multi-host performance
 and recovery across target process restarts require separate tests.
