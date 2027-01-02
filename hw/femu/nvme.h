@@ -1369,7 +1369,6 @@ static inline uint32_t femu_poller_count(const FemuCtrl *n)
 void nvme_prepare_dataplane(FemuCtrl *n);
 void nvme_start_dataplane(FemuCtrl *n);
 void hiops_rammap_build(FemuCtrl *n);
-void hiops_rammap_rescan(FemuCtrl *n);
 void hiops_rammap_teardown(FemuCtrl *n);
 void nvme_wrr_reset(FemuCtrl *n);
 bool nvme_defer_start(FemuCtrl *n);

@@ -32,12 +32,12 @@ static bool nvme_rw_rawmap(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
     if (!h0 || !h1) {
         return false;
     }
-    need_lock = !((NOSSD(n) || BBSSD(n)) && !n->cxl_dev &&
-                  !n->sriov_max_vfs && !n->sriov_is_vf &&
-                  !nvme_ns_shared(n) && !n->persist_file &&
-                  !n->fused_cw && !n->migratable) &&
-                (n->nr_pollers > 1 || n->cxl_dev || n->sriov_max_vfs ||
-                 n->sriov_is_vf || nvme_ns_shared(n));
+    need_lock = n->nr_pollers > 1 || n->cxl_dev || n->sriov_max_vfs ||
+                n->sriov_is_vf || nvme_ns_shared(n);
+    /* backend_rw publishes the write and its allocation under one lock. */
+    if (need_lock && req->is_write) {
+        return false;
+    }
     if (unlikely(n->hiops_dsa) && !req->is_write && BBSSD(n) && n->dsa_ctx &&
         n->mbe && n->mbe->logical_space &&
         !need_lock &&

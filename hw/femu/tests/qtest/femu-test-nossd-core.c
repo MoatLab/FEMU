@@ -109,10 +109,17 @@ void femu_test_io_by_doorbell(void *obj, void *data,
 {
     QFemu *femu = obj;
     FemuCtrlState c = { 0 };
+    uint64_t log = guest_alloc(alloc, 4096);
 
     femu_enable(&c, &femu->dev, alloc);
     femu_create_io_queues(&c);
+    /* The first inline write must clear Global Data Erased. */
+    g_assert_cmpint(femu_get_log(&c, 0x81, log, 512, 0), ==, NVME_SUCCESS);
+    g_assert_cmphex(qtest_readw(c.pdev->bus->qts, log + 2) & 0x100, ==, 0x100);
     femu_round_trip(&c, 1);
+    g_assert_cmpint(femu_get_log(&c, 0x81, log, 512, 0), ==, NVME_SUCCESS);
+    g_assert_cmphex(qtest_readw(c.pdev->bus->qts, log + 2) & 0x100, ==, 0);
+    guest_free(alloc, log);
     femu_round_trip(&c, 2);
     femu_uncorrectable_recovery(&c);
     femu_queue_free(&c, &c.io);

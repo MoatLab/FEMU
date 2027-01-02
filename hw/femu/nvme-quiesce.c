@@ -74,10 +74,6 @@ static void nvme_resume_controller(FemuCtrl *n, bool was_started)
         return;
     }
 
-    if (n->hiops_ram_dirty) {
-        n->hiops_ram_dirty = false;
-        hiops_rammap_rescan(n);
-    }
     /* the FTL thread publishes the query-stats copies again */
     qatomic_inc(&n->stats_epoch);
     smp_mb();   /* land every change before a poller can observe the flag */

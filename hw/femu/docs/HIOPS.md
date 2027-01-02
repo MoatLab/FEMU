@@ -5,6 +5,13 @@ This document describes a set of optimizations that let FEMU's **NoSSD** mode
 high IOPS for a single VM, the configuration that achieves it, and a complete
 reproduction harness.
 
+The measurements below predate range locking for overlapping I/O in the
+burst paths. Multiple pollers now serialize overlapping copies across both
+PRPs. They use CPU copies because an asynchronous DSA transfer can outlive
+the lock protecting the data. A private BBSSD device with a single poller
+can still offload eligible reads. Rebenchmark before using the historical
+figures for capacity planning.
+
 On a 2-socket Intel Xeon Gold 6548Y+ host (Emerald Rapids, 64 physical / 128
 logical cores, 16-channel DDR5, 2 MiB hugepages), FEMU sustains the following
 measured peak random-read (and random-write) throughput:
@@ -48,7 +55,7 @@ no effect on bbssd/zns/ocssd/csd.
 | Scaling | Shard the per-I/O accounting into cacheline-isolated per-poller counters (removes a shared-line ping-pong across pollers/sockets). |
 | Scaling | Decouple poller threads from queues: `poller_ratio` lets M pollers each sweep a round-robin shard of N≥M queues (default 1 = one poller per queue). |
 | NoSSD fast path | Complete zero-latency NoSSD I/O inline in the SQ sweep (`hiops_inline`, default on) via `nvme_nossd_inline_burst()` with `nvme_process_sq_io_general()` extracted out-of-line to keep fast-path loop invariants in registers: precompute static dataplane predicates (`fast_nossd_cfg`, `fast_bbssd_cfg`, `fast_cpl_cfg`, `mdts_max_bytes`), batch SQ head, CQ tail/phase, poller counters, and IC updates, prefetch 3 SQEs ahead, pipeline staggered 4-way 8-line prefetches across all <= 512 B read tiles, write CQEs in 3 aligned stores (`res64`, `sq_head|sq_id`, `cid|status`), inline `pqueue_size()`/`pqueue_peek()`, and skip `nvme_process_cq_cpl()` when idle. |
-| Direct DMA copy & Intel DSA | Cache guest-RAM GPA-to-HVA sections at dataplane start (`hiops_rawmap`, default on) with per-SQ `hiops_ram_hint` and out-of-line `hiops_gpa_hva_miss()` so every vNUMA socket hits its local RAM section in registers for direct 1-or-2 PRP copies in both NoSSD and BBSSD. Optional `hiops_dsa=on` (with `dsa_min_copy` and `FEMU_DSA_RATIO` hybrid CPU+DSA split, configured via `scripts/dsa-setup.sh` or `FEMU_DSA_PCI`) offloads qualifying BBSSD reads asynchronously to Intel DSA during the FTL+NAND latency window, falling back cleanly to CPU copy when unavailable. |
+| Direct DMA copy & Intel DSA | Cache guest-RAM GPA-to-HVA sections at dataplane start (`hiops_rawmap`, default on) with per-SQ `hiops_ram_hint` and out-of-line `hiops_gpa_hva_miss()` so every vNUMA socket hits its local RAM section in registers for direct 1-or-2 PRP copies in both NoSSD and BBSSD. Optional `hiops_dsa=on` (with `dsa_min_copy` and `FEMU_DSA_RATIO` hybrid CPU+DSA split, configured via `scripts/dsa-setup.sh` or `FEMU_DSA_PCI`) offloads qualifying single-poller BBSSD reads asynchronously to Intel DSA during the FTL+NAND latency window, falling back cleanly to CPU copy when unavailable. |
 | BBSSD ring & FTL scaling | Lock-free per-domain `to_ftl_w[slot]` rings (`ftl_workers`), burst BBSSD SQ submission (`nvme_bbssd_submit_burst()`) with 4-way <= 512 B read prefetch tiling and per-domain multi-bucket SQ coalescing, 2-cache-line `NvmeRequest` packing + 4-ahead FTL/completion prefetching + LIFO `sq->req_list` recycling, per-poller multi-bucket return coalescing (`femu_ftl_run_domain_batch`), power-of-two `pg_shift` LPN/partial-page bit-shift math, skipped `FemuWaitParts` stack zeroing when `io_causes` is off, lazy `cq->head` caching in `nvme_cq_full()`, direct register stores in `nvme_write_cqe()`, hoisted `fast_cpl` + coalesced IC vector locking (`nvme_ic_flush_run`) in `nvme_process_cq_cpl()`, and inline `femu_ring_count()`/`enqueue()`/`dequeue()`. |
 | Completion wheel & FTL GC heap | Replace the per-poller pointer-chasing callback binary heap `pq[i]` with `FemuCplQueue` (`inc/cpl-queue.h`), an `O(1)` 2-level bitmap-indexed timing wheel at `2.048 us` resolution (4,096 slots = `8.388 ms` direct window, ceil-tick quantization so completions never fire early, backed by a 64-byte-aligned 4-ary inline `{expire_time, req}` overflow min-heap for multi-ms outliers and synthetic/frozen exact-ns clocks: **12.3×–19.3×** faster out-of-order multi-die scheduling at `QD=1024..16384`), and cache contiguous `pqueue_pri_t *pri` keys with an inline `O(1)` `pqueue_key_decreased()` fast path in `lib/pqueue.c` for FTL GC victim heaps (`victim_line_pq`, `victim_ru_pq`: **2.57×** faster `vpc--` invalidations). |
 | Poller quiesce | Amortize the poller quiesce handshake in busy-poll mode, removing two per-sweep full memory barriers (`smp_mb()`) from every mode's poller loop. |
@@ -110,7 +117,7 @@ eliminated on the I/O hot path:
   `_mm512_stream_si512` + `_mm_sfence()` (102.8 GB/s, which evicts the
   L3-resident `--fixedbufs` guest buffer pool and stalls on WC drain).
 
-- **Intel DSA offload (`hiops_dsa=on`):** Verified live on both Emerald Rapids
+- **Historical Intel DSA measurements** were collected on both Emerald Rapids
   DSA engines (`0000:75:01.0`, `0000:f2:01.0`, 16 WQs × 16 slots via
   `vfio-pci.disable_denylist=1` and `FEMU_DSA_PCI`), passing `crc32c`
   write/verify with 0 errors. On 512-LUN ZNAND BBSSD with 24 pollers, 24 CPU

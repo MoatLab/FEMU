@@ -1121,7 +1121,54 @@ typedef struct NvmeFastRd {
     uint16_t next_head;
 } NvmeFastRd;
 
-static inline void nvme_fast_rd_flush(NvmeFastRd *tile, uint32_t *nt_p,
+/* Serialize the entire command, including both PRPs, against other SQs. */
+static inline void nvme_burst_read(FemuCtrl *n, const uint8_t *mb,
+                                   uint8_t *h0, uint64_t len0,
+                                   uint8_t *h1, uint64_t rem)
+{
+    SsdDramBackend *b = n->mbe;
+    uint64_t off = mb - (const uint8_t *)b->logical_space;
+    bool shared = n->nr_pollers > 1;
+
+    if (shared) {
+        backend_lock_range_ro(b, off, len0 + rem);
+    }
+    memcpy(h0, mb, len0);
+    if (rem) {
+        memcpy(h1, mb + len0, rem);
+    }
+    if (shared) {
+        backend_unlock_range_ro(b, off, len0 + rem);
+    }
+}
+
+static inline void nvme_burst_write(FemuCtrl *n, NvmeNamespace *ns,
+                                    uint64_t slba, uint32_t nlb,
+                                    uint8_t *mb, uint8_t *h0, uint64_t len0,
+                                    uint8_t *h1, uint64_t rem)
+{
+    SsdDramBackend *b = n->mbe;
+    uint64_t off = mb - (uint8_t *)b->logical_space;
+    bool shared = n->nr_pollers > 1;
+
+    if (shared) {
+        backend_lock_range(b, off, len0 + rem);
+    } else {
+        backend_mark_dirty(b, off, len0 + rem);
+    }
+    memcpy(mb, h0, len0);
+    if (rem) {
+        memcpy(mb + len0, h1, rem);
+    }
+    nvme_mark_written(ns, slba, nlb);
+    if (shared) {
+        backend_unlock_range(b, off, len0 + rem);
+    }
+    nvme_track_dirty(n, ns, slba, nlb);
+}
+
+static inline void nvme_fast_rd_flush(FemuCtrl *n, NvmeFastRd *tile,
+                                      uint32_t *nt_p,
                                       NvmeCqe *cqes, uint32_t *cq_tail_p,
                                       uint32_t cq_size, uint8_t *cq_phase_p,
                                       uint32_t sqid_hi)
@@ -1144,10 +1191,7 @@ static inline void nvme_fast_rd_flush(NvmeFastRd *tile, uint32_t *nt_p,
         } else if (nt == 2 && k == 0 && tile[1].len0 >= 512) {
             nvme_prefetch_512_tail(tile[1].mb);
         }
-        memcpy(r->h0, r->mb, r->len0);
-        if (unlikely(r->rem)) {
-            memcpy(r->h1, r->mb + r->len0, r->rem);
-        }
+        nvme_burst_read(n, r->mb, r->h0, r->len0, r->h1, r->rem);
         dst = &cqes[cq_tail];
         dw3 = (uint32_t)r->cid | ((uint32_t)cpu_to_le16(cq_phase) << 16);
         dst->res64 = 0;
@@ -1301,16 +1345,13 @@ nvme_nossd_inline_burst(FemuCtrl *n, NvmeSQueue *sq, NvmeCQueue *cq,
         done++;
         if (is_write) {
             if (nt) {
-                nvme_fast_rd_flush(tile, &nt, cqes, &cq_tail, cq_size,
+                nvme_fast_rd_flush(n, tile, &nt, cqes, &cq_tail, cq_size,
                                    &cq_phase, sqid_hi);
             }
-            backend_mark_dirty(n->mbe, data_offset, data_size);
-            memcpy(mb, h0, len0);
-            if (rem) {
-                memcpy(mb + len0, h1, rem);
+            if (!wr_cmds) {
+                nvme_note_user_write(n);
             }
-            nvme_mark_written(cached_ns, slba, nlb);
-            nvme_track_dirty(n, cached_ns, slba, nlb);
+            nvme_burst_write(n, cached_ns, slba, nlb, mb, h0, len0, h1, rem);
             wr_cmds++;
             wr_bytes += data_size;
             dst = &cqes[cq_tail];
@@ -1345,18 +1386,15 @@ nvme_nossd_inline_burst(FemuCtrl *n, NvmeSQueue *sq, NvmeCQueue *cq,
             rd_cmds++;
             rd_bytes += data_size;
             if (nt == NVME_FAST_RD_TILE) {
-                nvme_fast_rd_flush(tile, &nt, cqes, &cq_tail, cq_size,
+                nvme_fast_rd_flush(n, tile, &nt, cqes, &cq_tail, cq_size,
                                    &cq_phase, sqid_hi);
             }
         } else {
             if (nt) {
-                nvme_fast_rd_flush(tile, &nt, cqes, &cq_tail, cq_size,
+                nvme_fast_rd_flush(n, tile, &nt, cqes, &cq_tail, cq_size,
                                    &cq_phase, sqid_hi);
             }
-            memcpy(h0, mb, len0);
-            if (rem) {
-                memcpy(h1, mb + len0, rem);
-            }
+            nvme_burst_read(n, mb, h0, len0, h1, rem);
             rd_cmds++;
             rd_bytes += data_size;
             dst = &cqes[cq_tail];
@@ -1374,7 +1412,7 @@ nvme_nossd_inline_burst(FemuCtrl *n, NvmeSQueue *sq, NvmeCQueue *cq,
         }
     }
     if (nt) {
-        nvme_fast_rd_flush(tile, &nt, cqes, &cq_tail, cq_size, &cq_phase,
+        nvme_fast_rd_flush(n, tile, &nt, cqes, &cq_tail, cq_size, &cq_phase,
                            sqid_hi);
     }
 
@@ -1478,10 +1516,7 @@ static inline void nvme_bb_rd_flush(FemuCtrl *n, NvmeBbRd *tile,
         } else if (nt == 2 && k == 0 && tile[1].len0 >= 512) {
             nvme_prefetch_512_tail(tile[1].mb);
         }
-        memcpy(r->h0, r->mb, r->len0);
-        if (unlikely(r->rem)) {
-            memcpy(r->h1, r->mb + r->len0, r->rem);
-        }
+        nvme_burst_read(n, r->mb, r->h0, r->len0, r->h1, r->rem);
         nvme_bb_dom_push(n, db, fb, r->ring, r->slot, r->is_domain,
                          r->req, index_poller);
     }
@@ -1683,13 +1718,10 @@ nvme_bbssd_submit_burst(FemuCtrl *n, NvmeSQueue *sq, int index_poller,
             if (nt) {
                 nvme_bb_rd_flush(n, tile, &nt, &db, &fb, index_poller);
             }
-            backend_mark_dirty(n->mbe, data_offset, data_size);
-            memcpy(mb, h0, len0);
-            if (rem) {
-                memcpy(mb + len0, h1, rem);
+            if (!wr_cmds) {
+                nvme_note_user_write(n);
             }
-            nvme_mark_written(cached_ns, slba, nlb);
-            nvme_track_dirty(n, cached_ns, slba, nlb);
+            nvme_burst_write(n, cached_ns, slba, nlb, mb, h0, len0, h1, rem);
             wr_cmds++;
             wr_bytes += data_size;
             nvme_bb_dom_push(n, &db, &fb, cached_ring, cached_slot,
@@ -1721,10 +1753,7 @@ nvme_bbssd_submit_burst(FemuCtrl *n, NvmeSQueue *sq, int index_poller,
             if (nt) {
                 nvme_bb_rd_flush(n, tile, &nt, &db, &fb, index_poller);
             }
-            memcpy(h0, mb, len0);
-            if (rem) {
-                memcpy(h1, mb + len0, rem);
-            }
+            nvme_burst_read(n, mb, h0, len0, h1, rem);
             rd_cmds++;
             rd_bytes += data_size;
             nvme_bb_dom_push(n, &db, &fb, cached_ring, cached_slot,
@@ -1752,7 +1781,6 @@ nvme_bbssd_submit_burst(FemuCtrl *n, NvmeSQueue *sq, int index_poller,
                         ctr->nr_host_rd_bytes + rd_bytes);
         }
         if (wr_cmds) {
-            nvme_note_user_write(n);
             qatomic_set(&ctr->nr_host_wr_cmds,
                         ctr->nr_host_wr_cmds + wr_cmds);
             qatomic_set(&ctr->nr_host_wr_bytes,

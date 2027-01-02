@@ -39,7 +39,8 @@ static uint64_t femu_compute_slow_path_mask(FemuCtrl *n)
     if (n->fused_cw) {
         m |= FEMU_SLOW_FUSED_CW;
     }
-    if (n->eol_admit || n->eol_read_only) {
+    /* NoSSD has no wear limit. The default read-only policy is inert. */
+    if (n->eol_admit || (!NOSSD(n) && n->eol_read_only)) {
         m |= FEMU_SLOW_EOL;
     }
     if (n->ana) {
@@ -108,6 +109,17 @@ static uint64_t femu_compute_slow_path_mask(FemuCtrl *n)
     return m;
 }
 
+static bool hiops_cacheable_ram(const MemoryRegionSection *sec)
+{
+    MemoryRegion *mr = sec->mr;
+
+    /* PCI BARs, including peer CMBs, require live DMA translation. */
+    return memory_region_is_ram(mr) && !memory_region_is_ram_device(mr) &&
+           !sec->readonly && !memory_region_is_rom(mr) && !mr->rom_device &&
+           !memory_region_has_ram_discard_manager(mr) &&
+           !object_dynamic_cast(memory_region_owner(mr), TYPE_PCI_DEVICE);
+}
+
 /*
  * Scan guest-RAM GPA->HVA sections and refresh fast-path predicates from
  * slow_path_mask. Must run under BQL while pollers are stopped or paused.
@@ -118,7 +130,6 @@ static void hiops_rammap_scan(FemuCtrl *n)
     unsigned mdts_shift = 12 + NVME_CAP_MPSMIN(n->bar.cap) + n->mdts;
     uint64_t gpa = 0;
     const uint64_t gpa_max = 1ULL << 46;
-    int gaps = 0;
     uint64_t slow;
     bool has_mbe = n->mbe && n->mbe->logical_space;
 
@@ -130,30 +141,26 @@ static void hiops_rammap_scan(FemuCtrl *n)
         RCU_READ_LOCK_GUARD();
         while (gpa < gpa_max &&
                n->hiops_nram < (int)ARRAY_SIZE(n->hiops_ram)) {
-            hwaddr xlat = 0, len = gpa_max - gpa;
-            MemoryRegion *mr;
+            /* A translation miss can span the next RAM section. */
+            MemoryRegionSection sec = memory_region_find(as->root, gpa,
+                                                         gpa_max - gpa);
+            MemoryRegion *mr = sec.mr;
+            uint64_t len;
 
-            mr = address_space_translate(as, gpa, &xlat, &len, false,
-                                         MEMTXATTRS_UNSPECIFIED);
-            if (!len) {
+            if (!mr) {
                 break;
             }
-            if (memory_region_is_ram(mr) && !memory_region_is_ram_device(mr) &&
-                !memory_region_is_rom(mr) && !mr->rom_device &&
-                !memory_region_has_ram_discard_manager(mr)) {
+            gpa = sec.offset_within_address_space;
+            len = int128_get64(sec.size);
+            if (hiops_cacheable_ram(&sec)) {
                 n->hiops_ram[n->hiops_nram].gpa_base = gpa;
                 n->hiops_ram[n->hiops_nram].size = len;
                 n->hiops_ram[n->hiops_nram].hva_base =
-                    memory_region_get_ram_ptr(mr) + xlat;
+                    memory_region_get_ram_ptr(mr) + sec.offset_within_region;
                 n->hiops_nram++;
-                gaps = 0;
-                gpa += len;
-            } else {
-                if (++gaps > (4 << 10)) {
-                    break;
-                }
-                gpa += MIN(len, 16ULL << 20);
             }
+            memory_region_unref(mr);
+            gpa += len;
         }
         /* Put the largest guest-RAM section first for a 1st-iteration hit. */
         for (int i = 1; i < n->hiops_nram; i++) {
@@ -211,11 +218,7 @@ static void hiops_mem_region_add(MemoryListener *listener,
     if (!n->hiops_listener_registered) {
         return;
     }
-    if (memory_region_is_ram(section->mr) &&
-        !memory_region_is_ram_device(section->mr) &&
-        !memory_region_is_rom(section->mr) &&
-        !section->mr->rom_device &&
-        !memory_region_has_ram_discard_manager(section->mr)) {
+    if (hiops_cacheable_ram(section)) {
         n->hiops_ram_dirty = true;
     }
 }
@@ -242,26 +245,20 @@ static void hiops_mem_region_del(MemoryListener *listener,
 static void hiops_mem_commit(MemoryListener *listener)
 {
     FemuCtrl *n = container_of(listener, FemuCtrl, hiops_mem_listener);
+    bool resume;
 
     if (!n->hiops_listener_registered || !n->hiops_ram_dirty) {
         return;
     }
-    if (n->dataplane_started) {
-        bool resume = nvme_pause_pollers(n);
-
-        n->hiops_ram_dirty = false;
-        hiops_rammap_scan(n);
-        nvme_resume_pollers(n, resume);
-    }
     /*
-     * If pollers are currently paused, keep hiops_ram_dirty=true so
-     * nvme_resume_controller() rescans before pollers re-enter the fast path.
+     * A region deletion resumes pollers while the old view is still
+     * visible. Only rebuild here, after the new view has been installed.
+     * Already paused controllers stay paused across the scan.
      */
-}
-
-void hiops_rammap_rescan(FemuCtrl *n)
-{
+    resume = n->dataplane_started && nvme_pause_pollers(n);
+    n->hiops_ram_dirty = false;
     hiops_rammap_scan(n);
+    nvme_resume_pollers(n, resume);
 }
 
 void hiops_rammap_build(FemuCtrl *n)
@@ -372,7 +369,8 @@ static void nvme_init_poller(FemuCtrl *n)
         size_t ctr_sz = sizeof(FemuPollerCtr) * (n->nr_pollers + 1);
         n->poller_ctr = qemu_memalign(64, ctr_sz);
         memset(n->poller_ctr, 0, ctr_sz);
-        if (n->hiops_dsa && !n->dsa_ctx) {
+        /* Asynchronous DMA cannot hold a range lock across pollers. */
+        if (n->hiops_dsa && n->nr_pollers == 1 && !n->dsa_ctx) {
             n->dsa_ctx = g_new0(struct DsaCopyCtx *, n->nr_pollers + 1);
         }
     }
