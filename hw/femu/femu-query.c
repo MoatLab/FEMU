@@ -115,6 +115,9 @@ void femu_query_service(FemuCtrl *n, FemuQueryReq *req)
                 q->retired_lines += sq.retired_lines;
                 q->spare_lines += sq.spare_lines;
             }
+            /* Report the complete array, but each GC line spans one shard. */
+            q->nchs = n->bb_params.nchs;
+            q->luns_per_ch = n->bb_params.luns_per_ch;
         }
     }
     if (shared) {

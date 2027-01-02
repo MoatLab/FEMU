@@ -81,6 +81,11 @@ bool femu_mig_layout(FemuCtrl *n, GPtrArray *ftls, uint64_t *digest)
                 g_hash_table_insert(ids, ssd, GUINT_TO_POINTER(id));
             }
             d = mig_mix(d, id);
+            if (shards > 1) {
+                /* Reject older layouts that replicated the whole array. */
+                d = mig_mix(d, ssd->sp.nchs);
+                d = mig_mix(d, ssd->sp.luns_per_ch);
+            }
         }
     }
     *digest = d;

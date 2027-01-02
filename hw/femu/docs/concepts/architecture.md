@@ -535,8 +535,13 @@ FEMU separates its reusable media and FTL engine from QEMU's PCIe transport:
   `hw/femu/tools/femu-plugin-sdk/` and ABI header `hw/femu/inc/femu-plugin.h`.
 - **Single-namespace lock-free sharded FTL:** Setting `ftl_shards=N` (with
   `ftl_shard_stripe_kb`) stripes a single BBSSD namespace across `N`
-  independent shard workers with disjoint LPN, mapping, and GC state so
-  high-IOPS workloads scale past a single FTL thread.
+  independent workers with disjoint LPN, mapping and GC state. The shards
+  divide the configured channels evenly when possible. Otherwise they
+  divide the LUNs per channel. Total physical capacity stays constant.
+  In `query-femu`, channel and LUN counts describe the whole namespace,
+  while pages per line describes a single shard's GC unit. The line count
+  includes every shard. Sharded migration requires peers that agree on
+  this layout. Older builds that replicated the array are incompatible.
 - **Tiered and zero-payload backends:** `backend_mode=sparse-file` (with
   `backend_file=PATH`) backs multi-terabyte sparse virtual capacities on host
   storage and reclaims trimmed ranges via `fallocate(FALLOC_FL_PUNCH_HOLE)`;

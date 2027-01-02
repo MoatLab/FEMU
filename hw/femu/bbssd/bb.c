@@ -945,8 +945,8 @@ static void bb_init(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
         uint64_t pg_bytes = (uint64_t)n->bb_params.secsz *
                             (uint64_t)n->bb_params.secs_per_pg;
         uint64_t stripe_bytes = (uint64_t)n->ftl_shard_stripe_kb * 1024ULL;
-        int orig_nchs = n->configured_nchs;
-        int orig_luns = n->configured_luns;
+        int orig_nchs = n->bb_params.nchs;
+        int orig_luns = n->bb_params.luns_per_ch;
         uint64_t orig_ns_size = ns->size;
         bool split_ch = (orig_nchs >= (int)S && (orig_nchs % (int)S) == 0);
 
@@ -958,18 +958,23 @@ static void bb_init(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
             return;
         }
 
+        /* Split the geometry consumed by ssd_init(), not the QOM inputs. */
+        if (split_ch) {
+            n->bb_params.nchs = orig_nchs / (int)S;
+        } else {
+            n->bb_params.luns_per_ch = orig_luns / (int)S;
+        }
+        ns->size = orig_ns_size / S;
+
+        if (bb_check_geometry(n, errp) || bb_check_capacity(n, ns, errp)) {
+            goto restore_geometry;
+        }
+
         ns->ssd_shards = g_new0(struct ssd *, S);
         ns->nr_ssd_shards = S;
         ns->shard_stripe_pgs = (uint32_t)(stripe_bytes / pg_bytes);
         ns->shard_stripe_shift = (uint8_t)ctz64(stripe_bytes);
         ns->shard_shift = (uint8_t)ctz32(S);
-
-        if (split_ch) {
-            n->configured_nchs = orig_nchs / (int)S;
-        } else {
-            n->configured_luns = orig_luns / (int)S;
-        }
-        ns->size = orig_ns_size / S;
 
         for (uint32_t s = 0; s < S; s++) {
             struct ssd *sh = g_malloc0(sizeof(struct ssd));
@@ -991,10 +996,7 @@ static void bb_init(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
                 }
                 g_clear_pointer(&ns->ssd_shards, g_free);
                 ns->nr_ssd_shards = 0;
-                n->configured_nchs = orig_nchs;
-                n->configured_luns = orig_luns;
-                ns->size = orig_ns_size;
-                return;
+                goto restore_geometry;
             }
             ns->ssd_shards[s] = sh;
             if (n->die_stats && !sh->media.die_stat) {
@@ -1008,10 +1010,7 @@ static void bb_init(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
                 g_clear_pointer(&ns->ssd_shards, g_free);
                 ns->nr_ssd_shards = 0;
                 ns->ssd = NULL;
-                n->configured_nchs = orig_nchs;
-                n->configured_luns = orig_luns;
-                ns->size = orig_ns_size;
-                return;
+                goto restore_geometry;
             }
             if (n->bb_params.gc_idle_ms) {
                 sh->gc_idle_ns = (uint64_t)n->bb_params.gc_idle_ms * 1000000;
@@ -1020,9 +1019,14 @@ static void bb_init(FemuCtrl *n, NvmeNamespace *ns, Error **errp)
                 n->gc_idle = true;
             }
         }
-        n->configured_nchs = orig_nchs;
-        n->configured_luns = orig_luns;
+
+restore_geometry:
+        n->bb_params.nchs = orig_nchs;
+        n->bb_params.luns_per_ch = orig_luns;
         ns->size = orig_ns_size;
+        if (!ns->ssd_shards) {
+            return;
+        }
         ns->ssd = ns->ssd_shards[0];
         if (!n->ssd) {
             n->ssd = ns->ssd_shards[0];

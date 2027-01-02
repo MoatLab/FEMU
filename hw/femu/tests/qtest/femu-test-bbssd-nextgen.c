@@ -3847,6 +3847,22 @@ void femu_test_policy_plugin_live(void *obj, void *data,
     qtest_pc_shutdown(qs);
 }
 
+static void check_shard_geometry(QTestState *qts, int channels, int luns)
+{
+    g_autoptr(QDict) ret = qtest_qmp_assert_success_ref(qts,
+        "{'execute':'query-femu'}");
+    QList *nss = qdict_get_qlist(ret, "namespaces");
+    QDict *ns = qobject_to(QDict, qlist_peek(nss));
+    QDict *geo = qdict_get_qdict(ns, "geometry");
+    QDict *lines = qdict_get_qdict(ns, "line-counts");
+
+    g_assert_cmpint(qdict_get_int(geo, "channels"), ==, channels);
+    g_assert_cmpint(qdict_get_int(geo, "luns-per-channel"), ==, luns);
+    g_assert_cmpint(qdict_get_int(geo, "total-pages"), ==, 8 * 16 * 24);
+    g_assert_cmpint(qdict_get_int(geo, "pages-per-line"), ==, 2 * 16);
+    g_assert_cmpint(qdict_get_int(lines, "total"), ==, 4 * 24);
+}
+
 void femu_test_bbssd_ftl_shards(void *obj, void *data,
                                 QGuestAllocator *alloc)
 {
@@ -3888,6 +3904,7 @@ void femu_test_bbssd_ftl_shards(void *obj, void *data,
     g_assert_nonnull(dev);
     femu_enable(&c, dev, &qs->alloc);
     femu_create_io_queues(&c);
+    check_shard_geometry(qts, 4, 2);
 
     wbuf = guest_alloc(&qs->alloc, 16 * 4096);
     rbuf = guest_alloc(&qs->alloc, 16 * 4096);
@@ -4002,7 +4019,7 @@ void femu_test_bbssd_ftl_shards_migrate(void *obj, void *data,
     const char *dev =
         "-device femu,id=shm0,addr=04.0,femu_mode=1,devsz_mb=4,"
         "secsz=512,secs_per_pg=8,pgs_per_blk=16,blks_per_pl=24,"
-        "pls_per_lun=1,luns_per_ch=2,nchs=4,ftl_shards=4,"
+        "pls_per_lun=1,luns_per_ch=4,nchs=2,ftl_shards=4,"
         "ftl_shard_stripe_kb=16,queues=4,multipoller_enabled=1,"
         "poller_ratio=1,migratable=on";
     QOSState *src = qtest_pc_boot("%s", dev);
@@ -4033,6 +4050,8 @@ void femu_test_bbssd_ftl_shards_migrate(void *obj, void *data,
         g_assert_cmphex(FEMU_SC(femu_rw(&sc, NVME_CMD_WRITE, sh * 32ULL, sbuf)),
                         ==, NVME_SUCCESS);
     }
+
+    check_shard_geometry(src->qts, 2, 4);
 
     /* Verify query-femu aggregates written pages across all 4 shards. */
     rsp = qtest_qmp(src->qts, "{'execute':'query-femu','arguments':{"
