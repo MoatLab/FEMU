@@ -968,6 +968,99 @@ def wait_migration(driver, expected, deadline):
         time.sleep(0.01)
 
 
+def check_partition_recovery(qemu: Path):
+    """Interrupt ownership validation after the image itself was staged."""
+    import resource
+
+    # Permute a 5 GiB namespace over 320 GiB raw. More than 1M explicit
+    # records spanning over 64M physical keys require temporary partitions.
+    device = (
+        "femu,id=scale0,bus=pci.0,addr=4,femu_mode=1,devsz_mb=5120,"
+        "secsz=512,secs_per_pg=8,lba_index=3,nchs=8,luns_per_ch=4,"
+        "pls_per_lun=1,pgs_per_blk=256,blks_per_pl=10240,migratable=on,"
+        "mig_file_staging=on,backend_reserve=off,sparse_maps=on"
+    )
+    with ExitStack() as stack:
+        tmp = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+
+        def launch(owner, name, options):
+            cmd = [str(qemu), "-nodefaults", "-display", "none", "-m", "64M",
+                   "-machine", "pc,accel=qtest,suppress-vmdesc=on",
+                   "-global", "migration.send-configuration=off",
+                   "-device", device + options]
+            proc, drv = open_nvme(owner, cmd, tmp / (name + ".qt"),
+                                  tmp / (name + ".qmp"))
+            drv.enable_and_create_ioq()
+            return proc, drv
+
+        path = str(tmp / "state")
+        with ExitStack() as source:
+            _, src = launch(source, "src", ",precon_fill_pct=90,"
+                            "precon_fill_pattern=permuted")
+            src.qmp_client.execute("xen-save-devices-state",
+                                   {"filename": path, "live": False})
+            rings = {addr: src.qt_read(addr, PAGE) for addr in
+                     (src.asq, src.acq, src.isq, src.icq)}
+            cursor = src.ip, src.it, src.ih, src.cid
+
+        proc, dst = launch(stack, "dst", "")
+        execute = dst.qmp_client.execute
+        dst.write_32k(0, 0x71)
+        execute("stop")
+
+        def resources():
+            # A mapped staging file can outlive its last descriptor.
+            root = Path(f"/proc/{proc.pid}")
+            files = {f.name: os.readlink(f) for f in (root / "fd").iterdir()}
+            maps = {line for line in (root / "maps").read_text().splitlines()
+                    if line.endswith(" (deleted)")}
+            return files, maps
+
+        original = resources()
+        soft, hard = resource.prlimit(proc.pid, resource.RLIMIT_NOFILE)
+
+        def state():
+            return execute("qom-get", {"path": "/machine/peripheral/scale0",
+                                       "property": "x-ftl-state"})
+
+        for extra in (4, 6, 8):
+            before = state()
+            # Only the disposable receiver has a reduced soft limit.
+            resource.prlimit(proc.pid, resource.RLIMIT_NOFILE,
+                            (len(original[0]) + extra, hard))
+            try:
+                execute("xen-load-devices-state", {"filename": path})
+            except QmpError as error:
+                if "cannot stage physical ownership" not in str(error):
+                    raise
+            else:
+                raise RuntimeError("restore ignored partition staging failure")
+            finally:
+                resource.prlimit(proc.pid, resource.RLIMIT_NOFILE, (soft, hard))
+            if resources() != original or state() != before:
+                raise RuntimeError("partition failure left stale state")
+            execute("cont")
+            if (dst.read_32k(0) != bytes([0x71]) * (8 * PAGE) or
+                    dst.ftl_check() != (8, 0, 0)):
+                raise RuntimeError("destination lost data during partitioning")
+            execute("stop")
+
+        # Device-only restore requires the caller to restore guest rings.
+        for addr, contents in rings.items():
+            dst.qt_write(addr, contents)
+        dst.ip, dst.it, dst.ih, dst.cid = cursor
+        execute("xen-load-devices-state", {"filename": path})
+        expected = 5120 * 256 * 90 // 100
+        if (dst.ftl_check() != (expected, 0, 0) or
+                resources() != original):
+            raise RuntimeError("invalid state after partition retry")
+        execute("cont")
+        dst.write_32k(0, 0x72)
+        if dst.read_32k(0) != bytes([0x72]) * (8 * PAGE):
+            raise RuntimeError("queue failed after partition retry")
+        print(f"partition recovery passed: {expected} mappings")
+
+
 def relay_sections(stream, receiver, batches, count):
     """Relay a two-namespace fixture up to the selected section boundary."""
     # Keep the prefix preceding the magic even across short socket reads.
@@ -1554,6 +1647,7 @@ def main() -> int:
             for delta in (False, True):
                 check_cxl_restore(args.qemu.resolve(), stage, delta)
         check_plane_order(args.qemu)
+        check_partition_recovery(args.qemu.resolve())
         for sparse in (False, True):
             check_populated_restore(args.qemu, sparse)
             check_populated_restore(args.qemu, sparse, namespaces=2,

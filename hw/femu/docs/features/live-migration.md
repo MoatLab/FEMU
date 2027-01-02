@@ -318,6 +318,12 @@ file size, checks that the sender sees failure, writes new data and
 retries to a fresh receiver. It verifies the destination data and FTL
 mappings for dense and sparse v2 and v3 transfers.
 
+The partition test uses a 90% permuted fill of a 5 GiB namespace with
+320 GiB of simulated raw flash. It reduces the disposable receiver's
+descriptor limit during restore. After each partition failure it checks
+the old FTL state, data, descriptors and deleted-file mappings. Restoring
+the limit must allow the same controller to load all 1,179,648 records.
+
 The checkpoint case forces a temporary file write to fail while exporting
 two dense namespaces. It checks that the error reports the file size limit,
 the previous export survives and a retry restores both namespaces.
