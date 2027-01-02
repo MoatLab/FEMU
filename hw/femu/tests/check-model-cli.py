@@ -54,6 +54,35 @@ def replay_checks(binary):
                    "--save-checkpoint", str(image), reject="timestamp overflow")
             if output.exists() or image.exists():
                 raise RuntimeError("overflow published replay artifacts")
+        # At 2:1 a page fills half a container. Flush seals that tail.
+        # FUA must also seal its own page in a separate container.
+        for extra, flush_extra in (("", ""), (",0", ","), (",0,0", ",,0")):
+            opts = ["--compress-ratio", "2", "--output", str(output),
+                    "--size-mb", "2", "--nchs", "2", "--luns-per-ch", "2",
+                    "--pgs-per-blk", "16", "--blks-per-pl", "16"]
+            if extra:
+                opts.append("--extended-trace")
+            tail = "1,,1,2,1,1,8,8,0"
+            cases = [([], 0, 2048), ([tail + extra], 1, 0),
+                     (["1,,1,2,1,0,,,0" + flush_extra], 1, 0)]
+            if extra == ",0,0":
+                cases.append(([tail + ",0,1"], 2, 0))
+            for suffix, packed, pending in cases:
+                rows = [write + extra] + suffix
+                for attempt in range(2):
+                    stats = submit(rows, *opts)
+                    emitted = output.read_text(encoding="ascii").splitlines()
+                    if (stats["failed_commands"] or
+                            stats["packed_write_pages"] != packed or
+                            stats["pending_packed_bytes"] != pending or
+                            (attempt and emitted != rows)):
+                        raise RuntimeError((rows, emitted, stats))
+                    if not attempt:
+                        fields = [r.split(",")[9:] for r in emitted[1:]]
+                        if fields != [r.split(",")[9:] for r in rows]:
+                            raise RuntimeError((rows, emitted))
+                    rows = emitted
+
         assigned = submit([zero + ",,1,0"], "--mapping-digest")
         removed = submit([zero + ",,0,1"], "--mapping-digest")
         if (assigned["failed_commands"] or removed["failed_commands"] or

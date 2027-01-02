@@ -146,6 +146,92 @@ static void test_bbssd_write_read_gc(void)
     ftl_engine_destroy(e2);
 }
 
+static void test_bbssd_overlapping_writes(void)
+{
+    FemuBlockConfig cfg;
+    FemuBlockEngine *eng;
+    FemuIssue issue = { .id = 1, .arrival_ns = 1000 };
+    uint8_t data[4096] = { 0x5a }, readback[4096];
+    FtlIo write = {
+        .op = FTL_OP_WRITE, .nsid = 1, .nlb = 8, .write_buf = data,
+    };
+    FtlIo read = {
+        .op = FTL_OP_READ, .nsid = 1, .nlb = 8, .read_buf = readback,
+    };
+    FtlResult first, second, result;
+    uint64_t latest = 0;
+
+    femu_block_config_default(&cfg);
+    cfg.devsz_mb = 2;
+    cfg.nchs = 2;
+    cfg.luns_per_ch = 2;
+    cfg.pgs_per_blk = 16;
+    cfg.blks_per_pl = 16;
+    cfg.payload_mode = FEMU_PAYLOAD_BYTES;
+    cfg.buffer_size = 0;
+    eng = ftl_engine_create(&cfg, NULL);
+    g_assert_nonnull(eng);
+
+    /* Five simultaneous writes revisit the first of four dies. */
+    for (unsigned i = 0; i < 5; i++) {
+        write.slba = i * write.nlb;
+        result = ftl_submit(eng, &issue, &write);
+        g_assert_cmpuint(result.status, ==, FEMU_MODEL_OK);
+        latest = MAX(latest, result.completion_ns);
+        issue.id++;
+    }
+    result = ftl_flush(eng, &issue, 1);
+    g_assert_cmpuint(result.status, ==, FEMU_MODEL_OK);
+    g_assert_cmpuint(result.durable_ns, >=, latest);
+    g_assert_cmpuint(result.latency_ns, >=, 2ULL * cfg.pg_wr_lat);
+    ftl_engine_destroy(eng);
+
+    cfg.buffer_size = 16;
+    cfg.dram_hit_ns = 500;
+    eng = ftl_engine_create(&cfg, NULL);
+    g_assert_nonnull(eng);
+    write.slba = 0;
+    issue.id++;
+    first = ftl_submit(eng, &issue, &write);
+    g_assert_cmpuint(first.status, ==, FEMU_MODEL_OK);
+    data[0] = 0xa5;
+    issue.id++;
+    second = ftl_submit(eng, &issue, &write);
+    g_assert_cmpuint(second.status, ==, FEMU_MODEL_OK);
+    g_assert_cmpuint(second.visible_ns, >=, first.visible_ns + cfg.dram_hit_ns);
+    issue.id++;
+    result = ftl_submit(eng, &issue, &read);
+    g_assert_cmpuint(result.status, ==, FEMU_MODEL_OK);
+    g_assert_cmpuint(result.visible_ns, >=,
+                     second.visible_ns + cfg.dram_hit_ns);
+    g_assert_cmpmem(readback, sizeof(readback), data, sizeof(data));
+
+    /* FUA supersedes the buffered page. Only its successor is volatile. */
+    write.flags = FTL_IO_F_FUA;
+    data[0] = 0x3c;
+    issue.id++;
+    result = ftl_submit(eng, &issue, &write);
+    g_assert_cmpuint(result.status, ==, FEMU_MODEL_OK);
+    g_assert_cmpuint(result.durable_ns, ==, result.completion_ns);
+    g_assert_cmpuint(result.durable_ns, >=, second.visible_ns + cfg.pg_wr_lat);
+    issue.arrival_ns = result.completion_ns;
+    issue.id++;
+    write.flags = 0;
+    data[0] = 0xff;
+    result = ftl_submit(eng, &issue, &write);
+    g_assert_cmpuint(result.status, ==, FEMU_MODEL_OK);
+    g_assert_cmpuint(result.durable_ns, ==, UINT64_MAX);
+    issue.arrival_ns = result.completion_ns;
+    g_assert_true(ftl_power_cut(eng, issue.arrival_ns));
+    issue.id++;
+    result = ftl_submit(eng, &issue, &read);
+    g_assert_cmpuint(result.status, ==, FEMU_MODEL_OK);
+    data[0] = 0x3c;
+    g_assert_cmpmem(readback, sizeof(readback), data, sizeof(data));
+    g_assert_true(ftl_engine_check_invariants(eng, NULL));
+    ftl_engine_destroy(eng);
+}
+
 static void test_bbssd_payload_buffer_and_power_cut(void)
 {
     FemuBlockConfig cfg;
@@ -945,6 +1031,8 @@ int main(int argc, char **argv)
     g_test_add_func("/femu/ftl-engine/geometry-bounds", test_geometry_bounds);
     g_test_add_func("/femu/ftl-engine/bbssd-write-read-gc",
                     test_bbssd_write_read_gc);
+    g_test_add_func("/femu/ftl-engine/overlapping-writes",
+                    test_bbssd_overlapping_writes);
     g_test_add_func("/femu/ftl-engine/payload-buffer-power-cut",
                     test_bbssd_payload_buffer_and_power_cut);
 #ifdef __linux__
