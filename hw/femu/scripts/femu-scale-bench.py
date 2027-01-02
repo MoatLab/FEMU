@@ -123,6 +123,13 @@ def nvme_sqe(
     )
 
 
+def migration_payload(slba: int, retry: bool = False) -> bytes:
+    """Tag every 4 KiB page by LBA, including after the CID wraps."""
+    generation = (1 << 63) if retry else 0
+    return b"".join(struct.pack("<Q", generation | (slba + i + 1)) * (PAGE // 8)
+                    for i in range(8))
+
+
 class MiniQtestNvme:
     """Minimal QTest + QMP client driving BAR0 NVMe admin and I/O queues."""
 
@@ -282,7 +289,12 @@ class MiniQtestNvme:
 
     def write_32k(self, slba_4k: int, fill_byte: int,
                   nsid: int = 1) -> None:
-        payload = bytes([fill_byte]) * (8 * PAGE)
+        self.write_payload_32k(slba_4k, bytes([fill_byte]) * (8 * PAGE), nsid)
+
+    def write_payload_32k(self, slba_4k: int, payload: bytes,
+                          nsid: int = 1) -> None:
+        if len(payload) != 8 * PAGE:
+            raise ValueError("expected 32 KiB of NVMe data")
         self.qt_write(self.wbuf, payload)
         sqe = nvme_sqe(
             0x01,
@@ -839,7 +851,7 @@ def check_retry(tmp, launch, source, destination, batches):
     def resume_and_verify():
         if not source.qmp_client.execute("query-status")["running"]:
             source.qmp_client.execute("cont")
-        if source.read_32k(0) != bytes([0x39]) * (8 * PAGE):
+        if source.read_32k(0) != migration_payload(0):
             raise RuntimeError("source readback failed after interruption")
 
     capability(source, "pause-before-switchover", True)
@@ -869,7 +881,7 @@ def check_retry(tmp, launch, source, destination, batches):
         raise RuntimeError(f"unexpected receiver exit {code}: {error}")
     resume_and_verify()
     # Change data after the failure so stale state cannot pass the retry.
-    source.write_32k(0, 0xDA)
+    source.write_payload_32k(0, migration_payload(0, retry=True))
 
 
 def run_migration(qemu: Path, gib: int, sparse: bool, stage: bool,
@@ -925,7 +937,7 @@ def run_migration(qemu: Path, gib: int, sparse: bool, stage: bool,
         dst, b = launch("dst")
         a.enable_and_create_ioq()
         for i in range(extents):
-            a.write_32k(i * stride, (0x38 + i) % 255 + 1)
+            a.write_payload_32k(i * stride, migration_payload(i * stride))
         if recovery:
             check_retry(tmp, launch, a, b, batches)
         # Preserve the submission and completion positions across queue wraps.
@@ -950,8 +962,7 @@ def run_migration(qemu: Path, gib: int, sparse: bool, stage: bool,
             raise RuntimeError(f"unexpected migration statistics: {stats}")
         b.qmp_client.execute("cont")
         for i in range(extents):
-            fill = 0xDA if recovery and i == 0 else (0x38 + i) % 255 + 1
-            expected = bytes([fill]) * (8 * PAGE)
+            expected = migration_payload(i * stride, retry=recovery and i == 0)
             if b.read_32k(i * stride) != expected:
                 raise RuntimeError(f"migrated extent {i} differs")
         if b.ftl_check() != (pages, 0, 0):
@@ -1170,6 +1181,14 @@ def run_single_benchmark(
 
 
 def run_self_test() -> int:
+    # Repeated byte fills could hide swapped pages or extents 255 apart.
+    tags = [migration_payload(0), migration_payload(255 * 8),
+            migration_payload(0, retry=True)]
+    pages = {buf[i:i + PAGE] for buf in tags for i in range(0, len(buf), PAGE)}
+    if len(pages) != 24 or any(len(buf) != 8 * PAGE for buf in tags):
+        print("migration page tags overlap", file=sys.stderr)
+        return 1
+
     large = scale_geometry(256)
     if large["devsz_mb"] != 268435456 or large["blks_per_pl"] != 40960:
         print(f"unexpected 256 TiB geometry: {large}", file=sys.stderr)
