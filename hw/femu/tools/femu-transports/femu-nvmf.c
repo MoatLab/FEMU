@@ -1334,6 +1334,7 @@ static int run_self_test(void)
     {
         NvmfCmd cmd;
         uint8_t disc_buf[2048];
+        char service[32];
         NvmfDiscPageHdr *dh = (NvmfDiscPageHdr *)disc_buf;
         NvmfDiscPageEntry *de =
             (NvmfDiscPageEntry *)(disc_buf + sizeof(NvmfDiscPageHdr));
@@ -1346,6 +1347,9 @@ static int run_self_test(void)
         assert(io_all(disc_fd, &dp, sizeof(dp), false));
         assert(dp.hdr.type == NVME_TCP_C2H_DATA && dp.data_length == 2048);
         assert(io_all(disc_fd, disc_buf, sizeof(disc_buf), false));
+        snprintf(service, sizeof(service), "%u", ntohs(sin.sin_port));
+        assert(tgt.port && !strcmp(de->trsvcid, service));
+        assert(!strcmp(de->traddr, tgt.addr));
         assert(dh->numrec == 1);
         assert(de->trtype == 3 && strcmp(de->subnqn, tgt.nqn) == 0);
     }
