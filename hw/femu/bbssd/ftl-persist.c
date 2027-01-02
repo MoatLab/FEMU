@@ -1239,6 +1239,28 @@ typedef struct FtlpLineUsage {
     uint64_t invalid;
 } FtlpLineUsage;
 
+/*
+ * A shared FTL stores one map for all fixed namespace slices. Its owner
+ * only describes the first slice. Use the same logical extent as realize,
+ * excluding the spare physical pages beyond the last namespace.
+ */
+static void ftlp_lpn_bounds(struct ssd *ssd, uint64_t *lo, uint64_t *hi)
+{
+    NvmeNamespace *ns = ssd_ns(ssd);
+    uint64_t page = (uint64_t)ssd->sp.secsz * ssd->sp.secs_per_pg;
+
+    if (!ns) {
+        *lo = 0;
+        *hi = ssd->sp.tt_pgs;
+    } else if (ssd->nr_ns_slices) {
+        *lo = ssd->ns_slice_lo[0];
+        *hi = DIV_ROUND_UP(bb_ftl_bytes(ssd_ctrl(ssd), ns), page);
+    } else {
+        *lo = ssd_ns_byte_base(ssd, ns) / page;
+        *hi = *lo + DIV_ROUND_UP(ns->size, page);
+    }
+}
+
 static bool ftlp_check(struct ssd *ssd, FtlpState *s, Error **errp)
 {
     struct ssdparams *spp = &ssd->sp;
@@ -1249,14 +1271,11 @@ static bool ftlp_check(struct ssd *ssd, FtlpState *s, Error **errp)
     uint64_t pk = 0;
     int active = 0;
     g_autofree uint8_t *seen = g_new0(uint8_t, lm->tt_lines);
-    uint64_t pgsz = (uint64_t)spp->secsz * spp->secs_per_pg;
-    uint64_t lpn_lo = ssd_ns_byte_base(ssd, ssd_ns(ssd)) / pgsz;
-    uint64_t lpn_hi = ssd_ns(ssd) ?
-                      lpn_lo + DIV_ROUND_UP(ssd_ns(ssd)->size, pgsz) :
-                      tt_pgs;
+    uint64_t lpn_lo, lpn_hi;
     bool media_ro = s->aging[FTLP_A_MEDIA_RO];
     const char *why = NULL;
 
+    ftlp_lpn_bounds(ssd, &lpn_lo, &lpn_hi);
     if (s->schema > 1) {
         why = ftlp_check_aging(ssd, s, ftlp_dense_block, s);
     }
@@ -2369,11 +2388,7 @@ static bool ftlp_check_sparse(struct ssd *ssd, FtlpSparseState *s,
     struct line_mgmt *lm = &ssd->lm;
     uint64_t tt_pgs = spp->tt_pgs;
     uint64_t tt_blks = spp->tt_blks;
-    uint64_t pgsz = (uint64_t)spp->secsz * spp->secs_per_pg;
-    uint64_t lpn_lo = ssd_ns_byte_base(ssd, ssd_ns(ssd)) / pgsz;
-    uint64_t lpn_hi = ssd_ns(ssd) ?
-                      lpn_lo + DIV_ROUND_UP(ssd_ns(ssd)->size, pgsz) :
-                      tt_pgs;
+    uint64_t lpn_lo, lpn_hi;
     uint64_t total_blk_vpc = 0;
     uint64_t mapped_valid_pgs = 0;
     uint64_t pk = 0;
@@ -2386,6 +2401,7 @@ static bool ftlp_check_sparse(struct ssd *ssd, FtlpSparseState *s,
     g_autofree uint64_t *line_full = g_new0(uint64_t, lm->tt_lines);
     const char *why = NULL;
 
+    ftlp_lpn_bounds(ssd, &lpn_lo, &lpn_hi);
     /* Validate aging state: wear_on populates all tt_blks records. */
     if (ssd->wear_on) {
         FtlpState dense_aging = {

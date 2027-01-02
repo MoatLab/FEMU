@@ -991,6 +991,50 @@ def wait_migration(driver, expected, deadline):
         time.sleep(0.01)
 
 
+def check_shared_ftl_restore(qemu: Path, sparse: bool):
+    """A single guest migration section spans both namespace slices."""
+    with ExitStack() as stack:
+        tmp = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        device = ("femu,id=scale0,addr=4,femu_mode=1,devsz_mb=4,secsz=512,"
+                  "secs_per_pg=8,pgs_per_blk=16,blks_per_pl=40,pls_per_lun=1,"
+                  "luns_per_ch=2,nchs=2,namespaces=2,shared_ftl=on,"
+                  f"nvme_live_mig=on,sparse_maps={'on' if sparse else 'off'}")
+        cmd = [str(qemu), "-machine", "pc,accel=qtest", "-nodefaults",
+               "-display", "none", "-m", "64M", "-device", device]
+        _, drv = open_nvme(stack, cmd, tmp / "qt", tmp / "qmp")
+        drv.enable_and_create_ioq()
+        # Each 2 MiB slice has 4096 sectors. Touch both ends of the map.
+        drv.write_32k(0, 0x41, 1)
+        drv.write_32k(4088, 0x42, 2)
+        capacity = 128 * 1024
+        data = drv._alloc(capacity)
+        prp = drv._alloc(PAGE)
+        drv.qt_write(prp, b"".join(struct.pack("<Q", data + off)
+                                   for off in range(PAGE, capacity, PAGE)))
+        slot = drv.acq + drv.ah * 16
+        drv._admin_cmd(nvme_sqe(0x42, drv._next_cid(), 0, data, prp, 0,
+                                capacity // 4 - 1))
+        size = struct.unpack("<I", drv.qt_read(slot, 4))[0]
+        # The 56-byte controller summary precedes the clock and one FTL.
+        header = drv.qt_read(data, 72)
+        if (not 72 <= size <= capacity or size % 4 or
+                struct.unpack_from("<Q", header, 16)[0] != 2 or
+                struct.unpack_from("<I", header, 64)[0] != 2):
+            raise RuntimeError("incorrect shared FTL summary or chunk count")
+        drv.write_32k(8, 0x43, 1)
+        if drv.ftl_check() != (3, 0, 0):
+            raise RuntimeError("expected three pages before guest restore")
+        # A short sparse section can fit entirely inside PRP1.
+        second = data + PAGE if size <= 2 * PAGE else prp
+        drv._admin_cmd(nvme_sqe(0x41, drv._next_cid(), 0, data, second,
+                                2, size // 4 - 1))
+        if (drv.ftl_check() != (2, 0, 0) or
+                drv.read_32k(0, 1)[:PAGE] != b"A" * PAGE or
+                drv.read_32k(4088, 2)[:PAGE] != b"B" * PAGE):
+            raise RuntimeError("shared FTL restore lost a namespace slice")
+        print(f"shared FTL recovery passed: {sparse=}")
+
+
 def check_split_queues(qemu: Path):
     """Keep split rings live beside a contiguous pair through a full move."""
     sq = (0x400000, 0x402000)
@@ -2029,6 +2073,7 @@ def main() -> int:
         check_split_queues(args.qemu.resolve())
         check_partition_recovery(args.qemu.resolve())
         for sparse in (False, True):
+            check_shared_ftl_restore(args.qemu.resolve(), sparse)
             check_populated_restore(args.qemu, sparse)
             check_populated_restore(args.qemu, sparse, namespaces=2,
                                     plane_first=True)
