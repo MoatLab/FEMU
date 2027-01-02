@@ -115,7 +115,9 @@ make -C hw/femu/tools/femu-transports check
 Use an empty build directory for the transport kernel. The optional
 fragment adds Linux NVMe/TCP and ublk to the functional guest configuration.
 On a Linux x86-64 host, install the guest kernel build prerequisites,
-static BusyBox, cpio and GLib development files. Set QEMU to the local
+static BusyBox with dd direct input support, cpio and GLib development
+files. Set `BUSYBOX` to the executable path if the system version lacks
+`iflag=direct`. Set QEMU to the local
 x86-64 system emulator and OUT to the new directory.
 
 ```bash

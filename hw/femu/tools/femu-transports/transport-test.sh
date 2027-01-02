@@ -11,6 +11,13 @@ file -L "$bb" | grep -q 'statically linked' || {
     echo 'The guest needs a static busybox.' >&2
     exit 1
 }
+# The ublk interruption and TCP outage tests need uncached I/O.
+dd_help=$("$bb" dd --help 2>&1 || true)
+if [[ $dd_help != *iflag=direct* ]] ||
+   [[ ${FEMU_TRANSPORT_CLUSTER:-0} == 1 && $dd_help != *oflag=direct* ]]; then
+    echo 'Set BUSYBOX to a static build with dd direct I/O support.' >&2
+    exit 1
+fi
 mkdir -p "$out"
 work=$(mktemp -d "$out/transport.XXXXXX")
 echo "Guest logs and build products in $work"
