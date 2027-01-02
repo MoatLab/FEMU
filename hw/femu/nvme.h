@@ -1833,7 +1833,7 @@ bool ssd_restore_add(SsdRestore *restore, struct ssd *ssd,
 /* Retains a reference to a private, read-only staging file. */
 bool ssd_restore_add_file(SsdRestore *restore, struct ssd *ssd,
                           GMappedFile *file, Error **errp);
-void ssd_restore_commit(SsdRestore *restore, int64_t delta);
+void ssd_restore_commit(SsdRestore *restore);
 void ssd_restore_free(SsdRestore *restore);
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(SsdRestore, ssd_restore_free)
 

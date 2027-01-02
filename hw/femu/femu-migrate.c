@@ -1420,7 +1420,7 @@ static bool femu_vmstate_post_load(void *opaque, int version_id, Error **errp)
     if (n->mig_was_enabled) {
         mig_install_queues(n, set);
     }
-    ssd_restore_commit(restore, femu_dev_now(n) - n->mig_hdr.model_now_ns);
+    ssd_restore_commit(restore);
     if (n->mig_events) {
         femu_mig_install_events(n);
     }

@@ -3121,7 +3121,7 @@ bool ssd_restore_add_file(SsdRestore *restore, struct ssd *ssd,
                         g_mapped_file_get_length(file), file, errp);
 }
 
-void ssd_restore_commit(SsdRestore *restore, int64_t delta)
+void ssd_restore_commit(SsdRestore *restore)
 {
     assert(!restore->failed && !restore->committed);
     restore->committed = true;
@@ -3147,7 +3147,11 @@ void ssd_restore_commit(SsdRestore *restore, int64_t delta)
             }
         }
         ssd->rber_const_ready = false;
-        ssd_rebase_timestamps(ssd, delta);
+        /*
+         * The stream carries line ages but no NAND availability deadlines.
+         * The old receiver's reservations belong to the discarded mappings.
+         */
+        ssd_reset_busy_times(ssd);
     }
     /* Publish statistics only after all FTLs have been installed. */
     for (guint i = 0; i < restore->sections->len; i++) {
@@ -3166,7 +3170,7 @@ bool ssd_persist_load(struct ssd *ssd, const uint8_t *buf, size_t len,
         return false;
     }
     if (commit) {
-        ssd_restore_commit(restore, 0);
+        ssd_restore_commit(restore);
     }
     return true;
 }

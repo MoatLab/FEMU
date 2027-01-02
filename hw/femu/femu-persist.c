@@ -1602,7 +1602,7 @@ static bool persist_load_ftl(FemuCtrl *n, FemuCheckpoint *cp,
                    n->persist_path);
         return false;
     }
-    ssd_restore_commit(restore, 0);
+    ssd_restore_commit(restore);
     return true;
 
 short_file:

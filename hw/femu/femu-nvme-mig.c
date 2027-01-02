@@ -204,10 +204,8 @@ static bool nvme_mig_unpack_ftl_stream(FemuCtrl *n, const uint8_t *buf,
         (sr.nr_chunks != nsh && sr.nr_chunks != nsh + 1U)) {
         return false;
     }
-    bool has_time = (sr.nr_chunks == nsh + 1U);
-    int64_t src_now_ns = 0;
-
-    if (has_time) {
+    /* Validate the optional source clock for wire compatibility. */
+    if (sr.nr_chunks == nsh + 1U) {
         uint16_t ctype = 0, inst = 0;
         const uint8_t *cdata = NULL;
         size_t clen = 0;
@@ -217,14 +215,13 @@ static bool nvme_mig_unpack_ftl_stream(FemuCtrl *n, const uint8_t *buf,
             clen != sizeof(uint64_t) || ldq_le_p(cdata) > INT64_MAX) {
             return false;
         }
-        src_now_ns = (int64_t)ldq_le_p(cdata);
     }
     g_autoptr(SsdRestore) restore = ssd_restore_new(&key);
 
     if (!femu_mig_prepare_sections(n, ftls, restore, &sr, NULL)) {
         return false;
     }
-    ssd_restore_commit(restore, has_time ? femu_dev_now(n) - src_now_ns : 0);
+    ssd_restore_commit(restore);
     return true;
 }
 

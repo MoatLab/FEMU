@@ -131,8 +131,9 @@ continue to use the separate summary and optional FTL format above.
    configuration digest and all FTL sections. It stages the BAR registers,
    feature values, queue memory and doorbells before retiring existing
    queues. It installs the queues with workers paused, commits the FTLs
-   and rebases NAND timestamps to the destination clock before resuming
-   the dataplane.
+   and clears the receiver’s previous NAND reservations before resuming
+   the dataplane. The stream preserves line ages. It carries no pending
+   NAND deadlines after the source drains its requests.
 
 If FEMU rejects a section or cannot map a ring or doorbell page, it drops
 the incoming resources before replacing the current FEMU queues. During

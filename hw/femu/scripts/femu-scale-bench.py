@@ -458,8 +458,17 @@ def launch_qtest(
 def open_nvme(stack, cmd, qt_path, qmp_path):
     """Run a disposable controller and release its sockets on every exit."""
     proc, qt, qmp = launch_qtest(cmd, qt_path, qmp_path)
+
+    def shutdown():
+        # A timed-out command can also stall the controller's exit drain.
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
     stack.enter_context(proc)
-    stack.callback(proc.terminate)
+    stack.callback(shutdown)
     stack.enter_context(qt)
     stack.enter_context(qmp)
     drv = MiniQtestNvme(qt, qmp)
@@ -933,6 +942,17 @@ def check_populated_restore(qemu: Path, sparse: bool, namespaces=1,
                 raise RuntimeError(f"insufficient block changes {old} -> {new}")
 
         for attempt in range(2):
+            if attempt:
+                # A source with a much shorter uptime must not shift the
+                # receiver's old NAND deadlines into the future. The v2
+                # header ends with the source clock after two u32s and
+                # three u64s. Exercise the first read and write below.
+                header = struct.pack(">II", 0x46454D55, 2)
+                if image.count(header) != 1:
+                    raise RuntimeError("unexpected FEMU migration header")
+                changed = bytearray(image)
+                struct.pack_into(">Q", changed, image.index(header) + 32, 1)
+                saved.write_bytes(changed)
             execute("stop")
             for addr, contents in rings.items():
                 drv.qt_write(addr, contents)
@@ -1051,9 +1071,15 @@ def check_partition_recovery(qemu: Path):
         dst.ip, dst.it, dst.ih, dst.cid = cursor
         execute("xen-load-devices-state", {"filename": path})
         expected = 5120 * 256 * 90 // 100
-        if (dst.ftl_check() != (expected, 0, 0) or
-                resources() != original):
-            raise RuntimeError("invalid state after partition retry")
+        actual = dst.ftl_check()
+        if actual != (expected, 0, 0):
+            raise RuntimeError(f"partition retry mappings {actual} != "
+                               f"{(expected, 0, 0)}")
+        files, maps = resources()
+        if (files, maps) != original:
+            raise RuntimeError("partition retry changed resources "
+                               f"{files.items() ^ original[0].items()} "
+                               f"{maps ^ original[1]}")
         execute("cont")
         dst.write_32k(0, 0x72)
         if dst.read_32k(0) != bytes([0x72]) * (8 * PAGE):

@@ -189,35 +189,7 @@ static bool ssd_precon_idle(struct ssd *ssd, Error **errp)
         }
     }
 
-    for (int c = 0; c < spp->nchs; c++) {
-        struct ssd_channel *ch = &ssd->ch[c];
-
-        ssd_bus_owner(ssd)->ch[c].next_ch_avail_time = 0;
-        ch->gc_endtime = 0;
-        for (int l = 0; l < ch->nluns; l++) {
-            struct nand_lun *lun = &ch->lun[l];
-
-            lun->next_lun_avail_time = 0;
-            lun->gc_endtime = 0;
-            for (int p = 0; p < lun->npls; p++) {
-                lun->pl[p].next_pl_avail_time = 0;
-            }
-        }
-    }
-    ssd->forced_gc_end = 0;
-    ssd->buffer_bg_fence = 0;
-    ssd->buffer_flush_fence = 0;
-    ssd->buffer_unsealed = false;
-    ssd->flush_done = 0;
-    ssd->gc_fw_free = 0;
-    ssd->merge_end = 0;
-    ssd->gc_idle_busy = 0;
-    ssd->gc_idle_fence = 0;
-    ssd->last_prog_done = 0;
-    if (ssd->tp_done) {
-        memset(ssd->tp_done, 0, ssd->n_tps * sizeof(*ssd->tp_done));
-    }
-    nand_media_idle(&ssd->media);
+    ssd_reset_busy_times(ssd);
     return true;
 }
 

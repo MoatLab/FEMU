@@ -2506,39 +2506,38 @@ void ssd_free(struct ssd *ssd)
     femu_mem_check_empty(&ssd->mem, "an FTL");
 }
 
-static uint64_t femu_rebase_ts(uint64_t ts, int64_t shift_ns)
+/* The device must be quiescent, with all multi-plane batches closed. */
+void ssd_reset_busy_times(struct ssd *ssd)
 {
-    if (!ts) {
-        return 0;
-    }
-    if (shift_ns < 0 && (uint64_t)(-shift_ns) >= ts) {
-        return 0;
-    }
-    return (uint64_t)((int64_t)ts + shift_ns);
-}
+    struct ssdparams *spp = &ssd->sp;
 
-void ssd_rebase_timestamps(struct ssd *ssd, int64_t shift_ns)
-{
-    struct ssdparams *spp;
+    for (int c = 0; c < spp->nchs; c++) {
+        struct ssd_channel *ch = &ssd->ch[c];
 
-    if (!ssd || !ssd->ch || !shift_ns) {
-        return;
-    }
-    spp = &ssd->sp;
-    for (int i = 0; i < spp->nchs; i++) {
-        struct ssd_channel *ch = &ssd->ch[i];
+        ssd_bus_owner(ssd)->ch[c].next_ch_avail_time = 0;
+        ch->gc_endtime = 0;
+        for (int l = 0; l < ch->nluns; l++) {
+            struct nand_lun *lun = &ch->lun[l];
 
-        ch->next_ch_avail_time = femu_rebase_ts(ch->next_ch_avail_time,
-                                                shift_ns);
-        for (int j = 0; j < spp->luns_per_ch; j++) {
-            struct nand_lun *lun = &ch->lun[j];
-
-            lun->next_lun_avail_time = femu_rebase_ts(lun->next_lun_avail_time,
-                                                      shift_ns);
-            for (int p = 0; p < spp->pls_per_lun; p++) {
-                lun->pl[p].next_pl_avail_time =
-                    femu_rebase_ts(lun->pl[p].next_pl_avail_time, shift_ns);
+            lun->next_lun_avail_time = 0;
+            lun->gc_endtime = 0;
+            for (int p = 0; p < lun->npls; p++) {
+                lun->pl[p].next_pl_avail_time = 0;
             }
         }
     }
+    ssd->forced_gc_end = 0;
+    ssd->buffer_bg_fence = 0;
+    ssd->buffer_flush_fence = 0;
+    ssd->buffer_unsealed = false;
+    ssd->flush_done = 0;
+    ssd->gc_fw_free = 0;
+    ssd->merge_end = 0;
+    ssd->gc_idle_busy = 0;
+    ssd->gc_idle_fence = 0;
+    ssd->last_prog_done = 0;
+    if (ssd->tp_done) {
+        memset(ssd->tp_done, 0, ssd->n_tps * sizeof(*ssd->tp_done));
+    }
+    nand_media_idle(&ssd->media);
 }
