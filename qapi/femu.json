@@ -2517,6 +2517,9 @@
 # @temperature-latch: retains an issued SMART temperature warning
 #     until the temperature falls below the threshold (default false)
 #
+# @sanitize-state: retains sanitize logs and pending timers
+#     (default false)
+#
 # @v2-limit: maximum version 2 bytes, or zero if unsupported.
 #     Each sparse section is also limited to 64 MiB.
 #
@@ -2528,6 +2531,7 @@
 { 'struct': 'FemuMigrationCaps',
   'data': { 'config-id': 'str', 'sections': 'uint32', 'sparse': 'bool',
             'async-events': 'bool', '*temperature-latch': 'bool',
+            '*sanitize-state': 'bool',
             'v2-limit': 'uint64',
             'v3-limit': 'uint64' } }
 

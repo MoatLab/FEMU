@@ -75,6 +75,12 @@ uint64_t femu_migrate_config_digest(FemuCtrl *n)
     /* Distinguish full-state peers from legacy FTL-only images. */
     h = fnv1a_u64(h, FEMU_MIG_MEDIA);
     h = fnv1a_u64(h, FEMU_MIG_MEDIA_VERSION);
+    /* A peer must support the same sanitize commands and duration. */
+    if (n->sanitize_ops || n->sanitize_ms) {
+        h = fnv1a_u64(h, n->sanitize_ops);
+        h = fnv1a_u64(h, n->sanitize_ns);
+        h = fnv1a_u64(h, n->sanitize_ms);
+    }
     h = fnv1a_u64(h, n->oncs);
     h = fnv1a_u64(h, n->ftl_shards);
     if (n->ftl_shards > 1) {
@@ -437,11 +443,21 @@ static bool mig_send_events(FemuCtrl *n, const FemuMigrationCaps *peer)
            n->temp_warn_issued || qatomic_read(&n->health_pending);
 }
 
+static bool mig_send_sanitize(FemuCtrl *n)
+{
+    return n->sanitize_ops || n->sanitize_ms || n->sanitize.cdw10;
+}
+
 static bool mig_check_event_peer(FemuCtrl *n, const FemuMigrationCaps *peer,
                                  Error **errp)
 {
     if (peer && mig_send_events(n, peer) && !peer->async_events) {
         error_setg(errp, "femu: peer cannot receive asynchronous events");
+        return false;
+    }
+    if (peer && mig_send_sanitize(n) &&
+        !(peer->has_sanitize_state && peer->sanitize_state)) {
+        error_setg(errp, "femu: peer cannot retain sanitize state");
         return false;
     }
     if (peer && n->temp_warn_issued &&
@@ -509,6 +525,8 @@ static FemuMigrationInfo *mig_describe(FemuCtrl *n,
     info->receive->async_events = true;
     info->receive->has_temperature_latch = true;
     info->receive->temperature_latch = true;
+    info->receive->has_sanitize_state = true;
+    info->receive->sanitize_state = true;
     info->send_events = mig_send_events(n, peer);
     info->receive->v2_limit = mig_total_limit(n, false);
     info->receive->v3_limit = n->mig_stream_v3 ? mig_total_limit(n, true) : 0;
@@ -1043,6 +1061,15 @@ static bool femu_vmstate_pre_save(void *opaque, Error **errp)
     n->mig_hdr.feature_mask = FEMU_MIG_MEDIA | (n->cmbsz ? 1ULL : 0ULL) |
                               (BBSSD(n) ? 2ULL : 0ULL) |
                               ((n->dbs_addr && n->eis_addr) ? 4ULL : 0ULL);
+    /*
+     * Without optional commands or a prior operation the entire log is
+     * the Global Data Erased bit. Older images cannot establish GDE.
+     */
+    if (mig_send_sanitize(n)) {
+        n->mig_hdr.feature_mask |= FEMU_MIG_SANITIZE;
+    } else if (qatomic_read(&n->sanitize.sstat) & NVME_SSTAT_GDE) {
+        n->mig_hdr.feature_mask |= FEMU_MIG_ERASED;
+    }
     n->mig_hdr.epoch++;
     n->mig_hdr.model_now_ns = femu_dev_now(n);
 
@@ -1534,6 +1561,7 @@ const VMStateDescription femu_vmstate = {
     },
     .subsections = (const VMStateDescription * const []) {
         &femu_vmstate_media,
+        &femu_vmstate_sanitize,
         &vmstate_femu_pages,
         &femu_vmstate_events,
         &femu_vmstate_tracking,

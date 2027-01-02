@@ -128,6 +128,15 @@ static bool mig_events_save(QEMUFile *f, void *pv, size_t size,
     return true;
 }
 
+/* Only Sanitize Namespace produces a namespaced event on migratable BBSSD. */
+static bool mig_event_target(FemuCtrl *n, uint8_t type, uint8_t log,
+                             uint32_t nsid)
+{
+    return !nsid || (n->sanitize_ns && nsid <= n->namespace_limit &&
+                     type == NVME_AER_TYPE_IO_SPECIFIC &&
+                     log == NVME_LOG_SANITIZE);
+}
+
 static bool mig_events_load(QEMUFile *f, void *pv, size_t size,
                             const VMStateField *field, Error **errp)
 {
@@ -148,6 +157,9 @@ static bool mig_events_load(QEMUFile *f, void *pv, size_t size,
     if (s->held > n->aerl + 1 || (s->held && !n->mig_was_enabled) ||
         s->queued > ARRAY_SIZE(s->events) ||
         s->changed > ARRAY_SIZE(s->nsids) ||
+        (s->health & ~(NVME_SMART_SPARE | NVME_SMART_RELIABILITY |
+                       NVME_SMART_MEDIA_READ_ONLY |
+                       NVME_SMART_FAILED_VOLATILE_MEDIA)) ||
         (s->notices & ~(MIG_NOTICE_PENDING | MIG_NOTICE_MASKED |
                         MIG_TEMP_ISSUED))) {
         goto invalid;
@@ -155,7 +167,8 @@ static bool mig_events_load(QEMUFile *f, void *pv, size_t size,
     for (unsigned i = 0; i < ARRAY_SIZE(s->shown); i++) {
         s->shown[i].result.log_page = qemu_get_byte(f);
         s->shown[i].nsid = qemu_get_be32(f);
-        if (s->shown[i].nsid > n->namespace_limit) {
+        if (!mig_event_target(n, i, s->shown[i].result.log_page,
+                              s->shown[i].nsid)) {
             goto invalid;
         }
     }
@@ -184,7 +197,8 @@ static bool mig_events_load(QEMUFile *f, void *pv, size_t size,
         event->result.log_page = qemu_get_byte(f);
         event->nsid = qemu_get_be32(f);
         if (event->result.event_type >= ARRAY_SIZE(s->shown) ||
-            event->nsid > n->namespace_limit ||
+            !mig_event_target(n, event->result.event_type,
+                              event->result.log_page, event->nsid) ||
             (event->nsid ? i >= FEMU_AER_MAX_NS_QUEUED :
              ++controller_events > FEMU_AER_MAX_QUEUED)) {
             goto invalid;

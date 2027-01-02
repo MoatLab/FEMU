@@ -66,6 +66,9 @@ void femu_mig_discard_tracking(FemuCtrl *n);
 
 #define FEMU_MIG_MEDIA (1ULL << 5)
 #define FEMU_MIG_MEDIA_VERSION 2
+#define FEMU_MIG_SANITIZE (1ULL << 6)
+#define FEMU_MIG_ERASED   (1ULL << 7)
+extern const VMStateDescription femu_vmstate_sanitize;
 typedef struct FemuMigMedia FemuMigMedia;
 extern const VMStateDescription femu_vmstate_media;
 void femu_mig_drop_media(FemuCtrl *n);

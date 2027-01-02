@@ -14,6 +14,9 @@ typedef struct MigNamespace {
     unsigned long *util, *unc, *pop;
     uint64_t nr_unc;
     uint32_t err_rec;
+    uint16_t san_sstat;
+    uint32_t san_cdw10;
+    uint8_t nde;
 } MigNamespace;
 
 struct FemuMigMedia {
@@ -24,6 +27,10 @@ struct FemuMigMedia {
     uint16_t lsiri;
     uint64_t last_clear;
     uint8_t alert, pending, unacked;
+    bool have_sanitize;
+    NvmeSanitizeState san;
+    uint32_t elapsed, target;
+    uint64_t genctr;
     MigNamespace ns[];
 };
 
@@ -105,6 +112,177 @@ static bool media_map(QEMUFile *f, NvmeNamespace *ns, MigNamespace *stage,
         off += bits;
     }
     return !qemu_file_get_error(f);
+}
+
+/*
+ * With optional sanitize commands the log and its timer must follow the
+ * events that name it. Only one operation can own the virtual timer.
+ * Send elapsed time so a device-only load may use a different clock.
+ */
+static bool sanitize_save(QEMUFile *f, void *pv, size_t size,
+                          const VMStateField *field, JSONWriter *vmdesc,
+                          Error **errp)
+{
+    FemuCtrl *n = pv;
+    NvmeSanitizeState *san = nvme_sanitize_state(n);
+    uint32_t target = n->san_ns_target;
+    uint32_t elapsed = 0;
+
+    if (target || san->active) {
+        int64_t start = target ? n->san_ns_start_ms : san->start_ms;
+        int64_t now = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL);
+
+        elapsed = CLAMP(now - start, 0, (int64_t)n->sanitize_ms);
+    }
+    qemu_put_be16(f, san->sstat);
+    qemu_put_be32(f, san->cdw10);
+    qemu_put_be32(f, san->cdw11);
+    qemu_put_be32(f, elapsed);
+    if (n->sanitize_ns) {
+        qemu_put_be64(f, n->sanns_genctr);
+        for (unsigned i = 0; i < n->num_namespaces; i++) {
+            NvmeNamespace *ns = &n->namespaces[i];
+
+            qemu_put_be16(f, ns->san_sstat);
+            qemu_put_be32(f, ns->san_cdw10);
+            qemu_put_byte(f, ns->nde);
+        }
+    }
+    if (qemu_file_get_error(f)) {
+        error_setg(errp, "femu: cannot send sanitize state");
+        return false;
+    }
+    return true;
+}
+
+/* Match the outcomes produced by nvme_sanitize_finish and femu_sanns_finish. */
+static bool sanitize_valid(FemuCtrl *n, uint16_t status, uint32_t cmd,
+                           bool ns)
+{
+    unsigned action = cmd & 7;
+    unsigned result = status & 7;
+    uint16_t passes = 0;
+
+    if (!status) {
+        return !cmd;
+    }
+    if ((cmd & (1 << 10)) || action < 2 || action > 4 ||
+        (action != 2 && !n->sanitize_ops)) {
+        return false;
+    }
+    if (result == 2) {
+        return n->sanitize_ms && status == 2 && (!ns || action == 4);
+    }
+    if (!ns && action == 3) {
+        passes = (cmd >> 4) & 15;
+        passes = (passes ? passes : 16) << 3;
+    }
+    return status == (passes | (action == 2 && (cmd & (1 << 9)) ? 4 : 1));
+}
+
+static bool sanitize_read(QEMUFile *f, FemuCtrl *n, FemuMigMedia *m)
+{
+    m->san.sstat = qemu_get_be16(f);
+    m->san.cdw10 = qemu_get_be32(f);
+    m->san.cdw11 = qemu_get_be32(f);
+    m->elapsed = qemu_get_be32(f);
+    if (!sanitize_valid(n, m->san.sstat & ~NVME_SSTAT_GDE, m->san.cdw10,
+                        false) || m->elapsed > n->sanitize_ms) {
+        return false;
+    }
+    m->san.active = (m->san.sstat & 7) == 2;
+    if (n->sanitize_ns) {
+        m->genctr = qemu_get_be64(f);
+        for (unsigned i = 0; i < n->num_namespaces; i++) {
+            MigNamespace *s = &m->ns[i];
+
+            s->san_sstat = qemu_get_be16(f);
+            s->san_cdw10 = qemu_get_be32(f);
+            s->nde = qemu_get_byte(f);
+            if (s->nde > 1 ||
+                !sanitize_valid(n, s->san_sstat, s->san_cdw10, true)) {
+                return false;
+            }
+            if (s->san_sstat == 2) {
+                if (m->san.active || m->target) {
+                    return false;
+                }
+                m->target = n->namespaces[i].id;
+            }
+        }
+    }
+    return !m->elapsed || m->target || m->san.active;
+}
+
+static bool sanitize_needed(void *opaque)
+{
+    FemuCtrl *n = opaque;
+
+    return n->mig_hdr.feature_mask & FEMU_MIG_SANITIZE;
+}
+
+static bool sanitize_load(QEMUFile *f, void *pv, size_t size,
+                          const VMStateField *field, Error **errp)
+{
+    FemuCtrl *n = pv;
+    FemuMigMedia *m = n->mig_media;
+
+    if (!sanitize_needed(n) || !m || m->have_sanitize ||
+        !sanitize_read(f, n, m) || qemu_file_get_error(f)) {
+        error_setg(errp, "femu: invalid or truncated sanitize state");
+        return false;
+    }
+    m->have_sanitize = true;
+    return true;
+}
+
+static const VMStateInfo sanitize_info = {
+    .name = "femu-sanitize",
+    .save = sanitize_save,
+    .load = sanitize_load,
+};
+
+const VMStateDescription femu_vmstate_sanitize = {
+    .name = "femu/sanitize",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = sanitize_needed,
+    .fields = (const VMStateField[]) {
+        { .name = "sanitize", .info = &sanitize_info, .flags = VMS_SINGLE },
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static void sanitize_install(FemuCtrl *n, FemuMigMedia *m)
+{
+    int64_t now = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL);
+
+    if (n->san_timer) {
+        timer_del(n->san_timer);
+    }
+    *nvme_sanitize_state(n) = m->san;
+    n->san_ns_target = m->target;
+    if (n->sanitize_ns) {
+        n->sanns_genctr = m->genctr;
+        for (unsigned i = 0; i < n->num_namespaces; i++) {
+            NvmeNamespace *ns = &n->namespaces[i];
+
+            ns->san_sstat = m->ns[i].san_sstat;
+            ns->san_cdw10 = m->ns[i].san_cdw10;
+            ns->nde = m->ns[i].nde;
+            ns->san_busy = ns->id == m->target;
+        }
+    }
+    if (m->target || m->san.active) {
+        int64_t start = now - m->elapsed;
+
+        if (m->target) {
+            n->san_ns_start_ms = start;
+        } else {
+            nvme_sanitize_state(n)->start_ms = start;
+        }
+        timer_mod(n->san_timer, start + n->sanitize_ms);
+    }
 }
 
 static bool media_save(QEMUFile *f, void *pv, size_t size,
@@ -228,6 +406,15 @@ bool femu_mig_prepare_media(FemuCtrl *n, Error **errp)
         error_setg(errp, "femu: missing logical namespace state");
         return false;
     }
+    if (m->have_sanitize != sanitize_needed(n) ||
+        (!m->have_sanitize && (n->sanitize_ops || n->sanitize_ms)) ||
+        (m->have_sanitize && (n->mig_hdr.feature_mask & FEMU_MIG_ERASED))) {
+        error_setg(errp, "femu: inconsistent sanitize state");
+        return false;
+    }
+    if (n->mig_hdr.feature_mask & FEMU_MIG_ERASED) {
+        m->san.sstat = NVME_SSTAT_GDE;
+    }
     return femu_lsi_load(n, m->lsi, m->lsi_len, errp);
 }
 
@@ -254,6 +441,7 @@ void femu_mig_install_media(FemuCtrl *n)
      * request, so keep its acknowledgment and generation instead.
      */
     n->irq_status = m->irq_status;
+    sanitize_install(n, m);
     n->features.lsiri = m->lsiri;
     n->lsi_last_clear = m->last_clear;
     n->lsi_alert = m->alert;

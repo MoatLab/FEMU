@@ -186,6 +186,15 @@ at final save. Older receivers reject unmanaged streams with this bit
 set. Older sources omit the bit and can repeat an acknowledged alert
 after migration.
 
+The `femu/sanitize` subsection preserves the controller log, namespace
+status and remaining virtual time for an operation in progress. A
+controller with `sanitize_ops` or `sanitize_ms` enabled, or with a prior
+sanitize command, requires the peer's `sanitize-state` capability. Match
+`sanitize_ops`, `sanitize_ns` and `sanitize_ms` on both peers. Images made
+with optional sanitize settings before this extension are incompatible.
+With default settings and no prior command, the header carries the Global
+Data Erased bit. Older images lack this indication and restore it clear.
+
 Unmanaged saves automatically include pending event state. Updated peers
 require version 2 of the logical media subsection. It carries allocation
 and uncorrectable maps, error recovery settings, LBA status information,
