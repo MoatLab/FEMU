@@ -59,7 +59,7 @@ check_disk() {
 }
 
 connect_tcp() {
-    target="transport=tcp,traddr=127.0.0.1,trsvcid=4420"
+    target="transport=tcp,traddr=${peer:-127.0.0.1},trsvcid=4420"
     nqn=nqn.2019-08.org.qemu:femu-nvmf
     printf %s "$target,nqn=$nqn,nr_io_queues=2${1:-}" > /dev/nvme-fabrics
 }
@@ -139,6 +139,11 @@ interrupt_ublk() {
     gone /dev/ublkb0 || return 1
     verify /dev/nvme0n1 && echo "PASS interrupted ublk"
 }
+
+if [ -n "$femu_node" ]; then
+    . /cluster-init
+    exit 1
+fi
 
 femu-hostd -t ublk $pace &
 server=$!

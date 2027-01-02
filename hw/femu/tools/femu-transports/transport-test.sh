@@ -33,9 +33,20 @@ for daemon in "$here"/{femu-hostd,femu-nvmf}; do
             cp -L --parents "$lib" "$root/"
         done
 done
+if [[ ${FEMU_TRANSPORT_CLUSTER:-0} == 1 ]]; then
+    cp "$here/cluster-init" "$root/"
+    if [[ -n ${FEMU_TRANSPORT_MODULES:-} ]]; then
+        mkdir "$root/modules"
+        cp "$FEMU_TRANSPORT_MODULES"/*.ko "$root/modules/"
+    fi
+fi
 (cd "$root" && find . | cpio --quiet -o -H newc -R 0:0) |
     gzip -1 > "$work/initrd.gz"
 args="console=ttyS0 panic=1 nvme_core.multipath=N femu.transport=1"
+if [[ ${FEMU_TRANSPORT_CLUSTER:-0} == 1 ]]; then
+    exec python3 -I "$here/transport-cluster.py" "$qemu" "$kernel" \
+        "$work" "$args"
+fi
 timeout 90 "$qemu" -accel "${FEMU_GUEST_ACCEL:-tcg}" -smp 2 -m 768 \
     -nodefaults -display none -serial stdio -no-reboot \
     -kernel "$kernel" -initrd "$work/initrd.gz" \

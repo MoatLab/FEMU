@@ -158,5 +158,30 @@ The socket self-test interrupts a write halfway through its data transfer,
 checks continued progress on another queue and compares the original data
 byte for byte. It holds engine admission across queue replacement and
 admin disconnect, checking that a stale write and a queued discard do
-not reach the engine. These tests exercise a single machine. Multi-host performance
-and recovery across target process restarts require separate tests.
+not reach the engine.
+
+## Three-guest recovery test
+
+Run the same launcher with the cluster option to boot a target and two
+initiators on a private Ethernet hub backed by local Unix sockets.
+
+```sh
+FEMU_GUEST_ACCEL=kvm FEMU_TRANSPORT_CLUSTER=1 \
+    bash transport-test.sh "$QEMU" "$KERNEL" "$OUT"
+```
+
+Build the guest kernel with the Ethernet options in `transport.config`,
+procfs and IPv4 proc reporting. Use a static BusyBox with ip, stty,
+sha256sum and direct I/O support in dd. For modular drivers set
+`FEMU_TRANSPORT_MODULES` to a directory containing matching uncompressed
+`.ko` files with numeric prefixes in dependency order. Each guest loads
+these files with insmod. The output directory retains all three consoles.
+
+The initiators check independent ublk devices and share a volatile TCP
+namespace. The test detaches one client, verifies the other can still
+read both ranges, then reconnects the first. In each of three outages
+both clients must enter reconnect and block on new direct writes before
+the target restarts. Each then verifies its own data and the other
+client's digest after dropping caches. The target starts with fresh
+storage each time. This covers process restart on one physical host.
+Multi-host recovery and performance require separate measurements.
