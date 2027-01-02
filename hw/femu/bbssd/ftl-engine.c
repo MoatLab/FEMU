@@ -904,6 +904,20 @@ static int eng_do_gc_fdp(struct ssd *ssd, uint16_t rgid, bool force)
     return 0;
 }
 
+static void eng_fdp_collect(struct ssd *ssd, uint16_t rgid, uint64_t stime)
+{
+    uint64_t limit = (uint64_t)ssd->nrg *
+                     (ssd->rg[rgid].ru_mgmt->tt_rus + 1);
+
+    while (limit-- && fdp_rg_short(ssd, rgid)) {
+        ssd->gc_pass_ns = stime;
+        if (eng_do_gc_fdp(ssd, rgid, true) != 0) {
+            break;
+        }
+    }
+    ssd->gc_pass_ns = 0;
+}
+
 static uint64_t eng_program_one_lpn(struct ssd *ssd, uint64_t lpn,
                                     uint16_t rgid, uint16_t ruhid,
                                     uint64_t stime, bool *ok)
@@ -914,19 +928,7 @@ static uint64_t eng_program_one_lpn(struct ssd *ssd, uint64_t lpn,
     uint64_t prog_lat;
 
     if (ssd->fdp_enabled) {
-        uint64_t guard = 0;
-
-        while (fdp_rg_short(ssd, rgid)) {
-            ssd->gc_pass_ns = stime;
-            if (eng_do_gc_fdp(ssd, rgid, true) != 0) {
-                ssd->gc_pass_ns = 0;
-                break;
-            }
-            ssd->gc_pass_ns = 0;
-            if (++guard > ssd->rg[rgid].ru_mgmt->tt_rus + 2) {
-                break;
-            }
-        }
+        eng_fdp_collect(ssd, rgid, stime);
     } else {
         int guard = 0;
 
@@ -1174,14 +1176,9 @@ static bool eng_init_fdp(struct ssd *ssd, const FemuBlockConfig *cfg)
         rm->gc_thres_pcent = spp->gc_thres_pcent;
         rm->gc_thres_pcent_high = spp->gc_thres_pcent_high;
         rm->gc_thres_rus = (uint64_t)((1.0 - spp->gc_thres_pcent) * tt_nru);
+        /* Small pools can round both thresholds to the same count. */
         rm->gc_thres_rus_high =
-            (uint64_t)((1.0 - spp->gc_thres_pcent_high) * tt_nru);
-        if (rm->gc_thres_rus_high < 1) {
-            rm->gc_thres_rus_high = 1;
-        }
-        if (rm->gc_thres_rus <= rm->gc_thres_rus_high) {
-            rm->gc_thres_rus = rm->gc_thres_rus_high + 1;
-        }
+            femu_fdp_forced_units(cfg->gc_thres_pcent_high, tt_nru);
         rm->victim_ru_pq = pqueue_init((size_t)tt_nru + 1, eng_cmp_pri,
                                        eng_ru_get_pri, eng_ru_set_pri,
                                        eng_ru_get_pos, eng_ru_set_pos);
@@ -1972,6 +1969,10 @@ FtlResult ftl_submit(FemuBlockEngine *eng, const FemuIssue *issue,
             }
             if (batch < 1) {
                 batch = 1;
+            }
+            if (ssd->fdp_enabled) {
+                /* Admission can trigger collection even before eviction. */
+                eng_fdp_collect(ssd, rgid, eff_arrival);
             }
             for (uint64_t lpn = start_lpn; lpn <= end_lpn; lpn++) {
                 struct buffer_entry *be = eng_wb_find(ssd, lpn);

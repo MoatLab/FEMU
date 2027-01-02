@@ -136,6 +136,14 @@ static inline void femu_fdp_rg_window(const struct ssdparams *spp, int nrg,
     }
 }
 
+/* A forced threshold below 100% reserves at least one reclaim unit. */
+static inline uint64_t femu_fdp_forced_units(int high, uint64_t units)
+{
+    uint64_t kept = (uint64_t)((1.0 - high / 100.0) * units);
+
+    return !kept && high < 100 ? 1 : kept;
+}
+
 /* Check before converting occupancy percentages to unsigned free counts. */
 static inline bool ftl_gc_check_thresholds(int background, int forced,
                                            char *err, size_t size)

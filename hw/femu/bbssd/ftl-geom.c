@@ -361,13 +361,7 @@ int bb_tp_reserve_lines(FemuCtrl *n, NvmeNamespace *ns)
  */
 uint64_t bb_fdp_forced_units(FemuCtrl *n, uint64_t units)
 {
-    int high = n->bb_params.gc_thres_pcent_high;
-    uint64_t kept = (uint64_t)((1 - high / 100.0) * units);
-
-    if (!kept && high < 100) {
-        kept = 1;
-    }
-    return kept;
+    return femu_fdp_forced_units(n->bb_params.gc_thres_pcent_high, units);
 }
 
 /*

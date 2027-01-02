@@ -332,7 +332,9 @@ def run_qemu_workload(
     cmd.extend(["-device", f"{femu_opts},id=femu0,io_trace={trace_name}"])
 
     ftl_stats: Optional[Dict[str, int]] = None
-    with host, peer, qmp_host, qmp_peer:
+    # QEMU may reject the geometry before sending the QMP greeting.
+    # Keep diagnostics without a pipe that can fill during a long replay.
+    with host, peer, qmp_host, qmp_peer, tempfile.TemporaryFile() as log:
         host.settimeout(30.0)
         qmp_host.settimeout(30.0)
         with subprocess.Popen(
@@ -340,7 +342,7 @@ def run_qemu_workload(
             cwd=tmp_dir,
             pass_fds=(peer.fileno(), qmp_peer.fileno()),
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
+            stderr=log,
         ) as proc:
             peer.close()
             qmp_peer.close()
@@ -365,10 +367,16 @@ def run_qemu_workload(
                 drv.qmp("quit")
                 proc.wait(timeout=15.0)
                 if proc.returncode != 0:
-                    err = proc.stderr.read().decode("utf-8", errors="replace")
-                    raise RuntimeError(
-                        f"QEMU exited with {proc.returncode}: {err}"
-                    )
+                    raise RuntimeError(f"QEMU exited with {proc.returncode}")
+            except Exception as exc:
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait()
+                log.seek(max(0, log.tell() - 8192))
+                err = log.read().decode("utf-8", errors="replace").strip()
+                if err:
+                    raise RuntimeError(f"{exc}\nQEMU: {err}") from exc
+                raise
             finally:
                 if proc.poll() is None:
                     proc.kill()
@@ -625,41 +633,68 @@ def verify_bbssd(
 
 
 def verify_fdp(qemu_bin: Path, model_bin: Path) -> Dict[str, object]:
-    with tempfile.TemporaryDirectory(prefix="femu-diff-fdp-") as td:
-        tmp = Path(td)
-        cmds: List[dict] = []
-        t = 0
-        # Cold writes alternate explicit handle zero and no directive.
-        # Hot overwrites select handle one.
-        for i in range(64):
-            t += 10000
+    cmds: List[dict] = []
+    t = 0
+    # Cold writes alternate explicit handle zero and no directive.
+    # Hot overwrites select handle one.
+    for i in range(64):
+        t += 10000
+        cmds.append({
+            "t_submit": t,
+            "opcode": 0x01,
+            "slba": i * 8,
+            "nlb": 8,
+            "fua": i % 4 == 0,
+            **({"dspec": 0} if i % 2 == 0 else {}),
+        })
+    for step in range(960):
+        t += 10000
+        lpn = 100 + (step % 32)
+        if step % 15 == 14:
+            cmds.append({
+                "t_submit": t,
+                "opcode": 0x02,
+                "slba": lpn * 8,
+                "nlb": 8,
+            })
+        else:
             cmds.append({
                 "t_submit": t,
                 "opcode": 0x01,
-                "slba": i * 8,
+                "slba": lpn * 8,
                 "nlb": 8,
-                "fua": i % 4 == 0,
-                **({"dspec": 0} if i % 2 == 0 else {}),
+                "dspec": 1,
             })
-        for step in range(960):
-            t += 10000
-            lpn = 100 + (step % 32)
-            if step % 15 == 14:
-                cmds.append({
-                    "t_submit": t,
-                    "opcode": 0x02,
-                    "slba": lpn * 8,
-                    "nlb": 8,
-                })
-            else:
-                cmds.append({
-                    "t_submit": t,
-                    "opcode": 0x01,
-                    "slba": lpn * 8,
-                    "nlb": 8,
-                    "dspec": 1,
-                })
+    result = replay_fdp(qemu_bin, model_bin, cmds, 16, 70, 85, 0)
 
+    # Nine units leave room for the namespace and its five reserved
+    # units. Both collection thresholds round to one. Rewrite a hot
+    # subset after filling cold pages so collection must copy live data.
+    cmds = []
+    for i in range(1400):
+        lpn = i if i < 252 else (i * 17) % 128
+        op = 2 if i % 11 == 10 else 1
+        cmd = dict(t_submit=i * 10000 + 1, opcode=op, slba=lpn * 8, nlb=8)
+        if op == 1:
+            cmd["fua"] = i % 7 == 1
+            if i % 3 != 2:
+                cmd["dspec"] = i % 3
+        cmds.append(cmd)
+        if i % 13 == 12 or i == 1399:
+            cmds.append(dict(t_submit=i * 10000 + 100, opcode=0))
+
+    pressure = replay_fdp(qemu_bin, model_bin, cmds, 9, 80, 90, 4)
+    if not pressure["gc_write_pages"]:
+        raise RuntimeError("FDP workload did not move live pages")
+    result["buffered_gc"] = pressure
+    return result
+
+
+def replay_fdp(qemu_bin: Path, model_bin: Path, cmds: List[dict],
+               blocks: int, bg: int, high: int,
+               buffer: int) -> Dict[str, object]:
+    with tempfile.TemporaryDirectory(prefix="femu-diff-fdp-") as td:
+        tmp = Path(td)
         in_csv = tmp / "fdp_in.csv"
         out_csv = tmp / "fdp_model.csv"
         write_input_csv(in_csv, cmds)
@@ -669,9 +704,10 @@ def verify_fdp(qemu_bin: Path, model_bin: Path) -> Dict[str, object]:
         )
         femu_opts = (
             "femu,addr=04.0,subsys=sub0,femu_mode=1,devsz_mb=1,"
-            "nchs=2,luns_per_ch=2,pls_per_lun=1,pgs_per_blk=16,blks_per_pl=16,"
+            "nchs=2,luns_per_ch=2,pls_per_lun=1,pgs_per_blk=16,"
+            f"blks_per_pl={blocks},buffer_size={buffer},"
             "pg_rd_lat=40000,pg_wr_lat=200000,blk_er_lat=2000000,"
-            "gc_thres_pcent=70,gc_thres_pcent_high=85,x-replay-clock=on"
+            f"gc_thres_pcent={bg},gc_thres_pcent_high={high},x-replay-clock=on"
         )
         q_rows, q_stats = run_qemu_workload(
             qemu_bin, [subsys], femu_opts, cmds, 512, tmp, extended=True
@@ -687,12 +723,13 @@ def verify_fdp(qemu_bin: Path, model_bin: Path) -> Dict[str, object]:
                 "--luns-per-ch", "2",
                 "--pls-per-lun", "1",
                 "--pgs-per-blk", "16",
-                "--blks-per-pl", "16",
+                "--blks-per-pl", str(blocks),
+                "--buffer-size", str(buffer),
                 "--pg-rd-lat", "40000",
                 "--pg-wr-lat", "200000",
                 "--blk-er-lat", "2000000",
-                "--gc-thres-pcent", "70",
-                "--gc-thres-pcent-high", "85",
+                "--gc-thres-pcent", str(bg),
+                "--gc-thres-pcent-high", str(high),
                 "--fdp-nrg", "1",
                 "--fdp-nruhs", "2",
                 "--fdp-lines-per-ru", "1",
