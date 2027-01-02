@@ -127,6 +127,19 @@ jobs:
           --qemu build-femu/qemu-system-x86_64 \
           --qos-test build-femu/tests/qtest/qos-test
 
+    - name: Compare controller traces and physical placement with femu-model
+      if: matrix.os == 'ubuntu-24.04'
+      run: |
+        python3 -I hw/femu/scripts/femu-diff-replay.py --check-checkpoint \
+          --qemu build-femu/qemu-system-x86_64 \
+          --femu-model build-femu/hw/femu/tests/femu-model
+
+    - name: Exercise checkpoint recovery and migration
+      if: github.event_name == 'schedule' && matrix.os == 'ubuntu-24.04'
+      run: |
+        python3 -I hw/femu/scripts/femu-scale-bench.py --check-recovery \
+          --qemu build-femu/qemu-system-x86_64
+
     - name: Check host monitoring, config, and guest image tools
       if: matrix.os == 'ubuntu-24.04'
       run: |

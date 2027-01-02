@@ -150,6 +150,12 @@ equal timestamps and reordered input. The FDP check compares extended
 placement and FUA fields, including explicit handle zero and writes
 without a placement directive.
 
+For each 1 MiB BBSSD and FDP fixture the checker also reads all 256
+logical pages through the QEMU test probe and compares the physical
+mapping with the model's `--mapping-digest`. This includes the BBSSD
+state on both sides of the checkpoint. The probe pauses pollers after
+the workload, so exclude that scan from timing comparisons.
+
 ```sh
 python3 hw/femu/scripts/femu-diff-replay.py \
     --qemu build/qemu-system-x86_64 \

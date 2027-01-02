@@ -4,9 +4,9 @@
 
 Drives identical deterministic workloads through QEMU (under qtest with
 x-replay-clock=on and io_trace=...) and standalone femu-model across:
-  1. BBSSD with foreground + background GC and victim_digest comparison
+  1. BBSSD with foreground + background GC and victim and mapping checks
   2. BBSSD post-checkpoint save/load continuation equivalence
-  3. FDP multi-RUH placement isolation and victim_digest comparison
+  3. FDP multi-RUH placement isolation and victim and mapping checks
   4. ZNS sequential write, zone append, read, and zone reset
 
 Usage:
@@ -17,6 +17,7 @@ Usage:
 """
 
 import argparse
+import hashlib
 import json
 import os
 import socket
@@ -264,8 +265,8 @@ def write_input_csv(path: Path, cmds: List[dict]) -> None:
 def compare_traces_and_stats(
     qemu_rows: List[Tuple],
     model_rows: List[Tuple],
-    qemu_stats: Optional[Dict[str, int]] = None,
-    model_stats: Optional[Dict[str, int]] = None,
+    qemu_stats: Optional[Dict[str, object]] = None,
+    model_stats: Optional[Dict[str, object]] = None,
 ) -> List[str]:
     errs: List[str] = []
     if len(qemu_rows) != len(model_rows):
@@ -290,6 +291,7 @@ def compare_traces_and_stats(
             "gc_write_pages",
             "total_erases",
             "victim_digest",
+            "mapping_digest",
         ):
             if qemu_stats.get(key) != model_stats.get(key):
                 errs.append(
@@ -297,6 +299,27 @@ def compare_traces_and_stats(
                     f"!= femu-model={model_stats.get(key)}"
                 )
     return errs
+
+
+def block_mapping_digest(drv: QtestNvme, blocks: int) -> str:
+    """Encode the 1 MiB block fixtures using femu-model mapping schema 1."""
+    # Both fixtures use 2 channels, 2 LUNs each, one plane and 16 pages
+    # per block. Only the number of blocks per plane varies.
+    pages = (1 << 20) // PAGE
+    digest = hashlib.sha256(struct.pack("<4Q", 1, 1, 0, pages))
+    probe = {"path": "/machine/peripheral/femu0", "property": "x-ftl-probe"}
+    for lpn in range(pages):
+        drv.qmp("qom-set", value=str(lpn), **probe)
+        value = drv.qmp("qom-get", **probe)["return"]
+        index = (1 << 64) - 1
+        if value != "unmapped":
+            ch, lun, plane, block, page = map(int, value.split())
+            if not (0 <= ch < 2 and 0 <= lun < 2 and plane == 0 and
+                    0 <= block < blocks and 0 <= page < 16):
+                raise RuntimeError(f"invalid placement at LPN {lpn}: {value}")
+            index = ((ch * 2 + lun) * blocks + block) * 16 + page
+        digest.update(struct.pack("<Q", index))
+    return "sha256:" + digest.hexdigest()
 
 
 def run_qemu_workload(
@@ -307,9 +330,9 @@ def run_qemu_workload(
     block_size: int,
     tmp_dir: Path,
     trace_name: str = "qemu.csv",
-    query_ftl_trace: bool = True,
+    blocks_per_plane: Optional[int] = None,
     extended: bool = False,
-) -> Tuple[List[Tuple], Optional[Dict[str, int]]]:
+) -> Tuple[List[Tuple], Optional[Dict[str, object]]]:
     host, peer = socket.socketpair()
     qmp_host, qmp_peer = socket.socketpair()
     trace_path = tmp_dir / trace_name
@@ -331,7 +354,7 @@ def run_qemu_workload(
         femu_opts += ",io_trace_extended=on,io_trace_fua=on"
     cmd.extend(["-device", f"{femu_opts},id=femu0,io_trace={trace_name}"])
 
-    ftl_stats: Optional[Dict[str, int]] = None
+    ftl_stats: Optional[Dict[str, object]] = None
     # QEMU may reject the geometry before sending the QMP greeting.
     # Keep diagnostics without a pipe that can fill during a long replay.
     with host, peer, qmp_host, qmp_peer, tempfile.TemporaryFile() as log:
@@ -350,7 +373,7 @@ def run_qemu_workload(
                 drv = QtestNvme(host, qmp_host)
                 iosq, iocq, buf = drv.init_ctrl_and_ioq()
                 drv.run_serial_commands(iosq, iocq, buf, cmds, block_size)
-                if query_ftl_trace:
+                if blocks_per_plane is not None:
                     resp = drv.qmp(
                         "qom-get",
                         path="/machine/peripheral/femu0",
@@ -363,6 +386,9 @@ def run_qemu_workload(
                         "gc_write_pages": nums[4],
                         "total_erases": nums[5],
                         "victim_digest": nums[9],
+                        "mapping_digest": block_mapping_digest(
+                            drv, blocks_per_plane
+                        ),
                     }
                 drv.qmp("quit")
                 proc.wait(timeout=15.0)
@@ -478,12 +504,12 @@ def verify_bbssd(
             "gc_thres_pcent=70,gc_thres_pcent_high=85,x-replay-clock=on"
         )
         q_rows, q_stats = run_qemu_workload(
-            qemu_bin, [], femu_opts, cmds, 512, tmp
+            qemu_bin, [], femu_opts, cmds, 512, tmp, blocks_per_plane=16
         )
 
         proc = subprocess.run(
             [
-                str(model_bin),
+                str(model_bin), "--mapping-digest",
                 "--mode", "bbssd",
                 "--size-mb", "1",
                 "--block-size", "512",
@@ -510,6 +536,7 @@ def verify_bbssd(
             "nand_write_pages": m_json["nand_write_pages"],
             "gc_write_pages": m_json["gc_write_pages"],
             "total_erases": m_json["total_erases"],
+            "mapping_digest": m_json["mapping_digest"],
             "victim_digest": int(m_json["victim_digest"], 16),
         }
         m_rows = parse_csv_rows(out_csv)
@@ -532,7 +559,7 @@ def verify_bbssd(
             write_input_csv(in_b, phase_b)
 
             # Save QEMU flat FTL checkpoint at end of Phase A, load in Phase B
-            run_qemu_workload(
+            _, qa_stats = run_qemu_workload(
                 qemu_bin,
                 [],
                 femu_opts + ",persist_file=qstate.img,persist_ftl=on",
@@ -540,6 +567,7 @@ def verify_bbssd(
                 512,
                 tmp,
                 trace_name="qa.csv",
+                blocks_per_plane=16,
             )
             qb_rows, qb_stats = run_qemu_workload(
                 qemu_bin,
@@ -551,12 +579,13 @@ def verify_bbssd(
                 512,
                 tmp,
                 trace_name="qb.csv",
+                blocks_per_plane=16,
             )
 
             m_ckpt = tmp / "mstate.ckpt"
-            subprocess.run(
+            pa = subprocess.run(
                 [
-                    str(model_bin),
+                    str(model_bin), "--mapping-digest",
                     "--mode", "bbssd",
                     "--size-mb", "1",
                     "--block-size", "512",
@@ -577,10 +606,13 @@ def verify_bbssd(
                 text=True,
                 check=True,
             )
+            ma_json = json.loads(pa.stdout)
+            if qa_stats["mapping_digest"] != ma_json["mapping_digest"]:
+                raise RuntimeError("BBSSD pre-checkpoint mapping mismatch")
             mb_out = tmp / "mb.csv"
             pb = subprocess.run(
                 [
-                    str(model_bin),
+                    str(model_bin), "--mapping-digest",
                     "--mode", "bbssd",
                     "--size-mb", "1",
                     "--block-size", "512",
@@ -608,6 +640,7 @@ def verify_bbssd(
                 "nand_write_pages": mb_json["nand_write_pages"],
                 "gc_write_pages": mb_json["gc_write_pages"],
                 "total_erases": mb_json["total_erases"],
+                "mapping_digest": mb_json["mapping_digest"],
                 "victim_digest": int(mb_json["victim_digest"], 16),
             }
             mb_rows = parse_csv_rows(mb_out)
@@ -710,12 +743,13 @@ def replay_fdp(qemu_bin: Path, model_bin: Path, cmds: List[dict],
             f"gc_thres_pcent={bg},gc_thres_pcent_high={high},x-replay-clock=on"
         )
         q_rows, q_stats = run_qemu_workload(
-            qemu_bin, [subsys], femu_opts, cmds, 512, tmp, extended=True
+            qemu_bin, [subsys], femu_opts, cmds, 512, tmp,
+            blocks_per_plane=blocks, extended=True,
         )
 
         proc = subprocess.run(
             [
-                str(model_bin),
+                str(model_bin), "--mapping-digest",
                 "--mode", "fdp", "--extended-trace",
                 "--size-mb", "1",
                 "--block-size", "512",
@@ -746,6 +780,7 @@ def replay_fdp(qemu_bin: Path, model_bin: Path, cmds: List[dict],
             "nand_write_pages": m_json["nand_write_pages"],
             "gc_write_pages": m_json["gc_write_pages"],
             "total_erases": m_json["total_erases"],
+            "mapping_digest": m_json["mapping_digest"],
             "victim_digest": int(m_json["victim_digest"], 16),
         }
         m_rows = parse_csv_rows(out_csv, extended=True)
@@ -825,7 +860,6 @@ def verify_znssd(qemu_bin: Path, model_bin: Path) -> Dict[str, object]:
             cmds,
             4096,
             tmp,
-            query_ftl_trace=False,
         )
 
         subprocess.run(
@@ -869,6 +903,7 @@ def run_self_test() -> int:
         "gc_write_pages": 0,
         "total_erases": 0,
         "victim_digest": 0x12345678,
+        "mapping_digest": "baseline",
     }
 
     # Case 1: exact match passes.
@@ -900,7 +935,14 @@ def run_self_test() -> int:
         print("self-test missed planted row count fault", file=sys.stderr)
         return 1
 
-    print("femu-diff-replay: self-test ok (4 cases)")
+    # Placement can diverge without changing latency or victim history.
+    bad_st = dict(base_stats, mapping_digest="other")
+    errs = compare_traces_and_stats(base_rows, base_rows, base_stats, bad_st)
+    if not errs or "mapping_digest" not in errs[0]:
+        print("self-test missed a placement mismatch", file=sys.stderr)
+        return 1
+
+    print("femu-diff-replay: self-test ok (5 cases)")
     return 0
 
 
