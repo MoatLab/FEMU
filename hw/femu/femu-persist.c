@@ -1002,7 +1002,11 @@ static bool persist_save_to(FemuCtrl *n, const char *path, Error **errp)
     if (!segs) {
         return false;
     }
-    if (indexed && !sparse) {
+    /*
+     * Only BBSSD uses the dirty-unit shortcut. Compare ZNS chunks
+     * against the last committed index even when media is dense.
+     */
+    if (indexed && !sparse && n->persist_ftl) {
         SsdDramBackend *b = n->mbe;
         PersistSeg *media = &g_array_index(segs, PersistSeg, 1);
         size_t count = DIV_ROUND_UP(b->size, FEMU_DIRTY_UNIT);
@@ -1975,11 +1979,16 @@ bool femu_persist_init(FemuCtrl *n, Error **errp)
     bool ok;
 
     n->persist_lock_fd = -1;
-    if (n->persist_incremental && !n->persist_ftl) {
-        error_setg(errp, "persist_incremental needs persist_ftl");
+    if (n->persist_incremental && !n->persist_ftl &&
+        n->femu_mode != FEMU_ZNSSD_MODE) {
+        error_setg(errp, "persist_incremental needs persist_ftl or ZNS");
         return false;
     }
     if (!n->persist_file) {
+        if (n->persist_incremental) {
+            error_setg(errp, "persist_incremental needs persist_file");
+            return false;
+        }
         if (n->persist_ftl) {
             error_setg(errp, "persist_ftl needs persist_file");
             return false;
@@ -2109,8 +2118,8 @@ bool femu_persist_init(FemuCtrl *n, Error **errp)
         }
         ok = femu_checkpoint_open(&cp, fd, limit, errp) &&
              persist_load(n, &cp, errp);
-        if (ok && n->persist_incremental && !n->persist_load_only &&
-            !persist_use_sparse(n)) {
+        if (ok && n->persist_incremental && n->persist_ftl &&
+            !n->persist_load_only && !persist_use_sparse(n)) {
             SsdDramBackend *b = n->mbe;
             size_t count = DIV_ROUND_UP(b->size, FEMU_DIRTY_UNIT);
 

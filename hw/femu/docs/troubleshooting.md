@@ -374,14 +374,14 @@ Related issues: #72, #114, #162.
 
 A guest reboot keeps the data, unless you trigger `simulate-power-loss` on
 a `power_loss=on` device, which drops the write buffer. Stopping QEMU loses
-it, unless the device has `persist_file`. That property keeps a bbssd or
-NoSSD device in a host file across runs, and `persist_ftl` keeps the FTL
-state too. QMP `femu-save-data` writes a checkpoint at any time.
-NVMe controllers block VM migration and snapshots. For a standalone
+it, unless the device has `persist_file`. That property saves BBSSD, NoSSD and
+ZNS media across runs. ZNS also saves zone state. For BBSSD, enable
+`persist_ftl` to keep the FTL state too. QMP `femu-save-data` writes a checkpoint at any time.
+NVMe controllers block VM migration and snapshots by default. For a standalone
 CXL SSD, use `live-migration=on` for pre-copy or `checkpoint-save` on
 stopped media for a cold transfer.
 
-**Workaround:** use `persist_file` on bbssd or NoSSD. To start many runs
+**Workaround:** use `persist_file` on BBSSD, NoSSD or ZNS. To start many runs
 from one aged state, save a checkpoint once and load it with
 `persist_load_only=on`. In other modes, keep data on the guest's boot disk.
 
@@ -395,6 +395,12 @@ On a page-mapped BBSSD, enable incremental saves for the active file.
 ```
 -device femu,id=ssd0,femu_mode=1,devsz_mb=1024,persist_file=drive.img,persist_ftl=on,persist_incremental=on
 ```
+
+For ZNS, set `femu_mode=3`, `persist_file` and `persist_incremental=on`.
+Leave `persist_ftl` off. The indexed file includes zone descriptors and
+write pointers. With wear leveling enabled it also keeps physical bindings
+and erase counts. ZNS compares chunks on every save, so unchanged data
+reduces the bytes written but still takes time to scan.
 
 Use the same properties on restart. An existing flat file loads normally
 and converts on its next save. Add `persist_load_only=on` to leave it

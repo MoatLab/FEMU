@@ -1657,6 +1657,7 @@ own description allows. A message keeps its format directives (`%s`,
 - persist_file: truncated ZNS zone table
 - persist_file: unknown ZNS zone state 0x%x
 - persist_ftl needs persist_file
+- persist_incremental needs persist_file
 - persist_load_only needs an existing persist_file; '%s' does not exist
 - persist_load_only needs persist_file
 - power_limit is not supported with persist_file
@@ -1672,16 +1673,17 @@ own description allows. A message keeps its format directives (`%s`,
 - persist_ftl needs persist_file
 - persist_ftl: a fetched request left without reaching the FTL (a queue deleted or a reset under I/O, or a drain that timed out); nothing saved
 - persist_ftl: cannot plan namespace %u
-- persist_ftl: cannot stage %
+- persist_ftl: coarse-IU requires schema 3
 - persist_ftl: fetched requests stayed on the FTL queue; nothing saved
 - persist_ftl: schema 1 cannot save namespace %u above 4 GiB
 - persist_ftl: section exceeds host address space
-- persist_incremental needs persist_ftl
+- persist_incremental needs persist_ftl or ZNS
 
 ## `persist_incremental`
 
 - persist_file: indexed checkpoint requires persist_incremental=on
-- persist_incremental needs persist_ftl
+- persist_incremental needs persist_file
+- persist_incremental needs persist_ftl or ZNS
 
 ## `persist_load_only`
 
@@ -2192,6 +2194,10 @@ own description allows. A message keeps its format directives (`%s`,
 ## `telemetry_da4`
 
 - telemetry_da4 is not supported with FDP
+
+## `temperature`
+
+- femu: peer cannot retain temperature alert state
 
 ## `thermal_r`
 

@@ -2602,7 +2602,7 @@
 # and uncorrectable blocks.  The device's I/O pauses for the write,
 # or with @background only for a copy of the state.  A
 # later run loads the file with -device femu,persist_file=FILE.  The
-# device must be bbssd or NoSSD, as persist_file needs.
+# device must be BBSSD, NoSSD or ZNS, as persist_file needs.
 #
 # @path: QOM path of the femu device.  May be omitted when there is
 #     only one.

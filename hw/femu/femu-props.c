@@ -240,7 +240,7 @@ static const FemuPropDesc femu_ctrl_descs[] = {
       "guest still writes the device; femu-save-data can write another "
       "file. off (default)" },
     { "persist_incremental",
-      "with persist_ftl, append changed data and FTL chunks to persist_file "
+      "with persist_ftl or ZNS, append changed chunks to persist_file "
       "and recover from the last committed index. Exports stay flat" },
     { "persist_ftl",
       "bbssd with mapping=page: persist_file keeps the FTL state too "

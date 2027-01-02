@@ -24,6 +24,7 @@ from contextlib import ExitStack
 import json
 import math
 import os
+import shutil
 import socket
 import struct
 import subprocess
@@ -1033,6 +1034,51 @@ def check_shared_ftl_restore(qemu: Path, sparse: bool):
                 drv.read_32k(4088, 2)[:PAGE] != b"B" * PAGE):
             raise RuntimeError("shared FTL restore lost a namespace slice")
         print(f"shared FTL recovery passed: {sparse=}")
+
+
+def check_zns_restore(qemu: Path):
+    """Check two indexed generations while the writer holds its file lock."""
+    with ExitStack() as stack:
+        tmp = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        path = tmp / "indexed"
+        device = ("femu,id=scale0,addr=4,femu_mode=3,devsz_mb=24,secsz=512,"
+                  "namespaces=2,zns_num_ch=2,zns_num_lun=1,zns_num_plane=1,"
+                  "zns_num_blk=4,zns_chnls_per_zone=1,zns_luns_per_zone=1,"
+                  "zns_flash_type=3,zns_num_wc=2,zns_wear_level=on,"
+                  "persist_incremental=on,persist_file=")
+        cmd = [str(qemu), "-machine", "pc,accel=qtest", "-nodefaults",
+               "-display", "none", "-m", "64M", "-device"]
+        _, src = open_nvme(stack, cmd + [device + str(path)],
+                           tmp / "qt", tmp / "qmp")
+        src.enable_and_create_ioq()
+        # Eight 512-byte sectors transfer a single page on this geometry.
+        for step in range(2):
+            for ns in (1, 2):
+                src.write_32k(step * 8, ns + step, ns)
+            src.qmp_client.execute("femu-save-data", {"file": str(path)})
+            folder = tmp / str(step)
+            folder.mkdir()
+            snapshot = shutil.copyfile(path, folder / "snapshot")
+            with ExitStack() as reader:
+                load = device + str(snapshot) + ",persist_load_only=on"
+                _, dst = open_nvme(reader, cmd + [load], folder / "qt",
+                                   folder / "qmp")
+                dst.enable_and_create_ioq()
+                for ns in (1, 2):
+                    for i in range(step + 1):
+                        page = dst.read_32k(i * 8, ns)[:PAGE]
+                        if page != bytes([ns + i]) * PAGE:
+                            raise RuntimeError("incorrect ZNS checkpoint data")
+                    # Sequential writes require the restored write pointer.
+                    dst.write_32k((step + 1) * 8, 0x55, ns)
+                    reset = bytearray(nvme_sqe(0x79, dst._next_cid(), ns,
+                                               0, 0, 0))
+                    reset[52] = 4  # Zone Management Send, Reset Zone
+                    dst._io_cmd(reset)
+                    dst.write_32k(0, 0x41, ns)
+                    if dst.read_32k(0, ns)[:PAGE] != b"A" * PAGE:
+                        raise RuntimeError("incorrect ZNS reset data")
+        print("indexed ZNS recovery passed")
 
 
 def check_split_queues(qemu: Path):
@@ -2070,6 +2116,7 @@ def main() -> int:
         for enabled in (False, True):
             check_controller_restore(args.qemu.resolve(), enabled)
         check_event_restore(args.qemu.resolve())
+        check_zns_restore(args.qemu.resolve())
         check_split_queues(args.qemu.resolve())
         check_partition_recovery(args.qemu.resolve())
         for sparse in (False, True):
