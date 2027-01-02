@@ -720,10 +720,11 @@ def check_cxl_restore(qemu: Path, stage: bool, delta: bool):
         print(f"CXL restore passed: {stage=} {delta=}")
 
 
-def recovery_device(sparse, planes, plane_first):
+def recovery_device(sparse, planes, plane_first, channels=4):
     return (
         "femu,id=scale0,bus=pci.0,addr=4,femu_mode=1,devsz_mb=128,"
-        "secsz=512,secs_per_pg=8,lba_index=3,nchs=4,luns_per_ch=4,"
+        "secsz=512,secs_per_pg=8,lba_index=3,"
+        f"nchs={channels},luns_per_ch={16 // channels},"
         f"pls_per_lun={planes},pgs_per_blk=256,blks_per_pl=10,migratable=on,"
         f"plane_first={int(plane_first)},mig_file_staging=on,"
         "backend_reserve=off,"
@@ -758,6 +759,33 @@ def check_plane_order(qemu: Path):
     print("plane order negotiation passed")
 
 
+def section_crc32c(data):
+    """CRC-32C for small test sections, with no optional dependencies."""
+    crc = 0xffffffff
+    for byte in data:
+        crc ^= byte
+        for _ in range(8):
+            crc = (crc >> 1) ^ (0x82f63b78 if crc & 1 else 0)
+    return crc ^ 0xffffffff
+
+
+def duplicate_page_faults(image, start):
+    """Exercise equal and decreasing final keys after an ordered prefix."""
+    size, = struct.unpack_from(">I", image, start - 4)
+    section = bytearray(image[start:start + size])
+    runs, count = struct.unpack_from("<QQ", section, 72)
+    if runs or count != 8 or section_crc32c(section[:-4]) != int.from_bytes(
+            section[-4:], "little"):
+        raise RuntimeError("unexpected single-namespace sparse section")
+    keys = struct.unpack_from("<16Q", section, 88)[1::2]
+    if any(a >= b for a, b in zip(keys, keys[1:])):
+        raise RuntimeError(f"expected increasing physical keys: {keys}")
+    for duplicate in (keys[-2], keys[0]):
+        struct.pack_into("<Q", section, 88 + 7 * 16 + 8, duplicate)
+        struct.pack_into("<I", section, size - 4, section_crc32c(section[:-4]))
+        yield start, bytes(section), "same physical unit"
+
+
 def sparse_media(image: bytes, namespaces: int):
     """Extract schema 3 maps and block records, excluding time-based fields."""
     result = []
@@ -787,7 +815,9 @@ def sparse_media(image: bytes, namespaces: int):
 def check_populated_restore(qemu: Path, sparse: bool, namespaces=1,
                             coarse=False, plane_first=False):
     """Exercise FEMU rollback on a live controller using device-only images."""
-    device = recovery_device(sparse, 2 if plane_first else 1, plane_first)
+    # Eight channels give the first eight pages increasing physical keys.
+    device = recovery_device(sparse, 2 if plane_first else 1, plane_first,
+                             channels=8 if namespaces == 1 else 4)
     device += f",namespaces={namespaces}"
     if coarse:
         device += ",mapping=coarse-iu,iu_pages=4"
@@ -856,6 +886,8 @@ def check_populated_restore(qemu: Path, sparse: bool, namespaces=1,
             faults.append((db, struct.pack(">QQ", shadow, event),
                            "cannot map shadow doorbells"))
         faults.append((ftl, b"X", "FTL section"))
+        if namespaces == 1 and sparse and not coarse:
+            faults.extend(duplicate_page_faults(image, ftl))
         if namespaces == 2:
             second = image.index(b"FEMUFTL1", ftl + 8)
             # Reject the second section after the first has been prepared.

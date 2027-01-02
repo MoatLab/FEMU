@@ -2580,6 +2580,7 @@ static bool ftlp_check_sparse(struct ssd *ssd, FtlpSparseState *s,
     if (!why && s->nrecs > 0) {
         uint64_t saved_seq = ssd->seq_fill_lpns;
         uint64_t prev = 0, first = UINT64_MAX, last = 0;
+        bool increasing = true;
 
         ssd->seq_fill_lpns = s->seq_fill_lpns;
         for (uint64_t i = 0; i < s->nrecs && !why; i++) {
@@ -2591,6 +2592,10 @@ static bool ftlp_check_sparse(struct ssd *ssd, FtlpSparseState *s,
                 break;
             }
             prev = rec.lkey;
+            /* Strict order proves uniqueness without a second scan. */
+            if (i && rec.pkey <= last) {
+                increasing = false;
+            }
             first = MIN(first, rec.pkey);
             last = MAX(last, rec.pkey);
 
@@ -2659,7 +2664,7 @@ static bool ftlp_check_sparse(struct ssd *ssd, FtlpSparseState *s,
             }
         }
         ssd->seq_fill_lpns = saved_seq;
-        if (!why && s->nrecs > 1) {
+        if (!why && !increasing) {
             why = ftlp_unique_physical(s, first, last);
         }
     }

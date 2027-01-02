@@ -371,9 +371,11 @@ in-memory path and NVMe admin state transfers retain their original limits.
 Sparse restore reads mapping records, implicit runs and variable-length
 block records directly from the immutable staged file. It indexes at most
 1,048,576 block positions and uses up to 8 MiB of explicit workspace for
-physical-key uniqueness. Compact ranges use a bitmap. Scattered ranges use
-a sorted vector. Larger ranges partition keys into eight temporary streams
-per level. Only keys in an oversized partition need further subdivision.
+physical-key uniqueness. Strictly increasing physical keys need no second
+scan or ownership workspace. Otherwise compact ranges use a bitmap and
+scattered ranges use a sorted vector. Larger ranges partition keys into
+eight temporary streams per level. Only keys in an oversized partition
+need further subdivision.
 Allow eight bytes per key per active level plus filesystem overhead. A
 4,096-slot cache holds recently used block pointers during validation.
 Temporary storage failures stop restore. The memory limits exclude stdio,
