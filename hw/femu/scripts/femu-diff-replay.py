@@ -183,7 +183,9 @@ class QtestNvme:
             dw13 = 0
             if op in (0x01, 0x02, 0x08, 0x7d):
                 dw12 = (nlb - 1) & 0xffff
-                if dspec > 0 and op == 0x01:
+                if c.get("fua"):
+                    dw12 |= 1 << 30
+                if "dspec" in c and op == 0x01:
                     # Data Placement Directive: DTYPE=2 in bits [23:20]
                     dw12 |= 0x2 << 20
                     dw13 = (dspec & 0xffff) << 16
@@ -219,15 +221,16 @@ class QtestNvme:
                     raise RuntimeError(f"I/O cid={cid} op={op:#x} timeout")
 
 
-def parse_csv_rows(path: Path) -> List[Tuple]:
+def parse_csv_rows(path: Path, extended: bool = False) -> List[Tuple]:
     lines = path.read_text(encoding="ascii").strip().splitlines()
     if not lines or not lines[0].startswith("t_submit_ns,"):
         raise ValueError(f"{path}: missing io_trace CSV header")
     rows = []
     for lineno, line in enumerate(lines[1:], 2):
         cols = line.split(",")
-        if len(cols) != 9:
-            raise ValueError(f"{path}:{lineno}: expected 9 columns")
+        width = 12 if extended else 9
+        if len(cols) != width:
+            raise ValueError(f"{path}:{lineno}: expected {width} columns")
         rows.append((
             int(cols[0]),
             int(cols[1]),
@@ -237,12 +240,14 @@ def parse_csv_rows(path: Path) -> List[Tuple]:
             int(cols[6]) if cols[6] else -1,
             int(cols[7]) if cols[7] else -1,
             int(cols[8], 0),
+            *cols[9:],
         ))
     return rows
 
 
 def write_input_csv(path: Path, cmds: List[dict]) -> None:
-    out = ["t_submit_ns,t_cqe_ns,sqid,cid,nsid,opcode,slba,nlb,status,dspec"]
+    out = ["t_submit_ns,t_cqe_ns,sqid,cid,nsid,opcode,slba,nlb,status,dspec,"
+           "fua,deac"]
     for idx, c in enumerate(cmds, 1):
         op = c["opcode"]
         has_rng = op in (0x01, 0x02, 0x08, 0x09, 0x79, 0x7d)
@@ -250,7 +255,8 @@ def write_input_csv(path: Path, cmds: List[dict]) -> None:
         nlb_s = str(c.get("nlb", 0)) if has_rng else ""
         out.append(
             f"{c.get('t_submit', 0)},0,1,{idx},{c.get('nsid', 1)},"
-            f"0x{op:02x},{slba_s},{nlb_s},0x0000,{c.get('dspec', 0)}"
+            f"0x{op:02x},{slba_s},{nlb_s},0x0000,{c.get('dspec', '')},"
+            f"{int(c.get('fua', False))},0"
         )
     path.write_text("\n".join(out) + "\n", encoding="ascii")
 
@@ -302,6 +308,7 @@ def run_qemu_workload(
     tmp_dir: Path,
     trace_name: str = "qemu.csv",
     query_ftl_trace: bool = True,
+    extended: bool = False,
 ) -> Tuple[List[Tuple], Optional[Dict[str, int]]]:
     host, peer = socket.socketpair()
     qmp_host, qmp_peer = socket.socketpair()
@@ -320,6 +327,8 @@ def run_qemu_workload(
     ]
     for dev in extra_devices:
         cmd.extend(["-device", dev])
+    if extended:
+        femu_opts += ",io_trace_extended=on,io_trace_fua=on"
     cmd.extend(["-device", f"{femu_opts},id=femu0,io_trace={trace_name}"])
 
     ftl_stats: Optional[Dict[str, int]] = None
@@ -364,7 +373,7 @@ def run_qemu_workload(
                 if proc.poll() is None:
                     proc.kill()
 
-    return parse_csv_rows(trace_path), ftl_stats
+    return parse_csv_rows(trace_path, extended), ftl_stats
 
 
 def build_bbssd_gc_cmds(steps: int = 1200, t_base: int = 0) -> List[dict]:
@@ -620,7 +629,8 @@ def verify_fdp(qemu_bin: Path, model_bin: Path) -> Dict[str, object]:
         tmp = Path(td)
         cmds: List[dict] = []
         t = 0
-        # Cold writes on RUH 0 (dspec=0) + hot overwrites on RUH 1 (dspec=1).
+        # Cold writes alternate explicit handle zero and no directive.
+        # Hot overwrites select handle one.
         for i in range(64):
             t += 10000
             cmds.append({
@@ -628,7 +638,8 @@ def verify_fdp(qemu_bin: Path, model_bin: Path) -> Dict[str, object]:
                 "opcode": 0x01,
                 "slba": i * 8,
                 "nlb": 8,
-                "dspec": 0,
+                "fua": i % 4 == 0,
+                **({"dspec": 0} if i % 2 == 0 else {}),
             })
         for step in range(960):
             t += 10000
@@ -663,13 +674,13 @@ def verify_fdp(qemu_bin: Path, model_bin: Path) -> Dict[str, object]:
             "gc_thres_pcent=70,gc_thres_pcent_high=85,x-replay-clock=on"
         )
         q_rows, q_stats = run_qemu_workload(
-            qemu_bin, [subsys], femu_opts, cmds, 512, tmp
+            qemu_bin, [subsys], femu_opts, cmds, 512, tmp, extended=True
         )
 
         proc = subprocess.run(
             [
                 str(model_bin),
-                "--mode", "fdp",
+                "--mode", "fdp", "--extended-trace",
                 "--size-mb", "1",
                 "--block-size", "512",
                 "--nchs", "2",
@@ -700,8 +711,15 @@ def verify_fdp(qemu_bin: Path, model_bin: Path) -> Dict[str, object]:
             "total_erases": m_json["total_erases"],
             "victim_digest": int(m_json["victim_digest"], 16),
         }
-        m_rows = parse_csv_rows(out_csv)
+        m_rows = parse_csv_rows(out_csv, extended=True)
 
+        if len(q_rows) != len(cmds):
+            raise RuntimeError("incomplete FDP workload")
+        for i, (cmd, row) in enumerate(zip(cmds, q_rows)):
+            flags = (str(cmd.get("dspec", "")),
+                     str(int(cmd.get("fua", 0))), "0")
+            if row[7] or row[8:] != flags:
+                raise RuntimeError(f"unexpected FDP completion {i}: {row}")
         if q_stats["total_erases"] == 0:
             raise RuntimeError("FDP workload did not trigger any RU erases")
         errs = compare_traces_and_stats(q_rows, m_rows, q_stats, m_stats)

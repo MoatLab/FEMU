@@ -144,7 +144,11 @@ format for consumers that require exactly nine columns.
 `femu-diff-replay.py` compares completion timestamps, status
 codes, page/erase counters and `victim_digest` between QEMU
 `x-replay-clock=on` and `femu-model` across BBSSD (including checkpoint
-save/load continuation), multi-handle FDP and ZNS:
+save/load continuation), multi-handle FDP and ZNS. The BBSSD check
+also compares issue and completion times at depths 1, 2, 3 and 8 with
+equal timestamps and reordered input. The FDP check compares extended
+placement and FUA fields, including explicit handle zero and writes
+without a placement directive.
 
 ```sh
 python3 hw/femu/scripts/femu-diff-replay.py \
