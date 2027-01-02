@@ -421,6 +421,7 @@ void femu_test_cxl_checkpoint(void *obj, void *data, QGuestAllocator *alloc)
 {
     g_autofree char *dir = g_dir_make_tmp("femu-cxl-state-XXXXXX", NULL);
     g_autofree char *path = g_build_filename(dir, "image", NULL);
+    g_autofree char *missing = g_build_filename(dir, "missing", NULL);
     const char *args = FEMU_CXL_MACHINE
         "-device femu-cxl-ssd,id=ssd,bus=rp0,volatile-memdev=mem,ftl=on";
     g_autofree char *restore = g_strdup_printf("%s,checkpoint-in=%s",
@@ -444,6 +445,32 @@ void femu_test_cxl_checkpoint(void *obj, void *data, QGuestAllocator *alloc)
     g_assert_cmphex(qtest_readq(qts, FEMU_CXL_WINDOW + 4096), ==,
                     0x123456789abcdef0ULL);
     g_assert_cmphex(qtest_readq(qts, FEMU_CXL_WINDOW), ==, 0);
+    qtest_quit(qts);
+
+    /*
+     * With live migration the written bitmap belongs to a RAM region.
+     * Exercise both checkpoint open failure and a later parent refusal.
+     * The same backend and device ID must still accept the valid image.
+     */
+    qts = qtest_init(FEMU_CXL_MACHINE);
+    for (unsigned i = 0; i < 3; i++) {
+        QDict *rsp = qtest_qmp(qts,
+            "{'execute':'device_add','arguments':{'driver':'femu-cxl-ssd',"
+            "'id':'ssd','bus':'rp0','volatile-memdev':'mem','ftl':true,"
+            "'live-migration':true,'ftl-precopy':true,'checkpoint-in':%s,"
+            "'hdm-db':%i}}", i ? path : missing, i == 1);
+
+        if (i < 2) {
+            const char *why = i ? "hdm-db requires" : "cannot open CXL";
+            const char *desc = qdict_get_str(qdict_get_qdict(rsp, "error"),
+                                             "desc");
+
+            g_assert_nonnull(strstr(desc, why));
+        } else {
+            g_assert_true(qdict_haskey(rsp, "return"));
+        }
+        qobject_unref(rsp);
+    }
     qtest_quit(qts);
     unlink(path);
     rmdir(dir);

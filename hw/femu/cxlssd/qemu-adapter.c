@@ -1704,10 +1704,13 @@ static void cxl_unregister_failed_ram(PCIDevice *dev, bool ftl_ram_reg,
     FemuCxlMedia *s = &cxl->media;
 
     if (s->migration_map) {
+        /* Drop the borrowed bitmap before FTL teardown sees no RAM owner. */
+        s->unlinked_written = NULL;
         vmstate_unregister_ram(s->migration_map, DEVICE(dev));
         s->migration_map = NULL;
     }
     if (label_ram_reg) {
+        s->labels = NULL;
         vmstate_unregister_ram(&cxl->label_ram, DEVICE(dev));
     }
     if (ftl_ram_reg) {
