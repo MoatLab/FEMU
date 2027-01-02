@@ -968,6 +968,137 @@ def wait_migration(driver, expected, deadline):
         time.sleep(0.01)
 
 
+def relay_sections(stream, receiver, batches, count):
+    """Relay a two-namespace fixture up to the selected section boundary."""
+    # Keep the prefix preceding the magic even across short socket reads.
+    marker = b"FEMUFTL1"
+    pending = bytearray()
+    while marker not in pending:
+        chunk = stream.read1(65536)
+        if not chunk:
+            raise RuntimeError("migration ended before the FTL sections")
+        pending.extend(chunk)
+        if marker not in pending and len(pending) > 64:
+            receiver.sendall(pending[:-64])
+            del pending[:-64]
+
+    def forward(size):
+        if len(pending) < size:
+            pending.extend(stream.read(size - len(pending)))
+        if len(pending) < size:
+            raise RuntimeError("short migration before interruption")
+        data = pending[:size]
+        del pending[:size]
+        receiver.sendall(data)
+        return data
+
+    prefix = pending.index(marker) - (28 if batches else 16)
+    if prefix < 0:
+        raise RuntimeError("missing section header")
+    forward(prefix)
+    for section in range(count):
+        if not batches:
+            kind, index, size = struct.unpack_from("<HHI", forward(16))
+            if (kind, index) != (3, section) or not 0 < size <= 16 << 20:
+                raise RuntimeError("unexpected v2 section header")
+            forward(size)
+            continue
+        size, = struct.unpack(">Q", forward(8))
+        if not 0 < size <= 16 << 20:
+            raise RuntimeError("unexpected v3 section size")
+        offset = 0
+        while offset < size:
+            index, pos, length = struct.unpack_from(">IQI", forward(20))
+            if ((index, pos) != (section, offset) or
+                    not 0 < length <= min(65536, size - offset)):
+                raise RuntimeError("unexpected v3 batch")
+            forward(length)
+            offset += length
+
+
+def check_section_loss(qemu: Path, sparse: bool, batches: bool):
+    """Disconnect after each FTL section, then reuse the same live source."""
+    device = recovery_device(sparse, 1, False) + ",namespaces=2"
+    if batches:
+        device += ",mig_stream_v3=on"
+    base = [str(qemu), "-machine", "pc,accel=qtest", "-nodefaults",
+            "-display", "none", "-m", "64M", "-device", device]
+    with ExitStack() as stack:
+        tmp = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+
+        def launch(i):
+            cmd = base.copy()
+            if i:
+                cmd.extend(["-incoming", "defer"])
+            proc, drv = open_nvme(stack, cmd, tmp / f"qt{i}", tmp / f"qmp{i}")
+            drv.qmp_client.execute("migrate-set-capabilities", {
+                "capabilities": [{"capability": "return-path", "state": True}]
+            })
+            return proc, drv
+
+        def verify(drv, generation):
+            for nsid in (1, 2):
+                expected = bytes([16 * generation + nsid]) * (8 * PAGE)
+                if drv.read_32k(0, nsid) != expected:
+                    raise RuntimeError(f"lost NS {nsid} gen {generation}")
+
+        _, src = launch(0)
+        src.enable_and_create_ioq()
+        for i in (1, 2, 3):
+            for nsid in (1, 2):
+                src.write_32k(0, 16 * i + nsid, nsid)
+            proc, dst = launch(i)
+            path = str(tmp / f"dst{i}")
+            uri = {"uri": "unix:" + path}
+            dst.qmp_client.execute("migrate-incoming", uri)
+            if i == 3:
+                dst.ip, dst.it = src.ip, src.it
+                dst.ih, dst.cid = src.ih, src.cid
+                src.qmp_client.execute("migrate", uri)
+                for driver in (src, dst):
+                    wait_migration(driver, "completed", time.monotonic() + 60)
+                dst.qmp_client.execute("cont")
+                verify(dst, i)
+                break
+
+            # QEMU holds the BQL during device serialization. Interrupt the
+            # transport here instead of queueing a late QMP cancellation.
+            with ExitStack() as sockets:
+                def endpoint():
+                    sock = sockets.enter_context(socket.socket(socket.AF_UNIX))
+                    sock.settimeout(30)
+                    return sock
+
+                receiver = endpoint()
+                receiver.connect(path)
+                listener = endpoint()
+                proxy = str(tmp / f"src{i}")
+                listener.bind(proxy)
+                listener.listen(1)
+                src.qmp_client.execute("migrate", {"uri": "unix:" + proxy})
+                sender = sockets.enter_context(listener.accept()[0])
+                sender.settimeout(30)
+                stream = sockets.enter_context(sender.makefile("rb"))
+                relay_sections(stream, receiver, batches, i)
+                receiver.shutdown(socket.SHUT_WR)
+                while (reply := receiver.recv(65536)):
+                    sender.sendall(reply)
+                code = proc.wait(timeout=30)
+                error = proc.stderr.read()
+            wait_migration(src, "failed", time.monotonic() + 60)
+            if batches:
+                reason = ("invalid FTL section 1 length",
+                          "incomplete FTL stream")
+            else:
+                reason = ("short staged FTL stream", "invalid FTL trailer")
+            if code != 1 or reason[i - 1] not in error:
+                raise RuntimeError(f"unexpected receiver exit {code}: {error}")
+            if not src.qmp_client.execute("query-status")["running"]:
+                src.qmp_client.execute("cont")
+            verify(src, i)
+        print(f"section recovery passed: {sparse=} {batches=}")
+
+
 def check_retry(tmp, launch, source, destination, batches):
     """Exercise the same source queues across cancellation and receiver loss."""
     def capability(driver, name, enabled):
@@ -1432,6 +1563,7 @@ def main() -> int:
                                     coarse=True)
         for batches in (False, True):
             for sparse in (False, True):
+                check_section_loss(args.qemu.resolve(), sparse, batches)
                 run_migration(args.qemu.resolve(), 1, sparse, True, batches,
                               recovery=True)
                 print(f"recovery passed: v{3 if batches else 2}"

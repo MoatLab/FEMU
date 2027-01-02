@@ -324,6 +324,13 @@ the previous export survives and a retry restores both namespaces.
 The CXL pre-copy case also forces a staged snapshot write to fail before
 retrying the export on the same controller.
 
+With two namespaces, the recovery test interrupts the transport after
+each FTL section in turn. It checks the receiver error, reads both
+namespaces on the original source and changes their data before trying
+again. The final transfer must preserve both new values. This exercises
+transport loss during device serialization. QMP cancellation is tested
+separately before switchover, when QEMU releases the main lock.
+
 The same test exercises a populated controller with QEMU's device-only
 save and load commands. It checks the image header, each contiguous admin
 and I/O ring, both doorbell buffers and the FTL sections. Two-namespace
