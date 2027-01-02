@@ -239,7 +239,7 @@ class MiniQtestNvme:
         self.cid = (self.cid + 1) & 0xFFFF or 1
         return cid
 
-    def _admin_cmd(self, sqe: bytes) -> int:
+    def _submit_admin(self, sqe: bytes) -> None:
         slot = self.asq + self.at * 64
         self.at = (self.at + 1) % 16
         self.qt_batch(
@@ -248,6 +248,9 @@ class MiniQtestNvme:
                 f"writel {BAR + 0x1000} {self.at}",
             ]
         )
+
+    def _admin_cmd(self, sqe: bytes) -> int:
+        self._submit_admin(sqe)
         return self._poll_cq(self.acq, BAR + 0x1004, True)
 
     def _io_cmd(self, sqe: bytes) -> int:
@@ -986,6 +989,180 @@ def wait_migration(driver, expected, deadline):
                 time.monotonic() >= deadline):
             raise RuntimeError(f"expected migration {expected}: {result}")
         time.sleep(0.01)
+
+
+def check_event_restore(qemu: Path):
+    """Check held and masked completions across device-only migration."""
+    tag = b"femu/async-events"
+    device = recovery_device(False, 1, False) + ",namespaces=2"
+    sanitize = ",sanitize_ops=on,sanitize_ns=on,sanitize_ms=1000"
+
+    def launch(stack, options=""):
+        tmp = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        cmd = [str(qemu), "-machine", "pc,accel=qtest,suppress-vmdesc=on",
+               "-global", "migration.send-configuration=off", "-nodefaults",
+               "-display", "none", "-m", "64M", "-device", device + options]
+        _, drv = open_nvme(stack, cmd, tmp / "qt", tmp / "qmp")
+        drv.enable_and_create_ioq()
+        drv.cid = 0x4510  # Exercise both CID bytes.
+        return drv
+
+    def admin(drv, op, nsid=0, cdw10=0, cdw11=0, hold=False):
+        cid = drv._next_cid()
+        data = drv.rbuf if op == 2 else 0
+        drv._submit_admin(nvme_sqe(op, cid, nsid, data, 0, cdw10, cdw11))
+        if not hold:
+            complete(drv, cid)
+        return cid
+
+    def complete(drv, cid, result=None):
+        slot = drv.acq + drv.ah * 16
+        drv._poll_cq(drv.acq, BAR + 0x1004, True)
+        data = drv.qt_read(slot, 16)
+        actual = struct.unpack_from("<II", data)
+        if (struct.unpack_from("<H", data, 12)[0] != cid or
+                (result is not None and actual != result)):
+            raise RuntimeError(f"unexpected admin completion {data.hex()}")
+
+    def empty(drv):
+        if drv.qt_read(drv.acq + drv.ah * 16, 16)[14] & 1 == drv.ap:
+            raise RuntimeError("unexpected extra admin completion")
+
+    def save(drv):
+        drv.qmp_client.execute("xen-save-devices-state",
+                               {"filename": str(path), "live": False})
+        return path.read_bytes()
+
+    def load(src, dst, image, reject=None):
+        path.write_bytes(image)
+        execute = dst.qmp_client.execute
+        execute("stop")
+        for addr in (src.asq, src.acq, src.isq, src.icq):
+            dst.qt_write(addr, src.qt_read(addr, PAGE))
+        dst.at, dst.ah, dst.ap, dst.cid = src.at, src.ah, src.ap, src.cid
+        try:
+            execute("xen-load-devices-state", {"filename": str(path)})
+        except QmpError as error:
+            if not reject or reject not in str(error):
+                raise
+        else:
+            if reject:
+                raise RuntimeError(f"expected rejection for {reject}")
+            execute("cont")
+
+    def status(drv, nsid, retain=False):
+        admin(drv, 2, nsid, 0x81 | (retain << 15) | (127 << 16))
+        return struct.unpack("<HHI", drv.qt_read(drv.rbuf, 8))
+
+    with ExitStack() as stack:
+        path = Path(stack.enter_context(tempfile.TemporaryDirectory())) / "vm"
+        src, dst = launch(stack), launch(stack)
+        src.write_32k(0, 0x49)
+        legacy = save(src)
+        if tag in legacy:
+            raise RuntimeError("unexpected idle event subsection")
+        load(src, dst, legacy)
+        if status(dst, 0xffffffff)[1] & 0x100:
+            raise RuntimeError("written media reported globally erased")
+        peer = dst.qmp_client.execute("query-femu-migration")["receive"]
+        src.qmp_client.execute("femu-set-migration-peer", {"peer": peer})
+        if tag not in save(src):
+            raise RuntimeError("missing negotiated event subsection")
+        admin(src, 9, 0, 11, 3)  # Enable spare and temperature alerts.
+        cid = admin(src, 12, hold=True)
+        pending = [admin(src, 10, 0, 11, hold=True) for _ in range(15)]
+        image = bytearray(save(src))
+        # Inject a pending spare warning just before the destination BH.
+        pos = image.index(tag) + len(tag) + 4
+        struct.pack_into(">I", image, pos + 8, 1)
+        load(src, dst, image)
+        for request in pending:
+            complete(dst, request)
+        complete(dst, cid, (0x20201, 0))
+        empty(dst)
+        # A peer selected before the operation can become incompatible.
+        peer.pop("sanitize-state")
+        dst.qmp_client.execute("femu-set-migration-peer", {"peer": peer})
+        admin(dst, 0x84, 0, 2)
+        try:
+            save(dst)
+        except QmpError as error:
+            if "cannot retain sanitize" not in str(error):
+                raise
+        else:
+            raise RuntimeError("sent sanitize history to an older receiver")
+
+    with ExitStack() as stack:
+        path = Path(stack.enter_context(tempfile.TemporaryDirectory())) / "vm"
+        src, dst = launch(stack, sanitize), launch(stack, sanitize)
+        admin(src, 0x8c, 1, 4)
+        cid = admin(src, 12, hold=True)
+        src.qt_batch(["clock_step 200000000"])
+        image = save(src)
+        # Version 1 with one hold and no queued records.
+        start = image.index(tag) - 2
+        pos = start + 2 + len(tag) + 4
+        end = pos + 52 + 4
+        if struct.unpack_from(">HHH", image, pos) != (1, 0, 0):
+            raise RuntimeError("unexpected event fixture")
+        load(src, dst, image[:start] + image[end:], "missing asynchronous")
+        load(src, dst, image[:end] + image[start:], "unexpected asynchronous")
+        for offset in (0, 7, 8, 54):
+            bad = bytearray(image)
+            bad[pos + offset] = 0xff
+            load(src, dst, bad, "invalid or truncated asynchronous")
+        san = b"femu/sanitize"
+        payload = image.index(san) + len(san) + 4
+        prefix = image.index(san) - 2
+        load(src, dst, image[:prefix] + image[start:], "inconsistent sanitize")
+        load(src, dst, image[:start] + image[prefix:],
+             "invalid or truncated sanitize")
+        for offset in (10, 22, 28):
+            bad = bytearray(image)
+            bad[payload + offset] = 0xff
+            load(src, dst, bad, "invalid or truncated sanitize")
+        load(src, dst, image)
+        if status(dst, 1, True) != (13107, 0x502, 4):
+            raise RuntimeError("lost namespace sanitize progress")
+        dst.qt_batch(["clock_step 799000000"])
+        empty(dst)
+        dst.qt_batch(["clock_step 1000000"])
+        complete(dst, cid, (0x810106, 1))
+        # The second notification stays queued behind the first log mask.
+        cid = admin(dst, 12, hold=True)
+        admin(dst, 0x8c, 2, 4)
+        dst.qt_batch(["clock_step 1000000000"])
+        empty(dst)
+        masked = save(dst)
+        load(dst, src, masked)
+        if status(src, 1, True) != (65535, 0x501, 4):
+            raise RuntimeError("lost completed namespace sanitize status")
+        status(src, 0xffffffff)
+        empty(src)
+        status(src, 1)
+        complete(src, cid, (0x810106, 2))
+        empty(src)
+        for options in (sanitize + ",aerl=1", ",sanitize_ops=on"):
+            with ExitStack() as other:
+                load(dst, launch(other, options), masked,
+                     "incompatible migration header")
+        # Controller-wide overwrite uses the same timer. Keep its pass
+        # count and write pattern when the receiving clock differs.
+        status(src, 2)
+        admin(src, 0x84, 0, 3 | (1 << 9), 0x11223344)
+        cid = admin(src, 12, hold=True)
+        src.qt_batch(["clock_step 500000000"])
+        load(src, dst, save(src))
+        dst.qt_batch(["clock_step 499000000"])
+        empty(dst)
+        dst.qt_batch(["clock_step 1000000"])
+        complete(dst, cid, (0x810106, 0))
+        if status(dst, 0xffffffff) != (65535, 0x181, 0x203):
+            raise RuntimeError("lost controller sanitize result")
+        if dst.read_32k(0) != struct.pack("<I", 0x11223344) * 8192:
+            raise RuntimeError("lost overwrite pattern")
+        empty(dst)
+    print("asynchronous event recovery passed")
 
 
 def check_controller_restore(qemu: Path, enabled: bool):
@@ -1766,6 +1943,7 @@ def main() -> int:
         check_plane_order(args.qemu)
         for enabled in (False, True):
             check_controller_restore(args.qemu.resolve(), enabled)
+        check_event_restore(args.qemu.resolve())
         check_partition_recovery(args.qemu.resolve())
         for sparse in (False, True):
             check_populated_restore(args.qemu, sparse)
