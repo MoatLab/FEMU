@@ -87,9 +87,16 @@ void femu_query_service(FemuCtrl *n, FemuQueryReq *req)
                                    .generation = q->generation };
 
                 if (!ns->ssd_shards[sh]) {
-                    continue;
+                    q->status = -ENOENT;
+                    break;
                 }
                 ssd_query_collect(ns->ssd_shards[sh], &sq);
+                q->cap_raw_bytes += sq.cap_raw_bytes;
+                q->cap_meta_bytes += sq.cap_meta_bytes;
+                q->cap_retired_bytes += sq.cap_retired_bytes;
+                q->cap_pslc_bytes += sq.cap_pslc_bytes;
+                q->cap_parity_bytes += sq.cap_parity_bytes;
+                q->reserve_lines += sq.reserve_lines;
                 q->tt_lines += sq.tt_lines;
                 q->tt_secs += sq.tt_secs;
                 q->tt_pgs += sq.tt_pgs;
@@ -118,6 +125,17 @@ void femu_query_service(FemuCtrl *n, FemuQueryReq *req)
             /* Report the complete array, but each GC line spans one shard. */
             q->nchs = n->bb_params.nchs;
             q->luns_per_ch = n->bb_params.luns_per_ch;
+        }
+        if (q->has_cap) {
+            /* Host bytes already cover the whole namespace. */
+            uint64_t used = q->cap_host_bytes + q->cap_parity_bytes +
+                            q->cap_meta_bytes + q->cap_retired_bytes;
+
+            q->cap_reserved_bytes = q->cap_raw_bytes > used ?
+                                    q->cap_raw_bytes - used : 0;
+        }
+        if (!q->status && (q->lines || q->blocks)) {
+            ssd_query_windows(ns, q);
         }
     }
     if (shared) {
@@ -349,7 +367,7 @@ static bool femu_query_prepare(FemuCtrl *n, NvmeNamespace *ns,
         if (kind == FEMU_QUERY_KIND_BLOCKS) {
             struct ssdparams *spp = &ns->ssd->sp;
             uint32_t total = spp->nchs * spp->luns_per_ch * spp->pls_per_lun *
-                             spp->blks_per_pl;
+                             spp->blks_per_pl * MAX(1U, ns->nr_ssd_shards);
 
             if (offset >= total) {
                 error_setg(errp, "namespace %u: offset %u is past its last "
@@ -407,10 +425,11 @@ static bool femu_query_prepare(FemuCtrl *n, NvmeNamespace *ns,
                 q->rus = g_new0(FemuQueryRu, limit);
             }
         } else if (kind == FEMU_QUERY_KIND_LINES) {
-            if (offset >= (uint32_t)ns->ssd->lm.tt_lines) {
+            uint32_t total = ns->ssd->lm.tt_lines * MAX(1U, ns->nr_ssd_shards);
+
+            if (offset >= total) {
                 error_setg(errp, "namespace %u: offset %u is past its last "
-                           "line (%d lines)", ns->id, offset,
-                           ns->ssd->lm.tt_lines);
+                           "line (%u lines)", ns->id, offset, total);
                 return false;
             }
             q->offset = offset;
@@ -997,7 +1016,7 @@ static FemuNamespaceInfo *femu_query_ns_info(FemuQueryNs *q, bool lines)
         }
         info->has_offset = true;
         info->offset = q->offset;
-        if (q->offset + q->nr_blocks < q->tt_blocks) {
+        if (q->offset + q->nr_blocks < q->tt_blks) {
             info->has_next_offset = true;
             info->next_offset = q->offset + q->nr_blocks;
         }

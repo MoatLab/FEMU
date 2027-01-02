@@ -252,28 +252,33 @@ uint32_t ssd_owner_nsid(struct ssd *ssd)
 }
 
 /* the window of blocks from q->offset, in channel, LUN, plane order */
-static void ssd_query_blocks(struct ssd *ssd, FemuQueryNs *q)
+static void ssd_query_blocks(NvmeNamespace *ns, FemuQueryNs *q)
 {
-    struct ssdparams *spp = &ssd->sp;
-    uint32_t per_lun = spp->pls_per_lun * spp->blks_per_pl;
-    uint32_t per_ch = spp->luns_per_ch * per_lun;
-    uint32_t end;
+    struct ssdparams *spp = &ns->ssd->sp;
+    uint32_t per_lun = q->pls_per_lun * q->blks_per_pl;
+    uint32_t per_ch = q->luns_per_ch * per_lun;
+    uint32_t count = MIN(q->tt_blks - q->offset, q->max_blocks);
 
-    q->tt_blocks = spp->nchs * per_ch;
-    q->nr_blocks = 0;
-    if (!q->blocks || q->offset >= q->tt_blocks) {
-        return;
-    }
-    end = MIN(q->tt_blocks, q->offset + q->max_blocks);
-    for (uint32_t i = q->offset; i < end; i++) {
+    for (uint32_t j = 0; j < count; j++) {
+        uint32_t i = q->offset + j;
         FemuQueryBlock *out = &q->blocks[q->nr_blocks++];
+        struct ssd *ssd = ns->ssd;
         struct nand_block *blk;
+        uint32_t ch, lun;
 
-        out->ch = i / per_ch;
-        out->lun = i % per_ch / per_lun;
-        out->pl = i % per_lun / spp->blks_per_pl;
-        out->blk = i % spp->blks_per_pl;
-        blk = &ssd->ch[out->ch].lun[out->lun].pl[out->pl].blk[out->blk];
+        out->ch = ch = i / per_ch;
+        out->lun = lun = i % per_ch / per_lun;
+        out->pl = i % per_lun / q->blks_per_pl;
+        out->blk = i % q->blks_per_pl;
+        if (ns->nr_ssd_shards > 1) {
+            /* Only one dimension is partitioned, so one quotient is zero. */
+            uint32_t sh = ch / spp->nchs + lun / spp->luns_per_ch;
+
+            ssd = ns->ssd_shards[sh];
+            ch %= spp->nchs;
+            lun %= spp->luns_per_ch;
+        }
+        blk = &ssd->ch[ch].lun[lun].pl[out->pl].blk[out->blk];
         out->erase_cnt = blk->erase_cnt;
         out->pe_limit = blk->pe_limit;
         out->overworn = blk->overworn;
@@ -318,7 +323,6 @@ void ssd_query_collect(struct ssd *ssd, FemuQueryNs *q)
 {
     struct ssdparams *spp = &ssd->sp;
     struct line_mgmt *lm = &ssd->lm;
-    uint32_t end;
 
     q->nchs = spp->nchs;
     q->luns_per_ch = spp->luns_per_ch;
@@ -380,14 +384,12 @@ void ssd_query_collect(struct ssd *ssd, FemuQueryNs *q)
     }
 
     ssd_query_precon(ssd, q);
-    ssd_query_blocks(ssd, q);
     ssd_query_dies(ssd, q);
     q->fdp = ssd->fdp_enabled;
     if ((!q->shared_nsid || q->shared_nsid == q->nsid) &&
         (!q->ftl_nsid || q->ftl_nsid == q->nsid)) {
         uint64_t pg_bytes = q->page_size;
         uint64_t line_bytes = (uint64_t)q->pgs_per_line * pg_bytes;
-        uint64_t used_bytes;
 
         q->has_cap = true;
         q->cap_raw_bytes = q->tt_pgs * pg_bytes;
@@ -418,10 +420,6 @@ void ssd_query_collect(struct ssd *ssd, FemuQueryNs *q)
 
             q->cap_parity_bytes = (q->tt_pgs / dies) * pg_bytes;
         }
-        used_bytes = q->cap_host_bytes + q->cap_parity_bytes +
-                     q->cap_meta_bytes + q->cap_retired_bytes;
-        q->cap_reserved_bytes = q->cap_raw_bytes > used_bytes ?
-                                q->cap_raw_bytes - used_bytes : 0;
     }
     if (q->fdp) {
         ssd_query_fdp(ssd, q);
@@ -437,27 +435,43 @@ void ssd_query_collect(struct ssd *ssd, FemuQueryNs *q)
     for (int i = 0; q->eol_mode && i < lm->tt_lines; i++) {
         q->reserve_lines += lm->lines[i].reserve;
     }
+}
 
-    q->nr_lines = 0;
-    if (!q->lines || q->offset >= q->tt_lines) {
+/* Resolve global offsets after collecting the full namespace geometry. */
+void ssd_query_windows(NvmeNamespace *ns, FemuQueryNs *q)
+{
+    uint32_t per_shard = ns->ssd->lm.tt_lines;
+    uint32_t count;
+
+    if (q->blocks) {
+        if (q->offset < q->tt_blks) {
+            ssd_query_blocks(ns, q);
+        }
         return;
     }
-    if (q->tt_lines > q->state_cap) {
+    if (q->offset >= q->tt_lines || per_shard > q->state_cap) {
         q->status = -ENOENT;    /* rebuilt since the caller sized the buffer */
         return;
     }
-    ssd_query_line_states(ssd, q->state);
-    end = MIN(q->tt_lines, q->offset + q->max_lines);
-    for (uint32_t i = q->offset; i < end; i++) {
-        struct line *line = &lm->lines[i];
-        FemuQueryLine *out = &q->lines[q->nr_lines++];
+    count = MIN(q->tt_lines - q->offset, q->max_lines);
+    while (q->nr_lines < count) {
+        uint32_t i = q->offset + q->nr_lines;
+        uint32_t sh = i / per_shard;
+        uint32_t local = i % per_shard;
+        struct ssd *ssd = sh ? ns->ssd_shards[sh] : ns->ssd;
 
-        out->id = line->id;
-        out->vpc = line->vpc;
-        out->ipc = line->ipc;
-        out->cell_bits = line->cell;
-        out->state = q->state[i];
-        ssd_query_line_wear(ssd, i, out);
+        ssd_query_line_states(ssd, q->state);
+        for (; local < per_shard && q->nr_lines < count; local++) {
+            struct line *line = &ssd->lm.lines[local];
+            FemuQueryLine *out = &q->lines[q->nr_lines++];
+
+            out->id = sh * per_shard + line->id;
+            out->vpc = line->vpc;
+            out->ipc = line->ipc;
+            out->cell_bits = line->cell;
+            out->state = q->state[local];
+            ssd_query_line_wear(ssd, local, out);
+        }
     }
 }
 

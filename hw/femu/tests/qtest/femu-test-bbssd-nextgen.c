@@ -3855,12 +3855,56 @@ static void check_shard_geometry(QTestState *qts, int channels, int luns)
     QDict *ns = qobject_to(QDict, qlist_peek(nss));
     QDict *geo = qdict_get_qdict(ns, "geometry");
     QDict *lines = qdict_get_qdict(ns, "line-counts");
+    QDict *cap = qdict_get_qdict(ns, "capacity");
+    QDict *rsp;
+    QListEntry *entry;
+    uint32_t i;
 
     g_assert_cmpint(qdict_get_int(geo, "channels"), ==, channels);
     g_assert_cmpint(qdict_get_int(geo, "luns-per-channel"), ==, luns);
     g_assert_cmpint(qdict_get_int(geo, "total-pages"), ==, 8 * 16 * 24);
     g_assert_cmpint(qdict_get_int(geo, "pages-per-line"), ==, 2 * 16);
     g_assert_cmpint(qdict_get_int(lines, "total"), ==, 4 * 24);
+    g_assert_cmpint(qdict_get_int(cap, "raw-native-bytes"), ==, 12 << 20);
+    g_assert_cmpint(qdict_get_int(cap, "host-addressable-bytes"), ==, 4 << 20);
+    g_assert_cmpint(qdict_get_int(cap, "reserved-native-bytes"), ==, 8 << 20);
+
+    /* Cross the first shard boundary, then start inside the last shard. */
+    ns = femu_query_ns(qts, "'kind':'lines','offset':23,'limit':3", &rsp);
+    i = 23;
+    QLIST_FOREACH_ENTRY(qdict_get_qlist(ns, "lines"), entry) {
+        QDict *line = qobject_to(QDict, qlist_entry_obj(entry));
+
+        g_assert_cmpuint(qdict_get_int(line, "id"), ==, i);
+        i++;
+    }
+    g_assert_cmpuint(i, ==, 26);
+    g_assert_cmpuint(qdict_get_int(ns, "next-offset"), ==, i);
+    qobject_unref(rsp);
+    ns = femu_query_ns(qts, "'kind':'lines','offset':95,'limit':3", &rsp);
+    g_assert_cmpuint(qlist_size(qdict_get_qlist(ns, "lines")), ==, 1);
+    g_assert_false(qdict_haskey(ns, "next-offset"));
+    qobject_unref(rsp);
+
+    ns = femu_query_ns(qts, "'kind':'blocks','offset':47,'limit':150", &rsp);
+    i = 47;
+    QLIST_FOREACH_ENTRY(qdict_get_qlist(ns, "blocks"), entry) {
+        QDict *block = qobject_to(QDict, qlist_entry_obj(entry));
+
+        g_assert_cmpuint(qdict_get_int(block, "channel"), ==, i / 24 / luns);
+        g_assert_cmpuint(qdict_get_int(block, "lun"), ==, i / 24 % luns);
+        g_assert_cmpuint(qdict_get_int(block, "block"), ==, i % 24);
+        i++;
+    }
+    g_assert_cmpuint(i, ==, 192);
+    g_assert_false(qdict_haskey(ns, "next-offset"));
+    qobject_unref(rsp);
+    ns = femu_query_ns(qts, "'kind':'blocks','offset':191,'limit':2", &rsp);
+    g_assert_cmpuint(qlist_size(qdict_get_qlist(ns, "blocks")), ==, 1);
+    qobject_unref(rsp);
+    femu_query_fails(qts, "'kind':'lines','offset':96", "past its last line");
+    femu_query_fails(qts, "'kind':'blocks','offset':192",
+                     "past its last block");
 }
 
 void femu_test_bbssd_ftl_shards(void *obj, void *data,

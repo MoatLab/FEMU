@@ -540,8 +540,11 @@ FEMU separates its reusable media and FTL engine from QEMU's PCIe transport:
   divide the LUNs per channel. Total physical capacity stays constant.
   In `query-femu`, channel and LUN counts describe the whole namespace,
   while pages per line describes a single shard's GC unit. The line count
-  includes every shard. Sharded migration requires peers that agree on
-  this layout. Older builds that replicated the array are incompatible.
+  includes every shard. Line IDs list each shard in turn. Block offsets
+  follow global channel, LUN, plane and block order. Capacity includes all
+  shards and counts the host namespace once. Migration requires peers
+  that agree on this layout. Older builds that replicated the array
+  are incompatible.
 - **Tiered and zero-payload backends:** `backend_mode=sparse-file` (with
   `backend_file=PATH`) backs multi-terabyte sparse virtual capacities on host
   storage and reclaims trimmed ranges via `fallocate(FALLOC_FL_PUNCH_HOLE)`;

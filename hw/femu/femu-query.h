@@ -164,7 +164,6 @@ typedef struct FemuQueryNs {
     FemuQueryLine *lines;       /* max_lines entries, or NULL for a summary */
     uint8_t *state;             /* state_cap entries, or NULL for a summary */
     uint32_t state_cap;
-    uint32_t tt_blocks;
     uint32_t max_blocks;
     uint32_t nr_blocks;
     FemuQueryBlock *blocks;     /* max_blocks entries, kind blocks only */
@@ -298,6 +297,7 @@ void femu_query_service(struct FemuCtrl *n, FemuQueryReq *req);
 void femu_query_cancel(FemuQueryReq *req);
 /* Copy one bbssd namespace into @q. FTL thread only. */
 void ssd_query_collect(struct ssd *ssd, FemuQueryNs *q);
+void ssd_query_windows(struct NvmeNamespace *ns, FemuQueryNs *q);
 void ssd_query_precon(struct ssd *ssd, FemuQueryNs *q);
 uint32_t ssd_owner_nsid(struct ssd *ssd);
 /*
